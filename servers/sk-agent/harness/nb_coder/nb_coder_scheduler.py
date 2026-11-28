@@ -114,8 +114,8 @@ ITEM_FIELDS = {
 # one posting [RELEASED], which CoursIA's guard reads as a three-day, fleet-wide RELACHEE on
 # notebooks nothing had judged; a fifth, released on the reject a walled revision round never
 # answered, met the same refusal one call later. The driver names the refusal bare; `:wall`
-# marks a window wall, probed hourly (PROVIDER_WALL_WAIT_S) rather than waited out on its
-# announced clock.
+# marks a window wall, waited out on its announced clock (PROVIDER_WALL_WAIT_S is the floor
+# used when that clock cannot be read).
 # ... the same verdict also carries a KEY's credit wall (27/11), which a provider answers
 # with a 403 (`Key limit exceeded (total limit). … does not reset`) instead of a 429: same
 # deferral, never `:wall` — a dead cascade leg announces no reset to wait on.
@@ -138,14 +138,37 @@ DEFERRED_VERDICT_PREFIXES = (
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
 GITHUB_RESET_MARGIN_S = 30.0
-# The floor a provider window wall is probed at. The announced reset is not waited on: read
-# as UTC, the measured sample (reset at 08:48:53 for a wall met at 00:09Z) outlasts the
-# five-hour window the same message names, so its clock's offset is unknown. One hour is the
-# finest step that still walks that longest measured wall inside the default six launches —
-# the first meets the wall, the next five land at 1h, 2h, 3h, 4h and 5h — and a relaunch into
-# a wall that holds costs one short call, so a step too short is cheap where a step too long
-# is the grain idle.
+# The wait a provider window wall falls back to when its announced reset cannot be read
+# (no reset text, an unreadable date, a reset already past, or one further than the window).
+# One hour still walks a whole five-hour window inside the default six launches — the first
+# meets the wall, the next five land at 1h, 2h, 3h, 4h and 5h — and a relaunch into a wall
+# that holds costs one short call, so a step too short is cheap where a step too long is the
+# grain idle.
+# The announced reset IS waited on since 28/11. MiniMax prints it in UTC+8 (China time),
+# not UTC — three independent observations:
+#   * 23/11: a wall met at 00:09Z announced "reset at 2026-11-23 08:48:53". Read as UTC+8
+#     that is 00:48:53Z, 40 min later, inside the five-hour window the same message names.
+#   * 28/11: grain CoursIA#29178 walled at 21:08:10Z with "reset at 2026-11-29 05:14:09".
+#     Read as UTC+8 that is 21:14:09Z, 6 min later. The scheduler set not_before to
+#     22:08:10Z: 54 min of a held capacity slot for nothing, while other batches could
+#     not launch.
+#   * 28/11, hub seat console (ai-01): 2056 refusals 04:10-04:48Z; the announced reset
+#     falls at 04:59Z, 11 min after the last refusal.
+# Read as UTC, the first sample lands 8 h late, past the five-hour window its own message
+# names — that is why the offset was recorded as unknown before.
 PROVIDER_WALL_WAIT_S = 3600.0
+# MiniMax's announced reset is printed in UTC+8: an epoch is derived by shifting it.
+PROVIDER_WALL_RESET_TZ_OFFSET_S = 8 * 3600.0
+# The window the provider names ("Usage limit reached for 5 hour"): a reset further than
+# this is not believed and the floor above applies.
+PROVIDER_WALL_WINDOW_S = 5 * 3600.0
+PROVIDER_WALL_WINDOW_SLACK_S = 600.0
+# Waited on top of the announced reset: the provider lifts the wall a little after it.
+PROVIDER_WALL_RESET_MARGIN_S = 60.0
+# "reset at YYYY-MM-DD HH:MM:SS" — read from the WHOLE verdict (the time carries `:`, so it
+# never survives the `:`-split that finds the `wall` part).
+PROVIDER_WALL_RESET_RE = re.compile(
+    r"reset at (\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
 
 # A recent [RELEASED] is a TEMPORARY qualification refusal, not a cross-lane
 # collision and not a failed notebook. CoursIA's authoritative guard applies a
@@ -228,14 +251,45 @@ def github_reset_wait(verdict: str, now: float) -> float | None:
     return None
 
 
-def provider_wall_wait(verdict: str) -> float | None:
-    """The hourly floor a provider WINDOW-WALL deferral carries, or None (ordinary backoff).
+def provider_wall_reset_at(verdict: str) -> float | None:
+    """The UTC epoch of the reset a provider window wall announces, or None.
+
+    MiniMax prints it in UTC+8 (three observations, above PROVIDER_WALL_WAIT_S). The text is
+    read from the WHOLE verdict: its time carries `:`, so it never survives the `:`-split.
+    Never raises — an absent or unreadable date answers None."""
+    m = PROVIDER_WALL_RESET_RE.search(verdict)
+    if not m:
+        return None
+    try:
+        naive = datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    return naive.timestamp() - PROVIDER_WALL_RESET_TZ_OFFSET_S
+
+
+def provider_wall_wait(verdict: str, now: float) -> float | None:
+    """The wait a provider WINDOW-WALL deferral carries, or None (ordinary backoff).
 
     `wall` is read as a whole `:`-separated part, never as a substring: the excerpt that
-    follows it in the verdict is the provider's own message."""
+    follows it in the verdict is the provider's own message.
+
+    With a readable reset (`reset at YYYY-MM-DD HH:MM:SS`, in UTC+8) that lies in the future
+    and no further than the five-hour window, the wait runs to that reset plus a margin.
+    Anything else — no reset text, an unreadable date, a reset already past, one further
+    than the window — keeps the PROVIDER_WALL_WAIT_S floor. Never raises."""
     if not verdict.startswith(PROVIDER_RATE_LIMIT_VERDICT):
         return None
-    return PROVIDER_WALL_WAIT_S if "wall" in verdict.split(":")[1:] else None
+    if "wall" not in verdict.split(":")[1:]:
+        return None
+    try:
+        reset_at = provider_wall_reset_at(verdict)
+        if reset_at is not None:
+            delta = reset_at - now
+            if 0 < delta <= PROVIDER_WALL_WINDOW_S + PROVIDER_WALL_WINDOW_SLACK_S:
+                return delta + PROVIDER_WALL_RESET_MARGIN_S
+    except Exception:
+        pass
+    return PROVIDER_WALL_WAIT_S
 
 DONE_VERDICT_SUFFIXES = (
     "built-executed-ok",
@@ -1446,7 +1500,7 @@ class Scheduler:
                 reset_wait = github_reset_wait(verdict, self.clock())
                 if reset_wait is not None:
                     wait = max(wait, reset_wait)
-                wall_wait = provider_wall_wait(verdict)
+                wall_wait = provider_wall_wait(verdict, self.clock())
                 if wall_wait is not None:
                     wait = max(wait, wall_wait)
                 g["not_before"] = self.clock() + wait
