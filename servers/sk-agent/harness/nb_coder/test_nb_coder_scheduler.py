@@ -1517,3 +1517,221 @@ def test_relache_release_epoch_refuses_what_it_cannot_date():
         [(_RELEASED_28018, "le [RELEASED] de 04:48Z est leve par ce geste")]) is None
     # a date without an offset would be read as local time: refused, not guessed
     assert S.relache_release_epoch([("2026-11-22T09:38:20", "[RELEASED] lane a:b -- fin")]) is None
+
+
+# ---------------------------------------------------------------- the seat relay (28/11)
+# Measured 28/11 on po-2028:claudish: the seat proxy's /health turned relay-autonomous
+# from 20:10:42Z to 20:13:09Z (the hub heartbeat flapped), so the LOCAL proxy answered
+# with another provider; a grain met a z.ai 429 (code 1308) at 20:10:59Z and the
+# scheduler read it as a provider wall: an hour of wait and one launch of four spent,
+# for a refusal the nominal provider never made. Two minutes later MiniMax accepted the
+# same call.
+class ControllableProc:
+    """A driver that finishes when the test says so (FakeProc finishes on its own)."""
+
+    def __init__(self, verdict):
+        self.verdict = verdict
+        self.pid = 4242
+        self.finished = False
+        self._polls = 0
+
+    def poll(self):
+        self._polls += 1
+        return 0 if self.finished else None
+
+    def communicate(self, timeout=None):
+        return json.dumps({"issue": 0, "verdict": self.verdict}), ""
+
+
+class FakeRelay:
+    """The seat proxy's /health, as a fake: no socket, no server, no real GET."""
+
+    def __init__(self, role="relay-nominal"):
+        self.role = role
+        self.readable = True
+        self.raises = False
+        self.calls = 0
+
+    def __call__(self, url, timeout=5.0):
+        self.calls += 1
+        if self.raises:
+            raise RuntimeError("the health endpoint exploded")
+        if not self.readable:
+            return None
+        return {"role": self.role}
+
+
+WALL_VERDICT = "deferred-by-provider-rate-limit:wall: Usage limit reached for 5 hour"
+
+
+def _relay_sched(tmp_path, verdict=WALL_VERDICT, relay=None, flag=True):
+    clock = {"t": 1000.0}
+    relay = relay if relay is not None else FakeRelay()
+    procs = []
+
+    def spawn(cmd):
+        p = ControllableProc(verdict)
+        procs.append(p)
+        return p
+
+    queue = write_queue(tmp_path, [item(1)])
+    argv = ["--queue", str(queue), "--state-dir", str(tmp_path / "state"),
+            "--repo", "D:/CoursIA", "--max-active", "2"]
+    if flag:
+        argv += ["--relay-health-url", "http://127.0.0.1:3000/health"]
+    args = S.parse_args(argv)
+    sched = S.Scheduler(args, spawn=spawn, gate=lambda: dict(GREEN),
+                        sleep=lambda s=0: None, clock=lambda: clock["t"],
+                        relay_get=relay)
+    loaded, digest = S.load_queue(queue)
+    sched.merge_queue(loaded, digest)
+    sched._save_state()
+    return sched, clock, relay, procs
+
+
+def test_without_the_flag_the_wall_path_is_unchanged(tmp_path):
+    """The flag unset is today's behaviour, byte for byte: the wall wait applies, the
+    launch is spent, and the health endpoint is never read."""
+    relay = FakeRelay("relay-autonomous")
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=relay, flag=False)
+    sched.tick()                                    # launch
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # reap: the provider refused
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred"
+    assert g["attempts"] == 1, "the launch is spent, as before"
+    assert g["not_before"] == 1010.0 + S.PROVIDER_WALL_WAIT_S
+    assert "relay_refunds" not in g
+    assert not _events(sched, "deferred-relay-not-nominal")
+    assert relay.calls == 0, "no health read when the flag is unset"
+
+
+def test_a_relay_that_is_not_nominal_refunds_the_launch_and_skips_the_wall(tmp_path):
+    """The refusal came from the local provider: the launch is refunded and the grain
+    waits the ordinary backoff, not the hourly wall."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    sched.tick()                                    # launch
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # reap: the sample is not nominal
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred"
+    assert g["attempts"] == 0, "the launch is refunded"
+    assert g["not_before"] == 1010.0 + sched.args.backoff_s
+    assert g["relay_refunds"] == 1
+    ev = _events(sched, "deferred-relay-not-nominal")
+    assert len(ev) == 1
+    assert ev[0]["role"] == "relay-autonomous"
+    assert "relay-autonomous" in ev[0]["roles"]
+    assert ev[0]["refunds"] == 1
+
+
+def test_a_flap_before_the_finish_refunds_even_when_the_relay_came_back(tmp_path):
+    """The grain met the flap: the relay was back to nominal 10 s before the finish,
+    and the refusal is still the local provider's."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    sched.tick()                                    # launch at 1000
+    clock["t"] += 10
+    sched.tick()                                    # 1010: the sample is not nominal
+    relay.role = "relay-nominal"
+    clock["t"] += 110
+    sched.tick()                                    # 1120: the sample is nominal again
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # 1130: the finish, 120 s after the flap
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 0
+    assert g["not_before"] == 1130.0 + sched.args.backoff_s
+    assert len(_events(sched, "deferred-relay-not-nominal")) == 1
+
+
+def test_a_flap_outside_the_window_keeps_the_wall_path(tmp_path):
+    """A flap 400 s earlier says nothing about this refusal: the ordinary path applies."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    sched.tick()                                    # launch at 1000
+    clock["t"] += 10
+    sched.tick()                                    # 1010: the sample is not nominal
+    relay.role = "relay-nominal"
+    clock["t"] += 390
+    sched.tick()                                    # 1400: nominal again
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # 1410: 400 s after the flap
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 1
+    assert g["not_before"] == 1410.0 + S.PROVIDER_WALL_WAIT_S
+    assert not _events(sched, "deferred-relay-not-nominal")
+
+
+def test_an_unreadable_health_is_not_nominal(tmp_path):
+    """A health endpoint that answers nothing, or explodes, cannot show a nominal
+    relay: the refusal is refunded like any other non-nominal one."""
+    relay = FakeRelay()
+    relay.readable = False
+    sched, clock, _relay, procs = _relay_sched(tmp_path, relay=relay)
+    sched.tick()
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 0 and g["relay_refunds"] == 1
+    assert g["not_before"] == 1010.0 + sched.args.backoff_s
+    relay = FakeRelay()
+    relay.raises = True
+    sched, clock, _relay, procs = _relay_sched(tmp_path / "raising", relay=relay)
+    sched.tick()
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # a raising getter never crashes the reap
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 0 and g["relay_refunds"] == 1
+
+
+def test_the_refunds_are_bounded_and_the_wall_path_returns(tmp_path):
+    """A relay that never comes back must not make a grain wait for ever: past
+    RELAY_REFUND_MAX the ordinary wall path applies, unchanged."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    for i in range(S.RELAY_REFUND_MAX):
+        sched.tick()                                # launch (the grain is eligible again)
+        clock["t"] += 10
+        procs[-1].finished = True
+        sched.tick()                                # reap -> refunded
+        g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+        assert g["relay_refunds"] == i + 1
+        assert g["attempts"] == 0
+        clock["t"] = g["not_before"]
+    sched.tick()                                    # the 7th launch
+    clock["t"] += 10
+    procs[-1].finished = True
+    sched.tick()                                    # the 7th refusal: the ordinary path
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["relay_refunds"] == S.RELAY_REFUND_MAX
+    assert g["attempts"] == 1, "past the bound the launch is spent"
+    assert g["not_before"] == clock["t"] + S.PROVIDER_WALL_WAIT_S
+    assert len(_events(sched, "deferred-relay-not-nominal")) == S.RELAY_REFUND_MAX
+
+
+def test_the_role_is_sampled_at_most_every_fifteen_seconds(tmp_path):
+    """The role changes on the hub's heartbeat, not on the grain's: the read is bounded
+    by the cadence, so a long batch does not hammer the health endpoint."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-nominal"))
+    sched.tick()                                    # launch; nothing runs yet, no read
+    assert relay.calls == 0
+    clock["t"] += 10
+    sched.tick()                                    # the first read
+    assert relay.calls == 1
+    clock["t"] += 10
+    sched.tick()                                    # 10 s later: still the same sample
+    assert relay.calls == 1
+    clock["t"] += 10
+    sched.tick()                                    # 20 s after the first read: a new one
+    assert relay.calls == 2
+
+
+def test_the_flag_is_off_by_default():
+    base = ["--queue", "q.jsonl", "--repo", "D:/CoursIA", "--state-dir", "state",
+            "--max-active", "1"]
+    assert S.parse_args(base).relay_health_url is None
+    assert S.parse_args(base + ["--relay-health-url", "http://127.0.0.1:3000/health"]
+                         ).relay_health_url == "http://127.0.0.1:3000/health"
