@@ -145,15 +145,12 @@ GITHUB_RESET_MARGIN_S = 30.0
 # that holds costs one short call, so a step too short is cheap where a step too long is the
 # grain idle.
 # The announced reset IS waited on since 28/11. MiniMax prints it in UTC+8 (China time),
-# not UTC — three independent observations:
+# not UTC — two observations of the message text:
 #   * 23/11: a wall met at 00:09Z announced "reset at 2026-11-23 08:48:53". Read as UTC+8
 #     that is 00:48:53Z, 40 min later, inside the five-hour window the same message names.
 #   * 28/11: grain CoursIA#29178 walled at 21:08:10Z with "reset at 2026-11-29 05:14:09".
 #     Read as UTC+8 that is 21:14:09Z, 6 min later. The scheduler set not_before to
-#     22:08:10Z: 54 min of a held capacity slot for nothing, while other batches could
-#     not launch.
-#   * 28/11, hub seat console (ai-01): 2056 refusals 04:10-04:48Z; the announced reset
-#     falls at 04:59Z, 11 min after the last refusal.
+#     22:08:10Z, 54 min past the announced reset.
 # Read as UTC, the first sample lands 8 h late, past the five-hour window its own message
 # names — that is why the offset was recorded as unknown before.
 PROVIDER_WALL_WAIT_S = 3600.0
@@ -254,7 +251,7 @@ def github_reset_wait(verdict: str, now: float) -> float | None:
 def provider_wall_reset_at(verdict: str) -> float | None:
     """The UTC epoch of the reset a provider window wall announces, or None.
 
-    MiniMax prints it in UTC+8 (three observations, above PROVIDER_WALL_WAIT_S). The text is
+    MiniMax prints it in UTC+8 (two observations, above PROVIDER_WALL_WAIT_S). The text is
     read from the WHOLE verdict: its time carries `:`, so it never survives the `:`-split.
     Never raises — an absent or unreadable date answers None."""
     m = PROVIDER_WALL_RESET_RE.search(verdict)

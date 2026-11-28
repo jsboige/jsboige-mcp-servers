@@ -5527,7 +5527,7 @@ def provider_rate_refusal(env: dict) -> str:
 
     `:wall` marks a window wall. Its announced clock is waited on since 28/11: MiniMax
     prints the reset in UTC+8 (provider_wall_wait, in the scheduler, reads it and names the
-    three measurements); a reset that cannot be read falls back to the hourly
+    two observations); a reset that cannot be read falls back to the hourly
     PROVIDER_WALL_WAIT_S there. The other form takes the ordinary backoff.
 
     A KEY's credit wall arrives as a 403 rather than a 429 and is named by its own marker;

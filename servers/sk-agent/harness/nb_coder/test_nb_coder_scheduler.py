@@ -1520,11 +1520,11 @@ def test_relache_release_epoch_refuses_what_it_cannot_date():
 
 
 # ------------------------------------------- provider window wall: the announced reset (28/11)
-# MiniMax prints the reset of its five-hour window in UTC+8, not UTC — three measurements,
+# MiniMax prints the reset of its five-hour window in UTC+8, not UTC — two observations,
 # named above PROVIDER_WALL_WAIT_S in the scheduler. Verbatim verdict of grain
 # CoursIA#29178, walled at 2026-11-28T21:08:10Z on po-2028:claudish: the reset it announces
-# (05:14:09 in UTC+8) is 21:14:09Z, 6 min later, where the hourly floor held the grain's
-# capacity slot until 22:08:10Z — 54 min for nothing, while other batches could not launch.
+# (05:14:09 in UTC+8) is 21:14:09Z, 6 min later, where the hourly floor deferred the grain
+# until 22:08:10Z, 54 min past the announced reset.
 _WALL_2811 = ("deferred-by-provider-rate-limit:wall: reset at 2026-11-29 05:14:09', "
               "'type': 'rate_limit_error', 'code': None}}\")")
 _NOW_2811 = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
@@ -1603,8 +1603,8 @@ def test_the_wall_wait_never_raises_on_what_it_cannot_read():
 
 def test_a_walled_grain_is_reoffered_at_its_announced_reset_not_an_hour_later(tmp_path):
     """The scheduler's own path: the grain waits for the announced reset (read in UTC+8),
-    so the capacity slot comes back about 53 min before the hourly floor would give it
-    back (21:15:09Z against 22:08:20Z)."""
+    so it is re-offered about 53 min before the hourly floor would re-offer it
+    (21:15:09Z against 22:08:20Z)."""
     clock = {"t": _NOW_2811}
     spawn = SpawnRecorder(verdict=_WALL_2811, rc=1, done_after=0)
     sched = make_sched(tmp_path, [item(1)], spawn=spawn)
