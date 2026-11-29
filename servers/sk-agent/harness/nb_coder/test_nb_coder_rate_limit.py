@@ -20,6 +20,7 @@ import asyncio
 import importlib.util
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -321,9 +322,30 @@ def test_every_deferral_is_named_bare():
 
 
 def test_the_wall_marker_is_a_whole_part_never_a_substring():
-    w = S.provider_wall_wait
+    w = lambda v: S.provider_wall_wait(v, 0.0)
     assert w("deferred-by-provider-rate-limit:wall: x") == S.PROVIDER_WALL_WAIT_S
     assert w("deferred-by-provider-rate-limit: firewall: x") is None
     assert w("deferred-by-provider-rate-limit: x") is None
     assert w("deferred-by-github-rate-limit:reset=5: wall") is None
     assert w("deferred-by-capacity-gate") is None
+
+
+# The 28/11 wall of CoursIA#29178 (po-2028:claudish, walled at 2026-11-28T21:08:10Z): the
+# driver message verbatim, behind the exception prefix of the 23/11 sample above.
+WALL_2811 = ('("<class \'semantic_kernel.connectors.ai.open_ai.services.open_ai_chat_completion.'
+            'OpenAIChatCompletion\'> service failed to complete the prompt", RateLimitError('
+            '"Error code: 429 - {\'error\': {\'message\': \'Usage limit reached for 5 hour. '
+            'Your limit will reset at 2026-11-29 05:14:09\', \'type\': \'rate_limit_error\', '
+            '\'code\': None}}"))')
+
+
+def test_the_announced_reset_survives_the_excerpt_and_reaches_the_wait():
+    """Driver -> scheduler, on the measured verdict. The excerpt is cut to 160 chars around
+    the marker and the reset sits 40 chars before it: it survives, and the scheduler waits
+    to it (read in UTC+8: 05:14:09 there is 21:14:09Z, 6 min after the wall). A smaller
+    excerpt would cut inside the time and silently bring the hourly floor back."""
+    v = d.provider_rate_refusal({"error": WALL_2811})
+    assert v == ("deferred-by-provider-rate-limit:wall: reset at 2026-11-29 05:14:09', "
+                 "'type': 'rate_limit_error', 'code': None}}\"))")
+    now = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
+    assert S.provider_wall_wait(v, now) == 359.0 + S.PROVIDER_WALL_RESET_MARGIN_S

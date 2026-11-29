@@ -5525,10 +5525,10 @@ def provider_rate_refusal(env: dict) -> str:
     records. The verdict must stay unprefixed: the scheduler matches its deferral prefixes
     from the first character (`stage2-deferred-…` would fail the grain all the same).
 
-    `:wall` marks a window wall. Its announced clock is NOT waited on: read as UTC, the
-    measured sample (reset at 08:48:53 for a wall hit at 00:09Z) outlasts the five-hour
-    window the same message names, so its offset is unknown. The scheduler probes hourly
-    instead (PROVIDER_WALL_WAIT_S, there); the other form takes the ordinary backoff.
+    `:wall` marks a window wall. Its announced clock is waited on since 28/11: MiniMax
+    prints the reset in UTC+8 (provider_wall_wait, in the scheduler, reads it and names the
+    two observations); a reset that cannot be read falls back to the hourly
+    PROVIDER_WALL_WAIT_S there. The other form takes the ordinary backoff.
 
     A KEY's credit wall arrives as a 403 rather than a 429 and is named by its own marker;
     its message carries the provider's key URL, which the verdict masks before it travels."""
