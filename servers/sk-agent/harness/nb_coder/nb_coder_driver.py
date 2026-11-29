@@ -9021,6 +9021,7 @@ async def run_revision(args, rec: dict) -> dict:
     resume_from = getattr(args, "verify_from", None)
     gate_resume = None              # set when the trace is a repairable gates failure
     exec_resume = None              # set when the trace is a repairable execution failure
+    regate = None                   # set when only non-repairable gates failed: re-gate as is
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     trace_p = Path(resume_from or args.revise_from)
@@ -9065,7 +9066,17 @@ async def run_revision(args, rec: dict) -> dict:
         gate_resume = None
         if str(content_prior or "").startswith("gates-failed"):
             gate_resume = gate_repair_findings({"gates": prior.get("gates") or []})
-            if not gate_resume:
+            failing = [g.get("gate") for g in prior.get("gates") or [] if not g.get("ok")]
+            if not gate_resume and failing and all(f in _GATE_NON_REPAIRABLE for f in failing):
+                # 29/11 (CoursIA#29148): the build passed every gate a model turn can fix and
+                # failed language-info only -- a harness defect (a donor without a version),
+                # fixed since (ms#2012). No builder turn can answer a metadata gate, but the
+                # harness that judged it may have changed: the SAME on-disk build is re-gated
+                # and, if the gates pass now, verified -- the --verify-from path, zero model
+                # turn. Under an unchanged harness the gate fails again and the verdict stays
+                # gates-failed, for the cost of the gates alone.
+                regate = failing
+            elif not gate_resume:
                 rec["verdict"] = f"refused-gate-repair-unrepairable:{content_prior}"
                 return rec
         elif content_prior == "built-execution-failed":
@@ -9135,6 +9146,12 @@ async def run_revision(args, rec: dict) -> dict:
                               "resumed": True}
         rec["verify"] = {"verdict": "gate-reject", "findings": gate_resume,
                          "source": "gates"}
+    if regate:
+        # AFTER the carry, like gate_resume: the trace's "verify" is the synthesized
+        # gate-reject of the last repair round (stage 4 never ran), not a judgment to keep.
+        rec.pop("verify", None)
+        rec["regate"] = {"from": content_prior, "gates": regate}
+        rec["revised_from"]["mode"] = "regate"
     if exec_resume:
         rec["exec_repair"] = {"from": "built-execution-failed", "findings": len(exec_resume),
                               "seeded": 1, "resumed": True}
@@ -9224,12 +9241,13 @@ async def run_revision(args, rec: dict) -> dict:
             stage5_pr(args, rec, wt_path, built, issue, token)
         rec["finished"] = utcnow()
         return rec
-    if resume_from:
+    if resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
         # executed and the gates passed before stage 4 died. Re-gate and re-verify the SAME
         # on-disk build — zero model turn — then let the normal loop take over (a reject
-        # gets its constructive rounds; an approval opens the PR).
+        # gets its constructive rounds; an approval opens the PR). A non-repairable gates
+        # failure (`regate`, above) takes the same path.
         rec["verdict"] = "built-executed-ok"
         gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
                           spec_body=issue.get("body"), spec_ref=_spec_ref(args, issue))
