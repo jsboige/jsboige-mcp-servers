@@ -61,6 +61,29 @@ vi.mock('../roosync-dashboard-store.js', async (importOriginal) => {
   return { ...actual, listRetiredDashboardKeys: retiredKeysSpy };
 });
 
+// #4596 grain — the refusal must be JOURNALLED. The real logger writes to a
+// file and to the console; the tests read the JOURNAL (the log calls), not an
+// internal result. Every other export of the module stays real.
+const { loggerInfoSpy, loggerWarnSpy, loggerErrorSpy, loggerDebugSpy } = vi.hoisted(() => ({
+  loggerInfoSpy: vi.fn(),
+  loggerWarnSpy: vi.fn(),
+  loggerErrorSpy: vi.fn(),
+  loggerDebugSpy: vi.fn(),
+}));
+
+vi.mock('@vibesync/core/utils/logger', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    createLogger: () => ({
+      debug: loggerDebugSpy,
+      info: loggerInfoSpy,
+      warn: loggerWarnSpy,
+      error: loggerErrorSpy,
+    }),
+  };
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // The verdict — a pure env read, no store, no filesystem.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -476,6 +499,34 @@ describe('#4596 — mirror repair and materialization are held by the designatio
     const onDisk = readFileSync(join(dir, 'workspace-a.md'), 'utf8');
     expect(onDisk).toContain('[msg: old]');
     expect(onDisk).not.toContain('[msg: newer]');
+  });
+
+  test('the refusal is JOURNALLED: this seat names itself and the writer — and nothing else', async () => {
+    // #4596 grain — the branch was silent: a non-designated seat wrote
+    // nothing, so the journal could not tell a guarded seat from a miswired
+    // one. The witness is the LOG CALL, not a result field.
+    write('workspace-a.md', fixture('workspace-a', ['old']));
+    pgRows.set('workspace-a', [{ id: 'old', createdAt: '2026-09-17T10:00:00Z' }]);
+
+    await run();
+
+    const journal = loggerInfoSpy.mock.calls.filter(
+      ([message]) =>
+        typeof message === 'string' && message.includes('not the designated mirror writer')
+    );
+    expect(journal).toHaveLength(1);
+    const [message, payload] = journal[0] as [string, Record<string, unknown>];
+    // The IDENTITY of the seat: the declared name, the hostname, the writer.
+    expect(payload).toMatchObject({
+      seat: 'myia-po-2024',
+      host: 'MYIA-PO-2024',
+      writer: 'myia-ai-01',
+    });
+    // And NOTHING else: no dashboard key, no dashboard name, no path, no
+    // content — a log line is a broadcast, and the mirror's payloads are not.
+    expect(message).not.toContain('workspace-a');
+    expect(JSON.stringify(payload)).not.toContain('workspace-a');
+    expect(JSON.stringify(payload)).not.toContain(dir);
   });
 
   test('naming ai-01 explicitly changes nothing on another seat — same word, same silence', async () => {
