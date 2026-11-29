@@ -1735,3 +1735,107 @@ def test_the_flag_is_off_by_default():
     assert S.parse_args(base).relay_health_url is None
     assert S.parse_args(base + ["--relay-health-url", "http://127.0.0.1:3000/health"]
                          ).relay_health_url == "http://127.0.0.1:3000/health"
+
+
+# ------------------------------------------- provider window wall: the announced reset (28/11)
+# MiniMax prints the reset of its five-hour window in UTC+8, not UTC — two observations,
+# named above PROVIDER_WALL_WAIT_S in the scheduler. Verbatim verdict of grain
+# CoursIA#29178, walled at 2026-11-28T21:08:10Z on po-2028:claudish: the reset it announces
+# (05:14:09 in UTC+8) is 21:14:09Z, 6 min later, where the hourly floor deferred the grain
+# until 22:08:10Z, 54 min past the announced reset.
+_WALL_2811 = ("deferred-by-provider-rate-limit:wall: reset at 2026-11-29 05:14:09', "
+              "'type': 'rate_limit_error', 'code': None}}\")")
+_NOW_2811 = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
+
+
+def test_the_announced_reset_is_waited_to_and_read_in_utc_plus_eight():
+    w = S.provider_wall_wait(_WALL_2811, _NOW_2811)
+    reset = datetime(2026, 11, 28, 21, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert w == reset - _NOW_2811 + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert 5 * 60 < w < 10 * 60          # about 7 min, not the hour
+    # read as UTC the same text is 8 h ahead — past the window, which is why the offset was
+    # recorded as unknown before (the old code read it as UTC and refused it).
+    as_utc = datetime(2026, 11, 29, 5, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert as_utc - _NOW_2811 > S.PROVIDER_WALL_WINDOW_S + S.PROVIDER_WALL_WINDOW_SLACK_S
+
+
+def test_the_first_measured_sample_reads_the_same_offset():
+    """23/11: a wall met at 00:09Z announced 08:48:53 — 00:48:53Z in UTC+8, about 40 min."""
+    now = datetime(2026, 11, 23, 0, 9, 0, tzinfo=timezone.utc).timestamp()
+    v = ("deferred-by-provider-rate-limit:wall: Usage limit reached for 5 hour. Your limit "
+         "will reset at 2026-11-23 08:48:53', 'type': 'rate_limit_error'")
+    w = S.provider_wall_wait(v, now)
+    reset = datetime(2026, 11, 23, 0, 48, 53, tzinfo=timezone.utc).timestamp()
+    assert w == reset - now + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert 35 * 60 < w < 45 * 60
+
+
+@pytest.mark.parametrize("excerpt", [
+    "x",                                   # no reset text at all
+    "reset at soon",                       # no clock to read
+    "reset at 2026-13-45 99:99:99",         # a date that does not exist
+    "reset at 2026-11-28 10:00:00",        # already past (02:00:00Z)
+    "reset at 2026-11-29 12:00:00",        # 6 h 52 min ahead: past the five-hour window
+])
+def test_a_reset_that_cannot_be_waited_on_keeps_the_hourly_floor(excerpt):
+    w = S.provider_wall_wait("deferred-by-provider-rate-limit:wall: " + excerpt, _NOW_2811)
+    assert w == S.PROVIDER_WALL_WAIT_S == 3600.0
+
+
+def test_the_window_bound_is_inclusive_up_to_its_slack():
+    """The bound is the window the provider names, plus a slack; it is closed."""
+    bound = S.PROVIDER_WALL_WINDOW_S + S.PROVIDER_WALL_WINDOW_SLACK_S
+    assert (S.PROVIDER_WALL_WINDOW_S, S.PROVIDER_WALL_WINDOW_SLACK_S) == (5 * 3600.0, 600.0)
+    for off in (bound - 1, bound, bound + 1):
+        at = _NOW_2811 + off
+        text = datetime.fromtimestamp(at + S.PROVIDER_WALL_RESET_TZ_OFFSET_S,
+                                      tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        w = S.provider_wall_wait("deferred-by-provider-rate-limit:wall: reset at " + text,
+                                 _NOW_2811)
+        if off <= bound:
+            assert w == off + S.PROVIDER_WALL_RESET_MARGIN_S, off
+        else:
+            assert w == S.PROVIDER_WALL_WAIT_S, off
+
+
+def test_the_reset_text_alone_never_arms_a_wall_wait():
+    """A reset in the excerpt is the provider's message; the `wall` PART is what makes it a
+    window wall. A KEY's credit wall (403, never `:wall`) keeps the ordinary backoff."""
+    for v in ("deferred-by-provider-rate-limit: reset at 2026-11-29 05:14:09",
+              "deferred-by-provider-rate-limit: firewall: reset at 2026-11-29 05:14:09",
+              "deferred-by-github-rate-limit:reset=5: reset at 2026-11-29 05:14:09",
+              "deferred-by-endpoint-unreachable: reset at 2026-11-29 05:14:09"):
+        assert S.provider_wall_wait(v, _NOW_2811) is None, v
+
+
+def test_the_wall_wait_never_raises_on_what_it_cannot_read():
+    """The `wall` part with no readable clock behind it: the floor, never an exception.
+    (An empty verdict is no deferral at all: None, like any other verdict.)"""
+    assert S.provider_wall_wait("", _NOW_2811) is None
+    for v in ("deferred-by-provider-rate-limit:wall:",
+              "deferred-by-provider-rate-limit:wall: reset at 9999-99-99 99:99:99",
+              "deferred-by-provider-rate-limit:wall: reset at 0000-00-00 00:00:00",
+              "deferred-by-provider-rate-limit:wall: reset at 2026-02-30 24:00:00"):
+        assert S.provider_wall_wait(v, _NOW_2811) == S.PROVIDER_WALL_WAIT_S, v
+
+
+def test_a_walled_grain_is_reoffered_at_its_announced_reset_not_an_hour_later(tmp_path):
+    """The scheduler's own path: the grain waits for the announced reset (read in UTC+8),
+    so it is re-offered about 53 min before the hourly floor would re-offer it
+    (21:15:09Z against 22:08:20Z)."""
+    clock = {"t": _NOW_2811}
+    spawn = SpawnRecorder(verdict=_WALL_2811, rc=1, done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn)
+    sched.clock = lambda: clock["t"]
+    sched.tick()                                  # launch, met the wall at 21:08:10Z
+    clock["t"] += 10                              # reaped at 21:08:20Z
+    sched.tick()                                  # reap -> deferred
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and g["attempts"] == 1
+    reset = datetime(2026, 11, 28, 21, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert g["not_before"] == reset + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert g["not_before"] < _NOW_2811 + S.PROVIDER_WALL_WAIT_S     # not the hourly slot
+    clock["t"] = g["not_before"] - 1
+    assert sched.tick()["launched"] == 0          # the wall still holds
+    clock["t"] = g["not_before"] + 1
+    assert sched.tick()["launched"] == 1 and g["attempts"] == 2
