@@ -14,7 +14,7 @@
       "description": "GLM-5.3 reasoning via the fleet hub (template entry, referenced by the nb-coder operator presets — #4832)."
     },
     {
-      "_comment": "Swift engine + DECLARED capacity gate (#4712 mechanism, #4725 demand). DEDICATED model id on purpose: the gate is keyed by model id (sk_agent_capacity_gate.check_model_capacity_gate), so this entry refuses ONLY nb-coder dispatches — the shared Swift / -audit entry that notebook-auditor and other lanes use stays ungated. Derivation: copy the live auditor model entry verbatim (base_url, api_key, model_id, vision/thinking, request_timeout_s and any sampling preset), then change id to this one and add capacity_gate. Probe jsboige/vllm myia_vllm/scripts/adoption/swift_capacity_gate.py: exit 0 green / 1 yellow / 2 red / 3 unknown; sk-agent maps 3 and any spawn failure to 'unknown' and refuses (fail-closed, consistent with the probe contract). allow_yellow=false because the spec says exit 0 only; retry_after_s=3600 because the harness retries on its next hourly slot (spec §3.3). The gate command path is the ai-01 checkout — adjust (or pin an absolute interpreter) if PATH lacks `python` on another seat. Id renamed from the pre-migration id 2026-11-15 (#3401) — a seat already carrying the old id renames its live entry in place (same engine, same endpoint).",
+      "_comment": "Swift engine + DECLARED capacity gate (#4712 mechanism, #4725 demand). DEDICATED model id on purpose: the gate is keyed by model id (sk_agent_capacity_gate.check_model_capacity_gate), so this entry refuses ONLY nb-coder dispatches — the shared Swift / -audit entry that notebook-auditor and other lanes use stays ungated. Derivation: copy the live auditor model entry verbatim (base_url, api_key, model_id, vision/thinking, context_window, request_timeout_s and any sampling preset), then change id to this one and add capacity_gate. context_window MUST be copied (#4816): the id is new, so no other entry carries its window, and left undeclared _infer_context_window answers 128 000 for a vision model — half the engine's 262 144. The mid-turn condenser triggers on a fraction of that declared window, so the 70-round window witness condensed 5 times instead of once under the inferred value (nb_coder_window_replay.py, measured 29/11). Probe jsboige/vllm myia_vllm/scripts/adoption/swift_capacity_gate.py: exit 0 green / 1 yellow / 2 red / 3 unknown; sk-agent maps 3 and any spawn failure to 'unknown' and refuses (fail-closed, consistent with the probe contract). allow_yellow=false because the spec says exit 0 only; retry_after_s=3600 because the harness retries on its next hourly slot (spec §3.3). The gate command path is the ai-01 checkout — adjust (or pin an absolute interpreter) if PATH lacks `python` on another seat. Id renamed from the pre-migration id 2026-11-15 (#3401) — a seat already carrying the old id renames its live entry in place (same engine, same endpoint).",
       "id": "swift-1.5-27b-nbcoder",
       "enabled": true,
       "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
@@ -22,6 +22,7 @@
       "model_id": "swift-1.5-27b",
       "vision": true,
       "thinking": true,
+      "context_window": 262144,
       "request_timeout_s": 600,
       "capacity_gate": {
         "command": [

@@ -52,6 +52,22 @@ function toIsoString(value: unknown): string | null {
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
 }
 
+/**
+ * #5002 — the PostgreSQL (ARE, matched with `~*`) pattern of a body that
+ * OPENS with one of `tokens` written `[TOKEN]`: optional whitespace and
+ * `[msg:/reply-to:/ack:/tags:]` meta lines first, then the token. Anchored, so
+ * a token quoted in prose never matches. Tokens are escaped: a free-form tag
+ * cannot turn into a pattern. No token → a pattern that matches nothing.
+ */
+export function leadingTokenPattern(tokens: string[]): string {
+  const escaped = tokens
+    .map(t => String(t).trim())
+    .filter(Boolean)
+    .map(t => t.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&'));
+  if (escaped.length === 0) return 'a^';
+  return `^(\\s*\\[(msg|reply-to|ack|tags):[^]]*\\])*\\s*\\[(${escaped.join('|')})\\]`;
+}
+
 export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   private pool: pg.Pool | null = null;
   private readonly config: UnifiedStoreReaderConfig;
@@ -494,10 +510,18 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   /**
    * #5002 — the archived journal rows carrying at least one of `tags`, case
    * folded (the live 25/11 declaration is stored `['DEGRADED', 'WARN']`), oldest
-   * first. Tags are matched in the JSONB array only — the body is never
-   * scanned: measured 29/11 on 136 307 rows (308 MB), 193–373 ms for the 700
-   * tagged rows. The optional bounds are appended as plain predicates (no
-   * `OR $n IS NULL` form) so each shape keeps an obvious plan.
+   * first — in the JSONB array OR as the leading `[TAG]` token of the body.
+   *
+   * The body leg is not optional: the escalation organ accepts a declaration
+   * or a repair by its tag or by its leading token, and measured 29/11 on the
+   * 48 h window it reads (95 keys, 5 851 entries) 97 of 215 repairs carry no
+   * tag at all. A tags-only census handed back the tagged declaration of ten
+   * days ago without the untagged repair that closed it (107 overdue against
+   * 18 on the window alone). The body leg is anchored at the start (optional
+   * whitespace and `[msg:/reply-to:/ack:/tags:]` meta lines, then the token),
+   * so a token quoted in prose does not match; the caller still classifies
+   * every row with its own rule. The optional bounds are appended as plain
+   * predicates (no `OR $n IS NULL` form) so each shape keeps an obvious plan.
    */
   async getRooSyncDashboardMessagesByTags(
     tags: string[],
@@ -510,10 +534,11 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const lowered = tags.map(t => String(t).toLowerCase());
     const clauses = [
       'archived_at IS NOT NULL',
-      `EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
-                WHERE lower(t.tag) = ANY($1::text[]))`,
+      `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))
+        OR content ~* $2::text)`,
     ];
-    const params: unknown[] = [lowered];
+    const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
     if (sinceIso !== null) {
       params.push(sinceIso);
       clauses.push(`created_at >= $${params.length}::timestamptz`);

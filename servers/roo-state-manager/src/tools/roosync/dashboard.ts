@@ -8666,6 +8666,13 @@ export interface DashboardResult {
    */
   pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
   /**
+   * #5002 — (census) `true` when the rows were matched by tag OR by the
+   * leading `[TAG]` token of the body. The escalation organ counts a census
+   * only on this announcement: 97 of 215 repairs it reads carry the token
+   * alone, and a tags-only census rang declarations their repair had closed.
+   */
+  leadingTokens?: boolean;
+  /**
    * #4131 residual (review ms#1934) — how complete the PG half of a
    * `read_archive` answer is. `'complete'` = PG answered for the whole key;
    * any other value is the reason the window may be this seat's mirror alone
@@ -12893,7 +12900,9 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
     messages,
     messageCount: messages.length,
     pgCensusWindow: 'complete',
+    leadingTokens: true,
     message: `${messages.length} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
+      + ' (en tag ou en jeton de tête du corps)'
       + `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`
       + ' — journal PG lu en une requête',
   };

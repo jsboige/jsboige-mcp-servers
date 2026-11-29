@@ -1369,12 +1369,26 @@ def csharp_sibling(src_nb: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
-def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
+def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
-    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost)."""
+    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
+
+    `cited` (ms#1974) — the cells the previous round named — come FIRST and WHOLE, never cut;
+    the other cells fill what is left of `max_chars` in notebook order, and the ones that do
+    not fit are indexed by name. The #1955 pattern of revision_view, for the verifier: on
+    CoursIA#28944 the deliverable view stopped at 36 of 46 cells and the exact-comparison
+    cells 36 and 38 were indexed, not shown. Without `cited` the output is exactly the old
+    one."""
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     cells = nb.get("cells", [])
+    lead: list[int] = []
+    for i in cited or ():
+        if (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(cells)
+                and i not in lead):
+            lead.append(i)
+    if lead:
+        return _build_view_cited_first(cells, max_chars, lead)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
         block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{_text(cell.get('source'))}"
@@ -1389,6 +1403,43 @@ def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
                 "affichées ; le carnet CONTINUE après la dernière cellule montrée "
                 "(ce n'est pas le pied de carnet). Index du reste :"]
         for j in range(shown, len(cells)):
+            first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        parts.append("\n".join(rest))
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str:
+    """build_view's `cited` branch: `lead` (valid, deduplicated indexes) whole and first,
+    the rest in notebook order within what the lead left of the budget, the rest indexed."""
+    def block(i: int) -> str:
+        return f"=== cellule {i} | {cells[i].get('cell_type')} ===\n{_text(cells[i].get('source'))}"
+
+    parts = [block(i) for i in lead]
+    used = sum(len(b) for b in parts)
+    taken = set(lead)
+    others = [i for i in range(len(cells)) if i not in taken]
+    shown: list[int] = []
+    for i in others:
+        b = block(i)
+        if used + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += len(b)
+        shown.append(i)
+    hidden = others[len(shown):]
+    head = (f"[Vue : {len(cells)} cellules au total ; {len(lead) + len(shown)} affichées en "
+            f"entier.]\n[Ordre de lecture — les cellules citées au rond précédent "
+            f"({', '.join(str(i) for i in lead)}) sont affichées EN TÊTE et EN ENTIER ; les "
+            "autres suivent dans l'ordre du carnet.]")
+    if hidden:
+        rest = [f"ATTENTION — vue TRONQUÉE : {len(hidden)} cellule(s) non affichée(s) "
+                f"({', '.join(str(i) for i in hidden)}) ; le carnet CONTINUE au-delà de la "
+                "dernière cellule montrée (ce n'est pas le pied de carnet). Index du reste :"]
+        for j in hidden:
             first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
                           if ln.strip()), "")
             rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
@@ -1432,6 +1483,61 @@ def _json_candidates(text: str) -> list[str]:
     return cands
 
 
+_JSON_ESCAPES = '"\\/bfnrt'
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+
+
+def _escape_lone_backslashes(s: str) -> str:
+    """Double every backslash that does not open a legal JSON escape.
+
+    `\\;`, `\\,`, `\\{`, `\\mathbb` or `\\underline` (a `\\u` without four hex digits) has
+    no meaning in JSON, so the decoder refuses the whole answer. In a notebook answer it is always a
+    LaTeX backslash the model forgot to double. Measured 29/11 on CoursIA#29150: the
+    stage-2 build of Jauge-05 carried `\\;` next to correctly doubled `\\\\sigma`. Both
+    the answer and its one format repair died on `Invalid \\escape`, and the grain was
+    lost as `stage2-unparsed`. Reading such a backslash as a literal one is the only
+    reading the decoder leaves open.
+
+    A legal escape is kept as written, so a backslash whose escape is legal but means
+    something else stays as the decoder reads it: `\\beta`, `\\frac`, `\\nabla`, `\\rho`,
+    `\\tau`. That class is out of scope here."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        nxt = s[i + 1:i + 2]
+        if nxt and nxt in _JSON_ESCAPES:
+            out.append(s[i:i + 2])
+            i += 2
+        elif nxt == "u" and _HEX4_RE.fullmatch(s[i + 2:i + 6]):
+            out.append(s[i:i + 6])
+            i += 6
+        else:
+            out.append("\\\\")
+            i += 1
+    return "".join(out)
+
+
+def _loads_answer(s: str):
+    """`json.loads(strict=False)`, then once more with lone backslashes doubled.
+
+    The second read runs only when the decoder refused an escape. An answer the decoder
+    accepts is never rewritten. If the second read fails too, the error raised is the
+    first one, so the report and the format-repair prompt point at what the model wrote."""
+    try:
+        return json.loads(s, strict=False)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Invalid \\"):
+            raise
+        try:
+            return json.loads(_escape_lone_backslashes(s), strict=False)
+        except json.JSONDecodeError:
+            raise exc from None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -1440,13 +1546,15 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     meaning is unambiguous (po-2028:claudish, 20/11 — stage-2 answers unreadable on literal
     newlines). An unescaped quote is NOT guessed here: where the string ends is ambiguous,
     and a wrong guess would write a silently different cell. That case goes back to the
-    model with this error (`parse_or_repair`)."""
+    model with this error (`parse_or_repair`). A backslash that opens no legal JSON escape
+    (a LaTeX `\\;` left single) has one reading, a literal backslash, and is read so
+    (`_loads_answer`, CoursIA#29150)."""
     bare = text.strip()
     if bare[:1] in ("{", "["):
         # A bare answer that decodes is final, whatever its shape: a well-formed list is a
         # wrong answer, not a format slip, and is never mined for an inner object.
         try:
-            obj = json.loads(bare, strict=False)
+            obj = _loads_answer(bare)
         except json.JSONDecodeError:
             pass
         else:
@@ -1456,7 +1564,7 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     err = ""
     for cand in _json_candidates(text):
         try:
-            obj = json.loads(cand, strict=False)
+            obj = _loads_answer(cand)
         except json.JSONDecodeError as exc:
             if not err:
                 lo = max(0, exc.pos - 80)
@@ -6793,8 +6901,13 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         .get("language_info", {}).get("version")
     if create_mode:
         # the built notebook must carry the series' canonical .NET version, not the
-        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau)
-        gates.append({"gate": "language-info", "ok": bv is not None and bv == canon_version,
+        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau).
+        # CoursIA#29148, 29/11: the donor may declare no version at all (RL-06b, 18 of
+        # the 567 .NET notebooks on main): the build then inherits none, and requiring a
+        # non-None value failed a notebook that carried exactly the donor's metadata --
+        # after the whole build, on a gate no repair can pass. Equality is the contract,
+        # absence included; the Python twin's version still fails it.
+        gates.append({"gate": "language-info", "ok": bv == canon_version,
                       "detail": {"canon": canon_version, "built": bv}})
     else:
         gates.append({"gate": "language-info", "ok": sv is not None and sv == bv,
