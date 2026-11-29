@@ -302,6 +302,12 @@ def _no_twin(ctx: "Context", **_: object) -> str:
 
 
 def _readme_defer(ctx: "Context", prs: list, path: str, **_: object) -> str:
+    # the shape is checked, never guessed: a string `prs` would render its characters ("#2 et #9 ...")
+    if not isinstance(prs, list) or not prs or not all(
+            (isinstance(p, int) and not isinstance(p, bool)) or (isinstance(p, str) and p.isdigit()) for p in prs):
+        raise SpecError(f"clause 'readme_defer': prs is a non-empty list of PR numbers, got {prs!r:.60}")
+    if not isinstance(path, str) or not path:
+        raise SpecError(f"clause 'readme_defer': path is a non-empty string, got {path!r:.60}")
     prs = [str(p) for p in prs]
     many = len(prs) > 1
     return ("DÉROGATION MESURÉE à la puce générique « README de série mis à jour » : "
@@ -374,11 +380,16 @@ def render_note(item, ctx: Context) -> str:
     if isinstance(item, str):
         return item
     if isinstance(item, dict) and "clause" in item:
+        name = item["clause"]
         params = {k: v for k, v in item.items() if k != "clause"}
-        fn = CLAUSES.get(item["clause"])
+        fn = CLAUSES.get(name) if isinstance(name, str) else None
         if fn is None:
-            raise SpecError(f"unknown clause {item['clause']!r} (known: {', '.join(sorted(CLAUSES))})")
-        return fn(ctx, **params)
+            raise SpecError(f"unknown clause {name!r} (known: {', '.join(sorted(CLAUSES))})")
+        try:
+            return fn(ctx, **params)
+        except TypeError as exc:
+            # review ms#1990: readme_defer without `path` raised here and stopped the whole run
+            raise SpecError(f"clause {name!r}: {exc}") from exc
     raise SpecError(f"a note is a string or {{'clause': ...}}, got {item!r}")
 
 
@@ -396,6 +407,8 @@ def validate(spec) -> None:
         raise SpecError(f"{spec.get('file', '?')}: missing keys {', '.join(missing)}")
     if spec.get("lang", "csharp") not in LANGS:
         raise SpecError(f"{spec['file']}: unknown lang {spec['lang']!r} (known: {', '.join(sorted(LANGS))})")
+    if not isinstance(spec.get("notes", []), list):
+        raise SpecError(f"{spec['file']}: notes is a list, got {type(spec['notes']).__name__}")
 
 
 @dataclass
@@ -426,7 +439,10 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     rows = inventory(nb, lang, tuple(spec.get("force_solved", ())), tuple(spec.get("force_exo", ())),
                      tuple(spec.get("force_pre", ())))
     folder = str(PurePosixPath(spec["target"]).parent)
-    notes = [render_note(n, ctx) for n in spec.get("notes", [])]
+    try:
+        notes = [render_note(n, ctx) for n in spec.get("notes", [])]
+    except SpecError as exc:
+        raise SpecError(f"{spec['file']}: {exc}") from exc
     gap = no_equivalent_bullet(detect_no_equivalent(nb), lang)
     measured = [alea_bullet(detect_alea(nb)), figure_bullet(detect_figures(nb), lang)]
     measured += [gap] if gap else []
@@ -523,16 +539,24 @@ def load_specs(path: Path) -> list[dict]:
     return [{**defaults, **s} if isinstance(s, dict) else s for s in data.get("specs", [])]
 
 
+GRAIN_TAG_TIMEOUT_S = 60.0
+
+
 def grain_tag_verdict(tag: Path, body: Path) -> dict | None:
     """Replay the repo's grain_tag.py on a draft body and keep its VERDICT, not its exit code:
     the tool returns 0 whatever the body holds and publishes `present`/`tier_valid`/
     `genre_valid`/`short_header_complete` as JSON on stdout (read in CoursIA scripts/grain_tag.py,
     29/11) — a recorded rc is therefore a structural zero. A tool that prints anything else is
-    recorded by its rc alone, never silently dropped. None: no tool to replay."""
+    recorded by its rc alone, never silently dropped. None: no tool to replay. A tool that does not
+    answer within GRAIN_TAG_TIMEOUT_S is killed and recorded as a timeout, never waited on."""
     if not tag.is_file():
         return None
-    r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(tag), "--body-file", str(body)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(tag), "--body-file", str(body)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=GRAIN_TAG_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {"rc": None, "verdict": "timeout"}
     try:
         v = json.loads(r.stdout or "")
     except ValueError:

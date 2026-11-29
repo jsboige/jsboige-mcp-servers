@@ -189,8 +189,32 @@ def test_missing_required_keys_are_refused():
 
 
 def test_unknown_clause_is_refused():
-    with pytest.raises(bs.SpecError, match="unknown clause"):
+    with pytest.raises(bs.SpecError, match="search-07: unknown clause"):
         bs.render_body({**SPEC, "notes": [{"clause": "nope"}]}, measure(), ctx())
+    with pytest.raises(bs.SpecError, match="unknown clause"):  # an unhashable name, not a TypeError
+        bs.render_note({"clause": ["readme_defer"]}, ctx())
+
+
+def test_a_clause_missing_a_parameter_is_refused_with_its_name():
+    # review ms#1990 (ai-01, 29/11): this note raised an uncaught TypeError and stopped the run
+    with pytest.raises(bs.SpecError, match=r"search-07: clause 'readme_defer': .*'path'"):
+        bs.render_body({**SPEC, "notes": [{"clause": "readme_defer", "prs": [29124]}]}, measure(), ctx())
+
+
+def test_readme_defer_refuses_a_malformed_prs_or_path():
+    for prs in ("29124", [], [True], None, ["29x"]):
+        with pytest.raises(bs.SpecError, match="prs is a non-empty list of PR numbers"):
+            bs.render_note({"clause": "readme_defer", "prs": prs, "path": f"{FOLDER}/README.md"}, ctx())
+    for path in ("", None, 3):
+        with pytest.raises(bs.SpecError, match="path is a non-empty string"):
+            bs.render_note({"clause": "readme_defer", "prs": [29124], "path": path}, ctx())
+    ok = bs.render_note({"clause": "readme_defer", "prs": ["29124"], "path": f"{FOLDER}/README.md"}, ctx())
+    assert "la PR OUVERTE #29124" in ok
+
+
+def test_notes_that_are_not_a_list_are_refused():
+    with pytest.raises(bs.SpecError, match="search-07: notes is a list, got str"):
+        bs.validate({**SPEC, "notes": "une note"})
 
 
 # ---- the body -----------------------------------------------------------------------------------
@@ -368,6 +392,7 @@ def test_cli_refuses_each_bad_entry_alone_and_writes_the_rest(tmp_path, capsys):
         {**SPEC, "file": "bad-json", "source": f"{FOLDER}/Bad-Python.ipynb", "target": f"{FOLDER}/Bad-CSharp.ipynb"},
         {**SPEC, "file": "latin", "source": f"{FOLDER}/Latin-Python.ipynb", "target": f"{FOLDER}/Latin-CSharp.ipynb"},
         "not-an-object",
+        {**SPEC, "file": "bad-note", "notes": [{"clause": "readme_defer", "prs": [29124]}]},
     ]
     specs = tmp_path / "specs.json"
     specs.write_text(json.dumps([*bad, SPEC]), encoding="utf-8")  # the good entry comes LAST
@@ -376,9 +401,9 @@ def test_cli_refuses_each_bad_entry_alone_and_writes_the_rest(tmp_path, capsys):
                   "--grain-tag", str(tmp_path / "absent.py")])
     printed = capsys.readouterr().out
     assert rc == 2
-    assert printed.count("REFUSED ") == 5 and "written 1 | refused 5" in printed
+    assert printed.count("REFUSED ") == 6 and "written 1 | refused 6" in printed
     for why in ("unknown lang 'rsut'", "no-source: missing keys source", "bad-json: source",
-                "is not UTF-8 text", "an entry is a JSON object"):
+                "is not UTF-8 text", "an entry is a JSON object", "bad-note: clause 'readme_defer'"):
         assert why in printed, why
     written = json.loads((out / "specs.json").read_text(encoding="utf-8"))
     assert [w["file"] for w in written] == ["search-07"]
@@ -416,6 +441,16 @@ def test_a_grain_tag_tool_that_prints_json_but_not_an_object_is_unparsed(tmp_pat
     body = tmp_path / "body.md"
     body.write_text("x", encoding="utf-8")
     assert bs.grain_tag_verdict(tool, body) == {"rc": 0, "verdict": "unparsed"}
+
+
+def test_a_grain_tag_tool_that_never_answers_is_a_timeout(tmp_path, monkeypatch):
+    # review ms#1990: the replay had no timeout, so a hung tool held the whole run
+    monkeypatch.setattr(bs, "GRAIN_TAG_TIMEOUT_S", 1.0)
+    tool = tmp_path / "grain_tag.py"
+    tool.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+    body = tmp_path / "body.md"
+    body.write_text("x", encoding="utf-8")
+    assert bs.grain_tag_verdict(tool, body) == {"rc": None, "verdict": "timeout"}
 
 
 def test_no_grain_tag_tool_is_an_absent_verdict_not_a_zero(tmp_path):
