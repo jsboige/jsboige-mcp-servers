@@ -3502,6 +3502,10 @@ class SKAgentManager:
         ):
             # #1587: an invoke loop that produced no output is an error, not a
             # silent success with response="".
+            if include_steps:
+                # the caller must still tell ONE completion that spent its budget and
+                # wrote nothing from tool rounds summed by the meter (CoursIA#29152).
+                result["steps"] = steps
             await self._finish_turn(conv_id, thread, controller, result)
             result["error"] = "empty model response — agent.invoke produced no output"
             result["status"] = STATUS_ERROR
@@ -3579,6 +3583,8 @@ class SKAgentManager:
                 final_response is None or not str(final_response).strip()
             ):
                 # #1587: same empty-output guard as _handle_text.
+                if include_steps:
+                    result["steps"] = steps     # same reason as _handle_text
                 await self._finish_turn(conv_id, thread, controller, result)
                 result["error"] = "empty model response — agent.invoke produced no output"
                 result["status"] = STATUS_ERROR
@@ -3766,6 +3772,8 @@ class SKAgentManager:
             final_response is None or not str(final_response).strip()
         ):
             # #1587: same empty-output guard as _handle_text.
+            if include_steps:
+                result["steps"] = steps         # same reason as _handle_text
             await self._finish_turn(conv_id, thread, controller, result)
             result["error"] = "empty model response — agent.invoke produced no output"
             result["status"] = STATUS_ERROR

@@ -5626,14 +5626,25 @@ def endpoint_unreachable(env: dict) -> str:
 # counts only when `steps` is present and empty. The cut is not retried in place (the same
 # path would serve it again), and the response is blanked so no caller bisects or
 # format-repairs it.
+#
+# The purest cut writes NOTHING, and then sk-agent itself raises its "empty model response"
+# error, which the first version of this test skipped like any error. Measured 29/11 on
+# CoursIA#29152 (o115sb, a tool build turn): `2-build+16` and its `-retry` each ended at
+# completion_tokens 32768 = max_tokens with 0 chars, one HTTP request apiece (238 s, 213 s),
+# and the grain died `stage2-call-failed` and was released. That error is the empty case
+# itself, so it is read; any other error still is not. The in-place retry stays first:
+# `sk_call_retry` retries an empty answer once with RETRY_NOTE before reading the cut, which
+# costs one call where a deferral re-runs the grain from stage 0.
 EMPTY_CUT_VISIBLE_MAX = 64
 EMPTY_CUT_MARKER = "empty cut at max_tokens"
 EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
+SK_EMPTY_ERROR = "empty model response"     # sk-agent's own error for a loop with no output
 
 
 def empty_cut(env: dict, max_tokens: int | None, tools: bool) -> str:
     """The error text for an answer cut at max_tokens with nothing readable, or ""."""
-    if (env.get("error") or "").strip() or not max_tokens:
+    err = (env.get("error") or "").strip()
+    if (err and not err.startswith(SK_EMPTY_ERROR)) or not max_tokens:
         return ""
     comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
     if comp is None or comp < max_tokens:

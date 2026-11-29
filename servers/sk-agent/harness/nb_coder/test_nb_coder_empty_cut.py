@@ -90,9 +90,42 @@ def test_a_tool_turn_reads_the_cap_only_on_a_single_completion():
 
 
 def test_an_error_envelope_or_no_budget_is_not_read():
-    assert d.empty_cut(_glm(error="empty model response"), CAP, tools=False) == ""
+    for err in ("call timed out after 900 s", "HTTP 500", "capacity gate refused: red"):
+        assert d.empty_cut(_glm(error=err), CAP, tools=False) == "", err
     assert d.empty_cut(_glm(), None, tools=False) == ""
     assert d.empty_cut(_glm(), 0, tools=False) == ""
+
+
+SK_EMPTY = "empty model response — agent.invoke produced no output"
+
+
+def _sk_empty(steps=None, comp=CAP):
+    """The measured envelope of #29152's `2-build+16` (o115sb, 29/11): nothing written, so
+    sk-agent raised its own error; no `response` key, the usage kept, nothing served named."""
+    env = {"error": SK_EMPTY, "status": "error", "conversation_id": "cx",
+           "usage": {"prompt_tokens": 22243, "completion_tokens": comp},
+           "model_used": "nb-minimax", "agent_used": "notebook-coder-minimax"}
+    if steps is not None:
+        env["steps"] = steps
+    return env
+
+
+def test_sk_agents_own_empty_error_at_the_cap_is_an_empty_cut():
+    """The purest cut writes nothing at all; sk-agent then answers with its error, which
+    the first version skipped like any other error (CoursIA#29152)."""
+    err = d.empty_cut(_sk_empty(steps=[]), CAP, tools=True)
+    assert err.startswith(d.EMPTY_CUT_MARKER + ": ")
+    assert "visible=0 chars" in err and "served=unknown" in err
+    assert d.empty_cut(_sk_empty(), CAP, tools=False).startswith(d.EMPTY_CUT_MARKER)
+
+
+def test_sk_agents_empty_error_keeps_the_other_bounds():
+    """Under the cap it is an ordinary empty answer, and on a tool turn the cap is read
+    only on a single completion: `steps` present and empty."""
+    assert d.empty_cut(_sk_empty(comp=CAP - 1), CAP, tools=False) == ""
+    assert d.empty_cut(_sk_empty(), CAP, tools=True) == ""          # steps not known
+    rounds = [{"role": "assistant", "type": "tool_call", "name": "read_cells"}]
+    assert d.empty_cut(_sk_empty(steps=rounds), CAP, tools=True) == ""
 
 
 def test_an_unknown_server_is_said_unknown():
@@ -173,6 +206,33 @@ def test_the_served_identity_does_not_count_an_empty_cut_as_answered(monkeypatch
     _, rec, _ = _retry(monkeypatch, [_glm("Je")], "6-revise+0")
     answered = [c for c in rec["calls"] if c.get("response_chars") and not c.get("error")]
     assert answered == []
+
+
+def test_the_measured_zero_visible_build_is_retried_once_then_deferred(monkeypatch):
+    """#29152: `2-build+16` and `2-build+16-retry`, both 32768 and 0 chars. The in-place
+    retry is kept (one call, where a deferral re-runs the grain from stage 0); the second
+    cut is named and becomes the deferral instead of `stage2-call-failed`."""
+    out, rec, seen = _retry(monkeypatch, [_sk_empty(steps=[]), _sk_empty(steps=[])],
+                            "2-build+16")
+    assert seen == [True, True] and len(rec["calls"]) == 2
+    assert rec["calls"][0]["error"] == SK_EMPTY             # the first is retried as before
+    assert rec["calls"][1]["stage"] == "2-build+16-retry"
+    assert rec["calls"][1]["error"] == out["error"]
+    assert out["error"].startswith(d.EMPTY_CUT_MARKER) and "visible=0 chars" in out["error"]
+    assert d.defer_refusal(out).startswith("deferred-by-empty-cut: ")
+
+
+def test_a_zero_visible_retry_that_answers_is_the_answer(monkeypatch):
+    good = _glm("x" * 10070, steps=[], served_model="MiniMax-M3.1-Flash")
+    out, rec, _ = _retry(monkeypatch, [_sk_empty(steps=[]), good], "2-build+16")
+    assert out is good and rec["calls"][1]["error"] is None
+
+
+def test_an_empty_answer_under_the_cap_stays_a_call_failure(monkeypatch):
+    """Not every empty answer is a cut: under the budget it keeps its old verdict."""
+    out, _, _ = _retry(monkeypatch, [_sk_empty(steps=[], comp=900),
+                                     _sk_empty(steps=[], comp=900)], "2-build+16")
+    assert out["error"] == SK_EMPTY and d.defer_refusal(out) == ""
 
 
 # ---- every verdict site ----------------------------------------------------------------

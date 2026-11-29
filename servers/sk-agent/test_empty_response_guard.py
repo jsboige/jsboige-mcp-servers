@@ -82,6 +82,20 @@ class TestHandleTextEmptyGuard:
         assert result["error"] == EMPTY_ERROR
         assert "response" not in result
 
+    def test_the_empty_error_carries_the_steps_when_asked(self):
+        """CoursIA#29152: a caller reading the usage must tell one completion that spent
+        its budget and wrote nothing from tool rounds the meter summed. The error carries
+        `steps` exactly when a success would."""
+        manager = _manager()
+        result = _run(
+            manager._handle_text("ghost", _FakeAgent([]), "hello", None, include_steps=True)
+        )
+        assert result["error"] == EMPTY_ERROR and result["steps"] == []
+        result = _run(
+            manager._handle_text("ghost", _FakeAgent([]), "hello", None, include_steps=False)
+        )
+        assert result["error"] == EMPTY_ERROR and "steps" not in result
+
     def test_real_response_still_succeeds(self):
         """Positive control: a non-empty answer keeps the success contract."""
         manager = _manager()
@@ -126,6 +140,16 @@ class TestHandleImageEmptyGuard:
             )
         )
         assert result["error"] == EMPTY_ERROR
+
+    def test_the_empty_error_carries_the_steps_when_asked(self):
+        manager = _manager()
+        result = _run(
+            manager._handle_image(
+                "ghost", _FakeAgent([]), "data:image/png;base64,Zm9v", "what is this",
+                None, include_steps=True,
+            )
+        )
+        assert result["error"] == EMPTY_ERROR and result["steps"] == []
 
     def test_real_response_still_succeeds(self):
         manager = _manager()
