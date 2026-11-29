@@ -229,6 +229,68 @@ describe('dashboard reconcile — mirror repair (#4131 demande 2)', () => {
   const run = () =>
     reconcileDashboardsFromGDrive({ dashboardsDir: dir, writer: writerDouble, reader: readerDouble, writeMirror });
 
+  /**
+   * #4596 (follow-up of the merged #1999) — the fleet lock's HOLDER names the
+   * host through `reconcileLockMachineId()`, the identity the refusal line
+   * logs and the per-machine lock keys already use. A COMPUTERNAME that is
+   * DEFINED BUT EMPTY is an ABSENT one: `??` alone kept the blank, so such a
+   * seat published `machine: ""` in every holder it took.
+   */
+  const runRecordingRepairHolder = async () => {
+    write('workspace-a.md', fixture('workspace-a', []));
+    pgRows.set('workspace-a', [{ id: 'x', createdAt: '2026-09-17T10:00:00Z' }]);
+    lockStatus = 'acquired';
+    const holders: string[] = [];
+    const recordingWriter = {
+      ...writerDouble,
+      async tryAcquireRooSyncDashboardLock(lockKey: string, holder: string, ttl: number) {
+        if (lockKey === MIRROR_REPAIR_LOCK_KEY) holders.push(holder);
+        return writerDouble.tryAcquireRooSyncDashboardLock(lockKey, holder, ttl);
+      },
+    };
+    const result = await reconcileDashboardsFromGDrive({
+      dashboardsDir: dir,
+      writer: recordingWriter,
+      reader: readerDouble,
+      writeMirror,
+    });
+    return { result, holders };
+  };
+
+  const withSeatNames = async (computer: string, host: string, body: () => Promise<void>) => {
+    const savedComputer = process.env.COMPUTERNAME;
+    const savedHost = process.env.HOSTNAME;
+    process.env.COMPUTERNAME = computer;
+    process.env.HOSTNAME = host;
+    try {
+      await body();
+    } finally {
+      if (savedComputer === undefined) delete process.env.COMPUTERNAME;
+      else process.env.COMPUTERNAME = savedComputer;
+      if (savedHost === undefined) delete process.env.HOSTNAME;
+      else process.env.HOSTNAME = savedHost;
+    }
+  };
+
+  test('the mirror-repair lock holder falls back to HOSTNAME when COMPUTERNAME is a blank string (#4596)', async () => {
+    await withSeatNames('   ', 'host-from-hostname', async () => {
+      const { result, holders } = await runRecordingRepairHolder();
+
+      expect(result.mirrorRepaired).toBe(1);
+      expect(holders).toHaveLength(1);
+      expect((JSON.parse(holders[0]) as { machine: string }).machine).toBe('host-from-hostname');
+    });
+  });
+
+  test('the mirror-repair lock holder keeps COMPUTERNAME when it is set (control)', async () => {
+    await withSeatNames('WIN-HOST-01', 'ignored-host', async () => {
+      const { holders } = await runRecordingRepairHolder();
+
+      expect(holders).toHaveLength(1);
+      expect((JSON.parse(holders[0]) as { machine: string }).machine).toBe('WIN-HOST-01');
+    });
+  });
+
   test('rewrites a file that is BEHIND PG, with the whole PG view', async () => {
     write('workspace-a.md', fixture('workspace-a', ['old']));
     pgRows.set('workspace-a', [

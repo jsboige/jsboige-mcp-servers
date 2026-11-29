@@ -922,8 +922,12 @@ export async function reconcileDashboardsFromGDrive(
   } else if (typeof options.writeMirror !== 'function') {
     result.mirrorRepairSkipped = 'no-writer';
   } else {
+    // #4596 — the holder names the HOST through the one identity the lock
+    // keys and the refusal line already use: a COMPUTERNAME that is defined
+    // but EMPTY is an absent one. `??` alone kept the blank and published
+    // `machine: ""` on such a seat.
     const holderJson = JSON.stringify({
-      machine: process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'unknown',
+      machine: reconcileLockMachineId(),
       pid: process.pid,
       at: new Date().toISOString(),
     });
@@ -973,8 +977,9 @@ export async function reconcileDashboardsFromGDrive(
   if (!isArchiveScanEnabled()) {
     result.archiveScanSkipped = 'disabled';
   } else {
+    // #4596 — same identity as the mirror-repair holder above.
     const holderJson = JSON.stringify({
-      machine: process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'unknown',
+      machine: reconcileLockMachineId(),
       pid: process.pid,
       at: new Date().toISOString(),
     });
