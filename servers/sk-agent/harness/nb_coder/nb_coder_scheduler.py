@@ -108,15 +108,64 @@ ITEM_FIELDS = {
 # `crashed:` run failure that consumed its retry and blocked the ramp. Nothing in the
 # grain was wrong; it waits until the bucket refills (`:reset=<epoch>`, read by the driver
 # from the free rate_limit endpoint) and launches again.
+# deferred-by-provider-rate-limit (23/11): a MODEL provider's 429. Measured 00:08-00:09Z on
+# po-2028:claudish: a five-hour usage window ran dry under two concurrent batches, four
+# stage-2 builds died as `stage2-call-failed: … 'rate_limit_error' …` — run failures, each
+# one posting [RELEASED], which CoursIA's guard reads as a three-day, fleet-wide RELACHEE on
+# notebooks nothing had judged; a fifth, released on the reject a walled revision round never
+# answered, met the same refusal one call later. The driver names the refusal bare; `:wall`
+# marks a window wall, waited out on its announced clock (PROVIDER_WALL_WAIT_S is the floor
+# used when that clock cannot be read).
+# ... the same verdict also carries a KEY's credit wall (27/11), which a provider answers
+# with a 403 (`Key limit exceeded (total limit). … does not reset`) instead of a 429: same
+# deferral, never `:wall` — a dead cascade leg announces no reset to wait on.
+# deferred-by-endpoint-unreachable (26/11): the transport to the model endpoint was CUT.
+# Measured 01:27Z on po-2028:claudish (batch o42, CoursIA#28664): the Docker engine of the
+# host restarted mid-run, the proxy came back at 01:28:11Z, and a build call died on
+# `APIConnectionError('Connection error.')` (httpcore2.ReadError). Classed a run failure, it
+# spent the grain's first launch for a refusal the grain never caused. Ordinary backoff: a
+# restart is over in seconds to minutes, and the launches are bounded by --max-attempts.
+PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
+ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
     "deferred-by-claim-implicit-occupation",
     "deferred-by-github-rate-limit",
+    PROVIDER_RATE_LIMIT_VERDICT,
+    ENDPOINT_UNREACHABLE_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
 GITHUB_RESET_MARGIN_S = 30.0
+# The wait a provider window wall falls back to when its announced reset cannot be read
+# (no reset text, an unreadable date, a reset already past, or one further than the window).
+# One hour still walks a whole five-hour window inside the default six launches — the first
+# meets the wall, the next five land at 1h, 2h, 3h, 4h and 5h — and a relaunch into a wall
+# that holds costs one short call, so a step too short is cheap where a step too long is the
+# grain idle.
+# The announced reset IS waited on since 28/11. MiniMax prints it in UTC+8 (China time),
+# not UTC — two observations of the message text:
+#   * 23/11: a wall met at 00:09Z announced "reset at 2026-11-23 08:48:53". Read as UTC+8
+#     that is 00:48:53Z, 40 min later, inside the five-hour window the same message names.
+#   * 28/11: grain CoursIA#29178 walled at 21:08:10Z with "reset at 2026-11-29 05:14:09".
+#     Read as UTC+8 that is 21:14:09Z, 6 min later. The scheduler set not_before to
+#     22:08:10Z, 54 min past the announced reset.
+# Read as UTC, the first sample lands 8 h late, past the five-hour window its own message
+# names — that is why the offset was recorded as unknown before.
+PROVIDER_WALL_WAIT_S = 3600.0
+# MiniMax's announced reset is printed in UTC+8: an epoch is derived by shifting it.
+PROVIDER_WALL_RESET_TZ_OFFSET_S = 8 * 3600.0
+# The window the provider names ("Usage limit reached for 5 hour"): a reset further than
+# this is not believed and the floor above applies.
+PROVIDER_WALL_WINDOW_S = 5 * 3600.0
+PROVIDER_WALL_WINDOW_SLACK_S = 600.0
+# Waited on top of the announced reset: the provider lifts the wall a little after it.
+PROVIDER_WALL_RESET_MARGIN_S = 60.0
+# "reset at YYYY-MM-DD HH:MM:SS" — read from the WHOLE verdict (the time carries `:`, so it
+# never survives the `:`-split that finds the `wall` part).
+PROVIDER_WALL_RESET_RE = re.compile(
+    r"reset at (\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
 
 # A recent [RELEASED] is a TEMPORARY qualification refusal, not a cross-lane
 # collision and not a failed notebook. CoursIA's authoritative guard applies a
@@ -135,6 +184,15 @@ CLAIM_RELEASED_VERDICT = "refused-claim-not-qualified:RELACHEE"
 # all see the unwrapped inner form; the raw line stays in the driver log.
 REVISE_REFUSAL_PREFIX = "refused-revise-no-reservation:"
 CLAIM_RELEASED_WAIT_S = 3 * 86400.0 + 60.0
+# The whole window from the refusal is the starting point, not the last word: the probe
+# below reads the thread and bounds the wait to the guard's own expiry. Measured 24/11 on
+# CoursIA#28018: [RELEASED] 22/11 09:38Z, refused by the lane 24/11 22:50Z, deferred to
+# 27/11 22:51Z -- 2.6 days past the expiry the guard applies (25/11 09:39Z). The guard
+# dates a marker on its comment's `created_at` (coordination/tapis_marqueurs.py) and
+# holds while round(age in days, 1) < 3 (coordination/tapis_attente.py): it lets the
+# grain through from 2.95 days, so a retry at released_at + CLAIM_RELEASED_WAIT_S is
+# still never early. The bound only shortens a FUTURE wait; an [OVERRIDE] still lifts at
+# once, and the next launch's qualification check remains the sole authority.
 # While deferred on that verdict, how often the scheduler probes the issue for a
 # newer [OVERRIDE] marker that lifts the release early. One gh call per issue per
 # interval, best-effort; 5 min keeps the App bucket cost negligible.
@@ -143,6 +201,37 @@ RELACHEE_PROBE_INTERVAL_S = 300.0
 # round-robin over the deferred grains, so a thread GitHub hangs on (each read is bounded
 # by CLAIM_READ_TIMEOUT_S) can hold neither the tick nor the grains behind it.
 RELACHEE_PROBE_MAX_READS = 4
+
+# An IMPLICIT occupation is a wait on ANOTHER lane's PR, not a refusal of this grain.
+# The guard's rc=3 on a lot issue names an open PR of another lane that references the
+# issue; the driver READ that PR's files and found them disjoint from this notebook
+# (nb_coder_driver.implicit_verdict), so it defers: the occupation ends when the PR closes.
+# Measured 28/11 on CoursIA#27133 (MGS-24): PRs #28852 (MGS-28) and #28861 (MGS-25), open
+# since 27/11 08:15Z and 09:15Z, disjoint from MGS-24. The ordinary backoff (60 s x
+# attempts, 900 s at most) re-launched the driver six times in 30 minutes -- each launch
+# spending 3-4 min of guard enumeration (209 open PRs) to read the same answer -- and the
+# sixth exhausted --max-attempts: `attempts-exhausted`, grain `failed`, nothing judged,
+# against an occupation that had already outlasted the whole budget by a day.
+# A wait whose end is another lane's event is PARKED: the launch that met it is refunded,
+# the grain leaves the launch loop, and one state read per named PR re-offers it.
+IMPLICIT_OCCUPATION_VERDICT = "deferred-by-claim-implicit-occupation"
+# How often the named PRs' state is read: one gh call per PR per interval, best-effort.
+IMPLICIT_OCCUPATION_PROBE_S = 300.0
+# At most this many parked grains are read per interval, round-robin, for the same reason
+# as RELACHEE_PROBE_MAX_READS: the read is synchronous in tick().
+IMPLICIT_OCCUPATION_MAX_READS = 4
+
+
+def implicit_occupation_prs(verdict: str) -> list[int]:
+    """The PR numbers an IMPLICIT-occupation deferral names, in its order; [] otherwise
+    (any other verdict, or one that names none -- then nothing can be waited on).
+
+    The driver joins them with COMMAS (`deferred-by-claim-implicit-occupation:#28852,#28861`),
+    so the numbers are read, not split on a separator.
+    """
+    if not verdict.startswith(IMPLICIT_OCCUPATION_VERDICT):
+        return []
+    return [int(n) for n in re.findall(r"#(\d+)", verdict[len(IMPLICIT_OCCUPATION_VERDICT):])]
 
 
 def github_reset_wait(verdict: str, now: float) -> float | None:
@@ -157,6 +246,47 @@ def github_reset_wait(verdict: str, now: float) -> float | None:
                 return None
             return min(max(reset - now, 0.0) + GITHUB_RESET_MARGIN_S, GITHUB_RESET_MAX_S)
     return None
+
+
+def provider_wall_reset_at(verdict: str) -> float | None:
+    """The UTC epoch of the reset a provider window wall announces, or None.
+
+    MiniMax prints it in UTC+8 (two observations, above PROVIDER_WALL_WAIT_S). The text is
+    read from the WHOLE verdict: its time carries `:`, so it never survives the `:`-split.
+    Never raises — an absent or unreadable date answers None."""
+    m = PROVIDER_WALL_RESET_RE.search(verdict)
+    if not m:
+        return None
+    try:
+        naive = datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    return naive.timestamp() - PROVIDER_WALL_RESET_TZ_OFFSET_S
+
+
+def provider_wall_wait(verdict: str, now: float) -> float | None:
+    """The wait a provider WINDOW-WALL deferral carries, or None (ordinary backoff).
+
+    `wall` is read as a whole `:`-separated part, never as a substring: the excerpt that
+    follows it in the verdict is the provider's own message.
+
+    With a readable reset (`reset at YYYY-MM-DD HH:MM:SS`, in UTC+8) that lies in the future
+    and no further than the five-hour window, the wait runs to that reset plus a margin.
+    Anything else — no reset text, an unreadable date, a reset already past, one further
+    than the window — keeps the PROVIDER_WALL_WAIT_S floor. Never raises."""
+    if not verdict.startswith(PROVIDER_RATE_LIMIT_VERDICT):
+        return None
+    if "wall" not in verdict.split(":")[1:]:
+        return None
+    try:
+        reset_at = provider_wall_reset_at(verdict)
+        if reset_at is not None:
+            delta = reset_at - now
+            if 0 < delta <= PROVIDER_WALL_WINDOW_S + PROVIDER_WALL_WINDOW_SLACK_S:
+                return delta + PROVIDER_WALL_RESET_MARGIN_S
+    except Exception:
+        pass
+    return PROVIDER_WALL_WAIT_S
 
 DONE_VERDICT_SUFFIXES = (
     "built-executed-ok",
@@ -207,6 +337,19 @@ CONTENT_FAILURE_PREFIXES = (
 # and all five were refused-claim-* (MGS-25 not-verified, MGS-28/MGS-29/Search-11
 # check-not-scoped, Sudoku-05 held by po-2024). Sudoku-05 would block for as long as
 # po-2024 holds it.
+#
+# 28/11: the driver's SEAT refusals join them -- a wired path, a server that is not the
+# driver's own tree, a model credential or a launch target that does not resolve here
+# (`_preflight`). Refused before any worktree and any model call, they judge nothing about
+# the grain either, so they also keep the claim (`_release_claim`): the remedy is the
+# operator's launch, never the issue. Measured on CoursIA#29058: a queue item without
+# source_nb, calls 0, auto-[RELEASED], path frozen 3 days.
+SEAT_REFUSAL_VERDICTS = (
+    "refused-wiring-unresolved",
+    "refused-server-drift",
+    "refused-credential-unresolved",
+    "refused-target-unresolved",
+)
 ADMISSION_FAILURE_PREFIXES = (
     "refused-claim",
     # 24/11 (ms#1912 review): a stage-5 relaunch whose deterministic delivery branch
@@ -215,7 +358,7 @@ ADMISSION_FAILURE_PREFIXES = (
     # is judged here either: the engine was never asked. Same class as the claim
     # refusals -- it costs nothing and must not hold the ramp for the whole retry loop.
     "refused-branch-held",
-)
+) + SEAT_REFUSAL_VERDICTS
 
 
 def failure_class(verdict: str | None) -> str:
@@ -238,6 +381,100 @@ FAILURE_COUNTERS = {"content": "content_failed", "admission": "admission_failed"
 # turn; the scheduler now asks for it once, from the grain's own trace.
 VERIFY_RECOVERY_PREFIX = "verify-error"
 
+# A creation plan the coder could not address, even after the driver's one repair re-ask,
+# is the model mis-numbering cells in a plan: two calls, nothing built, nothing judged
+# about the notebook. Measured 29/11 on CoursIA#29145: the plan repeated idx 2, the repair
+# re-ask dropped idx 10 instead (two calls, about 48 k prompt tokens), and the grain failed
+# on its first launch. The scheduler then posted [RELEASED], which the claim guard holds 3
+# days for every lane, the lane's own retry included. A fresh launch plans again from
+# scratch; the scheduler offers one, and a second unaddressable plan fails as before.
+PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
+
+# The automatic [RELEASED] named the verdict alone (`verify-reject`): why the grain ended
+# without a PR stayed in a run record that no other lane can read. 28/11, CoursIA#28944:
+# the coordinator requires a release without a PR to cite the verifier's rejecting line,
+# and that line had to be posted by hand (comment 7238434630). The note now carries the
+# cause read from the run's own record. The claim guard writes the note on the marker's
+# head line, before its `-- paths:` clause, and reads that clause on the head line only:
+# a newline in the note would turn a path-scoped release into an issue-wide one, so the
+# cause is flattened to a single line and bounded.
+RELEASE_CAUSE_MAX = 240
+_SEVERITY_RANK = {"blocker": 0, "critical": 0, "major": 1, "minor": 2, "nit": 3}
+_EVALUE_RE = re.compile(r"""['"]evalue['"]\s*:\s*(['"])(.*?)(?<!\\)\1""")
+
+
+def _one_line(text, limit: int) -> str:
+    s = " ".join(str(text if text is not None else "").split())
+    return s if len(s) <= limit else s[:max(limit - 1, 0)].rstrip() + "…"
+
+
+def release_cause(rec, verdict: str) -> str:
+    """One line saying why a content failure ended without a PR, read from the run record:
+    the verifier's most severe finding, the first failed gate, or the first failed cell.
+    Empty when the record is not THIS run's (its verdict differs from the reaped one: a
+    resumed driver that died early leaves the previous round's record in place, and a
+    stale line must never be cited) or names no cause. Never raises."""
+    try:
+        if not isinstance(rec, dict) or not verdict or rec.get("verdict") != verdict:
+            return ""
+        v = rec.get("verify")
+        findings = v.get("findings") if isinstance(v, dict) else None
+        if verdict.startswith("verify-reject") and isinstance(findings, list):
+            ranked = [f for f in findings if isinstance(f, dict)]
+            if ranked:
+                top = min(ranked, key=lambda f: _SEVERITY_RANK.get(
+                    str(f.get("severity", "")).lower(), 9))
+                who = str(v.get("agent") or "verifier")
+                served = v.get("served_model") or v.get("model_used")
+                head = (f"verifier {who}" + (f" (served {served})" if served else "")
+                        + f": cell {top.get('cell', '?')}, {top.get('severity', '?')}")
+                more = len(ranked) - 1
+                tail = f" (+{more} other finding{'s' if more > 1 else ''})" if more else ""
+                room = RELEASE_CAUSE_MAX - len(head) - len(tail) - 4
+                return _one_line(f"{head}: «{_one_line(top.get('detail'), room)}»{tail}",
+                                 RELEASE_CAUSE_MAX)
+        gates = rec.get("gates")
+        if verdict.startswith("gates-failed") and isinstance(gates, list):
+            for g in gates:
+                if isinstance(g, dict) and g.get("ok") is False:
+                    detail = g.get("detail")
+                    if not isinstance(detail, str):
+                        detail = json.dumps(detail, ensure_ascii=False)
+                    return _one_line(f"gate {g.get('gate', '?')}: {detail}", RELEASE_CAUSE_MAX)
+        cells = rec.get("execution")
+        if verdict.startswith("built-execution-failed") and isinstance(cells, list):
+            for c in cells:
+                if isinstance(c, dict) and c.get("ok") is False:
+                    tail = str(c.get("outputs_tail") or "")
+                    m = _EVALUE_RE.search(tail)
+                    return _one_line(f"cell {c.get('cell', '?')} failed: "
+                                     f"{m.group(2) if m else tail}", RELEASE_CAUSE_MAX)
+    except Exception:
+        return ""
+    return ""
+
+
+# The SCOPE of a [RELEASED] is read from its motif by CoursIA's RELACHEE organ
+# (scripts/coordination/tapis_relache*.py, #28440): a tool-failure motif (verify-reject,
+# built-structure-mismatch, stage2-call-failed, ...) freezes the path for the releasing lane
+# only, anything else for the whole fleet for 3 days. The motif counts only in a form the
+# organ identifies positively -- `motif: <code>` in the marker's block -- and the code must
+# not share its clause (`;`-separated) with a past-tense word. The bare `(verify-reject)`
+# the note carried was never identified: every automatic release froze its path for every
+# lane (measured 28/11 on CoursIA#28944 and #29058). The note now declares the verdict's
+# code as its motif, alone in its clause; the organ decides what that code's scope is.
+_MOTIF_CODE_RE = re.compile(r"[a-z0-9][\w-]*", re.IGNORECASE)
+
+
+def release_note(verdict: str, cause: str = "") -> str:
+    """The --release note: the verdict, its code as `motif:`, then the cause, one clause each."""
+    note = f"nb_coder: grain ended without a PR ({(verdict or 'no verdict')[:80]})"
+    m = _MOTIF_CODE_RE.match((verdict or "").strip())
+    if m:
+        note += f"; motif: {m.group(0).lower()}"
+    if cause:
+        note += f"; {cause}"
+    return note
 
 
 class QueueError(ValueError):
@@ -535,6 +772,49 @@ def issue_comment_bodies(issue: int) -> list[str]:
     return [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
 
 
+def issue_comment_timeline(issue: int) -> list[tuple[str, str]]:
+    """(created_at, body) of every comment of an issue, oldest first: the same paginated
+    read as issue_comment_bodies, plus each comment's creation time -- the instant the
+    guard dates a marker on (CoursIA `tapis_marqueurs`: `quand = created_at`). Raises
+    when GitHub does not answer."""
+    p = subprocess.run(["gh", "api", "--paginate",
+                        f"repos/{CLAIM_REPO_SLUG}/issues/{issue}/comments?per_page=100",
+                        "--jq", '.[] | [.created_at, (.body // "")] | @json'],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=CLAIM_READ_TIMEOUT_S)
+    if p.returncode != 0:
+        raise RuntimeError(f"gh rc={p.returncode}: {(p.stderr or '').strip()[:160]}")
+    out: list[tuple[str, str]] = []
+    for line in p.stdout.splitlines():
+        if not line.strip():
+            continue
+        created, body = json.loads(line)
+        out.append((created or "", body or ""))
+    return out
+
+
+def pull_request_state(number: int) -> str | None:
+    """GitHub's `state` of one PR -- `open` or `closed` (a merged PR is `closed`) -- or
+    None when GitHub does not answer. Raises nothing: the caller never clears a park on a
+    read that failed.
+
+    A hung `gh` (TimeoutExpired) or a missing one (FileNotFoundError) is a FAILED READ,
+    not a crash: the probe runs inside tick(), and an exception there leaves tick() and
+    kills the scheduler with its running grains orphaned. So the two are caught and read
+    as "GitHub did not answer" -- which keeps the park, the contract of the probe.
+    """
+    try:
+        p = subprocess.run(["gh", "api", f"repos/{CLAIM_REPO_SLUG}/pulls/{number}",
+                            "--jq", ".state"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=CLAIM_READ_TIMEOUT_S)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if p.returncode != 0:
+        return None
+    return (p.stdout or "").strip() or None
+
+
 # The two markers the RELACHEE probe reads, line-anchored like CLAIM_MARK_RE and the
 # guard's reducer: a marker quoted mid-sentence is not a marker.
 RELACHEE_MARK_RE = re.compile(r"(?m)^[ \t>*_]*\[\s*(OVERRIDE|RELEASED)\s*\]([^\n]*)",
@@ -567,6 +847,44 @@ def relache_lift(markers: list[tuple[str, str, str]], lane: str) -> str | None:
         return None
     kind, named, line = markers[-1]
     return line if kind == "OVERRIDE" and named == lane else None
+
+
+# The guard's own pause condition (#27726, CoursIA `tapis_marqueurs`): `attend: #N` or
+# `attend: Q<id>` anywhere in the comment makes EVERY marker of that comment a PAUSE
+# with no delay, not a three-day release. Quoted code poses neither (the guard strips
+# its fences before reading), and neither is read here.
+_RELACHE_PAUSE_RE = re.compile(r"\battend\s*:\s*[#\w]", re.IGNORECASE)
+_RELACHE_FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+
+
+def _iso_epoch(stamp: str) -> float | None:
+    """Epoch seconds of a GitHub `created_at`, or None when it does not parse. A date
+    without an offset is refused: read as local time it would date the release wrong."""
+    if not stamp:
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.timestamp() if moment.tzinfo else None
+
+
+def relache_release_epoch(timeline: list[tuple[str, str]]) -> float | None:
+    """Epoch seconds of the [RELEASED] that ends the marker thread, or None.
+
+    None whenever the three-day window cannot be dated from the thread alone: no marker,
+    an [OVERRIDE] last (the lift is `relache_lift`'s to decide), a release whose comment
+    carries a pause condition, or a comment whose creation time does not parse. The
+    caller then keeps its conservative wait."""
+    kind, epoch = "", None
+    for created, body in timeline:
+        texte = _RELACHE_FENCE_RE.sub("", body or "")
+        dated = _iso_epoch(created) if not _RELACHE_PAUSE_RE.search(texte) else None
+        for m in RELACHEE_MARK_RE.finditer(texte):
+            kind, epoch = m.group(1).upper(), dated
+    if kind != "RELEASED" or epoch is None:
+        return None
+    return epoch
 
 
 class GuardClaims:
@@ -691,6 +1009,7 @@ class Scheduler:
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
+                g.pop("plan_recoveries", None)
                 self._event("requeued", key=key)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
@@ -712,11 +1031,18 @@ class Scheduler:
         reconciliation gesture. A generation raised on any other status is absorbed, so it
         can never fire later on a failure it was not written for. Attempts restart at 0
         because they count deferrals of one try, and the previous count is kept in the event.
+
+        A PARKED grain (deferred or pending, another lane's PRs hold the issue) is absorbed as
+        well, and the park survives: it ends when those PRs close, not when a retry is raised.
         """
         status = g.get("status")
         g["retry"] = retry
         if status != "failed":
-            self._event("retry-ignored", key=key, retry=retry, status=status)
+            # Say what was absorbed and what holds the grain, so the operator does not read
+            # a silent event as "the park was released" (#1987).
+            self._event("retry-ignored", key=key, retry=retry, status=status,
+                        occupation_wait=bool(g.get("occupation_wait")),
+                        occupation_prs=[f"#{n}" for n in g.get("occupation_prs") or []])
             return
         self._event("requeued", key=key, retry=retry, previous_attempts=g.get("attempts", 0),
                     previous_verdict=g.get("last_verdict"))
@@ -726,6 +1052,15 @@ class Scheduler:
         # changed: it builds afresh, never from the trace of the run it replaces.
         g.pop("resume_from", None)
         g.pop("verify_recoveries", None)
+        g.pop("plan_recoveries", None)
+        # nor from a park: a parked grain is `deferred` or `pending`, never `failed`, so it
+        # returned above and the park is untouched -- what ends a park is the other lane's PR
+        # closing, seen by _occupation_probe. These pops only clear a park left on a grain
+        # that failed by another path (measured 28/11 on CoursIA#27133: two raised
+        # generations absorbed, park intact -- #1987).
+        g.pop("occupation_wait", None)
+        g.pop("occupation_prs", None)
+        g.pop("occupation_since", None)
 
     def _legacy_driver_log(self, key: str, pid) -> str | None:
         """driver.log of a grain launched before `driver_log` was recorded in the state.
@@ -927,6 +1262,20 @@ class Scheduler:
         try:
             p = (Path(self.args.out_root) / f"issue-{grain_slug(item)}"
                  / f"issue-{item['issue']}.json")
+        except Exception:
+            return None
+        return p if p.is_file() else None
+
+    def launch_record(self, item: dict) -> Path | None:
+        """The verdict record THIS launch's driver wrote. A resumed item writes next to
+        the trace it names (driver_command sets --out-dir to that trace's directory, and
+        the driver renames the old record aside); any other launch writes in the grain's
+        own run dir, where run_trace() reads."""
+        explicit = item.get("revise_from") or item.get("verify_from")
+        if not explicit:
+            return self.run_trace(item)
+        try:
+            p = Path(explicit).parent / f"issue-{item['issue']}.json"
         except Exception:
             return None
         return p if p.is_file() else None
@@ -1142,6 +1491,26 @@ class Scheduler:
                             verdict=verdict, qualification="RELACHEE",
                             retry_in_s=wait, retry_at=datetime.fromtimestamp(
                                 g["not_before"], timezone.utc).isoformat(timespec="seconds"))
+            elif (verdict.startswith(IMPLICIT_OCCUPATION_VERDICT)
+                  and implicit_occupation_prs(verdict)):
+                # PARKED, not deferred: another lane's open PR holds the issue, its files
+                # are disjoint from this notebook, and the wait ends when that PR closes.
+                # The launch is refunded (it judged nothing) and the grain leaves the
+                # launch loop: _occupation_probe re-offers it when the PRs close.
+                prs = implicit_occupation_prs(verdict)
+                g["status"] = "deferred"
+                g["occupation_wait"] = True
+                g["occupation_prs"] = prs
+                # when THIS park began: a batch that does not --watch drains once the
+                # park has outlived --max-future-s (see unfinished()), so the park is
+                # bounded for a recipe that waits on the scheduler PID.
+                g.setdefault("occupation_since", self.clock())
+                g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                g["not_before"] = self.clock() + IMPLICIT_OCCUPATION_PROBE_S
+                ramp["deferred"] += 1
+                self._event("occupation-parked", key=key, rc=rc, verdict=verdict,
+                            prs=[f"#{n}" for n in prs], attempts=g["attempts"],
+                            retry_in_s=IMPLICIT_OCCUPATION_PROBE_S)
             elif verdict.startswith(DEFERRED_VERDICT_PREFIXES):
                 g["status"] = "deferred"
                 # attempts counts LAUNCHES; the backoff grows with each refusal.
@@ -1150,6 +1519,9 @@ class Scheduler:
                 reset_wait = github_reset_wait(verdict, self.clock())
                 if reset_wait is not None:
                     wait = max(wait, reset_wait)
+                wall_wait = provider_wall_wait(verdict, self.clock())
+                if wall_wait is not None:
+                    wait = max(wait, wall_wait)
                 g["not_before"] = self.clock() + wait
                 ramp["deferred"] += 1
                 self._event("deferred", key=key, rc=rc, verdict=verdict,
@@ -1175,6 +1547,18 @@ class Scheduler:
                 self._event("verify-recovery", key=key, rc=rc, verdict=verdict,
                             trace=str(trace), recovery=g["verify_recoveries"],
                             retry_in_s=wait)
+            elif (verdict.startswith(PLAN_RECOVERY_VERDICT)
+                  and g.get("plan_recoveries", 0) < getattr(self.args,
+                                                            "plan_recoveries", 0)):
+                # Deferred, not failed: no release of the claim, and no trace to resume
+                # (nothing was built). The relaunch is a fresh build that plans again.
+                g["status"] = "deferred"
+                g["plan_recoveries"] = g.get("plan_recoveries", 0) + 1
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("plan-recovery", key=key, rc=rc, verdict=verdict,
+                            recovery=g["plan_recoveries"], retry_in_s=wait)
             else:
                 g["status"] = "failed"
                 g["ramp_failed_ts"] = now
@@ -1188,12 +1572,47 @@ class Scheduler:
                 self._release_worktree(key, entry.get("item"))
             del self.active[key]
 
+    def resumable_trace(self, key: str, item: dict | None, verdict: str) -> Path | None:
+        """The trace a FIRST content failure left, when its grain can be resumed on it.
+
+        None (the claim is released, as before) for anything else: a non-content verdict,
+        a run that left no record, a record that does not parse or carries no
+        `built_notebook` (nothing was paid for), or a launch that was itself a resume —
+        a second content failure on the same draft is terminal."""
+        if getattr(self.args, "release_on_first_content_failure", False):
+            return None
+        if failure_class(verdict) != "content" or not item:
+            return None
+        if item.get("revise_from") or item.get("verify_from"):
+            return None
+        if (self.state.get("grains") or {}).get(key, {}).get("resume_from"):
+            return None
+        trace = self.run_trace(item)
+        if trace is None:
+            return None
+        try:
+            rec = json.loads(trace.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return None
+        return trace if isinstance(rec, dict) and rec.get("built_notebook") else None
+
     def _release_claim(self, key: str, item: dict | None, verdict: str) -> None:
         """Release our [CLAIMED] on a failed grain's issue, when it is the last marker there.
 
         Never released: a foreign holder (late-claim refusals), our own [DELIVERED] or
         [RELEASED], an issue without markers, an issue another active grain of ours still
-        builds (lot issues carry several notebooks), or an unreadable thread."""
+        builds (lot issues carry several notebooks), a launch the driver refused before
+        any call (SEAT_REFUSAL_VERDICTS), a relaunch refused on its held delivery branch
+        (`refused-branch-held`: the first pass's commits, or its pushed PR, are the
+        lane's own delivery), or an unreadable thread.
+
+        Kept on a first content failure that left a resumable trace (26/11): the claim
+        guard reads ANY [RELEASED] as a full close of the lane on the whole ISSUE and
+        holds it `RELACHEE` 3 days for every lane, whatever its `paths:` clause — one
+        failed path of a lot froze every path of that lot, the lane's own salvage
+        included. A kept [CLAIMED] goes stale after the guard's 48 h; the owning lane
+        resumes the grain in its next batch (--revise-from / --verify-from on the trace
+        named in the grain's `resumable_trace`)."""
         a = self.args
         if self.claims is None or not item or not a.lane \
                 or not item.get("claim", getattr(a, "claim", False)):
@@ -1203,6 +1622,27 @@ class Scheduler:
                for k, e in self.active.items()):
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="sibling-grain-active")
+        if (verdict or "").strip().startswith(SEAT_REFUSAL_VERDICTS):
+            # the launch was refused before any call: nothing judged the grain (see
+            # SEAT_REFUSAL_VERDICTS). A kept claim goes stale after the guard's 48 h.
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="seat-refusal", verdict=verdict)
+        if (verdict or "").strip().startswith("refused-branch-held"):
+            # refused before any call too, and the grain's delivery sits on that branch
+            # (kept commits, or a pushed PR to follow): a [RELEASED] would hand the issue
+            # to another lane over it (ms#1912, merge of main 29/11).
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="branch-held", verdict=verdict)
+        trace = self.resumable_trace(key, item, verdict)
+        if trace is not None:
+            # the callee tolerates a key with no grain record (`.get(key, {})`); this write
+            # must too -- a KeyError here aborts the release path (review ai-01, 26/11).
+            # The trace is named in the event either way.
+            grain = (self.state.get("grains") or {}).get(key)
+            if grain is not None:
+                grain["resumable_trace"] = str(trace)
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="resumable-first-content-failure", trace=str(trace))
         try:
             last = self.claims.last_marker(issue)
         except Exception as exc:
@@ -1210,10 +1650,18 @@ class Scheduler:
                                reason="marker-unread", detail=str(exc)[:200])
         if last != ("CLAIMED", a.lane):
             return
-        note = f"nb_coder: grain ended without a PR ({(verdict or 'no verdict')[:80]})"
+        # release_cause() cites only the three content verdicts that name a cause
+        # (verify-reject, gates-failed, built-execution-failed); any other is empty.
+        try:
+            rec_path = self.launch_record(item)
+            cause = (release_cause(json.loads(rec_path.read_text(
+                encoding="utf-8", errors="replace")), verdict) if rec_path else "")
+        except Exception:
+            cause = ""
+        note = release_note(verdict, cause)
         rc, out = self.claims.release(issue, a.lane, item["notebook"], note)
         self._event("claim-released" if rc == 0 else "claim-release-failed", key=key,
-                    issue=issue, rc=rc, detail=(out or "").strip()[-300:])
+                    issue=issue, rc=rc, cause=cause, detail=(out or "").strip()[-300:])
 
     def _release_worktree(self, key: str, item: dict | None) -> None:
         """Remove a terminal grain's worktree once nothing in it is unique.
@@ -1302,6 +1750,12 @@ class Scheduler:
         the guard, and an [OVERRIDE] for another lane, or one naming none, is
         refused at the next launch, so lifting on it would burn an attempt and
         re-arm three more days. Every read is a pre-offer; the guard alone decides.
+
+        24/11 bound: the same read dates the [RELEASED] the guard is holding on, so a
+        grain that is NOT lifted gets its wait bounded to that release's own expiry
+        (released_at + CLAIM_RELEASED_WAIT_S) instead of three days from the refusal.
+        Measured 24/11 on CoursIA#28018: released 22/11 09:38Z, refused 24/11 22:50Z,
+        deferred to 27/11 22:51Z -- for a guard that expires 25/11 09:39Z.
         """
         candidates = [(k, g) for k, g in self.state["grains"].items()
                       if g.get("status") == "deferred"
@@ -1324,24 +1778,87 @@ class Scheduler:
             if not issue:
                 continue
             try:
-                bodies = issue_comment_bodies(issue)
+                timeline = issue_comment_timeline(issue)
             except Exception as exc:
                 self._event("relache-probe-error", key=key, detail=str(exc)[:120])
                 continue
             # The thread is chronological; the last marker decides. Lift only when
             # that newest marker is an OVERRIDE naming this lane (a RELEASED last
             # means the release is still the operative event -- keep the guard).
-            newest = relache_lift(relache_markers(bodies), lane)
+            newest = relache_lift(relache_markers([body for _, body in timeline]), lane)
             if newest:
                 g["not_before"] = now
                 self._event("relache-override-lifted", key=key, issue=issue,
                             marker=newest[:140])
+                continue
+            # No lift: the guard's window still runs, but from the RELEASE itself, not
+            # from this lane's refusal of it. Only a FUTURE expiry is written back -- a
+            # release already past the window does not explain the refusal, and the
+            # bound must never be what makes a grain eligible.
+            released = relache_release_epoch(timeline)
+            if released is None:
+                continue
+            expiry = released + CLAIM_RELEASED_WAIT_S
+            if now < expiry < (g.get("not_before") or 0):
+                g["not_before"] = expiry
+                self._event("relache-expiry-bounded", key=key, issue=issue,
+                            released_at=datetime.fromtimestamp(
+                                released, timezone.utc).isoformat(timespec="seconds"),
+                            retry_in_s=round(expiry - now, 1),
+                            retry_at=datetime.fromtimestamp(
+                                expiry, timezone.utc).isoformat(timespec="seconds"))
+
+    def _occupation_probe(self, now: float) -> None:
+        """A grain parked on another lane's open PR is re-offered when that PR closes.
+
+        The probe reads the STATE of the PRs the deferral named, and nothing else: it
+        never decides the claim -- the guard alone decides, at the next launch. A PR that
+        is still open keeps the grain parked; one that is closed (merged or abandoned)
+        clears the park, refunds the launches the park burnt, and re-offers the grain.
+
+        A read GitHub does not answer keeps the park: an unread state is not a closed PR.
+        """
+        parked = [(k, g) for k, g in self.state["grains"].items()
+                  if g.get("status") == "deferred" and g.get("occupation_wait")
+                  and g.get("occupation_prs")
+                  and (g.get("not_before") or 0) <= now]   # the park's own interval
+        if not parked:
+            return
+        last = self.state.get("occupation_probe_ts") or 0
+        if now - last < IMPLICIT_OCCUPATION_PROBE_S:
+            return
+        self.state["occupation_probe_ts"] = now
+        offset = int(self.state.get("occupation_probe_offset") or 0) % len(parked)
+        ordered = parked[offset:] + parked[:offset]
+        self.state["occupation_probe_offset"] = offset + IMPLICIT_OCCUPATION_MAX_READS
+        for key, g in ordered[:IMPLICIT_OCCUPATION_MAX_READS]:
+            states: dict[int, str] = {}
+            unread = False
+            for number in g.get("occupation_prs") or []:
+                state = pull_request_state(number)
+                if state is None:
+                    unread = True
+                    states[number] = "unknown"
+                    break
+                states[number] = state
+            if unread or any(s != "closed" for s in states.values()):
+                g["not_before"] = now + IMPLICIT_OCCUPATION_PROBE_S
+                self._event("occupation-holds", key=key,
+                            prs={f"#{n}": s for n, s in states.items()})
+                continue
+            g.update({"occupation_wait": False, "occupation_prs": [],
+                      "not_before": now, "attempts": 0})
+            g.pop("occupation_since", None)   # a later park starts its own clock
+            self._event("occupation-cleared", key=key,
+                        prs=[f"#{n}" for n in states], attempts=0)
 
     def _eligible(self, now: float) -> list[str]:
         out = []
         for key, g in self.state["grains"].items():
             if g.get("status") != "pending" and g.get("status") != "deferred":
                 continue
+            if g.get("occupation_wait"):
+                continue    # parked on another lane's PR: only the probe re-offers it
             if g.get("status") == "deferred" and (g.get("not_before") or 0) > now:
                 continue
             if g.get("attempts", 0) >= self.args.max_attempts:
@@ -1375,7 +1892,8 @@ class Scheduler:
         # otherwise it keeps the scheduler alive forever while never being
         # eligible again.
         for key, g in self.state["grains"].items():
-            if g.get("status") == "deferred" and g.get("attempts", 0) >= self.args.max_attempts:
+            if (g.get("status") == "deferred" and g.get("attempts", 0) >= self.args.max_attempts
+                    and not g.get("occupation_wait")):
                 g["status"] = "failed"
                 g["finished"] = utcnow()
                 self._event("attempts-exhausted", key=key,
@@ -1387,6 +1905,7 @@ class Scheduler:
         self.state["last_gate"] = gate
         self._observe_gate(gate, now)
         self._relache_override_probe(now)
+        self._occupation_probe(now)
 
         pending = self._eligible(now)
         held = None
@@ -1464,7 +1983,10 @@ class Scheduler:
         return bool(self.active) or any(
             g.get("status") in ("pending", "running", "deferred")
             and not (g.get("status") == "deferred"
-                     and (g.get("not_before") or 0) > now + self.args.max_future_s)
+                     and ((g.get("not_before") or 0) > now + self.args.max_future_s
+                          or (g.get("occupation_wait")
+                              and (g.get("occupation_since") or 0)
+                              <= now - self.args.max_future_s)))
             for g in self.state["grains"].values())
 
     def run(self) -> int:
@@ -1479,11 +2001,17 @@ class Scheduler:
                 self._event("timeout", active=len(self.active))
                 return 0
             if not self.args.watch and not self.unfinished():
+                # A grain still parked on another lane's open PR is finished FOR NOW:
+                # the batch drains, names it, and the next batch picks it up from the
+                # queue (its state travels in queue.jsonl + state.json).
+                parked = {k: [f"#{n}" for n in g.get("occupation_prs") or []]
+                          for k, g in self.state["grains"].items()
+                          if g.get("occupation_wait")}
                 self._event("drained", done=sum(g.get("status") == "done"
                                                 for g in self.state["grains"].values()),
                             failed=sum(g.get("status") == "failed"
                                        for g in self.state["grains"].values()),
-                            ramp=self.state["ramp"])
+                            parked=parked, ramp=self.state["ramp"])
                 return 0
             if self.args.watch:
                 # finding 3 (--watch never reloaded the queue): re-read the file each
@@ -1541,6 +2069,11 @@ def parse_args(argv=None):
                     help="default claim_late for every grain: the driver posts [CLAIMED] "
                          "only once the verifier approved, right before stage 5 (CoursIA "
                          "auto-pick rule 21/11). Needs --claim and --max-stage 5")
+    ap.add_argument("--release-on-first-content-failure", action="store_true",
+                    help="also release our [CLAIMED] on the FIRST content failure of a "
+                         "grain that left a resumable trace (the behavior before 26/11). "
+                         "Default keeps it: the claim guard reads any [RELEASED] as a "
+                         "close of the whole issue (RELACHEE 3 days for every lane)")
     ap.add_argument("--agent", default="notebook-coder")
     ap.add_argument("--conventions", default="")
     ap.add_argument("--intention", default="volet vllm du harnais nb-coder (passe planifiee)")
@@ -1592,6 +2125,10 @@ def parse_args(argv=None):
                     help="times a grain whose verifier crashed (verdict verify-error) is "
                          "relaunched with --verify-from on its own trace, reusing the "
                          "build already paid for (0 = fail it, the old behavior)")
+    ap.add_argument("--plan-recoveries", type=int, default=1,
+                    help="times a grain whose creation plan stayed unaddressable (verdict "
+                         "stage1-unaddressable-creation-plan) is relaunched afresh instead "
+                         "of failed and released (0 = fail it, the old behavior)")
     ap.add_argument("--max-launch", type=int, default=0,
                     help="cap launches in THIS scheduler run (0 = unlimited)")
     ap.add_argument("--launch-gap-s", type=float, default=0.0,

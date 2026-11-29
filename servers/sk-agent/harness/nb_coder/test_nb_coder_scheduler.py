@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -740,17 +741,218 @@ def test_same_issue_grains_are_not_serialized_by_the_scheduler(tmp_path):
     assert sched.tick()["launched"] == 2
 
 
-def test_implicit_occupation_deferral_is_retried_not_failed(tmp_path):
+def _parked(tmp_path, verdict="deferred-by-claim-implicit-occupation:#28852,#28861"):
+    """One grain launched once and PARKED on the occupation its verdict names (28/11,
+    CoursIA#27133 MGS-24: two PRs of myia-po-2028:claudish disjoint from the notebook)."""
     clock = {"t": 1000.0}
-    spawn = SpawnRecorder(verdict="deferred-by-claim-implicit-occupation:#27691",
-                          rc=1, done_after=0)
+    spawn = SpawnRecorder(verdict=verdict, rc=1, done_after=0)
     sched = make_sched(tmp_path, [item(1)], spawn=spawn)
     sched.clock = lambda: clock["t"]
-    sched.tick()
+    sched.tick()                                  # launch
     clock["t"] += 10
+    sched.tick()                                  # reap -> parked
+    return sched, clock, spawn, sched.state["grains"]["#1:Dir/N1.ipynb"]
+
+
+def _events(sched, kind):
+    path = sched.state_dir / "scheduler.jsonl"
+    return [json.loads(l) for l in path.read_text().splitlines()
+            if json.loads(l)["kind"] == kind]
+
+
+def test_implicit_occupation_parks_the_grain_instead_of_burning_launches(tmp_path):
+    """Measured 28/11 on CoursIA#27133 (MGS-24): the guard's IMPLICIT leg names another
+    lane's open PRs (#28852 MGS-28, #28861 MGS-25) whose files are DISJOINT from the
+    notebook. The ordinary backoff re-launched the driver six times in 30 minutes -- 3-4
+    min of guard enumeration each, the same answer every time -- and the sixth exhausted
+    the launches: `attempts-exhausted`, grain `failed`, nothing judged, against an
+    occupation that had already lasted a day. A wait whose end is another lane's event
+    is PARKED: the launch is refunded, and no timer launches the grain again."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    assert g["status"] == "deferred"          # not failed
+    assert g["occupation_wait"] is True
+    assert g["occupation_prs"] == [28852, 28861]
+    assert g["attempts"] == 0, "the launch that met the occupation is refunded"
+    assert g["not_before"] == 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S
+    clock["t"] = g["not_before"] + 5 * S.IMPLICIT_OCCUPATION_PROBE_S
+    assert sched.tick()["launched"] == 0, "a parked grain is never launched on a timer"
+    assert len(spawn.calls) == 1
+    assert len(_events(sched, "occupation-parked")) == 1
+    assert _events(sched, "occupation-parked")[0]["prs"] == ["#28852", "#28861"]
+
+
+def test_a_parked_grain_never_exhausts_its_launches(tmp_path):
+    """The sweep that makes an exhausted deferral terminal skips a parked grain: its
+    launches were refunded, and its wait has no end of its own to run out of."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    sched.args.max_attempts = 0
+    sched.state["grains"]["#1:Dir/N1.ipynb"]["attempts"] = 7
     sched.tick()
+    assert sched.state["grains"]["#1:Dir/N1.ipynb"]["status"] == "deferred"
+    assert not _events(sched, "attempts-exhausted")
+
+
+@pytest.mark.parametrize("status", ["deferred", "pending"])
+def test_a_retry_on_a_parked_grain_is_absorbed_and_keeps_the_park(tmp_path, status):
+    """Measured 28/11 on CoursIA#27133 (MGS-24): two raised retry generations, two
+    `retry-ignored`, park intact -- while the code comment claimed the operator's retry
+    clears the wait on another lane's PR. A parked grain is `deferred` or `pending`, never
+    `failed`, so it returns before the pops; the park ends when the other lane's PRs close.
+    The event now names the park (#1987). `pending` is the status MGS-24 was recorded at on
+    the seat (occupation_wait set, retry = 2); `deferred` is the one the reap writes."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    g["status"] = status
+    _requeue(sched, tmp_path, item(1) | {"retry": 1})
     g = sched.state["grains"]["#1:Dir/N1.ipynb"]
-    assert g["status"] == "deferred" and g["not_before"] > clock["t"]
+    assert g["status"] == status, "the park is not released by a retry"
+    assert g["retry"] == 1, "the generation is recorded even when it is absorbed"
+    assert g["occupation_wait"] is True
+    assert g["occupation_prs"] == [28852, 28861]
+    assert g.get("occupation_since") is not None
+    ev = _events(sched, "retry-ignored")[-1]
+    assert ev["status"] == status and ev["retry"] == 1
+    assert ev["occupation_wait"] is True
+    assert ev["occupation_prs"] == ["#28852", "#28861"]
+    assert len(spawn.calls) == 1, "an absorbed retry never launches the driver"
+
+
+def test_an_occupation_that_names_no_pr_keeps_the_ordinary_backoff(tmp_path):
+    """Nothing can be waited on when the verdict names no PR: the deferral stays the
+    ordinary one (deferred, launched again after backoff), never a park without a key."""
+    sched, clock, spawn, g = _parked(tmp_path, verdict="deferred-by-claim-implicit-occupation:")
+    assert g["status"] == "deferred" and not g.get("occupation_wait")
+    assert g["attempts"] == 1, "nothing was refunded: there was no PR to wait on"
+
+
+def _pr_states(monkeypatch, states):
+    """The PR-state reader as the probe calls it: one entry per call, in order."""
+    seen = []
+
+    def fake(number):
+        seen.append(number)
+        return states[number]
+    monkeypatch.setattr(S, "pull_request_state", fake)
+    return seen
+
+
+def test_a_parked_grain_is_reoffered_when_the_named_prs_close(tmp_path, monkeypatch):
+    """The occupation ends when the PRs close (merged or abandoned): the park clears, the
+    launches it burnt are refunded, and the guard alone judges the next launch."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    seen = _pr_states(monkeypatch, {28852: "closed", 28861: "closed"})
+    now = 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S + 1
+    sched._occupation_probe(now=now)
+    assert seen == [28852, 28861]
+    assert g["occupation_wait"] is False and g["occupation_prs"] == []
+    assert g["not_before"] == now and g["attempts"] == 0
+    assert len(_events(sched, "occupation-cleared")) == 1
+    clock["t"] = now + 1
+    sched.clock = lambda: clock["t"]
+    assert sched.tick()["launched"] == 1, "the grain is launched again for the guard to judge"
+
+
+def test_one_pr_still_open_keeps_the_park(tmp_path, monkeypatch):
+    sched, clock, spawn, g = _parked(tmp_path)
+    seen = _pr_states(monkeypatch, {28852: "closed", 28861: "open"})
+    now = 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S + 1
+    sched._occupation_probe(now=now)
+    assert seen == [28852, 28861]
+    assert g["occupation_wait"] is True and g["occupation_prs"] == [28852, 28861]
+    assert g["not_before"] == now + S.IMPLICIT_OCCUPATION_PROBE_S
+    assert not _events(sched, "occupation-cleared")
+    assert _events(sched, "occupation-holds")[0]["prs"] == {"#28852": "closed", "#28861": "open"}
+
+
+def test_an_unread_pr_state_keeps_the_park(tmp_path, monkeypatch):
+    """A read GitHub does not answer is not a closed PR: the park holds, and the reader
+    stops at the first unread state instead of spending the rest of its budget."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    seen = _pr_states(monkeypatch, {28852: None, 28861: "closed"})
+    now = 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S + 1
+    sched._occupation_probe(now=now)
+    assert seen == [28852]
+    assert g["occupation_wait"] is True and g["occupation_prs"] == [28852, 28861]
+    assert not _events(sched, "occupation-cleared")
+    assert _events(sched, "occupation-holds")[0]["prs"] == {"#28852": "unknown"}
+
+
+def test_a_hung_state_read_keeps_the_park_and_the_scheduler(tmp_path, monkeypatch):
+    """Review of this PR (myia-po-2028:claudish, replayed on the PR head): the reader's
+    docstring said "raises nothing", but a `gh` hung past CLAIM_READ_TIMEOUT_S raises
+    TimeoutExpired, and the probe called it with no try. The exception left tick(), and
+    run() catches nothing, so the scheduler exited with its running grains orphaned.
+    A hung read is a FAILED READ: the park holds and the scheduler survives it."""
+    sched, clock, spawn, g = _parked(tmp_path)
+
+    def hung(argv, **kw):
+        raise S.subprocess.TimeoutExpired(argv, S.CLAIM_READ_TIMEOUT_S)
+    monkeypatch.setattr(S.subprocess, "run", hung)
+    assert S.pull_request_state(28852) is None
+    clock["t"] = g["not_before"] + 1
+    sched.tick()                                # the probe runs inside: must not raise
+    assert g["occupation_wait"] is True and g["occupation_prs"] == [28852, 28861]
+    assert not _events(sched, "occupation-cleared")
+    assert _events(sched, "occupation-holds")[0]["prs"]["#28852"] == "unknown"
+    assert len(spawn.calls) == 1, "no launch: the grain stays parked"
+
+
+def test_a_missing_gh_is_a_failed_read_not_a_crash(monkeypatch):
+    """`gh` absent from PATH raises FileNotFoundError before any timeout: an OSError is
+    read as "GitHub did not answer", never propagated."""
+    def missing(argv, **kw):
+        raise FileNotFoundError(argv[0])
+    monkeypatch.setattr(S.subprocess, "run", missing)
+    assert S.pull_request_state(28861) is None
+
+
+def test_a_park_outliving_max_future_lets_the_batch_drain(tmp_path, monkeypatch):
+    """Review finding 2: each probe pushes the park's `not_before` one interval ahead, so
+    a batch that waits on the scheduler PID would never drain on a PR open for days.
+    The park is bounded like any deferral: past --max-future-s it is finished FOR NOW --
+    the batch drains and names it with its PRs, and the next batch picks it up. The
+    park itself is not ended by a drain, and --watch never drains."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    _pr_states(monkeypatch, {28852: "open", 28861: "open"})
+    assert g["occupation_since"] == 1010.0, "the park keeps its own start"
+    clock["t"] = 1010.0 + 50 * S.IMPLICIT_OCCUPATION_PROBE_S       # ~4 h of probes
+    assert sched.unfinished() is True, "a young park keeps the batch alive"
+    sched.args.watch = False
+    clock["t"] = 1010.0 + sched.args.max_future_s + 1
+    assert sched.unfinished() is False, "a park older than --max-future-s drains the batch"
+    assert sched.run() == 0
+    drained = _events(sched, "drained")
+    assert len(drained) == 1
+    assert drained[0]["parked"] == {"#1:Dir/N1.ipynb": ["#28852", "#28861"]}
+    assert g["occupation_wait"] is True, "a drain does not end the park itself"
+    assert not _events(sched, "occupation-cleared")
+
+
+def test_the_occupation_probe_reads_one_pr_state_per_call(tmp_path, monkeypatch):
+    """The reader asks GitHub for the PR's state only -- never its files, never the
+    issue: the probe decides WHEN to re-offer, the guard decides the claim."""
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append((argv, kw))
+        return SimpleNamespace(returncode=0, stdout="open\n", stderr="")
+    monkeypatch.setattr(S.subprocess, "run", fake_run)
+    assert S.pull_request_state(28852) == "open"
+    assert calls[0][0] == ["gh", "api", "repos/jsboige/CoursIA/pulls/28852", "--jq", ".state"]
+    assert calls[0][1].get("timeout") == S.CLAIM_READ_TIMEOUT_S
+    monkeypatch.setattr(S.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="gh: no"))
+    assert S.pull_request_state(28852) is None
+
+
+def test_implicit_occupation_prs_reads_comma_joined_numbers():
+    """The driver joins the PRs with commas: a split on `:` would read one number out of
+    two, and the park would then wait on the first PR only."""
+    assert S.implicit_occupation_prs(
+        "deferred-by-claim-implicit-occupation:#28852,#28861") == [28852, 28861]
+    assert S.implicit_occupation_prs("deferred-by-claim-implicit-occupation:#27691") == [27691]
+    assert S.implicit_occupation_prs("deferred-by-claim-implicit-occupation:") == []
+    assert S.implicit_occupation_prs("deferred-by-capacity-gate:#12") == []
+    assert S.implicit_occupation_prs("refused-claim-implicit-occupation") == []
 
 
 # ---------------------------------------------------------------- verify-error recovery
@@ -971,9 +1173,15 @@ def _deferred_relache(tmp_path, items=None):
     return s, key, g
 
 
-def _fake_thread(bodies):
-    """The paginated reader's stdout: one `@json` line per comment body, oldest first."""
-    return "\n".join(json.dumps(b, ensure_ascii=False) for b in bodies) + "\n"
+_EPOCH_1000 = "1970-01-01T00:16:40Z"   # the tests' `now=1000.0`, as a GitHub created_at
+
+
+def _fake_thread(bodies, stamps=None):
+    """The timeline reader's stdout: one `[created_at, body]` JSON pair per comment,
+    oldest first. Unless given, every comment is created at the test's `now` (epoch
+    1000): a release as old as the refusal, whose expiry is the wait already armed."""
+    stamps = list(stamps or [_EPOCH_1000] * len(bodies))
+    return "\n".join(json.dumps([c, b], ensure_ascii=False) for c, b in zip(stamps, bodies)) + "\n"
 
 
 def _override(lane="myia-po-2028:claudish", head="Grain rendu a la lane (bénéficiaire ci-dessus)."):
@@ -1002,12 +1210,13 @@ def test_a_fresh_override_lifts_the_three_day_relache_wait(tmp_path, monkeypatch
     s._relache_override_probe(now=1000.0)
     assert calls, "the probe reads the issue's marker thread"
     argv, kw = calls[0]
-    # Review ms#1875: the WHOLE thread is read -- every page, one JSON body per comment,
+    # Review ms#1875: the WHOLE thread is read -- every page, one comment per line,
     # bounded by the same read timeout as the claim release (the probe is in tick()).
+    # 25/11: each line carries the comment's creation time too (the release's own date).
     assert "--paginate" in argv
     assert any(a.startswith("repos/jsboige/CoursIA/issues/1/comments?") for a in argv)
     assert "per_page=100" in next(a for a in argv if a.startswith("repos/"))
-    assert argv[-1] == ".[].body | @json"
+    assert argv[-1] == '.[] | [.created_at, (.body // "")] | @json'
     assert kw.get("timeout") == S.CLAIM_READ_TIMEOUT_S
     assert g["not_before"] == 1000.0, "the OVERRIDE lifts the three-day wait"
     events = [l for l in (tmp_path / "state" / "scheduler.jsonl").read_text().splitlines()]
@@ -1139,3 +1348,276 @@ def test_the_probe_is_bounded_per_interval_and_round_robin(tmp_path, monkeypatch
     assert len(seen) == 2 * S.RELACHEE_PROBE_MAX_READS
     assert seen[S.RELACHEE_PROBE_MAX_READS] != seen[0], "the next interval starts elsewhere"
     assert len(set(seen)) == len(seen), "no thread is read twice before the others"
+
+
+# ------------------------------------------- RELACHEE expiry bound (24/11)
+# CoursIA#28018, measured: [RELEASED] 22/11 09:38:20Z by this lane, refused by it
+# 24/11 22:50:41Z, deferred to 27/11 22:51:01Z -- for a guard that expires 25/11 09:39:20Z.
+_RELEASED_28018 = "2026-11-22T09:38:20Z"
+_NOW_28018 = datetime(2026, 11, 24, 22, 50, 41, tzinfo=timezone.utc).timestamp()
+_DAY = 86400.0
+
+
+def _journal(tmp_path):
+    return [json.loads(l) for l in
+            (tmp_path / "state" / "scheduler.jsonl").read_text(encoding="utf-8").splitlines()
+            if l.startswith("{")]
+
+
+def _thread(monkeypatch, pairs):
+    """A fake GitHub answering the timeline reader with (created_at, body), oldest first."""
+    monkeypatch.setattr(S.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=0, stderr="", stdout=_fake_thread([b for _, b in pairs], [c for c, _ in pairs])))
+
+
+def _ago(now: float, days: float) -> str:
+    """A GitHub created_at, `days` before the epoch `now`."""
+    return (datetime.fromtimestamp(now, timezone.utc) - timedelta(days=days)).isoformat(
+        timespec="seconds").replace("+00:00", "Z")
+
+
+def _deferred_relache_at(tmp_path, now=_NOW_28018):
+    """A grain refused RELACHEE at `now`: deferred for the whole window from that refusal."""
+    s, key, g = _deferred_relache(tmp_path)
+    g["not_before"] = now + S.CLAIM_RELEASED_WAIT_S
+    return s, key, g
+
+
+def test_the_wait_ends_with_the_release_not_with_the_refusal(tmp_path, monkeypatch):
+    """The guard dates a marker on its comment and holds three days from THERE
+    (`tapis_attente.relachee`), so the wait is bounded to that same instant instead of
+    three days from a refusal that came 2.55 days later."""
+    s, key, g = _deferred_relache_at(tmp_path)
+    _thread(monkeypatch, [(_RELEASED_28018, "[RELEASED] lane myia-ai-01:vllm -- kernel-start-failed")])
+    s._relache_override_probe(now=_NOW_28018)
+    assert g["not_before"] == datetime(2026, 11, 25, 9, 39, 20, tzinfo=timezone.utc).timestamp()
+    assert g["not_before"] > _NOW_28018, "the bound never makes the grain eligible at once"
+    bounded = [e for e in _journal(tmp_path) if e["kind"] == "relache-expiry-bounded"]
+    assert len(bounded) == 1 and bounded[0]["issue"] == 1
+    assert bounded[0]["released_at"] == "2026-11-22T09:38:20+00:00"
+    assert bounded[0]["retry_at"] == "2026-11-25T09:39:20+00:00"
+    assert bounded[0]["retry_in_s"] == pytest.approx(S.CLAIM_RELEASED_WAIT_S - (
+        _NOW_28018 - datetime(2026, 11, 22, 9, 38, 20, tzinfo=timezone.utc).timestamp()))
+
+
+def test_the_bound_is_a_min_and_never_lengthens_the_wait(tmp_path, monkeypatch):
+    s, key, g = _deferred_relache_at(tmp_path)
+    g["not_before"] = _NOW_28018 + 3600.0     # a shorter wait, from whatever armed it before
+    _thread(monkeypatch, [(_ago(_NOW_28018, 0.1), "[RELEASED] lane myia-po-2028:claudish -- fin")])
+    s._relache_override_probe(now=_NOW_28018)
+    assert g["not_before"] == _NOW_28018 + 3600.0
+    assert not [e for e in _journal(tmp_path) if e["kind"] == "relache-expiry-bounded"]
+
+
+def test_an_expired_release_keeps_the_conservative_wait(tmp_path, monkeypatch):
+    """A [RELEASED] older than the window does not explain a RELACHEE refusal: the
+    thread no longer shows what the guard saw. Nothing is shortened -- the bound moves
+    a future wait, it is never what makes a grain eligible."""
+    s, key, g = _deferred_relache_at(tmp_path)
+    before = g["not_before"]
+    _thread(monkeypatch, [(_ago(_NOW_28018, 4.0), "[RELEASED] lane myia-po-2028:claudish -- fin")])
+    s._relache_override_probe(now=_NOW_28018)
+    assert g["not_before"] == before
+    assert not [e for e in _journal(tmp_path) if e["kind"] == "relache-expiry-bounded"]
+
+
+def test_a_release_in_a_paused_comment_has_no_window_to_bound(tmp_path, monkeypatch):
+    """#27726: a comment carrying `attend: #N` poses a PAUSE, which has no delay -- the
+    guard's `relachee` returns None on it. The condition is read anywhere in the
+    comment, as the guard reads it, quoted code aside."""
+    stamped = _ago(_NOW_28018, 2.5)
+    bodies = ("[RELEASED] lane myia-po-2028:claudish -- attend: #27726 (question user)",
+              "[RELEASED] lane myia-po-2028:claudish -- fin\nL'arbitrage attend : Q61.",
+              "```\n[RELEASED] lane x:y -- attend: #1 (du code cite)\n```\n"
+              "[RELEASED] lane myia-po-2028:claudish -- fin")
+    for i, body in enumerate(bodies):
+        # a fresh scheduler each time: the probe reads a thread once per interval
+        s, key, g = _deferred_relache_at(tmp_path / str(i))
+        before = g["not_before"]
+        _thread(monkeypatch, [(stamped, body)])
+        s._relache_override_probe(now=_NOW_28018)
+        if "du code cite" in body:
+            # the fence quotes a condition: the release itself is a plain three-day one
+            assert g["not_before"] == (datetime.fromisoformat(stamped.replace("Z", "+00:00"))
+                                       .timestamp() + S.CLAIM_RELEASED_WAIT_S)
+        else:
+            assert g["not_before"] == before, f"body {i} poses a pause"
+
+
+def test_an_undatable_release_keeps_the_conservative_wait(tmp_path, monkeypatch):
+    """Without a parseable date the scheduler is back to the guard's rounded age, and
+    keeps the whole window from the refusal -- never a guess."""
+    for stamp in ("", "not-a-date", "1969-11-29", "2026-11-22T09:38:20"):
+        s, key, g = _deferred_relache_at(tmp_path)
+        before = g["not_before"]
+        _thread(monkeypatch, [(stamp, "[RELEASED] lane myia-po-2028:claudish -- fin")])
+        s._relache_override_probe(now=_NOW_28018)
+        assert g["not_before"] == before, stamp
+
+
+def test_the_bound_follows_the_newest_release_whoever_signed_it(tmp_path, monkeypatch):
+    """The guard sorts the markers on their dates (`tapis_marqueurs.evenements`), and
+    reads the thread's LAST one whoever posted it: the bound follows the newest."""
+    s, key, g = _deferred_relache_at(tmp_path)
+    newer = _ago(_NOW_28018, 0.5)
+    _thread(monkeypatch, [
+        (_ago(_NOW_28018, 2.9), "[RELEASED] lane myia-ai-01:vllm -- kernel-start-failed"),
+        (newer, "[RELEASED] lane myia-po-2028:claudish — stage2 mur")])
+    s._relache_override_probe(now=_NOW_28018)
+    assert g["not_before"] == (datetime.fromisoformat(newer.replace("Z", "+00:00"))
+                               .timestamp() + S.CLAIM_RELEASED_WAIT_S)
+
+
+def test_an_override_still_lifts_at_once_over_a_dated_release(tmp_path, monkeypatch):
+    s, key, g = _deferred_relache_at(tmp_path)
+    _thread(monkeypatch, [(_RELEASED_28018, "[RELEASED] lane myia-po-2028:claudish -- fin"),
+                          (_ago(_NOW_28018, 60.0 / _DAY), _override())])
+    s._relache_override_probe(now=_NOW_28018)
+    assert g["not_before"] == _NOW_28018
+    kinds = [e["kind"] for e in _journal(tmp_path)]
+    assert "relache-override-lifted" in kinds and "relache-expiry-bounded" not in kinds
+
+
+def test_the_timeline_reader_dates_each_comment(tmp_path, monkeypatch):
+    """One paginated read, bounded like the claim release: (created_at, body) per
+    comment, oldest first. GitHub not answering raises -- never an empty thread."""
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"], seen["kw"] = argv, kw
+        return SimpleNamespace(returncode=0, stderr="", stdout="\n".join([
+            json.dumps(["2026-11-22T09:38:20Z", "[RELEASED] lane a:b -- fin"]),
+            json.dumps(["2026-11-24T08:00:00Z", ""]), ""]) + "\n")
+
+    monkeypatch.setattr(S.subprocess, "run", fake_run)
+    assert S.issue_comment_timeline(28018) == [
+        ("2026-11-22T09:38:20Z", "[RELEASED] lane a:b -- fin"), ("2026-11-24T08:00:00Z", "")]
+    assert "--paginate" in seen["argv"]
+    assert any(a.startswith("repos/jsboige/CoursIA/issues/28018/comments?") for a in seen["argv"])
+    assert seen["argv"][-1] == '.[] | [.created_at, (.body // "")] | @json'
+    assert seen["kw"].get("timeout") == S.CLAIM_READ_TIMEOUT_S
+    monkeypatch.setattr(S.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout="", stderr="HTTP 503"))
+    with pytest.raises(RuntimeError):
+        S.issue_comment_timeline(28018)
+
+
+def test_relache_release_epoch_refuses_what_it_cannot_date():
+    """None -- keep the conservative wait -- for every thread but a plain dated release."""
+    released = (_RELEASED_28018, "[RELEASED] lane myia-ai-01:vllm -- kernel-start-failed")
+    assert S.relache_release_epoch([released]) == datetime(
+        2026, 11, 22, 9, 38, 20, tzinfo=timezone.utc).timestamp()
+    assert S.relache_release_epoch([]) is None
+    assert S.relache_release_epoch([(_RELEASED_28018, "aucun marqueur ici")]) is None
+    # an OVERRIDE last is the lift's to decide, never a date to wait for
+    assert S.relache_release_epoch(
+        [released, ("2026-11-24T00:00:00Z", _override())]) is None
+    # a marker quoted mid-sentence is not a marker (line-anchored, like the guard)
+    assert S.relache_release_epoch(
+        [(_RELEASED_28018, "le [RELEASED] de 04:48Z est leve par ce geste")]) is None
+    # a date without an offset would be read as local time: refused, not guessed
+    assert S.relache_release_epoch([("2026-11-22T09:38:20", "[RELEASED] lane a:b -- fin")]) is None
+
+
+# ------------------------------------------- provider window wall: the announced reset (28/11)
+# MiniMax prints the reset of its five-hour window in UTC+8, not UTC — two observations,
+# named above PROVIDER_WALL_WAIT_S in the scheduler. Verbatim verdict of grain
+# CoursIA#29178, walled at 2026-11-28T21:08:10Z on po-2028:claudish: the reset it announces
+# (05:14:09 in UTC+8) is 21:14:09Z, 6 min later, where the hourly floor deferred the grain
+# until 22:08:10Z, 54 min past the announced reset.
+_WALL_2811 = ("deferred-by-provider-rate-limit:wall: reset at 2026-11-29 05:14:09', "
+              "'type': 'rate_limit_error', 'code': None}}\")")
+_NOW_2811 = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
+
+
+def test_the_announced_reset_is_waited_to_and_read_in_utc_plus_eight():
+    w = S.provider_wall_wait(_WALL_2811, _NOW_2811)
+    reset = datetime(2026, 11, 28, 21, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert w == reset - _NOW_2811 + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert 5 * 60 < w < 10 * 60          # about 7 min, not the hour
+    # read as UTC the same text is 8 h ahead — past the window, which is why the offset was
+    # recorded as unknown before (the old code read it as UTC and refused it).
+    as_utc = datetime(2026, 11, 29, 5, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert as_utc - _NOW_2811 > S.PROVIDER_WALL_WINDOW_S + S.PROVIDER_WALL_WINDOW_SLACK_S
+
+
+def test_the_first_measured_sample_reads_the_same_offset():
+    """23/11: a wall met at 00:09Z announced 08:48:53 — 00:48:53Z in UTC+8, about 40 min."""
+    now = datetime(2026, 11, 23, 0, 9, 0, tzinfo=timezone.utc).timestamp()
+    v = ("deferred-by-provider-rate-limit:wall: Usage limit reached for 5 hour. Your limit "
+         "will reset at 2026-11-23 08:48:53', 'type': 'rate_limit_error'")
+    w = S.provider_wall_wait(v, now)
+    reset = datetime(2026, 11, 23, 0, 48, 53, tzinfo=timezone.utc).timestamp()
+    assert w == reset - now + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert 35 * 60 < w < 45 * 60
+
+
+@pytest.mark.parametrize("excerpt", [
+    "x",                                   # no reset text at all
+    "reset at soon",                       # no clock to read
+    "reset at 2026-13-45 99:99:99",         # a date that does not exist
+    "reset at 2026-11-28 10:00:00",        # already past (02:00:00Z)
+    "reset at 2026-11-29 12:00:00",        # 6 h 52 min ahead: past the five-hour window
+])
+def test_a_reset_that_cannot_be_waited_on_keeps_the_hourly_floor(excerpt):
+    w = S.provider_wall_wait("deferred-by-provider-rate-limit:wall: " + excerpt, _NOW_2811)
+    assert w == S.PROVIDER_WALL_WAIT_S == 3600.0
+
+
+def test_the_window_bound_is_inclusive_up_to_its_slack():
+    """The bound is the window the provider names, plus a slack; it is closed."""
+    bound = S.PROVIDER_WALL_WINDOW_S + S.PROVIDER_WALL_WINDOW_SLACK_S
+    assert (S.PROVIDER_WALL_WINDOW_S, S.PROVIDER_WALL_WINDOW_SLACK_S) == (5 * 3600.0, 600.0)
+    for off in (bound - 1, bound, bound + 1):
+        at = _NOW_2811 + off
+        text = datetime.fromtimestamp(at + S.PROVIDER_WALL_RESET_TZ_OFFSET_S,
+                                      tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        w = S.provider_wall_wait("deferred-by-provider-rate-limit:wall: reset at " + text,
+                                 _NOW_2811)
+        if off <= bound:
+            assert w == off + S.PROVIDER_WALL_RESET_MARGIN_S, off
+        else:
+            assert w == S.PROVIDER_WALL_WAIT_S, off
+
+
+def test_the_reset_text_alone_never_arms_a_wall_wait():
+    """A reset in the excerpt is the provider's message; the `wall` PART is what makes it a
+    window wall. A KEY's credit wall (403, never `:wall`) keeps the ordinary backoff."""
+    for v in ("deferred-by-provider-rate-limit: reset at 2026-11-29 05:14:09",
+              "deferred-by-provider-rate-limit: firewall: reset at 2026-11-29 05:14:09",
+              "deferred-by-github-rate-limit:reset=5: reset at 2026-11-29 05:14:09",
+              "deferred-by-endpoint-unreachable: reset at 2026-11-29 05:14:09"):
+        assert S.provider_wall_wait(v, _NOW_2811) is None, v
+
+
+def test_the_wall_wait_never_raises_on_what_it_cannot_read():
+    """The `wall` part with no readable clock behind it: the floor, never an exception.
+    (An empty verdict is no deferral at all: None, like any other verdict.)"""
+    assert S.provider_wall_wait("", _NOW_2811) is None
+    for v in ("deferred-by-provider-rate-limit:wall:",
+              "deferred-by-provider-rate-limit:wall: reset at 9999-99-99 99:99:99",
+              "deferred-by-provider-rate-limit:wall: reset at 0000-00-00 00:00:00",
+              "deferred-by-provider-rate-limit:wall: reset at 2026-02-30 24:00:00"):
+        assert S.provider_wall_wait(v, _NOW_2811) == S.PROVIDER_WALL_WAIT_S, v
+
+
+def test_a_walled_grain_is_reoffered_at_its_announced_reset_not_an_hour_later(tmp_path):
+    """The scheduler's own path: the grain waits for the announced reset (read in UTC+8),
+    so it is re-offered about 53 min before the hourly floor would re-offer it
+    (21:15:09Z against 22:08:20Z)."""
+    clock = {"t": _NOW_2811}
+    spawn = SpawnRecorder(verdict=_WALL_2811, rc=1, done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn)
+    sched.clock = lambda: clock["t"]
+    sched.tick()                                  # launch, met the wall at 21:08:10Z
+    clock["t"] += 10                              # reaped at 21:08:20Z
+    sched.tick()                                  # reap -> deferred
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and g["attempts"] == 1
+    reset = datetime(2026, 11, 28, 21, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert g["not_before"] == reset + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert g["not_before"] < _NOW_2811 + S.PROVIDER_WALL_WAIT_S     # not the hourly slot
+    clock["t"] = g["not_before"] - 1
+    assert sched.tick()["launched"] == 0          # the wall still holds
+    clock["t"] = g["not_before"] + 1
+    assert sched.tick()["launched"] == 1 and g["attempts"] == 2

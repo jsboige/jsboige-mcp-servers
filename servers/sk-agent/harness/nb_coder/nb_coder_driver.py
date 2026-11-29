@@ -449,14 +449,28 @@ def check_claim(repo: Path, n: int, lane: str, notebook: str,
     if p is None:
         return {"ok": None, "rc": None, "timed_out": True,
                 "error": f"claim guard timed out after {CLAIM_GUARD_TIMEOUT_S}s"}
-    return {"ok": p.returncode == 0, **_guard_result(p, notebook)}
+    res = {"ok": p.returncode == 0, **_guard_result(p, notebook)}
+    if res["rc"] == 3 and not from_json:
+        feed_occupation(repo, n, lane, notebook, res)
+    return res
 
 
 # The guard reads GitHub (issue thread, open PRs, their diffs): 44 s for one scoped check
 # on a calm bucket (measured 21/11 02:5xZ), and a reservation makes three calls. Under
 # load one call passed 120 s and the TimeoutExpired escaped as `crashed:` (21/11 02:35Z,
 # MGS-28, #27133) -- a terminal failure for a grain that had done nothing wrong.
-CLAIM_GUARD_TIMEOUT_S = 300
+#
+# 24/11: 300 was AT PARITY with the guard's own budget. The guard bounds its complete
+# open-PR enumeration itself (`CHECK_LANE_CLAIM_GH_TIMEOUT_TOTAL`, 300 s,
+# check_lane_claim.py) and answers a fail-closed UNKNOWN when it cannot be established;
+# it still has to read the thread and fetch PR heads around it. A harness budget equal to
+# that inner budget kills every slow call BEFORE the guard can answer, and the leaf reads
+# as unschedulable. Measured on CoursIA#28017 (192 open PRs): one scoped check took 181 s
+# standalone (23:14->23:17Z); the scheduler's first two attempts were killed at 300 s and
+# cost 2 x 5.6 min of launch + backoff, the third was admitted in under 250 s (launched
+# 23:15:04Z, next stage 23:19:13Z). 600 keeps the guard's own verdict reachable (inner
+# 300 + thread and head legs) and stays ~3x the standalone measurement.
+CLAIM_GUARD_TIMEOUT_S = 600
 CLAIM_TIMEOUT_VERDICT = "deferred-by-claim-timeout"
 
 
@@ -524,20 +538,202 @@ def _guard_result(p, notebook: str) -> dict:
         }
     if p.returncode == 3:
         target = _norm_rel(notebook)
-        implicit = []
-        for pr in doc.get("implicit_occupation") or []:
-            if not isinstance(pr, dict):
-                continue
-            files = [_norm_rel(f) for f in (pr.get("files") or []) if isinstance(f, str)]
-            implicit.append({
-                "number": pr.get("number"), "lane": pr.get("lane"),
-                "files": files[:5], "file_count": len(files),
-                "touches_notebook": (target in files
-                                     or not files
-                                     or len(files) >= _PR_FILES_PREVIEW_CAP),
-            })
-        res["implicit"] = implicit
+        res["implicit"] = [
+            _implicit_entry(pr.get("number"), pr.get("lane"), [
+                _norm_rel(f) for f in (pr.get("files") or []) if isinstance(f, str)], target)
+            for pr in (doc.get("implicit_occupation") or []) if isinstance(pr, dict)]
     return res
+
+
+def _implicit_entry(number, lane, files: list[str], target: str) -> dict:
+    """One occupying PR as implicit_verdict reads it. `files` are repo-relative.
+
+    The file list is READ when it names this notebook, and not trusted when it is empty
+    or as long as GitHub's 100-path preview (which may hide ours)."""
+    return {
+        "number": number, "lane": lane,
+        "files": files[:5], "file_count": len(files),
+        "touches_notebook": (target in files
+                             or not files
+                             or len(files) >= _PR_FILES_PREVIEW_CAP),
+    }
+
+
+# 25/11 -- the occupation BELT on the guard's rc=3 -----------------------------------------------
+# The guard's IMPLICIT leg keeps, for a lane that already holds its claim, only the open
+# PRs of other lanes ANTERIOR to that claim (CoursIA scripts/check_lane_claim.py 6076-6099,
+# #26751: a PR opened later "reste subsumee par le claim"). A third-party PR opened AFTER
+# the lane's marker therefore never reaches `implicit_occupation`, although it may hold
+# the notebook. One cause, two answers: with an anterior PR left the guard answers rc=3
+# and names the wrong PR; with none left it answers rc=0, CLEAR. CoursIA#27130 got the
+# SECOND on 25/11 14:42Z -- with PR #28250 (opened 23/11, after the claim of 20/11)
+# carrying the five targets of lot 2. Called WITHOUT the date filter, the guard's own
+# reader names it.
+#
+# This is NOT a second guard. On rc=3 only -- where implicit_verdict is consulted -- it
+# hands that one decision point the open PRs of other lanes that occupy the issue, with NO
+# date filter, and refuses nothing itself. WHICH PRs occupy is read by the guard's OWN
+# reader (`_find_open_prs_referencing_issue`, through its documented `prs` injection
+# seam): the reference predicate, the enumeration guard (#24788) and the own-lane
+# exclusion are not duplicated here. The files come from `pulls/N/files` -- never from a
+# title or a branch (#28250's branch carries no notebook name).
+#
+# Bounded, and fail-soft. At most OCCUPATION_PR_CAP PRs' files per pass, one deadline for
+# the pass. A PR whose files were not read is not added; a failed leg voids the pass: it
+# adds nothing and records `occupation_check: unavailable` -- no refusal on a broken
+# instrument, no silent green either (the trace names the leg that died).
+#
+# Out of reach, on purpose: the rc=0 CLEAR the guard gives when NO anterior PR is left
+# never passes here -- and that is the answer #27130 got. This belt does not cover the
+# measured incident; that class stays with the preflight bar and the organ's own fix.
+#
+# REMOVAL CONDITION: delete this block once the guard itself reports, in
+# `implicit_occupation`, the PR posterior to the claim (posed to the CoursIA coordinator
+# 25/11). harness/README.md, Requirements, carries the same sentence.
+OCCUPATION_PR_CAP = 20
+OCCUPATION_PAGE_CAP = 5      # 100 open PRs per REST page
+OCCUPATION_CALL_S = 45       # one REST call
+OCCUPATION_BUDGET_S = 120    # the whole pass
+
+
+def occupation_reader(repo: Path):
+    """The guard's module, loaded from the run's checkout (`<repo>/scripts/check_lane_claim.py`).
+
+    The checkout is an INPUT of the run, like the guard call itself: this is the reader the
+    guard answers with, so the two cannot drift apart. Loaded by path, never from the import
+    cache. Raises when the checkout carries no importable guard, or no reader."""
+    import importlib.util
+    import warnings
+    path = repo / "scripts" / "check_lane_claim.py"
+    if not path.is_file():
+        raise ImportError("check_lane_claim.py absent")
+    spec = importlib.util.spec_from_file_location("check_lane_claim", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("check_lane_claim.py has no import spec")
+    scripts = str(path.parent)
+    saved = sys.modules.get("check_lane_claim")
+    sys.path.append(scripts)      # the guard's `from grain_tag import ...` and siblings
+    try:
+        reader = importlib.util.module_from_spec(spec)
+        sys.modules["check_lane_claim"] = reader
+        with warnings.catch_warnings():
+            # The guard's own compile-time warnings are not this run's (a SyntaxWarning
+            # in a docstring must neither reach the run's log nor fail the load).
+            warnings.simplefilter("ignore")
+            try:
+                spec.loader.exec_module(reader)
+            except SystemExit as e:   # a guard without a __main__ guard runs at import
+                raise ImportError(
+                    f"check_lane_claim.py exited at import (code {e.code})") from None
+    finally:
+        if sys.path[-1:] == [scripts]:
+            sys.path.pop()
+        if saved is None:
+            sys.modules.pop("check_lane_claim", None)
+        else:
+            sys.modules["check_lane_claim"] = saved
+    if not callable(getattr(reader, "_find_open_prs_referencing_issue", None)):
+        raise AttributeError("check_lane_claim.py carries no _find_open_prs_referencing_issue")
+    return reader
+
+
+def _occupation_call(argv: list[str], deadline: float):
+    """One REST leg of the belt: the decoded document, or an exception -- rc != 0, a call
+    that outlives its timeout, an unparsable body, an exhausted budget."""
+    left = deadline - time.monotonic()
+    if left < 2:
+        raise TimeoutError(f"occupation belt out of budget ({OCCUPATION_BUDGET_S}s)")
+    rc, out = gh(argv, timeout=max(2, min(OCCUPATION_CALL_S, int(left))))
+    if rc != 0:
+        raise OSError(f"gh {argv[-1]} rc={rc}: {(out or '')[-160:]}")
+    return json.loads(out)
+
+
+def _occupation_open_prs(slug: str, deadline: float) -> tuple[list[dict], bool]:
+    """Every open PR as the guard's reader takes it -- number, title, body, created_at --
+    and whether the listing stopped at OCCUPATION_PAGE_CAP. No head is carried: provenance
+    stays unestablished for the reader, which then keeps the REST paths it is handed."""
+    prs: list[dict] = []
+    for page in range(1, OCCUPATION_PAGE_CAP + 1):
+        items = _occupation_call(
+            ["api", f"repos/{slug}/pulls?state=open&per_page=100&page={page}"], deadline)
+        if not isinstance(items, list):
+            raise ValueError("open PR listing is not a list")
+        for it in items:
+            if isinstance(it, dict) and isinstance(it.get("number"), int):
+                prs.append({"number": it["number"], "title": it.get("title") or "",
+                            "body": it.get("body") or "",
+                            "created_at": it.get("created_at")})
+        if len(items) < 100:
+            return prs, False
+    return prs, True
+
+
+def occupation_belt(repo: Path, n: int, lane: str, notebook: str,
+                    slug: str = _GH_PIN_REPO) -> dict:
+    """Open PRs of other lanes that occupy issue `n`, each with the files READ for it, plus
+    the pass's trace -- or `status: unavailable` with the leg that died.
+
+    Findings carry no PR whose files were not read: over the cap, or no diff at all. The
+    reader is loaded FIRST, so no REST call leaves without a reader to answer it."""
+    deadline = time.monotonic() + OCCUPATION_BUDGET_S
+    trace: dict = {"status": "ok"}
+    try:
+        reader = occupation_reader(repo)
+        prs, trace["listing_truncated"] = _occupation_open_prs(slug, deadline)
+        trace["listed"] = len(prs)
+        citing = reader._find_open_prs_referencing_issue(n, lane, prs=prs)
+        numbers = sorted(c["number"] for c in citing
+                         if isinstance(c, dict) and isinstance(c.get("number"), int))
+        trace["citing"] = len(numbers)
+        by_number = {pr["number"]: pr for pr in prs}
+        for number in numbers[:OCCUPATION_PR_CAP]:
+            files = _occupation_call(
+                ["api", f"repos/{slug}/pulls/{number}/files?per_page=100"], deadline)
+            if not isinstance(files, list):
+                raise ValueError(f"files of #{number} are not a list")
+            by_number[number]["files"] = [{"path": f["filename"]} for f in files
+                                          if isinstance(f, dict) and f.get("filename")]
+        trace["read"] = min(len(numbers), OCCUPATION_PR_CAP)
+        target = _norm_rel(notebook)
+        findings = []
+        for c in reader._find_open_prs_referencing_issue(n, lane, prs=prs):
+            if not isinstance(c, dict) or not isinstance(c.get("number"), int):
+                continue
+            files = [x for x in (c.get("files") or []) if isinstance(x, str)]
+            if not files:
+                continue          # not read (over the cap), or no diff: nothing to say
+            entry = _implicit_entry(c["number"], c.get("lane"),
+                                    [_norm_rel(x) for x in files], target)
+            entry["source"] = "belt"
+            findings.append(entry)
+        trace["unread"] = len(numbers) - len(findings)
+        return {**trace, "findings": findings}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
+            ImportError, SyntaxError, subprocess.SubprocessError, RuntimeError) as e:
+        return {**trace, "status": "unavailable",
+                "error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+
+def feed_occupation(repo: Path, n: int, lane: str, notebook: str, res: dict) -> None:
+    """rc=3 only: complete the guard's implicit list with the belt's findings.
+
+    Entries are ADDED, deduped by number; the guard's own entries are never rewritten, so
+    a verdict can only tighten (defer -> refuse on a read collision) or name more PRs."""
+    try:
+        belt = occupation_belt(repo, n, lane, notebook)
+        added = [f for f in belt.pop("findings", None) or []
+                 if f["number"] not in {i.get("number") for i in res.get("implicit") or []}]
+        res["implicit"] = list(res.get("implicit") or []) + added
+        res["occupation_check"] = {**belt, "added": [f["number"] for f in added]}
+        note = (f"error: {belt['error']}" if belt["status"] != "ok"
+                else f"added={[f['number'] for f in added]}")
+    except Exception as e:  # noqa: BLE001 -- the belt never decides: its own crash adds nothing
+        res["occupation_check"] = {"status": "unavailable", "added": [],
+                                   "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        note = f"error: {res['occupation_check']['error']}"
+    print(f"[claim] occupation_check: {res['occupation_check']['status']} ({note})",
+          file=sys.stderr)
 
 
 def implicit_verdict(cc: dict) -> str:
@@ -615,7 +811,10 @@ def post_claim(repo: Path, n: int, lane: str, intention: str,
     if p is None:
         return {"rc": None, "timed_out": True,
                 "out": f"claim guard timed out after {CLAIM_GUARD_TIMEOUT_S}s"}
-    return _guard_result(p, notebook)
+    res = _guard_result(p, notebook)
+    if res["rc"] == 3 and not from_json:
+        feed_occupation(repo, n, lane, notebook, res)
+    return res
 
 
 def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
@@ -919,13 +1118,19 @@ def last_foreign_marker(issue_n: int, lane: str, slug: str = _GH_PIN_REPO) -> st
     return None
 
 
+def midrun_armed(rec: dict) -> bool:
+    """True when the claim was DEFERRED (--claim-late): the only state in which a mid-run
+    probe has anything to guard."""
+    cr = (rec.get("stages") or {}).get("claim_reservation") or {}
+    return cr.get("deferred") == "late"
+
+
 def midrun_claim_abort(args, rec: dict, stage: str) -> bool:
     """True when the run must stop now: the claim was deferred (--claim-late), another
     lane's marker is the issue's last word, and the scoped guard sees a COLLISION on this
     notebook (held by another lane, or an occupying PR that may touch it). A guard that
     times out, is broken, or answers a disjoint occupation never stops the run."""
-    cr = (rec.get("stages") or {}).get("claim_reservation") or {}
-    if cr.get("deferred") != "late":
+    if not midrun_armed(rec):
         return False
     holder = last_foreign_marker(args.issue, args.lane)
     probe: dict = {"stage": stage, "at": utcnow(), "holder": holder}
@@ -953,14 +1158,14 @@ def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
     in the repo — only the scratch checkout is discarded); dirty is REFUSED,
     because rebuilding would discard uncommitted work."""
     subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
-                   capture_output=True, text=True, timeout=300)
+                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     origin_main = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
-                                 capture_output=True, text=True).stdout.strip()
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     if dest.exists() and (dest / ".git").exists() and not fresh:
         head_full = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
-                                   capture_output=True, text=True).stdout.strip()
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
         dirty = subprocess.run(["git", "-C", str(dest), "status", "--porcelain"],
-                               capture_output=True, text=True).stdout.strip()
+                               capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
         if head_full == origin_main and not dirty:
             return {"path": str(dest), "reused": True, "head": head_full[:9], "ok": True}
         if dirty:
@@ -972,11 +1177,11 @@ def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
         # clean but not at origin/main: previous run's branch or stale base -> rebuild
     if dest.exists():
         subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(dest)],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     p = subprocess.run(["git", "-C", str(repo), "worktree", "add", str(dest), "--detach", "origin/main"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     head = subprocess.run(["git", "-C", str(dest), "rev-parse", "--short", "HEAD"],
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     return {"path": str(dest), "reused": False, "head": head,
             "ok": p.returncode == 0, "err": (p.stderr or "").strip()[:500]}
 
@@ -993,7 +1198,7 @@ def restore_worktree(repo: Path, dest: Path, head: str | None) -> dict:
     if not head:
         return {"ok": False, "err": "no worktree head in the trace"}
     subprocess.run(["git", "-C", str(repo), "worktree", "prune"],
-                   capture_output=True, text=True, timeout=120)
+                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     p = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(dest), head],
                        capture_output=True, text=True, encoding="utf-8", errors="replace",
                        timeout=600)
@@ -1006,7 +1211,7 @@ def engine_tokens() -> dict:
     """Engine-side prompt/generation counters, for a per-pass token delta (CR CoursIA#26534)."""
     try:
         p = subprocess.run(["curl", "-s", "--max-time", "5", ENGINE_METRICS],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         vals = {}
         for ln in (p.stdout or "").splitlines():
             for key in ("prompt_tokens_total", "generation_tokens_total"):
@@ -1598,8 +1803,419 @@ def verify_structure(src_path: Path, built_path: Path, plan: dict) -> dict:
 
 
 # ---------------------------------------------------------------- creation mode (--source-nb)
+LOCAL_MODULE_DEF_CAP = 24   # signatures listed per local module
+LOCAL_MODULE_FILE_CAP = 12  # files listed per imported package
+LOCAL_MODULE_TOTAL_CAP = 24  # entries across every import, prompt stays bounded
+                             # (o14: 7 named leaves + up to 4 promoted siblings must
+                             # fit before the alphabetical signature fill)
+LOCAL_MODULE_RENDER_DEF_CAP = 6   # signatures RENDERED per module in the prompt block
+                                   # (o8 ICT: 24x13 rendered signatures = ~61k-token stage-2
+                                   #  prompts, unparseable stub answers)
+LOCAL_MODULE_BLOCK_CHAR_CAP = 6000  # signature-listing part of the block
+LOCAL_MODULE_SOURCE_FILE_CAP = 30000   # chars of ONE imported leaf's full source
+LOCAL_MODULE_SOURCE_TOTAL_CAP = 140000  # chars across every inlined source
+LOCAL_MODULE_SIBLING_SOURCE_CAP = 4    # extra leaves promoted to SOURCE (pass 1b):
+                                       # the named leaves' own relative imports (o14)
+# (o9 ICT, 23/11: with signatures only, the build call — a tool-less single shot —
+#  answered « le contenu de basin_family.py … n'est pas disponibles dans le message,
+#  et la lecture demandée précédemment a échoué » and died stage2-short-segment:0 on
+#  every ICT grain. The leaf the notebook imports gets its SOURCE inline; the rest of
+#  the package stays signature-only. Measured leaves: 9.8-22.8 KB each, 1-2 per grain.
+#  o10 ICT, 23/11 soir: 70k was too tight for a real dependency set — ICT-15j names
+#  SEVEN leaves (98 583 chars measured) and the 5th in render order (bistable.py,
+#  cumulative 72 568) fell off the budget; the model's refusal named exactly that
+#  file. 140k fits every measured set while still bounding the 2.5 MB package.)
+
+
+def _top_level_defs(p: Path) -> list[str]:
+    try:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+    # the signature may span lines (detect_regime does) — `[^)]*` crosses newlines
+    return [f"{fn}({' '.join(a.split())})"[:160]
+            for fn, a in re.findall(r"^def\s+(\w+)\s*\(([^)]*)\)", txt, re.M)
+            ][:LOCAL_MODULE_DEF_CAP]
+
+
+def _ancestor_roots(folder: Path) -> list[Path]:
+    """The notebook's folder and its first two ancestors -- never past the worktree root.
+
+    The root is the first `.git` walking up (a FILE in a linked worktree, a dir in a main
+    checkout): the anchor `_worktree_rel` already reads. The runs' worktrees lie side by
+    side (`.tmp/nbst/o14/worktrees/<grain>/…`), so a notebook sitting AT its worktree root
+    walked two levels up, into its neighbours' material (#1885 review). With no `.git`
+    above -- a bare folder, a relative path in a test -- no boundary is known and the walk
+    stays what it was."""
+    stop = next((d for d in (folder, *folder.parents) if (d / ".git").exists()), None)
+    # a root is kept when it IS the worktree root or lies inside it -- dropped when the
+    # root is one of ITS parents (it sits above the boundary)
+    return [r for r in (folder, *list(folder.parents)[:2])
+            if stop is None or r == stop or stop in r.parents]
+
+
+def _resolve_import(folder: Path, dotted: str) -> list[Path]:
+    """Files one import names: `<module>.py`, or every `<pkg>/*.py` for a package.
+
+    Searched in the notebook's folder, then its first two ancestors inside its worktree
+    (`_ancestor_roots`). Series
+    folders keep their package one level ABOVE the notebook folder (measured
+    23/11, CoursIA#27740/#27737: `ICT-Series/ict/` imported from
+    `ICT-Series/ICT-15-IntegratedComplexity/ICT-15j-…`); the beside-the-notebook
+    rule alone found nothing, the coder refused to invent the module — correctly —
+    and stage 2 died `short-segment` on both grains. The notebook's own
+    `sys.path.insert(0, Path('.').resolve())` is what makes those ancestors
+    importable at execution time; this walk mirrors it, bounded to two levels.
+    """
+    parts = [p for p in dotted.split(".") if p]
+    if not parts:
+        return []
+    for root in _ancestor_roots(folder):
+        base = root.joinpath(*parts)
+        if base.with_suffix(".py").is_file():
+            return [base.with_suffix(".py")]
+        if (base / "__init__.py").is_file():
+            return [base / "__init__.py"] + sorted(base.glob("*.py"))[:LOCAL_MODULE_FILE_CAP]
+    return []
+
+
+def _logical_lines(src: str) -> list[str]:
+    """A cell's source as LOGICAL lines: a parenthesised continuation is ONE item.
+
+    Built from the tokens, so a bracket inside a string or a comment opens nothing and
+    a line of a docstring is never a statement. Two tokens of one row keep the SOURCE
+    text between them (`import os.path` keeps its dots); a continuation joins with one
+    space, and a comment leaves with its token. A cell the lexer refuses (an unterminated
+    quote in a `%%bash` cell, an indentation it cannot read) falls back to its physical
+    lines -- the scan as it was before #1885's review."""
+    src = src.replace("\r\n", "\n").replace("\r", "\n")
+    lines = src.splitlines()
+
+    def gap(before, after) -> str:
+        return lines[before[0] - 1][before[1]:after[1]] if before[0] == after[0] else " "
+
+    out: list[str] = []
+    buf: list[str] = []
+    prev = None
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                if buf:
+                    out.append("".join(buf))
+                buf, prev = [], None
+            elif tok.type in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT,
+                              tokenize.DEDENT):
+                continue
+            else:
+                if prev is not None:
+                    buf.append(gap(prev, tok.start))
+                buf.append(tok.string)
+                prev = tok.end
+    except Exception:
+        return src.splitlines()
+    if buf:
+        out.append("".join(buf))
+    return out
+
+
+def _import_statements(nb) -> list[tuple[str, list[str]]]:
+    """(dotted_module, [imported_names]) per import statement, in cell order.
+
+    `from ict import basin_family as bf` -> ("ict", ["basin_family"]) — the LEAF,
+    which `_resolve_import` alone never sees. `import ict.meta_proxy` ->
+    ("ict.meta_proxy", []). Names strip their `as` alias and the parenthesised
+    form, on one line or across several (`_logical_lines`).
+    """
+    out: list[tuple[str, list[str]]] = []
+    for cell in nb.get("cells") or []:
+        if cell.get("cell_type") != "code":
+            continue
+        for line in _logical_lines(_text(cell.get("source"))):
+            m = re.match(r"\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+?)\s*$", line)
+            if m:
+                names = [n.strip().split(" as ")[0].strip()
+                         for n in m.group(2).strip("()").split(",")]
+                out.append((m.group(1), [n for n in names if n]))
+                continue
+            m = re.match(r"\s*import\s+([A-Za-z_][\w.]*)", line)
+            if m:
+                out.append((m.group(1), []))
+    return out
+
+
+def _module_entry(folder: Path, p: Path, name: str, source: bool) -> dict:
+    """One material entry. `source=True` inlines the file's text (capped); the
+    build call has no tools, « lire le fichier » n'y résout rien (mesuré o9)."""
+    e = {"name": name,
+         "file": p.name if p.parent == folder else _worktree_rel(p),
+         "defs": _top_level_defs(p)}
+    if source:
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            txt = ""
+        if len(txt) > LOCAL_MODULE_SOURCE_FILE_CAP:
+            txt = txt[:LOCAL_MODULE_SOURCE_FILE_CAP] + \
+                f"\n# … source tronquée ({len(txt)} caractères au total)\n"
+        e["source"] = txt
+    return e
+
+
+def _sibling_imports(txt: str) -> set[str]:
+    """Module names a leaf imports from its OWN package.
+
+    Relative (`from .time_arrow import transition_matrix`, `from . import x`) and
+    absolute intra-package (`from ict.time_arrow import y`) styles both reduce to
+    the last segment; names that do not resolve beside the leaf drop out at the
+    `.is_file()` check. Measured 23/11 (o14, CoursIA#27740):
+    `ict/spectral.py:50` is `from .time_arrow import transition_matrix` — and
+    time_arrow.py reached no prompt at all (pass-2 lists the package's first 12
+    files alphabetically; `t` sorts past them), so the model refused to invent
+    the normalisation. A founded refusal, and a material gap.
+    """
+    out: set[str] = set()
+    for m in re.finditer(r"^\s*from\s+\.(\w+)\s+import\b", txt, re.M):
+        out.add(m.group(1))
+    for m in re.finditer(r"^\s*from\s+\.\s+import\s+([\w, ()]+)", txt, re.M):
+        out.update(n.strip().split(" as ")[0].strip()
+                   for n in m.group(1).strip("()").split(","))
+    for m in re.finditer(r"^\s*(?:from|import)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)", txt, re.M):
+        out.add(m.group(1).split(".")[-1])
+    return {n for n in out if n and re.fullmatch(r"\w+", n)}
+
+
+def local_modules(src_nb) -> list[dict]:
+    """Python modules a source notebook imports that live in its worktree.
+
+    23/11 (CoursIA#28208): six creation turns died on the same pair of findings —
+    « RegimeRps est une heuristique nouvelle, pas un port de detect_regime ». The module
+    (GameTheory/limit_sets.py) sits in the worktree beside the source notebook, but no
+    prompt ever showed it: the coder received the twin's CELLS only (plus prose, comments
+    and outputs), then invented a replacement that the verifier rejected every round. A
+    port's material is the notebook PLUS the local modules it imports.
+
+    23/11, same day (#27740/#27737): the module is not always BESIDE the notebook —
+    `ICT-Series/ict/` is a package one level above the notebook folder, so the
+    beside-only rule found nothing and the model again refused to invent
+    (`NerveB1Result`, `nerve_b1_substrats`, …) — both grains died
+    `stage2-short-segment:0`. Imports now resolve against the notebook folder AND
+    its first two ancestors, packages expand to their files, and a package named
+    twice (`import ict`, `from ict.x import y`) is listed once.
+
+    23/11 soir (fournée o9, mêmes grains, correctif borné en vol) : signatures seules =
+    refus fondé — l'appel de build est un single-shot SANS outils, la réponse mesurée
+    fut « le contenu de basin_family.py … ne sont pas disponibles dans le message, et
+    la lecture demandée précédemment a échoué » (5 grains ICT morts
+    `stage2-short-segment:0`, prompts sains à 13-19k tokens — la taille n'était plus
+    en cause). Ce que le carnet NOMME (`from ict import basin_family`,
+    `import ict.meta_proxy`, module beside) résout maintenant vers sa FEUILLE et
+    porte sa SOURCE COMPLÈTE (bornée) ; un paquet nu (`import ict`) reste en
+    signatures — la feuille importée porte ce qui manque.
+
+    Only paths that resolve to a real `.py` are returned (numpy and friends drop
+    out here).
+    """
+    if not src_nb:
+        return []
+    try:
+        nb = json.loads(Path(src_nb).read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    folder = Path(src_nb).parent
+    stmts = _import_statements(nb)
+    out: list[dict] = []
+    seen: set = set()
+
+    def _emit(p: Path, name: str, source: bool) -> bool:
+        key = p.as_posix()
+        if key in seen or len(out) >= LOCAL_MODULE_TOTAL_CAP:
+            return False
+        seen.add(key)
+        out.append(_module_entry(folder, p, name, source))
+        return True
+
+    src_paths: list[Path] = []
+
+    # pass 1 — the leaves the notebook NAMES: from-import names that are files,
+    # and every import resolving to a SINGLE file (dotted leaf, beside module)
+    for dotted, names in stmts:
+        for leaf in names:
+            parts = [p for p in dotted.split(".") if p] + [leaf]
+            for root in _ancestor_roots(folder):
+                cand = root.joinpath(*parts).with_suffix(".py")
+                if cand.is_file():
+                    if _emit(cand, f"{dotted}.{leaf}", True):
+                        src_paths.append(cand)
+                    break
+    for dotted, _ in stmts:
+        files = _resolve_import(folder, dotted)
+        if len(files) == 1:
+            if _emit(files[0], dotted, True):
+                src_paths.append(files[0])
+
+    # pass 1b — the named leaves' OWN imports, one relative level (bounded): the
+    # material a leaf needs is not only the leaf. o14 (23/11, CoursIA#27740):
+    # spectral.py carries `from .time_arrow import transition_matrix`, time_arrow
+    # never reached the prompt, and the model's refusal named exactly that gap
+    # (« sa seule signature ne permet pas d'établir les conventions exactes »).
+    promoted = 0
+    for leaf in src_paths:
+        if promoted >= LOCAL_MODULE_SIBLING_SOURCE_CAP:
+            break
+        try:
+            txt = leaf.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for name in sorted(_sibling_imports(txt)):
+            if promoted >= LOCAL_MODULE_SIBLING_SOURCE_CAP:
+                break
+            cand = leaf.parent / f"{name}.py"
+            if cand.is_file() and _emit(cand, f"{leaf.parent.name}.{name}", True):
+                promoted += 1
+
+    # pass 2 — bare packages: signature listing only (capped), never crowding
+    # out the leaves above
+    for dotted, _ in stmts:
+        for p in _resolve_import(folder, dotted):
+            _emit(p, dotted, False)
+    return out
+
+
+def _worktree_rel(p: Path) -> str:
+    """`p` relative to its worktree root — NEVER the absolute machine path.
+
+    Measured 23/11 (o8, ICT grains): the ancestor-resolved files fell back to
+    `p.as_posix()`, i.e. `D:/dev/claudish/.tmp/nbst/o8/worktrees/…` leaked into
+    the prompt while its own header said « chemin relatif à la racine du
+    worktree ». The model was told one thing and shown another. Two anchors,
+    in order: the process cwd when `p` sits under it (a driver launched from
+    the worktree root — and every test that chdir's into its tmp repo), then
+    the first `.git` walking up (a FILE in a linked worktree, a dir in a main
+    checkout). Bare filename as the last resort.
+    """
+    try:
+        return p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        pass
+    for d in (p.parent, *p.parent.parents):
+        if (d / ".git").exists():
+            try:
+                return p.relative_to(d).as_posix()
+            except ValueError:
+                break
+    return p.name
+
+
+def local_module_block(modules: list | None) -> str:
+    """Prompt block for the source notebook's local modules. '' when none.
+
+    Two sections. SOURCES COMPLÈTES: every module the notebook NAMES (`from ict
+    import basin_family`, `import ict.meta_proxy`, module beside the notebook)
+    renders its full text, bounded per file and in total — the build call is a
+    tool-less single shot, and signatures alone drew a founded refusal on every
+    ICT grain of fournée o9 (23/11 : « le contenu de basin_family.py … pas
+    disponibles dans le message, et la lecture demandée précédemment a échoué »,
+    `stage2-short-segment:0`). SIGNATURES: the rest of a bare package stays
+    listed — six signatures per file, the whole listing under
+    LOCAL_MODULE_BLOCK_CHAR_CAP (the o8 lesson: 24x13 rendered signatures pushed
+    stage-2 prompts to ~61k tokens and answers degraded to unparseable stubs)."""
+    if not modules:
+        return ""
+    src_parts, list_lines, overflow = _local_module_render(modules)
+    head = ("\n\nMODULES PYTHON LOCAUX DU DOSSIER SOURCE — ce carnet les importe "
+            "(chemins relatifs à la racine du worktree).\n")
+    parts = []
+    if src_parts:
+        parts.append("SOURCES COMPLÈTES des modules importés (le port se fait À PARTIR "
+                     "D'ELLES — tu n'as pas d'outil de lecture) :\n\n" + "\n\n".join(src_parts))
+    if list_lines:
+        parts.append("Autres fichiers du paquet (signatures seulement) :\n" + "\n".join(list_lines))
+    if overflow:
+        parts.append(f"(+{overflow} autres modules non montrés — mêmes règles : ne rien "
+                     f"inventer, porteur = le carnet source)")
+    return (head + "\n\n".join(parts) +
+            "\nPORTE les fonctions utilisées — mêmes seuils, mêmes constantes, mêmes "
+            "libellés de verdict. N'invente JAMAIS une heuristique à la place d'une "
+            "fonction d'un module ci-dessus : le vérificateur compare au module source "
+            "et rejette toute réimplémentation non équivalente (mesuré CoursIA#28208 : "
+            "six tours perdus à ce motif).\n")
+
+
+def _local_module_render(modules: list) -> tuple[list[str], list[str], int]:
+    """The two renderings a local-module list splits into, shared by every prompt that
+    carries them: full sources (bounded per file and in total), signature lines for the
+    rest, and the overflow count (23/11: the builder's and the verifier's block must show
+    the SAME definitions — a verifier reading less than the builder cannot judge it)."""
+    src_parts: list[str] = []
+    src_total = 0
+    list_lines: list[str] = []
+    list_total = 0
+    overflow = 0
+    for m in modules:
+        txt = m.get("source")
+        if txt is not None:
+            txt = txt[:LOCAL_MODULE_SOURCE_FILE_CAP]   # defensive: _module_entry
+            if src_total + len(txt) <= LOCAL_MODULE_SOURCE_TOTAL_CAP or not src_parts:
+                src_parts.append(f"### `{m['file']}` — module `{m['name']}`, SOURCE COMPLÈTE\n"
+                                 f"```python\n{txt}\n```")
+                src_total += len(txt)
+                continue
+            overflow += 1   # budget spent: falls through to its signature line
+        defs = m["defs"][:LOCAL_MODULE_RENDER_DEF_CAP]
+        more = len(m["defs"]) - len(defs)
+        s = ", ".join(defs) if defs else "(aucune fonction de premier niveau)"
+        if more > 0:
+            s += f" … +{more} autres dans le fichier"
+        line = f"- `{m['file']}` — {s}"
+        if list_total + len(line) > LOCAL_MODULE_BLOCK_CHAR_CAP:
+            overflow += len(modules)
+            break
+        list_lines.append(line)
+        list_total += len(line)
+    return src_parts, list_lines, overflow
+
+
+def local_module_verifier_block(modules: list | None) -> str:
+    """The SAME module sources, framed for the verifier. '' when none.
+
+    23/11 soir (CoursIA#27742, fournée o18): the revision prompt had just been given the
+    modules, the builder produced a faithful reimplementation and argued it — and the
+    verifier rejected with « le degré du graphe des transitions observées ne peut pas
+    être vérifié, à partir de la SOURCE fournie, comme équivalent à la sensibilité
+    calculée par sensitivity_distribution ». Its own words named the gap: the verifier
+    read less than the builder. `local_sensitivity` counts exactly those neighbours
+    (`observed_adjacency`, f(y) ≠ f(x)) — the source says so, and the verifier never
+    saw the source. Material AND rule travel together, on both sides of the parity."""
+    if not modules:
+        return ""
+    src_parts, list_lines, overflow = _local_module_render(modules)
+    head = ("\n\nMODULES PYTHON LOCAUX QUE LA SOURCE IMPORTE — leurs définitions ne figurent "
+            "dans aucune cellule du jumeau ; la recette qu'ils portent est ici.\n")
+    parts = []
+    if src_parts:
+        parts.append("SOURCES COMPLÈTES des modules importés — DÉFINITIONS DE RÉFÉRENCE, la "
+                     "partie de la SOURCE qui ne vit pas dans ses cellules :\n\n"
+                     + "\n\n".join(src_parts))
+    if list_lines:
+        parts.append("Autres fichiers du paquet (signatures seulement) :\n" + "\n".join(list_lines))
+    if overflow:
+        parts.append(f"(+{overflow} autres modules non montrés — signatures et seuls)")
+    return (head + "\n\n".join(parts) +
+            "\nJuge la RECETTE À L'IDENTIQUE **sur ces définitions**. Un LIVRABLE qui réécrit "
+            "en C# la MÊME définition (mêmes entrées, mêmes paramètres, même quantité mesurée, "
+            "mêmes sorties) est une RÉIMPLÉMENTATION FIDÈLE — le geste attendu quand la "
+            "bibliothèque n'a pas d'équivalent .NET — et n'est PAS une substitution, même "
+            "s'il ne subsiste aucun appel de bibliothèque dans le carnet. SUBSTITUTION, c'est "
+            "une AUTRE méthode qui mesure autre chose : là, rejette en nommant, ligne à ligne, "
+            "ce que la définition ci-dessus calcule et ce que le LIVRABLE calcule à sa place. "
+            "N'écris jamais « ne peut pas être vérifié à partir de la SOURCE fournie » : la "
+            "définition est ci-dessus, compare-les (mesuré CoursIA#27742 : huit tours de "
+            "révision perdus à cette phrase, le port étant fidèle).\n")
+
+
 def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel: dict,
-                    ctx: str, view: str, conventions: str = "", cs_view: str = "") -> str:
+                    ctx: str, view: str, conventions: str = "", cs_view: str = "",
+                    modules: list | None = None) -> str:
     """Stage 1 in creation mode: the target notebook does NOT exist on origin/main — the
     model plans the COMPLETE twin from the Python source + the issue's cell table.
     Measured 17/11 (#27099 dry pass): asking for FULL cell sources here returned a
@@ -1617,6 +2233,7 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
         f"Noyau canonique d'exécution : {kernel['kernel_name']}\n\n"
         f"## Contexte de série\n{ctx}\n\n"
         f"## Jumeau Python (structure à porter)\n{view}\n\n"
+        + local_module_block(modules)
         + (f"## Jumeau C# du même carnet (portage antérieur — RÉFÉRENCE de traduction)\n"
            f"{cs_view}\n\n"
            "Ce port C# du même carnet éclaire ton portage : structure retenue, découpage des "
@@ -1686,7 +2303,15 @@ CREATION_LINK_COUNT_RULES = (
     "24 » devient « 10 cases sur 24 ». Ce sont les SEULES retouches permises de la prose "
     "du jumeau.\n"
     "- COMMENTAIRES : une cellule de code longue (8 lignes ou plus) porte des commentaires "
-    "de lecture ; reporte ceux du jumeau quand ils sont fournis.\n")
+    "de lecture ; reporte ceux du jumeau quand ils sont fournis.\n"
+    # c0182 (ai-01:CoursIA, 28/11): CoursIA#29124 came back on its « Ce que Rust apporte »
+    # table, two columns of milliseconds; the gate rust-absolute-time checks the same.
+    "- VITESSE (carnet Rust) : ce que Rust apporte se dit en RAPPORT mesuré (« x14 », ou "
+    "« rien de net à gagner » quand les plages se recouvrent), avec la méthode en une phrase "
+    "(ce qui est chronométré, combien de répétitions, quelle statistique). Aucune durée "
+    "absolue (ns, µs, ms, s) dans le markdown du carnet, ni en prose ni en tableau : elle "
+    "dépend de la machine et du jour. Les sorties des cellules de code impriment leurs "
+    "mesures comme elles veulent.\n")
 
 # 22/11 salvage: two reject classes the verifier kept finding round after round.
 # (1) CoursIA#28102 — every exercise stub was paired with an « expected results » block
@@ -1700,17 +2325,100 @@ PORT_CONTENT_RULES = (
     "désactivée par un commutateur, ni rangée dans un bloc de « résultats attendus » qui la "
     "calcule. Le stub rend une valeur neutre ; un contrôle éventuel compare à des valeurs "
     "de référence FIGÉES (littéraux), jamais à un calcul qui implémente la réponse.\n"
+    "- CALCULS ≠ EXERCICES : toutes les mesures, comparaisons et verdicts que le jumeau "
+    "Python affiche doivent être CALCULÉS ET EXÉCUTÉS par les cellules ORDINAIRES de ton "
+    "carnet, avec leurs sorties réelles. Une cellule d'exercice est un AJOUT pédagogique "
+    "(stub // TODO étudiant) : jamais le remplacement d'un calcul de la source. Un carnet "
+    "dont les cellules principales rendent des zéros neutres, des TODO, ou renvoient à "
+    "l'exercice pour obtenir le résultat est rejeté (mesuré 23/11, fournée o13 : 2 carnets "
+    "rejetés sur 4 tours à ce seul motif). De même, TOUS les régimes et étapes que la "
+    "source calcule doivent être calculés — jamais « R0/R1 restent à compléter ».\n"
+    "- EXERCICES DE LA SOURCE, RIEN DE PLUS : les cellules d'exercice de ton carnet "
+    "reproduisent les exercices que le jumeau Python pose LUI-MÊME, et seulement ceux-là. "
+    "Une cellule de DÉFINITION de la source — une fonction qu'elle donne toute faite, "
+    "`centre_m`, `predire_recolle`, `session_bookmaker` — se reproduit à l'identique comme "
+    "cellule ORDINAIRE, jamais convertie en stub. Ne dédouble jamais une fonction de la "
+    "source en un stub `<nom>` plus une cellule `<nom>_calcule` qui en donne la réponse : "
+    "le stub n'est alors pas sans solution et le calcul est un doublon (mesuré 23/11, "
+    "fournée o14, CoursIA#27741 : 2 findings majeurs « solution révélée », les stubs "
+    "`centre_m`/`predire_recolle` doublés par `centre_calcule`/`predire_calcule`). Si la "
+    "source ne pose pas d'exercice sur un point, tu n'en inventes pas. Le tableau "
+    "« Cellules à porter » de l'issue est INDICATIF (archetype = « classification "
+    "voltron heuristique », équivalents .NET « indicatifs à affiner par le producteur ») : "
+    "une cellule que le jumeau EXÉCUTE et dont il affiche les sorties reste une cellule "
+    "ordinaire même si la colonne dit « exercice » — la stubber casse la clause de "
+    "parité numérique. Le quota d'exercices se satisfait sur les cellules d'exercice "
+    "RÉELLES du jumeau (« Exercice N » en markdown, `# TODO etudiant`).\n"
+    "- AUCUNE CELLULE OMISE : rendre un segment partiel (des cellules absentes de ta "
+    "réponse) tue la génération ENTIÈRE — le harnais s'arrête sur le premier segment "
+    "incomplet (mesuré 23/11, fournée o14 : « cellules 12 et 14 non fournies » = "
+    "stage2-short-segment:8, zéro tour de vérification). Une dépendance absente des "
+    "cellules précédentes ne justifie ni une cellule vide, ni une cellule retirée : le "
+    "jumeau Python porte le code de référence, écris-le toi-même dans la cellule. "
+    "Chaque cellule du segment demandé est livrée, entière.\n"
+    "- RECETTE À L'IDENTIQUE : si la source obtient une mesure par un appel de "
+    "bibliothèque (`SP.spectral_summary`, `SE.sensitivity_distribution`, "
+    "`SM.make_strategies`…), appelle l'équivalent C# de CETTE bibliothèque. Ne lui "
+    "substitue jamais un proxy, une approximation ou une implémentation maison qui mesure "
+    "AUTRE CHOSE (mesuré 23/11, fournée o13 : proxys de graphe à la place du spectre, "
+    "simulation manuelle à la place de l'évolution de population). Réimplémenter est "
+    "légitime quand l'équivalent C# n'existe pas, à condition de reproduire l'ALGORITHME "
+    "de la source à l'identique — mêmes définitions, mêmes paramètres, même quantité "
+    "mesurée.\n"
+    "- BIBLIOTHÈQUE PYTHON SANS ÉQUIVALENT C# (gudhi, networkx, scipy.stats…) : ce "
+    "n'est ni un motif de refus, ni une raison de cellule vide. Réimplémente "
+    "l'ALGORITHME de la bibliothèque sur les structures C# standard (union-find, tri, "
+    "BFS, tableau), borné à la taille que le carnet utilise réellement (un nuage de "
+    "30 points → filtration de Rips complète, triviale à cette taille), vérifie-le sur "
+    "un cas jouet à réponse connue et atteste-le en prose. Un refus de génération "
+    "invoquant une simulation, un proxy ou une bibliothèque « impossibles à porter » "
+    "est un ÉCHEC du carnet : le port est toujours faisable en découpant le calcul en "
+    "étapes DANS la cellule et en bornant les tailles (grilles, pas de temps, "
+    "itérations, tous déjà fixés par le jumeau). Mesuré 23/11, fournée o15, "
+    "CoursIA#27740 : « Je ne peux pas fournir un port complet et fidèle des "
+    "simulations et des proxys dans cette tranche » → stage2-short-segment:0, deux "
+    "tours perdus alors que la source était dans le prompt.\n"
+    "  · La frontière du droit de réécrire est celle du CALCUL, pas de la main qui "
+    "l'écrit : réécrire en C# la MÊME définition que la fonction source (mêmes "
+    "entrées, mêmes paramètres, même quantité, mêmes sorties) est une "
+    "RÉIMPLÉMENTATION — le geste ATTENDU quand la bibliothèque manque — jamais une "
+    "substitution. Substituer, c'est mettre à sa place une AUTRE méthode qui mesure "
+    "autre chose (un TPM/laplacien à la place de `spectral_summary`, un proxy de "
+    "graphe à la place de la persistance de Rips) : celle-là est interdite. Refuser "
+    "d'écrire le calcul parce qu'on craint de « substituer un calcul non "
+    "équivalent » est donc un ÉCHEC : écris la réimplémentation fidèle, compare au "
+    "jumeau, et si un écart subsiste, nomme-le et déclare la tolérance (règle "
+    "RECETTE À L'IDENTIQUE). Mesuré 23/11, fournée o16, CoursIA#27740 : refus à la "
+    "première cellule, « sans risquer de substituer un calcul non équivalent ».\n"
     "- ALÉA NUMPY : si le jumeau tire ses DONNÉES d'un générateur numpy (`default_rng`, "
-    "PCG64, SeedSequence, `normal`), ne réimplémente pas ce générateur : il ne tirera pas "
-    "les mêmes nombres. Reprends les données d'ENTRÉE tirées par le jumeau sous forme de "
-    "tableau littéral, dis-le en prose (« données tirées par le jumeau, reprises telles "
-    "quelles »), puis CALCULE tous les résultats à partir d'elles. Ne recopie jamais une "
-    "SORTIE du jumeau à la place d'un calcul.\n")
+    "PCG64, SeedSequence, `normal`), deux cas :\n"
+    "  · tirage PETIT et VISIBLE dans les sorties du jumeau → reprends les données "
+    "d'ENTRÉE tirées par le jumeau sous forme de tableau littéral COMPLET — jamais "
+    "tronqué, jamais laissé vide (26/11, o41 : un carnet a rejeté « les flux uniformes "
+    "NumPy cités ne sont pas renseignés »). Dis-le en prose (« données tirées par le "
+    "jumeau, reprises telles quelles »), puis CALCULE tous les résultats à partir d'elles "
+    "ET COMPARE ces résultats recalculés à ceux que le jumeau affiche, sous une "
+    "tolérance déclarée. Ne recopie jamais une SORTIE du jumeau à la place d'un calcul, "
+    "et ne garde jamais la comparaison derrière un test que le tableau vide rend faux.\n"
+    "  · protocole MONTE-CARLO (trajectoires, milliers de tirages, seuls des agrégats "
+    "sont visibles) → PORTE LE PROTOCOLE : même graine déclarée, même loi, même taille "
+    "d'échantillon, mêmes seuils, avec un RNG cible seedé (convention des jumeaux "
+    "ICT-15/15h, #27734 : xorshift64*). Les quantités DÉTERMINISTES sortent identiques "
+    "au dernier chiffre affiché ; les quantités STOCHASTIQUES sont TES résultats réels, "
+    "et la prose nomme l'écart (« graine fixe, RNG différent de numpy : source +0.471, "
+    "ce carnet +0.427 »). Un jumeau C# exécute POUR DE VRAI : jamais de cellule "
+    "« indisponible », « non calculé » ni message d'excuse à la place d'un calcul "
+    "(rejet vérificateur garanti — mesuré 23/11, fournée o11 : 4 carnets rejetés à ce "
+    "seul motif après 3-4 tours de révision). Ce port est LIVRABLE et approuvé dans ce "
+    "dépôt : le jumeau mergé ICT-15h en est la preuve de bout en bout (RNG xorshift64* "
+    "seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est "
+    "celle du PROTOCOLE, pas celle des tirages.\n")
 
 
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
                          src_cells: list | None = None,
-                         cs_cells: list | None = None) -> str:
+                         cs_cells: list | None = None,
+                         modules: list | None = None) -> str:
     """Stage 2 in creation mode, ONE SEGMENT at a time: the model returns the sources of
     the plan's cells i..j only. Measured 17/11: the whole-notebook single-shot answer
     does not survive the output budget. The harness assembles every segment.
@@ -1804,7 +2512,7 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
         "n'appelles aucun outil d'écriture.\n\n"
         f"Cellules de cette tranche (index du PLAN, ordre du carnet) :\n"
         + json.dumps(segment_cells, ensure_ascii=False)[:9000] + "\n"
-        + prose + comments + refs + "\n"
+        + prose + comments + refs + local_module_block(modules) + "\n"
         + CREATION_LINK_COUNT_RULES + "\n"
         + PORT_CONTENT_RULES + "\n"
         + (f"Conventions de livraison (imposées) :\n{conventions}\n\n" if conventions else "")
@@ -2130,6 +2838,9 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     with the missing idx listed."""
     all_cells: list = []
     seg_reports: list = []
+    # 23/11: the source notebook's local .py modules are part of the material a port must
+    # reproduce — computed once, injected into every segment prompt (CoursIA#28208)
+    mods = local_modules(getattr(args, "source_nb", None)) if src_cells else []
     if creation_plan_seq_fill(plan_cells, n_src_cells):
         # A count-exact, order-only plan (the agent system prompt's own schema,
         # CoursIA#28079) is addressable as-is — recorded, then validated below
@@ -2163,7 +2874,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         unparsed/empty answer returns parsed=None and the caller decides."""
         env = await sk_call_retry(session, args, rec, stage,
                                   creation_json_prompt(tranche, n_src_cells, conventions,
-                                                       src_cells, cs_cells), conv,
+                                                       src_cells, cs_cells, modules=mods), conv,
                                   max_tokens=BUILD_MAX_TOKENS)
         part, env = await parse_or_repair(session, args, rec, stage, env, conv,
                                           max_tokens=BUILD_MAX_TOKENS)
@@ -2180,8 +2891,28 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             return "truncated"
         return "timeout" if call_timed_out(env) else ""
 
+    # 26/11 (myia-po-2028:claudish, CoursIA#28707): the mid-run probe ran only at the
+    # stage boundaries, and the creation build is ONE stage of 5+ model calls over ~8
+    # min. The foreign [CLAIMED] landed at 04:02:13Z, between tranche 1 and tranche 2;
+    # the "build" probe fired at 04:08:05Z, after four more calls -- 347 201 prompt
+    # tokens spent building a notebook another lane already held. A probe before every
+    # build call but the FIRST (the "plan" probe covers that one) bounds the exposure
+    # to the call in flight. Inert unless --claim-late deferred the claim.
+    # The one skip is RUN-scoped, not invocation-scoped (review ai-01, 26/11): the stage it
+    # covered is named in the record the one time it is skipped, so an entry into this
+    # function that did not pass the "plan" probe (a second call site added later, a resume
+    # that does not replay plan) finds the name and probes its own first tranche.
+    def claim_stop(stage: str) -> bool:
+        if rec.get("midrun_claim_plan_covered"):
+            return midrun_claim_abort(args, rec, stage)
+        if midrun_armed(rec):
+            rec["midrun_claim_plan_covered"] = stage
+        return False
+
     for si in range(0, len(plan_cells), CREATE_SEGMENT):
         seg = plan_cells[si:si + CREATE_SEGMENT]
+        if claim_stop(f"build+{si}"):
+            return {}
         kept, missing, part, env = await ask_tranche(seg, f"2-build+{si}")
         conv = env.get("conversation_id") or conv
         chars_first = len(env.get("response") or "")
@@ -2198,6 +2929,8 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             halves = [seg[:max(1, len(seg) // 2)], seg[max(1, len(seg) // 2):]]
             kept, missing, chars_first = [], [], 0
             for hi, half in enumerate(h for h in halves if h):
+                if claim_stop(f"build+{si}+h{hi}"):
+                    return {}
                 hkept, hmiss, hpart, henv = await ask_tranche(half, f"2-build+{si}+h{hi}")
                 conv = henv.get("conversation_id") or conv
                 chars_first += len(henv.get("response") or "")
@@ -2209,7 +2942,10 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
                     elif call_timed_out(henv):
                         rec["verdict"] = f"stage2-timeout:{si}+h{hi}"
                     else:
-                        rec["verdict"] = f"stage2-{call_failure(henv) or 'unparsed'}:{si}+h{hi}"
+                        # scheduler defer contract: a 429 or a cut transport stays unprefixed
+                        rec["verdict"] = (
+                            defer_refusal(henv)
+                            or f"stage2-{call_failure(henv) or 'unparsed'}:{si}+h{hi}")
                     rec["stage2_raw_tail"] = (henv.get("response") or "")[-3000:]
                     return {}
                 kept += hkept
@@ -2222,18 +2958,25 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             if gate_refusal(env):
                 rec["verdict"] = gate_refusal(env)   # scheduler defer contract
             elif not part:
-                rec["verdict"] = f"stage2-{call_failure(env) or 'unparsed'}:{si}"
+                # scheduler defer contract: a 429 or a cut transport stays unprefixed
+                # (23/11: four builds walled mid-flight were failed and released as
+                # stage2-call-failed; 26/11: a Docker restart cut #28664 the same way)
+                rec["verdict"] = (
+                    defer_refusal(env)
+                    or f"stage2-{call_failure(env) or 'unparsed'}:{si}")
             else:
                 rec["verdict"] = f"stage2-empty-segment:{si}"
             rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
             return {}
         repair = None
         if missing:
+            if claim_stop(f"build+{si}+repair"):
+                return {}
             # one repair round for EXACTLY the omitted cells — same prompt shape,
             # smaller tranche, so the omissions cannot hide in a long answer again
             env = await sk_call_retry(session, args, rec, f"2-build+{si}+repair",
                                       creation_json_prompt(missing, n_src_cells,
-                                                           conventions), conv,
+                                                           conventions, modules=mods), conv,
                                       max_tokens=BUILD_MAX_TOKENS)
             conv = env.get("conversation_id") or conv
             part2, env = await parse_or_repair(session, args, rec, f"2-build+{si}+repair",
@@ -2244,7 +2987,18 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             repair = {"filled": [int(c["idx"]) for c in extra],
                       "chars": len(env.get("response") or "")}
         if missing:
-            rec["verdict"] = f"stage2-short-segment:{si}"
+            # 28/11 (o66b, CoursIA#28976): the repair CALL died — the provider refused
+            # the request, HTTP 400 2013, nothing answered — and the grain was minted
+            # stage2-short-segment, a content failure, then released. A repair that never
+            # answered judged nothing: its verdict is the call's, read from its envelope
+            # like every build call's (scheduler defer contract first, unprefixed).
+            if repair is not None and (env.get("error") or "").strip():
+                rec["verdict"] = (
+                    defer_refusal(env)
+                    or (f"stage2-timeout:{si}+repair" if call_timed_out(env) else "")
+                    or f"stage2-{call_failure(env)}:{si}+repair")
+            else:
+                rec["verdict"] = f"stage2-short-segment:{si}"
             rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
             rec["stage2_missing_idx"] = [c.get("idx") for c in missing]
             return {}
@@ -4136,26 +4890,90 @@ REVISION_OUT_CAP = 1_500
 REVISION_VIEW_CAP = 90_000
 
 
+def _revision_block(i: int, cell: dict, out_cap: int) -> str:
+    """One cell as the reviser reads it: its whole source and, for code cells, the execution
+    count and the text really displayed (a per-cell output cut is declared)."""
+    ct = cell.get("cell_type")
+    block = f"=== cellule {i} | {ct} ===\n{_text(cell.get('source'))}"
+    if ct == "code":
+        out = _outputs_text(cell)
+        shown = out[:out_cap]
+        if len(out) > out_cap:
+            shown += f"\n…[sortie tronquée : {len(out) - out_cap} caractères non affichés]"
+        witness = nontext_witness(cell)   # outside the cut: a figure is never starved
+        block += (f"\n--- sortie réelle (execution_count={cell.get('execution_count')}) ---\n"
+                  f"{shown if (shown or witness) else '(aucune sortie)'}"
+                  + "".join(f"\n{line}" for line in witness))
+    return block
+
+
+def cited_cells(findings) -> list[int]:
+    """Every cell a finding names, ascending, without duplicates. The verifier and the gates
+    both write `cell`; a gate detail also carries `cells` (its own list is capped at 10, the
+    `findings` list is not). Anything that is not a non-negative integer is ignored, never
+    guessed."""
+    found: set[int] = set()
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        raw = [f.get("cell")]
+        extra = f.get("cells")
+        if isinstance(extra, (list, tuple)):
+            raw.extend(extra)
+        for v in raw:
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, str) and v.strip().isdigit():
+                v = int(v.strip())
+            if isinstance(v, int) and v >= 0:
+                found.add(v)
+    return sorted(found)
+
+
 def revision_view(nb_path: Path, out_cap: int = REVISION_OUT_CAP,
-                  max_chars: int = REVISION_VIEW_CAP) -> str:
+                  max_chars: int = REVISION_VIEW_CAP, cited=()) -> str:
     """The notebook as the REVISER must see it: every cell's source AND, for code cells, the
     execution count and the text really displayed. build_view shows sources only — enough to
-    plan a build, not to answer a reviewer who judges displayed values. Cuts are declared."""
-    parts = []
-    for i, c in enumerate(_cells(nb_path)):
-        ct = c.get("cell_type")
-        block = f"=== cellule {i} | {ct} ===\n{_text(c.get('source'))}"
-        if ct == "code":
-            out = _outputs_text(c)
-            shown = out[:out_cap]
-            if len(out) > out_cap:
-                shown += f"\n…[sortie tronquée : {len(out) - out_cap} caractères non affichés]"
-            witness = nontext_witness(c)      # outside the cut: a figure is never starved
-            block += (f"\n--- sortie réelle (execution_count={c.get('execution_count')}) ---\n"
-                      f"{shown if (shown or witness) else '(aucune sortie)'}"
-                      + "".join(f"\n{line}" for line in witness))
-        parts.append(block)
-    return _cut("\n\n".join(parts), max_chars, "vue du carnet")
+    plan a build, not to answer a reviewer who judges displayed values. Cuts are declared.
+
+    `cited` — the cells the findings name — come FIRST, whole, and are never cut, because the
+    reviser must return each one's COMPLETE replacement source. The other cells fill what is
+    left of `max_chars`, in notebook order; the ones that do not fit are NAMED, never
+    silently dropped. Measured on CoursIA#28880 (27/11, 75 cells): the plain view made
+    199 554 characters, was cut at 90 000, showed 28 cells, the cut falling inside cell 27's
+    source; the reviser answered « la source actuelle de cette cellule est tronquée dans le
+    message », rewrote nothing, and the grain was released after a second content failure.
+    Without `cited` the output is exactly the old one."""
+    blocks = [_revision_block(i, c, out_cap) for i, c in enumerate(_cells(nb_path))]
+    first: list[int] = []
+    for i in cited:
+        if (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(blocks)
+                and i not in first):
+            first.append(i)
+    if not first:
+        return _cut("\n\n".join(blocks), max_chars, "vue du carnet")
+    head = [blocks[i] for i in first]
+    rest_ids = [i for i in range(len(blocks)) if i not in set(first)]
+    lead = "\n\n".join(head)
+    shown_ids: list[int] = []
+    used = len(lead)
+    for i in rest_ids:
+        if used + 2 + len(blocks[i]) > max_chars:
+            break
+        used += 2 + len(blocks[i])
+        shown_ids.append(i)
+    hidden = rest_ids[len(shown_ids):]
+    listed = ", ".join(str(i) for i in first)
+    note = (f"[Ordre de lecture — les cellules citées par les constats ({listed}) sont "
+            f"affichées EN TÊTE et EN ENTIER : ce sont leurs sources complètes qu'il faut "
+            f"renvoyer. Les autres suivent dans l'ordre du carnet.")
+    if hidden:
+        named = ", ".join(str(i) for i in hidden[:30]) + (", …" if len(hidden) > 30 else "")
+        note += (f" Budget de {max_chars} caractères épuisé : NON affichées ({len(hidden)}) — "
+                 f"{named}.]")
+    else:
+        note += "]"
+    return note + "\n\n" + "\n\n".join(head + [blocks[i] for i in shown_ids])
 
 
 # 22/11 (w3w+w3x, 105 verify-reject findings read): the FIRST reject cause (25/105) was a
@@ -4207,21 +5025,48 @@ def twin_reference_view(nb_path, max_chars: int = TWIN_REF_VIEW_CAP) -> str:
 
 
 TWIN_VALUES_RULE = (
-    "- VALEURS : chaque valeur affichée par le jumeau (nombre, tableau, verdict, booléen) "
-    "doit sortir À L'IDENTIQUE de ton exécution — mêmes instances, mêmes paramètres, même "
-    "précision d'affichage. Un écart de valeur avec la sortie de référence est un rejet "
-    "garanti ; si la bibliothèque cible ne peut pas reproduire une valeur, dis-le en prose "
-    "et affiche l'écart mesuré, n'affiche jamais une autre valeur comme si c'était la même.\n")
+    "- VALEURS : chaque valeur DÉTERMINISTE affichée par le jumeau (nombre, tableau, "
+    "verdict, booléen) doit sortir À L'IDENTIQUE de ton exécution — mêmes instances, "
+    "mêmes paramètres, même précision d'affichage. Une valeur qui dépend d'un TIRAGE "
+    "aléatoire n'est pas reproductible à l'identique : porte le protocole (même graine "
+    "déclarée, RNG cible seedé) et affiche TON résultat réel, l'écart nommé en prose. "
+    "Un écart sur une valeur déterministe est un rejet garanti ; une cellule "
+    "« indisponible » à la place d'un calcul l'est tout autant.\n"
+    # 26/11, CoursIA batch o41: the former tail (« si la bibliothèque cible ne peut pas
+    # reproduire une valeur, dis-le en prose et affiche l'écart mesuré ») is where the
+    # dormant branch was born — the producer "said it in prose" from an `else` that printed
+    # « non mesuré », with the comparison never run; 3 of 4 grains lost. A draw is not a
+    # cited datum, and the comparison is EXECUTED on either route.
+    "- TIRAGES : une valeur que la source obtient par un tirage (`random.seed`, "
+    "`random.Random(graine)`, `random.choice`, `np.random.default_rng`) n'est pas une donnée "
+    "à recopier, et son absence ne dispense d'AUCUNE comparaison. Deux voies, et la "
+    "comparaison est EXÉCUTÉE dans les deux : (a) RECONSTRUIS le générateur de la source "
+    "dans le langage cible (`random.Random(graine)` se rejoue : MT19937, `getrandbits`, "
+    "rejet jusqu'à un indice valide) puis compare à tolérance déclarée ; (b) générateur non "
+    "reconstructible à coût raisonnable (PCG64 de NumPy, module local) : compare les valeurs "
+    "que tu recalculeras à celles que la source AFFICHE, citées comme telles et NON VIDES, "
+    "sous tolérance déclarée, ou asserte un invariant (régime, ordre, signe). INTERDIT : "
+    "garder la comparaison derrière un test qui n'est jamais pris parce que la collection "
+    "de valeurs citées est VIDE, et afficher sinon « non mesuré » / « non attesté » — la "
+    "cellule tourne, la comparaison n'a jamais eu lieu, le vérificateur rejette à chaque "
+    "tour. Un fait réellement hors de portée du jumeau (HTTP réel, tokens Python, durée) se "
+    "dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.\n")
 
 
 def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: str = "",
-                    spec: bool = False, twin_view: str = "", api_block: str = "") -> str:
+                    spec: bool = False, twin_view: str = "", api_block: str = "",
+                    modules: list | None = None) -> str:
     """Self-contained on purpose: the build conversation may be gone (sk-agent keeps no
     durable store here, and --revise-from runs in a new process). The reviser gets the
     spec, the whole notebook with its REAL outputs, the twin's code cells with THEIR real
     outputs (the values to reproduce, 22/11), and the findings — and may contest a finding
     instead of bending the notebook to a wrong one. ``api_block`` (.NET exec-reject,
-    22/11): the real API of the package members the failing cells' diagnostics name."""
+    22/11): the real API of the package members the failing cells' diagnostics name.
+    ``modules`` (23/11): the source notebook's local .py modules, rendered by the SAME
+    block the creation prompt uses. A revision used to carry the twin's CALLS
+    (`SP.spectral_summary(...)`) but never the module defining them, so the only move
+    left was a substitute — CoursIA#27742 lost six rounds to « le message ne fournit
+    pas les algorithmes de spectral_… » while the 14 KB source sat one pass away."""
     fl = [{"cell": f.get("cell"), "severity": f.get("severity"), "detail": f.get("detail")}
           for f in findings if isinstance(f, dict)]
     return (
@@ -4235,6 +5080,7 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         + f"## Carnet actuel — sources ET sorties réelles\n{view}\n\n"
         + (f"## Jumeau source — code ET sorties de RÉFÉRENCE (les valeurs à reproduire)\n"
            f"{twin_view}\n\n" if twin_view else "")
+        + local_module_block(modules)
         + (f"## {api_block}\n\n" if api_block else "")
         + f"## Constats du vérificateur\n{json.dumps(fl, ensure_ascii=False, indent=1)}\n\n"
         "## Règles\n"
@@ -4244,8 +5090,12 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         "imposé). Tu peux modifier toute cellule existante, code ou markdown, y compris une "
         "voisine de la cellule citée quand le constat l'exige.\n"
         "- Les sorties viennent de l'EXÉCUTION : le harnais réexécute TOUT le carnet dans un "
-        "noyau neuf après ta révision. N'écris jamais une sortie toi-même ; ne code jamais en "
-        "dur une valeur présentée comme calculée.\n"
+        "noyau neuf dès qu'une cellule de CODE change. Une révision qui ne touche QUE du "
+        "markdown conserve les sorties affichées ci-dessus telles quelles : une cellule "
+        "markdown peut alors citer une valeur en la LISANT dans une sortie affichée "
+        "(jamais en la recalculant d'après une autre exécution), et la citation reste vraie "
+        "du carnet livré. N'écris jamais une sortie toi-même ; dans une cellule de CODE, ne "
+        "code jamais en dur une valeur présentée comme calculée.\n"
         "- Une valeur attendue doit être AFFICHÉE par une sortie réelle, avec la précision "
         "que l'issue demande.\n"
         "- Si un constat te paraît faux, ne modifie rien pour lui donner raison : explique "
@@ -4255,7 +5105,10 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         '{"cells":[{"idx":<index inchangé>,"cell_type":"code|markdown",'
         '"source":"<source COMPLET>"}],"addressed":[{"cell":<index>,"how":"..."}],'
         '"contested":[{"cell":<index>,"why":"..."}]}\n'
-        "Seules les cellules que tu modifies figurent dans `cells`, chacune avec son source COMPLET."
+        "Seules les cellules que tu modifies figurent dans `cells`, chacune avec son source "
+        "COMPLET. Une cellule citée par un constat garde le numéro EXACT de son en-tête "
+        "« === cellule N === » : `cells` et `addressed` nomment ce numéro-là, jamais un "
+        "autre — une réponse portant sur une cellule non citée ne corrige aucun constat."
     )
 
 
@@ -4534,7 +5387,8 @@ async def spec_stage(sk, args, rec: dict, issue: dict, kernel: dict, ctx: str, v
                    "chars": len(spec_text), "elapsed_s": round(time.time() - tspec, 1)}
     if not spec_text:
         rec["spec"]["failed"] = True
-        rec["verdict"] = f"spec-{call_failure(env_s) or 'no-answer'}"
+        rec["verdict"] = (defer_refusal(env_s)   # scheduler defer contract
+                          or f"spec-{call_failure(env_s) or 'no-answer'}")
         return None
     spec_body = _cut(spec_text, SPEC_BODY_CAP, "spec")
     spec_path = Path(out_dir) / f"spec-{args.issue}.md"
@@ -4640,6 +5494,125 @@ def gate_refusal(env: dict) -> str:
     return ""
 
 
+# A MODEL provider's 429 says as little about the grain as the capacity gate's refusal — but
+# not every 429 lasts the same. Measured in nb_coder records 23/11 00:08-00:09Z
+# (po-2028:claudish, batches s6g and s6r): 'Usage limit reached for 5 hour. Your limit will
+# reset at …' — a five-hour WINDOW WALL that ran dry under two concurrent batches. Four
+# stage-2 builds died as `stage2-call-failed: … 'rate_limit_error' …`, the scheduler classed
+# each a run failure and posted [RELEASED], which CoursIA's guard reads as a three-day,
+# fleet-wide RELACHEE on notebooks nothing had judged. A fifth (#28069) met it one call
+# later, on a revision round, and was released on the reject that round never answered --
+# revise_loop carries the same reading there. The transient wording ('Error code: 429 - {…
+# 'code': '1302', 'message': 'Rate limit reached for requests'}}') is measured in this
+# fleet's notebook outputs, not yet in a harness verdict: the same markers name it, and it
+# takes the ordinary backoff — only the wall waits.
+#
+# The same class wears a 403 when what ran dry is a KEY's credit rather than a usage window.
+# Measured 27/11 on po-2028:claudish, two grains of one batch: `Error code: 403 - {'error':
+# {'message': 'Key limit exceeded (total limit). … $20.58 of $20.00 used; does not reset.',
+# 'type': 'permission_error', 'code': None}}` — a cascade step served by OpenRouter, hit at
+# 15:26:11Z (CoursIA#28880) then 16:09:59Z (MGS-27). Nothing in it says 429 and nothing says
+# "will reset at", so both launches were classed run failures and [RELEASED]; the grain had
+# done nothing. "does not reset" must NOT take the wall marker: a dead leg is not a clock to
+# wait on, and the ordinary backoff is what the grain needs.
+_PROVIDER_RATE_LIMIT_MARKERS = ("rate_limit_error", "ratelimiterror", "error code: 429",
+                                "rate limit reached", "too many requests",
+                                "key limit exceeded")
+_PROVIDER_WALL_RE = re.compile(r"usage limit reached|will reset at", re.I)
+# This class's message carries the provider's key URL. A verdict is copied into run records,
+# dashboards and reports: the identifier must not travel with it (never propagate a key id).
+_PROVIDER_KEY_ID_RE = re.compile(r"keys/[0-9a-f]{16,}", re.I)
+PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
+
+
+def provider_rate_refusal(env: dict) -> str:
+    """The bare scheduler deferral for a provider 429 carried by an envelope, or "".
+
+    Read at every site that assembles a VERDICT from a model call that never answered,
+    before `call_failure` — which keeps naming the cause `call-failed` for the diagnostic
+    records. The verdict must stay unprefixed: the scheduler matches its deferral prefixes
+    from the first character (`stage2-deferred-…` would fail the grain all the same).
+
+    `:wall` marks a window wall. Its announced clock is waited on since 28/11: MiniMax
+    prints the reset in UTC+8 (provider_wall_wait, in the scheduler, reads it and names the
+    two observations); a reset that cannot be read falls back to the hourly
+    PROVIDER_WALL_WAIT_S there. The other form takes the ordinary backoff.
+
+    A KEY's credit wall arrives as a 403 rather than a 429 and is named by its own marker;
+    its message carries the provider's key URL, which the verdict masks before it travels."""
+    err = (env.get("error") or "").strip()
+    if not err:
+        return ""
+    low = err.lower()
+    hit = next((m for m in _PROVIDER_RATE_LIMIT_MARKERS if m in low), "")
+    if not hit:
+        return ""
+    wall = ":wall" if _PROVIDER_WALL_RE.search(err) else ""
+    excerpt = _PROVIDER_KEY_ID_RE.sub("keys/<masque>", _excerpt(err, hit))
+    return f"{PROVIDER_RATE_LIMIT_VERDICT}{wall}: {excerpt}"
+
+
+# A TRANSPORT CUT says as little about the grain as the refusal above: measured 26/11 01:27Z
+# (po-2028:claudish, batch o42, CoursIA#28664 ANALYSE-09-Tuilage-Aperiodique). The Docker
+# engine of that host restarted (not by the lane: the daemon's event log BEGINS at
+# 01:28:11Z with both containers starting; `claudish-proxy` finishedAt 01:28:09Z, startedAt
+# 01:28:11Z, restartCount 0, created 11/16 — no earlier event survives); the cut itself was
+# observed from 01:27:06Z (the openai client's own retry) to 01:27:33Z, and the build call
+# "2-build+0" died after 63.8 s with 0 char:
+#   ("<class 'semantic_kernel.connectors.ai.open_ai.services.open_ai_chat_completion.
+#    OpenAIChatCompletion'> service failed to complete the prompt",
+#    APIConnectionError('Connection error.'))
+# chained httpcore2.ReadError -> httpx2.ReadError -> openai.APIConnectionError. The
+# scheduler classed it a run failure and spent the grain's first launch — but the endpoint
+# was the thing that was down, not the grain. The client's exception CLASS NAMES are the
+# markers (they name the transport, whatever the wire); a client-side TIME BUDGET keeps its
+# own cure and is excluded even when wrapped in a connection error; a 401/403/404 stays a
+# wiring failure — that endpoint answered. The bare words 'connection error' are NOT a
+# marker: a dead kernel or MCP server reports itself that way, and that one IS the harness's
+# to repair.
+_ENDPOINT_UNREACHABLE_MARKERS = ("apiconnectionerror", "error code: 502", "error code: 503",
+                                 "error code: 504", "bad gateway", "service unavailable",
+                                 "gateway timeout")
+# The httpx class names are generic: `tarfile.ReadError` is not a cut transport. They count
+# only when the transport MODULE names them (`httpcore2.ReadError`, `httpx2.WriteError`),
+# which is how Python reprs them in a chained cause (review ai-01, 26/11 — the measured
+# chain httpcore2.ReadError -> httpx2.ReadError -> APIConnectionError keeps matching on the
+# qualified form or on `apiconnectionerror` alone).
+_QUALIFIED_TRANSPORT_RE = re.compile(
+    r"\b(?:httpx|httpcore)\w*\.(?:readerror|writeerror|connecterror|remoteprotocolerror)\b",
+    re.I)
+ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
+
+
+def endpoint_unreachable(env: dict) -> str:
+    """The bare scheduler deferral for a call that died on a CUT transport, or "".
+
+    Read at every site that assembles a verdict from a call that never answered, through
+    `defer_refusal`, exactly where the provider 429 is read. The verdict must stay
+    unprefixed like every other deferral: the scheduler matches its prefixes from the first
+    character."""
+    err = (env.get("error") or "").strip()
+    if not err:
+        return ""
+    low = err.lower()
+    hit = next((m for m in _ENDPOINT_UNREACHABLE_MARKERS if m in low), "")
+    if not hit:
+        q = _QUALIFIED_TRANSPORT_RE.search(err)
+        # the excerpt is centred on the CLASS name, as it is for the bare markers
+        hit = q.group(0).rsplit(".", 1)[-1].lower() if q else ""
+    if not hit or _TIMEOUT_RE.search(err):
+        return ""
+    return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
+
+
+def defer_refusal(env: dict) -> str:
+    """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, cut
+    transport. The verdict sites call this single helper so a new deferrable class is wired
+    everywhere at once, not into six of the seven places a verdict is minted."""
+    return (gate_refusal(env) or provider_rate_refusal(env)
+            or endpoint_unreachable(env))
+
+
 def looks_truncated(env: dict) -> bool:
     """An answer cut by max_tokens ends inside the JSON, not on its fence or brace. Asking
     the model to re-emit it under the same budget would cut it again: that case is the
@@ -4680,8 +5653,11 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
         {"stage": stage, "error": err[:400], "ok": obj2 is not None,
          "error_after": err2[:400] if obj2 is None else "",
          "failure": call_failure(env2) or gate_refusal(env2)})
-    # A gate refusal on the repair call is a deferral, and the caller reads it from env.
-    return (obj2, env2) if obj2 is not None or gate_refusal(env2) else (None, env)
+    # A gate refusal, a provider 429 or a cut transport on the repair call is a deferral,
+    # and the caller reads it from env: handing back the ORIGINAL (unparsed, error-less)
+    # answer would name the grain `unparsed` — a failure — for a refusal that says retry.
+    return ((obj2, env2) if obj2 is not None or defer_refusal(env2)
+            else (None, env))
 
 
 PM_READ_TIMEOUT_S = 300
@@ -4822,7 +5798,28 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
     return None
 
 
-KERNEL_START_ATTEMPTS = 3
+def _kernel_start_attempts_from_env(default: int = 3) -> int:
+    """The kernel-start retry count (#1913): ``NBCODER_KERNEL_START_ATTEMPTS`` overrides it, so
+    a seat whose evcxr kernel start is slower than ai-01's can raise it without editing the
+    shared harness. Unset keeps the historical 3. A non-integer or a value < 1 is refused
+    loud — the driver must not start with a retry bound it cannot honour. The refusal fires
+    when the driver module is imported, so it blocks every entry point that imports it
+    (kernel start included), not only the kernel start. It is an env var,
+    not a driver CLI flag, because a new driver option would first have to be threaded
+    through nb_coder_invoke.py's closed parameter set (INVOCATION.md §5)."""
+    raw = os.environ.get("NBCODER_KERNEL_START_ATTEMPTS", "").strip()
+    if not raw:
+        return default
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f"NBCODER_KERNEL_START_ATTEMPTS must be an integer, got {raw!r}") from None
+    if n < 1:
+        raise ValueError(f"NBCODER_KERNEL_START_ATTEMPTS must be >= 1, got {n}")
+    return n
+
+
+KERNEL_START_ATTEMPTS = _kernel_start_attempts_from_env()
 KERNEL_START_BACKOFF_S = 5.0
 _kernel_retry_sleep = asyncio.sleep
 
@@ -5202,6 +6199,15 @@ def _repo_guard_tool(repo: Path, name: str) -> Path:
     return repo / "scripts" / "notebook_tools" / name
 
 
+def _guard_env() -> dict[str, str]:
+    """UTF-8 mode for a repo-guard subprocess. The guards print a French report holding
+    glyphs outside cp1252 (U+2192 in the exemption rationales): on a Windows seat without
+    UTF-8 mode ``print`` raises UnicodeEncodeError, the process exits 1 with its stdout cut
+    mid-report, and rc 1 reads as « counter found » (measured 26/11, batch o40: #28644 and
+    #28645 were rejected on the tail of an audit their notebooks never entered)."""
+    return {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
+
 def _unmeasured(gate: str, **why) -> dict:
     """A repo guard that could not run is DECLARED (measured: false), never a silent pass
     and never a build failure: the PR's CI stays the judge of what the harness missed."""
@@ -5229,7 +6235,8 @@ def uncommented_code_gate(repo: Path, built_nb: Path) -> dict:
     try:
         pr = subprocess.run([sys.executable, str(tool), "--file", str(built_nb), "--json"],
                             cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=REPO_GUARD_TIMEOUT_S)
+                            errors="replace", timeout=REPO_GUARD_TIMEOUT_S,
+                            env=_guard_env())
         data = json.loads(pr.stdout or "{}") if pr.returncode in (0, 1) else None
     except (subprocess.TimeoutExpired, ValueError, OSError) as e:
         return _unmeasured("uncommented-code", error=f"{type(e).__name__}: {e}"[:300])
@@ -5265,7 +6272,7 @@ def prose_counts_gate(repo: Path, rel: str, built_nb: Path, scratch: Path) -> di
             pr = subprocess.run([sys.executable, str(tool), "--all", "--root", root,
                                  "--strict"], cwd=str(repo), capture_output=True, text=True,
                                 encoding="utf-8", errors="replace",
-                                timeout=REPO_GUARD_TIMEOUT_S)
+                                timeout=REPO_GUARD_TIMEOUT_S, env=_guard_env())
     except (subprocess.TimeoutExpired, OSError) as e:
         return _unmeasured("prose-counts", error=f"{type(e).__name__}: {e}"[:300])
     if pr.returncode == 0:
@@ -5274,12 +6281,21 @@ def prose_counts_gate(repo: Path, rel: str, built_nb: Path, scratch: Path) -> di
         return _unmeasured("prose-counts", rc=pr.returncode,
                            error=(pr.stderr or pr.stdout or "")[-300:])
     snippets: list[str] = []
+    refus_header = False
     for ln in (pr.stdout or "").splitlines():
         if ln.startswith("[ALLOWLIST"):
             break                      # the exemption audit reuses the row format
+        refus_header = refus_header or ln.startswith("[REFUS")
         m = PROSE_COUNT_ROW_RE.match(ln)
         if m:
             snippets += [x.strip() for x in m.group(3).split(", ") if x.strip()]
+    if not snippets:
+        # rc 1 names a counter ONLY through its rows. None before [ALLOWLIST] is the
+        # instrument failing (a report that crashed, a row format that moved), not a
+        # count: the reviser has nothing to act on, and the rounds it burns damage the
+        # notebook (26/11, o40 #28645: two revisions, the bibliography gone).
+        return _unmeasured("prose-counts", rc=pr.returncode, refus_header=refus_header,
+                           error=(pr.stderr or pr.stdout or "")[-300:])
     md = [(i, _text(c.get("source"))) for i, c in enumerate(_cells(built_nb))
           if c.get("cell_type") == "markdown"]
     findings = []
@@ -5288,8 +6304,6 @@ def prose_counts_gate(repo: Path, rel: str, built_nb: Path, scratch: Path) -> di
         findings.append({"cell": where[0] if where else None,
                          "text": f"compteur « {sn} »"
                                  + (f" (cellule {', '.join(map(str, where))})" if where else "")})
-    if not findings:
-        findings = [{"cell": None, "text": (pr.stdout or "")[-600:]}]
     return {"gate": "prose-counts", "ok": False,
             "detail": {"measured": True,
                        "cells": [f["cell"] for f in findings if f["cell"] is not None][:10],
@@ -5305,7 +6319,8 @@ def _anchor_findings(tool: Path, repo: Path, nb: Path) -> list[dict] | None:
     organ did not answer with its JSON (rc 2, timeout, unparsable)."""
     pr = subprocess.run([sys.executable, str(tool), "--json", str(nb)], cwd=str(repo),
                         capture_output=True, text=True, encoding="utf-8",
-                        errors="replace", timeout=REPO_GUARD_TIMEOUT_S)
+                        errors="replace", timeout=REPO_GUARD_TIMEOUT_S,
+                        env=_guard_env())
     if pr.returncode not in (0, 1):
         return None
     try:
@@ -5398,6 +6413,77 @@ def unit_result_hits(built_cells: list, src_cells: list) -> list[int]:
     return [i for i, c in enumerate(built_cells)
             if _shows_unit_result(c)
             and not (i < len(src_cells) and _shows_unit_result(src_cells[i]))]
+
+
+# Absolute durations in a Rust port's MARKDOWN (coordinator ai-01:CoursIA, c0182, 28/11):
+# CoursIA#29124 (CSP Rust twin) came back from review because its « Ce que Rust apporte —
+# mesuré » table carried two columns of milliseconds. What Rust brings is a measured RATIO
+# (« x14 ») with its method in one sentence; an absolute time depends on the machine and the
+# day, so it is dated in the PR body, never frozen in the notebook. Code-cell OUTPUTS keep
+# their timings (rust-conformance compares durations by presence only). Two shapes: a number
+# with its unit (« 77,1 ms », « 2 836,7 ms », « 1,5 s ») and a column unit (« (ms) »,
+# « [µs] »). A ratio never matches: « x14 » has a letter before its digits. Kept OUT, from
+# the census of the 95 Rust notebooks on CoursIA main (28/11): whole seconds (« budgets
+# croissants : 1 s, 2 s, 4 s » is a protocol, a measure has decimals), minutes (« ~20 min
+# de lecture »), and « la section 2 s'arrête » (an elided pronoun, not a unit).
+_ABS_DURATION_RE = re.compile(
+    r"(?<![\w.,])\d+(?:[ \u00a0\u202f]\d{3})*(?:"
+    r"(?:[.,]\d+)?[ \u00a0\u202f]?(?:ns|[µμu]s|ms|(?:nano|micro|milli)secondes?)"
+    r"|[.,]\d+[ \u00a0\u202f]?(?:s|sec|secondes?))(?![\w'’])"
+    r"|(?<!\w)[(\[](?:ns|[µμu]s|ms|s|sec)[)\]]", re.I)
+
+
+def rust_absolute_time_hits(built_cells: list, src_cells: list) -> list[dict]:
+    """[{cell, token}], in notebook order: absolute durations in the built port's MARKDOWN
+    cells that no markdown cell of the twin carries. Delta-judged like prose-anchor — the
+    twin's own prose is the repo's stock, whatever index the plan gave it."""
+    def toks(text: str) -> list[str]:
+        return [re.sub(r"[\s\u00a0\u202f]+", " ", m.group(0)).strip()
+                for m in _ABS_DURATION_RE.finditer(text)]
+    stock = {t.lower() for c in src_cells
+             if isinstance(c, dict) and c.get("cell_type") == "markdown"
+             for t in toks(_text(c.get("source")))}
+    return [{"cell": i, "token": t}
+            for i, c in enumerate(built_cells)
+            if isinstance(c, dict) and c.get("cell_type") == "markdown"
+            for t in toks(_text(c.get("source"))) if t.lower() not in stock]
+
+
+# A twin that SAYS a comparison was not made. Measured 26/11 (CoursIA batch o41): 3 of 4
+# creation grains ended verify-reject on this one major, restated at every round — the
+# producer left its cited-data collection EMPTY and guarded the parity comparison behind
+# it, so the cell ran clean and printed « Parité … non attestée », « NON MESURÉ — aucune
+# comparaison exécutée », « Références citées, non recalculées ». Deterministic on the
+# OUTPUTS: catch it right after execution, before a verifier turn is paid.
+# Deliberately NARROW — a bare « non mesuré » is not charged: the approved twin of the same
+# batch prints « Citations seules, non mesurées ici : … HTTP réelles, tokens … » beside its
+# attestation (facts no twin can measure), and it must pass. Only a phrasing that states a
+# comparison did not happen is; the past participle carries the accent on purpose (`mesuré`
+# ≠ the noun `mesure`, and « pas de mesure » must not match).
+_UNMEASURED_RE = re.compile(
+    r"non\s+attest|aucune\s+comparaison|non\s+recalcul|non\s+ex[éÉ]cut"
+    r"|\bpas\s+(?:été\s+|encore\s+|jamais\s+)?(?:mesur|recalcul|rejou|ex[éÉ]cut|compar)[éÉ]e?s?\b"
+    r"|not\s+measured|unmeasured|not\s+replayed", re.I)
+
+
+def _unmeasured_line(cell: dict) -> str:
+    """First output line of a CODE cell that declares a comparison was not made ('' = none)."""
+    if cell.get("cell_type") != "code":
+        return ""
+    for line in _outputs_text(cell).splitlines():
+        if _UNMEASURED_RE.search(line):
+            return line.strip()[:240]
+    return ""
+
+
+def unmeasured_output_hits(built_cells: list, src_cells: list) -> list[tuple[int, str]]:
+    """(cell index, offending output line) for every built cell that declares a comparison
+    was not made while the twin at the same index does not — the twin's own declaration
+    (a genuinely out-of-scope measure it prints too) is the repo's business, not this
+    build's."""
+    return [(i, line) for i, c in enumerate(built_cells)
+            if (line := _unmeasured_line(c))
+            and not (i < len(src_cells) and _unmeasured_line(src_cells[i]))]
 
 
 def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
@@ -5497,6 +6583,15 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                            "text": f"cellule {i} : affiche « () », que le "
                                                    f"jumeau n'affiche pas"}
                                           for i in unit_hits][:REPO_GUARD_FINDINGS_MAX]}})
+    um_hits = unmeasured_output_hits(built_cells, src_cells)
+    # `measured: True` is explicit here: split_gates() reads an absent key as measured, but a
+    # reader that asks the detail directly would see None (review ai-01, 26/11).
+    gates.append({"gate": "unmeasured-output", "ok": not um_hits,
+                  "detail": {"measured": True, "cells": [i for i, _ in um_hits][:10],
+                             "findings": [{"cell": i,
+                                           "text": f"cellule {i} : la sortie déclare une "
+                                                   f"mesure non faite — « {line} »"}
+                                          for i, line in um_hits][:REPO_GUARD_FINDINGS_MAX]}})
     if create_mode and repo is not None and rel and scratch is not None \
             and (repo / "scripts").is_dir():
         gates += repo_guard_gates(repo, rel, built_nb, scratch)
@@ -5506,6 +6601,14 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         # notebook never printed. Delta-judged against the twin's own unanchored stock.
         gates.append(prose_anchor_gate(repo, src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-Rust.ipynb"):
+        at_hits = rust_absolute_time_hits(built_cells, src_cells)
+        gates.append({"gate": "rust-absolute-time", "ok": not at_hits,
+                      "detail": {"measured": True,
+                                 "cells": sorted({h["cell"] for h in at_hits})[:10],
+                                 "findings": [{"cell": h["cell"],
+                                               "text": f"cellule {h['cell']} : durée absolue "
+                                                       f"« {h['token']} » dans le markdown"}
+                                              for h in at_hits][:REPO_GUARD_FINDINGS_MAX]}})
         conf = rust_conformance_gate(src_nb, built_nb, spec_body=spec_body,
                                      spec_ref=spec_ref)
         if conf is not None:
@@ -5629,7 +6732,8 @@ def strip_dotnet_banner(tool: Path, nb_path: Path) -> dict:
     try:
         p = subprocess.run([sys.executable, str(tool), "--apply", str(nb_path),
                             "--variant", "both"],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=120, env=_guard_env())
         return {"ok": p.returncode == 0, "rc": p.returncode,
                 "out": (p.stdout or p.stderr or "")[-500:]}
     except subprocess.TimeoutExpired:
@@ -5847,6 +6951,10 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         note_content_verdict(rec, "verify-same-served-model")
     elif rc == 0 and entry.get("verdict") == "approve":
         note_content_verdict(rec, "verify-approved")
+        # The approval is bound to the bytes judged: a resume that re-runs stage 5 alone
+        # (23/11) refuses a build written since this verdict.
+        with contextlib.suppress(OSError):
+            entry["built_sha256"] = hashlib.sha256(built_nb.read_bytes()).hexdigest()
     elif rc == 1 and entry.get("verdict") == "reject":
         note_content_verdict(rec, "verify-reject")
     else:
@@ -5871,16 +6979,24 @@ def _git(wt: Path, *git_args: str, timeout: int = 300) -> tuple[int, str]:
 PUSH_TIMEOUT_S = 900
 
 
-def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S) -> tuple[int, str]:
+def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
+                 lease: str | None = None) -> tuple[int, str]:
     """`git push -u origin <branch>` that never crashes the grain (22/11, CoursIA#28018).
 
     CoursIA's pre-push hook is `git lfs pre-push`: a manual push of #28018 took 85 s, the
     driver's took more than its 300 s timer, and the uncaught TimeoutExpired crashed a
     grain whose notebook was built AND approved. A timed-out push is judged by the remote,
     not the timer: if origin's branch already points at HEAD the push landed and stage 5
-    goes on; otherwise it is a plain push failure, recorded, never a crash."""
+    goes on; otherwise it is a plain push failure, recorded, never a crash.
+
+    `lease` is the full sha of the commit a PREVIOUS attempt of the same grain pushed
+    (a resume from `pr-create-failed`, #1885 review). The push then carries
+    `--force-with-lease=refs/heads/<branch>:<sha>`: origin is replaced only while it still
+    sits on that commit, and refuses anything else. Never set on a first run, or on a
+    resume that has no such record -- a same-named branch is then refused, as before."""
+    extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
     try:
-        return _git(wt, "push", "-u", "origin", branch, timeout=timeout)
+        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout)
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -6124,8 +7240,25 @@ def _load_drift_module():
     return mod
 
 
-def stage5_source_drift(wt_path: Path, src_twin: str) -> dict:
-    """Did the port's source twin move on origin/main since the worktree's base?
+def stage5_base_rev(wt_path: Path, rec: dict) -> str:
+    """The revision the port was BUILT on: the worktree head its trace recorded.
+
+    On a resume that failed past the branch (a push or a create failure) the worktree sits
+    on the previous attempt's commit, whose twin already carries the integration's nav
+    link: measured from THERE, a markdown cell the source gained since reads ``structure``
+    and the approved build is refused again (23/11). HEAD only when the trace records no
+    head this repository still resolves."""
+    head = ((rec.get("stages") or {}).get("worktree") or {}).get("head")
+    if head:
+        rc, _ = _git(wt_path, "rev-parse", "-q", "--verify", f"{head}^{{commit}}", timeout=60)
+        if rc == 0:
+            return str(head)
+    return "HEAD"
+
+
+def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
+                        base_rev: str = "HEAD", old_blob: str | None = None) -> dict:
+    """Did the port's source twin move on origin/main since the port was built?
 
     22/11, CoursIA main red for every open PR: #27805 ported Sudoku-07-Norvig while
     #27348 added three cells to its Python twin; merged on stale checks, the port
@@ -6137,22 +7270,30 @@ def stage5_source_drift(wt_path: Path, src_twin: str) -> dict:
     re-ports from the new source). A fetch that fails leaves the comparison to
     the last known origin/main and says so -- fail-open, as before this guard.
 
+    ``rebase=False`` measures and leaves the worktree on the build's base: stage 5
+    grafts first when the source only gained markdown cells (23/11), then re-bases.
+    ``base_rev`` is the revision the port was built on (``stage5_base_rev``);
+    ``old_blob`` the source as a previous delivery attempt measured it (a build
+    already grafted is aligned with THAT source).
+
     24/11: a source twin that did NOT move no longer pins the branch to the
     build base -- `none` starts it on the fetched origin/main too
-    (`_stage5_base_refresh`)."""
+    (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
+    makes that same move itself, after the measure, on a first run."""
     rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main")
     try:
-        drift = _load_drift_module().source_drift(wt_path, "HEAD", src_twin)
+        drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
+                                                  old_blob=old_blob)
     except Exception as e:  # never a blocker on an instrument failure
         return {"drift": "unmeasured", "error": f"{type(e).__name__}: {e}"[:300]}
     if rc_f != 0:
         drift["fetch_error"] = out_f[:200]
-    if drift.get("drift") == "markdown-only":
+    if rebase and drift.get("drift") in ("markdown-only", "markdown-added"):
         rc, out = _git(wt_path, "checkout", "-q", "--detach", "origin/main")
         drift["rebased"] = rc == 0
         if rc != 0:
             drift["rebase_error"] = out[:300]
-    elif drift.get("drift") == "none":
+    elif rebase and drift.get("drift") == "none":
         drift["base_refresh"] = _stage5_base_refresh(wt_path)
     return drift
 
@@ -6183,6 +7324,72 @@ def _stage5_base_refresh(wt_path: Path) -> dict:
     if rc != 0:
         rec["error"] = out[:300]
     return rec
+
+
+def _nb_style(text: str, nb: dict) -> dict:
+    """How a notebook file was serialised, found by round-trip: the style whose
+    re-serialisation of the parsed notebook gives back its own text. A rewrite then
+    differs from the file only by what was changed in it, never by indent, key order,
+    escapes or a trailing newline. Falls back to nbformat's own style."""
+    for indent in (1, 2, None):
+        for sort_keys in (True, False):
+            for ascii_ in (False, True):
+                for tail in ("\n", ""):
+                    kw = {"indent": indent, "sort_keys": sort_keys, "ensure_ascii": ascii_}
+                    if indent is None:
+                        kw["separators"] = (",", ":")
+                    if json.dumps(nb, **kw) + tail == text:
+                        return {"kw": kw, "tail": tail}
+    return {"kw": {"indent": 1, "sort_keys": True, "ensure_ascii": False}, "tail": "\n"}
+
+
+def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
+                          built_nb: Path, base_rev: str = "HEAD",
+                          old_blob: str | None = None) -> dict:
+    """Copy into the built port the markdown cells its source twin gained on origin/main.
+
+    Admitted only by `graft_markdown` (the port is cell-aligned with the source it was
+    built on; the source gained markdown cells and nothing else). The source the port is
+    aligned with is read where `stage5_source_drift` measured from: ``old_blob`` when
+    readable, else ``base_rev``. The build is rewritten
+    in the run dir, its previous bytes kept next to it (`<build>.pre-graft-<ts>Z.ipynb`),
+    in the file's own serialisation and line endings -- the notebook that will be pushed
+    differs from the approved one by the added cells and nothing else. Deterministic:
+    no model turn, no git gesture."""
+    try:
+        mod = _load_drift_module()
+        raw = built_nb.read_bytes()
+        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
+        port = json.loads(text)
+        old_nb = ((mod.blob_notebook(wt_path, old_blob) if old_blob else None)
+                  or mod.notebook_at(wt_path, base_rev, src_twin))
+        res = mod.graft_markdown(port, old_nb,
+                                 mod.notebook_at(wt_path, "origin/main", src_twin))
+        if res.get("error"):
+            return {"ok": False, "error": res["error"]}
+        cells, already = res.pop("cells"), res.pop("already")
+        backup = None
+        if not already:
+            backup = built_nb.with_name(
+                f"{built_nb.stem}.pre-graft-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.ipynb")
+            shutil.copy2(built_nb, backup)
+            style = _nb_style(text, port)
+            out = json.dumps(port | {"cells": cells}, **style["kw"]) + style["tail"]
+            if b"\r\n" in raw:
+                out = out.replace("\n", "\r\n")
+            try:
+                with open(built_nb, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(out)
+            except Exception:
+                # the file is truncated by now: ANY failure of the write restores it -- a
+                # disk error, and an encoding one too (UnicodeEncodeError is a ValueError)
+                shutil.copy2(backup, built_nb)     # never leave a half-written approved build
+                raise
+    except Exception as e:  # refuses loudly; an approved build is never shipped half-grafted
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+    return {"ok": True, "inserted": res["inserted"], "count": res["count"], "already": already,
+            "backup": backup.name if backup else None,
+            "sha256": hashlib.sha256(built_nb.read_bytes()).hexdigest()}
 
 
 def integration_pr_lines(integ: dict | None) -> str:
@@ -6224,6 +7431,9 @@ def integration_pr_lines(integ: dict | None) -> str:
                      f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
         for d in (conf.get("spec_absent") or [])[:8]:
             lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
+        for d in (conf.get("spec_masked") or [])[:8]:
+            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
+                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
         for d in (conf.get("divergences") or [])[:5]:
             lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
     elif conf.get("file") and conf.get("why"):
@@ -6314,20 +7524,78 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
 
     cm0 = rec.get("create_mode") or {}
     src0 = cm0.get("source") if isinstance(cm0, dict) else None
+    pr_resume = bool((rec.get("stages") or {}).get("pr_resume"))
+
+    def _rebase() -> bool:
+        """Detach onto today's origin/main. False when it failed -- and the refusal is
+        written: an integration replayed on a stale base is not pushed on a guess."""
+        rc, out = _git(wt_path, "checkout", "-q", "--detach", "origin/main")
+        if rc == 0:
+            entry["rebased"] = True
+            return True
+        entry["error"] = f"re-base on origin/main failed: {out[:300]}"
+        rec["verdict"], rec["pr"] = "pr-rebase-failed", entry
+        return False
+
     if src0:
-        drift = stage5_source_drift(wt_path, str(src0))
+        # Measured BEFORE any git gesture, so that a graft refused below leaves HEAD where
+        # it was -- a worktree left on origin/main would read "no drift" on the next
+        # attempt and push a port without the cells the source gained. Measured FROM the
+        # source the port is aligned with, never from wherever a previous attempt left
+        # the worktree: that attempt's main blob when it delivered an already-grafted
+        # build (stages.pr_resume carries it), else the build's base, the head the
+        # trace recorded (stage5_base_rev).
+        base_rev = stage5_base_rev(wt_path, rec)
+        old_blob = ((rec.get("stages") or {}).get("pr_resume") or {}).get("main_blob")
+        drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
+                                    old_blob=old_blob)
         entry["source_drift"] = drift
+        entry["base_rev"] = base_rev
         if drift.get("drift") in ("structure", "code", "deleted"):
             entry["error"] = (f"source twin {src0} changed on origin/main since the build "
                               f"({drift['drift']}): the port is stale, no PR")
             rec["verdict"], rec["pr"] = f"source-drifted:{drift['drift']}", entry
             return
-        if drift.get("drift") == "markdown-only" and not drift.get("rebased"):
-            entry["error"] = f"markdown-only drift, re-base failed: {drift.get('rebase_error')}"
-            rec["verdict"], rec["pr"] = "source-drifted:rebase-failed", entry
+        if drift.get("drift") == "markdown-added":
+            # 23/11, CoursIA#28209: an APPROVED 44-cell port, then #28239 inserted ONE
+            # markdown cell at index 43 of the 44-cell Python twin and stage 5 read it
+            # "structure" -> the port was refused. An addition of markdown cells changes
+            # no cell the verifier judged: the added cells are copied verbatim into the
+            # port at the index they hold in the fresh source (deterministic, no model
+            # turn), and the approval stays true for everything it judged.
+            grafted = stage5_graft_markdown(wt_path, str(src0), drift, built_nb,
+                                            base_rev=base_rev, old_blob=old_blob)
+            entry["graft"] = {k: v for k, v in grafted.items() if k != "cells"}
+            if not grafted.get("ok"):
+                entry["error"] = f"markdown-added drift, graft refused: {grafted.get('error')}"
+                rec["verdict"], rec["pr"] = "source-drifted:graft-failed", entry
+                return
+        # The integration lands on the fresh twin. Every refusal above has returned
+        # already, so nothing below finds the worktree on origin/main by accident.
+        if drift.get("drift") in ("markdown-only", "markdown-added"):
+            if _rebase():
+                drift["rebased"] = True
+            else:
+                return
+        elif pr_resume and not _rebase():
             return
+        elif drift.get("drift") == "none":
+            # A first run whose source twin did not move starts the branch on origin/main
+            # too (24/11, CoursIA#28196/#28200): the guards then read the tree CI tests.
+            # Measured above with rebase=False, so the move is made here, once; a resume
+            # has re-based already, and a worktree with commits of its own stays put.
+            drift["base_refresh"] = _stage5_base_refresh(wt_path)
+    elif pr_resume and not _rebase():
+        # no source twin to measure (edit mode, spec twin): the same start
+        return
 
-    rc, out = _git(wt_path, "checkout", "-b", branch)
+    # A resume re-creates its branch from origin/main as a first run does, drift or not
+    # (above): the worktree may sit on the previous attempt's branch, and a second commit
+    # stacked on that one would be empty (the same build, an idempotent integration).
+    # It also meets the branch its previous attempt left in the repo (the scheduler
+    # releases a failed grain's worktree, never its branch). Nothing is force-pushed -- a
+    # branch already on origin with other bytes is refused by the push below, as before.
+    rc, out = _git(wt_path, "checkout", "-B" if pr_resume else "-b", branch)
     if rc != 0:
         entry["error"] = out[:300]
         rec["verdict"], rec["pr"] = "pr-branch-failed", entry
@@ -6384,10 +7652,15 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["integration"] = {"skipped": "no source twin in the repo "
                                            "(edit mode or spec twin)"}
 
+    graft = entry.get("graft") or {}
+    graft_idx = ", ".join(str(g["index"]) for g in graft.get("inserted") or [])
     commit_body = (
         f"{desc}\n\n"
         + "\n".join(f"- cell {g.get('cell')} ({g.get('geste')}): {_text(g.get('but')).strip()}"
                     for g in (rec.get("plan") or {}).get("plan") or [] if isinstance(g, dict))
+        + (f"\n\nCellule(s) markdown {graft_idx} : ajoutées au jumeau source sur main après "
+          f"la construction du portage, recopiées telles quelles aux mêmes indices "
+          f"(greffe déterministe, code inchangé)." if graft.get("count") else "")
         + f"\n\nProducteur : {args.agent} (harnais nb_coder, stages 0-5)."
         + f"\nVérification indépendante : {args.verifier_agent} — "
         f"{(rec.get('verify') or {}).get('verdict')} "
@@ -6416,8 +7689,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["error"] = f"commit: {out[:300]}"
         rec["verdict"], rec["pr"] = "pr-git-failed", entry
         return
-    # `_git` returns (rc, out): the trace's `commit` is the short hash. Until
-    # 24/11 it held the return code -- `commit: 0` in the trace of CoursIA#28293.
+    # `_git` returns (rc, out): the sha is the SECOND element (this read recorded `0`
+    # until #1885's review measured it).
     _, entry["commit"] = _git(wt_path, "rev-parse", "--short", "HEAD")
 
     # Twin-parity reseal, AFTER the integration commit (the tool records the
@@ -6470,11 +7743,20 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         rec["verdict"], rec["pr"] = f"pr-integration-red:{'+'.join(red)}", entry
         return
 
-    rc, out = _push_branch(wt_path, branch)
+    # A resume from `pr-create-failed` finds its OWN branch on origin: the previous attempt
+    # pushed it, then died at `gh pr create`. Rebuilt on today's origin/main the new commit
+    # is not its descendant, so a plain push is refused (non-fast-forward) and the grain
+    # would loop to `pr-push-failed` (ai-01, #1885). The lease is the commit that attempt
+    # recorded at its push: origin is replaced only while it still sits there. A first run,
+    # and every other resume, pushes without one and is refused as before.
+    lease = ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
+    rc, out = _push_branch(wt_path, branch, lease=lease)
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
         rec["verdict"], rec["pr"] = "pr-push-failed", entry
         return
+    # The full commit origin now holds: what a later resume may replace, under lease.
+    _, entry["head_sha"] = _git(wt_path, "rev-parse", "HEAD")
 
     n_exec = len(rec.get("execution") or [])
     gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
@@ -6533,6 +7815,11 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         + (f"\n- Base `main` rafraîchie avant l'intégration (`{refresh['from']}` → "
            f"`{refresh['to']}`) : les gardes sont lues sur l'arbre que la CI teste."
            if refresh.get("rebased") else "")
+        + (f"\n- Le jumeau source a **gagné {graft['count']} cellule(s) markdown** sur `main` "
+           f"depuis la construction (indice(s) {graft_idx} sur le jumeau frais) : recopiée(s) "
+           "telles quelles dans le portage aux mêmes indices — greffe déterministe, aucun "
+           "tour de modèle ; aucune cellule jugée par le vérificateur n'a changé."
+           if graft.get("count") else "")
         + f"\n{issue_link_line(args.issue, issue, args.notebook)}\n\n"
         "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
     body_file = built_nb.parent / f"pr-body-{args.issue}.md"
@@ -6951,6 +8238,46 @@ def execution_verdict(rec: dict, scratch: Path) -> None:
         rec["verdict"] = "built-executed-counts-broken"
 
 
+def revision_touches_code(built_path: Path, replaced) -> bool:
+    """True when the round rewrote at least one CODE cell — the only case whose outputs
+    a new execution must produce."""
+    cells = _cells(built_path)
+    return any(isinstance(i, int) and 0 <= i < len(cells)
+               and cells[i].get("cell_type") == "code" for i in replaced)
+
+
+def kept_outputs_sound(rec: dict, scratch: Path) -> bool:
+    """The outputs on disk may stand for the round only when they ARE a complete,
+    successful execution of the current code cells: one recorded run per code cell, each
+    ok, and no error output anywhere. The records are what makes it sound — a cell that
+    raised does not always leave an error output in the file (the papermill session does
+    not persist them by default). Anything else, including nothing recorded, is a
+    re-execution (fail-closed)."""
+    cells = _cells(scratch)
+    code_idx = [i for i, c in enumerate(cells) if c.get("cell_type") == "code"]
+    runs = rec.get("execution")
+    if not isinstance(runs, list) or len(runs) != len(code_idx):
+        return False
+    recorded = [e.get("cell") if isinstance(e, dict) else None for e in runs]
+    if (not all(isinstance(x, int) for x in recorded) or sorted(recorded) != code_idx
+            or not all(e.get("ok") for e in runs)):
+        return False
+    return not any(isinstance(o, dict) and o.get("output_type") == "error"
+                   for i in code_idx for o in (cells[i].get("outputs") or []))
+
+
+def kept_outputs_verdict(rec: dict, scratch: Path) -> None:
+    """C.2 proof over the KEPT counts: a markdown-only round executes nothing, so the
+    execution that produced these outputs is the previous run's (carried by
+    _REVISE_CARRY). The contiguity proof is the one execution_verdict applies to a
+    fresh run."""
+    counts = [c.get("execution_count") for c in _cells(scratch)
+              if c.get("cell_type") == "code" and _text(c.get("source")).strip()]
+    rec["c2"] = {"counts": counts, "sequential": counts_contiguous(counts)}
+    rec["verdict"] = ("built-executed-ok" if rec["c2"]["sequential"]
+                      else "built-executed-counts-broken")
+
+
 @contextlib.asynccontextmanager
 async def mcp_sessions(out_dir: Path):
     """sk-agent + papermill MCP sessions, handshake bounded (the 18/11 wave-1b hang:
@@ -7019,6 +8346,26 @@ _GATE_FIX_TEXT = {
                    "bloc (`for`, `while`, `if` ou `{ … }`) sans point-virgule : termine ce "
                    "dernier bloc par `};` — sous evcxr cela supprime la sortie `()` sans "
                    "avertissement ; ne touche pas au reste de la cellule",
+    # 26/11, CoursIA batch o41: three twins printed « non attestée », « NON MESURÉ — aucune
+    # comparaison exécutée », « non recalculées »; the verifier restated the same major
+    # through seven revision rounds told only what was wrong. The remedy is the shape the
+    # approved twin of the batch used (reconstructed CPython draws, declared tolerance,
+    # « N comparaisons ; écart maximal … »).
+    "unmeasured-output": "la cellule déclare qu'une comparaison n'a pas eu lieu (« non "
+                         "attesté », « NON MESURÉ », « non recalculées ») : la collection de "
+                         "valeurs citées est vide et le test qui la garde n'est jamais pris. "
+                         "Refais la comparaison pour de vrai — (a) RECONSTRUIS le "
+                         "générateur de la source dans le langage cible "
+                         "(`random.Random(graine)` : MT19937, `getrandbits`, rejet jusqu'à un "
+                         "indice valide) et compare à tolérance déclarée ; (b) générateur "
+                         "non reconstructible à coût raisonnable (PCG64 de NumPy, module "
+                         "local) : compare les valeurs que tu recalculeras à celles que la "
+                         "source AFFICHE, citées comme telles et NON VIDES, sous tolérance "
+                         "déclarée, ou asserte un invariant (régime, ordre, signe). Supprime "
+                         "le message « non mesuré » et son garde ; n'affiche jamais une autre "
+                         "valeur comme si c'était la même. Un fait réellement hors de portée "
+                         "du jumeau (HTTP réel, tokens, durée) se dit dans une cellule "
+                         "MARKDOWN, jamais dans la sortie d'une cellule de code",
     "prose-anchor": "la prose (markdown) cite un chiffre que les sorties de CE carnet "
                     "n'affichent pas — souvent recopié du jumeau, dont les mesures "
                     "diffèrent : remplace-le par la valeur imprimée par la cellule de code "
@@ -7030,6 +8377,15 @@ _GATE_FIX_TEXT = {
                         "peuvent varier) : aligne les `println!` (libellés, ordre, "
                         "formatage des nombres et des booléens) sur le jumeau, sans rien "
                         "imprimer de plus",
+    # c0182 (28/11), CoursIA#29124: the review asked for the ratio alone; the method
+    # sentence stays, the milliseconds leave the notebook.
+    "rust-absolute-time": "un portage Rust ne cite aucune durée absolue (ns, µs, ms, s) dans "
+                          "son markdown, ni en prose ni en tableau : elle dépend de la machine "
+                          "et du jour. Ce que Rust apporte se dit en RAPPORT mesuré (« x14 », "
+                          "ou « rien de net à gagner » quand les plages se recouvrent) avec la "
+                          "méthode en une phrase (ce qui est chronométré, combien de "
+                          "répétitions, quelle statistique) : retire la colonne ou le chiffre "
+                          "de durée et garde le rapport ; ne touche pas aux sorties ni au code",
 }
 
 
@@ -7228,6 +8584,25 @@ async def revision_dotnet_api(pm, rec: dict, kname: str, exec_dir: Path, built_p
     return (g or {}).get("block") or ""
 
 
+def _cell_ids(items) -> set:
+    return {i.get("cell") for i in (items or []) if isinstance(i, dict)
+            and isinstance(i.get("cell"), int)}
+
+
+def contest_maintained(contested, findings) -> bool:
+    """Whether a verifier that re-judged an UNCHANGED draft still rejects on a cell the
+    builder CONTESTED. Read only by the stop rule of a contested-only round: a maintained
+    contest is final for the invocation (looping would ask the builder the same question
+    again, CoursIA#27288), while a reject whose contested cells were all LIFTED rests on
+    findings the builder has never seen and must be handed over. Measured fournée o20,
+    CoursIA#27742 (23/11): the builder contested cell 2; the verifier, reading the module
+    sources for the first time, lifted cell 2 and rejected on cell 10 instead — the old
+    rule stopped there and the new finding never reached the builder. No usable cell on
+    the contested side is NOT a proven lift: the reject stands (stop)."""
+    cells = _cell_ids(contested)
+    return not cells or bool(cells & _cell_ids(findings))
+
+
 async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path: Path,
                       kname: str, exec_dir: Path, conventions: str, create_mode: bool,
                       wt_path: Path, out_dir: Path) -> None:
@@ -7274,12 +8649,16 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                                       entry)
             env = await sk_call_retry(
                 sk, args, rec, f"6-revise+{rnd}",
-                revision_prompt(issue, revision_view(built_path), findings, conventions,
+                revision_prompt(issue, revision_view(built_path, cited=cited_cells(findings)),
+                                findings, conventions,
                                 spec=bool(getattr(args, "from_spec", False)),
                                 twin_view=(twin_reference_view(src_nb)
                                            if src_nb and Path(src_nb) != Path(built_path)
                                            else ""),
-                                api_block=api_block),
+                                api_block=api_block,
+                                modules=(local_modules(src_nb)
+                                         if src_nb and Path(src_nb) != Path(built_path)
+                                         else None)),
                 None, max_tokens=BUILD_MAX_TOKENS)
             entry["conversation_id"] = env.get("conversation_id")
             part, env = await parse_or_repair(sk, args, rec, f"6-revise+{rnd}", env, None,
@@ -7287,6 +8666,18 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             if not part:
                 entry["result"] = (gate_refusal(env) or call_failure(env) or "unparsed")
                 entry["raw_tail"] = (env.get("response") or "")[-1500:]
+                refusal = defer_refusal(env)
+                if refusal:
+                    # scheduler defer contract: the round was never held, so the reject it
+                    # would have answered is not this run's last word either. Measured 23/11
+                    # 00:08Z (CoursIA#28069, batch s6r): an execution the builder had to
+                    # answer, and the revise call met the five-hour wall — left on its
+                    # reject the grain was failed and [RELEASED], a three-day fleet-wide
+                    # lock for a repair the provider refused to hear. The reject is kept in
+                    # last_content_verdict for a --revise-from resume; the entry keeps
+                    # naming the cause.
+                    rec["last_content_verdict"] = rec["verdict"]
+                    rec["verdict"] = refusal
             elif not part.get("cells") and part.get("contested"):
                 # A valid, cell-free answer is the documented contest path, not a malformed
                 # reply. CoursIA#27288 (23/11, o1/Terra): the builder correctly explained
@@ -7310,25 +8701,39 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                     applied = True
                     normalize_sources(built_path)
                     rec["verdict"] = "revising"
-                    kid = await start_kernel(pm, kname, exec_dir)
-                    rec["kernel_id"] = kid
-                    if kid is None:
-                        rec["verdict"] = "kernel-start-failed"
+                    if (not revision_touches_code(built_path, rep["replaced"])
+                            and kept_outputs_sound(rec, built_path)):
+                        # A round that rewrote only markdown changed nothing the notebook
+                        # computes: the outputs on disk are still the ones the previous
+                        # execution produced, and they are what the verifier compares the
+                        # text with. Re-executing here only redrew the measured durations,
+                        # so every value the reviser had just quoted from the displayed
+                        # outputs was stale before the verifier read it (CoursIA#28944,
+                        # 28/11: the verifier cited 1 403 ms as the committed output, the
+                        # reviser computed the ratio it asked for from that value, and the
+                        # post-edit re-execution committed 1 366 ms — rejected as stale).
+                        entry["exec_skipped"] = "markdown-only"
+                        kept_outputs_verdict(rec, built_path)
                     else:
-                        code_idx = [i for i, c in enumerate(_cells(built_path))
-                                    if c.get("cell_type") == "code"]
-                        rec["execution"] = await execute_cells(pm, built_path, kid, code_idx)
-                        if code_idx and rec.get("execution") and args.repair_rounds > 0:
-                            await repair_kernel_errors(
-                                sk, pm, args, rec, built_path, kname, exec_dir, kid, code_idx,
-                                entry["conversation_id"], conventions,
-                                stage=f"6-revise+{rnd}-repair")
-                    if rec.get("kernel_id"):
-                        rec["kernel_stop"] = await pm_call(
-                            pm, "manage_kernel", {"action": "stop",
-                                                  "kernel_id": rec["kernel_id"]})
-                    execution_verdict(rec, built_path)
-                    note_execution_kernel(rec, kname)
+                        kid = await start_kernel(pm, kname, exec_dir)
+                        rec["kernel_id"] = kid
+                        if kid is None:
+                            rec["verdict"] = "kernel-start-failed"
+                        else:
+                            code_idx = [i for i, c in enumerate(_cells(built_path))
+                                        if c.get("cell_type") == "code"]
+                            rec["execution"] = await execute_cells(pm, built_path, kid, code_idx)
+                            if code_idx and rec.get("execution") and args.repair_rounds > 0:
+                                await repair_kernel_errors(
+                                    sk, pm, args, rec, built_path, kname, exec_dir, kid, code_idx,
+                                    entry["conversation_id"], conventions,
+                                    stage=f"6-revise+{rnd}-repair")
+                        if rec.get("kernel_id"):
+                            rec["kernel_stop"] = await pm_call(
+                                pm, "manage_kernel", {"action": "stop",
+                                                      "kernel_id": rec["kernel_id"]})
+                        execution_verdict(rec, built_path)
+                        note_execution_kernel(rec, kname)
         entry["elapsed_build_s"] = round(time.time() - t0, 1)
         contested_only = entry.get("result") == "contested-only"
         if not applied and not contested_only:
@@ -7353,10 +8758,21 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         entry["elapsed_s"] = round(time.time() - t0, 1)
         done += 1
         if contested_only:
-            # The unchanged draft was independently judged once. Looping would ask the
-            # builder to contest the same findings again; a resumed invocation may add
-            # missing data or a new strategy before paying another revision.
-            break
+            # The unchanged draft was independently judged once more. A reject that still
+            # stands on a cell the builder CONTESTED is final for this invocation: looping
+            # would ask it to contest the same finding again (CoursIA#27288), and a resumed
+            # invocation may add missing data or a new strategy before paying another
+            # revision. A reject whose contested cells were all LIFTED is another matter:
+            # it rests on findings the builder has never seen, and the loop goes on to hand
+            # them over (fournée o20, CoursIA#27742 — contest_maintained).
+            out = [f for f in (rec.get("verify") or {}).get("findings") or []
+                   if isinstance(f, dict)]
+            if (not str(rec.get("verdict") or "").startswith("verify-") or not out):
+                break               # not re-judged, or nothing actionable: as before
+            entry["contest"] = ("maintained" if contest_maintained(entry.get("contested"), out)
+                                else "lifted")
+            if entry["contest"] == "maintained":
+                break
         if (rec.get("verdict") == "verify-reject"
                 and revise_round_extends(done, budget, cap, source_in,
                                          (rec.get("verify") or {}).get("source"),
@@ -7369,10 +8785,14 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
     # the gates were fixed overwrote verify.source, so this only touches the never-fixed
     # case. Execution repair follows the same rule (verify.source "execution"); a kernel
     # that died during a round keeps its own verdict instead of being masked.
+    # A deferral (capacity gate, provider 429) met during a round is the run's verdict too:
+    # the scheduler defers, and the repair is had when the refusal lifts, instead of the
+    # grain being released on a repair nobody could attempt (CoursIA#28069, 23/11 00:08Z).
     src = (rec.get("verify") or {}).get("source")
     if (src in ("gates", "execution")
             and not str(rec.get("verdict") or "").startswith(("verify-approved",
                                                                MIDRUN_REFUSED))
+            and not str(rec.get("verdict") or "").startswith("deferred-by-")
             and rec.get("verdict") != "kernel-start-failed"):
         origin = rec.get("gate_repair" if src == "gates" else "exec_repair") or {}
         rec["verdict"] = origin.get("from") or rec["verdict"]
@@ -7395,6 +8815,47 @@ _REVISE_CARRY = ("plan", "kernel", "kernel_cwd", "create_mode", "create_metadata
                  "built_notebook", "conversation_id", "execution", "c2", "gates", "structure",
                  "verify", "revisions", "exec_mode", "repo_origin", "last_content_verdict",
                  "executed_kernel", "kernelspec_align")
+
+# Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
+# gestures are worth retrying -- on the build as it is.
+# `pr-integration-red:` too (ms#1912, merge of main 29/11): the build was approved and only
+# a repo guard measured red after the integration, so the branch was kept unpushed. Once
+# the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
+# -- the recycling of a paid grain, never a rebuild.
+PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
+                       "pr-push-failed", "pr-repo-unresolved", "pr-create-failed",
+                       "pr-rebase-failed", "pr-integration-red:")
+
+
+def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
+    """Is the build on disk the one the verifier approved? (stage-5-only resume, 23/11)
+
+    ``changed`` False only on a measured proof. A trace written since 23/11 binds the
+    approval to the build's sha256 (and a graft binds its own: the approved cells plus
+    the markdown the source gained). An older trace is held to its last verify record:
+    the build must not have been written after that verification finished. No record,
+    no proof. Fail-closed before anything is pushed."""
+    out: dict = {"changed": True}
+    try:
+        digest = hashlib.sha256(built.read_bytes()).hexdigest()
+    except OSError as e:
+        return out | {"why": f"build unreadable: {e}"[:160]}
+    out["sha256"] = digest[:16]
+    bound = {(prior.get("verify") or {}).get("built_sha256"),
+             ((prior.get("pr") or {}).get("graft") or {}).get("sha256")} - {None}
+    if bound:
+        return out | {"by": "sha256", "changed": digest not in bound}
+    try:
+        last = json.loads((out_dir / f"verify-{issue}.json").read_text(encoding="utf-8"))
+        t = datetime.fromisoformat(str(last["finished"]).replace("Z", "+00:00"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return out | {"why": "no verify record to hold the build to"}
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    mtime = datetime.fromtimestamp(built.stat().st_mtime, timezone.utc)
+    return out | {"by": "mtime-vs-last-verify", "changed": mtime > t,
+                  "built_mtime": mtime.isoformat(timespec="seconds"),
+                  "verify_finished": t.isoformat(timespec="seconds")}
 
 
 async def run_revision(args, rec: dict) -> dict:
@@ -7432,13 +8893,20 @@ async def run_revision(args, rec: dict) -> dict:
     # The content field, when present, is what this gate decides on; old traces fall back
     # to the top-level verdict unchanged.
     content_prior = prior.get("last_content_verdict") or prior.get("verdict")
+    stage5_only = False
     if resume_from:
         # a late-claim refusal is resumable once the holder RELEASED the notebook: the
         # build was approved and only the reservation failed (21/11, #27851). The live
         # scoped claim re-read below refuses again while another lane still holds it.
         late_refused = (str(prior.get("verdict") or "").startswith(LATE_CLAIM_REFUSED)
                         and (prior.get("verify") or {}).get("verdict") == "approve")
-        if prior.get("verdict") != "verify-error" and not late_refused:
+        # 23/11 (#28209): stage 5 refused to DELIVER an approved build (a source drift
+        # made of one markdown cell). The build on disk is the one the verifier
+        # approved: stage 5 is re-run on it as it is -- no gate, no verify, no model turn.
+        stage5_only = (str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+                       and content_prior == "verify-approved"
+                       and (prior.get("verify") or {}).get("verdict") == "approve")
+        if prior.get("verdict") != "verify-error" and not late_refused and not stage5_only:
             rec["verdict"] = f"refused-verify-not-crashed:{prior.get('verdict')}"
             return rec
     elif content_prior != "verify-reject":
@@ -7535,13 +9003,13 @@ async def run_revision(args, rec: dict) -> dict:
     src_nb = _prior_src_nb(prior, wt_path, args.notebook)
     exec_dir = Path(prior.get("kernel_cwd") or "")
     for label, p in (("worktree", wt_path), ("built", built), ("source", src_nb),
-                     ("kernel-cwd", exec_dir)):
+                     *(() if stage5_only else (("kernel-cwd", exec_dir),))):
         if not str(p) or not p.exists():
             rec["verdict"] = f"refused-revise-{label}-missing:{p}"
             return rec
     repo = Path(args.repo)
     origin = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "origin"],
-                            capture_output=True, text=True).stdout.strip()
+                            capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     if "jsboige/CoursIA" not in origin and not args.allow_foreign_origin:
         rec["verdict"] = f"refused-foreign-origin:{origin or 'no-origin'}"
         return rec
@@ -7575,6 +9043,39 @@ async def run_revision(args, rec: dict) -> dict:
            or (prior.get("create_mode") or {}).get("target") or "")
     kname = (args.kernel_override or (tag_kernel(tgt) if create_mode else None)
              or (prior.get("kernel") or {}).get("kernel_name") or "")
+    if stage5_only:
+        # Only a build PROVEN untouched since its approval is delivered; the worktree is
+        # the one the run recorded (restored above at its head when the scheduler had
+        # released it), so stage 5 measures the drift against the build's own base.
+        state = approved_build_state(prior, built, out_dir, args.issue)
+        # The source as the previous attempt measured it, when the build it delivered
+        # from is aligned with it (no drift, markdown-only drift, or a graft that
+        # succeeded): a cell the source gained SINCE is grafted onto the grafted build.
+        # A build the previous attempt could not align (graft refused, structure/code
+        # drift) is measured from its own base again.
+        prev_pr = prior.get("pr") if isinstance(prior.get("pr"), dict) else {}
+        prev_drift, prev_graft = prev_pr.get("source_drift") or {}, prev_pr.get("graft") or {}
+        aligned = (prev_drift.get("drift") in ("none", "markdown-only")
+                   or (prev_drift.get("drift") == "markdown-added" and prev_graft.get("ok")))
+        rec["stages"]["pr_resume"] = {
+            "from": prior.get("verdict"), "build": state,
+            "main_blob": prev_drift.get("main_blob")
+            if aligned and prev_drift.get("main_blob") else None,
+            # The commit the previous attempt pushed before dying at `gh pr create`: the
+            # stage-5 push may replace exactly that one, under lease (#1885). Absent from an
+            # older trace -> no lease -> a same-named branch is refused, never force-replaced.
+            "pushed_sha": (prev_pr.get("head_sha") or None)
+            if prior.get("verdict") == "pr-create-failed" else None}
+        rec["revised_from"]["mode"] = "pr"
+        if state["changed"]:
+            rec["verdict"] = ("refused-pr-resume-build-changed:"
+                              f"{state.get('by') or state.get('why') or 'unproven'}")
+            return rec
+        note_content_verdict(rec, "verify-approved")
+        if args.max_stage >= 5 and late_reservation(args, rec):
+            stage5_pr(args, rec, wt_path, built, issue, token)
+        rec["finished"] = utcnow()
+        return rec
     if resume_from:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
@@ -7588,9 +9089,7 @@ async def run_revision(args, rec: dict) -> dict:
         # a seeded gate repair enters the loop as a reject; the exhaustion-restore
         # inside revise_loop brings the honest gates-failed verdict back if the
         # repair never succeeds
-        resumed = ((rec.get("gate_repair") or {}).get("resumed")
-                   or (rec.get("exec_repair") or {}).get("resumed"))
-        rec["verdict"] = "verify-reject" if resumed else prior["verdict"]
+        rec["verdict"] = "verify-reject"
     await revise_loop(args, rec, issue=issue, src_nb=src_nb, built_path=built, kname=kname,
                       exec_dir=exec_dir, conventions=conventions, create_mode=create_mode,
                       wt_path=wt_path, out_dir=out_dir)
@@ -7614,7 +9113,7 @@ async def run(args, rec: dict) -> dict:
     # jsboige/vllm#20250 — right number, wrong repo; multi-remote checkouts also hide this,
     # `git remote -v | head` shows only the alphabetically first remote).
     origin = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "origin"],
-                            capture_output=True, text=True).stdout.strip()
+                            capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     rec["repo_origin"] = origin
     if "jsboige/CoursIA" not in origin and not args.allow_foreign_origin:
         rec["verdict"] = f"refused-foreign-origin:{origin or 'no-origin'}"
@@ -7838,7 +9337,8 @@ async def run(args, rec: dict) -> dict:
                                               ctx, view, conventions)
             elif create_mode:
                 prompt = creation_prompt(args.issue, issue_eff, args.notebook, args.source_nb,
-                                         kernel, ctx, view, conventions, cs_view)
+                                         kernel, ctx, view, conventions, cs_view,
+                                         modules=local_modules(src_nb))
             else:
                 prompt = plan_prompt(args.issue, issue_eff, args.notebook, kernel,
                                      ctx, view, conventions)
@@ -7854,14 +9354,15 @@ async def run(args, rec: dict) -> dict:
             rec["stage1_s"] = round(time.time() - t1, 1)
             if args.max_stage < 2:
                 rec["verdict"] = ("stage1-only" if plan
-                                  else gate_refusal(env)
+                                  else defer_refusal(env)
                                   or f"stage1-{call_failure(env) or 'unparsed'}")
                 return rec
             if not plan:
                 # a mid-flight gate refusal defers (scheduler retries with backoff),
                 # everything else that killed the plan call stays terminal — 18/11
-                # wave-1c #27103 burned terminally on exactly this distinction.
-                rec["verdict"] = (gate_refusal(env)
+                # wave-1c #27103 burned terminally on exactly this distinction. A provider
+                # 429 defers for the same reason (23/11), and so does a cut transport (26/11).
+                rec["verdict"] = (defer_refusal(env)
                                   or f"stage1-{call_failure(env) or 'unparsed'}")
                 return rec
             exec_idx = plan.get("execute_cells") or []
@@ -7934,7 +9435,8 @@ async def run(args, rec: dict) -> dict:
             if not exists:
                 rec["verdict"] = "build-no-notebook"
             elif not rec["built_notebook"]["changed"]:
-                rec["verdict"] = f"build-{call_failure(env2) or 'no-change'}"
+                rec["verdict"] = (defer_refusal(env2)   # scheduler defer contract
+                                  or f"build-{call_failure(env2) or 'no-change'}")
             else:
                 rec["structure"] = (verify_structure_create(src_nb, scratch) if create_mode
                                     else verify_structure(src_nb, scratch, plan))
@@ -8039,7 +9541,7 @@ def _keep_prior_trace(out: Path, prefix: str) -> str:
     raise OSError(f"no free snapshot name beside {out}")   # never fall back to overwriting
 
 
-def _record_refusal(args, verdict: str, **fields) -> None:
+def _record_refusal(args, verdict: str, detail: str | None = None, **fields) -> None:
     """Write a refusal's trace and ledger line before `ap.error`, preserving the record
     it would overwrite. Factored out of `_preflight` (24/11, ms#1912 review) so that
     every refusal before spend leaves the same evidence -- see `_preflight`: without
@@ -8049,7 +9551,14 @@ def _record_refusal(args, verdict: str, **fields) -> None:
     grain's out_dir is the OLD run directory, and the paid record of the first pass --
     execution, findings, gates, the kept branch's commit -- is exactly what a refusal
     of the second pass must not erase. `_keep_prior_trace` never replaces a copy: two
-    refusals in the same second (a retry loop) get two files."""
+    refusals in the same second (a retry loop) get two files.
+
+    `detail` -- the remedy `ap.error` is about to print -- goes into the record as
+    `refusal` and, cut at 600 characters, into the ledger line. The verdict line is
+    printed on stdout last, like main()'s: a detached driver reaps with an unknown
+    return code, so its scheduler reads the verdict from that line alone (28/11,
+    CoursIA#29058: a refusal without it read as '' -- a run failure -- and released
+    the grain's claim)."""
     out_dir = Path(args.out_dir)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -8062,6 +9571,8 @@ def _record_refusal(args, verdict: str, **fields) -> None:
         rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
                "finished": utcnow(), "lane": args.lane, "dry": True, "calls": [],
                "verdict": verdict}
+        if detail is not None:
+            rec["refusal"] = detail
         rec.update(fields)
         if kept:
             rec["preserved_prior_trace"] = kept
@@ -8069,9 +9580,210 @@ def _record_refusal(args, verdict: str, **fields) -> None:
         with open(out_dir / "ledger.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps({k: rec.get(k) for k in
                                  ("issue", "notebook", "started", "finished", "verdict", "lane")}
-                                | {"calls": 0, "preserved_prior_trace": kept}, ensure_ascii=False) + "\n")
+                                | {"calls": 0, "preserved_prior_trace": kept}
+                                | ({"refusal": detail[:600]} if detail is not None else {}),
+                                ensure_ascii=False) + "\n")
     except OSError:
         pass          # the refusal must not be masked by a failed trace write
+    print(json.dumps({"issue": args.issue, "verdict": verdict, "calls": 0},
+                     ensure_ascii=False), flush=True)
+
+
+def _server_modules(root: Path) -> list[str]:
+    """The modules of `root` that its `sk_agent.py` loads: the closure of its local imports.
+
+    Read with `ast`, so an import inside a function (a plugin loaded on demand) counts; a
+    name counts only when `root/<name>.py` exists, so the third-party and stdlib imports
+    fall away. Scripts that sit beside the server and are never imported (benchmarks,
+    inventory generators, tests) are not part of what the server runs.
+    """
+    import ast
+
+    seen: set[str] = set()
+    todo = ["sk_agent"]
+    while todo:
+        name = todo.pop()
+        if name in seen or not (root / f"{name}.py").is_file():
+            continue
+        seen.add(name)
+        try:
+            tree = ast.parse((root / f"{name}.py").read_bytes())
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                todo.extend(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                todo.append(node.module.split(".")[0])
+    return sorted(f"{n}.py" for n in seen)
+
+
+def _server_drift() -> dict | None:
+    """The sk-agent SERVER this launch would spawn is not the tree this driver runs from.
+
+    Measured 28/11 (po-2028:claudish): the launch recipes took the driver from an
+    `origin/main` worktree, but pointed `NBCODER_SK_DIR` at the seat's roo-extensions
+    checkout (`c13208128`), which did not carry #1978 -- the fix for the `tool_result`
+    orphan left by context condensation. Two grains died on a MiniMax
+    `400 tool result's tool id(...) not found (2013)` that the merged fix prevents:
+    CoursIA#28976 (o66b) and CoursIA#29058 (o69c, 283 s, after three condensations). The
+    "harness is origin/main" check covered the driver only; nothing compared the server.
+
+    Asked only where the answer is certain: `NBCODER_SK_DIR` overrides the server path, the
+    driver has a sibling sk-agent root (`../..` holding `sk_agent.py`), and the two resolve
+    to different directories. The comparison covers the modules the sibling's server loads
+    (`_server_modules`), line endings normalised (a CRLF checkout of the same commit is the
+    same server). Anything it cannot read is left alone. Only paths and file names are
+    reported. `NBCODER_PREFLIGHT_SERVER_DRIFT=0` disables the check, for a seat that runs an
+    older server on purpose.
+    """
+    if os.environ.get("NBCODER_PREFLIGHT_SERVER_DRIFT", "").strip() == "0":
+        return None
+    if not os.environ.get("NBCODER_SK_DIR"):
+        return None                   # without the override SK_DIR IS the sibling (or legacy)
+    sibling = (HERE / "../..").resolve()
+    if not (sibling / "sk_agent.py").is_file():
+        return None
+    try:
+        server = Path(SK_DIR).resolve()
+        if server == sibling:
+            return None
+
+        def body(p: Path) -> bytes:
+            return p.read_bytes().replace(b"\r\n", b"\n")
+        drifted: list[str] = []
+        for rel in _server_modules(sibling):
+            theirs = server / rel
+            if not theirs.is_file():
+                drifted.append(f"{rel} (absent)")
+            elif body(theirs) != body(sibling / rel):
+                drifted.append(rel)
+    except OSError:
+        return None
+    if not drifted:
+        return None
+    return {"server": str(server), "driver_tree": str(sibling), "drifted": drifted}
+
+
+def _seat_credential_gaps(args) -> list[str]:
+    """Model entries whose key cannot resolve in THIS environment (24/11, o34b).
+
+    Measured 24/11 19:13Z (po-2028:claudish, CoursIA#28079): the `nb-*` entries of the
+    seat's config name their key through `api_key_env: ZAI_API_KEY`, nothing defined that
+    variable on the seat, and sk-agent's `resolve_api_key()` fell back to its `no-key`
+    default. The launch paid stage 0 (worktree, claim pre-check, issue read -- 60 s),
+    opened the two MCP sessions, and its first model call answered
+    `401 invalid proxy authentication`: a 125 s corpse, one call, verdict
+    `stage1-auth-failed`. The seat's launcher knew the export; the harness never asked.
+
+    Refuses on NAMES only -- role, agent, model entry, environment variable -- never on a
+    value, and only the certain case: the variable sk-agent will read is empty here AND the
+    entry carries no literal it would fall back to. Everything this cannot read (an
+    unreadable config, an unknown preset, a model entry it cannot find) is left to sk-agent,
+    which refuses those by name. `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a
+    seat whose endpoint serves without a key.
+    """
+    if os.environ.get("NBCODER_PREFLIGHT_CREDENTIALS", "").strip() == "0":
+        return []
+    try:
+        cfg = json.loads(Path(SK_CONFIG).read_text(encoding="utf-8"))
+        agents = {a["id"]: a for a in cfg.get("agents") or [] if isinstance(a, dict) and a.get("id")}
+        models = {m["id"]: m for m in cfg.get("models") or [] if isinstance(m, dict) and m.get("id")}
+    except Exception:
+        return []                 # not this check's question: the path check above already ran
+    roles = [("coder", args.agent, args.coder_model)]
+    if args.max_stage >= 4:       # the verifier is a separate process on the same config + env
+        roles.append(("verifier", args.verifier_agent, args.verifier_model))
+    if args.spec_mode == "run":
+        roles.append(("spec", args.agent, args.spec_model))
+    gaps: list[str] = []
+    judged: set[str] = set()
+    for role, agent_id, override in roles:
+        ref = override or (agents.get(agent_id) or {}).get("model")
+        model = models.get(ref)
+        if not ref or not model or ref in judged:
+            continue
+        judged.add(ref)
+        var = str(model.get("api_key_env") or "").strip()
+        literal = model.get("api_key")
+        usable = isinstance(literal, str) and literal.strip() not in ("", "no-key")
+        if var and not usable and not (os.environ.get(var) or "").strip():
+            gaps.append(f"{role}: agent {agent_id} -> model {ref} reads its key from "
+                        f"${var}, which is not set in this environment")
+    return gaps
+
+
+def _tree_has(repo: Path, rev: str, rel: str) -> str | None:
+    """Is `rel` in `rev`'s tree? "in-tree", "absent" (provably) or None (git cannot answer).
+
+    `git cat-file -e` exits 128 for an absent path and for everything it cannot read (no
+    such rev, not a repository), so the verdict is read from its message: only `does not
+    exist in` is an absence. A path that `exists on disk, but not in` the rev (measured
+    24/11: a spelling that differs by case, on a case-insensitive filesystem) is neither:
+    the main checkout's working tree says nothing about the fresh worktree, so the check
+    stays out of the way.
+    """
+    p = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{rev}:{rel}"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=120)
+    if p.returncode == 0:
+        return "in-tree"
+    return "absent" if "does not exist in" in (p.stderr or "") else None
+
+
+def _launch_target_gap(args) -> dict | None:
+    """A launch whose own target, twin or metadata cannot be reached (24/11, o34).
+
+    Measured 24/11 (po-2028:claudish, CoursIA#28079): a creation grain queued without its
+    twin. The driver built the worktree, ran the claim pre-check and read the issue before
+    `run()` found an absent target and no `--source-nb`: 95 s, verdict
+    `notebook-not-found`, nothing on the issue naming what was missing. The answer needed
+    only the ref the worktree is cut from, which was known before any of that was paid.
+
+    The same holds for the three other answers `run()`'s target resolution draws from that
+    ref alone (`target-already-exists`, `meta-from-not-found`, `source-nb-not-found`), so
+    they are asked here too, in `run()`'s own order. Read against a FRESH origin/main -- the
+    fetch `prepare_worktree` makes: on a stale ref the check would refuse a correction
+    whose target merged since the last fetch. A resume (`--revise-from` / `--verify-from`)
+    reads its creation mode from the trace and is not asked. When git cannot answer,
+    nothing is refused.
+    """
+    if args.revise_from or args.verify_from:
+        return None
+    repo = Path(args.repo)
+
+    def norm(s) -> str:
+        return str(s).replace("\\", "/")
+    try:
+        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                                 timeout=120)
+        if fetched.returncode != 0:
+            return None                # an unreadable or stale ref is never an answer
+        rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                              "origin/main^{commit}"], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=60).stdout.strip()
+        if not rev:
+            return None
+        gap = {"origin_main": rev[:10]}
+        target = _tree_has(repo, rev, norm(args.notebook))
+        creation = bool(args.source_nb or args.from_spec)
+        if target == "in-tree" and creation:
+            return gap | {"reason": "target-already-exists", "target": norm(args.notebook)}
+        if creation and args.meta_from and _tree_has(repo, rev, norm(args.meta_from)) == "absent":
+            return gap | {"reason": "meta-from-not-found", "meta_from": norm(args.meta_from)}
+        if args.source_nb:
+            twin = _tree_has(repo, rev, norm(args.source_nb))
+            if twin == "absent":
+                return gap | {"reason": "source-nb-absent", "source_nb": norm(args.source_nb),
+                              "target": norm(args.notebook)}
+            return None                # the twin resolves (or git cannot say): the creation proceeds
+        if not creation and target == "absent":
+            return gap | {"reason": "creation-grain-without-twin", "target": norm(args.notebook)}
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def _preflight(ap, args) -> None:
@@ -8097,6 +9809,12 @@ def _preflight(ap, args) -> None:
     The kept name has only a SECOND of resolution, and a retry loop is precisely the case
     where two refusals land in the same second: the second copy would silently replace the
     first. `_keep_prior_trace` never replaces an existing copy, it adds a suffix instead.
+
+    Four refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
+    a SERVER that is not the tree this driver runs from (`_server_drift`, 28/11), a model
+    CREDENTIAL that does not resolve here (`_seat_credential_gaps`, 24/11), a TARGET the
+    launch cannot reach (`_launch_target_gap`, 24/11). Each is asked only once the previous
+    one is clean, and each names its own remedy in its own verdict.
     """
     missing = [f"{name}={path}" for name, path, ok in (
         ("sk_agent.py (NBCODER_SK_DIR)", SK_DIR / "sk_agent.py", (SK_DIR / "sk_agent.py").is_file()),
@@ -8105,11 +9823,64 @@ def _preflight(ap, args) -> None:
         ("NBCODER_PM_PY", PM_PY, PM_PY.is_file()),
         ("NBCODER_PM_CWD", PM_CWD, PM_CWD.is_dir()),
     ) if not ok]
-    if not missing:
+    drift = None if missing else _server_drift()
+    credential = [] if (missing or drift) else _seat_credential_gaps(args)
+    target_gap = None if (missing or drift or credential) else _launch_target_gap(args)
+    if not missing and not drift and not credential and not target_gap:
         return
-    detail = "seat wiring does not resolve here — point the env var at a real path: " \
-             + " | ".join(missing)
-    _record_refusal(args, "refused-wiring-unresolved", wiring_missing=missing)
+    if missing:
+        verdict = "refused-wiring-unresolved"
+        detail = ("seat wiring does not resolve here — point the env var at a real path: "
+                  + " | ".join(missing))
+    elif drift:
+        verdict = "refused-server-drift"
+        detail = (f"the sk-agent server this launch would spawn (NBCODER_SK_DIR={drift['server']}) "
+                  f"is not the tree this driver runs from ({drift['driver_tree']}) — it differs "
+                  "in " + ", ".join(drift["drifted"]) + "; a fix merged into the driver's tree "
+                  "never reaches a server started from another checkout. Point NBCODER_SK_DIR at "
+                  f"{drift['driver_tree']} (NBCODER_SK_PY and NBCODER_SK_CONFIG keep the seat's "
+                  "venv and config) | NBCODER_PREFLIGHT_SERVER_DRIFT=0 disables this check")
+    elif credential:
+        verdict = "refused-credential-unresolved"
+        detail = ("a model this launch calls cannot authenticate here — export the named "
+                  "environment variable in the launching shell (never write a key in the "
+                  "config or on a command line); sk-agent sends no usable key and the first "
+                  "call answers 401: " + " | ".join(credential)
+                  + " | NBCODER_PREFLIGHT_CREDENTIALS=0 disables this check")
+    else:
+        verdict = "refused-target-unresolved"
+        gap = target_gap or {}
+        sha = gap.get("origin_main")
+        reason = gap.get("reason")
+        if reason == "source-nb-absent":
+            detail = (f"--source-nb {gap.get('source_nb')} is absent from origin/main ({sha}): "
+                      "a creation grain's twin must exist there")
+        elif reason == "target-already-exists":
+            detail = (f"{gap.get('target')} already exists on origin/main ({sha}) and this "
+                      "launch declares a creation (--source-nb / --from-spec): a correction "
+                      "drops those flags, a creation names a target that does not exist yet")
+        elif reason == "meta-from-not-found":
+            detail = (f"--meta-from {gap.get('meta_from')} is absent from origin/main ({sha}): "
+                      "the created deliverable inherits that notebook's kernelspec and "
+                      "language_info")
+        else:
+            detail = (f"{gap.get('target')} is absent from origin/main ({sha}) and this launch "
+                      "names no twin — a creation grain passes --source-nb <repo-relative twin> "
+                      "(or --from-spec with --meta-from); a correction names a notebook that "
+                      "exists on origin/main")
+    fields = {}
+    if missing:
+        fields["wiring_missing"] = missing
+    if drift:
+        fields["server_drift"] = drift
+    if credential:
+        fields["credential_missing"] = credential
+    if target_gap:
+        fields["target_gap"] = target_gap
+    # One recorder for every refusal before spend (ms#1912 review, 27/11): the trace,
+    # the ledger line and the stdout verdict line are written the same way here and
+    # in `_refuse_held_branch`.
+    _record_refusal(args, verdict, detail, **fields)
     ap.error(detail)
 
 
@@ -8121,14 +9892,28 @@ def _refuse_held_branch(ap, args) -> None:
     of that grain re-paid plan, build and verify, then died at `checkout -b <same
     name>` with `pr-branch-failed` -- class `run`, so it blocked the ramp too. Stage 5
     is the only place a branch is cut, so a kept branch always means an earlier launch
-    reached it; and no resume of THIS driver admits a stage-5 trace (`run_revision`
-    refuses every `pr-*` prior), so the refusal can only ever stop a fresh relaunch.
+    reached it.
+
+    One launch is let through (merge of main, 29/11): the stage-5-only resume of #1885
+    (`--verify-from` a trace whose verdict is in PR_REFUSED_VERDICTS). It pays no model
+    call and re-creates ITS OWN branch (`checkout -B`, lease push): refusing it would
+    close the very path that recycles a `pr-integration-red` or `pr-create-failed`
+    grain. Every other launch -- fresh, `--revise-from`, `--verify-from` a crash -- cuts
+    with `checkout -b` and is refused as before.
 
     The gate stands before `engine_tokens()` is read: zero model call. Two readings,
     one per verdict suffix -- `:pushed` (origin holds the branch: the delivery exists,
     follow the PR) and `:local` (the kept commits are local only: repair and push that
     branch, or move it aside deliberately before a rebuild). Either way the commits are
     NOT touched: the refusal is what keeps them."""
+    if getattr(args, "verify_from", None):
+        try:
+            prior_v = str((json.loads(Path(args.verify_from).read_text(encoding="utf-8"))
+                           or {}).get("verdict") or "")
+        except (OSError, ValueError, AttributeError):
+            prior_v = ""      # unreadable: run_revision refuses it, nothing is spent here
+        if prior_v.startswith(PR_REFUSED_VERDICTS):
+            return
     held = held_branch(Path(args.repo), delivery_branch(args))
     if not held:
         return
@@ -8147,21 +9932,29 @@ def _refuse_held_branch(ap, args) -> None:
     count = (f"{n} commit(s) outside origin/main" if isinstance(n, int)
              else "commit count unmeasured")
     if held["pushed"]:
+        # `pushed` reads an upstream configured locally before it asks origin (the
+        # ls-remote runs only without one): name which of the two was read, never more
+        # (ms#1912 review, 27/11).
+        seen = (f"upstream {held['upstream']} configured, origin not re-read"
+                if held["upstream"] else "origin advertises it")
         where = f"pushed ({held['upstream'] or 'advertised by origin'})"
-        recovery = (f"the branch is on origin at {short}: a PR may already exist -- "
-                    f"check `gh pr list --head {branch}` and follow or repair that one; "
-                    f"do not relaunch the grain")
+        recovery = (f"the branch was pushed ({seen}; local head {short}): a PR may "
+                    f"already exist -- check `gh pr list --head {branch}` and follow or "
+                    f"repair that one; do not relaunch the grain")
     else:
         where = "local, never pushed"
-        recovery = (f"the kept commits stay on `{branch}` ({short}, {count}): repair and "
-                    f"push that branch, or -- to rebuild deliberately -- move it aside "
+        recovery = (f"the kept commits stay on `{branch}` ({short}, {count}): once the "
+                    f"red guard's cause is repaired, re-run stage 5 alone on the approved "
+                    f"build with `--verify-from <the first pass's trace>` (kept beside "
+                    f"this refusal, `preserved_prior_trace`); repair and push that branch "
+                    f"by hand, or -- to rebuild deliberately -- move it aside "
                     f"first: `git -C {args.repo} branch -m {branch} {branch}-kept-{short}` "
                     f"(never delete paid work)")
     verdict = f"refused-branch-held:{'pushed' if held['pushed'] else 'local'}"
     detail = (f"delivery branch {branch} already exists in {args.repo} ({short}, {where}) "
               f"-- a relaunch would pay the whole build, then fail at `checkout -b`. "
               f"Refused before any model call. Recovery: {recovery}")
-    _record_refusal(args, verdict, held_branch=held, recovery=recovery)
+    _record_refusal(args, verdict, detail, held_branch=held, recovery=recovery)
     ap.error(detail)
 
 

@@ -5,6 +5,7 @@ Handles basic Create, Read, Update, Delete operations for notebooks and cells.
 Extracted from notebook_service.py for better modularity.
 """
 
+import hashlib
 import logging
 import os
 import threading
@@ -16,6 +17,11 @@ import nbformat
 from ..utils.file_utils import FileUtils
 
 logger = logging.getLogger(__name__)
+
+# The echo of the overwritten source is bounded so a large cell cannot flood
+# the caller's context; the sha256 of the FULL source is what proves what was
+# there, and it is never truncated (#4969).
+PREVIOUS_SOURCE_ECHO_LIMIT = 4000
 
 
 class NotebookCRUDService:
@@ -408,50 +414,209 @@ class NotebookCRUDService:
     async def update_cell(
         self,
         path: Union[str, Path],
-        index: int,
-        source: str,
+        index: Optional[int] = None,
+        source: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        cell_id: Optional[str] = None,
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
         """
-        Update a cell in a notebook.
+        Update a cell in a notebook, addressed by index and/or cell id.
+
+        #4969: the result echoes the cell that was actually written (index, id,
+        previous source, previous/new sha256). A caller holding a stale index
+        map can then compare what it expected against what it overwrote
+        instead of losing content silently. Addressing by ``cell_id`` is immune
+        to index shifts caused by an insertion or a removal between two calls;
+        passing both is accepted only when they designate the same cell.
 
         Args:
             path: Path to the notebook file
-            index: Index of cell to update
-            source: New cell content
+            index: Index of cell to update (required unless cell_id is given)
+            source: New cell content (required unless dry_run is True)
             metadata: Optional new metadata
+            cell_id: ``id`` of the cell to update (alternative or complement
+                to ``index``)
+            dry_run: Validate the addressing and return the echo without
+                writing anything
 
         Returns:
-            Dictionary with operation result
+            Dictionary with operation result and the echo of the target cell
+
+        Raises:
+            ValueError: Neither index nor cell_id given, unknown cell_id, or
+                no source in a non dry-run call
+            IndexError: Index out of range, or index and cell_id disagree
         """
         try:
             resolved_path = self.resolve_path(path)
             path = Path(resolved_path)
-            logger.info(f"Updating cell {index} in notebook: {path}")
+            logger.info(
+                f"Updating cell (index={index}, cell_id={cell_id}, dry_run={dry_run}) "
+                f"in notebook: {path}"
+            )
 
             with self._lock_for(resolved_path):
                 # Read existing notebook
                 notebook = FileUtils.read_notebook(path)
 
-                # Update cell using FileUtils
-                notebook = FileUtils.update_cell(notebook, index, source, metadata)
+                resolved_index = self._resolve_cell_address(notebook, index, cell_id)
+                cell = notebook.cells[resolved_index]
+                previous_source = cell.get("source", "")
+                written_id = cell.get("id")
 
-                # Write back to file
-                FileUtils.write_notebook(notebook, path)
+                if not dry_run and source is None:
+                    raise ValueError(
+                        "update_cell requires 'source' when dry_run is False"
+                    )
 
-                result = {
-                    "path": str(path),
-                    "updated_index": index,
-                    "cell_count": len(notebook.cells),
-                    "success": True,
-                }
+                echo = self._echo_of_cell(
+                    previous_source,
+                    new_source=None if dry_run else source,
+                )
 
-            logger.info(f"Successfully updated cell {index}")
+                if dry_run:
+                    result = {
+                        "path": str(path),
+                        "index": resolved_index,
+                        "updated_index": resolved_index,
+                        "id": written_id,
+                        "cell_count": len(notebook.cells),
+                        "dry_run": True,
+                        "success": True,
+                        **echo,
+                    }
+                else:
+                    # Update cell using FileUtils
+                    notebook = FileUtils.update_cell(
+                        notebook, resolved_index, source, metadata
+                    )
+
+                    # Write back to file
+                    FileUtils.write_notebook(notebook, path)
+
+                    result = {
+                        "path": str(path),
+                        "index": resolved_index,
+                        "updated_index": resolved_index,
+                        "id": written_id,
+                        "cell_count": len(notebook.cells),
+                        "dry_run": False,
+                        "success": True,
+                        **echo,
+                    }
+
+            logger.info(
+                f"Successfully {'validated' if dry_run else 'updated'} cell "
+                f"{resolved_index} (id={written_id})"
+            )
             return result
 
         except Exception as e:
             logger.error(f"Error updating cell in notebook {path}: {e}")
             raise
+
+    @staticmethod
+    def _echo_of_cell(
+        previous_source: str, new_source: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Build the echo of the cell that was addressed (#4969).
+
+        The echo is what lets a caller prove what it overwrote without
+        re-reading the notebook: ``previous_source`` is the source that was
+        there before the write, bounded to
+        ``PREVIOUS_SOURCE_ECHO_LIMIT`` characters (with
+        ``previous_source_truncated`` telling the caller that it was cut), and
+        ``previous_sha256`` / ``new_sha256`` are the sha256 of the FULL
+        previous source and of the source just written.
+
+        The hashes are the proof; the truncated text is the readable part.
+
+        Args:
+            previous_source: Source of the cell before the write
+            new_source: Source just written, or None in a dry run
+
+        Returns:
+            The echo fields
+        """
+        # A non-str source is an invariant break: let it raise, never hash "" as a false proof.
+        truncated = len(previous_source) > PREVIOUS_SOURCE_ECHO_LIMIT
+        echo: Dict[str, Any] = {
+            "previous_source": (
+                previous_source[:PREVIOUS_SOURCE_ECHO_LIMIT] if truncated else previous_source
+            ),
+            "previous_source_truncated": truncated,
+            "previous_sha256": hashlib.sha256(
+                previous_source.encode("utf-8")
+            ).hexdigest(),
+        }
+
+        if new_source is not None:
+            echo["new_sha256"] = hashlib.sha256(
+                new_source.encode("utf-8")
+            ).hexdigest()
+        else:
+            echo["new_sha256"] = None
+
+        return echo
+
+    @staticmethod
+    def _resolve_cell_address(
+        notebook, index: Optional[int], cell_id: Optional[str]
+    ) -> int:
+        """
+        Resolve the addressed cell to a concrete index (#4969).
+
+        Args:
+            notebook: Parsed notebook
+            index: Requested index, or None
+            cell_id: Requested cell id, or None
+
+        Returns:
+            The index of the targeted cell
+
+        Raises:
+            ValueError: No address given, or cell_id not found
+            IndexError: Index out of range, or index/cell_id disagree
+        """
+        if index is None and cell_id is None:
+            raise ValueError(
+                "update_cell requires either 'index' or 'cell_id'"
+            )
+
+        total = len(notebook.cells)
+        resolved = index
+
+        if cell_id is not None:
+            id_index = next(
+                (
+                    position
+                    for position, cell in enumerate(notebook.cells)
+                    if cell.get("id") == cell_id
+                ),
+                None,
+            )
+            if id_index is None:
+                available = [
+                    cell.get("id") for cell in notebook.cells[:10] if cell.get("id")
+                ]
+                raise ValueError(
+                    f"Cell id {cell_id!r} not found in notebook "
+                    f"({total} cells, first ids: {available})"
+                )
+            if index is not None and index != id_index:
+                raise IndexError(
+                    f"Addressing mismatch: cell id {cell_id!r} is at index "
+                    f"{id_index}, but index={index} was requested; refusing "
+                    f"to guess which one to overwrite"
+                )
+            resolved = id_index
+
+        if resolved < 0 or resolved >= total:
+            raise IndexError(f"Cell index {resolved} out of range (0-{total-1})")
+
+        return resolved
 
     async def list_notebooks(
         self, directory: Union[str, Path], recursive: bool = False

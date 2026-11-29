@@ -508,7 +508,7 @@ def test_stage5_commit_carries_its_own_identity(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     def sh(*cmd, cwd=None):
-        p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
         assert p.returncode == 0, (cmd, p.stderr)
         return p.stdout
 
@@ -592,7 +592,7 @@ def test_stage5_retries_add_commit_once_when_a_prefix_hook_rewrites_the_file(tmp
     from types import SimpleNamespace
 
     def sh(*cmd, cwd=None):
-        p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
         assert p.returncode == 0, (cmd, p.stderr)
         return p.stdout
 
@@ -667,7 +667,7 @@ def _push_repo(tmp_path):
     import subprocess
 
     def sh(*cmd):
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert p.returncode == 0, (cmd, p.stderr)
         return p.stdout
     origin = tmp_path / "origin.git"
@@ -751,14 +751,16 @@ def test_the_published_kernel_prefers_the_execution_record_to_carried_metadata()
 
 def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards=None,
                             expect="pr-created", flags=None, drift=None,
-                            nav_form=None, reseal=False, pr_branch="nbcoder/kernel-27947"):
+                            nav_form=None, reseal=False, pr_branch="nbcoder/kernel-27947",
+                            refresh=None):
     """Real branch, real commit, real push to a bare origin; gh and the repo
     integration are fakes that return what the caller wants to read back.
     `guards` is what the fake integration replayed; `drift` replaces the
     source-drift reading; `expect` is the verdict the caller wants read;
     `nav_form` is what the integration decided for the twin link; `reseal`
     makes the twin pair exist, so the reseal commit is written; `pr_branch`
-    None lets stage 5 cut its own default name."""
+    None lets stage 5 cut its own default name; `refresh` is what the base refresh
+    of a first run without drift answers (its calls are counted in `refresh_calls`)."""
     from types import SimpleNamespace
 
     real = d._load_integrate_module()      # read before the fake replaces it
@@ -772,7 +774,7 @@ def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards
         verifier_agent="critic", grain_tier="MED", lane="myia-po-2028:claudish",
         pr_base="main", pr_repo="jsboige/CoursIA", out_dir=str(tmp_path),
         kernel_override=None, **(flags or {}))
-    sent = {"facts": None}
+    sent = {"facts": None, "refresh_calls": 0}
     monkeypatch.setattr(d, "lane_predecessor", lambda *a: None)
 
     def fake_gh(argv, token=None, timeout=60):
@@ -786,8 +788,14 @@ def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards
     if create_mode is not None:
         rec["create_mode"] = {"source": "Series/Planners-05c-Python.ipynb",
                               "target": nb_rel}
+        # keyword-tolerant: stage5_pr measures the drift with rebase/base_rev/old_blob (#1885)
         monkeypatch.setattr(d, "stage5_source_drift",
-                            lambda *a: drift or {"drift": "none"})
+                            lambda *a, **k: drift or {"drift": "none"})
+
+        def fake_refresh(w):
+            sent["refresh_calls"] += 1
+            return dict(refresh or {"rebased": False, "why": "already on origin/main"})
+        monkeypatch.setattr(d, "_stage5_base_refresh", fake_refresh)
 
         def register_pair(w, s, n, lane, facts=None):
             sent["facts"] = facts
@@ -852,7 +860,7 @@ def test_stage5_keeps_the_branch_unpushed_on_a_measured_red_guard(tmp_path, monk
 
 def _sh(*cmd):
     import subprocess
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert p.returncode == 0, (cmd, p.stderr)
     return p.stdout
 
@@ -911,8 +919,12 @@ def test_a_relaunch_of_a_red_grain_stops_before_any_model_call(tmp_path, monkeyp
     with pytest.raises(SystemExit) as e:
         d.main()
     assert e.value.code == 2
-    err = capsys.readouterr().err
-    assert branch in err and "Refused before any model call" in err
+    cap = capsys.readouterr()
+    assert branch in cap.err and "Refused before any model call" in cap.err
+    # the verdict line a detached driver's scheduler reads (one recorder, ms#1912 27/11)
+    last = [l for l in cap.out.splitlines() if l.strip()][-1]
+    assert json.loads(last) == {"issue": 27947, "verdict": "refused-branch-held:local",
+                                "calls": 0}
 
     rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
     assert rec["verdict"] == "refused-branch-held:local"
@@ -932,6 +944,7 @@ def test_a_relaunch_of_a_red_grain_stops_before_any_model_call(tmp_path, monkeyp
     assert rec["preserved_prior_trace"] == str(kept[0])
     led = json.loads((out_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert led["verdict"] == "refused-branch-held:local" and led["calls"] == 0
+    assert "Refused before any model call" in rec["refusal"] and branch in led["refusal"]
     # the first pass is untouched: same head, still on no remote, no `-kept-` ref created
     assert _sh("git", "-C", str(wt), "rev-parse", f"refs/heads/{branch}").strip() == head
     remote = _sh("git", "-C", str(wt), "ls-remote", "--heads", "origin")
@@ -963,10 +976,46 @@ def test_a_pushed_delivery_branch_is_refused_and_names_the_pr(tmp_path, monkeypa
     rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
     assert rec["verdict"] == "refused-branch-held:pushed"
     assert f"`gh pr list --head {branch}`" in rec["recovery"]
+    # an upstream configured locally is what was read, not origin (ms#1912 review, 27/11)
+    assert f"upstream origin/{branch} configured, origin not re-read" in rec["recovery"]
+    assert "is on origin" not in rec["recovery"]
     assert "branch -m" not in rec["recovery"]
     assert "preserved_prior_trace" not in rec       # nothing was there to keep
     assert rec["held_branch"]["head"] == held["head"]
     assert _sh("git", "-C", str(wt), "rev-parse", f"refs/heads/{branch}").strip() == held["head"]
+
+
+@pytest.mark.parametrize("prior_verdict, refused", [
+    ("pr-integration-red:check-nav-chain", False),   # stage 5 alone, its own branch
+    ("pr-create-failed", False),                     # #1885: re-cut under lease
+    ("verify-error", True),                          # a crash resume cuts with -b
+])
+def test_a_stage5_only_resume_passes_the_held_branch_gate(tmp_path, monkeypatch,
+                                                          prior_verdict, refused):
+    """Merge of main (29/11): #1885 admits a stage-5-only resume (`--verify-from` a trace
+    in PR_REFUSED_VERDICTS) that re-creates its own branch with `checkout -B`. The
+    held-branch gate stands before it in main() and must let exactly that launch
+    through -- refusing it closed the path that recycles a red-guard grain -- while a
+    resume that cuts with `checkout -b` still meets the refusal."""
+    wt, _ = _push_repo(tmp_path)
+    branch = d.default_pr_branch(27947, "Series/Planners-05c-Rust.ipynb")
+    _sh("git", "-C", str(wt), "branch", "-q", branch)
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps({"issue": 27947, "verdict": prior_verdict}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*_RELUNCH_ARGV, "--repo", str(wt),
+                                      "--out-dir", str(out_dir), "--verify-from", str(prior)])
+    args = d.build_parser().parse_args()
+    if not refused:
+        d._refuse_held_branch(d.build_parser(), args)        # returns: no refusal
+        assert not (out_dir / "issue-27947.json").exists()
+        return
+    with pytest.raises(SystemExit):
+        d._refuse_held_branch(d.build_parser(), args)
+    rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-branch-held:local"
+    assert "--verify-from" in rec["recovery"]
 
 
 def test_a_landed_push_without_upstream_reads_as_pushed(tmp_path):
@@ -1032,11 +1081,14 @@ def test_stage5_pushes_a_red_branch_only_when_asked(tmp_path, monkeypatch):
 
 
 def test_stage5_body_names_the_base_refresh(tmp_path, monkeypatch):
-    """The PR body says on which tree the guards were read."""
-    refresh = {"drift": "none", "base_refresh": {"from": "1111111111", "to": "2222222222",
-                                                 "rebased": True}}
+    """The PR body says on which tree the guards were read. Since the merge of #1885
+    stage 5 measures the drift with rebase=False, so the refresh of a first run whose
+    twin did not move is stage 5's own call -- counted here, once."""
+    refresh = {"from": "1111111111", "to": "2222222222", "rebased": True}
     sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
-                                   create_mode=True, drift=refresh)
+                                   create_mode=True, refresh=refresh)
+    assert sent["refresh_calls"] == 1
+    assert sent["rec"]["pr"]["source_drift"]["base_refresh"] == refresh
     assert ("Base `main` rafraîchie avant l'intégration (`1111111111` → `2222222222`) : "
             "les gardes sont lues sur l'arbre que la CI teste.") in sent["body"]
 
