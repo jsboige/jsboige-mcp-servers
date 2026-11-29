@@ -17,7 +17,12 @@
  *   - la porte est la CAPACITÉ (PG_URL) : sans elle, `gap: 'no-url'` et le
  *     reader n'est jamais consulté ;
  *   - les tags sont pliés en minuscules (la déclaration du 25/11 est stockée
- *     `['DEGRADED','WARN']`), et le corps n'est JAMAIS scanné ;
+ *     `['DEGRADED','WARN']`) ;
+ *   - une ligne qui n'a QUE le jeton de tête (`[REPAIRED] …` sans tag) est
+ *     rendue aussi : mesuré 29/11, 97 réparations sur 215 lues par l'organe
+ *     n'ont pas de tag, et un census par tags seuls sonnait des déclarations
+ *     que leur réparation avait fermées. Le motif est ANCRÉ : un jeton cité
+ *     en prose ne remonte pas ;
  *   - `since` et `key` deviennent des prédicats simples, pas des
  *     `OR $n IS NULL` qui casseraient le plan ;
  *   - un PG muet ou en erreur rend `gap` et AUCUNE liste : un census n'est
@@ -51,6 +56,15 @@ import {
   fetchTaggedDashboardMessages,
   resetArchiveReaderForTests,
 } from '../roosync-dashboard-store.js';
+import { leadingTokenPattern } from '../PgUnifiedStoreReader.js';
+
+/**
+ * The ARE pattern evaluated with JS semantics. The one construct that differs
+ * is the bracket `[^]]` (ARE: any char but `]`; JS: any char, then `]`).
+ */
+function asJs(pattern: string): RegExp {
+  return new RegExp(pattern.replace('[^]]', '[^\\]]'), 'i');
+}
 
 describe('fetchTaggedDashboardMessages (#5002 — census du journal)', () => {
   function withPgUrl(fn: () => void | Promise<void>): () => Promise<void> {
@@ -131,26 +145,49 @@ describe('fetchTaggedDashboardMessages (#5002 — census du journal)', () => {
     });
   }));
 
-  test('les tags sont pliés en minuscules et le corps n\'est jamais scanné', withPgUrl(async () => {
+  test('les tags sont pliés en minuscules, et le jeton de tête du corps compte aussi', withPgUrl(async () => {
     primeReader({ rows: [] });
     await fetchTaggedDashboardMessages(['DEGRADED', 'Repaired'], null, null);
     const call = mockQuery.mock.calls.find(c => String(c[0]).includes('jsonb_array_elements_text'));
     expect(call).toBeDefined();
     expect(call![1]![0]).toEqual(['degraded', 'repaired']);
     const sql = String(call![0]);
-    expect(sql).not.toMatch(/content\s+(ILIKE|LIKE)/i);
+    // un OR entre les deux jambes, jamais un ET : la réparation sans tag remonte
+    expect(sql).toMatch(/OR content ~\* \$2::text/);
+    expect(call![1]![1]).toBe(leadingTokenPattern(['degraded', 'repaired']));
   }));
+
+  test('le motif de tête : ancré, insensible à la casse, métadonnées tolérées', () => {
+    const re = asJs(leadingTokenPattern(['degraded', 'repaired']));
+    expect(re.test('[REPAIRED] mcp revenu')).toBe(true);
+    expect(re.test('  \n[degraded] mcp muet')).toBe(true);
+    expect(re.test('[msg: m-1]\n[tags: done]\n[REPAIRED] revenu')).toBe(true);
+    // une mention en prose n'est pas une déclaration
+    expect(re.test('la review cite [DEGRADED] en plein texte')).toBe(false);
+    // un autre jeton voisin non plus
+    expect(re.test('[DEGRADED-FIXED] autre chose')).toBe(false);
+    expect(re.test('[DONE] fini')).toBe(false);
+  });
+
+  test('un tag libre ne devient jamais un motif ; sans jeton, rien ne correspond', () => {
+    const pattern = leadingTokenPattern(['a.b(c)']);
+    expect(pattern).toContain('a\\.b\\(c\\)');
+    expect(asJs(pattern).test('[a.b(c)] x')).toBe(true);
+    expect(asJs(pattern).test('[aXb(c)] x')).toBe(false);
+    expect(asJs(leadingTokenPattern([' ', ''])).test('[] vide')).toBe(false);
+  });
 
   test('`since` et `key` deviennent des prédicats, pas des OR $n IS NULL', withPgUrl(async () => {
     primeReader({ rows: [] });
     await fetchTaggedDashboardMessages(['degraded'], '2026-11-01T00:00:00.000Z', 'workspace-x');
     const call = mockQuery.mock.calls.find(c => String(c[0]).includes('jsonb_array_elements_text'));
     const sql = String(call![0]);
-    expect(sql).toContain('created_at >= $2::timestamptz');
-    expect(sql).toContain('dashboard_key = $3::text');
+    expect(sql).toContain('created_at >= $3::timestamptz');
+    expect(sql).toContain('dashboard_key = $4::text');
     expect(sql).not.toContain('IS NULL OR');
     expect(call![1]).toEqual([
       ['degraded'],
+      leadingTokenPattern(['degraded']),
       '2026-11-01T00:00:00.000Z',
       'workspace-x',
     ]);
