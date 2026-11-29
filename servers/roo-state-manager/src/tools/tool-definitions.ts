@@ -229,7 +229,13 @@ export const roosyncIndexingDefinition = {
             confirm_auth_failed_reset: { type: 'boolean', description: 'For cleanup_failed with error_class=auth_failed and dry_run=false. Required confirmation that the API key was fixed/rotated (anti-self-helix #1767, enforced #3984).', default: false },
             start_date: { type: 'string', description: 'For tool_usage_stats. Start date (ISO 8601 or YYYY-MM-DD). Default: 4 weeks ago.' },
             end_date: { type: 'string', description: 'For tool_usage_stats. End date (ISO 8601 or YYYY-MM-DD). Default: now. Inclusive: the whole end day is counted (day-key comparison, #753).' },
-            fleet: { type: 'boolean', description: 'For action=trend_report. Fleet-wide aggregate: per-machine cycle-over-cycle table PLUS a merged fleet view (only machines with ≥2 snapshots contribute to deltas). Default: false (single-machine comparison).', default: false }
+            fleet: { type: 'boolean', description: 'For action=trend_report. Fleet-wide aggregate: per-machine cycle-over-cycle table PLUS a merged fleet view (only machines with ≥2 snapshots contribute to deltas). Default: false (single-machine comparison).', default: false },
+            // #4985: the per-class partition of a tool's errors. error_texts lists
+            // the text of the errors no rule classified — opt-in, because a tool
+            // result text is session content and the weekly snapshot goes to
+            // shared storage.
+            error_texts: { type: 'boolean', description: 'For action=tool_usage_stats. List the text of every error no classification rule caught (credential shapes masked). Default: false.', default: false },
+            tool_name: { type: 'string', description: 'For action=tool_usage_stats. Narrow to this one tool (bare name or mcp__<server>__<tool>): adds tool_error_rules — its window\'s errors by classification rule — and, with error_texts=true, its unclassified texts and their total. The text listing is capped at 50 rows across all tools, so a small tool\'s leftovers are otherwise drowned out.' }
         },
         required: ['action'],
         additionalProperties: false // #4005 item 3 — key parity with handler verified (32/32 args.* incl. confirm_auth_failed_reset #3984, repair #4352 g8)
