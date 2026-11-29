@@ -48,6 +48,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -125,6 +126,21 @@ ITEM_FIELDS = {
 # `APIConnectionError('Connection error.')` (httpcore2.ReadError). Classed a run failure, it
 # spent the grain's first launch for a refusal the grain never caused. Ordinary backoff: a
 # restart is over in seconds to minutes, and the launches are bounded by --max-attempts.
+# A provider 429 met while the seat relay is NOT nominal is not a provider wall.
+# Measured 28/11 on po-2028:claudish: the seat runs a local claudish proxy
+# (http://127.0.0.1:3000) that normally RELAYS to the hub; its /health carries a `role`
+# field, and "relay-nominal" means the requests go to the hub. The hub heartbeat flapped
+# at 20:10:42Z and the role turned relay-autonomous until 20:13:09Z: the local proxy
+# then served the request ITSELF, with another provider. A grain met a z.ai 429
+# (code 1308) at 20:10:59Z, inside that window; the scheduler read it as a provider
+# rate limit, applied the hourly wall wait (PROVIDER_WALL_WAIT_S) and spent one of the
+# four launches. Two minutes later the relay was nominal again and MiniMax accepted the
+# SAME call: one false 429 had cost an hour and a launch, for a refusal the nominal
+# provider never made.
+# The rule: with --relay-health-url set, a 429 met while the relay is not nominal (or
+# within RELAY_FLAP_WINDOW_S of a non-nominal sample) DEFERS the grain with the launch
+# REFUNDED and the ordinary backoff -- no wall wait. The flag is unset by default: the
+# behaviour is then byte-for-byte the one above.
 PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
 ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
 DEFERRED_VERDICT_PREFIXES = (
@@ -166,6 +182,25 @@ PROVIDER_WALL_RESET_MARGIN_S = 60.0
 # never survives the `:`-split that finds the `wall` part).
 PROVIDER_WALL_RESET_RE = re.compile(
     r"reset at (\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
+
+# --- the seat relay's role (28/11) -----------------------------------------------------
+# The role the seat proxy publishes in /health: "relay-nominal" means the requests go to
+# the hub. Anything else (relay-autonomous, a missing role, an unreadable answer) means
+# the LOCAL proxy answered, with another provider: its refusals are not the nominal
+# provider's walls.
+RELAY_NOMINAL_ROLE = "relay-nominal"
+# How long a non-nominal sample keeps tainting the grains that finish after it. The
+# measured flap lasted 2 min 27 s (20:10:42Z -> 20:13:09Z); five minutes covers it with
+# room, and stays short enough not to excuse a real wall that happens near a flap.
+RELAY_FLAP_WINDOW_S = 300.0
+# The role is sampled at most this often: it changes on the hub's heartbeat, not on the
+# grain's, and a 15 s cadence is finer than the flaps it must catch.
+RELAY_SAMPLE_MIN_INTERVAL_S = 15.0
+# The read is bounded: a health endpoint that hangs must not hold the tick.
+RELAY_HEALTH_TIMEOUT_S = 5.0
+# At most this many refunds per grain: a relay that never comes back must not make a
+# grain wait for ever -- after this the ordinary wall path applies, unchanged.
+RELAY_REFUND_MAX = 6
 
 # A recent [RELEASED] is a TEMPORARY qualification refusal, not a cross-lane
 # collision and not a failed notebook. CoursIA's authoritative guard applies a
@@ -287,6 +322,23 @@ def provider_wall_wait(verdict: str, now: float) -> float | None:
     except Exception:
         pass
     return PROVIDER_WALL_WAIT_S
+
+
+def relay_health_get(url: str, timeout: float = RELAY_HEALTH_TIMEOUT_S) -> dict | None:
+    """Read the seat proxy's /health. None for an unreadable or non-JSON answer.
+
+    Never raises: a health endpoint that hangs, answers 500 or answers HTML is a
+    relay that cannot be shown to be nominal, and the caller reads None as such."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            raw = resp.read(262144)
+    except Exception:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
 
 DONE_VERDICT_SUFFIXES = (
     "built-executed-ok",
@@ -929,7 +981,7 @@ class Scheduler:
     """Pure orchestration. spawn/gate/sleep/clock/git/claims are injectable for offline tests."""
 
     def __init__(self, args, spawn=None, gate=None, sleep=None, clock=None, probe=None,
-                 git=None, claims=None):
+                 git=None, claims=None, relay_get=None):
         self.args = args
         self.git = git or git_run
         # main() wires GuardClaims; left None, nothing is released (offline tests never
@@ -948,6 +1000,11 @@ class Scheduler:
         self.session_launches = 0
         self._stop_announced = False
         self.state = self._load_state()
+        # The relay's role, sampled while a grain runs (28/11). The getter is injected:
+        # the offline tests never open a socket. Without --relay-health-url nothing is
+        # sampled and nothing is written.
+        self.relay_get = relay_get or relay_health_get
+        self._relay = dict(self.state.get("relay") or {})
 
     # ---------------------------------------------------------------- persistence
     def _load_state(self) -> dict:
@@ -1448,6 +1505,55 @@ class Scheduler:
                 return ""
         return getattr(proc, "stdout", "") or ""
 
+    # ---------------------------------------------------------------- the seat relay
+    def _relay_sample(self, now: float) -> None:
+        """Read the relay's role, at most once every RELAY_SAMPLE_MIN_INTERVAL_S.
+
+        The sample is never fatal: an unreadable, non-JSON or role-less answer counts
+        as NOT nominal, because a relay that cannot be shown to be nominal is a relay
+        whose refusals are not the nominal provider's.
+        """
+        url = getattr(self.args, "relay_health_url", None)
+        if not url:
+            return
+        last = self._relay.get("last_sample_ts")
+        if isinstance(last, (int, float)) and (now - last) < RELAY_SAMPLE_MIN_INTERVAL_S:
+            return                      # the cadence holds: the last sample is fresh enough
+        payload = None
+        try:
+            payload = self.relay_get(url, RELAY_HEALTH_TIMEOUT_S)
+        except Exception:
+            payload = None
+        role = payload.get("role") if isinstance(payload, dict) else None
+        nominal = role == RELAY_NOMINAL_ROLE
+        roles = {r: ts for r, ts in (self._relay.get("roles") or {}).items()
+                 if isinstance(ts, (int, float)) and (now - ts) <= RELAY_FLAP_WINDOW_S}
+        roles[str(role)] = now
+        self._relay.update({"last_sample_ts": now, "last_role": role,
+                            "last_nominal": nominal, "roles": roles})
+        if not nominal:
+            self._relay["last_non_nominal_ts"] = now
+        self.state["relay"] = self._relay
+
+    def _relay_not_nominal(self, now: float) -> bool:
+        """True when the relay was not nominal at the finish, or flapped shortly before.
+
+        (a) the sample current at the finish is not nominal; (b) a non-nominal sample
+        was seen within RELAY_FLAP_WINDOW_S before the finish -- the relay may have come
+        back in between, but the grain that finished met the flap."""
+        if not getattr(self.args, "relay_health_url", None):
+            return False
+        self._relay_sample(now)          # fresh enough: never older than the cadence
+        last_nn = self._relay.get("last_non_nominal_ts")
+        if isinstance(last_nn, (int, float)) and 0 <= (now - last_nn) <= RELAY_FLAP_WINDOW_S:
+            return True
+        return not self._relay.get("last_nominal", False)
+
+    def _relay_roles(self, now: float) -> list[str]:
+        """The roles read within the flap window, for the event."""
+        return sorted(str(r) for r, ts in (self._relay.get("roles") or {}).items()
+                      if isinstance(ts, (int, float)) and (now - ts) <= RELAY_FLAP_WINDOW_S)
+
     def _reap(self, now: float) -> None:
         for key, entry in list(self.active.items()):
             proc = entry["proc"]
@@ -1500,6 +1606,24 @@ class Scheduler:
                 self._event("occupation-parked", key=key, rc=rc, verdict=verdict,
                             prs=[f"#{n}" for n in prs], attempts=g["attempts"],
                             retry_in_s=IMPLICIT_OCCUPATION_PROBE_S)
+            elif (verdict.startswith(PROVIDER_RATE_LIMIT_VERDICT)
+                  and g.get("relay_refunds", 0) < RELAY_REFUND_MAX
+                  and self._relay_not_nominal(now)):
+                # The refusal is the LOCAL provider's: the relay was not nominal, so the
+                # seat proxy served the request itself, with another provider. It is not
+                # the nominal provider's wall: the launch is refunded (it judged
+                # nothing) and the grain waits the ordinary backoff, without the hourly
+                # wall wait. Bounded: past RELAY_REFUND_MAX the ordinary path applies.
+                g["status"] = "deferred"
+                g["relay_refunds"] = g.get("relay_refunds", 0) + 1
+                g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("deferred-relay-not-nominal", key=key, rc=rc,
+                            verdict=verdict, role=self._relay.get("last_role"),
+                            roles=self._relay_roles(now),
+                            refunds=g["relay_refunds"], retry_in_s=wait)
             elif verdict.startswith(DEFERRED_VERDICT_PREFIXES):
                 g["status"] = "deferred"
                 # attempts counts LAUNCHES; the backoff grows with each refusal.
@@ -1881,6 +2005,10 @@ class Scheduler:
                             attempts=g["attempts"], last_verdict=g.get("last_verdict"))
                 self.state["ramp"]["deferred"] = max(
                     self.state["ramp"]["deferred"] - 1, 0)
+        # The relay's role is sampled while a grain runs (28/11): a refusal met while
+        # the relay was not nominal is the LOCAL provider's, not a provider wall.
+        if self.active:
+            self._relay_sample(now)
         self._reap(now)
         gate = self.gate()
         self.state["last_gate"] = gate
@@ -2137,6 +2265,12 @@ def parse_args(argv=None):
                          "driver, kill the pid recorded in state.json")
     ap.add_argument("--stop-file", default=None,
                     help="freeze new launches when this file exists (default <state-dir>/STOP)")
+    ap.add_argument("--relay-health-url", default=None,
+                    help="the seat proxy's /health URL. When set, a provider 429 met "
+                         "while the relay is NOT nominal (or within 300 s of a "
+                         "non-nominal sample) defers the grain with the launch refunded "
+                         "and the ordinary backoff, instead of waiting the hourly wall. "
+                         "Unset: the behaviour before, byte for byte")
     ap.add_argument("--watch", action="store_true",
                     help="keep running after the queue drains (wait for new lines)")
     ap.add_argument("--once", action="store_true",
