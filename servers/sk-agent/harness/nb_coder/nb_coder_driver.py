@@ -3011,17 +3011,31 @@ def creation_plan_repair_prompt(errors: list[str], n_src_cells: int) -> str:
 
 
 async def repair_creation_plan(session, args, rec: dict, conv: str | None,
-                               errors: list[str], n_src_cells: int) -> list | None:
+                               errors: list[str], n_src_cells: int) -> dict:
     """ONE bounded corrected-plan re-ask on the same conversation.
 
-    Returns the plan's cells, or None when nothing usable came back. The caller
-    re-validates: a repair that still overruns keeps the terminal verdict, with both
-    error sets recorded in rec['creation_plan_repair']."""
+    Returns the TOUR OUTCOME — {"status", "cells", "failure"} — never bare cells: a tour
+    that never answered must not read in the trace like a model that answered badly
+    (port of vllm 6c1ca772ef, follow-up to vllm#519, signaled by ai-01 21/11: a refusal
+    or a timeout was indistinguishable from an invalid plan in rec['creation_plan_repair']).
+    "ok" carries the answered cells (usable or not — the caller re-validates and records
+    both error sets); a refusal that says RETRY (gate, provider 429, cut transport — read
+    through the same `defer_refusal` the stage-1 call sites use) sets the scheduler defer
+    contract, so the grain comes back DEFERRED and its one plan recovery is not spent on
+    a call that judged nothing (ms#2000)."""
     env = await sk_call_retry(session, args, rec, "1-plan-repair",
                               creation_plan_repair_prompt(errors, n_src_cells), conv)
+    refusal = defer_refusal(env)
+    if refusal:
+        rec["verdict"] = refusal        # scheduler defer contract
+        return {"status": "deferred", "cells": None, "failure": ""}
+    if env.get("error"):
+        return {"status": "call-failed", "cells": None,
+                "failure": call_failure(env) or _excerpt(env["error"])}
     plan = parse_json_block(env.get("response") or "")
     cells = (plan or {}).get("cells") or []
-    return cells or None
+    return {"status": "ok" if cells else "unparseable",
+            "cells": cells or None, "failure": ""}
 
 
 async def create_segments(session, args, rec: dict, conv: str | None, plan_cells: list,
@@ -3056,14 +3070,29 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         # defect is the cheapest one to state back). The repaired plan is
         # re-validated; a still-unaddressable answer keeps the honest verdict
         # with BOTH error sets recorded.
-        repaired = await repair_creation_plan(session, args, rec, conv,
-                                              addressing_errors, n_src_cells)
-        if creation_plan_seq_fill(repaired or [], n_src_cells):
+        outcome = await repair_creation_plan(session, args, rec, conv,
+                                             addressing_errors, n_src_cells)
+        if outcome["status"] == "deferred":
+            # The defer-contract verdict is set; record that the repair tour was
+            # the refused call, then stop — nothing was judged, so the grain's
+            # one plan recovery is not spent (ms#2000) and the scheduler retries.
+            rec["creation_plan_repair"] = {"status": outcome["status"],
+                                           "errors_before": addressing_errors}
+            return {}
+        # Only an ANSWERED tour is re-validated: on call-failed/unparseable the
+        # empty re-validation would invent "every cell missing" errors that the
+        # model never saw — the original defect stands, named as such.
+        repaired = outcome["cells"] or []
+        if outcome["status"] == "ok" and creation_plan_seq_fill(repaired, n_src_cells):
             rec["creation_plan_seq_fill"] = {"cells": len(repaired), "source": "repair"}
-        after = creation_plan_addressing(repaired or [], n_src_cells)
-        rec["creation_plan_repair"] = {"errors_before": addressing_errors,
+        after = (creation_plan_addressing(repaired, n_src_cells)
+                 if outcome["status"] == "ok" else addressing_errors)
+        rec["creation_plan_repair"] = {"status": outcome["status"],
+                                       "errors_before": addressing_errors,
                                        "errors_after": after, "kept": not after}
-        if not after:
+        if outcome["failure"]:
+            rec["creation_plan_repair"]["failure"] = outcome["failure"]
+        if outcome["status"] == "ok" and not after:
             plan_cells[:] = repaired   # in place: rec['plan']['cells'] is this same list,
                                        # so the trace carries the REPAIRED (built) plan
         addressing_errors = after

@@ -645,6 +645,25 @@ def test_other_failures_are_not_plan_recoveries(tmp_path, verdict):
     assert not _events(sched, "plan-recovery") and len(sched.claims.releases) == 1
 
 
+def test_a_deferred_repair_tour_costs_no_plan_recovery(tmp_path):
+    """The one repair re-ask of an unaddressable plan can itself be refused -- capacity
+    gate, provider 429, cut transport (`repair_creation_plan`, 29/11) -- and answers then
+    with a deferral. A deferral is not a plan failure: the grain's ONE plan recovery is
+    still whole when the model really answers badly on the next launch."""
+    spawn = _Verdicts([("deferred-by-capacity-gate: yellow", 1), (PLAN, 1),
+                       ("built-executed-ok", 0)])
+    sched, clock = _plan_sched(tmp_path, spawn)
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "deferred" and "plan_recoveries" not in g
+    assert not _events(sched, "plan-recovery") and sched.claims.releases == []
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "deferred" and g["plan_recoveries"] == 1
+    assert len(_events(sched, "plan-recovery")) == 1
+    _launch_and_reap(sched, clock)
+    assert g["status"] == "done" and len(spawn.calls) == 3
+    assert sched.claims.releases == []
+
+
 def _requeue_plan(sched, tmp_path, items):
     q = tmp_path / "queue.jsonl"
     q.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")

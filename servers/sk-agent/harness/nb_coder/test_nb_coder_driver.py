@@ -425,6 +425,120 @@ def test_a_repaired_plan_is_the_one_that_gets_built(monkeypatch):
     assert stages[1].startswith("2-build"), "the build runs on the REPAIRED plan"
 
 
+def test_a_repair_tour_that_never_answered_is_named_as_such(monkeypatch):
+    """vllm 6c1ca772ef (follow-up to vllm#519, signaled by ai-01 21/11): when the one
+    plan-repair tour dies on a time budget, the trace must NOT read like a model that
+    answered badly. The empty re-validation is skipped: errors_after IS errors_before --
+    the original defect stands, and the status names the dead call."""
+    import asyncio
+    from types import SimpleNamespace
+    rec = {}
+    args = SimpleNamespace(max_tokens=100)
+    seen = []
+
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+        seen.append(stage)
+        return {"error": "APITimeoutError: Request timed out after 1401 ms",
+                "conversation_id": "conv-1"}
+
+    monkeypatch.setattr(d, "sk_call_retry", fake_call)
+    plan_cells = [{"idx": 0}, {"idx": 22}]
+    built = asyncio.run(d.create_segments(object(), args, rec, "conv-1",
+                                          plan_cells, 22, ""))
+    assert built == {}
+    assert seen == ["1-plan-repair"], "the dead tour is the only call, never a build"
+    assert rec["verdict"] == "stage1-unaddressable-creation-plan"
+    repair = rec["creation_plan_repair"]
+    assert repair["status"] == "call-failed"
+    assert "APITimeoutError" in repair["failure"], "the failure excerpt names the cause"
+    after = repair["errors_after"]
+    assert after == repair["errors_before"], "no invented errors from an empty re-validation"
+    assert repair["kept"] is False
+    assert any("idx 22" in e for e in after), "the ORIGINAL defect stands, named as such"
+    assert plan_cells == [{"idx": 0}, {"idx": 22}]
+    assert "creation_plan_seq_fill" not in rec, "nothing was answered to be seq-fill"
+
+
+@pytest.mark.parametrize("error, failure", [
+    ("401 invalid proxy authentication", "auth-failed"),
+    ("claudish: unknown model nb-luna -- not found in any provider catalog", "model-unresolved"),
+])
+def test_a_dead_repair_tour_names_its_class_through_call_failure(monkeypatch, error, failure):
+    """The failure excerpt is `call_failure`'s: a dead credential or an unresolved model
+    keeps the class that sends the operator after the wiring, not after the model."""
+    import asyncio
+    from types import SimpleNamespace
+    rec = {}
+
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+        return {"error": error, "conversation_id": "conv-1"}
+
+    monkeypatch.setattr(d, "sk_call_retry", fake_call)
+    built = asyncio.run(d.create_segments(object(), SimpleNamespace(max_tokens=100), rec,
+                                          "conv-1", [{"idx": 0}, {"idx": 22}], 22, ""))
+    assert built == {}
+    repair = rec["creation_plan_repair"]
+    assert repair["status"] == "call-failed" and repair["failure"].startswith(failure + ":")
+    assert repair["errors_after"] == repair["errors_before"]
+
+
+@pytest.mark.parametrize("error, prefix", [
+    ("capacity gate refused dispatch (verdict yellow); retry after 3600s",
+     "deferred-by-capacity-gate"),
+    ("Error code: 429 - {'error': {'type': 'rate_limit_error'}}", "deferred-by-provider-rate-limit"),
+    ("APIConnectionError: Connection error.", "deferred-by-endpoint-unreachable"),
+])
+def test_a_refused_repair_tour_defers_and_judges_nothing(monkeypatch, error, prefix):
+    """The defer contract applies to the repair tour too, read through the same
+    `defer_refusal` as every stage-1 call site (vllm read the capacity gate alone): a
+    refusal that says RETRY makes the grain DEFERRED, never terminal -- the verdict is
+    the bare scheduler one, and nothing is re-validated, kept or built."""
+    import asyncio
+    from types import SimpleNamespace
+    rec = {}
+
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+        return {"error": error, "conversation_id": "conv-1"}
+
+    monkeypatch.setattr(d, "sk_call_retry", fake_call)
+    plan_cells = [{"idx": 0}, {"idx": 22}]
+    built = asyncio.run(d.create_segments(object(), SimpleNamespace(max_tokens=100), rec,
+                                          "conv-1", plan_cells, 22, ""))
+    assert built == {}
+    assert rec["verdict"].startswith(prefix), rec["verdict"]
+    # errors_before is the plan's own, read from the function that judges it (main reports
+    # the overrun AND the coverage it leaves, #27305): the record carries that list and
+    # nothing derived from it -- no errors_after, no `kept`, no failure excerpt.
+    before = d.creation_plan_addressing([{"idx": 0}, {"idx": 22}], 22)
+    assert before and any("idx 22" in e for e in before)
+    assert rec["creation_plan_repair"] == {"status": "deferred", "errors_before": before}
+    assert plan_cells == [{"idx": 0}, {"idx": 22}]
+
+
+@pytest.mark.parametrize("answer", ["je ne peux pas produire de JSON ici", "   "])
+def test_an_unreadable_repair_answer_keeps_the_original_defect(monkeypatch, answer):
+    """A tour that answers something that is not a plan -- non-JSON, or nothing -- is
+    `unparseable`, not 'the model repaired badly': the verdict stays terminal on the
+    ORIGINAL plan defects, and both error sets name them."""
+    import asyncio
+    from types import SimpleNamespace
+    rec = {}
+
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+        return {"response": answer, "conversation_id": "conv-1"}
+
+    monkeypatch.setattr(d, "sk_call_retry", fake_call)
+    built = asyncio.run(d.create_segments(object(), SimpleNamespace(max_tokens=100), rec,
+                                          "conv-1", [{"idx": 0}, {"idx": 22}], 22, ""))
+    assert built == {}
+    assert rec["verdict"] == "stage1-unaddressable-creation-plan"
+    repair = rec["creation_plan_repair"]
+    assert repair["status"] == "unparseable" and repair["kept"] is False
+    assert repair["errors_after"] == repair["errors_before"]
+    assert any("idx 22" in e for e in repair["errors_after"])
+    assert "failure" not in repair
+
+
 def test_the_repair_prompt_names_the_exact_source_range():
     prompt = d.creation_plan_repair_prompt(["position 22: idx 22 outside 0..21"], 22)
     assert "0..21" in prompt and "idx 22 outside" in prompt
