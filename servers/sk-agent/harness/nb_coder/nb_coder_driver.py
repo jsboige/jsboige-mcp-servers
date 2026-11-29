@@ -5384,6 +5384,10 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
             continue
+        cut = empty_cut(env, max_tokens or getattr(args, "max_tokens", None), tools)
+        if cut:
+            rec["calls"][-1]["error"] = cut     # the record names it like any dead call
+            return {**env, "response": "", "error": cut}
         return env
 
 
@@ -5644,12 +5648,59 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# An answer that spent the WHOLE output budget and left almost nothing visible says as little
+# about the grain as a refusal: the model reasoned to the cap and never wrote. Measured
+# 28/11 16:39-22:21Z on po-2028:claudish, run records of batches o74b, o76b, o81b, o88b and
+# o94b: 8 calls requested from `nb-minimax` were served by glm-5.3 (`served_model`), each at
+# completion_tokens 32768 = the call's max_tokens, 2-3 visible chars, 686-904 s per call.
+# Cause, on the proxy side (claudish#1259): the relay forward timed out, the sidecar served
+# locally, did not know the hub-only alias and rerouted it to its budget model, with no
+# notice. The harness read each one as an answer: `stage2-unparsed:0` (#29108, twice) and an
+# `unparsed` revision round (#29114, #29175, #29188) — content failures for calls that judged
+# nothing. The four tails, verbatim: 'Ré', 'Je', '```' and '```'; the fence passed the
+# truncation test and paid a format repair, cut the same way. Over the same records MiniMax
+# served 228 calls; 7 reached 32768, the shortest with 10 070 visible chars — so the test
+# reads the visible text, never the cap alone. The cap can be read from `usage` only on a
+# SINGLE completion: sk-agent's UsageMeter sums every tool round of a call, so a tool turn
+# counts only when `steps` is present and empty. The cut is not retried in place (the same
+# path would serve it again), and the response is blanked so no caller bisects or
+# format-repairs it.
+EMPTY_CUT_VISIBLE_MAX = 64
+EMPTY_CUT_MARKER = "empty cut at max_tokens"
+EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
+
+
+def empty_cut(env: dict, max_tokens: int | None, tools: bool) -> str:
+    """The error text for an answer cut at max_tokens with nothing readable, or ""."""
+    if (env.get("error") or "").strip() or not max_tokens:
+        return ""
+    comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
+    if comp is None or comp < max_tokens:
+        return ""
+    if tools and not (isinstance(env.get("steps"), list) and not env["steps"]):
+        return ""       # summed over tool rounds (or not known): no cap can be read from it
+    visible = len((env.get("response") or "").strip())
+    if visible >= EMPTY_CUT_VISIBLE_MAX:
+        return ""
+    served = ",".join(sorted(served_models(env))) or "unknown"
+    return (f"{EMPTY_CUT_MARKER}: completion_tokens={comp}/{max_tokens}, "
+            f"visible={visible} chars, served={served}")
+
+
+def empty_cut_refusal(env: dict) -> str:
+    """The bare scheduler deferral for an envelope `sk_call_retry` named an empty cut, or ""."""
+    err = (env.get("error") or "").strip()
+    if not err.startswith(EMPTY_CUT_MARKER):
+        return ""
+    return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
+
+
 def defer_refusal(env: dict) -> str:
     """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, cut
-    transport. The verdict sites call this single helper so a new deferrable class is wired
-    everywhere at once, not into six of the seven places a verdict is minted."""
+    transport, empty cut. The verdict sites call this single helper so a new deferrable class
+    is wired everywhere at once, not into six of the seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
-            or endpoint_unreachable(env))
+            or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
 def looks_truncated(env: dict) -> bool:

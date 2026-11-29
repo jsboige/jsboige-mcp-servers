@@ -126,6 +126,12 @@ ITEM_FIELDS = {
 # `APIConnectionError('Connection error.')` (httpcore2.ReadError). Classed a run failure, it
 # spent the grain's first launch for a refusal the grain never caused. Ordinary backoff: a
 # restart is over in seconds to minutes, and the launches are bounded by --max-attempts.
+# deferred-by-empty-cut (28/11): a call spent its whole max_tokens and left almost nothing
+# visible. Measured on po-2028:claudish run records (batches o74b/o76b/o81b/o88b/o94b): 8
+# calls requested from `nb-minimax` were served by glm-5.3 after a relay fall-through on the
+# proxy (claudish#1259), each at completion_tokens 32768 with 2-3 visible chars, and were
+# minted `stage2-unparsed` or an `unparsed` revision round -- content failures for calls
+# that judged nothing. Probed on an hourly floor (EMPTY_CUT_WAIT_S), like a window wall.
 # A provider 429 met while the seat relay is NOT nominal is not a provider wall.
 # Measured 28/11 on po-2028:claudish: the seat runs a local claudish proxy
 # (http://127.0.0.1:3000) that normally RELAYS to the hub; its /health carries a `role`
@@ -143,6 +149,7 @@ ITEM_FIELDS = {
 # behaviour is then byte-for-byte the one above.
 PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
 ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
+EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -150,6 +157,7 @@ DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-github-rate-limit",
     PROVIDER_RATE_LIMIT_VERDICT,
     ENDPOINT_UNREACHABLE_VERDICT,
+    EMPTY_CUT_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
@@ -182,6 +190,11 @@ PROVIDER_WALL_RESET_MARGIN_S = 60.0
 # never survives the `:`-split that finds the `wall` part).
 PROVIDER_WALL_RESET_RE = re.compile(
     r"reset at (\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
+# The floor an empty cut is probed at. A relaunch into the same condition costs a WHOLE cut
+# (measured 686-904 s and 32 768 completion tokens per call, a format repair doubling it),
+# not one short call, so the step is the wall's hour and the launches stay bounded by
+# --max-attempts.
+EMPTY_CUT_WAIT_S = 3600.0
 
 # --- the seat relay's role (28/11) -----------------------------------------------------
 # The role the seat proxy publishes in /health: "relay-nominal" means the requests go to
@@ -322,6 +335,11 @@ def provider_wall_wait(verdict: str, now: float) -> float | None:
     except Exception:
         pass
     return PROVIDER_WALL_WAIT_S
+
+
+def empty_cut_wait(verdict: str) -> float | None:
+    """The hourly floor an empty-cut deferral carries, or None (ordinary backoff)."""
+    return EMPTY_CUT_WAIT_S if verdict.startswith(EMPTY_CUT_VERDICT) else None
 
 
 def relay_health_get(url: str, timeout: float = RELAY_HEALTH_TIMEOUT_S) -> dict | None:
@@ -1680,6 +1698,9 @@ class Scheduler:
                 wall_wait = provider_wall_wait(verdict, self.clock())
                 if wall_wait is not None:
                     wait = max(wait, wall_wait)
+                cut_wait = empty_cut_wait(verdict)
+                if cut_wait is not None:
+                    wait = max(wait, cut_wait)
                 g["not_before"] = self.clock() + wait
                 ramp["deferred"] += 1
                 self._event("deferred", key=key, rc=rc, verdict=verdict,
