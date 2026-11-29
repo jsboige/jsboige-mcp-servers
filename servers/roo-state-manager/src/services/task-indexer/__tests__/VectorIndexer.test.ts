@@ -531,10 +531,14 @@ describe('VectorIndexer', () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
-			mockCount.mockResolvedValue({ count: 42 });
+			// #4928: the function asks the index probe first. One call in, the probe
+			// answered 0 -- so `host_os` is indexed and the second call is the host's.
+			mockCount.mockResolvedValueOnce({ count: 0 });
+			mockCount.mockResolvedValueOnce({ count: 42 });
 
 			const result = await countPointsByHostOs('win32-x64-MYHOST');
 			expect(result).toBe(42);
+			expect(mockCount).toHaveBeenCalledTimes(2);
 			const expectedCollection = process.env.QDRANT_COLLECTION_NAME || 'roo_tasks_semantic_index';
 			expect(mockCount).toHaveBeenCalledWith(
 				expectedCollection,
@@ -562,7 +566,8 @@ describe('VectorIndexer', () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
-			mockCount.mockResolvedValue({ count: 12_345 });
+			mockCount.mockResolvedValueOnce({ count: 0 });
+			mockCount.mockResolvedValueOnce({ count: 12_345 });
 
 			const result = await countPointsByHostOs('win32-x64-MYHOST');
 			expect(result).toBe(12_345);
@@ -571,16 +576,37 @@ describe('VectorIndexer', () => {
 				expectedCollection,
 				expect.objectContaining({ exact: false })
 			);
+			// Both calls: `exact: true` on the probe would be the full filtered scan
+			// that ms#1933 removed, only worse (no matching value to stop on).
+			expect(mockCount.mock.calls.every((call: any[]) => call[1]?.exact === false)).toBe(true);
 		});
 
-		test('returns 0 on error', async () => {
+		// #4928: measured on roo_tasks_semantic_index, 29/11 -- with `host_os` unindexed
+		// the engine answered the same 9,322,530 for the probe value and for the seat's
+		// real host (of 18,645,247 points); on the indexed `workspace_name` the probe
+		// answered 0. A non-zero probe is therefore "this number is not the host's":
+		// answer null and do not ask for the host at all.
+		test('answers null without asking for the host when the probe is non-zero (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBeNull();
+			expect(mockCount).toHaveBeenCalledTimes(1);
+			const probed = (mockCount.mock.calls[0][1] as any).filter.must[0].match.value;
+			expect(probed).not.toBe('win32-x64-MYHOST');
+		});
+
+		test('answers null on error: a failed read is not a count of zero (#4928)', async () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
 			mockCount.mockRejectedValue(new Error('Qdrant down'));
 
 			const result = await countPointsByHostOs('test-os');
-			expect(result).toBe(0);
+			expect(result).toBeNull();
 		});
 	});
 
