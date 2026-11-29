@@ -10578,6 +10578,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
+    # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
+    # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
+    # absolute directory -- so a RELATIVE --out-dir made stage 2 execute a file that does
+    # not exist from where the server stands. Measured 16/11 (CoursIA#26804): the build was
+    # produced (83 407 B) and then every one of 11 cells returned "Notebook file not
+    # found", verdict built-execution-failed. Resolving at the build alone would leave the
+    # same trap in the other consumers (the claim lock sits beside this directory: one
+    # directory spelled two ways is two locks); here it cannot come back. The default was
+    # absolute already -- only an explicit relative path is rewritten.
+    args.out_dir = str(Path(args.out_dir).resolve())
     # Fail loud, never quiet (F1/F2, vllm#438): a claim under an identity the operator did not
     # choose breaks the registry guard itself, and a per-seat --repo default is a fourth
     # resolution path the README does not document.

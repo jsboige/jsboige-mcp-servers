@@ -38,6 +38,9 @@ the `id[model]` suffix, the empty id, the two roles and the stage the verifier j
 cannot accuse (an unreadable config, a config that defines no agent at all, a version-1
 config read as the server migrates it),
 its place in the order (after the target) and the shared trace/ledger/stdout contract.
+
+The argument boundary (29/11, port of vllm 0045cbce69): `--out-dir` is made absolute once,
+right after parse_args, so its first reader never meets a relative spelling.
 """
 import json
 import subprocess
@@ -574,3 +577,41 @@ def test_the_agent_is_asked_after_the_target(monkeypatch, tmp_path):
     rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
     assert rec["verdict"] == "refused-target-unresolved" and "agent_unknown" not in rec
     assert asked == [], "the agent check is asked only once the target is clean"
+
+
+# --- the argument boundary (29/11) ------------------------------------------------------
+
+@pytest.mark.parametrize("spelled", ["relative", "absolute"])
+def test_the_out_dir_is_absolute_before_its_first_reader(monkeypatch, tmp_path, spelled):
+    """Port of vllm 0045cbce69 (vllm#453 review): the build hands the papermill server the
+    built notebook's path, and that server stands in PM_CWD -- a RELATIVE --out-dir made
+    stage 2 execute a file it could not see (16/11, CoursIA#26804: the build was produced,
+    then 11 of 11 cells "Notebook file not found"). Normalised once, right after
+    parse_args, so no reader meets the relative spelling; an absolute one is left as it
+    is. `_preflight` is the first reader a launch meets (the refusal it writes is the
+    first write under this directory), and it is the one read here: the seat is empty,
+    so the wiring check refuses before any fetch, worktree or model call."""
+    seat = tmp_path / "empty-seat"               # nothing wired resolves under it
+    for name in ("SK_DIR", "SK_PY", "SK_CONFIG", "PM_PY", "PM_CWD"):
+        monkeypatch.setattr(D, name, seat / name.lower())
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    real = D._preflight
+
+    def spy(ap, args):
+        seen["out_dir"] = args.out_dir
+        return real(ap, args)
+
+    monkeypatch.setattr(D, "_preflight", spy)
+    out = "out" if spelled == "relative" else str(tmp_path / "out")
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py", "--issue", "28079",
+                                      "--notebook", "S/N.ipynb", "--repo", str(tmp_path / "repo"),
+                                      "--max-stage", "1", "--out-dir", out,
+                                      "--worktree", "wt", "--agent", "notebook-coder-sol"])
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    assert Path(seen["out_dir"]).is_absolute(), seen
+    assert seen["out_dir"] == str((tmp_path / "out").resolve())
+    rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-wiring-unresolved"
