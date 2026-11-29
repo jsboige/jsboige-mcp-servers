@@ -69,6 +69,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import unquote
 
 # Display forms of the port languages the driver produces (`*-Rust.ipynb`,
 # `*-CSharp.ipynb`).
@@ -565,9 +566,9 @@ def hot_cell_ids(repo: Path, nb_rel: str) -> set[str]:
 
 # ------------------------------------------------------------------ nav link
 
-def _nav_edge_exists(cells: list[dict], new_name: str) -> bool:
-    """True when the twin already links the new notebook in a NAV context —
-    same three scopes as the guard's ``_looks_nav`` (link text, line, cell)."""
+def _nav_targets(cells: list[dict]):
+    """Yield the target of every link the guard reads as a NAV edge -- same
+    three scopes as its ``_looks_nav`` (link text or target, line, cell)."""
     for cell in cells:
         if cell.get("cell_type") != "markdown":
             continue
@@ -575,16 +576,86 @@ def _nav_edge_exists(cells: list[dict], new_name: str) -> bool:
         cell_is_nav = "navigation" in text.lower()
         for line in text.splitlines():
             for m in LINK_RE.finditer(line):
-                if m.group(2).rsplit("/", 1)[-1] != new_name:
-                    continue
                 low = f"{m.group(1)} {m.group(2)}".lower()
-                if any(k in low for k in NAV_KEYWORDS):
-                    return True
-                if any(k in line.lower() for k in NAV_LINE_MARKERS):
-                    return True
-                if cell_is_nav:
-                    return True
+                if (any(k in low for k in NAV_KEYWORDS)
+                        or any(k in line.lower() for k in NAV_LINE_MARKERS)
+                        or cell_is_nav):
+                    yield m.group(2)
+
+
+def _nav_edge_exists(cells: list[dict], new_name: str) -> bool:
+    """True when the twin already links the new notebook in a NAV context."""
+    return any(t.rsplit("/", 1)[-1] == new_name for t in _nav_targets(cells))
+
+
+def _resolve_link(host: Path, target: str) -> Path | None:
+    """Where the guard resolves a relative link (`check_notebook_navlinks`
+    ``LINK_PATTERN`` + ``_resolve_target``): None for what it never reads as a
+    link -- http(s), mailto, an anchor alone, a target with whitespace."""
+    if (target.startswith(("http://", "https://", "mailto:", "#"))
+            or any(ch.isspace() for ch in target)):
+        return None
+    target = unquote(target.split("#", 1)[0])
+    if target.startswith("./"):
+        target = target[2:]
+    return (host.parent / target).resolve() if target else host.resolve()
+
+
+def series_members(folder: Path) -> set[Path]:
+    """The notebooks of the folder's series, as the guard groups them (one
+    series per directory). Papermill `_output.ipynb` artefacts are left out:
+    the guard reads git-tracked notebooks only, and those are gitignored."""
+    return {p.resolve() for p in Path(folder).glob("*.ipynb")
+            if not p.name.endswith("_output.ipynb")}
+
+
+def series_has_nav_edge(folder: Path, members: set[Path] | None = None) -> bool:
+    """True when some notebook of the folder links another one of it (itself
+    included) in a nav context: the guard's « internal edge ». A series with
+    none is `not_judged` (`no_internal_nav_edge`); its first internal edge
+    makes the guard judge it, and every notebook left without an intra-series
+    inbound edge becomes an `orphan_entry` (CoursIA#29300: one minimal bar in
+    Percolation/ gave 8 of them)."""
+    members = series_members(folder) if members is None else members
+    for nb_path in members:
+        try:
+            cells = json.loads(nb_path.read_text(encoding="utf-8")).get("cells", [])
+        except (OSError, ValueError):
+            continue
+        for target in _nav_targets(cells):
+            dst = _resolve_link(nb_path, target)
+            if dst is not None and dst in members:
+                return True
     return False
+
+
+def _unjudged_series_line(cells: list[dict], md: list[int], lang: str,
+                          stem: str, new_name: str) -> int | None:
+    """Place `**Jumeau <Lang>** : [stem](new)` in the first host cell where
+    the guard does NOT read it as a nav edge, after the cell's heading line
+    (prepended when the cell opens on prose). Each candidate is re-read with
+    the guard's three scopes: a cell holding « navigation » anywhere makes
+    every link in it an edge, so it is passed over. Returns the host index,
+    None when no cell can host a non-edge link (a stem carrying
+    `index`/`next`/`prev` is an edge in any cell)."""
+    line = f"**Jumeau {lang}** : [{stem}]({new_name})"
+    for i in md:
+        text = cell_text(cells[i])
+        lines = text.splitlines(keepends=True)
+        first = next((j for j, s in enumerate(lines) if s.strip()), None)
+        if first is not None and lines[first].lstrip().startswith("#"):
+            head = "".join(lines[:first + 1]).rstrip("\n") + "\n"
+            rest = "".join(lines[first + 1:]).lstrip("\n")
+            new = head + "\n" + line + "\n" + ("\n" + rest if rest.strip() else "")
+        else:
+            new = line + "\n\n" + text
+        candidate = dict(cells[i])
+        set_cell_text(candidate, new)
+        if _nav_edge_exists([candidate], new_name):
+            continue
+        set_cell_text(cells[i], new)
+        return i
+    return None
 
 
 def visible_text(text: str) -> str:
@@ -819,6 +890,15 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
     markdown cell and REPORT it — the smallest change the guard accepts, less
     than the series' full prev|index|next bar a reviewer may want.
 
+    One shape comes BEFORE all of these: when the folder holds 3+ notebooks
+    and none links another in a nav context, the guard does not judge it
+    (`not_judged`, `no_internal_nav_edge`) and every shape above would create
+    its first internal edge -- the series gets judged and its other notebooks
+    become `orphan_entry` (CoursIA#29300). The twin is then linked by a
+    `**Jumeau <Lang>** : [stem](new)` line the guard does not read as nav
+    (`added-twin-line-unjudged-series`), or not at all when no cell can carry
+    such a line.
+
     ``lang``/``base_stem``/``origin`` serve the OUTBOUND edge (`plan_back_link`):
     the host is then the new port and the target its source twin, whose name
     carries no port suffix ``split_port_name`` knows (`-Python`, or none).
@@ -847,6 +927,35 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
 
     def is_hot(i: int) -> bool:
         return bool(cells[i].get("id")) and cells[i]["id"] in hot
+
+    folder = twin_path.parent
+    members = series_members(folder) | {(folder / new_name).resolve()}
+    if len(members) >= 3 and not series_has_nav_edge(folder, members):
+        # The folder is not a navigable series for the guard (no internal
+        # edge, `not_judged`). Every branch below writes a nav edge, and the
+        # FIRST one gets the series judged: with 3+ notebooks, all those left
+        # without an intra-series inbound edge become `orphan_entry`
+        # (CoursIA#29300, 8 findings from one minimal bar). Two notebooks
+        # stay safe: the edge leaves a single entry. Link the twin outside
+        # navigation instead -- the README row is the series index.
+        md = [i for i, c in enumerate(cells)
+              if c.get("cell_type") == "markdown" and not is_hot(i)]
+        host = _unjudged_series_line(cells, md, lang, stem, new_name)
+        if host is None:
+            return {"todo": False, "series_unjudged": True,
+                    "why": "folder has no internal nav edge (check-nav-chain "
+                           "not_judged) and no markdown cell can link the twin "
+                           "outside navigation -- a nav edge would make every "
+                           "other notebook an orphan_entry; link NOT placed, "
+                           "reported"}
+        return _finish_plan(twin_path, nb, fmt, raw,
+                            {"todo": True, "how": "added-twin-line-unjudged-series",
+                             "cells": [host], "label": f"Jumeau {lang}",
+                             "note": f"the folder's {len(members)} notebooks carry "
+                                     "no internal nav edge (check-nav-chain leaves "
+                                     "it not_judged): the twin is linked outside "
+                                     "navigation, a first nav edge would make "
+                                     "every other notebook an orphan_entry"})
 
     all_bars = _nav_bar_cells(cells)
     hot_skipped = sorted(i for i in all_bars if is_hot(i))
@@ -2445,14 +2554,24 @@ def integration_commit_message(result: dict, lane: str) -> str:
     if result.get("readme", {}).get("todo") and result["readme"].get("file") in touched:
         parts.append("ligne README")
         why.append("ligne README exigée par readme-notebook-coverage")
+    unjudged = "added-twin-line-unjudged-series"
     if result.get("source_nb") in touched:
-        parts.append("arête nav")
-        why.append("arête entrante exigée par check-nav-chain (le jumeau Python ne "
-                   "change qu'en markdown : barre/section Navigation)")
+        if (result.get("nav") or {}).get("how") == unjudged:
+            parts.append("lien jumeau")
+            why.append("lien vers le nouveau carnet hors navigation : le dossier "
+                       "n'a aucune arête de navigation interne, une première arête "
+                       "ferait juger la série par check-nav-chain (orphan_entry) ; "
+                       "markdown seul")
+        else:
+            parts.append("arête nav")
+            why.append("arête entrante exigée par check-nav-chain (le jumeau Python "
+                       "ne change qu'en markdown : barre/section Navigation)")
     if result.get("notebook") in touched:
         parts.append("lien retour")
         why.append("lien du nouveau carnet vers son jumeau d'origine (la barre "
-                   "recopiée du jumeau ne peut pas le nommer ; markdown seul)")
+                   "recopiée du jumeau ne peut pas le nommer ; markdown seul)"
+                   + (", hors navigation : série non jugée"
+                      if (result.get("back") or {}).get("how") == unjudged else ""))
     conf = result.get("conformance") or {}
     if conf.get("file") in touched:
         parts.append("entrée rust_conformance")

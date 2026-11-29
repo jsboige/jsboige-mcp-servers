@@ -221,6 +221,150 @@ def test_nav_minimal_bar_when_no_navigation():
             "**Navigation** : [jumeau Rust](Serie-03d-Rust.ipynb)\n\n# Titre")
 
 
+def _unjudged_folder(td: str) -> Path:
+    """Percolation shape (CoursIA#29300): 3+ notebooks, none linking another
+    in a nav context -- the guard leaves the series `not_judged`."""
+    d = Path(td) / "Percolation"
+    _nb(d / "Percolation-01-Intro.ipynb",
+        [_md("# Percolation 01\n\nRetour au [README](README.md).\n")])
+    _nb(d / "Percolation-04-Sharpness-Python.ipynb",
+        [_md("# Percolation 04 — Sharpness\n\nCe carnet mesure.\n"),
+         _code("x=1\n")])
+    _nb(d / "Percolation-04-Sharpness-CSharp.ipynb",
+        [_md("# Percolation 04 — Sharpness (C#)\n\nPortage.\n"),
+         _code("var x = 1;\n")])
+    assert not nbci.series_has_nav_edge(d)
+    return d
+
+
+def test_nav_unjudged_series_gets_a_twin_line_not_a_first_edge():
+    """CoursIA#29300: the minimal bar was the FIRST internal nav edge of
+    Percolation/, the guard judged the series and reported its 8 other
+    notebooks orphan_entry. The twin is now linked by a line the guard does
+    not read as nav, under the title, and the series stays unjudged."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = _unjudged_folder(td)
+        twin = d / "Percolation-04-Sharpness-Python.ipynb"
+        action = nbci.plan_nav_link(twin, "Percolation-04-Sharpness-CSharp.ipynb")
+        assert action["todo"] and action["how"] == "added-twin-line-unjudged-series"
+        assert action["cells"] == [0] and "orphan_entry" in action["note"]
+        nbci.apply_nav_link(action)
+        nb = json.loads(twin.read_text(encoding="utf-8"))
+        assert "".join(nb["cells"][0]["source"]) == (
+            "# Percolation 04 — Sharpness\n\n"
+            "**Jumeau C#** : [Percolation-04-Sharpness-CSharp]"
+            "(Percolation-04-Sharpness-CSharp.ipynb)\n\nCe carnet mesure.\n")
+        assert not nbci.series_has_nav_edge(d)
+
+
+def test_back_link_unjudged_series_is_a_twin_line_too():
+    """Same rule on the OUTBOUND edge: the port's link back to its source
+    twin would be the series' first internal edge just as well."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = _unjudged_folder(td)
+        rel = "Percolation/"
+        action = nbci.plan_back_link(Path(td), rel + "Percolation-04-Sharpness-CSharp.ipynb",
+                                     rel + "Percolation-04-Sharpness-Python.ipynb")
+        assert action["todo"] and action["how"] == "added-twin-line-unjudged-series"
+        nbci.apply_nav_link(action)
+        port = json.loads((d / "Percolation-04-Sharpness-CSharp.ipynb")
+                          .read_text(encoding="utf-8"))
+        assert "**Jumeau Python** : [Percolation-04-Sharpness-Python]" \
+               "(Percolation-04-Sharpness-Python.ipynb)" in "".join(port["cells"][0]["source"])
+        assert not nbci.series_has_nav_edge(d)
+
+
+def test_nav_unjudged_series_counts_the_port_not_yet_written():
+    """Two notebooks on disk plus the port about to land make three: the
+    guard will see the port, so the count must include it before it exists."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "P"
+        _nb(d / "P-01-Intro.ipynb", [_md("# P01\n")])
+        twin = _nb(d / "P-04-Python.ipynb", [_md("# P04\n\nTexte.\n")])
+        action = nbci.plan_nav_link(twin, "P-04-Rust.ipynb")
+        assert action["todo"] and action["how"] == "added-twin-line-unjudged-series"
+
+
+def test_nav_unjudged_series_skips_a_cell_holding_navigation():
+    """A cell carrying « navigation » anywhere makes every link in it an edge
+    (the guard's cell scope): the line goes to the next markdown cell."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = _unjudged_folder(td)
+        twin = _nb(d / "Percolation-04-Sharpness-Python.ipynb",
+                   [_md("# Percolation 04\n\nVoir le [guide de navigation](../README.md).\n"),
+                    _md("## Partie 1\n\nTexte.\n"), _code("x=1\n")])
+        action = nbci.plan_nav_link(twin, "Percolation-04-Sharpness-CSharp.ipynb")
+        assert action["todo"] and action["cells"] == [1]
+        nbci.apply_nav_link(action)
+        nb = json.loads(twin.read_text(encoding="utf-8"))
+        assert "".join(nb["cells"][0]["source"]).endswith("(../README.md).\n")
+        assert "".join(nb["cells"][1]["source"]).startswith(
+            "## Partie 1\n\n**Jumeau C#** : [Percolation-04-Sharpness-CSharp]")
+        assert not nbci.series_has_nav_edge(d)
+
+
+def test_nav_unjudged_series_declares_when_no_cell_can_host():
+    """A port whose name carries a nav keyword (`index`) is an edge in any
+    cell: the link is NOT placed and the reason is reported."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = _unjudged_folder(td)
+        twin = d / "Percolation-04-Sharpness-Python.ipynb"
+        before = twin.read_text(encoding="utf-8")
+        action = nbci.plan_nav_link(twin, "Zoo-Index-CSharp.ipynb")
+        assert not action["todo"] and action["series_unjudged"]
+        assert "orphan_entry" in action["why"]
+        assert not nbci.apply_nav_link(action)
+        assert twin.read_text(encoding="utf-8") == before
+
+
+def test_nav_judged_series_keeps_the_minimal_bar():
+    """A series that already shows an internal edge is judged anyway: the
+    inbound edge is what keeps the port off the orphan list, unchanged."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "Serie"
+        _nb(d / "Serie-01.ipynb", [_md("# S1\n\n[Suivant >>](Serie-02.ipynb)\n")])
+        _nb(d / "Serie-02.ipynb", [_md("# S2\n")])
+        twin = _nb(d / "Serie-03.ipynb", [_md("# Titre\n\nIntro.\n")])
+        assert nbci.series_has_nav_edge(d)
+        action = nbci.plan_nav_link(twin, "Serie-03-Rust.ipynb")
+        assert action["todo"] and action["how"] == "added-minimal-nav-bar"
+
+
+def test_series_edge_resolution_mirrors_the_guard():
+    """An edge counts only when it resolves to a notebook OF the folder:
+    anchors are stripped, `%20` unquoted, `./` dropped; links outside the
+    folder, to a missing file, or in prose are not internal edges."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        d = Path(td) / "S"
+        _nb(Path(td) / "Other" / "O.ipynb", [_md("# O\n")])
+        _nb(d / "A.ipynb", [_md("[Suivant >>](../Other/O.ipynb) "
+                                "[Next](Missing.ipynb)\n\nVoir [B](B%20b.ipynb).\n")])
+        _nb(d / "B b.ipynb", [_md("# B\n")])
+        assert not nbci.series_has_nav_edge(d)
+        _nb(d / "C.ipynb", [_md("[<< Prec](./B%20b.ipynb#top)\n")])
+        assert nbci.series_has_nav_edge(d)
+
+
+def test_commit_message_names_the_unjudged_twin_line():
+    """The commit message must not claim a nav edge check-nav-chain asked for
+    when the link was placed outside navigation on purpose."""
+    msg = nbci.integration_commit_message(
+        {"notebook": "P/X-CSharp.ipynb", "source_nb": "P/X-Python.ipynb",
+         "touched": ["P/X-Python.ipynb", "P/X-CSharp.ipynb"],
+         "nav": {"todo": True, "how": "added-twin-line-unjudged-series"},
+         "back": {"todo": True, "how": "added-twin-line-unjudged-series"}},
+        "lane-x")
+    assert "lien jumeau" in msg and "arête nav" not in msg
+    assert "série non jugée" in msg
+
+
 PONTS_CELL = (
     "## 5. Ponts avec le reste de la série\n\n"
     "| Direction | Lien | Relation |\n"
