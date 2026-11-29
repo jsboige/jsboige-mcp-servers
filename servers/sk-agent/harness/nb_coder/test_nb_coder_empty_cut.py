@@ -312,7 +312,7 @@ def test_the_hourly_floor_is_attached_to_it_only():
     assert S.empty_cut_wait(CUT_VERDICT) == S.EMPTY_CUT_WAIT_S >= 3600
     assert S.empty_cut_wait("deferred-by-endpoint-unreachable: x") is None
     assert S.empty_cut_wait("stage2-unparsed:0") is None
-    assert S.provider_wall_wait(CUT_VERDICT) is None
+    assert S.provider_wall_wait(CUT_VERDICT, 1000.0) is None
 
 
 def test_an_empty_cut_grain_waits_the_hour_and_is_never_released(tmp_path):

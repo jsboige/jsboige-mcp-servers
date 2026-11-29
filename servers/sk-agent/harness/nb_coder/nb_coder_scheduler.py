@@ -114,8 +114,8 @@ ITEM_FIELDS = {
 # one posting [RELEASED], which CoursIA's guard reads as a three-day, fleet-wide RELACHEE on
 # notebooks nothing had judged; a fifth, released on the reject a walled revision round never
 # answered, met the same refusal one call later. The driver names the refusal bare; `:wall`
-# marks a window wall, probed hourly (PROVIDER_WALL_WAIT_S) rather than waited out on its
-# announced clock.
+# marks a window wall, waited out on its announced clock (PROVIDER_WALL_WAIT_S is the floor
+# used when that clock cannot be read).
 # ... the same verdict also carries a KEY's credit wall (27/11), which a provider answers
 # with a 403 (`Key limit exceeded (total limit). … does not reset`) instead of a 429: same
 # deferral, never `:wall` — a dead cascade leg announces no reset to wait on.
@@ -146,14 +146,34 @@ DEFERRED_VERDICT_PREFIXES = (
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
 GITHUB_RESET_MARGIN_S = 30.0
-# The floor a provider window wall is probed at. The announced reset is not waited on: read
-# as UTC, the measured sample (reset at 08:48:53 for a wall met at 00:09Z) outlasts the
-# five-hour window the same message names, so its clock's offset is unknown. One hour is the
-# finest step that still walks that longest measured wall inside the default six launches —
-# the first meets the wall, the next five land at 1h, 2h, 3h, 4h and 5h — and a relaunch into
-# a wall that holds costs one short call, so a step too short is cheap where a step too long
-# is the grain idle.
+# The wait a provider window wall falls back to when its announced reset cannot be read
+# (no reset text, an unreadable date, a reset already past, or one further than the window).
+# One hour still walks a whole five-hour window inside the default six launches — the first
+# meets the wall, the next five land at 1h, 2h, 3h, 4h and 5h — and a relaunch into a wall
+# that holds costs one short call, so a step too short is cheap where a step too long is the
+# grain idle.
+# The announced reset IS waited on since 28/11. MiniMax prints it in UTC+8 (China time),
+# not UTC — two observations of the message text:
+#   * 23/11: a wall met at 00:09Z announced "reset at 2026-11-23 08:48:53". Read as UTC+8
+#     that is 00:48:53Z, 40 min later, inside the five-hour window the same message names.
+#   * 28/11: grain CoursIA#29178 walled at 21:08:10Z with "reset at 2026-11-29 05:14:09".
+#     Read as UTC+8 that is 21:14:09Z, 6 min later. The scheduler set not_before to
+#     22:08:10Z, 54 min past the announced reset.
+# Read as UTC, the first sample lands 8 h late, past the five-hour window its own message
+# names — that is why the offset was recorded as unknown before.
 PROVIDER_WALL_WAIT_S = 3600.0
+# MiniMax's announced reset is printed in UTC+8: an epoch is derived by shifting it.
+PROVIDER_WALL_RESET_TZ_OFFSET_S = 8 * 3600.0
+# The window the provider names ("Usage limit reached for 5 hour"): a reset further than
+# this is not believed and the floor above applies.
+PROVIDER_WALL_WINDOW_S = 5 * 3600.0
+PROVIDER_WALL_WINDOW_SLACK_S = 600.0
+# Waited on top of the announced reset: the provider lifts the wall a little after it.
+PROVIDER_WALL_RESET_MARGIN_S = 60.0
+# "reset at YYYY-MM-DD HH:MM:SS" — read from the WHOLE verdict (the time carries `:`, so it
+# never survives the `:`-split that finds the `wall` part).
+PROVIDER_WALL_RESET_RE = re.compile(
+    r"reset at (\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
 # The floor an empty cut is probed at. A relaunch into the same condition costs a WHOLE cut
 # (measured 686-904 s and 32 768 completion tokens per call, a format repair doubling it),
 # not one short call, so the step is the wall's hour and the launches stay bounded by
@@ -241,14 +261,45 @@ def github_reset_wait(verdict: str, now: float) -> float | None:
     return None
 
 
-def provider_wall_wait(verdict: str) -> float | None:
-    """The hourly floor a provider WINDOW-WALL deferral carries, or None (ordinary backoff).
+def provider_wall_reset_at(verdict: str) -> float | None:
+    """The UTC epoch of the reset a provider window wall announces, or None.
+
+    MiniMax prints it in UTC+8 (two observations, above PROVIDER_WALL_WAIT_S). The text is
+    read from the WHOLE verdict: its time carries `:`, so it never survives the `:`-split.
+    Never raises — an absent or unreadable date answers None."""
+    m = PROVIDER_WALL_RESET_RE.search(verdict)
+    if not m:
+        return None
+    try:
+        naive = datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    return naive.timestamp() - PROVIDER_WALL_RESET_TZ_OFFSET_S
+
+
+def provider_wall_wait(verdict: str, now: float) -> float | None:
+    """The wait a provider WINDOW-WALL deferral carries, or None (ordinary backoff).
 
     `wall` is read as a whole `:`-separated part, never as a substring: the excerpt that
-    follows it in the verdict is the provider's own message."""
+    follows it in the verdict is the provider's own message.
+
+    With a readable reset (`reset at YYYY-MM-DD HH:MM:SS`, in UTC+8) that lies in the future
+    and no further than the five-hour window, the wait runs to that reset plus a margin.
+    Anything else — no reset text, an unreadable date, a reset already past, one further
+    than the window — keeps the PROVIDER_WALL_WAIT_S floor. Never raises."""
     if not verdict.startswith(PROVIDER_RATE_LIMIT_VERDICT):
         return None
-    return PROVIDER_WALL_WAIT_S if "wall" in verdict.split(":")[1:] else None
+    if "wall" not in verdict.split(":")[1:]:
+        return None
+    try:
+        reset_at = provider_wall_reset_at(verdict)
+        if reset_at is not None:
+            delta = reset_at - now
+            if 0 < delta <= PROVIDER_WALL_WINDOW_S + PROVIDER_WALL_WINDOW_SLACK_S:
+                return delta + PROVIDER_WALL_RESET_MARGIN_S
+    except Exception:
+        pass
+    return PROVIDER_WALL_WAIT_S
 
 
 def empty_cut_wait(verdict: str) -> float | None:
@@ -336,6 +387,15 @@ FAILURE_COUNTERS = {"content": "content_failed", "admission": "admission_failed"
 # grain. The driver's --verify-from re-gates and re-verifies that build with zero coder
 # turn; the scheduler now asks for it once, from the grain's own trace.
 VERIFY_RECOVERY_PREFIX = "verify-error"
+
+# A creation plan the coder could not address, even after the driver's one repair re-ask,
+# is the model mis-numbering cells in a plan: two calls, nothing built, nothing judged
+# about the notebook. Measured 29/11 on CoursIA#29145: the plan repeated idx 2, the repair
+# re-ask dropped idx 10 instead (two calls, about 48 k prompt tokens), and the grain failed
+# on its first launch. The scheduler then posted [RELEASED], which the claim guard holds 3
+# days for every lane, the lane's own retry included. A fresh launch plans again from
+# scratch; the scheduler offers one, and a second unaddressable plan fails as before.
+PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
 
 # The automatic [RELEASED] named the verdict alone (`verify-reject`): why the grain ended
 # without a PR stayed in a run record that no other lane can read. 28/11, CoursIA#28944:
@@ -956,6 +1016,7 @@ class Scheduler:
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
+                g.pop("plan_recoveries", None)
                 self._event("requeued", key=key)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
@@ -998,6 +1059,7 @@ class Scheduler:
         # changed: it builds afresh, never from the trace of the run it replaces.
         g.pop("resume_from", None)
         g.pop("verify_recoveries", None)
+        g.pop("plan_recoveries", None)
         # nor from a park: a parked grain is `deferred` or `pending`, never `failed`, so it
         # returned above and the park is untouched -- what ends a park is the other lane's PR
         # closing, seen by _occupation_probe. These pops only clear a park left on a grain
@@ -1464,7 +1526,7 @@ class Scheduler:
                 reset_wait = github_reset_wait(verdict, self.clock())
                 if reset_wait is not None:
                     wait = max(wait, reset_wait)
-                wall_wait = provider_wall_wait(verdict)
+                wall_wait = provider_wall_wait(verdict, self.clock())
                 if wall_wait is not None:
                     wait = max(wait, wall_wait)
                 cut_wait = empty_cut_wait(verdict)
@@ -1495,6 +1557,18 @@ class Scheduler:
                 self._event("verify-recovery", key=key, rc=rc, verdict=verdict,
                             trace=str(trace), recovery=g["verify_recoveries"],
                             retry_in_s=wait)
+            elif (verdict.startswith(PLAN_RECOVERY_VERDICT)
+                  and g.get("plan_recoveries", 0) < getattr(self.args,
+                                                            "plan_recoveries", 0)):
+                # Deferred, not failed: no release of the claim, and no trace to resume
+                # (nothing was built). The relaunch is a fresh build that plans again.
+                g["status"] = "deferred"
+                g["plan_recoveries"] = g.get("plan_recoveries", 0) + 1
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("plan-recovery", key=key, rc=rc, verdict=verdict,
+                            recovery=g["plan_recoveries"], retry_in_s=wait)
             else:
                 g["status"] = "failed"
                 g["ramp_failed_ts"] = now
@@ -2053,6 +2127,10 @@ def parse_args(argv=None):
                     help="times a grain whose verifier crashed (verdict verify-error) is "
                          "relaunched with --verify-from on its own trace, reusing the "
                          "build already paid for (0 = fail it, the old behavior)")
+    ap.add_argument("--plan-recoveries", type=int, default=1,
+                    help="times a grain whose creation plan stayed unaddressable (verdict "
+                         "stage1-unaddressable-creation-plan) is relaunched afresh instead "
+                         "of failed and released (0 = fail it, the old behavior)")
     ap.add_argument("--max-launch", type=int, default=0,
                     help="cap launches in THIS scheduler run (0 = unlimited)")
     ap.add_argument("--launch-gap-s", type=float, default=0.0,

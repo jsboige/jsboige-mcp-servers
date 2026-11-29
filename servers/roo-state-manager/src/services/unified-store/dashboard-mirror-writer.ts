@@ -70,9 +70,21 @@ export const MIRROR_WRITER_DEFAULT = 'myia-ai-01';
 export const MIRROR_WRITER_ALL = '*';
 
 /**
- * Why a mirror write was skipped, as carried by `gdriveSkippedReason` — the
- * machine-readable twin of each refusal, shared by every caller that reports
- * one (MCP tool results and the listener CLI) so the two can never drift.
+ * Why a mirror write was skipped, as carried by `gdriveSkippedReason` — ONE
+ * WORD, greppable, that the surfaces which report the SAME refusal share: the
+ * MCP tool results and the listener CLI.
+ *
+ * WHY a constant and not a sentence. The CLI used to write its own prose
+ * ("siège non désigné pour le miroir GDrive (#4596, …)") beside the tool's
+ * word: two surfaces, two spellings of one verdict, and a reader comparing
+ * them saw a disagreement where there is none. The CLI now reads THIS value
+ * from the served module — the very file it already loads for the verdict —
+ * so there is one source and no second spelling to drift.
+ *
+ * SCOPE — the refusal of the DESIGNATION only. The CLI's other refusals (the
+ * append lock not re-taken, the file half unreadable, …) have no counterpart
+ * in the tool: a shared word would name a refusal the other surface never
+ * makes, and the word would stop meaning what it says.
  */
 export const MIRROR_SKIP_REASON_NOT_DESIGNATED = 'not-designated-writer';
 /** #4131 G-DASH — the default: the per-append mirror is off, the file is a periodic export. */
@@ -98,9 +110,22 @@ export function dashboardMirrorWriter(): string {
  * completed-pass stamp (#4850). That is why this chain reads the hostname
  * ONLY — the operator variable must never move a key (see the election
  * identity below for the variable that does move a verdict).
+ *
+ * WHY a BLANK variable is an absent one. `COMPUTERNAME` is set by Windows, but
+ * nothing guarantees it is SET: a container, a WSL host or a sanitised
+ * environment can carry it empty or full of spaces. Read as an identity, an
+ * empty string is the WORST possible answer — every such host would compute
+ * the same `…:<machine>` row (the empty suffix) and contend with every other
+ * blank host on a lock row that names no machine at all. A blank variable is
+ * therefore an ABSENT one: the chain falls through to `HOSTNAME`, and to
+ * `unknown` when neither names anything.
  */
 export function reconcileLockMachineId(): string {
-  return process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'unknown';
+  const computer = (process.env.COMPUTERNAME ?? '').trim();
+  if (computer !== '') return computer;
+  const host = (process.env.HOSTNAME ?? '').trim();
+  if (host !== '') return host;
+  return 'unknown';
 }
 
 /**

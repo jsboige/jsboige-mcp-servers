@@ -421,6 +421,41 @@ describe('roosync-dashboard-reconcile archive-scan (#3151 Phase C heal)', () => 
     expect(released).toEqual(expect.arrayContaining(acquired));
   });
 
+  // #4596 (follow-up of the merged #1999) — the archive-scan holder carries
+  // the same host identity as the mirror-repair one: a COMPUTERNAME that is
+  // DEFINED BUT EMPTY is an ABSENT one, never `machine: ""`.
+  test('le holder du verrou d’archive nomme l’hôte lorsque COMPUTERNAME est une chaîne blanche (#4596)', async () => {
+    writeLive();
+    writeArchive();
+    const acquired: Array<[string, string]> = [];
+    const savedComputer = process.env.COMPUTERNAME;
+    const savedHost = process.env.HOSTNAME;
+    process.env.COMPUTERNAME = '   ';
+    process.env.HOSTNAME = 'host-from-hostname';
+    try {
+      await reconcileDashboardsFromGDrive({
+        dashboardsDir,
+        reader: readerDouble,
+        writer: {
+          ...writerDouble,
+          async tryAcquireRooSyncDashboardLock(lockKey: string, holderJson: string) {
+            acquired.push([lockKey, holderJson]);
+            return 'acquired' as const;
+          },
+        },
+        fetchArchivedIds: fetchArchivedIdsDouble,
+      });
+    } finally {
+      if (savedComputer === undefined) delete process.env.COMPUTERNAME;
+      else process.env.COMPUTERNAME = savedComputer;
+      if (savedHost === undefined) delete process.env.HOSTNAME;
+      else process.env.HOSTNAME = savedHost;
+    }
+    const archiveAcquired = acquired.filter(([key]) => key === ARCHIVE_SCAN_LOCK_KEY);
+    expect(archiveAcquired).toHaveLength(1);
+    expect((JSON.parse(archiveAcquired[0][1]) as { machine: string }).machine).toBe('host-from-hostname');
+  });
+
   // ms#1405 review, point 3 (one line): the truncation-fallback archive
   // (`{key}-{ISO}-fallback.md`, dashboard.ts:3862) now stamps [msg:] too, and
   // it is the over-cap incident window itself — it must be healable.

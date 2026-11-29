@@ -2303,7 +2303,15 @@ CREATION_LINK_COUNT_RULES = (
     "24 » devient « 10 cases sur 24 ». Ce sont les SEULES retouches permises de la prose "
     "du jumeau.\n"
     "- COMMENTAIRES : une cellule de code longue (8 lignes ou plus) porte des commentaires "
-    "de lecture ; reporte ceux du jumeau quand ils sont fournis.\n")
+    "de lecture ; reporte ceux du jumeau quand ils sont fournis.\n"
+    # c0182 (ai-01:CoursIA, 28/11): CoursIA#29124 came back on its « Ce que Rust apporte »
+    # table, two columns of milliseconds; the gate rust-absolute-time checks the same.
+    "- VITESSE (carnet Rust) : ce que Rust apporte se dit en RAPPORT mesuré (« x14 », ou "
+    "« rien de net à gagner » quand les plages se recouvrent), avec la méthode en une phrase "
+    "(ce qui est chronométré, combien de répétitions, quelle statistique). Aucune durée "
+    "absolue (ns, µs, ms, s) dans le markdown du carnet, ni en prose ni en tableau : elle "
+    "dépend de la machine et du jour. Les sorties des cellules de code impriment leurs "
+    "mesures comme elles veulent.\n")
 
 # 22/11 salvage: two reject classes the verifier kept finding round after round.
 # (1) CoursIA#28102 — every exercise stub was paired with an « expected results » block
@@ -5529,10 +5537,10 @@ def provider_rate_refusal(env: dict) -> str:
     records. The verdict must stay unprefixed: the scheduler matches its deferral prefixes
     from the first character (`stage2-deferred-…` would fail the grain all the same).
 
-    `:wall` marks a window wall. Its announced clock is NOT waited on: read as UTC, the
-    measured sample (reset at 08:48:53 for a wall hit at 00:09Z) outlasts the five-hour
-    window the same message names, so its offset is unknown. The scheduler probes hourly
-    instead (PROVIDER_WALL_WAIT_S, there); the other form takes the ordinary backoff.
+    `:wall` marks a window wall. Its announced clock is waited on since 28/11: MiniMax
+    prints the reset in UTC+8 (provider_wall_wait, in the scheduler, reads it and names the
+    two observations); a reset that cannot be read falls back to the hourly
+    PROVIDER_WALL_WAIT_S there. The other form takes the ordinary backoff.
 
     A KEY's credit wall arrives as a 403 rather than a 429 and is named by its own marker;
     its message carries the provider's key URL, which the verdict masks before it travels."""
@@ -6458,6 +6466,40 @@ def unit_result_hits(built_cells: list, src_cells: list) -> list[int]:
             and not (i < len(src_cells) and _shows_unit_result(src_cells[i]))]
 
 
+# Absolute durations in a Rust port's MARKDOWN (coordinator ai-01:CoursIA, c0182, 28/11):
+# CoursIA#29124 (CSP Rust twin) came back from review because its « Ce que Rust apporte —
+# mesuré » table carried two columns of milliseconds. What Rust brings is a measured RATIO
+# (« x14 ») with its method in one sentence; an absolute time depends on the machine and the
+# day, so it is dated in the PR body, never frozen in the notebook. Code-cell OUTPUTS keep
+# their timings (rust-conformance compares durations by presence only). Two shapes: a number
+# with its unit (« 77,1 ms », « 2 836,7 ms », « 1,5 s ») and a column unit (« (ms) »,
+# « [µs] »). A ratio never matches: « x14 » has a letter before its digits. Kept OUT, from
+# the census of the 95 Rust notebooks on CoursIA main (28/11): whole seconds (« budgets
+# croissants : 1 s, 2 s, 4 s » is a protocol, a measure has decimals), minutes (« ~20 min
+# de lecture »), and « la section 2 s'arrête » (an elided pronoun, not a unit).
+_ABS_DURATION_RE = re.compile(
+    r"(?<![\w.,])\d+(?:[ \u00a0\u202f]\d{3})*(?:"
+    r"(?:[.,]\d+)?[ \u00a0\u202f]?(?:ns|[µμu]s|ms|(?:nano|micro|milli)secondes?)"
+    r"|[.,]\d+[ \u00a0\u202f]?(?:s|sec|secondes?))(?![\w'’])"
+    r"|(?<!\w)[(\[](?:ns|[µμu]s|ms|s|sec)[)\]]", re.I)
+
+
+def rust_absolute_time_hits(built_cells: list, src_cells: list) -> list[dict]:
+    """[{cell, token}], in notebook order: absolute durations in the built port's MARKDOWN
+    cells that no markdown cell of the twin carries. Delta-judged like prose-anchor — the
+    twin's own prose is the repo's stock, whatever index the plan gave it."""
+    def toks(text: str) -> list[str]:
+        return [re.sub(r"[\s\u00a0\u202f]+", " ", m.group(0)).strip()
+                for m in _ABS_DURATION_RE.finditer(text)]
+    stock = {t.lower() for c in src_cells
+             if isinstance(c, dict) and c.get("cell_type") == "markdown"
+             for t in toks(_text(c.get("source")))}
+    return [{"cell": i, "token": t}
+            for i, c in enumerate(built_cells)
+            if isinstance(c, dict) and c.get("cell_type") == "markdown"
+            for t in toks(_text(c.get("source"))) if t.lower() not in stock]
+
+
 # A twin that SAYS a comparison was not made. Measured 26/11 (CoursIA batch o41): 3 of 4
 # creation grains ended verify-reject on this one major, restated at every round — the
 # producer left its cited-data collection EMPTY and guarded the parity comparison behind
@@ -6610,6 +6652,14 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         # notebook never printed. Delta-judged against the twin's own unanchored stock.
         gates.append(prose_anchor_gate(repo, src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-Rust.ipynb"):
+        at_hits = rust_absolute_time_hits(built_cells, src_cells)
+        gates.append({"gate": "rust-absolute-time", "ok": not at_hits,
+                      "detail": {"measured": True,
+                                 "cells": sorted({h["cell"] for h in at_hits})[:10],
+                                 "findings": [{"cell": h["cell"],
+                                               "text": f"cellule {h['cell']} : durée absolue "
+                                                       f"« {h['token']} » dans le markdown"}
+                                              for h in at_hits][:REPO_GUARD_FINDINGS_MAX]}})
         conf = rust_conformance_gate(src_nb, built_nb, spec_body=spec_body,
                                      spec_ref=spec_ref)
         if conf is not None:
@@ -8258,6 +8308,15 @@ _GATE_FIX_TEXT = {
                         "peuvent varier) : aligne les `println!` (libellés, ordre, "
                         "formatage des nombres et des booléens) sur le jumeau, sans rien "
                         "imprimer de plus",
+    # c0182 (28/11), CoursIA#29124: the review asked for the ratio alone; the method
+    # sentence stays, the milliseconds leave the notebook.
+    "rust-absolute-time": "un portage Rust ne cite aucune durée absolue (ns, µs, ms, s) dans "
+                          "son markdown, ni en prose ni en tableau : elle dépend de la machine "
+                          "et du jour. Ce que Rust apporte se dit en RAPPORT mesuré (« x14 », "
+                          "ou « rien de net à gagner » quand les plages se recouvrent) avec la "
+                          "méthode en une phrase (ce qui est chronométré, combien de "
+                          "répétitions, quelle statistique) : retire la colonne ou le chiffre "
+                          "de durée et garde le rapport ; ne touche pas aux sorties ni au code",
 }
 
 
