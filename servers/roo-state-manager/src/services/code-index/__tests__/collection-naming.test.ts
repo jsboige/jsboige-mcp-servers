@@ -36,6 +36,7 @@ import {
 	getWorkspaceCollectionVariants,
 	parseVectorsConfig,
 	probeWorkspaceCollections,
+	readPayloadIndexFields,
 	selectVariantCollection,
 	findCollectionByContent,
 } from '../collection-naming.js';
@@ -118,6 +119,25 @@ describe('parseVectorsConfig', () => {
 	});
 });
 
+describe('readPayloadIndexFields (#4938)', () => {
+	it('reads the indexed fields from an already-fetched getCollection answer, in both shapes', () => {
+		// the engine's shape: one entry per indexed field
+		expect(readPayloadIndexFields({ payload_schema: { filePath: { data_type: 'keyword', points: 12 }, type: { data_type: 'keyword', points: 40 } } }))
+			.toEqual(['filePath', 'type']);
+		// a collection with NO index answers an empty schema — known, and empty
+		expect(readPayloadIndexFields({ payload_schema: {} })).toEqual([]);
+		// the raw HTTP envelope
+		expect(readPayloadIndexFields({ result: { payload_schema: { type: { data_type: 'keyword' } } } })).toEqual(['type']);
+	});
+
+	it('answers null — unknown, not "none" — when the answer carries no schema at all', () => {
+		expect(readPayloadIndexFields({ points_count: 5, config: {} })).toBeNull();
+		expect(readPayloadIndexFields({ payload_schema: null })).toBeNull();
+		expect(readPayloadIndexFields(null)).toBeNull();
+		expect(readPayloadIndexFields(undefined)).toBeNull();
+	});
+});
+
 describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', () => {
 	const absent = (name: string) => {
 		const err = new Error(`Collection ${name} not found!`);
@@ -150,6 +170,28 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 		expect(client.delete).not.toHaveBeenCalled();
 	});
 
+	it('#4938 — reports the resolved collection\'s indexed payload fields from the SAME read (no second getCollection)', async () => {
+		const ws = 'X:/ws';
+		const existing = wsOf(ws);
+		const client = {
+			getCollection: vi.fn((name: string) => {
+				if (name === existing) {
+					return {
+						points_count: 5,
+						config: { params: { vectors: { size: 2560, distance: 'Cosine' } } },
+						payload_schema: { filePath: { data_type: 'keyword', points: 5 }, codeChunk: { data_type: 'text' } },
+					};
+				}
+				absent(name);
+			}),
+		};
+		const probe = await probeWorkspaceCollections(client as any, ws);
+		expect(probe.resolved_payload_fields).toEqual(['filePath', 'codeChunk']);
+		// absent variants and nothing-resolved answer null, never []
+		expect(probe.variants.filter(v => !v.exists).every(v => v.payload_fields === null)).toBe(true);
+		expect(client.getCollection).toHaveBeenCalledTimes(probe.variants.length);
+	});
+
 	it('marks proven-absent variants exists:false without an error, transport failures with one', async () => {
 		const ws = 'X:/ws';
 		const client = {
@@ -179,7 +221,11 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 			const client = {
 				getCollection: vi.fn((name: string) => {
 					if (name === twin) {
-						return { points_count: 10, config: { params: { vectors: { size: 2560, distance: 'Cosine' } } } };
+						return {
+						points_count: 10,
+						config: { params: { vectors: { size: 2560, distance: 'Cosine' } } },
+						payload_schema: { filePath: { data_type: 'keyword', points: 10 } },
+					};
 					}
 					absent(name);
 				}),
@@ -200,6 +246,8 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 			expect(probe.resolved_vectors).toEqual({ size: 2560, distance: 'Cosine' });
 			expect(probe.content_match?.candidates_total).toBe(1);
 			expect(probe.content_match?.match?.accepted_via).toBe('overlap');
+			// #4938 — the content-matched collection's indexed fields ride the same read
+			expect(probe.resolved_payload_fields).toEqual(['filePath']);
 			expect(client.upsert).not.toHaveBeenCalled();
 			expect(client.createCollection).not.toHaveBeenCalled();
 			expect(client.delete).not.toHaveBeenCalled();
@@ -236,6 +284,8 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 			expect(probe.hash_resolution.collection).toBe(empty);
 			expect(probe.resolved).toBe(twin);
 			expect(probe.resolved_by).toBe('content-match');
+			// #4938 — a matched collection whose answer carries no schema: unknown (null), not "none"
+			expect(probe.resolved_payload_fields).toBeNull();
 			expect(probe.content_match?.match?.name).toBe(twin);
 		} finally {
 			rmSync(root, { recursive: true, force: true });

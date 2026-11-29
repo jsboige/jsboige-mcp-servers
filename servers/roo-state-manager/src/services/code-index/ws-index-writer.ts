@@ -16,7 +16,8 @@
  *    `codebase_search` actually resolves for the workspace (probe reuse — risk 1)
  *    and never calls createCollection: the served collection's config is
  *    read-only to it (risk 2). A workspace with no served collection is refused,
- *    not bootstrapped.
+ *    not bootstrapped. The two payload indexes of #4938 are the one exception —
+ *    additive metadata its own count cannot work without, never a config change.
  *  - ID PARITY GATED ON EVIDENCE. Zoo's segmentHash embeds the ABSOLUTE writer
  *    path (`d:\dev\roo-extensions\docs\a.md`), not the relative one — so the
  *    prefix is a property of the corpus, and a run with the wrong prefix would
@@ -32,6 +33,19 @@
  *    a 16.3 M-point collection, #4928), batched, fail-closed. A hit with no
  *    content is replanned and journaled as `cache_hit_without_content`.
  *    `WS_WRITER_CACHE_CONTENT_CHECK=0` restores the unchecked skip.
+ *  - THE COUNT IS WORTH NOTHING WITHOUT A PAYLOAD INDEX (#4938, coordinator
+ *    decision of 27/11). With no index on `filePath`, Qdrant's non-exact count
+ *    answers the same estimate for EVERY path (measured on the served
+ *    collection: 169 003 for each of them), so the check above could never
+ *    answer 0 and the 268 orphaned files were never replanned. A write pass
+ *    that is about to issue the counts therefore ensures two `keyword` payload
+ *    indexes once — `filePath` and `type` — the module's single, ADDITIVE
+ *    schema gesture (nothing about vectors, quantization or the collection
+ *    itself is touched). An index already shown by the collection info is not
+ *    re-created. A dry run creates nothing and trusts the counts only when the
+ *    info read at resolution already shows both indexes. Whenever they cannot
+ *    be ensured, the pass journals `cache_check_unindexed`, issues no count and
+ *    replans every hit — fail-closed, never a blind skip.
  *  - WRITE FIRST, COLLECT AFTER — BY ID. The corpus holds ≥2 generations of
  *    blocks for some files (P2 finding): Zoo never garbage-collected re-chunked
  *    files (#2609/#2554). A changed file's old points are collected AFTER its
@@ -69,7 +83,7 @@ import {
 } from './zoo-parity.js';
 import { classifyZooPath } from './zoo-eligibility.js';
 import { listGitVisiblePaths } from './git-visible.js';
-import { parseVectorsConfig, probeWorkspaceCollections, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
+import { parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 import {
 	isWsWriterCodeIndexingEnabled,
 	parseZooCodeContent,
@@ -123,6 +137,71 @@ export function isWsWriterCacheContentCheckEnabled(env: NodeJS.ProcessEnv = proc
  * one of several readers.
  */
 export const CACHE_CONTENT_CHECK_BATCH = 8;
+
+/**
+ * #4938 (coordinator decision of 27/11, option (a) — index in code) — the two
+ * payload indexes the cache-content count needs. Without an index on
+ * `filePath`, the non-exact `count` answers the collection's own estimate for
+ * every value (measured: the same 169 003 for each path), so the check can
+ * never answer 0; `type` carries the `must_not type=metadata` clause of the
+ * same filter. `keyword`: the filtered values are exact-match strings.
+ */
+export const CACHE_CONTENT_CHECK_INDEXES: ReadonlyArray<{ field: 'filePath' | 'type'; schema: 'keyword' }> = [
+	{ field: 'filePath', schema: 'keyword' },
+	{ field: 'type', schema: 'keyword' },
+];
+
+/** Outcome of ensuring the two indexes on a collection. */
+export interface CacheCheckIndexSetup {
+	/** Both indexes are in place after the call (created now, or already there). */
+	ensured: boolean;
+	/** Fields that could be neither created nor confirmed — counts stay untrusted. */
+	fields_failed: string[];
+	/** Fields whose creation call was actually issued. */
+	fields_called: string[];
+}
+
+/** Whether a collection info already shows both indexes (`fields` = readPayloadIndexFields). */
+export function hasCacheCheckPayloadIndexes(fields: string[] | null): boolean {
+	return fields !== null && CACHE_CONTENT_CHECK_INDEXES.every((ix) => fields.includes(ix.field));
+}
+
+/**
+ * Create the two indexes the cache-content count depends on. Idempotent by
+ * construction: called only when the collection info does not already show
+ * them, and a server that answers "already exists" is a success, not a
+ * failure.
+ *
+ * `wait: true` is a deliberate difference from the task indexer's payload
+ * indexes (VectorIndexer.ts uses `wait: false`): there an index only makes
+ * reads faster, here the count is meaningless until the index is BUILT — a
+ * pass that did not wait would trust exactly the estimate it is guarding
+ * against. The build runs once per collection (~169 k points here) and is a
+ * no-op on every later pass.
+ *
+ * Never throws: a failed field is reported and the caller fails closed.
+ */
+export async function ensureCacheCheckPayloadIndexes(
+	client: QdrantLike,
+	collection: string,
+): Promise<CacheCheckIndexSetup> {
+	const setup: CacheCheckIndexSetup = { ensured: false, fields_failed: [], fields_called: [] };
+	for (const { field, schema } of CACHE_CONTENT_CHECK_INDEXES) {
+		if (typeof client.createPayloadIndex !== 'function') {
+			setup.fields_failed.push(field);
+			continue;
+		}
+		setup.fields_called.push(field);
+		try {
+			await client.createPayloadIndex(collection, { field_name: field, field_schema: schema, wait: true });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (!/already exists/i.test(message)) setup.fields_failed.push(field);
+		}
+	}
+	setup.ensured = setup.fields_failed.length === 0;
+	return setup;
+}
 
 /**
  * The absolute path Zoo's hash formula embeds: historical writer prefix + the
@@ -400,6 +479,14 @@ export interface WsIndexWriterReport {
 	 * the check, 0 once the corpus is repaired.
 	 */
 	cache_hit_without_content: number;
+	/**
+	 * #4938 — whether this pass's counts were backed by the two payload indexes
+	 * (`filePath`, `type`): true when they were; false when the indexes could not
+	 * be ensured (no count issued, hits replanned, see `cache_check_unindexed` in
+	 * `warnings`); null when the check had nothing to decide (off, or no cache
+	 * hit to verify).
+	 */
+	cache_check_indexed: boolean | null;
 	files_to_index: number;
 	files_indexed: number;
 	/** Whether Zoo's code population was part of this run (#4819 switch, default on). */
@@ -612,6 +699,9 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let collection: string;
 	let resolvedBy: 'explicit' | 'hash' | 'content-match';
 	let vectorConfig: { size: number; distance: string } | null = null;
+	// #4938 — payload fields indexed on the resolved collection, read from the
+	// same getCollection answer that yields the vector config (no extra request).
+	let payloadFields: string[] | null = null;
 	if (deps.collection) {
 		collection = deps.collection;
 		resolvedBy = 'explicit';
@@ -620,6 +710,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		}
 		const info: any = await deps.client.getCollection(collection); // absent → throws → refuse
 		vectorConfig = parseVectorsConfig(info);
+		payloadFields = readPayloadIndexFields(info);
 	} else {
 		const probe = await probeWorkspaceCollections(deps.client, deps.workspaceRoot);
 		if (!probe.resolved) {
@@ -633,6 +724,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		collection = probe.resolved;
 		resolvedBy = probe.resolved_by === 'content-match' ? 'content-match' : 'hash';
 		vectorConfig = probe.resolved_vectors;
+		payloadFields = probe.resolved_payload_fields;
 	}
 	if (!vectorConfig) {
 		throw new Error(
@@ -800,9 +892,37 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// A hit whose cache says `contentPoints === 0` needs no count: the file was
 	// legitimately empty at write time and is unchanged since, so re-asking
 	// would replan it forever and the journal would never return to 0.
-	const hitsToVerify = cacheCheckEnabled
-		? read.filter((r) => r.hit !== null && r.hit.contentPoints !== 0).map((r) => r.relNative)
-		: [];
+	//
+	// #4938 — the count decides nothing unless `filePath` and `type` are
+	// indexed: without an index the non-exact count answers the same estimate
+	// for every path. A write pass that is about to count therefore ensures the
+	// two indexes, once per pass (one the collection info already shows is not
+	// re-created). A dry run writes nothing, so it trusts only what the info
+	// read shows. When the indexes cannot be ensured, NO count is issued and
+	// every hit is replanned: the pass journals `cache_check_unindexed`, not
+	// `cache_hit_without_content` — it holds no verdict on the content.
+	const hitsNeedingDecision = read.filter((r) => r.hit !== null && r.hit.contentPoints !== 0).map((r) => r.relNative);
+	let cacheCheckTrusted = false;
+	let cacheCheckIndexed: boolean | null = null;
+	if (cacheCheckEnabled && hitsNeedingDecision.length > 0) {
+		cacheCheckIndexed = false;
+		if (hasCacheCheckPayloadIndexes(payloadFields)) {
+			cacheCheckTrusted = true;
+		} else if (!dryRun) {
+			const setup = await ensureCacheCheckPayloadIndexes(deps.client, collection);
+			cacheCheckTrusted = setup.ensured;
+		}
+		if (!cacheCheckTrusted) {
+			warnings.push(
+				`cache_check_unindexed: ${collection} shows no confirmed keyword payload index on ` +
+				`${CACHE_CONTENT_CHECK_INDEXES.map((ix) => ix.field).join(' / ')} — ${hitsNeedingDecision.length} cache hit(s) ` +
+				`NOT verified and replanned, no count issued (an unindexed non-exact count answers the same estimate ` +
+				`for every path). A write pass creates the two indexes itself; a dry run only reads them (#4938).`
+			);
+		}
+		cacheCheckIndexed = cacheCheckTrusted;
+	}
+	const hitsToVerify = cacheCheckTrusted ? hitsNeedingDecision : [];
 	const hitsWithContent = await filesWithContentPoints(deps.client, collection, hitsToVerify);
 	let cacheHitWithoutContent = 0;
 
@@ -813,16 +933,20 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let truncated = false;
 	for (const r of read) {
 		if (toIndex.length >= maxFiles) { truncated = true; break; }
-		if (r.hit !== null && !hitsWithContent.has(r.relNative)) {
-			if (cacheCheckEnabled && r.hit.contentPoints !== 0) {
-				cacheHitWithoutContent++;
-			} else {
+		if (r.hit !== null) {
+			if (!cacheCheckEnabled || r.hit.contentPoints === 0) {
+				// check off (blind skip restored), or legitimately empty at write time
 				skippedUnchanged++;
 				continue;
 			}
-		} else if (r.hit !== null) {
-			skippedUnchanged++;
-			continue;
+			if (!cacheCheckTrusted) {
+				// untrusted count: replanned below, no verdict on the content (#4938)
+			} else if (hitsWithContent.has(r.relNative)) {
+				skippedUnchanged++;
+				continue;
+			} else {
+				cacheHitWithoutContent++;
+			}
 		}
 		toIndex.push({ relPath: r.relPath, relNative: r.relNative, content: r.content, fileHash: r.fileHash });
 	}
@@ -858,6 +982,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		files_considered: candidates.length,
 		files_skipped_unchanged: skippedUnchanged,
 		cache_hit_without_content: cacheHitWithoutContent,
+		cache_check_indexed: cacheCheckIndexed,
 		files_to_index: toIndex.length,
 		files_indexed: 0,
 		code_indexing_enabled: codeEnabled,

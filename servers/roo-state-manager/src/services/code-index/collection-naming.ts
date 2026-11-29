@@ -737,6 +737,11 @@ export interface WorkspaceCollectionProbeVariant {
 	points_count: number | null;
 	/** The vector config the future writer must mirror and never recreate (#4736 risk 2). */
 	vectors: { size: number; distance: string } | null;
+	/**
+	 * #4938 — payload fields this variant has an index on (`payload_schema` of
+	 * the same getCollection answer); null when the answer carried no schema.
+	 */
+	payload_fields: string[] | null;
 	/** Transport-level failure (absent collections carry no error, only exists:false). */
 	error?: string;
 }
@@ -776,8 +781,28 @@ export interface WorkspaceCollectionProbe {
 	resolved_by: 'hash' | 'content-match' | 'none';
 	/** Vector config of the resolved collection, when one resolves. */
 	resolved_vectors: { size: number; distance: string } | null;
+	/**
+	 * #4938 — payload fields indexed on the resolved collection, read from the
+	 * SAME getCollection answer as `resolved_vectors` (never an extra call).
+	 * null when nothing resolves or the answer carried no schema.
+	 */
+	resolved_payload_fields: string[] | null;
 	/** Read-only by construction: the probe performs getCollection/scroll only. */
 	writes: 'none';
+}
+
+/**
+ * #4938 — the payload fields a collection has an index on, read from an
+ * ALREADY-FETCHED getCollection answer (`payload_schema`, in both shapes: the
+ * SDK-unwrapped answer and the raw `{ result }` envelope). `null` when the
+ * answer carries no schema at all — unknown is not "none". Never calls Qdrant
+ * by itself: getCollection() triggers an exhaustive point count, the request
+ * class ms#1933 took out of the hot paths.
+ */
+export function readPayloadIndexFields(info: any): string[] | null {
+	const schema = info?.payload_schema ?? info?.result?.payload_schema;
+	if (schema === null || schema === undefined || typeof schema !== 'object') return null;
+	return Object.keys(schema);
 }
 
 /** Distinguishes "this spelling has no collection" (404/not-found) from "Qdrant did not answer". */
@@ -809,7 +834,7 @@ export async function probeWorkspaceCollections(
 
 	const variants: WorkspaceCollectionProbeVariant[] = await Promise.all(variantNames.map(async name => {
 		if (typeof client.getCollection !== 'function') {
-			return { name, exists: false, points_count: null, vectors: null, error: 'client has no getCollection' };
+			return { name, exists: false, points_count: null, vectors: null, payload_fields: null, error: 'client has no getCollection' };
 		}
 		try {
 			const info: any = await client.getCollection(name);
@@ -819,6 +844,7 @@ export async function probeWorkspaceCollections(
 				exists: true,
 				points_count: typeof rawPoints === 'number' ? rawPoints : null,
 				vectors: parseVectorsConfig(info),
+				payload_fields: readPayloadIndexFields(info),
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -827,6 +853,7 @@ export async function probeWorkspaceCollections(
 				exists: false,
 				points_count: null,
 				vectors: null,
+				payload_fields: null,
 				...(isProvenAbsent(error) ? {} : { error: message }),
 			};
 		}
@@ -873,6 +900,7 @@ export async function probeWorkspaceCollections(
 	let resolvedBy: 'hash' | 'content-match' | 'none' = hashCollection ? 'hash' : 'none';
 	let contentMatch: WorkspaceCollectionProbe['content_match'] = null;
 	let resolvedVectors: { size: number; distance: string } | null = null;
+	const payloadFieldsByCollection = new Map<string, string[] | null>();
 
 	// The reader falls back when the ladder finds NOTHING or only an EMPTY collection.
 	if (!hashCollection || hashEmpty) {
@@ -891,6 +919,7 @@ export async function probeWorkspaceCollections(
 						const info: any = await client.getCollection(wsCol);
 						ranked.push({ name: wsCol, points: Number(info?.points_count ?? 0) });
 						vectorsByCollection.set(wsCol, parseVectorsConfig(info));
+						payloadFieldsByCollection.set(wsCol, readPayloadIndexFields(info));
 					} catch {
 						ranked.push({ name: wsCol, points: -1 });
 					}
@@ -944,6 +973,9 @@ export async function probeWorkspaceCollections(
 		...(writerSignals ? { writer_signals: Object.fromEntries(writerSignals) } : {}),
 		...(resolved !== null ? { resolved_writer: resolvedWriter } : {}),
 		resolved_vectors: resolvedBy === 'hash' ? resolvedEntry?.vectors ?? null : resolvedVectors,
+		resolved_payload_fields: resolvedBy === 'hash'
+			? resolvedEntry?.payload_fields ?? null
+			: resolved ? payloadFieldsByCollection.get(resolved) ?? null : null,
 		writes: 'none',
 	};
 }

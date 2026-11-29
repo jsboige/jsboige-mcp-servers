@@ -17,6 +17,10 @@
  *  - CACHE HIT REQUIRES CONTENT (#4938): a cache entry at the current hash but
  *    with no content point is replanned (non-exact count, `exact: false`), and
  *    a failed batch leaves the file its OLD points and no cache;
+ *  - THE COUNT NEEDS ITS PAYLOAD INDEXES (#4938): a write pass that is about to
+ *    count creates the two `keyword` indexes first (once), a count that would
+ *    answer the collection total for every path is never trusted, a dry run
+ *    creates nothing, a later pass re-creates nothing;
  *  - INCREMENTAL: a second run over unchanged files embeds nothing (hash cache);
  *  - GC: a managed file deleted from disk has its points AND cache point removed.
  *
@@ -24,12 +28,14 @@
  * hashes; here the stored points are seeded through the same port, which is
  * exactly what the writer replays — the subject is the writer's bookkeeping.
  */
-import { describe, test, expect, afterAll, afterEach } from 'vitest';
+import { describe, test, expect, afterAll, afterEach, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, unlinkSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'crypto';
 import {
+	ensureCacheCheckPayloadIndexes,
+	hasCacheCheckPayloadIndexes,
 	joinZooWriterPath,
 	toNativeRel,
 	validateHashPathPrefix,
@@ -55,23 +61,32 @@ const MODEL = 'test-embedding-model';
 // ── A minimal in-memory Qdrant with payload filtering ────────────────────────
 
 class FakeWsQdrant implements QdrantLike {
-	collections = new Map<string, { size: number; distance: string; points: Map<string, { vector: number[]; payload: any }> }>();
+	collections = new Map<string, {
+		size: number;
+		distance: string;
+		points: Map<string, { vector: number[]; payload: any }>;
+		/** #4938 — field → index data_type; empty like a collection that never had one. */
+		payloadSchema: Record<string, string>;
+	}>();
 	upsertCalls: Array<{ collection: string; points: any[] }> = [];
 	deleteCalls: Array<{ collection: string; ids: string[] }> = [];
 	createCalls: Array<{ collection: string; body: any }> = [];
-	/** #4938 — every write and delete in call order, one entry per point id. */
+	/** #4938 — every index creation, count, write and delete in call order. */
 	ops: string[] = [];
 	/** #4938 — every count request as received (the tests pin `exact: false`). */
 	countCalls: Array<{ collection: string; body: any }> = [];
+	/** #4938 — every createPayloadIndex request as received. */
+	createPayloadIndexCalls: Array<{ collection: string; body: any }> = [];
 	countInFlight = 0;
 	countMaxInFlight = 0;
 
-	constructor(seed: Record<string, { size?: number; distance?: string }> = {}) {
+	constructor(seed: Record<string, { size?: number; distance?: string; payloadSchema?: Record<string, string> }> = {}) {
 		for (const [name, cfg] of Object.entries(seed)) {
 			this.collections.set(name, {
 				size: cfg.size ?? 4,
 				distance: cfg.distance ?? 'Cosine',
 				points: new Map(),
+				payloadSchema: { ...(cfg.payloadSchema ?? {}) },
 			});
 		}
 	}
@@ -87,6 +102,10 @@ class FakeWsQdrant implements QdrantLike {
 		return {
 			points_count: c.points.size,
 			config: { params: { vectors: { size: c.size, distance: c.distance } } },
+			// REAL shape: one entry per indexed field (`data_type`, `points`); `{}` when none.
+			payload_schema: Object.fromEntries(
+				Object.entries(c.payloadSchema).map(([field, dataType]) => [field, { data_type: dataType, points: 0 }]),
+			),
 		};
 	}
 
@@ -100,7 +119,23 @@ class FakeWsQdrant implements QdrantLike {
 			size: body?.vectors?.size ?? 0,
 			distance: body?.vectors?.distance ?? 'Cosine',
 			points: new Map(),
+			payloadSchema: {},
 		});
+	}
+
+	/**
+	 * #4938 — `createPayloadIndex` as the pinned SDK returns it: the envelope
+	 * unwrapped, a bare `{ operation_id, status }`. The fake has no update
+	 * queue, so the index is BUILT when the call answers (what `wait: true`
+	 * guarantees); the next `getCollection` shows it.
+	 */
+	async createPayloadIndex(name: string, body: any) {
+		const c = this.col(name);
+		this.createPayloadIndexCalls.push({ collection: name, body });
+		const field = String(body?.field_name);
+		c.payloadSchema[field] = String(body?.field_schema);
+		this.ops.push(`index:${field}`);
+		return { operation_id: this.createPayloadIndexCalls.length, status: 'completed' };
 	}
 
 	async retrieve(name: string, body: any) {
@@ -166,6 +201,7 @@ class FakeWsQdrant implements QdrantLike {
 	async count(name: string, body: any) {
 		const c = this.col(name);
 		this.countCalls.push({ collection: name, body });
+		this.ops.push(`count:${body?.filter?.must?.[0]?.match?.value}`);
 		this.countInFlight++;
 		this.countMaxInFlight = Math.max(this.countMaxInFlight, this.countInFlight);
 		try {
@@ -651,6 +687,7 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 		const report = await runWsIndexWriter({ ...second, dryRun: false });
 
 		// the run closes the hole itself, and says so
+		expect(report.cache_check_indexed).toBe(true);
 		expect(report.cache_hit_without_content).toBe(1);
 		expect(report.warnings.some((w) => /cache_hit_without_content/.test(w))).toBe(true);
 		expect(report.files_to_index).toBe(1);
@@ -750,6 +787,7 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 		expect(report.files_skipped_unchanged).toBe(1);
 		expect(report.files_to_index).toBe(0);
 		expect(report.cache_hit_without_content).toBe(0);
+		expect(report.cache_check_indexed).toBeNull(); // the check had nothing to decide
 		expect(fake.countCalls).toHaveLength(0);
 	});
 
@@ -767,6 +805,168 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 		// the refusal lands before the sentinel claim and before any write
 		expect(fake.upsertCalls).toHaveLength(upsertsBefore);
 		expect(fake.deleteCalls).toHaveLength(deletesBefore);
+	});
+});
+
+// ── #4938 — the count decides nothing without its payload indexes ────────────
+
+/** Reproduces the measured hole on one file: its cache entry keeps the CURRENT
+ * hash while its content points are gone. */
+function dropContentPoints(fake: FakeWsQdrant, relPath: string, content: string): void {
+	const col = fake.collections.get(COLLECTION)!.points;
+	for (const b of expectedBlocks(PREFIX, relPath, content)) col.delete(zooPointId(b.segmentHash));
+}
+
+describe('runWsIndexWriter (#4938) — the count needs its payload indexes', () => {
+	afterEach(() => { delete process.env.WS_WRITER_CACHE_CONTENT_CHECK; });
+
+	test('A WRITE PASS CREATES THE TWO INDEXES BEFORE IT COUNTS — a collection that has none', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		// a pass with nothing to verify makes no schema gesture at all
+		expect(fake.createPayloadIndexCalls).toHaveLength(0);
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...second, dryRun: false });
+
+		expect(fake.createPayloadIndexCalls.map((c) => [c.collection, c.body?.field_name, c.body?.field_schema, c.body?.wait])).toEqual([
+			[COLLECTION, 'filePath', 'keyword', true],
+			[COLLECTION, 'type', 'keyword', true],
+		]);
+		// both created BEFORE the counts that depend on them
+		const firstCount = fake.ops.findIndex((op) => op.startsWith('count:'));
+		expect(firstCount).toBeGreaterThan(0);
+		expect(firstCount).toBeGreaterThan(fake.ops.lastIndexOf('index:filePath'));
+		expect(firstCount).toBeGreaterThan(fake.ops.lastIndexOf('index:type'));
+		// with the indexes in place the count discriminates: the hole is seen and closed
+		expect(report.cache_check_indexed).toBe(true);
+		expect(report.cache_hit_without_content).toBe(1);
+		expect(report.files_to_index).toBe(1);
+		expect(report.files_skipped_unchanged).toBe(1);
+	});
+
+	test('NO INDEX, NO TRUST — a count answering the collection total for every path validates nothing', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+		// The engine's measured behaviour WITHOUT a payload index: the non-exact
+		// count answers the same estimate for every filter (web1, 28/11).
+		let unindexedCounts = 0;
+		(fake as any).count = async () => { unindexedCounts++; return { count: 169_003 }; };
+		// and the indexes cannot be created
+		(fake as any).createPayloadIndex = async () => { throw new Error('Request Timeout'); };
+
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...second, dryRun: false });
+
+		expect(report.status).toBe('success');
+		expect(report.cache_check_indexed).toBe(false);
+		expect(report.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(true);
+		// no count was trusted — none was even issued
+		expect(unindexedCounts).toBe(0);
+		// no verdict on the content: no file is skipped on its cache entry, none is called an orphan
+		expect(report.cache_hit_without_content).toBe(0);
+		expect(report.files_skipped_unchanged).toBe(0);
+		expect(report.files_to_index).toBe(2);
+	});
+
+	test('A DRY RUN CREATES NOTHING — it trusts the counts only when the info read already shows both indexes', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+		const upsertsBefore = fake.upsertCalls.length;
+		const deletesBefore = fake.deleteCalls.length;
+
+		// unindexed collection: a dry run will not create the indexes → nothing is trusted
+		const dry = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter(dry);
+		expect(report.dry_run).toBe(true);
+		expect(fake.createPayloadIndexCalls).toHaveLength(0);
+		expect(fake.countCalls).toHaveLength(0);
+		expect(report.cache_check_indexed).toBe(false);
+		expect(report.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(true);
+		expect(report.files_skipped_unchanged).toBe(0);
+		expect(report.files_to_index).toBe(2);
+		expect(fake.upsertCalls).toHaveLength(upsertsBefore);
+		expect(fake.deleteCalls).toHaveLength(deletesBefore);
+
+		// the next write pass creates them…
+		const write = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...write, dryRun: false });
+		expect(fake.createPayloadIndexCalls).toHaveLength(2);
+
+		// …and from then on a dry run trusts the counts it reads, creating nothing
+		const dryAgain = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report2 = await runWsIndexWriter(dryAgain);
+		expect(fake.createPayloadIndexCalls).toHaveLength(2);
+		// the write pass counted twice, this dry run counted twice more
+		expect(fake.countCalls).toHaveLength(4);
+		expect(report2.cache_check_indexed).toBe(true);
+		expect(report2.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(false);
+		expect(report2.files_skipped_unchanged).toBe(2);
+		expect(report2.files_to_index).toBe(0);
+	});
+
+	test('IDEMPOTENT — a later pass neither re-creates the indexes nor raises anything', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...second, dryRun: false });
+		expect(fake.createPayloadIndexCalls).toHaveLength(2);
+
+		// a second pass that counts: the info read shows both → no creation call,
+		// no error, and the counts still decide
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+		const third = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...third, dryRun: false });
+		expect(report.status).toBe('success');
+		expect(fake.createPayloadIndexCalls).toHaveLength(2);
+		expect(report.cache_check_indexed).toBe(true);
+		expect(report.cache_hit_without_content).toBe(1);
+		expect(report.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(false);
+		// and the hole is really closed
+		const col = fake.collections.get(COLLECTION)!.points;
+		for (const b of expectedBlocks(PREFIX, 'docs/a.md', DOC_V1)) expect(col.has(zooPointId(b.segmentHash))).toBe(true);
+	});
+
+	test('"ALREADY EXISTS" IS A SUCCESS — any other failure, a missing createPayloadIndex, or one missing field is not', async () => {
+		const alreadyThere = { createPayloadIndex: vi.fn(async () => { throw new Error('index already exists'); }) };
+		expect(await ensureCacheCheckPayloadIndexes(alreadyThere as any, 'ws-x'))
+			.toEqual({ ensured: true, fields_failed: [], fields_called: ['filePath', 'type'] });
+
+		const unreachable = { createPayloadIndex: vi.fn(async () => { throw new Error('Request Timeout'); }) };
+		expect(await ensureCacheCheckPayloadIndexes(unreachable as any, 'ws-x'))
+			.toEqual({ ensured: false, fields_failed: ['filePath', 'type'], fields_called: ['filePath', 'type'] });
+
+		// the field that failed is the one reported — the other is not re-asked for
+		const half = {
+			createPayloadIndex: vi.fn(async (_c: string, body: any) => {
+				if (body.field_name === 'type') throw new Error('boom');
+				return { status: 'completed' };
+			}),
+		};
+		expect(await ensureCacheCheckPayloadIndexes(half as any, 'ws-x'))
+			.toEqual({ ensured: false, fields_failed: ['type'], fields_called: ['filePath', 'type'] });
+
+		expect(await ensureCacheCheckPayloadIndexes({} as any, 'ws-x'))
+			.toEqual({ ensured: false, fields_failed: ['filePath', 'type'], fields_called: [] });
+
+		// the schema read: unknown is not "none", and BOTH fields are needed
+		expect(hasCacheCheckPayloadIndexes(null)).toBe(false);
+		expect(hasCacheCheckPayloadIndexes([])).toBe(false);
+		expect(hasCacheCheckPayloadIndexes(['filePath'])).toBe(false);
+		expect(hasCacheCheckPayloadIndexes(['type', 'codeChunk'])).toBe(false);
+		expect(hasCacheCheckPayloadIndexes(['filePath', 'type'])).toBe(true);
 	});
 });
 
