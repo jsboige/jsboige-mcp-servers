@@ -65,6 +65,15 @@ const err = (id: string, text: string) => result(id, text, true);
 /** A result line carries its own timestamp — the error lands on THAT day (#2307). */
 const errAt = (id: string, text: string, ts: string) => ({ ...result(id, text, true), timestamp: ts });
 
+/** The row of one class: its errors, the retries that followed, the errors a retry followed. */
+const row = (errors: number, retries: number, retried: number) => ({
+    errors,
+    retries,
+    retry_rate_after_error: +((retries / errors) * 100).toFixed(1),
+    errors_retried: retried,
+    errors_retried_pct: +((retried / errors) * 100).toFixed(1),
+});
+
 async function writeClaudeSession(tmpDir: string, entries: unknown[], file = 'session-classes.jsonl'): Promise<void> {
     const projDir = path.join(tmpDir, '.claude', 'projects', 'test-project');
     await fs.mkdir(projDir, { recursive: true });
@@ -125,11 +134,11 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(cb.retries).toBe(5);
         expect(cb.error_class_sum).toBe(6);
         expect(cb.error_classes).toEqual({
-            contract_violation: { errors: 1, retries: 1, retry_rate_after_error: 100.0 },
-            unsupported_feature: { errors: 2, retries: 2, retry_rate_after_error: 100.0 },
-            tool_failure: { errors: 1, retries: 1, retry_rate_after_error: 100.0 },
-            transport_or_host: { errors: 1, retries: 0, retry_rate_after_error: 0 },
-            unclassified: { errors: 1, retries: 1, retry_rate_after_error: 100.0 },
+            contract_violation: row(1, 1, 1),
+            unsupported_feature: row(2, 2, 2),
+            tool_failure: row(1, 1, 1),
+            transport_or_host: row(1, 0, 0),
+            unclassified: row(1, 1, 1),
         });
 
         // A tool without errors carries no partition.
@@ -144,7 +153,11 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
             'contract_violation', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified',
         ]);
         expect(Object.values(parsed.error_class_totals).reduce((s: number, c: any) => s + c.errors, 0)).toBe(6);
-        expect(parsed.error_class_totals.transport_or_host).toEqual({ errors: 1, retries: 0, retry_rate_after_error: 0 });
+        expect(parsed.error_class_totals.transport_or_host).toEqual(row(1, 0, 0));
+        // The bounded companion of the retry count: 5 of the 6 errors were
+        // retried, and the sixth (followed by another tool) was not.
+        expect(parsed.error_class_totals.contract_violation.errors_retried_pct).toBe(100);
+        expect(parsed.retries_unattributed_total).toBe(0);
 
         // Every rule names its class.
         for (const row of parsed.error_rule_totals) {
@@ -195,7 +208,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
             // The tool's errors by rule — the evidence behind its class partition.
             expect(scoped.tool_error_rules_scope).toBe('conversation_browser');
             expect(scoped.tool_error_rules).toEqual([
-                { rule: 'no_rule_matched', class: 'unclassified', errors: 1, retries: 0 },
+                { rule: 'no_rule_matched', class: 'unclassified', errors: 1, retries: 0, errors_retried: 0 },
             ]);
         }
     });
@@ -249,7 +262,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(cb.calls).toBe(1);
         expect(cb.errors).toBe(1);
         expect(cb.error_class_sum).toBe(1);
-        expect(cb.error_classes).toEqual({ tool_failure: { errors: 1, retries: 0, retry_rate_after_error: 0 } });
+        expect(cb.error_classes).toEqual({ tool_failure: row(1, 0, 0) });
         expect(parsed.errors_total).toBe(1);
         expect(parsed.error_class_sum).toBe(1);
 
@@ -284,7 +297,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         const oldShape = JSON.parse(JSON.stringify(original));
         for (const entry of Object.values<any>(oldShape.files)) {
             for (const bucket of Object.values<any>(entry.perDay)) {
-                delete bucket.errorRuleCounts; delete bucket.retryRuleDayCounts; delete bucket.unclassifiedTexts;
+                delete bucket.errorRuleCounts; delete bucket.retryRuleDayCounts; delete bucket.errorRuleRetriedCounts; delete bucket.unclassifiedTexts;
             }
         }
         await fs.writeFile(cacheFile, JSON.stringify(oldShape), 'utf-8');
@@ -328,8 +341,44 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(cb.calls).toBe(3);
         expect(cb.errors).toBe(1);
         expect(cb.retries).toBe(2);
-        expect(cb.error_classes.contract_violation).toEqual({ errors: 1, retries: 1, retry_rate_after_error: 100.0 });
+        expect(cb.error_classes.contract_violation).toEqual(row(1, 1, 1));
         expect(cb.retries_unattributed).toBe(1);
+        expect(parsed.retries_unattributed_total).toBe(1);
+    });
+
+    test('a parallel batch after one error counts N retries and ONE error retried', async () => {
+        const t = (m: number) => `2026-09-10T10:${String(m).padStart(2, '0')}:00Z`;
+        await writeClaudeSession(tmpDir, [
+            use('A', CB, t(0)), err('A', 'Valeur invalide pour "view_mode" : "foo".'),
+            // three calls of the same tool in one batch, each right after the error
+            use('B', CB, t(1)), use('C', CB, t(1)), use('D', CB, t(1)),
+            result('B', 'ok'), result('C', 'ok'), result('D', 'ok'),
+        ]);
+        const parsed = await run();
+        const cb = parsed.tools.find((tool: any) => tool.tool_name === 'conversation_browser');
+        expect(cb.errors).toBe(1);
+        // The pre-existing retry semantics: every same-tool call that follows
+        // an errored call of it is a retry.
+        expect(cb.retries).toBe(3);
+        expect(cb.error_classes.contract_violation).toEqual(row(1, 3, 1));
+        expect(cb.error_classes.contract_violation.retry_rate_after_error).toBe(300);
+        expect(cb.error_classes.contract_violation.errors_retried_pct).toBe(100);
+    });
+
+    test('a text that spells a prototype member is a text, not a function', async () => {
+        await writeClaudeSession(tmpDir, [
+            use('A', CB, '2026-09-10T10:00:00Z'), err('A', 'constructor'),
+            use('B', CB, '2026-09-10T10:01:00Z'), err('B', 'constructor'),
+            use('C', CB, '2026-09-10T10:02:00Z'), err('C', 'hasOwnProperty'),
+        ]);
+        const parsed = await run({ error_texts: true });
+        expect(parsed.unclassified_errors_listed).toEqual([
+            { tool_name: 'conversation_browser', text: 'constructor', count: 2 },
+            { tool_name: 'conversation_browser', text: 'hasOwnProperty', count: 1 },
+        ]);
+        expect(parsed.unclassified_errors_total).toBe(3);
+        // The same answer from a warm cache (the maps round-trip through JSON).
+        expect((await run({ error_texts: true })).unclassified_errors_listed).toEqual(parsed.unclassified_errors_listed);
     });
 
     test('the static schema and the handler declare the two new arguments alike', () => {
@@ -369,7 +418,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(cb.calls).toBe(1);
         expect(cb.errors).toBe(1);
         expect(cb.error_class_sum).toBe(1);
-        expect(cb.error_classes).toEqual({ tool_failure: { errors: 1, retries: 0, retry_rate_after_error: 0 } });
+        expect(cb.error_classes).toEqual({ tool_failure: row(1, 0, 0) });
     });
 
     test('a Roo task history is classified the same way', async () => {
@@ -388,9 +437,9 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(cb.errors).toBe(1);
         expect(cb.retries).toBe(1);
         expect(cb.error_class_sum).toBe(1);
-        expect(cb.error_classes).toEqual({ contract_violation: { errors: 1, retries: 1, retry_rate_after_error: 100.0 } });
+        expect(cb.error_classes).toEqual({ contract_violation: row(1, 1, 1) });
         expect(parsed.error_rule_totals).toEqual([
-            { rule: 'cb_view_with_conversation_id', class: 'contract_violation', errors: 1, retries: 1 },
+            { rule: 'cb_view_with_conversation_id', class: 'contract_violation', errors: 1, retries: 1, errors_retried: 1 },
         ]);
     });
 });

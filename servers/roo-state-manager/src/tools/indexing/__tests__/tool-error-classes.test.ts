@@ -251,12 +251,16 @@ describe('#4985 — tool error classes', () => {
     test('the rules version is stable, and the cache is keyed on it', () => {
         expect(getToolErrorRulesVersion()).toBe(getToolErrorRulesVersion());
         expect(getToolErrorRulesVersion()).toMatch(/^[0-9a-f]{12}$/);
-        // A rule edit, or an edit of the code that reads a text, is a new version.
+        const readers = [classifyToolErrorText];
+        const baseline = computeToolErrorRulesVersion(TOOL_ERROR_RULES, readers, [2000]);
+        // A rule edit, an edit of the code that reads a text, or the number
+        // that bounds the text: each is a new version.
         const oneRuleLess = TOOL_ERROR_RULES.slice(0, -1);
         const reflaggedRule = TOOL_ERROR_RULES.map((r, i) => (i === 0 ? { ...r, pattern: /^Exit code [1-9]\d*/ } : r));
-        expect(computeToolErrorRulesVersion(oneRuleLess, classifyToolErrorText)).not.toBe(computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText));
-        expect(computeToolErrorRulesVersion(reflaggedRule, classifyToolErrorText)).not.toBe(computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText));
-        expect(computeToolErrorRulesVersion(TOOL_ERROR_RULES, () => '')).not.toBe(computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText));
+        expect(computeToolErrorRulesVersion(oneRuleLess, readers, [2000])).not.toBe(baseline);
+        expect(computeToolErrorRulesVersion(reflaggedRule, readers, [2000])).not.toBe(baseline);
+        expect(computeToolErrorRulesVersion(TOOL_ERROR_RULES, [() => ''], [2000])).not.toBe(baseline);
+        expect(computeToolErrorRulesVersion(TOOL_ERROR_RULES, readers, [1000])).not.toBe(baseline);
     });
 
     test('the text of a tool result is read from a string, an array or an object', () => {
@@ -270,19 +274,28 @@ describe('#4985 — tool error classes', () => {
         const masked = maskToolErrorText('push failed for https://x-access-token:ghp_ABCDEFGHIJKLMNOPQRST@github.com/o/r');
         expect(masked).not.toContain('ghp_ABCDEFGHIJKLMNOPQRST');
         expect(masked).toContain('redacted');
-        expect(maskToolErrorText('Authorization: Bearer abcdef1234567890')).toContain('Bearer <redacted>');
+        expect(maskToolErrorText('Authorization: Bearer abcdef1234567890')).toContain('Bearer [redacted]');
         expect(maskToolErrorText('url https://host/path?token=abcdef123456')).toContain('redacted');
-        // Shapes the repository's masker does not cover.
-        expect(maskToolErrorText('gh auth login --with-token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345')).not.toContain('ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345');
-        expect(maskToolErrorText('key AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ01')).not.toContain('AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ01');
-        // Deliberately NOT the full 20-character shape: a complete one is a
-        // live-looking credential to every scanner that reads this repository.
-        expect(maskToolErrorText('credential rejected: AKIAABCDEFGHIJ12 was not found')).not.toContain('AKIAABCDEFGHIJ12');
+        // Shapes the repository's masker does not cover — or stops short of.
+        // The full-length shapes are BUILT here, never written as literals:
+        // a literal is a live-looking credential to every scanner that reads this file.
+        expect(maskToolErrorText(`gh auth login --with-token ghp_${'A'.repeat(36)}`)).not.toContain('ghp_' + 'A'.repeat(36));
+        expect(maskToolErrorText(`key AIza${'Sy' + 'A'.repeat(32)}`)).not.toContain('A'.repeat(32));
+        expect(maskToolErrorText(`credential rejected: ${'AKIA' + 'abcdefghijklmnop'} was not found`)).not.toContain('AKIAabcdefghijklmnop');
         expect(maskToolErrorText('Authorization: Basic YWJjOmRlZg==')).toBe('Authorization: Basic [redacted]');
         expect(maskToolErrorText('-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----')).toBe('[redacted-pem]');
+        // A bearer token carries + and / — the base masker stops at the first one.
+        expect(maskToolErrorText('Authorization: Bearer abc+xyz/123=')).toBe('Authorization: Bearer [redacted]');
+        // A signed URL: the signature and the key are the credential, not the path.
+        expect(maskToolErrorText('GET https://storage.example/blob?sig=abcDEF123456&se=2026-11-30')).not.toContain('abcDEF123456');
+        expect(maskToolErrorText('GET https://storage.example/blob?key=abcDEF1234567890')).not.toContain('abcDEF1234567890');
+        // A PEM block cut before its END line: the key body must not survive the cut.
+        expect(maskToolErrorText('-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7')).toBe('[redacted-pem]');
         // An ordinary word that merely starts like a prefix is left alone.
         expect(maskToolErrorText('cache dir skeleton-cache-dir/abc')).toBe('cache dir skeleton-cache-dir/abc');
         expect(maskToolErrorText('Le paramètre "task_id" est requis.')).toBe('Le paramètre "task_id" est requis.');
+        // "ASIA" is also how a region is spelled: the full 20-character shape only.
+        expect(maskToolErrorText('region ASIAPACIFICREGION1234 rejected')).toBe('region ASIAPACIFICREGION1234 rejected');
     });
 
     test('precedence, negatively: a -32603 is the tool failing, whatever words it contains', () => {
@@ -321,5 +334,26 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('Action non supportée: "vue"').rule).toBe('invalid_action');
         expect(classifyToolErrorText('Action "vue" invalide. Valeurs possibles: list, view.').rule).toBe('invalid_action');
         expect(classifyToolErrorText('Le serveur est désactivé.')).toEqual({ class: 'transport_or_host', rule: 'host_server_disabled' });
+    });
+
+    test('precedence, negatively: a crash of the tool is never read as caller misuse because of a word it contains', () => {
+        // "action" inside "transaction" and "redaction" is not the action.
+        expect(classifyToolErrorText('MCP error -32603: transaction aborted: invalid savepoint')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+        expect(classifyToolErrorText('MCP error -32603: redaction failed: unknown pattern')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+        // A schema validator reading the tool's own data, not the caller's input.
+        expect(classifyToolErrorText('{"message":"Expected array, received undefined"}')).toEqual({ class: 'tool_failure', rule: 'runtime_exception' });
+        // The store refusing the tool's own statement.
+        expect(classifyToolErrorText('invalid input syntax for type json')).toEqual({ class: 'tool_failure', rule: 'database_error' });
+        expect(classifyToolErrorText('current transaction is aborted, commands ignored until end of transaction block')).toEqual({ class: 'tool_failure', rule: 'database_error' });
+        // An upstream that wants a login is not a missing parameter.
+        expect(classifyToolErrorText('Authentication is required for this endpoint')).toEqual({ class: 'tool_failure', rule: 'upstream_refused' });
+        // The SDK's prefix is not a server switched off in the host's config.
+        expect(classifyToolErrorText("MCP error -32603: L'indexation est désactivée")).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
+        // A lowercase "deprecated" in a crash is a crash.
+        expect(classifyToolErrorText('MCP error -32603: DeprecationWarning: pkg.foo is deprecated since 2.0')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+        // A session file is what the tool reads; a task is what the caller names.
+        expect(classifyToolErrorText('session file not found')).toEqual({ class: 'tool_failure', rule: 'dependency_missing' });
+        // …and the action a tool does not know, in its own phrasing.
+        expect(classifyToolErrorText('Action non reconnue')).toEqual({ class: 'contract_violation', rule: 'invalid_action' });
     });
 });
