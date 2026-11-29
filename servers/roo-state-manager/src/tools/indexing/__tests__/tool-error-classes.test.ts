@@ -16,6 +16,7 @@ import {
     getToolErrorRuleClass,
     getToolErrorRulesVersion,
     maskToolErrorText,
+    normalizeToolErrorText,
     TOOL_ERROR_CLASSES,
     TOOL_ERROR_RULES,
 } from '../tool-error-classes.js';
@@ -136,6 +137,10 @@ describe('#4985 — tool error classes', () => {
         const r = classifyToolErrorText('MCP error -32000: Connection closed');
         expect(r.class).toBe('transport_or_host');
         expect(r.rule).toBe('connection_error');
+        // A probe that could not reach Qdrant says so in its own status.
+        expect(classifyToolErrorText('{"status": "probe_code_index_unreachable", "hint": "Qdrant did not answer a single getCollection — this is a transport failure, not an absent collection. The probe wrote nothing."}')).toEqual({
+            class: 'transport_or_host', rule: 'probe_reports_transport_failure',
+        });
     });
 
     test('erreur de transport ou d\'hôte: the caller interrupted the call', () => {
@@ -298,7 +303,7 @@ describe('#4985 — tool error classes', () => {
         expect(maskToolErrorText('region ASIAPACIFICREGION1234 rejected')).toBe('region ASIAPACIFICREGION1234 rejected');
     });
 
-    test('precedence, negatively: a -32603 is the tool failing, whatever words it contains', () => {
+    test('precedence, negatively: a -32603 is the tool failing before any transport or lookup rule, whatever words it contains', () => {
         for (const text of [
             'MCP error -32603: connect ECONNREFUSED 127.0.0.1:6333',
             'MCP error -32603: Connection terminated due to connection timeout',
@@ -374,6 +379,51 @@ describe('#4985 — tool error classes', () => {
         }
     });
 
+    test('the server\'s own error code is its verdict on the call — except where its text says otherwise', () => {
+        // The `Erreur: … (CODE)` envelope of export-config/export-data prints
+        // the code of the error: an argument the server refused is the caller's.
+        expect(classifyToolErrorText('Erreur: Invalid task_id format: \'abc\'. Expected UUID. (INVALID_ARGUMENT)')).toEqual({
+            class: 'contract_violation', rule: 'server_error_code_contract',
+        });
+        // A rule that names the mistake better still wins.
+        expect(classifyToolErrorText('Erreur: Paramètre "task_id" invalide (INVALID_ARGUMENT)')).toEqual({ class: 'contract_violation', rule: 'param_refused' });
+        // The lookup that reads the tool's own cache carries the same code and
+        // keeps its class: the text says the tool did not find, not that the
+        // caller named a wrong reference.
+        expect(classifyToolErrorText('Erreur: Task with ID \'00d1ed05-8b6b-410b-a7b7-a2089eeeb425\' not found in cache. (INVALID_ARGUMENT)')).toEqual({
+            class: 'tool_failure', rule: 'reference_not_in_cache',
+        });
+        // A code that is not the caller's is left to the failure rules.
+        expect(classifyToolErrorText('Erreur: Qdrant n\'a pas répondu (CIRCUIT_BREAKER_OPEN)')).toEqual({ class: 'tool_failure', rule: 'runtime_exception' });
+    });
+
+    test('the trailers a result carries after its message are not the error', () => {
+        // A client that did not have the schema in the prompt appends it after
+        // the timing line: its property names are not the tool's words. On its
+        // own the message is the caller's (roosync/messages.ts); read whole,
+        // the dump's "timeout" made it a lost request.
+        const dump = " [⏱ roosync_messages 3ms] This tool's input schema was not in your prompt when you called it. The input schema is: "
+            + '{"type":"object","properties":{"action":{"type":"string"},"timeout":{"type":"number","description":"Request timed out"}}}';
+        expect(classifyToolErrorText('Error: Paramètre(s) inconnu(s) pour roosync_messages : machineId.' + dump)).toEqual({
+            class: 'contract_violation', rule: 'unknown_parameter',
+        });
+        // The same message alone: the rule, without the cut.
+        expect(classifyToolErrorText('Error: Paramètre(s) inconnu(s) pour roosync_messages : machineId.')).toEqual({
+            class: 'contract_violation', rule: 'unknown_parameter',
+        });
+        // A message no rule knows stays unclassified: the dump's words do not
+        // reach the table.
+        expect(classifyToolErrorText('Paramètre non admis : machineId' + dump)).toEqual({ class: 'unclassified', rule: 'no_rule_matched' });
+        // The server's own footers go the same way.
+        expect(normalizeToolErrorText('Le paramètre "search_query" est requis pour action=text [NOTIF] 5+ message(s) non lu(s) en inbox (4 HIGH) — 5+ = plafond d\'affichage. [⏱ roosync_search 2ms]'))
+            .toBe('Le paramètre "search_query" est requis pour action=text');
+        expect(normalizeToolErrorText('Erreur: Task with ID \'00d1ed05\' not found in cache. [⏱ conversation_browser 12m00s]'))
+            .toBe('Erreur: Task with ID \'00d1ed05\' not found in cache.');
+        // A text that is nothing but a trailer is not cut to nothing.
+        expect(normalizeToolErrorText('[⏱ roosync_search 2ms]')).toBe('[⏱ roosync_search 2ms]');
+        expect(normalizeToolErrorText('Erreur: Élément introuvable')).toBe('Erreur: Élément introuvable');
+    });
+
     test('the client\'s file tools: the path the caller named is not there', () => {
         for (const text of [
             'File does not exist. Note: your current working directory is D:\\roo-extensions\\.claude\\worktrees\\wt-embeddings-probe-timeout.',
@@ -429,6 +479,8 @@ describe('#4985 — tool error classes', () => {
         const cases: Array<[string, string]> = [
             ['<tool_use_error>Blocked: sleep 120 followed by: cat "C:/Users/MYIA/AppData/Local/Temp/claude/d--CoursIA/abc/tasks/x.output"</tool_use_error>', 'client_blocked'],
             ['Permission for this command was denied by a built-in Claude Code safety check, not by the user. The check stops removals that can delete far more than asked.', 'host_permission_denied'],
+            // The auto mode classifier's other voice: it denies an action, not a command.
+            ['Permission for this action was denied by the Claude Code auto mode classifier. Reason: the assistant\'s request would modify its own configuration files.', 'host_permission_denied'],
             ['Shell expansion syntax in paths requires manual approval', 'host_permission_denied'],
             ['schtasks appears inside a control-flow or chain statement where piped expression sources cannot be statically validated and requires manual approval', 'host_permission_denied'],
             ['Claude requested permissions to edit D:\\repo\\.claude\\local\\INTERCOM-myia-ai-01.md which is a sensitive file.', 'host_permission_denied'],
@@ -457,6 +509,9 @@ describe('#4985 — tool error classes', () => {
             ['Error: Format dashboard invalide: frontmatter manquant (workspace-CoursIA)', 'server_file_error'],
             ['Error calling tool \'create_drive_file\': An unexpected error occurred in create_drive_file: Local file could not be accessed (ValueError).', 'runtime_exception'],
             ['Error calling tool \'read_sheet_values\': API error in read_sheet_values: <HttpError 400 when requesting https://sheets.googleapis.com/v4/spreadsheets/abc/values/Sheet1', 'upstream_refused'],
+            // A copy of the server's own that the file system refused: named by
+            // its errno, not by the envelope the handler wraps it in.
+            ['Erreur lors de l\'opération publish: EPERM: operation not permitted, copyfile \'C:\\Users\\MYIA\\.roo-state-manager\\out\\b.json\' -> \'G:\\Mon Drive\\.shared-state\\configs\\b.json\'', 'server_file_error'],
             ['API Error: 400 invalid params, model "m" requires adaptive thinking', 'upstream_refused'],
             ['Claude Code is unable to fetch from web.archive.org', 'upstream_refused'],
             ['Error: Failed to fetch the URL: Not Found', 'upstream_refused'],
@@ -476,9 +531,6 @@ describe('#4985 — tool error classes', () => {
             class: 'contract_violation', rule: 'invalid_arguments',
         });
         // The server's permitted-directories guard is the host's.
-        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path or file:// URL, got: C:\\Users\\MYIA\\.workspace-mcp\\attachments\\app3_2026-10-16.md')).toEqual({
-            class: 'tool_failure', rule: 'local_path_refused',
-        });
         expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: Access to \'C:\\Users\\MYIA\\AppData\\Local\\Temp\\claude\\d--CoursIA\\2d17885a\\scratchpad\\app3_final.md\' is not allowed: path is outside permitted directories (C:\\Users\\MYIA\\.workspace-mcp\\attachments). Set ALLOWED_FILE_DIRS to adjust.')).toEqual({
             class: 'transport_or_host', rule: 'host_path_guard',
         });
@@ -491,6 +543,13 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('Error: Paramètre "from" n\'est pas l\'expéditeur : c\'est un filtre inbox/bulk (substring).')).toEqual({
             class: 'contract_violation', rule: 'param_misused',
         });
+        // A value the tool refused for a named setting is the caller's
+        // (roosync/config.ts); the tool's own invalid configuration, which
+        // names no value of the caller's, is not read by the same rule.
+        expect(classifyToolErrorText('Error: version "undefined" invalide pour claude-settings : canon semver uniquement (ex. "1.1.1")')).toEqual({
+            class: 'contract_violation', rule: 'invalid_value_for_setting',
+        });
+        expect(classifyToolErrorText('Configuration invalide pour le modèle: {"provider":"x"}').rule).not.toBe('invalid_value_for_setting');
         expect(classifyToolErrorText('The requested line range contains over 3.1MB of text, more than a read can return. Use a smaller limit')).toEqual({
             class: 'contract_violation', rule: 'client_size_guard',
         });

@@ -6,7 +6,9 @@
  * missing required argument, an unknown action) or the tool (a timeout, an
  * internal exception, a lost connection). The texts are stable, so the split
  * is a table of ordered rules evaluated against the first 2000 characters of
- * the result. First match wins; the order below is the precedence.
+ * the result, cut where the trailers a result carries after its message begin
+ * (see `normalizeToolErrorText`). First match wins; the order below is the
+ * precedence.
  *
  * Every rule names its class, so a count can be read back to the rule that
  * produced it, and a rule change is a cache change (the table AND the
@@ -149,6 +151,12 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // params" is the upstream, read further down.
     { id: 'invalid_arguments', class: 'contract_violation', pattern: /Invalid arguments for tool|MCP error -32602|^Invalid params\b|Invalid params (?:for|:)|VALIDATION_FAILED|Validation failed|should be a (string|number|boolean|array|object|list|valid|local|finite)|Expected (string|number|boolean|array|object|nonempty)[^.\n]{0,40}\b(?:for|at)\b[^.\n]{0,20}(?:input|argument|parameter|args|params)|ripgrep rejected the pattern|rg: error parsing (?:glob|regex)/i },
     { id: 'param_refused', class: 'contract_violation', pattern: /param[èe]tres?\b.{0,80}refus[ée]|param[èe]tre .*invalide|parameter \S+ (was )?rejected|invalide : caract[èe]res autoris[ée]s/i },
+    // The tool names the value it refused and what the value was for
+    // (`version "undefined" invalide pour claude-settings`, `roosync/config.ts`).
+    // The quoted value right before the verdict is what tells this from the
+    // tool's own invalid configuration ("Configuration invalide pour le
+    // modèle"), which has no value of the caller's in front of it.
+    { id: 'invalid_value_for_setting', class: 'contract_violation', pattern: /"[^"\n]{1,60}" invalide pour [\w.-]+/i },
     // The tool says what the parameter IS NOT: "Paramètre "from" n'est pas
     // l'expéditeur" — the caller gave a parameter another meaning.
     { id: 'param_misused', class: 'contract_violation', pattern: /Param[eè]tre "[^"]+" n['’]est pas\b/ },
@@ -159,7 +167,9 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // The script the caller handed to a browser tool does not parse: the
     // error is raised AT the caller's `eval`, not inside the tool.
     { id: 'caller_script_syntax_error', class: 'contract_violation', pattern: /### Error (?:Error: )?SyntaxError: [^\n]{0,160}at eval \(eval at/ },
-    { id: 'unknown_parameter', class: 'contract_violation', pattern: /unexpected (property|parameter|argument|key)|is not a valid parameter|unknown (parameter|argument|property|field)|unrecognized (parameter|argument|key|property)|additional properties|not a valid value/i },
+    // The tool names the parameters it does not know, in its own French
+    // (`Paramètre(s) inconnu(s) pour roosync_messages : …`, `roosync/messages.ts`).
+    { id: 'unknown_parameter', class: 'contract_violation', pattern: /unexpected (property|parameter|argument|key)|is not a valid parameter|unknown (parameter|argument|property|field)|unrecognized (parameter|argument|key|property)|additional properties|not a valid value|param[èe]tres?\(s\)? inconnu/i },
     // A schema validator's issue array: an issue CODE next to the PATH it is
     // about — the shape of the array, not a word in it. On every code path
     // measured in this server it is the CALLER's arguments being refused: a
@@ -196,6 +206,14 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // reads the in-memory cache without a disk scan on the main workspace of
     // this very seat.
     { id: 'empty_lookup', class: 'tool_failure', pattern: /Aucune?s? (?:t[âa]ches?|conversations?|r[ée]sultats?|entr[ée]es?|messages?) trouv[ée]e?\b/i },
+    // The server's own verdict on the call: its `Erreur: … (CODE)` envelope
+    // (`export-config.ts`) prints the code of the error, and INVALID_ARGUMENT
+    // is the code it gives an argument it refused. Read after the rules that
+    // name the mistake better, and after the two lookups above — their code
+    // is the same one, and their text says the tool is the one that did not
+    // find. The other codes (PERMISSION_DENIED, TIMEOUT, NETWORK_ERROR,
+    // CIRCUIT_BREAKER_OPEN…) are not the caller's and are left alone.
+    { id: 'server_error_code_contract', class: 'contract_violation', pattern: /\(INVALID_ARGUMENT\)/i },
 
     // ---- panne de l'outil : its own watchdog, or a dependency of its, was too slow ----
     // The tool ran and ran out of time: its watchdog (`Tool "x" timed out
@@ -209,7 +227,7 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // mode, path guard, command validator, PreToolUse hook, concurrency cap,
     // isolation refusal. The tool was not exercised, so this is neither its
     // failure nor a contract it rejected.
-    { id: 'host_permission_denied', class: 'transport_or_host', pattern: /requires (?:manual )?approval|needs approval|requested permissions to \w+|permission to use \S+ (has been )?denied|Permission for this command was denied|haven't granted it yet|permission request intercepted|Tool permission request failed|permission stream closed|doesn't want to proceed with this tool use|tool use was rejected|denied by a built-in Claude Code safety check/i },
+    { id: 'host_permission_denied', class: 'transport_or_host', pattern: /requires (?:manual )?approval|needs approval|requested permissions to \w+|permission to use \S+ (has been )?denied|Permission for this (?:command|action) was denied|haven't granted it yet|permission request intercepted|Tool permission request failed|permission stream closed|doesn't want to proceed with this tool use|tool use was rejected|denied by a built-in Claude Code safety check/i },
     // Paths of the host, by whichever of its tools or servers the guard
     // speaks: the shell's protected directories, a browser server's allowed
     // roots, a server's permitted attachment directories, a working directory
@@ -222,6 +240,10 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // A browser server's profile is held by another instance: the browser
     // never opened for this call.
     { id: 'browser_locked', class: 'transport_or_host', pattern: /Browser is already in use/i },
+    // A probe's structured status when Qdrant did not answer one getCollection
+    // (`roosync-indexing.tool.ts`): it says of itself that it is a transport
+    // failure, in a shape no other transport rule reads.
+    { id: 'probe_reports_transport_failure', class: 'transport_or_host', pattern: /probe_code_index_unreachable|this is a transport failure, not an absent collection/i },
     { id: 'hot_swap_lost_request', class: 'transport_or_host', pattern: /hot-swap|server restart onto a new build|request lost during/i },
     { id: 'interrupted_by_caller', class: 'transport_or_host', pattern: /interrupted by user|interrupted for tool use|Tool call interrupted|session ended before this call|operation was cancelled|operation aborted/i },
 
@@ -232,9 +254,12 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // Something the tool itself depends on is missing: a model, a collection,
     // a session file it meant to read.
     { id: 'dependency_missing', class: 'tool_failure', pattern: /(models?|collections?|index|tables?|columns?|buckets?|kernels?|embeddings?|sessions?) .{0,80}(does not exist|not found|introuvable|non trouv[ée])|no such (session|file|collection|model|index|table)/i },
+    // A file of the server's that it could not read, write or parse. Before
+    // the exception sentinels: a copy that fails on EPERM is named by its
+    // errno, not by the "Erreur lors de" the handler wraps it in.
+    { id: 'server_file_error', class: 'tool_failure', pattern: /ENOENT|EACCES|EPERM|EBUSY|EMFILE|EINVAL|unreadable|illisible|corrupt|UNKNOWN: unknown error|Format dashboard invalide/i },
     { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|ZodError|ValidationError|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|An unexpected error occurred in|browser has been closed/i },
     { id: 'upstream_refused', class: 'tool_failure', pattern: /status code 5\d\d|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time|rate limit|\b429\b|quota exceeded|too many requests|insufficient_quota|auth_failed|Authentication (failed|is required|Needed)|[Aa]uth(entication)? required|[Ll]ogin required|Unauthorized|invalid_api_key|Insufficient Balance|\b401\b|\b402\b|\b404\b|HttpError 4\d\d|API Error: 4\d\d|is unable to fetch from|Failed to fetch the URL: (?:Not Found|Forbidden|Unauthorized|Internal Server Error)/i },
-    { id: 'server_file_error', class: 'tool_failure', pattern: /ENOENT|EACCES|EPERM|EBUSY|EMFILE|EINVAL|unreadable|illisible|corrupt|UNKNOWN: unknown error|Format dashboard invalide/i },
     // Last, and as narrow as possible: a connection that never got a verdict.
     { id: 'connection_error', class: 'transport_or_host', pattern: /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|EPIPE|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|fetch failed|socket hang up|nnection (refused|reset|closed)|not connected|server (has )?disconnected|Connection closed|MCP error -32000|issuer certificate|certificate (verify|has expired)|self.signed certificate|SSL_ERROR|TLS handshake/i },
     { id: 'request_timeout', class: 'transport_or_host', pattern: /timed? ?out|timeout/i },
@@ -257,12 +282,27 @@ export const EMPTY_ERROR_TEXT = 'empty_error_text';
 export const ERROR_TEXT_SCAN_CHARS = 2000;
 
 /**
- * The text as the table reads it: whitespace collapsed, trimmed, capped.
- * The same normalization keys the unclassified texts, so a text that differs
- * only by its line breaks is one text, not two.
+ * The text as the table reads it: its message only, whitespace collapsed,
+ * trimmed, capped. The same normalization keys the unclassified texts, so a
+ * text that differs only by its line breaks is one text, not two.
+ *
+ * A result carries trailers after its message, and none of them is the error:
+ * the server's `[NOTIF]` footer and timing line, and the input-schema dump a
+ * client appends when it did not have the tool's schema in the prompt. A
+ * schema carries "timeout", "required" and "disabled" as property names and
+ * descriptions, so read whole it can decide a verdict (measured on a second
+ * seat: a refused parameter read as a lost request). The marker is written
+ * here, not in a constant: a function's fingerprint keeps the names it uses,
+ * not their values.
  */
 export function normalizeToolErrorText(rawText: string): string {
-    return String(rawText ?? '').replace(/\s+/g, ' ').trim().slice(0, ERROR_TEXT_SCAN_CHARS);
+    let text = String(rawText ?? '');
+    const trailer = /\s*(?:This tool's input schema was not in your prompt when you called it\.|\[⏱️? [^\]\n]{1,80}\]|\[NOTIF\])/;
+    const at = trailer.exec(text)?.index;
+    // A text that is nothing but a trailer is left whole: cut, it would read
+    // as a result without text.
+    if (at !== undefined && at > 0) text = text.slice(0, at);
+    return text.replace(/\s+/g, ' ').trim().slice(0, ERROR_TEXT_SCAN_CHARS);
 }
 
 /** Text of a tool_result block: a plain string, or the text parts of a content array. */
