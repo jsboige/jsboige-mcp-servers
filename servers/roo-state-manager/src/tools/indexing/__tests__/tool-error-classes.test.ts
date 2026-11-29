@@ -351,21 +351,27 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('{"message":"Expected array, received undefined"}').rule).not.toBe('schema_validation_output');
     });
 
-    test('a reference carried by a long identifier, and a lookup that came back empty, are the caller\'s', () => {
-        const cases: Array<[string, string]> = [
+    test('a reference the tool did not find in its own cache is its failure; one it merely does not know is the caller\'s', () => {
+        const callers: Array<[string, string]> = [
             ['Erreur: Task ID \'claude-d--dev-roo-extensions--4d87e002-1020-4e4a-aed7-4700ba890154\' not found', 'reference_id_not_found'],
             ['Erreur: Conversation avec taskId claude-c--dev-roo-extensions--a370b18a-b156-423c-8815-034b1ec4b051 introuvable', 'reference_id_not_found'],
-            ['Erreur: Task with ID \'claude-c--dev-roo-extensions--03513cad-39b0-4568-9a41-3aa13dad96b0\' not found in cache.', 'reference_id_not_found'],
-            ['Erreur: Task with ID \'00d1ed05-8b6b-410b-a7b7-a2089eeeb425\' not found in cache.', 'unknown_reference'],
-            ['Erreur: Aucune tâche trouvée dans le workspace "d:\\roo-extensions". Vérifiez que le chemin du workspace est correct ou que des conversations existent.', 'empty_lookup'],
         ];
-        for (const [text, rule] of cases) {
+        for (const [text, rule] of callers) {
             expect(classifyToolErrorText(text), text).toEqual({ class: 'contract_violation', rule });
         }
-        // The tool's genuine failures on the same tool stay its own.
-        expect(classifyToolErrorText('Erreur: Erreur lors de la génération du résumé: Invalid range: startIndex (0) >= endIndex (0).')).toEqual({
-            class: 'tool_failure', rule: 'runtime_exception',
-        });
+        // "not found in cache" says where the lookup happened (the tool's
+        // in-memory map), not that the reference is wrong; an empty lookup
+        // reads the same cache, on a workspace the tool may have picked itself.
+        const tools: Array<[string, string]> = [
+            ['Erreur: Task with ID \'claude-c--dev-roo-extensions--03513cad-39b0-4568-9a41-3aa13dad96b0\' not found in cache.', 'reference_not_in_cache'],
+            ['Erreur: Task with ID \'00d1ed05-8b6b-410b-a7b7-a2089eeeb425\' not found in cache.', 'reference_not_in_cache'],
+            ['Erreur: Aucune tâche trouvée dans le workspace "d:\\roo-extensions". Vérifiez que le chemin du workspace est correct ou que des conversations existent.', 'empty_lookup'],
+            // The tool's genuine failures on the same tool stay its own.
+            ['Erreur: Erreur lors de la génération du résumé: Invalid range: startIndex (0) >= endIndex (0).', 'runtime_exception'],
+        ];
+        for (const [text, rule] of tools) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'tool_failure', rule });
+        }
     });
 
     test('the client\'s file tools: the path the caller named is not there', () => {
@@ -432,6 +438,8 @@ describe('#4985 — tool error classes', () => {
             ['Not run: the response that made this tool call was stopped by a safety classifier.', 'host_command_refused'],
             ['Working directory "g:\\Mon Drive\\Maintenance" no longer exists, so shell commands cannot run until it is restored.', 'host_path_guard'],
             ['cmd\'s rmdir on \'D:\\roo-sanctuaire\' is blocked because no command may remove that path.', 'host_path_guard'],
+            // The host's permission hook broke while rewriting the input; the text says the model's input was valid.
+            ['<tool_use_error>The permission handler returned updatedInput for Workflow that failed schema validation: [ { "code": "custom", "path": [ "script" ], "message": "script contains control characters that would be hidden in the approval dialog" } ] This is a configuration issue in your canUseTool callback, PermissionRequest hook. The tool input from the model was valid.</tool_use_error>', 'host_permission_handler_broken'],
         ];
         for (const [text, rule] of cases) {
             expect(classifyToolErrorText(text), text).toEqual({ class: 'transport_or_host', rule });
@@ -456,11 +464,16 @@ describe('#4985 — tool error classes', () => {
         for (const [text, rule] of failures) {
             expect(classifyToolErrorText(text), text).toEqual({ class: 'tool_failure', rule });
         }
-        // The same envelope carrying a refused argument is the caller's.
-        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path')).toEqual({
-            class: 'contract_violation', rule: 'invalid_arguments',
-        });
+        // The same envelope carrying an argument refused by the schema is the caller's.
         expect(classifyToolErrorText('Invalid params')).toEqual({ class: 'contract_violation', rule: 'invalid_arguments' });
+        // A Windows drive path refused as "not a local path" is the tool's own
+        // resolution failing; the server's permitted-directories guard is the host's.
+        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path or file:// URL, got: C:\\Users\\MYIA\\.workspace-mcp\\attachments\\app3_2026-10-16.md')).toEqual({
+            class: 'tool_failure', rule: 'local_path_refused',
+        });
+        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: Access to \'C:\\Users\\MYIA\\AppData\\Local\\Temp\\claude\\d--CoursIA\\2d17885a\\scratchpad\\app3_final.md\' is not allowed: path is outside permitted directories (C:\\Users\\MYIA\\.workspace-mcp\\attachments). Set ALLOWED_FILE_DIRS to adjust.')).toEqual({
+            class: 'transport_or_host', rule: 'host_path_guard',
+        });
         expect(classifyToolErrorText('Search failed — ripgrep rejected the pattern, glob, or file type without searching: rg: error parsing glob')).toEqual({
             class: 'contract_violation', rule: 'invalid_arguments',
         });

@@ -89,6 +89,9 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // validator blocks a wait pattern ("Blocked: sleep 120 followed by: …")
     // inside the same `<tool_use_error>` as a call the client rejects.
     { id: 'client_blocked', class: 'transport_or_host', pattern: /<tool_use_error>Blocked:\s/ },
+    // The host's own permission hook failed while rewriting the call's input:
+    // the text says the tool input was valid and blames the hook's config.
+    { id: 'host_permission_handler_broken', class: 'transport_or_host', pattern: /permission handler returned updatedInput/ },
     { id: 'client_tool_use_error', class: 'contract_violation', pattern: /<tool_use_error>|InputValidationError/ },
     // The client refused the call at its own size guard: the caller asked for
     // more than one result may hold.
@@ -137,6 +140,10 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // The noun of a parameter near "required": "Authentication is required"
     // is an upstream that wants a login, not a missing argument.
     { id: 'required_param_missing', class: 'contract_violation', pattern: new RegExp(`est requis pour|requis pour le mode|param(è|e)tre[^.\\n]{0,80}(requis|obligatoire)|Confirmation obligatoire|(?:parameter|argument|param|field|property|header) is required|is required for (?:the )?(?:action|mode|parameter)|Required (?:parameter|argument|param|field|property)|missing required|Missing (?:parameter|argument|field)`, 'i') },
+    // The tool refused a Windows drive path as "not a local path": the path it
+    // quotes IS a local one, so its own resolution failed (the same values
+    // pass that check elsewhere and end on the permitted-directories guard).
+    { id: 'local_path_refused', class: 'tool_failure', pattern: /should be a local path or file:\/\/ URL, got: [A-Za-z]:[\\/]/i },
     // The MCP SDK refusing the call's arguments. "Invalid params" opens the
     // message or names what it is for: an upstream's "API Error: 400 invalid
     // params" is the upstream, read further down.
@@ -165,6 +172,12 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // Another validator's wording for the same refusal (pydantic, the Python
     // servers): "N validation errors for <arguments>".
     { id: 'pydantic_validation_error', class: 'contract_violation', pattern: /\b\d+ validation errors? for \w+/ },
+    // The tool looked the reference up in its own in-memory cache and did not
+    // find it there: a worker worktree's session of another machine reads the
+    // same way as an invented id, and the wording says where the lookup
+    // happened, not that the reference is wrong (the tools that say it read
+    // the cache only, with no disk fallback).
+    { id: 'reference_not_in_cache', class: 'tool_failure', pattern: /\bnot found in cache\b/i },
     // A reference the CALLER names: a task, a conversation, an issue. A
     // collection, a model, a session file or a file that the tool itself
     // looks up is not a caller's mistake — the noun must stand alone
@@ -176,9 +189,11 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // identifier is one token, at least eight characters, right before the
     // verdict.
     { id: 'reference_id_not_found', class: 'contract_violation', pattern: /(?<![\w])(tasks?|conversations?|messages?|issues?|pull requests?|PRs?|threads?|comments?|agents?|branches?|worktrees?|machines?|workspaces?|dashboards?|attachments?|schedules?|crons?|claims?|users?|projects?)(?![\w])(?:\s+[^\s.;:]{1,14}){0,3}\s*[:=]?\s*['"‘’`]?[A-Za-z0-9_-]{8,}['"‘’`]?\s+(?:not found|introuvable|non trouv[ée]|does not exist|n'existe pas|inconnu[e]?)/i },
-    // The lookup of the caller's reference came back empty, and the tool says
-    // so ("Aucune tâche trouvée dans le workspace "…" — vérifiez le chemin").
-    { id: 'empty_lookup', class: 'contract_violation', pattern: /Aucune?s? (?:t[âa]ches?|conversations?|r[ée]sultats?|entr[ée]es?|messages?) trouv[ée]e?\b|No (?:tasks?|conversations?|results?|entries?) (?:were )?found (?:in|for|at)\b/i },
+    // The lookup came back empty, and the tool explains it by its cache: the
+    // workspace it names may be the one it auto-detected, and its search
+    // reads the in-memory cache without a disk scan on the main workspace of
+    // this very seat.
+    { id: 'empty_lookup', class: 'tool_failure', pattern: /Aucune?s? (?:t[âa]ches?|conversations?|r[ée]sultats?|entr[ée]es?|messages?) trouv[ée]e?\b/i },
 
     // ---- panne de l'outil : its own watchdog, or a dependency of its, was too slow ----
     // The tool ran and ran out of time: its watchdog (`Tool "x" timed out
@@ -195,8 +210,9 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     { id: 'host_permission_denied', class: 'transport_or_host', pattern: /requires (?:manual )?approval|needs approval|requested permissions to \w+|permission to use \S+ (has been )?denied|Permission for this command was denied|haven't granted it yet|permission request intercepted|Tool permission request failed|permission stream closed|doesn't want to proceed with this tool use|tool use was rejected|denied by a built-in Claude Code safety check/i },
     // Paths of the host, by whichever of its tools or servers the guard
     // speaks: the shell's protected directories, a browser server's allowed
-    // roots, a working directory that is gone.
-    { id: 'host_path_guard', class: 'transport_or_host', pattern: /was blocked\. For security|may only (concatenate|list|access|read|write|open)|on system path .* is blocked|protected from removal|is blocked\. This path|is blocked because no command may remove|Working directory .*? no longer exists|File access denied:|Access to "file:" protocol is blocked/i },
+    // roots, a server's permitted attachment directories, a working directory
+    // that is gone.
+    { id: 'host_path_guard', class: 'transport_or_host', pattern: /was blocked\. For security|may only (concatenate|list|access|read|write|open)|on system path .* is blocked|protected from removal|is blocked\. This path|is blocked because no command may remove|Working directory .*? no longer exists|File access denied:|Access to "file:" protocol is blocked|is not allowed: path is outside permitted dir/i },
     { id: 'host_hook_refused', class: 'transport_or_host', pattern: /PreToolUse:|hook error|Denied by the fleet harness/i },
     { id: 'host_command_refused', class: 'transport_or_host', pattern: /too complex to verify|cannot be validated|may execute arbitrary code|hide arguments from path validation|expansion obfuscation|Command contains|Command spawns|Command invokes|Contains (simple_expansion|brace|command_substitution|shell syntax|backslash|expansion|zsh)|cannot be statically analyzed|Redirect has multiple targets|Parser skipped input|group directly follows a statement|ENAMETOOLONG|This session is isolated in the worktree|shell cwd recovered|Arithmetic expansion|backtick substitution|command substitution contains|Dangerous rm operation|changes directory before running|outside the ConstrainedLanguage allowlist|Not run: the response that made this tool call was stopped/i },
     { id: 'host_isolation_refused', class: 'transport_or_host', pattern: /Refusing to use .+ as an isolation worktree/i },
