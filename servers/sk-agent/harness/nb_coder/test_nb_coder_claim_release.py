@@ -542,6 +542,21 @@ def test_a_seat_refusal_keeps_the_claim(tmp_path, verdict):
     assert failed["verdict"] == verdict and failed["failure_class"] == "admission"
 
 
+def test_the_seat_refusals_are_pinned_by_name():
+    """The test above follows the tuple: dropping a member shrinks its parameters
+    instead of reddening -- measured 30/11, removing `refused-agent-unknown` left
+    every test green. This one names the five. A dropped verdict would let the
+    scheduler release the claim of a launch that was merely refused, which is the
+    three frozen days of CoursIA#29058, and no other test would say so."""
+    assert S.SEAT_REFUSAL_VERDICTS == (
+        "refused-wiring-unresolved",
+        "refused-server-drift",
+        "refused-credential-unresolved",
+        "refused-target-unresolved",
+        "refused-agent-unknown",
+    )
+
+
 def test_a_driver_that_prints_no_verdict_still_releases_as_before(tmp_path):
     """The kept claim is bound to the refusal's own verdict, never to a missing one."""
     class _Silent(_RefusedDriver):
