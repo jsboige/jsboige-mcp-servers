@@ -491,6 +491,46 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
   }
 
+  /**
+   * #5002 — the archived journal rows carrying at least one of `tags`, case
+   * folded (the live 25/11 declaration is stored `['DEGRADED', 'WARN']`), oldest
+   * first. Tags are matched in the JSONB array only — the body is never
+   * scanned: measured 29/11 on 136 307 rows (308 MB), 193–373 ms for the 700
+   * tagged rows. The optional bounds are appended as plain predicates (no
+   * `OR $n IS NULL` form) so each shape keeps an obvious plan.
+   */
+  async getRooSyncDashboardMessagesByTags(
+    tags: string[],
+    sinceIso: string | null,
+    key: string | null,
+  ): Promise<RooSyncDashboardMessageRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const lowered = tags.map(t => String(t).toLowerCase());
+    const clauses = [
+      'archived_at IS NOT NULL',
+      `EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))`,
+    ];
+    const params: unknown[] = [lowered];
+    if (sinceIso !== null) {
+      params.push(sinceIso);
+      clauses.push(`created_at >= $${params.length}::timestamptz`);
+    }
+    if (key !== null) {
+      params.push(key);
+      clauses.push(`dashboard_key = $${params.length}::text`);
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM roosync_dashboard_messages
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY created_at ASC, id ASC`,
+      params,
+    );
+    return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
+  }
+
   async getRooSyncDashboardRetirement(key: string): Promise<DashboardRetirementMark | null> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');

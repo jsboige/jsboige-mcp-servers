@@ -583,6 +583,66 @@ export async function fetchArchivedDashboardBatch(
   }
 }
 
+/** One census query's tagged journal rows, and `gap` when PG could not hand them over. */
+export interface TaggedDashboardCensus {
+  /**
+   * The archived rows carrying the asked tags, as intercom messages (oldest
+   * first). `[]` = the journal holds no such row; `null` = no PG story (`gap`
+   * says which). A census is never served PARTIAL: one query answers for the
+   * whole journal or it does not answer.
+   */
+  messages: IntercomMessage[] | null;
+  gap: ArchivePgGap;
+}
+
+/**
+ * #5002 — every archived journal row carrying one of `tags`, case folded,
+ * optionally bounded by `sinceIso` / restricted to `key`.
+ *
+ * Rides the dedicated archive reader like the batch reads: one query, the same
+ * connect and statement bounds, the same race, the same gap vocabulary. Measured
+ * 29/11 (136 307 rows, 308 MB): 193–373 ms for the 700 tagged rows — one call
+ * where the archive pass pays ~1 100 reads and still sees 48 h only.
+ */
+export async function fetchTaggedDashboardMessages(
+  tags: string[],
+  sinceIso: string | null,
+  key: string | null,
+): Promise<TaggedDashboardCensus> {
+  const pgUrl = process.env.UNIFIED_STORE_PG_URL;
+  if (!pgUrl) return { messages: null, gap: 'no-url' };
+  const reader = getArchiveReader(pgUrl);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([
+      reader.getRooSyncDashboardMessagesByTags(tags, sinceIso, key),
+      timeout,
+    ]);
+    if (result === null && timedOut) {
+      logger.warn('[archive-pg] tagged census timed out — not served', { key, tags });
+      return { messages: null, gap: 'timeout' };
+    }
+    return { messages: (result ?? []).map(mapRowToIntercomMessage), gap: null };
+  } catch (error) {
+    if (isPgConnectionTimeout(error)) {
+      logger.warn('[archive-pg] tagged census timed out (connection) — not served', { key, tags });
+      return { messages: null, gap: 'timeout' };
+    }
+    logger.warn('[archive-pg] tagged census failed — not served', {
+      key,
+      tags,
+      error: String(error),
+    });
+    return { messages: null, gap: 'error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 
 /**
  * Dual-write a dashboard to PG (sync semantics: row upsert + journal upsert —
