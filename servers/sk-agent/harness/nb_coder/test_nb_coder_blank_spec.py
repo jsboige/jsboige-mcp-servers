@@ -51,7 +51,7 @@ NB = notebook(
     md("# Search-07"),
     code("import numpy as np\nimport matplotlib.pyplot as plt"),
     code("rng = np.random.default_rng(42)\nx = rng.normal(size=3)\nprint(x | 1)"),
-    code("plt.plot([1, 2])\nplt.show()"),
+    code("plt.plot([1, 2])\nplt.show()", outputs=[{"output_type": "display_data", "data": {"image/png": "BBBB"}}]),
     code("# Exercice 1 : completer la fonction\ndef f():\n    pass"),
     code("# Exemple guide\nprint(1)"),
     code("from scipy.stats import entropy\nprint(entropy([0.5, 0.5]))"),
@@ -125,7 +125,7 @@ def test_alea_none_is_a_measured_statement_not_a_determinism_claim():
 
 
 def test_figures_from_plt_calls_and_png_outputs():
-    assert bs.detect_figures(NB) == [3, 7]  # the import cell draws nothing
+    assert bs.detect_figures(NB) == [3, 7]  # the import cell names plt and draws nothing
     assert "SVG" in bs.figure_bullet([3], bs.LANGS["csharp"])
     assert "la cellule 3 trace (" in bs.figure_bullet([3], bs.LANGS["csharp"])
     assert "EVCXR_BEGIN_CONTENT" in bs.figure_bullet([3], bs.LANGS["rust"])
@@ -133,7 +133,8 @@ def test_figures_from_plt_calls_and_png_outputs():
 
 def test_no_figure_is_said_as_measured():
     assert bs.figure_bullet([], bs.LANGS["csharp"]) == (
-        "Figures (mesuré) : la source ne trace aucune figure (ni `plt.` dans le code, ni sortie `image/png`).")
+        "Figures (mesuré) : la source ne trace aucune figure (aucune sortie `image/*` dans ses cellules "
+        "exécutées, ni `plt.` dans le code d'une cellule non exécutée).")
 
 
 def test_libraries_without_a_bcl_equivalent_are_cited_with_their_cells():
@@ -260,3 +261,124 @@ def test_cli_end_to_end_on_a_throwaway_repository(tmp_path):
     written = json.loads((out / "specs.json").read_text(encoding="utf-8"))
     assert [w["file"] for w in written] == ["search-07"] and written[0]["source_blob"] == blob
     assert not (out / "taken.md").exists()
+
+
+# ---- review ms#1990: a bad entry is refused alone, never aborts the run -------------------------
+
+class FakeTree:
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+
+    def blob(self, path: str) -> tuple[str, str]:
+        return "f" * 40, self.raw
+
+    def exists(self, path: str) -> bool:
+        return False
+
+    def list_dir(self, folder: str) -> list[str]:
+        return []
+
+
+def test_an_unknown_lang_is_refused_before_any_measure():
+    with pytest.raises(bs.SpecError, match="search-07: unknown lang 'rsut' \\(known: csharp, rust\\)"):
+        bs.validate({**SPEC, "lang": "rsut"})
+
+
+def test_a_missing_source_is_refused_before_measure_reads_it():
+    with pytest.raises(bs.SpecError, match="missing keys source"):
+        bs.validate({k: v for k, v in SPEC.items() if k != "source"})
+
+
+def test_a_non_object_entry_is_refused():
+    with pytest.raises(bs.SpecError, match="an entry is a JSON object, got str"):
+        bs.validate("search-07")
+
+
+def test_a_non_object_entry_under_defaults_reaches_validate(tmp_path):
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"defaults": {"grain": "g"}, "specs": [{"file": "a"}, "oops"]}), encoding="utf-8")
+    assert bs.load_specs(p) == [{"grain": "g", "file": "a"}, "oops"]
+
+
+def test_a_source_blob_that_is_not_notebook_json_is_refused():
+    with pytest.raises(bs.SpecError, match="is not notebook JSON on the ref"):
+        bs.measure(FakeTree("{not json"), SPEC)
+    with pytest.raises(bs.SpecError, match="is JSON but not a notebook"):
+        bs.measure(FakeTree("[1, 2]"), SPEC)
+    assert bs.measure(FakeTree(json.dumps(NB)), SPEC).nb == NB
+
+
+def test_an_executed_cell_is_measured_by_its_outputs_not_its_code():
+    unexecuted = {**code("plt.plot([1])"), "execution_count": None}
+    nb = notebook(code("plt.rcParams.update({'font.size': 9})"),          # executed, draws nothing
+                  code("# trace avec plt. plus bas\nprint(1)", outputs=[{"output_type": "stream", "text": "1"}]),
+                  code("draw()", outputs=[{"output_type": "display_data", "data": {"image/svg+xml": "<svg/>"}}]),
+                  unexecuted,                                                # no output: the code decides
+                  {**code("print(2)"), "execution_count": None})
+    assert bs.detect_figures(nb) == [2, 3]
+
+
+def test_the_csharp_figure_clause_sets_the_preferred_mime_type_and_the_display():
+    text = bs.figure_bullet([3], bs.LANGS["csharp"])
+    assert "enregistré pour `image/svg+xml` ET type préféré posé" in text
+    assert 'Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), "image/svg+xml")' in text
+    assert "display(new PlotSvg(svg.ToString()))" in text
+
+
+def test_the_rust_figure_clause_states_the_measured_evcxr_order():
+    text = bs.figure_bullet([3], bs.LANGS["rust"])
+    assert "en UN `execute_result` après tout son texte imprimé" in text and "un seul bloc par cellule" in text
+
+
+def test_a_backtick_in_the_first_line_widens_the_code_span():
+    row = bs.inventory(notebook(code('print(f"`{x}`")')), bs.LANGS["csharp"])[0]
+    assert bs.render_row(row).startswith('| 0 | `` print(f"`{x}`") `` | calcul |')
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_out_holding_the_specs_file_is_refused(tmp_path):
+    # a REAL repository: without the guard the run would succeed and overwrite the input
+    repo = tmp_path / "repo"
+    (repo / FOLDER).mkdir(parents=True)
+    (repo / SRC).write_text(json.dumps(NB), encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
+    specs = tmp_path / "specs.json"
+    specs.write_text(json.dumps([SPEC]), encoding="utf-8")
+    rc = bs.main(["--repo", str(repo), "--specs", str(specs), "--out", str(tmp_path), "--ref", "HEAD",
+                  "--grain-tag", str(tmp_path / "absent.py")])
+    assert rc == 1 and json.loads(specs.read_text(encoding="utf-8")) == [SPEC]
+    assert not (tmp_path / "search-07.md").exists()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+def test_cli_refuses_each_bad_entry_alone_and_writes_the_rest(tmp_path, capsys):
+    repo = tmp_path / "repo"
+    (repo / FOLDER).mkdir(parents=True)
+    (repo / SRC).write_text(json.dumps(NB), encoding="utf-8")
+    (repo / f"{FOLDER}/Bad-Python.ipynb").write_text("{not json", encoding="utf-8")
+    (repo / f"{FOLDER}/Latin-Python.ipynb").write_bytes(b'{"cells": [], "x": "\xe9"}')
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
+    bad = [
+        {**SPEC, "file": "bad-lang", "lang": "rsut"},
+        {k: v for k, v in {**SPEC, "file": "no-source"}.items() if k != "source"},
+        {**SPEC, "file": "bad-json", "source": f"{FOLDER}/Bad-Python.ipynb", "target": f"{FOLDER}/Bad-CSharp.ipynb"},
+        {**SPEC, "file": "latin", "source": f"{FOLDER}/Latin-Python.ipynb", "target": f"{FOLDER}/Latin-CSharp.ipynb"},
+        "not-an-object",
+    ]
+    specs = tmp_path / "specs.json"
+    specs.write_text(json.dumps([*bad, SPEC]), encoding="utf-8")  # the good entry comes LAST
+    out = tmp_path / "out"
+    rc = bs.main(["--repo", str(repo), "--specs", str(specs), "--out", str(out), "--ref", "HEAD",
+                  "--grain-tag", str(tmp_path / "absent.py")])
+    printed = capsys.readouterr().out
+    assert rc == 2
+    assert printed.count("REFUSED ") == 5 and "written 1 | refused 5" in printed
+    for why in ("unknown lang 'rsut'", "no-source: missing keys source", "bad-json: source",
+                "is not UTF-8 text", "an entry is a JSON object"):
+        assert why in printed, why
+    written = json.loads((out / "specs.json").read_text(encoding="utf-8"))
+    assert [w["file"] for w in written] == ["search-07"]

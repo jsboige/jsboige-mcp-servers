@@ -332,15 +332,18 @@ qu'il en dit sur le blob qu'il cite :
   (`force_solved` > `force_exo` ou motif « exercice » > `force_pre` ou import en tête > calcul) ;
 - l'ALÉA : les cellules qui tirent au hasard et les graines **littérales** de la source
   (`default_rng(42)`, `seed(7)`, `manual_seed(0)`, `random_state=5`) ;
-- les figures : cellules à `plt.` ou à sortie `image/png` (SVG attendu), ou la phrase mesurée
-  « la source ne trace aucune figure » ;
+- les figures : une cellule **exécutée** se mesure à ses sorties (une sortie `image/*`) ; le motif
+  `plt.` / `sns.` / `.plot(` ne décide que pour une cellule non exécutée (SVG attendu), sinon la
+  phrase mesurée « la source ne trace aucune figure » ;
 - les bibliothèques sans équivalent BCL / std (scipy `entropy`/`rel_entr`, cvxpy, mpmath, networkx,
   torch…) : « réimplémentation fidèle, jamais une substitution » ;
 - la fratrie : jumeaux du même langage déjà dans le dossier (`ls-tree`), ou « premier de sa série ».
 
-Refus mesurés (entrée non écrite, sortie 2) : cible déjà sur le ref ; en mode C#, jumeau Rust
-présent ; en mode Rust, jumeau C# **absent** (prérequis du portage Rust, levable par
-`allow_no_csharp` avec le motif dans les notes).
+Refus mesurés (entrée non écrite, les autres le sont, sortie 2) : entrée qui n'est pas un objet,
+clé requise absente ou `lang` inconnu (vérifiés avant toute lecture de l'arbre) ; blob source qui
+n'est pas un carnet JSON UTF-8 ; cible déjà sur le ref ; en mode C#, jumeau Rust présent ; en mode
+Rust, jumeau C# **absent** (prérequis du portage Rust, levable par `allow_no_csharp` avec le motif
+dans les notes). Un `--out` qui contient le fichier de specs lui-même est refusé (sortie 1).
 
 ```bash
 python -X utf8 nb_coder_blank_spec.py --repo <checkout CoursIA> --specs specs.json --out <dossier>

@@ -19,17 +19,23 @@ the blob it cites, never asserted from memory:
 - the import roots;
 - ALÉA: the code cells that draw at random, and the literal seeds they pass
   (`default_rng(42)`, `random.seed(7)`, `manual_seed(0)`, `RandomState(3)`, `random_state=5`);
-- figures: the code cells that call `plt.` or carry an `image/png` output (SVG expected), or the
-  measured statement that the source draws none;
+- figures: the EXECUTED code cells that display an `image/*` output, and the unexecuted ones whose
+  code calls `plt.` / `sns.` / `.plot(` (SVG expected), or the measured statement that the source
+  draws none;
 - the libraries with no BCL / std equivalent (scipy entropy, mpmath, networkx, torch, ...):
   « réimplémentation fidèle, jamais une substitution »;
 - the twins of the same language already in the folder (`ls-tree`), or « premier de sa série ».
 
-Refusals, measured (the entry is not written, exit 2):
+Refusals, measured (the entry is not written, the others still are, exit 2):
+- the entry is not an object, misses a required key, or names an unknown `lang` (checked before
+  the tree is read);
+- the source blob is not UTF-8 notebook JSON;
 - the target twin is already on the ref (not a grain);
 - C# mode: the Rust twin of the source is on the ref (the body would say the opposite);
 - Rust mode: the C# twin is ABSENT (a prerequisite of the Rust port: the C# port already did the
   adaptation work), unless the entry sets `"allow_no_csharp": true`.
+
+`--out` may not hold the specs file itself (`specs.json` is written there: exit 1).
 
 The output is a DRAFT the lane rereads before creating the issue. Mutualized from the seat
 scratch generators (po-2028 batches o87 to o89, 28/11) and the ai-01:vllm generator, so that
@@ -120,8 +126,11 @@ LANGS = {
                "hashes régénérées après normalisation/pre-commit et vérifiées contre les blobs Git committés."),
         run=("Exécution intégrale `.net-csharp`, zéro erreur, `git diff --check` propre, aucun avertissement "
              "nullable introduit ; `CATALOG-STATUS` conservé."),
-        figure=("restituée en SVG par le pattern de formateur des conventions (formateur enregistré pour "
-                "`image/svg+xml` avant le premier affichage, jamais un SVG échappé dans une sortie texte)"),
+        figure=("restituée en SVG par le pattern de formateur des conventions : formateur enregistré pour "
+                "`image/svg+xml` ET type préféré posé "
+                "(`Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\")`) avant le premier "
+                "affichage, chaque figure affichée par `display(new PlotSvg(svg.ToString()))` ; jamais un SVG "
+                "échappé dans une sortie texte, ni l'arbre `text/html` de l'objet à la place de la figure"),
         gap="BCL"),
     "rust": Lang(
         key="rust", label="Rust", suffix="-Rust.ipynb", kernel="`rust` (evcxr)",
@@ -137,7 +146,9 @@ LANGS = {
              "`check_rust_notebook_contract.py` et `check_rust_conformance.py` passent."),
         figure=("restituée en SVG écrit à la main et affiché par "
                 "`println!(\"EVCXR_BEGIN_CONTENT image/svg+xml\\n{}\\nEVCXR_END_CONTENT\", svg);` (un "
-                "`execute_result`, jamais un SVG imprimé comme texte)"),
+                "`execute_result`, jamais un SVG imprimé comme texte). evcxr émet les blocs de contenu d'une "
+                "cellule en UN `execute_result` après tout son texte imprimé : la figure suit le texte de sa "
+                "cellule, et un seul bloc par cellule (deux blocs fusionnent, le SVG masque l'autre au rendu)"),
         gap="std"),
 }
 
@@ -174,7 +185,8 @@ def inventory(nb: dict, lang: Lang, force_solved=(), force_exo=(), force_pre=())
 
 def render_row(row: dict) -> str:
     first = row["first"].replace("|", "\\|")
-    return f"| {row['index']} | `{first}` | {row['archetype']} | {row['equivalent']} |"
+    span = f"`` {first} ``" if "`" in first else f"`{first}`"  # a backtick in the line widens the span
+    return f"| {row['index']} | {span} | {row['archetype']} | {row['equivalent']} |"
 
 
 def import_roots(nb: dict) -> list[str]:
@@ -195,12 +207,21 @@ def detect_alea(nb: dict) -> dict:
     return {"cells": sorted(draws), "seeds": seeds}
 
 
-def _has_png(cell: dict) -> bool:
-    return any("image/png" in (o.get("data") or {}) for o in cell.get("outputs", []) or [])
+def _has_image(cell: dict) -> bool:
+    return any(k.startswith("image/") for o in cell.get("outputs", []) or [] for k in (o.get("data") or {}))
+
+
+def _executed(cell: dict) -> bool:
+    return cell.get("execution_count") is not None or bool(cell.get("outputs"))
 
 
 def detect_figures(nb: dict) -> list[int]:
-    return [i for i, c in code_cells(nb) if FIGURE_CODE.search(cell_source(c)) or _has_png(c)]
+    """Cells that draw. An executed cell is measured by its outputs (an `image/*` it displays); the code
+    regex is the fallback for an unexecuted cell only. Measured by ai-01:vllm on 753 executed CoursIA
+    notebooks: the regex alone flagged 114 cells that display no image (setup `plt.rcParams`, comments,
+    plotting `def`s) and missed one `image/svg+xml`."""
+    return [i for i, c in code_cells(nb)
+            if (_has_image(c) if _executed(c) else bool(FIGURE_CODE.search(cell_source(c))))]
 
 
 def detect_no_equivalent(nb: dict) -> list[tuple[str, list[int]]]:
@@ -247,9 +268,11 @@ def alea_bullet(alea: dict) -> str:
 
 def figure_bullet(figs: list[int], lang: Lang) -> str:
     if not figs:
-        return "Figures (mesuré) : la source ne trace aucune figure (ni `plt.` dans le code, ni sortie `image/png`)."
+        return ("Figures (mesuré) : la source ne trace aucune figure (aucune sortie `image/*` dans ses cellules "
+                "exécutées, ni `plt.` dans le code d'une cellule non exécutée).")
     verb = "trace" if len(figs) == 1 else "tracent"
-    return (f"Figures (mesuré) : {_cells(figs)} {verb} (`plt.` dans le code ou sortie `image/png`) ; "
+    return (f"Figures (mesuré) : {_cells(figs)} {verb} (sortie `image/*` d'une cellule exécutée, ou `plt.` "
+            "dans le code d'une cellule non exécutée) ; "
             f"chaque figure est {lang.figure} ; les valeurs qu'elle trace sont imprimées et assertées.")
 
 
@@ -362,6 +385,19 @@ def render_note(item, ctx: Context) -> str:
 REQUIRED = ("file", "title", "grain", "parent", "source", "target")
 
 
+def validate(spec) -> None:
+    """The refusals that need no measure. main() runs them BEFORE the tree is read, so a bad entry is
+    refused alone instead of aborting the entries after it (review ms#1990: an unknown `lang` or a
+    missing `source` raised KeyError there)."""
+    if not isinstance(spec, dict):
+        raise SpecError(f"an entry is a JSON object, got {type(spec).__name__}: {spec!r:.60}")
+    missing = [k for k in REQUIRED if not spec.get(k)]
+    if missing:
+        raise SpecError(f"{spec.get('file', '?')}: missing keys {', '.join(missing)}")
+    if spec.get("lang", "csharp") not in LANGS:
+        raise SpecError(f"{spec['file']}: unknown lang {spec['lang']!r} (known: {', '.join(sorted(LANGS))})")
+
+
 @dataclass
 class Measure:
     sha: str                    # blob id of the source notebook on the ref
@@ -383,9 +419,7 @@ def check_refusals(spec: dict, m: Measure, lang: Lang) -> None:
 
 
 def render_body(spec: dict, m: Measure, ctx: Context) -> str:
-    missing = [k for k in REQUIRED if not spec.get(k)]
-    if missing:
-        raise SpecError(f"{spec.get('file', '?')}: missing keys {', '.join(missing)}")
+    validate(spec)
     lang = ctx.lang
     check_refusals(spec, m, lang)
     nb = m.nb
@@ -456,7 +490,10 @@ class GitTree:
         if r.returncode != 0:
             raise SpecError(f"{path} is not on {self.ref}")
         sha = r.stdout.decode("utf-8").strip()
-        return sha, self._git("cat-file", "-p", sha).stdout.decode("utf-8")
+        try:
+            return sha, self._git("cat-file", "-p", sha).stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SpecError(f"{path} on {self.ref} is not UTF-8 text ({exc.reason} at byte {exc.start})") from None
 
     def list_dir(self, folder: str) -> list[str]:
         r = self._git("ls-tree", "--name-only", self.ref, folder.rstrip("/") + "/")
@@ -465,7 +502,13 @@ class GitTree:
 
 def measure(tree, spec: dict) -> Measure:
     sha, raw = tree.blob(spec["source"])
-    return Measure(sha=sha, nb=json.loads(raw), target_on_ref=tree.exists(spec["target"]),
+    try:
+        nb = json.loads(raw)
+    except ValueError as exc:
+        raise SpecError(f"{spec['file']}: source {spec['source']} is not notebook JSON on the ref ({exc})") from None
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells", []), list):
+        raise SpecError(f"{spec['file']}: source {spec['source']} is JSON but not a notebook (no cell list)")
+    return Measure(sha=sha, nb=nb, target_on_ref=tree.exists(spec["target"]),
                    rust_on_ref=tree.exists(twin_of(spec["source"], "rust")),
                    csharp_on_ref=tree.exists(twin_of(spec["source"], "csharp")),
                    folder_names=tree.list_dir(str(PurePosixPath(spec["target"]).parent)))
@@ -476,7 +519,8 @@ def load_specs(path: Path) -> list[dict]:
     if isinstance(data, list):
         return data
     defaults = data.get("defaults", {})
-    return [{**defaults, **s} for s in data.get("specs", [])]
+    # a non-object entry is kept as is, for validate() to refuse it alone
+    return [{**defaults, **s} if isinstance(s, dict) else s for s in data.get("specs", [])]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -488,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grain-tag", default=None,
                     help="path of grain_tag.py to run on each body (default: <repo>/scripts/grain_tag.py if present)")
     args = ap.parse_args(argv)
+    if (args.out / "specs.json").resolve() == args.specs.resolve():
+        print(f"--out {args.out} would overwrite the specs file {args.specs} with specs.json", file=sys.stderr)
+        return 1
     tree = GitTree(args.repo, args.ref)
     ref_sha = tree.short_sha()
     if not ref_sha:
@@ -498,8 +545,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     written, refused = [], []
     for spec in load_specs(args.specs):
-        ctx = Context(lang=LANGS[spec.get("lang", "csharp")], ref=args.ref, ref_sha=ref_sha, today=today)
         try:
+            validate(spec)
+            ctx = Context(lang=LANGS[spec.get("lang", "csharp")], ref=args.ref, ref_sha=ref_sha, today=today)
             m = measure(tree, spec)
             body = render_body(spec, m, ctx)
         except SpecError as exc:
