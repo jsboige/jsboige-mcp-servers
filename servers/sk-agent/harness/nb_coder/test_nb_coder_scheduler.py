@@ -760,7 +760,7 @@ def _events(sched, kind):
             if json.loads(l)["kind"] == kind]
 
 
-def test_implicit_occupation_parks_the_grain_instead_of_burning_launches(tmp_path):
+def test_implicit_occupation_parks_the_grain_instead_of_burning_launches(tmp_path, monkeypatch):
     """Measured 28/11 on CoursIA#27133 (MGS-24): the guard's IMPLICIT leg names another
     lane's open PRs (#28852 MGS-28, #28861 MGS-25) whose files are DISJOINT from the
     notebook. The ordinary backoff re-launched the driver six times in 30 minutes -- 3-4
@@ -774,8 +774,14 @@ def test_implicit_occupation_parks_the_grain_instead_of_burning_launches(tmp_pat
     assert g["occupation_prs"] == [28852, 28861]
     assert g["attempts"] == 0, "the launch that met the occupation is refunded"
     assert g["not_before"] == 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S
+    # The tick below runs the occupation probe. Unstubbed, it read the LIVE state of
+    # CoursIA#28852/#28861: both closed since, so the park cleared and the grain was
+    # launched -- red on every seat once those PRs closed (29/11). The timer is what this
+    # test pins; the PRs it waits on are held open here.
+    seen = _pr_states(monkeypatch, {28852: "open", 28861: "open"})
     clock["t"] = g["not_before"] + 5 * S.IMPLICIT_OCCUPATION_PROBE_S
     assert sched.tick()["launched"] == 0, "a parked grain is never launched on a timer"
+    assert seen == [28852, 28861], "the probe read the stub, never GitHub"
     assert len(spawn.calls) == 1
     assert len(_events(sched, "occupation-parked")) == 1
     assert _events(sched, "occupation-parked")[0]["prs"] == ["#28852", "#28861"]
