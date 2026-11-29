@@ -18,6 +18,14 @@ export const MIRROR_WRITER_ENV = 'ROOSYNC_DASHBOARD_MIRROR_WRITER';
 export const MIRROR_WRITER_DEFAULT = 'myia-ai-01';
 export const MIRROR_WRITER_ALL = '*';
 
+// #4596 grain — the machine-readable word of the non-designated refusal, the
+// one the MCP tool and the CLI must share. The harness may replace it with a
+// SENTINEL: the CLI must report the SERVED module's value, never a word of
+// its own — a CLI that spelled the refusal itself would pass the nominal
+// witness and drift the day the module's word changes.
+export const MIRROR_SKIP_REASON_NOT_DESIGNATED =
+  process.env.RSM_APPEND_TEST_MIRROR_REASON ?? 'not-designated-writer';
+
 export function dashboardMirrorWriter() {
   const raw = (process.env[MIRROR_WRITER_ENV] ?? '').trim();
   return raw === '' ? MIRROR_WRITER_DEFAULT : raw;

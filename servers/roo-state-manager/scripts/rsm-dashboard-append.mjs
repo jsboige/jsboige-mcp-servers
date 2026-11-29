@@ -138,7 +138,10 @@
  * (exit 0: PG holds the message) — decided before the file half is read. The
  * verdict comes from the served build (`dashboard-mirror-writer.js`), the
  * module the reconcile daemon uses too, so the CLI and the daemon can never
- * disagree on who publishes. A vintage without that module (pre-#4596) keeps
+ * disagree on who publishes. The REASON of that refusal is the served
+ * module's word too (`MIRROR_SKIP_REASON_NOT_DESIGNATED`) — the one the MCP
+ * tool reports — so the two surfaces cannot spell one verdict two ways.
+ * A vintage without that module (pre-#4596) keeps
  * the previous behaviour: the mirror is written. NOT guarded, on purpose: the
  * gate-closed path and the PG-failure fallback (the file is then the only
  * surface). `gdriveSkippedReason` names why a MIRROR was skipped; the refused
@@ -376,10 +379,19 @@ async function loadMirrorWriterGuard() {
   try {
     const mod = await import(buildUrl('services/unified-store/dashboard-mirror-writer.js'));
     if (typeof mod.isDesignatedMirrorWriter !== 'function') throw new Error('export absent');
+    // #4596 grain — the skip reason is read from the SERVED module too, not
+    // spelled here: the MCP tool reports `gdriveSkippedReason` with the
+    // module's own word, and two spellings of one refusal would let the two
+    // surfaces drift apart silently. The constant was born with the guard
+    // (same commit), so no served build carries one without the other.
+    if (typeof mod.MIRROR_SKIP_REASON_NOT_DESIGNATED !== 'string') {
+      throw new Error('MIRROR_SKIP_REASON_NOT_DESIGNATED absent');
+    }
     mirrorWriterGuard = {
       designated: mod.isDesignatedMirrorWriter() === true,
       writer: String(mod.dashboardMirrorWriter()),
       envName: String(mod.MIRROR_WRITER_ENV),
+      skipReason: mod.MIRROR_SKIP_REASON_NOT_DESIGNATED,
     };
     // Review round 3 (ai-01, 27/11): a WRITING seat whose two names disagree
     // says so — the refusal already names `writer` in the skip reason, the
@@ -411,7 +423,7 @@ async function loadMirrorWriterGuard() {
     if (!moduleAbsent) {
       console.error(`[MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=${code})`);
     }
-    mirrorWriterGuard = { designated: true, writer: null, envName: null };
+    mirrorWriterGuard = { designated: true, writer: null, envName: null, skipReason: null };
   }
   return mirrorWriterGuard;
 }
@@ -579,6 +591,10 @@ try {
   let pgFirst = null;
   // Review ms#1919 item 2: set when the GDrive mirror must NOT be written.
   let mirrorSkip = null;
+  // #4596 grain — the machine-readable reason of the skip, when the refusal
+  // has a word the other surface shares (`gdriveSkippedReason`). `null` = the
+  // refusal is the CLI's own (no counterpart in the tool): the prose stays.
+  let mirrorSkipCode = null;
   // #4915 follow-up (re-review ms#1919, web1 27/11): `true` = the file's newer
   // status was reported into PG before the skip decided the mirror; `false` =
   // that report failed. `null` = the branch was never reached.
@@ -630,6 +646,9 @@ try {
         const mirrorWriter = await loadMirrorWriterGuard();
         if (!mirrorWriter.designated) {
           mirrorSkip = `siège non désigné pour le miroir GDrive (#4596, ${mirrorWriter.envName}=${mirrorWriter.writer})`;
+          // The word the MCP tool reports for the SAME refusal, read from the
+          // served module: one verdict, one spelling, two surfaces.
+          mirrorSkipCode = mirrorWriter.skipReason;
         } else if (!relocked) {
           mirrorSkip = 'verrou append non repris (un autre détenteur écrit la clé)';
         } else {
@@ -801,7 +820,9 @@ try {
       totalMessages: next.intercom.totalMessages,
       pgSynced: true,
       gdriveSkipped: true, // the GDrive mirror was NOT written at this append; PG holds the message
-      gdriveSkippedReason: mirrorSkip, // why (#4596): a non-designated seat names the variable
+      // why (#4596): the shared word when the refusal has one (a non-designated
+      // seat), the CLI's own prose otherwise — the two are never mixed.
+      gdriveSkippedReason: mirrorSkipCode ?? mirrorSkip,
     };
     if (statusCarry !== null) {
       // The file's newer status was at stake at this append: true = it was

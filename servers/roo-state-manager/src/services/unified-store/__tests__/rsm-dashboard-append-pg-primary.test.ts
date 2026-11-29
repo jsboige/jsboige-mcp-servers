@@ -88,6 +88,10 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+// #4596 grain — the word the tool and the CLI must SHARE for the
+// non-designated refusal: the test compares the CLI's output with the REAL
+// module's constant, not with a copy of it.
+import { MIRROR_SKIP_REASON_NOT_DESIGNATED } from '../dashboard-mirror-writer.js';
 
 const SERVER_ROOT = path.resolve(__dirname, '../../../..');
 const FIXTURES = path.join(__dirname, 'fixtures', 'rsm-dashboard-append-pg-primary');
@@ -250,6 +254,9 @@ type Scenario = {
   mirrorWriterModule?: 'stub' | 'absent' | 'broken';
   mirrorWriterDesignated?: boolean; // the stub's answer when the module is present (default true)
   mirrorWriter?: string; // ROOSYNC_DASHBOARD_MIRROR_WRITER as the child sees it (feeds the reason string)
+  // #4596 grain — the SERVED module's skip reason, overridden with a SENTINEL
+  // to prove the CLI reports the module's word and not one of its own.
+  mirrorSkipReason?: string;
   // #4915 (ai-01 follow-up, 28/11) knobs.
   // gate: 'data' → the gate is DATA-gated (the real resolvePrimaryGate): it
   // reads the backfill marker's cached state, and only the CLI's warm-up can
@@ -388,6 +395,9 @@ function runScenario(scenario: Scenario): Run {
       ...(scenario.mirrorWriter === undefined
         ? {}
         : { ROOSYNC_DASHBOARD_MIRROR_WRITER: scenario.mirrorWriter }),
+      ...(scenario.mirrorSkipReason === undefined
+        ? {}
+        : { RSM_APPEND_TEST_MIRROR_REASON: scenario.mirrorSkipReason }),
     });
 
     const res = spawnSync(
@@ -1330,7 +1340,9 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
     expect(run.parsed).toEqual({
       ...EXPECTED_OUTPUT,
       gdriveSkipped: true,
-      gdriveSkippedReason: expect.stringContaining('ROOSYNC_DASHBOARD_MIRROR_WRITER'),
+      // The word the MCP tool reports for the SAME refusal — read from the
+      // served module, so the two surfaces cannot drift apart silently.
+      gdriveSkippedReason: MIRROR_SKIP_REASON_NOT_DESIGNATED,
     });
     expect(run.stderr).toContain('WARN');
     expect(run.stderr).toContain('siège non désigné');
@@ -1349,6 +1361,30 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
       UNLOCK,
     ]);
     expect(pgSyncLines(run.journal)).toEqual([sync(false, 1)]); // PG went first, once
+  }, 15000);
+
+  it('the skip reason is the SERVED module word, not a word of the CLI', () => {
+    // #4596 grain — the MCP tool and this CLI report the SAME refusal and
+    // must spell it the SAME way. A CLI that spelled the refusal itself would
+    // pass the nominal witness above (the stub's default word is the module's)
+    // and drift the day the module's word changes: the SENTINEL is what tells
+    // the two apart.
+    const run = runScenario({
+      gate: 'open',
+      pg: 'ok',
+      mirrorWriterDesignated: false,
+      mirrorWriter: 'myia-ai-01',
+      mirrorSkipReason: 'not-designated-writer::sentinel',
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.parsed).toMatchObject({
+      gdriveSkipped: true,
+      gdriveSkippedReason: 'not-designated-writer::sentinel',
+    });
+    // The prose still names the variable, for a human reading the journal.
+    expect(run.stderr).toContain('siège non désigné');
+    expect(run.stderr).toContain('ROOSYNC_DASHBOARD_MIRROR_WRITER=myia-ai-01');
   }, 15000);
 
   it('a status landing during the attempt is not CARRIED either: the verdict precedes the file half', () => {
@@ -1373,7 +1409,7 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
     expect(run.parsed).toEqual({
       ...EXPECTED_OUTPUT,
       gdriveSkipped: true,
-      gdriveSkippedReason: expect.stringContaining('ROOSYNC_DASHBOARD_MIRROR_WRITER'),
+      gdriveSkippedReason: MIRROR_SKIP_REASON_NOT_DESIGNATED,
     }); // no `fileStatusCarried`: the carry branch was never reached
     expect(run.stderr).toContain('siège non désigné');
     expect(run.stderr).not.toContain('reporté'); // nothing was carried
