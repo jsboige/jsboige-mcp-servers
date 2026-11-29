@@ -379,6 +379,18 @@ VERIFY_RECOVERY_PREFIX = "verify-error"
 # scratch; the scheduler offers one, and a second unaddressable plan fails as before.
 PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
 
+# Stage 5 refused to DELIVER a build the verifier APPROVED: the driver's PR_REFUSED_VERDICTS
+# without `source-drifted:` (a content verdict, above: the port is stale, a retry re-ports).
+# Measured 29/11 on CoursIA#29186: a revision round approved at 05:15Z died on
+# `pr-push-failed` (the launch's git credentials had expired), was classed a run failure,
+# and the scheduler posted [RELEASED]. The guard then held the notebook 3 days for every
+# lane, and the approved build became a salvage that needed the coordinator. The approval
+# is a judgement already paid for: only the delivery is retried, by the driver's
+# stage-5-only resume (`--verify-from` on the run's own record: no gate, no verify, no model
+# turn), and the claim is never released while that build waits on disk.
+DELIVERY_REFUSED_VERDICTS = ("pr-branch-failed", "pr-git-failed", "pr-push-failed",
+                             "pr-repo-unresolved", "pr-create-failed", "pr-rebase-failed")
+
 # The automatic [RELEASED] named the verdict alone (`verify-reject`): why the grain ended
 # without a PR stayed in a run record that no other lane can read. 28/11, CoursIA#28944:
 # the coordinator requires a release without a PR to cite the verifier's rejecting line,
@@ -999,6 +1011,8 @@ class Scheduler:
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
                 g.pop("plan_recoveries", None)
+                g.pop("deliver_from", None)
+                g.pop("delivery_recoveries", None)
                 self._event("requeued", key=key)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
@@ -1042,6 +1056,8 @@ class Scheduler:
         g.pop("resume_from", None)
         g.pop("verify_recoveries", None)
         g.pop("plan_recoveries", None)
+        g.pop("deliver_from", None)
+        g.pop("delivery_recoveries", None)
         # nor from a park: a parked grain is `deferred` or `pending`, never `failed`, so it
         # returned above and the park is untouched -- what ends a park is the other lane's PR
         # closing, seen by _occupation_probe. These pops only clear a park left on a grain
@@ -1269,14 +1285,15 @@ class Scheduler:
             return None
         return p if p.is_file() else None
 
-    def driver_command(self, item: dict, resume_from: str | None = None) -> list[str]:
+    def driver_command(self, item: dict, resume_from: str | None = None,
+                       deliver_from: str | None = None) -> list[str]:
         a = self.args
         # A queue item may name the trace to resume itself (22/11 salvage: a content
         # failure of ANOTHER state dir, resumed on its already-built draft instead of
         # being rebuilt or released). It then writes next to that trace — the driver
         # renames the old record there — and reads worktree + twin from it.
         explicit = item.get("revise_from") or item.get("verify_from")
-        resumed = explicit or resume_from
+        resumed = explicit or resume_from or deliver_from
         # --verify-from / --revise-from read the creation mode from the trace and the
         # driver refuses --from-spec / --source-nb / --meta-from next to them.
         from_spec = bool(item.get("from_spec", False)) and not resumed
@@ -1332,7 +1349,13 @@ class Scheduler:
             cmd.append("--fresh-worktree")
         if item.get("allow_foreign_origin", False):
             cmd.append("--allow-foreign-origin")
-        if item.get("revise_from"):
+        if deliver_from:
+            # 29/11 (DELIVERY_REFUSED_VERDICTS): the approved build is delivered from the
+            # record its own run wrote, whatever the item resumed from -- a --revise-from
+            # on that record would refuse it (its prior is not a reject). The record sits
+            # in the --out-dir computed above, where launch_record() read it.
+            cmd += ["--verify-from", str(deliver_from)]
+        elif item.get("revise_from"):
             cmd += ["--revise-from", str(item["revise_from"])]
         elif item.get("verify_from") or resume_from:
             cmd += ["--verify-from", str(item.get("verify_from") or resume_from)]
@@ -1548,6 +1571,24 @@ class Scheduler:
                 ramp["deferred"] += 1
                 self._event("plan-recovery", key=key, rc=rc, verdict=verdict,
                             recovery=g["plan_recoveries"], retry_in_s=wait)
+            elif (verdict.startswith(DELIVERY_REFUSED_VERDICTS)
+                  and g.get("delivery_recoveries", 0) < getattr(self.args,
+                                                                "delivery_recoveries", 0)
+                  and (trace := self.approved_undelivered_trace(
+                      entry.get("item"), verdict)) is not None):
+                # Deferred, not failed: the claim stays, and the relaunch delivers the
+                # approved build as it is on disk (stage-5-only, on this run's record). A
+                # refusal that outlives the recoveries fails the grain; the claim still
+                # stays (_release_claim).
+                g["status"] = "deferred"
+                g["delivery_recoveries"] = g.get("delivery_recoveries", 0) + 1
+                g["deliver_from"] = str(trace)
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("delivery-recovery", key=key, rc=rc, verdict=verdict,
+                            trace=str(trace), recovery=g["delivery_recoveries"],
+                            retry_in_s=wait)
             else:
                 g["status"] = "failed"
                 g["ramp_failed_ts"] = now
@@ -1585,13 +1626,39 @@ class Scheduler:
             return None
         return trace if isinstance(rec, dict) and rec.get("built_notebook") else None
 
+    def approved_undelivered_trace(self, item: dict | None, verdict: str) -> Path | None:
+        """THIS launch's record when stage 5 refused to deliver a build the verifier
+        approved: what the stage-5-only resume (--verify-from) delivers.
+
+        None for any other verdict, a missing or unreadable record, a record another round
+        left (its verdict differs from the reaped one), or a record without the approval
+        (the driver's own stage-5-only test: `last_content_verdict` verify-approved AND
+        the verifier's verdict approve). Never raises."""
+        v = (verdict or "").strip()
+        if not item or not v.startswith(DELIVERY_REFUSED_VERDICTS):
+            return None
+        try:
+            path = self.launch_record(item)
+            if path is None:
+                return None
+            rec = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return None
+        if not isinstance(rec, dict) or str(rec.get("verdict") or "").strip() != v:
+            return None
+        verify = rec.get("verify")
+        approved = (rec.get("last_content_verdict") == "verify-approved"
+                    and isinstance(verify, dict) and verify.get("verdict") == "approve")
+        return path if approved else None
+
     def _release_claim(self, key: str, item: dict | None, verdict: str) -> None:
         """Release our [CLAIMED] on a failed grain's issue, when it is the last marker there.
 
         Never released: a foreign holder (late-claim refusals), our own [DELIVERED] or
         [RELEASED], an issue without markers, an issue another active grain of ours still
         builds (lot issues carry several notebooks), a launch the driver refused before
-        any call (SEAT_REFUSAL_VERDICTS), or an unreadable thread.
+        any call (SEAT_REFUSAL_VERDICTS), an APPROVED build that stage 5 could not deliver
+        (DELIVERY_REFUSED_VERDICTS, 29/11), or an unreadable thread.
 
         Kept on a first content failure that left a resumable trace (26/11): the claim
         guard reads ANY [RELEASED] as a full close of the lane on the whole ISSUE and
@@ -1614,6 +1681,17 @@ class Scheduler:
             # SEAT_REFUSAL_VERDICTS). A kept claim goes stale after the guard's 48 h.
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="seat-refusal", verdict=verdict)
+        approved = self.approved_undelivered_trace(item, verdict)
+        if approved is not None:
+            # the build is approved and on disk: a [RELEASED] would freeze the notebook
+            # 3 days, the lane's own delivery included. The grain names the record its
+            # next batch delivers from (--verify-from).
+            grain = (self.state.get("grains") or {}).get(key)
+            if grain is not None:
+                grain["deliverable_trace"] = str(approved)
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="approved-build-undelivered", verdict=verdict,
+                               trace=str(approved))
         trace = self.resumable_trace(key, item, verdict)
         if trace is not None:
             # the callee tolerates a key with no grain record (`.get(key, {})`); this write
@@ -1942,7 +2020,8 @@ class Scheduler:
                             held_extra["next_launch_in_s"] = round(wait, 1)
                             break
                     cmd = self.driver_command(
-                        item, resume_from=self.state["grains"][key].get("resume_from"))
+                        item, resume_from=self.state["grains"][key].get("resume_from"),
+                        deliver_from=self.state["grains"][key].get("deliver_from"))
                     self.state["last_launch_ts"] = self.clock()
                     if self.args.dry_run:
                         self._event("dry-launch", key=key, cmd=cmd)
@@ -2110,6 +2189,11 @@ def parse_args(argv=None):
                     help="times a grain whose creation plan stayed unaddressable (verdict "
                          "stage1-unaddressable-creation-plan) is relaunched afresh instead "
                          "of failed and released (0 = fail it, the old behavior)")
+    ap.add_argument("--delivery-recoveries", type=int, default=2,
+                    help="times a grain whose APPROVED build stage 5 could not deliver "
+                         "(pr-push-failed, pr-create-failed, ...) is relaunched stage-5-only "
+                         "with --verify-from on its own record (0 = fail it at once; the "
+                         "claim is kept either way)")
     ap.add_argument("--max-launch", type=int, default=0,
                     help="cap launches in THIS scheduler run (0 = unlimited)")
     ap.add_argument("--launch-gap-s", type=float, default=0.0,

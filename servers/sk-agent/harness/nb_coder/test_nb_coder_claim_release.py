@@ -677,3 +677,189 @@ def test_the_plan_verdict_stays_a_content_failure():
     assert S.failure_class(PLAN) == "content"
     assert S.parse_args(["--queue", "q", "--state-dir", "s", "--repo", "r",
                          "--max-active", "1"]).plan_recoveries == 1
+
+# --- 29/11: an APPROVED build that stage 5 could not deliver keeps its claim and is delivered --
+# CoursIA#29186: a revision round was built, re-executed and approved in 12 min, then its push
+# died on "Invalid username or token" (the launch's git credentials had expired). The grain
+# reaped as a run failure and posted [RELEASED], which the guard holds 3 days for every lane.
+# The approval is kept: the relaunch is the driver's stage-5-only resume (--verify-from on the
+# run's own record), the claim is never released while the build waits on disk.
+
+DELIV = {"issue": 29186, "notebook": "Dir/N2-CSharp.ipynb", "source_nb": "Dir/N2-Python.ipynb",
+         "meta_from": "Dir/M-CSharp.ipynb", "claim": True}
+DELIV_KEY = "#29186:Dir/N2-CSharp.ipynb"
+PUSH = "pr-push-failed"
+APPROVED = {"verdict": PUSH, "last_content_verdict": "verify-approved",
+            "built_notebook": "nb_29186_built.ipynb",
+            "verify": {"agent": "critic-terra", "verdict": "approve", "findings": []}}
+DELIVERED = dict(APPROVED, verdict="pr-created")
+
+
+class _Delivery:
+    """One (record, verdict, rc) per launch, in order; the last one repeats. The record is
+    left in the launch's --out-dir, where launch_record() reads it back (None: none)."""
+
+    def __init__(self, steps):
+        self.steps, self.calls = list(steps), []
+
+    def __call__(self, cmd):
+        self.calls.append(cmd)
+        rec, verdict, rc = self.steps[min(len(self.calls), len(self.steps)) - 1]
+        if rec is not None:
+            out = Path(cmd[cmd.index("--out-dir") + 1])
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f"issue-{cmd[cmd.index('--issue') + 1]}.json").write_text(
+                rec if isinstance(rec, str) else json.dumps(rec), encoding="utf-8")
+        return S.FakeProc(verdict, rc, 0)
+
+
+def _deliv_sched(tmp_path, spawn, item=DELIV, extra=()):
+    clock = {"t": 1000.0}
+    sched = _sched(tmp_path, [item], spawn, FakeClaims(), max_active=1, extra=extra)
+    sched.clock = lambda: clock["t"]
+    return sched, clock
+
+
+def _cycle(sched, clock, key=DELIV_KEY):
+    g = sched.state["grains"][key]
+    if g.get("not_before"):
+        clock["t"] = g["not_before"] + 1
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    return g
+
+
+def _flag(cmd, flag):
+    return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+
+def test_an_approved_build_whose_push_failed_is_delivered_and_keeps_the_claim(tmp_path):
+    spawn = _Delivery([(APPROVED, PUSH, 1), (DELIVERED, "pr-created", 0)])
+    sched, clock = _deliv_sched(tmp_path, spawn)
+    g = _cycle(sched, clock)
+    trace = sched.run_trace(DELIV)
+    assert trace is not None
+    assert g["status"] == "deferred" and g["delivery_recoveries"] == 1
+    assert g["deliver_from"] == str(trace)
+    assert g["not_before"] == pytest.approx(1010.0 + sched.args.backoff_s)
+    ev, = _events(sched, "delivery-recovery")
+    assert ev["verdict"] == PUSH and ev["recovery"] == 1 and ev["trace"] == str(trace)
+    assert not _events(sched, "failed") and not _events(sched, "claim-released")
+    assert sched.claims.reads == [] and sched.claims.releases == []
+    _cycle(sched, clock)
+    assert g["status"] == "done" and len(spawn.calls) == 2
+    first, cmd = spawn.calls
+    assert "--source-nb" in first and "--verify-from" not in first
+    # stage-5-only: the run's own record, no fresh build, no revision
+    assert _flag(cmd, "--verify-from") == str(trace)
+    assert _flag(cmd, "--out-dir") == _flag(first, "--out-dir") == str(trace.parent)
+    for flag in ("--source-nb", "--meta-from", "--revise-from", "--from-spec"):
+        assert flag not in cmd, flag
+    assert sched.claims.releases == []
+
+
+def test_an_explicit_revision_is_delivered_from_the_record_it_wrote(tmp_path):
+    """The #29186 shape: the item named --revise-from on a copy of an older trace. The
+    record this launch wrote sits next to that copy; --revise-from on it would be refused
+    (its prior is not a reject), so the relaunch is --verify-from on it, alone."""
+    copy = tmp_path / "o103" / "resume" / "x" / "issue-29186.o103-src.json"
+    copy.parent.mkdir(parents=True)
+    copy.write_text(json.dumps({"verdict": "verify-reject"}), encoding="utf-8")
+    item = {"issue": 29186, "notebook": DELIV["notebook"], "claim": True,
+            "revise_from": str(copy)}             # a resume names no twin of its own
+    spawn = _Delivery([(APPROVED, PUSH, 1), (DELIVERED, "pr-created", 0)])
+    sched, clock = _deliv_sched(tmp_path, spawn, item=item)
+    g = _cycle(sched, clock)
+    record = copy.parent / "issue-29186.json"
+    assert g["status"] == "deferred" and g["deliver_from"] == str(record)
+    _cycle(sched, clock)
+    first, cmd = spawn.calls
+    assert _flag(first, "--revise-from") == str(copy)
+    assert _flag(cmd, "--verify-from") == str(record) and "--revise-from" not in cmd
+    assert _flag(cmd, "--out-dir") == str(copy.parent)
+    assert g["status"] == "done" and sched.claims.releases == []
+
+
+def test_a_delivery_that_outlives_its_recoveries_fails_and_keeps_the_claim(tmp_path):
+    spawn = _Delivery([(APPROVED, PUSH, 1)])
+    sched, clock = _deliv_sched(tmp_path, spawn)
+    for _ in range(3):
+        g = _cycle(sched, clock)
+    assert len(spawn.calls) == 3                         # the default: 2 recoveries
+    assert len(_events(sched, "delivery-recovery")) == 2
+    assert g["status"] == "failed" and g["delivery_recoveries"] == 2
+    assert sched.claims.reads == [] and sched.claims.releases == []
+    skip, = _events(sched, "claim-release-skipped")
+    assert skip["reason"] == "approved-build-undelivered" and skip["verdict"] == PUSH
+    assert g["deliverable_trace"] == skip["trace"] == str(sched.run_trace(DELIV))
+
+
+def test_delivery_recoveries_zero_fails_at_once_and_still_keeps_the_claim(tmp_path):
+    rec = dict(APPROVED, verdict="pr-create-failed: 502")
+    spawn = _Delivery([(rec, "pr-create-failed: 502", 1)])
+    sched, clock = _deliv_sched(tmp_path, spawn, extra=["--delivery-recoveries", "0"])
+    g = _cycle(sched, clock)
+    assert g["status"] == "failed" and "delivery_recoveries" not in g
+    assert len(spawn.calls) == 1 and not _events(sched, "delivery-recovery")
+    assert sched.claims.releases == []
+    skip, = _events(sched, "claim-release-skipped")
+    assert skip["reason"] == "approved-build-undelivered"
+
+
+@pytest.mark.parametrize("rec", [
+    dict(APPROVED, last_content_verdict="gates-ok"),            # never approved
+    dict(APPROVED, verify={"verdict": "reject"}),               # the verifier did not approve
+    {k: v for k, v in APPROVED.items() if k != "verify"},       # no verifier verdict at all
+    dict(APPROVED, verdict="verify-reject"),                    # a record another round left
+    "{not json",
+    None,                                                       # the run left no record
+], ids=["not-approved", "rejected", "no-verify", "stale-record", "unreadable", "no-record"])
+def test_a_delivery_refusal_without_an_approval_behind_it_releases_as_before(tmp_path, rec):
+    sched, clock = _deliv_sched(tmp_path, _Delivery([(rec, PUSH, 1)]))
+    g = _cycle(sched, clock)
+    assert g["status"] == "failed" and "deliver_from" not in g
+    assert not _events(sched, "delivery-recovery")
+    assert len(sched.claims.releases) == 1 and "deliverable_trace" not in g
+
+
+@pytest.mark.parametrize("verdict", ["source-drifted: code", "call-failed: timeout",
+                                     "verify-reject"])
+def test_other_verdicts_are_not_delivery_recoveries(tmp_path, verdict):
+    """source-drifted is a CONTENT verdict (the port is stale: a retry re-ports it), and the
+    approved record does not turn any other failure into a delivery."""
+    sched, clock = _deliv_sched(tmp_path, _Delivery([(dict(APPROVED, verdict=verdict),
+                                                      verdict, 1)]))
+    g = _cycle(sched, clock)
+    assert "deliver_from" not in g and not _events(sched, "delivery-recovery")
+    assert sched.approved_undelivered_trace(DELIV, verdict) is None
+    assert not any(e["reason"] == "approved-build-undelivered"
+                   for e in _events(sched, "claim-release-skipped"))
+
+
+def test_a_raised_retry_and_a_readd_drop_the_delivery_resume(tmp_path):
+    sched, clock = _deliv_sched(tmp_path, _Delivery([(APPROVED, PUSH, 1)]))
+    g = _cycle(sched, clock)
+    assert g["status"] == "deferred" and g["deliver_from"]
+    _requeue_plan(sched, tmp_path, [{"issue": 9, "notebook": "Dir/Other.ipynb"}])
+    assert g["status"] == "withdrawn"
+    _requeue_plan(sched, tmp_path, [DELIV])
+    assert g["status"] == "pending"
+    assert "deliver_from" not in g and "delivery_recoveries" not in g
+    g["deliver_from"], g["delivery_recoveries"], g["status"] = "t.json", 2, "failed"
+    _requeue_plan(sched, tmp_path, [DELIV | {"retry": 1}])
+    assert g["status"] == "pending"
+    assert "deliver_from" not in g and "delivery_recoveries" not in g
+
+
+def test_the_delivery_verdicts_are_the_drivers_minus_the_source_drift():
+    """One list in the driver (PR_REFUSED_VERDICTS, its stage-5-only test); read from its
+    source, not imported, so that this file keeps running without the driver's deps."""
+    import ast
+    tree = ast.parse((HERE / "nb_coder_driver.py").read_text(encoding="utf-8"))
+    driver, = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+               and any(getattr(t, "id", None) == "PR_REFUSED_VERDICTS" for t in n.targets)]
+    assert S.DELIVERY_REFUSED_VERDICTS == tuple(v for v in driver if v != "source-drifted:")
+    assert S.failure_class(PUSH) == "run"                # the class itself is unchanged
+    assert S.parse_args(["--queue", "q", "--state-dir", "s", "--repo", "r",
+                         "--max-active", "1"]).delivery_recoveries == 2

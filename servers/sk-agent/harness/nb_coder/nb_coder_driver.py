@@ -211,6 +211,11 @@ def refresh_gh_token(repo_dir: Path) -> str | None:
     return tok
 
 
+def gh_app_configured() -> bool:
+    """A GitHub App mints this run's tokens: each one lives 1 hour."""
+    return bool(os.environ.get("NBCODER_GH_APP_ID") and os.environ.get("NBCODER_GH_KEY"))
+
+
 _CONTENT_VERDICTS = ("verify-reject", "verify-approved", "verify-same-served-model",
                      "gates-ok", "built-executed-ok", "built-executed-counts-broken")
 
@@ -6970,17 +6975,59 @@ _GIT_IDENTITY = ("-c", "user.name=nb-coder",
                  "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
-def _git(wt: Path, *git_args: str, timeout: int = 300) -> tuple[int, str]:
+def _git(wt: Path, *git_args: str, timeout: int = 300,
+         env: dict | None = None) -> tuple[int, str]:
     p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout)
+                       encoding="utf-8", errors="replace", timeout=timeout, env=env)
     return p.returncode, (p.stdout or p.stderr).strip()
+
+
+# Measured 29/11 on CoursIA#29186: a revision round was built, re-executed and APPROVED in
+# 12 min, then its push died on "Invalid username or token" and the scheduler released the
+# claim. The launcher had minted an App token (1-hour life) hours before, while it waited
+# for its turn, and baked it into an `http.extraheader` passed through GIT_CONFIG_*. The
+# driver re-mints GH_TOKEN at run start, which kept every gh leg alive, but git never reads
+# GH_TOKEN: it sent the header. Stage 5 now re-mints and hands git the fresh token.
+_AUTH_HEADER_RE = re.compile(r"\s*authorization\s*:\s*basic\s", re.IGNORECASE)
+
+
+def git_auth_env(token: str | None) -> dict | None:
+    """The environment for a git call that reaches origin: every AUTHORIZATION extraheader
+    the launch passed through GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n now carries `token`.
+
+    Rewritten in place: same count, same order, nothing added, so git and the LFS pre-push
+    hook read the shape they read before, with a live token. None (the inherited
+    environment, unchanged) without a GitHub App (git has its own credentials, as before),
+    without a token, when the launch baked no such header (a credential helper already
+    mints per call), or when GIT_CONFIG_COUNT is not a count. Never logged: the token only
+    lives in the child's environment, like GH_TOKEN."""
+    if not token or not gh_app_configured():
+        return None
+    raw = (os.environ.get("GIT_CONFIG_COUNT") or "0").strip()
+    if not raw.isdigit():
+        return None
+    header = "AUTHORIZATION: basic " + base64.b64encode(
+        f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    env, rewritten = {**os.environ}, 0
+    for i in range(int(raw)):
+        key = (env.get(f"GIT_CONFIG_KEY_{i}") or "").strip().lower()
+        if (key.startswith("http.") and key.endswith(".extraheader")
+                and _AUTH_HEADER_RE.match(env.get(f"GIT_CONFIG_VALUE_{i}") or "")):
+            env[f"GIT_CONFIG_VALUE_{i}"] = header
+            rewritten += 1
+    return env if rewritten else None
+
+
+def _env_kw(env: dict | None) -> dict:
+    """`env=` for _git only when there is one: a None keeps the inherited environment."""
+    return {"env": env} if env is not None else {}
 
 
 PUSH_TIMEOUT_S = 900
 
 
 def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
-                 lease: str | None = None) -> tuple[int, str]:
+                 lease: str | None = None, env: dict | None = None) -> tuple[int, str]:
     """`git push -u origin <branch>` that never crashes the grain (22/11, CoursIA#28018).
 
     CoursIA's pre-push hook is `git lfs pre-push`: a manual push of #28018 took 85 s, the
@@ -6993,15 +7040,20 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
     (a resume from `pr-create-failed`, #1885 review). The push then carries
     `--force-with-lease=refs/heads/<branch>:<sha>`: origin is replaced only while it still
     sits on that commit, and refuses anything else. Never set on a first run, or on a
-    resume that has no such record -- a same-named branch is then refused, as before."""
+    resume that has no such record -- a same-named branch is then refused, as before.
+
+    `env` (29/11, ``git_auth_env``) is the environment of the two calls that reach origin:
+    the push, and the ls-remote that judges a timed-out one. None inherits the driver's."""
     extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
     try:
-        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout)
+        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
+                    **_env_kw(env))
     except subprocess.TimeoutExpired:
         pass
     try:
         _, head = _git(wt, "rev-parse", "HEAD", timeout=60)
-        lrc, lout = _git(wt, "ls-remote", "origin", f"refs/heads/{branch}", timeout=120)
+        lrc, lout = _git(wt, "ls-remote", "origin", f"refs/heads/{branch}", timeout=120,
+                         **_env_kw(env))
     except subprocess.TimeoutExpired:
         return 1, f"push timed out after {timeout} s; remote not readable either"
     if lrc == 0 and lout.split()[:1] == [head]:
@@ -7212,7 +7264,8 @@ def stage5_base_rev(wt_path: Path, rec: dict) -> str:
 
 
 def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
-                        base_rev: str = "HEAD", old_blob: str | None = None) -> dict:
+                        base_rev: str = "HEAD", old_blob: str | None = None,
+                        env: dict | None = None) -> dict:
     """Did the port's source twin move on origin/main since the port was built?
 
     22/11, CoursIA main red for every open PR: #27805 ported Sudoku-07-Norvig while
@@ -7229,8 +7282,10 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     grafts first when the source only gained markdown cells (23/11), then re-bases.
     ``base_rev`` is the revision the port was built on (``stage5_base_rev``);
     ``old_blob`` the source as a previous delivery attempt measured it (a build
-    already grafted is aligned with THAT source)."""
-    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main")
+    already grafted is aligned with THAT source). ``env`` is the fetch's environment
+    (``git_auth_env``): a header the launch baked with a dead token fails the fetch, and
+    the comparison would silently fall back to a stale origin/main."""
+    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main", **_env_kw(env))
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
                                                   old_blob=old_blob)
@@ -7424,10 +7479,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     row + inbound nav link + C# pair registration), twin-parity reseal LAST, REST
     PR create, delivery comment on the issue."""
     t0 = time.time()
+    # 29/11 (CoursIA#29186, see git_auth_env): the token handed to this stage was minted at
+    # run start, and git authenticates with what the launch baked. An App token lives 1 h:
+    # it is re-minted here, before the first gesture that reaches GitHub, for the gh legs
+    # and for git. A failed mint keeps the token the stage was given.
+    gh_token_state = "no-app"
+    if gh_app_configured():
+        fresh = refresh_gh_token(Path(getattr(args, "repo", None) or "."))
+        gh_token_state = "re-minted" if fresh else "mint-failed"
+        token = fresh or token
+    git_env = git_auth_env(token)
     nb_rel = args.notebook.replace("\\", "/")
     branch = args.pr_branch or default_pr_branch(args.issue, args.notebook)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
-    entry: dict = {"branch": branch}
+    entry: dict = {"branch": branch, "gh_token": gh_token_state,
+                   "git_auth": "launch-header-refreshed" if git_env else "inherited"}
     executed_as, kernel_note = published_execution_kernel(args, rec)
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
@@ -7458,7 +7524,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         base_rev = stage5_base_rev(wt_path, rec)
         old_blob = ((rec.get("stages") or {}).get("pr_resume") or {}).get("main_blob")
         drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
-                                    old_blob=old_blob)
+                                    old_blob=old_blob, **_env_kw(git_env))
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
         if drift.get("drift") in ("structure", "code", "deleted"):
@@ -7634,7 +7700,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # recorded at its push: origin is replaced only while it still sits there. A first run,
     # and every other resume, pushes without one and is refused as before.
     lease = ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
-    rc, out = _push_branch(wt_path, branch, lease=lease)
+    rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
         rec["verdict"], rec["pr"] = "pr-push-failed", entry
