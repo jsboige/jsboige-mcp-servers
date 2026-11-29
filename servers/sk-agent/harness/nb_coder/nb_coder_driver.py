@@ -2412,7 +2412,34 @@ PORT_CONTENT_RULES = (
     "seul motif après 3-4 tours de révision). Ce port est LIVRABLE et approuvé dans ce "
     "dépôt : le jumeau mergé ICT-15h en est la preuve de bout en bout (RNG xorshift64* "
     "seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est "
-    "celle du PROTOCOLE, pas celle des tirages.\n")
+    "celle du PROTOCOLE, pas celle des tirages.\n"
+    # 28/11, CoursIA C# lot #29141-#29144: 4 rejects of 4 whose twin draws figures lost
+    # EVERY figure in EVERY round, and the verifier said so each time. The issue asked for
+    # « le pattern de formateur des conventions » but no prompt ever spelled it out, and the
+    # one port that wrote Register without SetPreferredMimeTypesFor (#29143) displayed a
+    # text/html treeview of the record. On CoursIA main, 38 of 38 C# notebooks that pair
+    # Register with SetPreferredMimeTypesFor display image/svg+xml.
+    "- FIGURES : une cellule du jumeau dont la sortie de référence porte « [affichage non "
+    "textuel image/…] » est une FIGURE. La cellule portée l'AFFICHE réellement, en SVG "
+    "(sortie `image/svg+xml`) : la décrire, en imprimer la taille ou s'en excuser ne la "
+    "remplace pas. En C# (.NET Interactive), l'idiome du dépôt — ses 38 carnets C# qui "
+    "l'emploient affichent tous leurs figures — se pose UNE fois, dans la première "
+    "cellule de code :\n"
+    "  `using Microsoft.DotNet.Interactive.Formatting;`\n"
+    "  `record PlotSvg(string Content);`\n"
+    "  `Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), \"image/svg+xml\");`\n"
+    "  `Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\");`\n"
+    "  puis chaque cellule de figure se termine par `display(new PlotSvg(svg.ToString()));`, "
+    "où `svg` est le document `<svg …>…</svg>` qu'elle construit. Sans "
+    "`SetPreferredMimeTypesFor`, l'objet s'affiche en `text/html` (l'arbre de "
+    "l'enregistrement, SVG échappé en texte) et la figure est perdue. En Rust (evcxr) : "
+    "`println!(\"EVCXR_BEGIN_CONTENT image/svg+xml\\n{}\\nEVCXR_END_CONTENT\", svg);`.\n"
+    "  Mesuré 28/11, lot C# #29141 à #29144 : 4 carnets rejetés sur 4, chaque figure du "
+    "jumeau perdue à chaque tour, par un SVG construit mais jamais affiché, une méthode "
+    "d'affichage vide, `new PlotSvg(...);` posé en instruction (le point-virgule n'affiche "
+    "rien : `display(...)`), un formateur sans `SetPreferredMimeTypesFor`, ou la seule "
+    "longueur du SVG imprimée avec l'excuse « formateur non disponible ». Le formateur est "
+    "disponible dans tout noyau C# du dépôt.\n")
 
 
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
@@ -5574,9 +5601,21 @@ def provider_rate_refusal(env: dict) -> str:
 # wiring failure — that endpoint answered. The bare words 'connection error' are NOT a
 # marker: a dead kernel or MCP server reports itself that way, and that one IS the harness's
 # to repair.
+#
+# 29/11 (po-2028:claudish, CoursIA#29108): the same cut, seen from a relaying proxy. The
+# seat's claudish sidecar lost its hub three times between 01:19:07Z and 01:27:46Z and
+# served locally (AUTONOMOUS), where no credential for the hub's model exists. The proxy's
+# router then answers 400 `[Route] No credentialed providers in chain for "gpt-6.1-terra"
+# (tried: openai-codex, openai, openrouter)` (claudish providers/routing-rules.ts). The
+# run's verifier call met it at 01:21:01Z, after a 2329 s build with its gates green, and
+# so did the scheduler's --verify-from recovery at 01:24:42Z: the verifier judged nothing,
+# yet the grain ended failed and [RELEASED]. The phrase is the router's own and names no
+# provider answer; a seat that NEVER holds the credential is refused before any call
+# (`refused-credential-unresolved`), and a route that stays dead is bounded by the
+# launches like every other deferral.
 _ENDPOINT_UNREACHABLE_MARKERS = ("apiconnectionerror", "error code: 502", "error code: 503",
                                  "error code: 504", "bad gateway", "service unavailable",
-                                 "gateway timeout")
+                                 "gateway timeout", "no credentialed providers in chain")
 # The httpx class names are generic: `tarfile.ReadError` is not a cut transport. They count
 # only when the transport MODULE names them (`httpcore2.ReadError`, `httpx2.WriteError`),
 # which is how Python reprs them in a chained cause (review ai-01, 26/11 — the measured
@@ -5966,9 +6005,11 @@ def foreign_script_hits(built_cells: list, src_cells: list) -> list[dict]:
 
 # CoursIA #26921 (user ask 16/11, scoping jsboige/vllm#464): a figure cell emitting its SVG
 # as stdout / text-html instead of a display_data image/svg+xml renders inconsistently and
-# hides from every mime-keyed digest. The series idiom (record Svg + Formatter.Register)
-# produces display_data; <svg in a code cell's TEXT output with no svg display_data in the
-# SAME cell is the defect. Markdown cells are never scanned.
+# hides from every mime-keyed digest. The series idiom (record Svg + Formatter.Register +
+# Formatter.SetPreferredMimeTypesFor) produces display_data — without the last call the
+# record renders as a text/html treeview, its SVG escaped (CoursIA#29143, 28/11), which
+# this gate cannot see (`&lt;svg`): figure-lost does. <svg in a code cell's TEXT output
+# with no svg display_data in the SAME cell is the defect. Markdown cells are never scanned.
 SVG_RE = re.compile(r"(?i)<svg")
 
 
@@ -6500,6 +6541,36 @@ def rust_absolute_time_hits(built_cells: list, src_cells: list) -> list[dict]:
             for t in toks(_text(c.get("source"))) if t.lower() not in stock]
 
 
+# 28/11, CoursIA C# lot #29141-#29144: every reject whose twin draws figures had lost ALL
+# of them, in EVERY round — an SVG built and never displayed, an empty Show stub, `new
+# PlotSvg(...);` as a statement, a formatter without SetPreferredMimeTypesFor. svg-display
+# only sees an SVG travelling as text; the ABSENCE of a figure went to the verifier, a
+# 10-minute critic turn per round, to be found. Creation mode keeps the twin's cell indices
+# (the plan is imposed), so the comparison is index-aligned and needs no model.
+SPEC_ASKS_SVG_RE = re.compile(r"(?i)\bsvg\b")
+
+
+def _figure_mime(cell: dict) -> str:
+    """The first image mime a CODE cell displays ('' = no figure)."""
+    if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+        return ""
+    return next((m for m, _ in nontext_payloads(cell) if m.startswith("image/")), "")
+
+
+def figure_lost_hits(built_cells: list, src_cells: list) -> list[tuple[int, str]]:
+    """(cell index, twin image mime) for every twin code cell that displays a figure while
+    the built CODE cell at the same index displays none. A plan shift (index beyond the
+    build, or a markdown cell there) is another gate's business, never charged here."""
+    out: list[tuple[int, str]] = []
+    for i, c in enumerate(src_cells):
+        mime = _figure_mime(c)
+        if (mime and i < len(built_cells) and isinstance(built_cells[i], dict)
+                and built_cells[i].get("cell_type") == "code"
+                and not _figure_mime(built_cells[i])):
+            out.append((i, mime))
+    return out
+
+
 # A twin that SAYS a comparison was not made. Measured 26/11 (CoursIA batch o41): 3 of 4
 # creation grains ended verify-reject on this one major, restated at every round — the
 # producer left its cited-data collection EMPTY and guarded the parity comparison behind
@@ -6664,6 +6735,21 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                      spec_ref=spec_ref)
         if conf is not None:
             gates.append(conf)
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
+        # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
+        # rust-conformance, whose text-equality contract a figure gate must not second-guess.
+        # Charged only where the issue asks for SVG (or no issue body is known): on CoursIA
+        # main, 19 of 41 type-aligned C# ports whose twin draws figures display none — they
+        # predate the « figure SVG » clause the 28/11 lot carries cell by cell.
+        fl_hits = figure_lost_hits(built_cells, src_cells)
+        gates.append({"gate": "figure-lost", "ok": not fl_hits,
+                      "detail": {"measured": True, "cells": [i for i, _ in fl_hits][:10],
+                                 "findings": [{"cell": i,
+                                               "text": f"cellule {i} : le jumeau y affiche "
+                                                       f"une figure ({mime}), ce carnet "
+                                                       f"n'en affiche aucune"}
+                                              for i, mime in fl_hits][:REPO_GUARD_FINDINGS_MAX]}})
     return gates
 
 
@@ -6988,11 +7074,17 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
     if stale:
         entry["previous_trace"] = stale
     trace = out_dir / f"verify-{args.issue}.json"
+    deferral = ""
     if trace.is_file():
         t = json.loads(trace.read_text(encoding="utf-8"))
         entry |= {"verdict": t.get("verdict"), "model_used": t.get("model_used"),
                   "findings": (t.get("answer") or {}).get("findings"),
                   "conversation_id": t.get("conversation_id"), **served_fields(t)}
+        # The verifier's call never answered for a reason that says RETRY (29/11,
+        # CoursIA#29108): read with the build stages' own helper, from the full call error
+        # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
+        # every reader of that verdict is unchanged; the scheduler reads `deferral`.
+        deferral = defer_refusal({"error": str(t.get("call_error") or "")})
     entry["identity"] = served_identity(rec.get("calls") or [], entry)
     rec["verify"] = entry
     rec["stage4_s"] = entry["elapsed_s"]
@@ -7010,6 +7102,8 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         note_content_verdict(rec, "verify-reject")
     else:
         rec["verdict"] = "verify-error"
+        if deferral:
+            entry["deferral"] = deferral
 
 
 # Inline commit identity (ms#1813, upstreamed here after two re-copies dropped it
@@ -8317,6 +8411,20 @@ _GATE_FIX_TEXT = {
                           "méthode en une phrase (ce qui est chronométré, combien de "
                           "répétitions, quelle statistique) : retire la colonne ou le chiffre "
                           "de durée et garde le rapport ; ne touche pas aux sorties ni au code",
+    # 28/11, CoursIA C# lot #29141-#29144 (see figure_lost_hits): the idiom 38 of 38 C#
+    # notebooks on CoursIA main display with; Register alone renders a text/html treeview.
+    "figure-lost": "le jumeau affiche une figure dans cette cellule et ton carnet n'en "
+                   "affiche aucune : construis le SVG de la même figure et AFFICHE-le. "
+                   "Formateur posé une fois, dans la première cellule de code : "
+                   "`record PlotSvg(string Content);`, "
+                   "`Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), "
+                   "\"image/svg+xml\");` ET "
+                   "`Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\");` "
+                   "(sans cette dernière ligne l'objet sort en text/html et la figure est "
+                   "perdue) ; puis la cellule se termine par "
+                   "`display(new PlotSvg(svg.ToString()));`. Jamais une méthode d'affichage "
+                   "vide, jamais la seule longueur du SVG, jamais `new PlotSvg(...);` posé en "
+                   "instruction, jamais d'excuse « formateur non disponible »",
 }
 
 
