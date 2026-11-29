@@ -172,11 +172,13 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // Another validator's wording for the same refusal (pydantic, the Python
     // servers): "N validation errors for <arguments>".
     { id: 'pydantic_validation_error', class: 'contract_violation', pattern: /\b\d+ validation errors? for \w+/ },
-    // The tool looked the reference up in its own in-memory cache and did not
-    // find it there: a worker worktree's session of another machine reads the
-    // same way as an invented id, and the wording says where the lookup
-    // happened, not that the reference is wrong (the tools that say it read
-    // the cache only, with no disk fallback).
+    // The tool did not find the reference where it looks. The wording names
+    // the tool's own storage, not a parameter: four of its tools read the
+    // in-memory cache and nothing else, and conversation_browser's path asks
+    // the tier-3 hydration and the fleet store only since 29/09 — every such
+    // error of the window first measured (28/08 → 10/09) predates that.
+    // Its INVALID_ARGUMENT label is the author's bet that the cache is
+    // complete, and the classifier cannot see it.
     { id: 'reference_not_in_cache', class: 'tool_failure', pattern: /\bnot found in cache\b/i },
     // A reference the CALLER names: a task, a conversation, an issue. A
     // collection, a model, a session file or a file that the tool itself

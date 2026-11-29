@@ -464,10 +464,18 @@ describe('#4985 — tool error classes', () => {
         for (const [text, rule] of failures) {
             expect(classifyToolErrorText(text), text).toEqual({ class: 'tool_failure', rule });
         }
-        // The same envelope carrying an argument refused by the schema is the caller's.
+        // A bare refusal of the arguments is the caller's.
         expect(classifyToolErrorText('Invalid params')).toEqual({ class: 'contract_violation', rule: 'invalid_arguments' });
         // A Windows drive path refused as "not a local path" is the tool's own
-        // resolution failing; the server's permitted-directories guard is the host's.
+        // resolution failing; a relative path refused by the same sentence is
+        // still the caller's.
+        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path or file:// URL, got: C:\\Users\\MYIA\\.workspace-mcp\\attachments\\app3_2026-10-16.md')).toEqual({
+            class: 'tool_failure', rule: 'local_path_refused',
+        });
+        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path or file:// URL, got: ./notes.md')).toEqual({
+            class: 'contract_violation', rule: 'invalid_arguments',
+        });
+        // The server's permitted-directories guard is the host's.
         expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path or file:// URL, got: C:\\Users\\MYIA\\.workspace-mcp\\attachments\\app3_2026-10-16.md')).toEqual({
             class: 'tool_failure', rule: 'local_path_refused',
         });
