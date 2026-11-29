@@ -1,0 +1,113 @@
+/**
+ * #5002 — l'action `census` : les lignes archivées qui portent un tag, de
+ * n'importe quel âge.
+ *
+ * L'organe des escalades (roo-extensions #5002) est sans état : il lit
+ * l'intercom vivant et les archives de condensation des 48 dernières heures.
+ * Une déclaration `[DEGRADED]` dont la dernière copie vit dans une archive
+ * plus vieille sortait de la lecture — plus comptée, plus sonnée, sans un
+ * mot. Le journal PG est l'enregistrement permanent derrière cette fenêtre
+ * glissante : le census en rend les lignes marquées, en une requête.
+ *
+ * Le store NE DECIDE DE RIEN : il rend des lignes, le lecteur en tire les
+ * déclarations et résout les fermetures. Ici on vérifie le contrat de la
+ * surface : ce qui est servi, ce qui ne l'est pas, et ce qui n'est JAMAIS
+ * servi — une liste partielle se lirait « aucune autre déclaration ».
+ */
+
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+
+vi.mock('../heartbeat-activity.js', () => ({
+  recordRooSyncActivityAsync: vi.fn(),
+  recordSchedulerRunAsync: vi.fn(),
+}));
+
+const { mockFetchCensus } = vi.hoisted(() => ({
+  mockFetchCensus: vi.fn().mockResolvedValue({ messages: [], gap: null }),
+}));
+vi.mock('../../../services/unified-store/roosync-dashboard-store.js', async (importOriginal) => {
+  const actual = await importOriginal<
+    typeof import('../../../services/unified-store/roosync-dashboard-store.js')
+  >();
+  return {
+    ...actual,
+    fetchTaggedDashboardMessages: mockFetchCensus,
+  };
+});
+
+import { roosyncDashboard } from '../dashboard.js';
+import type { IntercomMessage } from '../dashboard-schemas.js';
+
+const message: IntercomMessage = {
+  id: 'po2027-degraded-organ-ring-20261125T0808Z',
+  timestamp: '2026-11-25T08:08:50.465Z',
+  author: { machineId: 'myia-po-2027', workspace: 'roo-extensions' },
+  content: '[DEGRADED] mcp muet',
+  tags: ['DEGRADED', 'WARN'],
+};
+
+describe('roosync_dashboard(action="census") (#5002)', () => {
+  beforeEach(() => {
+    mockFetchCensus.mockReset().mockResolvedValue({ messages: [], gap: null });
+  });
+
+  it('census servi → les lignes, la fenêtre complète, un compte', async () => {
+    mockFetchCensus.mockResolvedValue({ messages: [message], gap: null });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    expect(res.success).toBe(true);
+    expect(res.pgCensusWindow).toBe('complete');
+    expect(res.messages).toHaveLength(1);
+    expect(res.messages![0].id).toBe(message.id);
+    expect(res.messageCount).toBe(1);
+    // sans `type`, le census couvre TOUS les dashboards (pas de clé)
+    expect(mockFetchCensus).toHaveBeenCalledWith(['degraded'], null, null);
+  });
+
+  it('`type` restreint le census à cette clé', async () => {
+    await roosyncDashboard({ action: 'census', tags: ['degraded'], type: 'workspace', workspace: 'demo' });
+    expect(mockFetchCensus).toHaveBeenCalledWith(['degraded'], null, 'workspace-demo');
+  });
+
+  it('les tags sont transmis tels quels (le store les plie en minuscules)', async () => {
+    await roosyncDashboard({ action: 'census', tags: ['DEGRADED', 'Repaired'] });
+    expect(mockFetchCensus).toHaveBeenCalledWith(['DEGRADED', 'Repaired'], null, null);
+  });
+
+  it('`since` est transmis au store', async () => {
+    await roosyncDashboard({ action: 'census', tags: ['degraded'], since: '2026-11-01T00:00:00.000Z' });
+    expect(mockFetchCensus).toHaveBeenCalledWith(['degraded'], '2026-11-01T00:00:00.000Z', null);
+  });
+
+  it('un `since` illisible est refusé SANS interroger le store', async () => {
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'], since: 'hier' });
+    expect(res.success).toBe(false);
+    expect(res.message).toContain('ISO-8601');
+    expect(mockFetchCensus).not.toHaveBeenCalled();
+  });
+
+  it('PG muet → success:false ET la raison, jamais une liste partielle', async () => {
+    mockFetchCensus.mockResolvedValue({ messages: null, gap: 'timeout' });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    expect(res.success).toBe(false);
+    expect(res.pgCensusWindow).toBe('timeout');
+    expect(res.messages).toBeUndefined();
+    expect(res.message).toContain('timeout');
+  });
+
+  it('sans capacité PG (no-url) → success:false, la raison nommée', async () => {
+    mockFetchCensus.mockResolvedValue({ messages: null, gap: 'no-url' });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    expect(res.success).toBe(false);
+    expect(res.pgCensusWindow).toBe('no-url');
+  });
+
+  it('sans tags, l\'action est refusée par le schéma', async () => {
+    await expect(roosyncDashboard({ action: 'census' } as any)).rejects.toThrow(/Invalid arguments/);
+    expect(mockFetchCensus).not.toHaveBeenCalled();
+  });
+
+  it('sans `type`, l\'action est acceptée (le journal entier)', async () => {
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    expect(res.success).toBe(true);
+  });
+});

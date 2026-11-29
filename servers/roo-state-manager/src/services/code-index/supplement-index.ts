@@ -447,6 +447,14 @@ export interface QdrantLike {
 	delete?: (collection: string, body: Record<string, unknown>) => Promise<any>;
 	getCollection?: (collection: string) => Promise<any>;
 	createCollection?: (collection: string, body: Record<string, unknown>) => Promise<any>;
+	/**
+	 * #4938 — `createPayloadIndex(collection, { field_name, field_schema, wait })`.
+	 * Used by the ws writer alone, on the two payload fields its cache-content
+	 * count filters on: with no index on `filePath` the non-exact `count` answers
+	 * the same estimate for every path. An index that already exists is not an
+	 * error. The SDK answers a bare `{ operation_id, status }` (envelope unwrapped).
+	 */
+	createPayloadIndex?: (collection: string, body: Record<string, unknown>) => Promise<any>;
 	collectionExists?: (collection: string) => Promise<any>;
 }
 

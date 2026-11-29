@@ -244,6 +244,16 @@ export interface IUnifiedStoreReader {
    * preserves. Empty array = that second matches no row.
    */
   getArchivedRooSyncDashboardBatch(key: string, batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]>;
+  /**
+   * #5002 — the ARCHIVED journal rows carrying at least one of `tags` (case
+   * folded), oldest first; `sinceIso` bounds `created_at` from below and `key`
+   * restricts to one dashboard (either may be null = unbounded). The journal
+   * is the store's permanent record, where an archive window is a sliding
+   * read: this is how a reader finds a declaration of ANY age. Empty array =
+   * no archived row carries those tags; an unreachable store THROWS (the
+   * caller reads that as "census not served", never as "no declaration").
+   */
+  getRooSyncDashboardMessagesByTags(tags: string[], sinceIso: string | null, key: string | null): Promise<RooSyncDashboardMessageRow[]>;
 
   // ─── RooSync attachment reads (#3151 §7.5.2) ─────────────────────
 
@@ -332,6 +342,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getArchivedRooSyncDashboardMessageIds(_key: string, _messageId?: string): Promise<string[] | null> { return null; }
   async getArchivedRooSyncDashboardBatches(_key: string): Promise<ArchivedDashboardBatch[]> { return []; }
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }
+  async getRooSyncDashboardMessagesByTags(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
   async scanRooSyncAttachments(_messageId?: string): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
