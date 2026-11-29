@@ -241,6 +241,46 @@ describe('#4596 — mirror writer verdict (read at call time)', () => {
     expect(mirrorWriterMachineId()).toBe('myia-po-2024');
   });
 
+  test('a BLANK hostname is an ABSENT one: the chain falls through, it never answers ""', () => {
+    // #4596 grain — `COMPUTERNAME` is set by Windows, but nothing guarantees
+    // it is SET: a container, a WSL host or a sanitised environment carries
+    // it empty, or full of spaces. Read as an identity, an empty string is
+    // the worst answer: every blank host would compute the same `…:` row
+    // and contend on a lock that names no machine.
+    process.env.ROOSYNC_MACHINE_ID = '';
+
+    // Empty: the chain falls through to HOSTNAME.
+    process.env.COMPUTERNAME = '';
+    process.env.HOSTNAME = 'ignored-host';
+    expect(reconcileLockMachineId()).toBe('ignored-host');
+    expect(mainPassLockKey()).toBe('dashboard-reconcile-main-pass:ignored-host');
+
+    // Whitespace-only: the same — a blank variable is an absent one.
+    process.env.COMPUTERNAME = '   ';
+    expect(reconcileLockMachineId()).toBe('ignored-host');
+    expect(mainPassLockKey()).toBe('dashboard-reconcile-main-pass:ignored-host');
+
+    // Neither names anything: the answer is `unknown`, never "".
+    process.env.HOSTNAME = '  ';
+    expect(reconcileLockMachineId()).toBe('unknown');
+    expect(mainPassLockKey()).toBe('dashboard-reconcile-main-pass:unknown');
+
+    // Unset on both sides: same answer.
+    delete process.env.COMPUTERNAME;
+    delete process.env.HOSTNAME;
+    expect(reconcileLockMachineId()).toBe('unknown');
+
+    // The normal case is untouched: the hostname spelling, as it is.
+    process.env.COMPUTERNAME = 'MYIA-PO-2024';
+    expect(reconcileLockMachineId()).toBe('MYIA-PO-2024');
+    expect(mainPassLockKey()).toBe('dashboard-reconcile-main-pass:MYIA-PO-2024');
+
+    // The ELECTION follows the same chain: a blank declaration falls back to
+    // the hostname, which is now a name and not an empty string.
+    process.env.ROOSYNC_MACHINE_ID = '';
+    expect(mirrorWriterMachineId()).toBe('MYIA-PO-2024');
+  });
+
   test('the default argument IS this seat — dashboardMirrorWriter and the identity share one source', () => {
     delete process.env.ROOSYNC_MACHINE_ID;
     process.env.COMPUTERNAME = 'MYIA-PO-2024';

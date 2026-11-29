@@ -110,9 +110,22 @@ export function dashboardMirrorWriter(): string {
  * completed-pass stamp (#4850). That is why this chain reads the hostname
  * ONLY — the operator variable must never move a key (see the election
  * identity below for the variable that does move a verdict).
+ *
+ * WHY a BLANK variable is an absent one. `COMPUTERNAME` is set by Windows, but
+ * nothing guarantees it is SET: a container, a WSL host or a sanitised
+ * environment can carry it empty or full of spaces. Read as an identity, an
+ * empty string is the WORST possible answer — every such host would compute
+ * the same `…:<machine>` row (the empty suffix) and contend with every other
+ * blank host on a lock row that names no machine at all. A blank variable is
+ * therefore an ABSENT one: the chain falls through to `HOSTNAME`, and to
+ * `unknown` when neither names anything.
  */
 export function reconcileLockMachineId(): string {
-  return process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'unknown';
+  const computer = (process.env.COMPUTERNAME ?? '').trim();
+  if (computer !== '') return computer;
+  const host = (process.env.HOSTNAME ?? '').trim();
+  if (host !== '') return host;
+  return 'unknown';
 }
 
 /**
