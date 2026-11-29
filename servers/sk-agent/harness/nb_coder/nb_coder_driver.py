@@ -5570,9 +5570,21 @@ def provider_rate_refusal(env: dict) -> str:
 # wiring failure — that endpoint answered. The bare words 'connection error' are NOT a
 # marker: a dead kernel or MCP server reports itself that way, and that one IS the harness's
 # to repair.
+#
+# 29/11 (po-2028:claudish, CoursIA#29108): the same cut, seen from a relaying proxy. The
+# seat's claudish sidecar lost its hub three times between 01:19:07Z and 01:27:46Z and
+# served locally (AUTONOMOUS), where no credential for the hub's model exists. The proxy's
+# router then answers 400 `[Route] No credentialed providers in chain for "gpt-6.1-terra"
+# (tried: openai-codex, openai, openrouter)` (claudish providers/routing-rules.ts). The
+# run's verifier call met it at 01:21:01Z, after a 2329 s build with its gates green, and
+# so did the scheduler's --verify-from recovery at 01:24:42Z: the verifier judged nothing,
+# yet the grain ended failed and [RELEASED]. The phrase is the router's own and names no
+# provider answer; a seat that NEVER holds the credential is refused before any call
+# (`refused-credential-unresolved`), and a route that stays dead is bounded by the
+# launches like every other deferral.
 _ENDPOINT_UNREACHABLE_MARKERS = ("apiconnectionerror", "error code: 502", "error code: 503",
                                  "error code: 504", "bad gateway", "service unavailable",
-                                 "gateway timeout")
+                                 "gateway timeout", "no credentialed providers in chain")
 # The httpx class names are generic: `tarfile.ReadError` is not a cut transport. They count
 # only when the transport MODULE names them (`httpcore2.ReadError`, `httpx2.WriteError`),
 # which is how Python reprs them in a chained cause (review ai-01, 26/11 — the measured
@@ -6937,11 +6949,17 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
     if stale:
         entry["previous_trace"] = stale
     trace = out_dir / f"verify-{args.issue}.json"
+    deferral = ""
     if trace.is_file():
         t = json.loads(trace.read_text(encoding="utf-8"))
         entry |= {"verdict": t.get("verdict"), "model_used": t.get("model_used"),
                   "findings": (t.get("answer") or {}).get("findings"),
                   "conversation_id": t.get("conversation_id"), **served_fields(t)}
+        # The verifier's call never answered for a reason that says RETRY (29/11,
+        # CoursIA#29108): read with the build stages' own helper, from the full call error
+        # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
+        # every reader of that verdict is unchanged; the scheduler reads `deferral`.
+        deferral = defer_refusal({"error": str(t.get("call_error") or "")})
     entry["identity"] = served_identity(rec.get("calls") or [], entry)
     rec["verify"] = entry
     rec["stage4_s"] = entry["elapsed_s"]
@@ -6959,6 +6977,8 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         note_content_verdict(rec, "verify-reject")
     else:
         rec["verdict"] = "verify-error"
+        if deferral:
+            entry["deferral"] = deferral
 
 
 # Inline commit identity (ms#1813, upstreamed here after two re-copies dropped it
