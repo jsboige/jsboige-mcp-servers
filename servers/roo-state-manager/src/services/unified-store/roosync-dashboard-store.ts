@@ -600,9 +600,15 @@ export interface TaggedDashboardCensus {
  * optionally bounded by `sinceIso` / restricted to `key`.
  *
  * Rides the dedicated archive reader like the batch reads: one query, the same
- * connect and statement bounds, the same race, the same gap vocabulary. Measured
- * 29/11 (136 307 rows, 308 MB): 193–373 ms for the 700 tagged rows — one call
- * where the archive pass pays ~1 100 reads and still sees 48 h only.
+ * connect and statement bounds, the same race, the same gap vocabulary.
+ *
+ * The rows are matched by tag OR by the leading [TAG] token of the body, so the
+ * query scans the body text. Measured 29/11 (127 061 archived rows, tags
+ * degraded+repaired, 1 313 rows served): without `key` 3.6 s on a cold cache,
+ * 0.61 s warm — the cold figure is past ARCHIVE_STATEMENT_TIMEOUT_MS and
+ * ARCHIVE_BATCH_TIMEOUT_MS, so the all-dashboards form can answer
+ * `gap: 'timeout'` (never a partial list). With `key`, ≤ 149 ms warm for the
+ * largest dashboard: callers that need a verdict read one key per call.
  */
 export async function fetchTaggedDashboardMessages(
   tags: string[],

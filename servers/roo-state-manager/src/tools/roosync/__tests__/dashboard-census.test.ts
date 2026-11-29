@@ -56,6 +56,8 @@ describe('roosync_dashboard(action="census") (#5002)', () => {
     const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
     expect(res.success).toBe(true);
     expect(res.pgCensusWindow).toBe('complete');
+    // l'organe ne compte le census que sur cette annonce (#5002)
+    expect(res.leadingTokens).toBe(true);
     expect(res.messages).toHaveLength(1);
     expect(res.messages![0].id).toBe(message.id);
     expect(res.messageCount).toBe(1);
