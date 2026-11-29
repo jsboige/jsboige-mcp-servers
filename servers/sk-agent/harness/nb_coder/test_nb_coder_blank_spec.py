@@ -382,3 +382,43 @@ def test_cli_refuses_each_bad_entry_alone_and_writes_the_rest(tmp_path, capsys):
         assert why in printed, why
     written = json.loads((out / "specs.json").read_text(encoding="utf-8"))
     assert [w["file"] for w in written] == ["search-07"]
+    assert written[0]["grain_tag"] is None  # no tool to replay: absent, never a zero
+
+
+def _fake_tool(path: Path, stdout_py: str) -> Path:
+    path.write_text("import json\nprint(json.dumps(" + stdout_py + "))\n", encoding="utf-8")
+    return path
+
+
+def test_the_grain_tag_replay_keeps_the_verdict_not_the_exit_code(tmp_path):
+    # scripts/grain_tag.py always exits 0 and publishes its verdict as JSON (read 29/11): the rc
+    # alone is a structural zero, so an unread verdict made the replay theater.
+    tool = _fake_tool(tmp_path / "grain_tag.py",
+                      '{"present": False, "tier_valid": False, "genre_valid": False,'
+                      ' "short_header_complete": True}')
+    body = tmp_path / "body.md"
+    body.write_text("x", encoding="utf-8")
+    assert bs.grain_tag_verdict(tool, body) == {"rc": 0, "present": False, "tier_valid": False,
+                                                "genre_valid": False, "short_header_complete": True}
+
+
+def test_a_grain_tag_tool_that_prints_no_json_is_recorded_by_its_rc(tmp_path):
+    tool = tmp_path / "grain_tag.py"
+    tool.write_text("import sys\nprint('not json')\nsys.exit(3)\n", encoding="utf-8")
+    body = tmp_path / "body.md"
+    body.write_text("x", encoding="utf-8")
+    assert bs.grain_tag_verdict(tool, body) == {"rc": 3, "verdict": "unparsed"}
+
+
+def test_a_grain_tag_tool_that_prints_json_but_not_an_object_is_unparsed(tmp_path):
+    # a JSON list parses fine and is not a verdict: the rc is then the only honest record
+    tool = _fake_tool(tmp_path / "grain_tag.py", "[1, 2]")
+    body = tmp_path / "body.md"
+    body.write_text("x", encoding="utf-8")
+    assert bs.grain_tag_verdict(tool, body) == {"rc": 0, "verdict": "unparsed"}
+
+
+def test_no_grain_tag_tool_is_an_absent_verdict_not_a_zero(tmp_path):
+    body = tmp_path / "body.md"
+    body.write_text("x", encoding="utf-8")
+    assert bs.grain_tag_verdict(tmp_path / "absent.py", body) is None

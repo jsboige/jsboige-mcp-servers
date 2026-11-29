@@ -523,6 +523,27 @@ def load_specs(path: Path) -> list[dict]:
     return [{**defaults, **s} if isinstance(s, dict) else s for s in data.get("specs", [])]
 
 
+def grain_tag_verdict(tag: Path, body: Path) -> dict | None:
+    """Replay the repo's grain_tag.py on a draft body and keep its VERDICT, not its exit code:
+    the tool returns 0 whatever the body holds and publishes `present`/`tier_valid`/
+    `genre_valid`/`short_header_complete` as JSON on stdout (read in CoursIA scripts/grain_tag.py,
+    29/11) — a recorded rc is therefore a structural zero. A tool that prints anything else is
+    recorded by its rc alone, never silently dropped. None: no tool to replay."""
+    if not tag.is_file():
+        return None
+    r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(tag), "--body-file", str(body)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        v = json.loads(r.stdout or "")
+    except ValueError:
+        return {"rc": r.returncode, "verdict": "unparsed"}
+    if not isinstance(v, dict):
+        return {"rc": r.returncode, "verdict": "unparsed"}
+    return {"rc": r.returncode, "present": v.get("present"),
+            "tier_valid": v.get("tier_valid"), "genre_valid": v.get("genre_valid"),
+            "short_header_complete": v.get("short_header_complete")}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", required=True, help="checkout of the notebook repository (read-only use)")
@@ -556,15 +577,11 @@ def main(argv: list[str] | None = None) -> int:
             continue
         p = args.out / f"{spec['file']}.md"
         p.write_text(body, encoding="utf-8", newline="\n")
-        tag_rc = None
-        if tag.is_file():
-            r = subprocess.run([sys.executable, "-X", "utf8", "-I", str(tag), "--body-file", str(p)],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace")
-            tag_rc = r.returncode
+        gv = grain_tag_verdict(tag, p)
         written.append({"file": spec["file"], "title": spec["title"], "source": spec["source"],
-                        "target": spec["target"], "source_blob": m.sha, "ref": ref_sha, "grain_tag_rc": tag_rc})
+                        "target": spec["target"], "source_blob": m.sha, "ref": ref_sha, "grain_tag": gv})
         print(f"{spec['file']:<20} code={sum(1 for _ in code_cells(m.nb)):2d} bytes={len(body):5d} "
-              f"blob={m.sha[:12]} grain_tag rc={tag_rc}")
+              f"blob={m.sha[:12]} grain_tag={gv}")
     (args.out / "specs.json").write_text(json.dumps(written, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"ref {args.ref}={ref_sha} | written {len(written)} | refused {len(refused)}")
     return 2 if refused else 0
