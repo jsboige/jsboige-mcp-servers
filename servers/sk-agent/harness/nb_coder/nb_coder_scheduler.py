@@ -319,6 +319,15 @@ FAILURE_COUNTERS = {"content": "content_failed", "admission": "admission_failed"
 # turn; the scheduler now asks for it once, from the grain's own trace.
 VERIFY_RECOVERY_PREFIX = "verify-error"
 
+# A creation plan the coder could not address, even after the driver's one repair re-ask,
+# is the model mis-numbering cells in a plan: two calls, nothing built, nothing judged
+# about the notebook. Measured 29/11 on CoursIA#29145: the plan repeated idx 2, the repair
+# re-ask dropped idx 10 instead (two calls, about 48 k prompt tokens), and the grain failed
+# on its first launch. The scheduler then posted [RELEASED], which the claim guard holds 3
+# days for every lane, the lane's own retry included. A fresh launch plans again from
+# scratch; the scheduler offers one, and a second unaddressable plan fails as before.
+PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
+
 # The automatic [RELEASED] named the verdict alone (`verify-reject`): why the grain ended
 # without a PR stayed in a run record that no other lane can read. 28/11, CoursIA#28944:
 # the coordinator requires a release without a PR to cite the verifier's rejecting line,
@@ -938,6 +947,7 @@ class Scheduler:
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
+                g.pop("plan_recoveries", None)
                 self._event("requeued", key=key)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
@@ -980,6 +990,7 @@ class Scheduler:
         # changed: it builds afresh, never from the trace of the run it replaces.
         g.pop("resume_from", None)
         g.pop("verify_recoveries", None)
+        g.pop("plan_recoveries", None)
         # nor from a park: a parked grain is `deferred` or `pending`, never `failed`, so it
         # returned above and the park is untouched -- what ends a park is the other lane's PR
         # closing, seen by _occupation_probe. These pops only clear a park left on a grain
@@ -1474,6 +1485,18 @@ class Scheduler:
                 self._event("verify-recovery", key=key, rc=rc, verdict=verdict,
                             trace=str(trace), recovery=g["verify_recoveries"],
                             retry_in_s=wait)
+            elif (verdict.startswith(PLAN_RECOVERY_VERDICT)
+                  and g.get("plan_recoveries", 0) < getattr(self.args,
+                                                            "plan_recoveries", 0)):
+                # Deferred, not failed: no release of the claim, and no trace to resume
+                # (nothing was built). The relaunch is a fresh build that plans again.
+                g["status"] = "deferred"
+                g["plan_recoveries"] = g.get("plan_recoveries", 0) + 1
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("plan-recovery", key=key, rc=rc, verdict=verdict,
+                            recovery=g["plan_recoveries"], retry_in_s=wait)
             else:
                 g["status"] = "failed"
                 g["ramp_failed_ts"] = now
@@ -2032,6 +2055,10 @@ def parse_args(argv=None):
                     help="times a grain whose verifier crashed (verdict verify-error) is "
                          "relaunched with --verify-from on its own trace, reusing the "
                          "build already paid for (0 = fail it, the old behavior)")
+    ap.add_argument("--plan-recoveries", type=int, default=1,
+                    help="times a grain whose creation plan stayed unaddressable (verdict "
+                         "stage1-unaddressable-creation-plan) is relaunched afresh instead "
+                         "of failed and released (0 = fail it, the old behavior)")
     ap.add_argument("--max-launch", type=int, default=0,
                     help="cap launches in THIS scheduler run (0 = unlimited)")
     ap.add_argument("--launch-gap-s", type=float, default=0.0,
