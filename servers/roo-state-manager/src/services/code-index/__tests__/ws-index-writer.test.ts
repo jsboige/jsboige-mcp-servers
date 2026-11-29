@@ -875,6 +875,57 @@ describe('runWsIndexWriter (#4938) — the count needs its payload indexes', () 
 		expect(report.files_to_index).toBe(2);
 	});
 
+	test('A WRONG-TYPED INDEX IS NOT AN INDEX — `text` on filePath is neither trusted by a dry run nor left alone by a write pass', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
+		// both fields ARE indexed — filePath with the wrong type: a count filtering
+		// on it answers the estimate exactly like an unindexed field (review Hermes)
+		const fake = new FakeWsQdrant({ [COLLECTION]: { payloadSchema: { filePath: 'text', type: 'keyword' } } });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		expect(fake.createPayloadIndexCalls).toHaveLength(0); // nothing to verify yet
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+
+		// a dry run trusts only what the info read shows: not both `keyword` → no count
+		const dry = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const dryReport = await runWsIndexWriter(dry);
+		expect(dryReport.cache_check_indexed).toBe(false);
+		expect(fake.createPayloadIndexCalls).toHaveLength(0);
+		expect(fake.countCalls).toHaveLength(0);
+		expect(dryReport.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(true);
+
+		// a write pass asks for the wrong-typed field only — `type` is confirmed by
+		// the read and is not asked for again — then trusts the counts it guards
+		const write = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...write, dryRun: false });
+		expect(fake.createPayloadIndexCalls.map((c) => [c.body?.field_name, c.body?.field_schema, c.body?.wait]))
+			.toEqual([['filePath', 'keyword', true]]);
+		expect(report.cache_check_indexed).toBe(true);
+		expect(report.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(false);
+		expect(report.cache_hit_without_content).toBe(1);
+		expect(report.files_to_index).toBe(1);
+	});
+
+	test('"ALREADY EXISTS" ON ANOTHER TYPE CONFIRMS NOTHING — the pass stays untrusted and issues no count', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: { payloadSchema: { filePath: 'text', type: 'keyword' } } });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+		// a server that keeps its `text` index and answers "already exists" to the
+		// `keyword` request has said nothing about a keyword index
+		(fake as any).createPayloadIndex = async () => { throw new Error('index already exists'); };
+
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...second, dryRun: false });
+
+		expect(report.status).toBe('success');
+		expect(report.cache_check_indexed).toBe(false);
+		expect(report.warnings.some((w) => w.startsWith('cache_check_unindexed'))).toBe(true);
+		expect(fake.countCalls).toHaveLength(0);
+		expect(report.cache_hit_without_content).toBe(0);
+		expect(report.files_to_index).toBe(2);
+	});
+
 	test('A DRY RUN CREATES NOTHING — it trusts the counts only when the info read already shows both indexes', async () => {
 		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V1 });
 		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
@@ -961,12 +1012,32 @@ describe('runWsIndexWriter (#4938) — the count needs its payload indexes', () 
 		expect(await ensureCacheCheckPayloadIndexes({} as any, 'ws-x'))
 			.toEqual({ ensured: false, fields_failed: ['filePath', 'type'], fields_called: [] });
 
-		// the schema read: unknown is not "none", and BOTH fields are needed
+		// …and only while the read gives no evidence of another type: on a field the
+		// read shows as `text`, "already exists" describes the wrong index
+		expect(await ensureCacheCheckPayloadIndexes(alreadyThere as any, 'ws-x', { filePath: 'text', type: 'keyword' }))
+			.toEqual({ ensured: false, fields_failed: ['filePath'], fields_called: ['filePath'] });
+		// unknown read (null): "already exists" stays the success it always was
+		expect(await ensureCacheCheckPayloadIndexes(alreadyThere as any, 'ws-x', null))
+			.toEqual({ ensured: true, fields_failed: [], fields_called: ['filePath', 'type'] });
+
+		// a field the read already confirms as `keyword` is not asked for again
+		expect(await ensureCacheCheckPayloadIndexes(alreadyThere as any, 'ws-x', { type: 'keyword' }))
+			.toEqual({ ensured: true, fields_failed: [], fields_called: ['filePath'] });
+		const uncalled = { createPayloadIndex: vi.fn(async () => { throw new Error('must not be called'); }) };
+		expect(await ensureCacheCheckPayloadIndexes(uncalled as any, 'ws-x', { filePath: 'keyword', type: 'keyword' }))
+			.toEqual({ ensured: true, fields_failed: [], fields_called: [] });
+		expect(uncalled.createPayloadIndex).not.toHaveBeenCalled();
+
+		// the schema read: unknown is not "none", BOTH fields are needed, and each
+		// must be the `keyword` index the count needs — not another type
 		expect(hasCacheCheckPayloadIndexes(null)).toBe(false);
-		expect(hasCacheCheckPayloadIndexes([])).toBe(false);
-		expect(hasCacheCheckPayloadIndexes(['filePath'])).toBe(false);
-		expect(hasCacheCheckPayloadIndexes(['type', 'codeChunk'])).toBe(false);
-		expect(hasCacheCheckPayloadIndexes(['filePath', 'type'])).toBe(true);
+		expect(hasCacheCheckPayloadIndexes({})).toBe(false);
+		expect(hasCacheCheckPayloadIndexes({ filePath: 'keyword' })).toBe(false);
+		expect(hasCacheCheckPayloadIndexes({ type: 'keyword', codeChunk: 'text' })).toBe(false);
+		// the two payloads Hermes measured on head 85809506, trusted until this change
+		expect(hasCacheCheckPayloadIndexes({ filePath: 'text', type: 'keyword' })).toBe(false);
+		expect(hasCacheCheckPayloadIndexes({ filePath: 'integer', type: 'bool' })).toBe(false);
+		expect(hasCacheCheckPayloadIndexes({ filePath: 'keyword', type: 'keyword' })).toBe(true);
 	});
 });
 

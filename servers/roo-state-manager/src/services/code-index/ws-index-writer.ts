@@ -161,16 +161,26 @@ export interface CacheCheckIndexSetup {
 	fields_called: string[];
 }
 
-/** Whether a collection info already shows both indexes (`fields` = readPayloadIndexFields). */
-export function hasCacheCheckPayloadIndexes(fields: string[] | null): boolean {
-	return fields !== null && CACHE_CONTENT_CHECK_INDEXES.every((ix) => fields.includes(ix.field));
+/**
+ * Whether a collection info already shows both indexes **as `keyword`** — the
+ * schema an exact-match `count` needs. A field indexed as `text` (or
+ * `integer`, or `bool`) answers estimates like an unindexed field, so its
+ * presence alone is not the index this guard exists for (review Hermes,
+ * ms#2004). `indexes` = readPayloadIndexFields.
+ */
+export function hasCacheCheckPayloadIndexes(indexes: Record<string, string> | null): boolean {
+	return indexes !== null && CACHE_CONTENT_CHECK_INDEXES.every((ix) => indexes[ix.field] === ix.schema);
 }
 
 /**
- * Create the two indexes the cache-content count depends on. Idempotent by
- * construction: called only when the collection info does not already show
- * them, and a server that answers "already exists" is a success, not a
- * failure.
+ * Create the indexes the cache-content count depends on, for the fields the
+ * caller's read did NOT already confirm as `keyword` (`before` = that read;
+ * null = unknown, every field is asked). Idempotent by construction: a
+ * collection info that already shows both is never asked again, and a server
+ * that answers "already exists" for a field is a success — unless the read
+ * showed that field carrying ANOTHER type, in which case "already exists"
+ * describes the wrong index and leaves the field unconfirmed (review Hermes,
+ * ms#2004).
  *
  * `wait: true` is a deliberate difference from the task indexer's payload
  * indexes (VectorIndexer.ts uses `wait: false`): there an index only makes
@@ -184,19 +194,25 @@ export function hasCacheCheckPayloadIndexes(fields: string[] | null): boolean {
 export async function ensureCacheCheckPayloadIndexes(
 	client: QdrantLike,
 	collection: string,
+	before: Record<string, string> | null = null,
 ): Promise<CacheCheckIndexSetup> {
 	const setup: CacheCheckIndexSetup = { ensured: false, fields_failed: [], fields_called: [] };
 	for (const { field, schema } of CACHE_CONTENT_CHECK_INDEXES) {
+		// An index the read already confirms is not asked for again: creation is
+		// a write gesture on a shared collection.
+		if (before !== null && before[field] === schema) continue;
 		if (typeof client.createPayloadIndex !== 'function') {
 			setup.fields_failed.push(field);
 			continue;
 		}
 		setup.fields_called.push(field);
+		// "Already exists" can only be trusted when the read did not show another type.
+		const conflicting = before !== null && before[field] !== undefined && before[field] !== schema;
 		try {
 			await client.createPayloadIndex(collection, { field_name: field, field_schema: schema, wait: true });
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			if (!/already exists/i.test(message)) setup.fields_failed.push(field);
+			if (conflicting || !/already exists/i.test(message)) setup.fields_failed.push(field);
 		}
 	}
 	setup.ensured = setup.fields_failed.length === 0;
@@ -699,9 +715,10 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let collection: string;
 	let resolvedBy: 'explicit' | 'hash' | 'content-match';
 	let vectorConfig: { size: number; distance: string } | null = null;
-	// #4938 — payload fields indexed on the resolved collection, read from the
-	// same getCollection answer that yields the vector config (no extra request).
-	let payloadFields: string[] | null = null;
+	// #4938 — payload indexes (field → data_type) on the resolved collection,
+	// read from the same getCollection answer that yields the vector config (no
+	// extra request).
+	let payloadFields: Record<string, string> | null = null;
 	if (deps.collection) {
 		collection = deps.collection;
 		resolvedBy = 'explicit';
@@ -909,7 +926,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		if (hasCacheCheckPayloadIndexes(payloadFields)) {
 			cacheCheckTrusted = true;
 		} else if (!dryRun) {
-			const setup = await ensureCacheCheckPayloadIndexes(deps.client, collection);
+			const setup = await ensureCacheCheckPayloadIndexes(deps.client, collection, payloadFields);
 			cacheCheckTrusted = setup.ensured;
 		}
 		if (!cacheCheckTrusted) {

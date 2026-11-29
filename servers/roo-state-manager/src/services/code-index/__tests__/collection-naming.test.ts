@@ -120,14 +120,19 @@ describe('parseVectorsConfig', () => {
 });
 
 describe('readPayloadIndexFields (#4938)', () => {
-	it('reads the indexed fields from an already-fetched getCollection answer, in both shapes', () => {
-		// the engine's shape: one entry per indexed field
+	it('reads each indexed field WITH its data_type from an already-fetched getCollection answer, in both shapes', () => {
+		// the engine's shape: one entry per indexed field — the type decides what a
+		// count can answer, so it travels with the name (review Hermes, ms#2004)
 		expect(readPayloadIndexFields({ payload_schema: { filePath: { data_type: 'keyword', points: 12 }, type: { data_type: 'keyword', points: 40 } } }))
-			.toEqual(['filePath', 'type']);
+			.toEqual({ filePath: 'keyword', type: 'keyword' });
+		expect(readPayloadIndexFields({ payload_schema: { filePath: { data_type: 'text' }, type: { data_type: 'integer' } } }))
+			.toEqual({ filePath: 'text', type: 'integer' });
 		// a collection with NO index answers an empty schema — known, and empty
-		expect(readPayloadIndexFields({ payload_schema: {} })).toEqual([]);
+		expect(readPayloadIndexFields({ payload_schema: {} })).toEqual({});
 		// the raw HTTP envelope
-		expect(readPayloadIndexFields({ result: { payload_schema: { type: { data_type: 'keyword' } } } })).toEqual(['type']);
+		expect(readPayloadIndexFields({ result: { payload_schema: { type: { data_type: 'keyword' } } } })).toEqual({ type: 'keyword' });
+		// an entry whose data_type cannot be read is not a readable index
+		expect(readPayloadIndexFields({ payload_schema: { type: { points: 3 }, filePath: { data_type: 7 } } })).toEqual({});
 	});
 
 	it('answers null — unknown, not "none" — when the answer carries no schema at all', () => {
@@ -186,7 +191,7 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 			}),
 		};
 		const probe = await probeWorkspaceCollections(client as any, ws);
-		expect(probe.resolved_payload_fields).toEqual(['filePath', 'codeChunk']);
+		expect(probe.resolved_payload_fields).toEqual({ filePath: 'keyword', codeChunk: 'text' });
 		// absent variants and nothing-resolved answer null, never []
 		expect(probe.variants.filter(v => !v.exists).every(v => v.payload_fields === null)).toBe(true);
 		expect(client.getCollection).toHaveBeenCalledTimes(probe.variants.length);
@@ -247,7 +252,7 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 			expect(probe.content_match?.candidates_total).toBe(1);
 			expect(probe.content_match?.match?.accepted_via).toBe('overlap');
 			// #4938 — the content-matched collection's indexed fields ride the same read
-			expect(probe.resolved_payload_fields).toEqual(['filePath']);
+			expect(probe.resolved_payload_fields).toEqual({ filePath: 'keyword' });
 			expect(client.upsert).not.toHaveBeenCalled();
 			expect(client.createCollection).not.toHaveBeenCalled();
 			expect(client.delete).not.toHaveBeenCalled();

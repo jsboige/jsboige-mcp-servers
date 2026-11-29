@@ -738,10 +738,12 @@ export interface WorkspaceCollectionProbeVariant {
 	/** The vector config the future writer must mirror and never recreate (#4736 risk 2). */
 	vectors: { size: number; distance: string } | null;
 	/**
-	 * #4938 — payload fields this variant has an index on (`payload_schema` of
-	 * the same getCollection answer); null when the answer carried no schema.
+	 * #4938 — payload indexes this variant carries (`payload_schema` of the same
+	 * getCollection answer): field → `data_type`. The type travels with the name
+	 * — only `keyword` serves an exact-match `count`. null when the answer
+	 * carried no schema.
 	 */
-	payload_fields: string[] | null;
+	payload_fields: Record<string, string> | null;
 	/** Transport-level failure (absent collections carry no error, only exists:false). */
 	error?: string;
 }
@@ -782,27 +784,36 @@ export interface WorkspaceCollectionProbe {
 	/** Vector config of the resolved collection, when one resolves. */
 	resolved_vectors: { size: number; distance: string } | null;
 	/**
-	 * #4938 — payload fields indexed on the resolved collection, read from the
-	 * SAME getCollection answer as `resolved_vectors` (never an extra call).
-	 * null when nothing resolves or the answer carried no schema.
+	 * #4938 — payload indexes of the resolved collection, read from the SAME
+	 * getCollection answer as `resolved_vectors` (never an extra call): field →
+	 * `data_type`. null when nothing resolves or the answer carried no schema.
 	 */
-	resolved_payload_fields: string[] | null;
+	resolved_payload_fields: Record<string, string> | null;
 	/** Read-only by construction: the probe performs getCollection/scroll only. */
 	writes: 'none';
 }
 
 /**
- * #4938 — the payload fields a collection has an index on, read from an
+ * #4938 — the payload indexes a collection carries, read from an
  * ALREADY-FETCHED getCollection answer (`payload_schema`, in both shapes: the
- * SDK-unwrapped answer and the raw `{ result }` envelope). `null` when the
- * answer carries no schema at all — unknown is not "none". Never calls Qdrant
- * by itself: getCollection() triggers an exhaustive point count, the request
+ * SDK-unwrapped answer and the raw `{ result }` envelope): field → `data_type`
+ * as the engine spells it (`keyword`, `text`, `integer`, …). The name alone is
+ * not the index the count needs — a `text` index on `filePath` answers the
+ * same estimate as no index (review Hermes, ms#2004). `null` when the answer
+ * carries no schema at all — unknown is not "none". Never calls Qdrant by
+ * itself: getCollection() triggers an exhaustive point count, the request
  * class ms#1933 took out of the hot paths.
  */
-export function readPayloadIndexFields(info: any): string[] | null {
+export function readPayloadIndexFields(info: any): Record<string, string> | null {
 	const schema = info?.payload_schema ?? info?.result?.payload_schema;
 	if (schema === null || schema === undefined || typeof schema !== 'object') return null;
-	return Object.keys(schema);
+	const indexes: Record<string, string> = {};
+	for (const [field, entry] of Object.entries(schema)) {
+		// an entry whose data_type cannot be read is not a readable index
+		const dataType = (entry as { data_type?: unknown } | null)?.data_type;
+		if (typeof dataType === 'string') indexes[field] = dataType;
+	}
+	return indexes;
 }
 
 /** Distinguishes "this spelling has no collection" (404/not-found) from "Qdrant did not answer". */
@@ -900,7 +911,7 @@ export async function probeWorkspaceCollections(
 	let resolvedBy: 'hash' | 'content-match' | 'none' = hashCollection ? 'hash' : 'none';
 	let contentMatch: WorkspaceCollectionProbe['content_match'] = null;
 	let resolvedVectors: { size: number; distance: string } | null = null;
-	const payloadFieldsByCollection = new Map<string, string[] | null>();
+	const payloadFieldsByCollection = new Map<string, Record<string, string> | null>();
 
 	// The reader falls back when the ladder finds NOTHING or only an EMPTY collection.
 	if (!hashCollection || hashEmpty) {
