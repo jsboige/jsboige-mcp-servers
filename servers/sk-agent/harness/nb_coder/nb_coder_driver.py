@@ -2750,7 +2750,8 @@ def segment_keep_valid(got: list, seg: list) -> tuple[list, list]:
 #  - pseudo tool call: CoursIA#29150 (batch o117b, 29/11) answered a ```bash fence holding
 #    {"cmd":"which dotnet; dotnet --version; ..."}, and #28002 (batch w3n) answered
 #    <tool_call>{"tool_name":"jupyter_papermill-execute_on_kernel", ...}. The build tour
-#    has no tool, TOOLLESS_NOTE says so in the turn itself, and the model asked for one;
+#    keeps its tools (TOOLLESS_STAGE_RE) and asks for a ```json block of cells; the model
+#    wrote a call as TEXT instead. The re-ask itself is tool-less (`+recover` stage);
 #  - declared refusal: #27740 (batches o8, o16) answered {"cells":[],"notes":"Impossible
 #    de livrer fidèlement cette tranche : les tirages NumPy ..."}, a refusal the prompt's
 #    own PORT_CONTENT_RULES name a failure.
@@ -5371,8 +5372,11 @@ def agent_spec_for(agent: str, model: str | None, max_tokens: int, temperature: 
 # completion tokens, retry killed by the 1 530 s call budget. And the schemas alone weigh:
 # the same 1-line prompt costs 32 167 prompt tokens with the coder's tools, 707 without
 # (live probes on qwen3.6-35b-a3b-nbcoder; 1 505 with the MCPs stripped but GitHub kept).
-# Plan, build and spec tours keep their tools.
-TOOLLESS_STAGE_RE = re.compile(r"repair|-format$|^6-revise")
+# Plan, build and spec tours keep their tools. A build tranche's corrective re-ask
+# (`2-build+<si>[+h<k>]+recover`, see empty_build_reask_prompt) does not: it answers a
+# pseudo tool call or a refusal, its prompt says the turn has no tool, and the stage must
+# make that true (review ai-01 on ms#2017).
+TOOLLESS_STAGE_RE = re.compile(r"repair|\+recover$|-format$|^6-revise")
 
 
 def stage_uses_tools(stage: str) -> bool:
