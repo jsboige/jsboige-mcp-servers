@@ -28,12 +28,21 @@ export { createKnownValueMasker, redactKnownSecretValues };
  * Form-based secret redaction, shared by publication and embedding (#2783).
  * Patterns preserve the key name and replace its value; URI credentials run
  * before NAME=VALUE so that the scheme is not mistaken for a key.
+ *
+ * #1957 (GO (a) d'ai-01, 29/11) — cette liste est la MOITIÉ « masquage » de la
+ * parité avec la couche d'écriture (`SECRET_PATTERNS` de `cascade-payload.ts`) :
+ * `github_pat_` et `Basic` y figuraient côté refus mais pas côté masquage. Les
+ * deux formes sont donc ajoutées ICI (et dans `FORM_LAYER_MARKER`, sans quoi le
+ * pré-filtre court-circuiterait la couche forme). Bornes, classes et seuils
+ * sont désormais identiques dans les deux couches.
  */
 export const SECRET_PATTERNS: Array<[RegExp, string]> = [
     [/(?<![A-Za-z])sk-[A-Za-z0-9_-]{20,}/g, '<redacted-sk>'],
     [/gh[opsur]_[A-Za-z0-9]{36,}/g, '<redacted-gh>'],
+    [/github_pat_[A-Za-z0-9_]{20,}/g, '<redacted-gh-pat>'],
     [/xox[baprs]-[A-Za-z0-9-]{10,}/g, '<redacted-slack>'],
     [/Bearer\s+[A-Za-z0-9_\-.=]+/gi, 'Bearer <redacted>'],
+    [/Basic\s+[A-Za-z0-9+/=]{20,}/gi, 'Basic <redacted>'],
     [
         /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]*:[^\s/@]+@/gi,
         '$1<redacted>@',
@@ -61,7 +70,7 @@ export function redactSecrets(value: string): string {
  * la couche forme pour `scheme://user:pass@host` (mais pas pour une URL banale,
  * sans userinfo — zéro surcoût pour `https://github.com/…`).
  */
-export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|xox|Bearer|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i;
+export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i;
 
 /**
  * Masque un texte au franchissement d'une frontière de PUBLICATION (#3584).
