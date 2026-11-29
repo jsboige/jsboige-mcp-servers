@@ -34,7 +34,8 @@ import {
     extractToolResultText,
     getToolErrorRuleClass,
     getToolErrorRulesVersion,
-    redactCredentialShapes,
+    maskToolErrorText,
+    normalizeToolErrorText,
     TOOL_ERROR_CLASSES,
     type ToolErrorClass,
 } from './tool-error-classes.js';
@@ -116,12 +117,15 @@ export function normalizeToolName(rawName: string): string {
 // second, smaller inflation source: 5 duplicate error ids in web2's 12 largest files).
 //
 // #4985: each counted error also lands in exactly one rule of the text → class
-// table (errorRuleCounts), and a retry inherits the rule of the error it
-// follows (retryRuleCounts) — so the class partition of a tool's errors sums
-// to its error count by construction. Only unclassified texts are kept
-// (unclassifiedTexts, capped per file/day/tool), to list what no rule caught.
+// table (errorRuleCounts), and a retry carries the rule of the error it
+// follows AND that error's day (retryRuleDayCounts) — so the class partition
+// of a tool's errors sums to its error count by construction, and a retry
+// joins a class only when its error is in the window too (the scan is
+// window-agnostic: the cache is keyed per file, without one). Only
+// unclassified texts are kept (unclassifiedTexts, capped per file/day/tool),
+// to list what no rule caught.
 const NO_TS_DAY = '__untimed__';
-// 4: errorRuleCounts / retryRuleCounts / unclassifiedTexts in every day bucket.
+// 4: errorRuleCounts / retryRuleDayCounts / unclassifiedTexts in every day bucket.
 const TOOL_USAGE_CACHE_VERSION = 4;
 
 /** Distinct unclassified texts kept per file/day/tool; further ones fold into one overflow key. */
@@ -142,8 +146,8 @@ interface DayBucket {
     retryCounts: Record<string, number>;
     /** #4985: per-day errored calls, by tool, by classification rule. */
     errorRuleCounts: Record<string, Record<string, number>>;
-    /** #4985: per-day retries, by tool, by the rule of the error they follow. */
-    retryRuleCounts: Record<string, Record<string, number>>;
+    /** #4985: per-day retries, by tool, by rule and by the day of the error they follow. */
+    retryRuleDayCounts: Record<string, Record<string, Record<string, number>>>;
     /** #4985: per-day unclassified errors, by tool, by text. */
     unclassifiedTexts: Record<string, Record<string, number>>;
 }
@@ -168,7 +172,7 @@ interface ToolUsageCacheFile {
 function emptyDayBucket(): DayBucket {
     return {
         toolCounts: {}, rawVariants: {}, sourceCounts: {}, downstreamActionCounts: {}, errorCounts: {}, retryCounts: {},
-        errorRuleCounts: {}, retryRuleCounts: {}, unclassifiedTexts: {},
+        errorRuleCounts: {}, retryRuleDayCounts: {}, unclassifiedTexts: {},
     };
 }
 
@@ -198,20 +202,30 @@ function bumpNested(map: Record<string, Record<string, number>>, outer: string, 
     innerMap[inner] = (innerMap[inner] || 0) + 1;
 }
 
+/** #4985: one retry, under the rule and the day of the error it follows. */
+function bumpRetryRule(bucket: DayBucket, toolName: string, rule: string, errorDay: string): void {
+    const byRule = bucket.retryRuleDayCounts[toolName] || (bucket.retryRuleDayCounts[toolName] = {});
+    const byDay = byRule[rule] || (byRule[rule] = {});
+    byDay[errorDay] = (byDay[errorDay] || 0) + 1;
+}
+
 /**
  * #4985: classify one counted error into its bucket and return the rule, for
  * the retry that may follow it. An unclassified error keeps its text so the
  * partition can say what no rule caught.
  */
 function recordToolError(bucket: DayBucket, toolName: string, block: any): string {
-    const text = extractToolResultText(block);
+    const text = normalizeToolErrorText(extractToolResultText(block));
     const { class: cls, rule } = classifyToolErrorText(text);
     bumpNested(bucket.errorRuleCounts, toolName, rule);
     if (cls === 'unclassified') {
         const texts = bucket.unclassifiedTexts[toolName] || (bucket.unclassifiedTexts[toolName] = {});
         const key = text ? text.slice(0, ERROR_TEXT_MAX_CHARS) : '(no text)';
-        const slot = key in texts ? key : (Object.keys(texts).length < UNCLASSIFIED_TEXT_CAP ? key : UNCLASSIFIED_OVERFLOW_KEY);
-        texts[slot] = (texts[slot] || 0) + 1;
+        // hasOwn, not `in`: an error text is free content and "constructor" is
+        // a valid text — `in` would find Object.prototype and add a number to
+        // a function.
+        const slot = Object.hasOwn(texts, key) ? key : (Object.keys(texts).length < UNCLASSIFIED_TEXT_CAP ? key : UNCLASSIFIED_OVERFLOW_KEY);
+        texts[slot] = (Object.hasOwn(texts, slot) ? texts[slot] : 0) + 1;
     }
     return rule;
 }
@@ -241,7 +255,9 @@ function mergeFileAggregates(
         addCounters(t.errorCounts, bucket.errorCounts);
         addCounters(t.retryCounts, bucket.retryCounts);
         addNestedCounters(t.errorRuleCounts, bucket.errorRuleCounts);
-        addNestedCounters(t.retryRuleCounts, bucket.retryRuleCounts);
+        for (const [tool, byRule] of Object.entries(bucket.retryRuleDayCounts)) {
+            addNestedCounters(t.retryRuleDayCounts[tool] || (t.retryRuleDayCounts[tool] = {}), byRule);
+        }
         addNestedCounters(t.unclassifiedTexts, bucket.unclassifiedTexts);
         for (const [tool, rawMap] of Object.entries(bucket.rawVariants)) {
             const rt = t.rawVariants[tool] || (t.rawVariants[tool] = {});
@@ -275,9 +291,11 @@ function scanRooMessages(messages: any[]): FileAggregates {
     const localIdMap = new Map<string, string>();
     let lastToolName = '';
     const lastCallErrored: Record<string, boolean> = {};
-    // #4985: rule of the last error of each tool — the retry that follows it
-    // inherits that rule, so the retry rate is known per class.
+    // #4985: rule and day of the last error of each tool — the retry that
+    // follows it inherits both, so the retry rate is known per class and can
+    // be read against the window.
     const lastErrorRule: Record<string, string> = {};
+    const lastErrorDay: Record<string, string> = {};
     // #2307: one error per call — a tool_result line re-emitted for an already
     // counted tool_use_id must not inflate the error count again.
     const countedErrorIds = new Set<string>();
@@ -306,7 +324,7 @@ function scanRooMessages(messages: any[]): FileAggregates {
                     if (lastToolName === toolName && lastCallErrored[toolName]) {
                         bucket.retryCounts[toolName] = (bucket.retryCounts[toolName] || 0) + 1;
                         const rule = lastErrorRule[toolName];
-                        if (rule) bumpNested(bucket.retryRuleCounts, toolName, rule);
+                        if (rule) bumpRetryRule(bucket, toolName, rule, lastErrorDay[toolName]);
                     }
                     lastToolName = toolName;
                     toolUseRecords.push({ toolName, msgIdx: i });
@@ -330,6 +348,7 @@ function scanRooMessages(messages: any[]): FileAggregates {
                                 // #4985: one rule per counted error — the class
                                 // partition sums to the error count by construction.
                                 lastErrorRule[toolName] = recordToolError(bucket, toolName, block);
+                                lastErrorDay[toolName] = dayKey;
                             }
                         }
                     }
@@ -364,8 +383,9 @@ async function parseClaudeFileAggregates(jsonlPath: string): Promise<FileAggrega
     const lastCallErrored: Record<string, boolean> = {};
     // #2307: one error per call (duplicate tool_result lines counted once).
     const countedErrorIds = new Set<string>();
-    // #4985: rule of the last error of each tool, inherited by the retry that follows.
+    // #4985: rule and day of the last error of each tool, inherited by the retry that follows.
     const lastErrorRule: Record<string, string> = {};
+    const lastErrorDay: Record<string, string> = {};
     let prevAssistantToolUses: string[] = [];
     let prevAssistantTs: Date | null = null;
 
@@ -412,7 +432,7 @@ async function parseClaudeFileAggregates(jsonlPath: string): Promise<FileAggrega
                             // #2307: attributed to the retrying call's day, not the file.
                             bucket.retryCounts[toolName] = (bucket.retryCounts[toolName] || 0) + 1;
                             const rule = lastErrorRule[toolName];
-                            if (rule) bumpNested(bucket.retryRuleCounts, toolName, rule);
+                            if (rule) bumpRetryRule(bucket, toolName, rule, lastErrorDay[toolName]);
                         }
                         lastToolName = toolName;
                         currentToolUses.push(toolName);
@@ -447,6 +467,7 @@ async function parseClaudeFileAggregates(jsonlPath: string): Promise<FileAggrega
                                     // #4985: one rule per counted error — the class
                                     // partition sums to the error count by construction.
                                     lastErrorRule[toolName] = recordToolError(bucket, toolName, block);
+                                    lastErrorDay[toolName] = userDayKey;
                                 }
                             }
                         }
@@ -491,16 +512,23 @@ function isWellFormedToolUsageCache(parsed: unknown): parsed is ToolUsageCacheFi
                 !isPlainRecord(bucket.toolCounts) || !isPlainRecord(bucket.sourceCounts) ||
                 !isPlainRecord(bucket.downstreamActionCounts) || !isPlainRecord(bucket.rawVariants) ||
                 !isPlainRecord(bucket.errorCounts) || !isPlainRecord(bucket.retryCounts) ||
-                !isPlainRecord(bucket.errorRuleCounts) || !isPlainRecord(bucket.retryRuleCounts) ||
+                !isPlainRecord(bucket.errorRuleCounts) || !isPlainRecord(bucket.retryRuleDayCounts) ||
                 !isPlainRecord(bucket.unclassifiedTexts)
             ) return false;
             for (const rawMap of Object.values(bucket.rawVariants)) {
                 if (!isPlainRecord(rawMap)) return false;
             }
-            // #4985: the three class-partition maps nest one record per tool.
-            for (const nested of [bucket.errorRuleCounts, bucket.retryRuleCounts, bucket.unclassifiedTexts]) {
+            // #4985: the three class-partition maps nest one record per tool
+            // (two, for the retries: tool → rule → error day).
+            for (const nested of [bucket.errorRuleCounts, bucket.retryRuleDayCounts, bucket.unclassifiedTexts]) {
                 for (const inner of Object.values(nested)) {
                     if (!isPlainRecord(inner)) return false;
+                }
+            }
+            for (const byRule of Object.values(bucket.retryRuleDayCounts)) {
+                if (!isPlainRecord(byRule)) return false;
+                for (const byDay of Object.values(byRule)) {
+                    if (!isPlainRecord(byDay)) return false;
                 }
             }
         }
@@ -549,7 +577,10 @@ function aggregateToolUsage(
     retryCounts: Record<string, number>;
     /** #4985: tool → rule → errored calls (sums to errorCounts per tool). */
     errorRuleCounts: Record<string, Record<string, number>>;
-    /** #4985: tool → rule → retries that followed an error of that rule. */
+    /**
+     * #4985: tool → rule → retries that followed an error of that rule, the
+     * error being in the window (an untimed error always is).
+     */
     retryRuleCounts: Record<string, Record<string, number>>;
     /** #4985: tool → text → errored calls no rule classified. */
     unclassifiedTexts: Record<string, Record<string, number>>;
@@ -586,7 +617,19 @@ function aggregateToolUsage(
         addCounters(errorCounts, bucket.errorCounts);
         addCounters(retryCounts, bucket.retryCounts);
         addNestedCounters(errorRuleCounts, bucket.errorRuleCounts);
-        addNestedCounters(retryRuleCounts, bucket.retryRuleCounts);
+        // #4985: a retry joins its error's class only when that error is in
+        // the window too. The scan is window-agnostic, so each retry carries
+        // the day of the error it follows; the retries whose error falls
+        // outside are left out here and the caller publishes the difference.
+        for (const [tool, byRule] of Object.entries(bucket.retryRuleDayCounts)) {
+            for (const [rule, byDay] of Object.entries(byRule)) {
+                for (const [errorDay, n] of Object.entries(byDay)) {
+                    if (errorDay !== NO_TS_DAY && (errorDay < startDay || errorDay > endDay)) continue;
+                    const ruleCounts = retryRuleCounts[tool] || (retryRuleCounts[tool] = {});
+                    ruleCounts[rule] = (ruleCounts[rule] || 0) + n;
+                }
+            }
+        }
         addNestedCounters(unclassifiedTexts, bucket.unclassifiedTexts);
         for (const [tool, rawMap] of Object.entries(bucket.rawVariants)) {
             const rt = rawVariants[tool] || (rawVariants[tool] = {});
@@ -2569,33 +2612,37 @@ export async function handleRooSyncIndexing(
 
                 // #4985: fold the rule counts into the class partition. The sum of
                 // the classes is the tool's error count by construction (one rule
-                // per counted error); retry_rate_after_error is the share of a
-                // class's errors the tool was called again for right away.
+                // per counted error). retry_rate_after_error is in retries per
+                // 100 errors of the class, and it is not a share: it has no
+                // upper bound (a parallel batch of N calls of the tool after one
+                // error counts N retries).
                 const partitionByClass = (
                     ruleErrors: Record<string, number>,
                     ruleRetries: Record<string, number>,
-                ): { classes: Partial<Record<ToolErrorClass, { errors: number; retries: number; retry_rate_after_error: number }>>; sum: number } => {
+                ): { classes: Partial<Record<ToolErrorClass, { errors: number; retries: number; retry_rate_after_error: number }>>; sum: number; retries: number } => {
                     const errorsByClass: Partial<Record<ToolErrorClass, number>> = {};
                     const retriesByClass: Partial<Record<ToolErrorClass, number>> = {};
                     let sum = 0;
+                    let retries = 0;
                     for (const [rule, n] of Object.entries(ruleErrors)) {
                         const cls = getToolErrorRuleClass(rule);
                         errorsByClass[cls] = (errorsByClass[cls] || 0) + n;
                         retriesByClass[cls] = (retriesByClass[cls] || 0) + (ruleRetries[rule] || 0);
                         sum += n;
+                        retries += ruleRetries[rule] || 0;
                     }
                     const classes: Partial<Record<ToolErrorClass, { errors: number; retries: number; retry_rate_after_error: number }>> = {};
                     for (const cls of TOOL_ERROR_CLASSES) {
                         const errors = errorsByClass[cls] || 0;
                         if (!errors) continue;
-                        const retries = retriesByClass[cls] || 0;
+                        const classRetries = retriesByClass[cls] || 0;
                         classes[cls] = {
                             errors,
-                            retries,
-                            retry_rate_after_error: +((retries / errors) * 100).toFixed(1),
+                            retries: classRetries,
+                            retry_rate_after_error: +((classRetries / errors) * 100).toFixed(1),
                         };
                     }
-                    return { classes, sum };
+                    return { classes, sum, retries };
                 };
 
                 // Sort tools by count descending
@@ -2617,8 +2664,12 @@ export async function handleRooSyncIndexing(
                         downstream_action_rate: count > 0 ? +((downstreamActionCounts[name] || 0) / count * 100).toFixed(1) : 0,
                         // #4985: partition of THIS tool's errors by class.
                         ...(() => {
-                            const { classes, sum } = partitionByClass(agg.errorRuleCounts[name] || {}, agg.retryRuleCounts[name] || {});
-                            return sum > 0 ? { error_classes: classes, error_class_sum: sum } : {};
+                            const { classes, sum, retries } = partitionByClass(agg.errorRuleCounts[name] || {}, agg.retryRuleCounts[name] || {});
+                            if (sum <= 0) return {};
+                            // A retry whose error falls outside the window is
+                            // in the tool's own retry count and in no class:
+                            // the difference is published, not hidden.
+                            return { error_classes: classes, error_class_sum: sum, retries_unattributed: Math.max(0, (retryCounts[name] || 0) - retries) };
                         })(),
                     }));
 
@@ -2680,10 +2731,16 @@ export async function handleRooSyncIndexing(
                     .filter(([toolName]) => !textScope || toolName === textScope)
                     .reduce((s, [, textMap]) => s + Object.values(textMap).reduce((t, n) => t + n, 0), 0);
                 const unclassifiedErrorsListed = args.error_texts === true
-                    ? unclassifiedRows.slice(0, UNCLASSIFIED_LIST_CAP).map(r => ({ ...r, text: redactCredentialShapes(r.text) }))
+                    ? unclassifiedRows.slice(0, UNCLASSIFIED_LIST_CAP).map(r => ({ ...r, text: maskToolErrorText(r.text) }))
                     : [];
-                // A capped listing must never read as the whole population.
-                const unclassifiedErrorsTruncated = args.error_texts === true && unclassifiedRows.length > unclassifiedErrorsListed.length;
+                // A capped listing must never read as the whole population, and
+                // neither must a listing where a guard folded texts into the
+                // overflow key: the flag says at least one unclassified error
+                // has no text line of its own.
+                const unclassifiedErrorsTruncated = args.error_texts === true && (
+                    unclassifiedRows.length > unclassifiedErrorsListed.length
+                    || unclassifiedRows.some(r => r.text === UNCLASSIFIED_OVERFLOW_KEY)
+                );
 
                 // #4691: signal calls to a tool that does not exist on this server.
                 // normalizeToolName drops the server prefix (and must stay untouched — its

@@ -234,11 +234,15 @@ export const roosyncIndexingDefinition = {
             // the text of the errors no rule classified — opt-in, because a tool
             // result text is session content and the weekly snapshot goes to
             // shared storage.
-            error_texts: { type: 'boolean', description: 'For action=tool_usage_stats. List the text of every error no classification rule caught (credential shapes masked). Default: false.', default: false },
-            tool_name: { type: 'string', description: 'For action=tool_usage_stats. Narrow to this one tool (bare name or mcp__<server>__<tool>): adds tool_error_rules — its window\'s errors by classification rule — and, with error_texts=true, its unclassified texts and their total. The text listing is capped at 50 rows across all tools, so a small tool\'s leftovers are otherwise drowned out.' }
+            error_texts: { type: 'boolean', description: 'For tool_usage_stats. List the text of every error no classification rule caught (credential shapes masked). Default: false — a tool result text is session content, and the weekly snapshot this tool feeds goes to shared storage.', default: false },
+            tool_name: { type: 'string', description: 'For tool_usage_stats. Narrow to this one tool (bare name or mcp__<server>__<tool>): adds tool_error_rules — its window\'s errors by classification rule — and, with error_texts=true, its unclassified texts and their total. The text listing is capped at 50 rows across all tools, so a small tool\'s leftovers are otherwise drowned out.' }
         },
         required: ['action'],
-        additionalProperties: false // #4005 item 3 — key parity with handler verified (32/32 args.* incl. confirm_auth_failed_reset #3984, repair #4352 g8)
+        // #4005 item 3 — key parity with the handler's own inputSchema, measured
+        // 29/11 (#4985): 37 arguments in common; `error_class` and
+        // `max_cleanup_tasks` are declared here only, `queued` in the handler
+        // only (drift that predates #4985 — its two arguments are on both sides).
+        additionalProperties: false
     }
 };
 

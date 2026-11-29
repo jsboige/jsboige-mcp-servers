@@ -11,10 +11,11 @@
 import { describe, test, expect } from 'vitest';
 import {
     classifyToolErrorText,
+    computeToolErrorRulesVersion,
     extractToolResultText,
     getToolErrorRuleClass,
     getToolErrorRulesVersion,
-    redactCredentialShapes,
+    maskToolErrorText,
     TOOL_ERROR_CLASSES,
     TOOL_ERROR_RULES,
 } from '../tool-error-classes.js';
@@ -22,10 +23,24 @@ import {
 describe('#4985 — tool error classes', () => {
     test('mauvais usage: a parameter the action does not honour', () => {
         const r = classifyToolErrorText(
-            'Le paramètre "conversation_id" n\'est pas honoré par l\'action "view" — utilisez "task_id".'
+            'Le paramètre "workspace" n\'est pas honoré par l\'action "list" — utilisez "machine_id".'
         );
         expect(r.class).toBe('contract_violation');
         expect(r.rule).toBe('param_not_honored_by_action');
+    });
+
+    test('mauvais usage: conversation_browser\'s four "not honoured by the action" sentinels are told apart', () => {
+        const cases: Array<[string, string]> = [
+            ['Le paramètre "conversation_id" n\'est pas honoré par l\'action "view" — utilisez "task_id". Un identifiant fourni doit être honoré, jamais ignoré silencieusement.', 'cb_view_with_conversation_id'],
+            ['Le paramètre "taskId" (alias de summarize) n\'est pas honoré par l\'action "view" — utilisez "task_id".', 'cb_view_with_taskid_alias'],
+            ['Le paramètre "detailLevel" (vocabulaire de summarize) n\'est pas honoré par l\'action "view" — utilisez "detail_level". Un paramètre fourni doit être honoré, jamais ignoré silencieusement.', 'cb_view_with_detail_level'],
+            ['Le paramètre "task_id" n\'est pas honoré par l\'action "tree" — utilisez "conversation_id".', 'cb_tree_with_task_id'],
+        ];
+        for (const [text, rule] of cases) {
+            expect(classifyToolErrorText(text)).toEqual({ class: 'contract_violation', rule });
+        }
+        // Another tool's phrasing of the same family keeps the generic rule.
+        expect(classifyToolErrorText('Le paramètre "workspace" n\'est pas honoré par l\'action "list"').rule).toBe('param_not_honored_by_action');
     });
 
     test('mauvais usage: an invalid enum value', () => {
@@ -177,6 +192,33 @@ describe('#4985 — tool error classes', () => {
         });
     });
 
+    test('erreur de transport ou d\'hôte: the host refused the isolation worktree and the command it was asked to run', () => {
+        expect(classifyToolErrorText('Refusing to use d:\\roo-extensions\\.claude\\worktrees\\agent-a04904a38e4e20809 as an isolation worktree: git resolves it upward to the parent')).toEqual({
+            class: 'transport_or_host', rule: 'host_isolation_refused',
+        });
+        expect(classifyToolErrorText('Dangerous rm operation detected: \'/d/roo-extensions/.tmp/fix-4240\'  This command would remove a workspace directory')).toEqual({
+            class: 'transport_or_host', rule: 'host_command_refused',
+        });
+        expect(classifyToolErrorText('Contains expansion')).toEqual({
+            class: 'transport_or_host', rule: 'host_command_refused',
+        });
+    });
+
+    test('panne de l\'outil: an upstream that wants a login or a credit', () => {
+        expect(classifyToolErrorText('Agent terminated early due to an API error: API Error: 402 Insufficient Balance (request_id: 214055d3)')).toEqual({
+            class: 'tool_failure', rule: 'upstream_refused',
+        });
+        expect(classifyToolErrorText('Error calling tool \'search_drive_files\': **ACTION REQUIRED: Google Authentication Needed for Google Drive')).toEqual({
+            class: 'tool_failure', rule: 'upstream_refused',
+        });
+    });
+
+    test('mauvais usage: a response larger than the tool may return', () => {
+        expect(classifyToolErrorText('maxContentLength size of 10485760 exceeded')).toEqual({
+            class: 'contract_violation', rule: 'client_size_guard',
+        });
+    });
+
     test('non classée: a text no rule catches', () => {
         const r = classifyToolErrorText('zzz aucune règle ne reconnaît ce texte');
         expect(r.class).toBe('unclassified');
@@ -209,6 +251,12 @@ describe('#4985 — tool error classes', () => {
     test('the rules version is stable, and the cache is keyed on it', () => {
         expect(getToolErrorRulesVersion()).toBe(getToolErrorRulesVersion());
         expect(getToolErrorRulesVersion()).toMatch(/^[0-9a-f]{12}$/);
+        // A rule edit, or an edit of the code that reads a text, is a new version.
+        const oneRuleLess = TOOL_ERROR_RULES.slice(0, -1);
+        const reflaggedRule = TOOL_ERROR_RULES.map((r, i) => (i === 0 ? { ...r, pattern: /^Exit code [1-9]\d*/ } : r));
+        expect(computeToolErrorRulesVersion(oneRuleLess, classifyToolErrorText)).not.toBe(computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText));
+        expect(computeToolErrorRulesVersion(reflaggedRule, classifyToolErrorText)).not.toBe(computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText));
+        expect(computeToolErrorRulesVersion(TOOL_ERROR_RULES, () => '')).not.toBe(computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText));
     });
 
     test('the text of a tool result is read from a string, an array or an object', () => {
@@ -218,11 +266,60 @@ describe('#4985 — tool error classes', () => {
         expect(extractToolResultText({})).toBe('');
     });
 
-    test('credential shapes are masked before a text leaves the tool', () => {
-        const masked = redactCredentialShapes('push failed for https://x-access-token:ghp_ABCDEFGHIJKLMNOPQRST@github.com/o/r');
+    test('credential shapes are masked before a text leaves the tool — and an ordinary word is not', () => {
+        const masked = maskToolErrorText('push failed for https://x-access-token:ghp_ABCDEFGHIJKLMNOPQRST@github.com/o/r');
         expect(masked).not.toContain('ghp_ABCDEFGHIJKLMNOPQRST');
-        expect(masked).toContain('[redacted]');
-        expect(redactCredentialShapes('Authorization: Bearer abcdef1234567890')).toContain('Bearer [redacted]');
-        expect(redactCredentialShapes('url https://host/path?token=abcdef123456')).toContain('[redacted]');
+        expect(masked).toContain('redacted');
+        expect(maskToolErrorText('Authorization: Bearer abcdef1234567890')).toContain('Bearer <redacted>');
+        expect(maskToolErrorText('url https://host/path?token=abcdef123456')).toContain('redacted');
+        // Shapes the repository's masker does not cover.
+        expect(maskToolErrorText('gh auth login --with-token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345')).not.toContain('ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345');
+        expect(maskToolErrorText('key AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ01')).not.toContain('AIzaSyABCDEFGHIJKLMNOPQRSTUVWXYZ01');
+        // Deliberately NOT the full 20-character shape: a complete one is a
+        // live-looking credential to every scanner that reads this repository.
+        expect(maskToolErrorText('credential rejected: AKIAABCDEFGHIJ12 was not found')).not.toContain('AKIAABCDEFGHIJ12');
+        expect(maskToolErrorText('Authorization: Basic YWJjOmRlZg==')).toBe('Authorization: Basic [redacted]');
+        expect(maskToolErrorText('-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----')).toBe('[redacted-pem]');
+        // An ordinary word that merely starts like a prefix is left alone.
+        expect(maskToolErrorText('cache dir skeleton-cache-dir/abc')).toBe('cache dir skeleton-cache-dir/abc');
+        expect(maskToolErrorText('Le paramètre "task_id" est requis.')).toBe('Le paramètre "task_id" est requis.');
+    });
+
+    test('precedence, negatively: a -32603 is the tool failing, whatever words it contains', () => {
+        for (const text of [
+            'MCP error -32603: connect ECONNREFUSED 127.0.0.1:6333',
+            'MCP error -32603: Connection terminated due to connection timeout',
+            'MCP error -32603: Cannot read properties of undefined (reading \'timeout\')',
+            'MCP error -32603: Qdrant collection roo_tasks not found',
+        ]) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+        }
+        // A crash that mentions the word "timeout" is a crash, not a lost request.
+        expect(classifyToolErrorText('TypeError: options.timeout is not a number')).toEqual({ class: 'tool_failure', rule: 'runtime_exception' });
+    });
+
+    test('precedence, negatively: what the tool looks up itself is not a caller\'s mistake', () => {
+        expect(classifyToolErrorText('The model `qwen3-embedding` does not exist.')).toEqual({ class: 'tool_failure', rule: 'dependency_missing' });
+        expect(classifyToolErrorText('Request failed with status code 404 Not Found')).toEqual({ class: 'tool_failure', rule: 'upstream_refused' });
+        // …but a reference the caller names still is.
+        expect(classifyToolErrorText('Task 1a2b3c4d5e not found')).toEqual({ class: 'contract_violation', rule: 'unknown_reference' });
+        // The noun must stand alone: "roo_tasks" is a collection, not a task.
+        expect(classifyToolErrorText('Qdrant collection roo_tasks not found')).toEqual({ class: 'tool_failure', rule: 'dependency_missing' });
+        // A tool checking its own stored data does not read as a rejected input.
+        expect(classifyToolErrorText('ZodError: [ { "code": "invalid_type", "expected": "string", "received": "undefined", "path": [ "config", "name" ], "message": "Required" } ]')).toEqual({ class: 'tool_failure', rule: 'runtime_exception' });
+    });
+
+    test('precedence: a sibling call cancelled in a parallel batch is an interruption, not a misuse', () => {
+        expect(classifyToolErrorText('<tool_use_error>Sibling tool call errored</tool_use_error>')).toEqual({
+            class: 'transport_or_host', rule: 'sibling_call_cancelled',
+        });
+    });
+
+    test('precedence: the first verdict wins over the words it contains', () => {
+        // A non-zero exit stays the caller's command even when it warns of a deprecation.
+        expect(classifyToolErrorText('Exit code 1\nDeprecationWarning: pkg.foo is deprecated since 2.0').rule).toBe('command_nonzero_exit');
+        expect(classifyToolErrorText('Action non supportée: "vue"').rule).toBe('invalid_action');
+        expect(classifyToolErrorText('Action "vue" invalide. Valeurs possibles: list, view.').rule).toBe('invalid_action');
+        expect(classifyToolErrorText('Le serveur est désactivé.')).toEqual({ class: 'transport_or_host', rule: 'host_server_disabled' });
     });
 });

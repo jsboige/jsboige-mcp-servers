@@ -50,7 +50,8 @@ vi.mock('os', async (importOriginal) => {
     };
 });
 
-import { handleRooSyncIndexing } from '../roosync-indexing.tool.js';
+import { handleRooSyncIndexing, roosyncIndexingTool } from '../roosync-indexing.tool.js';
+import { roosyncIndexingDefinition } from '../../tool-definitions.js';
 
 const CB = 'mcp__roo-state-manager__conversation_browser';
 
@@ -232,7 +233,116 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(rows).toHaveLength(41);
         expect(rows.find((r: any) => r.text === '__overflow__ (further distinct texts)').count).toBe(5);
         expect(parsed.unclassified_errors_total).toBe(45);
-        expect(parsed.unclassified_errors_truncated).toBe(false);
+        // Five errors have no text line of their own: the flag says so, even
+        // though the listing itself was not capped.
+        expect(parsed.unclassified_errors_truncated).toBe(true);
+    });
+
+    test('the partition covers the untimed bucket too (#2307: an untimed result is never date-filtered)', async () => {
+        await writeClaudeSession(tmpDir, [
+            // The call is dated inside the window; its result is not dated at all.
+            use('u', CB, '2026-09-10T10:00:00Z'),
+            { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u', is_error: true, content: 'conversation_browser TIMEOUT after 30000ms (action: list).' }] } },
+        ]);
+        const parsed = await run();
+        const cb = parsed.tools.find((tool: any) => tool.tool_name === 'conversation_browser');
+        expect(cb.calls).toBe(1);
+        expect(cb.errors).toBe(1);
+        expect(cb.error_class_sum).toBe(1);
+        expect(cb.error_classes).toEqual({ tool_failure: { errors: 1, retries: 0, retry_rate_after_error: 0 } });
+        expect(parsed.errors_total).toBe(1);
+        expect(parsed.error_class_sum).toBe(1);
+
+        // The same shape, but the CALL is outside the window: the untimed
+        // error still counts (no window filters that bucket), so the tool's
+        // error count holds an error whose call the window left out. The
+        // partition follows it — the identity holds either way.
+        await writeClaudeSession(tmpDir, [
+            use('v', CB, '2026-08-01T10:00:00Z'),
+            { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'v', is_error: true, content: 'conversation_browser TIMEOUT after 30000ms (action: list).' }] } },
+        ], 'session-classes-2.jsonl');
+        const parsed2 = await run();
+        const cb2 = parsed2.tools.find((t: any) => t.tool_name === 'conversation_browser');
+        expect(cb2.calls).toBe(1);
+        expect(cb2.errors).toBe(2);
+        expect(cb2.error_class_sum).toBe(2);
+        expect(parsed2.errors_total).toBe(2);
+        expect(parsed2.error_class_sum).toBe(2);
+    });
+
+    test('a cache written by the previous shape, or by previous rules, is not served', async () => {
+        await writeClaudeSession(tmpDir, [
+            use('A', CB, '2026-09-10T10:00:00Z'), err('A', 'Valeur invalide pour "view_mode" : "foo".'),
+        ]);
+        const first = await run();
+        expect(first.cache_misses).toBeGreaterThan(0);
+        const cacheFile = path.join(process.env.ROOSYNC_TOOL_USAGE_CACHE_DIR!, `tool-usage-cache-${os.hostname()}.json`);
+        const original = JSON.parse(await fs.readFile(cacheFile, 'utf-8'));
+
+        // Same version number, but day buckets of the version-3 shape: no
+        // rule maps — counts classified by nothing must not be served.
+        const oldShape = JSON.parse(JSON.stringify(original));
+        for (const entry of Object.values<any>(oldShape.files)) {
+            for (const bucket of Object.values<any>(entry.perDay)) {
+                delete bucket.errorRuleCounts; delete bucket.retryRuleDayCounts; delete bucket.unclassifiedTexts;
+            }
+        }
+        await fs.writeFile(cacheFile, JSON.stringify(oldShape), 'utf-8');
+        const afterOldShape = await run();
+        expect(afterOldShape.cache_misses).toBe(first.cache_misses);
+        expect(afterOldShape.tools).toEqual(first.tools);
+
+        // Same shape, but a normalizer version another rule table produced.
+        const otherRules = JSON.parse(JSON.stringify(original));
+        otherRules.normalizer_version = '000000000000';
+        await fs.writeFile(cacheFile, JSON.stringify(otherRules), 'utf-8');
+        const afterOtherRules = await run();
+        expect(afterOtherRules.cache_misses).toBe(first.cache_misses);
+        expect(afterOtherRules.error_class_totals).toEqual(first.error_class_totals);
+    });
+
+    test('the unclassified total is the unclassified class of the fleet totals', async () => {
+        await writeClaudeSession(tmpDir, [
+            use('A', CB, '2026-09-10T10:00:00Z'), err('A', 'texte zz un'),
+            use('B', 'Bash', '2026-09-10T10:01:00Z'), err('B', 'texte zz deux'),
+            use('C', CB, '2026-09-10T10:02:00Z'), err('C', 'Valeur invalide pour "view_mode" : "foo".'),
+        ]);
+        const parsed = await run({ error_texts: true });
+        expect(parsed.unclassified_errors_total).toBe(2);
+        expect(parsed.unclassified_errors_total).toBe(parsed.error_class_totals.unclassified.errors);
+        expect(parsed.errors_total).toBe(3);
+        expect(Object.values(parsed.error_class_totals).reduce((s: number, c: any) => s + c.errors, 0)).toBe(3);
+    });
+
+    test('a retry whose error fell outside the window is counted by the tool, and the gap is published', async () => {
+        await writeClaudeSession(tmpDir, [
+            // error before the window, retry inside it: no class for that retry
+            use('A', CB, '2026-08-31T23:59:00Z'), errAt('A', 'Valeur invalide pour "view_mode" : "foo".', '2026-08-31T23:59:05Z'),
+            use('B', CB, '2026-09-01T00:00:00Z'), result('B', 'ok'),
+            // error inside the window, retry inside it: attributed
+            use('C', CB, '2026-09-01T01:00:00Z'), errAt('C', 'Valeur invalide pour "view_mode" : "foo".', '2026-09-01T01:00:05Z'),
+            use('D', CB, '2026-09-01T02:00:00Z'), result('D', 'ok'),
+        ]);
+        const parsed = await run();
+        const cb = parsed.tools.find((tool: any) => tool.tool_name === 'conversation_browser');
+        expect(cb.calls).toBe(3);
+        expect(cb.errors).toBe(1);
+        expect(cb.retries).toBe(2);
+        expect(cb.error_classes.contract_violation).toEqual({ errors: 1, retries: 1, retry_rate_after_error: 100.0 });
+        expect(cb.retries_unattributed).toBe(1);
+    });
+
+    test('the static schema and the handler declare the two new arguments alike', () => {
+        for (const key of ['error_texts', 'tool_name']) {
+            const a = (roosyncIndexingDefinition.inputSchema as any).properties[key];
+            const b = (roosyncIndexingTool.inputSchema as any).properties[key];
+            expect(a, key).toBeDefined();
+            expect(b, key).toBeDefined();
+            expect(a.type).toBe(b.type);
+            expect(a.default).toBe(b.default);
+        }
+        expect((roosyncIndexingDefinition.inputSchema as any).properties.error_texts.type).toBe('boolean');
+        expect((roosyncIndexingDefinition.inputSchema as any).properties.tool_name.type).toBe('string');
     });
 
     test('a cache hit gives the same partition as the scan that built the cache', async () => {
@@ -280,7 +390,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(cb.error_class_sum).toBe(1);
         expect(cb.error_classes).toEqual({ contract_violation: { errors: 1, retries: 1, retry_rate_after_error: 100.0 } });
         expect(parsed.error_rule_totals).toEqual([
-            { rule: 'param_not_honored_by_action', class: 'contract_violation', errors: 1, retries: 1 },
+            { rule: 'cb_view_with_conversation_id', class: 'contract_violation', errors: 1, retries: 1 },
         ]);
     });
 });

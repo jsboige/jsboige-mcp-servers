@@ -9,13 +9,14 @@
  * the result. First match wins; the order below is the precedence.
  *
  * Every rule names its class, so a count can be read back to the rule that
- * produced it, and a rule change is a cache change (the rule table is hashed
- * into the tool-usage normalizer version).
+ * produced it, and a rule change is a cache change (the table AND the
+ * classifier are hashed into the tool-usage normalizer version).
  *
  * @module tools/indexing/tool-error-classes
  */
 
 import { createHash } from 'crypto';
+import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
 
 export const TOOL_ERROR_CLASSES = [
     'contract_violation',
@@ -37,72 +38,111 @@ export interface ToolErrorRule {
 const APOS = "['’]";
 
 /**
- * Ordered — first match wins. Precedence, and why:
- *   1. a feature the tool does not offer reads as a rejection too
- *      (`summarize_type "synthesis" …`): the sentinel must win over the
- *      parameter rules;
- *   2. contract rules: the tool or the client refused the CALL. They run
+ * Ordered — first match wins. The precedence, and why:
+ *
+ *   1. **the caller wrote the command**: a non-zero exit is the caller's
+ *      command failing, whatever the command printed on its way out (a
+ *      deprecation warning must not turn it into a "feature disabled");
+ *   2. **the client refused the call**: `<tool_use_error>` is a rejected call
+ *      by construction, and a sibling call cancelled in a parallel batch is
+ *      an interruption, not a misuse — it is matched before the wrapper;
+ *   3. **the action does not exist**: "action non supportée" is an invalid
+ *      action, not a feature the tool does not offer;
+ *   4. **a feature the tool does not offer**: the sentinel must win over the
+ *      parameter rules (`summarize_type "synthesis" …`);
+ *   5. **contract rules**: the tool or the client refused the CALL. They run
  *      before the error-code rules because the MCP SDK wraps a handler that
  *      throws a validation error in the same -32603 as a genuine crash — the
  *      text is what tells them apart;
- *   3. the tool's own timeout sentinel, before the generic timeout rule;
- *   4. transport/host: the call never got a verdict from the tool;
- *   5. the tool failed.
+ *   6. **the host's own gates**: permission, path, command validator, hook,
+ *      concurrency, isolation — the tool was not exercised at all;
+ *   7. **the tool failed**: -32603 (the handler ran and threw), then the
+ *      exception sentinels, then the transport ones. A crash that merely
+ *      mentions a connection or a timeout is a crash of the tool, so the
+ *      transport catch-alls come last.
  * Anything else is `unclassified` and its text is listed by the caller.
  */
 export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
-    // ---- fonctionnalité non supportée ----
-    { id: 'synthesis_disabled', class: 'unsupported_feature', pattern: /SYNTHESIS_DISABLED/ },
-    { id: 'llm_integration_unavailable', class: 'unsupported_feature', pattern: /not yet available|requires LLM integration|LLM integration not/i },
-    { id: 'feature_not_supported', class: 'unsupported_feature', pattern: /\bnot (yet )?(supported|implemented)\b|\bunsupported\b(?!\s+action)|\bnot implemented\b|pas (encore )?(support[ée]|impl[ée]ment[ée])|non (support[ée]|impl[ée]ment[ée])|fonctionnalit[ée] non/i },
-    // A server switched off in the host's config (#3137): before `feature_disabled`,
-    // whose "is disabled" would otherwise read a host setting as a tool feature.
-    { id: 'host_server_disabled', class: 'transport_or_host', pattern: /\b(MCP|server) .{0,80}\bis disabled\b|disabledMcpServers/i },
-    { id: 'feature_disabled', class: 'unsupported_feature', pattern: /\bis disabled\b|has been disabled|\bd[ée]sactiv[ée]\b|\bDEPRECATED\b|no longer (supported|available)/i },
+    // ---- the caller's own command ----
+    { id: 'command_nonzero_exit', class: 'contract_violation', pattern: /^Exit code [1-9]\d*/i },
 
-    // ---- mauvais usage du contrat d'appel ----
-    // The client (Claude Code) refused the input before anything ran: every
-    // <tool_use_error> / InputValidationError is a rejected call by construction.
+    // ---- the client refused the call ----
+    // A sibling call of a parallel batch errored: Claude Code cancels the
+    // others. The call was interrupted, not misused.
+    { id: 'sibling_call_cancelled', class: 'transport_or_host', pattern: /Sibling tool call errored/i },
     { id: 'client_tool_use_error', class: 'contract_violation', pattern: /<tool_use_error>|InputValidationError/ },
     // The client refused the call at its own size guard: the caller asked for
     // more than one result may hold.
-    { id: 'client_size_guard', class: 'contract_violation', pattern: /exceeds maximum allowed (size|tokens)|use offset and limit|are read individually/i },
-    // A command the caller wrote exited non-zero: the tool ran it faithfully.
-    { id: 'command_nonzero_exit', class: 'contract_violation', pattern: /^Exit code [1-9]\d*/i },
+    { id: 'client_size_guard', class: 'contract_violation', pattern: /exceeds maximum allowed (size|tokens)|use offset and limit|are read individually|maxContentLength|size of \d+ exceeded/i },
+
+    // ---- the action does not exist ----
+    { id: 'invalid_action', class: 'contract_violation', pattern: /(?:unsupported|unknown|invalid|no handler for)\s+action|action\s+"?[^"\n]{0,60}"?\s*(invalide|inconnue|non valide|non support[ée]e?|non impl[ée]ment[ée]e?|invalid|unknown|unsupported)/i },
+
+    // ---- conversation_browser: the identification parameter and the action disagree ----
+    // Its source has four sentinels of one family; telling them apart tells
+    // the caller WHICH parameter to fix.
+    { id: 'cb_view_with_conversation_id', class: 'contract_violation', pattern: /"conversation_id" n['’]est pas honoré par l['’]action "view"/ },
+    { id: 'cb_view_with_taskid_alias', class: 'contract_violation', pattern: /"taskId" \(alias de summarize\) n['’]est pas honoré par l['’]action "view"/ },
+    { id: 'cb_view_with_detail_level', class: 'contract_violation', pattern: /"detailLevel" \(vocabulaire de summarize\) n['’]est pas honoré par l['’]action "view"/ },
+    { id: 'cb_tree_with_task_id', class: 'contract_violation', pattern: /"task_id" n['’]est pas honoré par l['’]action "tree"/ },
+
+    // ---- fonctionnalité non supportée ----
+    { id: 'synthesis_disabled', class: 'unsupported_feature', pattern: /SYNTHESIS_DISABLED/ },
+    { id: 'llm_integration_unavailable', class: 'unsupported_feature', pattern: /not yet available|requires LLM integration|LLM integration not/i },
+    // A server switched off in the host's config (#3137): before
+    // `feature_disabled`, whose "is disabled" would read a host setting as a
+    // tool feature.
+    { id: 'host_server_disabled', class: 'transport_or_host', pattern: /\b(MCP|server|serveur) .{0,80}(is disabled|d[ée]sactiv[ée])|disabledMcpServers/i },
+    { id: 'feature_not_supported', class: 'unsupported_feature', pattern: /\bnot (yet )?(supported|implemented)\b|\bunsupported\b|\bnot implemented\b|pas (encore )?(support[ée]|impl[ée]ment[ée])|non (support[ée]|impl[ée]ment[ée])|fonctionnalit[ée] non/i },
+    { id: 'feature_disabled', class: 'unsupported_feature', pattern: /\bis disabled\b|has been disabled|d[ée]sactiv[ée]|\bDEPRECATED\b|no longer (supported|available)/i },
+
+    // ---- mauvais usage du contrat d'appel ----
     { id: 'param_not_honored_by_action', class: 'contract_violation', pattern: new RegExp(`n${APOS}est pas honor[ée] par l${APOS}action|ne s${APOS}appliqu(ent|e) (qu${APOS}aux actions|pas ${APOS})`, 'i') },
     { id: 'invalid_enum_value', class: 'contract_violation', pattern: /Valeur invalide pour|Invalid (enum )?value|invalid value for|must be one of|allowed values|accepted values|Valeurs accept[ée]s|Invalid discriminator|Invalid union|Unions must/i },
     { id: 'required_param_missing', class: 'contract_violation', pattern: new RegExp(`est requis pour|requis pour le mode|param(è|e)tre .*requis|parameter is required|is required for|Required (parameter|argument|param|field|property)|missing required|Missing (parameter|argument|field)|obligatoire`, 'i') },
     { id: 'invalid_arguments', class: 'contract_violation', pattern: /Invalid arguments for tool|MCP error -32602|Invalid params|VALIDATION_FAILED|Validation failed|invalid input|Expected (string|number|boolean|array|object|nonempty)|should be a (string|number|boolean|array|object|list|valid|local|finite)/i },
-    { id: 'schema_validation_output', class: 'contract_violation', pattern: /"code":\s*"invalid_(string|type|union|enum|argument|literal|date|number|length|format|too)"|"validation":\s*"/i },
+    // A schema validator's structured output, but only with the context that
+    // says the INPUT was validated: a tool checking its own stored data must
+    // not read as a caller's mistake.
+    { id: 'schema_validation_output', class: 'contract_violation', pattern: /"validation":\s*"|Invalid arguments[^]{0,400}"code":\s*"invalid_|input validation[^]{0,400}"code":\s*"invalid_/i },
     { id: 'param_refused', class: 'contract_violation', pattern: /param[èe]tres?\b.{0,80}refus[ée]|param[èe]tre .*invalide|parameter \S+ (was )?rejected|invalide : caract[èe]res autoris[ée]s/i },
     { id: 'unknown_parameter', class: 'contract_violation', pattern: /unexpected (property|parameter|argument|key)|is not a valid parameter|unknown (parameter|argument|property|field)|unrecognized (parameter|argument|key|property)|additional properties|not a valid value/i },
-    { id: 'invalid_action', class: 'contract_violation', pattern: /action (invalide|inconnue|non valide)|invalid action|unknown action|unsupported action|no handler for action|Unsupported action/i },
-    { id: 'unknown_reference', class: 'contract_violation', pattern: /not found|introuvable|non trouv[ée]|does not exist|n'existe pas|no such (task|conversation|session|message|tool)/i },
+    // A reference the CALLER names: a task, a conversation, an issue. A
+    // collection, a model or a file that the tool itself looks up is not a
+    // caller's mistake — the noun must stand alone ("roo_tasks not found" is
+    // a collection the tool looked up, "task 42 not found" is a caller's).
+    { id: 'unknown_reference', class: 'contract_violation', pattern: /(?<![\w])(tasks?|conversations?|sessions?|messages?|issues?|pull requests?|PRs?|threads?|comments?|agents?|branches?|worktrees?|machines?|workspaces?|dashboards?|attachments?|schedules?|crons?|claims?|users?|projects?)(?![\w])[^.;\n]{0,60}\b(not found|introuvable|non trouv[ée]|does not exist|n'existe pas)|no such (task|conversation|session|message|issue|agent|branch|worktree|machine|workspace|attachment)/i },
 
     // ---- panne de l'outil : its own watchdog, or a dependency of its, was too slow ----
     { id: 'tool_timeout', class: 'tool_failure', pattern: /TIMEOUT after|tool timeout|Command timed out|execution timed out/i },
     { id: 'dependency_timeout', class: 'tool_failure', pattern: /timeout expired|statement timeout|lock timeout|read timeout/i },
 
     // ---- erreur de transport ou d'hôte : the call never reached the tool ----
-    // The host (Claude Code) refused the call at its own gate — permission mode,
-    // path guard, command validator, PreToolUse hook, concurrency cap, a server
-    // switched off in its config. The tool was not exercised, so this is neither
-    // its failure nor a contract it rejected.
+    // The host (Claude Code) refused the call at its own gate — permission
+    // mode, path guard, command validator, PreToolUse hook, concurrency cap,
+    // isolation refusal. The tool was not exercised, so this is neither its
+    // failure nor a contract it rejected.
     { id: 'host_permission_denied', class: 'transport_or_host', pattern: /requires approval|needs approval|requested permissions to use|permission to use \S+ (has been )?denied|haven't granted it yet|permission request intercepted|Tool permission request failed|permission stream closed|doesn't want to proceed with this tool use|tool use was rejected/i },
     { id: 'host_path_guard', class: 'transport_or_host', pattern: /was blocked\. For security|may only (concatenate|list|access|read|write|open)|on system path .* is blocked|protected from removal|is blocked\. This path/i },
     { id: 'host_hook_refused', class: 'transport_or_host', pattern: /PreToolUse:|hook error/i },
-    { id: 'host_command_refused', class: 'transport_or_host', pattern: /too complex to verify|cannot be validated|may execute arbitrary code|hide arguments from path validation|expansion obfuscation|Command contains|Command spawns|Command invokes|Contains (simple_expansion|brace|command_substitution|shell syntax)|cannot be statically analyzed|Redirect has multiple targets|Parser skipped input|group directly follows a statement|ENAMETOOLONG|This session is isolated in the worktree|shell cwd recovered/i },
+    { id: 'host_command_refused', class: 'transport_or_host', pattern: /too complex to verify|cannot be validated|may execute arbitrary code|hide arguments from path validation|expansion obfuscation|Command contains|Command spawns|Command invokes|Contains (simple_expansion|brace|command_substitution|shell syntax|backslash|expansion|zsh)|cannot be statically analyzed|Redirect has multiple targets|Parser skipped input|group directly follows a statement|ENAMETOOLONG|This session is isolated in the worktree|shell cwd recovered|Arithmetic expansion|backtick substitution|command substitution contains|Dangerous rm operation/i },
+    { id: 'host_isolation_refused', class: 'transport_or_host', pattern: /Refusing to use .+ as an isolation worktree/i },
     { id: 'host_capacity', class: 'transport_or_host', pattern: /Concurrent \w+ limit reached/i },
     { id: 'hot_swap_lost_request', class: 'transport_or_host', pattern: /hot-swap|server restart onto a new build|request lost during/i },
     { id: 'interrupted_by_caller', class: 'transport_or_host', pattern: /interrupted by user|interrupted for tool use|Tool call interrupted|session ended before this call|operation was cancelled|operation aborted/i },
-    { id: 'connection_error', class: 'transport_or_host', pattern: /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|EPIPE|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|fetch failed|socket hang up|nnection (refused|reset|closed)|not connected|server (has )?disconnected|Connection closed|MCP error -32000|issuer certificate|certificate (verify|has expired)|self.signed certificate|SSL_ERROR|TLS handshake/i },
-    { id: 'request_timeout', class: 'transport_or_host', pattern: /timed? ?out|timeout/i },
 
     // ---- panne de l'outil : the tool answered with a failure ----
-    { id: 'upstream_refused', class: 'tool_failure', pattern: /status code 5\d\d|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time|rate limit|\b429\b|quota exceeded|too many requests|insufficient_quota|auth_failed|Authentication failed|Unauthorized|invalid_api_key|\b401\b/i },
+    // -32603 means the handler ran and threw: whatever the words inside, the
+    // tool is the one that failed.
     { id: 'internal_error', class: 'tool_failure', pattern: /MCP error -32603|Internal error|INTERNAL_ERROR|Erreur interne/i },
-    { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|browser has been closed|Browser is already in use/i },
+    // Something the tool itself depends on is missing: a model, a collection.
+    { id: 'dependency_missing', class: 'tool_failure', pattern: /(model|collection|index|table|column|bucket|kernel|embedding) .{0,80}(does not exist|not found|introuvable|non trouv[ée])/i },
+    { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|ZodError|ValidationError|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|browser has been closed|Browser is already in use/i },
+    { id: 'upstream_refused', class: 'tool_failure', pattern: /status code 5\d\d|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time|rate limit|\b429\b|quota exceeded|too many requests|insufficient_quota|auth_failed|Authentication failed|Authentication Needed|Unauthorized|invalid_api_key|Insufficient Balance|\b401\b|\b402\b|\b404\b/i },
     { id: 'server_file_error', class: 'tool_failure', pattern: /ENOENT|EACCES|EPERM|EBUSY|EMFILE|unreadable|illisible|corrupt/i },
+    // Last, and as narrow as possible: a connection that never got a verdict.
+    { id: 'connection_error', class: 'transport_or_host', pattern: /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|EPIPE|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|fetch failed|socket hang up|nnection (refused|reset|closed)|not connected|server (has )?disconnected|Connection closed|MCP error -32000|issuer certificate|certificate (verify|has expired)|self.signed certificate|SSL_ERROR|TLS handshake/i },
+    { id: 'request_timeout', class: 'transport_or_host', pattern: /timed? ?out|timeout/i },
 ];
 
 const RULE_CLASS = new Map(TOOL_ERROR_RULES.map((r) => [r.id, r.class]));
@@ -121,15 +161,12 @@ export const EMPTY_ERROR_TEXT = 'empty_error_text';
 const ERROR_TEXT_SCAN_CHARS = 2000;
 
 /**
- * Fingerprint of the rule table (ids, classes, patterns). It is mixed into the
- * tool-usage cache's normalizer version, so editing a rule re-parses the corpus
- * instead of serving counts classified by the previous table.
+ * The text as the table reads it: whitespace collapsed, trimmed, capped.
+ * The same normalization keys the unclassified texts, so a text that differs
+ * only by its line breaks is one text, not two.
  */
-export function getToolErrorRulesVersion(): string {
-    return createHash('sha1')
-        .update(TOOL_ERROR_RULES.map((r) => `${r.id}\u0000${r.class}\u0000${r.pattern.source}\u0000${r.pattern.flags}`).join('\u0001'))
-        .digest('hex')
-        .slice(0, 12);
+export function normalizeToolErrorText(rawText: string): string {
+    return String(rawText ?? '').replace(/\s+/g, ' ').trim().slice(0, ERROR_TEXT_SCAN_CHARS);
 }
 
 /** Text of a tool_result block: a plain string, or the text parts of a content array. */
@@ -147,7 +184,7 @@ export function extractToolResultText(block: any): string {
 }
 
 export function classifyToolErrorText(rawText: string): { class: ToolErrorClass; rule: string } {
-    const text = String(rawText ?? '').replace(/\s+/g, ' ').trim().slice(0, ERROR_TEXT_SCAN_CHARS);
+    const text = normalizeToolErrorText(rawText);
     if (!text) return { class: 'unclassified', rule: EMPTY_ERROR_TEXT };
     for (const rule of TOOL_ERROR_RULES) {
         if (rule.pattern.test(text)) return { class: rule.class, rule: rule.id };
@@ -156,18 +193,45 @@ export function classifyToolErrorText(rawText: string): { class: ToolErrorClass;
 }
 
 /**
+ * Fingerprint of a table AND of the code that reads a text. Exported with its
+ * inputs so a test can prove that either one changes the result.
+ */
+export function computeToolErrorRulesVersion(rules: readonly ToolErrorRule[], ...readers: Array<(...args: any[]) => unknown>): string {
+    const hash = createHash('sha1').update(rules.map((r) => `${r.id} ${r.class} ${r.pattern.source} ${r.pattern.flags}`).join(''));
+    for (const reader of readers) hash.update('\u0000').update(reader.toString());
+    return hash.digest('hex').slice(0, 12);
+}
+
+/**
+ * The fingerprint of THIS table and of the code that reads a text. It is mixed
+ * into the tool-usage cache's normalizer version, so editing a rule — or the
+ * normalization, the scan window or the result-text reader — re-parses the
+ * corpus instead of serving counts the previous code produced.
+ */
+export function getToolErrorRulesVersion(): string {
+    return computeToolErrorRulesVersion(TOOL_ERROR_RULES, classifyToolErrorText, normalizeToolErrorText, extractToolResultText);
+}
+
+/**
  * Credential shapes masked before an error text leaves the tool. An error text
  * is session content: a Bash failure can carry a token in its command line,
  * and the answer is meant to be quotable in a report.
+ *
+ * The base is the repository's own masker (`maskSecretTextForPublication`,
+ * aligned on 44 measured shapes in #1957). The shapes it does not cover are
+ * added here, each matched on its full known format — a prefix and its
+ * length — so an ordinary word can never match.
  */
-export function redactCredentialShapes(text: string): string {
-    let out = String(text ?? '');
-    out = out.replace(/\b(sk|ghp|gho|ghu|ghs|ghr|github_pat|xox[baprs]|hf|AKIA|ASIA)[A-Za-z0-9_-]{8,}/g, '$1…[redacted]');
-    out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, 'AIza…[redacted]');
-    out = out.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [redacted]');
+export function maskToolErrorText(text: string): string {
+    let out = maskSecretTextForPublication(String(text ?? ''));
+    out = out.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, '[redacted-gh]');
+    out = out.replace(/\bgithub_pat_[A-Za-z0-9_]{20,}/g, '[redacted-gh]');
+    out = out.replace(/\bsk-[A-Za-z0-9_-]{16,}/g, '[redacted-sk]');
+    out = out.replace(/\bhf_[A-Za-z0-9]{20,}/g, '[redacted-hf]');
+    out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[redacted-google]');
+    out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{12,}\b/g, '[redacted-aws]');
     out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, '[redacted-jwt]');
-    out = out.replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^@\s/]+)@/gi, '$1:[redacted]@');
-    out = out.replace(/([?&](?:key|token|api_key|apikey|access_token|secret|password|sig)=)([^&\s]+)/gi, '$1[redacted]');
     out = out.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[redacted-pem]');
+    out = out.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]{8,}/gi, '$1[redacted]');
     return out;
 }
