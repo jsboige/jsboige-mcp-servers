@@ -88,6 +88,10 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+// #4596 grain — the word the tool and the CLI must SHARE for the
+// non-designated refusal: the test compares the CLI's output with the REAL
+// module's constant, not with a copy of it.
+import { MIRROR_SKIP_REASON_NOT_DESIGNATED } from '../dashboard-mirror-writer.js';
 
 const SERVER_ROOT = path.resolve(__dirname, '../../../..');
 const FIXTURES = path.join(__dirname, 'fixtures', 'rsm-dashboard-append-pg-primary');
@@ -222,7 +226,11 @@ const EXPECTED_OUTPUT = {
 };
 
 type Scenario = {
-  gate: 'open' | 'closed';
+  // 'open' | 'closed' — the gate is env-driven (the existing witnesses).
+  // 'data' — the gate is DATA-gated, as the real `resolvePrimaryGate` is: it
+  // reads the backfill marker's cached state, and only the CLI's warm-up can
+  // make it open (#4915 follow-up, 28/11).
+  gate: 'open' | 'closed' | 'data';
   pg: 'ok' | 'fail' | 'fail-once' | 'throw' | 'fail-again';
   writeFail?: boolean; // target is a DIRECTORY: unreadable file half AND a failing write
   // Re-review #4915 knobs (see the fixture docstrings).
@@ -243,9 +251,27 @@ type Scenario = {
   // #4596 knobs.
   // absent = pre-#4596 served build (the guard must fail OPEN, silently).
   // broken = the module exists without the guard (fail OPEN too, but SAYING so).
-  mirrorWriterModule?: 'stub' | 'absent' | 'broken';
+  mirrorWriterModule?: 'stub' | 'absent' | 'broken' | 'no-divergence' | 'no-constant';
   mirrorWriterDesignated?: boolean; // the stub's answer when the module is present (default true)
   mirrorWriter?: string; // ROOSYNC_DASHBOARD_MIRROR_WRITER as the child sees it (feeds the reason string)
+  // #4596 grain — the SERVED module's skip reason, overridden with a SENTINEL
+  // to prove the CLI reports the module's word and not one of its own.
+  mirrorSkipReason?: string;
+  // #4596 grain — the stub reports a DIVERGENCE (the CLI's own branch).
+  mirrorDivergence?: boolean;
+  // #4915 (ai-01 follow-up, 28/11) knobs.
+  // gate: 'data' → the gate is DATA-gated (the real resolvePrimaryGate): it
+  // reads the backfill marker's cached state, and only the CLI's warm-up can
+  // make it open. 'open'/'closed' stay env-driven (the existing witnesses).
+  // markerModule: 'absent' → a served build WITHOUT the bundled
+  // @vibesync/core (a pre-#4918 vintage): the warm-up cannot load.
+  markerModule?: 'absent';
+  // The marker's outcome: 'complete' (the marker is in PG) | 'absent' (no
+  // marker row, or a lookup that proved nothing).
+  marker?: 'complete' | 'absent';
+  // Journal the marker's own announcements (the default is silence, so the
+  // existing witnesses' exact journal assertions do not drift).
+  markerJournal?: boolean;
   seed?: string | null; // file state before the run (default SEED_FILE; null = no file)
 };
 
@@ -302,6 +328,16 @@ function runScenario(scenario: Scenario): Run {
         path.join(FIXTURES, 'dashboard-mirror-writer-broken.mjs'),
         path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
       );
+    } else if (scenario.mirrorWriterModule === 'no-divergence') {
+      copyFileSync(
+        path.join(FIXTURES, 'dashboard-mirror-writer-no-divergence.mjs'),
+        path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
+      );
+    } else if (scenario.mirrorWriterModule === 'no-constant') {
+      copyFileSync(
+        path.join(FIXTURES, 'dashboard-mirror-writer-no-constant.mjs'),
+        path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
+      );
     } else if (scenario.mirrorWriterModule !== 'absent') {
       copyFileSync(
         path.join(FIXTURES, 'dashboard-mirror-writer-stub.mjs'),
@@ -309,6 +345,30 @@ function runScenario(scenario: Scenario): Run {
       );
     }
     copyFileSync(path.join(FIXTURES, 'fake-clock.mjs'), path.join(root, 'fake-clock.mjs'));
+
+    // #4915 (ai-01 follow-up, 28/11) — the backfill marker, at the path the
+    // CLI imports it from: the SERVED BUILD's bundled @vibesync/core copy
+    // (`node_modules/@vibesync/core/dist/services/unified-store/`). The store
+    // stub reads the SAME file's state, so the gate is data-driven exactly as
+    // the real one is: the CLI's warm-up is what makes it open.
+    //
+    // `markerModule: 'absent'` is the pre-#4918 vintage (a build without the
+    // bundled @vibesync/core): the CLI must degrade to the previous behaviour
+    // instead of failing at import time.
+    if (scenario.markerModule !== 'absent') {
+      const markerDir = path.join(
+        root,
+        'build',
+        'node_modules',
+        '@vibesync',
+        'core',
+        'dist',
+        'services',
+        'unified-store'
+      );
+      mkdirSync(markerDir, { recursive: true });
+      copyFileSync(path.join(FIXTURES, 'pg-backfill-marker-stub.mjs'), path.join(markerDir, 'pg-backfill-marker.js'));
+    }
 
     const journalPath = path.join(root, 'journal.log');
     if (scenario.writeFail) {
@@ -342,9 +402,15 @@ function runScenario(scenario: Scenario): Run {
       RSM_APPEND_TEST_SYNC_IDS: scenario.syncIds ? '1' : '',
       RSM_APPEND_TEST_SYNC_STATUS: scenario.syncStatus ? '1' : '',
       RSM_APPEND_TEST_MIRROR_DESIGNATED: scenario.mirrorWriterDesignated === false ? '0' : '1',
+      RSM_APPEND_TEST_MARKER: scenario.marker ?? 'complete',
+      RSM_APPEND_TEST_MARKER_JOURNAL: scenario.markerJournal ? '1' : '0',
       ...(scenario.mirrorWriter === undefined
         ? {}
         : { ROOSYNC_DASHBOARD_MIRROR_WRITER: scenario.mirrorWriter }),
+      ...(scenario.mirrorSkipReason === undefined
+        ? {}
+        : { RSM_APPEND_TEST_MIRROR_REASON: scenario.mirrorSkipReason }),
+      RSM_APPEND_TEST_MIRROR_DIVERGENCE: scenario.mirrorDivergence === true ? '1' : '',
     });
 
     const res = spawnSync(
@@ -1287,7 +1353,9 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
     expect(run.parsed).toEqual({
       ...EXPECTED_OUTPUT,
       gdriveSkipped: true,
-      gdriveSkippedReason: expect.stringContaining('ROOSYNC_DASHBOARD_MIRROR_WRITER'),
+      // The word the MCP tool reports for the SAME refusal — read from the
+      // served module, so the two surfaces cannot drift apart silently.
+      gdriveSkippedReason: MIRROR_SKIP_REASON_NOT_DESIGNATED,
     });
     expect(run.stderr).toContain('WARN');
     expect(run.stderr).toContain('siège non désigné');
@@ -1306,6 +1374,30 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
       UNLOCK,
     ]);
     expect(pgSyncLines(run.journal)).toEqual([sync(false, 1)]); // PG went first, once
+  }, 15000);
+
+  it('the skip reason is the SERVED module word, not a word of the CLI', () => {
+    // #4596 grain — the MCP tool and this CLI report the SAME refusal and
+    // must spell it the SAME way. A CLI that spelled the refusal itself would
+    // pass the nominal witness above (the stub's default word is the module's)
+    // and drift the day the module's word changes: the SENTINEL is what tells
+    // the two apart.
+    const run = runScenario({
+      gate: 'open',
+      pg: 'ok',
+      mirrorWriterDesignated: false,
+      mirrorWriter: 'myia-ai-01',
+      mirrorSkipReason: 'not-designated-writer::sentinel',
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.parsed).toMatchObject({
+      gdriveSkipped: true,
+      gdriveSkippedReason: 'not-designated-writer::sentinel',
+    });
+    // The prose still names the variable, for a human reading the journal.
+    expect(run.stderr).toContain('siège non désigné');
+    expect(run.stderr).toContain('ROOSYNC_DASHBOARD_MIRROR_WRITER=myia-ai-01');
   }, 15000);
 
   it('a status landing during the attempt is not CARRIED either: the verdict precedes the file half', () => {
@@ -1330,7 +1422,7 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
     expect(run.parsed).toEqual({
       ...EXPECTED_OUTPUT,
       gdriveSkipped: true,
-      gdriveSkippedReason: expect.stringContaining('ROOSYNC_DASHBOARD_MIRROR_WRITER'),
+      gdriveSkippedReason: MIRROR_SKIP_REASON_NOT_DESIGNATED,
     }); // no `fileStatusCarried`: the carry branch was never reached
     expect(run.stderr).toContain('siège non désigné');
     expect(run.stderr).not.toContain('reporté'); // nothing was carried
@@ -1376,14 +1468,164 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
   it('a served module that exists WITHOUT the guard fails open too, and says so (independent review 27/11)', () => {
     // A broken artifact must not read like the deliberate "module absent"
     // case above: same fallback (the mirror is written, no skip field), but
-    // the journal of the seat carries the line — `code` names the class, and
-    // the export check throws without one.
+    // the journal of the seat carries the line — `code` names the CLASS of
+    // what is missing (MIRROR_GUARD_EXPORT_ABSENT), never a path and never a
+    // secret.
     const run = runScenario({ gate: 'open', pg: 'ok', mirrorWriterModule: 'broken' });
 
     expect(run.status).toBe(0);
-    expect(run.stderr).toContain('[MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=none)');
+    expect(run.stderr).toContain(
+      'WARN: [MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=MIRROR_GUARD_EXPORT_ABSENT)'
+    );
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED);
+  }, 15000);
+
+  it('a served guard WITHOUT the divergence export says so too — a broken artifact, not a vintage', () => {
+    // The divergence export was born WITH the guard (same commit): a served
+    // module that carries one and not the other is broken. The CLI must say
+    // it, at WARN level, with the class in a `code` — a seat that writes the
+    // mirror and cannot say WHY its two names disagree is exactly the case
+    // the round-3 review asked to be named.
+    const run = runScenario({ gate: 'open', pg: 'ok', mirrorWriterModule: 'no-divergence' });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain(
+      'WARN: [MIRROR-WRITER #4596] garde servie sans l’export de divergence (code=MIRROR_GUARD_DIVERGENCE_ABSENT)'
+    );
+    // The mirror is still written: the guard itself works, only the
+    // divergence report is missing.
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED);
+  }, 15000);
+
+  it('a served guard WITHOUT the skip reason constant says so — and never falls back to a word of its own', () => {
+    // The constant was born WITH the guard (same commit): a served module
+    // carrying one and not the other is broken. The CLI cannot answer with a
+    // word of its own here — that is the drift the constant exists to
+    // prevent — so it fails open and SAYS SO, with the class in a `code`.
+    const run = runScenario({ gate: 'open', pg: 'ok', mirrorWriterModule: 'no-constant' });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain(
+      'WARN: [MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=MIRROR_GUARD_CONSTANT_ABSENT)'
+    );
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED);
+  }, 15000);
+
+  it('a WRITING seat whose two names disagree says so — the CLI names the divergence', () => {
+    // The CLI's own divergence branch, without a witness until now: the stub
+    // had no `mirrorWriterDivergence`, so the branch was never taken.
+    const run = runScenario({ gate: 'open', pg: 'ok', mirrorDivergence: true });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain('[MIRROR-WRITER #4596]');
+    expect(run.stderr).toContain('élu par declared');
+    expect(run.stderr).toContain('déclaré myia-po-2024');
+    expect(run.stderr).toContain('host MYIA-PO-2024');
+    // A divergence is a statement, not a failure: the mirror is written.
     expect(run.parsed).toEqual(EXPECTED_OUTPUT);
     expect(run.file).toBe(STAMPED);
   }, 15000);
 });
+
+/**
+ * #4915 follow-up (ai-01, 28/11) — the gate is DATA-gated, and the marker it
+ * reads is resolved ASYNCHRONOUSLY.
+ *
+ * `resolvePrimaryGate` asks `getBackfillMarkerState('dashboard') === 'complete'`;
+ * that state lives in a cache warmed by `ensureBackfillMarkersFresh`. The MCP
+ * host warms it at startup, the send CLI warms it before it decides — the
+ * append CLI did NOT, so a one-shot process read `'unknown'`, which the gate
+ * treats as CLOSED: the CLI kept writing the G: file FIRST, unstamped, on a
+ * seat whose marker was complete. Every listener post then counted as a
+ * RESIDUAL write for #4131's Phase D instrument — the gate was structurally
+ * bypassed whatever the store held.
+ *
+ * These witnesses use `gate: 'data'` — the real resolution — and the marker
+ * double the CLI imports FROM THE SERVED BUILD's bundled @vibesync/core
+ * (the copy the store module itself resolves; the cache is per module
+ * instance). The gate opens ONLY if the CLI warmed THAT copy.
+ */
+describe('#4915 follow-up — the gate is DATA-gated: the CLI must warm the marker first', () => {
+  it('warms the marker before it reads the gate: the gate opens, PG goes first, the file is a stamped mirror', () => {
+    // The subject: the warm-up happens BEFORE the gate is consulted, and it
+    // warms the copy the gate reads. Without the warm-up the gate reads
+    // 'unknown' → CLOSED → the file is written first, unstamped.
+    const run = runScenario({ gate: 'data', pg: 'ok', marker: 'complete', markerJournal: true });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toBe('');
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED); // the stamp is what the Phase D instrument reads
+    expect(run.journal).toEqual([
+      'marker:complete', // the warm-up, BEFORE the lock is taken
+      LOCK,
+      'read:file',
+      'gate:open:complete', // the gate read the WARMED marker
+      sync(false, 1), // the file did NOT yet carry the id → PG went first
+      UNLOCK,
+      LOCK,
+      'path',
+      STAMP_LINE,
+      UNLOCK,
+    ]);
+  }, 15000);
+
+  it('a marker that proves nothing keeps the gate CLOSED: the file-first path, byte for byte', () => {
+    // The fail-safe: an unproven scope (no marker row, or a lookup that failed)
+    // resolves to the G: path. The warm-up must NOT open the gate on its own —
+    // and an escalation is never lost.
+    const run = runScenario({ gate: 'data', pg: 'ok', marker: 'absent', markerJournal: true });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toBe('');
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(GOLDEN); // no stamp: the pre-existing bytes
+    expect(run.journal).toEqual([
+      'marker:absent',
+      LOCK,
+      'read:file',
+      'gate:closed:absent',
+      'markdown:none',
+      'path',
+      sync(true, 1), // the file carried the id → the file went first
+      UNLOCK,
+    ]);
+  }, 15000);
+
+  it('a served build WITHOUT the bundled marker degrades to the previous behaviour (and says so)', () => {
+    // A vintage predating the bundled @vibesync/core cannot load the marker:
+    // the CLI must fall back to the previous behaviour instead of failing at
+    // import time — the escalation is never lost, and the seat says why.
+    const run = runScenario({ gate: 'data', pg: 'ok', markerModule: 'absent' });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain('module de marqueur absent du build servi');
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(GOLDEN); // no stamp: the gate stayed closed
+  }, 15000);
+
+  it('the warm-up does not touch the env-driven gates: the existing witnesses are unchanged', () => {
+    // The warm-up is a RESOLUTION, not a gate change: an explicitly closed
+    // gate stays closed, and the file-first bytes do not move.
+    const run = runScenario({ gate: 'closed', pg: 'ok', markerJournal: true });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toBe('');
+    expect(run.file).toBe(GOLDEN);
+    expect(run.journal).toEqual([
+      'marker:complete', // the marker IS complete…
+      LOCK,
+      'read:file',
+      'gate:closed', // …and the explicit gate still wins
+      'markdown:none',
+      'path',
+      sync(true, 1),
+      UNLOCK,
+    ]);
+  }, 15000);
+});
+
 

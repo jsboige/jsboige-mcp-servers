@@ -135,7 +135,12 @@ import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
 import { getUnifiedStoreReader } from './reader-factory.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
-import { isDesignatedMirrorWriter, reconcileLockMachineId } from './dashboard-mirror-writer.js';
+import {
+  dashboardMirrorWriter,
+  isDesignatedMirrorWriter,
+  mirrorWriterMachineId,
+  reconcileLockMachineId,
+} from './dashboard-mirror-writer.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { isGdriveConflictCopyFile } from '../roosync/DashboardMirrorService.js';
 
@@ -901,11 +906,28 @@ export async function reconcileDashboardsFromGDrive(
     // one. `mirrorArmed` stays false, so the repair above AND the
     // materialization pass below are both held by this single branch.
     result.mirrorRepairSkipped = 'not-designated-writer';
+    // #4596 — the refusal was SILENT until now: a non-designated seat wrote
+    // nothing to the journal, so the 24 h criterion of the issue could not
+    // tell a guarded seat from a miswired one. The line carries the IDENTITY
+    // of this seat and nothing else — no key, no dashboard name, no path, no
+    // content: a log line is a broadcast, and the mirror's payloads are not.
+    logger.info(
+      '[dashboard-reconcile] mirror repair skipped: this seat is not the designated mirror writer (#4596)',
+      {
+        seat: mirrorWriterMachineId(),
+        host: reconcileLockMachineId(),
+        writer: dashboardMirrorWriter(),
+      }
+    );
   } else if (typeof options.writeMirror !== 'function') {
     result.mirrorRepairSkipped = 'no-writer';
   } else {
+    // #4596 — the holder names the HOST through the one identity the lock
+    // keys and the refusal line already use: a COMPUTERNAME that is defined
+    // but EMPTY is an absent one. `??` alone kept the blank and published
+    // `machine: ""` on such a seat.
     const holderJson = JSON.stringify({
-      machine: process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'unknown',
+      machine: reconcileLockMachineId(),
       pid: process.pid,
       at: new Date().toISOString(),
     });
@@ -955,8 +977,9 @@ export async function reconcileDashboardsFromGDrive(
   if (!isArchiveScanEnabled()) {
     result.archiveScanSkipped = 'disabled';
   } else {
+    // #4596 — same identity as the mirror-repair holder above.
     const holderJson = JSON.stringify({
-      machine: process.env.COMPUTERNAME ?? process.env.HOSTNAME ?? 'unknown',
+      machine: reconcileLockMachineId(),
       pid: process.pid,
       at: new Date().toISOString(),
     });

@@ -922,61 +922,107 @@ def test_belt_out_of_budget_or_without_a_reader_makes_no_call(monkeypatch, tmp_p
     assert not any(p.startswith(str(tmp_path)) for p in sys.path)
 
 
-def _local_import_closure(source, scripts):
-    """Every sibling module `source` imports, transitively — DERIVED, never a frozen list.
+def _guard_siblings(guard: Path) -> tuple[str, ...]:
+    """The guard's module-level sibling imports, DERIVED from the guard itself.
 
-    `check_lane_claim.py` started importing `pr_catalogue` on 26/11 (CoursIA `43317ff248`,
-    #28347); the belt test's copy list still named three files, so it answered
-    `unavailable: ModuleNotFoundError: No module named 'pr_catalogue'` on every seat that
-    HAS a checkout — and never in CI, which skips it. A derived closure cannot fall behind:
-    a new sibling import is followed with no edit here."""
+    The list used to be written by hand (`grain_tag`, `claim_cap_advice`), so a guard
+    that gains a sibling import broke this test with a bare `ModuleNotFoundError` --
+    measured on `pr_catalogue` (CoursIA, 24/11): the belt answered `unavailable` and the
+    guard was never exercised, on every seat that carries a CoursIA checkout (CI skips
+    the test, so the CI stayed green while the seat was red).
+
+    Derived here: the sibling is whatever the guard imports at module level from its own
+    directory, in BOTH statement forms, and whatever those siblings import in turn. A
+    stdlib import (`json`, `datetime`) has no `scripts/<name>.py` and is filtered out by
+    the existence test; a dotted import (`scripts.ci.…`) is a package path, not a
+    sibling, and is skipped.
+
+    Both forms, because the first derivation read `from X import` only and the guard
+    then gained `import pr_provenance` (CoursIA `49921a9bd5`, #28938, 29/11 08:07Z): the
+    belt answered `unavailable` again, the same way. Followed transitively, because a
+    sibling that gains its own sibling import would break the copy the same way.
+    """
     import ast
-    seen, todo = [], [source]
+    names: list[str] = []
+    todo = [guard]
     while todo:
-        for node in ast.walk(ast.parse(todo.pop())):
+        tree = ast.parse(todo.pop(0).read_text(encoding="utf-8"))
+        for node in tree.body:                  # module level only: a lazy import is not
             if isinstance(node, ast.Import):
-                mods = [alias.name.split(".")[0] for alias in node.names]
+                modules = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                mods = [node.module.split(".")[0]]
+                modules = [node.module]
             else:
                 continue
-            for mod in mods:
-                candidate = scripts / f"{mod}.py"
-                if mod not in seen and candidate.is_file():
-                    seen.append(mod)
-                    todo.append(candidate.read_text(encoding="utf-8"))
-    return seen
+            for module in modules:
+                if "." in module or module == "__future__" or module in names:
+                    continue
+                path = guard.parent / f"{module}.py"
+                if path.is_file() and path != guard:
+                    names.append(module)
+                    todo.append(path)
+    return tuple(names)
 
 
-def test_the_belt_copy_list_is_derived_from_the_reader_imports(tmp_path):
-    """Pins the derivation itself, with no checkout — so CI sees it too. A transitive
-    sibling is followed, a stdlib name and an unimported sibling are not copied."""
+def test_guard_siblings_are_derived_from_the_guard(tmp_path):
+    """The derivation, on a guard that gains a sibling: the new one is found, the stdlib
+    one is not, and the list does not depend on a hand-written tuple."""
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    (scripts / "sibling_a.py").write_text("import os\n", encoding="utf-8")
-    (scripts / "sibling_b.py").write_text("from sibling_a import x\n", encoding="utf-8")
+    (scripts / "grain_tag.py").write_text("x = 1\n", encoding="utf-8")
+    (scripts / "pr_catalogue.py").write_text("y = 2\n", encoding="utf-8")
+    guard = scripts / "check_lane_claim.py"
+    guard.write_text(
+        "import json\n"
+        "from grain_tag import extract_lane\n"
+        "from pr_catalogue import est_catalogue\n"
+        "from scripts.ci.emit_dead_scope_warnings import _missing_comma_tokens\n",
+        encoding="utf-8")
+    assert _guard_siblings(guard) == ("grain_tag", "pr_catalogue")
+
+
+def test_guard_siblings_follow_the_import_form_and_the_siblings_own_imports(tmp_path):
+    """`import pr_provenance` (the form the guard gained on 29/11) is a sibling too, and so
+    is what a sibling imports at module level. A lazy import inside a function is not
+    followed, and neither is an existing file nobody imports. The CI sees this test, while
+    it skips the real-reader test below."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "grain_tag.py").write_text("import os\n", encoding="utf-8")
+    (scripts / "pr_catalogue.py").write_text("import deep_sibling\n", encoding="utf-8")
+    (scripts / "pr_provenance.py").write_text("import re, subprocess\n", encoding="utf-8")
+    (scripts / "deep_sibling.py").write_text("z = 3\n", encoding="utf-8")
+    (scripts / "lazy_sibling.py").write_text("", encoding="utf-8")
     (scripts / "not_imported.py").write_text("", encoding="utf-8")
-    got = sorted(_local_import_closure("import json\nfrom sibling_b import y\n", scripts))
-    assert got == ["sibling_a", "sibling_b"], got
+    guard = scripts / "check_lane_claim.py"
+    guard.write_text(
+        "import json\n"
+        "from grain_tag import extract_lane\n"
+        "from pr_catalogue import est_catalogue\n"
+        "import pr_provenance\n"
+        "def later():\n"
+        "    import lazy_sibling\n",
+        encoding="utf-8")
+    assert _guard_siblings(guard) == ("grain_tag", "pr_catalogue", "pr_provenance",
+                                      "deep_sibling")
 
 
 def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
     """The stand-in above proves the plumbing; this one runs the REAL reader of a CoursIA
-    checkout (copied, so the test reads no git state), so a renamed symbol, a changed
-    `prs` seam or a NEW sibling import fails HERE, on any seat that has the checkout,
-    instead of answering `unavailable` in production. Skipped where there is no checkout
-    (CI). The copy list is the reader's own import closure, not a list to remember."""
+    checkout (copied, so the test reads no git state), so a renamed symbol or a changed
+    `prs` seam fails HERE, on any seat that has the checkout, instead of answering
+    `unavailable` in production. Skipped where there is no checkout (CI)."""
     import os
     import shutil
     repo = Path(os.environ.get("NBCODER_TEST_COURSIA_REPO", "D:/dev/CoursIA"))
-    reader = repo / "scripts" / "check_lane_claim.py"
-    if not reader.is_file():
+    guard = repo / "scripts" / "check_lane_claim.py"
+    if not guard.is_file():
         pytest.skip("no CoursIA checkout on this seat")
-    names = ["check_lane_claim"] + _local_import_closure(
-        reader.read_text(encoding="utf-8"), repo / "scripts")
+    siblings = _guard_siblings(guard)
     (tmp_path / "scripts").mkdir()
-    for name in names:
-        shutil.copyfile(repo / "scripts" / f"{name}.py", tmp_path / "scripts" / f"{name}.py")
+    shutil.copyfile(guard, tmp_path / "scripts" / guard.name)
+    for module in siblings:
+        shutil.copyfile(repo / "scripts" / f"{module}.py", tmp_path / "scripts" / f"{module}.py")
     pages = [[_belt_pr(1, f"lane {BELT_LANE} -- ours\n\nCloses #27130"),
               _belt_pr(28250, "Lot 2.\n\n[DELIVERED] lane myia-po-2024:CoursIA-2 -- five ports\n\n"
                               "Closes #27130"),
@@ -987,8 +1033,8 @@ def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
     try:
         belt = nbcd.occupation_belt(tmp_path, 27130, BELT_LANE, LOT2)
     finally:
-        for name in names:                      # the guard and every sibling, cached
-            sys.modules.pop(name, None)
+        for module in siblings:                  # the guard's siblings, cached
+            sys.modules.pop(module, None)
     assert belt["status"] == "ok" and belt["citing"] == 1, belt
     assert [(f["number"], f["lane"], f["touches_notebook"], f["source"])
             for f in belt["findings"]] == [(28250, "myia-po-2024:CoursIA-2", True, "belt")]
