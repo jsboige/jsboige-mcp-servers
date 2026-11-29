@@ -175,6 +175,9 @@ describe('#4149 F2 — complétude de la surface du gate HTTP', () => {
             ['roosync_inventory', { type: 'health' }],
             ['roosync_dashboard', { action: 'read', type: 'workspace' }],
             ['roosync_dashboard', { action: 'read_overview' }],
+            // #5002 : le census LIT le journal — il n'ecrit rien, il ne mute
+            // aucune cle ; il doit donc rester une lecture (pas d'identite).
+            ['roosync_dashboard', { action: 'census', tags: ['degraded'] }],
             ['roosync_messages', { action: 'inbox' }],
             ['roosync_messages', { action: 'stats' }],
             ['roosync_manage', { action: 'stats' }],
