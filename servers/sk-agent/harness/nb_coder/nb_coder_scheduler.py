@@ -319,6 +319,37 @@ FAILURE_COUNTERS = {"content": "content_failed", "admission": "admission_failed"
 # turn; the scheduler now asks for it once, from the grain's own trace.
 VERIFY_RECOVERY_PREFIX = "verify-error"
 
+
+# A verifier call that never answered for a reason that says RETRY -- a provider 429, a cut
+# transport, a relaying proxy that lost its hub -- is not a crash of the verifier either:
+# nothing was judged and nothing in the grain caused it. Measured 29/11 on CoursIA#29108
+# (po-2028:claudish): the seat's sidecar served locally three times between 01:19:07Z and
+# 01:27:46Z and its router refused `gpt-6.1-terra` (no credential there); the run's verifier
+# call met it after a 2329 s build with its gates green, the one recovery met it again
+# three minutes later, and the grain ended `failed` with a [RELEASED] whose cause was empty.
+# The driver names that refusal in the record (`verify.deferral`, the build stages'
+# `defer_refusal` reading); the scheduler waits on the same trace instead, without spending
+# the recovery, and a grain whose launches run out keeps its claim (`attempts-exhausted`).
+def verify_deferral(record: Path | None, verdict: str) -> str:
+    """The deferral the driver named for THIS run's verifier call, or "". Never raises.
+
+    Read only from a record whose verdict is the reaped verify-error: a resumed driver
+    that died early leaves the previous round's record in place, and a deferral read from
+    it would wait on a refusal this launch never met."""
+    if record is None or not (verdict or "").startswith(VERIFY_RECOVERY_PREFIX):
+        return ""
+    try:
+        rec = json.loads(record.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return ""
+    if not isinstance(rec, dict) or rec.get("verdict") != verdict:
+        return ""
+    v = rec.get("verify")
+    deferral = v.get("deferral") if isinstance(v, dict) else None
+    if not isinstance(deferral, str) or not deferral.startswith(DEFERRED_VERDICT_PREFIXES):
+        return ""
+    return deferral
+
 # The automatic [RELEASED] named the verdict alone (`verify-reject`): why the grain ended
 # without a PR stayed in a run record that no other lane can read. 28/11, CoursIA#28944:
 # the coordinator requires a release without a PR to cite the verifier's rejecting line,
@@ -1270,10 +1301,15 @@ class Scheduler:
             cmd.append("--fresh-worktree")
         if item.get("allow_foreign_origin", False):
             cmd.append("--allow-foreign-origin")
-        if item.get("revise_from"):
+        if resume_from:
+            # set by the scheduler from the record THIS grain's last launch wrote (a
+            # verifier that judged nothing): it is newer than the trace a resumed item
+            # names, and re-running that item's revision would pay its coder turn again
+            cmd += ["--verify-from", str(resume_from)]
+        elif item.get("revise_from"):
             cmd += ["--revise-from", str(item["revise_from"])]
-        elif item.get("verify_from") or resume_from:
-            cmd += ["--verify-from", str(item.get("verify_from") or resume_from)]
+        elif item.get("verify_from"):
+            cmd += ["--verify-from", str(item["verify_from"])]
         return cmd
 
     # ---------------------------------------------------------------- ramp
@@ -1459,9 +1495,31 @@ class Scheduler:
                 self._event("completed", key=key, rc=rc, verdict=verdict,
                             elapsed_s=elapsed)
             elif (verdict.startswith(VERIFY_RECOVERY_PREFIX)
+                  and (trace := self.launch_record(entry.get("item") or {})) is not None
+                  and (deferral := verify_deferral(trace, verdict))):
+                # The verifier's call was refused for a reason that says RETRY (see
+                # verify_deferral): wait on the same trace, as a deferral does -- the
+                # recovery is not spent and the claim is never released. The launches
+                # bound it (attempts-exhausted keeps the claim and names the trace).
+                g["status"] = "deferred"
+                g["verify_deferrals"] = g.get("verify_deferrals", 0) + 1
+                g["resume_from"] = str(trace)
+                wait = min(self.args.backoff_s * g["verify_deferrals"],
+                           self.args.backoff_max_s)
+                wall_wait = provider_wall_wait(deferral)
+                if wall_wait is not None:
+                    wait = max(wait, wall_wait)
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("verify-deferred", key=key, rc=rc, verdict=verdict,
+                            deferral=deferral[:200], trace=str(trace),
+                            deferrals=g["verify_deferrals"], retry_in_s=wait)
+            elif (verdict.startswith(VERIFY_RECOVERY_PREFIX)
                   and g.get("verify_recoveries", 0) < getattr(self.args,
                                                               "verify_recoveries", 0)
-                  and (trace := self.run_trace(entry.get("item") or {})) is not None):
+                  # the record THIS launch wrote: a resumed item writes next to the trace
+                  # it names, never in the grain's own run dir (run_trace)
+                  and (trace := self.launch_record(entry.get("item") or {})) is not None):
                 # Deferred, not failed: the tree stays (the driver reuses it or re-creates
                 # it at the trace's head) and the ramp is not blocked by a crash that
                 # judged nothing. A second verify-error on the same grain fails as before.
@@ -1803,8 +1861,13 @@ class Scheduler:
                     and not g.get("occupation_wait")):
                 g["status"] = "failed"
                 g["finished"] = utcnow()
+                # a grain waiting on its own trace (a verifier refused for a reason that
+                # says retry) keeps it named: the claim is kept, the owning lane resumes it
+                if g.get("resume_from"):
+                    g["resumable_trace"] = g["resume_from"]
                 self._event("attempts-exhausted", key=key,
-                            attempts=g["attempts"], last_verdict=g.get("last_verdict"))
+                            attempts=g["attempts"], last_verdict=g.get("last_verdict"),
+                            **({"trace": g["resume_from"]} if g.get("resume_from") else {}))
                 self.state["ramp"]["deferred"] = max(
                     self.state["ramp"]["deferred"] - 1, 0)
         self._reap(now)
