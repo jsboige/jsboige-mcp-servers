@@ -152,6 +152,35 @@ def test_run_gates_language_info_uses_canon_in_creation(tmp_path):
     assert gates_bad["coord-refs"]["ok"] is False
 
 
+def _lang_gate(tmp_path, built_info, canon):
+    src = write_nb(tmp_path / "T-Python.ipynb", [], {"kernelspec": {"name": "python3"},
+                                                     "language_info": {"version": "3.13.15"}})
+    meta = {"kernelspec": {"name": ".net-csharp"}}
+    if built_info is not None:
+        meta["language_info"] = built_info
+    built = write_nb(tmp_path / "built.ipynb", [], meta)
+    gates = {g["gate"]: g for g in D.run_gates(src, built, create_mode=True,
+                                               canon_version=canon)}
+    return gates["language-info"]
+
+
+def test_a_donor_without_a_version_is_matched_by_a_build_without_one(tmp_path):
+    # CoursIA#29148 (o115s, 29/11): meta_from RL-06b declares `language_info: {"name": "C#"}`
+    # and no version; the build inherited exactly that, and the gate failed it.
+    g = _lang_gate(tmp_path, {"name": "C#"}, None)
+    assert g["ok"] is True and g["detail"] == {"canon": None, "built": None}
+    assert _lang_gate(tmp_path, None, None)["ok"] is True      # no language_info at all
+
+
+@pytest.mark.parametrize("built_info,canon", [
+    ({"name": "C#", "version": "3.13.15"}, None),       # the Python twin's version leaked
+    ({"name": "C#", "version": "3.13.15"}, "9.0.117"),
+    ({"name": "C#"}, "9.0.117"),                         # the donor's version was dropped
+])
+def test_a_build_that_differs_from_its_donor_still_fails(tmp_path, built_info, canon):
+    assert _lang_gate(tmp_path, built_info, canon)["ok"] is False
+
+
 # ---------------------------------------------------------------- prompts + segmentation
 def test_creation_prompts_contract(tmp_path):
     p1 = D.creation_prompt(27099, {"title": "t", "body": "corps", "comments": ""},
