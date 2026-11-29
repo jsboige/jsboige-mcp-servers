@@ -83,7 +83,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, classifyAgentReport, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
@@ -4183,6 +4183,206 @@ describe('#4939 harness-injected user turns', () => {
 		)));
 		expect(off.current_machine.request_malus).toMatchObject({ applied: 1 });
 		expect(off.current_machine.harness_turn_malus).toMatchObject({ applied: 0, enabled: false });
+	});
+});
+
+// ============================================================
+// #4992 — agent-written reports
+// ============================================================
+//
+// Measured live on the #2609 bench (2026-11-28, 15:39Z): the head of the page
+// was filled by agent REPORTS ("Round clos…", "[DONE] posté…", "**Tick … —
+// verdict : nominal**", "**Cycle … — synthèse**", "Veille consommée … **Bilan
+// du cycle**") plus one scheduled prompt written OUTSIDE this repository. A
+// report is prose by every structural test the engine applies, so it took the
+// slots the q4 composition reserves for human-authored passages.
+//
+// The anchor is the FORM of the opening, read at the writer — not the
+// authorship: the three q4 passages that make a wording green are ALSO
+// `role: assistant`, so a blanket authorship rule was measured and rejected
+// (it de-ranked the keepers too and took q4 from 1/4 to 0/4).
+describe('#4992 agent-written reports', () => {
+	// The VERBATIM openings the live bench ranked (2026-11-28, 15:39Z).
+	const ROUND_CLOS =
+		'Round clos. Ce qui a été fait : **#1924 → PR #1927.** Le garde des deux tests LLM de '
+		+ '`TestGoldenIntegration` testait la *présence* d\'`OPENAI_API_KEY`, pas sa *validité* : '
+		+ 'une clé refusée passait, puis le test échouait ensuite sur le job.';
+	const DONE_POSTED =
+		'[DONE] posté sur workspace-CoursIA. Vérifions le registre des questions user :';
+	const TICK_VERDICT =
+		'**Tick 28/09 ~15:30 (ai-01:Maintenance) — verdict : nominal, aucune action requise** '
+		+ '- Disques : C 30,6 % · D 20,9 % (⚠️ issue #41 notait 1,4 % de libre).';
+	const CYCLE_SYNTHESIS =
+		'**Cycle 11:23 — synthèse** Calme plat vérifié : rien à merger (master `f69029c4`, #666 en '
+		+ 'HOLD seule), triage vide, aucun post worker Argumentum nouveau.';
+	const VEILLE_BILAN =
+		'Veille consommée (sa sortie est déjà publiée). Cycle complet, rien en vol. **Bilan du cycle** : '
+		+ 'périmètre vert — hub `ok/hub`, watchdog 4 ticks OK, 9 619 req/6h, 0 erreur.';
+	const QUERY_ECHO =
+		'Requête : `\'coordinator cron cadence decision 3h deep dispatch\'`, workspace all. '
+		+ 'Rejouons en direct pour capturer le hit top-1 :';
+	// The english form of the same report — measured live (2026-11-28, q4 wording 1).
+	const CYCLE_COMPLETE_EN =
+		'Cycle complete. Cron `52aa67d6` (4h) alive, no re-arm needed. **Ce cycle** — aucun merge, '
+		+ 'par construction : #1071 (po-2024, CI verte, CLEAN) est retenue post-tag par son propre auteur.';
+	// The three passages that make a q4 wording green — ALSO `role: assistant`.
+	const KEEPER_REGISTRE =
+		'J\'ai lu tes deux réponses et traité les messages. Le registre n\'a plus de question ouverte. '
+		+ '**#53 (clés des fournisseurs pour po-2028) : envoyées** au coordination, reste la question '
+		+ 'des accès du fournisseur de paiement.';
+	const KEEPER_ARBITRAGES =
+		'Trois arbitrages sont ouverts. Je vérifie d\'abord leur état actuel, pour vous donner des chiffres '
+		+ 'frais et non ceux de ce matin : #2693 (re-scoper), #1171 (différé) et Copilot.';
+	const KEEPER_ISSUE =
+		'#2128 est encore ouverte alors que l\'arbitrage est acté depuis des tours — sur le dashboard '
+		+ 'seulement, pas sur la surface qu\'un tiers peut ouvrir.';
+	// NEGATIVE WITNESS (named by the issue): a real HUMAN decision sentence that
+	// QUOTES "[DONE]". It must stay prose.
+	const HUMAN_QUOTING_DONE =
+		'La décision sur #4915 est prise : le [DONE] posté par la lane n\'engage pas l\'arbitrage, la '
+		+ 'cadence reste à 4 h et la question reste ouverte au registre.';
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
+		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		delete process.env.SEMANTIC_FRAGMENT_MALUS;
+		delete process.env.SEMANTIC_REQUEST_MALUS;
+	});
+
+	test('every measured report opening is classified as a report', () => {
+		for (const content of [ROUND_CLOS, DONE_POSTED, TICK_VERDICT, CYCLE_SYNTHESIS, VEILLE_BILAN, QUERY_ECHO, CYCLE_COMPLETE_EN]) {
+			expect(classifyAgentReport(content, 'assistant')).toBe('agent_report');
+		}
+	});
+
+	test('the three measured keepers are NOT reports — the form separates them', () => {
+		for (const content of [KEEPER_REGISTRE, KEEPER_ARBITRAGES, KEEPER_ISSUE]) {
+			expect(classifyAgentReport(content, 'assistant')).toBeNull();
+		}
+	});
+
+	test('a report is de-ranked and reported under its own kind', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-report', chunk_type: 'message_exchange', role: 'assistant', content: ROUND_CLOS, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results).toHaveLength(1);
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.agent_report_malus).toMatchObject({
+			applied: 1,
+			by_kind: { agent_report: 1 },
+			enabled: true
+		});
+	});
+
+	test('a report is de-ranked, never dropped by exclude_tool_results', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-report', chunk_type: 'message_exchange', role: 'assistant', content: TICK_VERDICT, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage', exclude_tool_results: true },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results).toHaveLength(1);
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+	});
+
+	test('NEGATIVE WITNESS: a human decision sentence quoting "[DONE]" stays prose — no de-rank', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', content: HUMAN_QUOTING_DONE, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.current_machine.agent_report_malus).toBeUndefined();
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+	});
+
+	test('a report is not a passage — it never takes a reserved slot', () => {
+		const mkChunk = (snippet: string, score: number, over: Record<string, unknown> = {}) => ({
+			score, relevance: 'good', snippet,
+			chunk_type: 'message_exchange' as any, role: 'assistant' as const, relative_time: 'now',
+			message_position: undefined, tool_name: undefined, has_error: undefined,
+			...over,
+		});
+		const mkGroup = (taskId: string, snippet: string, score: number, over: Record<string, unknown> = {}) => ({
+			taskId, task_title: taskId, workspace: undefined, host_os: 'h1',
+			best_score: score, relevance: 'good', source: undefined, model: undefined,
+			chunks: [mkChunk(snippet, score, over)],
+		} as any);
+
+		const report = mkGroup('r1', ROUND_CLOS, 0.75, { agent_report_kind: 'agent_report' });
+		expect(isPassageGroup(report)).toBe(false);
+		// The keeper, same authorship, stays a passage.
+		expect(isPassageGroup(mkGroup('p1', KEEPER_ARBITRAGES, 0.9))).toBe(true);
+
+		const groups = [
+			mkGroup('p1', KEEPER_ARBITRAGES, 0.90), mkGroup('p2', KEEPER_ISSUE, 0.85),
+			mkGroup('f1', 'court', 0.80), report,
+		];
+		const stats = composePassageSlots(groups, 3, 3);
+		expect(stats.groups_promoted).toBe(0);
+		expect(groups.slice(0, 3).map(g => g.taskId)).toEqual(['p1', 'p2', 'f1']);
+	});
+
+	test('the rollback switch covers the WHOLE handling — the kind is not carried any more', async () => {
+		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-report', chunk_type: 'message_exchange', role: 'assistant', content: ROUND_CLOS, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		// Nothing is carried: the slot composition and the rubric see an ordinary turn.
+		expect(parsed.results[0].chunks?.[0]?.agent_report_kind).toBeUndefined();
+		expect(parsed.current_machine.agent_report_malus).toMatchObject({ applied: 0, enabled: false });
+	});
+
+	// ---- #4992 (2): the scheduled prompt written OUTSIDE this repository ----
+	//
+	// Read at its writer on 2026-11-28 by two lanes of myia-po-2024 (read-only):
+	// the live writer `D:\Dev\CoursIA-3\.claude\commands\tournee-trading.md` and
+	// the fallback `D:\Dev\CoursIA-3\.local\trading\cron-prompt.md`. The three
+	// revisions differ (backticks, cadence 4 h vs ~7 h, the follow-up line), so
+	// the anchor is the 32-character prefix they share.
+	test('the out-of-repo scheduled prompt is a scheduled prompt, in every revision', () => {
+		const INDEXED_REVISION = 'Tournee lane trading CoursIA-3 (myia-po-2024:CoursIA-3) : lire et executer D:\\Dev\\CoursIA-3\\.local\\trading\\routine-tournee.md (cadence toutes les 4 h, demande user 03/10)';
+		const LIVE_WRITER = 'Tournee lane trading CoursIA-3 (`myia-po-2024:CoursIA-3`), cadence ~7 h (7h23, 14h23, 21h23 heure de Paris ; demande user du 31/10). Fichier local, exclu de git.';
+		const FALLBACK_WRITER = 'Tournee lane trading CoursIA-3 (myia-po-2024:CoursIA-3), cadence ~7 h depuis le 03/10.';
+		expect(classifyHarnessTurn(INDEXED_REVISION)).toBe('scheduled_prompt');
+		expect(classifyHarnessTurn(LIVE_WRITER)).toBe('scheduled_prompt');
+		expect(classifyHarnessTurn(FALLBACK_WRITER)).toBe('scheduled_prompt');
+		// Anchored: the opening must BE the prompt, not merely contain it.
+		expect(classifyHarnessTurn('Hier, un agent a écrit : ' + LIVE_WRITER)).toBeNull();
 	});
 });
 
