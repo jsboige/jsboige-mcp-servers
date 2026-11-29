@@ -681,3 +681,124 @@ def test_empty_model_response_twice_still_names_the_call_failure(monkeypatch, tm
     rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [empty, empty])
     assert rc == 2 and len(prompts) == 2
     assert t["verdict"].startswith("error:call-failed: empty model response")
+
+
+# ------------------------------------------- the verifier sees what it judges (ms#1974)
+
+
+def _old_build_view(nb_path: Path, max_chars: int = 120_000) -> str:
+    """build_view as it was before ms#1974, verbatim: the `cited`-less path must stay it."""
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = nb.get("cells", [])
+    parts, used, shown = [], 0, 0
+    for i, cell in enumerate(cells):
+        block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{v.nbcd._text(cell.get('source'))}"
+        if used + len(block) > max_chars and shown:
+            break
+        parts.append(block)
+        used += len(block)
+        shown += 1
+    head = f"[Vue : {len(cells)} cellules au total ; {shown} affichées en entier.]"
+    if shown < len(cells):
+        rest = [f"ATTENTION — vue TRONQUÉE : les cellules {shown}..{len(cells) - 1} ne sont pas "
+                "affichées ; le carnet CONTINUE après la dernière cellule montrée "
+                "(ce n'est pas le pied de carnet). Index du reste :"]
+        for j in range(shown, len(cells)):
+            first = next((ln.strip() for ln in v.nbcd._text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        parts.append("\n".join(rest))
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def _sized_nb(tmp_path, name, n, size):
+    """n code cells, cell i's source = `# cellule-i` + filler up to `size` characters."""
+    cells = [_code([], source=(f"# cellule-{i}\n" + "x" * size)[:size]) for i in range(n)]
+    return _nb(tmp_path, cells, name)
+
+
+@pytest.mark.parametrize("n,size,cap", [(10, 100, 350), (10, 100, 10**6), (3, 500, 100), (0, 1, 50)])
+def test_build_view_without_cited_is_the_old_view_byte_for_byte(tmp_path, n, size, cap):
+    p = _sized_nb(tmp_path, f"n{n}.ipynb", n, size)
+    assert v.nbcd.build_view(p, cap) == _old_build_view(p, cap)
+    for nothing in ((), [], None, [True], [-1], [n + 5], ["x"]):
+        assert v.nbcd.build_view(p, cap, cited=nothing) == _old_build_view(p, cap)
+
+
+def test_cited_cells_come_first_whole_and_the_hidden_ones_are_named(tmp_path):
+    """The #28944 shape: the cell the spec pins sits past the cut. Named, it is shown whole
+    and first; the rest fills the budget in notebook order; what is left is indexed."""
+    p = _sized_nb(tmp_path, "c.ipynb", 10, 100)
+    plain = v.nbcd.build_view(p, 400)     # a block = 25-char header + 100: three fit in 400
+    assert "# cellule-8" not in plain.split("Index du reste")[0]       # the old blind spot
+    view = v.nbcd.build_view(p, 400, cited=[8, 8, "8"])
+    head, body = view.split("\n\n", 1)
+    assert head.startswith("[Vue : 10 cellules au total ; 3 affichées en entier.]")
+    assert "(8) sont affichées EN TÊTE et EN ENTIER" in head
+    order = [body.index(f"=== cellule {i} |") for i in (8, 0, 1)]
+    assert order == sorted(order), "the cited cell leads, then notebook order"
+    assert ("x" * 80) in body.split("=== cellule 0 |")[0], "the cited cell is whole"
+    assert "=== cellule 2 |" not in body
+    assert "2 cellule(s)" not in body and "7 cellule(s) non affichée(s) (2, 3, 4, 5, 6, 7, 9)" in body
+    assert "- 9 | code | # cellule-9" in body
+
+
+def test_a_cited_cell_larger_than_the_budget_is_still_whole(tmp_path):
+    p = _sized_nb(tmp_path, "big.ipynb", 3, 500)
+    view = v.nbcd.build_view(p, 100, cited=[2])
+    assert ("x" * 450) in view and "; 1 affichées en entier.]" in view
+    assert "2 cellule(s) non affichée(s) (0, 1)" in view
+
+
+def test_prior_cited_cells_reads_findings_and_the_builders_answers():
+    prior = {"findings": [{"cell": 62}], "addressed": [{"cell": 64}, {"cell": 62}],
+             "contested": [{"cell": "69"}, {"cell": None}, "junk"]}
+    assert v.prior_cited_cells(prior) == [62, 64, 69]
+    assert v.prior_cited_cells(None) == [] and v.prior_cited_cells({"findings": "x"}) == []
+
+
+def test_the_deliverable_gets_its_own_budget_and_the_source_keeps_120k(tmp_path):
+    """CoursIA#29181 (29/11): 73 cells, 144 825 characters whole, cut at 55 by the shared
+    120 000 cap — the verifier wrote « Le contenu de la cellule 69 n'est pas affiché ».
+    The judged side is now whole up to VERIFY_BUILT_VIEW_CAP; the source view is unchanged."""
+    src = _sized_nb(tmp_path, "src.ipynb", 73, 2_000)
+    built = _sized_nb(tmp_path, "built.ipynb", 73, 2_000)
+    assert "; 73 affichées en entier.]" not in v.nbcd.build_view(built)
+    sv, bv = v.verifier_views(src, built, None)
+    assert sv == _old_build_view(src)
+    assert bv.startswith("[Vue : 73 cellules au total ; 73 affichées en entier.]")
+    assert v.VERIFY_BUILT_VIEW_CAP > 150_000
+    # under 120 000 characters and no prior round: exactly the old views on both sides
+    s2, b2 = _sized_nb(tmp_path, "s2.ipynb", 5, 100), _sized_nb(tmp_path, "b2.ipynb", 5, 100)
+    assert v.verifier_views(s2, b2, None) == (_old_build_view(s2), _old_build_view(b2))
+
+
+def test_main_hands_the_prior_rounds_cells_first_and_records_the_views(monkeypatch, tmp_path):
+    prompts = []
+
+    async def fake_call(args, prompt):
+        prompts.append(prompt)
+        return {"response": '```json\n{"verdict": "approve", "findings": []}\n```'}, 1.0
+
+    src = _sized_nb(tmp_path, "src.ipynb", 4, 50)
+    built = _sized_nb(tmp_path, "built.ipynb", 4, 50)
+    prior = tmp_path / "prior-7.json"
+    prior.write_text(json.dumps({"round": 1, "findings": [{"cell": 3, "detail": "d"}],
+                                 "addressed": [], "contested": []}), encoding="utf-8")
+    monkeypatch.setattr(v.nbcd, "app_token", lambda _p: None)
+    monkeypatch.setattr(v.nbcd, "fetch_issue",
+                        lambda *a, **k: {"title": "t", "body": "b", "comments": ""})
+    monkeypatch.setattr(v, "call_verifier", fake_call)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["nb_coder_verify.py", "--issue", "7", "--source-nb",
+                                      str(src), "--built-nb", str(built), "--out-dir",
+                                      str(out), "--prior", str(prior)])
+    assert v.main() == 0
+    t = json.loads((out / "verify-7.json").read_text(encoding="utf-8"))
+    assert t["views"]["cited"] == [3]
+    assert t["views"]["built"] == "[Vue : 4 cellules au total ; 4 affichées en entier.]"
+    p = prompts[0]
+    livrable = p[p.index("## LIVRABLE"):]
+    assert livrable.index("=== cellule 3 |") < livrable.index("=== cellule 0 |")

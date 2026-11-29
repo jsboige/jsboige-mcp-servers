@@ -1369,12 +1369,26 @@ def csharp_sibling(src_nb: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
-def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
+def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
-    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost)."""
+    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
+
+    `cited` (ms#1974) — the cells the previous round named — come FIRST and WHOLE, never cut;
+    the other cells fill what is left of `max_chars` in notebook order, and the ones that do
+    not fit are indexed by name. The #1955 pattern of revision_view, for the verifier: on
+    CoursIA#28944 the deliverable view stopped at 36 of 46 cells and the exact-comparison
+    cells 36 and 38 were indexed, not shown. Without `cited` the output is exactly the old
+    one."""
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     cells = nb.get("cells", [])
+    lead: list[int] = []
+    for i in cited or ():
+        if (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(cells)
+                and i not in lead):
+            lead.append(i)
+    if lead:
+        return _build_view_cited_first(cells, max_chars, lead)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
         block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{_text(cell.get('source'))}"
@@ -1389,6 +1403,43 @@ def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
                 "affichées ; le carnet CONTINUE après la dernière cellule montrée "
                 "(ce n'est pas le pied de carnet). Index du reste :"]
         for j in range(shown, len(cells)):
+            first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        parts.append("\n".join(rest))
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str:
+    """build_view's `cited` branch: `lead` (valid, deduplicated indexes) whole and first,
+    the rest in notebook order within what the lead left of the budget, the rest indexed."""
+    def block(i: int) -> str:
+        return f"=== cellule {i} | {cells[i].get('cell_type')} ===\n{_text(cells[i].get('source'))}"
+
+    parts = [block(i) for i in lead]
+    used = sum(len(b) for b in parts)
+    taken = set(lead)
+    others = [i for i in range(len(cells)) if i not in taken]
+    shown: list[int] = []
+    for i in others:
+        b = block(i)
+        if used + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += len(b)
+        shown.append(i)
+    hidden = others[len(shown):]
+    head = (f"[Vue : {len(cells)} cellules au total ; {len(lead) + len(shown)} affichées en "
+            f"entier.]\n[Ordre de lecture — les cellules citées au rond précédent "
+            f"({', '.join(str(i) for i in lead)}) sont affichées EN TÊTE et EN ENTIER ; les "
+            "autres suivent dans l'ordre du carnet.]")
+    if hidden:
+        rest = [f"ATTENTION — vue TRONQUÉE : {len(hidden)} cellule(s) non affichée(s) "
+                f"({', '.join(str(i) for i in hidden)}) ; le carnet CONTINUE au-delà de la "
+                "dernière cellule montrée (ce n'est pas le pied de carnet). Index du reste :"]
+        for j in hidden:
             first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
                           if ln.strip()), "")
             rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
@@ -1432,6 +1483,61 @@ def _json_candidates(text: str) -> list[str]:
     return cands
 
 
+_JSON_ESCAPES = '"\\/bfnrt'
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+
+
+def _escape_lone_backslashes(s: str) -> str:
+    """Double every backslash that does not open a legal JSON escape.
+
+    `\\;`, `\\,`, `\\{`, `\\mathbb` or `\\underline` (a `\\u` without four hex digits) has
+    no meaning in JSON, so the decoder refuses the whole answer. In a notebook answer it is always a
+    LaTeX backslash the model forgot to double. Measured 29/11 on CoursIA#29150: the
+    stage-2 build of Jauge-05 carried `\\;` next to correctly doubled `\\\\sigma`. Both
+    the answer and its one format repair died on `Invalid \\escape`, and the grain was
+    lost as `stage2-unparsed`. Reading such a backslash as a literal one is the only
+    reading the decoder leaves open.
+
+    A legal escape is kept as written, so a backslash whose escape is legal but means
+    something else stays as the decoder reads it: `\\beta`, `\\frac`, `\\nabla`, `\\rho`,
+    `\\tau`. That class is out of scope here."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        nxt = s[i + 1:i + 2]
+        if nxt and nxt in _JSON_ESCAPES:
+            out.append(s[i:i + 2])
+            i += 2
+        elif nxt == "u" and _HEX4_RE.fullmatch(s[i + 2:i + 6]):
+            out.append(s[i:i + 6])
+            i += 6
+        else:
+            out.append("\\\\")
+            i += 1
+    return "".join(out)
+
+
+def _loads_answer(s: str):
+    """`json.loads(strict=False)`, then once more with lone backslashes doubled.
+
+    The second read runs only when the decoder refused an escape. An answer the decoder
+    accepts is never rewritten. If the second read fails too, the error raised is the
+    first one, so the report and the format-repair prompt point at what the model wrote."""
+    try:
+        return json.loads(s, strict=False)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Invalid \\"):
+            raise
+        try:
+            return json.loads(_escape_lone_backslashes(s), strict=False)
+        except json.JSONDecodeError:
+            raise exc from None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -1440,13 +1546,15 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     meaning is unambiguous (po-2028:claudish, 20/11 — stage-2 answers unreadable on literal
     newlines). An unescaped quote is NOT guessed here: where the string ends is ambiguous,
     and a wrong guess would write a silently different cell. That case goes back to the
-    model with this error (`parse_or_repair`)."""
+    model with this error (`parse_or_repair`). A backslash that opens no legal JSON escape
+    (a LaTeX `\\;` left single) has one reading, a literal backslash, and is read so
+    (`_loads_answer`, CoursIA#29150)."""
     bare = text.strip()
     if bare[:1] in ("{", "["):
         # A bare answer that decodes is final, whatever its shape: a well-formed list is a
         # wrong answer, not a format slip, and is never mined for an inner object.
         try:
-            obj = json.loads(bare, strict=False)
+            obj = _loads_answer(bare)
         except json.JSONDecodeError:
             pass
         else:
@@ -1456,7 +1564,7 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     err = ""
     for cand in _json_candidates(text):
         try:
-            obj = json.loads(cand, strict=False)
+            obj = _loads_answer(cand)
         except json.JSONDecodeError as exc:
             if not err:
                 lo = max(0, exc.pos - 80)
@@ -2412,7 +2520,34 @@ PORT_CONTENT_RULES = (
     "seul motif après 3-4 tours de révision). Ce port est LIVRABLE et approuvé dans ce "
     "dépôt : le jumeau mergé ICT-15h en est la preuve de bout en bout (RNG xorshift64* "
     "seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est "
-    "celle du PROTOCOLE, pas celle des tirages.\n")
+    "celle du PROTOCOLE, pas celle des tirages.\n"
+    # 28/11, CoursIA C# lot #29141-#29144: 4 rejects of 4 whose twin draws figures lost
+    # EVERY figure in EVERY round, and the verifier said so each time. The issue asked for
+    # « le pattern de formateur des conventions » but no prompt ever spelled it out, and the
+    # one port that wrote Register without SetPreferredMimeTypesFor (#29143) displayed a
+    # text/html treeview of the record. On CoursIA main, 38 of 38 C# notebooks that pair
+    # Register with SetPreferredMimeTypesFor display image/svg+xml.
+    "- FIGURES : une cellule du jumeau dont la sortie de référence porte « [affichage non "
+    "textuel image/…] » est une FIGURE. La cellule portée l'AFFICHE réellement, en SVG "
+    "(sortie `image/svg+xml`) : la décrire, en imprimer la taille ou s'en excuser ne la "
+    "remplace pas. En C# (.NET Interactive), l'idiome du dépôt — ses 38 carnets C# qui "
+    "l'emploient affichent tous leurs figures — se pose UNE fois, dans la première "
+    "cellule de code :\n"
+    "  `using Microsoft.DotNet.Interactive.Formatting;`\n"
+    "  `record PlotSvg(string Content);`\n"
+    "  `Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), \"image/svg+xml\");`\n"
+    "  `Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\");`\n"
+    "  puis chaque cellule de figure se termine par `display(new PlotSvg(svg.ToString()));`, "
+    "où `svg` est le document `<svg …>…</svg>` qu'elle construit. Sans "
+    "`SetPreferredMimeTypesFor`, l'objet s'affiche en `text/html` (l'arbre de "
+    "l'enregistrement, SVG échappé en texte) et la figure est perdue. En Rust (evcxr) : "
+    "`println!(\"EVCXR_BEGIN_CONTENT image/svg+xml\\n{}\\nEVCXR_END_CONTENT\", svg);`.\n"
+    "  Mesuré 28/11, lot C# #29141 à #29144 : 4 carnets rejetés sur 4, chaque figure du "
+    "jumeau perdue à chaque tour, par un SVG construit mais jamais affiché, une méthode "
+    "d'affichage vide, `new PlotSvg(...);` posé en instruction (le point-virgule n'affiche "
+    "rien : `display(...)`), un formateur sans `SetPreferredMimeTypesFor`, ou la seule "
+    "longueur du SVG imprimée avec l'excuse « formateur non disponible ». Le formateur est "
+    "disponible dans tout noyau C# du dépôt.\n")
 
 
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
@@ -5357,6 +5492,10 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
             continue
+        cut = empty_cut(env, max_tokens or getattr(args, "max_tokens", None), tools)
+        if cut:
+            rec["calls"][-1]["error"] = cut     # the record names it like any dead call
+            return {**env, "response": "", "error": cut}
         return env
 
 
@@ -5570,9 +5709,21 @@ def provider_rate_refusal(env: dict) -> str:
 # wiring failure — that endpoint answered. The bare words 'connection error' are NOT a
 # marker: a dead kernel or MCP server reports itself that way, and that one IS the harness's
 # to repair.
+#
+# 29/11 (po-2028:claudish, CoursIA#29108): the same cut, seen from a relaying proxy. The
+# seat's claudish sidecar lost its hub three times between 01:19:07Z and 01:27:46Z and
+# served locally (AUTONOMOUS), where no credential for the hub's model exists. The proxy's
+# router then answers 400 `[Route] No credentialed providers in chain for "gpt-6.1-terra"
+# (tried: openai-codex, openai, openrouter)` (claudish providers/routing-rules.ts). The
+# run's verifier call met it at 01:21:01Z, after a 2329 s build with its gates green, and
+# so did the scheduler's --verify-from recovery at 01:24:42Z: the verifier judged nothing,
+# yet the grain ended failed and [RELEASED]. The phrase is the router's own and names no
+# provider answer; a seat that NEVER holds the credential is refused before any call
+# (`refused-credential-unresolved`), and a route that stays dead is bounded by the
+# launches like every other deferral.
 _ENDPOINT_UNREACHABLE_MARKERS = ("apiconnectionerror", "error code: 502", "error code: 503",
                                  "error code: 504", "bad gateway", "service unavailable",
-                                 "gateway timeout")
+                                 "gateway timeout", "no credentialed providers in chain")
 # The httpx class names are generic: `tarfile.ReadError` is not a cut transport. They count
 # only when the transport MODULE names them (`httpcore2.ReadError`, `httpx2.WriteError`),
 # which is how Python reprs them in a chained cause (review ai-01, 26/11 — the measured
@@ -5605,12 +5756,59 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# An answer that spent the WHOLE output budget and left almost nothing visible says as little
+# about the grain as a refusal: the model reasoned to the cap and never wrote. Measured
+# 28/11 16:39-22:21Z on po-2028:claudish, run records of batches o74b, o76b, o81b, o88b and
+# o94b: 8 calls requested from `nb-minimax` were served by glm-5.3 (`served_model`), each at
+# completion_tokens 32768 = the call's max_tokens, 2-3 visible chars, 686-904 s per call.
+# Cause, on the proxy side (claudish#1259): the relay forward timed out, the sidecar served
+# locally, did not know the hub-only alias and rerouted it to its budget model, with no
+# notice. The harness read each one as an answer: `stage2-unparsed:0` (#29108, twice) and an
+# `unparsed` revision round (#29114, #29175, #29188) — content failures for calls that judged
+# nothing. The four tails, verbatim: 'Ré', 'Je', '```' and '```'; the fence passed the
+# truncation test and paid a format repair, cut the same way. Over the same records MiniMax
+# served 228 calls; 7 reached 32768, the shortest with 10 070 visible chars — so the test
+# reads the visible text, never the cap alone. The cap can be read from `usage` only on a
+# SINGLE completion: sk-agent's UsageMeter sums every tool round of a call, so a tool turn
+# counts only when `steps` is present and empty. The cut is not retried in place (the same
+# path would serve it again), and the response is blanked so no caller bisects or
+# format-repairs it.
+EMPTY_CUT_VISIBLE_MAX = 64
+EMPTY_CUT_MARKER = "empty cut at max_tokens"
+EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
+
+
+def empty_cut(env: dict, max_tokens: int | None, tools: bool) -> str:
+    """The error text for an answer cut at max_tokens with nothing readable, or ""."""
+    if (env.get("error") or "").strip() or not max_tokens:
+        return ""
+    comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
+    if comp is None or comp < max_tokens:
+        return ""
+    if tools and not (isinstance(env.get("steps"), list) and not env["steps"]):
+        return ""       # summed over tool rounds (or not known): no cap can be read from it
+    visible = len((env.get("response") or "").strip())
+    if visible >= EMPTY_CUT_VISIBLE_MAX:
+        return ""
+    served = ",".join(sorted(served_models(env))) or "unknown"
+    return (f"{EMPTY_CUT_MARKER}: completion_tokens={comp}/{max_tokens}, "
+            f"visible={visible} chars, served={served}")
+
+
+def empty_cut_refusal(env: dict) -> str:
+    """The bare scheduler deferral for an envelope `sk_call_retry` named an empty cut, or ""."""
+    err = (env.get("error") or "").strip()
+    if not err.startswith(EMPTY_CUT_MARKER):
+        return ""
+    return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
+
+
 def defer_refusal(env: dict) -> str:
     """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, cut
-    transport. The verdict sites call this single helper so a new deferrable class is wired
-    everywhere at once, not into six of the seven places a verdict is minted."""
+    transport, empty cut. The verdict sites call this single helper so a new deferrable class
+    is wired everywhere at once, not into six of the seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
-            or endpoint_unreachable(env))
+            or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
 def looks_truncated(env: dict) -> bool:
@@ -5915,9 +6113,11 @@ def foreign_script_hits(built_cells: list, src_cells: list) -> list[dict]:
 
 # CoursIA #26921 (user ask 16/11, scoping jsboige/vllm#464): a figure cell emitting its SVG
 # as stdout / text-html instead of a display_data image/svg+xml renders inconsistently and
-# hides from every mime-keyed digest. The series idiom (record Svg + Formatter.Register)
-# produces display_data; <svg in a code cell's TEXT output with no svg display_data in the
-# SAME cell is the defect. Markdown cells are never scanned.
+# hides from every mime-keyed digest. The series idiom (record Svg + Formatter.Register +
+# Formatter.SetPreferredMimeTypesFor) produces display_data — without the last call the
+# record renders as a text/html treeview, its SVG escaped (CoursIA#29143, 28/11), which
+# this gate cannot see (`&lt;svg`): figure-lost does. <svg in a code cell's TEXT output
+# with no svg display_data in the SAME cell is the defect. Markdown cells are never scanned.
 SVG_RE = re.compile(r"(?i)<svg")
 
 
@@ -6617,6 +6817,36 @@ def rust_absolute_time_hits(built_cells: list, src_cells: list) -> list[dict]:
             for t in toks(_text(c.get("source"))) if t.lower() not in stock]
 
 
+# 28/11, CoursIA C# lot #29141-#29144: every reject whose twin draws figures had lost ALL
+# of them, in EVERY round — an SVG built and never displayed, an empty Show stub, `new
+# PlotSvg(...);` as a statement, a formatter without SetPreferredMimeTypesFor. svg-display
+# only sees an SVG travelling as text; the ABSENCE of a figure went to the verifier, a
+# 10-minute critic turn per round, to be found. Creation mode keeps the twin's cell indices
+# (the plan is imposed), so the comparison is index-aligned and needs no model.
+SPEC_ASKS_SVG_RE = re.compile(r"(?i)\bsvg\b")
+
+
+def _figure_mime(cell: dict) -> str:
+    """The first image mime a CODE cell displays ('' = no figure)."""
+    if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+        return ""
+    return next((m for m, _ in nontext_payloads(cell) if m.startswith("image/")), "")
+
+
+def figure_lost_hits(built_cells: list, src_cells: list) -> list[tuple[int, str]]:
+    """(cell index, twin image mime) for every twin code cell that displays a figure while
+    the built CODE cell at the same index displays none. A plan shift (index beyond the
+    build, or a markdown cell there) is another gate's business, never charged here."""
+    out: list[tuple[int, str]] = []
+    for i, c in enumerate(src_cells):
+        mime = _figure_mime(c)
+        if (mime and i < len(built_cells) and isinstance(built_cells[i], dict)
+                and built_cells[i].get("cell_type") == "code"
+                and not _figure_mime(built_cells[i])):
+            out.append((i, mime))
+    return out
+
+
 # A twin that SAYS a comparison was not made. Measured 26/11 (CoursIA batch o41): 3 of 4
 # creation grains ended verify-reject on this one major, restated at every round — the
 # producer left its cited-data collection EMPTY and guarded the parity comparison behind
@@ -6703,8 +6933,13 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         .get("language_info", {}).get("version")
     if create_mode:
         # the built notebook must carry the series' canonical .NET version, not the
-        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau)
-        gates.append({"gate": "language-info", "ok": bv is not None and bv == canon_version,
+        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau).
+        # CoursIA#29148, 29/11: the donor may declare no version at all (RL-06b, 18 of
+        # the 567 .NET notebooks on main): the build then inherits none, and requiring a
+        # non-None value failed a notebook that carried exactly the donor's metadata --
+        # after the whole build, on a gate no repair can pass. Equality is the contract,
+        # absence included; the Python twin's version still fails it.
+        gates.append({"gate": "language-info", "ok": bv == canon_version,
                       "detail": {"canon": canon_version, "built": bv}})
     else:
         gates.append({"gate": "language-info", "ok": sv is not None and sv == bv,
@@ -6781,6 +7016,21 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                      spec_ref=spec_ref)
         if conf is not None:
             gates.append(conf)
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
+        # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
+        # rust-conformance, whose text-equality contract a figure gate must not second-guess.
+        # Charged only where the issue asks for SVG (or no issue body is known): on CoursIA
+        # main, 19 of 41 type-aligned C# ports whose twin draws figures display none — they
+        # predate the « figure SVG » clause the 28/11 lot carries cell by cell.
+        fl_hits = figure_lost_hits(built_cells, src_cells)
+        gates.append({"gate": "figure-lost", "ok": not fl_hits,
+                      "detail": {"measured": True, "cells": [i for i, _ in fl_hits][:10],
+                                 "findings": [{"cell": i,
+                                               "text": f"cellule {i} : le jumeau y affiche "
+                                                       f"une figure ({mime}), ce carnet "
+                                                       f"n'en affiche aucune"}
+                                              for i, mime in fl_hits][:REPO_GUARD_FINDINGS_MAX]}})
     return gates
 
 
@@ -7105,11 +7355,17 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
     if stale:
         entry["previous_trace"] = stale
     trace = out_dir / f"verify-{args.issue}.json"
+    deferral = ""
     if trace.is_file():
         t = json.loads(trace.read_text(encoding="utf-8"))
         entry |= {"verdict": t.get("verdict"), "model_used": t.get("model_used"),
                   "findings": (t.get("answer") or {}).get("findings"),
                   "conversation_id": t.get("conversation_id"), **served_fields(t)}
+        # The verifier's call never answered for a reason that says RETRY (29/11,
+        # CoursIA#29108): read with the build stages' own helper, from the full call error
+        # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
+        # every reader of that verdict is unchanged; the scheduler reads `deferral`.
+        deferral = defer_refusal({"error": str(t.get("call_error") or "")})
     entry["identity"] = served_identity(rec.get("calls") or [], entry)
     rec["verify"] = entry
     rec["stage4_s"] = entry["elapsed_s"]
@@ -7127,6 +7383,8 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         note_content_verdict(rec, "verify-reject")
     else:
         rec["verdict"] = "verify-error"
+        if deferral:
+            entry["deferral"] = deferral
 
 
 # Inline commit identity (ms#1813, upstreamed here after two re-copies dropped it
@@ -8437,6 +8695,20 @@ _GATE_FIX_TEXT = {
                           "méthode en une phrase (ce qui est chronométré, combien de "
                           "répétitions, quelle statistique) : retire la colonne ou le chiffre "
                           "de durée et garde le rapport ; ne touche pas aux sorties ni au code",
+    # 28/11, CoursIA C# lot #29141-#29144 (see figure_lost_hits): the idiom 38 of 38 C#
+    # notebooks on CoursIA main display with; Register alone renders a text/html treeview.
+    "figure-lost": "le jumeau affiche une figure dans cette cellule et ton carnet n'en "
+                   "affiche aucune : construis le SVG de la même figure et AFFICHE-le. "
+                   "Formateur posé une fois, dans la première cellule de code : "
+                   "`record PlotSvg(string Content);`, "
+                   "`Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), "
+                   "\"image/svg+xml\");` ET "
+                   "`Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\");` "
+                   "(sans cette dernière ligne l'objet sort en text/html et la figure est "
+                   "perdue) ; puis la cellule se termine par "
+                   "`display(new PlotSvg(svg.ToString()));`. Jamais une méthode d'affichage "
+                   "vide, jamais la seule longueur du SVG, jamais `new PlotSvg(...);` posé en "
+                   "instruction, jamais d'excuse « formateur non disponible »",
 }
 
 

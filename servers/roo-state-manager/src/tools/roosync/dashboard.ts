@@ -68,6 +68,7 @@ import {
   fetchArchivedDashboardMessageIds,
   fetchArchivedDashboardBatches,
   fetchArchivedDashboardBatch,
+  fetchTaggedDashboardMessages,
   getDashboardRetirement,
   listRetiredDashboardKeys,
   listRooSyncDashboardKeysFromPg,
@@ -8654,6 +8655,24 @@ export interface DashboardResult {
   archives?: string[];
   archiveData?: { key: string; archivedAt: string; messageCount: number; messages: IntercomMessage[] };
   /**
+   * #5002 — (census) the archived journal rows carrying the requested tags,
+   * oldest first. Present only on a SERVED census; absent when `success:false`
+   * says PG did not answer, because a census is never served partial.
+   */
+  messages?: IntercomMessage[];
+  /**
+   * #5002 — (census) `'complete'` when one query answered for the whole
+   * journal; any other value is the reason no list was served at all.
+   */
+  pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
+  /**
+   * #5002 — (census) `true` when the rows were matched by tag OR by the
+   * leading `[TAG]` token of the body. The escalation organ counts a census
+   * only on this announcement: 97 of 215 repairs it reads carry the token
+   * alone, and a tags-only census rang declarations their repair had closed.
+   */
+  leadingTokens?: boolean;
+  /**
    * #4131 residual (review ms#1934) — how complete the PG half of a
    * `read_archive` answer is. `'complete'` = PG answered for the whole key;
    * any other value is the reason the window may be this seat's mirror alone
@@ -8860,6 +8879,11 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
     const resolvedMachineId = args.machineId ?? getLocalMachineId();
     const resolvedWorkspace = args.workspace ?? getLocalWorkspaceId();
     return handleReadOverview(resolvedMachineId, resolvedWorkspace, args, requestEcho);
+  }
+  // #5002 : le census lit le journal, pas un dashboard — `type` ne fait que le
+  // restreindre à une clé.
+  if (args.action === 'census') {
+    return handleCensus(args, requestEcho);
   }
 
   // #1935 Cluster B: refresh delegates to the inventory tool (no dashboard key).
@@ -12819,6 +12843,68 @@ async function readArchiveFromPg(
     data: { key, archivedAt: batch.archivedAt, messageCount: read.messages.length, messages: read.messages },
     gap: null,
     ambiguous: 0,
+  };
+}
+
+/**
+ * #5002 — `census` : the archived journal rows carrying the asked tags.
+ *
+ * The escalation organ is stateless: it reads the live intercom plus the
+ * condensation archives of the last 48 h. A `[DEGRADED]` whose last copy lives
+ * in an older archive left that window unread — no longer counted, no longer
+ * rung — and nothing said so (roo-extensions #5002). The journal is the
+ * permanent record behind that sliding window: one query answers for rows of
+ * ANY age, where the archive pass pays ~1 100 reads per run to see 48 h.
+ *
+ * Fail-closed like every store read here (#3459): a census PG could not answer
+ * is `success:false` with the reason in `pgCensusWindow` — never a shorter
+ * list that would read as « no other declaration ». What an unserved census
+ * means for a verdict is the caller's decision, not this handler's.
+ */
+async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
+  const tags = (args.tags ?? []).map(t => t.trim()).filter(Boolean);
+  const type = args.type ?? '';
+  const key = args.type
+    ? buildDashboardKey(args.type, args.machineId ?? getLocalMachineId(), args.workspace ?? getLocalWorkspaceId())
+    : '';
+  const since = args.since?.trim() || null;
+  if (since !== null && Number.isNaN(Date.parse(since))) {
+    return {
+      success: false,
+      action: 'census',
+      key,
+      type,
+      request: requestEcho,
+      message: `census refusé : 'since' n'est pas une date ISO-8601 lisible ('${since}')`,
+    };
+  }
+  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
+  if (gap !== null || messages === null) {
+    return {
+      success: false,
+      action: 'census',
+      key,
+      type,
+      request: requestEcho,
+      pgCensusWindow: gap ?? 'error',
+      message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
+        + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
+    };
+  }
+  return {
+    success: true,
+    action: 'census',
+    key,
+    type,
+    request: requestEcho,
+    messages,
+    messageCount: messages.length,
+    pgCensusWindow: 'complete',
+    leadingTokens: true,
+    message: `${messages.length} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
+      + ' (en tag ou en jeton de tête du corps)'
+      + `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`
+      + ' — journal PG lu en une requête',
   };
 }
 

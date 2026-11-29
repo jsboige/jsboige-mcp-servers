@@ -298,7 +298,8 @@ seat's to change):
    declaration wins over the copy here (the fragment is self-contained only
    so `validate_config` can run on it standalone). For
    `swift-1.5-27b-nbcoder`, derive from the live auditor model entry
-   (keys, endpoint, sampling) and add `capacity_gate`; fill the real
+   (keys, endpoint, `context_window`, sampling) and add `capacity_gate`
+   (#4816: the id is new, nothing else carries its window); fill the real
    `jupyter_papermill` `PYTHONPATH` and API keys. On each `nb-*` entry,
    replace `<sidecar-port>` with the seat's claudish sidecar port and
    `<seat machine name>` with the seat's machine id (e.g. `myia-ai-01`).

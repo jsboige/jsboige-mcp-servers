@@ -261,6 +261,37 @@ TWIN_REFERENCE_HEAD = (
     "lue, c'est un constat.\n\n")
 
 
+# ms#1974: the DELIVERABLE is what the verdict judges, so its view gets its own, larger budget.
+# Measured: CoursIA#28944 (46 cells) stopped at 36 cells whole at 120 000 characters, the exact-
+# comparison cells 36 and 38 indexed, not shown; CoursIA#29181 (73 cells, 144 825 characters
+# whole) stopped at 55, and the verifier wrote « Le contenu de la cellule 69 n'est pas affiché
+# dans la vue du livrable ». The source view keeps build_view's default (120 000).
+VERIFY_BUILT_VIEW_CAP = 200_000
+
+
+def prior_cited_cells(prior: dict | None) -> list[int]:
+    """The cells the previous round named: its findings AND the builder's addressed /
+    contested answers (each one a claim about a cell this round must counter-check)."""
+    if not isinstance(prior, dict):
+        return []
+    named = []
+    for key in ("findings", "addressed", "contested"):
+        items = prior.get(key)
+        if isinstance(items, list):
+            named.extend(items)
+    return nbcd.cited_cells(named)
+
+
+def verifier_views(src_p: Path, built_p: Path, prior: dict | None) -> tuple[str, str]:
+    """The verifier's two source views: the cells the previous round named first and whole
+    (both sides — a port keeps its source's cell indexes), and the deliverable on its own
+    budget. With no prior round and a deliverable under 120 000 characters, both views are
+    exactly the plain build_view."""
+    cited = prior_cited_cells(prior)
+    return (nbcd.build_view(src_p, cited=cited),
+            nbcd.build_view(built_p, max_chars=VERIFY_BUILT_VIEW_CAP, cited=cited))
+
+
 def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
                   conventions: str, src_digest: list[dict] | None = None,
                   built_digest: list[dict] | None = None,
@@ -610,7 +641,11 @@ def main() -> int:
         # cells' outputs were « [tronqué] » and their values « absents de la SOURCE ».
         twin_view = (nbcd.twin_reference_view(src_p) if args.mode != "spec" else "")
         rec["twin_view_chars"] = len(twin_view)
-        prompt = verify_prompt(issue, nbcd.build_view(src_p), nbcd.build_view(built_p),
+        src_view, built_view = verifier_views(src_p, built_p, prior)
+        rec["views"] = {"source": src_view.split("\n", 1)[0],
+                        "built": built_view.split("\n", 1)[0],
+                        "cited": prior_cited_cells(prior)}
+        prompt = verify_prompt(issue, src_view, built_view,
                                facts, conventions,
                                outputs_digest(src_p), outputs_digest(built_p), diffs,
                                mode=args.mode,

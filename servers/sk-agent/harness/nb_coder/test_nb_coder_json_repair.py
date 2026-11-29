@@ -32,6 +32,10 @@ GOOD = FENCE + 'json\n{"cells": [{"idx": 0, "source": "print(1)"}]}\n' + FENCE
 RAW_NEWLINE = FENCE + 'json\n{"cells": [{"idx": 0, "source": "a = 1\nb = 2"}]}\n' + FENCE
 # An unescaped quote: no reader can know where the string was meant to end.
 BAD_QUOTE = FENCE + 'json\n{"cells": [{"idx": 0, "source": "print("hi")"}]}\n' + FENCE
+# CoursIA#29150, 29/11: the Jauge-05 build left a LaTeX `\;` single next to a doubled
+# `\\in`. The JSON text exactly as the model wrote it (a raw string: one backslash = one).
+LATEX = (FENCE + 'json\n{"cells": [{"idx": 0, "source": '
+         + r'"$$(x_0 - ix_3,\; -ix_1 + x_2) \\in \\mathbb{C}^2 .$$"' + '}]}\n' + FENCE)
 
 
 # ---------------------------------------------------------------- reader
@@ -68,6 +72,48 @@ def test_an_unescaped_quote_is_not_guessed_and_the_error_says_where():
     obj, err = d.parse_json_report(BAD_QUOTE)
     assert obj is None
     assert "ligne" in err and "colonne" in err and "hi" in err
+
+
+def test_a_lone_latex_backslash_is_read_as_a_literal_backslash():
+    obj, err = d.parse_json_report(LATEX)
+    assert err == ""
+    assert obj["cells"][0]["source"] == r"$$(x_0 - ix_3,\; -ix_1 + x_2) \in \mathbb{C}^2 .$$"
+
+
+@pytest.mark.parametrize("raw", [
+    r"a\,b",           # thin space
+    r"\{x\}",          # escaped braces
+    r"\underline{u}",  # \u without four hex digits
+    r"\mathsf T",
+])
+def test_each_illegal_escape_keeps_its_backslash(raw):
+    assert d.parse_json_block('{"source": "' + raw + '"}') == {"source": raw}
+
+
+def test_a_legal_escape_is_left_to_the_decoder():
+    # \t \n \" \\ é are JSON escapes: the second read keeps them as written, and only
+    # the lone `\;` gains a backslash.
+    obj = d.parse_json_block(r'{"source": "a\tb\nc \"q\" \\d é \;"}')
+    assert obj == {"source": 'a\tb\nc "q" \\d é \\;'}
+
+
+def test_an_answer_the_decoder_accepts_is_never_rewritten(monkeypatch):
+    def boom(s):
+        raise AssertionError("a readable answer went through the rewrite")
+
+    monkeypatch.setattr(d, "_escape_lone_backslashes", boom)
+    assert d.parse_json_block(GOOD) == {"cells": [{"idx": 0, "source": "print(1)"}]}
+    assert d.parse_json_block(RAW_NEWLINE)["cells"][0]["source"] == "a = 1\nb = 2"
+
+
+def test_when_the_second_read_fails_too_the_first_error_is_reported():
+    # A lone backslash AND an unescaped quote: the rewrite cannot save the answer, and the
+    # error the format repair sends back names the escape the model wrote, where it wrote it.
+    text = (FENCE + 'json\n{"cells": [{"idx": 0, "source": "' + r"a\;"
+            + ' print("hi")"}]}\n' + FENCE)
+    obj, err = d.parse_json_report(text)
+    assert obj is None
+    assert err.startswith("Invalid \\escape") and "colonne" in err
 
 
 def test_a_json_list_is_not_an_answer():
@@ -137,6 +183,7 @@ def test_a_gate_refusal_on_the_repair_is_returned_so_the_caller_defers(monkeypat
 @pytest.mark.parametrize("env", [
     {"response": GOOD},                                           # parsed: nothing to do
     {"response": RAW_NEWLINE},                                    # read by strict=False
+    {"response": LATEX},                                          # lone `\;` read literally
     {"error": "ServiceResponseException: 500", "response": ""},   # no answer to repair
     {"response": "   "},                                          # empty answer
     # cut by max_tokens inside a string: re-emitting under the same budget cuts it again

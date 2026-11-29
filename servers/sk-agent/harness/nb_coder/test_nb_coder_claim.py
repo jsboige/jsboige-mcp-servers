@@ -932,23 +932,35 @@ def _guard_siblings(guard: Path) -> tuple[str, ...]:
     the test, so the CI stayed green while the seat was red).
 
     Derived here: the sibling is whatever the guard imports at module level from its own
-    directory. A stdlib import (`json`, `datetime`) has no `scripts/<name>.py` and is
-    filtered out by the existence test; a dotted import (`scripts.ci.…`) is a package
-    path, not a sibling, and is skipped.
+    directory, in BOTH statement forms, and whatever those siblings import in turn. A
+    stdlib import (`json`, `datetime`) has no `scripts/<name>.py` and is filtered out by
+    the existence test; a dotted import (`scripts.ci.…`) is a package path, not a
+    sibling, and is skipped.
+
+    Both forms, because the first derivation read `from X import` only and the guard
+    then gained `import pr_provenance` (CoursIA `49921a9bd5`, #28938, 29/11 08:07Z): the
+    belt answered `unavailable` again, the same way. Followed transitively, because a
+    sibling that gains its own sibling import would break the copy the same way.
     """
     import ast
-    tree = ast.parse(guard.read_text(encoding="utf-8"))
     names: list[str] = []
-    for node in tree.body:                      # module level only: a lazy import is not
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        if node.level != 0 or not node.module:
-            continue
-        module = node.module
-        if "." in module or module == "__future__" or module in names:
-            continue
-        if (guard.parent / f"{module}.py").is_file():
-            names.append(module)
+    todo = [guard]
+    while todo:
+        tree = ast.parse(todo.pop(0).read_text(encoding="utf-8"))
+        for node in tree.body:                  # module level only: a lazy import is not
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                if "." in module or module == "__future__" or module in names:
+                    continue
+                path = guard.parent / f"{module}.py"
+                if path.is_file() and path != guard:
+                    names.append(module)
+                    todo.append(path)
     return tuple(names)
 
 
@@ -967,6 +979,32 @@ def test_guard_siblings_are_derived_from_the_guard(tmp_path):
         "from scripts.ci.emit_dead_scope_warnings import _missing_comma_tokens\n",
         encoding="utf-8")
     assert _guard_siblings(guard) == ("grain_tag", "pr_catalogue")
+
+
+def test_guard_siblings_follow_the_import_form_and_the_siblings_own_imports(tmp_path):
+    """`import pr_provenance` (the form the guard gained on 29/11) is a sibling too, and so
+    is what a sibling imports at module level. A lazy import inside a function is not
+    followed, and neither is an existing file nobody imports. The CI sees this test, while
+    it skips the real-reader test below."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "grain_tag.py").write_text("import os\n", encoding="utf-8")
+    (scripts / "pr_catalogue.py").write_text("import deep_sibling\n", encoding="utf-8")
+    (scripts / "pr_provenance.py").write_text("import re, subprocess\n", encoding="utf-8")
+    (scripts / "deep_sibling.py").write_text("z = 3\n", encoding="utf-8")
+    (scripts / "lazy_sibling.py").write_text("", encoding="utf-8")
+    (scripts / "not_imported.py").write_text("", encoding="utf-8")
+    guard = scripts / "check_lane_claim.py"
+    guard.write_text(
+        "import json\n"
+        "from grain_tag import extract_lane\n"
+        "from pr_catalogue import est_catalogue\n"
+        "import pr_provenance\n"
+        "def later():\n"
+        "    import lazy_sibling\n",
+        encoding="utf-8")
+    assert _guard_siblings(guard) == ("grain_tag", "pr_catalogue", "pr_provenance",
+                                      "deep_sibling")
 
 
 def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
