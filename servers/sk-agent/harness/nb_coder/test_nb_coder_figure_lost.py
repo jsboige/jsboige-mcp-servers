@@ -1,3 +1,10 @@
+# --- provenance (roo-extensions #4781 harness mutualisation) -----------------
+# NEW in this tree (28/11): no jsboige/vllm original. The failure class it pins (a C# port
+# that loses every figure of its Python twin) was measured on the CoursIA C# lot
+# #29141-#29144, ai-01:vllm conveyor, 28/11, after the 22/11 cutover. This tree is the
+# source of truth; the vllm copy of the sibling tests stays frozen at
+# 7a09e1caec22441d9402ab25a222206c8905bfe1 — never re-copy it over this tree.
+# -----------------------------------------------------------------------------
 """figure-lost gate + FIGURES rule (28/11, CoursIA C# lot #29141-#29144): every reject whose
 twin draws figures lost all of them in every round. The gate catches the absence after
 execution, index-aligned in creation mode, C# targets only; the rule gives the coder the
