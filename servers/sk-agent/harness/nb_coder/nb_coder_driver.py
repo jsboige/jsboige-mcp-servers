@@ -5955,6 +5955,118 @@ def looks_truncated(env: dict) -> bool:
     return bool(r) and not (r.endswith("```") or r.endswith("}"))
 
 
+# A revision answer cut at its token cap WITH readable text (29/11, measured). CoursIA#29148,
+# round 4 (o119, 20:17Z): nine findings on seven cells, completion_tokens 32 768 =
+# BUILD_MAX_TOKENS, the answer ending inside the JSON. parse_or_repair rightly skipped the
+# format repair (the same budget would cut the re-emission again), so the round came out
+# `unparsed`: the revision was never judged, the reject stood, and the grain was released.
+# CoursIA#29147 round 1 (o108, 01:16Z) met the same cut. The build stage already cures that
+# cut by halving its tranche; the revision now halves its FINDINGS, by cited cell, the same
+# way. Depth 2 = at most four leaf calls for one round; 0 disables.
+REVISE_BISECT_DEPTH = 2
+
+
+def revision_cut(env: dict, max_tokens: int | None) -> bool:
+    """The revision answer was cut by its token cap: no error envelope, the text ends inside
+    the JSON (`looks_truncated`), and the envelope's own usage says the completion reached
+    `max_tokens`. The cap must be MEASURED: an answer that ends on prose ("je ne sais pas")
+    looks truncated too, and halving its findings would only pay the same refusal twice --
+    without usage, the round stays `unparsed` as before."""
+    if (env.get("error") or "").strip() or not looks_truncated(env) or not max_tokens:
+        return False
+    comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
+    return comp is not None and comp >= max_tokens
+
+
+def split_findings_by_cell(findings: list) -> tuple[list, list] | None:
+    """The findings in two halves on the cells they cite, or None when there is nothing to
+    halve. The cited cells (ascending, `cited_cells`) are cut in the middle; a finding goes
+    to the half of its FIRST cited cell, so no finding is asked twice and each half's view
+    puts its own cells first. A finding that cites no cell rides with the first half."""
+    cells = cited_cells(findings)
+    if len(cells) < 2:
+        return None
+    upper = set(cells[len(cells) // 2:])
+    first: list = []
+    second: list = []
+    for f in findings:
+        own = cited_cells([f])
+        (second if own and own[0] in upper else first).append(f)
+    return (first, second) if first and second else None
+
+
+def merge_revision_parts(parts: list[dict]) -> tuple[dict, list]:
+    """One revision answer from the halves' answers, in their order. A cell two halves both
+    rewrote keeps the FIRST rewrite (apply_revision's own duplicate rule) and is returned in
+    the second list, so the trace names the edit that was dropped. A malformed cell entry
+    passes through: apply_revision reports it as `bad`, as for a single answer."""
+    cells: list = []
+    seen: set = set()
+    dup: list = []
+    for p in parts:
+        for c in p.get("cells") or []:
+            try:
+                key = int(c.get("idx")) if isinstance(c, dict) else None
+            except (TypeError, ValueError):
+                key = None
+            if key is not None and key in seen:
+                dup.append(key)
+                continue
+            if key is not None:
+                seen.add(key)
+            cells.append(c)
+
+    def listed(name: str) -> list:
+        return [x for p in parts for x in (p.get(name) if isinstance(p.get(name), list)
+                                           else [])]
+
+    return {"cells": cells, "addressed": listed("addressed"),
+            "contested": listed("contested")}, dup
+
+
+async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: list,
+                          max_tokens: int | None = None) -> tuple[list, dict | None]:
+    """Ask each half of `findings` on its own, after one revision answer for all of them was
+    cut at its token cap (`revision_cut`). `ask(findings, stage)` -> (part, env) is the
+    round's own call + parse, so a half pays exactly what a round pays. A half whose answer
+    is cut again is halved once more while `depth` allows. Returns (parts, refusal_env): the
+    parsed answers in cell order, and the first envelope that says RETRY (defer contract:
+    the walk stops there and the caller applies nothing). Every leaf is recorded in
+    `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
+    silently dropped -- the verifier still judges the whole notebook against all of them."""
+    halves = split_findings_by_cell(findings) or ()
+    parts: list = []
+    for tag, half in zip("ab", halves):
+        st = f"{stage}/{tag}"
+        part, env = await ask(half, st)
+        leaf = {"stage": st, "cells": cited_cells(half), "findings": len(half),
+                "conversation_id": env.get("conversation_id")}
+        leaves.append(leaf)
+        refusal = defer_refusal(env)
+        if refusal:
+            leaf["result"] = refusal[:200]
+            return parts, env
+        if part:
+            leaf["result"] = "parsed"
+            leaf["returned"] = [c.get("idx") for c in part.get("cells") or []
+                                if isinstance(c, dict)]
+            parts.append(part)
+            continue
+        cut = revision_cut(env, max_tokens)
+        if cut and depth > 1 and split_findings_by_cell(half):
+            leaf["result"] = "cut"
+            sub, refusal_env = await bisect_revision(ask, half, st, depth - 1, leaves,
+                                                     max_tokens)
+            parts.extend(sub)
+            if refusal_env is not None:
+                return parts, refusal_env
+            continue
+        leaf["result"] = "cut" if cut else (call_failure(env) or "unparsed")
+        leaf["lost"] = True
+        leaf["raw_tail"] = (env.get("response") or "")[-300:]
+    return parts, None
+
+
 FORMAT_REPAIR_PROMPT = (
     "Ta réponse précédente ne se lit pas comme du JSON. Erreur du décodeur : {err}\n\n"
     "Rends EXACTEMENT le même contenu (mêmes cellules, mêmes champs, aucune modification "
@@ -8935,22 +9047,47 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             if source_in == "execution" and kname.startswith(".net"):
                 api_block = await revision_dotnet_api(pm, rec, kname, exec_dir, built_path,
                                                       entry)
-            env = await sk_call_retry(
-                sk, args, rec, f"6-revise+{rnd}",
-                revision_prompt(issue, revision_view(built_path, cited=cited_cells(findings)),
-                                findings, conventions,
-                                spec=bool(getattr(args, "from_spec", False)),
-                                twin_view=(twin_reference_view(src_nb)
-                                           if src_nb and Path(src_nb) != Path(built_path)
-                                           else ""),
-                                api_block=api_block,
-                                modules=(local_modules(src_nb)
-                                         if src_nb and Path(src_nb) != Path(built_path)
-                                         else None)),
-                None, max_tokens=BUILD_MAX_TOKENS)
+            twin = (twin_reference_view(src_nb)
+                    if src_nb and Path(src_nb) != Path(built_path) else "")
+            mods = (local_modules(src_nb)
+                    if src_nb and Path(src_nb) != Path(built_path) else None)
+
+            async def ask(findings: list, stage: str):
+                # `findings` = what THIS call answers: the round's, or one half of them
+                e = await sk_call_retry(
+                    sk, args, rec, stage,
+                    revision_prompt(issue, revision_view(built_path, cited=cited_cells(findings)),
+                                    findings, conventions,
+                                    spec=bool(getattr(args, "from_spec", False)),
+                                    twin_view=twin, api_block=api_block, modules=mods),
+                    None, max_tokens=BUILD_MAX_TOKENS)
+                return await parse_or_repair(sk, args, rec, stage, e, None,
+                                             max_tokens=BUILD_MAX_TOKENS)
+
+            part, env = await ask(findings, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
-            part, env = await parse_or_repair(sk, args, rec, f"6-revise+{rnd}", env, None,
-                                              max_tokens=BUILD_MAX_TOKENS)
+            depth = max(0, int(getattr(args, "revise_bisect_depth", REVISE_BISECT_DEPTH)
+                               or 0))
+            if (not part and depth and revision_cut(env, BUILD_MAX_TOKENS)
+                    and split_findings_by_cell(findings)):
+                # The one answer for every finding was cut at its cap: each half of the
+                # findings is asked on its own (see REVISE_BISECT_DEPTH, CoursIA#29148).
+                leaves: list = []
+                bis = {"why": "cut",
+                       "completion_tokens": (usage_fields(env).get("usage") or {}).get(
+                           "completion_tokens"),
+                       "cut_tail": (env.get("response") or "")[-300:], "leaves": leaves}
+                entry["bisect"] = bis
+                parts, refusal_env = await bisect_revision(
+                    ask, findings, f"6-revise+{rnd}", depth, leaves, BUILD_MAX_TOKENS)
+                bis["lost_findings"] = sum(lf["findings"] for lf in leaves if lf.get("lost"))
+                if refusal_env is not None:
+                    env = refusal_env        # the defer contract below reads this envelope
+                elif parts:
+                    part, bis["dup_idx"] = merge_revision_parts(parts)
+                    parsed = [lf for lf in leaves if lf.get("result") == "parsed"]
+                    entry["conversation_id"] = (parsed[-1].get("conversation_id")
+                                                or entry["conversation_id"])
             if not part:
                 entry["result"] = (gate_refusal(env) or call_failure(env) or "unparsed")
                 entry["raw_tail"] = (env.get("response") or "")[-1500:]
@@ -10288,6 +10425,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="extra review rounds granted one at a time while the last round "
                          "strictly reduced the major findings of the same source "
                          "(0 = fixed budget)")
+    ap.add_argument("--revise-bisect-depth", type=int, default=REVISE_BISECT_DEPTH,
+                    help="a revision answer cut at its token cap is re-asked per half of "
+                         "the findings (split by cited cell), halving again up to this "
+                         "depth (0 = the cut round stays unparsed, as before)")
     ap.add_argument("--revise-from", default=None,
                     help="resume a REJECTED grain from its issue-<N>.json trace: no new "
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
