@@ -125,8 +125,15 @@ ITEM_FIELDS = {
 # `APIConnectionError('Connection error.')` (httpcore2.ReadError). Classed a run failure, it
 # spent the grain's first launch for a refusal the grain never caused. Ordinary backoff: a
 # restart is over in seconds to minutes, and the launches are bounded by --max-attempts.
+# deferred-by-empty-cut (28/11): a call spent its whole max_tokens and left almost nothing
+# visible. Measured on po-2028:claudish run records (batches o74b/o76b/o81b/o88b/o94b): 8
+# calls requested from `nb-minimax` were served by glm-5.3 after a relay fall-through on the
+# proxy (claudish#1259), each at completion_tokens 32768 with 2-3 visible chars, and were
+# minted `stage2-unparsed` or an `unparsed` revision round -- content failures for calls
+# that judged nothing. Probed on an hourly floor (EMPTY_CUT_WAIT_S), like a window wall.
 PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
 ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
+EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -134,6 +141,7 @@ DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-github-rate-limit",
     PROVIDER_RATE_LIMIT_VERDICT,
     ENDPOINT_UNREACHABLE_VERDICT,
+    EMPTY_CUT_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
@@ -146,6 +154,11 @@ GITHUB_RESET_MARGIN_S = 30.0
 # a wall that holds costs one short call, so a step too short is cheap where a step too long
 # is the grain idle.
 PROVIDER_WALL_WAIT_S = 3600.0
+# The floor an empty cut is probed at. A relaunch into the same condition costs a WHOLE cut
+# (measured 686-904 s and 32 768 completion tokens per call, a format repair doubling it),
+# not one short call, so the step is the wall's hour and the launches stay bounded by
+# --max-attempts.
+EMPTY_CUT_WAIT_S = 3600.0
 
 # A recent [RELEASED] is a TEMPORARY qualification refusal, not a cross-lane
 # collision and not a failed notebook. CoursIA's authoritative guard applies a
@@ -236,6 +249,11 @@ def provider_wall_wait(verdict: str) -> float | None:
     if not verdict.startswith(PROVIDER_RATE_LIMIT_VERDICT):
         return None
     return PROVIDER_WALL_WAIT_S if "wall" in verdict.split(":")[1:] else None
+
+
+def empty_cut_wait(verdict: str) -> float | None:
+    """The hourly floor an empty-cut deferral carries, or None (ordinary backoff)."""
+    return EMPTY_CUT_WAIT_S if verdict.startswith(EMPTY_CUT_VERDICT) else None
 
 DONE_VERDICT_SUFFIXES = (
     "built-executed-ok",
@@ -1449,6 +1467,9 @@ class Scheduler:
                 wall_wait = provider_wall_wait(verdict)
                 if wall_wait is not None:
                     wait = max(wait, wall_wait)
+                cut_wait = empty_cut_wait(verdict)
+                if cut_wait is not None:
+                    wait = max(wait, cut_wait)
                 g["not_before"] = self.clock() + wait
                 ramp["deferred"] += 1
                 self._event("deferred", key=key, rc=rc, verdict=verdict,
