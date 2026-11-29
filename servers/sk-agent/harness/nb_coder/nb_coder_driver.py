@@ -1369,12 +1369,26 @@ def csharp_sibling(src_nb: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
-def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
+def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
-    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost)."""
+    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
+
+    `cited` (ms#1974) — the cells the previous round named — come FIRST and WHOLE, never cut;
+    the other cells fill what is left of `max_chars` in notebook order, and the ones that do
+    not fit are indexed by name. The #1955 pattern of revision_view, for the verifier: on
+    CoursIA#28944 the deliverable view stopped at 36 of 46 cells and the exact-comparison
+    cells 36 and 38 were indexed, not shown. Without `cited` the output is exactly the old
+    one."""
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     cells = nb.get("cells", [])
+    lead: list[int] = []
+    for i in cited or ():
+        if (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(cells)
+                and i not in lead):
+            lead.append(i)
+    if lead:
+        return _build_view_cited_first(cells, max_chars, lead)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
         block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{_text(cell.get('source'))}"
@@ -1389,6 +1403,43 @@ def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
                 "affichées ; le carnet CONTINUE après la dernière cellule montrée "
                 "(ce n'est pas le pied de carnet). Index du reste :"]
         for j in range(shown, len(cells)):
+            first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        parts.append("\n".join(rest))
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str:
+    """build_view's `cited` branch: `lead` (valid, deduplicated indexes) whole and first,
+    the rest in notebook order within what the lead left of the budget, the rest indexed."""
+    def block(i: int) -> str:
+        return f"=== cellule {i} | {cells[i].get('cell_type')} ===\n{_text(cells[i].get('source'))}"
+
+    parts = [block(i) for i in lead]
+    used = sum(len(b) for b in parts)
+    taken = set(lead)
+    others = [i for i in range(len(cells)) if i not in taken]
+    shown: list[int] = []
+    for i in others:
+        b = block(i)
+        if used + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += len(b)
+        shown.append(i)
+    hidden = others[len(shown):]
+    head = (f"[Vue : {len(cells)} cellules au total ; {len(lead) + len(shown)} affichées en "
+            f"entier.]\n[Ordre de lecture — les cellules citées au rond précédent "
+            f"({', '.join(str(i) for i in lead)}) sont affichées EN TÊTE et EN ENTIER ; les "
+            "autres suivent dans l'ordre du carnet.]")
+    if hidden:
+        rest = [f"ATTENTION — vue TRONQUÉE : {len(hidden)} cellule(s) non affichée(s) "
+                f"({', '.join(str(i) for i in hidden)}) ; le carnet CONTINUE au-delà de la "
+                "dernière cellule montrée (ce n'est pas le pied de carnet). Index du reste :"]
+        for j in hidden:
             first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
                           if ln.strip()), "")
             rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
