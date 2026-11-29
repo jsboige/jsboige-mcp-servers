@@ -251,12 +251,14 @@ type Scenario = {
   // #4596 knobs.
   // absent = pre-#4596 served build (the guard must fail OPEN, silently).
   // broken = the module exists without the guard (fail OPEN too, but SAYING so).
-  mirrorWriterModule?: 'stub' | 'absent' | 'broken';
+  mirrorWriterModule?: 'stub' | 'absent' | 'broken' | 'no-divergence';
   mirrorWriterDesignated?: boolean; // the stub's answer when the module is present (default true)
   mirrorWriter?: string; // ROOSYNC_DASHBOARD_MIRROR_WRITER as the child sees it (feeds the reason string)
   // #4596 grain — the SERVED module's skip reason, overridden with a SENTINEL
   // to prove the CLI reports the module's word and not one of its own.
   mirrorSkipReason?: string;
+  // #4596 grain — the stub reports a DIVERGENCE (the CLI's own branch).
+  mirrorDivergence?: boolean;
   // #4915 (ai-01 follow-up, 28/11) knobs.
   // gate: 'data' → the gate is DATA-gated (the real resolvePrimaryGate): it
   // reads the backfill marker's cached state, and only the CLI's warm-up can
@@ -324,6 +326,11 @@ function runScenario(scenario: Scenario): Run {
     if (scenario.mirrorWriterModule === 'broken') {
       copyFileSync(
         path.join(FIXTURES, 'dashboard-mirror-writer-broken.mjs'),
+        path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
+      );
+    } else if (scenario.mirrorWriterModule === 'no-divergence') {
+      copyFileSync(
+        path.join(FIXTURES, 'dashboard-mirror-writer-no-divergence.mjs'),
         path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
       );
     } else if (scenario.mirrorWriterModule !== 'absent') {
@@ -398,6 +405,7 @@ function runScenario(scenario: Scenario): Run {
       ...(scenario.mirrorSkipReason === undefined
         ? {}
         : { RSM_APPEND_TEST_MIRROR_REASON: scenario.mirrorSkipReason }),
+      RSM_APPEND_TEST_MIRROR_DIVERGENCE: scenario.mirrorDivergence === true ? '1' : '',
     });
 
     const res = spawnSync(
@@ -1455,12 +1463,48 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
   it('a served module that exists WITHOUT the guard fails open too, and says so (independent review 27/11)', () => {
     // A broken artifact must not read like the deliberate "module absent"
     // case above: same fallback (the mirror is written, no skip field), but
-    // the journal of the seat carries the line — `code` names the class, and
-    // the export check throws without one.
+    // the journal of the seat carries the line — `code` names the CLASS of
+    // what is missing (MIRROR_GUARD_EXPORT_ABSENT), never a path and never a
+    // secret.
     const run = runScenario({ gate: 'open', pg: 'ok', mirrorWriterModule: 'broken' });
 
     expect(run.status).toBe(0);
-    expect(run.stderr).toContain('[MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=none)');
+    expect(run.stderr).toContain(
+      'WARN: [MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=MIRROR_GUARD_EXPORT_ABSENT)'
+    );
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED);
+  }, 15000);
+
+  it('a served guard WITHOUT the divergence export says so too — a broken artifact, not a vintage', () => {
+    // The divergence export was born WITH the guard (same commit): a served
+    // module that carries one and not the other is broken. The CLI must say
+    // it, at WARN level, with the class in a `code` — a seat that writes the
+    // mirror and cannot say WHY its two names disagree is exactly the case
+    // the round-3 review asked to be named.
+    const run = runScenario({ gate: 'open', pg: 'ok', mirrorWriterModule: 'no-divergence' });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain(
+      'WARN: [MIRROR-WRITER #4596] garde servie sans l’export de divergence (code=MIRROR_GUARD_DIVERGENCE_ABSENT)'
+    );
+    // The mirror is still written: the guard itself works, only the
+    // divergence report is missing.
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED);
+  }, 15000);
+
+  it('a WRITING seat whose two names disagree says so — the CLI names the divergence', () => {
+    // The CLI's own divergence branch, without a witness until now: the stub
+    // had no `mirrorWriterDivergence`, so the branch was never taken.
+    const run = runScenario({ gate: 'open', pg: 'ok', mirrorDivergence: true });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain('[MIRROR-WRITER #4596]');
+    expect(run.stderr).toContain('élu par declared');
+    expect(run.stderr).toContain('déclaré myia-po-2024');
+    expect(run.stderr).toContain('host MYIA-PO-2024');
+    // A divergence is a statement, not a failure: the mirror is written.
     expect(run.parsed).toEqual(EXPECTED_OUTPUT);
     expect(run.file).toBe(STAMPED);
   }, 15000);

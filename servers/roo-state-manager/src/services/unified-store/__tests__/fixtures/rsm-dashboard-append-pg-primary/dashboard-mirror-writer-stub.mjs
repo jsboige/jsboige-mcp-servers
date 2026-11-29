@@ -40,3 +40,18 @@ export function mirrorWriterMachineId() {
 export function isDesignatedMirrorWriter() {
   return process.env.RSM_APPEND_TEST_MIRROR_DESIGNATED !== '0';
 }
+
+// #4596 grain — the CLI's DIVERGENCE branch needs a witness: the stub
+// reports a divergence when the harness asks for one. The real verdict is
+// pinned against the real module in
+// roosync-dashboard-reconcile-mirror-writer.test.ts; here only the CLI's
+// reaction to it is pinned.
+export function mirrorWriterDivergence() {
+  if ((process.env.RSM_APPEND_TEST_MIRROR_DIVERGENCE ?? '').trim() === '') return undefined;
+  return {
+    electedBy: 'declared',
+    seat: 'myia-po-2024',
+    host: 'MYIA-PO-2024',
+    writer: 'myia-ai-01',
+  };
+}
