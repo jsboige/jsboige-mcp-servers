@@ -968,3 +968,83 @@ async def test_truncate_old_tools_preserves_the_tool_call_id():
         if isinstance(item, FunctionResultContent)
     ]
     assert all(item.plugin_name == "nb" for item in kept)
+
+
+# ---------------------------------------------------------------------------
+# Pass 2: the max_tool_chars cap does not wait for the window to overflow
+# ---------------------------------------------------------------------------
+
+
+def _round(i: int, payload: str) -> list[ChatMessageContent]:
+    """One tool round: the assistant call and the TOOL message answering it."""
+    return [
+        ChatMessageContent(
+            role=AuthorRole.ASSISTANT,
+            # distinct arguments per round, or pass 1 collapses the rounds as duplicates
+            items=[FunctionCallContent(id=f"call-{i}", plugin_name="jupyter_papermill",
+                                       function_name="execute_on_kernel",
+                                       arguments=f'{{"cell": {i}}}')],
+        ),
+        ChatMessageContent(
+            role=AuthorRole.TOOL,
+            items=[FunctionResultContent(id=f"call-{i}", plugin_name="jupyter_papermill",
+                                         function_name="execute_on_kernel", result=payload)],
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_truncate_caps_an_oversized_recent_result_below_the_window_count():
+    """Two tool results, the window holds eight: nothing is old, but the last
+    result is far over ``max_tool_chars``. Before the fix, the pass returned at
+    once because no result was old enough to drop, so the cap never ran."""
+    messages = _round(1, "ok") + _round(2, "E" * 50_000)
+    cfg = CondensationConfig(enabled=True, tool_result_window=8, max_tool_chars=8000)
+    out, m = await ContextCondenser(config=cfg)._pass_truncate_old_tools(messages, cfg)
+
+    wire = [msg.to_dict() for msg in out if msg.role == AuthorRole.TOOL]
+    assert wire[0]["content"] == "ok"
+    assert wire[1]["content"] == "E" * 8000 + " [...]"
+    assert [w["tool_call_id"] for w in wire] == ["call-1", "call-2"]
+    assert m.chars_out < m.chars_in
+
+
+@pytest.mark.asyncio
+async def test_truncate_below_the_window_count_leaves_small_results_untouched():
+    messages = _round(1, "ok") + _round(2, "r" * 7999)
+    cfg = CondensationConfig(enabled=True, tool_result_window=8, max_tool_chars=8000)
+    out, m = await ContextCondenser(config=cfg)._pass_truncate_old_tools(messages, cfg)
+    assert [msg.to_dict()["content"] for msg in out if msg.role == AuthorRole.TOOL] == [
+        "ok", "r" * 7999]
+    assert m.chars_out == m.chars_in
+
+
+@pytest.mark.asyncio
+async def test_live_condensation_shrinks_one_huge_kernel_output_29181():
+    """Shape of CoursIA#29181 (28/11), reproduced here with a synthetic payload:
+    in the trace, a request of 6 957 prompt tokens, then one kernel round whose
+    output errored, then « 9 msgs, ~50 765 tokens » at the trigger. The condenser
+    logged « triggering », and MiniMax answered 400 « context window exceeds limit
+    (2013) » to the next request. On main, this history goes 52 016 -> 51 206
+    estimated tokens: the big result is untouched."""
+    from types import SimpleNamespace
+
+    history = SimpleNamespace(messages=[
+        _text_msg(AuthorRole.SYSTEM, "system prompt " * 200),
+        _text_msg(AuthorRole.USER, "build the notebook " * 200),
+        _text_msg(AuthorRole.ASSISTANT, "plan: run the cells one by one"),
+        *_round(1, "cell ok " * 400),
+        *_round(2, "cell ok " * 400),
+        *_round(3, "Traceback line\n" * 13_000),
+    ])
+    assert len(history.messages) == 9
+    window = 65_536
+    condenser = ContextCondenser(config=CondensationConfig(enabled=True, preset="balanced"))
+    metrics = await condenser.maybe_condense_live(history, model_context_window=window)
+
+    assert metrics.triggered is True
+    assert metrics.total_tokens_in > int(window * 0.7)
+    assert metrics.total_tokens_out < int(window * 0.7)
+    last_tool = [m for m in history.messages if m.role == AuthorRole.TOOL][-1]
+    assert last_tool.to_dict()["tool_call_id"] == "call-3"
+    assert last_tool.to_dict()["content"].endswith(" [...]")
