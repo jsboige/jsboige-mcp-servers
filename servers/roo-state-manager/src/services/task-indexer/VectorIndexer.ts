@@ -2165,11 +2165,13 @@ export async function resetCollection(options?: { force?: boolean }): Promise<vo
 }
 
 /**
- * #4928: a value no point carries. The per-host count asks for it first: with a
- * payload index the engine answers 0, without one it answers its "unknown"
- * estimate, which is the same number for every value.
+ * #4928: two values no point carries. The per-host count asks for them first: with
+ * a payload index the engine answers 0, without one it answers its "unknown"
+ * estimate, which is the same number for every value. Two and not one: a non-zero
+ * first answer is either that estimate or the exact count of a point that happens
+ * to carry the first value, and only a second absent value tells them apart.
  */
-const HOST_OS_INDEX_PROBE = '__rsm_probe_no_such_value__';
+const HOST_OS_INDEX_PROBES = ['__rsm_probe_no_such_value__', '__rsm_probe_no_such_value_either__'] as const;
 
 /**
  * Compte les points dans Qdrant pour un host_os spécifique.
@@ -2183,27 +2185,37 @@ export async function countPointsByHostOs(hostOs: string): Promise<number | null
 
         // #4928: without a payload index on `host_os` the engine cannot estimate per
         // host: it answers "unknown" — half the collection — for ANY value. Measured
-        // 29/11 on roo_tasks_semantic_index: this probe value and the seat's real host
+        // 29/11 on roo_tasks_semantic_index: a probe value and the seat's real host
         // both answered 9,322,530 of 18,645,247, and the same probe on the indexed
-        // `workspace_name` answered 0. A non-zero probe means the number asked below
-        // would not be the host's. The collection schema is not read instead:
-        // `getCollection()` runs an exhaustive point count (diagnose-index.tool.ts).
-        const probe = await qdrant.count(COLLECTION_NAME, {
-            filter: {
-                must: [
-                    {
-                        key: 'host_os',
-                        match: {
-                            value: HOST_OS_INDEX_PROBE
+        // `workspace_name` answered 0. An absent value answered 0 means the field is
+        // indexed and the number asked below is the host's. Answered non-zero, it is
+        // either that estimate or one point too many carrying the probe value: the
+        // second value settles it, and non-zero twice means there is no per-host
+        // number here. The collection schema is not read instead: `getCollection()`
+        // runs an exhaustive point count (diagnose-index.tool.ts).
+        let indexed = false;
+        for (const probeValue of HOST_OS_INDEX_PROBES) {
+            const probe = await qdrant.count(COLLECTION_NAME, {
+                filter: {
+                    must: [
+                        {
+                            key: 'host_os',
+                            match: {
+                                value: probeValue
+                            }
                         }
-                    }
-                ]
-            },
-            exact: false
-        });
-        networkMetrics.qdrantCalls++;
-        networkMetrics.bytesTransferred += 1024;
-        if (probe.count !== 0) {
+                    ]
+                },
+                exact: false
+            });
+            networkMetrics.qdrantCalls++;
+            networkMetrics.bytesTransferred += 1024;
+            if (probe.count === 0) {
+                indexed = true;
+                break;
+            }
+        }
+        if (!indexed) {
             return null;
         }
 

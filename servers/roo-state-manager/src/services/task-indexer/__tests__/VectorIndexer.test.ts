@@ -531,8 +531,9 @@ describe('VectorIndexer', () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
-			// #4928: the function asks the index probe first. One call in, the probe
-			// answered 0 -- so `host_os` is indexed and the second call is the host's.
+		// #4928: the function asks the probe values first. One call in, the probe
+		// answered 0 -- so `host_os` is indexed, the second probe is not asked and
+		// the second call is the host's.
 			mockCount.mockResolvedValueOnce({ count: 0 });
 			mockCount.mockResolvedValueOnce({ count: 42 });
 
@@ -584,19 +585,57 @@ describe('VectorIndexer', () => {
 		// #4928: measured on roo_tasks_semantic_index, 29/11 -- with `host_os` unindexed
 		// the engine answered the same 9,322,530 for the probe value and for the seat's
 		// real host (of 18,645,247 points); on the indexed `workspace_name` the probe
-		// answered 0. A non-zero probe is therefore "this number is not the host's":
-		// answer null and do not ask for the host at all.
-		test('answers null without asking for the host when the probe is non-zero (#4928)', async () => {
+		// answered 0. Two absent values are asked, so a point that happens to carry the
+		// first one cannot hide the host (review Hermes): non-zero twice = no per-host
+		// number, null, and the host is not asked at all.
+		test('answers null without asking for the host when both absent probes are non-zero (#4928)', async () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
 			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
+			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
 
 			const result = await countPointsByHostOs('win32-x64-MYHOST');
 			expect(result).toBeNull();
-			expect(mockCount).toHaveBeenCalledTimes(1);
-			const probed = (mockCount.mock.calls[0][1] as any).filter.must[0].match.value;
-			expect(probed).not.toBe('win32-x64-MYHOST');
+			expect(mockCount).toHaveBeenCalledTimes(2);
+			const probed = mockCount.mock.calls.map((call: any[]) => call[1].filter.must[0].match.value);
+			expect(probed).not.toContain('win32-x64-MYHOST');
+			expect(new Set(probed).size).toBe(2);
+		});
+
+		// review Hermes, reserve 1: one non-zero answer does not make the field unindexed
+		// -- it is also what a single point carrying that probe value answers on an
+		// indexed field. The second absent value answers 0 there, and only then is the
+		// host asked for and its number returned.
+		test('one carried probe value does not hide the host: the second absent value answers 0 (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 1 });
+			mockCount.mockResolvedValueOnce({ count: 0 });
+			mockCount.mockResolvedValueOnce({ count: 42 });
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBe(42);
+			expect(mockCount).toHaveBeenCalledTimes(3);
+			const asked = mockCount.mock.calls.map((call: any[]) => call[1].filter.must[0].match.value);
+			expect(asked[0]).not.toBe('win32-x64-MYHOST');
+			expect(asked[1]).not.toBe('win32-x64-MYHOST');
+			expect(asked[0]).not.toBe(asked[1]);
+			expect(asked[2]).toBe('win32-x64-MYHOST');
+			expect(mockCount.mock.calls.every((call: any[]) => call[1]?.exact === false)).toBe(true);
+		});
+
+		test('a failed second probe is null too: the host is not asked after a failed read (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
+			mockCount.mockRejectedValueOnce(new Error('Qdrant down'));
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBeNull();
+			expect(mockCount).toHaveBeenCalledTimes(2);
 		});
 
 		test('answers null on error: a failed read is not a count of zero (#4928)', async () => {
