@@ -251,7 +251,7 @@ type Scenario = {
   // #4596 knobs.
   // absent = pre-#4596 served build (the guard must fail OPEN, silently).
   // broken = the module exists without the guard (fail OPEN too, but SAYING so).
-  mirrorWriterModule?: 'stub' | 'absent' | 'broken' | 'no-divergence';
+  mirrorWriterModule?: 'stub' | 'absent' | 'broken' | 'no-divergence' | 'no-constant';
   mirrorWriterDesignated?: boolean; // the stub's answer when the module is present (default true)
   mirrorWriter?: string; // ROOSYNC_DASHBOARD_MIRROR_WRITER as the child sees it (feeds the reason string)
   // #4596 grain — the SERVED module's skip reason, overridden with a SENTINEL
@@ -331,6 +331,11 @@ function runScenario(scenario: Scenario): Run {
     } else if (scenario.mirrorWriterModule === 'no-divergence') {
       copyFileSync(
         path.join(FIXTURES, 'dashboard-mirror-writer-no-divergence.mjs'),
+        path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
+      );
+    } else if (scenario.mirrorWriterModule === 'no-constant') {
+      copyFileSync(
+        path.join(FIXTURES, 'dashboard-mirror-writer-no-constant.mjs'),
         path.join(root, 'build', 'services', 'unified-store', 'dashboard-mirror-writer.js')
       );
     } else if (scenario.mirrorWriterModule !== 'absent') {
@@ -1490,6 +1495,21 @@ describe('#4596 — a PG success on a non-designated seat does not publish the m
     );
     // The mirror is still written: the guard itself works, only the
     // divergence report is missing.
+    expect(run.parsed).toEqual(EXPECTED_OUTPUT);
+    expect(run.file).toBe(STAMPED);
+  }, 15000);
+
+  it('a served guard WITHOUT the skip reason constant says so — and never falls back to a word of its own', () => {
+    // The constant was born WITH the guard (same commit): a served module
+    // carrying one and not the other is broken. The CLI cannot answer with a
+    // word of its own here — that is the drift the constant exists to
+    // prevent — so it fails open and SAYS SO, with the class in a `code`.
+    const run = runScenario({ gate: 'open', pg: 'ok', mirrorWriterModule: 'no-constant' });
+
+    expect(run.status).toBe(0);
+    expect(run.stderr).toContain(
+      'WARN: [MIRROR-WRITER #4596] garde non chargée — repli OUVERT (code=MIRROR_GUARD_CONSTANT_ABSENT)'
+    );
     expect(run.parsed).toEqual(EXPECTED_OUTPUT);
     expect(run.file).toBe(STAMPED);
   }, 15000);
