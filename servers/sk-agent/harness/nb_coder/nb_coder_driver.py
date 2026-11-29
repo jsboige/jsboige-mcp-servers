@@ -1432,6 +1432,61 @@ def _json_candidates(text: str) -> list[str]:
     return cands
 
 
+_JSON_ESCAPES = '"\\/bfnrt'
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+
+
+def _escape_lone_backslashes(s: str) -> str:
+    """Double every backslash that does not open a legal JSON escape.
+
+    `\\;`, `\\,`, `\\{`, `\\mathbb` or `\\underline` (a `\\u` without four hex digits) has
+    no meaning in JSON, so the decoder refuses the whole answer. In a notebook answer it is always a
+    LaTeX backslash the model forgot to double. Measured 29/11 on CoursIA#29150: the
+    stage-2 build of Jauge-05 carried `\\;` next to correctly doubled `\\\\sigma`. Both
+    the answer and its one format repair died on `Invalid \\escape`, and the grain was
+    lost as `stage2-unparsed`. Reading such a backslash as a literal one is the only
+    reading the decoder leaves open.
+
+    A legal escape is kept as written, so a backslash whose escape is legal but means
+    something else stays as the decoder reads it: `\\beta`, `\\frac`, `\\nabla`, `\\rho`,
+    `\\tau`. That class is out of scope here."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        nxt = s[i + 1:i + 2]
+        if nxt and nxt in _JSON_ESCAPES:
+            out.append(s[i:i + 2])
+            i += 2
+        elif nxt == "u" and _HEX4_RE.fullmatch(s[i + 2:i + 6]):
+            out.append(s[i:i + 6])
+            i += 6
+        else:
+            out.append("\\\\")
+            i += 1
+    return "".join(out)
+
+
+def _loads_answer(s: str):
+    """`json.loads(strict=False)`, then once more with lone backslashes doubled.
+
+    The second read runs only when the decoder refused an escape. An answer the decoder
+    accepts is never rewritten. If the second read fails too, the error raised is the
+    first one, so the report and the format-repair prompt point at what the model wrote."""
+    try:
+        return json.loads(s, strict=False)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Invalid \\"):
+            raise
+        try:
+            return json.loads(_escape_lone_backslashes(s), strict=False)
+        except json.JSONDecodeError:
+            raise exc from None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -1440,13 +1495,15 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     meaning is unambiguous (po-2028:claudish, 20/11 — stage-2 answers unreadable on literal
     newlines). An unescaped quote is NOT guessed here: where the string ends is ambiguous,
     and a wrong guess would write a silently different cell. That case goes back to the
-    model with this error (`parse_or_repair`)."""
+    model with this error (`parse_or_repair`). A backslash that opens no legal JSON escape
+    (a LaTeX `\\;` left single) has one reading, a literal backslash, and is read so
+    (`_loads_answer`, CoursIA#29150)."""
     bare = text.strip()
     if bare[:1] in ("{", "["):
         # A bare answer that decodes is final, whatever its shape: a well-formed list is a
         # wrong answer, not a format slip, and is never mined for an inner object.
         try:
-            obj = json.loads(bare, strict=False)
+            obj = _loads_answer(bare)
         except json.JSONDecodeError:
             pass
         else:
@@ -1456,7 +1513,7 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     err = ""
     for cand in _json_candidates(text):
         try:
-            obj = json.loads(cand, strict=False)
+            obj = _loads_answer(cand)
         except json.JSONDecodeError as exc:
             if not err:
                 lo = max(0, exc.pos - 80)
