@@ -10089,10 +10089,12 @@ def _seat_credential_gaps(args) -> list[str]:
 
     Refuses on NAMES only -- role, agent, model entry, environment variable -- never on a
     value, and only the certain case: the variable sk-agent will read is empty here AND the
-    entry carries no literal it would fall back to. Everything this cannot read (an
-    unreadable config, an unknown preset, a model entry it cannot find) is left to sk-agent,
-    which refuses those by name. `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a
-    seat whose endpoint serves without a key.
+    entry carries no literal it would fall back to. Everything this cannot read is left
+    alone: an unreadable config (the path check owns it), a model entry it cannot find
+    (sk-agent refuses that by name), and an agent it cannot find -- there is no credential
+    to judge, so that one is `_unknown_agents`'s question, asked by the same `_preflight`.
+    `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a seat whose endpoint serves
+    without a key.
     """
     if os.environ.get("NBCODER_PREFLIGHT_CREDENTIALS", "").strip() == "0":
         return []
@@ -10122,6 +10124,71 @@ def _seat_credential_gaps(args) -> list[str]:
             gaps.append(f"{role}: agent {agent_id} -> model {ref} reads its key from "
                         f"${var}, which is not set in this environment")
     return gaps
+
+
+def _unknown_agents(args) -> list[str]:
+    """Agent ids this launch names that the seat's config does not define (29/11).
+
+    Port of vllm b402fadca7 (vllm#455, 16/11: `unknown_agent`), on the premise this tree
+    was measured to have. Every nb_coder call -- the coder's through `sk_call`, the
+    verifier's through `nb_coder_verify.py` -- sends an `agent_spec` whose `extends` is the
+    agent id, and the server reads that id two ways (sk_agent.py, "Resolve agent /
+    agent_spec"; measured 29/11 22:42-22:44Z against this tree's server, on a probe config
+    whose single model listens on a closed local port -- zero model token):
+
+    - a NON-EMPTY id is looked up exactly as written: `agent_spec.extends '<id>' not
+      found`, plus the configured ids. A typo is therefore refused BY NAME -- but on the
+      first model call, after the worktree was cut and the claim posted, and it reads
+      back as `stage1-call-failed`, a failure of class `run`;
+    - a KNOWN id carrying a `[model]` suffix is refused the same way: the legacy
+      resolution strips that suffix, the spec path does not;
+    - an EMPTY id (`--agent ""`, an unset shell variable) leaves `extends` falsy, and the
+      server falls to that legacy resolution: the config's DEFAULT agent is created and
+      its model is called, with no refusal anywhere. That is the substitution the 16/11
+      commit was written for; it is still reachable here, through the empty id.
+
+    `_seat_credential_gaps` skips an agent it cannot find (nothing to judge), so the two
+    checks are complementary. Judged: the ids the launch will pass, coder and (from stage
+    4) verifier -- the roles `_seat_credential_gaps` reads. Only a readable config that
+    defines at least one agent accuses; on any read error, or a config that defines none
+    (a stub `{}`, not a seat), nothing is refused. The ids are read the way the server
+    builds its own map (`sk_agent_config.py`): `agents[].id` on a version-2 config, one
+    agent per enabled model once a version-1 config is migrated.
+    """
+    try:
+        cfg = json.loads(Path(SK_CONFIG).read_text(encoding="utf-8"))
+        if cfg.get("config_version", 0) < 2:     # the server migrates v1: an agent per model
+            ids = {m["id"] for m in cfg.get("models") or []
+                   if isinstance(m, dict) and m.get("id") and m.get("enabled", True)}
+        else:
+            ids = {a["id"] for a in cfg.get("agents") or [] if isinstance(a, dict) and a.get("id")}
+    except Exception:
+        return []                 # not this check's question: the path check above already ran
+    if not ids:
+        # A config that defines no agent at all is not a name-resolution question: it
+        # cannot serve anything (`{}` is the shape of a stub, not of a seat), and the
+        # server answers the first call with its own error. Fail OPEN, as for any other
+        # config this check cannot read.
+        return []
+    shown = ", ".join(sorted(str(i) for i in ids)[:8]) + (" …" if len(ids) > 8 else "")
+    roles = [("coder", "--agent", args.agent)]
+    if args.max_stage >= 4:       # the verifier is a separate process on the same config + env
+        roles.append(("verifier", "--verifier-agent", args.verifier_agent))
+    unknown: list[str] = []
+    judged: set[str] = set()
+    for role, flag, agent_id in roles:
+        name = str(agent_id or "")
+        if name in ids or name in judged:
+            continue
+        judged.add(name)
+        if not name:
+            unknown.append(f"{role}: {flag} names no agent — sk-agent then serves the config's "
+                           "DEFAULT agent (an empty shell variable?)")
+        else:
+            unknown.append(f"{role}: {flag} {name!r} is not an agent this seat's config defines "
+                           f"({SK_CONFIG.name}: {shown or '(none)'}) — the server looks an id up "
+                           "exactly as written, a [model] suffix included")
+    return unknown
 
 
 def _tree_has(repo: Path, rev: str, rel: str) -> str | None:
@@ -10221,11 +10288,14 @@ def _preflight(ap, args) -> None:
     where two refusals land in the same second: the second copy would silently replace the
     first. `_keep_prior_trace` never replaces an existing copy, it adds a suffix instead.
 
-    Four refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
+    Five refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
     a SERVER that is not the tree this driver runs from (`_server_drift`, 28/11), a model
     CREDENTIAL that does not resolve here (`_seat_credential_gaps`, 24/11), a TARGET the
-    launch cannot reach (`_launch_target_gap`, 24/11). Each is asked only once the previous
-    one is clean, and each names its own remedy in its own verdict.
+    launch cannot reach (`_launch_target_gap`, 24/11) and a model AGENT id the seat's config
+    does not define (`_unknown_agents`, 29/11). Each is asked only once the previous one is
+    clean, in the order the launch meets them -- the target is resolved before the worktree
+    is cut (stage 0), the agent id is read at the first model call -- and each names its own
+    remedy in its own verdict.
     """
     missing = [f"{name}={path}" for name, path, ok in (
         ("sk_agent.py (NBCODER_SK_DIR)", SK_DIR / "sk_agent.py", (SK_DIR / "sk_agent.py").is_file()),
@@ -10237,7 +10307,8 @@ def _preflight(ap, args) -> None:
     drift = None if missing else _server_drift()
     credential = [] if (missing or drift) else _seat_credential_gaps(args)
     target_gap = None if (missing or drift or credential) else _launch_target_gap(args)
-    if not missing and not drift and not credential and not target_gap:
+    unknown = [] if (missing or drift or credential or target_gap) else _unknown_agents(args)
+    if not missing and not drift and not credential and not target_gap and not unknown:
         return
     if missing:
         verdict = "refused-wiring-unresolved"
@@ -10258,9 +10329,9 @@ def _preflight(ap, args) -> None:
                   "config or on a command line); sk-agent sends no usable key and the first "
                   "call answers 401: " + " | ".join(credential)
                   + " | NBCODER_PREFLIGHT_CREDENTIALS=0 disables this check")
-    else:
+    elif target_gap:
         verdict = "refused-target-unresolved"
-        gap = target_gap or {}
+        gap = target_gap
         sha = gap.get("origin_main")
         reason = gap.get("reason")
         if reason == "source-nb-absent":
@@ -10279,6 +10350,11 @@ def _preflight(ap, args) -> None:
                       "names no twin — a creation grain passes --source-nb <repo-relative twin> "
                       "(or --from-spec with --meta-from); a correction names a notebook that "
                       "exists on origin/main")
+    else:
+        verdict = "refused-agent-unknown"
+        detail = ("an agent this launch names is not one the seat's config defines — name an "
+                  "id of that config (a per-step model is --coder-model / --verifier-model, "
+                  "never an `id[model]` suffix): " + " | ".join(unknown))
     out_dir = Path(args.out_dir)
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -10299,6 +10375,8 @@ def _preflight(ap, args) -> None:
             rec["credential_missing"] = credential
         if target_gap:
             rec["target_gap"] = target_gap
+        if unknown:
+            rec["agent_unknown"] = unknown
         if kept:
             rec["preserved_prior_trace"] = kept
         out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
