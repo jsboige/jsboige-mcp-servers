@@ -258,6 +258,52 @@ def test_a_cut_half_is_halved_again_within_the_depth(monkeypatch, tmp_path):
         ("6-revise+0/b", "parsed")]
 
 
+BOTH_CUT = ["6-revise+0/a", "6-revise+0/a/a", "6-revise+0/a/b",
+            "6-revise+0/b", "6-revise+0/b/a", "6-revise+0/b/b"]
+
+
+def test_both_halves_cut_again_pay_the_whole_bound_and_no_more(monkeypatch, tmp_path):
+    """Both halves are cut again at depth 2: each is halved once more, so the walk pays the
+    whole bound -- 2^(d+1) - 2 = 6 calls after the cut answer, 4 of them terminal -- and
+    every intermediate cut is a recorded, paid leaf."""
+    built = _nb(tmp_path)
+    fs = [_finding(1), _finding(3), _finding(5), _finding(7)]
+    calls = _engine(monkeypatch, {"6-revise+0": _cut(), "6-revise+0/a": _cut(),
+                                  "6-revise+0/a/a": _answer(1), "6-revise+0/a/b": _answer(3),
+                                  "6-revise+0/b": _cut(),
+                                  "6-revise+0/b/a": _answer(5), "6-revise+0/b/b": _answer(7)},
+                    [("approve", [])])
+    e = _loop(_rec(fs), built, tmp_path)
+    depth = D.REVISE_BISECT_DEPTH
+    assert calls["stages"] == ["6-revise+0"] + BOTH_CUT
+    assert len(calls["stages"]) - 1 == 2 ** (depth + 1) - 2 == 6
+    leaves = e["bisect"]["leaves"]
+    assert [(lf["stage"], lf["result"]) for lf in leaves] == [
+        ("6-revise+0/a", "cut"), ("6-revise+0/a/a", "parsed"), ("6-revise+0/a/b", "parsed"),
+        ("6-revise+0/b", "cut"), ("6-revise+0/b/a", "parsed"), ("6-revise+0/b/b", "parsed")]
+    assert sum(lf["result"] == "parsed" for lf in leaves) == 2 ** depth == 4
+    assert e["apply"]["replaced"] == [1, 3, 5, 7] and e["bisect"]["lost_findings"] == 0
+
+
+def test_the_bound_holds_when_every_leaf_is_cut_too(monkeypatch, tmp_path):
+    """The four terminal leaves are cut as well, and each still cites two cells, so only the
+    depth stops the walk there: no seventh call is paid, every finding is named lost, and
+    the round stays `unparsed` as before."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    fs = [_finding(c) for c in range(1, 9)]       # quarters of two cells: still halvable
+    calls = _engine(monkeypatch, {"6-revise+0": _cut(), **{st: _cut() for st in BOTH_CUT}},
+                    [])
+    rec = _rec(fs)
+    e = _loop(rec, built, tmp_path)
+    assert calls["stages"] == ["6-revise+0"] + BOTH_CUT
+    lost = [(lf["stage"], lf["cells"]) for lf in e["bisect"]["leaves"] if lf.get("lost")]
+    assert lost == [("6-revise+0/a/a", [1, 2]), ("6-revise+0/a/b", [3, 4]),
+                    ("6-revise+0/b/a", [5, 6]), ("6-revise+0/b/b", [7, 8])]
+    assert e["bisect"]["lost_findings"] == 8 and e["result"] == "unparsed"
+    assert rec["verdict"] == "verify-reject" and built.read_bytes() == before
+
+
 def test_the_depth_bounds_the_walk_and_a_lost_half_is_named(monkeypatch, tmp_path):
     """Depth 1: a half cut again is not halved; what the other half answered is applied and
     judged, the lost findings are counted -- the verifier still sees all of them."""

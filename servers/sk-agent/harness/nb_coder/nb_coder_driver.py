@@ -5962,7 +5962,10 @@ def looks_truncated(env: dict) -> bool:
 # `unparsed`: the revision was never judged, the reject stood, and the grain was released.
 # CoursIA#29147 round 1 (o108, 01:16Z) met the same cut. The build stage already cures that
 # cut by halving its tranche; the revision now halves its FINDINGS, by cited cell, the same
-# way. Depth 2 = at most four leaf calls for one round; 0 disables.
+# way. Cost bound: after the one cut answer, depth d pays at most 2^(d+1) - 2 more calls,
+# 2^d of them terminal leaves. Every half that comes back cut again is itself a paid call,
+# recorded in `leaves`, before its own two halves are asked. Depth 2 = at most 6 more
+# calls, 4 of them terminal; 0 disables.
 REVISE_BISECT_DEPTH = 2
 
 
@@ -6029,8 +6032,10 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     """Ask each half of `findings` on its own, after one revision answer for all of them was
     cut at its token cap (`revision_cut`). `ask(findings, stage)` -> (part, env) is the
     round's own call + parse, so a half pays exactly what a round pays. A half whose answer
-    is cut again is halved once more while `depth` allows. Returns (parts, refusal_env): the
-    parsed answers in cell order, and the first envelope that says RETRY (defer contract:
+    is cut again is halved once more while `depth` allows, so the walk pays at most
+    2^(depth+1) - 2 calls, 2^depth of them terminal (see REVISE_BISECT_DEPTH).
+    Returns (parts, refusal_env): the parsed answers in cell order, and the first envelope
+    that says RETRY (defer contract:
     the walk stops there and the caller applies nothing). Every leaf is recorded in
     `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
     silently dropped -- the verifier still judges the whole notebook against all of them."""
