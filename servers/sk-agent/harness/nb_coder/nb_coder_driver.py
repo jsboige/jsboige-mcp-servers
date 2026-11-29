@@ -6535,8 +6535,13 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         .get("language_info", {}).get("version")
     if create_mode:
         # the built notebook must carry the series' canonical .NET version, not the
-        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau)
-        gates.append({"gate": "language-info", "ok": bv is not None and bv == canon_version,
+        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau).
+        # CoursIA#29148, 29/11: the donor may declare no version at all (RL-06b, 18 of
+        # the 567 .NET notebooks on main): the build then inherits none, and requiring a
+        # non-None value failed a notebook that carried exactly the donor's metadata --
+        # after the whole build, on a gate no repair can pass. Equality is the contract,
+        # absence included; the Python twin's version still fails it.
+        gates.append({"gate": "language-info", "ok": bv == canon_version,
                       "detail": {"canon": canon_version, "built": bv}})
     else:
         gates.append({"gate": "language-info", "ok": sv is not None and sv == bv,
