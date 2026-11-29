@@ -359,6 +359,40 @@ def _thread_entry(c: dict, body: str | None = None) -> str:
     return f"--- {c.get('login')} {c.get('created_at')}\n{c.get('body') if body is None else body}"
 
 
+# The verifier's voices (24/11, CoursIA#28079; review 6104883650 of ms#1917): a coordination
+# word must reach the INDEPENDENT verifier whatever the account that wrote it, and a
+# producing agent's own lifecycle words must stay out. Sorting by ACCOUNT alone was wrong:
+# the 23/11 08:10:28Z [OVERRIDE] was posted by a lane bot and carried the criteria of the
+# delivered attempt (BigInteger, convergence affichée, tolérance déclarée) — the filter
+# dropped the very consigne the 11:52Z acceptance amendment amends. So the sort is by
+# MARKER first, and by ACCOUNT only for a comment that carries no coordination marker.
+VOICE_KEEP_MARKERS = frozenset({"OVERRIDE", "ASK"})
+VOICE_DROP_MARKERS = frozenset({"CLAIMED", "CLAIMED-AMEND", "RELEASED", "DELIVERED", "INFO"})
+VOICE_MARKER_RE = re.compile(r"(?m)^[ \t>*_]*\[\s*([A-Z][A-Z0-9_-]*)\s*\]")
+VOICE_AMENDMENT_RE = re.compile(r"(?im)^[ \t>*_]*\**\s*amendement\b")
+
+
+def thread_voice_kept(c: dict) -> bool:
+    """Must this comment's word reach the independent verifier?
+
+    MARKER first: a coordination word ([OVERRIDE], [ASK]) or an amendment is kept whatever
+    the account; a lifecycle word ([CLAIMED], [CLAIMED-AMEND], [RELEASED], [DELIVERED],
+    [INFO]) is dropped whatever the account. Only a comment with NO coordination marker is
+    sorted by account: a lane bot's plain production chatter stays out, a human's stays
+    in (a bot account named `lane-bot` without the `[bot]` suffix is NOT a bot).
+    """
+    body = c.get("body") or ""
+    m = VOICE_MARKER_RE.search(body)
+    marker = m.group(1).upper() if m else ""
+    if marker in VOICE_KEEP_MARKERS:
+        return True
+    if VOICE_AMENDMENT_RE.search(body):
+        return True
+    if marker in VOICE_DROP_MARKERS:
+        return False
+    return not str(c.get("login") or "").endswith("[bot]")
+
+
 def select_target_spec(issue: dict, comments: list[dict], target: str | None,
                        voices: str = "all") -> dict:
     """Rewrite ``issue`` body/thread for ``target`` and return what was decided.
@@ -369,11 +403,13 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None,
       - ``selected``          the target's spec (the LATEST one if revised) joins the body
       - ``none-for-target``   the lot has specs, none for this notebook: the caller refuses
 
-    ``voices="non-bot"`` renders only the comments of human and coordinator accounts —
-    the INDEPENDENT verifier reads acceptance words, never a production agent's own claims
-    (24/11, CoursIA#28079: the 11:52Z acceptance amendment was posted in the thread and the
+    ``voices="non-bot"`` renders the coordination words of the thread — the INDEPENDENT
+    verifier reads acceptance words, never a production agent's own claims (24/11,
+    CoursIA#28079: the 11:52Z acceptance amendment was posted in the thread and the
     verifier, fed the body alone, re-rejected on the very ground it struck, at 12:29Z and
-    00:33Z). Spec selection still reads every comment: specs are bot-posted by design.
+    00:33Z). The selection is by MARKER first, then by account (see
+    ``thread_voice_kept``): a coordination word posted by a lane bot still reaches the
+    verifier. Spec selection still reads every comment: specs are bot-posted by design.
     """
     specs = [(k, t) for k, c in enumerate(comments)
              if (t := spec_draft_target(c.get("body") or ""))]
@@ -387,8 +423,8 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None,
     chosen = mine[-1] if mine else None
     entries = []
     for k, c in enumerate(comments):
-        if voices == "non-bot" and str(c.get("login") or "").endswith("[bot]"):
-            continue                      # a producing agent's words never reach the verifier
+        if voices == "non-bot" and not thread_voice_kept(c):
+            continue                      # a producing agent's own words never reach the verifier
         t = next((t for kk, t in specs if kk == k), None)
         if not tgt or t is None:
             entries.append(_thread_entry(c))

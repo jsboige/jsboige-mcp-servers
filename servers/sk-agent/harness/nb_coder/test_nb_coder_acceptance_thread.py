@@ -78,6 +78,12 @@ def test_the_default_selection_is_unchanged_for_the_producer_side():
 
 
 def test_a_bot_login_is_judged_by_its_suffix_only():
+    """Without a coordination marker, the account decides — and only by the `[bot]` suffix.
+
+    Review 6104883650 of ms#1917: the sort by ACCOUNT alone dropped the [OVERRIDE] that
+    carried the criteria (see the next test). The account rule survives for a comment
+    with no coordination marker: a lane bot's plain chatter stays out, a human's stays in.
+    """
     thread = [cm(1, "HUMAN-WORD", "jsboige", "2026-11-23T11:52:35Z"),
               cm(2, "not-a-bot-account", "lane-bot", "2026-11-23T11:53:35Z"),
               cm(3, "APP-WORD", "coursia-lane-po-2028[bot]", "2026-11-23T11:54:35Z")]
@@ -85,6 +91,63 @@ def test_a_bot_login_is_judged_by_its_suffix_only():
     d.select_target_spec(issue, thread, None, voices="non-bot")
     assert "HUMAN-WORD" in issue["comments"] and "not-a-bot-account" in issue["comments"]
     assert "APP-WORD" not in issue["comments"]
+
+
+# The 23/11 08:10:28Z [OVERRIDE] of #28079, posted by a LANE BOT and carrying the criteria
+# of the delivered attempt (BigInteger, convergence affichée, tolérance déclarée). Its
+# excerpt is verbatim; the ellipsis is mine and stands for the rest of the comment.
+BOT_OVERRIDE = (
+    "[OVERRIDE] lane myia-po-2028:claudish -- paths: MyIA.AI.Notebooks/Physique/Integrales/"
+    "Integrales-03-Bulle-Premiere-Divergence-CSharp.ipynb\n\n"
+    "Reoffert à 08:1xZ, après un `[RELEASED]` de 07:44Z qui avait recouvert l'`[OVERRIDE]` "
+    "de 06:53Z.\n\n"
+    "- entiers et coefficients en `System.Numerics.BigInteger` ;\n"
+    "- critère de convergence explicite et AFFICHÉ ;\n"
+    "- écart AFFICHÉ à côté de chaque référence, avec tolérance DÉCLARÉE ;\n")
+
+
+def test_a_bot_posted_override_with_criteria_reaches_the_verifier():
+    """The measured blocker of ms#1917: sorted by ACCOUNT, this comment was dropped, so the
+    verifier received the amendment of 11:52Z without the consigne it amends. Sorted by
+    MARKER, it reaches the verifier whatever the account."""
+    thread = [cm(1, BOT_OVERRIDE, "coursia-lane-po-2028[bot]", "2026-11-23T08:10:28Z"),
+              cm(2, AMENDMENT, "jsboige", "2026-11-23T11:52:35Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert "BigInteger" in issue["comments"], "the criteria must reach the verifier"
+    assert "tolérance DÉCLARÉE" in issue["comments"]
+    assert AMENDMENT in issue["comments"], "the amendment and the consigne it amends, both"
+
+
+def test_a_bot_posted_ask_reaches_the_verifier_too():
+    thread = [cm(1, "[ASK] Critere arithmetique exacte — que vaut une quadrature ?",
+                 "coursia-lane-po-2028[bot]", "2026-11-23T05:00:00Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert "[ASK]" in issue["comments"]
+
+
+def test_a_bot_posted_amendment_reaches_the_verifier():
+    """An amendment is kept whatever the account: it amends a coordination word."""
+    body = "**Amendement d'acceptation — le critère porte sur les formes fermées.**"
+    thread = [cm(1, body, "coursia-lane-po-2028[bot]", "2026-11-23T11:52:35Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert "Amendement d'acceptation" in issue["comments"]
+
+
+def test_a_lifecycle_word_is_dropped_whatever_the_account():
+    """The other half of the marker sort: [CLAIMED]/[RELEASED]/[DELIVERED]/[INFO] are a
+    producing agent's own bookkeeping and never reach the verifier, bot or not."""
+    thread = [cm(1, "[CLAIMED] lane x", "myia-ai-01", "2026-11-23T01:00:00Z"),
+              cm(2, "[RELEASED] lane x", "jsboige", "2026-11-23T02:00:00Z"),
+              cm(3, "[DELIVERED] lane x -- PR #1", "myia-ai-01", "2026-11-23T03:00:00Z"),
+              cm(4, "[INFO] un fait", "jsboige", "2026-11-23T04:00:00Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    for marker in ("[CLAIMED]", "[RELEASED]", "[DELIVERED]", "[INFO]"):
+        assert marker not in issue["comments"], marker
+    assert issue["comments"].strip() == ""
 
 
 # ---------------------------------------------------------------- the spec is not lost
