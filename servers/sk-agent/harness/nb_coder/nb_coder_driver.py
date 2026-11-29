@@ -2743,6 +2743,73 @@ def segment_keep_valid(got: list, seg: list) -> tuple[list, list]:
             [asked[i] for i in sorted(asked) if i not in kept])
 
 
+# 29/11 (myia-po-2028:claudish): census of the stage-2 build failures kept on disk. Four
+# answers PARSED and carried no cell, and each grain died stage2-empty-segment on its first
+# answer: the loop re-asks a SHORT segment (#27104) and a CUT one (wave-1c), never an EMPTY
+# one. The raw tails fall in two classes:
+#  - pseudo tool call: CoursIA#29150 (batch o117b, 29/11) answered a ```bash fence holding
+#    {"cmd":"which dotnet; dotnet --version; ..."}, and #28002 (batch w3n) answered
+#    <tool_call>{"tool_name":"jupyter_papermill-execute_on_kernel", ...}. The build tour
+#    has no tool, TOOLLESS_NOTE says so in the turn itself, and the model asked for one;
+#  - declared refusal: #27740 (batches o8, o16) answered {"cells":[],"notes":"Impossible
+#    de livrer fidèlement cette tranche : les tirages NumPy ..."}, a refusal the prompt's
+#    own PORT_CONTENT_RULES name a failure.
+# Both are answers a model corrects once it hears what it answered. So: ONE bounded re-ask
+# that quotes the answer back, then the honest verdict.
+_PSEUDO_TOOL_KEYS = frozenset({"cmd", "command", "tool", "tool_name", "tool_call",
+                               "function", "arguments", "parameters"})
+
+
+def empty_build_class(part: dict | None, text: str) -> str:
+    """Why a PARSED build answer carries no cell: 'pseudo-tool', 'declared-refusal' or
+    'off-schema'. Returns '' when there is nothing to recover: an unparsed answer (the
+    format repair and the bisect own it) or one that has cells."""
+    if not isinstance(part, dict) or (part.get("cells") or []):
+        return ""
+    if "cells" in part:
+        return "declared-refusal"
+    low = (text or "").lower()
+    if _PSEUDO_TOOL_KEYS & set(part) or "<tool_call>" in low or "```bash" in low:
+        return "pseudo-tool"
+    return "off-schema"
+
+
+def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
+                             n_src_cells: int, conventions: str = "",
+                             src_cells: list | None = None,
+                             cs_cells: list | None = None,
+                             modules: list | None = None) -> str:
+    """The corrective re-ask for an empty build answer. It quotes what the model answered,
+    names the rule it broke, and asks again for the SAME tranche in the same build
+    contract. The twin material is re-sent only when the caller passes it, i.e. when no
+    conversation carries the first ask (the same rule as parse_or_repair)."""
+    said = " ".join((text or "").split())[:300]
+    if cls == "pseudo-tool":
+        head = ("TA RÉPONSE PRÉCÉDENTE EST UN APPEL D'OUTIL, PAS LA TRANCHE : "
+                f"« {said} ».\n"
+                "Ce tour n'a AUCUN outil (ni shell, ni noyau, ni lecture de fichier) et il "
+                "n'en faut aucun : la source, le code et les sorties de référence du jumeau "
+                "sont dans la demande. N'exécute rien et ne vérifie aucun environnement : "
+                "écris les cellules.\n\n")
+    elif cls == "declared-refusal":
+        notes = " ".join(str(part.get("notes") or "").split())[:600]
+        head = ("TA RÉPONSE PRÉCÉDENTE NE LIVRE AUCUNE CELLULE"
+                + (f" : « {notes} »" if notes else "") + ".\n"
+                "Un refus de tranche est un ÉCHEC du carnet, jamais une issue (règles "
+                "BIBLIOTHÈQUE PYTHON SANS ÉQUIVALENT C# et ALÉA NUMPY ci-dessous). "
+                "Réimplémente le calcul de la source. Pour un tirage, porte son PROTOCOLE "
+                "(même graine déclarée, même loi, RNG cible seedé). Nomme en prose l'écart "
+                "qui subsiste.\n\n")
+    else:
+        head = ("TA RÉPONSE PRÉCÉDENTE N'A PAS LA FORME DEMANDÉE (aucune clé `cells`) : "
+                f"« {said} ».\n\n")
+    idxs = [str(c.get("idx")) for c in tranche if isinstance(c, dict)]
+    return (head + f"Rends maintenant les {len(idxs)} cellules de la tranche (idx "
+            + ", ".join(idxs) + "), chacune entière.\n\n"
+            + creation_json_prompt(tranche, n_src_cells, conventions, src_cells, cs_cells,
+                                   modules=modules))
+
+
 def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
     """Validate the addresses stage 2 will use, before paying for any build call.
 
@@ -2918,6 +2985,44 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             return "truncated"
         return "timeout" if call_timed_out(env) else ""
 
+    async def recover_empty(tranche: list, stage: str, cls: str, part: dict, env: dict,
+                            where: str):
+        """ONE corrective re-ask for a build answer that PARSED with no cell (29/11, see
+        empty_build_class). Returns (kept, missing, env, verdict). verdict is '' when cells
+        came back, and the caller then goes on as for a first answer (a short one still
+        gets its missing-idx repair). Otherwise it is the verdict to mint. A re-ask that
+        never answered keeps the call's own verdict, defer contract first and unprefixed
+        (the #28976 rule for the missing-idx repair)."""
+        c = env.get("conversation_id") or conv
+        env2 = await sk_call_retry(
+            session, args, rec, stage,
+            empty_build_reask_prompt(cls, part, env.get("response") or "", tranche,
+                                     n_src_cells, conventions,
+                                     None if c else src_cells, None if c else cs_cells,
+                                     modules=mods),
+            c, max_tokens=BUILD_MAX_TOKENS)
+        part2, env2 = await parse_or_repair(session, args, rec, stage, env2,
+                                            env2.get("conversation_id") or c,
+                                            max_tokens=BUILD_MAX_TOKENS)
+        cells2 = (part2 or {}).get("cells") or []
+        kept, missing = segment_keep_valid(cells2, tranche)
+        rec.setdefault("stage2_empty_recover", []).append(
+            {"stage": stage, "class": cls, "ok": bool(cells2), "kept": len(kept),
+             "chars": len(env2.get("response") or "")})
+        if cells2:
+            return kept, missing, env2, ""
+        if part2 is None or (env2.get("error") or "").strip():
+            verdict = (defer_refusal(env2)
+                       or (f"stage2-timeout:{where}+recover" if call_timed_out(env2) else "")
+                       or (f"stage2-{call_failure(env2)}:{where}+recover"
+                           if call_failure(env2) else "")
+                       or (f"stage2-truncated:{where}+recover" if truncated(env2) else "")
+                       or f"stage2-unparsed:{where}+recover")
+        else:
+            verdict = f"stage2-empty-segment:{where}"
+        rec["stage2_recover_tail"] = (env2.get("response") or "")[-3000:]
+        return kept, missing, env2, verdict
+
     # 26/11 (myia-po-2028:claudish, CoursIA#28707): the mid-run probe ran only at the
     # stage boundaries, and the creation build is ONE stage of 5+ model calls over ~8
     # min. The foreign [CLAIMED] landed at 04:02:13Z, between tranche 1 and tranche 2;
@@ -2961,7 +3066,22 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
                 hkept, hmiss, hpart, henv = await ask_tranche(half, f"2-build+{si}+h{hi}")
                 conv = henv.get("conversation_id") or conv
                 chars_first += len(henv.get("response") or "")
-                if not hpart or not (hpart.get("cells") or []):
+                hcls = ("" if gate_refusal(henv)
+                        else empty_build_class(hpart, henv.get("response") or ""))
+                if hcls:
+                    # a half that PARSED with no cell: the same one corrective re-ask
+                    if claim_stop(f"build+{si}+h{hi}+recover"):
+                        return {}
+                    hkept, hmiss, renv, verdict = await recover_empty(
+                        half, f"2-build+{si}+h{hi}+recover", hcls, hpart, henv,
+                        f"{si}+h{hi}")
+                    conv = renv.get("conversation_id") or conv
+                    chars_first += len(renv.get("response") or "")
+                    if verdict:
+                        rec["verdict"] = verdict
+                        rec["stage2_raw_tail"] = (henv.get("response") or "")[-3000:]
+                        return {}
+                elif not hpart or not (hpart.get("cells") or []):
                     if gate_refusal(henv):
                         rec["verdict"] = gate_refusal(henv)   # scheduler defer contract
                     elif truncated(henv):
@@ -2982,19 +3102,31 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             rec.setdefault("bisected", []).append(si)
             rec.setdefault("bisect_cause", {})[str(si)] = cause
         elif not part or not (part.get("cells") or []):
-            if gate_refusal(env):
-                rec["verdict"] = gate_refusal(env)   # scheduler defer contract
-            elif not part:
-                # scheduler defer contract: a 429 or a cut transport stays unprefixed
-                # (23/11: four builds walled mid-flight were failed and released as
-                # stage2-call-failed; 26/11: a Docker restart cut #28664 the same way)
-                rec["verdict"] = (
-                    defer_refusal(env)
-                    or f"stage2-{call_failure(env) or 'unparsed'}:{si}")
-            else:
-                rec["verdict"] = f"stage2-empty-segment:{si}"
-            rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
-            return {}
+            cls = "" if gate_refusal(env) else empty_build_class(part, env.get("response") or "")
+            if not cls:
+                if gate_refusal(env):
+                    rec["verdict"] = gate_refusal(env)   # scheduler defer contract
+                else:
+                    # scheduler defer contract: a 429 or a cut transport stays unprefixed
+                    # (23/11: four builds walled mid-flight were failed and released as
+                    # stage2-call-failed; 26/11: a Docker restart cut #28664 the same way)
+                    rec["verdict"] = (
+                        defer_refusal(env)
+                        or f"stage2-{call_failure(env) or 'unparsed'}:{si}")
+                rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
+                return {}
+            # parsed, no cell: ONE corrective re-ask (29/11, empty_build_class), then the
+            # honest verdict; recovered cells go on to the missing-idx repair below
+            if claim_stop(f"build+{si}+recover"):
+                return {}
+            kept, missing, renv, verdict = await recover_empty(
+                seg, f"2-build+{si}+recover", cls, part, env, str(si))
+            conv = renv.get("conversation_id") or conv
+            chars_first += len(renv.get("response") or "")
+            if verdict:
+                rec["verdict"] = verdict
+                rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
+                return {}
         repair = None
         if missing:
             if claim_stop(f"build+{si}+repair"):
