@@ -105,7 +105,7 @@ describe('#4985 — tool error classes', () => {
     });
 
     test('mauvais usage: a schema validator\'s structured output', () => {
-        const r = classifyToolErrorText('Error: [ { "validation": "regex", "code": "invalid_string", "message": "bad id" } ]');
+        const r = classifyToolErrorText('Error: [ { "validation": "regex", "code": "invalid_string", "message": "bad id", "path": [ "messageId" ] } ]');
         expect(r.class).toBe('contract_violation');
         expect(r.rule).toBe('schema_validation_output');
     });
@@ -330,8 +330,149 @@ describe('#4985 — tool error classes', () => {
         // the registry renders the thrown issues.
         const zod = 'Error: [ { "code": "invalid_type", "expected": "string", "received": "number", "path": [ "issue_number" ], "message": "Expected string, received number" } ]';
         expect(classifyToolErrorText(zod)).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
-        expect(classifyToolErrorText('{"message":"Expected array, received undefined"}')).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
         expect(classifyToolErrorText('ZodError: [ { "code": "invalid_type", "expected": "string", "received": "undefined", "path": [ "config", "name" ], "message": "Required" } ]')).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
+        // A custom issue of the same array, with a path.
+        expect(classifyToolErrorText('Error: Invalid arguments: [ { "code": "custom", "message": "mention: exactly one of userId or messageId", "path": [ "mentions", 0 ] } ]')).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
+        // Another validator's wording for the same refusal (pydantic).
+        expect(classifyToolErrorText('Error executing tool execute_notebook: 1 validation error for execute_notebookArguments input_path Field required [type=missing, input_value={\'file_path\': \'x\'}]')).toEqual({
+            class: 'contract_violation', rule: 'pydantic_validation_error',
+        });
+    });
+
+    test('an issue code without the issue array is not the caller: an upstream\'s error body or a crash keeps its class', () => {
+        expect(classifyToolErrorText('Error: 401 {"error":{"message":"Incorrect API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}')).toEqual({
+            class: 'tool_failure', rule: 'upstream_refused',
+        });
+        expect(classifyToolErrorText('MCP error -32603: token refresh failed {"code": "invalid_grant", "error_description": "expired"}')).toEqual({
+            class: 'tool_failure', rule: 'internal_error',
+        });
+        expect(classifyToolErrorText('MCP error -32603: Expected 200, received 503')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+        // The bare phrasing says nothing about who was validated.
+        expect(classifyToolErrorText('{"message":"Expected array, received undefined"}').rule).not.toBe('schema_validation_output');
+    });
+
+    test('a reference carried by a long identifier, and a lookup that came back empty, are the caller\'s', () => {
+        const cases: Array<[string, string]> = [
+            ['Erreur: Task ID \'claude-d--dev-roo-extensions--4d87e002-1020-4e4a-aed7-4700ba890154\' not found', 'reference_id_not_found'],
+            ['Erreur: Conversation avec taskId claude-c--dev-roo-extensions--a370b18a-b156-423c-8815-034b1ec4b051 introuvable', 'reference_id_not_found'],
+            ['Erreur: Task with ID \'claude-c--dev-roo-extensions--03513cad-39b0-4568-9a41-3aa13dad96b0\' not found in cache.', 'reference_id_not_found'],
+            ['Erreur: Task with ID \'00d1ed05-8b6b-410b-a7b7-a2089eeeb425\' not found in cache.', 'unknown_reference'],
+            ['Erreur: Aucune tâche trouvée dans le workspace "d:\\roo-extensions". Vérifiez que le chemin du workspace est correct ou que des conversations existent.', 'empty_lookup'],
+        ];
+        for (const [text, rule] of cases) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'contract_violation', rule });
+        }
+        // The tool's genuine failures on the same tool stay its own.
+        expect(classifyToolErrorText('Erreur: Erreur lors de la génération du résumé: Invalid range: startIndex (0) >= endIndex (0).')).toEqual({
+            class: 'tool_failure', rule: 'runtime_exception',
+        });
+    });
+
+    test('the client\'s file tools: the path the caller named is not there', () => {
+        for (const text of [
+            'File does not exist. Note: your current working directory is D:\\roo-extensions\\.claude\\worktrees\\wt-embeddings-probe-timeout.',
+            'Directory does not exist: G:/Mon Drive/MyIA/Formation. Note: your current working directory is D:\\CoursIA.',
+            'Path does not exist: D:/repo/src/utils/dashboard-journal.ts. Note: your current working directory is D:\\repo.',
+        ]) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'contract_violation', rule: 'caller_path_not_found' });
+        }
+    });
+
+    test('a browser tool: the caller\'s selector or script is the caller\'s; a browser held elsewhere is the host\'s', () => {
+        for (const text of [
+            '### Error Error: "button[type=\\"submit\\"]" does not match any elements.',
+            '### Error Error: browserBackend.callTool: Error: strict mode violation: locator(\'input[type="submit"]\') resolved to 2 elements',
+            '### Error Error: Ref e262 not found in the current page snapshot. Try capturing new snapshot.',
+            '### Error Error: fullPage cannot be used with element screenshots.',
+        ]) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'contract_violation', rule: 'browser_selector_error' });
+        }
+        expect(classifyToolErrorText('### Error SyntaxError: Unexpected token \';\' at eval (eval at evaluate (:368:30), <anonymous>:2:38) at UtilityScript.evaluate (<anonymous>:370:16)')).toEqual({
+            class: 'contract_violation', rule: 'caller_script_syntax_error',
+        });
+        // The browser server's own gates: its profile, its allowed roots, its protocols.
+        expect(classifyToolErrorText('### Error Error: Browser is already in use for C:\\Users\\MYIA\\AppData\\Local\\ms-playwright-mcp\\mcp-chrome-6705a1e, use --isolated to run multiple instances')).toEqual({
+            class: 'transport_or_host', rule: 'browser_locked',
+        });
+        expect(classifyToolErrorText('### Error Error: File access denied: C:\\Users\\MYIA\\AppData\\Local\\Temp\\shot.png is outside allowed roots. Allowed roots: d:\\Argumentum\\.playwright-mcp')).toEqual({
+            class: 'transport_or_host', rule: 'host_path_guard',
+        });
+        expect(classifyToolErrorText('### Error Error: Access to "file:" protocol is blocked. Attempted URL: "file:///D:/Argumentum/deck.html"')).toEqual({
+            class: 'transport_or_host', rule: 'host_path_guard',
+        });
+    });
+
+    test('a timeout is the tool running out of time — its watchdog, the host\'s limit on it, or an operation of its own', () => {
+        for (const text of [
+            'Tool "roosync_messages" timed out after 120s — possible cause: stuck GDrive read, dead transport bridge, or unresponsive Qdrant. See #2267.',
+            '[#2267] Tool "roosync_dashboard" timed out after 720000ms. Likely cause: GDrive I/O stall or dead TBXark proxy session.',
+            'MCP server "jupyter-papermill" tool "list_kernels" timed out after 900s',
+            '### Error TimeoutError: browserBackend.callTool: Timeout 5000ms exceeded. Call log:',
+            'timeout of 60000ms exceeded',
+            'Error: Request timed out after 10000ms',
+            'MCP error -32603: Tool "roosync_indexing" timed out after 300s — possible cause: stuck GDrive read.',
+        ]) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'tool_failure', rule: 'tool_timeout' });
+        }
+        expect(classifyToolErrorText('Error: lecture GDrive du dashboard \'workspace-roo-extensions\' : 30000 ms dépassés (borne GDrive #4131)')).toEqual({
+            class: 'tool_failure', rule: 'dependency_timeout',
+        });
+    });
+
+    test('the host\'s gates, in every voice they speak', () => {
+        const cases: Array<[string, string]> = [
+            ['<tool_use_error>Blocked: sleep 120 followed by: cat "C:/Users/MYIA/AppData/Local/Temp/claude/d--CoursIA/abc/tasks/x.output"</tool_use_error>', 'client_blocked'],
+            ['Permission for this command was denied by a built-in Claude Code safety check, not by the user. The check stops removals that can delete far more than asked.', 'host_permission_denied'],
+            ['Shell expansion syntax in paths requires manual approval', 'host_permission_denied'],
+            ['schtasks appears inside a control-flow or chain statement where piped expression sources cannot be statically validated and requires manual approval', 'host_permission_denied'],
+            ['Claude requested permissions to edit D:\\repo\\.claude\\local\\INTERCOM-myia-ai-01.md which is a sensitive file.', 'host_permission_denied'],
+            ['Denied by the fleet harness: this call would have opened a permission dialog, and dialogs are forbidden here.', 'host_hook_refused'],
+            ['This command changes directory before running a version-control command, which can pick up untrusted hooks.', 'host_command_refused'],
+            ['New-Object instantiates .NET type \'System.Text.UTF8Encoding\' outside the ConstrainedLanguage allowlist', 'host_command_refused'],
+            ['Not run: the response that made this tool call was stopped by a safety classifier.', 'host_command_refused'],
+            ['Working directory "g:\\Mon Drive\\Maintenance" no longer exists, so shell commands cannot run until it is restored.', 'host_path_guard'],
+            ['cmd\'s rmdir on \'D:\\roo-sanctuaire\' is blocked because no command may remove that path.', 'host_path_guard'],
+        ];
+        for (const [text, rule] of cases) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'transport_or_host', rule });
+        }
+        // The envelope alone still means the client refused the call.
+        expect(classifyToolErrorText('<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>')).toEqual({
+            class: 'contract_violation', rule: 'client_tool_use_error',
+        });
+    });
+
+    test('the tool\'s own files and its upstreams', () => {
+        const failures: Array<[string, string]> = [
+            ['Error: UNKNOWN: unknown error, read', 'server_file_error'],
+            ['Error: EINVAL: invalid argument, write', 'server_file_error'],
+            ['Error: Format dashboard invalide: frontmatter manquant (workspace-CoursIA)', 'server_file_error'],
+            ['Error calling tool \'create_drive_file\': An unexpected error occurred in create_drive_file: Local file could not be accessed (ValueError).', 'runtime_exception'],
+            ['Error calling tool \'read_sheet_values\': API error in read_sheet_values: <HttpError 400 when requesting https://sheets.googleapis.com/v4/spreadsheets/abc/values/Sheet1', 'upstream_refused'],
+            ['API Error: 400 invalid params, model "m" requires adaptive thinking', 'upstream_refused'],
+            ['Claude Code is unable to fetch from web.archive.org', 'upstream_refused'],
+            ['Error: Failed to fetch the URL: Not Found', 'upstream_refused'],
+        ];
+        for (const [text, rule] of failures) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'tool_failure', rule });
+        }
+        // The same envelope carrying a refused argument is the caller's.
+        expect(classifyToolErrorText('Error calling tool \'import_to_google_doc\': An unexpected error occurred in import_to_google_doc: file_path should be a local path')).toEqual({
+            class: 'contract_violation', rule: 'invalid_arguments',
+        });
+        expect(classifyToolErrorText('Invalid params')).toEqual({ class: 'contract_violation', rule: 'invalid_arguments' });
+        expect(classifyToolErrorText('Search failed — ripgrep rejected the pattern, glob, or file type without searching: rg: error parsing glob')).toEqual({
+            class: 'contract_violation', rule: 'invalid_arguments',
+        });
+    });
+
+    test('a parameter the tool says the caller misread, and a client\'s size guard on a line range', () => {
+        expect(classifyToolErrorText('Error: Paramètre "from" n\'est pas l\'expéditeur : c\'est un filtre inbox/bulk (substring).')).toEqual({
+            class: 'contract_violation', rule: 'param_misused',
+        });
+        expect(classifyToolErrorText('The requested line range contains over 3.1MB of text, more than a read can return. Use a smaller limit')).toEqual({
+            class: 'contract_violation', rule: 'client_size_guard',
+        });
     });
 
     test('a feature switched off is recognised in every phrasing the code uses', () => {
@@ -340,6 +481,8 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('SYNTHESIS désactivé (choisir trace ou cluster)')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
         expect(classifyToolErrorText('No longer supported')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
         expect(classifyToolErrorText('This feature is disabled on this seat')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
+        // The all-caps label is the same feature, spelled in capitals.
+        expect(classifyToolErrorText('INDEXATION : DÉSACTIVÉE sur ce siège')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
         // A lowercase "deprecated" in a crash stays a crash.
         expect(classifyToolErrorText('MCP error -32603: DeprecationWarning: pkg.foo is deprecated since 2.0')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
     });
@@ -350,16 +493,22 @@ describe('#4985 — tool error classes', () => {
             'eta_minutes is required for --claim',
             'claim_id or issue_number is required for release action(s)',
             'projectPath is required for project XML export',
+            '`noop` is required when `stop` is not true.',
         ]) {
             expect(classifyToolErrorText(text), text).toEqual({ class: 'contract_violation', rule: 'required_identifier' });
         }
         expect(classifyToolErrorText('Confirmation obligatoire')).toEqual({ class: 'contract_violation', rule: 'required_param_missing' });
         // An upstream that wants a login is not a missing parameter.
         expect(classifyToolErrorText('Authentication is required for this endpoint')).toEqual({ class: 'tool_failure', rule: 'upstream_refused' });
+        // A product's name is not a parameter: the camelCase shape needs a
+        // lowercase run after its hump ("macOS", "iOS", "webGPU" have none).
+        expect(classifyToolErrorText('macOS is required for this tool').rule).not.toBe('required_identifier');
+        expect(classifyToolErrorText('webGPU is required for this tool').rule).not.toBe('required_identifier');
     });
 
     test('the action a tool does not know, in its own phrasings', () => {
         expect(classifyToolErrorText('Action non reconnue')).toEqual({ class: 'contract_violation', rule: 'invalid_action' });
+        expect(classifyToolErrorText('Action non reconnu: foo')).toEqual({ class: 'contract_violation', rule: 'invalid_action' });
         expect(classifyToolErrorText('subAction non reconnue')).toEqual({ class: 'contract_violation', rule: 'invalid_action' });
     });
 

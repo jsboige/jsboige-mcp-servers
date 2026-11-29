@@ -47,7 +47,8 @@ const APOS = "['’]";
  *      reference the caller gave;
  *   2. **the client refused the call**: `<tool_use_error>` is a rejected call
  *      by construction, and a sibling call cancelled in a parallel batch is
- *      an interruption, not a misuse — it is matched before the wrapper;
+ *      an interruption, not a misuse — it is matched before the wrapper, and
+ *      so is the host's "Blocked:" the client wraps in the same envelope;
  *   3. **the action does not exist**: "action non supportée" is an invalid
  *      action, not a feature the tool does not offer;
  *   4. **a feature the tool does not offer**: the sentinel must win over the
@@ -60,11 +61,17 @@ const APOS = "['’]";
  *      "action";
  *   6. **the host's own gates**: permission, path, command validator, hook,
  *      concurrency, isolation — the tool was not exercised at all;
- *   7. **the tool failed**: -32603 (the handler ran and threw), then the
- *      exception sentinels, then the transport ones. A crash that merely
- *      mentions a connection or a timeout is a crash of the tool, so the
- *      transport catch-alls come last.
+ *   7. **the tool failed**: its own watchdog first (`Tool "x" timed out after
+ *      Ns` — the handler ran, for too long), then -32603 (the handler ran
+ *      and threw), then the exception sentinels, then the transport ones. A
+ *      crash that merely mentions a connection or a timeout is a crash of
+ *      the tool, so the transport catch-alls come last.
  * Anything else is `unclassified` and its text is listed by the caller.
+ *
+ * The table was read against every errored result of a real seat (12 280
+ * errors, 75 tools, two months): each rule below names a text that occurred,
+ * and the texts left to `unclassified` are the ones whose words alone do not
+ * say who failed.
  */
 export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // ---- the caller's own command ----
@@ -78,15 +85,19 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // A sibling call of a parallel batch errored: Claude Code cancels the
     // others. The call was interrupted, not misused.
     { id: 'sibling_call_cancelled', class: 'transport_or_host', pattern: /Sibling tool call errored/i },
+    // The host's gate, in the client's own envelope: Claude Code's command
+    // validator blocks a wait pattern ("Blocked: sleep 120 followed by: …")
+    // inside the same `<tool_use_error>` as a call the client rejects.
+    { id: 'client_blocked', class: 'transport_or_host', pattern: /<tool_use_error>Blocked:\s/ },
     { id: 'client_tool_use_error', class: 'contract_violation', pattern: /<tool_use_error>|InputValidationError/ },
     // The client refused the call at its own size guard: the caller asked for
     // more than one result may hold.
-    { id: 'client_size_guard', class: 'contract_violation', pattern: /exceeds maximum allowed (size|tokens)|use offset and limit|are read individually|maxContentLength|size of \d+ exceeded/i },
+    { id: 'client_size_guard', class: 'contract_violation', pattern: /exceeds maximum allowed (size|tokens)|use offset and limit|are read individually|maxContentLength|size of \d+ exceeded|more than a read can return/i },
 
     // ---- the action does not exist ----
     // "action" is a whole word: "transaction aborted" and "redaction failed"
     // are crashes that merely contain the letters. "subAction" is one too.
-    { id: 'invalid_action', class: 'contract_violation', pattern: /\b(?:(?:unsupported|unknown|invalid|unrecognized|no handler for)\s+(?:sub-?)?action\b|(?:sub-?)?action\s+"?[^"\n]{0,60}"?\s*(invalide|inconnue|non valide|non reconnu[ee]|non support[ée]e?|non impl[ée]ment[ée]e?|invalid|unknown|unsupported|not recognized|not supported))/i },
+    { id: 'invalid_action', class: 'contract_violation', pattern: /\b(?:(?:unsupported|unknown|invalid|unrecognized|no handler for)\s+(?:sub-?)?action\b|(?:sub-?)?action\s+"?[^"\n]{0,60}"?\s*(invalide|inconnue|non valide|non reconnu[e]?|non support[ée]e?|non impl[ée]ment[ée]e?|invalid|unknown|unsupported|not recognized|not supported))/i },
 
     // ---- conversation_browser: the identification parameter and the action disagree ----
     // Its source has four sentinels of one family; telling them apart tells
@@ -108,50 +119,91 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // Case-sensitive on purpose: a lowercase "deprecated" is a warning a
     // crash or a command may print on its way out, not a feature switched off.
     // No `\b` after "é": without the /u flag a word character is ASCII, so
-    // "désactivé." has no boundary there.
-    { id: 'feature_disabled', class: 'unsupported_feature', pattern: /\bis disabled\b|has been disabled|[Dd][ée]sactiv[ée]e?s?(?![A-Za-z])|\bDEPRECATED\b|[Nn]o longer (?:supported|available)/ },
+    // "désactivé." has no boundary there. The all-caps form is the only other
+    // case the rule reads: a word spelled in capitals is a label, never a
+    // warning a stack trace printed in passing.
+    { id: 'feature_disabled', class: 'unsupported_feature', pattern: /\bis disabled\b|has been disabled|[Dd][ée]sactiv[ée]e?s?(?![A-Za-z])|\bD[ÉE]SACTIV[ÉE]E?S?\b|\bDEPRECATED\b|[Nn]o longer (?:supported|available)/ },
 
     // ---- mauvais usage du contrat d'appel ----
     { id: 'param_not_honored_by_action', class: 'contract_violation', pattern: new RegExp(`n${APOS}est pas honor[ée] par l${APOS}action|ne s${APOS}appliqu(ent|e) (qu${APOS}aux actions|pas ${APOS})`, 'i') },
     { id: 'invalid_enum_value', class: 'contract_violation', pattern: /Valeur invalide pour|Invalid (enum )?value|invalid value for|must be one of|allowed values|accepted values|Valeurs accept[ée]s|Invalid discriminator|Invalid union|Unions must/i },
     // A missing parameter named by its identifier (`issue_number`,
-    // `projectPath`) — case-sensitive on purpose: under /i the camelCase
-    // shape would match any word, "Authentication is required" included.
-    { id: 'required_identifier', class: 'contract_violation', pattern: /\b(?:[a-z]+_[a-z0-9_]+|[a-z]+[A-Z]\w*)(?: or \w+)? is required\b/ },
+    // `projectPath`, or the client's `` `noop` ``) — case-sensitive on
+    // purpose: under /i the camelCase shape would match any word,
+    // "Authentication is required" included. A camelCase identifier carries
+    // a lowercase run after its hump: "macOS", "iOS" and "webGPU" are
+    // products, not parameters.
+    { id: 'required_identifier', class: 'contract_violation', pattern: /\b(?:[a-z]+_[a-z0-9_]+|[a-z]+[A-Z][a-z]+\w*)(?: or \w+)? is required\b|`[\w-]+` is required\b/ },
     // The noun of a parameter near "required": "Authentication is required"
     // is an upstream that wants a login, not a missing argument.
     { id: 'required_param_missing', class: 'contract_violation', pattern: new RegExp(`est requis pour|requis pour le mode|param(è|e)tre[^.\\n]{0,80}(requis|obligatoire)|Confirmation obligatoire|(?:parameter|argument|param|field|property|header) is required|is required for (?:the )?(?:action|mode|parameter)|Required (?:parameter|argument|param|field|property)|missing required|Missing (?:parameter|argument|field)`, 'i') },
-    // The MCP SDK refusing the call's arguments.
-    { id: 'invalid_arguments', class: 'contract_violation', pattern: /Invalid arguments for tool|MCP error -32602|Invalid params|VALIDATION_FAILED|Validation failed|should be a (string|number|boolean|array|object|list|valid|local|finite)|Expected (string|number|boolean|array|object|nonempty)[^.\n]{0,40}\b(?:for|at)\b[^.\n]{0,20}(?:input|argument|parameter|args|params)/i },
-    // A schema validator's issue array. On every code path measured in this
-    // server it is the CALLER's arguments being refused — a handler validates
-    // `args` with a strict schema and the registry renders the thrown issues
-    // (`roosync/messages.ts`: `MessagesArgsSchema.strict().parse(args)`).
-    { id: 'schema_validation_output', class: 'contract_violation', pattern: /"validation":\s*"|"code":\s*"invalid_[a-z_]+"|Expected \w+, received \w+|Invalid arguments[^]{0,400}"code":\s*"invalid_|input validation[^]{0,400}"code":\s*"invalid_/i },
+    // The MCP SDK refusing the call's arguments. "Invalid params" opens the
+    // message or names what it is for: an upstream's "API Error: 400 invalid
+    // params" is the upstream, read further down.
+    { id: 'invalid_arguments', class: 'contract_violation', pattern: /Invalid arguments for tool|MCP error -32602|^Invalid params\b|Invalid params (?:for|:)|VALIDATION_FAILED|Validation failed|should be a (string|number|boolean|array|object|list|valid|local|finite)|Expected (string|number|boolean|array|object|nonempty)[^.\n]{0,40}\b(?:for|at)\b[^.\n]{0,20}(?:input|argument|parameter|args|params)|ripgrep rejected the pattern|rg: error parsing (?:glob|regex)/i },
     { id: 'param_refused', class: 'contract_violation', pattern: /param[èe]tres?\b.{0,80}refus[ée]|param[èe]tre .*invalide|parameter \S+ (was )?rejected|invalide : caract[èe]res autoris[ée]s/i },
+    // The tool says what the parameter IS NOT: "Paramètre "from" n'est pas
+    // l'expéditeur" — the caller gave a parameter another meaning.
+    { id: 'param_misused', class: 'contract_violation', pattern: /Param[eè]tre "[^"]+" n['’]est pas\b/ },
+    // The client's own file tools: the path the caller named is not there.
+    { id: 'caller_path_not_found', class: 'contract_violation', pattern: /^(?:File|Directory|Path) does not exist\b/ },
+    // A browser tool refuses the caller's selector, reference or options.
+    { id: 'browser_selector_error', class: 'contract_violation', pattern: /does not match any elements|strict mode violation: locator\(|Ref \w+ not found in the current page snapshot|Input of type "\w+" cannot be filled|fullPage cannot be used with element screenshots/ },
+    // The script the caller handed to a browser tool does not parse: the
+    // error is raised AT the caller's `eval`, not inside the tool.
+    { id: 'caller_script_syntax_error', class: 'contract_violation', pattern: /### Error (?:Error: )?SyntaxError: [^\n]{0,160}at eval \(eval at/ },
     { id: 'unknown_parameter', class: 'contract_violation', pattern: /unexpected (property|parameter|argument|key)|is not a valid parameter|unknown (parameter|argument|property|field)|unrecognized (parameter|argument|key|property)|additional properties|not a valid value/i },
+    // A schema validator's issue array: an issue CODE next to the PATH it is
+    // about — the shape of the array, not a word in it. On every code path
+    // measured in this server it is the CALLER's arguments being refused: a
+    // handler validates `args` with a strict schema and the registry renders
+    // the thrown issues (`roosync/messages.ts`:
+    // `MessagesArgsSchema.strict().parse(args)`). An upstream's error body
+    // carries a code too (`"code":"invalid_api_key"`) and no path. Read after
+    // the enum and unknown-parameter rules, which name the mistake better.
+    { id: 'schema_validation_output', class: 'contract_violation', pattern: /"code":\s*"(?:invalid_[a-z_]+|unrecognized_keys|too_small|too_big|not_multiple_of|not_finite|custom)"[^]{0,1500}"path":\s*\[|"path":\s*\[[^\]]{0,200}\][^]{0,1500}"code":\s*"(?:invalid_[a-z_]+|unrecognized_keys|too_small|too_big|not_multiple_of|not_finite|custom)"|"validation":\s*"[a-z_]+"[^]{0,1500}"path":\s*\[|Invalid arguments[^]{0,400}"code":\s*"invalid_|input validation[^]{0,400}"code":\s*"invalid_/i },
+    // Another validator's wording for the same refusal (pydantic, the Python
+    // servers): "N validation errors for <arguments>".
+    { id: 'pydantic_validation_error', class: 'contract_violation', pattern: /\b\d+ validation errors? for \w+/ },
     // A reference the CALLER names: a task, a conversation, an issue. A
     // collection, a model, a session file or a file that the tool itself
     // looks up is not a caller's mistake — the noun must stand alone
     // ("roo_tasks not found" is a collection the tool looked up, "task 42
     // not found" is a caller's).
     { id: 'unknown_reference', class: 'contract_violation', pattern: /(?<![\w])(tasks?|conversations?|messages?|issues?|pull requests?|PRs?|threads?|comments?|agents?|branches?|worktrees?|machines?|workspaces?|dashboards?|attachments?|schedules?|crons?|claims?|users?|projects?)(?![\w])[^.;\n]{0,60}\b(not found|introuvable|non trouv[ée]|does not exist|n'existe pas)|no such (task|conversation|message|issue|agent|branch|worktree|machine|workspace|attachment)/i },
+    // The same reference carried by a long identifier: the tool's own ids run
+    // past the clause above ("Task ID 'claude-d--…-<uuid>' not found"). The
+    // identifier is one token, at least eight characters, right before the
+    // verdict.
+    { id: 'reference_id_not_found', class: 'contract_violation', pattern: /(?<![\w])(tasks?|conversations?|messages?|issues?|pull requests?|PRs?|threads?|comments?|agents?|branches?|worktrees?|machines?|workspaces?|dashboards?|attachments?|schedules?|crons?|claims?|users?|projects?)(?![\w])(?:\s+[^\s.;:]{1,14}){0,3}\s*[:=]?\s*['"‘’`]?[A-Za-z0-9_-]{8,}['"‘’`]?\s+(?:not found|introuvable|non trouv[ée]|does not exist|n'existe pas|inconnu[e]?)/i },
+    // The lookup of the caller's reference came back empty, and the tool says
+    // so ("Aucune tâche trouvée dans le workspace "…" — vérifiez le chemin").
+    { id: 'empty_lookup', class: 'contract_violation', pattern: /Aucune?s? (?:t[âa]ches?|conversations?|r[ée]sultats?|entr[ée]es?|messages?) trouv[ée]e?\b|No (?:tasks?|conversations?|results?|entries?) (?:were )?found (?:in|for|at)\b/i },
 
     // ---- panne de l'outil : its own watchdog, or a dependency of its, was too slow ----
-    { id: 'tool_timeout', class: 'tool_failure', pattern: /TIMEOUT after|tool timeout|Command timed out|execution timed out/i },
-    { id: 'dependency_timeout', class: 'tool_failure', pattern: /timeout expired|statement timeout|lock timeout|read timeout/i },
+    // The tool ran and ran out of time: its watchdog (`Tool "x" timed out
+    // after 120s`), the host's limit on it (`MCP server "s" tool "t" timed out
+    // after 900s`), or an operation of its own (`Timeout 5000ms exceeded`).
+    { id: 'tool_timeout', class: 'tool_failure', pattern: /TIMEOUT after|timed out after|Timeout \d+(?:\.\d+)?\s?ms exceeded|timeout of \d|Request timed out|Command timed out|execution timed out/i },
+    { id: 'dependency_timeout', class: 'tool_failure', pattern: /timeout expired|statement timeout|lock timeout|read timeout|\d+ ms d[ée]pass[ée]s/i },
 
     // ---- erreur de transport ou d'hôte : the call never reached the tool ----
     // The host (Claude Code) refused the call at its own gate — permission
     // mode, path guard, command validator, PreToolUse hook, concurrency cap,
     // isolation refusal. The tool was not exercised, so this is neither its
     // failure nor a contract it rejected.
-    { id: 'host_permission_denied', class: 'transport_or_host', pattern: /requires approval|needs approval|requested permissions to use|permission to use \S+ (has been )?denied|haven't granted it yet|permission request intercepted|Tool permission request failed|permission stream closed|doesn't want to proceed with this tool use|tool use was rejected/i },
-    { id: 'host_path_guard', class: 'transport_or_host', pattern: /was blocked\. For security|may only (concatenate|list|access|read|write|open)|on system path .* is blocked|protected from removal|is blocked\. This path/i },
-    { id: 'host_hook_refused', class: 'transport_or_host', pattern: /PreToolUse:|hook error/i },
-    { id: 'host_command_refused', class: 'transport_or_host', pattern: /too complex to verify|cannot be validated|may execute arbitrary code|hide arguments from path validation|expansion obfuscation|Command contains|Command spawns|Command invokes|Contains (simple_expansion|brace|command_substitution|shell syntax|backslash|expansion|zsh)|cannot be statically analyzed|Redirect has multiple targets|Parser skipped input|group directly follows a statement|ENAMETOOLONG|This session is isolated in the worktree|shell cwd recovered|Arithmetic expansion|backtick substitution|command substitution contains|Dangerous rm operation/i },
+    { id: 'host_permission_denied', class: 'transport_or_host', pattern: /requires (?:manual )?approval|needs approval|requested permissions to \w+|permission to use \S+ (has been )?denied|Permission for this command was denied|haven't granted it yet|permission request intercepted|Tool permission request failed|permission stream closed|doesn't want to proceed with this tool use|tool use was rejected|denied by a built-in Claude Code safety check/i },
+    // Paths of the host, by whichever of its tools or servers the guard
+    // speaks: the shell's protected directories, a browser server's allowed
+    // roots, a working directory that is gone.
+    { id: 'host_path_guard', class: 'transport_or_host', pattern: /was blocked\. For security|may only (concatenate|list|access|read|write|open)|on system path .* is blocked|protected from removal|is blocked\. This path|is blocked because no command may remove|Working directory .*? no longer exists|File access denied:|Access to "file:" protocol is blocked/i },
+    { id: 'host_hook_refused', class: 'transport_or_host', pattern: /PreToolUse:|hook error|Denied by the fleet harness/i },
+    { id: 'host_command_refused', class: 'transport_or_host', pattern: /too complex to verify|cannot be validated|may execute arbitrary code|hide arguments from path validation|expansion obfuscation|Command contains|Command spawns|Command invokes|Contains (simple_expansion|brace|command_substitution|shell syntax|backslash|expansion|zsh)|cannot be statically analyzed|Redirect has multiple targets|Parser skipped input|group directly follows a statement|ENAMETOOLONG|This session is isolated in the worktree|shell cwd recovered|Arithmetic expansion|backtick substitution|command substitution contains|Dangerous rm operation|changes directory before running|outside the ConstrainedLanguage allowlist|Not run: the response that made this tool call was stopped/i },
     { id: 'host_isolation_refused', class: 'transport_or_host', pattern: /Refusing to use .+ as an isolation worktree/i },
     { id: 'host_capacity', class: 'transport_or_host', pattern: /Concurrent \w+ limit reached/i },
+    // A browser server's profile is held by another instance: the browser
+    // never opened for this call.
+    { id: 'browser_locked', class: 'transport_or_host', pattern: /Browser is already in use/i },
     { id: 'hot_swap_lost_request', class: 'transport_or_host', pattern: /hot-swap|server restart onto a new build|request lost during/i },
     { id: 'interrupted_by_caller', class: 'transport_or_host', pattern: /interrupted by user|interrupted for tool use|Tool call interrupted|session ended before this call|operation was cancelled|operation aborted/i },
 
@@ -162,9 +214,9 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // Something the tool itself depends on is missing: a model, a collection,
     // a session file it meant to read.
     { id: 'dependency_missing', class: 'tool_failure', pattern: /(models?|collections?|index|tables?|columns?|buckets?|kernels?|embeddings?|sessions?) .{0,80}(does not exist|not found|introuvable|non trouv[ée])|no such (session|file|collection|model|index|table)/i },
-    { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|ZodError|ValidationError|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|browser has been closed|Browser is already in use/i },
-    { id: 'upstream_refused', class: 'tool_failure', pattern: /status code 5\d\d|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time|rate limit|\b429\b|quota exceeded|too many requests|insufficient_quota|auth_failed|Authentication (failed|is required|Needed)|[Aa]uth(entication)? required|[Ll]ogin required|Unauthorized|invalid_api_key|Insufficient Balance|\b401\b|\b402\b|\b404\b/i },
-    { id: 'server_file_error', class: 'tool_failure', pattern: /ENOENT|EACCES|EPERM|EBUSY|EMFILE|unreadable|illisible|corrupt/i },
+    { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|ZodError|ValidationError|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|An unexpected error occurred in|browser has been closed/i },
+    { id: 'upstream_refused', class: 'tool_failure', pattern: /status code 5\d\d|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time|rate limit|\b429\b|quota exceeded|too many requests|insufficient_quota|auth_failed|Authentication (failed|is required|Needed)|[Aa]uth(entication)? required|[Ll]ogin required|Unauthorized|invalid_api_key|Insufficient Balance|\b401\b|\b402\b|\b404\b|HttpError 4\d\d|API Error: 4\d\d|is unable to fetch from|Failed to fetch the URL: (?:Not Found|Forbidden|Unauthorized|Internal Server Error)/i },
+    { id: 'server_file_error', class: 'tool_failure', pattern: /ENOENT|EACCES|EPERM|EBUSY|EMFILE|EINVAL|unreadable|illisible|corrupt|UNKNOWN: unknown error|Format dashboard invalide/i },
     // Last, and as narrow as possible: a connection that never got a verdict.
     { id: 'connection_error', class: 'transport_or_host', pattern: /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENOTFOUND|EPIPE|ETIMEDOUT|ENETUNREACH|EAI_AGAIN|fetch failed|socket hang up|nnection (refused|reset|closed)|not connected|server (has )?disconnected|Connection closed|MCP error -32000|issuer certificate|certificate (verify|has expired)|self.signed certificate|SSL_ERROR|TLS handshake/i },
     { id: 'request_timeout', class: 'transport_or_host', pattern: /timed? ?out|timeout/i },
