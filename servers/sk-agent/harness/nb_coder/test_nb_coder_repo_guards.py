@@ -522,56 +522,112 @@ def test_run_gates_adds_prose_anchor_in_create_mode_only(tmp_path):
     assert rep and "recopié du jumeau" in rep[0]["detail"] and "42,7 ms" in rep[0]["detail"]
 
 
-# --- the window artifact (CoursIA#29143, measured 29/11) -----------------------
-# The organ scans THREE preceding code cells; the gate's contract is the notebook's whole
-# past. A value printed by an earlier code cell (outside the window) IS anchored: the
-# organ returned FABRICATION_DETECTED on a value the notebook itself prints, the coder
-# rebutted it correctly, and the repair loop could not converge — three rounds, no PR.
+# --- the section anchor (CoursIA#29143, measured 29/11) -------------------------
+# The organ binds a named SECTION to a code cell only when that cell's SOURCE says
+# `section N`; a notebook declares its sections by their markdown headings
+# (« ## §4 — … »). The citation then binds nothing, the fallback that accepts a value
+# printed above the window is switched off, and a TRUE citation is reported as a
+# fabrication. The gate honours that anchor only when the notebook proves it: one
+# heading declares the section before the claim, and exactly ONE of its code cells
+# prints the value. Nothing else is excused — a named CELL governs its own claim, and
+# an anchor that does not prove the value keeps the finding, which then says where the
+# value IS printed.
 
-def _window_case(tmp_path: Path, cell0_output: str):
-    """The #29143 shape: the value is printed by cell 0, four code cells before the
-    prose cell, so the organ's window (cells 3, 2, 1) does not see it. The twin's prose
-    carries another number, so the delta rule does not excuse the port's."""
+
+def _section_case(tmp_path: Path, section_output: str, prose: str,
+                  outside_output: str = "bruit : 1,0 mW", twice: bool = False):
+    """The #29143 shape: §4 is declared by a heading, its first code cell prints the
+    value the prose cites, and the organ's window (the three code cells before the
+    prose cell) never sees it."""
     repo = _anchor_repo(tmp_path, _ANCHOR_WINDOW_FAKE)
     src = _nb(tmp_path / "src.ipynb", [_code("t()"), _md("Durée : 1,5 ms.")])
-    built = _nb(tmp_path / "built.ipynb", [
-        _code("t();", _stdout(cell0_output)),   # cell 0 — outside the window
-        _code("u();", _stdout("77,1 ms")),      # cell 1 — inside the window
-        _code("v();", _stdout("11,0 ms")),      # cell 2
-        _code("w();", _stdout("12,0 ms")),      # cell 3
-        _md("Durée : 42,7 ms."),                # cell 4
-    ])
+    cells = [
+        _md("## §2 — Puissance, bruit et rapport signal/bruit"),
+        _code("t();", _stdout(outside_output)),
+        _md("## §4 — D'où vient cette forme ? Le comptage de Hartley"),
+        _code("s();", _stdout(section_output)),
+        _md("### Lecture du résultat"),
+        _code("u();", _stdout("77,1 ms")),
+        _md("## §4 — Un second §4" if twice else "## Exercice 2 — La ligne téléphonique"),
+        _code("v();", _stdout("11,0 ms")),
+        _code("w();", _stdout("12,0 ms")),
+        _code("x();", _stdout("13,0 ms")),
+        _md("## À retenir\n\n" + prose),
+    ]
+    built = _nb(tmp_path / "built.ipynb", cells)
     return repo, src, built
 
 
-def test_prose_anchor_excuses_a_value_printed_earlier_outside_the_window(tmp_path):
-    repo, src, built = _window_case(tmp_path, "42.7 ms")
+def test_prose_anchor_honours_a_section_anchor_its_own_cells_print(tmp_path):
+    repo, src, built = _section_case(tmp_path, "s : 3,332 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).")
     g = nbcd.prose_anchor_gate(repo, src, built)
     assert g["ok"] is True, g
     assert g["detail"]["flagged"] == 0
-    assert g["detail"]["anchored_outside_window"] == 1
+    assert g["detail"]["anchored_by_section"] == 1
 
 
-def test_prose_anchor_keeps_a_value_printed_nowhere(tmp_path):
-    # the same notebooks, but cell 0 prints another value: the finding stands
-    repo, src, built = _window_case(tmp_path, "9,9 ms")
+def test_prose_anchor_honours_a_section_anchor_with_the_dot_separator(tmp_path):
+    repo, src, built = _section_case(tmp_path, "s : 3.332 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).")
+    assert nbcd.prose_anchor_gate(repo, src, built)["ok"] is True
+
+
+def test_prose_anchor_keeps_a_section_anchor_another_section_prints(tmp_path):
+    # §4 does not print it, §2 does: an anchor that does not prove the value keeps the
+    # finding — which then says where the value IS printed
+    repo, src, built = _section_case(tmp_path, "s : 2,5 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).",
+                                     outside_output="s : 3,332 niveaux")
     g = nbcd.prose_anchor_gate(repo, src, built)
     assert g["ok"] is False
     assert g["detail"]["flagged"] == 1
-    assert g["detail"]["anchored_outside_window"] == 0
-    assert "42,7 ms" in g["detail"]["findings"][0]["text"]
+    assert g["detail"]["anchored_by_section"] == 0
+    text = g["detail"]["findings"][0]["text"]
+    assert "§4" in text and "cellule de code 1" in text
 
 
-def test_prose_anchor_reads_both_decimal_separators(tmp_path):
-    # the prose writes « 42,7 », the output prints « 42,7 » too (the dot case is above)
-    repo, src, built = _window_case(tmp_path, "42,7 ms")
+def test_prose_anchor_keeps_a_cell_anchor_another_cell_prints(tmp_path):
+    # the review of 29/11: a named CELL governs its own claim — a value printed by
+    # another cell is not proof, the finding stays
+    repo, src, built = _section_case(tmp_path, "s : 2,5 niveaux",
+                                     "la cellule [9] affiche 3,332 ms.",
+                                     outside_output="s : 3,332 niveaux")
     g = nbcd.prose_anchor_gate(repo, src, built)
-    assert g["ok"] is True, g
-    assert g["detail"]["anchored_outside_window"] == 1
+    assert g["ok"] is False
+    assert g["detail"]["flagged"] == 1
+    assert "cellule [9]" in g["detail"]["findings"][0]["text"]
 
 
-def test_prose_anchor_substring_is_not_an_anchor(tmp_path):
-    # « 42,7 » is not printed by « 142,7 ms »: the value is matched as a whole token
-    repo, src, built = _window_case(tmp_path, "142.7 ms")
+def test_prose_anchor_keeps_an_ambiguous_section(tmp_path):
+    # two headings declare §4 — an ambiguous anchor is not proof
+    repo, src, built = _section_case(tmp_path, "s : 3,332 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).", twice=True)
     g = nbcd.prose_anchor_gate(repo, src, built)
     assert g["ok"] is False and g["detail"]["flagged"] == 1
+    assert g["detail"]["anchored_by_section"] == 0
+
+
+def test_prose_anchor_substring_is_not_a_section_anchor(tmp_path):
+    # « 3,332 » is not printed by « 13,332 »
+    repo, src, built = _section_case(tmp_path, "s : 13,332 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).")
+    g = nbcd.prose_anchor_gate(repo, src, built)
+    assert g["ok"] is False and g["detail"]["flagged"] == 1
+
+
+def test_prose_anchor_keeps_a_value_printed_nowhere(tmp_path):
+    repo, src, built = _section_case(tmp_path, "s : 2,5 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).")
+    g = nbcd.prose_anchor_gate(repo, src, built)
+    assert g["ok"] is False and g["detail"]["flagged"] == 1
+    assert "3,332 ms" in g["detail"]["findings"][0]["text"]
+
+
+def test_prose_anchor_finding_names_the_cell_that_prints_the_value(tmp_path):
+    # the finding names the cells that DO print the value, so the repair round can act
+    repo, src, built = _section_case(tmp_path, "s : 2,5 niveaux",
+                                     "`10418` bit/s pour s = 3,332 ms (§4).",
+                                     outside_output="s : 3,332 niveaux")
+    text = nbcd.prose_anchor_gate(repo, src, built)["detail"]["findings"][0]["text"]
+    assert "cellule de code 1" in text
