@@ -30,7 +30,7 @@ of one harness was the mistake this cutover ends.
 | `nb_coder/nb_coder_invoke.py` | the ONE entry for every caller — spec/code/audit, JSON in, envelope JSON out (#4832) |
 | `nb_coder/nb_coder_driver.py` | stages 0-5 of issue → notebook → PR (claim, plan, build, gates, verify, harness PR) |
 | `nb_coder/nb_coder_scheduler.py` | capacity-aware batch scheduler above the driver (in-flight cap against the live engine gauge, ramp, STOP file) |
-| `nb_coder/nb_coder_seat.py` | the seat-wide slot semaphore (`--seat-dir` / `--seat-cap`): one slot file per grain in flight, shared by every scheduler of the seat, reclaimed when its holder is dead (28/11) |
+| `nb_coder/nb_coder_seat.py` | the seat-wide slot semaphore (`--seat-dir` / `--seat-cap`): one slot file per grain in flight, shared by every scheduler of the seat; the slot follows the DRIVER's life (pid + create time), so a scheduler that exits leaves a running driver its slot; reclaimed when its holder is dead (28/11, ms#1992 review) |
 | `nb_coder/nb_coder_verify.py` | stage 4 — independent verifier (producer ≠ verifier) |
 | `nb_coder/nb_coder_window_replay.py` | #4816 criterion 3 — the 262 144-token window witness: replays the CoursIA#27027 morphology through the REAL turn machinery (SK OpenAI connector over real HTTP) against an engine enforcing the incident contract; red (no condensation → 400 mid-turn) vs green (seat-entry condensation → turn completes under the window). `--live-probe` pins the modeled contract against a real engine with ONE over-window request |
 | `nb_coder/issue_from_finding.py` | deterministic issue body from an nb_audit finding |

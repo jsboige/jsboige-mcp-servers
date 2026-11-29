@@ -1524,12 +1524,33 @@ def test_relache_release_epoch_refuses_what_it_cannot_date():
 # check BEFORE each scheduler started (`running + new <= cap`, read from the state
 # files). At 20:16Z two slots freed and seven waiting launchers all passed that check
 # within 33 s. The cap must belong to the seat, not to each scheduler's own count.
+class PidSpawn(SpawnRecorder):
+    """FakeProc drivers with their own pids, so a slot bound to one is told apart."""
+
+    def __init__(self, pids, **kw):
+        super().__init__(**kw)
+        self.pids = list(pids)
+
+    def __call__(self, cmd):
+        proc = super().__call__(cmd)
+        proc.pid = self.pids.pop(0)
+        return proc
+
+
+def _fake_liveness(seat, live):
+    """No real process is probed: `live` is the set of pids that run."""
+    seat.is_alive = lambda pid: pid in live
+    seat.identity = lambda pid: None
+
+
 def _seat_sched(tmp_path, verdict="built-executed-ok", done_after=0, cap=2,
-                seat_dir=None):
+                seat_dir=None, live=None):
     spawn = SpawnRecorder(verdict=verdict, done_after=done_after)
     sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_active=2,
                        seat_dir=str(seat_dir or (tmp_path / "seat")),
                        seat_cap=cap)
+    # the test process runs; FakeProc's driver (pid 4242) runs only when a test says so
+    _fake_liveness(sched.seat, live if live is not None else {os.getpid()})
     return sched, spawn
 
 
@@ -1591,7 +1612,19 @@ def test_a_launch_happens_when_a_slot_frees(tmp_path):
     slot = seat_dir / "slot-0.json"
     assert slot.exists()
     record = json.loads(slot.read_text(encoding="utf-8"))
-    assert record["pid"] == os.getpid() and record["key"] == "#1:Dir/N1.ipynb"
+    assert record["owner"] == os.getpid() and record["key"] == "#1:Dir/N1.ipynb"
+
+
+def test_the_slot_names_the_driver_once_it_is_launched(tmp_path):
+    """ms#1992 review: the slot is the DRIVER's room. Once launched, the record names
+    the driver's pid (the process whose life it follows) and the scheduler as owner."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1, live={os.getpid(), 4242})
+    assert sched.tick()["launched"] == 1
+    record = json.loads((Path(sched.args.seat_dir) / "slot-0.json").read_text(
+        encoding="utf-8"))
+    assert record["pid"] == 4242 and record["owner"] == os.getpid()
+    assert record["key"] == "#1:Dir/N1.ipynb" and "bound_utc" in record
+    assert not _events(sched, "seat-bind-failed")
 
 
 def test_the_slot_comes_back_when_the_grain_ends(tmp_path):
@@ -1637,10 +1670,44 @@ def test_the_seat_is_named_at_most_once_per_five_minutes(tmp_path):
 
 
 def test_the_scheduler_gives_its_slots_back_when_it_exits(tmp_path):
-    """A scheduler that exits must not shrink the seat's capacity."""
+    """A scheduler that exits must not shrink the seat's capacity: a slot whose driver
+    is gone comes back."""
     sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
     sched.tick()                                        # launch: the slot is taken
     seat_dir = Path(sched.args.seat_dir)
     assert (seat_dir / "slot-0.json").exists()
-    assert sched.seat.release_all() == 1
+    assert sched.seat.release_all() == 1                # the driver (4242) is not running
     assert not (seat_dir / "slot-0.json").exists()
+
+
+def test_a_relaunched_scheduler_never_launches_past_drivers_still_running(tmp_path):
+    """ms#1992 review (ai-01): with `--watch --timeout-s 86400`, `run()` returns at the
+    deadline while drivers still run, and so does a kill. When the slot named the
+    scheduler, its exit freed every slot and the scheduler relaunched on the seat
+    launched `cap` more on top of the drivers still mid-build. The slot now follows the
+    driver: a scheduler that exits leaves a running driver its slot."""
+    live = {os.getpid(), 5001, 5002, 6001, 6002}       # every driver runs until it ends
+    seat_dir = tmp_path / "seat"
+    first_spawn = PidSpawn([5001, 5002], done_after=99)
+    first = make_sched(tmp_path / "a", [item(1), item(2)], spawn=first_spawn, max_active=2,
+                       seat_dir=str(seat_dir), seat_cap=2)
+    _fake_liveness(first.seat, live)
+    assert first.tick()["launched"] == 2
+    assert first.seat.release_all() == 0               # what main() does on its way out
+    assert sorted(p.name for p in seat_dir.glob("slot-*.json")) == ["slot-0.json",
+                                                                   "slot-1.json"]
+    second_spawn = PidSpawn([6001, 6002], done_after=99)
+    second = make_sched(tmp_path / "b", [item(3), item(4)], spawn=second_spawn,
+                        max_active=2, seat_dir=str(seat_dir), seat_cap=2)
+    second.seat = S.SeatSlots(seat_dir, 2, os.getpid() + 1)   # another scheduler process
+    _fake_liveness(second.seat, live)
+    r = second.tick()
+    assert r["launched"] == 0 and r["held"] == "seat-full"
+    assert second_spawn.calls == []
+    live.discard(5001)                                  # one driver of the first batch ends
+    assert second.tick()["launched"] == 1               # exactly one slot came back
+    live.discard(5002)
+    assert second.tick()["launched"] == 1
+    holders = {json.loads(p.read_text(encoding="utf-8"))["pid"]
+               for p in seat_dir.glob("slot-*.json") if ".stale-" not in p.name}
+    assert holders == {6001, 6002}

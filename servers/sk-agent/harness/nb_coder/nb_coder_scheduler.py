@@ -1535,6 +1535,21 @@ class Scheduler:
         if path is not None and self.seat is not None:
             self.seat.release(path)
 
+    def _seat_bind(self, key: str, slot: Path) -> None:
+        """Hand the slot to the driver just launched (ms#1992 review, 29/11).
+
+        The slot then lives as long as the DRIVER: a scheduler that exits at its
+        `--timeout-s` deadline, or is killed, while the driver runs leaves the slot held,
+        and the scheduler relaunched on top of it cannot launch past the seat's cap. A
+        launch without a pid (a detached launch that never reported one) keeps the slot
+        on the scheduler; it reaps at once and gives the slot back."""
+        g = self.state["grains"][key]
+        pid = g.get("pid")
+        if self.seat is None or not isinstance(pid, int) or isinstance(pid, bool):
+            return
+        if not self.seat.bind(slot, pid, created=g.get("driver_create_time")):
+            self._event("seat-bind-failed", key=key, pid=pid, slot=str(slot))
+
     def _seat_full(self, now: float) -> None:
         """The seat is full: named at most once per SEAT_FULL_EVENT_S, with the holders."""
         last = self._seat_full_ts
@@ -1945,6 +1960,7 @@ class Scheduler:
                     self._launch(key, item, cmd, self.clock())
                     if slot is not None:
                         self._seat_slots[key] = slot
+                        self._seat_bind(key, slot)
                     launched += 1
                     budget -= 1
         if held:
