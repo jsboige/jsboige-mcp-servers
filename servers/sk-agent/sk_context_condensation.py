@@ -854,25 +854,28 @@ class ContextCondenser:
         messages: list[ChatMessageContent],
         cfg: CondensationConfig,
     ) -> tuple[list[ChatMessageContent], PassMetrics]:
-        """Truncate or drop tool results older than the retention window."""
+        """Drop tool results older than the retention window; cap oversized ones.
+
+        The ``max_tool_chars`` cap applies to every tool result inside the
+        window, even when no result is old enough to drop. CoursIA#29181
+        (28/11): a request of 6 957 prompt tokens, then one kernel round
+        whose output errored, then « 9 msgs, ~50 765 tokens » at the
+        trigger. The pass used to return early because the window (8) was
+        not full, so no pass could shrink that one result, and the next
+        request was refused for its size (MiniMax 400, code 2013).
+        """
         start = time.monotonic()
         chars_in = sum(_message_chars(m) for m in messages)
         # Find tool-result messages, keep the last ``tool_result_window`` intact.
         tool_indices = [
             i for i, m in enumerate(messages) if _has_tool_result(m)
         ]
-        if len(tool_indices) <= cfg.tool_result_window:
-            return messages, PassMetrics(
-                name="truncate_old_tools",
-                duration_s=time.monotonic() - start,
-                messages_in=len(messages),
-                messages_out=len(messages),
-                chars_in=chars_in,
-                chars_out=chars_in,
-                tokens_in=sum(_message_tokens(m) for m in messages),
-                tokens_out=sum(_message_tokens(m) for m in messages),
-            )
-        drop_below = tool_indices[-cfg.tool_result_window]
+        # Window not full: nothing is old enough to drop, the cap still runs.
+        drop_below = (
+            tool_indices[-cfg.tool_result_window]
+            if len(tool_indices) > cfg.tool_result_window
+            else -1
+        )
 
         out: list[ChatMessageContent] = []
         for i, m in enumerate(messages):

@@ -18,7 +18,7 @@
  * request classifier.
  */
 
-import { classifyMachineOutput, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
+import { classifyMachineOutput, effectiveAgentReportKindOf, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
 
 /** Epic #2609 rubric (a): a passage is at least this long; a shorter chunk is a fragment or a bare request. */
 export const PASSAGE_FLOOR_CHARS = 100;
@@ -38,6 +38,14 @@ export interface RubricChunk {
   machine_output_kind?: string | null;
   /** #4939: the harness envelope the engine recognised, when it carried one. */
   harness_turn_kind?: string | null;
+  /**
+   * #4992: the agent REPORT the engine recognised, when it carried one, and the
+   * authorship it was judged on (`role`). A report is agent-authored prose that
+   * states a cycle outcome — it is not a human decision passage, exactly like a
+   * harness turn is not.
+   */
+  agent_report_kind?: string | null;
+  role?: string | null;
   tool_continuation_status?: string;
 }
 
@@ -62,6 +70,11 @@ export function isHumanDecisionPassage(chunk: RubricChunk | undefined): boolean 
   return snippet.length >= PASSAGE_FLOOR_CHARS
     && (chunk?.machine_output_kind ?? classifyMachineOutput(chunk?.chunk_type, snippet)) === null
     && effectiveHarnessTurnKindOf(chunk?.harness_turn_kind, snippet) === null
+    // #4992: an agent REPORT states a cycle outcome ("Round clos…", "**Tick … —
+    // verdict : nominal**"), not a human decision. Excluded by FORM, like the
+    // two classes above — the carried kind is preferred, the snippet is the
+    // fallback.
+    && effectiveAgentReportKindOf(chunk?.agent_report_kind, snippet, chunk?.role) === null
     && chunk?.tool_continuation_status !== 'unknown'
     && DECISION_VOCABULARY.test(snippet);
 }
