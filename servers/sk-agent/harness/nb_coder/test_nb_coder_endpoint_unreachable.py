@@ -150,7 +150,7 @@ def test_no_special_wait_is_attached_to_it():
     """Not a window wall and not a REST bucket: a restart is over in seconds to minutes,
     so the ordinary backoff is the whole wait."""
     v = "deferred-by-endpoint-unreachable: x"
-    assert S.provider_wall_wait(v) is None
+    assert S.provider_wall_wait(v, 0.0) is None
     assert S.github_reset_wait(v, 0.0) is None
 
 

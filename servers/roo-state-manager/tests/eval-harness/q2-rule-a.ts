@@ -19,7 +19,7 @@
  * for a chunk that carries neither.
  */
 
-import { classifyMachineOutput, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
+import { classifyMachineOutput, effectiveAgentReportKindOf, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
 
 export interface Q2BestChunk {
   snippet?: string;
@@ -27,6 +27,12 @@ export interface Q2BestChunk {
   machine_output_kind?: string | null;
   /** #4939: the harness envelope the engine recognised, when it carried one. */
   harness_turn_kind?: string | null;
+  /**
+   * #4992: the agent REPORT the engine recognised, when it carried one, and the
+   * authorship it was judged on (`role`).
+   */
+  agent_report_kind?: string | null;
+  role?: string | null;
   tool_continuation_status?: string;
 }
 
@@ -45,6 +51,9 @@ export function classifyQ2HumanPassage(bestChunk: Q2BestChunk | null | undefined
   const snippet = bestChunk?.snippet ?? '';
   const machineKind = bestChunk?.machine_output_kind ?? classifyMachineOutput(bestChunk?.chunk_type, snippet);
   const harnessKind = effectiveHarnessTurnKindOf(bestChunk?.harness_turn_kind, snippet);
+  // #4992: an agent REPORT is agent-authored prose, not a human-authored
+  // passage. Excluded by FORM, like the two classes above.
+  const agentKind = effectiveAgentReportKindOf(bestChunk?.agent_report_kind, snippet, bestChunk?.role);
   // An absent chunk is not evidence: the rule grades a passage, and nothing was
   // found. The live suite carries the other gates of rubric (a) — the passage
   // floor and the known-answer vocabulary — separately; this predicate grades
@@ -53,6 +62,7 @@ export function classifyQ2HumanPassage(bestChunk: Q2BestChunk | null | undefined
     && snippet.length > 0
     && machineKind === null
     && harnessKind === null
+    && agentKind === null
     && bestChunk?.tool_continuation_status !== 'unknown';
-  return { ok, observed: !bestChunk ? 'absent' : harnessKind ?? machineKind ?? 'prose' };
+  return { ok, observed: !bestChunk ? 'absent' : harnessKind ?? machineKind ?? agentKind ?? 'prose' };
 }

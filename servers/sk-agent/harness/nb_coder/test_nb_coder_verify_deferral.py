@@ -327,3 +327,70 @@ def test_a_resumed_item_s_crash_is_recovered_from_its_own_record(tmp_path):
     g = sched.state["grains"][KEY]
     assert g["status"] == "deferred" and g["verify_recoveries"] == 1
     assert g["resume_from"] == str(rec) and released == []
+
+
+# ---- review round 29/11 (ai-01, po-2024) ------------------------------------------------
+# A wall announced to reset at 10:00 UTC+8 on day 0 resets at epoch 7200, about 1 h 43 min
+# after the tests' clock: inside the five-hour window, so the wait runs to that reset.
+RATE_WALL_AT = RATE_WALL.replace("2026-11-29 08:48:53", "1970-01-01 10:00:00")
+WALL_AT_DEFERRAL = d.provider_rate_refusal({"error": RATE_WALL_AT})
+
+
+def _deferred_once(tmp_path, clock, deferral=ROUTE_DEFERRAL):
+    sched, spawned, released = _sched(tmp_path, clock)
+    trace = _own_record(sched, deferral)
+    sched.tick()                                     # launch: a full build
+    clock["t"] += 10
+    sched.tick()                                     # reap: verify-error + deferral
+    g = sched.state["grains"][KEY]
+    assert g["status"] == "deferred" and g["verify_deferrals"] == 1
+    return sched, g, trace, spawned
+
+
+def test_a_verifier_wall_waits_to_the_reset_read_on_the_scheduler_clock(tmp_path):
+    """#1996 gave provider_wall_wait the clock as its second argument; called without it,
+    the first refused verifier raised inside _reap, before _save_state() (ai-01)."""
+    assert ":wall:" in WALL_AT_DEFERRAL
+    clock = {"t": 1000.0}
+    _, g, _, _ = _deferred_once(tmp_path, clock, WALL_AT_DEFERRAL)
+    assert g["not_before"] == 7200.0 + S.PROVIDER_WALL_RESET_MARGIN_S
+
+
+def test_a_reset_grain_counts_its_refusals_from_zero_again(tmp_path):
+    """Both resets (a raised retry generation, a withdraw then re-add) drop the count that
+    feeds the wait, as they drop the recoveries (po-2024): the next generation's first
+    refusal waits backoff_s, not the old generation's grown step."""
+    clock = {"t": 1000.0}
+    sched, g, _, _ = _deferred_once(tmp_path, clock)
+    g.update({"verify_deferrals": 5, "status": "failed"})
+    sched._apply_retry(KEY, g, 1)
+    assert g["status"] == "pending" and "verify_deferrals" not in g
+    _step(sched, clock)                              # the new generation's launch
+    clock["t"] += 10
+    sched.tick()                                     # ... refused again
+    assert g["verify_deferrals"] == 1
+    assert g["not_before"] == clock["t"] + sched.args.backoff_s
+    g["verify_deferrals"] = 5
+    sched.merge_queue([], "empty")                   # withdrawn
+    assert g["status"] == "withdrawn"
+    sched.merge_queue([PORT], "back")                # re-added by the operator
+    assert g["status"] == "pending" and "verify_deferrals" not in g
+
+
+def test_the_first_verdict_after_refusals_only_keeps_the_trace(tmp_path):
+    """ai-01 (29/11): a deferral sets resume_from, and resumable_trace() read any
+    resume_from as a second chance -- the FIRST verify-reject of a draft the verifier had
+    never judged then released the claim and its 3-day hold. A refusal names the transport
+    or the provider, never the draft: the trace is kept. A crash recovery stays a resume
+    (26/11 decision, test_nb_coder_claim_release.py), alone or mixed with refusals."""
+    clock = {"t": 1000.0}
+    sched, g, trace, _ = _deferred_once(tmp_path, clock)
+    _own_record(sched, None, verdict="verify-reject")    # the resumed launch's judgement
+    assert S.failure_class("verify-reject") == "content"
+    assert g.get("resume_from") == str(trace)
+    assert sched.resumable_trace(KEY, PORT, "verify-reject") == trace
+    g["verify_recoveries"] = 1                           # a crash was recovered as well
+    assert sched.resumable_trace(KEY, PORT, "verify-reject") is None
+    g.pop("verify_recoveries")
+    g.pop("verify_deferrals")                            # resume_from alone: a crash
+    assert sched.resumable_trace(KEY, PORT, "verify-reject") is None

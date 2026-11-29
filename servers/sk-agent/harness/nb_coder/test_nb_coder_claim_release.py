@@ -554,3 +554,126 @@ def test_a_driver_that_prints_no_verdict_still_releases_as_before(tmp_path):
     assert len(claims.releases) == 1
     (failed,) = _events(sched, "failed")
     assert failed["verdict"] == "" and failed["failure_class"] == "run"
+
+
+# --- 29/11: a first unaddressable creation plan is relaunched, never released -------------
+# CoursIA#29145: the coder's plan repeated idx 2, the driver's one repair re-ask dropped idx 10
+# instead, and the grain ended `stage1-unaddressable-creation-plan` on its first launch (two
+# calls, nothing built). It failed and posted [RELEASED], which the guard holds 3 days for every
+# lane, ours included. One fresh launch is offered (`--plan-recoveries`, default 1); a second
+# unaddressable plan fails and releases as before.
+
+PLAN = "stage1-unaddressable-creation-plan"
+PLAN_PORT = {"issue": 29145, "notebook": "Dir/N1-Rust.ipynb", "source_nb": "Dir/N1-Python.ipynb",
+             "meta_from": "Dir/M-Rust.ipynb", "claim": True}
+PLAN_KEY = "#29145:Dir/N1-Rust.ipynb"
+
+
+class _Verdicts:
+    """One verdict per launch, in order; the last one repeats."""
+
+    def __init__(self, verdicts):
+        self.verdicts, self.calls = list(verdicts), []
+
+    def __call__(self, cmd):
+        self.calls.append(cmd)
+        v, rc = self.verdicts[min(len(self.calls), len(self.verdicts)) - 1]
+        return S.FakeProc(v, rc, 0)
+
+
+def _plan_sched(tmp_path, spawn, extra=()):
+    clock = {"t": 1000.0}
+    sched = _sched(tmp_path, [PLAN_PORT], spawn, FakeClaims(), max_active=1, extra=extra)
+    sched.clock = lambda: clock["t"]
+    return sched, clock
+
+
+def _launch_and_reap(sched, clock):
+    g = sched.state["grains"][PLAN_KEY]
+    if g.get("not_before"):
+        clock["t"] = g["not_before"] + 1
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    return g
+
+
+def test_a_first_unaddressable_plan_is_relaunched_and_keeps_the_claim(tmp_path):
+    spawn = _Verdicts([(PLAN, 1), ("built-executed-ok", 0)])
+    sched, clock = _plan_sched(tmp_path, spawn)
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "deferred" and g["plan_recoveries"] == 1
+    assert g["not_before"] == pytest.approx(1010.0 + sched.args.backoff_s)
+    ev, = _events(sched, "plan-recovery")
+    assert ev["verdict"] == PLAN and ev["recovery"] == 1
+    assert not _events(sched, "failed") and not _events(sched, "claim-released")
+    assert sched.claims.reads == [] and sched.claims.releases == []
+    _launch_and_reap(sched, clock)
+    assert g["status"] == "done" and len(spawn.calls) == 2
+    # a fresh build, never a resume: nothing was built to resume from
+    cmd = spawn.calls[1]
+    assert "--source-nb" in cmd and "--verify-from" not in cmd and "--revise-from" not in cmd
+    assert sched.claims.releases == []
+
+
+def test_a_second_unaddressable_plan_fails_and_releases(tmp_path):
+    sched, clock = _plan_sched(tmp_path, _Verdicts([(PLAN, 1)]))
+    _launch_and_reap(sched, clock)
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "failed" and g["plan_recoveries"] == 1
+    assert len(_events(sched, "plan-recovery")) == 1
+    assert _events(sched, "failed")[-1]["failure_class"] == "content"
+    (issue, lane, nb, note), = sched.claims.releases
+    assert (issue, lane, nb) == (29145, ME, "Dir/N1-Rust.ipynb") and PLAN in note
+
+
+def test_plan_recoveries_zero_keeps_the_old_behavior(tmp_path):
+    spawn = _Verdicts([(PLAN, 1)])
+    sched, clock = _plan_sched(tmp_path, spawn, extra=["--plan-recoveries", "0"])
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "failed" and "plan_recoveries" not in g
+    assert len(spawn.calls) == 1 and len(sched.claims.releases) == 1
+    assert not _events(sched, "plan-recovery")
+
+
+@pytest.mark.parametrize("verdict", ["refused-spec-plan-unusable", "stage2-short-segment:3",
+                                     "built-execution-failed", "stage1-unparsed"])
+def test_other_failures_are_not_plan_recoveries(tmp_path, verdict):
+    sched, clock = _plan_sched(tmp_path, _Verdicts([(verdict, 1)]))
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "failed" and "plan_recoveries" not in g
+    assert not _events(sched, "plan-recovery") and len(sched.claims.releases) == 1
+
+
+def _requeue_plan(sched, tmp_path, items):
+    q = tmp_path / "queue.jsonl"
+    q.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
+    sched.merge_queue(*S.load_queue(q))
+
+
+def test_a_raised_retry_restores_the_plan_recovery(tmp_path):
+    sched, clock = _plan_sched(tmp_path, _Verdicts([(PLAN, 1)]))
+    _launch_and_reap(sched, clock)
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "failed"
+    _requeue_plan(sched, tmp_path, [PLAN_PORT | {"retry": 1}])
+    assert g["status"] == "pending" and "plan_recoveries" not in g
+
+
+def test_a_withdrawn_then_readded_grain_restores_the_plan_recovery(tmp_path):
+    sched, clock = _plan_sched(tmp_path, _Verdicts([(PLAN, 1)]))
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "deferred" and g["plan_recoveries"] == 1
+    _requeue_plan(sched, tmp_path, [{"issue": 9, "notebook": "Dir/Other.ipynb"}])
+    assert g["status"] == "withdrawn"
+    _requeue_plan(sched, tmp_path, [PLAN_PORT])
+    assert g["status"] == "pending" and "plan_recoveries" not in g
+
+
+def test_the_plan_verdict_stays_a_content_failure():
+    """The recovery sits on top of the content class, never replaces it: a second plan
+    failure still counts as served for the ramp."""
+    assert S.PLAN_RECOVERY_VERDICT == PLAN
+    assert S.failure_class(PLAN) == "content"
+    assert S.parse_args(["--queue", "q", "--state-dir", "s", "--repo", "r",
+                         "--max-active", "1"]).plan_recoveries == 1
