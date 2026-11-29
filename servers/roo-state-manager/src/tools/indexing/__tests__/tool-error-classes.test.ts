@@ -281,7 +281,7 @@ describe('#4985 — tool error classes', () => {
         // a literal is a live-looking credential to every scanner that reads this file.
         expect(maskToolErrorText(`gh auth login --with-token ghp_${'A'.repeat(36)}`)).not.toContain('ghp_' + 'A'.repeat(36));
         expect(maskToolErrorText(`key AIza${'Sy' + 'A'.repeat(32)}`)).not.toContain('A'.repeat(32));
-        expect(maskToolErrorText(`credential rejected: ${'AKIA' + 'abcdefghijklmnop'} was not found`)).not.toContain('AKIAabcdefghijklmnop');
+        expect(maskToolErrorText(`credential rejected: ${'AKIA' + 'ABCDEFGHIJKLMNOP'} was not found`)).not.toContain('AKIAABCDEFGHIJKLMNOP');
         expect(maskToolErrorText('Authorization: Basic YWJjOmRlZg==')).toBe('Authorization: Basic [redacted]');
         expect(maskToolErrorText('-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----')).toBe('[redacted-pem]');
         // A bearer token carries + and / — the base masker stops at the first one.
@@ -318,8 +318,49 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('Task 1a2b3c4d5e not found')).toEqual({ class: 'contract_violation', rule: 'unknown_reference' });
         // The noun must stand alone: "roo_tasks" is a collection, not a task.
         expect(classifyToolErrorText('Qdrant collection roo_tasks not found')).toEqual({ class: 'tool_failure', rule: 'dependency_missing' });
-        // A tool checking its own stored data does not read as a rejected input.
-        expect(classifyToolErrorText('ZodError: [ { "code": "invalid_type", "expected": "string", "received": "undefined", "path": [ "config", "name" ], "message": "Required" } ]')).toEqual({ class: 'tool_failure', rule: 'runtime_exception' });
+        // A store that lacks a table the tool reads is the tool's business.
+        expect(classifyToolErrorText('relation "conversations" does not exist')).toEqual({ class: 'tool_failure', rule: 'database_error' });
+        // A session is what the tool reads, a task is what the caller names.
+        expect(classifyToolErrorText('No such session')).toEqual({ class: 'tool_failure', rule: 'dependency_missing' });
+    });
+
+    test('a schema validator\'s issue array is the caller\'s arguments being refused', () => {
+        // The real shape: a handler validates its args with a strict schema
+        // (roosync/messages.ts: `MessagesArgsSchema.strict().parse(args)`) and
+        // the registry renders the thrown issues.
+        const zod = 'Error: [ { "code": "invalid_type", "expected": "string", "received": "number", "path": [ "issue_number" ], "message": "Expected string, received number" } ]';
+        expect(classifyToolErrorText(zod)).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
+        expect(classifyToolErrorText('{"message":"Expected array, received undefined"}')).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
+        expect(classifyToolErrorText('ZodError: [ { "code": "invalid_type", "expected": "string", "received": "undefined", "path": [ "config", "name" ], "message": "Required" } ]')).toEqual({ class: 'contract_violation', rule: 'schema_validation_output' });
+    });
+
+    test('a feature switched off is recognised in every phrasing the code uses', () => {
+        // No `\b` after "é": without /u a word character is ASCII.
+        expect(classifyToolErrorText('Le service est désactivé.')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
+        expect(classifyToolErrorText('SYNTHESIS désactivé (choisir trace ou cluster)')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
+        expect(classifyToolErrorText('No longer supported')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
+        expect(classifyToolErrorText('This feature is disabled on this seat')).toEqual({ class: 'unsupported_feature', rule: 'feature_disabled' });
+        // A lowercase "deprecated" in a crash stays a crash.
+        expect(classifyToolErrorText('MCP error -32603: DeprecationWarning: pkg.foo is deprecated since 2.0')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+    });
+
+    test('a missing parameter is named by its identifier, not by any word', () => {
+        for (const text of [
+            'issue_number is required for --claim',
+            'eta_minutes is required for --claim',
+            'claim_id or issue_number is required for release action(s)',
+            'projectPath is required for project XML export',
+        ]) {
+            expect(classifyToolErrorText(text), text).toEqual({ class: 'contract_violation', rule: 'required_identifier' });
+        }
+        expect(classifyToolErrorText('Confirmation obligatoire')).toEqual({ class: 'contract_violation', rule: 'required_param_missing' });
+        // An upstream that wants a login is not a missing parameter.
+        expect(classifyToolErrorText('Authentication is required for this endpoint')).toEqual({ class: 'tool_failure', rule: 'upstream_refused' });
+    });
+
+    test('the action a tool does not know, in its own phrasings', () => {
+        expect(classifyToolErrorText('Action non reconnue')).toEqual({ class: 'contract_violation', rule: 'invalid_action' });
+        expect(classifyToolErrorText('subAction non reconnue')).toEqual({ class: 'contract_violation', rule: 'invalid_action' });
     });
 
     test('precedence: a sibling call cancelled in a parallel batch is an interruption, not a misuse', () => {
@@ -338,10 +379,9 @@ describe('#4985 — tool error classes', () => {
 
     test('precedence, negatively: a crash of the tool is never read as caller misuse because of a word it contains', () => {
         // "action" inside "transaction" and "redaction" is not the action.
-        expect(classifyToolErrorText('MCP error -32603: transaction aborted: invalid savepoint')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
+        // Same class either way; the store's own words name the store's rule.
+        expect(classifyToolErrorText('MCP error -32603: transaction aborted: invalid savepoint')).toEqual({ class: 'tool_failure', rule: 'database_error' });
         expect(classifyToolErrorText('MCP error -32603: redaction failed: unknown pattern')).toEqual({ class: 'tool_failure', rule: 'internal_error' });
-        // A schema validator reading the tool's own data, not the caller's input.
-        expect(classifyToolErrorText('{"message":"Expected array, received undefined"}')).toEqual({ class: 'tool_failure', rule: 'runtime_exception' });
         // The store refusing the tool's own statement.
         expect(classifyToolErrorText('invalid input syntax for type json')).toEqual({ class: 'tool_failure', rule: 'database_error' });
         expect(classifyToolErrorText('current transaction is aborted, commands ignored until end of transaction block')).toEqual({ class: 'tool_failure', rule: 'database_error' });

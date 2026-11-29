@@ -42,7 +42,9 @@ const APOS = "['’]";
  *
  *   1. **the caller wrote the command**: a non-zero exit is the caller's
  *      command failing, whatever the command printed on its way out (a
- *      deprecation warning must not turn it into a "feature disabled");
+ *      deprecation warning must not turn it into a "feature disabled"). Then
+ *      the store's own wording: a relation the tool's SQL names is not a
+ *      reference the caller gave;
  *   2. **the client refused the call**: `<tool_use_error>` is a rejected call
  *      by construction, and a sibling call cancelled in a parallel batch is
  *      an interruption, not a misuse — it is matched before the wrapper;
@@ -53,7 +55,9 @@ const APOS = "['’]";
  *   5. **contract rules**: the tool or the client refused the CALL. They run
  *      before the error-code rules because the MCP SDK wraps a handler that
  *      throws a validation error in the same -32603 as a genuine crash — the
- *      text is what tells them apart;
+ *      text is what tells them apart. Every word here is a whole word: the
+ *      rules are read against crash texts too, and "transaction" contains
+ *      "action";
  *   6. **the host's own gates**: permission, path, command validator, hook,
  *      concurrency, isolation — the tool was not exercised at all;
  *   7. **the tool failed**: -32603 (the handler ran and threw), then the
@@ -65,6 +69,10 @@ const APOS = "['’]";
 export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // ---- the caller's own command ----
     { id: 'command_nonzero_exit', class: 'contract_violation', pattern: /^Exit code [1-9]\d*/i },
+    // The store refused the tool's own statement — the SQL is the tool's, and
+    // its wording ("relation … does not exist") must not reach the caller's
+    // references below.
+    { id: 'database_error', class: 'tool_failure', pattern: /invalid input syntax for type|duplicate key value violates|deadlock detected|current transaction is aborted|invalid savepoint|relation "[^"]+" does not exist|violates (a )?(foreign key|not-null|check) constraint|could not serialize access/i },
 
     // ---- the client refused the call ----
     // A sibling call of a parallel batch errored: Claude Code cancels the
@@ -77,8 +85,8 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
 
     // ---- the action does not exist ----
     // "action" is a whole word: "transaction aborted" and "redaction failed"
-    // are crashes that merely contain the letters.
-    { id: 'invalid_action', class: 'contract_violation', pattern: /\b(?:unsupported|unknown|invalid|unrecognized|no handler for)\s+action\b|\baction\s+"?[^"\n]{0,60}"?\s*(invalide|inconnue|non valide|non reconnu[ee]|non support[ée]e?|non impl[ée]ment[ée]e?|invalid|unknown|unsupported|not recognized|not supported)/i },
+    // are crashes that merely contain the letters. "subAction" is one too.
+    { id: 'invalid_action', class: 'contract_violation', pattern: /\b(?:(?:unsupported|unknown|invalid|unrecognized|no handler for)\s+(?:sub-?)?action\b|(?:sub-?)?action\s+"?[^"\n]{0,60}"?\s*(invalide|inconnue|non valide|non reconnu[ee]|non support[ée]e?|non impl[ée]ment[ée]e?|invalid|unknown|unsupported|not recognized|not supported))/i },
 
     // ---- conversation_browser: the identification parameter and the action disagree ----
     // Its source has four sentinels of one family; telling them apart tells
@@ -99,22 +107,27 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     { id: 'feature_not_supported', class: 'unsupported_feature', pattern: /\bnot (yet )?(supported|implemented)\b|\bunsupported\b|\bnot implemented\b|pas (encore )?(support[ée]|impl[ée]ment[ée])|non (support[ée]|impl[ée]ment[ée])|fonctionnalit[ée] non/i },
     // Case-sensitive on purpose: a lowercase "deprecated" is a warning a
     // crash or a command may print on its way out, not a feature switched off.
-    { id: 'feature_disabled', class: 'unsupported_feature', pattern: /\bis disabled\b|has been disabled|[Dd][ée]sactiv[ée]s?\b|\bDEPRECATED\b|no longer (?:supported|available)/ },
+    // No `\b` after "é": without the /u flag a word character is ASCII, so
+    // "désactivé." has no boundary there.
+    { id: 'feature_disabled', class: 'unsupported_feature', pattern: /\bis disabled\b|has been disabled|[Dd][ée]sactiv[ée]e?s?(?![A-Za-z])|\bDEPRECATED\b|[Nn]o longer (?:supported|available)/ },
 
     // ---- mauvais usage du contrat d'appel ----
     { id: 'param_not_honored_by_action', class: 'contract_violation', pattern: new RegExp(`n${APOS}est pas honor[ée] par l${APOS}action|ne s${APOS}appliqu(ent|e) (qu${APOS}aux actions|pas ${APOS})`, 'i') },
     { id: 'invalid_enum_value', class: 'contract_violation', pattern: /Valeur invalide pour|Invalid (enum )?value|invalid value for|must be one of|allowed values|accepted values|Valeurs accept[ée]s|Invalid discriminator|Invalid union|Unions must/i },
+    // A missing parameter named by its identifier (`issue_number`,
+    // `projectPath`) — case-sensitive on purpose: under /i the camelCase
+    // shape would match any word, "Authentication is required" included.
+    { id: 'required_identifier', class: 'contract_violation', pattern: /\b(?:[a-z]+_[a-z0-9_]+|[a-z]+[A-Z]\w*)(?: or \w+)? is required\b/ },
     // The noun of a parameter near "required": "Authentication is required"
     // is an upstream that wants a login, not a missing argument.
-    { id: 'required_param_missing', class: 'contract_violation', pattern: new RegExp(`est requis pour|requis pour le mode|param(è|e)tre[^.\\n]{0,80}(requis|obligatoire)|(?:parameter|argument|param|field|property|header) is required|is required for (?:the )?(?:action|mode|parameter)|Required (?:parameter|argument|param|field|property)|missing required|Missing (?:parameter|argument|field)`, 'i') },
-    // The MCP SDK refusing the call's arguments. "Expected string, received
-    // number" on its own is a schema validator reading the TOOL's data, not
-    // the caller's input — it is a crash (see `runtime_exception`).
+    { id: 'required_param_missing', class: 'contract_violation', pattern: new RegExp(`est requis pour|requis pour le mode|param(è|e)tre[^.\\n]{0,80}(requis|obligatoire)|Confirmation obligatoire|(?:parameter|argument|param|field|property|header) is required|is required for (?:the )?(?:action|mode|parameter)|Required (?:parameter|argument|param|field|property)|missing required|Missing (?:parameter|argument|field)`, 'i') },
+    // The MCP SDK refusing the call's arguments.
     { id: 'invalid_arguments', class: 'contract_violation', pattern: /Invalid arguments for tool|MCP error -32602|Invalid params|VALIDATION_FAILED|Validation failed|should be a (string|number|boolean|array|object|list|valid|local|finite)|Expected (string|number|boolean|array|object|nonempty)[^.\n]{0,40}\b(?:for|at)\b[^.\n]{0,20}(?:input|argument|parameter|args|params)/i },
-    // A schema validator's structured output, but only with the context that
-    // says the INPUT was validated: a tool checking its own stored data must
-    // not read as a caller's mistake.
-    { id: 'schema_validation_output', class: 'contract_violation', pattern: /"validation":\s*"|Invalid arguments[^]{0,400}"code":\s*"invalid_|input validation[^]{0,400}"code":\s*"invalid_/i },
+    // A schema validator's issue array. On every code path measured in this
+    // server it is the CALLER's arguments being refused — a handler validates
+    // `args` with a strict schema and the registry renders the thrown issues
+    // (`roosync/messages.ts`: `MessagesArgsSchema.strict().parse(args)`).
+    { id: 'schema_validation_output', class: 'contract_violation', pattern: /"validation":\s*"|"code":\s*"invalid_[a-z_]+"|Expected \w+, received \w+|Invalid arguments[^]{0,400}"code":\s*"invalid_|input validation[^]{0,400}"code":\s*"invalid_/i },
     { id: 'param_refused', class: 'contract_violation', pattern: /param[èe]tres?\b.{0,80}refus[ée]|param[èe]tre .*invalide|parameter \S+ (was )?rejected|invalide : caract[èe]res autoris[ée]s/i },
     { id: 'unknown_parameter', class: 'contract_violation', pattern: /unexpected (property|parameter|argument|key)|is not a valid parameter|unknown (parameter|argument|property|field)|unrecognized (parameter|argument|key|property)|additional properties|not a valid value/i },
     // A reference the CALLER names: a task, a conversation, an issue. A
@@ -122,7 +135,7 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // looks up is not a caller's mistake — the noun must stand alone
     // ("roo_tasks not found" is a collection the tool looked up, "task 42
     // not found" is a caller's).
-    { id: 'unknown_reference', class: 'contract_violation', pattern: /(?<![\w])(tasks?|conversations?|messages?|issues?|pull requests?|PRs?|threads?|comments?|agents?|branches?|worktrees?|machines?|workspaces?|dashboards?|attachments?|schedules?|crons?|claims?|users?|projects?)(?![\w])[^.;\n]{0,60}\b(not found|introuvable|non trouv[ée]|does not exist|n'existe pas)|no such (task|conversation|session|message|issue|agent|branch|worktree|machine|workspace|attachment)/i },
+    { id: 'unknown_reference', class: 'contract_violation', pattern: /(?<![\w])(tasks?|conversations?|messages?|issues?|pull requests?|PRs?|threads?|comments?|agents?|branches?|worktrees?|machines?|workspaces?|dashboards?|attachments?|schedules?|crons?|claims?|users?|projects?)(?![\w])[^.;\n]{0,60}\b(not found|introuvable|non trouv[ée]|does not exist|n'existe pas)|no such (task|conversation|message|issue|agent|branch|worktree|machine|workspace|attachment)/i },
 
     // ---- panne de l'outil : its own watchdog, or a dependency of its, was too slow ----
     { id: 'tool_timeout', class: 'tool_failure', pattern: /TIMEOUT after|tool timeout|Command timed out|execution timed out/i },
@@ -148,10 +161,8 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     { id: 'internal_error', class: 'tool_failure', pattern: /MCP error -32603|Internal error|INTERNAL_ERROR|Erreur interne/i },
     // Something the tool itself depends on is missing: a model, a collection,
     // a session file it meant to read.
-    { id: 'dependency_missing', class: 'tool_failure', pattern: /(models?|collections?|index|tables?|columns?|buckets?|kernels?|embeddings?|sessions?) .{0,80}(does not exist|not found|introuvable|non trouv[ée])/i },
-    // The store refused the tool's own statement — the SQL is the tool's.
-    { id: 'database_error', class: 'tool_failure', pattern: /invalid input syntax for type|duplicate key value violates|deadlock detected|current transaction is aborted|invalid savepoint|relation "[^"]+" does not exist|violates (a )?(foreign key|not-null|check) constraint|could not serialize access/i },
-    { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|ZodError|ValidationError|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|browser has been closed|Browser is already in use|Expected \w+, received \w+/i },
+    { id: 'dependency_missing', class: 'tool_failure', pattern: /(models?|collections?|index|tables?|columns?|buckets?|kernels?|embeddings?|sessions?) .{0,80}(does not exist|not found|introuvable|non trouv[ée])|no such (session|file|collection|model|index|table)/i },
+    { id: 'runtime_exception', class: 'tool_failure', pattern: /TypeError|ReferenceError|RangeError|SyntaxError|is not a function|Cannot read propert|undefined is not|Unexpected token|uncaught|heap out of memory|Maximum call stack|\bexception\b|Erreur lors de|Erreur inconnue|Erreur:|ZodError|ValidationError|Cannot find module|does not provide an export named|ERR_MODULE_NOT_FOUND|Error executing tool|browser has been closed|Browser is already in use/i },
     { id: 'upstream_refused', class: 'tool_failure', pattern: /status code 5\d\d|\b50[0234]\b|Service Unavailable|Bad Gateway|Gateway Time|rate limit|\b429\b|quota exceeded|too many requests|insufficient_quota|auth_failed|Authentication (failed|is required|Needed)|[Aa]uth(entication)? required|[Ll]ogin required|Unauthorized|invalid_api_key|Insufficient Balance|\b401\b|\b402\b|\b404\b/i },
     { id: 'server_file_error', class: 'tool_failure', pattern: /ENOENT|EACCES|EPERM|EBUSY|EMFILE|unreadable|illisible|corrupt/i },
     // Last, and as narrow as possible: a connection that never got a verdict.
@@ -233,7 +244,7 @@ export function computeToolErrorRulesVersion(
 export function getToolErrorRulesVersion(): string {
     return computeToolErrorRulesVersion(
         TOOL_ERROR_RULES,
-        [classifyToolErrorText, normalizeToolErrorText, extractToolResultText],
+        [classifyToolErrorText, normalizeToolErrorText, extractToolResultText, maskToolErrorText],
         [ERROR_TEXT_SCAN_CHARS],
     );
 }
@@ -259,8 +270,8 @@ export function maskToolErrorText(text: string): string {
     out = out.replace(/\bhf_[A-Za-z0-9]{20,}/g, '[redacted-hf]');
     out = out.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[redacted-google]');
     // The full 20-character shape only, ended by a word boundary: "ASIA" is
-    // also how a region is spelled.
-    out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Za-z]{16}\b/g, '[redacted-aws]');
+    // also how a region is spelled, and the ids are uppercase.
+    out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[redacted-aws]');
     out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}/g, '[redacted-jwt]');
     out = out.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted-pem]');
     out = out.replace(/(Authorization:\s*Basic\s+)[A-Za-z0-9+/=]{8,}/gi, '$1[redacted]');

@@ -269,7 +269,7 @@ function markErrorRetried(
 function getToolUsageNormalizerVersion(): string {
     return createHash('sha1')
         .update(`${normalizeToolName.toString()}\u0000tool-error-rules:${getToolErrorRulesVersion()}`)
-        .update(`\u0000text-bounds:${UNCLASSIFIED_TEXT_CAP}:${UNCLASSIFIED_LIST_CAP}:${ERROR_TEXT_MAX_CHARS}:${ERROR_TEXT_SCAN_CHARS}`)
+        .update(`\u0000text-bounds:${UNCLASSIFIED_TEXT_CAP}:${ERROR_TEXT_MAX_CHARS}:${ERROR_TEXT_SCAN_CHARS}`)
         .digest('hex')
         .slice(0, 12);
 }
