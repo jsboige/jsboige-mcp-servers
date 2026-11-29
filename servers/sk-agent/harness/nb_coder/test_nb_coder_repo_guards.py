@@ -42,9 +42,13 @@ def _md(src: str) -> dict:
     return {"cell_type": "markdown", "source": src, "metadata": {}}
 
 
-def _code(src: str) -> dict:
-    return {"cell_type": "code", "source": src, "outputs": [], "metadata": {},
+def _code(src: str, outputs: list | None = None) -> dict:
+    return {"cell_type": "code", "source": src, "outputs": outputs or [], "metadata": {},
             "execution_count": 1}
+
+
+def _stdout(text: str) -> list:
+    return [{"output_type": "stream", "name": "stdout", "text": [text]}]
 
 
 def _tool(repo: Path, name: str, body: str) -> None:
@@ -410,6 +414,47 @@ sys.exit(1 if out else 0)
 '''
 
 
+# Fake claims organ WITH the real one's window: it scans the three code cells that precede
+# the markdown cell and reports the ones it scanned (`window`). The real organ
+# (scripts/check_markdown_claims_output.py, `WINDOW = 3`) behaves so, and its `--window`
+# flag is parsed and never read.
+_ANCHOR_WINDOW_FAKE = r'''import json, re, sys
+nb = json.load(open(sys.argv[-1], encoding="utf-8"))
+cells = nb["cells"]
+WINDOW = 3
+
+
+def out_text(cell):
+    parts = []
+    for o in cell.get("outputs") or []:
+        t = o.get("text") or (o.get("data") or {}).get("text/plain") or ""
+        parts.append("".join(t) if isinstance(t, list) else str(t))
+    return "\n".join(parts)
+
+
+out = []
+for i, c in enumerate(cells):
+    if c["cell_type"] != "markdown":
+        continue
+    prev = []
+    for j in range(i - 1, -1, -1):
+        if cells[j]["cell_type"] == "code":
+            prev.append(j)
+            if len(prev) >= WINDOW:
+                break
+    if not prev:
+        continue
+    text = "\n".join(out_text(cells[j]) for j in prev)
+    for m in re.finditer(r"(\d+,\d+) ms", c["source"]):
+        norm = m.group(1).replace(",", ".")
+        if norm not in text:
+            out.append({"markdown_cell": i, "code_cell": prev[0], "window": list(prev),
+                        "raw": m.group(0), "normalized": norm, "context": c["source"]})
+print(json.dumps([{"notebook": sys.argv[-1], "findings": out}]))
+sys.exit(1 if out else 0)
+'''
+
+
 def _anchor_repo(tmp_path: Path, body: str = _ANCHOR_FAKE) -> Path:
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True, exist_ok=True)
@@ -475,3 +520,58 @@ def test_run_gates_adds_prose_anchor_in_create_mode_only(tmp_path):
     assert "prose-anchor" not in off
     rep = nbcd.gate_repair_findings({"gates": [on["prose-anchor"]]})
     assert rep and "recopié du jumeau" in rep[0]["detail"] and "42,7 ms" in rep[0]["detail"]
+
+
+# --- the window artifact (CoursIA#29143, measured 29/11) -----------------------
+# The organ scans THREE preceding code cells; the gate's contract is the notebook's whole
+# past. A value printed by an earlier code cell (outside the window) IS anchored: the
+# organ returned FABRICATION_DETECTED on a value the notebook itself prints, the coder
+# rebutted it correctly, and the repair loop could not converge — three rounds, no PR.
+
+def _window_case(tmp_path: Path, cell0_output: str):
+    """The #29143 shape: the value is printed by cell 0, four code cells before the
+    prose cell, so the organ's window (cells 3, 2, 1) does not see it. The twin's prose
+    carries another number, so the delta rule does not excuse the port's."""
+    repo = _anchor_repo(tmp_path, _ANCHOR_WINDOW_FAKE)
+    src = _nb(tmp_path / "src.ipynb", [_code("t()"), _md("Durée : 1,5 ms.")])
+    built = _nb(tmp_path / "built.ipynb", [
+        _code("t();", _stdout(cell0_output)),   # cell 0 — outside the window
+        _code("u();", _stdout("77,1 ms")),      # cell 1 — inside the window
+        _code("v();", _stdout("11,0 ms")),      # cell 2
+        _code("w();", _stdout("12,0 ms")),      # cell 3
+        _md("Durée : 42,7 ms."),                # cell 4
+    ])
+    return repo, src, built
+
+
+def test_prose_anchor_excuses_a_value_printed_earlier_outside_the_window(tmp_path):
+    repo, src, built = _window_case(tmp_path, "42.7 ms")
+    g = nbcd.prose_anchor_gate(repo, src, built)
+    assert g["ok"] is True, g
+    assert g["detail"]["flagged"] == 0
+    assert g["detail"]["anchored_outside_window"] == 1
+
+
+def test_prose_anchor_keeps_a_value_printed_nowhere(tmp_path):
+    # the same notebooks, but cell 0 prints another value: the finding stands
+    repo, src, built = _window_case(tmp_path, "9,9 ms")
+    g = nbcd.prose_anchor_gate(repo, src, built)
+    assert g["ok"] is False
+    assert g["detail"]["flagged"] == 1
+    assert g["detail"]["anchored_outside_window"] == 0
+    assert "42,7 ms" in g["detail"]["findings"][0]["text"]
+
+
+def test_prose_anchor_reads_both_decimal_separators(tmp_path):
+    # the prose writes « 42,7 », the output prints « 42,7 » too (the dot case is above)
+    repo, src, built = _window_case(tmp_path, "42,7 ms")
+    g = nbcd.prose_anchor_gate(repo, src, built)
+    assert g["ok"] is True, g
+    assert g["detail"]["anchored_outside_window"] == 1
+
+
+def test_prose_anchor_substring_is_not_an_anchor(tmp_path):
+    # « 42,7 » is not printed by « 142,7 ms »: the value is matched as a whole token
+    repo, src, built = _window_case(tmp_path, "142.7 ms")
+    g = nbcd.prose_anchor_gate(repo, src, built)
+    assert g["ok"] is False and g["detail"]["flagged"] == 1

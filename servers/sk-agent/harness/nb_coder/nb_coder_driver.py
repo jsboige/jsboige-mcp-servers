@@ -6332,6 +6332,54 @@ def _anchor_findings(tool: Path, repo: Path, nb: Path) -> list[dict] | None:
             if isinstance(f, dict)]
 
 
+def _value_in_output(text: str, norm: str) -> bool:
+    """Whole-token presence of a normalized value in an output text. Both decimal
+    separators are tried: the organ normalizes to '.', an output may print ','."""
+    norm = (norm or "").strip()
+    if not norm:
+        return False
+    for sep in (".", ","):
+        v = norm.replace(".", sep)
+        if not v:
+            continue
+        if re.search(r"(?<![\d%s])%s(?![\d])" % (re.escape(sep), re.escape(v)), text):
+            return True
+    return False
+
+
+def _anchored_by_earlier_cell(built_cells: list, f: dict) -> bool:
+    """True when the flagged value IS printed by a code cell that precedes the flagged
+    markdown cell but lies OUTSIDE the window the repo's organ scanned.
+
+    The organ (`scripts/check_markdown_claims_output.py`, `WINDOW = 3`) concatenates the
+    outputs of the THREE code cells that precede the markdown cell, and its `--window`
+    flag is parsed and never read (measured 29/11 on CoursIA `origin/main`). The gate's
+    own contract is the notebook's WHOLE past (« a prose copied from the twin can quote
+    numbers this notebook never printed »), so a value printed by an earlier code cell is
+    anchored and is not a finding.
+
+    Measured 29/11, CoursIA#29143 (C# parity lot of 28/11, 0 PR): the prose at cell 32
+    quotes « 3.332 », printed by code cell 19 — thirteen cells up, outside the window —
+    and the organ flagged it, the gate's finding said « n'apparaît dans aucune des
+    sorties qui la précèdent ». The coder rebutted it correctly (the value IS printed)
+    and the repair loop could not converge on a false finding: the notebook was built
+    and revised twice (r0 → r1 → r2), and the grain ended on verify-reject. The repo's
+    own CI runs that organ as an ADVISORY (« Never block merge on this signal alone »,
+    its false-positive rate is acknowledged there); the harness must not be stricter
+    than the advisory it mirrors."""
+    idx = f.get("markdown_cell")
+    if not isinstance(idx, int) or idx < 0:
+        return False
+    window = set(f.get("window") or [])
+    for j in range(min(idx, len(built_cells))):
+        c = built_cells[j]
+        if c.get("cell_type") != "code" or j in window:
+            continue
+        if _value_in_output(_outputs_text(c), f.get("normalized")):
+            return True
+    return False
+
+
 def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     """Prose re-anchored on the BUILT notebook's own outputs (CoursIA#27864, 21/11): the
     Rust port re-ran the 3SUM timing (1,5 → 77,1 ms, slope 1,927) while its « À retenir »
@@ -6339,7 +6387,9 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     CHANGES_REQUESTED. The repo's claims organ (markdown-claims-output-advisory) flags a
     markdown number absent from the preceding outputs; judged on the DELTA: a finding
     the source twin already has (same value in the same markdown cell, or the same
-    sentence) is the repo's stock, not this build's."""
+    sentence) is the repo's stock, not this build's. The organ scans a WINDOW of three
+    code cells; a value printed by ANY earlier code cell of this notebook is anchored
+    (see `_anchored_by_earlier_cell`)."""
     tool = repo / PROSE_ANCHOR_TOOL
     if not tool.is_file():
         return _unmeasured("prose-anchor", skipped=f"tool absent: {PROSE_ANCHOR_TOOL.as_posix()}")
@@ -6354,9 +6404,19 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     new = [f for f in built
            if (f.get("markdown_cell"), f.get("normalized")) not in known_cell
            and (f.get("normalized"), (f.get("context") or "").strip()) not in known_text]
+    built_cells = _cells(built_nb)
+    anchored: list = []
+    kept: list = []
+    for f in new:
+        if _anchored_by_earlier_cell(built_cells, f):
+            anchored.append(f)
+        else:
+            kept.append(f)
+    new = kept
     findings = [{"cell": f.get("markdown_cell"),
                  "text": f"cellule {f.get('markdown_cell')} : « {str(f.get('raw')).strip()} » "
-                         f"n'apparaît dans aucune des sorties qui la précèdent "
+                         f"n'apparaît dans aucune des sorties des cellules de code qui la "
+                         f"précèdent "
                          f"(« …{(f.get('context') or '').strip()}… ») : réaligner la prose "
                          "sur les sorties de CE carnet, ou la formuler sans le chiffre"}
                 for f in new]
@@ -6365,6 +6425,7 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
                        "cells": sorted({f["cell"] for f in findings
                                         if f["cell"] is not None})[:10],
                        "flagged": len(findings), "source_flagged": len(src),
+                       "anchored_outside_window": len(anchored),
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
