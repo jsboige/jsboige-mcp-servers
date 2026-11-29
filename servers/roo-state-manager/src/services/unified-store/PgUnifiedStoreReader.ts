@@ -16,6 +16,7 @@
 
 import pg from 'pg';
 import type {
+  ArchivedDashboardBatch,
   UnifiedStoreSearchFilters,
   UnifiedStoreSearchHit,
   ConversationRow,
@@ -49,6 +50,22 @@ function toIsoString(value: unknown): string | null {
   if (value instanceof Date) return value.toISOString();
   const parsed = new Date(String(value));
   return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toISOString();
+}
+
+/**
+ * #5002 — the PostgreSQL (ARE, matched with `~*`) pattern of a body that
+ * OPENS with one of `tokens` written `[TOKEN]`: optional whitespace and
+ * `[msg:/reply-to:/ack:/tags:]` meta lines first, then the token. Anchored, so
+ * a token quoted in prose never matches. Tokens are escaped: a free-form tag
+ * cannot turn into a pattern. No token → a pattern that matches nothing.
+ */
+export function leadingTokenPattern(tokens: string[]): string {
+  const escaped = tokens
+    .map(t => String(t).trim())
+    .filter(Boolean)
+    .map(t => t.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&'));
+  if (escaped.length === 0) return 'a^';
+  return `^(\\s*\\[(msg|reply-to|ack|tags):[^]]*\\])*\\s*\\[(${escaped.join('|')})\\]`;
 }
 
 export class PgUnifiedStoreReader implements IUnifiedStoreReader {
@@ -425,6 +442,118 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
         [key, messageId],
       );
     return result.rows.map(r => r.message_id as string);
+  }
+
+  // ─── Archive surface reads (#4131 residual) ──────────────────────
+  //
+  // `read_archive` reads this seat's G: mirror only. Condensation writes its
+  // `.md` on the seat that performs it, and since Phase D the PG-primary gate
+  // no longer maintains the G: dashboard copy — so the mirror is one seat's
+  // archive window, not the fleet's. These two reads let the listing name the
+  // batches PG holds and let a read serve the one whose file is elsewhere.
+
+  /**
+   * Every batch of archived rows PG holds for a key, newest first.
+   *
+   * A batch is the rows sharing one `date_trunc('second', archived_at)`: the
+   * second is the resolution of the archive file name, and grouping by it
+   * stays correct whether the writer stamped the batch with one `NOW()` (the
+   * condense path does) or per-row.
+   *
+   * NOT necessarily a condensation (review ms#1934, finding 2): two other
+   * passes also stamp `archived_at` — the reconcile archival pass (#3151-D)
+   * and the archive-scan heal — and no column records which setter wrote a
+   * stamp. Only the condensation path writes an archive file, so a batch has
+   * a file twin when it happens to; consumers must not read "batch" as
+   * "condensation".
+   */
+  async getArchivedRooSyncDashboardBatches(key: string): Promise<ArchivedDashboardBatch[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const result = await this.pool.query(
+      `SELECT date_trunc('second', archived_at) AS batch_at,
+              COUNT(*)::int AS message_count
+       FROM roosync_dashboard_messages
+       WHERE dashboard_key = $1 AND archived_at IS NOT NULL
+       GROUP BY 1
+       ORDER BY 1 DESC`,
+      [key],
+    );
+    return result.rows.map((row: Record<string, unknown>) => ({
+      archivedAt: toIsoString(row.batch_at) ?? String(row.batch_at),
+      messageCount: Number(row.message_count),
+    }));
+  }
+
+  /**
+   * The journal rows of ONE batch of archived rows (the second an archive
+   * name carries), oldest first — the order the file archive preserves.
+   */
+  async getArchivedRooSyncDashboardBatch(
+    key: string,
+    batchSecondIso: string,
+  ): Promise<RooSyncDashboardMessageRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const result = await this.pool.query(
+      `SELECT * FROM roosync_dashboard_messages
+       WHERE dashboard_key = $1 AND archived_at IS NOT NULL
+         AND date_trunc('second', archived_at) = $2::timestamptz
+       ORDER BY created_at ASC, id ASC`,
+      [key, batchSecondIso],
+    );
+    return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
+  }
+
+  /**
+   * #5002 — the archived journal rows carrying at least one of `tags`, case
+   * folded (the live 25/11 declaration is stored `['DEGRADED', 'WARN']`), oldest
+   * first — in the JSONB array OR as the leading `[TAG]` token of the body.
+   *
+   * The body leg is not optional: the escalation organ accepts a declaration
+   * or a repair by its tag or by its leading token, and measured 29/11 on the
+   * 48 h window it reads (95 keys, 5 851 entries) 97 of 215 repairs carry no
+   * tag at all. A tags-only census handed back the tagged declaration of ten
+   * days ago without the untagged repair that closed it (107 overdue against
+   * 18 on the window alone). The body leg is anchored at the start (optional
+   * whitespace and `[msg:/reply-to:/ack:/tags:]` meta lines, then the token),
+   * so a token quoted in prose does not match; the caller still classifies
+   * every row with its own rule. The optional bounds are appended as plain
+   * predicates (no `OR $n IS NULL` form) so each shape keeps an obvious plan.
+   */
+  async getRooSyncDashboardMessagesByTags(
+    tags: string[],
+    sinceIso: string | null,
+    key: string | null,
+  ): Promise<RooSyncDashboardMessageRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const lowered = tags.map(t => String(t).toLowerCase());
+    const clauses = [
+      'archived_at IS NOT NULL',
+      `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))
+        OR content ~* $2::text)`,
+    ];
+    const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
+    if (sinceIso !== null) {
+      params.push(sinceIso);
+      clauses.push(`created_at >= $${params.length}::timestamptz`);
+    }
+    if (key !== null) {
+      params.push(key);
+      clauses.push(`dashboard_key = $${params.length}::text`);
+    }
+    const result = await this.pool.query(
+      `SELECT * FROM roosync_dashboard_messages
+       WHERE ${clauses.join(' AND ')}
+       ORDER BY created_at ASC, id ASC`,
+      params,
+    );
+    return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
   }
 
   async getRooSyncDashboardRetirement(key: string): Promise<DashboardRetirementMark | null> {

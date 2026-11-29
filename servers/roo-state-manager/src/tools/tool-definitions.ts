@@ -229,10 +229,20 @@ export const roosyncIndexingDefinition = {
             confirm_auth_failed_reset: { type: 'boolean', description: 'For cleanup_failed with error_class=auth_failed and dry_run=false. Required confirmation that the API key was fixed/rotated (anti-self-helix #1767, enforced #3984).', default: false },
             start_date: { type: 'string', description: 'For tool_usage_stats. Start date (ISO 8601 or YYYY-MM-DD). Default: 4 weeks ago.' },
             end_date: { type: 'string', description: 'For tool_usage_stats. End date (ISO 8601 or YYYY-MM-DD). Default: now. Inclusive: the whole end day is counted (day-key comparison, #753).' },
-            fleet: { type: 'boolean', description: 'For action=trend_report. Fleet-wide aggregate: per-machine cycle-over-cycle table PLUS a merged fleet view (only machines with ≥2 snapshots contribute to deltas). Default: false (single-machine comparison).', default: false }
+            fleet: { type: 'boolean', description: 'For action=trend_report. Fleet-wide aggregate: per-machine cycle-over-cycle table PLUS a merged fleet view (only machines with ≥2 snapshots contribute to deltas). Default: false (single-machine comparison).', default: false },
+            // #4985: the per-class partition of a tool's errors. error_texts lists
+            // the text of the errors no rule classified — opt-in, because a tool
+            // result text is session content and the weekly snapshot goes to
+            // shared storage.
+            error_texts: { type: 'boolean', description: 'For tool_usage_stats. List the text of every error no classification rule caught (credential shapes masked). Default: false — a tool result text is session content, and the weekly snapshot this tool feeds goes to shared storage.', default: false },
+            tool_name: { type: 'string', description: 'For tool_usage_stats. Narrow to this one tool (bare name or mcp__<server>__<tool>): adds tool_error_rules — its window\'s errors by classification rule — and, with error_texts=true, its unclassified texts and their total. The text listing is capped at 50 rows across all tools, so a small tool\'s leftovers are otherwise drowned out.' }
         },
         required: ['action'],
-        additionalProperties: false // #4005 item 3 — key parity with handler verified (32/32 args.* incl. confirm_auth_failed_reset #3984, repair #4352 g8)
+        // #4005 item 3 — key parity with the handler's own inputSchema, measured
+        // 29/11 (#4985): 37 arguments in common; `error_class` and
+        // `max_cleanup_tasks` are declared here only, `queued` in the handler
+        // only (drift that predates #4985 — its two arguments are on both sides).
+        additionalProperties: false
     }
 };
 
@@ -535,7 +545,7 @@ export const roosyncHarmonizationDefinition = {
 
 export const roosyncClaudishCascadeDefinition = {
     name: 'roosync_claudish_cascade',
-    description: 'Claudish cascade synchronisation (#4427) — the INSTRUMENT, never the policy: it publishes, compares and applies the CLAUDISH_FAILOVER_* canon across the fleet. Three states are never merged: INTENDED (published canon), WRITTEN (the .env on disk — what compose will read at the next create), RUNNING (the env the container received) and CONSUMER (the [Failover] line its parser accepted — the only proof of acceptance). Actions: publish (validates, then writes an immutable versioned canon; republishing a version with DIFFERENT content is refused), list, compare (INTENDED vs WRITTEN vs RUNNING, concrete values, with coverage states), apply (writes the LOCAL .env line by line, everything else byte-for-byte; dry_run DEFAULTS TO TRUE — writing requires dry_run:false), collect (reads the container RUNNING env, allow-listed keys only — an unreadable container is a verdict, never an empty payload), confirm (LIVE re-read: a claimed hash never counts; a muted consumer is NOT covered), status. Never reads, publishes or writes credentials, proxy keys, relay upstreams, ports, binds or capture paths; only allow-listed cascade keys cross the boundary. Never restarts or recreates a container — deployment stays with the seat owner.',
+    description: 'Claudish cascade synchronisation (#4427) — the INSTRUMENT, never the policy: it publishes, compares and applies the CLAUDISH_FAILOVER_* canon across the fleet. Three states are never merged: INTENDED (published canon), WRITTEN (the .env on disk — what compose will read at the next create), RUNNING (the env the container received) and CONSUMER (the [Failover] line its parser accepted — the only proof of acceptance). Actions: publish (validates, then writes an immutable versioned canon; republishing a version with DIFFERENT content is refused), list, compare (INTENDED vs WRITTEN vs RUNNING, concrete values, with coverage states), apply (writes the LOCAL .env line by line, everything else byte-for-byte; dry_run DEFAULTS TO TRUE — writing requires dry_run:false), collect (reads the container RUNNING env, allow-listed keys only — an unreadable container is a verdict, never an empty payload), confirm (LIVE re-read: a claimed hash never counts; a muted consumer is NOT covered), status. Every action that evaluates the canon (publish, compare, status, apply, confirm) reports unrepresentable_notes: notes the runtime will NOT read where the canon puts them. The runtime reads _NOTE POSITIONALLY since claudish 34941b09 (an empty slot is a placeholder for a step without a note; older runtimes filtered empty slots — the claudish version of the other seats is NOT measured here, the model follows main); the writer still stops at the first step without a note, so a note after a hole is not written yet (the positional write is a follow-up grain) and a note containing ">" is split. The field is ABSENT when every note is read as written, and it never moves a verdict. Never reads, publishes or writes credentials, proxy keys, relay upstreams, ports, binds or capture paths; only allow-listed cascade keys cross the boundary. Never restarts or recreates a container — deployment stays with the seat owner.',
     inputSchema: {
         type: 'object',
         properties: {

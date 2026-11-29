@@ -52,6 +52,8 @@ def test_plan_build_and_spec_tours_keep_their_tools(stage):
     "1-plan-repair", "2-build+2+repair", "2.6-mdrepair", "2.5-repair+1",
     "1-plan-format", "2-build+1-format", "2-build-format",
     "6-revise+1", "6-revise+2-format", "6-revise+1-repair+2",
+    # a build tranche's corrective re-ask (ms#2017): its prompt says the turn has no tool
+    "2-build+0+recover", "2-build+3+h1+recover",
 ])
 def test_repair_revision_and_format_tours_are_toolless(stage):
     assert d.stage_uses_tools(stage) is False
@@ -83,7 +85,9 @@ def _args():
                            coder_model=None)
 
 
-@pytest.mark.parametrize("stage, stripped", [("6-revise+1", True), ("2-build", False)])
+@pytest.mark.parametrize("stage, stripped", [("6-revise+1", True), ("2-build", False),
+                                             ("2-build+0+recover", True),
+                                             ("2-build+3+h1+recover", True)])
 def test_the_wire_payload_follows_the_stage(monkeypatch, stage, stripped):
     monkeypatch.setattr(d, "engine_tokens", lambda: {})
     sess = FakeSession()
@@ -299,7 +303,18 @@ def test_the_guard_budget_is_the_new_one(monkeypatch, guard_repo):
         return SimpleNamespace(returncode=0, stdout="CLEAR", stderr="")
     monkeypatch.setattr(d.subprocess, "run", fake_run)
     assert d.claim_verdict(d.check_claim(guard_repo, 1, "lane", "N.ipynb")) is None
-    assert seen["timeout"] == d.CLAIM_GUARD_TIMEOUT_S == 300
+    assert seen["timeout"] == d.CLAIM_GUARD_TIMEOUT_S == 600
+
+
+def test_the_guard_budget_outlives_the_guard_own_budget():
+    """24/11 (CoursIA#28017, 192 open PRs): the guard bounds its complete open-PR
+    enumeration itself (300 s, `CHECK_LANE_CLAIM_GH_TIMEOUT_TOTAL`) and answers a
+    fail-closed UNKNOWN past it. At parity the harness killed every slow call first
+    (two attempts at 300 s) while the same check took 181 s standalone and under 250 s
+    on the third attempt. The budget must stay strictly above the guard's, so that a slow
+    GitHub yields the guard's own verdict instead of a kill."""
+    assert d.CLAIM_GUARD_TIMEOUT_S > 300
+    assert d.CLAIM_LOCK_WAIT_S == 3 * d.CLAIM_GUARD_TIMEOUT_S + 120
 
 
 def test_a_post_that_times_out_is_deferred(monkeypatch, guard_repo):

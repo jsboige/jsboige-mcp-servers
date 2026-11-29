@@ -34,6 +34,7 @@ import sk_agent  # noqa: F401 — same import order as test_capacity_gate
 from sk_agent import SKAgentManager
 from sk_agent_capacity_gate import clear_capacity_gate_cache
 from sk_agent_config import AgentConfig, ModelConfig, SKAgentConfig, validate_config
+from sk_context_condensation import CondensationConfig
 from github_plugin import GitHubPlugin
 
 from semantic_kernel.functions.kernel_plugin import KernelPlugin
@@ -41,6 +42,9 @@ from semantic_kernel.functions.kernel_plugin import KernelPlugin
 
 EXAMPLE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "nb_coder_seat_entries.example.json"
+)
+TEMPLATE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "sk_agent_config.template.json"
 )
 
 VARIANTS = (
@@ -374,3 +378,38 @@ class TestNbAliasesCarryLaneHeaders:
         NOT PUBLISHED until that question is settled."""
         comment = _model_by_id(fragment, "nb-haiku")["_comment"]
         assert "NOT PUBLISHED" in comment
+
+
+class TestSwiftEntryDeclaresTheEngineWindow:
+    """#4816 volet 1: the mid-turn condenser triggers on a FRACTION of the
+    model's declared context window (BALANCED: 0.70). The nb-coder entry is
+    a new id, so nothing else carries its window; left undeclared, the
+    vision heuristic answers 128 000 on a 262 144-token engine and the
+    70-round criterion-3 witness condenses 5 times instead of once."""
+
+    def test_declares_the_engine_window(self, fragment):
+        model = ModelConfig.from_dict(_model_by_id(fragment, SWIFT_MODEL_ID))
+        assert model.context_window == 262_144
+
+    def test_window_matches_the_template_swift_entry(self, fragment):
+        """Derivation invariant (README step 1): same engine, same window —
+        pins the two declarations against drift."""
+        with open(TEMPLATE, encoding="utf-8") as f:
+            template = json.load(f)
+        auditor = next(m for m in template["models"] if m["id"] == "swift-1.5-27b")
+        assert (
+            _model_by_id(fragment, SWIFT_MODEL_ID)["context_window"]
+            == auditor["context_window"]
+        )
+
+    def test_undeclared_the_trigger_would_land_at_half_the_window(self, fragment):
+        """Positive control: the field is load-bearing. Without it the same
+        entry resolves to 128 000 and the BALANCED trigger fires at 89 600
+        estimated tokens instead of 183 500."""
+        entry = _model_by_id(fragment, SWIFT_MODEL_ID)
+        undeclared = {k: v for k, v in entry.items() if k != "context_window"}
+        fraction = CondensationConfig.from_dict(
+            {"enabled": True, "preset": "balanced"}
+        ).resolved().trigger_fraction
+        assert int(ModelConfig.from_dict(entry).context_window * fraction) == 183_500
+        assert int(ModelConfig.from_dict(undeclared).context_window * fraction) == 89_600

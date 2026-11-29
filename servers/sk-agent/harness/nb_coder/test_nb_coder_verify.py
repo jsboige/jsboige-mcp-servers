@@ -307,6 +307,138 @@ def test_image_swap_changes_the_digest(tmp_path):
     assert v.outputs_digest(c)[0]["sha"] == da["sha"]
 
 
+def test_the_verifier_reads_the_modules_the_builder_reads(tmp_path, monkeypatch):
+    """Fournée o18 (23/11 soir), CoursIA#27742: the revision prompt had just been given
+    the local modules, the builder produced a faithful reimplementation and argued it
+    — and the verifier rejected with « le degré du graphe des transitions observées ne
+    peut pas être vérifié, à partir de la SOURCE fournie ». Its own words named the
+    gap: it read less than the builder. `local_sensitivity` counts exactly those
+    neighbours. Material and rule must travel on BOTH sides of the parity."""
+    pkg = tmp_path / "Series" / "ict"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "sensitivity.py").write_text(
+        "def local_sensitivity(states, n, state_function):\n"
+        "    return [sum(1 for y in range(n) if y != x) for x in range(n)]\n"
+        "def sensitivity_distribution(states, n, f):\n"
+        "    return {'mean': 1.0}\n", encoding="utf-8")
+    nbdir = tmp_path / "Series" / "ICT-15l"
+    nbdir.mkdir()
+    src = nbdir / "T-Python.ipynb"
+    src.write_text(json.dumps({"cells": [{"cell_type": "code", "metadata": {},
+                                          "source": "from ict import sensitivity as SE\n"}],
+                               "metadata": {}, "nbformat": 4, "nbformat_minor": 5}),
+                  encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    mods = v.nbcd.local_modules(str(src))
+    assert mods, "the module must resolve before anything can reach the prompt"
+
+    issue = {"title": "t", "body": "b"}
+    bare = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    assert "def local_sensitivity" not in bare          # nothing is invented
+    with_mods = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [], modules=mods)
+    assert "def local_sensitivity" in with_mods, \
+        "the verifier must read the definition it is asked to compare against"
+    # the definitions stand with the SOURCE, ahead of the deliverable they frame
+    assert (with_mods.index("## SOURCE") < with_mods.index("def local_sensitivity")
+            < with_mods.index("## LIVRABLE"))
+    # the symmetric rule of the builder's « réimplémentation ≠ substitution »
+    for p in (bare, with_mods):
+        assert "RÉIMPLÉMENTATION fidèle d'un module local" in p
+        assert "Compare la définition et le port ligne à ligne AVANT de trancher" in p
+    assert "RÉIMPLÉMENTATION FIDÈLE" in with_mods
+    assert "ne peut pas être vérifié à partir de la SOURCE fournie" in with_mods
+    # a [SPEC] twin imports nothing local: the block never rides a spec verdict
+    spec = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [], mode="spec",
+                           modules=mods)
+    assert "def local_sensitivity" not in spec
+    # the builder's own block is unchanged by the shared renderer
+    assert "le port se fait À PARTIR" in v.nbcd.local_module_block(mods)
+    assert "le port se fait À PARTIR" not in with_mods
+
+
+def test_the_verifier_reads_the_reference_outputs_the_builder_reads(tmp_path):
+    """Fournée o7 (23/11), CoursIA#28206: the builder quoted the Python twin's stored
+    output verbatim (« mixture programmes L = [0. 0. 0. 0. 1.] », cellule 34) and the
+    verifier rejected three rounds running with « la SOURCE fournie ne contient pas
+    cette sortie ». Each was right about what it could see: the builder's prompt carries
+    the twin's code AND real outputs (22/11); the verifier's carried the code alone, plus
+    a 12 000-character diff annex that a port exhausts on its first cells. The reference
+    must travel on both sides of the parity."""
+    src = _nb(tmp_path, [_code([_stream("solution retenue : equilibre auxiliaire [12]\n"
+                                        "  mixture programmes L = [0. 0. 0. 0. 1.]\n")])],
+              "T-Python.ipynb")
+    issue = {"title": "t", "body": "b"}
+    bare = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    assert "mixture programmes L" not in bare                  # nothing is invented
+    assert "## SOURCE — sorties de RÉFÉRENCE" not in bare     # no reference, no section
+    view = v.nbcd.twin_reference_view(src)
+    assert "mixture programmes L" in view, "the builder's renderer must carry the output first"
+    with_ref = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [], twin_view=view)
+    # the reference stands with the SOURCE, ahead of the deliverable it frames
+    assert (with_ref.index("## SOURCE — carnet d'origine")
+            < with_ref.index("## SOURCE — sorties de RÉFÉRENCE")
+            < with_ref.index("mixture programmes L")
+            < with_ref.index("## LIVRABLE"))
+    # the symmetric rule of the builder's TWIN_VALUES_RULE, present with or without a twin
+    for p in (bare, with_ref):
+        assert "valeur CITÉE par le LIVRABLE comme une référence de la SOURCE" in p
+        assert "est VÉRIFIABLE" in p
+        assert "absente de la SOURCE » sans l'y avoir cherchée est un faux constat" in p
+    # a declared cut is never a licence: what is cut has been read by nobody
+    assert "ce qui est coupé n'a été vu par personne" in with_ref
+    # a [SPEC] twin displays nothing: the view never rides a spec verdict
+    spec = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [], mode="spec", twin_view=view)
+    assert "mixture programmes L" not in spec
+    assert "## SOURCE — sorties de RÉFÉRENCE" not in spec
+
+
+def test_stage4_hands_the_twin_reference_to_the_verifier(monkeypatch, tmp_path):
+    """The wire, not only the renderer: stage 4 builds the reference from the SOURCE file
+    it is given, and the call carries it. A rule without its material is a promise."""
+    ok = {"response": '```json\n{"verdict": "approve", "findings": []}\n```'}
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [ok])
+    assert rc == 0 and len(prompts) == 1
+    assert "## SOURCE — sorties de RÉFÉRENCE" in prompts[0]
+    assert "SORTIE RÉELLE du jumeau (référence)" in prompts[0]
+    assert t["twin_view_chars"] > 0
+
+
+def test_prompt_marks_the_issue_table_as_indicative():
+    """Fournée o15 (23/11), two reject classes on the same material:
+    - CoursIA#27741: 3 major findings demanding stubs for cells the SOURCE itself
+      executes (`centre_m`, `predire_recolle`, `session_bookmaker`) — stubbing them
+      destroys the numeric parity the acceptance also demands. The issue's own spec
+      says the archetype column is a « classification voltron heuristique ».
+    - CoursIA#27742: rejected for drawing SVG instead of ScottPlot — the .NET column
+      is « indicative, à affiner par le producteur », and the merged ICT-15f/15i
+      twins draw in SVG.
+    Neither indicative column may carry a rejection."""
+    issue = {"title": "t", "body": "b"}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    assert "INDICATIF" in p
+    assert "classification voltron heuristique" in p
+    assert "la stubber" in p and "parité numérique" in p
+    assert "ScottPlot" in p
+    assert "la colonne est indicative, la convention est binding" in p
+    # a stub WITHOUT the source executing it stays a firm major (the rule is scoped)
+    assert "quota d'exercices" in p
+
+
+def test_prompt_reads_the_inventory_count_as_a_count():
+    """Fournée o22 (23/11), CoursIA#27742: the acceptance line « Exercices répertoriés par
+    l'inventaire : 5 (>= 3, OK) » is the COUNT of a mechanical inventory that classes
+    `regime_r0` / `regime_r1` as exercises, while the issue's Objet asks for « au moins
+    trois ». The deliverable carried the three real exercises; the verifier rejected, then
+    MAINTAINED the rejection on the builder's correct contest (« le quota de cinq n'est
+    donc pas atteint ») and the invocation stopped there. A count is not a quota."""
+    p = v.verify_prompt({"title": "t", "body": "b"}, "SRC", "BUILT", {}, "", [], [], [])
+    assert "COMPTE de l'inventaire mécanique, pas un quota de N" in p
+    assert "ne l'écris jamais « quota non atteint »" in p
+    assert ("ne compte jamais comme exercices manquants les cellules que la source "
+            "exécute") in p
+
+
 def test_prompt_scopes_the_verdict_to_the_deliverable():
     """4/4 rejects measured on the pilot grains (16/11) were rejecting on facts the
     verifier cannot observe: chain procedure (claims, MCP, coordinator approval) and
@@ -318,6 +450,26 @@ def test_prompt_scopes_the_verdict_to_the_deliverable():
     assert "ne rejette jamais pour ce motif" in p
     assert "déjà présent à l'identique dans la SOURCE" in p
     assert "PAR LE LIVRABLE" in p
+
+
+def test_prompt_teaches_the_stochastic_parity_convention():
+    """Fournée o12 (23/11): the builder doctrine worked (cells computed for real) but
+    the critic rejected the Monte-Carlo divergence itself — partials flipping sign at
+    the same seed, simulation profits 1859 vs 1993 — demanding value parity that the
+    repo's own merged twins (ICT-15h, #27734) declare impossible. The verifier prompt
+    must judge PROTOCOL parity for drawn quantities, value parity only for
+    deterministic ones, and keep rejecting placeholders. Also: the coord-refs gate
+    strips Epic/see/part-of/lane from cells — that removal is harness-imposed, never
+    'lost content'."""
+    issue = {"title": "t", "body": "b"}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    assert "divergence de valeurs STOCHASTIQUES" in p
+    assert "parité du PROTOCOLE" in p
+    assert "xorshift64*" in p
+    assert "n'est PAS un motif de rejet" in p
+    assert "indisponible" in p                 # placeholder stays a firm reject
+    assert "références de coordination retirées" in p
+    assert "jamais comme contenu perdu" in p
 
 
 def test_prompt_fences_out_pr_stage_repo_artifacts():
@@ -529,3 +681,124 @@ def test_empty_model_response_twice_still_names_the_call_failure(monkeypatch, tm
     rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [empty, empty])
     assert rc == 2 and len(prompts) == 2
     assert t["verdict"].startswith("error:call-failed: empty model response")
+
+
+# ------------------------------------------- the verifier sees what it judges (ms#1974)
+
+
+def _old_build_view(nb_path: Path, max_chars: int = 120_000) -> str:
+    """build_view as it was before ms#1974, verbatim: the `cited`-less path must stay it."""
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cells = nb.get("cells", [])
+    parts, used, shown = [], 0, 0
+    for i, cell in enumerate(cells):
+        block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{v.nbcd._text(cell.get('source'))}"
+        if used + len(block) > max_chars and shown:
+            break
+        parts.append(block)
+        used += len(block)
+        shown += 1
+    head = f"[Vue : {len(cells)} cellules au total ; {shown} affichées en entier.]"
+    if shown < len(cells):
+        rest = [f"ATTENTION — vue TRONQUÉE : les cellules {shown}..{len(cells) - 1} ne sont pas "
+                "affichées ; le carnet CONTINUE après la dernière cellule montrée "
+                "(ce n'est pas le pied de carnet). Index du reste :"]
+        for j in range(shown, len(cells)):
+            first = next((ln.strip() for ln in v.nbcd._text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        parts.append("\n".join(rest))
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def _sized_nb(tmp_path, name, n, size):
+    """n code cells, cell i's source = `# cellule-i` + filler up to `size` characters."""
+    cells = [_code([], source=(f"# cellule-{i}\n" + "x" * size)[:size]) for i in range(n)]
+    return _nb(tmp_path, cells, name)
+
+
+@pytest.mark.parametrize("n,size,cap", [(10, 100, 350), (10, 100, 10**6), (3, 500, 100), (0, 1, 50)])
+def test_build_view_without_cited_is_the_old_view_byte_for_byte(tmp_path, n, size, cap):
+    p = _sized_nb(tmp_path, f"n{n}.ipynb", n, size)
+    assert v.nbcd.build_view(p, cap) == _old_build_view(p, cap)
+    for nothing in ((), [], None, [True], [-1], [n + 5], ["x"]):
+        assert v.nbcd.build_view(p, cap, cited=nothing) == _old_build_view(p, cap)
+
+
+def test_cited_cells_come_first_whole_and_the_hidden_ones_are_named(tmp_path):
+    """The #28944 shape: the cell the spec pins sits past the cut. Named, it is shown whole
+    and first; the rest fills the budget in notebook order; what is left is indexed."""
+    p = _sized_nb(tmp_path, "c.ipynb", 10, 100)
+    plain = v.nbcd.build_view(p, 400)     # a block = 25-char header + 100: three fit in 400
+    assert "# cellule-8" not in plain.split("Index du reste")[0]       # the old blind spot
+    view = v.nbcd.build_view(p, 400, cited=[8, 8, "8"])
+    head, body = view.split("\n\n", 1)
+    assert head.startswith("[Vue : 10 cellules au total ; 3 affichées en entier.]")
+    assert "(8) sont affichées EN TÊTE et EN ENTIER" in head
+    order = [body.index(f"=== cellule {i} |") for i in (8, 0, 1)]
+    assert order == sorted(order), "the cited cell leads, then notebook order"
+    assert ("x" * 80) in body.split("=== cellule 0 |")[0], "the cited cell is whole"
+    assert "=== cellule 2 |" not in body
+    assert "2 cellule(s)" not in body and "7 cellule(s) non affichée(s) (2, 3, 4, 5, 6, 7, 9)" in body
+    assert "- 9 | code | # cellule-9" in body
+
+
+def test_a_cited_cell_larger_than_the_budget_is_still_whole(tmp_path):
+    p = _sized_nb(tmp_path, "big.ipynb", 3, 500)
+    view = v.nbcd.build_view(p, 100, cited=[2])
+    assert ("x" * 450) in view and "; 1 affichées en entier.]" in view
+    assert "2 cellule(s) non affichée(s) (0, 1)" in view
+
+
+def test_prior_cited_cells_reads_findings_and_the_builders_answers():
+    prior = {"findings": [{"cell": 62}], "addressed": [{"cell": 64}, {"cell": 62}],
+             "contested": [{"cell": "69"}, {"cell": None}, "junk"]}
+    assert v.prior_cited_cells(prior) == [62, 64, 69]
+    assert v.prior_cited_cells(None) == [] and v.prior_cited_cells({"findings": "x"}) == []
+
+
+def test_the_deliverable_gets_its_own_budget_and_the_source_keeps_120k(tmp_path):
+    """CoursIA#29181 (29/11): 73 cells, 144 825 characters whole, cut at 55 by the shared
+    120 000 cap — the verifier wrote « Le contenu de la cellule 69 n'est pas affiché ».
+    The judged side is now whole up to VERIFY_BUILT_VIEW_CAP; the source view is unchanged."""
+    src = _sized_nb(tmp_path, "src.ipynb", 73, 2_000)
+    built = _sized_nb(tmp_path, "built.ipynb", 73, 2_000)
+    assert "; 73 affichées en entier.]" not in v.nbcd.build_view(built)
+    sv, bv = v.verifier_views(src, built, None)
+    assert sv == _old_build_view(src)
+    assert bv.startswith("[Vue : 73 cellules au total ; 73 affichées en entier.]")
+    assert v.VERIFY_BUILT_VIEW_CAP > 150_000
+    # under 120 000 characters and no prior round: exactly the old views on both sides
+    s2, b2 = _sized_nb(tmp_path, "s2.ipynb", 5, 100), _sized_nb(tmp_path, "b2.ipynb", 5, 100)
+    assert v.verifier_views(s2, b2, None) == (_old_build_view(s2), _old_build_view(b2))
+
+
+def test_main_hands_the_prior_rounds_cells_first_and_records_the_views(monkeypatch, tmp_path):
+    prompts = []
+
+    async def fake_call(args, prompt):
+        prompts.append(prompt)
+        return {"response": '```json\n{"verdict": "approve", "findings": []}\n```'}, 1.0
+
+    src = _sized_nb(tmp_path, "src.ipynb", 4, 50)
+    built = _sized_nb(tmp_path, "built.ipynb", 4, 50)
+    prior = tmp_path / "prior-7.json"
+    prior.write_text(json.dumps({"round": 1, "findings": [{"cell": 3, "detail": "d"}],
+                                 "addressed": [], "contested": []}), encoding="utf-8")
+    monkeypatch.setattr(v.nbcd, "app_token", lambda _p: None)
+    monkeypatch.setattr(v.nbcd, "fetch_issue",
+                        lambda *a, **k: {"title": "t", "body": "b", "comments": ""})
+    monkeypatch.setattr(v, "call_verifier", fake_call)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["nb_coder_verify.py", "--issue", "7", "--source-nb",
+                                      str(src), "--built-nb", str(built), "--out-dir",
+                                      str(out), "--prior", str(prior)])
+    assert v.main() == 0
+    t = json.loads((out / "verify-7.json").read_text(encoding="utf-8"))
+    assert t["views"]["cited"] == [3]
+    assert t["views"]["built"] == "[Vue : 4 cellules au total ; 4 affichées en entier.]"
+    p = prompts[0]
+    livrable = p[p.index("## LIVRABLE"):]
+    assert livrable.index("=== cellule 3 |") < livrable.index("=== cellule 0 |")

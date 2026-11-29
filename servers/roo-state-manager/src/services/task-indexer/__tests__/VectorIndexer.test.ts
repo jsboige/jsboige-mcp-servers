@@ -531,10 +531,15 @@ describe('VectorIndexer', () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
-			mockCount.mockResolvedValue({ count: 42 });
+		// #4928: the function asks the probe values first. One call in, the probe
+		// answered 0 -- so `host_os` is indexed, the second probe is not asked and
+		// the second call is the host's.
+			mockCount.mockResolvedValueOnce({ count: 0 });
+			mockCount.mockResolvedValueOnce({ count: 42 });
 
 			const result = await countPointsByHostOs('win32-x64-MYHOST');
 			expect(result).toBe(42);
+			expect(mockCount).toHaveBeenCalledTimes(2);
 			const expectedCollection = process.env.QDRANT_COLLECTION_NAME || 'roo_tasks_semantic_index';
 			expect(mockCount).toHaveBeenCalledWith(
 				expectedCollection,
@@ -551,14 +556,96 @@ describe('VectorIndexer', () => {
 			);
 		});
 
-		test('returns 0 on error', async () => {
+		// #4928: the per-host count is a cardinality ESTIMATE on purpose. An exact
+		// filtered scan over the served collection (16.3M points measured on ai-01)
+		// is what its caller abandons at 10s (#1199) while the engine keeps scanning
+		// to its own timer -- and the abandoned count opens a 12-15 min read-path
+		// block. The number only feeds verifyQdrantConsistency, compared against a
+		// 25% tolerance, so precision is not needed. Contract: flipping this to
+		// `exact: true` must fail here, not silently restore the block.
+		test('pins the cardinality estimate: exact stays false (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 0 });
+			mockCount.mockResolvedValueOnce({ count: 12_345 });
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBe(12_345);
+			const expectedCollection = process.env.QDRANT_COLLECTION_NAME || 'roo_tasks_semantic_index';
+			expect(mockCount).toHaveBeenCalledWith(
+				expectedCollection,
+				expect.objectContaining({ exact: false })
+			);
+			// Both calls: `exact: true` on the probe would be the full filtered scan
+			// that ms#1933 removed, only worse (no matching value to stop on).
+			expect(mockCount.mock.calls.every((call: any[]) => call[1]?.exact === false)).toBe(true);
+		});
+
+		// #4928: measured on roo_tasks_semantic_index, 29/11 -- with `host_os` unindexed
+		// the engine answered the same 9,322,530 for the probe value and for the seat's
+		// real host (of 18,645,247 points); on the indexed `workspace_name` the probe
+		// answered 0. Two absent values are asked, so a point that happens to carry the
+		// first one cannot hide the host (review Hermes): non-zero twice = no per-host
+		// number, null, and the host is not asked at all.
+		test('answers null without asking for the host when both absent probes are non-zero (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
+			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBeNull();
+			expect(mockCount).toHaveBeenCalledTimes(2);
+			const probed = mockCount.mock.calls.map((call: any[]) => call[1].filter.must[0].match.value);
+			expect(probed).not.toContain('win32-x64-MYHOST');
+			expect(new Set(probed).size).toBe(2);
+		});
+
+		// review Hermes, reserve 1: one non-zero answer does not make the field unindexed
+		// -- it is also what a single point carrying that probe value answers on an
+		// indexed field. The second absent value answers 0 there, and only then is the
+		// host asked for and its number returned.
+		test('one carried probe value does not hide the host: the second absent value answers 0 (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 1 });
+			mockCount.mockResolvedValueOnce({ count: 0 });
+			mockCount.mockResolvedValueOnce({ count: 42 });
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBe(42);
+			expect(mockCount).toHaveBeenCalledTimes(3);
+			const asked = mockCount.mock.calls.map((call: any[]) => call[1].filter.must[0].match.value);
+			expect(asked[0]).not.toBe('win32-x64-MYHOST');
+			expect(asked[1]).not.toBe('win32-x64-MYHOST');
+			expect(asked[0]).not.toBe(asked[1]);
+			expect(asked[2]).toBe('win32-x64-MYHOST');
+			expect(mockCount.mock.calls.every((call: any[]) => call[1]?.exact === false)).toBe(true);
+		});
+
+		test('a failed second probe is null too: the host is not asked after a failed read (#4928)', async () => {
+			vi.useRealTimers();
+			const { countPointsByHostOs } = await import('../VectorIndexer.js');
+
+			mockCount.mockResolvedValueOnce({ count: 9_322_530 });
+			mockCount.mockRejectedValueOnce(new Error('Qdrant down'));
+
+			const result = await countPointsByHostOs('win32-x64-MYHOST');
+			expect(result).toBeNull();
+			expect(mockCount).toHaveBeenCalledTimes(2);
+		});
+
+		test('answers null on error: a failed read is not a count of zero (#4928)', async () => {
 			vi.useRealTimers();
 			const { countPointsByHostOs } = await import('../VectorIndexer.js');
 
 			mockCount.mockRejectedValue(new Error('Qdrant down'));
 
 			const result = await countPointsByHostOs('test-os');
-			expect(result).toBe(0);
+			expect(result).toBeNull();
 		});
 	});
 
@@ -994,7 +1081,24 @@ describe('VectorIndexer', () => {
 
 		// ─── cleanupOldVectors (L1355-1450) — age-based vector cleanup ───
 		describe('cleanupOldVectors', () => {
-			test('returns deletedCount:0 and skips scroll/delete when count is 0 (L1392-1394)', async () => {
+			// #4928: the live count is a cardinality estimate, so it can read 0 or
+			// low while candidates exist — only the scroll loop decides.
+			test('live: an estimated count of 0 does not gate the deletion — scroll decides', async () => {
+				vi.useRealTimers();
+				vi.resetModules();
+				const { cleanupOldVectors } = await import('../VectorIndexer.js');
+				mockCount.mockResolvedValue({ count: 0 });
+				mockScroll.mockResolvedValue({ points: [{ id: 'p1' }], next_page_offset: null });
+				mockDelete.mockResolvedValue(undefined);
+				const result = await cleanupOldVectors(90);
+				expect(result.deletedCount).toBe(1);
+				expect(mockDelete).toHaveBeenCalledWith(
+					expect.any(String),
+					expect.objectContaining({ points: ['p1'], wait: true }),
+				);
+			});
+
+			test('live: an empty scroll deletes nothing and skips the delete call', async () => {
 				vi.useRealTimers();
 				vi.resetModules();
 				const { cleanupOldVectors } = await import('../VectorIndexer.js');
@@ -1003,8 +1107,26 @@ describe('VectorIndexer', () => {
 				expect(result.deletedCount).toBe(0);
 				expect(result.cutoffDate).toMatch(/^\d{4}-/); // ISO
 				expect(result.workspaceFilter).toBeUndefined();
-				expect(mockScroll).not.toHaveBeenCalled();
+				expect(mockScroll).toHaveBeenCalledTimes(1);
 				expect(mockDelete).not.toHaveBeenCalled();
+			});
+
+			test('live path asks for an estimate, dry run keeps the exact count (#4928)', async () => {
+				vi.useRealTimers();
+				vi.resetModules();
+				const { cleanupOldVectors } = await import('../VectorIndexer.js');
+				mockCount.mockResolvedValue({ count: 3 });
+				await cleanupOldVectors(90, false);
+				expect(mockCount).toHaveBeenLastCalledWith(
+					expect.any(String),
+					expect.objectContaining({ exact: false }),
+				);
+				mockScroll.mockResolvedValue({ points: [], next_page_offset: null });
+				await cleanupOldVectors(90, true);
+				expect(mockCount).toHaveBeenLastCalledWith(
+					expect.any(String),
+					expect.objectContaining({ exact: true }),
+				);
 			});
 
 			test('dryRun counts candidates without deleting (L1396-1399)', async () => {

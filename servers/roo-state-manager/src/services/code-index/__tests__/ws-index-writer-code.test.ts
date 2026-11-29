@@ -47,17 +47,26 @@ const MODEL = 'test-embedding-model';
 // ── Minimal in-memory Qdrant (same SDK-shaped contract as ws-index-writer.test.ts) ──
 
 class FakeWsQdrant implements QdrantLike {
-	collections = new Map<string, { size: number; distance: string; points: Map<string, { vector: number[]; payload: any }> }>();
+	collections = new Map<string, {
+		size: number;
+		distance: string;
+		points: Map<string, { vector: number[]; payload: any }>;
+		/** #4938 — field → index data_type; empty like a collection that never had one. */
+		payloadSchema: Record<string, string>;
+	}>();
 	upsertCalls: Array<{ collection: string; points: any[] }> = [];
 	deleteCalls: Array<{ collection: string; ids: string[] }> = [];
 	createCalls: Array<{ collection: string; body: any }> = [];
+	/** #4938 — every createPayloadIndex request as received. */
+	createPayloadIndexCalls: Array<{ collection: string; body: any }> = [];
 
-	constructor(seed: Record<string, { size?: number; distance?: string }> = {}) {
+	constructor(seed: Record<string, { size?: number; distance?: string; payloadSchema?: Record<string, string> }> = {}) {
 		for (const [name, cfg] of Object.entries(seed)) {
 			this.collections.set(name, {
 				size: cfg.size ?? 4,
 				distance: cfg.distance ?? 'Cosine',
 				points: new Map(),
+				payloadSchema: { ...(cfg.payloadSchema ?? {}) },
 			});
 		}
 	}
@@ -73,6 +82,9 @@ class FakeWsQdrant implements QdrantLike {
 		return {
 			points_count: c.points.size,
 			config: { params: { vectors: { size: c.size, distance: c.distance } } },
+			payload_schema: Object.fromEntries(
+				Object.entries(c.payloadSchema).map(([field, dataType]) => [field, { data_type: dataType, points: 0 }]),
+			),
 		};
 	}
 
@@ -82,7 +94,15 @@ class FakeWsQdrant implements QdrantLike {
 
 	async createCollection(name: string, body: any) {
 		this.createCalls.push({ collection: name, body });
-		this.collections.set(name, { size: body?.vectors?.size ?? 0, distance: body?.vectors?.distance ?? 'Cosine', points: new Map() });
+		this.collections.set(name, { size: body?.vectors?.size ?? 0, distance: body?.vectors?.distance ?? 'Cosine', points: new Map(), payloadSchema: {} });
+	}
+
+	/** #4938 — the index is BUILT when a `wait: true` call answers (no update queue here). */
+	async createPayloadIndex(name: string, body: any) {
+		const c = this.col(name);
+		this.createPayloadIndexCalls.push({ collection: name, body });
+		c.payloadSchema[String(body?.field_name)] = String(body?.field_schema);
+		return { operation_id: this.createPayloadIndexCalls.length, status: 'completed' };
 	}
 
 	async retrieve(name: string, body: any) {
@@ -107,6 +127,17 @@ class FakeWsQdrant implements QdrantLike {
 		const points: any[] = body?.points ?? [];
 		this.upsertCalls.push({ collection: name, points });
 		for (const p of points) c.points.set(String(p.id), { vector: p.vector, payload: p.payload });
+	}
+
+	/** #4938 — the cache hit is verified against real content; SDK-shaped `{ count }`. */
+	async count(name: string, body: any) {
+		const c = this.col(name);
+		const must: any[] = body?.filter?.must ?? [];
+		const mustNot: any[] = body?.filter?.must_not ?? [];
+		const matches = (payload: any) =>
+			must.every((m: any) => String(payload?.[m.key]) === String(m.match?.value))
+			&& mustNot.every((m: any) => String(payload?.[m.key]) !== String(m.match?.value));
+		return { count: [...c.points.values()].filter((p) => matches(p.payload)).length };
 	}
 
 	async delete(name: string, body: any) {
