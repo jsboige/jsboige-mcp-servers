@@ -149,7 +149,7 @@ const READ_ONLY_ACTIONS: Record<string, ReadonlySet<string>> = {
     // `refresh` n'est PLUS une lecture : `roosync_dashboard(action="refresh")`
     // Delegates à `roosyncRefreshDashboard`, qui écrit dans le store partagé
     // (revue ms#1578, bloquant 2).
-    roosync_dashboard: new Set(['read', 'read_overview', 'list', 'read_archive']),
+    roosync_dashboard: new Set(['read', 'read_overview', 'list', 'read_archive', 'census']),
     roosync_messages: new Set(['inbox', 'message', 'stats', 'attachments_list', 'attachments_get']),
     roosync_manage: new Set(['stats']),
     // `get` n'est PLUS une lecture : `roosync_attachments(action="get")` copie
