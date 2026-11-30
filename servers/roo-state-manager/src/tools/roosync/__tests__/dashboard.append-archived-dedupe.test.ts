@@ -76,6 +76,33 @@ describe('append dedupe on an archived explicit messageId (#3276/#3782)', () => 
     expect(await intercomIds()).toEqual(before);
   });
 
+  it('dedup ack carries authorResolution — ms#1339 résidu 1 (the short-circuit is not a blind spot)', async () => {
+    fetchArchived.mockResolvedValue(new Set([ARCHIVED_ID]));
+
+    const r = await roosyncDashboard({ action: 'append', type: 'global', content: 'daily note', messageId: ARCHIVED_ID });
+
+    expect(r.deduplicated).toBe(true);
+    // Bite-test : retirer le champ du `dedupedResult` fait échouer cette ligne —
+    // un append dédupliqué n'a pas écrit, mais il a quand même décidé AU NOM
+    // d'une identité : la dérivation doit être lue dans les deux chemins.
+    expect(r.authorResolution).toBe('process-default: test-machine|test-workspace');
+  });
+
+  it('dedup ack stays silent when the caller asserts its author (ms#1339 résidu 1)', async () => {
+    fetchArchived.mockResolvedValue(new Set([ARCHIVED_ID]));
+
+    const r = await roosyncDashboard({
+      action: 'append',
+      type: 'global',
+      content: 'daily note',
+      messageId: ARCHIVED_ID,
+      author: { machineId: 'test-machine', workspace: 'test-workspace' },
+    });
+
+    expect(r.deduplicated).toBe(true);
+    expect(r.authorResolution).toBeUndefined();
+  });
+
   it('appends an explicit id that is neither live nor archived', async () => {
     fetchArchived.mockResolvedValue(new Set(['other-archived']));
 
