@@ -179,6 +179,50 @@ describe('#4939 q4 rubric (a): a harness-injected turn is not a human decision p
   });
 });
 
+describe('ms#1957 point 1 — the passage floor proves a FORM, never the author', () => {
+  // The false positive named in the issue: the resume instruction Claude Code
+  // pastes after a summary. It is written into the `user` role, so `role` says
+  // "user" and means nothing about who wrote it. Only the opening can exclude it.
+  const RESUME_INSTRUCTION =
+    'Continue the conversation from where it left off without asking the user any further questions. '
+    + 'Resume directly — do not acknowledge the summary, do not recap what was happening, and pick up '
+    + 'the last task. The arbitrations listed below are still pending, one decision remains ouverte.';
+  // The prompt scripts/dashboard-scheduler/spawn-claude.ps1 pipes to `claude -p`
+  // on a [WAKE-CLAUDE] (read at the writer, first line of the here-string). It
+  // embeds the triggering message, hence the decision vocabulary.
+  const WAKE_SPAWN_PROMPT =
+    'Tu es invoqué par le dashboard-listener car un message [WAKE-CLAUDE] a été posté sur workspace ``roo-extensions``.\n\n'
+    + 'MESSAGE DÉCLENCHEUR:\n- Contenu:\n---\n[WAKE-CLAUDE] myia-po-2024 — la décision sur le registre est en attente.\n---';
+  // A human line that QUOTES the wake tag without opening with the envelope.
+  const PROSE_NAMING_WAKE =
+    'Le [WAKE-CLAUDE] de cette nuit a été traité : larbitrage du registre est close, la décision du 30/11 '
+    + 'reste en vigueur et plus rien nest en attente côté po-2024.';
+
+  test('the witnesses are shaped so only the harness rule can exclude them', () => {
+    expect(RESUME_INSTRUCTION.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
+    expect(WAKE_SPAWN_PROMPT.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
+    expect(RESUME_INSTRUCTION).toMatch(/arbitration|arbitrage|décision|decision/i);
+    expect(WAKE_SPAWN_PROMPT).toMatch(/arbitration|arbitrage|décision|decision|en attente/i);
+  });
+
+  test('a resume instruction injected in the user role never counts (the false positive of the issue)', () => {
+    expect(isHumanDecisionPassage({ snippet: RESUME_INSTRUCTION, chunk_type: 'message_exchange', role: 'user' })).toBe(false);
+  });
+
+  test('the wake spawn prompt the listener pipes never counts', () => {
+    expect(isHumanDecisionPassage({ snippet: WAKE_SPAWN_PROMPT, chunk_type: 'message_exchange', role: 'user' })).toBe(false);
+  });
+
+  test('a human line naming the wake tag still counts (the negative witness)', () => {
+    expect(isHumanDecisionPassage({ snippet: PROSE_NAMING_WAKE, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+  });
+
+  test('`role: "user"` alone proves nothing: the rubric counts a user-role passage and keeps its word', () => {
+    // What the rubric CLAIMS is stated in its docstring: a form, not an author.
+    expect(isHumanDecisionPassage({ snippet: DECISION_PASSAGE, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+  });
+});
+
 describe('#2609 scenario 4 is a set of wordings (RX133)', () => {
   test('holds 3 or 4 wordings with distinct scenario ids and distinct queries', () => {
     expect(CROSS_CONVERSATION_QUERIES.length).toBeGreaterThanOrEqual(3);

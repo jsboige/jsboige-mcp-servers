@@ -537,6 +537,14 @@ const HARNESS_TURN_OPENINGS: ReadonlyArray<{ kind: HarnessTurnKind; pattern: Reg
     // demande user 03/10)". An anchor copied from the live opening alone would
     // therefore miss the indexed turns, so the anchor is the shared prefix.
     { kind: 'scheduled_prompt', pattern: /^Tournee lane trading CoursIA-3 \(/ },
+    // ms#1957 point 1: the prompt `scripts/dashboard-scheduler/spawn-claude.ps1`
+    // pipes to `claude -p` on a [WAKE-CLAUDE] (first line of its here-string,
+    // read at the writer on 2026-11-30). It embeds the triggering message, so a
+    // wake about an arbitration carries the decision vocabulary, is written into
+    // the `user` role and cleared the passage floor (measured: 136 chars counted
+    // as a decision passage). A line that only NAMES the tag does not open with
+    // the envelope and stays prose.
+    { kind: 'scheduled_prompt', pattern: /^Tu es invoqué par le dashboard-listener car un message \[WAKE-CLAUDE\] a été posté sur workspace / },
 ];
 
 export function isHarnessTurnMalusEnabled(): boolean {
