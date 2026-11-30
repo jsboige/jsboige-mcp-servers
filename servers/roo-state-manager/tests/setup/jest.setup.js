@@ -28,6 +28,12 @@ if (!process.env.QDRANT_COLLECTION_NAME) process.env.QDRANT_COLLECTION_NAME = 'r
 // already set the live path, causing integration tests to leak msg-*.json into production inbox.
 process.env.ROOSYNC_SHARED_PATH = process.env.TMPDIR || process.env.TMP || '/tmp';
 process.env.ROOSYNC_MACHINE_ID = 'ci-test-machine';
+// The isolation above does not survive a test's `delete process.env.ROOSYNC_SHARED_PATH`:
+// the next getSharedStatePath() fell back to the seat's .env (#1628), i.e. the live store,
+// and cached it into process.env for the rest of the worker. Measured 30/11 on ai-01:
+// global.md on G: replaced by a dashboard.test.ts fixture (status "# Seed persist").
+// The suites that test the #1628 fallback itself stub this flag to 1 for their own run (vi.stubEnv).
+process.env.ROOSYNC_DOTENV_FALLBACK = '0';
 
 // #2957 défaut 3: isolate the unified-store DB connection in test mode (symmetric to the
 // #2592 GDrive isolation above). On machines where .env sets UNIFIED_STORE_DUAL_WRITE=1 +

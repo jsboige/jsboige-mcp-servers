@@ -20,6 +20,12 @@ const __dirname = dirname(__filename);
 
 /** Try to read ROOSYNC_SHARED_PATH from .env file as fallback (#1628) */
 function readFromDotenv(): string | null {
+    // The test setup sets ROOSYNC_DOTENV_FALLBACK=0 (tests/setup/jest.setup.js). On a seat,
+    // this .env names the LIVE shared store, and the trunk caches what we return into
+    // process.env: a test that deleted ROOSYNC_SHARED_PATH would write into G: from then on.
+    // Measured 30/11 on ai-01: global.md on G: replaced by a dashboard.test.ts fixture.
+    // Read at call time, so a vi.resetModules() re-import cannot reopen it.
+    if (process.env.ROOSYNC_DOTENV_FALLBACK === '0') return null;
     const envPath = join(__dirname, '..', '..', '.env');
     try {
         if (!existsSync(envPath)) return null;
