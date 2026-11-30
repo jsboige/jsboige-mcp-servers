@@ -7448,23 +7448,43 @@ def _extraheader_entries(out: str) -> list[tuple[str, str, str]]:
     return entries
 
 
-def _extraheader_applies(key: str, origin_url: str) -> bool:
-    """Does this extraheader reach origin's URL?
+def _extraheader_base(key: str) -> str | None:
+    """The base URL of a scoped `http.<base>.extraheader` key.
 
-    `http.extraheader` reaches every URL. `http.<url>.extraheader` reaches origin's
-    when its section URL is a path-prefix of origin's -- git's own rule for a
-    URL-specific section. A section URL with a wildcard is held to reach it: the
-    conservative side is a refusal that NAMES itself, never a dead token on the wire."""
+    "" for the root key `http.extraheader` -- it reaches every URL. None for a key
+    that is not an extraheader of the http family at all."""
     if key == "http.extraheader":
-        return True
-    if not (key.startswith("http.") and key.endswith(".extraheader")):
+        return ""
+    if key.startswith("http.") and key.endswith(".extraheader"):
+        return key[len("http."):-len(".extraheader")]
+    return None
+
+
+def _base_reaches(base: str, url: str) -> bool:
+    """git's own rule for a URL-specific section (measured 30/11, vllm lane): the
+    base reaches the URL when the URL starts with it and the remainder is empty or
+    begins with `/`."""
+    b = (base or "").strip().lower()
+    u = (url or "").strip().lower()
+    if not b or not u or not u.startswith(b):
         return False
-    section = key[len("http."):-len(".extraheader")]
-    if "*" in section:
-        return True
-    section = section.rstrip("/").lower()
-    o = (origin_url or "").strip().lower()
-    return bool(o) and (o == section or o.startswith(section + "/"))
+    rest = u[len(b):]
+    return rest == "" or b.endswith("/") or rest.startswith("/")
+
+
+def _winning_base(bases: list[str], url: str) -> str | None:
+    """Among the scoped bases that reach origin, git keeps ONE -- the most specific
+    (the longest that matches) -- and ignores the others: they never reach the URL.
+
+    Measured 30/11 (vllm lane, on git 2.56.0.windows.2): for `.../base/x.git` the
+    base `http.https://example.com/base.extraheader` wins over the shorter
+    `http.https://example.com.extraheader`, which is ignored; for another host no
+    base applies at all. A base holding a wildcard is not eligible: git matches
+    literally, and such a base cannot be shown to reach origin."""
+    matching = [b for b in bases if "*" not in b and _base_reaches(b, url)]
+    if not matching:
+        return None
+    return max(matching, key=lambda b: (len(b.rstrip("/")), len(b)))
 
 
 def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[str, list[str]]:
@@ -7481,7 +7501,13 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
       so it is not the wire set either;
     - a `[http "<url>"] extraheader` section in a config FILE wins over the environment
       when its URL is the more specific one: the launch's fresh header is DROPPED and
-      the file's stale one is sent.
+      the file's stale one is sent;
+    - for one URL, git keeps ONE scoped base -- the longest that matches -- and ignores
+      the others (measured 30/11, vllm lane): with both
+      `http.https://example.com.extraheader` and `http.https://example.com/base.extraheader`
+      present, the second wins for `https://example.com/base/x.git` and the first never
+      reaches it. The root key `http.extraheader` always applies, so a stale one at the
+      root shadows the fresh token even when the scoped base is correct.
 
     A rewrite could therefore be recorded as effective while a dead token still went
     out. So the truth is asked of git: every extraheader it can see is read, and every
@@ -7508,13 +7534,31 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
                    r"(^|\.)extraheader$", timeout=60, env=git_env)
     if rc not in (0, 1):
         return "shadowed", [f"git config unreadable (rc {rc})"]
+    entries = _extraheader_entries(out)
+    bases = []
+    for _origin, key, _value in entries:
+        base = _extraheader_base(key)
+        if base and base not in bases:
+            bases.append(base)
+    winner = _winning_base(bases, url)
     stale, fresh = [], False
-    for origin, key, value in _extraheader_entries(out):
+    for origin, key, value in entries:
         carried = _auth_header_token(value)
         if carried is None:
             continue                      # not an Authorization header: not ours to judge
-        if not _extraheader_applies(key, url):
-            continue                      # another host: git never sends it for origin
+        base = _extraheader_base(key)
+        if base is None:
+            continue                      # not an extraheader of the http family
+        if base == "":
+            passes = True                # the root key reaches every URL
+        elif base == winner:
+            passes = True                # the most specific base wins; the others are ignored
+        elif "*" in base:
+            passes = True                # git matches literally; a wildcard base is held
+        else:
+            passes = False               # another host, or a base git ignores
+        if not passes:
+            continue
         if carried == token:
             fresh = True
         else:

@@ -1086,14 +1086,19 @@ def _gh_origin(wt, url=_GH_ORIGIN):
     ("other-host", "launch-header-refreshed"),
     ("same-token-other-case", "launch-header-refreshed"),
     ("non-auth-header", "launch-header-refreshed"),
+    ("scoped-winner-stale", "shadowed"),
+    ("scoped-loser-stale", "launch-header-refreshed"),
+    ("wildcard-base", "shadowed"),
 ])
 def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
     """The rewrite is only a claim about ONE channel. Measured 30/11: git sends every
     http.extraheader it collects, and a config FILE's URL-specific section wins over the
     environment -- so the truth is asked of git, not of the environment we built."""
     wt, sh = _push_repo(tmp_path)
+    origin = ("https://example.com/base/x.git"
+              if case.startswith("scoped-") or case == "wildcard-base" else _GH_ORIGIN)
     if case != "local-origin":
-        _gh_origin(wt)
+        _gh_origin(wt, origin)
     pairs, token = [("http.extraheader", _STALE)], "ghs_fresh"
     if case == "no-header":
         pairs = [("http.extraheader", "X-Trace: 1")]
@@ -1113,6 +1118,15 @@ def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
            "authorization: basic " + _b64_header("ghs_fresh").split("basic ")[1])
     elif case == "non-auth-header":
         pairs = [("http.extraheader", _STALE), ("http.extraheader", "X-Trace: 1")]
+    elif case == "wildcard-base":
+        # git matches a base literally, so a wildcard base cannot be shown to reach
+        # origin -- it is held to reach it, and it is never the winner
+        sh("git", "-C", str(wt), "config", "http.https://*.example.com/.extraheader", _STALE)
+    elif case.startswith("scoped-"):
+        # two scoped bases reach the origin: the longest one wins, the shorter is ignored
+        sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
+        sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader",
+           _STALE if case == "scoped-winner-stale" else _b64_header("ghs_fresh"))
     _app_env(monkeypatch, pairs)
     if case == "no-app":
         monkeypatch.delenv("NBCODER_GH_APP_ID")
@@ -1120,6 +1134,11 @@ def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
     assert state == expected, (case, state, sources)
     if expected == "shadowed":
         assert sources and all("ghs_" not in s for s in sources)
+    if case == "scoped-winner-stale":
+        assert any("example.com/base.extraheader" in s for s in sources), sources
+        assert not any("example.com/.extraheader" in s for s in sources), sources
+    if case == "scoped-loser-stale":
+        assert not sources, sources
 
 
 def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monkeypatch):
@@ -1138,3 +1157,24 @@ def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monke
     assert rec["pr"]["git_auth_sources"], "the record says where the other header lives"
     assert "ghs_stale" not in json.dumps(rec) and "ghs_fresh" not in json.dumps(rec)
     assert "not the fresh token" in rec["pr"]["error"]
+
+
+def test_the_winning_base_is_gits_own_choice(tmp_path, monkeypatch):
+    """30/11 (vllm lane, measured): for a URL git keeps ONE scoped base -- the
+    longest that matches -- and ignores the others. The oracle asks git which one
+    wins, and a refusal names only that one: a base git never sends cannot shadow
+    the fresh token."""
+    wt, sh = _push_repo(tmp_path)
+    _gh_origin(wt, "https://example.com/base/x.git")
+    sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
+    sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader", _STALE)
+    _app_env(monkeypatch, [("http.extraheader", _b64_header("ghs_fresh"))])
+    token = "ghs_fresh"
+    # git itself says which base wins: the most specific one, not the root's value
+    winner = sh("git", "-C", str(wt), "config", "--get-urlmatch", "http.extraheader",
+                "https://example.com/base/x.git").strip()
+    assert winner == _STALE, winner
+    state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
+    assert state == "shadowed", (state, sources)
+    assert any("example.com/base.extraheader" in s for s in sources), sources
+    assert not any("example.com/.extraheader" in s for s in sources), sources
