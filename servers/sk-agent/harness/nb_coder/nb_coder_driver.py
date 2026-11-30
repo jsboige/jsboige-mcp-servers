@@ -7529,26 +7529,70 @@ def _path_reaches(base_path: str, url_path: str) -> bool:
     return u == p or u.startswith(p + "/")
 
 
-def _base_reaches(base: str, url: str) -> bool:
-    """git's own rule for a URL-specific section (measured 30/11 on git 2.56.0, base by
-    base against `git config --get-urlmatch`, and read on the wire).
+def _urlmatch_score(base: str, url: str) -> tuple[int, int, int] | None:
+    """git's own rule for a URL-specific section, AS A SCORE — None when it does not
+    match at all (measured 30/11 on git 2.56.0, base by base against
+    `git config --get-urlmatch`, and read on the wire).
 
     The scheme is equal, the port is equal once the scheme's default is dropped, the
     host is equal without case (a label that is exactly `*` stands for one label),
     the user info -- when the base carries one -- is equal, and the base's path is a
-    prefix of the URL's path on a `/` boundary."""
+    prefix of the URL's path on a `/` boundary.
+
+    The score is `urlmatch`'s comparison key -- `(hostmatch_len, pathmatch_len,
+    user_matched)` -- where the host length is the length of the BASE's host TEXT, not
+    a measure of specificity: `127.0.0.*` (9 characters) ties with `127.0.0.1` (9),
+    while `*.0.0.1` (7) loses to it. The root key is a candidate like any other and
+    scores `(0, 0, 0)`."""
+    if base == "":
+        return (0, 0, 0)                  # the root key reaches every URL, and scores nothing
     b, u = _url_parts(base), _url_parts(url)
     if not b or not u:
-        return False
+        return None
     b_scheme, b_user, b_host, b_port, b_path = b
     u_scheme, u_user, u_host, u_port, u_path = u
     if b_scheme != u_scheme or b_port != u_port:
-        return False
+        return None
     if b_user and b_user != u_user:
-        return False
+        return None
     if not _host_matches(b_host, u_host):
-        return False
-    return _path_reaches(b_path, u_path)
+        return None
+    if not _path_reaches(b_path, u_path):
+        return None
+    return (len(b_host), len(b_path or ""), 1 if b_user else 0)
+
+
+def _base_reaches(base: str, url: str) -> bool:
+    """Does this base match that URL at all? git's rule, without the ordering."""
+    return _urlmatch_score(base, url) is not None
+
+
+def _kept_bases(entries: list[tuple[str, str, str]], url: str) -> list[tuple[str, str, str]]:
+    """The `(origin, key, value)` entries whose extraheader git PUTS ON THE WIRE, in
+    config order -- the collector of `urlmatch.c`, which keeps a candidate unless it is
+    STRICTLY worse than the best it has already seen.
+
+    Measured 30/11 on git 2.56.0.windows.2, read on the wire with the same bases in
+    different orders: `ROOT, HOSTPORT, *.0.0.1` sends ROOT and HOSTPORT, while
+    `ROOT, *.0.0.1, HOSTPORT` sends all three; `HOSTPORT, ROOT` sends HOSTPORT ALONE.
+    So the order of the config decides, and the root key is a candidate like any other.
+
+    The comparison is non-strict on purpose: a base of equal score is kept (`127.0.0.*`
+    and `127.0.0.1` both nine characters, both sent)."""
+    kept, best = [], (-1, -1, -1)
+    for entry in entries:
+        _, key, _ = entry
+        base = _extraheader_base(key)
+        if base is None:
+            continue                      # not an extraheader of the http family
+        score = _urlmatch_score(base, url)
+        if score is None:
+            continue                      # git does not match this base at all
+        if score < best:
+            continue                      # strictly less specific than one read before it
+        best = score
+        kept.append(entry)
+    return kept
 
 
 def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[str, list[str]]:
@@ -7560,22 +7604,28 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
     nothing about the others git reads. Measured 30/11 on git 2.56.0.windows.2, the
     headers read ON THE WIRE by a local server that records what it receives:
 
-    - EVERY extraheader that matches origin goes out: the root key's values, and the
-      values of every scoped base that matches -- a wildcard host and the exact host
-      together, a shorter and a longer path together, all the values of a multi-valued
-      key;
+    - several extraheaders go out on one request -- a wildcard host and the exact host
+      together, a shorter and a longer path together, every value of a multi-valued
+      key -- but not simply "every base that matches": the collector of `urlmatch.c`
+      keeps a candidate unless it is STRICTLY worse than the best it has already seen,
+      so the ORDER of the config decides. Same bases, order swapped, different wire
+      set: `ROOT, HOSTPORT, *.0.0.1` sends two headers, `ROOT, *.0.0.1, HOSTPORT`
+      sends three, and `HOSTPORT, ROOT` sends the scoped one ALONE -- the root key is a
+      candidate like any other, not an always-sent one.
     - `git config --get-urlmatch http.extraheader <url>` names only the BEST match: it
       is not the wire set. (A note of mine read it as one on 30/11: corrected here.)
-    - one exception, in the order git reads its config (the files, then the
-      environment): a match read AFTER a more specific one is dropped -- a stale
-      `[http "<url>"]` line in a file whose URL is the more specific one drops the
-      launch's fresh header, and the stale one alone goes out.
+      "Every base that reaches origin" is not the wire set either: it over-includes, and
+      an oracle built on it can refuse a delivery while naming a base git never sends.
+      Both readings are mine, both measured false on the same day.
+
+    `_kept_bases` replays that collector over the entries in git's own read order (the
+    files, then the environment), so the oracle judges exactly what git sends.
 
     A rewrite could therefore be recorded as effective while a dead token still went
-    out. So the truth is asked of git: every extraheader it can see is read, and every
-    AUTHORIZATION one that MATCHES origin must carry THIS token. A matching one that
-    git would drop -- the order case above -- is held too: a refusal names its source,
-    and a dead token that can reach the wire is never let through.
+    out. So the truth is asked of git: every extraheader it can see is read, the ones
+    git would send for origin are kept, and every kept AUTHORIZATION header must carry
+    THIS token. A kept one that does not is a refusal that names its source: a dead
+    token that can reach the wire is never let through.
 
     States, one meaning each:
     - "inherited": no App token in hand -- git keeps its own credentials, as before;
@@ -7598,17 +7648,11 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
                    r"(^|\.)extraheader$", timeout=60, env=git_env)
     if rc not in (0, 1):
         return "shadowed", [f"git config unreadable (rc {rc})"]
-    entries = _extraheader_entries(out)
     stale, fresh = [], False
-    for origin, key, value in entries:
+    for origin, key, value in _kept_bases(_extraheader_entries(out), url):
         carried = _auth_header_token(value)
         if carried is None:
             continue                      # not an Authorization header: not ours to judge
-        base = _extraheader_base(key)
-        if base is None:
-            continue                      # not an extraheader of the http family
-        if base and not _base_reaches(base, url):
-            continue                      # another host, or a base git does not match
         if carried == token:
             fresh = True
         else:

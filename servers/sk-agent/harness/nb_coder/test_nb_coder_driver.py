@@ -1088,6 +1088,7 @@ def _gh_origin(wt, url=_GH_ORIGIN):
     ("non-auth-header", "launch-header-refreshed"),
     ("scoped-more-specific-stale", "shadowed"),
     ("scoped-less-specific-stale", "shadowed"),
+    ("scoped-earlier-more-specific-fresh", "launch-header-refreshed"),
     ("wildcard-base", "shadowed"),
     ("wildcard-other-host", "launch-header-refreshed"),
     ("scoped-other-scheme", "launch-header-refreshed"),
@@ -1096,9 +1097,13 @@ def _gh_origin(wt, url=_GH_ORIGIN):
 ])
 def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
     """The rewrite is only a claim about ONE channel. Measured 30/11 on git 2.56.0, the
-    headers read ON THE WIRE: git sends EVERY extraheader that matches origin -- the
-    root's, a wildcard host's, an exact host's, a shorter and a longer path's. So the
-    truth is asked of git, not of the environment we built."""
+    headers read ON THE WIRE: git sends SEVERAL extraheaders for one origin -- the
+    root's, a wildcard host's, an exact host's, a shorter and a longer path's -- but the
+    SET depends on the config ORDER: the collector keeps a base unless it is STRICTLY
+    worse than one read before it. So the truth is asked of git, not of the environment
+    we built, and `scoped-earlier-more-specific-fresh` is the case that distinguishes
+    the two readings: the shorter STALE base, written after a more specific FRESH one,
+    is never on the wire, so the push is safe (the over-inclusive reading refused it)."""
     wt, sh = _push_repo(tmp_path)
     origin = ("https://foo.example.com/base/x.git" if case.startswith("wildcard-")
               else "https://example.com/base/x.git" if case.startswith("scoped-")
@@ -1136,6 +1141,13 @@ def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
         sh("git", "-C", str(wt), "config", "http.https://example.com:8443/base.extraheader", _STALE)
     elif case == "scoped-other-path":
         sh("git", "-C", str(wt), "config", "http.https://example.com/other.extraheader", _STALE)
+    elif case == "scoped-earlier-more-specific-fresh":
+        # the more specific FRESH base is read FIRST; the shorter STALE base written
+        # after it is STRICTLY worse, so git never sends it -- a safe push. The
+        # over-inclusive "every base that matches" reading refused this one.
+        sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader",
+           _b64_header("ghs_fresh"))
+        sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
     elif case.startswith("scoped-"):
         # TWO bases match origin and git sends BOTH: a stale one is a dead token
         # whatever its specificity
@@ -1182,11 +1194,14 @@ def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monke
     assert "not the fresh token" in rec["pr"]["error"]
 
 
-def test_every_matching_base_is_held(tmp_path, monkeypatch):
-    """Measured 30/11 on git 2.56.0, on the wire: git sends EVERY base that matches --
-    a shorter one and a longer one together. The oracle holds them all, so a stale
-    base is refused whatever its specificity (a note of mine held only the longest
-    one: the shorter one rides the wire too)."""
+def test_a_stale_base_kept_by_the_order_is_held(tmp_path, monkeypatch):
+    """Measured 30/11 on git 2.56.0, on the wire: the shorter and the longer base ride
+    together -- but only in THIS order. The shorter STALE base is read first, so it is
+    the best so far and kept; the longer FRESH one is read after and is not strictly
+    worse, so it is kept too. Both are on the wire, so the oracle holds the stale one
+    and refuses. (The mirror order -- the longer FRESH base first -- sends only that
+    one: `scoped-earlier-more-specific-fresh` above.) A note of mine held only the
+    longest base, which is not git's rule either."""
     wt, sh = _push_repo(tmp_path)
     _gh_origin(wt, "https://example.com/base/x.git")
     sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
@@ -1253,11 +1268,16 @@ def test_the_match_rule_is_gits_own(tmp_path):
                                                          base, url)
 
 
-def test_every_matching_base_is_on_the_wire(tmp_path):
+def test_the_wire_set_is_the_collector_replayed(tmp_path):
     """Measured 30/11 on git 2.56.0, read ON THE WIRE by a local server that records
-    what it receives: git sends EVERY extraheader that matches origin -- the root's,
-    a wildcard host's and the exact host's together. This pin says what git really
-    does, so a git that changes it is caught here and not in a refused delivery."""
+    what it receives, over THREE config orders of the same three bases (root, a
+    wildcard host, the exact host). The wire set is not "every base that matches":
+    the collector of `urlmatch.c` keeps a base unless it is STRICTLY worse than one
+    read before it, so the ORDER decides, and the root key is not always sent. Each
+    order's wire tokens are ALSO compared with `_kept_bases` replayed over the same
+    entries, so the oracle and git are held together: a git that changes the rule, or
+    a replay that drifts from it, is caught here rather than in a refused -- or a
+    wrongly allowed -- delivery."""
     import base64
     import http.server
     import os
@@ -1283,7 +1303,17 @@ def test_every_matching_base_is_on_the_wire(tmp_path):
         pytest.skip(f"no loopback listener here: {exc}")
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def wire_token(h):
+        raw = base64.b64decode(h.split(" ", 1)[1].strip()).decode("utf-8", "replace")
+        return raw.split(":", 1)[1] if ":" in raw else raw
+
+    def run(order):
+        """`order`: [(key, token)], key carrying a `{port}` placeholder. Returns the
+        tokens git PUT ON THE WIRE and the tokens `_kept_bases` predicts for the same
+        entries in the same read order."""
         env = dict(os.environ)
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -1293,26 +1323,46 @@ def test_every_matching_base_is_on_the_wire(tmp_path):
         for k in list(env):
             if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
                 env.pop(k)
-        env["GIT_CONFIG_COUNT"] = "3"
-        env["GIT_CONFIG_KEY_0"] = "http.extraheader"
-        env["GIT_CONFIG_VALUE_0"] = _b64_header("ghs_root")
-        env["GIT_CONFIG_KEY_1"] = f"http.http://127.0.0.*:{port}.extraheader"
-        env["GIT_CONFIG_VALUE_1"] = _b64_header("ghs_wildcard")
-        env["GIT_CONFIG_KEY_2"] = f"http.http://127.0.0.1:{port}.extraheader"
-        env["GIT_CONFIG_VALUE_2"] = _b64_header("ghs_exact")
-        outside = tmp_path / "outside"
-        outside.mkdir()
+        env["GIT_CONFIG_COUNT"] = str(len(order))
+        entries = []
+        for i, (key, tok) in enumerate(order):
+            key = key.format(port=port)
+            value = _b64_header(tok)
+            env[f"GIT_CONFIG_KEY_{i}"] = key
+            env[f"GIT_CONFIG_VALUE_{i}"] = value
+            entries.append(("", key, value))
+        received.clear()
         try:
             subprocess.run(["git", "ls-remote", f"http://127.0.0.1:{port}/x.git"],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", env=env, cwd=str(outside), timeout=60)
         except subprocess.TimeoutExpired:
             pytest.skip("git did not answer on the wire here")
+        on_wire = [wire_token(h) for h in received[0]] if received else None
+        predicted = [d._auth_header_token(v) for (_o, _k, v)
+                     in d._kept_bases(entries, f"http://127.0.0.1:{port}/x.git")]
+        return on_wire, predicted
+
+    ROOT = ("http.extraheader", "ghs_root")
+    HOST = ("http.http://127.0.0.1:{port}.extraheader", "ghs_host")
+    WILD = ("http.http://*.0.0.1:{port}.extraheader", "ghs_wild")
+    TRAIL = ("http.http://127.0.0.*:{port}.extraheader", "ghs_trail")
+    try:
+        on_wire, predicted = run([HOST, ROOT])        # root read LAST: strictly worse
+        assert on_wire is not None, "git sent nothing: the wire was not read"
+        assert sorted(on_wire) == ["ghs_host"], on_wire
+        assert sorted(predicted) == ["ghs_host"], predicted
+
+        on_wire, predicted = run([ROOT, HOST, WILD])  # wildcard (host text 7) after exact (9)
+        assert sorted(on_wire) == ["ghs_host", "ghs_root"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([ROOT, WILD, HOST])  # exact (9) after wildcard (7): all ride
+        assert sorted(on_wire) == ["ghs_host", "ghs_root", "ghs_wild"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([HOST, TRAIL])       # equal host text (9, 9): equality passes
+        assert sorted(on_wire) == ["ghs_host", "ghs_trail"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
     finally:
         srv.shutdown()
-    assert received, "git sent nothing: the wire was not read"
-    tokens = []
-    for h in received[0]:
-        raw = base64.b64decode(h.split(" ", 1)[1].strip()).decode("utf-8", "replace")
-        tokens.append(raw.split(":", 1)[1] if ":" in raw else raw)
-    assert sorted(tokens) == ["ghs_exact", "ghs_root", "ghs_wildcard"], tokens
