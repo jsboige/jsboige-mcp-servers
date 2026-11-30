@@ -1620,12 +1620,21 @@ export class MessageManager {
       // #3151 Phase D — PG-primary write: persist to roosync_messages and
       // skip the GDrive files entirely (GDrive = read-only legacy archive).
       // insertRooSyncMessagePrimary returns false on PG failure, falling
-      // through to the file path below — the send is never lost.
+      // through to the file path below — the send is never lost as long as
+      // the file path can still be written: see the lazy mkdir just below.
       if (isChannelPgPrimary() && await insertRooSyncMessagePrimary(message)) {
         this.addToCache(message);
         logger.info(`Message sent (PG primary): ${message.id}`);
         return message;
       }
+
+      // #4596 (review follow-up): on a PG-primary seat the constructor no
+      // longer creates these directories, so the fallback guarantees them
+      // itself — here and only here, i.e. reached only once PG has failed. A
+      // refused mkdir on a present root is NOT swallowed: the write would
+      // fail anyway, and the failure must stay the caller's to see.
+      ensureStoreSubdir(this.sharedStatePath, 'messages', 'inbox');
+      ensureStoreSubdir(this.sharedStatePath, 'messages', 'sent');
 
       // Sauvegarder dans inbox du destinataire
       const inboxFile = join(this.inboxPath, `${message.id}.json`);

@@ -12,13 +12,24 @@
  *   2. negative control: the SAME fixture, seat not PG_PRIMARY → the four
  *      directories ARE created (so case 1 is a decision, not a dead fixture);
  *   3. kill-switch `UNIFIED_STORE_ENSURE_DIRS_GUARD=0` → the previous
- *      always-create behaviour is restored under PG_PRIMARY.
+ *      always-create behaviour is restored under PG_PRIMARY;
+ *   4. the GDrive fallback of `send()` (reached only when the PG insert
+ *      failed) creates `inbox`/`sent` itself — and nothing else.
  *
  * The gates are the real ones: `isChannelPgPrimary` reads the environment.
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync } from 'fs';
+// The test drives the GDrive fallback of `sendMessage`, which is reached only
+// when the PG insert reports a failure - no database in a unit test. Without
+// this mock, the insert towards the unresolvable host below did NOT fall
+// through to the file path (measured 30/11), so the failure is forced here.
+vi.mock('../unified-store/roosync-channel-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../unified-store/roosync-channel-write.js')>();
+  return { ...actual, insertRooSyncMessagePrimary: vi.fn().mockResolvedValue(false) };
+});
+
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 
@@ -90,6 +101,26 @@ describe('#4596 — no channel directories under CHANNEL_PG_PRIMARY', () => {
       join('messages', 'sent'),
       join('messages', 'archive'),
     ]);
+  });
+
+  test('PG_PRIMARY + PG insert failure: the GDrive fallback of send() creates its directories itself', async () => {
+    setPgPrimaryEnv();
+    const manager = new MessageManager(sharedPath);
+    expect(createdDirs()).toEqual([]); // the precondition: nothing at boot
+
+    const message = await manager.sendMessage(
+      'myia-po-2024',
+      'myia-web1',
+      '4596 fallback',
+      'written only because PG failed',
+    );
+
+    for (const dir of ['inbox', 'sent']) {
+      const file = join(sharedPath, 'messages', dir, `${message.id}.json`);
+      expect(existsSync(file)).toBe(true);
+      expect(JSON.parse(readFileSync(file, 'utf-8')).id).toBe(message.id);
+    }
+    expect(existsSync(join(sharedPath, 'messages', 'archive'))).toBe(false);
   });
 
   test('kill-switch UNIFIED_STORE_ENSURE_DIRS_GUARD=0 restores creation under PG_PRIMARY', () => {
