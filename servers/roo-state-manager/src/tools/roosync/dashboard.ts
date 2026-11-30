@@ -725,7 +725,14 @@ type CloudCondenseOnceResult =
   // answered-but-rejected shapes: an empty 200 body is a billed round-trip
   // (claudish#713 measured the hub answering empty two calls out of three).
   | { ok: true; content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage }
-  | { ok: false; retryable: boolean; error: string; elapsedMs: number; model: string; usage?: LLMTokenUsage }
+  | {
+      ok: false; retryable: boolean; error: string; elapsedMs: number; model: string; usage?: LLMTokenUsage;
+      // #4872 (decision 2, ai-01 28/11): a completion CUT by the output budget still
+      // answered — the text travels back so the caller can weigh it as a CANDIDATE
+      // (same section contract as any other, smaller than the best). It is never an
+      // output by itself: `ok` stays false and the chain moves on.
+      truncatedContent?: string;
+    }
   | null; // unconfigured (no API key)
 
 /**
@@ -916,7 +923,10 @@ async function cloudCondenseOnce(
       logger.warn('#2719 cloud fallback stopped on its output budget — moving to the next model', {
         fbModel, finishReason, contentLength: content.length, elapsed: `${elapsedMs}ms`,
       });
-      return { ok: false, retryable: false, error: `truncated (finish_reason=${finishReason}, ${content.length} chars)`, elapsedMs, model: fbModel, usage: responseUsage };
+      // #4872 (decision 2): the cut text is no longer dropped here — it is carried
+      // back to the chain, which weighs it as a candidate. Still NOT ok: a cut
+      // completion is never the summary.
+      return { ok: false, retryable: false, error: `truncated (finish_reason=${finishReason}, ${content.length} chars)`, elapsedMs, model: fbModel, usage: responseUsage, truncatedContent: content };
     }
     if (!content) {
       logger.warn('#2719 cloud fallback returned empty content', { fbModel, elapsed: `${elapsedMs}ms` });
@@ -983,10 +993,31 @@ async function cloudCondenseWithRetry(
     // to the next model instead of the pass ending in truncation while a working
     // rescue model sits untried behind it.
     validate?: (content: string) => string | null;
+    // #4872 (decision 1, ai-01 28/11 03:56Z): the byte cap the caller enforces.
+    // Only the size guard passes it — the pass condensers do not, and their
+    // behaviour is unchanged (no over-cap concept there).
+    maxSizeBytes?: number;
+    // #4872 (decision 1): the SECOND, tighter pass handed to the model that just
+    // answered without converging (over the cap, or cut by its own output budget)
+    // — the same model, the same input, a shorter target. Undefined = the chain
+    // keeps its historical order (the answer is simply returned to the caller).
+    tightenedPass?: { systemPrompt: string; maxTokens: number };
+    // #4872 (b): the guard's process stamp (pid + served vintage), so the lines
+    // this chain writes for the guard carry it like the guard's own lines do.
+    provenance?: string;
   },
-): Promise<{ content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage } | { error: string; attempts: number; usage?: LLMTokenUsage } | null> {
+): Promise<
+  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean }
+  | { error: string; attempts: number; usage?: LLMTokenUsage; candidates?: { content: string; model: string; cut: boolean }[] }
+  | null
+> {
   const modelErrors: string[] = [];
   let attempts = 0;
+  // #4872 (decision 2): the answers that did not converge under the cap (over it,
+  // or cut by a model's own output budget) and passed the caller's guard, carried
+  // back as CANDIDATES. The caller decides whether one of them becomes its best
+  // candidate (it must be smaller).
+  const candidates: { content: string; model: string; cut: boolean }[] = [];
   // #4434 G2 (review 13/11): ACCUMULATED tokens of every answered cloud response,
   // across models and retries — a chain that fails entirely still reports all it
   // billed (empty 200s included), not just the last round-trip.
@@ -1008,6 +1039,118 @@ async function cloudCondenseWithRetry(
       }
       const result = await cloudCondenseOnce(systemPrompt, userPrompt, opts, fbModel, attemptTimeoutMs);
       if (result === null) return null; // unconfigured (empty content is a stamped non-retryable error since the #2719 discriminant fix)
+
+      // #4872 (decisions 1 + 2, ai-01 28/11 03:56Z) — this regime applies to the
+      // SIZE GUARD's chain only (`tightenedPass` defined); the pass condensers keep
+      // their historical order. An answer that did NOT converge under the cap is of
+      // two kinds: a completion OVER the cap, or a completion CUT by the model's own
+      // output budget (it still answered — measured on po-2028, 29/11: 54 % of the
+      // windows). Both get the same treatment: it must pass the caller's guard (a
+      // section-dropping answer is a per-model failure, G7a-3 — and a tighter pass
+      // would only drop more), then it becomes a CANDIDATE for the caller's floor
+      // (decision 2) and its model gets ONE tighter pass before the chain moves on
+      // (decision 1).
+      const answerText = result.ok ? result.content : result.truncatedContent;
+      const overCap = result.ok
+        && opts.maxSizeBytes !== undefined
+        && Buffer.byteLength(result.content, 'utf8') > opts.maxSizeBytes;
+      const needsTightening = opts.tightenedPass !== undefined
+        && answerText !== undefined
+        && (!result.ok || overCap);
+      if (opts.tightenedPass !== undefined && answerText !== undefined) {
+        const answerReason = opts.validate ? opts.validate(answerText) : null;
+        if (answerReason !== null) {
+          // A guard-rejected answer is a per-model failure (same regime as #3962) —
+          // and NO tighter pass: a more aggressive condensation drops more sections.
+          attempts++;
+          lastError = `guard-rejected (${answerReason})`;
+          if (result.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, result.usage);
+          logger.warn(`#4872 cloud answer rejected by the caller guard — not a candidate, no tighter pass${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: result.model, reason: answerReason, contentLength: answerText.length, cut: !result.ok,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+          break; // the chain is the retry
+        }
+        if (needsTightening) {
+          // Decision 2: the answer is weighed as a candidate — the caller decides
+          // (it must be smaller than what the caller already has).
+          candidates.push({ content: answerText, model: result.model, cut: !result.ok });
+        }
+      }
+
+      // #4872 (decision 1): a model that answered but did NOT converge under the cap
+      // (answered over the cap, or was cut by its own budget) gets ONE tighter pass
+      // — the same model, the same input, a shorter target — BEFORE the chain moves
+      // to the next model. Measured on po-2028 (29/11 12:34Z): 49 % of the windows
+      // had a cloud answer above the cap and 54 % a cut answer; both went straight
+      // to the slow local primary, which failed in 100 % of the windows.
+      if (needsTightening) {
+        const answerSize = Buffer.byteLength(answerText!, 'utf8');
+        // The missing line of the closure measurement (po-2028, 29/11): a cloud
+        // answer that is NOT under the cap used to be invisible in the journals.
+        logger.warn(`#4872 cloud answered but not under the cap — one tighter pass to the same model (${result.ok ? 'over the cap' : 'cut by the output budget'})${opts.provenance ? ' ' + opts.provenance : ''}`, {
+          model: result.model,
+          afterKB: `${(answerSize / 1024).toFixed(1)}KB`,
+          capKB: opts.maxSizeBytes !== undefined ? `${(opts.maxSizeBytes / 1024).toFixed(1)}KB` : 'unreported',
+          ratio: opts.maxSizeBytes !== undefined ? (answerSize / opts.maxSizeBytes).toFixed(2) : 'unreported',
+          cut: !result.ok,
+          ...(opts.provenance ? { prov: opts.provenance } : {}),
+        });
+        // #4434 G2: the first answer is BILLED — account it before the tighter
+        // pass, so a chain that fails overall still reports everything it spent.
+        if (result.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, result.usage);
+        // The deadline shrinks as the pass spends time — recompute for the 2nd call,
+        // on the TIGHTER prompt's own size (it is not the first prompt's size).
+        const tightPromptBytes = Buffer.byteLength(opts.tightenedPass!.systemPrompt + userPrompt, 'utf8');
+        const tightTimeoutMs = computeFallbackAttemptTimeoutMs(tightPromptBytes, opts.passDeadlineMs);
+        const tight = tightTimeoutMs === null
+          ? null
+          : await cloudCondenseOnce(
+            opts.tightenedPass!.systemPrompt,
+            userPrompt,
+            { maxTokens: opts.tightenedPass!.maxTokens, temperature: opts.temperature },
+            fbModel,
+            tightTimeoutMs,
+          );
+        attempts++; // the first answer was a round-trip
+        if (tight !== null) {
+          attempts++; // the tighter pass is another round-trip
+          if (tight.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, tight.usage);
+        }
+        if (tight === null) {
+          logger.warn(`#4872 tighter pass refused — the pass deadline left no budget${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: fbModel,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+        } else if (tight.ok) {
+          const tightSize = Buffer.byteLength(tight.content, 'utf8');
+          const tightReason = opts.validate ? opts.validate(tight.content) : null;
+          if (tightReason === null && (opts.maxSizeBytes === undefined || tightSize <= opts.maxSizeBytes)) {
+            // The tighter pass converged: this model's answer IS the output.
+            return {
+              content: tight.content, elapsedMs: tight.elapsedMs, model: tight.model,
+              usage: answeredUsageTotal, viaTightenedPass: true,
+            };
+          }
+          // Still over the cap but guard-valid: a smaller candidate than the first
+          // answer, for the caller's floor.
+          if (tightReason === null) candidates.push({ content: tight.content, model: tight.model, cut: false });
+          logger.warn(`#4872 tighter pass did not converge under the cap — moving to the next model${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: tight.model,
+            afterKB: `${(tightSize / 1024).toFixed(1)}KB`,
+            capKB: opts.maxSizeBytes !== undefined ? `${(opts.maxSizeBytes / 1024).toFixed(1)}KB` : 'unreported',
+            reason: tightReason ?? 'over-cap',
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+        } else if (tight.truncatedContent !== undefined) {
+          const cutReason = opts.validate ? opts.validate(tight.truncatedContent) : null;
+          if (cutReason === null) candidates.push({ content: tight.truncatedContent, model: tight.model, cut: true });
+        }
+        // This model has had its turn: it answered, the tighter pass did not converge.
+        lastError = 'not converged under the cap after the tighter pass';
+        break; // the chain is the retry: the next model takes over
+      }
+
       if (result.ok) {
         // #3962 grain (h): an HTTP-200 content the caller's guard will reject must be
         // treated as a per-model FAILURE here, while the next model in the chain is
@@ -1055,7 +1198,7 @@ async function cloudCondenseWithRetry(
   const error = modelErrors.length === 1
     ? modelErrors[0].slice(modelErrors[0].indexOf(': ') + 2)
     : modelErrors.join(' | ');
-  return { error, attempts, usage: answeredUsageTotal };
+  return { error, attempts, usage: answeredUsageTotal, ...(candidates.length > 0 ? { candidates } : {}) };
 }
 
 /**
@@ -5743,6 +5886,15 @@ export async function condenseTextIfTooLarge(
     return null;
   };
   const cloudSystemPrompt = `Tu es un expert en synthèse. Condense le texte sous ${capKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}`;
+  // #4872 (decision 1, ai-01 28/11 03:56Z): the model that answered WITHOUT
+  // converging gets ONE tighter pass (80 % of the cap) carrying the same aggressive
+  // note as the primary leg's 2nd attempt — BEFORE the chain moves to the next
+  // model. Its token budget is sized on the tighter target, so the answer is less
+  // likely to be cut again.
+  const tightTargetBytes = Math.max(1, Math.floor(maxSizeBytes * 0.8));
+  const tightTargetKb = Math.max(1, Math.floor(tightTargetBytes / 1024));
+  const tightAggressiveNote = `\n\nCRITIQUE : la version précédente dépassait ENCORE la limite. Sois plus agressif — vise ${tightTargetKb} Ko, fusionne/supprime davantage de redondance, SANS perdre aucune décision, métrique chiffrée ni blocage.`;
+  const tightenedCloudPrompt = `Tu es un expert en synthèse. Condense le texte sous ${tightTargetKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}${tightAggressiveNote}`;
   const runCloudChain = () => cloudCondenseWithRetry(
     cloudSystemPrompt,
     text,
@@ -5750,6 +5902,12 @@ export async function condenseTextIfTooLarge(
       // #4872 (c): budget sized to THIS guard's cap — see guardCloudMaxTokensForCap.
       maxTokens: guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
       validate: cloudGuardValidator,
+      // #4872 (decision 1): the cap this guard enforces, and the tighter pass the
+      // model that answered gets before the chain moves on.
+      maxSizeBytes,
+      tightenedPass: { systemPrompt: tightenedCloudPrompt, maxTokens: guardCloudMaxTokensForCap(tightTargetBytes) },
+      // #4872 (b): the guard's process stamp on the lines the chain writes for it.
+      provenance: prov,
     },
   );
 
@@ -5767,10 +5925,27 @@ export async function condenseTextIfTooLarge(
     if (cfCloud && 'content' in cfCloud) {
       const cfSize = Buffer.byteLength(cfCloud.content, 'utf8');
       if (cfSize <= maxSizeBytes) {
-        logger.info(`#4872 cloud-first condensed ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
+        // #4872 (decision 1): the answer may come from the TIGHTER pass — the line
+        // says which, the closure measurement reads them.
+        logger.info(`#4872 ${cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
       if (cfSize < bestSize) { bestCandidate = cfCloud.content; bestSize = cfSize; }
+    }
+    // #4872 (decision 2): an answer that did NOT converge under the cap — over it,
+    // or cut by the model's own output budget — is a candidate. The chain already ran
+    // the section contract on it (G7a-3, same as any other candidate); it becomes the
+    // best candidate only if it is smaller. The deterministic floor stays the last
+    // resort — and returns an under-cap candidate as is.
+    if (cfCloud && 'error' in cfCloud && cfCloud.candidates) {
+      for (const cand of cfCloud.candidates) {
+        const candSize = Buffer.byteLength(cand.content, 'utf8');
+        if (candSize < bestSize) { bestCandidate = cand.content; bestSize = candSize; }
+      }
+      logger.info(`#4872 ${cfCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
+        cut: cfCloud.candidates.filter(c => c.cut).length,
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
     }
     // Cloud absent / failed / still over cap → fall through to the primary attempts
     // (the repli). The trailing cloud block below is skipped: the chain already ran.
@@ -5910,6 +6085,18 @@ RÈGLES :
         return fbCloud.content;
       }
       if (fbSize < bestSize) { bestCandidate = fbCloud.content; bestSize = fbSize; }
+    }
+    // #4872 (decision 2): same candidate rule as the cloud-first order — an answer
+    // that did not converge under the cap is weighed against the primary candidates.
+    if (fbCloud && 'error' in fbCloud && fbCloud.candidates) {
+      for (const cand of fbCloud.candidates) {
+        const candSize = Buffer.byteLength(cand.content, 'utf8');
+        if (candSize < bestSize) { bestCandidate = cand.content; bestSize = candSize; }
+      }
+      logger.info(`#4872 ${fbCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
+        cut: fbCloud.candidates.filter(c => c.cut).length,
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
     }
   }
 

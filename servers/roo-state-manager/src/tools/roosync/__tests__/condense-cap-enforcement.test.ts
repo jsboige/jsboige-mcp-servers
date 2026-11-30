@@ -169,12 +169,15 @@ describe('#4872 — cloud-first order for the size guard', () => {
     // Cloud answers but stays over the cap → best-candidate tracked, primary
     // attempts run, its under-cap answer wins. The trailing legacy cloud block must
     // NOT run a second cloud chain (the cloud already had its turn).
+    // #4872 (decision 1): the cloud's over-cap answer gets ONE tighter pass to the
+    // SAME model BEFORE the chain gives up — so the cloud leg costs TWO calls here,
+    // not one.
     mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
     mockFallbackCreate.mockResolvedValue(cloudReply(oversizedLLMReply));
     mockChatCreate.mockResolvedValue({ choices: [{ message: { content: 'primary condensed under cap' } }] });
     const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
     expect(out).toBe('primary condensed under cap');
-    expect(mockFallbackCreate).toHaveBeenCalledTimes(1); // exactly one cloud round
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(2); // the answer + its tighter pass
     expect(mockChatCreate).toHaveBeenCalledTimes(1);
   });
 
@@ -314,5 +317,130 @@ describe('#4872 (b) — the guard lines name their process (pid + served vintage
     const { lines } = await captureConsoleError(() =>
       condenseTextIfTooLarge(oversizedText, CAP, 'Summary', undefined, undefined, true));
     expect(requireLine(lines, '#4872 cloud-first condensed Summary under cap')).toMatch(STAMP);
+  });
+});
+
+/**
+ * #4872 — decisions 1 and 2 of ai-01 (28/11 03:56Z), the two that were still
+ * missing after the cloud-first phase landed (ms#1862 / ms#1889 / ms#1928):
+ *
+ *  - DECISION 1: a cloud answer that did NOT converge under the cap (over it, or
+ *    cut by the model's own output budget) gets ONE tighter pass to the SAME
+ *    model, BEFORE the chain moves to the next model.
+ *  - DECISION 2: such an answer — a CUT completion included, it still answered —
+ *    is a CANDIDATE for the caller's floor, not a dropped answer. It must pass the
+ *    caller's guard (the section contract) like any other candidate.
+ *
+ * Measured motive (po-2028, 29/11 12:34Z): 49 % of the windows had a cloud
+ * answer above the cap, 54 % a cut answer, and the slow local primary failed in
+ * 100 % of them — every window ended in a deterministic truncation of the raw
+ * input, with the cloud's answer thrown away.
+ */
+describe('#4872 — the tighter pass and the non-converged candidates (decisions 1 & 2)', () => {
+  const cloudReply = (content: string) => ({ choices: [{ message: { content }, finish_reason: 'stop' }] });
+  // A completion CUT by the model's own output budget — it ANSWERED, its text is
+  // incomplete (isBudgetTruncatedFinish: 'length' | 'max_tokens').
+  const cloudCut = (content: string) => ({ choices: [{ message: { content }, finish_reason: 'max_tokens' }] });
+
+  const SECTION_HEADINGS = ['themes principaux', 'actions et resultats', 'decisions et metriques', 'etats transverses'];
+  /** An over-cap input that carries every imposed section (the contract is active). */
+  const oversizedTextWithSections = ([
+    '## THEMES PRINCIPAUX', '## ACTIONS ET RESULTATS', '## DECISIONS ET METRIQUES', '## ETATS TRANSVERSES',
+    ...Array.from({ length: 80 }, () => 'X'.repeat(100)),
+  ].join('\n'));
+  /** A guard-valid answer: every imposed section present. */
+  const fullSectionsAnswer = (extra: string) =>
+    SECTION_HEADINGS.map(h => `## ${h}`).join('\n') + '\n' + extra;
+
+  async function captureConsoleError<T>(run: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
+    const entries: string[] = [];
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: any[]) => {
+      entries.push(args.map(String).join(' '));
+    });
+    try {
+      const result = await run();
+      return { result, lines: entries.flatMap(e => e.split('\n')) };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it('decision 1: a cut cloud answer gets ONE tighter pass to the same model, and that answer is the output', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate
+      .mockResolvedValueOnce(cloudCut('CUT-ANSWER'))
+      .mockResolvedValueOnce(cloudReply('tighter pass under cap'));
+    const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
+    expect(out).toBe('tighter pass under cap');
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(2);
+    expect(mockChatCreate).not.toHaveBeenCalled(); // the primary is never reached
+    // Same model for both calls (the tighter pass is not a model change).
+    expect(mockFallbackCreate.mock.calls[0][0].model).toBe(mockFallbackCreate.mock.calls[1][0].model);
+    // The tighter pass targets 80 % of the cap (2 KB → 1.6 KB → 1 Ko) and carries the
+    // aggressive note of the primary leg's 2nd attempt; its token budget is sized on
+    // that tighter target.
+    const tightPrompt = mockFallbackCreate.mock.calls[1][0].messages[0].content as string;
+    expect(tightPrompt).toContain('1 Ko');
+    expect(tightPrompt).toContain('CRITIQUE');
+    expect(mockFallbackCreate.mock.calls[1][0].max_tokens)
+      .toBe(Math.min(7200, Math.ceil(Math.floor(CAP * 0.8) / 2)));
+  });
+
+  it('decision 2: a cut answer that drops a required section is NOT a candidate', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    // The cut answer lacks 'actions et resultats' → the section contract refuses it
+    // (G7a-3): a refusing answer is a per-model failure, not a candidate.
+    mockFallbackCreate.mockResolvedValue(cloudCut('themes principaux\ndecisions et metriques\netats transverses\nCUT-DROPS-A-SECTION'));
+    mockChatCreate.mockResolvedValue({ choices: [{ message: { content: fullSectionsAnswer('PRIMARY-ANSWER') } }] });
+    const out = await condenseTextIfTooLarge(oversizedTextWithSections, CAP, 'Status', undefined, SECTION_HEADINGS, true);
+    expect(out).toContain('PRIMARY-ANSWER');
+    expect(out).not.toContain('CUT-DROPS-A-SECTION');
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(1); // no tighter pass for a refused answer
+    expect(mockChatCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('decision 2: a valid cut candidate feeds the floor when nothing else converges', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    // Both cloud answers are cut (the tighter pass too) — both are valid candidates.
+    mockFallbackCreate
+      .mockResolvedValueOnce(cloudCut('CUT-CANDIDATE-A'))
+      .mockResolvedValueOnce(cloudCut('CUT-CANDIDATE-B'));
+    // The local primary fails — it failed in 100 % of the measured windows.
+    mockChatCreate.mockRejectedValue(new Error('gateway 502'));
+    const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true);
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+    // The SMALLEST valid candidate is returned as is (it is already under the cap),
+    // instead of the mechanical truncation of the raw input.
+    expect(out).toBe('CUT-CANDIDATE-A');
+    expect(out).not.toContain('X'.repeat(50));
+  });
+
+  it('decision 2: the legacy order (primary first) carries the candidates too', async () => {
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockChatCreate.mockRejectedValue(new Error('gateway 502'));
+    mockFallbackCreate
+      .mockResolvedValueOnce(cloudCut('CUT-CANDIDATE-LEGACY'))
+      .mockResolvedValueOnce(cloudCut('CUT-CANDIDATE-LEGACY-2'));
+    const out = await condenseTextIfTooLarge(oversizedText, CAP, 'Status');
+    expect(bytes(out)).toBeLessThanOrEqual(CAP);
+    expect(out).toBe('CUT-CANDIDATE-LEGACY');
+  });
+
+  it('the journal names the cloud answer that did not converge (the missing measurement line)', async () => {
+    // The closure criterion of the issue: a cloud answer ABOVE the cap used to be
+    // invisible in the journals — nothing said it had answered.
+    mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
+    mockFallbackCreate
+      .mockResolvedValueOnce(cloudCut('CUT-ANSWER'))
+      .mockResolvedValueOnce(cloudReply('tighter pass under cap'));
+    const { lines } = await captureConsoleError(() =>
+      condenseTextIfTooLarge(oversizedText, CAP, 'Status', undefined, undefined, true));
+    const line = lines.find(l => l.includes('#4872 cloud answered but not under the cap'));
+    expect(line, 'the "answered but not under the cap" line is missing').toBeTruthy();
+    // The line is SELF-DESCRIBING: it says which kind of non-convergence it was
+    // (cut by the output budget vs over the cap) and carries the process stamp —
+    // the structured fields alone are not rendered in the journal.
+    expect(line).toContain('cut by the output budget');
+    expect(line).toMatch(/\[pid=\d+ vintage=[^\]\s]+\]/);
   });
 });
