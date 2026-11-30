@@ -671,6 +671,7 @@ describe('dashboardToolMetadata', () => {
     expect(actionEnum).toContain('refresh');
     expect(actionEnum).toContain('update');
     expect(actionEnum).toContain('scrub'); // #3584 — retrait rétroactif
+    expect(actionEnum).toContain('census'); // #5002 — census du journal
   });
 
   it('inputSchema type enum includes 3 dashboard types', () => {

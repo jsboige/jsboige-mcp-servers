@@ -343,6 +343,38 @@ describe('roosync_indexing save_snapshot action', () => {
         expect(snapshotContent.snapshot_metadata.snapshot_type).toBe('weekly_baseline');
     });
 
+    test('writes no result text to the shared snapshot (#4985)', async () => {
+        // The weekly snapshot goes to shared storage: an error text is session
+        // content, so it must not travel with it unless error_texts was asked
+        // for — and save_snapshot never asks.
+        mockHomedir.value = tmpDir;
+        mockDetectStorageLocations.mockReturnValue([]);
+        const projDir = path.join(tmpDir, '.claude', 'projects', 'p');
+        fs.mkdirSync(projDir, { recursive: true });
+        const secretish = 'zzz unclassified text that no rule catches abc';
+        fs.writeFileSync(path.join(projDir, 's.jsonl'), [
+            JSON.stringify({ type: 'assistant', timestamp: '2026-09-10T10:00:00Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'a', name: 'mcp__roo-state-manager__conversation_browser', input: {} }] } }),
+            JSON.stringify({ type: 'user', timestamp: '2026-09-10T10:00:05Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', is_error: true, content: secretish }] } }),
+        ].join('\n'), 'utf-8');
+
+        const ctx = newCtx();
+        const result: any = await handleRooSyncIndexing(
+            { action: 'save_snapshot', start_date: '2026-09-01', end_date: '2026-09-30' } as any,
+            ctx.cache, ctx.ensureFresh, ctx.saveSkeleton, new Set(), ctx.setEnabled, ctx.rebuildHandler
+        );
+        expect(result.isError).toBe(false);
+
+        const snapshotsDir = path.join(tmpDir, 'tool-usage-snapshots');
+        const snapshotFile = path.join(snapshotsDir, fs.readdirSync(snapshotsDir).filter(f => f.endsWith('.json'))[0]);
+        const raw = fs.readFileSync(snapshotFile, 'utf-8');
+        expect(raw).not.toContain(secretish);
+        const snapshot = JSON.parse(raw);
+        // The counts travel; the texts do not.
+        expect(snapshot.unclassified_errors_listed).toEqual([]);
+        expect(snapshot.unclassified_errors_total).toBe(1);
+        expect(snapshot.error_class_totals.unclassified.errors).toBe(1);
+    });
+
     test('returns error when inner tool_usage_stats fails (invalid dates propagate)', async () => {
         // Source: L1115 — `if (statsResult.isError) return statsResult;`
         const ctx = newCtx();

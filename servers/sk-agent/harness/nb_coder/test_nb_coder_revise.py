@@ -1197,14 +1197,89 @@ def test_revise_from_repairs_a_gates_failed_trace(monkeypatch, tmp_path):
     assert got["verify"]["source"] == "gates" and got["verify"]["findings"][0]["cell"] == 15
 
 
-def test_revise_from_refuses_an_unrepairable_gates_failure(monkeypatch, tmp_path):
+def test_revise_from_refuses_a_gates_failure_that_names_no_failing_gate(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
-    trace = _trace(tmp_path, verdict="gates-failed:language-info",
-                   gates=[{"gate": "language-info", "ok": False,
-                           "detail": {"canon": None, "built": None}}])
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _trace(tmp_path, verdict="gates-failed:language-info", gates=[])
     got = _resume(_rev_args(tmp_path, trace))
     assert got["verdict"].startswith("refused-gate-repair-unrepairable:gates-failed")
-    assert seen["loop"] == 0
+    assert seen["loop"] == 0 and "regate" not in got
+
+
+# CoursIA#29148 (o115sb, 29/11): every repairable gate passed after the repair rounds, and
+# language-info failed on {canon: None, built: None} -- a harness defect fixed since (ms#2012).
+# The trace's verdict still lists the gate the last round had fixed; its `gates` are the truth.
+LANG_ONLY = [{"gate": "uncommented-code", "ok": True, "detail": {"findings": []}},
+             {"gate": "language-info", "ok": False, "detail": {"canon": None, "built": None}}]
+STALE_VERIFY = {"verdict": "gate-reject", "source": "gates",
+                "findings": [{"cell": 62, "severity": "major",
+                              "detail": "porte uncommented-code en échec"}]}
+
+
+@pytest.mark.parametrize("gates", [
+    LANG_ONLY,
+    [{"gate": "kernelspec", "ok": False, "detail": {"built": "x"}},
+     {"gate": "language-info", "ok": False, "detail": {"canon": None, "built": None}}],
+])
+def test_a_metadata_only_gates_failure_is_regated_on_the_same_build(monkeypatch, tmp_path,
+                                                                     gates):
+    seen = _stub_resume(monkeypatch)
+    calls = {}
+
+    def fake_gates(args, rec, src_nb, built, create_mode, kname, wt, out_dir, prior=None, **kw):
+        calls["verdict_in"] = rec.get("verdict")
+        calls["built"] = built
+        calls["verify_in"] = rec.get("verify")
+        rec["verdict"] = "gates-ok"
+        rec["verify"] = {"verdict": "approve"}
+
+    monkeypatch.setattr(D, "gates_then_verify", fake_gates)
+    trace = _trace(tmp_path, verdict="gates-failed:language-info,uncommented-code",
+                   last_content_verdict="gates-failed:language-info,uncommented-code",
+                   gates=gates, verify=STALE_VERIFY)
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and seen["loop"] == 1
+    # the SAME on-disk build is gated again, entering as an executed build
+    assert calls["verdict_in"] == "built-executed-ok"
+    assert calls["built"] == Path(json.loads(trace.read_text(encoding="utf-8"))
+                                  ["built_notebook"]["path"])
+    # the carried gate-reject of the last repair round never reaches the gates
+    assert calls["verify_in"] is None
+    assert got["regate"] == {"from": "gates-failed:language-info,uncommented-code",
+                             "gates": [g["gate"] for g in gates if not g["ok"]]}
+    assert got["revised_from"]["mode"] == "regate"
+    assert "gate_repair" not in got
+
+
+def test_a_regate_that_fails_again_stays_gates_failed_without_a_turn(monkeypatch, tmp_path):
+    seen = _stub_resume(monkeypatch)
+
+    def fake_gates(args, rec, *a, **kw):
+        rec["verdict"] = "gates-failed:language-info"
+
+    async def no_turn_loop(args, rec, **kw):
+        seen["loop"] += 1
+        assert rec["verdict"] != "verify-reject"        # nothing for a builder to answer
+
+    monkeypatch.setattr(D, "gates_then_verify", fake_gates)
+    monkeypatch.setattr(D, "revise_loop", no_turn_loop)
+    trace = _trace(tmp_path, verdict="gates-failed:language-info", gates=LANG_ONLY,
+                   verify=STALE_VERIFY)
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "gates-failed:language-info" and seen["pr"] == 0
+    assert "verify" not in got
+
+
+def test_a_repairable_gate_beside_a_metadata_one_still_gets_its_repair(monkeypatch, tmp_path):
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _trace(tmp_path, verdict="gates-failed:language-info,machine-path",
+                   gates=[LANG_ONLY[1], {"gate": "machine-path", "ok": False,
+                                         "detail": {"cells": [15], "build_hits": [15]}}])
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["entry"] == "verify-reject"
+    assert got["gate_repair"]["resumed"] is True and "regate" not in got
+    assert [f["cell"] for f in got["verify"]["findings"]] == [15]
 
 
 # ---------------------------------------------------------------- gate repair
