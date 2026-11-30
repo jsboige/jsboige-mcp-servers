@@ -377,14 +377,24 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         # The build prompts have carried the thread tail all along; this prompt did not, and
         # an acceptance amendment lives in the THREAD (24/11, CoursIA#28079: the 11:52Z
         # amendment struck the "arithmetic parity" ground the 12:29Z and 00:33Z rejects rested
-        # on). Only non-bot voices are rendered (fetch_issue voices="non-bot"): acceptance
-        # words belong to humans and coordinators, never to the producing agent.
+        # on). The thread is filtered by WORD, not by account (fetch_issue voices="non-bot",
+        # thread_voice_kept): an amendment, an [OVERRIDE] or an [ASK] is rendered whatever the
+        # account, a lifecycle word never is. The prompt must say so — the text below described
+        # the old account sort (review 6104883650, W1), and a model reading "[ASK]" without
+        # this could weigh an agent's open question like an acceptance amendment.
         + (f"## Fil de l'issue — extrait récent (parole d'acceptation)\n"
-           "Ce fil ne porte que les commentaires de comptes humains et coordinateurs : un "
-           "amendement d'acceptation posté ici fait foi comme le corps, et un motif qu'il a "
-           "déclaré non recevable ne fonde pas un rejet. Les affirmations des agents de "
-           "production n'y figurent pas — elles restent à contre-vérifier comme les faits "
-           "mécaniques.\n"
+           "Ce fil est trié par la parole, pas par le compte. Y figurent : un amendement "
+           "d'acceptation ; une consigne marquée `[OVERRIDE]` ; une question marquée `[ASK]` ; "
+           "et ce qu'écrit un compte humain. N'y figurent pas les mots de cycle d'un agent de "
+           "production (`[CLAIMED]`, `[RELEASED]`, `[DELIVERED]`, `[INFO]`).\n"
+           "- Un amendement d'acceptation ou une consigne `[OVERRIDE]` fait foi comme le "
+           "corps : un motif qu'il déclare non recevable ne fonde pas un rejet.\n"
+           "- Un `[ASK]` est une question OUVERTE, de la part de qui qu'elle vienne : il "
+           "demande, il ne décide pas. Il ne modifie ni les critères ni l'acceptation, et tu "
+           "n'as pas à y répondre.\n"
+           "- Ce qu'un compte bot écrit hors de ces marqueurs n'atteint pas ce fil. Une "
+           "affirmation de fait d'un agent de production reste à contre-vérifier comme les "
+           "faits mécaniques, marqueur ou pas.\n"
            f"{nbcd._cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
            if issue.get("comments") else "")
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")

@@ -161,12 +161,21 @@ writer contract that keeps notebook sources in list-of-lines form (CoursIA conve
 
 ## What the verifier reads (producer ≠ verifier, 24/11)
 
-`nb_coder_verify.py` judges on the issue **title, body and the thread's non-bot voices** — the
-human and coordinator accounts, i.e. the ones that arbitrate acceptance — plus the source, the
-deliverable, the mechanical facts and its own previous round. An acceptance amendment posted in
-the thread therefore reaches it. A producing agent's own thread posts (claims, releases, consignes)
-never do: `fetch_issue(..., voices="non-bot")` keeps them out of the prompt, so "independent" is
-not just a rule on models. Spec drafts are bot-posted by design and are unaffected: the selection
+`nb_coder_verify.py` judges on the issue **title, body and a filtered thread** plus the source,
+the deliverable, the mechanical facts and its own previous round. The filter
+(`fetch_issue(..., voices="non-bot")` → `thread_voice_kept`) sorts by **word first, by account
+only otherwise** (review 6104883650 of ms#1917):
+
+| The comment carries… | Rendered to the verifier? |
+|---|---|
+| an amendment, an `[OVERRIDE]` or an `[ASK]` | **Yes**, whatever the account — the 23/11 08:10:28Z `[OVERRIDE]` of #28079 was lane-bot-posted and carried the criteria the 11:52Z amendment amends |
+| an own lifecycle word (`[CLAIMED]`, `[CLAIMED-AMEND]`, `[RELEASED]`, `[DELIVERED]`, `[INFO]`) | **No**, whatever the account |
+| only lifecycle lines as **quotations** (`> [CLAIMED] …`) | falls through to the account rule — citing a lane's word is not saying it |
+| no coordination marker | by account: a `[bot]` suffix stays out, anything else stays in |
+
+So "independent" is not just a rule on models. The prompt names the rules to the verifier: an
+amendment and an `[OVERRIDE]` carry the weight of the body, an `[ASK]` is an **open question**
+that decides nothing. Spec drafts are bot-posted by design and are unaffected: the selection
 of a target's spec still reads every comment.
 
 The reviser (`revision_prompt`) gets the same thread tail as the build prompts, so it can contest

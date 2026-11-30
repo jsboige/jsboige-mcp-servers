@@ -16,12 +16,14 @@ while the build prompts carried the thread tail (`## Fil (extrait récent)`). Th
 notebook to a finding the thread had struck. The grain was delivered (CoursIA#28431) only
 after the amendment had been copied into the issue body by hand.
 
-Pinned here: the verifier's prompt renders the thread's NON-BOT voices and nothing a lane
-bot wrote (a producing agent's words never reach an independent verifier); spec selection
-still reads every comment, bot-posted or not; the recent tail is what survives a long
-thread; the reviser sees the same thread tail as the build prompts; the driver forwards
-its `--conventions` to the verifier. No GitHub, no engine: `gh` is faked, `subprocess.run`
-is captured.
+Pinned here: the verifier's prompt renders a thread sorted by WORD first, by account only
+otherwise (ms#1917, review 6104883650) — an amendment, an `[OVERRIDE]` or an `[ASK]` reaches
+the verifier whatever the account; a producing agent's own lifecycle words never do, a
+QUOTED lifecycle line is not an own word; spec selection still reads every comment,
+bot-posted or not; the prompt tells the verifier that an `[ASK]` decides nothing; the recent
+tail is what survives a long thread; the reviser sees the same thread tail as the build
+prompts; the driver forwards its `--conventions` to the verifier. No GitHub, no engine: `gh`
+is faked, `subprocess.run` is captured.
 """
 import json
 import sys
@@ -150,6 +152,47 @@ def test_a_lifecycle_word_is_dropped_whatever_the_account():
     assert issue["comments"].strip() == ""
 
 
+# W3 of review 6104883650: VOICE_MARKER_RE accepts any `>` in the line prefix, so a human
+# CITING a lane's line was sorted like the lane — dropped, where the account sort had kept
+# every human. The case is not on #28079; the pin is built from the reviewer's statement.
+QUOTED_CLAIM = "> [CLAIMED] lane myia-po-2028:claudish -- Fournee w3w : C# vague 4"
+QUOTED_INFO = "> * [INFO] un fait cité\n> suite de la citation"
+
+
+def test_a_human_quoting_a_lifecycle_line_is_kept():
+    thread = [cm(1, QUOTED_CLAIM + "\n\nCe claim est le mien : je le maintiens.", "jsboige",
+               "2026-11-25T10:00:00Z"),
+              cm(2, QUOTED_INFO, "myia-ai-01", "2026-11-25T10:05:00Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert "je le maintiens" in issue["comments"], "citing a lane's word is not saying it"
+    assert "suite de la citation" in issue["comments"]
+
+
+def test_a_bot_quoting_a_lifecycle_line_stays_out():
+    """A quoted lifecycle line is no own word, so the ACCOUNT decides again — and it is a bot."""
+    thread = [cm(1, QUOTED_CLAIM, "coursia-lane-po-2028[bot]", "2026-11-25T10:00:00Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert issue["comments"].strip() == ""
+
+
+def test_a_bulleted_lifecycle_line_is_still_an_own_word():
+    """Only a QUOTATION is not an own word: `* [INFO]` is the comment's own list item."""
+    thread = [cm(1, "* [INFO] un fait", "jsboige", "2026-11-25T10:00:00Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert issue["comments"].strip() == ""
+
+
+def test_an_own_lifecycle_word_beside_a_quotation_is_still_dropped():
+    thread = [cm(1, f"{QUOTED_CLAIM}\n\n[DELIVERED] lane x -- PR #1", "jsboige",
+               "2026-11-25T10:00:00Z")]
+    issue = {"title": "T", "body": "B"}
+    d.select_target_spec(issue, thread, None, voices="non-bot")
+    assert issue["comments"].strip() == ""
+
+
 # ---------------------------------------------------------------- the spec is not lost
 def _spec(target, marker):
     return (f"[SPEC-DRAFT] lane x -- brouillon\n\n---\n\n## Objet\n\n"
@@ -207,6 +250,22 @@ def test_the_verifier_prompt_has_no_thread_block_without_a_thread():
     assert "## Fil de l'issue" not in p
     p = v.verify_prompt({"title": "T", "body": "B", "comments": ""}, "SRC", "BUILT", {}, "")
     assert "## Fil de l'issue" not in p
+
+
+def test_the_prompt_tells_the_verifier_what_the_filter_lets_through():
+    """W1 of review 6104883650: the prompt described the old account sort ("comptes humains et
+    coordinateurs", "les affirmations des agents de production n'y figurent pas") while the
+    thread can now hold a bot-posted [OVERRIDE] or [ASK]. Left unsaid, a model could weigh
+    an agent's open question like an acceptance amendment."""
+    issue = {"title": "T", "body": "B", "comments": f"--- x 2026-11-23T05:00:00Z\n[ASK] un critère ?"}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "")
+    block = p[p.index("## Fil de l'issue"):p.index("## SOURCE")]
+    assert "trié par la parole, pas par le compte" in block
+    assert "`[OVERRIDE]`" in block and "`[ASK]`" in block
+    assert "il demande, il ne décide pas" in block, "an [ASK] is an open question, not an amendment"
+    assert "comptes humains et coordinateurs" not in block, "the old account sort is gone"
+    old = "Les affirmations des agents de production n'y figurent pas"
+    assert old not in block, "the old account sort is gone"
 
 
 def test_fetch_issue_hands_the_verifier_the_filtered_thread(monkeypatch):

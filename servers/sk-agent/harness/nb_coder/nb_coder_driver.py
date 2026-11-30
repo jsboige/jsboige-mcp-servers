@@ -370,6 +370,12 @@ VOICE_KEEP_MARKERS = frozenset({"OVERRIDE", "ASK"})
 VOICE_DROP_MARKERS = frozenset({"CLAIMED", "CLAIMED-AMEND", "RELEASED", "DELIVERED", "INFO"})
 VOICE_MARKER_RE = re.compile(r"(?m)^[ \t>*_]*\[\s*([A-Z][A-Z0-9_-]*)\s*\]")
 VOICE_AMENDMENT_RE = re.compile(r"(?im)^[ \t>*_]*\**\s*amendement\b")
+# A lifecycle marker is the comment's OWN word only on a line nothing quotes (review
+# 6104883650 of ms#1917, W3): `> [CLAIMED] …` is someone CITING a lane's word, and citing
+# it is not saying it. VOICE_MARKER_RE accepts any `>` in its prefix, so a human quoting a
+# lane's line was dropped like the lane itself — a regression on human voices.
+VOICE_OWN_DROP_RE = re.compile(
+    r"(?m)^[ \t*_]*\[\s*(?:" + "|".join(sorted(VOICE_DROP_MARKERS)) + r")\s*\]")
 
 
 def thread_voice_kept(c: dict) -> bool:
@@ -377,9 +383,11 @@ def thread_voice_kept(c: dict) -> bool:
 
     MARKER first: a coordination word ([OVERRIDE], [ASK]) or an amendment is kept whatever
     the account; a lifecycle word ([CLAIMED], [CLAIMED-AMEND], [RELEASED], [DELIVERED],
-    [INFO]) is dropped whatever the account. Only a comment with NO coordination marker is
-    sorted by account: a lane bot's plain production chatter stays out, a human's stays
-    in (a bot account named `lane-bot` without the `[bot]` suffix is NOT a bot).
+    [INFO]) is dropped whatever the account — unless every lifecycle line is a QUOTATION
+    (`> [CLAIMED] …`), which then falls through to the account rule. Only a comment with
+    NO own coordination marker is sorted by account: a lane bot's plain production chatter
+    stays out, a human's stays in (a bot account named `lane-bot` without the `[bot]`
+    suffix is NOT a bot).
     """
     body = c.get("body") or ""
     m = VOICE_MARKER_RE.search(body)
@@ -388,7 +396,7 @@ def thread_voice_kept(c: dict) -> bool:
         return True
     if VOICE_AMENDMENT_RE.search(body):
         return True
-    if marker in VOICE_DROP_MARKERS:
+    if marker in VOICE_DROP_MARKERS and VOICE_OWN_DROP_RE.search(body):
         return False
     return not str(c.get("login") or "").endswith("[bot]")
 
