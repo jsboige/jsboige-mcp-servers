@@ -31,7 +31,10 @@
  * The id IS the completion witness — a first-copied file (package.json) says
  * nothing about the files that follow it.
  *
- * @version 1.2.0 — ms#1910 review (staged publication, hash verified on the
+ * @version 1.3.0 — issue #5000 (a dependency is regular when its real path is
+ *   its own name under its own install tree, so a worktree whose node_modules
+ *   is a junction publishes like the checkout it points at); 1.2.0 — ms#1910
+ *   review (staged publication, hash verified on the
  *   copy, stale staging cleanup, runtime files excluded from the read-back,
  *   workspace packages read from `dependencies` and told from regular ones by
  *   the install tree); 1.1.0 — issue #4918 (bundled workspace dependencies);
@@ -110,31 +113,48 @@ export function findInstalledPackage(name, fromDir) {
   }
 }
 
-/** The node_modules directory holding `entry` — the install tree an entry never leaves unless it is a link out of it. */
-function installTreeOf(entry) {
-  for (let dir = entry; ; dir = path.dirname(dir)) {
-    if (path.basename(dir) === 'node_modules') return dir;
-    if (path.dirname(dir) === dir) return null;
+/**
+ * The node_modules directory holding `dir` — the install tree it sits in.
+ *
+ * The tree is read off the REAL path of the package: an install tree
+ * reached through a junction (a worktree whose node_modules points at
+ * another checkout's) keeps its files under the TARGET, and the path
+ * spelled by the entry says nothing about where they are.
+ */
+function installTreeOf(dir) {
+  for (let d = dir; ; d = path.dirname(d)) {
+    if (path.basename(d) === 'node_modules') return d;
+    if (path.dirname(d) === d) return null;
   }
 }
 
-function isInside(tree, dir) {
-  const rel = path.relative(tree, dir);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
 /**
- * A regular dependency is installed inside the node_modules tree that holds
- * its entry and never leaves it — a pnpm store too, which links to `.pnpm/`
- * under the same tree. npm links a workspace member from elsewhere: its
- * source tree, rebuilt in place, so its real path escapes that tree. The test
- * is on that escape, not on the segments of the real path — a workspace
- * checked out under a folder named node_modules is still a workspace
- * (ms#1910 review).
+ * A regular dependency sits in an install tree, at exactly its own name:
+ * `<tree>/<name>` — or `<tree>/@scope/<name>`. Nothing else is regular.
+ *
+ * npm links a workspace member from elsewhere: its source tree, rebuilt in
+ * place, so it lands anywhere but under its own name, and it is bundled.
+ * The test is on that name, not on the segments of the real path — a
+ * workspace checked out under a folder named node_modules is still a
+ * workspace (ms#1910 review).
+ *
+ * A pnpm store is regular too: it links into `.pnpm/<pkg>/node_modules/`,
+ * which is an install tree of its own, at the package's own name.
+ *
+ * The tree comes from the REAL path, not from the entry. An install tree
+ * reached through a junction spells its entry under the junction and its
+ * files under the target: reading the tree off the entry made every
+ * dependency of such a worktree look like a workspace, and the publish
+ * refused them all for a missing dist/ (#5000).
  */
-function isRegularDependency(entry, realDir) {
-  const tree = installTreeOf(entry);
-  return tree !== null && isInside(tree, realDir);
+function isRegularDependency(name, realDir) {
+  const tree = installTreeOf(realDir);
+  if (tree === null) return false;
+  const expected = path.join(tree, ...name.split('/'));
+  // The two paths are compared, not resolved: a workspace source that merely
+  // RESOLVES to the name would read as regular again — the hole ms#1910 closed.
+  // path.relative is case-insensitive on Windows, where the filesystem is.
+  return path.relative(realDir, expected) === '';
 }
 
 /**
@@ -153,7 +173,7 @@ export function workspaceDependencies(packageDir) {
     const entry = findInstalledPackage(name, packageDir);
     if (!entry) continue;
     const realDir = fs.realpathSync(entry);
-    if (!isRegularDependency(entry, realDir)) bundled.push({ name, realDir });
+    if (!isRegularDependency(name, realDir)) bundled.push({ name, realDir });
   }
   return bundled;
 }
