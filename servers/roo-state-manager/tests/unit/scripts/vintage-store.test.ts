@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 const libPath = new URL('../../../scripts/lib/vintage-store.mjs', import.meta.url);
 const {
     hashTree, vintageNameFor, vintageNameOnDisk, stagingPathFor, cleanStaleStaging,
-    listVintages, pruneVintages, vintageHasLiveRef, workspaceDependencies,
+    listVintages, pruneVintages, vintageHasLiveRef, workspaceDependencies, findInstalledPackage,
 } = await import(libPath.href);
 
 let tmpRoot: string;
@@ -264,10 +264,14 @@ describe('workspaceDependencies — the install tree of the real path (#5000)', 
         // Read off the entry, the real path left that tree: every dependency of
         // the worktree read as a workspace, and the publish refused them all
         // for a dist/ they never had.
+        // The dependency must be FOUND first: an uninstalled one is skipped
+        // silently, and the assertion below would then hold for the wrong reason.
+        expect(findInstalledPackage('dotenv', server)).toBeTruthy();
         expect(workspaceDependencies(server).map((b) => b.name)).not.toContain('dotenv');
     });
 
     it('keeps a dependency regular when its install tree is its own', () => {
+        expect(findInstalledPackage('dotenv', plainServer)).toBeTruthy();
         expect(workspaceDependencies(plainServer).map((b) => b.name)).not.toContain('dotenv');
     });
 

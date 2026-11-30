@@ -138,6 +138,12 @@ function installTreeOf(dir) {
  * workspace checked out under a folder named node_modules is still a
  * workspace (ms#1910 review).
  *
+ * The one shape npm does not produce: a workspace member whose source sits
+ * DIRECTLY at `<tree>/<name>`, with no directory in between. npm keeps
+ * workspace members at `<root>/packages/<x>` and regular packages at
+ * `<root>/node_modules/<x>`, so the two never collide — but a source laid
+ * out by hand that way reads as regular and is not bundled.
+ *
  * A pnpm store is regular too: it links into `.pnpm/<pkg>/node_modules/`,
  * which is an install tree of its own, at the package's own name.
  *
