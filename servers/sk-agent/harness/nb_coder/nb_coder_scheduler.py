@@ -407,6 +407,11 @@ CONTENT_FAILURE_PREFIXES = (
     # origin/main while the port was built. The engine served the whole run; the port is
     # stale, so stage 5 refuses the push and a retry re-ports from the new source.
     "source-drifted",
+    # 24/11: plan, build and verify were served, then a repo guard replayed after
+    # the integration MEASURED red and stage 5 kept the branch unpushed. A served
+    # run: it proves the capacity and never blocks the ramp; the branch and the
+    # guards' tails are in the trace for the lane to repair.
+    "pr-integration-red",
 )
 
 
@@ -433,6 +438,12 @@ SEAT_REFUSAL_VERDICTS = (
 )
 ADMISSION_FAILURE_PREFIXES = (
     "refused-claim",
+    # 24/11 (ms#1912 review): a stage-5 relaunch whose deterministic delivery branch
+    # already exists -- refused by the driver's preflight BEFORE any model call. The
+    # first pass kept the branch (a `pr-integration-red` and its commits), so nothing
+    # is judged here either: the engine was never asked. Same class as the claim
+    # refusals -- it costs nothing and must not hold the ramp for the whole retry loop.
+    "refused-branch-held",
 ) + SEAT_REFUSAL_VERDICTS
 
 
@@ -1867,7 +1878,9 @@ class Scheduler:
         Never released: a foreign holder (late-claim refusals), our own [DELIVERED] or
         [RELEASED], an issue without markers, an issue another active grain of ours still
         builds (lot issues carry several notebooks), a launch the driver refused before
-        any call (SEAT_REFUSAL_VERDICTS), or an unreadable thread.
+        any call (SEAT_REFUSAL_VERDICTS), a relaunch refused on its held delivery branch
+        (`refused-branch-held`: the first pass's commits, or its pushed PR, are the
+        lane's own delivery), or an unreadable thread.
 
         Kept on a first content failure that left a resumable trace (26/11): the claim
         guard reads ANY [RELEASED] as a full close of the lane on the whole ISSUE and
@@ -1890,6 +1903,12 @@ class Scheduler:
             # SEAT_REFUSAL_VERDICTS). A kept claim goes stale after the guard's 48 h.
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="seat-refusal", verdict=verdict)
+        if (verdict or "").strip().startswith("refused-branch-held"):
+            # refused before any call too, and the grain's delivery sits on that branch
+            # (kept commits, or a pushed PR to follow): a [RELEASED] would hand the issue
+            # to another lane over it (ms#1912, merge of main 29/11).
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="branch-held", verdict=verdict)
         trace = self.resumable_trace(key, item, verdict)
         if trace is not None:
             # the callee tolerates a key with no grain record (`.get(key, {})`); this write

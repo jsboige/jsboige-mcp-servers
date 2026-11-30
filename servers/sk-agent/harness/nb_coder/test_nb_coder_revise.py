@@ -1045,6 +1045,21 @@ def test_verify_from_redelivers_an_approved_build_without_a_model_turn(monkeypat
     assert build["build"]["changed"] is False and build["build"]["by"] == "sha256"
 
 
+def test_a_red_guard_delivery_is_recycled_without_a_model_turn(monkeypatch, tmp_path):
+    """ms#1912 (merge of main, 29/11): a build approved, then kept unpushed because a repo
+    guard measured red after the integration (CoursIA#29300: check-nav-chain, 8
+    orphan_entry). Once the guard's cause is repaired, stage 5 alone is re-run on that
+    build -- the paid grain is recycled, never rebuilt."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    red = "pr-integration-red:check-nav-chain"
+    got = _resume(_verify_args(tmp_path, _pr_trace(tmp_path, verdict=red)))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and seen["loop"] == 0
+    assert got["calls"] == []
+    assert got["stages"]["pr_resume"]["from"] == red
+    assert got["stages"]["pr_resume"]["pushed_sha"] is None     # never pushed: no lease
+
+
 def test_a_pr_resume_stops_below_stage_5(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
     monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
@@ -1142,8 +1157,11 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     prefixes = set(D.PR_REFUSED_VERDICTS)
     assert "source-drifted:" in prefixes          # the gate of every source-drifted:<class>
     assert all(n in prefixes or any(n.startswith(p) for p in prefixes) for n in names)
-    # …and the f-string ones (source-drifted:<class>) are covered by that prefix
-    assert all(w.startswith('f"source-drifted:') for w in written if w.startswith("f"))
+    # …and the f-string ones (source-drifted:<class>, pr-integration-red:<guards>) are
+    # covered by their prefix
+    assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:'))
+               for w in written if w.startswith("f"))
+    assert "pr-integration-red:" in prefixes      # a red-guard delivery is recyclable (ms#1912)
 
 
 @pytest.mark.parametrize("verdict, recorded, lease", [
