@@ -20,7 +20,9 @@ so a record the runner redid after a corrective push goes out again, and nothing
 Just before sending, the series checklist is read again: a record for a notebook the bot has
 audited since the runner produced it is superseded and left out (logged, not marked sent).
 A record from a ledger source (runner --ledger) carries its ledger path; that ledger is re-read
-instead, under the same rule the runner selected with (nb_audit_runner.ledger_todo).
+instead, under the same rule the runner selected with (nb_audit_runner.ledger_todo), each
+record against the ledger IT names (ledger_filter): a record whose ledger file is gone is
+orphaned and dropped, and an unreadable ledger holds back only its own records.
 The DMs are sent programmatically through a short-lived roo-state-manager stdio process, so
 the payload never passes through an agent's context. Dry-run is the default.
 
@@ -61,6 +63,49 @@ def load_series(landing: Path) -> list[tuple[str, dict]]:
         if f.is_file():
             out.append((d.name, json.loads(f.read_text(encoding="utf-8"))))
     return out
+
+
+def ledger_filter(sdir: str, new: list[tuple[str, dict]]
+                  ) -> tuple[list[tuple[str, dict]], list[str], int]:
+    """Split a ledger series' pending records by the ledger EACH record names.
+
+    Returns (still to deliver, superseded rels, number of ledgers that failed to read).
+    Why per record: when Hermes restarts it writes a new `audit-<pid>/ledger.json` and the
+    seat's NB_AUDIT_LEDGERS is repointed, but the records produced before keep the old path.
+    Reading only the first record's ledger (ms#2026) then raised OSError on every pass for the
+    whole series, so nothing reached Hermes while the runner kept producing (review
+    myia-ai-01:roo-extensions, 30/11 09:27Z). Now:
+      - a readable ledger supersedes the records it no longer lists, as before;
+      - a ledger that no longer EXISTS orphans its records: they cannot be confirmed as still
+        wanted, so they are dropped from this pass and logged, without an error;
+      - any other read failure skips that ledger's records only and counts one error.
+    """
+    groups: dict[str, list[tuple[str, dict]]] = {}
+    for rel, r in new:
+        groups.setdefault(r.get("ledger") or "", []).append((rel, r))
+    keep: list[tuple[str, dict]] = []
+    stale: list[str] = []
+    failed = 0
+    for lpath, recs in groups.items():
+        try:
+            if not lpath:
+                raise ValueError("record carries no ledger path")
+            todo_rel = set(ledger_todo(Path(lpath)))
+        except FileNotFoundError:
+            log(f"{sdir}: ledger {lpath} no longer exists -- {len(recs)} orphaned record(s) "
+                f"dropped this pass: " + ", ".join(rel.rsplit("/", 1)[-1] for rel, _ in recs))
+            continue
+        except (RuntimeError, OSError, ValueError) as exc:
+            log(f"{sdir}: ledger {lpath or '?'} unreadable ({str(exc)[:160]}) -- "
+                f"{len(recs)} record(s) NOT delivered this pass")
+            failed += 1
+            continue
+        for rel, r in recs:
+            if rel in todo_rel:
+                keep.append((rel, r))
+            else:
+                stale.append(rel)
+    return keep, stale, failed
 
 
 def source_ref(issue) -> str:
@@ -256,19 +301,20 @@ def main() -> int:
             # only, and count the pass as failed.
             # A ledger source re-reads the bot's ledger (full repo paths) instead: the bot flips a
             # notebook to "audité" there, and no checklist lists it. Same isolation on failure.
-            lpath = new[0][1].get("ledger")
-            try:
-                if lpath:
-                    todo_rel = set(ledger_todo(Path(lpath)))
-                    stale = [rel for rel, _ in new if rel not in todo_rel]
-                else:
+            if any(r.get("ledger") for _, r in new):
+                new, stale, failed = ledger_filter(sdir, new)
+                errors += failed
+                if not new and not stale:
+                    continue
+            else:
+                try:
                     todo = {name.rsplit("/", 1)[-1] for name in series_checklist(new[0][1]["issue"])[2]}
-                    stale = [rel for rel, _ in new if rel.rsplit("/", 1)[-1] not in todo]
-            except (RuntimeError, OSError, ValueError) as exc:
-                log(f"{sdir}: {'ledger' if lpath else 'checklist'} unreadable ({str(exc)[:160]}) -- "
-                    f"{len(new)} record(s) NOT delivered this pass")
-                errors += 1
-                continue
+                except (RuntimeError, OSError, ValueError) as exc:
+                    log(f"{sdir}: checklist unreadable ({str(exc)[:160]}) -- "
+                        f"{len(new)} record(s) NOT delivered this pass")
+                    errors += 1
+                    continue
+                stale = [rel for rel, _ in new if rel.rsplit("/", 1)[-1] not in todo]
             if stale:
                 log(f"{sdir}: {len(stale)} record(s) superseded, already audited by the bot: "
                     + ", ".join(rel.rsplit("/", 1)[-1] for rel in stale))
