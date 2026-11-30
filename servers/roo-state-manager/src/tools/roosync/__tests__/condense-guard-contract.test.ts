@@ -4,6 +4,7 @@ import {
   bulletContractFor,
   guardCorrectiveContract,
   guardCorrectivePasses,
+  cloudCondenseWithRetry,
   CONDENSE_CUT_MARKER,
 } from '../dashboard.js';
 
@@ -16,6 +17,8 @@ import {
 const mockChatCreate = vi.fn();
 const mockGetChatClient = vi.fn();
 const mockFallbackCreate = vi.fn();
+// The chain under test: a comma-separated model list, like FALLBACK_LLM_MODEL_ID.
+const mockModels = { id: 'test-fallback-model' };
 const mockGetFallbackClient = vi.fn();
 
 vi.mock('@/services/openai', () => ({
@@ -23,7 +26,7 @@ vi.mock('@/services/openai', () => ({
   resetChatOpenAIClient: vi.fn(),
   getLLMModelId: () => 'test-model',
   getFallbackChatOpenAIClient: () => mockGetFallbackClient(),
-  getFallbackLLMModelId: () => 'test-fallback-model',
+  getFallbackLLMModelId: () => mockModels.id,
 }));
 
 const CAP = 2 * 1024;
@@ -52,6 +55,7 @@ beforeEach(() => {
   mockGetChatClient.mockReset();
   mockGetChatClient.mockReturnValue({ chat: { completions: { create: mockChatCreate } } });
   mockFallbackCreate.mockReset();
+  mockModels.id = 'test-fallback-model';
   mockGetFallbackClient.mockReset();
   mockGetFallbackClient.mockReturnValue({ chat: { completions: { create: mockFallbackCreate } } });
 });
@@ -265,5 +269,61 @@ describe('condenseTextIfTooLarge — the contract stays inside its scope', () =>
     mockFallbackCreate.mockResolvedValueOnce(cloudReply('under cap'));
     await runSummary();
     expect(systemOf(mockFallbackCreate.mock.calls[0][0])).not.toContain('puces');
+  });
+});
+
+describe('cloudCondenseWithRetry — the corrective path reports everything it billed (review ms#2035)', () => {
+  const withUsage = (content: string, finish: 'stop' | 'max_tokens', output: number, input = 100) =>
+    ({ choices: [{ message: { content }, finish_reason: finish }], usage: { prompt_tokens: input, completion_tokens: output } });
+  const runChain = () => {
+    const first = bulletContractFor(inputText, CAP, true)!;
+    return cloudCondenseWithRetry(first.systemPrompt, inputText, {
+      maxTokens: 2560, temperature: 0.3, passDeadlineMs: Date.now() + 60_000, // absolute deadline, like the caller's
+      validate: () => null, maxSizeBytes: CAP,
+      corrective: {
+        maxPasses: 2, maxTokens: 2560,
+        promptFor: (answer: string) => guardCorrectiveContract(answer, CAP, first.M, true)?.systemPrompt ?? null,
+      },
+    });
+  };
+
+  it('a model that fails its corrective pass is billed in full when the NEXT model converges', async () => {
+    mockModels.id = 'm1,m2';
+    mockFallbackCreate
+      .mockResolvedValueOnce(withUsage(firstAnswer, 'stop', 1000))   // m1: complete, over the cap
+      .mockResolvedValueOnce(withUsage(shortAnswer, 'max_tokens', 2000, 500)) // m1: corrective pass, cut
+      .mockResolvedValueOnce(withUsage(shortAnswer, 'stop', 50, 100)); // m2: converges
+    const r = await runChain();
+    expect(r !== null && 'content' in r).toBe(true);
+    expect(r!.usage).toEqual({ input: 700, output: 3050 });
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(3);
+  });
+
+  it('a chain that fails entirely still reports the first answer and every corrective pass', async () => {
+    mockFallbackCreate
+      .mockResolvedValueOnce(withUsage(firstAnswer, 'stop', 1000))
+      .mockResolvedValueOnce(withUsage(firstAnswer.replace(/X/g, 'Y'), 'stop', 900)); // non-converger
+    const r = await runChain();
+    expect(r !== null && !('content' in r)).toBe(true);
+    expect(r!.usage).toEqual({ input: 200, output: 1900 });
+    if (r === null || 'content' in r) throw new Error('expected a failed chain');
+    expect(r.attempts).toBe(2);
+  });
+
+  it('a converged corrective pass reports both round-trips', async () => {
+    mockFallbackCreate
+      .mockResolvedValueOnce(withUsage(firstAnswer, 'stop', 1000))
+      .mockResolvedValueOnce(withUsage(shortAnswer, 'stop', 400));
+    const r = await runChain();
+    expect(r !== null && 'content' in r && r.viaCorrectivePass).toBe(1);
+    expect(r!.usage).toEqual({ input: 200, output: 1400 });
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(2);
+  });
+
+  it('a first answer under the cap is one round-trip, usage unchanged', async () => {
+    mockFallbackCreate.mockResolvedValueOnce(withUsage(shortAnswer, 'stop', 40));
+    const r = await runChain();
+    expect(r!.usage).toEqual({ input: 100, output: 40 });
+    expect(mockFallbackCreate).toHaveBeenCalledTimes(1);
   });
 });

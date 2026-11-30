@@ -1093,7 +1093,7 @@ function getFallbackModelChain(): string[] {
  * result, the errors of every model tried (if all failed), or null when the
  * fallback is unconfigured.
  */
-async function cloudCondenseWithRetry(
+export async function cloudCondenseWithRetry(
   systemPrompt: string,
   userPrompt: string,
   opts: {
@@ -1213,6 +1213,7 @@ async function cloudCondenseWithRetry(
         const prov = opts.provenance ? ' ' + opts.provenance : '';
         let answer = result;
         let pass = 0;
+        attempts++; // the first answer was a round-trip (review ms#2035, po-2025:claudish)
         let usageTotal = result.usage ? addTokenUsage(answeredUsageTotal, result.usage) : answeredUsageTotal;
         while (pass < opts.corrective.maxPasses && Buffer.byteLength(answer.content, 'utf8') > cap) {
           const previousSize = Buffer.byteLength(answer.content, 'utf8');
@@ -1277,6 +1278,10 @@ async function cloudCondenseWithRetry(
           answer = next;
         }
         candidates.push({ content: answer.content, model: answer.model, cut: false });
+        // #4434 G2: this model billed its first answer and every corrective pass —
+        // fold them back on EVERY exit that hands off, or the next model's success
+        // (and a chain that fails entirely) under-reports what was spent.
+        answeredUsageTotal = usageTotal;
         lastError = `not converged under the cap after ${pass} corrective pass(es)`;
         break; // the chain is the retry: the next model takes over
       }
