@@ -150,17 +150,73 @@ def test_capacity_deferred_is_retried_after_backoff(tmp_path):
     clock["t"] += 10
     sched.tick()                                  # reap -> deferred
     g = sched.state["grains"]["#1:Dir/N1.ipynb"]
-    assert g["status"] == "deferred" and g["attempts"] == 1
+    # a bare (pre-work) refusal judged nothing: its launch is refunded
+    assert g["status"] == "deferred" and g["attempts"] == 0
+    assert g["gate_refusals"] == 1
     assert g["not_before"] > clock["t"]
     clock["t"] += 5                               # still inside backoff
     assert sched.tick()["launched"] == 0
     clock["t"] = g["not_before"] + 1
-    assert sched.tick()["launched"] == 1 and g["attempts"] == 2
+    assert sched.tick()["launched"] == 1 and g["attempts"] == 1
+
+
+def test_prework_capacity_refusals_never_exhaust_attempts(tmp_path):
+    """Measured 28-29/11 (conveyor-20261128): the driver's own probe, 60-120 s after a
+    green launch, read red on a KV-saturated engine; 38 bare refusals were each counted
+    as a launch and CoursIA#29148/#29149/#29150 died `attempts-exhausted` with no
+    content failure. The refusals are refunded, and the backoff grows on their own
+    counter -- a refunded attempt would pin it at --backoff-s."""
+    clock = {"t": 1000.0}
+    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate", rc=1,
+                          done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_attempts=1)
+    sched.clock = lambda: clock["t"]
+    key = "#1:Dir/N1.ipynb"
+    waits = []
+    for _ in range(3):
+        assert sched.tick()["launched"] == 1      # launch
+        clock["t"] += 10
+        sched.tick()                              # reap -> deferred, refunded
+        g = sched.state["grains"][key]
+        assert g["status"] == "deferred" and g["attempts"] == 0
+        waits.append(g["not_before"] - clock["t"])
+        clock["t"] = g["not_before"] + 1
+    assert g["gate_refusals"] == 3
+    assert waits == [60.0, 120.0, 180.0]
+    events = [json.loads(l) for l in
+              (sched.state_dir / "scheduler.jsonl").read_text().splitlines()]
+    assert not any(e["kind"] == "attempts-exhausted" for e in events)
+    deferred = [e for e in events if e["kind"] == "deferred"]
+    assert all(e.get("refunded") is True for e in deferred) and len(deferred) == 3
+
+
+def test_gate_refusals_exhausted_becomes_terminal(tmp_path):
+    clock = {"t": 1000.0}
+    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate", rc=1,
+                          done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_gate_refusals=2)
+    sched.clock = lambda: clock["t"]
+    key = "#1:Dir/N1.ipynb"
+    for _ in range(2):
+        assert sched.tick()["launched"] == 1
+        clock["t"] += 10
+        sched.tick()
+        clock["t"] = sched.state["grains"][key]["not_before"] + 1
+    r = sched.tick()                              # cap reached -> failed, no relaunch
+    assert r["launched"] == 0
+    assert sched.state["grains"][key]["status"] == "failed"
+    events = [json.loads(l) for l in
+              (sched.state_dir / "scheduler.jsonl").read_text().splitlines()]
+    ex = [e for e in events if e["kind"] == "gate-refusals-exhausted"]
+    assert len(ex) == 1 and ex[0]["gate_refusals"] == 2 and ex[0]["attempts"] == 0
+    assert not any(e["kind"] == "attempts-exhausted" for e in events)
 
 
 def test_attempts_exhausted_becomes_terminal(tmp_path):
     clock = {"t": 1000.0}
-    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate", rc=1,
+    # a MID-RUN refusal (suffixed verdict) met real work: it still spends its launch
+    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate: capacity gate refused "
+                                  "dispatch to swift (verdict red)", rc=1,
                           done_after=0)
     sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_attempts=1)
     sched.clock = lambda: clock["t"]
