@@ -461,7 +461,8 @@ PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
 # stage-5-only resume (`--verify-from` on the run's own record: no gate, no verify, no model
 # turn), and the claim is never released while that build waits on disk.
 DELIVERY_REFUSED_VERDICTS = ("pr-branch-failed", "pr-git-failed", "pr-push-failed",
-                             "pr-repo-unresolved", "pr-create-failed", "pr-rebase-failed")
+                             "pr-auth-shadowed", "pr-repo-unresolved",
+                             "pr-create-failed", "pr-rebase-failed")
 
 # A verifier call that never answered for a reason that says RETRY -- a provider 429, a cut
 # transport, a relaying proxy that lost its hub -- is not a crash of the verifier either:
@@ -1914,7 +1915,14 @@ class Scheduler:
         failed path of a lot froze every path of that lot, the lane's own salvage
         included. A kept [CLAIMED] goes stale after the guard's 48 h; the owning lane
         resumes the grain in its next batch (--revise-from / --verify-from on the trace
-        named in the grain's `resumable_trace`)."""
+        named in the grain's `resumable_trace`).
+
+        An approved build that outlives its delivery recoveries is not resumed
+        either: the grain fails, and `deliverable_trace` (not `resumable_trace`)
+        names its record -- the operator's next batch delivers it with
+        --verify-from on that trace. Nothing relaunches it alone; the event
+        `claim-release-skipped:approved-build-undelivered` says it is waiting
+        (30/11, review myia-web2:roo-extensions, point 4)."""
         a = self.args
         if self.claims is None or not item or not a.lane \
                 or not item.get("claim", getattr(a, "claim", False)):

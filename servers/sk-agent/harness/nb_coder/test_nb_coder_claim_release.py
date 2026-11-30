@@ -880,3 +880,24 @@ def test_a_grain_that_carries_both_resumes_is_delivered_from_its_own_record(tmp_
     # each resume alone keeps its own record
     assert _flag(sched.driver_command(DELIV, deliver_from=newer), "--verify-from") == newer
     assert _flag(sched.driver_command(DELIV, resume_from=older), "--verify-from") == older
+
+
+
+def test_a_shadowed_auth_header_is_a_delivery_refusal(tmp_path):
+    """30/11 (review myia-web2:roo-extensions, point 3b): stage 5 refuses to push when
+    git would send an Authorization header that is not the fresh token. That refusal is
+    a DELIVERY refusal like a dead push: the grain defers, the claim stays, and the
+    relaunch delivers the approved build from its own record."""
+    verdict = "pr-auth-shadowed"
+    rec = dict(APPROVED, verdict=verdict)
+    spawn = _Delivery([(rec, verdict, 1), (DELIVERED, "pr-created", 0)])
+    sched, clock = _deliv_sched(tmp_path, spawn)
+    g = _cycle(sched, clock)
+    ev, = _events(sched, "delivery-recovery")
+    assert ev["verdict"] == verdict and ev["recovery"] == 1
+    assert g["status"] == "deferred" and g["delivery_recoveries"] == 1
+    trace = g["deliver_from"]
+    assert trace and not _events(sched, "claim-released") and sched.claims.releases == []
+    _cycle(sched, clock)
+    assert g["status"] == "done" and len(spawn.calls) == 2
+    assert _flag(spawn.calls[1], "--verify-from") == trace

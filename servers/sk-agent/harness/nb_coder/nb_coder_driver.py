@@ -7412,6 +7412,118 @@ def git_auth_env(token: str | None) -> dict | None:
     return env if rewritten else None
 
 
+def _auth_header_token(value: str) -> str | None:
+    """The token an AUTHORIZATION extraheader carries; None when it carries none.
+
+    Compared by the TOKEN the value decodes to, never by its bytes: the same token
+    written in another case or another spacing is the same token. A value that says
+    `basic` and does not decode carries NOBODY's token (`""`): a header git would send
+    that cannot be read as ours is held against the fresh one."""
+    m = _AUTH_HEADER_RE.match(value or "")
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode((value[m.end():] or "").strip().encode("ascii"),
+                               validate=True).decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return raw.split(":", 1)[1] if ":" in raw else ""
+
+
+def _extraheader_entries(out: str) -> list[tuple[str, str, str]]:
+    """(origin, key, value) for every extraheader git can see.
+
+    `git config --get-regexp --null --show-origin` prints an origin token, then a
+    `key\nvalue` token, each NUL-terminated (measured 30/11)."""
+    entries, prev = [], ""
+    for tok in (out or "").split("\0"):
+        if not tok:
+            continue
+        if "\n" in tok:
+            key, value = tok.split("\n", 1)
+            entries.append((prev, key.strip(), value))
+            prev = ""
+        else:
+            prev = tok.strip()
+    return entries
+
+
+def _extraheader_applies(key: str, origin_url: str) -> bool:
+    """Does this extraheader reach origin's URL?
+
+    `http.extraheader` reaches every URL. `http.<url>.extraheader` reaches origin's
+    when its section URL is a path-prefix of origin's -- git's own rule for a
+    URL-specific section. A section URL with a wildcard is held to reach it: the
+    conservative side is a refusal that NAMES itself, never a dead token on the wire."""
+    if key == "http.extraheader":
+        return True
+    if not (key.startswith("http.") and key.endswith(".extraheader")):
+        return False
+    section = key[len("http."):-len(".extraheader")]
+    if "*" in section:
+        return True
+    section = section.rstrip("/").lower()
+    o = (origin_url or "").strip().lower()
+    return bool(o) and (o == section or o.startswith(section + "/"))
+
+
+def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[str, list[str]]:
+    """What git would SEND as an Authorization header for origin -- read FROM GIT
+    (30/11, review myia-web2:roo-extensions, point 3b).
+
+    ``git_auth_env`` rewrites the AUTHORIZATION extraheaders the launch baked into
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n. That is exact for THAT channel, and says
+    nothing about the others git reads. Measured 30/11 on this seat:
+
+    - git sends EVERY http.extraheader it collects: a stale one rides the wire next to
+      the fresh one (two Authorization lines captured on a socket);
+    - `git config --get-urlmatch http.extraheader <url>` prints ONE value of a multivar,
+      so it is not the wire set either;
+    - a `[http "<url>"] extraheader` section in a config FILE wins over the environment
+      when its URL is the more specific one: the launch's fresh header is DROPPED and
+      the file's stale one is sent.
+
+    A rewrite could therefore be recorded as effective while a dead token still went
+    out. So the truth is asked of git: every extraheader it can see is read, and every
+    AUTHORIZATION one that reaches origin must carry THIS token.
+
+    States, one meaning each:
+    - "inherited": no App token in hand -- git keeps its own credentials, as before;
+    - "not-in-env": an App token is in hand and git holds no Authorization extraheader
+      for origin -- nothing to rewrite, git will use its own credentials;
+    - "launch-header-refreshed": every Authorization extraheader that reaches origin
+      carries this token;
+    - "shadowed": one does not, or none can be read -- the delivery is refused rather
+      than pushed with a dead token.
+
+    The sources are "origin key" pairs as git reports them; never a value, never a
+    token. Never raises: an unreadable config is a refusal, not a crash."""
+    if not token or not gh_app_configured():
+        return "inherited", []
+    _, url = _git(wt, "remote", "get-url", "origin", timeout=60)
+    url = (url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        url = ""          # no HTTP origin: only a plain http.extraheader can reach it
+    rc, out = _git(wt, "config", "--get-regexp", "--null", "--show-origin",
+                   r"(^|\.)extraheader$", timeout=60, env=git_env)
+    if rc not in (0, 1):
+        return "shadowed", [f"git config unreadable (rc {rc})"]
+    stale, fresh = [], False
+    for origin, key, value in _extraheader_entries(out):
+        carried = _auth_header_token(value)
+        if carried is None:
+            continue                      # not an Authorization header: not ours to judge
+        if not _extraheader_applies(key, url):
+            continue                      # another host: git never sends it for origin
+        if carried == token:
+            fresh = True
+        else:
+            stale.append(f"{origin} {key}".strip())
+    if stale:
+        return "shadowed", stale
+    return ("launch-header-refreshed" if fresh else "not-in-env"), []
+
+
 def _env_kw(env: dict | None) -> dict:
     """`env=` for _git only when there is one: a None keeps the inherited environment."""
     return {"env": env} if env is not None else {}
@@ -7901,11 +8013,23 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         gh_token_state = "re-minted" if fresh else "mint-failed"
         token = fresh or token
     git_env = git_auth_env(token)
+    git_auth, git_auth_sources = git_auth_state(wt_path, token, git_env)
     nb_rel = args.notebook.replace("\\", "/")
     branch = args.pr_branch or default_pr_branch(args.issue, args.notebook)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
     entry: dict = {"branch": branch, "gh_token": gh_token_state,
-                   "git_auth": "launch-header-refreshed" if git_env else "inherited"}
+                   "git_auth": git_auth}
+    if git_auth == "shadowed":
+        # 30/11 (review myia-web2:roo-extensions, point 3b): the launch's header
+        # was rewritten, but another Authorization extraheader reaches git for
+        # origin -- a more specific section wins, or both ride. A dead token is
+        # never pushed: the delivery is refused, and the record says WHERE the
+        # other header lives (origin + key, never its value).
+        entry["git_auth_sources"] = git_auth_sources
+        entry["error"] = ("an Authorization extraheader git would send for origin"
+                          " is not the fresh token: no push with a dead token")
+        rec["verdict"], rec["pr"] = "pr-auth-shadowed", entry
+        return
     executed_as, kernel_note = published_execution_kernel(args, rec)
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
@@ -9297,8 +9421,8 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
 # gestures are worth retrying -- on the build as it is.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
-                       "pr-push-failed", "pr-repo-unresolved", "pr-create-failed",
-                       "pr-rebase-failed")
+                       "pr-push-failed", "pr-auth-shadowed", "pr-repo-unresolved",
+                       "pr-create-failed", "pr-rebase-failed")
 
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:

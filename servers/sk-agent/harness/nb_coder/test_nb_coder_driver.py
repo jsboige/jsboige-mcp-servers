@@ -979,12 +979,15 @@ def test_push_branch_hands_its_environment_to_both_calls_that_reach_origin(tmp_p
     assert seen == [("push", {}), ("rev-parse", {}), ("ls-remote", {})]   # None: no env=
 
 
-def _stage5_auth(tmp_path, monkeypatch, refreshed):
+def _stage5_auth(tmp_path, monkeypatch, refreshed, prepare=None, expect_verdict="pr-created",
+                 push_real=True):
     """A real stage 5 (branch, commit, push to a bare origin) with fake gh: what token
     each gh leg got, what environment the push and the drift fetch got."""
     from types import SimpleNamespace
 
     wt, _ = _push_repo(tmp_path)
+    if prepare:
+        prepare(wt)
     nb_rel = "Series/Planners-05c-Rust.ipynb"
     (wt / "Series").mkdir()
     built = tmp_path / "built.ipynb"
@@ -1010,7 +1013,7 @@ def _stage5_auth(tmp_path, monkeypatch, refreshed):
 
     def push(w, branch, **k):
         seen["push"] = k.get("env")
-        return real_push(w, branch, **k)
+        return real_push(w, branch, **k) if push_real else (0, "")
 
     def drift(*a, **k):
         seen["drift"] = k.get("env")
@@ -1026,7 +1029,7 @@ def _stage5_auth(tmp_path, monkeypatch, refreshed):
     rec = {**_STALE_KERNEL_TRACE,
            "create_mode": {"source": "Series/Planners-05c-Python.ipynb", "target": nb_rel}}
     d.stage5_pr(args, rec, wt, built, {"issue": 29186}, "ghs_run_start")
-    assert rec["verdict"] == "pr-created", rec.get("pr")
+    assert rec["verdict"] == expect_verdict, rec.get("pr")
     return rec, seen
 
 
@@ -1057,3 +1060,81 @@ def test_without_an_app_stage5_mints_nothing_and_git_inherits(tmp_path, monkeypa
     assert seen["mints"] == 0 and set(seen["tokens"]) == {"ghs_run_start"}
     assert seen["push"] is None and seen["drift"] is None
     assert rec["pr"]["gh_token"] == "no-app" and rec["pr"]["git_auth"] == "inherited"
+
+
+
+# ---- 30/11: what git would SEND is read FROM GIT (review myia-web2:roo-extensions) ----
+
+_GH_ORIGIN = "https://github.com/example/example.git"
+
+
+def _gh_origin(wt, url=_GH_ORIGIN):
+    import subprocess
+    subprocess.run(["git", "-C", str(wt), "remote", "set-url", "origin", url], check=True,
+                   capture_output=True)
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("launch-header", "launch-header-refreshed"),
+    ("local-origin", "launch-header-refreshed"),
+    ("no-header", "not-in-env"),
+    ("no-app", "inherited"),
+    ("file-url-section", "shadowed"),
+    ("file-plain-key", "shadowed"),
+    ("command-line", "shadowed"),
+    ("undecodable", "shadowed"),
+    ("other-host", "launch-header-refreshed"),
+    ("same-token-other-case", "launch-header-refreshed"),
+    ("non-auth-header", "launch-header-refreshed"),
+])
+def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
+    """The rewrite is only a claim about ONE channel. Measured 30/11: git sends every
+    http.extraheader it collects, and a config FILE's URL-specific section wins over the
+    environment -- so the truth is asked of git, not of the environment we built."""
+    wt, sh = _push_repo(tmp_path)
+    if case != "local-origin":
+        _gh_origin(wt)
+    pairs, token = [("http.extraheader", _STALE)], "ghs_fresh"
+    if case == "no-header":
+        pairs = [("http.extraheader", "X-Trace: 1")]
+    elif case == "file-url-section":
+        sh("git", "-C", str(wt), "config", "http.https://github.com/.extraheader", _STALE)
+    elif case == "file-plain-key":
+        sh("git", "-C", str(wt), "config", "--add", "http.extraheader", _STALE)
+    elif case == "command-line":
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'http.extraheader={_STALE}'")
+    elif case == "undecodable":
+        sh("git", "-C", str(wt), "config", "http.https://github.com/.extraheader",
+           "Authorization: Basic !!!not-base64!!!")
+    elif case == "other-host":
+        sh("git", "-C", str(wt), "config", "http.https://gitlab.com/.extraheader", _STALE)
+    elif case == "same-token-other-case":
+        sh("git", "-C", str(wt), "config", "http.https://github.com/.extraheader",
+           "authorization: basic " + _b64_header("ghs_fresh").split("basic ")[1])
+    elif case == "non-auth-header":
+        pairs = [("http.extraheader", _STALE), ("http.extraheader", "X-Trace: 1")]
+    _app_env(monkeypatch, pairs)
+    if case == "no-app":
+        monkeypatch.delenv("NBCODER_GH_APP_ID")
+    state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
+    assert state == expected, (case, state, sources)
+    if expected == "shadowed":
+        assert sources and all("ghs_" not in s for s in sources)
+
+
+def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monkeypatch):
+    """The rewrite is recorded only when git agrees. A config FILE holding an
+    Authorization extraheader for origin makes the record say `shadowed` and refuses the
+    delivery before any git gesture -- nothing dead goes on the wire."""
+    def prepare(wt):
+        _gh_origin(wt)
+        d._git(wt, "config", "http.https://github.com/.extraheader", _STALE)
+
+    _app_env(monkeypatch, [("http.extraheader", _STALE)])
+    rec, seen = _stage5_auth(tmp_path, monkeypatch, refreshed="ghs_fresh", prepare=prepare,
+                             expect_verdict="pr-auth-shadowed", push_real=False)
+    assert seen["push"] is None and seen["drift"] is None, "refused before any gesture"
+    assert rec["pr"]["gh_token"] == "re-minted" and rec["pr"]["git_auth"] == "shadowed"
+    assert rec["pr"]["git_auth_sources"], "the record says where the other header lives"
+    assert "ghs_stale" not in json.dumps(rec) and "ghs_fresh" not in json.dumps(rec)
+    assert "not the fresh token" in rec["pr"]["error"]
