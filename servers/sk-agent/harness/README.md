@@ -159,3 +159,29 @@ powershell.exe -NoProfile -File harness/nb_audit/register_hourly.ps1
 `test-sk-agent` CI job) is the guard that the copy carries **no seat binding**: it loads
 the modules from this tree, asserts the sibling resolution, the env override, and the
 writer contract that keeps notebook sources in list-of-lines form (CoursIA convention).
+
+## What the verifier reads (producer ≠ verifier, 24/11)
+
+`nb_coder_verify.py` judges on the issue **title, body and a filtered thread** plus the source,
+the deliverable, the mechanical facts and its own previous round. The filter
+(`fetch_issue(..., voices="non-bot")` → `thread_voice_kept`) sorts by **word first, by account
+only otherwise** (review 6104883650 of ms#1917):
+
+| The comment carries… | Rendered to the verifier? |
+|---|---|
+| an amendment, an `[OVERRIDE]` or an `[ASK]` | **Yes**, whatever the account — the 23/11 08:10:28Z `[OVERRIDE]` of #28079 was lane-bot-posted and carried the criteria the 11:52Z amendment amends |
+| an own lifecycle word (`[CLAIMED]`, `[CLAIMED-AMEND]`, `[RELEASED]`, `[DELIVERED]`, `[INFO]`) | **No**, whatever the account |
+| only lifecycle lines as **quotations** (`> [CLAIMED] …`) | falls through to the account rule — citing a lane's word is not saying it |
+| no coordination marker | by account: a `[bot]` suffix stays out, anything else stays in |
+
+So "independent" is not just a rule on models. The prompt names the rules to the verifier: an
+amendment and an `[OVERRIDE]` carry the weight of the body, an `[ASK]` is an **open question**
+that decides nothing. Spec drafts are bot-posted by design and are unaffected: the selection
+of a target's spec still reads every comment.
+
+The reviser (`revision_prompt`) gets the same thread tail as the build prompts, so it can contest
+a finding an amendment has struck instead of bending the notebook to it. The driver forwards its
+`--conventions` to the verifier: the builder and the verifier judge delivery against one text.
+
+Pins: `nb_coder/test_nb_coder_acceptance_thread.py` (measured on CoursIA#28079 — the 23/11 11:52Z
+amendment, then two rejects resting on the ground it had struck).
