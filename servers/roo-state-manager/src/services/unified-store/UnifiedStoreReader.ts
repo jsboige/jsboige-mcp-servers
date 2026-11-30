@@ -31,6 +31,7 @@ import type {
   RooSyncMessageRow,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  DashboardTagCensusRow,
   DashboardRetirementMark,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
@@ -255,6 +256,13 @@ export interface IUnifiedStoreReader {
    */
   getRooSyncDashboardMessagesByTags(tags: string[], sinceIso: string | null, key: string | null): Promise<RooSyncDashboardMessageRow[]>;
 
+  /**
+   * #5042 — the same rows as getRooSyncDashboardMessagesByTags, WITHOUT their
+   * bodies: author, dashboard, tags, creation time and the leading token. What
+   * the aggregate census counts; an unreachable store THROWS, like the census.
+   */
+  getRooSyncDashboardTagCensusRows(tags: string[], sinceIso: string | null, key: string | null): Promise<DashboardTagCensusRow[]>;
+
   // ─── RooSync attachment reads (#3151 §7.5.2) ─────────────────────
 
   /**
@@ -343,6 +351,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getArchivedRooSyncDashboardBatches(_key: string): Promise<ArchivedDashboardBatch[]> { return []; }
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardMessagesByTags(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<RooSyncDashboardMessageRow[]> { return []; }
+  async getRooSyncDashboardTagCensusRows(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<DashboardTagCensusRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
   async scanRooSyncAttachments(_messageId?: string): Promise<RooSyncAttachmentMetadataRow[]> { return []; }

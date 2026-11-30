@@ -69,6 +69,8 @@ import {
   fetchArchivedDashboardBatches,
   fetchArchivedDashboardBatch,
   fetchTaggedDashboardMessages,
+  fetchTaggedDashboardCounts,
+  type DashboardCensusCounts,
   getDashboardRetirement,
   listRetiredDashboardKeys,
   listRooSyncDashboardKeysFromPg,
@@ -8920,6 +8922,11 @@ export interface DashboardResult {
    */
   leadingTokens?: boolean;
   /**
+   * #5042 — (census, aggregate:true) the counts of the rows a full census
+   * would serve, without their bodies. Present only on a served aggregate.
+   */
+  censusCounts?: DashboardCensusCounts;
+  /**
    * #4131 residual (review ms#1934) — how complete the PG half of a
    * `read_archive` answer is. `'complete'` = PG answered for the whole key;
    * any other value is the reason the window may be this seat's mirror alone
@@ -13130,33 +13137,52 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
       message: `census refusé : 'since' n'est pas une date ISO-8601 lisible ('${since}')`,
     };
   }
-  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
-  if (gap !== null || messages === null) {
+  const unserved = (gap: ArchivePgGap): DashboardResult => ({
+    success: false,
+    action: 'census',
+    key,
+    type,
+    request: requestEcho,
+    pgCensusWindow: gap ?? 'error',
+    message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
+      + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
+  });
+  const scope = `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`;
+  // #5042 — counts only: the same rows, no body travels.
+  if (args.aggregate === true) {
+    const { counts, gap } = await fetchTaggedDashboardCounts(tags, since, key || null);
+    if (gap !== null || counts === null) return unserved(gap);
     return {
-      success: false,
+      success: true,
       action: 'census',
       key,
       type,
       request: requestEcho,
-      pgCensusWindow: gap ?? 'error',
-      message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
-        + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
+      messageCount: counts.total,
+      pgCensusWindow: 'complete',
+      leadingTokens: true,
+      message: `${counts.total} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
+        + ` (en tag ou en jeton de tête du corps)${scope} — comptes seuls (aggregate), aucun corps servi`,
+      censusCounts: counts,
     };
   }
+  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
+  if (gap !== null || messages === null) return unserved(gap);
+  // #5042 — the summary fields BEFORE the rows: a 30-day census of `global` is
+  // 4.86 MB, the tool output is cut at 300 000 characters, and a count placed
+  // after the rows was cut with them.
   return {
     success: true,
     action: 'census',
     key,
     type,
     request: requestEcho,
-    messages,
     messageCount: messages.length,
     pgCensusWindow: 'complete',
     leadingTokens: true,
     message: `${messages.length} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
-      + ' (en tag ou en jeton de tête du corps)'
-      + `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`
-      + ' — journal PG lu en une requête',
+      + ` (en tag ou en jeton de tête du corps)${scope} — journal PG lu en une requête`,
+    messages,
   };
 }
 

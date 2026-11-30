@@ -33,6 +33,7 @@ import type {
   ArchivePgGap,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  DashboardTagCensusRow,
   DashboardRetirementMark,
 } from './types.js';
 import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
@@ -615,8 +616,38 @@ export async function fetchTaggedDashboardMessages(
   sinceIso: string | null,
   key: string | null,
 ): Promise<TaggedDashboardCensus> {
+  const { value, gap } = await raceTaggedCensus(
+    reader => reader.getRooSyncDashboardMessagesByTags(tags, sinceIso, key),
+    key,
+    tags,
+  );
+  if (gap !== null) return { messages: null, gap };
+  return { messages: (value ?? []).map(mapRowToIntercomMessage), gap: null };
+}
+
+/**
+ * #5042 — PG's own `statement_timeout` (SQLSTATE 57014). The archive pool
+ * bounds every query at ARCHIVE_STATEMENT_TIMEOUT_MS, BELOW the client race, so
+ * a slow census is killed by the server first and surfaces as this error —
+ * measured on myia-po-2024 30/11: `timeout` on the first census call, then
+ * `error` on the two that followed. It is a timeout, and says so.
+ */
+function isPgStatementTimeout(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === '57014'
+    || /canceling statement due to statement timeout/i.test(String(error));
+}
+
+/**
+ * The census race, shared by the full and the aggregate census: the dedicated
+ * archive reader, the batch bound, the gap vocabulary. Never throws.
+ */
+async function raceTaggedCensus<T>(
+  read: (reader: PgUnifiedStoreReader) => Promise<T>,
+  key: string | null,
+  tags: string[],
+): Promise<{ value: T | null; gap: ArchivePgGap }> {
   const pgUrl = process.env.UNIFIED_STORE_PG_URL;
-  if (!pgUrl) return { messages: null, gap: 'no-url' };
+  if (!pgUrl) return { value: null, gap: 'no-url' };
   const reader = getArchiveReader(pgUrl);
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -624,29 +655,128 @@ export async function fetchTaggedDashboardMessages(
     timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
   });
   try {
-    const result = await Promise.race([
-      reader.getRooSyncDashboardMessagesByTags(tags, sinceIso, key),
-      timeout,
-    ]);
+    const result = await Promise.race([read(reader), timeout]);
     if (result === null && timedOut) {
       logger.warn('[archive-pg] tagged census timed out — not served', { key, tags });
-      return { messages: null, gap: 'timeout' };
+      return { value: null, gap: 'timeout' };
     }
-    return { messages: (result ?? []).map(mapRowToIntercomMessage), gap: null };
+    return { value: result, gap: null };
   } catch (error) {
-    if (isPgConnectionTimeout(error)) {
-      logger.warn('[archive-pg] tagged census timed out (connection) — not served', { key, tags });
-      return { messages: null, gap: 'timeout' };
+    if (isPgConnectionTimeout(error) || isPgStatementTimeout(error)) {
+      logger.warn('[archive-pg] tagged census timed out (connection or statement) — not served', {
+        key,
+        tags,
+        error: String(error),
+      });
+      return { value: null, gap: 'timeout' };
     }
     logger.warn('[archive-pg] tagged census failed — not served', {
       key,
       tags,
       error: String(error),
     });
-    return { messages: null, gap: 'error' };
+    return { value: null, gap: 'error' };
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** #5042 — what the aggregate census answers: counts, never bodies. */
+export interface DashboardCensusCounts {
+  /** Rows matched (each counted once, whatever the number of its tags). */
+  total: number;
+  firstAt: string | null;
+  lastAt: string | null;
+  /** Per asked tag: the rows carrying it as a tag OR as the leading token. A row with two asked tags counts under both. */
+  byTag: Record<string, number>;
+  /** Per UTC day of creation (`YYYY-MM-DD`): rows, each once. */
+  byDay: Record<string, number>;
+  /** Per UTC day, per asked tag (same rule as byTag). */
+  byDayTag: Record<string, Record<string, number>>;
+  /** Per author `machine:workspace`: rows, each once. */
+  byAuthor: Record<string, number>;
+  /** Per dashboard key: rows, each once. Present only when the census was not restricted to one key. */
+  byDashboard?: Record<string, number>;
+}
+
+function sortedRecord<V>(rec: Record<string, V>): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const k of Object.keys(rec).sort()) out[k] = rec[k];
+  return out;
+}
+
+/**
+ * #5042 — fold census rows into counts. The asked tags a row carries are its
+ * JSONB tags in the asked set, plus its leading token; `ASK` and `ASK-USER`
+ * stay distinct (the token pattern ends on `\]`, the tags compare whole).
+ */
+export function aggregateCensusRows(
+  rows: DashboardTagCensusRow[],
+  tags: string[],
+  perDashboard: boolean,
+): DashboardCensusCounts {
+  const asked = new Set(tags.map(t => String(t).trim().toLowerCase()).filter(Boolean));
+  const byTag: Record<string, number> = {};
+  const byDay: Record<string, number> = {};
+  const byDayTag: Record<string, Record<string, number>> = {};
+  const byAuthor: Record<string, number> = {};
+  const byDashboard: Record<string, number> = {};
+  let firstAt: string | null = null;
+  let lastAt: string | null = null;
+  for (const row of rows) {
+    const carried = new Set<string>();
+    for (const t of row.tags ?? []) {
+      const folded = String(t).trim().toLowerCase();
+      if (asked.has(folded)) carried.add(folded);
+    }
+    const token = row.leading_token ? row.leading_token.trim().toLowerCase() : '';
+    if (token && asked.has(token)) carried.add(token);
+    const day = String(row.created_at).slice(0, 10);
+    byDay[day] = (byDay[day] ?? 0) + 1;
+    const dayTags = (byDayTag[day] ??= {});
+    for (const t of carried) {
+      byTag[t] = (byTag[t] ?? 0) + 1;
+      dayTags[t] = (dayTags[t] ?? 0) + 1;
+    }
+    const author = `${row.author_machine}:${row.author_workspace}`;
+    byAuthor[author] = (byAuthor[author] ?? 0) + 1;
+    if (perDashboard) byDashboard[row.dashboard_key] = (byDashboard[row.dashboard_key] ?? 0) + 1;
+    if (firstAt === null || row.created_at < firstAt) firstAt = row.created_at;
+    if (lastAt === null || row.created_at > lastAt) lastAt = row.created_at;
+  }
+  const counts: DashboardCensusCounts = {
+    total: rows.length,
+    firstAt,
+    lastAt,
+    byTag: sortedRecord(byTag),
+    byDay: sortedRecord(byDay),
+    byDayTag: sortedRecord(Object.fromEntries(
+      Object.entries(byDayTag).map(([d, rec]) => [d, sortedRecord(rec)]),
+    )),
+    byAuthor: sortedRecord(byAuthor),
+  };
+  if (perDashboard) counts.byDashboard = sortedRecord(byDashboard);
+  return counts;
+}
+
+/**
+ * #5042 — the aggregate census: the same rows as fetchTaggedDashboardMessages,
+ * counted, without a single body. One call answers « how many per day, per
+ * tag, per author » where the full census was 15 paged calls on `global`.
+ * Same race, same gap vocabulary, never partial.
+ */
+export async function fetchTaggedDashboardCounts(
+  tags: string[],
+  sinceIso: string | null,
+  key: string | null,
+): Promise<{ counts: DashboardCensusCounts | null; gap: ArchivePgGap }> {
+  const { value, gap } = await raceTaggedCensus(
+    reader => reader.getRooSyncDashboardTagCensusRows(tags, sinceIso, key),
+    key,
+    tags,
+  );
+  if (gap !== null) return { counts: null, gap };
+  return { counts: aggregateCensusRows(value ?? [], tags, key === null), gap: null };
 }
 
 
