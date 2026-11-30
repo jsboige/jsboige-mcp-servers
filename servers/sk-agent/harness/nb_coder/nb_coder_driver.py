@@ -7618,8 +7618,13 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
       an oracle built on it can refuse a delivery while naming a base git never sends.
       Both readings are mine, both measured false on the same day.
 
-    `_kept_bases` replays that collector over the entries in git's own read order (the
-    files, then the environment), so the oracle judges exactly what git sends.
+    `_kept_bases` replays that collector over the entries in the order git EMITS them
+    (`--get-regexp --show-origin`), never re-sorted: the order IS the rule. Every entry
+    is a candidate of its own, duplicates of one key included (`{ROOT, ROOT}` sends
+    both). One documented behaviour is NOT replayed: an EMPTY value resets the whole
+    list (git's `http.extraHeader` doc — RAPPORTE by the vllm lane, not measured here),
+    so the oracle can hold a header git would have cleared: a false refusal, never a
+    wrongly allowed push.
 
     A rewrite could therefore be recorded as effective while a dead token still went
     out. So the truth is asked of git: every extraheader it can see is read, the ones

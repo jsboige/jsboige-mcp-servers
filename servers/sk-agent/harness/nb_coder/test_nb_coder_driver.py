@@ -1215,6 +1215,24 @@ def test_a_stale_base_kept_by_the_order_is_held(tmp_path, monkeypatch):
     assert not any("example.com/base.extraheader" in s for s in sources), sources
 
 
+def test_two_values_of_the_same_key_are_both_held(tmp_path, monkeypatch):
+    """vllm-f3, 30/11: one key may carry several values, and git sends them ALL --
+    `{ROOT, ROOT}` puts two Authorization headers on the request. The oracle iterates
+    entries, never a dict keyed by name, so a stale value written beside a fresh one of
+    the SAME key is still held and refused. A refactor to `{key: value}` would drop the
+    dead token here, so this pin is the guard against it."""
+    wt, sh = _push_repo(tmp_path)
+    _gh_origin(wt)
+    # two values of the same `http.extraheader`: a stale one first, then the fresh one
+    sh("git", "-C", str(wt), "config", "--add", "http.extraheader", _STALE)
+    sh("git", "-C", str(wt), "config", "--add", "http.extraheader", _b64_header("ghs_fresh"))
+    _app_env(monkeypatch, [("http.extraheader", _b64_header("ghs_fresh"))])
+    token = "ghs_fresh"
+    state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
+    assert state == "shadowed", (state, sources)
+    assert any("http.extraheader" in s for s in sources), sources
+
+
 _MATCH_RULE_CASES = [
     ("https://example.com/base", "https://example.com/base/x.git", True),
     ("https://example.com/base", "https://example.com/basefoo", False),
