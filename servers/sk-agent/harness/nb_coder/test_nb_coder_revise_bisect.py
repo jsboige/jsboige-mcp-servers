@@ -313,6 +313,31 @@ def test_a_half_of_one_finding_is_a_leaf_whatever_the_depth(monkeypatch, tmp_pat
     assert e["bisect"]["lost_findings"] == 1 and e["apply"]["replaced"] == [3, 5, 7]
 
 
+BOTH_CUT = ["6-revise+0/a", "6-revise+0/a/a", "6-revise+0/a/b",
+            "6-revise+0/b", "6-revise+0/b/a", "6-revise+0/b/b"]
+
+
+def test_the_bound_holds_when_every_leaf_is_cut_too(monkeypatch, tmp_path):
+    """The bound is the DEPTH's, not the leaves' luck. The four terminal leaves are cut as
+    well, and each still cites two cells, so only the depth stops the walk there: no seventh
+    call is paid, every finding is named lost, and the round stays `unparsed` as before.
+    (ms#2022's own bound test has its terminal leaves answered; a walk that forgot to
+    decrement the depth passes it and fails here -- measured by the Hermes review, 30/11.)"""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    fs = [_finding(c) for c in range(1, 9)]       # quarters of two cells: still halvable
+    calls = _engine(monkeypatch, {"6-revise+0": _cut(), **{st: _cut() for st in BOTH_CUT}},
+                    [])
+    rec = _rec(fs)
+    e = _loop(rec, built, tmp_path)
+    assert calls["stages"] == ["6-revise+0"] + BOTH_CUT
+    lost = [(lf["stage"], lf["cells"]) for lf in e["bisect"]["leaves"] if lf.get("lost")]
+    assert lost == [("6-revise+0/a/a", [1, 2]), ("6-revise+0/a/b", [3, 4]),
+                    ("6-revise+0/b/a", [5, 6]), ("6-revise+0/b/b", [7, 8])]
+    assert e["bisect"]["lost_findings"] == 8 and e["result"] == "unparsed"
+    assert rec["verdict"] == "verify-reject" and built.read_bytes() == before
+
+
 def test_the_depth_bounds_the_walk_and_a_lost_half_is_named(monkeypatch, tmp_path):
     """Depth 1: a half cut again is not halved; what the other half answered is applied and
     judged, the lost findings are counted -- the verifier still sees all of them."""
