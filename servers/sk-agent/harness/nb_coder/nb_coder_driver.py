@@ -7460,31 +7460,95 @@ def _extraheader_base(key: str) -> str | None:
     return None
 
 
-def _base_reaches(base: str, url: str) -> bool:
-    """git's own rule for a URL-specific section (measured 30/11, vllm lane): the
-    base reaches the URL when the URL starts with it and the remainder is empty or
-    begins with `/`."""
-    b = (base or "").strip().lower()
-    u = (url or "").strip().lower()
-    if not b or not u or not u.startswith(b):
-        return False
-    rest = u[len(b):]
-    return rest == "" or b.endswith("/") or rest.startswith("/")
+_DEFAULT_PORTS = {"http": "80", "https": "443", "git": "9418"}
 
 
-def _winning_base(bases: list[str], url: str) -> str | None:
-    """Among the scoped bases that reach origin, git keeps ONE -- the most specific
-    (the longest that matches) -- and ignores the others: they never reach the URL.
+def _url_parts(url: str) -> tuple[str, str, str, str, str] | None:
+    """(scheme, user, host, port, path) the way git reads a URL, or None when git reads
+    nothing at all (no `scheme://`, no host).
 
-    Measured 30/11 (vllm lane, on git 2.56.0.windows.2): for `.../base/x.git` the
-    base `http.https://example.com/base.extraheader` wins over the shorter
-    `http.https://example.com.extraheader`, which is ignored; for another host no
-    base applies at all. A base holding a wildcard is not eligible: git matches
-    literally, and such a base cannot be shown to reach origin."""
-    matching = [b for b in bases if "*" not in b and _base_reaches(b, url)]
-    if not matching:
+    Measured 30/11 on git 2.56.0, base by base: the scheme and the host are compared
+    without case, the scheme's default port IS the port's absence (`https://h:443`
+    reaches `https://h`, and `https://h` does NOT reach `https://h:8443`), the query
+    and the fragment are cut."""
+    u = (url or "").strip()
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", u)
+    if not m:
         return None
-    return max(matching, key=lambda b: (len(b.rstrip("/")), len(b)))
+    scheme = m.group(1).lower()
+    rest = u[m.end():]
+    for sep in "?#":
+        i = rest.find(sep)
+        if i != -1:
+            rest = rest[:i]
+    slash = rest.find("/")
+    path = ""
+    if slash != -1:
+        path, rest = rest[slash:], rest[:slash]
+    at = rest.rfind("@")
+    user, hostport = ("", rest) if at == -1 else (rest[:at], rest[at + 1:])
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            return None
+        host, tail = hostport[1:end], hostport[end + 1:]
+        port = tail[1:] if tail.startswith(":") else ""
+    else:
+        colon = hostport.rfind(":")
+        host, port = (hostport, "") if colon == -1 else (hostport[:colon], hostport[colon + 1:])
+    if not host:
+        return None
+    if port and port == _DEFAULT_PORTS.get(scheme):
+        port = ""
+    return scheme, user, host.lower(), port, path
+
+
+def _host_matches(pattern: str, host: str) -> bool:
+    """git's host match (measured 30/11): the labels are aligned one for one, and a
+    label that is EXACTLY `*` stands for any one label; a `*` inside a label is a
+    literal (`f*.example.com` reaches nothing, `*.example.com` reaches
+    `foo.example.com` but not `bar.foo.example.com`)."""
+    p, u = pattern.split("."), host.split(".")
+    if len(p) != len(u):
+        return False
+    return all(pp == "*" or pp == uu for pp, uu in zip(p, u))
+
+
+def _path_reaches(base_path: str, url_path: str) -> bool:
+    """The base's path is a prefix of the URL's path, on a `/` boundary (measured
+    30/11: `/base` reaches `/base` and `/base/x.git`, never `/basefoo`; a trailing `/`
+    in the base changes nothing)."""
+    p = (base_path or "").strip()
+    if p in ("", "/"):
+        return True
+    if p.endswith("/"):
+        p = p[:-1]
+    if not p.startswith("/"):
+        p = "/" + p
+    u = (url_path or "").strip() or "/"
+    return u == p or u.startswith(p + "/")
+
+
+def _base_reaches(base: str, url: str) -> bool:
+    """git's own rule for a URL-specific section (measured 30/11 on git 2.56.0, base by
+    base against `git config --get-urlmatch`, and read on the wire).
+
+    The scheme is equal, the port is equal once the scheme's default is dropped, the
+    host is equal without case (a label that is exactly `*` stands for one label),
+    the user info -- when the base carries one -- is equal, and the base's path is a
+    prefix of the URL's path on a `/` boundary."""
+    b, u = _url_parts(base), _url_parts(url)
+    if not b or not u:
+        return False
+    b_scheme, b_user, b_host, b_port, b_path = b
+    u_scheme, u_user, u_host, u_port, u_path = u
+    if b_scheme != u_scheme or b_port != u_port:
+        return False
+    if b_user and b_user != u_user:
+        return False
+    if not _host_matches(b_host, u_host):
+        return False
+    return _path_reaches(b_path, u_path)
 
 
 def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[str, list[str]]:
@@ -7493,25 +7557,25 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
 
     ``git_auth_env`` rewrites the AUTHORIZATION extraheaders the launch baked into
     GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n. That is exact for THAT channel, and says
-    nothing about the others git reads. Measured 30/11 on this seat:
+    nothing about the others git reads. Measured 30/11 on git 2.56.0.windows.2, the
+    headers read ON THE WIRE by a local server that records what it receives:
 
-    - git sends EVERY http.extraheader it collects: a stale one rides the wire next to
-      the fresh one (two Authorization lines captured on a socket);
-    - `git config --get-urlmatch http.extraheader <url>` prints ONE value of a multivar,
-      so it is not the wire set either;
-    - a `[http "<url>"] extraheader` section in a config FILE wins over the environment
-      when its URL is the more specific one: the launch's fresh header is DROPPED and
-      the file's stale one is sent;
-    - for one URL, git keeps ONE scoped base -- the longest that matches -- and ignores
-      the others (measured 30/11, vllm lane): with both
-      `http.https://example.com.extraheader` and `http.https://example.com/base.extraheader`
-      present, the second wins for `https://example.com/base/x.git` and the first never
-      reaches it. The root key `http.extraheader` always applies, so a stale one at the
-      root shadows the fresh token even when the scoped base is correct.
+    - EVERY extraheader that matches origin goes out: the root key's values, and the
+      values of every scoped base that matches -- a wildcard host and the exact host
+      together, a shorter and a longer path together, all the values of a multi-valued
+      key;
+    - `git config --get-urlmatch http.extraheader <url>` names only the BEST match: it
+      is not the wire set. (A note of mine read it as one on 30/11: corrected here.)
+    - one exception, in the order git reads its config (the files, then the
+      environment): a match read AFTER a more specific one is dropped -- a stale
+      `[http "<url>"]` line in a file whose URL is the more specific one drops the
+      launch's fresh header, and the stale one alone goes out.
 
     A rewrite could therefore be recorded as effective while a dead token still went
     out. So the truth is asked of git: every extraheader it can see is read, and every
-    AUTHORIZATION one that reaches origin must carry THIS token.
+    AUTHORIZATION one that MATCHES origin must carry THIS token. A matching one that
+    git would drop -- the order case above -- is held too: a refusal names its source,
+    and a dead token that can reach the wire is never let through.
 
     States, one meaning each:
     - "inherited": no App token in hand -- git keeps its own credentials, as before;
@@ -7535,12 +7599,6 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
     if rc not in (0, 1):
         return "shadowed", [f"git config unreadable (rc {rc})"]
     entries = _extraheader_entries(out)
-    bases = []
-    for _origin, key, _value in entries:
-        base = _extraheader_base(key)
-        if base and base not in bases:
-            bases.append(base)
-    winner = _winning_base(bases, url)
     stale, fresh = [], False
     for origin, key, value in entries:
         carried = _auth_header_token(value)
@@ -7549,16 +7607,8 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
         base = _extraheader_base(key)
         if base is None:
             continue                      # not an extraheader of the http family
-        if base == "":
-            passes = True                # the root key reaches every URL
-        elif base == winner:
-            passes = True                # the most specific base wins; the others are ignored
-        elif "*" in base:
-            passes = True                # git matches literally; a wildcard base is held
-        else:
-            passes = False               # another host, or a base git ignores
-        if not passes:
-            continue
+        if base and not _base_reaches(base, url):
+            continue                      # another host, or a base git does not match
         if carried == token:
             fresh = True
         else:

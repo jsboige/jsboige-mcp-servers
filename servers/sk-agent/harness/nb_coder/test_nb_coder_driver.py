@@ -1086,17 +1086,23 @@ def _gh_origin(wt, url=_GH_ORIGIN):
     ("other-host", "launch-header-refreshed"),
     ("same-token-other-case", "launch-header-refreshed"),
     ("non-auth-header", "launch-header-refreshed"),
-    ("scoped-winner-stale", "shadowed"),
-    ("scoped-loser-stale", "launch-header-refreshed"),
+    ("scoped-more-specific-stale", "shadowed"),
+    ("scoped-less-specific-stale", "shadowed"),
     ("wildcard-base", "shadowed"),
+    ("wildcard-other-host", "launch-header-refreshed"),
+    ("scoped-other-scheme", "launch-header-refreshed"),
+    ("scoped-other-port", "launch-header-refreshed"),
+    ("scoped-other-path", "launch-header-refreshed"),
 ])
 def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
-    """The rewrite is only a claim about ONE channel. Measured 30/11: git sends every
-    http.extraheader it collects, and a config FILE's URL-specific section wins over the
-    environment -- so the truth is asked of git, not of the environment we built."""
+    """The rewrite is only a claim about ONE channel. Measured 30/11 on git 2.56.0, the
+    headers read ON THE WIRE: git sends EVERY extraheader that matches origin -- the
+    root's, a wildcard host's, an exact host's, a shorter and a longer path's. So the
+    truth is asked of git, not of the environment we built."""
     wt, sh = _push_repo(tmp_path)
-    origin = ("https://example.com/base/x.git"
-              if case.startswith("scoped-") or case == "wildcard-base" else _GH_ORIGIN)
+    origin = ("https://foo.example.com/base/x.git" if case.startswith("wildcard-")
+              else "https://example.com/base/x.git" if case.startswith("scoped-")
+              else _GH_ORIGIN)
     if case != "local-origin":
         _gh_origin(wt, origin)
     pairs, token = [("http.extraheader", _STALE)], "ghs_fresh"
@@ -1119,14 +1125,28 @@ def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
     elif case == "non-auth-header":
         pairs = [("http.extraheader", _STALE), ("http.extraheader", "X-Trace: 1")]
     elif case == "wildcard-base":
-        # git matches a base literally, so a wildcard base cannot be shown to reach
-        # origin -- it is held to reach it, and it is never the winner
+        # a wildcard HOST stands for one label: it reaches example.com, so git sends it
         sh("git", "-C", str(wt), "config", "http.https://*.example.com/.extraheader", _STALE)
+    elif case == "wildcard-other-host":
+        # the wildcard stands for one label of ANOTHER host: it reaches nothing
+        sh("git", "-C", str(wt), "config", "http.https://*.other.com/.extraheader", _STALE)
+    elif case == "scoped-other-scheme":
+        sh("git", "-C", str(wt), "config", "http.http://example.com/base.extraheader", _STALE)
+    elif case == "scoped-other-port":
+        sh("git", "-C", str(wt), "config", "http.https://example.com:8443/base.extraheader", _STALE)
+    elif case == "scoped-other-path":
+        sh("git", "-C", str(wt), "config", "http.https://example.com/other.extraheader", _STALE)
     elif case.startswith("scoped-"):
-        # two scoped bases reach the origin: the longest one wins, the shorter is ignored
-        sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
-        sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader",
-           _STALE if case == "scoped-winner-stale" else _b64_header("ghs_fresh"))
+        # TWO bases match origin and git sends BOTH: a stale one is a dead token
+        # whatever its specificity
+        stale_key = ("http.https://example.com/.extraheader"
+                     if case == "scoped-less-specific-stale"
+                     else "http.https://example.com/base.extraheader")
+        fresh_key = ("http.https://example.com/base.extraheader"
+                     if case == "scoped-less-specific-stale"
+                     else "http.https://example.com/.extraheader")
+        sh("git", "-C", str(wt), "config", stale_key, _STALE)
+        sh("git", "-C", str(wt), "config", fresh_key, _b64_header("ghs_fresh"))
     _app_env(monkeypatch, pairs)
     if case == "no-app":
         monkeypatch.delenv("NBCODER_GH_APP_ID")
@@ -1134,11 +1154,14 @@ def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
     assert state == expected, (case, state, sources)
     if expected == "shadowed":
         assert sources and all("ghs_" not in s for s in sources)
-    if case == "scoped-winner-stale":
+    if case == "scoped-more-specific-stale":
         assert any("example.com/base.extraheader" in s for s in sources), sources
         assert not any("example.com/.extraheader" in s for s in sources), sources
-    if case == "scoped-loser-stale":
-        assert not sources, sources
+    if case == "scoped-less-specific-stale":
+        assert any("example.com/.extraheader" in s for s in sources), sources
+        assert not any("example.com/base.extraheader" in s for s in sources), sources
+    if case == "wildcard-base":
+        assert any("*.example.com" in s for s in sources), sources
 
 
 def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monkeypatch):
@@ -1159,22 +1182,137 @@ def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monke
     assert "not the fresh token" in rec["pr"]["error"]
 
 
-def test_the_winning_base_is_gits_own_choice(tmp_path, monkeypatch):
-    """30/11 (vllm lane, measured): for a URL git keeps ONE scoped base -- the
-    longest that matches -- and ignores the others. The oracle asks git which one
-    wins, and a refusal names only that one: a base git never sends cannot shadow
-    the fresh token."""
+def test_every_matching_base_is_held(tmp_path, monkeypatch):
+    """Measured 30/11 on git 2.56.0, on the wire: git sends EVERY base that matches --
+    a shorter one and a longer one together. The oracle holds them all, so a stale
+    base is refused whatever its specificity (a note of mine held only the longest
+    one: the shorter one rides the wire too)."""
     wt, sh = _push_repo(tmp_path)
     _gh_origin(wt, "https://example.com/base/x.git")
     sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
-    sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader", _STALE)
+    sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader",
+       _b64_header("ghs_fresh"))
     _app_env(monkeypatch, [("http.extraheader", _b64_header("ghs_fresh"))])
     token = "ghs_fresh"
-    # git itself says which base wins: the most specific one, not the root's value
-    winner = sh("git", "-C", str(wt), "config", "--get-urlmatch", "http.extraheader",
-                "https://example.com/base/x.git").strip()
-    assert winner == _STALE, winner
     state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
     assert state == "shadowed", (state, sources)
-    assert any("example.com/base.extraheader" in s for s in sources), sources
-    assert not any("example.com/.extraheader" in s for s in sources), sources
+    assert any("example.com/.extraheader" in s for s in sources), sources
+    assert not any("example.com/base.extraheader" in s for s in sources), sources
+
+
+_MATCH_RULE_CASES = [
+    ("https://example.com/base", "https://example.com/base/x.git", True),
+    ("https://example.com/base", "https://example.com/basefoo", False),
+    ("https://example.com/base/", "https://example.com/base", True),
+    ("https://example.com/", "https://example.com/x", True),
+    ("https://example.com", "https://example.com.evil.org/x.git", False),
+    ("https://example.com:443", "https://example.com/x.git", True),
+    ("https://example.com", "https://example.com:8443/x.git", False),
+    ("https://example.com:8443", "https://example.com/x.git", False),
+    ("https://EXAMPLE.com/base", "https://example.com/base/x.git", True),
+    ("HTTPS://example.com", "https://example.com/x.git", True),
+    ("http://example.com/base", "https://example.com/base/x.git", False),
+    ("https://*.example.com", "https://foo.example.com/x.git", True),
+    ("https://*.example.com", "https://bar.foo.example.com/x.git", False),
+    ("https://*.example.com", "https://example.com/x.git", False),
+    ("https://f*.example.com", "https://foo.example.com/x.git", False),
+    ("https://*.example.com/base", "https://foo.example.com/base/x.git", True),
+    ("https://*.example.com/base", "https://foo.example.com/other/x.git", False),
+    ("https://user@example.com", "https://example.com/x.git", False),
+    ("https://user@example.com", "https://user@example.com/x.git", True),
+    ("https://example.com", "https://user@example.com/x.git", True),
+]
+
+
+def test_the_match_rule_is_gits_own(tmp_path):
+    """The matcher is git's rule, base by base: the same question is put to git --
+    `git config --get-urlmatch`, with only that base configured, read outside any
+    repository so no local config can answer -- and to the matcher. They must answer
+    the same. Measured 30/11 on git 2.56.0."""
+    import os
+    import subprocess
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for base, url, expected in _MATCH_RULE_CASES:
+        env = dict(os.environ)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        for k in list(env):
+            if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(k)
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = f"http.{base}.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = "PROBE"
+        p = subprocess.run(["git", "config", "--get-urlmatch", "http.extraheader", url],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, cwd=str(outside))
+        git_says = p.stdout.strip() == "PROBE"
+        assert git_says == expected, ("git disagrees with the table", base, url,
+                                      p.stdout, p.stderr)
+        assert d._base_reaches(base, url) == git_says, ("the matcher disagrees with git",
+                                                         base, url)
+
+
+def test_every_matching_base_is_on_the_wire(tmp_path):
+    """Measured 30/11 on git 2.56.0, read ON THE WIRE by a local server that records
+    what it receives: git sends EVERY extraheader that matches origin -- the root's,
+    a wildcard host's and the exact host's together. This pin says what git really
+    does, so a git that changes it is caught here and not in a refused delivery."""
+    import base64
+    import http.server
+    import os
+    import subprocess
+    import threading
+
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(self.headers.get_all("Authorization") or [])
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="probe"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    except OSError as exc:                     # a seat that forbids the socket: no wire
+        pytest.skip(f"no loopback listener here: {exc}")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        env = dict(os.environ)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_ASKPASS"] = ""            # a seat that sets one would make git ask
+        env["SSH_ASKPASS"] = ""
+        for k in list(env):
+            if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(k)
+        env["GIT_CONFIG_COUNT"] = "3"
+        env["GIT_CONFIG_KEY_0"] = "http.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = _b64_header("ghs_root")
+        env["GIT_CONFIG_KEY_1"] = f"http.http://127.0.0.*:{port}.extraheader"
+        env["GIT_CONFIG_VALUE_1"] = _b64_header("ghs_wildcard")
+        env["GIT_CONFIG_KEY_2"] = f"http.http://127.0.0.1:{port}.extraheader"
+        env["GIT_CONFIG_VALUE_2"] = _b64_header("ghs_exact")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        try:
+            subprocess.run(["git", "ls-remote", f"http://127.0.0.1:{port}/x.git"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, cwd=str(outside), timeout=60)
+        except subprocess.TimeoutExpired:
+            pytest.skip("git did not answer on the wire here")
+    finally:
+        srv.shutdown()
+    assert received, "git sent nothing: the wire was not read"
+    tokens = []
+    for h in received[0]:
+        raw = base64.b64decode(h.split(" ", 1)[1].strip()).decode("utf-8", "replace")
+        tokens.append(raw.split(":", 1)[1] if ":" in raw else raw)
+    assert sorted(tokens) == ["ghs_exact", "ghs_root", "ghs_wildcard"], tokens
