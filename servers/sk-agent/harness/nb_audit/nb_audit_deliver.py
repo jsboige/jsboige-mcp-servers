@@ -19,6 +19,8 @@ A record is delivered once per sha256: delivered.json in the landing dir keeps w
 so a record the runner redid after a corrective push goes out again, and nothing else does.
 Just before sending, the series checklist is read again: a record for a notebook the bot has
 audited since the runner produced it is superseded and left out (logged, not marked sent).
+A record from a ledger source (runner --ledger) carries its ledger path; that ledger is re-read
+instead, under the same rule the runner selected with (nb_audit_runner.ledger_todo).
 The DMs are sent programmatically through a short-lived roo-state-manager stdio process, so
 the payload never passes through an agent's context. Dry-run is the default.
 
@@ -42,7 +44,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from nb_audit_runner import GH_REPO, log, secret_hits, series_checklist  # noqa: E402
+from nb_audit_runner import GH_REPO, ledger_todo, log, secret_hits, series_checklist  # noqa: E402
 
 REPO_ROOT = HERE.parents[2]  # WORKSPACE_PATH of the RSM child: the sender is myia-ai-01:vllm
 OWNERS = {  # owner as written in the series issue title -> (recipient, channel)
@@ -61,6 +63,11 @@ def load_series(landing: Path) -> list[tuple[str, dict]]:
     return out
 
 
+def source_ref(issue) -> str:
+    """`#<issue>` for a checklist series; `ledger` for a ledger source, which has no issue."""
+    return f"#{issue}" if issue and issue != "?" else "ledger"
+
+
 def header(sdir: str, issue, new: list[tuple[str, dict]], part: str, how: str) -> str:
     rows = "\n".join(
         f"| `{rel.rsplit('/', 1)[-1]}` | `{r.get('sha256', '')[:12]}` | {r.get('verdict') or '-'} "
@@ -68,7 +75,7 @@ def header(sdir: str, issue, new: list[tuple[str, dict]], part: str, how: str) -
         f"| {r.get('verifs_clean', 0)}/{r.get('verifs_total', 0)} |"
         for rel, r in new)
     return (
-        f"[nb-preaudit] Série {sdir} (#{issue}) : {len(new)} dossier(s) de pré-audit {part}\n\n"
+        f"[nb-preaudit] Série {sdir} ({source_ref(issue)}) : {len(new)} dossier(s) de pré-audit {part}\n\n"
         "Le dossier aide à décider ; c'est ton FULL READ qui tranche. L'auditeur ne poste rien sur GitHub.\n"
         f"Un dossier dont le sha256 diffère du notebook que tu lis est périmé : ignore-le, le runner le refait.\n"
         f"Ligne de mesure par notebook lu (C5), en DM à myia-ai-01:vllm : {C5_LINE}\n\n"
@@ -123,6 +130,10 @@ def pack(files: list[tuple[str, str, str]], room: int) -> list[str]:
 def build_messages(sdir: str, idx: dict, new: list[tuple[str, dict]], landing: Path,
                    channel: str, max_body: int, use_gzip: bool) -> list[dict]:
     issue = next((r.get("issue") for _, r in new), "?")
+    ref = source_ref(issue)
+    # message ids keep `nbpre-<issue>-…` for checklist series (idempotency across passes);
+    # a ledger source has no issue and is keyed by its landing dir instead
+    key = issue if issue and issue != "?" else sdir
     files = [landing / sdir / "index.json"] + [landing / sdir / r["file"] for _, r in new]
     for f in files:
         hits = secret_hits(f.read_text(encoding="utf-8"))
@@ -131,17 +142,17 @@ def build_messages(sdir: str, idx: dict, new: list[tuple[str, dict]], landing: P
     batch = hashlib.sha256("".join(r["sha256"] for _, r in new).encode()).hexdigest()[:12]
     if channel == "attach":
         body = header(sdir, issue, new, "", f"Pièces jointes : `index.json` de la série et {len(new)} dossier(s) JSON.")
-        return [{"subject": f"[nb-preaudit] #{issue} {sdir} : {len(new)} dossier(s)",
+        return [{"subject": f"[nb-preaudit] {ref} {sdir} : {len(new)} dossier(s)",
                  "body": body, "attachments": [{"path": str(f), "filename": f.name} for f in files],
-                 "messageId": f"nbpre-{issue}-{batch}-1of1"}]
+                 "messageId": f"nbpre-{key}-{batch}-1of1"}]
     how = ("Chaque fichier est un bloc base64 monolithique entre les marqueurs, avec son sha256 et sa longueur "
            "d'octets ; décode, puis compare le sha256. Un fichier découpé porte `chunk=c/C` : concatène les "
            "chunks dans l'ordre, messages compris, avant de décoder.")
     room = max_body - len(header(sdir, issue, new, "(99/99)", how)) - 2
     parts = pack([(f.name, *encode(f.name, f.read_bytes(), use_gzip)) for f in files], room)
-    return [{"subject": f"[nb-preaudit] #{issue} {sdir} : {len(new)} dossier(s) ({i + 1}/{len(parts)})",
+    return [{"subject": f"[nb-preaudit] {ref} {sdir} : {len(new)} dossier(s) ({i + 1}/{len(parts)})",
              "body": header(sdir, issue, new, f"({i + 1}/{len(parts)})", how) + "\n" + p,
-             "attachments": [], "messageId": f"nbpre-{issue}-{batch}-{i + 1}of{len(parts)}"}
+             "attachments": [], "messageId": f"nbpre-{key}-{batch}-{i + 1}of{len(parts)}"}
             for i, p in enumerate(parts)]
 
 
@@ -243,14 +254,21 @@ def main() -> int:
             # 14:05Z, both the runner and this loop died on `gh issue view: rate limit exceeded`
             # and the records waiting in the landing dir went nowhere for an hour. Skip this series
             # only, and count the pass as failed.
+            # A ledger source re-reads the bot's ledger (full repo paths) instead: the bot flips a
+            # notebook to "audité" there, and no checklist lists it. Same isolation on failure.
+            lpath = new[0][1].get("ledger")
             try:
-                todo = {name.rsplit("/", 1)[-1] for name in series_checklist(new[0][1]["issue"])[2]}
-            except RuntimeError as exc:
-                log(f"{sdir}: checklist unreadable ({str(exc)[:160]}) -- "
+                if lpath:
+                    todo_rel = set(ledger_todo(Path(lpath)))
+                    stale = [rel for rel, _ in new if rel not in todo_rel]
+                else:
+                    todo = {name.rsplit("/", 1)[-1] for name in series_checklist(new[0][1]["issue"])[2]}
+                    stale = [rel for rel, _ in new if rel.rsplit("/", 1)[-1] not in todo]
+            except (RuntimeError, OSError, ValueError) as exc:
+                log(f"{sdir}: {'ledger' if lpath else 'checklist'} unreadable ({str(exc)[:160]}) -- "
                     f"{len(new)} record(s) NOT delivered this pass")
                 errors += 1
                 continue
-            stale = [rel for rel, _ in new if rel.rsplit("/", 1)[-1] not in todo]
             if stale:
                 log(f"{sdir}: {len(stale)} record(s) superseded, already audited by the bot: "
                     + ", ".join(rel.rsplit("/", 1)[-1] for rel in stale))
