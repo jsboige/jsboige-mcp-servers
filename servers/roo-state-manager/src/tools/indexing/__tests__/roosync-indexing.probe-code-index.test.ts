@@ -30,6 +30,7 @@ vi.mock('../../../services/qdrant.js', () => ({
 vi.mock('../../../services/code-index/git-visible.js', () => ({
 	readOriginUrl: vi.fn(async () => null),
 	listGitVisiblePaths: vi.fn(async () => null),
+	listWsWriterPopulationPaths: vi.fn(async () => null),
 }));
 
 import { handleRooSyncIndexing } from '../roosync-indexing.tool.js';

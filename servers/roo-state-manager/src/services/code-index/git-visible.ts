@@ -10,6 +10,8 @@
  * so the two git calls live here and nowhere else.
  */
 import { execFile } from 'child_process';
+import { existsSync } from 'fs';
+import { join } from 'path';
 
 /**
  * Tracked files plus untracked-but-not-ignored files, as `git ls-files` prints
@@ -49,6 +51,37 @@ export function listGitVisiblePaths(
 			return null;
 		}
 	})();
+}
+
+/**
+ * #2609 (lever A'): the first-hand submodules whose files belong to the parent's
+ * `ws-` population. Only a listed gitlink that is POPULATED counts — an unpopulated
+ * one is an empty directory, and `git -C` on it resolves to the parent repository.
+ * `roo-code` / `zoo-code` are not listed: they are reference checkouts.
+ */
+export const WS_WRITER_FIRST_HAND_SUBMODULES: readonly string[] = ['mcps/internal'];
+
+/**
+ * #2609: the population of the parent's `ws-` writer, in one list for its three
+ * readers (the writer, the supplement selection, the coverage denominator):
+ * the parent's git-visible files, then those of each populated first-hand
+ * submodule, prefixed with the submodule path (`mcps/internal/...`) — the form
+ * the stored points already carry. `null` = the parent is not a git workspace.
+ * A submodule that cannot be listed contributes nothing.
+ */
+export async function listWsWriterPopulationPaths(workspaceRoot: string): Promise<string[] | null> {
+	const own = await listGitVisiblePaths(workspaceRoot);
+	if (own === null) return null;
+	const paths = [...own];
+	for (const sub of WS_WRITER_FIRST_HAND_SUBMODULES) {
+		if (!own.includes(sub)) continue;
+		const root = join(workspaceRoot, sub);
+		if (!existsSync(join(root, '.git'))) continue;
+		const inner = await listGitVisiblePaths(root);
+		if (inner === null) continue;
+		for (const p of inner) paths.push(`${sub}/${p}`);
+	}
+	return paths;
 }
 
 /** The `origin` URL of a workspace, or null when there is none (not a repo, no remote). */
