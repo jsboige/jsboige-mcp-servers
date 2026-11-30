@@ -197,6 +197,11 @@ jobs:
         git config --global user.name "ci-sk-agent"
         git config --global user.email "ci-sk-agent@users.noreply.github.com"
 
+    - name: Run nb_audit ledger-source tests
+      run: |
+        cd servers/sk-agent
+        python -m pytest harness/nb_audit/test_nb_audit_ledger.py -v
+
     - name: Run sk-agent schema, config-provenance, facade, context-condensation, mid-turn-condensation, recursion-guard, mini-delegation-guard, fallback-visibility, document-processing, spec-composition, capability-matrix, inventory-validation, review-pr-propagation, empty-response-guard, run-conversation-empty-guard, group-chat-synthesizer, gitignore-guard, model-budget, sampling-penalty, rate-limit, sync-from-template, benchmark-model-derivation, mcp-connect-bound, model-connect-bound, model-default-headers, model-max-retries, claudish-response-headers, mcp-env/schema, mcp-container-runtime, source-file-channel, dockerfile-copy-guard, harness-portability, turn-control, stop-shutdown, nb-coder-verifier, nb-coder-create, nb-coder-scheduler, nb-coder-driver, nb-coder-gates, nb-coder-claim, nb-coder-invoke, nb-coder-plugin, nb-coder-json-repair, producer-label, repair-scope, revise, served-identity, spec, usage, absent_crate, nb-coder-window-replay, revision-view-cited, claim_late, crate_cascade, dep_timeout, detach, error_digest, fresh_conv, private_path, ramp_admission, rate_limit, repair_bisect, repair_extend, toolless_gatewait, conformance_spec_tolerances, csharp_twin_view, ext_banner, repo_guards, unmeasured-output, writer-source-lines, endpoint_unreachable, nb-coder-feeder-port, subprocess-encoding, nb-coder-guard-timeout, nb-coder-verify-deferral and nb-coder-preflight tests
       run: |
         cd servers/sk-agent
