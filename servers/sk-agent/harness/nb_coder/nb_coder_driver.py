@@ -7373,7 +7373,9 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
     port judged against text its own RNG can never reproduce failed #28072
     twice while the model correctly contested it. A spec WITHOUT a `## Tolerances` row
     leaves every cell under the strict rule: the gate then records
-    `detail.spec_tolerances` (0) and states the cause and the remedy (ms#1949)."""
+    `detail.spec_tolerances` (0) and states the cause and the remedy (ms#1949).
+    That count is of CELLS covered by a row, not of rows: one cell may carry
+    several, and it still counts 1."""
     if (_kernel_language(src_nb) or "").lower() != "python":
         return None
     try:
@@ -7383,7 +7385,7 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
     except Exception as e:  # the gate measures, it never crashes a build
         return {"gate": "rust-conformance", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
-    try:
+    try:  # cells covered (a cell may hold several rows: it still counts 1)
         spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
     except Exception:  # unknown is recorded as unknown, never read as 0
         spec_tolerances = None
@@ -9194,7 +9196,8 @@ _GATE_EXCERPT_GATES = {"coord-refs", "foreign-script"}
 
 def _failing_on_an_empty_tolerance_table(gates: list) -> bool:
     """True when the rust-conformance gate failed and its own record says the spec
-    carried zero `## Tolerances` rows (ms#1949). A gate without the count says nothing."""
+    carried no cell under a `## Tolerances` row -- `spec_tolerances` counts cells,
+    not rows (ms#1949). A gate without the count says nothing."""
     return any(g.get("gate") == "rust-conformance" and not g.get("ok")
                and isinstance(g.get("detail"), dict)
                and g["detail"].get("spec_tolerances") == 0
