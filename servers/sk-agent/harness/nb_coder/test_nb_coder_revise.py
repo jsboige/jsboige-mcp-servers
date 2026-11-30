@@ -1930,3 +1930,76 @@ def test_the_prompt_declares_the_markdown_only_exception():
     p = D.revision_prompt({"title": "T", "body": "B"}, "V", [], spec=True)
     assert "réexécute TOUT le carnet" in p                  # a code change: unchanged
     assert "ne touche QUE du markdown" in p and "LISANT dans une sortie affichée" in p
+
+
+
+# CoursIA#27133 (ms#1949, 27/11): a Rust creation whose issue carried no spec -- so no
+# `## Tolerances` row -- was judged by strict text equality on every cell. Three revision
+# rounds could not converge, for a contract no code can meet.
+RC_NO_TOL = {"gate": "rust-conformance", "ok": False,
+             "detail": {"measured": True, "spec_tolerances": 0, "cells": [13],
+                        "findings": [{"cell": 13, "text": "cellule 13 (c13_text) : x"}]}}
+
+
+def test_revise_from_refuses_a_spec_without_tolerances_before_any_turn(monkeypatch, tmp_path):
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _trace(tmp_path, verdict="gates-failed:rust-conformance", gates=[RC_NO_TOL])
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "refused-revise-spec-without-tolerances:gates-failed:rust-conformance"
+    assert seen["loop"] == 0 and seen["pr"] == 0
+    assert "## Tolerances" in got["refusal"] and "#28072" in got["refusal"]
+    assert D.EMPTY_TOLERANCES_CAUSE in got["refusal"]
+
+
+def test_revise_from_still_repairs_when_the_table_has_rows_or_is_not_recorded(monkeypatch, tmp_path):
+    """A declared table makes the divergence the port's own; a trace written before the
+    gate counted the rows says nothing (unknown is never 0)."""
+    seen = _stub_resume(monkeypatch)
+    for count in (2, None):
+        gate = json.loads(json.dumps(RC_NO_TOL))
+        if count is None:
+            del gate["detail"]["spec_tolerances"]
+        else:
+            gate["detail"]["spec_tolerances"] = count
+        trace = _trace(tmp_path, verdict="gates-failed:rust-conformance", gates=[gate])
+        got = _resume(_rev_args(tmp_path, trace))
+        assert got["verdict"] == "pr-created", count
+        assert got["verify"]["source"] == "gates"
+    assert seen["loop"] == 2 and seen["pr"] == 2
+
+
+def test_a_gate_that_passed_with_no_tolerance_row_never_refuses_a_revision(monkeypatch, tmp_path):
+    """Only a FAILING rust-conformance gate is read: when the port agreed under the
+    strict rule, another gate's divergence stays repairable."""
+    seen = _stub_resume(monkeypatch)
+    passed = json.loads(json.dumps(RC_NO_TOL))
+    passed["ok"] = True
+    passed["detail"]["findings"] = []
+    gates = [passed, {"gate": "machine-path", "ok": False,
+                      "detail": {"cells": [15], "build_hits": [15]}}]
+    trace = _trace(tmp_path, verdict="gates-failed:machine-path", gates=gates)
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["loop"] == 1
+    assert D._failing_on_an_empty_tolerance_table(gates) is False
+
+
+def test_a_refusal_for_a_spec_without_tolerances_costs_the_ramp_nothing():
+    import nb_coder_scheduler as S
+    verdict = "refused-revise-spec-without-tolerances:gates-failed:rust-conformance"
+    assert S.failure_class(verdict) == "admission"
+    assert S.failure_class("refused-revise-not-rejected:x") == "run"     # unchanged
+
+
+def test_repair_findings_carry_the_remedy_only_for_an_empty_tolerance_table():
+    def gate(count):
+        return {"gate": "rust-conformance", "ok": False,
+                "detail": {"spec_tolerances": count,
+                           "findings": [{"cell": 13, "text": "cellule 13 (c13_text) : x"}]}}
+    empty = D.gate_repair_findings({"gates": [gate(0)]})
+    assert len(empty) == 1 and empty[0]["cell"] == 13
+    assert empty[0]["detail"].endswith(D.EMPTY_TOLERANCES_REMEDY)
+    assert D.EMPTY_TOLERANCES_CAUSE in empty[0]["detail"]
+    for other in (2, None):
+        detail = D.gate_repair_findings({"gates": [gate(other)]})[0]["detail"]
+        assert "## Tolerances" not in detail, other

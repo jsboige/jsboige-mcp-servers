@@ -468,6 +468,10 @@ ADMISSION_FAILURE_PREFIXES = (
     # is judged here either: the engine was never asked. Same class as the claim
     # refusals -- it costs nothing and must not hold the ramp for the whole retry loop.
     "refused-branch-held",
+    # ms#1949: a --revise-from whose trace failed rust-conformance with zero tolerance
+    # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
+    # spec's, never the engine's, so it judges nothing about the capacity either.
+    "refused-revise-spec-without-tolerances",
 ) + SEAT_REFUSAL_VERDICTS
 
 

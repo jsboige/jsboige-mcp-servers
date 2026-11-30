@@ -631,3 +631,58 @@ def test_pr_body_says_the_masked_value():
                         "divergences": []}})
     assert "Valeur non comparée c1_text" in body
     assert "tout le reste comparé" in body
+
+
+
+# ------------------------------------------------- ms#1949: the empty table is said
+
+def test_gate_records_the_tolerance_count_and_states_the_cause_on_an_empty_table(tmp_path):
+    """A spec without a `## Tolerances` row used to fail like a real divergence, with
+    nothing naming the contract (CoursIA#27133, three rounds for nothing)."""
+    nbcd = _driver()
+    spec = _spec("| 1 | **invariants** | invariants | invariants, pas le committe |\n")
+    src = _nb(tmp_path / "twin.ipynb", [_md(), _code([_stream("9 7 2\n")])])
+    built = _nb(tmp_path / "built.ipynb", [_md(), _code([_stream("9 6 2\n")])], "rust")
+    strict = nbcd.rust_conformance_gate(src, built)
+    d = strict["detail"]
+    assert strict["ok"] is False and d["spec_tolerances"] == 0
+    assert d["cause"] == nbcd.EMPTY_TOLERANCES_CAUSE
+    assert d["remedy"] == nbcd.EMPTY_TOLERANCES_REMEDY
+    assert "## Tolerances" in d["remedy"] and "#28072" in d["remedy"]
+    assert [f["cell"] for f in d["findings"]] == [1]        # the per-cell finding is untouched
+    tol = nbcd.rust_conformance_gate(src, built, spec_body=spec, spec_ref="#28072")
+    assert tol["ok"] is True and tol["detail"]["spec_tolerances"] == 1
+    assert "cause" not in tol["detail"] and "remedy" not in tol["detail"]
+
+
+def test_a_divergence_under_a_declared_table_is_not_blamed_on_the_spec(tmp_path):
+    """With rows in the table, a divergence on an unlisted cell is the port's own."""
+    nbcd = _driver()
+    spec = _spec("| 1 | **invariants** | invariants | invariants, pas le committe |\n")
+    src = _nb(tmp_path / "twin.ipynb",
+              [_md(), _code([_stream("9 7 2\n")]), _code([_stream("42\n")])])
+    built = _nb(tmp_path / "built.ipynb",
+                [_md(), _code([_stream("9 6 2\n")]), _code([_stream("41\n")])], "rust")
+    got = nbcd.rust_conformance_gate(src, built, spec_body=spec, spec_ref="#28072")
+    assert got["ok"] is False and got["detail"]["cells"] == [2]
+    assert got["detail"]["spec_tolerances"] == 1
+    assert "cause" not in got["detail"] and "remedy" not in got["detail"]
+
+
+def test_an_unreadable_table_is_recorded_as_unknown_never_as_zero(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    nbcd = _driver()
+    src = _nb(tmp_path / "twin.ipynb", [_md(), _code([_stream("9 7 2\n")])])
+    built = _nb(tmp_path / "built.ipynb", [_md(), _code([_stream("9 6 2\n")])], "rust")
+
+    def boom(_body):
+        raise ValueError("unreadable")
+
+    real = nbcd._load_integrate_module()
+    monkeypatch.setattr(nbcd, "_load_integrate_module", lambda: SimpleNamespace(
+        conformance_divergences=real.conformance_divergences, parse_spec_tolerances=boom))
+    got = nbcd.rust_conformance_gate(src, built, spec_body="## Tolerances\n")
+    assert got["ok"] is False and got["detail"]["spec_tolerances"] is None
+    assert "cause" not in got["detail"]
+    assert nbcd._failing_on_an_empty_tolerance_table([got]) is False
+    assert nbcd._failing_on_an_empty_tolerance_table([got | {"detail": got["detail"] | {"spec_tolerances": 0}}])
