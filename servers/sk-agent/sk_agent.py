@@ -78,6 +78,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import httpx
 from mcp.server.fastmcp import FastMCP
 from openai import AsyncOpenAI
+# The SDK's own Timeout class: httpx.Timeout under openai 1.x, httpx2.Timeout
+# from openai 3.x. httpx2 2.17 refuses an httpx.Timeout, so the pool clients
+# must be built with whatever class the installed SDK re-exports.
+from openai import Timeout as OpenAITimeout
 from pydantic import ValidationError
 
 from semantic_kernel import Kernel
@@ -1164,7 +1168,7 @@ class SKAgentManager:
                 client = AsyncOpenAI(
                     api_key=api_key,
                     base_url=model_cfg.base_url,
-                    timeout=httpx.Timeout(
+                    timeout=OpenAITimeout(
                         connect=(
                             model_cfg.connect_timeout_s
                             if model_cfg.connect_timeout_s is not None
