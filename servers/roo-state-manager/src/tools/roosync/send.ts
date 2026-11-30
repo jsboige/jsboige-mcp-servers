@@ -735,8 +735,9 @@ async function amendMessage(
 
   // Obtenir l'ID complet local (émetteur, inclut workspace si configuré)
   // #3591 : `as` fait foi pour un siège gateway (gate dans resolveCallerIdentity, single choke point).
-  const senderId = resolveCallerIdentity(args.as).fullId;
-  logger.debug('🔐 Sender ID identified', { senderId });
+  const callerIdentity = resolveCallerIdentity(args.as);
+  const senderId = callerIdentity.fullId;
+  logger.debug('🔐 Sender ID identified', { senderId, derived: callerIdentity.derived });
 
   // Amender le message via MessageManager
   logger.info('✏️ Amending message', { messageId: args.message_id });
@@ -748,9 +749,16 @@ async function amendMessage(
   );
 
   // Formater le résultat
+  // ms#1339 résidu 2 — `amend` autorise l'émetteur via `resolveCallerIdentity(args.as)`,
+  // mais son ack ne disait jamais que l'identité venait du process hôte : un siège
+  // passerelle amendait donc sous l'identité de l'hôte sans le voir. Même note que
+  // send/reply, délibérément absente quand `as` est asserté.
+  const amendedByDerivedNote = callerIdentity.derived
+    ? `\n⚠️ **Expéditeur résolu du process hôte** (\`as\` absent) — si cet amendement doit porter une autre lane (siège passerelle), renvoyer avec \`as: "<machine>:<workspace>".\n`
+    : '';
   const successMessage = `✅ **Message amendé avec succès**
 
-**ID :** \`${result.message_id}\`
+**ID :** \`${result.message_id}\`${amendedByDerivedNote}
 **Amendé le :** ${formatDateFull(result.amended_at)}
 **Raison :** ${result.reason || 'Non spécifiée'}
 
