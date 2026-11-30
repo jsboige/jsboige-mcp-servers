@@ -6782,6 +6782,164 @@ def _anchor_findings(tool: Path, repo: Path, nb: Path) -> list[dict] | None:
             if isinstance(f, dict)]
 
 
+# The organ's own anchor notations, copied from CoursIA `scripts/check_markdown_claims_output.py`
+# (origin/main, sha256 3078458315b9, 29/11: l.944-945 for the two regexes, l.1373-1403 for the
+# sentence). A claim is proved by the CELL or the SECTION its own sentence names, and only by
+# that sentence.
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?][ \t]+(?=[A-ZÀ-ÖØ-Þ«\"'(])")
+_CELL_ANCHOR_RE = re.compile(r"(?i)\bcell(?:ule)?\s*\[\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*\]")
+_SECTION_ANCHOR_RE = re.compile(r"(?i)(?:§|section\s+)(\d+(?:\.\d+)?)(?![\d.])")
+_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+_SECTION_HEADING_RE = re.compile(r"§[ \t]*(\d+(?:\.\d+)?)\b")
+
+
+def _sentence_around(src: str, raw: str) -> str:
+    """The segment of the claim's own line that carries it, cut at the sentence
+    boundaries: the organ's `_sentence_around`, same boundary, same first-occurrence
+    lookup. Empty when `raw` is not in the source."""
+    pos = src.find(raw)
+    if pos < 0 or not raw:
+        return ""
+    match_end = pos + len(raw)
+    line_start = src.rfind("\n", 0, pos) + 1
+    line_end = src.find("\n", match_end)
+    if line_end < 0:
+        line_end = len(src)
+    line = src[line_start:line_end]
+    pos -= line_start
+    start = 0
+    for m in _SENTENCE_BOUNDARY_RE.finditer(line, 0, pos):
+        start = m.end()
+    end = len(line)
+    m = _SENTENCE_BOUNDARY_RE.search(line, pos)
+    if m:
+        end = m.start()
+    return line[start:end]
+
+
+def _value_in_output(text: str, norm: str) -> bool:
+    """Whole-token presence of a normalized value in an output text. Both decimal
+    separators are tried: the organ normalizes to '.', an output may print ','."""
+    norm = (norm or "").strip()
+    if not norm:
+        return False
+    for sep in (".", ","):
+        v = norm.replace(".", sep)
+        if not v:
+            continue
+        if re.search(r"(?<![\d%s])%s(?![\d])" % (re.escape(sep), re.escape(v)), text):
+            return True
+    return False
+
+
+def _heading_lines(cells: list):
+    """(cell index, level, title) of every markdown heading line, in notebook order."""
+    for i, c in enumerate(cells):
+        if c.get("cell_type") != "markdown":
+            continue
+        for line in _text(c.get("source")).splitlines():
+            m = _HEADING_RE.match(line)
+            if m:
+                yield i, len(m.group(1)), m.group(2)
+
+
+def _section_code_cells(cells: list, head: int, level: int, before: int) -> list:
+    """Code cells of the section its heading opens at cell `head`: up to the next heading
+    of the same or a higher level, never past `before`."""
+    out: list = []
+    for j in range(head + 1, min(before, len(cells))):
+        c = cells[j]
+        if c.get("cell_type") == "code":
+            out.append(j)
+        elif c.get("cell_type") == "markdown":
+            for line in _text(c.get("source")).splitlines():
+                m = _HEADING_RE.match(line)
+                if m:
+                    if len(m.group(1)) <= level:
+                        return out
+                    break
+    return out
+
+
+def _printing_cells(built_cells: list, f: dict, before: int) -> list:
+    """Code cells before `before` that print the flagged value."""
+    norm = f.get("normalized")
+    return [j for j in range(min(before, len(built_cells)))
+            if built_cells[j].get("cell_type") == "code"
+            and _value_in_output(_outputs_text(built_cells[j]), norm)]
+
+
+def _section_anchor_cells(built_cells: list, f: dict) -> list:
+    """The one code cell that holds the SECTION anchor the claim's sentence names, else [].
+
+    The organ accepts a value printed above its window when the claim names no anchor
+    (#24289 famille 1) and binds a named CELL to that cell. A named SECTION it binds only
+    when exactly one earlier code cell says `section N` in its SOURCE — and a notebook
+    declares its sections by their markdown headings (« ## §4 — … »), so the citation
+    binds nothing, the fallback is switched off, and a TRUE citation is left unproven.
+    Measured 29/11 on CoursIA#29143 (C# parity lot of 28/11, 0 PR): « `10418` bit/s pour
+    `s = 3.332` niveaux, dès que s² = 1 + S/N (§4) » — the organ reports it unbound, while
+    cell 19, the first code cell of §4, prints « 3.332 niveaux ». The gate then said the
+    value appeared « in none of the outputs that precede it »; the coder rebutted that,
+    changed nothing, and the grain ended on verify-reject (built r0 → r1 → r2).
+
+    The anchor is honoured only when the notebook proves it, on the organ's own terms
+    (« an ambiguous anchor is not proof »): one heading declares the section before the
+    claim, and exactly ONE of its code cells prints the value. A cell anchor is left to
+    the organ, which binds it itself; nothing else is excused here."""
+    idx = f.get("markdown_cell")
+    if not isinstance(idx, int) or not 0 <= idx < len(built_cells):
+        return []
+    scope = _sentence_around(_text(built_cells[idx].get("source")), str(f.get("raw")))
+    named = sorted(set(_SECTION_ANCHOR_RE.findall(scope)))
+    if not named:
+        return []
+    heads: dict = {}
+    for i, level, title in _heading_lines(built_cells[:idx]):
+        m = _SECTION_HEADING_RE.search(title)
+        if m:
+            heads.setdefault(m.group(1), []).append((i, level))
+    section_cells: list = []
+    for section in named:
+        if len(heads.get(section) or []) != 1:
+            return []
+        head, level = heads[section][0]
+        section_cells.extend(_section_code_cells(built_cells, head, level, idx))
+    printing = _printing_cells(built_cells, f, idx)
+    inside = [j for j in printing if j in section_cells]
+    return inside if len(inside) == 1 else []
+
+
+def _anchor_finding_text(built_cells: list, f: dict) -> str:
+    """What the gate measured, for the repair round: where the organ looked, what the
+    sentence cites, and where an earlier cell prints the value when one does."""
+    idx = f.get("markdown_cell")
+    raw = str(f.get("raw")).strip()
+    window = list(f.get("window") or [])
+    text = f"cellule {idx} : « {raw} » "
+    text += (f"n'est pas dans les sorties des {len(window)} cellules de code qui la précèdent "
+             f"({', '.join(str(w) for w in window)})" if window
+             else "n'apparaît dans aucune des sorties qui la précèdent")
+    scope = printed = []
+    if isinstance(idx, int) and 0 <= idx < len(built_cells):
+        scope = _sentence_around(_text(built_cells[idx].get("source")), raw)
+        printed = _printing_cells(built_cells, f, idx)
+    cited = [f"cellule [{a}]" + (f"-[{b}]" if b else "")
+             for a, b in _CELL_ANCHOR_RE.findall(scope)]
+    cited += [f"section §{s}" for s in sorted(set(_SECTION_ANCHOR_RE.findall(scope)))]
+    if cited:
+        text += f", ni dans celles que cette phrase cite ({', '.join(cited)})"
+    text += f" (« …{(f.get('context') or '').strip()}… »)"
+    if printed:
+        text += (f" ; une écriture de cette valeur est imprimée plus haut par la cellule de "
+                 f"code {', '.join(str(j) for j in printed)} : reprends dans la phrase "
+                 "l'écriture exacte de cette sortie, ou cite la cellule qui l'imprime")
+    else:
+        text += (" : réaligne la prose sur les sorties de CE carnet, ou formule-la sans le "
+                 "chiffre")
+    return text
+
+
 def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     """Prose re-anchored on the BUILT notebook's own outputs (CoursIA#27864, 21/11): the
     Rust port re-ran the 3SUM timing (1,5 → 77,1 ms, slope 1,927) while its « À retenir »
@@ -6789,7 +6947,10 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     CHANGES_REQUESTED. The repo's claims organ (markdown-claims-output-advisory) flags a
     markdown number absent from the preceding outputs; judged on the DELTA: a finding
     the source twin already has (same value in the same markdown cell, or the same
-    sentence) is the repo's stock, not this build's."""
+    sentence) is the repo's stock, not this build's. The gate's verdict is the organ's,
+    plus one case the organ leaves unproven although the notebook proves it: a claim that
+    cites a section (`§N`) which its own code cells print (see `_section_anchor_cells`).
+    A finding that stays tells the repair round where the value IS printed."""
     tool = repo / PROSE_ANCHOR_TOOL
     if not tool.is_file():
         return _unmeasured("prose-anchor", skipped=f"tool absent: {PROSE_ANCHOR_TOOL.as_posix()}")
@@ -6804,17 +6965,24 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     new = [f for f in built
            if (f.get("markdown_cell"), f.get("normalized")) not in known_cell
            and (f.get("normalized"), (f.get("context") or "").strip()) not in known_text]
+    built_cells = _cells(built_nb)
+    held: list = []
+    kept: list = []
+    for f in new:
+        if _section_anchor_cells(built_cells, f):
+            held.append(f)
+        else:
+            kept.append(f)
+    new = kept
     findings = [{"cell": f.get("markdown_cell"),
-                 "text": f"cellule {f.get('markdown_cell')} : « {str(f.get('raw')).strip()} » "
-                         f"n'apparaît dans aucune des sorties qui la précèdent "
-                         f"(« …{(f.get('context') or '').strip()}… ») : réaligner la prose "
-                         "sur les sorties de CE carnet, ou la formuler sans le chiffre"}
+                 "text": _anchor_finding_text(built_cells, f)}
                 for f in new]
     return {"gate": "prose-anchor", "ok": not findings,
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in findings
                                         if f["cell"] is not None})[:10],
                        "flagged": len(findings), "source_flagged": len(src),
+                       "anchored_by_section": len(held),
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
@@ -8777,7 +8945,10 @@ _GATE_FIX_TEXT = {
                     "n'affichent pas — souvent recopié du jumeau, dont les mesures "
                     "diffèrent : remplace-le par la valeur imprimée par la cellule de code "
                     "qui précède, ou reformule sans chiffre (« la pente reste proche de "
-                    "2 ») ; ne modifie pas le code pour retrouver l'ancien chiffre",
+                    "2 ») ; ne modifie pas le code pour retrouver l'ancien chiffre ; une "
+                    "phrase qui nomme une cellule (`cellule [n]`) ou une section (`§n`) "
+                    "n'est prouvée que par ce qu'elles impriment : cite ce qui imprime la "
+                    "valeur",
     "rust-conformance": "la sortie de cette cellule Rust doit être le texte EXACT de la "
                         "sortie de la même cellule du jumeau Python (registre "
                         "rust_conformance.d, égalité stricte ; seules les valeurs de durée "
