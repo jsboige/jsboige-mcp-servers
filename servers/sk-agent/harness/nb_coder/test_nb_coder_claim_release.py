@@ -863,3 +863,20 @@ def test_the_delivery_verdicts_are_the_drivers_minus_the_source_drift():
     assert S.failure_class(PUSH) == "run"                # the class itself is unchanged
     assert S.parse_args(["--queue", "q", "--state-dir", "s", "--repo", "r",
                          "--max-active", "1"]).delivery_recoveries == 2
+
+
+def test_a_grain_that_carries_both_resumes_is_delivered_from_its_own_record(tmp_path):
+    """Since ms#2001 the scheduler also resumes a verifier that never answered
+    (`resume_from`), so a grain can carry BOTH keys: that resume was launched, its
+    delivery was then refused, and `deliver_from` was written. The approved build is
+    delivered from ITS OWN run's record -- the newer one. The older verifier record is
+    not named, and one command never carries the flag twice."""
+    older = str(tmp_path / "o7" / "resume" / "issue-29186.json")
+    newer = str(tmp_path / "o7" / "issue-29186.json")
+    sched, _ = _deliv_sched(tmp_path, _Delivery([(APPROVED, PUSH, 1)]))
+    cmd = sched.driver_command(DELIV, resume_from=older, deliver_from=newer)
+    assert cmd.count("--verify-from") == 1
+    assert _flag(cmd, "--verify-from") == newer
+    # each resume alone keeps its own record
+    assert _flag(sched.driver_command(DELIV, deliver_from=newer), "--verify-from") == newer
+    assert _flag(sched.driver_command(DELIV, resume_from=older), "--verify-from") == older
