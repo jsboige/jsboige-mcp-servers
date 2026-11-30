@@ -1374,12 +1374,26 @@ def csharp_sibling(src_nb: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
-def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
+def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
-    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost)."""
+    view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
+
+    `cited` (ms#1974) — the cells the previous round named — come FIRST and WHOLE, never cut;
+    the other cells fill what is left of `max_chars` in notebook order, and the ones that do
+    not fit are indexed by name. The #1955 pattern of revision_view, for the verifier: on
+    CoursIA#28944 the deliverable view stopped at 36 of 46 cells and the exact-comparison
+    cells 36 and 38 were indexed, not shown. Without `cited` the output is exactly the old
+    one."""
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     cells = nb.get("cells", [])
+    lead: list[int] = []
+    for i in cited or ():
+        if (isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(cells)
+                and i not in lead):
+            lead.append(i)
+    if lead:
+        return _build_view_cited_first(cells, max_chars, lead)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
         block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{_text(cell.get('source'))}"
@@ -1394,6 +1408,43 @@ def build_view(nb_path: Path, max_chars: int = 120_000) -> str:
                 "affichées ; le carnet CONTINUE après la dernière cellule montrée "
                 "(ce n'est pas le pied de carnet). Index du reste :"]
         for j in range(shown, len(cells)):
+            first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
+                          if ln.strip()), "")
+            rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
+        rest.append("Si ton plan touche une cellule non affichée, dis-le explicitement et "
+                    "n'invente pas son contenu.")
+        parts.append("\n".join(rest))
+    return head + "\n\n" + "\n\n".join(parts)
+
+
+def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str:
+    """build_view's `cited` branch: `lead` (valid, deduplicated indexes) whole and first,
+    the rest in notebook order within what the lead left of the budget, the rest indexed."""
+    def block(i: int) -> str:
+        return f"=== cellule {i} | {cells[i].get('cell_type')} ===\n{_text(cells[i].get('source'))}"
+
+    parts = [block(i) for i in lead]
+    used = sum(len(b) for b in parts)
+    taken = set(lead)
+    others = [i for i in range(len(cells)) if i not in taken]
+    shown: list[int] = []
+    for i in others:
+        b = block(i)
+        if used + len(b) > max_chars:
+            break
+        parts.append(b)
+        used += len(b)
+        shown.append(i)
+    hidden = others[len(shown):]
+    head = (f"[Vue : {len(cells)} cellules au total ; {len(lead) + len(shown)} affichées en "
+            f"entier.]\n[Ordre de lecture — les cellules citées au rond précédent "
+            f"({', '.join(str(i) for i in lead)}) sont affichées EN TÊTE et EN ENTIER ; les "
+            "autres suivent dans l'ordre du carnet.]")
+    if hidden:
+        rest = [f"ATTENTION — vue TRONQUÉE : {len(hidden)} cellule(s) non affichée(s) "
+                f"({', '.join(str(i) for i in hidden)}) ; le carnet CONTINUE au-delà de la "
+                "dernière cellule montrée (ce n'est pas le pied de carnet). Index du reste :"]
+        for j in hidden:
             first = next((ln.strip() for ln in _text(cells[j].get("source")).splitlines()
                           if ln.strip()), "")
             rest.append(f"- {j} | {cells[j].get('cell_type')} | {first[:120]}")
@@ -1437,6 +1488,61 @@ def _json_candidates(text: str) -> list[str]:
     return cands
 
 
+_JSON_ESCAPES = '"\\/bfnrt'
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+
+
+def _escape_lone_backslashes(s: str) -> str:
+    """Double every backslash that does not open a legal JSON escape.
+
+    `\\;`, `\\,`, `\\{`, `\\mathbb` or `\\underline` (a `\\u` without four hex digits) has
+    no meaning in JSON, so the decoder refuses the whole answer. In a notebook answer it is always a
+    LaTeX backslash the model forgot to double. Measured 29/11 on CoursIA#29150: the
+    stage-2 build of Jauge-05 carried `\\;` next to correctly doubled `\\\\sigma`. Both
+    the answer and its one format repair died on `Invalid \\escape`, and the grain was
+    lost as `stage2-unparsed`. Reading such a backslash as a literal one is the only
+    reading the decoder leaves open.
+
+    A legal escape is kept as written, so a backslash whose escape is legal but means
+    something else stays as the decoder reads it: `\\beta`, `\\frac`, `\\nabla`, `\\rho`,
+    `\\tau`. That class is out of scope here."""
+    out, i, n = [], 0, len(s)
+    while i < n:
+        c = s[i]
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        nxt = s[i + 1:i + 2]
+        if nxt and nxt in _JSON_ESCAPES:
+            out.append(s[i:i + 2])
+            i += 2
+        elif nxt == "u" and _HEX4_RE.fullmatch(s[i + 2:i + 6]):
+            out.append(s[i:i + 6])
+            i += 6
+        else:
+            out.append("\\\\")
+            i += 1
+    return "".join(out)
+
+
+def _loads_answer(s: str):
+    """`json.loads(strict=False)`, then once more with lone backslashes doubled.
+
+    The second read runs only when the decoder refused an escape. An answer the decoder
+    accepts is never rewritten. If the second read fails too, the error raised is the
+    first one, so the report and the format-repair prompt point at what the model wrote."""
+    try:
+        return json.loads(s, strict=False)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Invalid \\"):
+            raise
+        try:
+            return json.loads(_escape_lone_backslashes(s), strict=False)
+        except json.JSONDecodeError:
+            raise exc from None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -1445,13 +1551,15 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     meaning is unambiguous (po-2028:claudish, 20/11 — stage-2 answers unreadable on literal
     newlines). An unescaped quote is NOT guessed here: where the string ends is ambiguous,
     and a wrong guess would write a silently different cell. That case goes back to the
-    model with this error (`parse_or_repair`)."""
+    model with this error (`parse_or_repair`). A backslash that opens no legal JSON escape
+    (a LaTeX `\\;` left single) has one reading, a literal backslash, and is read so
+    (`_loads_answer`, CoursIA#29150)."""
     bare = text.strip()
     if bare[:1] in ("{", "["):
         # A bare answer that decodes is final, whatever its shape: a well-formed list is a
         # wrong answer, not a format slip, and is never mined for an inner object.
         try:
-            obj = json.loads(bare, strict=False)
+            obj = _loads_answer(bare)
         except json.JSONDecodeError:
             pass
         else:
@@ -1461,7 +1569,7 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
     err = ""
     for cand in _json_candidates(text):
         try:
-            obj = json.loads(cand, strict=False)
+            obj = _loads_answer(cand)
         except json.JSONDecodeError as exc:
             if not err:
                 lo = max(0, exc.pos - 80)
@@ -2417,7 +2525,34 @@ PORT_CONTENT_RULES = (
     "seul motif après 3-4 tours de révision). Ce port est LIVRABLE et approuvé dans ce "
     "dépôt : le jumeau mergé ICT-15h en est la preuve de bout en bout (RNG xorshift64* "
     "seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est "
-    "celle du PROTOCOLE, pas celle des tirages.\n")
+    "celle du PROTOCOLE, pas celle des tirages.\n"
+    # 28/11, CoursIA C# lot #29141-#29144: 4 rejects of 4 whose twin draws figures lost
+    # EVERY figure in EVERY round, and the verifier said so each time. The issue asked for
+    # « le pattern de formateur des conventions » but no prompt ever spelled it out, and the
+    # one port that wrote Register without SetPreferredMimeTypesFor (#29143) displayed a
+    # text/html treeview of the record. On CoursIA main, 38 of 38 C# notebooks that pair
+    # Register with SetPreferredMimeTypesFor display image/svg+xml.
+    "- FIGURES : une cellule du jumeau dont la sortie de référence porte « [affichage non "
+    "textuel image/…] » est une FIGURE. La cellule portée l'AFFICHE réellement, en SVG "
+    "(sortie `image/svg+xml`) : la décrire, en imprimer la taille ou s'en excuser ne la "
+    "remplace pas. En C# (.NET Interactive), l'idiome du dépôt — ses 38 carnets C# qui "
+    "l'emploient affichent tous leurs figures — se pose UNE fois, dans la première "
+    "cellule de code :\n"
+    "  `using Microsoft.DotNet.Interactive.Formatting;`\n"
+    "  `record PlotSvg(string Content);`\n"
+    "  `Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), \"image/svg+xml\");`\n"
+    "  `Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\");`\n"
+    "  puis chaque cellule de figure se termine par `display(new PlotSvg(svg.ToString()));`, "
+    "où `svg` est le document `<svg …>…</svg>` qu'elle construit. Sans "
+    "`SetPreferredMimeTypesFor`, l'objet s'affiche en `text/html` (l'arbre de "
+    "l'enregistrement, SVG échappé en texte) et la figure est perdue. En Rust (evcxr) : "
+    "`println!(\"EVCXR_BEGIN_CONTENT image/svg+xml\\n{}\\nEVCXR_END_CONTENT\", svg);`.\n"
+    "  Mesuré 28/11, lot C# #29141 à #29144 : 4 carnets rejetés sur 4, chaque figure du "
+    "jumeau perdue à chaque tour, par un SVG construit mais jamais affiché, une méthode "
+    "d'affichage vide, `new PlotSvg(...);` posé en instruction (le point-virgule n'affiche "
+    "rien : `display(...)`), un formateur sans `SetPreferredMimeTypesFor`, ou la seule "
+    "longueur du SVG imprimée avec l'excuse « formateur non disponible ». Le formateur est "
+    "disponible dans tout noyau C# du dépôt.\n")
 
 
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
@@ -2721,6 +2856,74 @@ def segment_keep_valid(got: list, seg: list) -> tuple[list, list]:
             [asked[i] for i in sorted(asked) if i not in kept])
 
 
+# 29/11 (myia-po-2028:claudish): census of the stage-2 build failures kept on disk. Four
+# answers PARSED and carried no cell, and each grain died stage2-empty-segment on its first
+# answer: the loop re-asks a SHORT segment (#27104) and a CUT one (wave-1c), never an EMPTY
+# one. The raw tails fall in two classes:
+#  - pseudo tool call: CoursIA#29150 (batch o117b, 29/11) answered a ```bash fence holding
+#    {"cmd":"which dotnet; dotnet --version; ..."}, and #28002 (batch w3n) answered
+#    <tool_call>{"tool_name":"jupyter_papermill-execute_on_kernel", ...}. The build tour
+#    keeps its tools (TOOLLESS_STAGE_RE) and asks for a ```json block of cells; the model
+#    wrote a call as TEXT instead. The re-ask itself is tool-less (`+recover` stage);
+#  - declared refusal: #27740 (batches o8, o16) answered {"cells":[],"notes":"Impossible
+#    de livrer fidèlement cette tranche : les tirages NumPy ..."}, a refusal the prompt's
+#    own PORT_CONTENT_RULES name a failure.
+# Both are answers a model corrects once it hears what it answered. So: ONE bounded re-ask
+# that quotes the answer back, then the honest verdict.
+_PSEUDO_TOOL_KEYS = frozenset({"cmd", "command", "tool", "tool_name", "tool_call",
+                               "function", "arguments", "parameters"})
+
+
+def empty_build_class(part: dict | None, text: str) -> str:
+    """Why a PARSED build answer carries no cell: 'pseudo-tool', 'declared-refusal' or
+    'off-schema'. Returns '' when there is nothing to recover: an unparsed answer (the
+    format repair and the bisect own it) or one that has cells."""
+    if not isinstance(part, dict) or (part.get("cells") or []):
+        return ""
+    if "cells" in part:
+        return "declared-refusal"
+    low = (text or "").lower()
+    if _PSEUDO_TOOL_KEYS & set(part) or "<tool_call>" in low or "```bash" in low:
+        return "pseudo-tool"
+    return "off-schema"
+
+
+def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
+                             n_src_cells: int, conventions: str = "",
+                             src_cells: list | None = None,
+                             cs_cells: list | None = None,
+                             modules: list | None = None) -> str:
+    """The corrective re-ask for an empty build answer. It quotes what the model answered,
+    names the rule it broke, and asks again for the SAME tranche in the same build
+    contract. The twin material is re-sent only when the caller passes it, i.e. when no
+    conversation carries the first ask (the same rule as parse_or_repair)."""
+    said = " ".join((text or "").split())[:300]
+    if cls == "pseudo-tool":
+        head = ("TA RÉPONSE PRÉCÉDENTE EST UN APPEL D'OUTIL, PAS LA TRANCHE : "
+                f"« {said} ».\n"
+                "Ce tour n'a AUCUN outil (ni shell, ni noyau, ni lecture de fichier) et il "
+                "n'en faut aucun : la source, le code et les sorties de référence du jumeau "
+                "sont dans la demande. N'exécute rien et ne vérifie aucun environnement : "
+                "écris les cellules.\n\n")
+    elif cls == "declared-refusal":
+        notes = " ".join(str(part.get("notes") or "").split())[:600]
+        head = ("TA RÉPONSE PRÉCÉDENTE NE LIVRE AUCUNE CELLULE"
+                + (f" : « {notes} »" if notes else "") + ".\n"
+                "Un refus de tranche est un ÉCHEC du carnet, jamais une issue (règles "
+                "BIBLIOTHÈQUE PYTHON SANS ÉQUIVALENT C# et ALÉA NUMPY ci-dessous). "
+                "Réimplémente le calcul de la source. Pour un tirage, porte son PROTOCOLE "
+                "(même graine déclarée, même loi, RNG cible seedé). Nomme en prose l'écart "
+                "qui subsiste.\n\n")
+    else:
+        head = ("TA RÉPONSE PRÉCÉDENTE N'A PAS LA FORME DEMANDÉE (aucune clé `cells`) : "
+                f"« {said} ».\n\n")
+    idxs = [str(c.get("idx")) for c in tranche if isinstance(c, dict)]
+    return (head + f"Rends maintenant les {len(idxs)} cellules de la tranche (idx "
+            + ", ".join(idxs) + "), chacune entière.\n\n"
+            + creation_json_prompt(tranche, n_src_cells, conventions, src_cells, cs_cells,
+                                   modules=modules))
+
+
 def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
     """Validate the addresses stage 2 will use, before paying for any build call.
 
@@ -2896,6 +3099,44 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             return "truncated"
         return "timeout" if call_timed_out(env) else ""
 
+    async def recover_empty(tranche: list, stage: str, cls: str, part: dict, env: dict,
+                            where: str):
+        """ONE corrective re-ask for a build answer that PARSED with no cell (29/11, see
+        empty_build_class). Returns (kept, missing, env, verdict). verdict is '' when cells
+        came back, and the caller then goes on as for a first answer (a short one still
+        gets its missing-idx repair). Otherwise it is the verdict to mint. A re-ask that
+        never answered keeps the call's own verdict, defer contract first and unprefixed
+        (the #28976 rule for the missing-idx repair)."""
+        c = env.get("conversation_id") or conv
+        env2 = await sk_call_retry(
+            session, args, rec, stage,
+            empty_build_reask_prompt(cls, part, env.get("response") or "", tranche,
+                                     n_src_cells, conventions,
+                                     None if c else src_cells, None if c else cs_cells,
+                                     modules=mods),
+            c, max_tokens=BUILD_MAX_TOKENS)
+        part2, env2 = await parse_or_repair(session, args, rec, stage, env2,
+                                            env2.get("conversation_id") or c,
+                                            max_tokens=BUILD_MAX_TOKENS)
+        cells2 = (part2 or {}).get("cells") or []
+        kept, missing = segment_keep_valid(cells2, tranche)
+        rec.setdefault("stage2_empty_recover", []).append(
+            {"stage": stage, "class": cls, "ok": bool(cells2), "kept": len(kept),
+             "chars": len(env2.get("response") or "")})
+        if cells2:
+            return kept, missing, env2, ""
+        if part2 is None or (env2.get("error") or "").strip():
+            verdict = (defer_refusal(env2)
+                       or (f"stage2-timeout:{where}+recover" if call_timed_out(env2) else "")
+                       or (f"stage2-{call_failure(env2)}:{where}+recover"
+                           if call_failure(env2) else "")
+                       or (f"stage2-truncated:{where}+recover" if truncated(env2) else "")
+                       or f"stage2-unparsed:{where}+recover")
+        else:
+            verdict = f"stage2-empty-segment:{where}"
+        rec["stage2_recover_tail"] = (env2.get("response") or "")[-3000:]
+        return kept, missing, env2, verdict
+
     # 26/11 (myia-po-2028:claudish, CoursIA#28707): the mid-run probe ran only at the
     # stage boundaries, and the creation build is ONE stage of 5+ model calls over ~8
     # min. The foreign [CLAIMED] landed at 04:02:13Z, between tranche 1 and tranche 2;
@@ -2939,7 +3180,22 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
                 hkept, hmiss, hpart, henv = await ask_tranche(half, f"2-build+{si}+h{hi}")
                 conv = henv.get("conversation_id") or conv
                 chars_first += len(henv.get("response") or "")
-                if not hpart or not (hpart.get("cells") or []):
+                hcls = ("" if gate_refusal(henv)
+                        else empty_build_class(hpart, henv.get("response") or ""))
+                if hcls:
+                    # a half that PARSED with no cell: the same one corrective re-ask
+                    if claim_stop(f"build+{si}+h{hi}+recover"):
+                        return {}
+                    hkept, hmiss, renv, verdict = await recover_empty(
+                        half, f"2-build+{si}+h{hi}+recover", hcls, hpart, henv,
+                        f"{si}+h{hi}")
+                    conv = renv.get("conversation_id") or conv
+                    chars_first += len(renv.get("response") or "")
+                    if verdict:
+                        rec["verdict"] = verdict
+                        rec["stage2_raw_tail"] = (henv.get("response") or "")[-3000:]
+                        return {}
+                elif not hpart or not (hpart.get("cells") or []):
                     if gate_refusal(henv):
                         rec["verdict"] = gate_refusal(henv)   # scheduler defer contract
                     elif truncated(henv):
@@ -2960,19 +3216,31 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             rec.setdefault("bisected", []).append(si)
             rec.setdefault("bisect_cause", {})[str(si)] = cause
         elif not part or not (part.get("cells") or []):
-            if gate_refusal(env):
-                rec["verdict"] = gate_refusal(env)   # scheduler defer contract
-            elif not part:
-                # scheduler defer contract: a 429 or a cut transport stays unprefixed
-                # (23/11: four builds walled mid-flight were failed and released as
-                # stage2-call-failed; 26/11: a Docker restart cut #28664 the same way)
-                rec["verdict"] = (
-                    defer_refusal(env)
-                    or f"stage2-{call_failure(env) or 'unparsed'}:{si}")
-            else:
-                rec["verdict"] = f"stage2-empty-segment:{si}"
-            rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
-            return {}
+            cls = "" if gate_refusal(env) else empty_build_class(part, env.get("response") or "")
+            if not cls:
+                if gate_refusal(env):
+                    rec["verdict"] = gate_refusal(env)   # scheduler defer contract
+                else:
+                    # scheduler defer contract: a 429 or a cut transport stays unprefixed
+                    # (23/11: four builds walled mid-flight were failed and released as
+                    # stage2-call-failed; 26/11: a Docker restart cut #28664 the same way)
+                    rec["verdict"] = (
+                        defer_refusal(env)
+                        or f"stage2-{call_failure(env) or 'unparsed'}:{si}")
+                rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
+                return {}
+            # parsed, no cell: ONE corrective re-ask (29/11, empty_build_class), then the
+            # honest verdict; recovered cells go on to the missing-idx repair below
+            if claim_stop(f"build+{si}+recover"):
+                return {}
+            kept, missing, renv, verdict = await recover_empty(
+                seg, f"2-build+{si}+recover", cls, part, env, str(si))
+            conv = renv.get("conversation_id") or conv
+            chars_first += len(renv.get("response") or "")
+            if verdict:
+                rec["verdict"] = verdict
+                rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
+                return {}
         repair = None
         if missing:
             if claim_stop(f"build+{si}+repair"):
@@ -5217,8 +5485,11 @@ def agent_spec_for(agent: str, model: str | None, max_tokens: int, temperature: 
 # completion tokens, retry killed by the 1 530 s call budget. And the schemas alone weigh:
 # the same 1-line prompt costs 32 167 prompt tokens with the coder's tools, 707 without
 # (live probes on qwen3.6-35b-a3b-nbcoder; 1 505 with the MCPs stripped but GitHub kept).
-# Plan, build and spec tours keep their tools.
-TOOLLESS_STAGE_RE = re.compile(r"repair|-format$|^6-revise")
+# Plan, build and spec tours keep their tools. A build tranche's corrective re-ask
+# (`2-build+<si>[+h<k>]+recover`, see empty_build_reask_prompt) does not: it answers a
+# pseudo tool call or a refusal, its prompt says the turn has no tool, and the stage must
+# make that true (review ai-01 on ms#2017).
+TOOLLESS_STAGE_RE = re.compile(r"repair|\+recover$|-format$|^6-revise")
 
 
 def stage_uses_tools(stage: str) -> bool:
@@ -5362,6 +5633,10 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
             continue
+        cut = empty_cut(env, max_tokens or getattr(args, "max_tokens", None), tools)
+        if cut:
+            rec["calls"][-1]["error"] = cut     # the record names it like any dead call
+            return {**env, "response": "", "error": cut}
         return env
 
 
@@ -5575,9 +5850,21 @@ def provider_rate_refusal(env: dict) -> str:
 # wiring failure — that endpoint answered. The bare words 'connection error' are NOT a
 # marker: a dead kernel or MCP server reports itself that way, and that one IS the harness's
 # to repair.
+#
+# 29/11 (po-2028:claudish, CoursIA#29108): the same cut, seen from a relaying proxy. The
+# seat's claudish sidecar lost its hub three times between 01:19:07Z and 01:27:46Z and
+# served locally (AUTONOMOUS), where no credential for the hub's model exists. The proxy's
+# router then answers 400 `[Route] No credentialed providers in chain for "gpt-6.1-terra"
+# (tried: openai-codex, openai, openrouter)` (claudish providers/routing-rules.ts). The
+# run's verifier call met it at 01:21:01Z, after a 2329 s build with its gates green, and
+# so did the scheduler's --verify-from recovery at 01:24:42Z: the verifier judged nothing,
+# yet the grain ended failed and [RELEASED]. The phrase is the router's own and names no
+# provider answer; a seat that NEVER holds the credential is refused before any call
+# (`refused-credential-unresolved`), and a route that stays dead is bounded by the
+# launches like every other deferral.
 _ENDPOINT_UNREACHABLE_MARKERS = ("apiconnectionerror", "error code: 502", "error code: 503",
                                  "error code: 504", "bad gateway", "service unavailable",
-                                 "gateway timeout")
+                                 "gateway timeout", "no credentialed providers in chain")
 # The httpx class names are generic: `tarfile.ReadError` is not a cut transport. They count
 # only when the transport MODULE names them (`httpcore2.ReadError`, `httpx2.WriteError`),
 # which is how Python reprs them in a chained cause (review ai-01, 26/11 — the measured
@@ -5610,12 +5897,59 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# An answer that spent the WHOLE output budget and left almost nothing visible says as little
+# about the grain as a refusal: the model reasoned to the cap and never wrote. Measured
+# 28/11 16:39-22:21Z on po-2028:claudish, run records of batches o74b, o76b, o81b, o88b and
+# o94b: 8 calls requested from `nb-minimax` were served by glm-5.3 (`served_model`), each at
+# completion_tokens 32768 = the call's max_tokens, 2-3 visible chars, 686-904 s per call.
+# Cause, on the proxy side (claudish#1259): the relay forward timed out, the sidecar served
+# locally, did not know the hub-only alias and rerouted it to its budget model, with no
+# notice. The harness read each one as an answer: `stage2-unparsed:0` (#29108, twice) and an
+# `unparsed` revision round (#29114, #29175, #29188) — content failures for calls that judged
+# nothing. The four tails, verbatim: 'Ré', 'Je', '```' and '```'; the fence passed the
+# truncation test and paid a format repair, cut the same way. Over the same records MiniMax
+# served 228 calls; 7 reached 32768, the shortest with 10 070 visible chars — so the test
+# reads the visible text, never the cap alone. The cap can be read from `usage` only on a
+# SINGLE completion: sk-agent's UsageMeter sums every tool round of a call, so a tool turn
+# counts only when `steps` is present and empty. The cut is not retried in place (the same
+# path would serve it again), and the response is blanked so no caller bisects or
+# format-repairs it.
+EMPTY_CUT_VISIBLE_MAX = 64
+EMPTY_CUT_MARKER = "empty cut at max_tokens"
+EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
+
+
+def empty_cut(env: dict, max_tokens: int | None, tools: bool) -> str:
+    """The error text for an answer cut at max_tokens with nothing readable, or ""."""
+    if (env.get("error") or "").strip() or not max_tokens:
+        return ""
+    comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
+    if comp is None or comp < max_tokens:
+        return ""
+    if tools and not (isinstance(env.get("steps"), list) and not env["steps"]):
+        return ""       # summed over tool rounds (or not known): no cap can be read from it
+    visible = len((env.get("response") or "").strip())
+    if visible >= EMPTY_CUT_VISIBLE_MAX:
+        return ""
+    served = ",".join(sorted(served_models(env))) or "unknown"
+    return (f"{EMPTY_CUT_MARKER}: completion_tokens={comp}/{max_tokens}, "
+            f"visible={visible} chars, served={served}")
+
+
+def empty_cut_refusal(env: dict) -> str:
+    """The bare scheduler deferral for an envelope `sk_call_retry` named an empty cut, or ""."""
+    err = (env.get("error") or "").strip()
+    if not err.startswith(EMPTY_CUT_MARKER):
+        return ""
+    return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
+
+
 def defer_refusal(env: dict) -> str:
     """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, cut
-    transport. The verdict sites call this single helper so a new deferrable class is wired
-    everywhere at once, not into six of the seven places a verdict is minted."""
+    transport, empty cut. The verdict sites call this single helper so a new deferrable class
+    is wired everywhere at once, not into six of the seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
-            or endpoint_unreachable(env))
+            or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
 def looks_truncated(env: dict) -> bool:
@@ -5920,9 +6254,11 @@ def foreign_script_hits(built_cells: list, src_cells: list) -> list[dict]:
 
 # CoursIA #26921 (user ask 16/11, scoping jsboige/vllm#464): a figure cell emitting its SVG
 # as stdout / text-html instead of a display_data image/svg+xml renders inconsistently and
-# hides from every mime-keyed digest. The series idiom (record Svg + Formatter.Register)
-# produces display_data; <svg in a code cell's TEXT output with no svg display_data in the
-# SAME cell is the defect. Markdown cells are never scanned.
+# hides from every mime-keyed digest. The series idiom (record Svg + Formatter.Register +
+# Formatter.SetPreferredMimeTypesFor) produces display_data — without the last call the
+# record renders as a text/html treeview, its SVG escaped (CoursIA#29143, 28/11), which
+# this gate cannot see (`&lt;svg`): figure-lost does. <svg in a code cell's TEXT output
+# with no svg display_data in the SAME cell is the defect. Markdown cells are never scanned.
 SVG_RE = re.compile(r"(?i)<svg")
 
 
@@ -6454,6 +6790,36 @@ def rust_absolute_time_hits(built_cells: list, src_cells: list) -> list[dict]:
             for t in toks(_text(c.get("source"))) if t.lower() not in stock]
 
 
+# 28/11, CoursIA C# lot #29141-#29144: every reject whose twin draws figures had lost ALL
+# of them, in EVERY round — an SVG built and never displayed, an empty Show stub, `new
+# PlotSvg(...);` as a statement, a formatter without SetPreferredMimeTypesFor. svg-display
+# only sees an SVG travelling as text; the ABSENCE of a figure went to the verifier, a
+# 10-minute critic turn per round, to be found. Creation mode keeps the twin's cell indices
+# (the plan is imposed), so the comparison is index-aligned and needs no model.
+SPEC_ASKS_SVG_RE = re.compile(r"(?i)\bsvg\b")
+
+
+def _figure_mime(cell: dict) -> str:
+    """The first image mime a CODE cell displays ('' = no figure)."""
+    if not isinstance(cell, dict) or cell.get("cell_type") != "code":
+        return ""
+    return next((m for m, _ in nontext_payloads(cell) if m.startswith("image/")), "")
+
+
+def figure_lost_hits(built_cells: list, src_cells: list) -> list[tuple[int, str]]:
+    """(cell index, twin image mime) for every twin code cell that displays a figure while
+    the built CODE cell at the same index displays none. A plan shift (index beyond the
+    build, or a markdown cell there) is another gate's business, never charged here."""
+    out: list[tuple[int, str]] = []
+    for i, c in enumerate(src_cells):
+        mime = _figure_mime(c)
+        if (mime and i < len(built_cells) and isinstance(built_cells[i], dict)
+                and built_cells[i].get("cell_type") == "code"
+                and not _figure_mime(built_cells[i])):
+            out.append((i, mime))
+    return out
+
+
 # A twin that SAYS a comparison was not made. Measured 26/11 (CoursIA batch o41): 3 of 4
 # creation grains ended verify-reject on this one major, restated at every round — the
 # producer left its cited-data collection EMPTY and guarded the parity comparison behind
@@ -6540,8 +6906,13 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         .get("language_info", {}).get("version")
     if create_mode:
         # the built notebook must carry the series' canonical .NET version, not the
-        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau)
-        gates.append({"gate": "language-info", "ok": bv is not None and bv == canon_version,
+        # Python twin's (parité porte sur les verdicts, pas sur la langue du jumeau).
+        # CoursIA#29148, 29/11: the donor may declare no version at all (RL-06b, 18 of
+        # the 567 .NET notebooks on main): the build then inherits none, and requiring a
+        # non-None value failed a notebook that carried exactly the donor's metadata --
+        # after the whole build, on a gate no repair can pass. Equality is the contract,
+        # absence included; the Python twin's version still fails it.
+        gates.append({"gate": "language-info", "ok": bv == canon_version,
                       "detail": {"canon": canon_version, "built": bv}})
     else:
         gates.append({"gate": "language-info", "ok": sv is not None and sv == bv,
@@ -6618,6 +6989,21 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                      spec_ref=spec_ref)
         if conf is not None:
             gates.append(conf)
+    if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
+            and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
+        # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
+        # rust-conformance, whose text-equality contract a figure gate must not second-guess.
+        # Charged only where the issue asks for SVG (or no issue body is known): on CoursIA
+        # main, 19 of 41 type-aligned C# ports whose twin draws figures display none — they
+        # predate the « figure SVG » clause the 28/11 lot carries cell by cell.
+        fl_hits = figure_lost_hits(built_cells, src_cells)
+        gates.append({"gate": "figure-lost", "ok": not fl_hits,
+                      "detail": {"measured": True, "cells": [i for i, _ in fl_hits][:10],
+                                 "findings": [{"cell": i,
+                                               "text": f"cellule {i} : le jumeau y affiche "
+                                                       f"une figure ({mime}), ce carnet "
+                                                       f"n'en affiche aucune"}
+                                              for i, mime in fl_hits][:REPO_GUARD_FINDINGS_MAX]}})
     return gates
 
 
@@ -6942,11 +7328,17 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
     if stale:
         entry["previous_trace"] = stale
     trace = out_dir / f"verify-{args.issue}.json"
+    deferral = ""
     if trace.is_file():
         t = json.loads(trace.read_text(encoding="utf-8"))
         entry |= {"verdict": t.get("verdict"), "model_used": t.get("model_used"),
                   "findings": (t.get("answer") or {}).get("findings"),
                   "conversation_id": t.get("conversation_id"), **served_fields(t)}
+        # The verifier's call never answered for a reason that says RETRY (29/11,
+        # CoursIA#29108): read with the build stages' own helper, from the full call error
+        # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
+        # every reader of that verdict is unchanged; the scheduler reads `deferral`.
+        deferral = defer_refusal({"error": str(t.get("call_error") or "")})
     entry["identity"] = served_identity(rec.get("calls") or [], entry)
     rec["verify"] = entry
     rec["stage4_s"] = entry["elapsed_s"]
@@ -6964,6 +7356,8 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         note_content_verdict(rec, "verify-reject")
     else:
         rec["verdict"] = "verify-error"
+        if deferral:
+            entry["deferral"] = deferral
 
 
 # Inline commit identity (ms#1813, upstreamed here after two re-copies dropped it
@@ -7367,6 +7761,24 @@ def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
             "sha256": hashlib.sha256(built_nb.read_bytes()).hexdigest()}
 
 
+def operator_revision_pr_lines(entries) -> str:
+    """PR-body line per APPLIED operator revision (29/11): a reviewer must know which
+    cells came from the lane's operator rather than from the producer model. A refused
+    payload changed nothing and is not listed."""
+    out = []
+    for o in entries or []:
+        if not isinstance(o, dict) or o.get("result") != "applied":
+            continue
+        cells = ", ".join(str(i) for i in o.get("cells") or [])
+        out.append(f"- **Révision opérateur** : cellule(s) {cells} fournie(s) par l'opérateur "
+                   f"de la lane (charge sha256 `{str(o.get('sha256') or '')[:16]}`), "
+                   "appliquée(s) par le harnais avant tout tour de modèle, puis carnet "
+                   "réexécuté en noyau neuf et jugé par le vérificateur indépendant"
+                   + (f" — {o['note'].strip()}" if str(o.get("note") or "").strip() else "")
+                   + ".\n")
+    return "".join(out)
+
+
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
@@ -7752,6 +8164,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
            f"révision (constats en entrée par tour : "
            f"{', '.join(str(r.get('findings_in')) for r in rec['revisions'])}), chaque tour "
            f"réexécuté en noyau neuf et re-vérifié.\n" if rec.get("revisions") else "")
+        + operator_revision_pr_lines(rec.get("operator_revisions"))
         + f"- **Trace** : conversation producteur `{rec.get('conversation_id')}`, "
         f"conversation vérificateur `{(rec.get('verify') or {}).get('conversation_id')}`, "
         f"run record complet dans le out-dir du harnais.\n"
@@ -8332,6 +8745,20 @@ _GATE_FIX_TEXT = {
                           "méthode en une phrase (ce qui est chronométré, combien de "
                           "répétitions, quelle statistique) : retire la colonne ou le chiffre "
                           "de durée et garde le rapport ; ne touche pas aux sorties ni au code",
+    # 28/11, CoursIA C# lot #29141-#29144 (see figure_lost_hits): the idiom 38 of 38 C#
+    # notebooks on CoursIA main display with; Register alone renders a text/html treeview.
+    "figure-lost": "le jumeau affiche une figure dans cette cellule et ton carnet n'en "
+                   "affiche aucune : construis le SVG de la même figure et AFFICHE-le. "
+                   "Formateur posé une fois, dans la première cellule de code : "
+                   "`record PlotSvg(string Content);`, "
+                   "`Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), "
+                   "\"image/svg+xml\");` ET "
+                   "`Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), \"image/svg+xml\");` "
+                   "(sans cette dernière ligne l'objet sort en text/html et la figure est "
+                   "perdue) ; puis la cellule se termine par "
+                   "`display(new PlotSvg(svg.ToString()));`. Jamais une méthode d'affichage "
+                   "vide, jamais la seule longueur du SVG, jamais `new PlotSvg(...);` posé en "
+                   "instruction, jamais d'excuse « formateur non disponible »",
 }
 
 
@@ -8760,7 +9187,112 @@ def _prior_src_nb(prior: dict, wt_path: Path, notebook: str) -> Path:
 _REVISE_CARRY = ("plan", "kernel", "kernel_cwd", "create_mode", "create_metadata", "src_nb",
                  "built_notebook", "conversation_id", "execution", "c2", "gates", "structure",
                  "verify", "revisions", "exec_mode", "repo_origin", "last_content_verdict",
-                 "executed_kernel", "kernelspec_align")
+                 "executed_kernel", "kernelspec_align", "operator_revisions")
+
+# ---------------------------------------------------------------- operator revision (29/11)
+# A --revise-from resume may carry cells that the lane's OPERATOR rewrote and tested
+# (`--operator-cells <file.json>`, the same schema as a model revision answer). Measured on
+# 29/11 (CoursIA#29143, batch o124): the only channel an operator had was --intention, which
+# is CLAIM TEXT ONLY -- post_claim and reserve_claim read it, no prompt does. So a cell the
+# operator had tested 12/12 never reached any built version, and the resume failed on the
+# very finding that cell fixed. The payload is applied by apply_revision before any model
+# turn; the notebook is then re-executed in a fresh kernel, gated and judged by the
+# independent verifier like any revision, and a reject takes the normal model rounds.
+OPERATOR_CELLS_MAX = 64
+
+
+def load_operator_cells(path: str | None) -> tuple[dict | None, dict]:
+    """Read and validate an operator revision payload, fail-closed BEFORE any spend:
+    returns (payload, info) on success, (None, info with "error") otherwise. Every cell
+    names its idx, its cell_type and a non-empty source. The type is required: a payload
+    written for another notebook then fails loud at apply time instead of rewriting
+    whatever sits at that index."""
+    info: dict = {"path": str(path)}
+    try:
+        raw = Path(str(path)).read_bytes()
+    except OSError as e:
+        return None, info | {"error": f"unreadable: {e}"[:200]}
+    info["sha256"] = hashlib.sha256(raw).hexdigest()
+    try:
+        payload = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as e:
+        return None, info | {"error": f"invalid JSON: {e}"[:200]}
+    if not isinstance(payload, dict):
+        return None, info | {"error": "not a JSON object"}
+    cells = payload.get("cells")
+    if not isinstance(cells, list) or not cells:
+        return None, info | {"error": "no cells"}
+    if len(cells) > OPERATOR_CELLS_MAX:
+        return None, info | {"error": f"{len(cells)} cells, more than {OPERATOR_CELLS_MAX}"}
+    seen: set[int] = set()
+    for k, c in enumerate(cells):
+        if not isinstance(c, dict):
+            return None, info | {"error": f"cell #{k} is not an object"}
+        idx = c.get("idx")
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+            return None, info | {"error": f"cell #{k}: idx must be a non-negative integer"}
+        if idx in seen:
+            return None, info | {"error": f"duplicate idx {idx}"}
+        seen.add(idx)
+        if c.get("cell_type") not in ("code", "markdown"):
+            return None, info | {"error": f"cell {idx}: cell_type must be code or markdown"}
+        if not _text(c.get("source")).strip():
+            return None, info | {"error": f"cell {idx}: empty source"}
+    for key in ("addressed", "contested"):
+        if key in payload and not isinstance(payload[key], list):
+            return None, info | {"error": f"{key} must be a list"}
+    if "note" in payload and not isinstance(payload["note"], str):
+        return None, info | {"error": "note must be a string"}
+    info["cells"] = sorted(seen)
+    return payload, info
+
+
+async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: Path,
+                               kname: str, exec_dir: Path, out_dir: Path) -> bool:
+    """Apply the operator payload to the on-disk build, then execute the whole notebook in
+    a fresh kernel. No model turn here, not even a kernel-repair round: an execution that
+    still fails is seeded into the review loop by gates_then_verify, like any failed
+    execution. The payload applies whole or not at all -- the operator tested the set, so
+    a partial application is restored and refused. Returns False with the refusal verdict
+    set. The trace records the payload's path, sha256 and the cells it replaced."""
+    entries = rec.setdefault("operator_revisions", [])
+    backup = built.with_name(f"{built.stem}.op{len(entries)}{built.suffix}")
+    shutil.copy2(built, backup)
+    entry: dict = {k: info.get(k) for k in ("path", "sha256", "cells")} | {
+        "note": (payload.get("note") or "")[:500], "draft_backup": str(backup),
+        "applied": utcnow()}
+    entries.append(entry)
+    rep = apply_revision(built, payload)
+    entry["apply"] = rep
+    if (rep["unknown_idx"] or rep["bad"] or rep["type_changed"]
+            or sorted(rep["replaced"]) != info.get("cells")):
+        shutil.copy2(backup, built)           # nothing half-applied stays on disk
+        entry["result"] = "refused-unapplicable"
+        rec["verdict"] = "refused-operator-cells-unapplicable"
+        return False
+    normalize_sources(built)
+    entry["result"] = "applied"
+    rec["verdict"] = "revising"
+    if (not revision_touches_code(built, rep["replaced"])
+            and kept_outputs_sound(rec, built)):
+        entry["exec"] = "kept-markdown-only"
+        kept_outputs_verdict(rec, built)
+        return True
+    async with mcp_sessions(out_dir) as (_sk, pm):
+        kid = await start_kernel(pm, kname, exec_dir)
+        rec["kernel_id"] = kid
+        if kid is None:
+            rec["verdict"] = "kernel-start-failed"
+        else:
+            code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+            rec["execution"] = await execute_cells(pm, built, kid, code_idx)
+            rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
+                                               {"action": "stop", "kernel_id": kid})
+    execution_verdict(rec, built)
+    note_execution_kernel(rec, kname)
+    entry["exec"] = rec["verdict"]
+    return True
+
 
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
 # gestures are worth retrying -- on the build as it is.
@@ -8815,6 +9347,7 @@ async def run_revision(args, rec: dict) -> dict:
     resume_from = getattr(args, "verify_from", None)
     gate_resume = None              # set when the trace is a repairable gates failure
     exec_resume = None              # set when the trace is a repairable execution failure
+    regate = None                   # set when only non-repairable gates failed: re-gate as is
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     trace_p = Path(resume_from or args.revise_from)
@@ -8829,6 +9362,14 @@ async def run_revision(args, rec: dict) -> dict:
             or _norm_rel(prior.get("notebook") or "") != _norm_rel(args.notebook)):
         rec["verdict"] = "refused-revise-trace-mismatch"
         return rec
+    op_payload, op_info = None, None
+    if getattr(args, "operator_cells", None):
+        # read and validated BEFORE the claim re-read, the worktree and any session
+        op_payload, op_info = load_operator_cells(args.operator_cells)
+        if op_payload is None:
+            rec["operator_revisions"] = [op_info | {"result": "refused-unreadable"}]
+            rec["verdict"] = f"refused-operator-cells-unreadable:{op_info.get('error')}"
+            return rec
     late_refused = False
     # A refusal/error may have OVERWRITTEN the top-level verdict after the real judgment
     # (23/11: verify-error from a dead token, refused-claim-check-not-scoped from the same).
@@ -8859,7 +9400,17 @@ async def run_revision(args, rec: dict) -> dict:
         gate_resume = None
         if str(content_prior or "").startswith("gates-failed"):
             gate_resume = gate_repair_findings({"gates": prior.get("gates") or []})
-            if not gate_resume:
+            failing = [g.get("gate") for g in prior.get("gates") or [] if not g.get("ok")]
+            if not gate_resume and failing and all(f in _GATE_NON_REPAIRABLE for f in failing):
+                # 29/11 (CoursIA#29148): the build passed every gate a model turn can fix and
+                # failed language-info only -- a harness defect (a donor without a version),
+                # fixed since (ms#2012). No builder turn can answer a metadata gate, but the
+                # harness that judged it may have changed: the SAME on-disk build is re-gated
+                # and, if the gates pass now, verified -- the --verify-from path, zero model
+                # turn. Under an unchanged harness the gate fails again and the verdict stays
+                # gates-failed, for the cost of the gates alone.
+                regate = failing
+            elif not gate_resume:
                 rec["verdict"] = f"refused-gate-repair-unrepairable:{content_prior}"
                 return rec
         elif content_prior == "built-execution-failed":
@@ -8929,6 +9480,12 @@ async def run_revision(args, rec: dict) -> dict:
                               "resumed": True}
         rec["verify"] = {"verdict": "gate-reject", "findings": gate_resume,
                          "source": "gates"}
+    if regate:
+        # AFTER the carry, like gate_resume: the trace's "verify" is the synthesized
+        # gate-reject of the last repair round (stage 4 never ran), not a judgment to keep.
+        rec.pop("verify", None)
+        rec["regate"] = {"from": content_prior, "gates": regate}
+        rec["revised_from"]["mode"] = "regate"
     if exec_resume:
         rec["exec_repair"] = {"from": "built-execution-failed", "findings": len(exec_resume),
                               "seeded": 1, "resumed": True}
@@ -9018,12 +9575,38 @@ async def run_revision(args, rec: dict) -> dict:
             stage5_pr(args, rec, wt_path, built, issue, token)
         rec["finished"] = utcnow()
         return rec
-    if resume_from:
+    if op_payload is not None:
+        # The operator answered the prior judgment directly: its findings (verifier, gate
+        # or execution ones) go to the verifier as the previous round, the payload's own
+        # addressed/contested lists as the claims to counter-check. The seeded repair
+        # state is superseded -- gates_then_verify re-seeds from THIS execution and THESE
+        # gates if they fail, and the review loop takes it from there.
+        op_prior = {"round": "operator",
+                    "findings": [f for f in (rec.get("verify") or {}).get("findings") or []
+                                 if isinstance(f, dict)],
+                    "addressed": op_payload.get("addressed") or [],
+                    "contested": op_payload.get("contested") or []}
+        rec["revised_from"]["mode"] = "operator"
+        if not await apply_operator_cells(rec, op_payload, op_info, built=built, kname=kname,
+                                          exec_dir=exec_dir, out_dir=out_dir):
+            # refused before anything changed on disk: the carried judgment stays, so the
+            # trace is still resumable with a corrected payload
+            rec["finished"] = utcnow()
+            return rec
+        if rec.get("verdict") != "kernel-start-failed":
+            # a dead kernel judged nothing: the carried judgment stays for the next resume
+            for k in ("verify", "gate_repair", "exec_repair"):
+                rec.pop(k, None)
+        gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
+                          prior=op_prior, spec_body=issue.get("body"),
+                          spec_ref=_spec_ref(args, issue))
+    elif resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
         # executed and the gates passed before stage 4 died. Re-gate and re-verify the SAME
         # on-disk build — zero model turn — then let the normal loop take over (a reject
-        # gets its constructive rounds; an approval opens the PR).
+        # gets its constructive rounds; an approval opens the PR). A non-repairable gates
+        # failure (`regate`, above) takes the same path.
         rec["verdict"] = "built-executed-ok"
         gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
                           spec_body=issue.get("body"), spec_ref=_spec_ref(args, issue))
@@ -9933,6 +10516,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
                          "trace is re-read by the scoped claim guard); runs the review "
                          "loop, then stage 5 if approved and --max-stage 5")
+    ap.add_argument("--operator-cells", default=None,
+                    help="with --revise-from only: a JSON file {cells: [{idx, cell_type, "
+                         "source}], addressed?, contested?, note?} of cells the lane "
+                         "operator rewrote. The harness applies it whole before any model "
+                         "turn, re-executes the notebook in a fresh kernel, then gates and "
+                         "verifies it independently; a reject takes the normal review "
+                         "rounds. Traced in the run record and disclosed in the PR body. "
+                         "(--intention never reaches a prompt: it is claim text only)")
     ap.add_argument("--verify-from", default=None,
                     help="recover a grain whose VERIFIER CRASHED (trace verdict "
                          "verify-error, e.g. the GitHub REST bucket ran out mid-run), or an "
@@ -9969,6 +10560,9 @@ def main() -> int:
                  "--from-spec / --source-nb / --meta-from with it")
     if args.revise_from and args.revise_rounds <= 0:
         ap.error("--revise-from needs --revise-rounds >= 1")
+    if args.operator_cells and not args.revise_from:
+        ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
+                 "--verify-from recovery has no prior judgment for the operator to answer")
     if args.revise_from and args.max_stage < 4:
         ap.error("--revise-from needs --max-stage >= 4 (the review loop re-verifies)")
     if args.revise_from and args.verify_from:
@@ -10051,7 +10645,8 @@ def main() -> int:
                                "pr": (rec.get("pr") or {}).get("number"),
                                "calls": len(rec.get("calls") or []),
                                "revisions": len(rec.get("revisions") or []),
-                               "revised_from": bool(args.revise_from or args.verify_from)},
+                               "revised_from": bool(args.revise_from or args.verify_from),
+                               "operator_cells": bool(getattr(args, "operator_cells", None))},
                               ensure_ascii=False) + "\n")
     print(json.dumps({k: rec.get(k) for k in
                       ("issue", "verdict", "stage0_s", "stage1_s", "stage2_s", "stage4_s",

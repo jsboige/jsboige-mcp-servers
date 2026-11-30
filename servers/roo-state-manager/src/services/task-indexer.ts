@@ -197,9 +197,10 @@ export class TaskIndexer {
     }
 
     /**
-     * Compte les points dans Qdrant pour un host_os spécifique
+     * Compte les points dans Qdrant pour un host_os spécifique.
+     * `null` = aucun nombre par hôte pour cette collection (#4928) : l'appelant ne compare pas.
      */
-    async countPointsByHostOs(hostOs: string): Promise<number> {
+    async countPointsByHostOs(hostOs: string): Promise<number | null> {
         return countPointsByHostOsVector(hostOs);
     }
 
