@@ -27,9 +27,16 @@
 # Dry-run before the switch: 2 Texte/ notebooks selected (10d_TensorSharp, 22_Evaluating_Generated_Text),
 # nothing written. Video/ stays at 21 unchecked by US -- it is po-2027's now, and the runner's own
 # PR-skip plus the audited-comments count mean nothing already covered is re-produced.
+# Ledger sources (runner --ledger OWNER=PATH, 30/11): the C#/Rust twins born since 22/11 enter no
+# checklist, so Hermes audited them in FULL READ with no dossier. Hermes chose (29/11 23:44Z) a
+# source read from its own ledger under its rule (b). The path is a seat input, not a harness
+# binding: -Ledger, else NB_AUDIT_LEDGERS ('Owner=path;Owner2=path2'); empty = checklists only.
 param([int[]]$Series = @(17107, 17239, 17357, 17692, 19451), [int]$PerSeries = 3,
       [string[]]$Subpath = @('19451:Texte/'), [string]$Python = '',
-      [string]$Repo = 'd:/dev/CoursIA-skaudit')
+      [string]$Repo = 'd:/dev/CoursIA-skaudit', [string[]]$Ledger = @())
+if (-not $Ledger -and $env:NB_AUDIT_LEDGERS) {
+    $Ledger = @($env:NB_AUDIT_LEDGERS -split ';' | Where-Object { $_.Trim() } | ForEach-Object { $_.Trim() })
+}
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $logDir = Join-Path $env:LOCALAPPDATA 'nbaudit\logs'
 New-Item -ItemType Directory -Force $logDir | Out-Null
@@ -80,6 +87,7 @@ function Write-State($runnerRc, $deliverRc) {
         series               = @($Series)
         per_series           = $PerSeries
         subpath              = @($Subpath)
+        ledger               = @($Ledger)
     }
     # UTF-8 no BOM: Add-Content/Out-File would prepend one and break the parser (global rule).
     [System.IO.File]::WriteAllText($stateFile, ($state | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
@@ -96,6 +104,7 @@ try {
     if (-not $Repo) { Stamp 'FAILED: no --Repo and no NB_AUDIT_REPO'; exit 2 }
     $runnerArgs += @('--repo', $Repo)
     foreach ($sp in $Subpath) { $runnerArgs += @('--subpath', $sp) }
+    foreach ($lg in $Ledger) { $runnerArgs += @('--ledger', $lg) }
     & $py @runnerArgs *>> $log
     $rcRunner = $LASTEXITCODE
     Stamp "runner rc=$rcRunner; deliver"
