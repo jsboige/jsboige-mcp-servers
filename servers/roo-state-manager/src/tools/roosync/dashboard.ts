@@ -10114,6 +10114,11 @@ async function handleAppend(
       type: args.type!,
       request: requestEcho,
       deduplicated: true,
+      // ms#1339 résidu 1 — un append sans `author` qui tombe sur la déduplication
+      // restait muet sur l'attribution : l'émetteur ne voyait la dérivation que
+      // sur le chemin qui écrit. Le champ suit la même règle que l'append réel
+      // (absent quand `author` est fourni).
+      authorResolution,
       messageCount: dashboard.intercom.messages.length,
       sizes: buildSizes(dashboard),
       warning,
