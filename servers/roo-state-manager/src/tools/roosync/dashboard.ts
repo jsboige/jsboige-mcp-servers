@@ -618,6 +618,104 @@ const CONDENSE_LLM_MAX_TOKENS = 7200;
 const guardCloudMaxTokensForCap = (maxSizeBytes: number): number =>
   Math.min(CONDENSE_LLM_MAX_TOKENS, Math.ceil(maxSizeBytes / 2));
 
+// #4872 (30/11, ai-01:vllm — measured on the build that carried decisions 1 & 2):
+// the Summary guard's instruction cannot converge, by construction. Measured in
+// production (13:29:48Z) and replayed on a real 10.2 KB summary (cap 5 KB, the
+// three chain models, 12 + 9 calls): asked to "condense under N Ko" with the
+// cap/2 output budget, every model is CUT at 6.7-6.9 KB (finish `max_tokens`,
+// 2.66-2.77 bytes/token, not the 3 the budget assumed) — 0/3 under the cap; given
+// a free budget, two of them return the text unshortened (10.2 KB). Models cannot
+// count bytes. What they do follow is a COUNTABLE contract: keep every heading,
+// keep K bullets, each at most M characters — claude-sonnet 4.77 KB and 4.00 KB on
+// the first pass; glm 4.33 KB on the first pass; deepseek 7.36 → 5.94 → 4.90 KB
+// with the corrective passes below. 3/3 complete, 3/3 under the cap.
+//
+// Scope: the Summary leg only (`requiredSections` defined) — the leg whose
+// truncation was reported. The Status leg keeps its historical instruction.
+export interface GuardBulletContract {
+  /** Top-level bullets (`- `) in the text the contract is computed on. */
+  count: number;
+  /** Bullets the model may keep. */
+  K: number;
+  /** Maximum characters per bullet. */
+  M: number;
+  systemPrompt: string;
+}
+
+const GUARD_CONTRACT_OVERHEAD_BYTES = 300;      // title + section headings
+const GUARD_CONTRACT_BYTES_PER_CHAR = 1.05;     // French UTF-8, markdown bold
+const GUARD_CONTRACT_COMFORT_CHARS = 110;       // a bullet's natural length
+const GUARD_CONTRACT_MIN_CHARS = 40;            // under this a bullet says nothing
+const GUARD_CONTRACT_MIN_BULLETS = 3;           // below: prose, historical path
+const GUARD_CONTRACT_KEEP_SECTIONS_NOTE =
+  ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).';
+
+const guardContractPrompt = (K: number, M: number, keepAll: boolean, keepSections: boolean): string =>
+  `Tu es un expert en synthèse. Raccourcis le texte suivant SANS changer sa structure : tu conserves le titre et TOUS les titres de sections, dans le même ordre. `
+  + (keepAll
+    ? `Tu conserves TOUTES les ${K} puces, dans le même ordre. `
+    : `Tu gardes les ${K} puces les plus importantes (par ordre d'importance : décisions, chiffres, blocages, états encore debout), dans leur ordre d'apparition. `)
+  + `Tu raccourcis chaque puce EN PLACE : au plus ${M} caractères par puce (le gras de début compte). Dans chaque puce tu gardes en priorité : qui, quoi, le chiffre exact, la date, l'état. Chaque puce est une phrase complète, jamais coupée en milieu de phrase. Pas d'emojis, pas de prose, rien d'ajouté. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.`
+  + (keepSections ? GUARD_CONTRACT_KEEP_SECTIONS_NOTE : '');
+
+const guardBulletCount = (text: string): number =>
+  text.split('\n').filter(line => /^- /.test(line)).length;
+
+/**
+ * The countable contract for a text under a byte cap, or null when the text is not
+ * bullet-structured (fewer than 3 top-level bullets) — the caller then keeps its
+ * historical instruction.
+ */
+export function bulletContractFor(
+  text: string,
+  maxSizeBytes: number,
+  keepSections: boolean,
+): GuardBulletContract | null {
+  const count = guardBulletCount(text);
+  if (count < GUARD_CONTRACT_MIN_BULLETS) return null;
+  const available = Math.max(1, maxSizeBytes - GUARD_CONTRACT_OVERHEAD_BYTES);
+  const K = Math.min(count, Math.max(1, Math.floor(available / (GUARD_CONTRACT_COMFORT_CHARS * GUARD_CONTRACT_BYTES_PER_CHAR))));
+  const M = Math.max(GUARD_CONTRACT_MIN_CHARS, Math.floor(available / (K * GUARD_CONTRACT_BYTES_PER_CHAR)));
+  return { count, K, M, systemPrompt: guardContractPrompt(K, M, K === count, keepSections) };
+}
+
+/**
+ * The contract of the NEXT corrective pass: computed on the model's own answer and
+ * on its measured overshoot (M is divided by the overshoot, with a 10 % margin),
+ * never above what the answer's own bullet count allows under 90 % of the cap.
+ * When the answer carries more bullets than even the minimum length can hold, the
+ * pass keeps only the most important ones (the first-pass contract at 90 %).
+ * Null when the answer is no longer bullet-structured: the contract has nothing
+ * to shorten and this model is a non-converger.
+ */
+export function guardCorrectiveContract(
+  answer: string,
+  maxSizeBytes: number,
+  previousM: number,
+  keepSections: boolean,
+): GuardBulletContract | null {
+  const size = Buffer.byteLength(answer, 'utf8');
+  const count = guardBulletCount(answer);
+  if (count < GUARD_CONTRACT_MIN_BULLETS) return null;
+  const target = Math.floor(maxSizeBytes * 0.9);
+  const available = Math.max(1, target - GUARD_CONTRACT_OVERHEAD_BYTES);
+  if (count * GUARD_CONTRACT_MIN_CHARS * GUARD_CONTRACT_BYTES_PER_CHAR > available) {
+    return bulletContractFor(answer, target, keepSections); // too many bullets to keep them all
+  }
+  const byCount = Math.floor(available / (count * GUARD_CONTRACT_BYTES_PER_CHAR));
+  const overshoot = Math.max(1, size / maxSizeBytes);
+  const M = Math.max(GUARD_CONTRACT_MIN_CHARS, Math.min(Math.floor((previousM / overshoot) * 0.9), byCount));
+  return { count, K: count, M, systemPrompt: guardContractPrompt(count, M, true, keepSections) };
+}
+
+/** Corrective passes per model (default 2; `0` retires them). Read per call, like the other bounds. */
+export function guardCorrectivePasses(): number {
+  const raw = process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+  if (raw === undefined || raw.trim() === '') return 2;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2;
+}
+
 // #2426 Phase C+ follow-up: Detect LLM provider for thinking-mode control.
 // vLLM (local) supports chat_template_kwargs; z.ai and other remote APIs reject it (400).
 // When NOT vLLM, prepend /no_think to user prompt instead (same effect, compatible).
@@ -1017,12 +1115,22 @@ async function cloudCondenseWithRetry(
     // — the same model, the same input, a shorter target. Undefined = the chain
     // keeps its historical order (the answer is simply returned to the caller).
     tightenedPass?: { systemPrompt: string; maxTokens: number };
+    // #4872 (30/11, ai-01:vllm): corrective passes on the model's OWN complete
+    // answer. A complete answer that is still over the cap is re-fed to the same
+    // model under a contract computed from its measured overshoot (see
+    // guardCorrectiveContract), up to `maxPasses` times. Undefined = no corrective
+    // pass (the pass condensers, the Status guard, and `CONDENSE_TIGHTER_PASS=0`).
+    corrective?: {
+      maxPasses: number;
+      maxTokens: number;
+      promptFor: (answer: string) => string | null;
+    };
     // #4872 (b): the guard's process stamp (pid + served vintage), so the lines
     // this chain writes for the guard carry it like the guard's own lines do.
     provenance?: string;
   },
 ): Promise<
-  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean }
+  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number }
   | { error: string; attempts: number; usage?: LLMTokenUsage; candidates?: { content: string; model: string; cut: boolean }[] }
   | null
 > {
@@ -1072,7 +1180,7 @@ async function cloudCondenseWithRetry(
       const needsTightening = opts.tightenedPass !== undefined
         && answerText !== undefined
         && (!result.ok || overCap);
-      if (opts.tightenedPass !== undefined && answerText !== undefined) {
+      if ((opts.tightenedPass !== undefined || opts.corrective !== undefined) && answerText !== undefined) {
         const answerReason = opts.validate ? opts.validate(answerText) : null;
         if (answerReason !== null) {
           // A guard-rejected answer is a per-model failure (same regime as #3962) —
@@ -1086,11 +1194,91 @@ async function cloudCondenseWithRetry(
           });
           break; // the chain is the retry
         }
-        if (needsTightening) {
+        if (needsTightening || (opts.corrective !== undefined && !result.ok)) {
           // Decision 2: the answer is weighed as a candidate — the caller decides
           // (it must be smaller than what the caller already has).
           candidates.push({ content: answerText, model: result.model, cut: !result.ok });
         }
+      }
+
+      // #4872 (30/11, ai-01:vllm — measured, see bulletContractFor): a COMPLETE,
+      // guard-valid answer that is still over the cap gets corrective passes on its
+      // OWN text — the same model, a contract computed from the measured overshoot
+      // — before the chain moves on. A pass that does not shrink the answer by 10 %
+      // makes this model a non-converger (measured: deepseek-flash once returned
+      // its input verbatim); the smallest complete answer stays a candidate for the
+      // caller's floor. The output never ends mid-sentence on a converged pass.
+      if (opts.corrective !== undefined && opts.maxSizeBytes !== undefined && result.ok && overCap) {
+        const cap = opts.maxSizeBytes;
+        const prov = opts.provenance ? ' ' + opts.provenance : '';
+        let answer = result;
+        let pass = 0;
+        let usageTotal = result.usage ? addTokenUsage(answeredUsageTotal, result.usage) : answeredUsageTotal;
+        while (pass < opts.corrective.maxPasses && Buffer.byteLength(answer.content, 'utf8') > cap) {
+          const previousSize = Buffer.byteLength(answer.content, 'utf8');
+          const nextPrompt = opts.corrective.promptFor(answer.content);
+          if (nextPrompt === null) {
+            logger.warn(`#4872 corrective pass skipped — the answer is no longer bullet-structured, moving to the next model${prov}`, {
+              model: answer.model, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const nextTimeoutMs = computeFallbackAttemptTimeoutMs(
+            Buffer.byteLength(nextPrompt + answer.content, 'utf8'), opts.passDeadlineMs);
+          if (nextTimeoutMs === null) {
+            logger.warn(`#4872 corrective pass refused — the pass deadline left no budget${prov}`, {
+              model: answer.model, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const next = await cloudCondenseOnce(
+            nextPrompt, answer.content,
+            { maxTokens: opts.corrective.maxTokens, temperature: opts.temperature },
+            fbModel, nextTimeoutMs);
+          attempts++;
+          pass++;
+          if (next === null) break;
+          if (next.usage) usageTotal = addTokenUsage(usageTotal, next.usage);
+          if (!next.ok) {
+            logger.warn(`#4872 corrective pass did not complete — moving to the next model${prov}`, {
+              model: next.model, pass, error: next.error, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const nextSize = Buffer.byteLength(next.content, 'utf8');
+          const nextReason = opts.validate ? opts.validate(next.content) : null;
+          if (nextReason !== null) {
+            logger.warn(`#4872 corrective pass rejected by the caller guard — the previous answer stays the candidate${prov}`, {
+              model: next.model, pass, reason: nextReason, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          if (nextSize <= cap) {
+            logger.info(`#4872 corrective pass condensed under cap${prov}`, {
+              model: next.model, pass, afterKB: `${(nextSize / 1024).toFixed(1)}KB`, capKB: `${(cap / 1024).toFixed(1)}KB`,
+              ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            return {
+              content: next.content, elapsedMs: next.elapsedMs, model: next.model,
+              usage: usageTotal, viaCorrectivePass: pass,
+            };
+          }
+          logger.info(`#4872 corrective pass still over the cap${prov}`, {
+            model: next.model, pass, beforeKB: `${(previousSize / 1024).toFixed(1)}KB`, afterKB: `${(nextSize / 1024).toFixed(1)}KB`, capKB: `${(cap / 1024).toFixed(1)}KB`,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+          if (nextSize >= previousSize * 0.9) {
+            logger.warn(`#4872 corrective pass did not shrink the answer by 10 % — non-converger, moving to the next model${prov}`, {
+              model: next.model, pass, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            if (nextSize < previousSize) answer = next;
+            break;
+          }
+          answer = next;
+        }
+        candidates.push({ content: answer.content, model: answer.model, cut: false });
+        lastError = `not converged under the cap after ${pass} corrective pass(es)`;
+        break; // the chain is the retry: the next model takes over
       }
 
       // #4872 (decision 1): a model that answered but did NOT converge under the cap
@@ -5922,20 +6110,48 @@ export async function condenseTextIfTooLarge(
   const tightTargetKb = Math.max(1, Math.floor(tightTargetBytes / 1024));
   const tightAggressiveNote = `\n\nCRITIQUE : la version précédente dépassait ENCORE la limite. Sois plus agressif — vise ${tightTargetKb} Ko, fusionne/supprime davantage de redondance, SANS perdre aucune décision, métrique chiffrée ni blocage.`;
   const tightenedCloudPrompt = `Tu es un expert en synthèse. Condense le texte sous ${tightTargetKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}${tightAggressiveNote}`;
+  // #4872 (30/11, ai-01:vllm): the Summary leg's guard asks a COUNTABLE contract
+  // (bulletContractFor — measured 3/3 under the cap where the byte instruction
+  // gave 0/3) with an output budget wide enough for the answer to COMPLETE
+  // (measured 1.7K-5.1K output tokens; a cut answer is never a summary), and
+  // corrects a complete over-cap answer on its own text. The Status leg and a
+  // non-bullet text keep the instruction and the cap/2 budget they had.
+  // The contract exists only WITH its corrective passes: switching either switch
+  // off (`CONDENSE_TIGHTER_PASS=0`, `CONDENSE_GUARD_CORRECTIVE_PASSES=0`) restores
+  // the historical instruction and the cap/2 budget, whole.
+  const contract = sectionsContract && tighterPassEnabled() && guardCorrectivePasses() > 0
+    ? bulletContractFor(text, maxSizeBytes, true)
+    : null;
+  const corrective = contract
+    ? (() => {
+      const state = { M: contract.M };
+      return {
+        maxPasses: guardCorrectivePasses(),
+        maxTokens: Math.min(CONDENSE_LLM_MAX_TOKENS, Math.ceil(maxSizeBytes * 1.25)),
+        promptFor: (answer: string): string | null => {
+          const next = guardCorrectiveContract(answer, maxSizeBytes, state.M, true);
+          if (next === null) return null;
+          state.M = next.M;
+          return next.systemPrompt;
+        },
+      };
+    })()
+    : undefined;
   const runCloudChain = () => cloudCondenseWithRetry(
-    cloudSystemPrompt,
+    contract ? contract.systemPrompt : cloudSystemPrompt,
     text,
     {
       // #4872 (c): budget sized to THIS guard's cap — see guardCloudMaxTokensForCap.
-      maxTokens: guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
+      maxTokens: contract && corrective ? corrective.maxTokens : guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
       validate: cloudGuardValidator,
       // #4872 (decision 1): the cap this guard enforces, and the tighter pass the
       // model that answered gets before the chain moves on. `CONDENSE_TIGHTER_PASS=0`
       // retires the tighter pass — and with it the candidates (tighterPassEnabled).
       maxSizeBytes,
-      ...(tighterPassEnabled()
+      ...(tighterPassEnabled() && !corrective
         ? { tightenedPass: { systemPrompt: tightenedCloudPrompt, maxTokens: guardCloudMaxTokensForCap(tightTargetBytes) } }
         : {}),
+      ...(corrective ? { corrective } : {}),
       // #4872 (b): the guard's process stamp on the lines the chain writes for it.
       provenance: prov,
     },
@@ -5957,7 +6173,7 @@ export async function condenseTextIfTooLarge(
       if (cfSize <= maxSizeBytes) {
         // #4872 (decision 1): the answer may come from the TIGHTER pass — the line
         // says which, the closure measurement reads them.
-        logger.info(`#4872 ${cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
+        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
       keepCandidate(cfCloud.content, cfSize, false);
