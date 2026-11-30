@@ -282,14 +282,44 @@ def prior_cited_cells(prior: dict | None) -> list[int]:
     return nbcd.cited_cells(named)
 
 
-def verifier_views(src_p: Path, built_p: Path, prior: dict | None) -> tuple[str, str]:
-    """The verifier's two source views: the cells the previous round named first and whole
-    (both sides — a port keeps its source's cell indexes), and the deliverable on its own
-    budget. With no prior round and a deliverable under 120 000 characters, both views are
-    exactly the plain build_view."""
+def issue_tolerance_cells(issue: dict | None) -> list[int]:
+    """The cells the spec's `## Tolerances` table names (ms#1974 point 1): what the grain is
+    asked to prove. Measured on CoursIA#28944: the exact comparisons of cells 36 and 38 sat in
+    the range a 120 000-character view cut. No table, no body, or a body the parser chokes on
+    -> [] (the view stays what it was)."""
+    body = (issue or {}).get("body")
+    if not body:
+        return []
+    try:
+        rows = nbcd._load_integrate_module().parse_spec_tolerance_rows(body)
+    except Exception:  # the view is a reading aid, it never crashes a verdict
+        return []
+    return sorted(i for i in rows if isinstance(i, int) and i >= 0)
+
+
+def verifier_lead(prior: dict | None, issue: dict | None) -> tuple[list[int], str | None]:
+    """The cells shown first and whole, and the header naming where they come from: the
+    previous round's cells, then the spec's tolerance cells not already among them."""
     cited = prior_cited_cells(prior)
-    return (nbcd.build_view(src_p, cited=cited),
-            nbcd.build_view(built_p, max_chars=VERIFY_BUILT_VIEW_CAP, cited=cited))
+    extra = [i for i in issue_tolerance_cells(issue) if i not in cited]
+    if not extra:
+        return cited, None
+    if not cited:
+        return extra, "nommées par la table Tolérances de la spec"
+    return cited + extra, ("citées au rond précédent, puis celles nommées par la table "
+                           "Tolérances de la spec")
+
+
+def verifier_views(src_p: Path, built_p: Path, prior: dict | None,
+                   issue: dict | None = None) -> tuple[str, str]:
+    """The verifier's two source views: the cells the previous round named and the cells the
+    spec's tolerance table names, first and whole (both sides — a port keeps its source's cell
+    indexes), and the deliverable on its own budget. With neither, and a deliverable under
+    120 000 characters, both views are exactly the plain build_view."""
+    lead, note = verifier_lead(prior, issue)
+    return (nbcd.build_view(src_p, cited=lead, lead_note=note),
+            nbcd.build_view(built_p, max_chars=VERIFY_BUILT_VIEW_CAP, cited=lead,
+                            lead_note=note))
 
 
 def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
@@ -664,10 +694,11 @@ def main() -> int:
         # cells' outputs were « [tronqué] » and their values « absents de la SOURCE ».
         twin_view = (nbcd.twin_reference_view(src_p) if args.mode != "spec" else "")
         rec["twin_view_chars"] = len(twin_view)
-        src_view, built_view = verifier_views(src_p, built_p, prior)
+        src_view, built_view = verifier_views(src_p, built_p, prior, issue)
         rec["views"] = {"source": src_view.split("\n", 1)[0],
                         "built": built_view.split("\n", 1)[0],
-                        "cited": prior_cited_cells(prior)}
+                        "cited": prior_cited_cells(prior),
+                        "tolerance_cells": issue_tolerance_cells(issue)}
         prompt = verify_prompt(issue, src_view, built_view,
                                facts, conventions,
                                outputs_digest(src_p), outputs_digest(built_p), diffs,
