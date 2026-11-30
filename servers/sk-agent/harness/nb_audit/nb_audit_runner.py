@@ -11,7 +11,8 @@ One run = one bounded batch, then exit; a user-level scheduled task calls it hou
 
   1. refresh the read-only CoursIA clone (fast-forward only);
   2. read the checklists of the configured series issues (gh, read-only) and keep the
-     unchecked notebooks, in checklist order;
+     unchecked notebooks, in checklist order; and/or read a bot's own audit ledger
+     (--ledger OWNER=PATH, see ledger_todo) for the twins no checklist lists;
   3. skip every notebook whose current sha256 already has a record in the landing dir,
      so a record is only redone after a corrective push changed the file; stop once
      --lookahead fresh records sit ahead of the bot, so production follows reading;
@@ -24,6 +25,7 @@ bot on the channel it reads, and the bot's FULL READ decides.
 A lock file prevents overlapping runs; a run killed mid-batch resumes at the next one.
 
     python nb_audit_runner.py --series 17107 17239 --per-series 4 --dry-run
+    python nb_audit_runner.py --ledger Hermes=<ledger.json> --repo <clone> --dry-run
 """
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -209,6 +212,62 @@ def resolve(item: str, catalogue: list[str]) -> str | None:
     return hits[0] if len(hits) == 1 else None
 
 
+LEDGER_TWINS = ("-CSharp.ipynb", "-Rust.ipynb", "-Lean.ipynb")
+LEDGER_TODO, LEDGER_DONE = "non-audité", "audité"
+
+
+def ledger_todo(path: Path) -> list[str]:
+    """The notebooks a bot's own ledger leaves to audit, under the bot's rule (b).
+
+    Why a ledger and not a checklist: the C#/Rust twins born since 22/11 enter no series
+    checklist, so the checklist source left the Hermes partition with nothing to pre-audit
+    while Hermes kept auditing those twins in FULL READ (measured 29/11: its 96 unaudited
+    notebooks appear in none of its 39 checklists). Hermes keeps a ledger
+    {repo path: {"status": ...}} and proposed the rule (29/11 23:44Z): a notebook marked
+    "non-audité", that is a C#/Rust/Lean twin, whose "-Python.ipynb" sibling in the same
+    folder is "audité". The ledger is the bot's own partition, so no partition filter here;
+    open-PR collisions are skipped by the caller, as for checklists. Sorted for a stable
+    order. Statuses are NFC-normalised: an NFD "é" would otherwise silently match nothing.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    status = {k: unicodedata.normalize("NFC", v.get("status") or "")
+              for k, v in data.items() if isinstance(v, dict)}
+    todo = []
+    for rel, st in status.items():
+        twin = next((s for s in LEDGER_TWINS if rel.endswith(s)), None)
+        if st == LEDGER_TODO and twin and status.get(rel[: -len(twin)] + "-Python.ipynb") == LEDGER_DONE:
+            todo.append(rel)
+    return sorted(todo)
+
+
+def pick(items: list[str], catalogue: list[str], index: dict, repo: Path,
+         pr_notebooks: dict[str, list[int]], prefixes: list[str] | None,
+         per_source: int, lookahead: int) -> tuple[list[tuple[str, str]], int, list[str], int, list]:
+    """Walk one source's todo list; return (picked [(rel, sha256)], fresh ahead, unresolved,
+    outside-subpath count, open-PR skips). Shared by the checklist and the ledger sources."""
+    picked: list[tuple[str, str]] = []
+    ahead, unresolved, waved, pr_skip = 0, [], 0, []
+    for item in items:
+        if ahead + len(picked) >= lookahead or len(picked) >= per_source:
+            break
+        rel = resolve(item, catalogue)
+        if rel is None:
+            unresolved.append(item)
+            continue
+        if prefixes and not any(f"/{p}" in rel for p in prefixes):
+            waved += 1  # inside the series, outside the armed wave
+            continue
+        if pr_notebooks.get(rel):
+            pr_skip.append((rel, pr_notebooks[rel]))
+            continue
+        digest = sha256(repo / rel)
+        if index.get(rel, {}).get("sha256") == digest:
+            ahead += 1  # fresh record already published for this exact file
+            continue
+        picked.append((rel, digest))
+    return picked, ahead, unresolved, waved, pr_skip
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -224,8 +283,11 @@ def secret_hits(text: str) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--series", type=int, nargs="+", required=True, help="#17073 series issue numbers")
-    ap.add_argument("--per-series", type=int, default=3, help="max notebooks per series and run")
+    ap.add_argument("--series", type=int, nargs="*", default=[], help="#17073 series issue numbers")
+    ap.add_argument("--ledger", action="append", default=[], metavar="OWNER=PATH",
+                    help="a bot's own audit ledger as a source (see ledger_todo); OWNER is the "
+                         "deliverer's owner name (e.g. Hermes). Repeatable")
+    ap.add_argument("--per-series", type=int, default=3, help="max notebooks per source (series or ledger) and run")
     ap.add_argument("--subpath", action="append", default=[], metavar="ISSUE:PREFIX[,PREFIX...]",
                     help="per series, keep only items resolving under one of these path prefixes "
                          "-- wave scoping inside a wide series (e.g. 19451:Audio/ for GenAI/Audio)")
@@ -244,6 +306,14 @@ def main() -> int:
     if not args.repo:
         ap.error("--repo is required (or NB_AUDIT_REPO): the CoursIA checkout is an input of the "
                  "run, not a harness binding (F2, vllm#438)")
+    if not args.series and not args.ledger:
+        ap.error("give at least one source: --series and/or --ledger")
+    ledgers = []
+    for spec in args.ledger:
+        owner, sep, lpath = spec.partition("=")
+        if not (sep and owner.strip() and lpath.strip()):
+            ap.error(f"--ledger expects OWNER=PATH, got {spec!r}")
+        ledgers.append((owner.strip(), lpath.strip()))
 
     landing, work = Path(args.landing), Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
@@ -258,7 +328,8 @@ def main() -> int:
         catalogue = [p for p in git(repo, "ls-files", "*.ipynb").splitlines() if p.startswith(NB_ROOT)]
         log(f"clone {repo} @ {head[:10]}, {len(catalogue)} notebooks")
 
-        plan: list[tuple[int, str, str, str, str]] = []  # (issue, series slug, owner, rel, sha)
+        # (issue or None, source dir, owner, rel, sha, ledger path or None)
+        plan: list[tuple[int | None, str, str, str, str, str | None]] = []
         # A series whose checklist cannot be read (GitHub unreadable -- the 5,000/h GraphQL quota is
         # shared fleet-wide and fails transiently, measured 08/10 14:05Z) is skipped rather than
         # aborting the whole pass: the other series are still worth reading. But the pass is then NOT
@@ -287,39 +358,41 @@ def main() -> int:
                 continue
             sdir = f"{n}-" + slug(re.sub(r"^\[Audit #17073\]\s*Série\s*|\s*—\s*partition.*$", "", title))[:60]
             index = load_index(landing / sdir)["records"]
-            picked, ahead, unresolved, waved, pr_skip = 0, 0, [], 0, []
-            for item in unchecked:
-                if ahead + picked >= args.lookahead or picked >= args.per_series:
-                    break
-                rel = resolve(item, catalogue)
-                if rel is None:
-                    unresolved.append(item)
-                    continue
-                prefixes = sub.get(n)
-                if prefixes and not any(f"/{p}" in rel for p in prefixes):
-                    waved += 1  # inside the series, outside the armed wave
-                    continue
-                if pr_notebooks.get(rel):
-                    pr_skip.append((rel, pr_notebooks[rel]))
-                    continue
-                digest = sha256(repo / rel)
-                if index.get(rel, {}).get("sha256") == digest:
-                    ahead += 1  # fresh record already published for this exact file
-                    continue
-                plan.append((n, sdir, owner, rel, digest))
-                picked += 1
+            picked, ahead, unresolved, waved, pr_skip = pick(
+                unchecked, catalogue, index, repo, pr_notebooks, sub.get(n),
+                args.per_series, args.lookahead)
+            plan += [(n, sdir, owner, rel, digest, None) for rel, digest in picked]
             log(f"#{n} {owner}: {len(unchecked)} to audit ({n_commented} audited in comments), "
-                f"{ahead} fresh ahead, {picked} picked"
+                f"{ahead} fresh ahead, {len(picked)} picked"
                 + (f", {waved} outside subpath" if waved else "")
                 + (f", {len(unresolved)} unresolved {unresolved[:3]}" if unresolved else "")
                 + (f", {len(pr_skip)} open-PR skip "
                    f"{[(r.rsplit('/', 1)[-1], p) for r, p in pr_skip[:3]]}" if pr_skip else ""))
+        # A ledger that cannot be read (bot seat down, file mid-write) skips that source only
+        # and marks the pass unclean -- same isolation as an unreadable checklist above.
+        for owner, lpath in ledgers:
+            sdir = "ledger-" + slug(owner)
+            try:
+                todo = ledger_todo(Path(lpath))
+            except (OSError, ValueError) as exc:
+                log(f"ledger {owner}: unreadable ({str(exc)[:160]}) -- source skipped this pass")
+                errors += 1
+                continue
+            index = load_index(landing / sdir)["records"]
+            picked, ahead, unresolved, _, pr_skip = pick(
+                todo, catalogue, index, repo, pr_notebooks, None, args.per_series, args.lookahead)
+            plan += [(None, sdir, owner, rel, digest, lpath) for rel, digest in picked]
+            log(f"ledger {owner}: {len(todo)} to audit under its rule, "
+                f"{ahead} fresh ahead, {len(picked)} picked"
+                + (f", {len(unresolved)} not in the clone {unresolved[:3]}" if unresolved else "")
+                + (f", {len(pr_skip)} open-PR skip "
+                   f"{[(r.rsplit('/', 1)[-1], p) for r, p in pr_skip[:3]]}" if pr_skip else ""))
         if not plan:
             log("nothing to do" if not errors
-                else f"nothing to do, but {errors} series were unreadable")
+                else f"nothing to do, but {errors} source(s) were unreadable")
             return 1 if errors else 0
-        for n, sdir, owner, rel, digest in plan:
-            log(f"  plan #{n} {owner} {rel} sha256:{digest[:12]}")
+        for n, sdir, owner, rel, digest, _ in plan:
+            log(f"  plan {f'#{n}' if n else 'ledger'} {owner} {rel} sha256:{digest[:12]}")
         if args.dry_run:
             log(f"DRY-RUN: {len(plan)} notebooks would be audited; nothing written")
             return 0
@@ -333,7 +406,7 @@ def main() -> int:
         log(f"driver rc={rc} in {time.time() - t0:.0f} s")
 
         published = 0
-        for n, sdir, owner, rel, digest in plan:
+        for n, sdir, owner, rel, digest, lpath in plan:
             src = run_dir / f"{slug(rel)}.json"
             if not src.is_file():
                 log(f"  no record for {rel}")
@@ -359,6 +432,8 @@ def main() -> int:
                 "verifs_clean": sum(v.get("rc") == 0 for v in rec.get("verifs") or []),
                 "verifs_total": len(rec.get("verifs") or []),
             }
+            if lpath:  # the deliverer re-reads this ledger, not a checklist, before sending
+                idx["records"][rel]["ledger"] = lpath
             idx["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             (dest / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
             published += 1

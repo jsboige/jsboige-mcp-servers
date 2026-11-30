@@ -151,6 +151,20 @@ ITEM_FIELDS = {
 # behaviour is then byte-for-byte the one above.
 PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
 ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
+# The PRE-WORK capacity refusal: the driver's own gate probe, run after its claim check and
+# issue fetch and BEFORE any model call, came back non-green. The driver names it bare;
+# a refusal met mid-run, after real work, carries a suffix
+# (`deferred-by-capacity-gate: capacity gate refused dispatch …`, gate_refusal_verdict).
+# Measured 28-29/11 on myia-ai-01 (conveyor-20261128): the scheduler launches on a green
+# gate, the driver probes again 60-120 s later (median 123 s) and, on a KV-saturated engine
+# whose gate flips between green and red at minute scale, reads red (running 5, waiting 2).
+# 38 such refusals, each counted as a launch: CoursIA#29148, #29149 and #29150 reached
+# --max-attempts and `attempts-exhausted` with no content failure at all. A bare refusal
+# judged nothing, so its launch is REFUNDED; its backoff grows on its own counter (a
+# refunded attempt would otherwise pin the wait at --backoff-s and relaunch on every green
+# flicker, each relaunch paying a guard enumeration on the shared REST bucket), and the
+# loop is bounded by --max-gate-refusals instead of --max-attempts.
+CAPACITY_GATE_PREWORK_VERDICT = "deferred-by-capacity-gate"
 EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
@@ -393,6 +407,11 @@ CONTENT_FAILURE_PREFIXES = (
     # origin/main while the port was built. The engine served the whole run; the port is
     # stale, so stage 5 refuses the push and a retry re-ports from the new source.
     "source-drifted",
+    # 24/11: plan, build and verify were served, then a repo guard replayed after
+    # the integration MEASURED red and stage 5 kept the branch unpushed. A served
+    # run: it proves the capacity and never blocks the ramp; the branch and the
+    # guards' tails are in the trace for the lane to repair.
+    "pr-integration-red",
 )
 
 
@@ -419,6 +438,12 @@ SEAT_REFUSAL_VERDICTS = (
 )
 ADMISSION_FAILURE_PREFIXES = (
     "refused-claim",
+    # 24/11 (ms#1912 review): a stage-5 relaunch whose deterministic delivery branch
+    # already exists -- refused by the driver's preflight BEFORE any model call. The
+    # first pass kept the branch (a `pr-integration-red` and its commits), so nothing
+    # is judged here either: the engine was never asked. Same class as the claim
+    # refusals -- it costs nothing and must not hold the ramp for the whole retry loop.
+    "refused-branch-held",
 ) + SEAT_REFUSAL_VERDICTS
 
 
@@ -1694,6 +1719,19 @@ class Scheduler:
                 self._event("occupation-parked", key=key, rc=rc, verdict=verdict,
                             prs=[f"#{n}" for n in prs], attempts=g["attempts"],
                             retry_in_s=IMPLICIT_OCCUPATION_PROBE_S)
+            elif verdict == CAPACITY_GATE_PREWORK_VERDICT:
+                # Refunded, not spent: the driver refused before any model call (see
+                # CAPACITY_GATE_PREWORK_VERDICT). Bounded by --max-gate-refusals.
+                g["status"] = "deferred"
+                g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                g["gate_refusals"] = g.get("gate_refusals", 0) + 1
+                wait = min(self.args.backoff_s * g["gate_refusals"],
+                           self.args.backoff_max_s)
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("deferred", key=key, rc=rc, verdict=verdict,
+                            retry_in_s=wait, refunded=True, attempts=g["attempts"],
+                            gate_refusals=g["gate_refusals"])
             elif (verdict.startswith(PROVIDER_RATE_LIMIT_VERDICT)
                   and g.get("relay_refunds", 0) < RELAY_REFUND_MAX
                   and self._relay_not_nominal(now)):
@@ -1840,7 +1878,9 @@ class Scheduler:
         Never released: a foreign holder (late-claim refusals), our own [DELIVERED] or
         [RELEASED], an issue without markers, an issue another active grain of ours still
         builds (lot issues carry several notebooks), a launch the driver refused before
-        any call (SEAT_REFUSAL_VERDICTS), or an unreadable thread.
+        any call (SEAT_REFUSAL_VERDICTS), a relaunch refused on its held delivery branch
+        (`refused-branch-held`: the first pass's commits, or its pushed PR, are the
+        lane's own delivery), or an unreadable thread.
 
         Kept on a first content failure that left a resumable trace (26/11): the claim
         guard reads ANY [RELEASED] as a full close of the lane on the whole ISSUE and
@@ -1863,6 +1903,12 @@ class Scheduler:
             # SEAT_REFUSAL_VERDICTS). A kept claim goes stale after the guard's 48 h.
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="seat-refusal", verdict=verdict)
+        if (verdict or "").strip().startswith("refused-branch-held"):
+            # refused before any call too, and the grain's delivery sits on that branch
+            # (kept commits, or a pushed PR to follow): a [RELEASED] would hand the issue
+            # to another lane over it (ms#1912, merge of main 29/11).
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="branch-held", verdict=verdict)
         trace = self.resumable_trace(key, item, verdict)
         if trace is not None:
             # the callee tolerates a key with no grain record (`.get(key, {})`); this write
@@ -2093,8 +2139,14 @@ class Scheduler:
                 continue
             if g.get("attempts", 0) >= self.args.max_attempts:
                 continue
+            if self._gate_refusals_exhausted(g):
+                continue
             out.append(key)
         return out
+
+    def _gate_refusals_exhausted(self, g: dict) -> bool:
+        cap = int(getattr(self.args, "max_gate_refusals", 0) or 0)
+        return cap > 0 and g.get("gate_refusals", 0) >= cap
 
     def _launch(self, key: str, item: dict, cmd: list[str], now: float) -> None:
         proc = self.spawn(cmd)
@@ -2134,6 +2186,15 @@ class Scheduler:
                 self._event("attempts-exhausted", key=key,
                             attempts=g["attempts"], last_verdict=g.get("last_verdict"),
                             **({"trace": g["resume_from"]} if g.get("resume_from") else {}))
+                self.state["ramp"]["deferred"] = max(
+                    self.state["ramp"]["deferred"] - 1, 0)
+            elif (g.get("status") == "deferred" and not g.get("occupation_wait")
+                    and self._gate_refusals_exhausted(g)):
+                g["status"] = "failed"
+                g["finished"] = utcnow()
+                self._event("gate-refusals-exhausted", key=key,
+                            gate_refusals=g["gate_refusals"], attempts=g.get("attempts", 0),
+                            last_verdict=g.get("last_verdict"))
                 self.state["ramp"]["deferred"] = max(
                     self.state["ramp"]["deferred"] - 1, 0)
         # The relay's role is sampled while a grain runs (28/11): a refusal met while
@@ -2361,6 +2422,11 @@ def parse_args(argv=None):
     ap.add_argument("--backoff-s", type=float, default=60.0)
     ap.add_argument("--backoff-max-s", type=float, default=900.0)
     ap.add_argument("--max-attempts", type=int, default=6)
+    ap.add_argument("--max-gate-refusals", type=int, default=24,
+                    help="pre-work capacity refusals (bare deferred-by-capacity-gate: the "
+                         "driver's own probe read a non-green gate before any model call) a "
+                         "grain may meet before it fails; those launches are refunded and do "
+                         "not count against --max-attempts (0 = unbounded)")
     ap.add_argument("--verify-recoveries", type=int, default=1,
                     help="times a grain whose verifier crashed (verdict verify-error) is "
                          "relaunched with --verify-from on its own trace, reusing the "

@@ -6782,6 +6782,164 @@ def _anchor_findings(tool: Path, repo: Path, nb: Path) -> list[dict] | None:
             if isinstance(f, dict)]
 
 
+# The organ's own anchor notations, copied from CoursIA `scripts/check_markdown_claims_output.py`
+# (origin/main, sha256 3078458315b9, 29/11: l.944-945 for the two regexes, l.1373-1403 for the
+# sentence). A claim is proved by the CELL or the SECTION its own sentence names, and only by
+# that sentence.
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?][ \t]+(?=[A-ZÀ-ÖØ-Þ«\"'(])")
+_CELL_ANCHOR_RE = re.compile(r"(?i)\bcell(?:ule)?\s*\[\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*\]")
+_SECTION_ANCHOR_RE = re.compile(r"(?i)(?:§|section\s+)(\d+(?:\.\d+)?)(?![\d.])")
+_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+_SECTION_HEADING_RE = re.compile(r"§[ \t]*(\d+(?:\.\d+)?)\b")
+
+
+def _sentence_around(src: str, raw: str) -> str:
+    """The segment of the claim's own line that carries it, cut at the sentence
+    boundaries: the organ's `_sentence_around`, same boundary, same first-occurrence
+    lookup. Empty when `raw` is not in the source."""
+    pos = src.find(raw)
+    if pos < 0 or not raw:
+        return ""
+    match_end = pos + len(raw)
+    line_start = src.rfind("\n", 0, pos) + 1
+    line_end = src.find("\n", match_end)
+    if line_end < 0:
+        line_end = len(src)
+    line = src[line_start:line_end]
+    pos -= line_start
+    start = 0
+    for m in _SENTENCE_BOUNDARY_RE.finditer(line, 0, pos):
+        start = m.end()
+    end = len(line)
+    m = _SENTENCE_BOUNDARY_RE.search(line, pos)
+    if m:
+        end = m.start()
+    return line[start:end]
+
+
+def _value_in_output(text: str, norm: str) -> bool:
+    """Whole-token presence of a normalized value in an output text. Both decimal
+    separators are tried: the organ normalizes to '.', an output may print ','."""
+    norm = (norm or "").strip()
+    if not norm:
+        return False
+    for sep in (".", ","):
+        v = norm.replace(".", sep)
+        if not v:
+            continue
+        if re.search(r"(?<![\d%s])%s(?![\d])" % (re.escape(sep), re.escape(v)), text):
+            return True
+    return False
+
+
+def _heading_lines(cells: list):
+    """(cell index, level, title) of every markdown heading line, in notebook order."""
+    for i, c in enumerate(cells):
+        if c.get("cell_type") != "markdown":
+            continue
+        for line in _text(c.get("source")).splitlines():
+            m = _HEADING_RE.match(line)
+            if m:
+                yield i, len(m.group(1)), m.group(2)
+
+
+def _section_code_cells(cells: list, head: int, level: int, before: int) -> list:
+    """Code cells of the section its heading opens at cell `head`: up to the next heading
+    of the same or a higher level, never past `before`."""
+    out: list = []
+    for j in range(head + 1, min(before, len(cells))):
+        c = cells[j]
+        if c.get("cell_type") == "code":
+            out.append(j)
+        elif c.get("cell_type") == "markdown":
+            for line in _text(c.get("source")).splitlines():
+                m = _HEADING_RE.match(line)
+                if m:
+                    if len(m.group(1)) <= level:
+                        return out
+                    break
+    return out
+
+
+def _printing_cells(built_cells: list, f: dict, before: int) -> list:
+    """Code cells before `before` that print the flagged value."""
+    norm = f.get("normalized")
+    return [j for j in range(min(before, len(built_cells)))
+            if built_cells[j].get("cell_type") == "code"
+            and _value_in_output(_outputs_text(built_cells[j]), norm)]
+
+
+def _section_anchor_cells(built_cells: list, f: dict) -> list:
+    """The one code cell that holds the SECTION anchor the claim's sentence names, else [].
+
+    The organ accepts a value printed above its window when the claim names no anchor
+    (#24289 famille 1) and binds a named CELL to that cell. A named SECTION it binds only
+    when exactly one earlier code cell says `section N` in its SOURCE — and a notebook
+    declares its sections by their markdown headings (« ## §4 — … »), so the citation
+    binds nothing, the fallback is switched off, and a TRUE citation is left unproven.
+    Measured 29/11 on CoursIA#29143 (C# parity lot of 28/11, 0 PR): « `10418` bit/s pour
+    `s = 3.332` niveaux, dès que s² = 1 + S/N (§4) » — the organ reports it unbound, while
+    cell 19, the first code cell of §4, prints « 3.332 niveaux ». The gate then said the
+    value appeared « in none of the outputs that precede it »; the coder rebutted that,
+    changed nothing, and the grain ended on verify-reject (built r0 → r1 → r2).
+
+    The anchor is honoured only when the notebook proves it, on the organ's own terms
+    (« an ambiguous anchor is not proof »): one heading declares the section before the
+    claim, and exactly ONE of its code cells prints the value. A cell anchor is left to
+    the organ, which binds it itself; nothing else is excused here."""
+    idx = f.get("markdown_cell")
+    if not isinstance(idx, int) or not 0 <= idx < len(built_cells):
+        return []
+    scope = _sentence_around(_text(built_cells[idx].get("source")), str(f.get("raw")))
+    named = sorted(set(_SECTION_ANCHOR_RE.findall(scope)))
+    if not named:
+        return []
+    heads: dict = {}
+    for i, level, title in _heading_lines(built_cells[:idx]):
+        m = _SECTION_HEADING_RE.search(title)
+        if m:
+            heads.setdefault(m.group(1), []).append((i, level))
+    section_cells: list = []
+    for section in named:
+        if len(heads.get(section) or []) != 1:
+            return []
+        head, level = heads[section][0]
+        section_cells.extend(_section_code_cells(built_cells, head, level, idx))
+    printing = _printing_cells(built_cells, f, idx)
+    inside = [j for j in printing if j in section_cells]
+    return inside if len(inside) == 1 else []
+
+
+def _anchor_finding_text(built_cells: list, f: dict) -> str:
+    """What the gate measured, for the repair round: where the organ looked, what the
+    sentence cites, and where an earlier cell prints the value when one does."""
+    idx = f.get("markdown_cell")
+    raw = str(f.get("raw")).strip()
+    window = list(f.get("window") or [])
+    text = f"cellule {idx} : « {raw} » "
+    text += (f"n'est pas dans les sorties des {len(window)} cellules de code qui la précèdent "
+             f"({', '.join(str(w) for w in window)})" if window
+             else "n'apparaît dans aucune des sorties qui la précèdent")
+    scope = printed = []
+    if isinstance(idx, int) and 0 <= idx < len(built_cells):
+        scope = _sentence_around(_text(built_cells[idx].get("source")), raw)
+        printed = _printing_cells(built_cells, f, idx)
+    cited = [f"cellule [{a}]" + (f"-[{b}]" if b else "")
+             for a, b in _CELL_ANCHOR_RE.findall(scope)]
+    cited += [f"section §{s}" for s in sorted(set(_SECTION_ANCHOR_RE.findall(scope)))]
+    if cited:
+        text += f", ni dans celles que cette phrase cite ({', '.join(cited)})"
+    text += f" (« …{(f.get('context') or '').strip()}… »)"
+    if printed:
+        text += (f" ; une écriture de cette valeur est imprimée plus haut par la cellule de "
+                 f"code {', '.join(str(j) for j in printed)} : reprends dans la phrase "
+                 "l'écriture exacte de cette sortie, ou cite la cellule qui l'imprime")
+    else:
+        text += (" : réaligne la prose sur les sorties de CE carnet, ou formule-la sans le "
+                 "chiffre")
+    return text
+
+
 def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     """Prose re-anchored on the BUILT notebook's own outputs (CoursIA#27864, 21/11): the
     Rust port re-ran the 3SUM timing (1,5 → 77,1 ms, slope 1,927) while its « À retenir »
@@ -6789,7 +6947,10 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     CHANGES_REQUESTED. The repo's claims organ (markdown-claims-output-advisory) flags a
     markdown number absent from the preceding outputs; judged on the DELTA: a finding
     the source twin already has (same value in the same markdown cell, or the same
-    sentence) is the repo's stock, not this build's."""
+    sentence) is the repo's stock, not this build's. The gate's verdict is the organ's,
+    plus one case the organ leaves unproven although the notebook proves it: a claim that
+    cites a section (`§N`) which its own code cells print (see `_section_anchor_cells`).
+    A finding that stays tells the repair round where the value IS printed."""
     tool = repo / PROSE_ANCHOR_TOOL
     if not tool.is_file():
         return _unmeasured("prose-anchor", skipped=f"tool absent: {PROSE_ANCHOR_TOOL.as_posix()}")
@@ -6804,17 +6965,24 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
     new = [f for f in built
            if (f.get("markdown_cell"), f.get("normalized")) not in known_cell
            and (f.get("normalized"), (f.get("context") or "").strip()) not in known_text]
+    built_cells = _cells(built_nb)
+    held: list = []
+    kept: list = []
+    for f in new:
+        if _section_anchor_cells(built_cells, f):
+            held.append(f)
+        else:
+            kept.append(f)
+    new = kept
     findings = [{"cell": f.get("markdown_cell"),
-                 "text": f"cellule {f.get('markdown_cell')} : « {str(f.get('raw')).strip()} » "
-                         f"n'apparaît dans aucune des sorties qui la précèdent "
-                         f"(« …{(f.get('context') or '').strip()}… ») : réaligner la prose "
-                         "sur les sorties de CE carnet, ou la formuler sans le chiffre"}
+                 "text": _anchor_finding_text(built_cells, f)}
                 for f in new]
     return {"gate": "prose-anchor", "ok": not findings,
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in findings
                                         if f["cell"] is not None})[:10],
                        "flagged": len(findings), "source_flagged": len(src),
+                       "anchored_by_section": len(held),
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
@@ -7663,6 +7831,51 @@ def default_pr_branch(issue_n: int, notebook: str) -> str:
     return f"nbcoder/auto-{issue_n}-{stem or 'nb'}-{h}"
 
 
+def delivery_branch(args) -> str:
+    """The branch stage 5 will cut -- and the one the stage-5 preflight must look at.
+
+    One expression, two call sites on purpose (ms#1912 review, 24/11): a refusal that
+    computes the name differently from `checkout -b` would miss the collision it exists
+    to prevent."""
+    return args.pr_branch or default_pr_branch(args.issue, args.notebook)
+
+
+def held_branch(repo: Path, branch: str) -> dict | None:
+    """The LOCAL branch `<branch>` when it exists, with what a relaunch must know.
+
+    A stage-5 refusal (`pr-integration-red`) leaves its branch behind with its commits,
+    and `default_pr_branch` is deterministic: the next launch of the same grain re-pays
+    plan, build and verify, then dies at `checkout -b <same name>` with
+    `pr-branch-failed` -- a class `run` verdict that blocks the ramp (measured in the
+    ms#1912 review, 24/11). Read BEFORE any model call so that relaunch is refused
+    instead (`refused-branch-held`); `None` when the name is free.
+
+    `pushed` is true when the branch has an upstream, or when origin advertises it: a
+    push that TIMED OUT can have landed without `-u` having recorded the upstream --
+    `_push_branch` judges exactly that case by ls-remote, and this reads it the same
+    way. A remote that cannot be read is not evidence of a push: the branch is then
+    reported unpushed and the push that follows judges, as before."""
+    rc, out = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    if rc != 0 or not out.strip():
+        return None
+    head = out.strip()
+    urc, uout = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name",
+                     f"{branch}@{{upstream}}")
+    upstream = uout.strip() if urc == 0 and uout.strip() else None
+    pushed = bool(upstream)
+    if not pushed:
+        try:
+            lrc, lout = _git(repo, "ls-remote", "--heads", "origin",
+                             f"refs/heads/{branch}", timeout=120)
+        except subprocess.TimeoutExpired:
+            lrc, lout = 1, ""
+        pushed = lrc == 0 and bool(lout.strip())
+    arc, aout = _git(repo, "rev-list", "--count", f"origin/main..{branch}")
+    ahead = int(aout.strip()) if arc == 0 and aout.strip().isdigit() else None
+    return {"branch": branch, "head": head, "pushed": pushed, "upstream": upstream,
+            "commits_ahead": ahead}
+
+
 def pr_title(issue_n: int, desc: str, create_mode) -> str:
     """House form. A creation (port or spec twin) ADDS a notebook: `Add(notebooks,…)`.
     Titling a port `Fix(notebooks,…) — portage` was a maintainer Concern on CoursIA#27598."""
@@ -7737,7 +7950,12 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     grafts first when the source only gained markdown cells (23/11), then re-bases.
     ``base_rev`` is the revision the port was built on (``stage5_base_rev``);
     ``old_blob`` the source as a previous delivery attempt measured it (a build
-    already grafted is aligned with THAT source)."""
+    already grafted is aligned with THAT source).
+
+    24/11: a source twin that did NOT move no longer pins the branch to the
+    build base -- `none` starts it on the fetched origin/main too
+    (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
+    makes that same move itself, after the measure, on a first run."""
     rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main")
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
@@ -7751,7 +7969,37 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
         drift["rebased"] = rc == 0
         if rc != 0:
             drift["rebase_error"] = out[:300]
+    elif rebase and drift.get("drift") == "none":
+        drift["base_refresh"] = _stage5_base_refresh(wt_path)
     return drift
+
+
+def _stage5_base_refresh(wt_path: Path) -> dict:
+    """Start the branch on origin/main when main moved while the grain ran and
+    the source twin did not (24/11, po-2028 measure: CoursIA#28196 and #28200
+    were delivered on a base where `Scripts Tests (CPU)` fails on OTHER lanes'
+    pairs -- both green on the same head with main merged, no other change).
+    CI tests the PR head merged with main: the guards must read that tree, not
+    the build base. Read before the branch: stage 5 always cuts a FRESH branch
+    off a detached worktree, so the move adds no commit -- and it is refused
+    when the worktree holds commits outside origin/main (a `rev-list` the
+    instrument cannot read refuses too: not moving is the former behaviour).
+    It fails on a local change main would overwrite and is then only
+    reported -- fail-open, the replayed guards judge."""
+    head_rc, head = _git(wt_path, "rev-parse", "--short=10", "HEAD")
+    main_rc, main = _git(wt_path, "rev-parse", "--short=10", "origin/main")
+    if head_rc != 0 or main_rc != 0 or head == main:
+        return {"rebased": False, "why": "already on origin/main" if head == main
+                else "origin/main unreadable"}
+    ahead_rc, ahead = _git(wt_path, "rev-list", "--count", "origin/main..HEAD")
+    if ahead_rc != 0 or ahead.strip() != "0":
+        return {"rebased": False, "why": "worktree holds commits outside origin/main"
+                if ahead_rc == 0 else "rev-list origin/main..HEAD unreadable"}
+    rc, out = _git(wt_path, "checkout", "-q", "--detach", "origin/main")
+    rec = {"from": head, "to": main, "rebased": rc == 0}
+    if rc != 0:
+        rec["error"] = out[:300]
+    return rec
 
 
 def _nb_style(text: str, nb: dict) -> dict:
@@ -7841,7 +8089,9 @@ def operator_revision_pr_lines(entries) -> str:
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
-    reported as such -- never hidden, never a reason to abort the PR."""
+    reported as such -- never hidden. Since 24/11 a guard that MEASURED red
+    keeps the branch unpushed (stage5_pr); with --push-on-red-guards the PR
+    opens anyway and this section says what is red."""
     if not isinstance(integ, dict):
         return ""
     if integ.get("error"):
@@ -7850,11 +8100,18 @@ def integration_pr_lines(integ: dict | None) -> str:
                 f"rester rouges.")
     if integ.get("skipped"):
         return f"\n\n## Intégration dépôt\n\n- {integ['skipped']}."
+    marker_free = (integ.get("nav_form") or {}).get("form") == "marker-free"
     lines = ["## Intégration dépôt\n"]
     if integ.get("readme"):
         note = f" -- {integ['nav_note']}" if integ.get("nav_note") else ""
-        lines.append(f"- Ligne README (`{integ['readme']}`) et arête nav "
-                     f"(`{integ.get('nav')}`) ajoutées sur le jumeau Python{note}.")
+        edge = ("lien de jumeau" if marker_free else "arête nav")
+        lines.append(f"- Ligne README (`{integ['readme']}`) et {edge} "
+                     f"(`{integ.get('nav')}`) ajoutés sur le jumeau Python{note}.")
+    if marker_free:
+        lines.append("- Liens de jumeau **sans marqueur de navigation** : la série n'a pas "
+                     "encore d'arête de navigation interne (`not_judged` / "
+                     "`no_internal_nav_edge`) ; un lien marqué la ferait juger et ses "
+                     "autres carnets resteraient hors chaîne.")
     if integ.get("back"):
         lines.append(f"- Lien retour vers le jumeau d'origine ajouté au nouveau carnet "
                      f"(`{integ['back']}`, markdown seul).")
@@ -7885,8 +8142,9 @@ def integration_pr_lines(integ: dict | None) -> str:
         lines.append(f"- Paire « {reseal['pair']} » rescellée, attestation en "
                      f"dernière opération{tail}.")
     for g in integ.get("guards") or []:
-        mark = "OK" if g.get("rc") == 0 else f"ÉCHEC"
-        lines.append(f"- Garde `{g['guard']}` : exit {g.get('rc')} ({mark}).")
+        rc = g.get("rc")
+        mark = "OK" if rc == 0 else ("ÉCHEC" if isinstance(rc, int) else "NON MESURÉE")
+        lines.append(f"- Garde `{g['guard']}` : exit {rc} ({mark}).")
     if integ.get("guards_error"):
         lines.append(f"- Gardes non rejouées : `{integ['guards_error']}`.")
     return "\n\n" + "\n".join(lines)
@@ -7951,7 +8209,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     PR create, delivery comment on the issue."""
     t0 = time.time()
     nb_rel = args.notebook.replace("\\", "/")
-    branch = args.pr_branch or default_pr_branch(args.issue, args.notebook)
+    branch = delivery_branch(args)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
     entry: dict = {"branch": branch}
     executed_as, kernel_note = published_execution_kernel(args, rec)
@@ -8015,6 +8273,12 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 return
         elif pr_resume and not _rebase():
             return
+        elif drift.get("drift") == "none":
+            # A first run whose source twin did not move starts the branch on origin/main
+            # too (24/11, CoursIA#28196/#28200): the guards then read the tree CI tests.
+            # Measured above with rebase=False, so the move is made here, once; a resume
+            # has re-based already, and a worktree with commits of its own stays put.
+            drift["base_refresh"] = _stage5_base_refresh(wt_path)
     elif pr_resume and not _rebase():
         # no source twin to measure (edit mode, spec twin): the same start
         return
@@ -8067,6 +8331,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 if reg.get("registered"):
                     _git(wt_path, "add", "--", reg["file"])
                 entry["integration"] = {"files": integ["touched"],
+                                        "nav_form": integ.get("nav_form"),
                                         "nav": (integ["nav"] or {}).get("how"),
                                         "nav_note": (integ["nav"] or {}).get("note"),
                                         "back": (integ.get("back") or {}).get("how")
@@ -8137,12 +8402,16 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 if reseal.get("audit_files"):
                     _git(wt_path, "add", "--",
                          "scripts/notebook_tools/twin_pairs.d")
+                    # The same word as the integration commit and the PR body:
+                    # a marker-free twin link is not a nav edge.
+                    nav_word = ("lien de jumeau" if (integ.get("nav_form") or {})
+                                .get("form") == "marker-free" else "arête nav")
                     _git(wt_path, *_GIT_IDENTITY, "commit", "-m",
                          f"Chore(twin-parity,#{args.issue}): rescelle « {pair} » "
                          "après l'ajout du lien jumeau\n\n"
-                         "Le jumeau Python ne change qu'en markdown (navigation). "
+                         "Le jumeau Python ne change qu'en markdown. "
                          "Attestation écrite en DERNIÈRE opération, après carnet, "
-                         "ligne README et arête nav.\n\n"
+                         f"ligne README et {nav_word}.\n\n"
                          f"Lane: {args.lane}\n"
                          "Co-Authored-By: Claude Sonnet 5.5 "
                          "<noreply@anthropic.com>\n")
@@ -8152,6 +8421,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             integ["guards"] = nbci.replay_guards(wt_path, nb_rel)
         except Exception as e:
             integ["guards_error"] = f"{type(e).__name__}: {e}"[:300]
+
+    # A repo guard that MEASURED red after the integration keeps the branch
+    # unpushed (24/11, po-2028 measure: CoursIA#28199/#28282/#28288/#28291/#28293
+    # were opened with « Garde `check-nav-chain` : exit 1 (ÉCHEC) » printed in
+    # their own PR body, and the trace of #28293 records the same rc). CI raises
+    # the same red on the PR, and every repair push restarts its dwell. The
+    # commits, the branch and the guards' tails stay in the trace. A guard that
+    # could not run is unmeasured, never red; --push-on-red-guards restores the
+    # former behaviour.
+    red = _load_integrate_module().red_guards(integ.get("guards"))
+    if red and not getattr(args, "push_on_red_guards", False):
+        entry["error"] = (f"repo guards red after integration: {', '.join(red)} "
+                          f"-- branch not pushed")
+        rec["verdict"], rec["pr"] = f"pr-integration-red:{'+'.join(red)}", entry
+        return
 
     # A resume from `pr-create-failed` finds its OWN branch on origin: the previous attempt
     # pushed it, then died at `gh pr create`. Rebuilt on today's origin/main the new commit
@@ -8185,6 +8469,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["repo"] = repo_slug
     prev = lane_predecessor(repo_slug, args.lane, token)
     entry["grain_prev"] = prev if prev else "unreadable (tag declares no predecessor)"
+    refresh = (entry.get("source_drift") or {}).get("base_refresh") or {}
     pr_body = (
         f"{grain_tag(args.grain_tier, args.lane, prev=prev)}\n\n"
         f"**Grain** : lane `{args.lane}`. Issue #{args.issue}. "
@@ -8222,6 +8507,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
            f"{(entry.get('source_drift') or {}).get('main_blob')}, cellules de code "
            "identiques) : intégration rejouée sur la version fraîche."
            if (entry.get("source_drift") or {}).get("rebased") else "")
+        + (f"\n- Base `main` rafraîchie avant l'intégration (`{refresh['from']}` → "
+           f"`{refresh['to']}`) : les gardes sont lues sur l'arbre que la CI teste."
+           if refresh.get("rebased") else "")
         + (f"\n- Le jumeau source a **gagné {graft['count']} cellule(s) markdown** sur `main` "
            f"depuis la construction (indice(s) {graft_idx} sur le jumeau frais) : recopiée(s) "
            "telles quelles dans le portage aux mêmes indices — greffe déterministe, aucun "
@@ -8777,7 +9065,10 @@ _GATE_FIX_TEXT = {
                     "n'affichent pas — souvent recopié du jumeau, dont les mesures "
                     "diffèrent : remplace-le par la valeur imprimée par la cellule de code "
                     "qui précède, ou reformule sans chiffre (« la pente reste proche de "
-                    "2 ») ; ne modifie pas le code pour retrouver l'ancien chiffre",
+                    "2 ») ; ne modifie pas le code pour retrouver l'ancien chiffre ; une "
+                    "phrase qui nomme une cellule (`cellule [n]`) ou une section (`§n`) "
+                    "n'est prouvée que par ce qu'elles impriment : cite ce qui imprime la "
+                    "valeur",
     "rust-conformance": "la sortie de cette cellule Rust doit être le texte EXACT de la "
                         "sortie de la même cellule du jumeau Python (registre "
                         "rust_conformance.d, égalité stricte ; seules les valeurs de durée "
@@ -9369,9 +9660,13 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
 # gestures are worth retrying -- on the build as it is.
+# `pr-integration-red:` too (ms#1912, merge of main 29/11): the build was approved and only
+# a repo guard measured red after the integration, so the branch was kept unpushed. Once
+# the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
+# -- the recycling of a paid grain, never a rebuild.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "pr-push-failed", "pr-repo-unresolved", "pr-create-failed",
-                       "pr-rebase-failed")
+                       "pr-rebase-failed", "pr-integration-red:")
 
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
@@ -10139,6 +10434,54 @@ def _keep_prior_trace(out: Path, prefix: str) -> str:
     raise OSError(f"no free snapshot name beside {out}")   # never fall back to overwriting
 
 
+def _record_refusal(args, verdict: str, detail: str | None = None, **fields) -> None:
+    """Write a refusal's trace and ledger line before `ap.error`, preserving the record
+    it would overwrite. Factored out of `_preflight` (24/11, ms#1912 review) so that
+    every refusal before spend leaves the same evidence -- see `_preflight`: without
+    it a scheduled loop cannot tell "ran and refused" from "never ran".
+
+    An existing record is PRESERVED, never overwritten (o33): a relaunched or resumed
+    grain's out_dir is the OLD run directory, and the paid record of the first pass --
+    execution, findings, gates, the kept branch's commit -- is exactly what a refusal
+    of the second pass must not erase. `_keep_prior_trace` never replaces a copy: two
+    refusals in the same second (a retry loop) get two files.
+
+    `detail` -- the remedy `ap.error` is about to print -- goes into the record as
+    `refusal` and, cut at 600 characters, into the ledger line. The verdict line is
+    printed on stdout last, like main()'s: a detached driver reaps with an unknown
+    return code, so its scheduler reads the verdict from that line alone (28/11,
+    CoursIA#29058: a refusal without it read as '' -- a run failure -- and released
+    the grain's claim)."""
+    out_dir = Path(args.out_dir)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"issue-{args.issue}.json"
+        kept = None
+        if out.is_file():
+            prefix = ("pre-verify" if args.verify_from
+                      else "pre-revise" if args.revise_from else "pre-refusal")
+            kept = _keep_prior_trace(out, prefix)
+        rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
+               "finished": utcnow(), "lane": args.lane, "dry": True, "calls": [],
+               "verdict": verdict}
+        if detail is not None:
+            rec["refusal"] = detail
+        rec.update(fields)
+        if kept:
+            rec["preserved_prior_trace"] = kept
+        out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        with open(out_dir / "ledger.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({k: rec.get(k) for k in
+                                 ("issue", "notebook", "started", "finished", "verdict", "lane")}
+                                | {"calls": 0, "preserved_prior_trace": kept}
+                                | ({"refusal": detail[:600]} if detail is not None else {}),
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        pass          # the refusal must not be masked by a failed trace write
+    print(json.dumps({"issue": args.issue, "verdict": verdict, "calls": 0},
+                     ensure_ascii=False), flush=True)
+
+
 def _server_modules(root: Path) -> list[str]:
     """The modules of `root` that its `sk_agent.py` loads: the closure of its local imports.
 
@@ -10418,42 +10761,93 @@ def _preflight(ap, args) -> None:
                       "names no twin — a creation grain passes --source-nb <repo-relative twin> "
                       "(or --from-spec with --meta-from); a correction names a notebook that "
                       "exists on origin/main")
-    out_dir = Path(args.out_dir)
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / f"issue-{args.issue}.json"
-        kept = None
-        if out.is_file():
-            prefix = ("pre-verify" if args.verify_from
-                      else "pre-revise" if args.revise_from else "pre-refusal")
-            kept = _keep_prior_trace(out, prefix)
-        rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
-               "finished": utcnow(), "lane": args.lane, "dry": True, "calls": [],
-               "verdict": verdict, "refusal": detail}
-        if missing:
-            rec["wiring_missing"] = missing
-        if drift:
-            rec["server_drift"] = drift
-        if credential:
-            rec["credential_missing"] = credential
-        if target_gap:
-            rec["target_gap"] = target_gap
-        if kept:
-            rec["preserved_prior_trace"] = kept
-        out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
-        with open(out_dir / "ledger.jsonl", "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({k: rec.get(k) for k in
-                                 ("issue", "notebook", "started", "finished", "verdict", "lane")}
-                                | {"calls": 0, "preserved_prior_trace": kept,
-                                   "refusal": detail[:600]}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass          # the refusal must not be masked by a failed trace write
-    # The verdict line on stdout, like main()'s: a detached driver reaps with an unknown
-    # return code, so its scheduler reads the verdict from this line alone. Without it the
-    # refusal read as '' (a run failure) and released the grain's claim -- measured 28/11 on
-    # CoursIA#29058: a queue item without source_nb, zero calls, path frozen 3 days.
-    print(json.dumps({"issue": args.issue, "verdict": verdict, "calls": 0},
-                     ensure_ascii=False), flush=True)
+    fields = {}
+    if missing:
+        fields["wiring_missing"] = missing
+    if drift:
+        fields["server_drift"] = drift
+    if credential:
+        fields["credential_missing"] = credential
+    if target_gap:
+        fields["target_gap"] = target_gap
+    # One recorder for every refusal before spend (ms#1912 review, 27/11): the trace,
+    # the ledger line and the stdout verdict line are written the same way here and
+    # in `_refuse_held_branch`.
+    _record_refusal(args, verdict, detail, **fields)
+    ap.error(detail)
+
+
+def _refuse_held_branch(ap, args) -> None:
+    """Refuse a stage-5 launch whose delivery branch is already there, before any spend.
+
+    ms#1912 review (24/11, myia-ai-01): a `pr-integration-red` grain keeps its branch
+    (deterministic name, `default_pr_branch`) with its commits, unpushed. The relaunch
+    of that grain re-paid plan, build and verify, then died at `checkout -b <same
+    name>` with `pr-branch-failed` -- class `run`, so it blocked the ramp too. Stage 5
+    is the only place a branch is cut, so a kept branch always means an earlier launch
+    reached it.
+
+    One launch is let through (merge of main, 29/11): the stage-5-only resume of #1885
+    (`--verify-from` a trace whose verdict is in PR_REFUSED_VERDICTS). It pays no model
+    call and re-creates ITS OWN branch (`checkout -B`, lease push): refusing it would
+    close the very path that recycles a `pr-integration-red` or `pr-create-failed`
+    grain. Every other launch -- fresh, `--revise-from`, `--verify-from` a crash -- cuts
+    with `checkout -b` and is refused as before.
+
+    The gate stands before `engine_tokens()` is read: zero model call. Two readings,
+    one per verdict suffix -- `:pushed` (origin holds the branch: the delivery exists,
+    follow the PR) and `:local` (the kept commits are local only: repair and push that
+    branch, or move it aside deliberately before a rebuild). Either way the commits are
+    NOT touched: the refusal is what keeps them."""
+    if getattr(args, "verify_from", None):
+        try:
+            prior_v = str((json.loads(Path(args.verify_from).read_text(encoding="utf-8"))
+                           or {}).get("verdict") or "")
+        except (OSError, ValueError, AttributeError):
+            prior_v = ""      # unreadable: run_revision refuses it, nothing is spent here
+        if prior_v.startswith(PR_REFUSED_VERDICTS):
+            return
+    held = held_branch(Path(args.repo), delivery_branch(args))
+    if not held:
+        return
+    # The first pass's own trace sits where this refusal is about to be written: read
+    # its verdict first (it names the guard that was red), then let the recorder keep it.
+    prior = Path(args.out_dir) / f"issue-{args.issue}.json"
+    held["prior_verdict"] = None
+    if prior.is_file():
+        try:
+            held["prior_verdict"] = (json.loads(prior.read_text(encoding="utf-8"))
+                                     or {}).get("verdict")
+        except (OSError, ValueError):
+            pass
+    branch, short = held["branch"], held["head"][:10]
+    n = held.get("commits_ahead")
+    count = (f"{n} commit(s) outside origin/main" if isinstance(n, int)
+             else "commit count unmeasured")
+    if held["pushed"]:
+        # `pushed` reads an upstream configured locally before it asks origin (the
+        # ls-remote runs only without one): name which of the two was read, never more
+        # (ms#1912 review, 27/11).
+        seen = (f"upstream {held['upstream']} configured, origin not re-read"
+                if held["upstream"] else "origin advertises it")
+        where = f"pushed ({held['upstream'] or 'advertised by origin'})"
+        recovery = (f"the branch was pushed ({seen}; local head {short}): a PR may "
+                    f"already exist -- check `gh pr list --head {branch}` and follow or "
+                    f"repair that one; do not relaunch the grain")
+    else:
+        where = "local, never pushed"
+        recovery = (f"the kept commits stay on `{branch}` ({short}, {count}): once the "
+                    f"red guard's cause is repaired, re-run stage 5 alone on the approved "
+                    f"build with `--verify-from <the first pass's trace>` (kept beside "
+                    f"this refusal, `preserved_prior_trace`); repair and push that branch "
+                    f"by hand, or -- to rebuild deliberately -- move it aside "
+                    f"first: `git -C {args.repo} branch -m {branch} {branch}-kept-{short}` "
+                    f"(never delete paid work)")
+    verdict = f"refused-branch-held:{'pushed' if held['pushed'] else 'local'}"
+    detail = (f"delivery branch {branch} already exists in {args.repo} ({short}, {where}) "
+              f"-- a relaunch would pay the whole build, then fail at `checkout -b`. "
+              f"Refused before any model call. Recovery: {recovery}")
+    _record_refusal(args, verdict, detail, held_branch=held, recovery=recovery)
     ap.error(detail)
 
 
@@ -10564,6 +10958,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="branch name (default nbcoder/auto-<issue>-<notebook stem>-<hash>: "
                          "one branch per grain, a lot issue holds several; seat-neutral, "
                          "#433 review)")
+    ap.add_argument("--push-on-red-guards", action="store_true",
+                    help="stage 5: push and open the PR although a replayed repo guard "
+                         "MEASURED red (the behaviour before 24/11: a PR born red, "
+                         "repaired by hand, each repair push restarting its dwell)")
     ap.add_argument("--timeout", type=int, default=1500)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--repair-rounds", type=int, default=2,
@@ -10675,6 +11073,9 @@ def main() -> int:
                  "nothing, the spec turn would never run (declare --spec-mode skip)")
     if args.max_stage >= 1:   # stage 0 is git-only: a claim must not require the MCP wiring
         _preflight(ap, args)
+    if args.max_stage >= 5:   # stage 5 cuts the delivery branch: one of the same grain
+                              # already held would be paid for, then collide (ms#1912)
+        _refuse_held_branch(ap, args)
     rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
            "lane": args.lane, "dry": args.max_stage < 5, "stages": {}, "calls": [],
            # declared per-step models (#4831): what the lane asked for -- what each turn
