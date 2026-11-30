@@ -745,6 +745,21 @@ export function fallbackApiFormat(): 'openai' | 'anthropic' {
   return (process.env.FALLBACK_API_FORMAT ?? '').trim().toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
 }
 
+/**
+ * #4872 (decision 1, ai-01 28/11; switch asked by its review 30/11): the size
+ * guard's tighter pass and its non-converged candidates are ON by default and are
+ * switched off with `CONDENSE_TIGHTER_PASS=0` (any numeric spelling of zero, like the
+ * two leg switches) — a fix is active by default and cut with `=0`. Off, the guard's
+ * cloud chain keeps its historical order on BOTH orders
+ * (`CONDENSE_STATUS_CLOUD_FIRST` / `CONDENSE_SUMMARY_CLOUD_FIRST` only swap which tier
+ * goes first): one call per model, an answer that did not converge is not kept as a
+ * candidate. Read per call, so the `.env` hot reload applies without a host restart.
+ */
+export function tighterPassEnabled(): boolean {
+  const raw = process.env.CONDENSE_TIGHTER_PASS;
+  return !(raw !== undefined && raw.trim() !== '' && Number(raw) === 0);
+}
+
 /** The part of an Anthropic Messages response the condensation reads. */
 interface AnthropicMessageResponse {
   content?: Array<{ type?: string; text?: string }>;
@@ -5871,6 +5886,18 @@ export async function condenseTextIfTooLarge(
   const MAX_ATTEMPTS = 2;
   let bestCandidate = text;
   let bestSize = sizeBytes;
+  // #4872 (review 30/11, decision 2): whether the CURRENT best candidate is a
+  // completion cut by the model's output budget. It follows the winner, not the last
+  // candidate pushed: a cut candidate stays eligible, but the output must say so.
+  let bestCandidateCut = false;
+  // Keep a non-cut candidate over a cut one of the same size.
+  const keepCandidate = (content: string, size: number, cut: boolean): void => {
+    if (size < bestSize || (size === bestSize && bestCandidateCut && !cut)) {
+      bestCandidate = content;
+      bestSize = size;
+      bestCandidateCut = cut;
+    }
+  };
 
   // #4872: the cloud chain's prompt + content guard, shared by the cloud-first order
   // below and the trailing primary-then-cloud order. Artifact check runs INSIDE the
@@ -5903,9 +5930,12 @@ export async function condenseTextIfTooLarge(
       maxTokens: guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
       validate: cloudGuardValidator,
       // #4872 (decision 1): the cap this guard enforces, and the tighter pass the
-      // model that answered gets before the chain moves on.
+      // model that answered gets before the chain moves on. `CONDENSE_TIGHTER_PASS=0`
+      // retires the tighter pass — and with it the candidates (tighterPassEnabled).
       maxSizeBytes,
-      tightenedPass: { systemPrompt: tightenedCloudPrompt, maxTokens: guardCloudMaxTokensForCap(tightTargetBytes) },
+      ...(tighterPassEnabled()
+        ? { tightenedPass: { systemPrompt: tightenedCloudPrompt, maxTokens: guardCloudMaxTokensForCap(tightTargetBytes) } }
+        : {}),
       // #4872 (b): the guard's process stamp on the lines the chain writes for it.
       provenance: prov,
     },
@@ -5930,7 +5960,7 @@ export async function condenseTextIfTooLarge(
         logger.info(`#4872 ${cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
-      if (cfSize < bestSize) { bestCandidate = cfCloud.content; bestSize = cfSize; }
+      keepCandidate(cfCloud.content, cfSize, false);
     }
     // #4872 (decision 2): an answer that did NOT converge under the cap — over it,
     // or cut by the model's own output budget — is a candidate. The chain already ran
@@ -5939,8 +5969,7 @@ export async function condenseTextIfTooLarge(
     // resort — and returns an under-cap candidate as is.
     if (cfCloud && 'error' in cfCloud && cfCloud.candidates) {
       for (const cand of cfCloud.candidates) {
-        const candSize = Buffer.byteLength(cand.content, 'utf8');
-        if (candSize < bestSize) { bestCandidate = cand.content; bestSize = candSize; }
+        keepCandidate(cand.content, Buffer.byteLength(cand.content, 'utf8'), cand.cut);
       }
       logger.info(`#4872 ${cfCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
         cut: cfCloud.candidates.filter(c => c.cut).length,
@@ -6052,7 +6081,7 @@ RÈGLES :
       if (newSize <= maxSizeBytes) return condensed;  // converged under cap — done
 
       // Still over cap: keep the smallest candidate seen, then retry tighter (or fall through).
-      if (newSize < bestSize) { bestCandidate = condensed; bestSize = newSize; }
+      keepCandidate(condensed, newSize, false);
       logger.warn(`Auto-condense ${label} attempt ${attempt} still over cap`, {
         afterKB: `${(newSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`
       });
@@ -6084,14 +6113,13 @@ RÈGLES :
         logger.info(`#2719 cloud fallback condensed ${label} under cap`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
         return fbCloud.content;
       }
-      if (fbSize < bestSize) { bestCandidate = fbCloud.content; bestSize = fbSize; }
+      keepCandidate(fbCloud.content, fbSize, false);
     }
     // #4872 (decision 2): same candidate rule as the cloud-first order — an answer
     // that did not converge under the cap is weighed against the primary candidates.
     if (fbCloud && 'error' in fbCloud && fbCloud.candidates) {
       for (const cand of fbCloud.candidates) {
-        const candSize = Buffer.byteLength(cand.content, 'utf8');
-        if (candSize < bestSize) { bestCandidate = cand.content; bestSize = candSize; }
+        keepCandidate(cand.content, Buffer.byteLength(cand.content, 'utf8'), cand.cut);
       }
       logger.info(`#4872 ${fbCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
         cut: fbCloud.candidates.filter(c => c.cut).length,
@@ -6107,6 +6135,15 @@ RÈGLES :
   logger.warn(`Auto-condense ${label}: LLM did not converge under ${capKb}KB, applying deterministic truncation ${prov}`, {
     bestKB: `${(bestSize / 1024).toFixed(1)}KB`
   });
+  // #4872 (review 30/11, decision 2): the winner is a completion cut by the model's
+  // own output budget — better than a raw truncation of the source, but the output
+  // must SAY it is cut (the status branch has no section contract to notice it).
+  if (bestCandidateCut) {
+    logger.warn(`#4872 the kept candidate was cut by the model's output budget — the output says so ${prov}`, {
+      bestKB: `${(bestSize / 1024).toFixed(1)}KB`,
+    });
+    return truncateWithCutMarker(bestCandidate, maxSizeBytes, label);
+  }
   return truncateWithOmissionMarker(bestCandidate, maxSizeBytes, label);
 }
 
@@ -7334,6 +7371,29 @@ export function truncateWithOmissionMarker(text: string, maxSizeBytes: number, l
   }
   if (removed === 0) return truncated;
   return `… ${removed} lignes omises\n${truncated}`;
+}
+
+/**
+ * #4872 (review ai-01 30/11, decision 2): marker of an output that is a completion
+ * CUT by the model's own output budget — the text stops where the budget ran out.
+ * Modeled on `… N lignes omises`, and placed first for the same reason: the reader
+ * must see it before reading the document as whole.
+ */
+export const CONDENSE_CUT_MARKER = '… réponse coupée par le budget du modèle';
+
+/**
+ * #4872 (review 30/11, decision 2): a cut candidate stays eligible for the floor (it
+ * beats a mechanical truncation of the source), but when it WINS the output carries
+ * the cut marker. The omission-marker wrapper alone does not say it: it returns an
+ * under-cap text as is, and on the status branch (no section contract) a mid-sentence
+ * cut then reads as a complete document. The marker's bytes are reserved from the cap
+ * — marker + body ≤ cap stays a hard invariant, whatever the body then needs.
+ */
+export function truncateWithCutMarker(text: string, maxSizeBytes: number, label: string): string {
+  const markerLine = `${CONDENSE_CUT_MARKER}\n`;
+  const markerBytes = Buffer.byteLength(markerLine, 'utf8');
+  if (markerBytes >= maxSizeBytes) return truncateWithOmissionMarker(text, maxSizeBytes, label);
+  return markerLine + truncateWithOmissionMarker(text, maxSizeBytes - markerBytes, label);
 }
 
 /**
