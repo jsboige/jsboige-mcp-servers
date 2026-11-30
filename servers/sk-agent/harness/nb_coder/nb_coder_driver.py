@@ -5962,10 +5962,9 @@ def looks_truncated(env: dict) -> bool:
 # `unparsed`: the revision was never judged, the reject stood, and the grain was released.
 # CoursIA#29147 round 1 (o108, 01:16Z) met the same cut. The build stage already cures that
 # cut by halving its tranche; the revision now halves its FINDINGS, by cited cell, the same
-# way. Cost bound: after the one cut answer, depth d pays at most 2^(d+1) - 2 more calls,
-# 2^d of them terminal leaves. Every half that comes back cut again is itself a paid call,
-# recorded in `leaves`, before its own two halves are asked. Depth 2 = at most 6 more
-# calls, 4 of them terminal; 0 disables.
+# way. Depth d costs at most 2^(d+1) - 2 calls for one round -- 6 at depth 2, of which 4 are
+# terminal leaves: every intermediate cut is paid and recorded too (review ms#2022, 29/11),
+# and the walk stops where the findings can no longer be halved. 0 disables.
 REVISE_BISECT_DEPTH = 2
 
 
@@ -6032,10 +6031,8 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     """Ask each half of `findings` on its own, after one revision answer for all of them was
     cut at its token cap (`revision_cut`). `ask(findings, stage)` -> (part, env) is the
     round's own call + parse, so a half pays exactly what a round pays. A half whose answer
-    is cut again is halved once more while `depth` allows, so the walk pays at most
-    2^(depth+1) - 2 calls, 2^depth of them terminal (see REVISE_BISECT_DEPTH).
-    Returns (parts, refusal_env): the parsed answers in cell order, and the first envelope
-    that says RETRY (defer contract:
+    is cut again is halved once more while `depth` allows. Returns (parts, refusal_env): the
+    parsed answers in cell order, and the first envelope that says RETRY (defer contract:
     the walk stops there and the caller applies nothing). Every leaf is recorded in
     `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
     silently dropped -- the verifier still judges the whole notebook against all of them."""
@@ -7823,6 +7820,24 @@ def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
             "sha256": hashlib.sha256(built_nb.read_bytes()).hexdigest()}
 
 
+def operator_revision_pr_lines(entries) -> str:
+    """PR-body line per APPLIED operator revision (29/11): a reviewer must know which
+    cells came from the lane's operator rather than from the producer model. A refused
+    payload changed nothing and is not listed."""
+    out = []
+    for o in entries or []:
+        if not isinstance(o, dict) or o.get("result") != "applied":
+            continue
+        cells = ", ".join(str(i) for i in o.get("cells") or [])
+        out.append(f"- **Révision opérateur** : cellule(s) {cells} fournie(s) par l'opérateur "
+                   f"de la lane (charge sha256 `{str(o.get('sha256') or '')[:16]}`), "
+                   "appliquée(s) par le harnais avant tout tour de modèle, puis carnet "
+                   "réexécuté en noyau neuf et jugé par le vérificateur indépendant"
+                   + (f" — {o['note'].strip()}" if str(o.get("note") or "").strip() else "")
+                   + ".\n")
+    return "".join(out)
+
+
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
@@ -8197,6 +8212,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
            f"révision (constats en entrée par tour : "
            f"{', '.join(str(r.get('findings_in')) for r in rec['revisions'])}), chaque tour "
            f"réexécuté en noyau neuf et re-vérifié.\n" if rec.get("revisions") else "")
+        + operator_revision_pr_lines(rec.get("operator_revisions"))
         + f"- **Trace** : conversation producteur `{rec.get('conversation_id')}`, "
         f"conversation vérificateur `{(rec.get('verify') or {}).get('conversation_id')}`, "
         f"run record complet dans le out-dir du harnais.\n"
@@ -9244,7 +9260,112 @@ def _prior_src_nb(prior: dict, wt_path: Path, notebook: str) -> Path:
 _REVISE_CARRY = ("plan", "kernel", "kernel_cwd", "create_mode", "create_metadata", "src_nb",
                  "built_notebook", "conversation_id", "execution", "c2", "gates", "structure",
                  "verify", "revisions", "exec_mode", "repo_origin", "last_content_verdict",
-                 "executed_kernel", "kernelspec_align")
+                 "executed_kernel", "kernelspec_align", "operator_revisions")
+
+# ---------------------------------------------------------------- operator revision (29/11)
+# A --revise-from resume may carry cells that the lane's OPERATOR rewrote and tested
+# (`--operator-cells <file.json>`, the same schema as a model revision answer). Measured on
+# 29/11 (CoursIA#29143, batch o124): the only channel an operator had was --intention, which
+# is CLAIM TEXT ONLY -- post_claim and reserve_claim read it, no prompt does. So a cell the
+# operator had tested 12/12 never reached any built version, and the resume failed on the
+# very finding that cell fixed. The payload is applied by apply_revision before any model
+# turn; the notebook is then re-executed in a fresh kernel, gated and judged by the
+# independent verifier like any revision, and a reject takes the normal model rounds.
+OPERATOR_CELLS_MAX = 64
+
+
+def load_operator_cells(path: str | None) -> tuple[dict | None, dict]:
+    """Read and validate an operator revision payload, fail-closed BEFORE any spend:
+    returns (payload, info) on success, (None, info with "error") otherwise. Every cell
+    names its idx, its cell_type and a non-empty source. The type is required: a payload
+    written for another notebook then fails loud at apply time instead of rewriting
+    whatever sits at that index."""
+    info: dict = {"path": str(path)}
+    try:
+        raw = Path(str(path)).read_bytes()
+    except OSError as e:
+        return None, info | {"error": f"unreadable: {e}"[:200]}
+    info["sha256"] = hashlib.sha256(raw).hexdigest()
+    try:
+        payload = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as e:
+        return None, info | {"error": f"invalid JSON: {e}"[:200]}
+    if not isinstance(payload, dict):
+        return None, info | {"error": "not a JSON object"}
+    cells = payload.get("cells")
+    if not isinstance(cells, list) or not cells:
+        return None, info | {"error": "no cells"}
+    if len(cells) > OPERATOR_CELLS_MAX:
+        return None, info | {"error": f"{len(cells)} cells, more than {OPERATOR_CELLS_MAX}"}
+    seen: set[int] = set()
+    for k, c in enumerate(cells):
+        if not isinstance(c, dict):
+            return None, info | {"error": f"cell #{k} is not an object"}
+        idx = c.get("idx")
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+            return None, info | {"error": f"cell #{k}: idx must be a non-negative integer"}
+        if idx in seen:
+            return None, info | {"error": f"duplicate idx {idx}"}
+        seen.add(idx)
+        if c.get("cell_type") not in ("code", "markdown"):
+            return None, info | {"error": f"cell {idx}: cell_type must be code or markdown"}
+        if not _text(c.get("source")).strip():
+            return None, info | {"error": f"cell {idx}: empty source"}
+    for key in ("addressed", "contested"):
+        if key in payload and not isinstance(payload[key], list):
+            return None, info | {"error": f"{key} must be a list"}
+    if "note" in payload and not isinstance(payload["note"], str):
+        return None, info | {"error": "note must be a string"}
+    info["cells"] = sorted(seen)
+    return payload, info
+
+
+async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: Path,
+                               kname: str, exec_dir: Path, out_dir: Path) -> bool:
+    """Apply the operator payload to the on-disk build, then execute the whole notebook in
+    a fresh kernel. No model turn here, not even a kernel-repair round: an execution that
+    still fails is seeded into the review loop by gates_then_verify, like any failed
+    execution. The payload applies whole or not at all -- the operator tested the set, so
+    a partial application is restored and refused. Returns False with the refusal verdict
+    set. The trace records the payload's path, sha256 and the cells it replaced."""
+    entries = rec.setdefault("operator_revisions", [])
+    backup = built.with_name(f"{built.stem}.op{len(entries)}{built.suffix}")
+    shutil.copy2(built, backup)
+    entry: dict = {k: info.get(k) for k in ("path", "sha256", "cells")} | {
+        "note": (payload.get("note") or "")[:500], "draft_backup": str(backup),
+        "applied": utcnow()}
+    entries.append(entry)
+    rep = apply_revision(built, payload)
+    entry["apply"] = rep
+    if (rep["unknown_idx"] or rep["bad"] or rep["type_changed"]
+            or sorted(rep["replaced"]) != info.get("cells")):
+        shutil.copy2(backup, built)           # nothing half-applied stays on disk
+        entry["result"] = "refused-unapplicable"
+        rec["verdict"] = "refused-operator-cells-unapplicable"
+        return False
+    normalize_sources(built)
+    entry["result"] = "applied"
+    rec["verdict"] = "revising"
+    if (not revision_touches_code(built, rep["replaced"])
+            and kept_outputs_sound(rec, built)):
+        entry["exec"] = "kept-markdown-only"
+        kept_outputs_verdict(rec, built)
+        return True
+    async with mcp_sessions(out_dir) as (_sk, pm):
+        kid = await start_kernel(pm, kname, exec_dir)
+        rec["kernel_id"] = kid
+        if kid is None:
+            rec["verdict"] = "kernel-start-failed"
+        else:
+            code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+            rec["execution"] = await execute_cells(pm, built, kid, code_idx)
+            rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
+                                               {"action": "stop", "kernel_id": kid})
+    execution_verdict(rec, built)
+    note_execution_kernel(rec, kname)
+    entry["exec"] = rec["verdict"]
+    return True
+
 
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
 # gestures are worth retrying -- on the build as it is.
@@ -9314,6 +9435,14 @@ async def run_revision(args, rec: dict) -> dict:
             or _norm_rel(prior.get("notebook") or "") != _norm_rel(args.notebook)):
         rec["verdict"] = "refused-revise-trace-mismatch"
         return rec
+    op_payload, op_info = None, None
+    if getattr(args, "operator_cells", None):
+        # read and validated BEFORE the claim re-read, the worktree and any session
+        op_payload, op_info = load_operator_cells(args.operator_cells)
+        if op_payload is None:
+            rec["operator_revisions"] = [op_info | {"result": "refused-unreadable"}]
+            rec["verdict"] = f"refused-operator-cells-unreadable:{op_info.get('error')}"
+            return rec
     late_refused = False
     # A refusal/error may have OVERWRITTEN the top-level verdict after the real judgment
     # (23/11: verify-error from a dead token, refused-claim-check-not-scoped from the same).
@@ -9519,7 +9648,32 @@ async def run_revision(args, rec: dict) -> dict:
             stage5_pr(args, rec, wt_path, built, issue, token)
         rec["finished"] = utcnow()
         return rec
-    if resume_from or regate:
+    if op_payload is not None:
+        # The operator answered the prior judgment directly: its findings (verifier, gate
+        # or execution ones) go to the verifier as the previous round, the payload's own
+        # addressed/contested lists as the claims to counter-check. The seeded repair
+        # state is superseded -- gates_then_verify re-seeds from THIS execution and THESE
+        # gates if they fail, and the review loop takes it from there.
+        op_prior = {"round": "operator",
+                    "findings": [f for f in (rec.get("verify") or {}).get("findings") or []
+                                 if isinstance(f, dict)],
+                    "addressed": op_payload.get("addressed") or [],
+                    "contested": op_payload.get("contested") or []}
+        rec["revised_from"]["mode"] = "operator"
+        if not await apply_operator_cells(rec, op_payload, op_info, built=built, kname=kname,
+                                          exec_dir=exec_dir, out_dir=out_dir):
+            # refused before anything changed on disk: the carried judgment stays, so the
+            # trace is still resumable with a corrected payload
+            rec["finished"] = utcnow()
+            return rec
+        if rec.get("verdict") != "kernel-start-failed":
+            # a dead kernel judged nothing: the carried judgment stays for the next resume
+            for k in ("verify", "gate_repair", "exec_repair"):
+                rec.pop(k, None)
+        gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
+                          prior=op_prior, spec_body=issue.get("body"),
+                          spec_ref=_spec_ref(args, issue))
+    elif resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
         # executed and the gates passed before stage 4 died. Re-gate and re-verify the SAME
@@ -10439,6 +10593,14 @@ def build_parser() -> argparse.ArgumentParser:
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
                          "trace is re-read by the scoped claim guard); runs the review "
                          "loop, then stage 5 if approved and --max-stage 5")
+    ap.add_argument("--operator-cells", default=None,
+                    help="with --revise-from only: a JSON file {cells: [{idx, cell_type, "
+                         "source}], addressed?, contested?, note?} of cells the lane "
+                         "operator rewrote. The harness applies it whole before any model "
+                         "turn, re-executes the notebook in a fresh kernel, then gates and "
+                         "verifies it independently; a reject takes the normal review "
+                         "rounds. Traced in the run record and disclosed in the PR body. "
+                         "(--intention never reaches a prompt: it is claim text only)")
     ap.add_argument("--verify-from", default=None,
                     help="recover a grain whose VERIFIER CRASHED (trace verdict "
                          "verify-error, e.g. the GitHub REST bucket ran out mid-run), or an "
@@ -10475,6 +10637,9 @@ def main() -> int:
                  "--from-spec / --source-nb / --meta-from with it")
     if args.revise_from and args.revise_rounds <= 0:
         ap.error("--revise-from needs --revise-rounds >= 1")
+    if args.operator_cells and not args.revise_from:
+        ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
+                 "--verify-from recovery has no prior judgment for the operator to answer")
     if args.revise_from and args.max_stage < 4:
         ap.error("--revise-from needs --max-stage >= 4 (the review loop re-verifies)")
     if args.revise_from and args.verify_from:
@@ -10557,7 +10722,8 @@ def main() -> int:
                                "pr": (rec.get("pr") or {}).get("number"),
                                "calls": len(rec.get("calls") or []),
                                "revisions": len(rec.get("revisions") or []),
-                               "revised_from": bool(args.revise_from or args.verify_from)},
+                               "revised_from": bool(args.revise_from or args.verify_from),
+                               "operator_cells": bool(getattr(args, "operator_cells", None))},
                               ensure_ascii=False) + "\n")
     print(json.dumps({k: rec.get(k) for k in
                       ("issue", "verdict", "stage0_s", "stage1_s", "stage2_s", "stage4_s",
