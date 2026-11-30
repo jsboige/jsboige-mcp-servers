@@ -178,7 +178,11 @@ def test_a_lot_without_a_spec_for_this_target_is_still_refused_for_the_verifier(
 
 # ---------------------------------------------------------------- what survives a long thread
 def test_the_recent_tail_is_what_survives_a_long_thread():
-    """The selection renders every voice; the 8 000-char TAIL cut is the verifier prompt's."""
+    """The selection renders every voice; the 8 000-char TAIL cut is the verifier prompt's.
+
+    The tail is measured on the FILTERED thread: the filter runs first, so removing
+    the bot accounts lengthens what survives; this pin's tail is the tail of the
+    filtered thread, not of the raw one."""
     old = cm(1, "[OVERRIDE] " + "x" * 9000, "myia-ai-01", "2026-11-23T01:00:00Z")
     thread = [old] + thread_28079()[2:]
     issue = {"title": "T", "body": "B"}
