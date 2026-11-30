@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Authored here (#2029 window bilan port) — no jsboige/vllm original. The lane-local
+# Authored here (window bilan port) — no jsboige/vllm original. The lane-local
 # original (D:/dev/claudish/.tmp/consolid/bilan_window.py on po-2028, 29-30/11, the
 # MiniMax bonus windows) hard-coded its root and its window; this port takes them as
 # arguments and splits bilan() / render() / main(). Same readers, same dedups, same
@@ -8,6 +8,33 @@
 # source of truth.
 # Harness base is the vllm re-copy @ 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
+"""nb_coder bilan for an ISO window, from the state dirs. Read-only.
+
+Instruments
+  ledger.jsonl : one record per ATTEMPT (calls resets per record), fields
+                 started/finished/verdict/calls/pr. Dedup by (issue, started).
+  driver.log   : the sk-agent server log; often copied IDENTICAL into every grain
+                 dir of a batch, and recopied by a resume -> dedup by LINE
+                 (ms timestamp + text), never by file.
+A usage line  = one 200 answer with a body: `OpenAI usage: CompletionUsage(...)`.
+A cut         = a usage line whose completion_tokens == the output cap.
+A LaneBudget death = a 429 whose body says `[LaneBudget]`.
+
+Layout read: ``<root>/<batch>/<runs|resume>/<grain>/{ledger.jsonl,driver.log}`` -- the
+run kind is the directory ABOVE the grain (label ``<batch>/<runs|resume>``), and a
+`runs` record replaces a `resume` one for the same (issue, started). Any ledger
+at another depth (a `<batch>/<control>/ledger.jsonl`, one record long) is not read.
+
+The window is HALF-OPEN at minute granularity: ``[W0, W1)``. A stamp is read
+on its first 19 characters and compared with the two 16-character bounds, so
+the start minute is in and the end minute is out. The seat script behaved
+that way; it is kept and named here rather than changed in the move.
+
+    python nb_coder_bilan_window.py <state root> --from 2026-11-28T01:39Z \
+        --to 2026-11-30T12:00Z [--cap 32768]
+
+``bilan()`` returns the readings, ``render()`` prints them, ``main()`` glues
+both. Nothing here writes, calls a model or reads a network.
 """
 import argparse
 import collections

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Authored here (#2029 window bilan port) — no jsboige/vllm original. The lane-local
+# Authored here (window bilan port) — no jsboige/vllm original. The lane-local
 # original (D:/dev/claudish/.tmp/consolid/bilan_window.py on po-2028, 29-30/11, the
 # MiniMax bonus windows) hard-coded its root and its window; this port takes them as
 # arguments and splits bilan() / render() / main(). Same readers, same dedups, same
@@ -8,6 +8,34 @@
 # source of truth.
 # Harness base is the vllm re-copy @ 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
+"""Offline pins for nb_coder_bilan_window.py: the window bilan from the state dirs.
+
+Each pin is a trap that produced a wrong-but-plausible number on the seat
+(measured 30/11, claudish#445): a ledger read under `runs/` alone saw 66
+attempts where the window held 116; a driver.log summed per file multiplied
+the tokens (it is a BATCH log, copied into every grain dir and recopied by
+every resume); bounds compared in two shapes (`T` sorts above a space) let
+the whole day through.
+
+Pinned on a synthetic state root, in the seat layout
+``<root>/<batch>/<runs|resume>/<grain>/``:
+  1. an attempt recopied by a resume counts once (dedup by issue + started);
+  2. a `resume` record never replaces a `runs` one, a `runs` record replaces
+     a `resume` one;
+  3. an attempt outside the window is out, the end minute is out, the start
+     minute is in;
+  4. an identical driver.log in two grain dirs counts its lines once;
+  5. a usage line at the cap is a cut; above the cap is counted apart;
+  6. a LaneBudget line gives its agent, its retry-after and its window reading;
+  7. `main()` prints what `render()` returns, and exits 2 on a missing root or
+     a malformed or empty window.
+
+The fidelity to the seat script itself is not pinned here (it needs the real
+state root): on that root, window 2026-11-28T01:39Z .. 2026-11-30T00:00Z, the
+port printed the script's lines, and both read 116 attempts / 31 issues / 62
+batches (measured 30/11).
+
+Run: python nb_coder/test_nb_coder_bilan_window.py
 """
 import json
 import sys
