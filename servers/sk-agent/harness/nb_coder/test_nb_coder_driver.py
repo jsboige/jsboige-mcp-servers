@@ -1345,7 +1345,7 @@ def test_the_wire_set_is_the_collector_replayed(tmp_path):
         entries = []
         for i, (key, tok) in enumerate(order):
             key = key.format(port=port)
-            value = _b64_header(tok)
+            value = "" if tok is None else _b64_header(tok)
             env[f"GIT_CONFIG_KEY_{i}"] = key
             env[f"GIT_CONFIG_VALUE_{i}"] = value
             entries.append(("", key, value))
@@ -1365,6 +1365,7 @@ def test_the_wire_set_is_the_collector_replayed(tmp_path):
     HOST = ("http.http://127.0.0.1:{port}.extraheader", "ghs_host")
     WILD = ("http.http://*.0.0.1:{port}.extraheader", "ghs_wild")
     TRAIL = ("http.http://127.0.0.*:{port}.extraheader", "ghs_trail")
+    SKEY = "http.http://127.0.0.1:{port}.extraheader"
     try:
         on_wire, predicted = run([HOST, ROOT])        # root read LAST: strictly worse
         assert on_wire is not None, "git sent nothing: the wire was not read"
@@ -1382,5 +1383,33 @@ def test_the_wire_set_is_the_collector_replayed(tmp_path):
         on_wire, predicted = run([HOST, TRAIL])       # equal host text (9, 9): equality passes
         assert sorted(on_wire) == ["ghs_host", "ghs_trail"], on_wire
         assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        # EMPTY value (measured 30/11, nine vectors): a KEPT entry whose value is empty
+        # resets the accumulated list; a skipped (strictly-worse) one is inert. `None`
+        # as the token poses an EMPTY config value.
+        on_wire, predicted = run([ROOT, (SKEY, None)])   # scoped empty WINS: clears all
+        assert on_wire == [], on_wire
+        assert predicted == [], predicted
+
+        on_wire, predicted = run([(SKEY, None), ROOT])   # empty first: later root loses
+        assert on_wire == [], on_wire
+        assert predicted == [], predicted
+
+        on_wire, predicted = run([ROOT, (SKEY, "ghs_host"), (ROOT[0], None)])
+        # a root-empty AFTER a more specific scoped winner is INERT: both survive
+        assert sorted(on_wire) == ["ghs_host", "ghs_root"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([(ROOT[0], None), (SKEY, "ghs_host")])
+        # J: a kept-empty does NOT block a LATER, better entry from feeding the list
+        assert sorted(on_wire) == ["ghs_host"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([ROOT, (SKEY, None), (ROOT[0], "ghs_b")])
+        # K: after a clear, `best` is NOT reset -- the later root=B is still strictly
+        # worse than the scoped winner and stays out. A mutant that reset `best` would
+        # emit ghs_b and is killed here (the empty-clear must not reopen the list).
+        assert on_wire == [], on_wire
+        assert predicted == [], predicted
     finally:
         srv.shutdown()

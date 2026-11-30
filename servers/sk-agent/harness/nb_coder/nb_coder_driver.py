@@ -7578,10 +7578,17 @@ def _kept_bases(entries: list[tuple[str, str, str]], url: str) -> list[tuple[str
     So the order of the config decides, and the root key is a candidate like any other.
 
     The comparison is non-strict on purpose: a base of equal score is kept (`127.0.0.*`
-    and `127.0.0.1` both nine characters, both sent)."""
+    and `127.0.0.1` both nine characters, both sent).
+
+    An EMPTY value carried by a KEPT entry clears the accumulated list; an empty carried
+    by a skipped (strictly-worse) entry is inert. Measured 30/11, nine vectors: a root
+    empty AFTER a more specific scoped winner leaves both surviving, while a scoped
+    empty BEFORE the root drops the root too -- `{root=A, scoped=""}` sends nothing but
+    `{root=A, scoped=A, root=""}` sends both. (Vectors from the vllm lane, re-measured
+    here.)"""
     kept, best = [], (-1, -1, -1)
     for entry in entries:
-        _, key, _ = entry
+        _, key, value = entry
         base = _extraheader_base(key)
         if base is None:
             continue                      # not an extraheader of the http family
@@ -7591,6 +7598,9 @@ def _kept_bases(entries: list[tuple[str, str, str]], url: str) -> list[tuple[str
         if score < best:
             continue                      # strictly less specific than one read before it
         best = score
+        if value == "":
+            kept.clear()                  # an EMPTY value on a KEPT entry resets the list
+            continue
         kept.append(entry)
     return kept
 
@@ -7621,10 +7631,12 @@ def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[s
     `_kept_bases` replays that collector over the entries in the order git EMITS them
     (`--get-regexp --show-origin`), never re-sorted: the order IS the rule. Every entry
     is a candidate of its own, duplicates of one key included (`{ROOT, ROOT}` sends
-    both). One documented behaviour is NOT replayed: an EMPTY value resets the whole
-    list (git's `http.extraHeader` doc — RAPPORTE by the vllm lane, not measured here),
-    so the oracle can hold a header git would have cleared: a false refusal, never a
-    wrongly allowed push.
+    both). An EMPTY value carried by a KEPT entry resets the accumulated list, and is
+    replayed too (git's `http.extraHeader` doc, measured on the wire 30/11 across nine
+    vectors -- see `_kept_bases`): an empty on a base the collector keeps clears what
+    came before it, an empty on a base it skips is inert. Direction of error is now
+    removed: the oracle judges exactly what git sends. (Vectors: vllm lane, re-measured
+    here.)
 
     A rewrite could therefore be recorded as effective while a dead token still went
     out. So the truth is asked of git: every extraheader it can see is read, the ones
