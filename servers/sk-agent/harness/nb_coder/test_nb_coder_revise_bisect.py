@@ -258,6 +258,61 @@ def test_a_cut_half_is_halved_again_within_the_depth(monkeypatch, tmp_path):
         ("6-revise+0/b", "parsed")]
 
 
+@pytest.mark.parametrize("depth", [1, 2], ids=["depth-1", "depth-2"])
+def test_both_halves_cut_again_cost_2_pow_depth_plus_1_minus_2_calls(monkeypatch, tmp_path,
+                                                                     depth):
+    """Review ms#2022 (ai-01, 29/11): "depth 2 = at most four leaf calls" was wrong. Every
+    intermediate cut is paid and recorded too: with BOTH halves cut again the walk costs
+    2^(d+1) - 2 calls -- 2 at depth 1 (nothing halved, both halves lost), 6 at depth 2, of
+    which 4 are terminal leaves. The whole answer is never one call: the round that was cut
+    is paid on top of the walk."""
+    built = _nb(tmp_path)
+    fs = [_finding(1), _finding(3), _finding(5), _finding(7)]
+    answers = {st: _cut() for st in ("6-revise+0", "6-revise+0/a", "6-revise+0/b")}
+    answers.update({"6-revise+0/a/a": _answer(1), "6-revise+0/a/b": _answer(3),
+                    "6-revise+0/b/a": _answer(5), "6-revise+0/b/b": _answer(7)})
+    calls = _engine(monkeypatch, answers, [("approve", [])])
+    rec = _rec(fs)
+    e = _loop(rec, built, tmp_path, revise_bisect_depth=depth)
+    walked = calls["stages"][1:]                        # "6-revise+0" is the round cut first
+    assert len(walked) == 2 ** (depth + 1) - 2          # 2 at depth 1, 6 at depth 2
+    leaves = e["bisect"]["leaves"]
+    assert [lf["stage"] for lf in leaves] == walked     # one leaf per call, in call order
+    assert [lf["stage"] for lf in leaves if lf["result"] == "cut"] == ["6-revise+0/a",
+                                                                      "6-revise+0/b"]
+    if depth == 1:
+        assert all(lf.get("lost") for lf in leaves)     # a half cut again at depth 1 is lost
+        assert e["bisect"]["lost_findings"] == 4
+        assert e["result"] == "unparsed" and rec["verdict"] == "verify-reject"
+    else:
+        assert not any(lf.get("lost") for lf in leaves)
+        assert [lf["result"] for lf in leaves if lf["result"] == "parsed"] == ["parsed"] * 4
+        assert e["apply"]["replaced"] == [1, 3, 5, 7] and rec["verdict"] == "verify-approved"
+
+
+def test_a_half_of_one_finding_is_a_leaf_whatever_the_depth(monkeypatch, tmp_path):
+    """The 2^(d+1) - 2 bound is an UPPER bound: the walk stops where the findings cannot be
+    halved any more. At depth 3 with one finding per cell, halving `[1, 3]` gives `[1]`,
+    which cannot split -- it is a lost leaf, not another pair of calls. Measured shape: 6
+    calls for the walk, not 14."""
+    built = _nb(tmp_path)
+    fs = [_finding(1), _finding(3), _finding(5), _finding(7)]
+    answers = {st: _cut() for st in ("6-revise+0", "6-revise+0/a", "6-revise+0/a/a",
+                                     "6-revise+0/b")}
+    answers.update({"6-revise+0/a/b": _answer(3), "6-revise+0/b/a": _answer(5),
+                    "6-revise+0/b/b": _answer(7)})
+    calls = _engine(monkeypatch, answers, [("approve", [])])
+    rec = _rec(fs)
+    e = _loop(rec, built, tmp_path, revise_bisect_depth=3)
+    assert calls["stages"] == ["6-revise+0", "6-revise+0/a", "6-revise+0/a/a",
+                               "6-revise+0/a/b", "6-revise+0/b", "6-revise+0/b/a",
+                               "6-revise+0/b/b"]
+    assert len(calls["stages"]) - 1 == 6 < 2 ** 4 - 2
+    lost = [lf for lf in e["bisect"]["leaves"] if lf.get("lost")]
+    assert [(lf["stage"], lf["cells"]) for lf in lost] == [("6-revise+0/a/a", [1])]
+    assert e["bisect"]["lost_findings"] == 1 and e["apply"]["replaced"] == [3, 5, 7]
+
+
 def test_the_depth_bounds_the_walk_and_a_lost_half_is_named(monkeypatch, tmp_path):
     """Depth 1: a half cut again is not halved; what the other half answered is applied and
     judged, the lost findings are counted -- the verifier still sees all of them."""

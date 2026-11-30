@@ -5962,7 +5962,9 @@ def looks_truncated(env: dict) -> bool:
 # `unparsed`: the revision was never judged, the reject stood, and the grain was released.
 # CoursIA#29147 round 1 (o108, 01:16Z) met the same cut. The build stage already cures that
 # cut by halving its tranche; the revision now halves its FINDINGS, by cited cell, the same
-# way. Depth 2 = at most four leaf calls for one round; 0 disables.
+# way. Depth d costs at most 2^(d+1) - 2 calls for one round -- 6 at depth 2, of which 4 are
+# terminal leaves: every intermediate cut is paid and recorded too (review ms#2022, 29/11),
+# and the walk stops where the findings can no longer be halved. 0 disables.
 REVISE_BISECT_DEPTH = 2
 
 
