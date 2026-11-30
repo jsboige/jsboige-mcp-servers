@@ -93,6 +93,8 @@ ITEM_FIELDS = {
                                # already-built notebook — no new plan, no new build. 41 such
                                # grains were rebuilt from scratch or released instead (w3a-w3x)
     "verify_from": str,        # --verify-from <issue-N.json>: re-verify a crashed verifier
+    "operator_cells": str,     # --operator-cells <file.json> (29/11), with revise_from only:
+                               # cells the operator rewrote, applied before any model turn
     "retry": int,              # retry generation: raise it to re-offer a FAILED grain once
                                # (scheduler-only, never passed to the driver)
 }
@@ -689,6 +691,12 @@ def _check_repo_rel_nb(lineno: int, field: str, nb) -> None:
         raise QueueError(f"queue line {lineno}: {field} must be repo-relative, no ..: {nb}")
 
 
+# An intention is CLAIM TEXT ONLY (the driver's post_claim / reserve_claim read it, no
+# prompt does) and it rides the driver's command line. 29/11, batch o125: a 45 kB
+# intention made the detached spawn die with WinError 206 before the driver ran.
+INTENTION_MAX_CHARS = 2000
+
+
 def load_queue(path: Path) -> tuple[list[dict], str]:
     """Parse + validate the queue; returns (items, sha256 of the raw file)."""
     raw = path.read_bytes()
@@ -725,6 +733,19 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
                                  f"from the trace — drop {clash}")
             if item.get("max_stage", 5) < 4:
                 raise QueueError(f"queue line {lineno}: a resumed grain needs max_stage >= 4")
+        if "operator_cells" in item:
+            if not item.get("revise_from"):
+                raise QueueError(f"queue line {lineno}: operator_cells is applied on a "
+                                 "revise_from resume only")
+            if not Path(item["operator_cells"]).is_file():
+                raise QueueError(f"queue line {lineno}: operator_cells file not found: "
+                                 f"{item['operator_cells']}")
+        if len(item.get("intention") or "") > INTENTION_MAX_CHARS:
+            raise QueueError(
+                f"queue line {lineno}: intention is {len(item['intention'])} chars, more "
+                f"than {INTENTION_MAX_CHARS}. It is claim text only (no prompt reads it), and "
+                "it rides the driver's command line, where 45 kB killed the spawn with "
+                "WinError 206 (29/11). Cells an operator rewrote go in operator_cells.")
         if item.get("from_spec"):
             if "source_nb" in item:
                 raise QueueError(f"queue line {lineno}: from_spec and source_nb are exclusive")
@@ -1454,6 +1475,10 @@ class Scheduler:
             cmd += ["--verify-from", str(resume_from)]
         elif item.get("revise_from"):
             cmd += ["--revise-from", str(item["revise_from"])]
+            if item.get("operator_cells"):
+                # never next to the scheduler's own --verify-from above: that resume
+                # re-verifies the build the operator cells were already applied to
+                cmd += ["--operator-cells", str(item["operator_cells"])]
         elif item.get("verify_from"):
             cmd += ["--verify-from", str(item["verify_from"])]
         return cmd
