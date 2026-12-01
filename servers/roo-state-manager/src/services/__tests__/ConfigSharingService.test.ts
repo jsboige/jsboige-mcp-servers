@@ -611,7 +611,7 @@ describe('ConfigSharingService', () => {
 
     it('caps versioned snapshots to 3 (#2121) — prunes oldest beyond 3', async () => {
       process.env.ROOSYNC_MACHINE_ID = 'cap-test-machine';
-      // Distinct integer versions → dir names v1-*, v2-*, v3-*, v4-* (no dot → counted by filter L219)
+      // Distinct integer versions → dir names v1-*, v2-*, v3-*, v4-* (semver names: next test)
       for (let i = 0; i < 4; i++) {
         await service.publishConfig({
           packagePath: pkgDir,
@@ -624,6 +624,48 @@ describe('ConfigSharingService', () => {
       const versionDirs = entries.filter(e => e.startsWith('v') && !e.includes('.'));
       expect(versionDirs).toHaveLength(3);            // pruned from 4 → 3
       expect(existsSync(join(machineDir, 'latest.json'))).toBe(true); // latest.json preserved
+    });
+
+    it('#2121 semver snapshots: keeps the 3 newest BY PUBLISH DATE, moves older ones to _archive/ without deleting (RX179 b)', async () => {
+      process.env.ROOSYNC_MACHINE_ID = 'semver-cap-machine';
+      const machineDir = join(realSharedState, 'configs', 'semver-cap-machine');
+      // Real-world names carry dots (`v1.0.0-…`). Version order and date order
+      // disagree on purpose: a lexical sort of the whole name would keep v2.0.0,
+      // the OLDEST by date.
+      const seeds: Array<[string, string]> = [
+        ['2.0.0', '2025-12-01T00-00-00-000Z'],
+        ['1.0.0', '2026-01-01T00-00-00-000Z'],
+        ['1.0.9', '2026-02-01T00-00-00-000Z'],
+        ['1.0.10', '2026-03-01T00-00-00-000Z']
+      ];
+      for (const [v, ts] of seeds) {
+        const dir = join(machineDir, `v${v}-${ts}`);
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(join(dir, 'manifest.json'), JSON.stringify({ version: v, seed: ts }), 'utf-8');
+      }
+
+      const result = await service.publishConfig({
+        packagePath: pkgDir,
+        version: '1.1.0',
+        description: 'semver-cap'
+      } as any);
+      expect(result.success).toBe(true);
+
+      const inPlace = (await fs.readdir(machineDir)).filter(e => e.startsWith('v')).sort();
+      expect(inPlace).toEqual([
+        'v1.0.10-2026-03-01T00-00-00-000Z',
+        'v1.0.9-2026-02-01T00-00-00-000Z',
+        basename(result.path)
+      ].sort());
+
+      const archived = (await fs.readdir(join(machineDir, '_archive'))).sort();
+      expect(archived).toEqual(['v1.0.0-2026-01-01T00-00-00-000Z', 'v2.0.0-2025-12-01T00-00-00-000Z']);
+      // Moved, not deleted: content intact.
+      const kept = JSON.parse(await fs.readFile(join(machineDir, '_archive', 'v2.0.0-2025-12-01T00-00-00-000Z', 'manifest.json'), 'utf-8'));
+      expect(kept).toEqual({ version: '2.0.0', seed: '2025-12-01T00-00-00-000Z' });
+
+      const latest = JSON.parse(await fs.readFile(join(machineDir, 'latest.json'), 'utf-8'));
+      expect(existsSync(latest.path)).toBe(true);
     });
 
     it('#4695 dryRun writes nothing — tree and latest.json identical, returns target dir + version', async () => {
