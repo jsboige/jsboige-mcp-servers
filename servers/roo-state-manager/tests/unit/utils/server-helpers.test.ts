@@ -64,6 +64,11 @@ describe('server-helpers', () => {
   // --- getSharedStatePath ---
 
   describe('getSharedStatePath', () => {
+    // This suite tests the #1628 .env fallback itself: jest.setup.js turns it off.
+    beforeEach(() => {
+      vi.stubEnv('ROOSYNC_DOTENV_FALLBACK', '1');
+    });
+
     afterEach(() => {
       vi.unstubAllEnvs();
       dotenvConfig.exists = true;
