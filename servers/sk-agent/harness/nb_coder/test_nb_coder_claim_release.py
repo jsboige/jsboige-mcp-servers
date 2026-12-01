@@ -542,6 +542,21 @@ def test_a_seat_refusal_keeps_the_claim(tmp_path, verdict):
     assert failed["verdict"] == verdict and failed["failure_class"] == "admission"
 
 
+@pytest.mark.parametrize("verdict", ["refused-branch-held:local", "refused-branch-held:pushed"])
+def test_a_held_branch_refusal_keeps_the_claim(tmp_path, verdict):
+    """The relaunch was refused before any call, and the grain's delivery is on that
+    branch (kept commits, or a pushed PR): releasing would hand the issue over it."""
+    claims = FakeClaims()
+    item = {"issue": 29058, "notebook": "SocialChoice/ChoixSocial-10-Rust.ipynb"}
+    sched = _sched(tmp_path, [item], lambda cmd: _RefusedDriver(verdict), claims)
+    sched.run()
+    assert claims.releases == [] and claims.reads == []
+    (skip,) = _events(sched, "claim-release-skipped")
+    assert skip["reason"] == "branch-held" and skip["verdict"] == verdict
+    (failed,) = _events(sched, "failed")
+    assert failed["verdict"] == verdict and failed["failure_class"] == "admission"
+
+
 def test_a_driver_that_prints_no_verdict_still_releases_as_before(tmp_path):
     """The kept claim is bound to the refusal's own verdict, never to a missing one."""
     class _Silent(_RefusedDriver):
@@ -859,7 +874,11 @@ def test_the_delivery_verdicts_are_the_drivers_minus_the_source_drift():
     tree = ast.parse((HERE / "nb_coder_driver.py").read_text(encoding="utf-8"))
     driver, = [ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                and any(getattr(t, "id", None) == "PR_REFUSED_VERDICTS" for t in n.targets)]
-    assert S.DELIVERY_REFUSED_VERDICTS == tuple(v for v in driver if v != "source-drifted:")
+    # `pr-integration-red:` is in the driver's list since main (ms#1912) so that a stage-5-only
+    # resume passes `_refuse_held_branch`; it is a content verdict there (failure class of its
+    # own, the kept branch is the lane's repair), never a delivery the scheduler retries.
+    assert S.DELIVERY_REFUSED_VERDICTS == tuple(
+        v for v in driver if v not in ("source-drifted:", "pr-integration-red:"))
     assert S.failure_class(PUSH) == "run"                # the class itself is unchanged
     assert S.parse_args(["--queue", "q", "--state-dir", "s", "--repo", "r",
                          "--max-active", "1"]).delivery_recoveries == 2
