@@ -98,12 +98,44 @@ describe('channel-pg-breaker (#4131 B16)', () => {
     expect(channelPgSweepSlow(t0)).toBe(false);
   });
 
-  test('a slow sweep (default 30 s threshold) arms the backoff for one trip window', () => {
+  test('a slow sweep (default threshold) arms the backoff for one trip window', () => {
     const t0 = 6_000_000;
     noteChannelPgSweepDuration(45_000, t0);
     expect(channelPgSweepSlow(t0 + 59_999)).toBe(true);
     expect(channelPgSweepSlow(t0 + 60_000)).toBe(false); // window elapsed (BREAKER_MS=60000)
     expect(channelPgBreakerState(t0).lastSweepDurationMs).toBe(45_000);
+  });
+
+  test('lever 2 (#4731) — a 17 s sweep arms the backoff: the default sits below the measured outage mode', () => {
+    // p95 of the outage mode: 17-19 s (po-204). Under the former 30 s default
+    // this sweep was not slow and the next one piled on the same path.
+    const t0 = 6_500_000;
+    noteChannelPgSweepDuration(17_000, t0);
+    expect(channelPgSweepSlow(t0)).toBe(true);
+    expect(channelPgBreakerState(t0).sweepSlow).toBe(true);
+  });
+
+  test('lever 2 (#4731) — a healthy filtered sweep (a few hundred ms) does not arm the backoff', () => {
+    // Lever 6 measured 163-174 ms for the filtered read (po-204).
+    const t0 = 6_600_000;
+    noteChannelPgSweepDuration(200, t0);
+    expect(channelPgSweepSlow(t0)).toBe(false);
+  });
+
+  test('lever 2 (#4731) — the threshold is inclusive: exactly 15 s is slow, 1 ms under is not', () => {
+    const t0 = 6_700_000;
+    noteChannelPgSweepDuration(15_000, t0);
+    expect(channelPgSweepSlow(t0)).toBe(true);
+    resetChannelPgBreakerForTests();
+    noteChannelPgSweepDuration(14_999, t0);
+    expect(channelPgSweepSlow(t0)).toBe(false);
+  });
+
+  test('lever 2 (#4731) — CHANNEL_PG_SWEEP_SLOW_MS still overrides the default', () => {
+    process.env.CHANNEL_PG_SWEEP_SLOW_MS = '30000';
+    const t0 = 6_800_000;
+    noteChannelPgSweepDuration(17_000, t0);
+    expect(channelPgSweepSlow(t0)).toBe(false);
   });
 
   test('W1 (#4731) — reminder own budget: due before any probe, not due right after, due again after 2× trip', () => {

@@ -150,14 +150,17 @@ function reminderBudgetMs(): number {
 }
 
 /**
- * Duration at or above which a sweep arms the backoff. Default 30 s.
+ * Duration at or above which a sweep arms the backoff. Default 15 s
+ * (#4731 lever 2, down from 30 s): the outage mode measures a p95 of 17-19 s
+ * per sweep (po-204, arbitration of 30/11), which a 30 s threshold never
+ * caught. 15 s sits below that mode and well above a healthy sweep.
  * CHANNEL_PG_SWEEP_SLOW_MS must be > 0 — 0 or negative values are REJECTED
  * (#4731 I4): a 0 threshold would mark every sweep slow and defer both
  * sweeps forever (self-starvation footgun).
  */
 function sweepSlowThresholdMs(): number {
   const raw = Number(process.env.CHANNEL_PG_SWEEP_SLOW_MS);
-  return Number.isFinite(raw) && raw > 0 ? raw : 30_000;
+  return Number.isFinite(raw) && raw > 0 ? raw : 15_000;
 }
 
 /** Breaker state for tests and diagnostics. */
