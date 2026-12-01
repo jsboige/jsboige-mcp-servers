@@ -17,7 +17,8 @@ import time.
 
 A leaf is feedable only if: the issue is open, it carries no ``[DELIVERED]`` marker, its
 last claim marker is not another lane's ``[CLAIMED]``/``[DELIVERED]``, its body names a
-``...-Rust.ipynb`` target, that target is absent from ``origin/main``, and (for a port
+``...-Rust.ipynb`` or ``...-CSharp.ipynb`` target (the one its « Cible » line declares, else
+the first port path of the body), that target is absent from ``origin/main``, and (for a port
 grain) its ``-Python.ipynb`` source twin is present there. Creation grains (``from_spec``)
 have no source twin and skip that last test.
 
@@ -37,6 +38,11 @@ import sys
 MARK_RE = re.compile(r"^\[(CLAIMED|RELEASED|DELIVERED)\] lane (\S+)")
 # A port target: the Rust notebook, or its C# twin (the harness ports to both, Q70 27/11).
 TARGET_RE = re.compile(r"MyIA\.AI\.Notebooks/\S+?-(?:Rust|CSharp)\.ipynb")
+# The declared target: a line that opens on « Cible » and carries the port path. A leaf may cite
+# the other twin before its own target (12 open Rust leaves cite it on a « Voir : » line), so
+# the first port path of a body is not always its target.
+CIBLE_RE = re.compile(
+    r"^[ \t>*_-]*Cible\b[^\n]*?(MyIA\.AI\.Notebooks/\S+?-(?:Rust|CSharp)\.ipynb)", re.M)
 SOURCE_SUFFIX = "-Python.ipynb"
 PARENT_RE = re.compile(r"Parent\s*:\s*#(\d+)")
 DEP_RE = re.compile(r":dep\s+\S+")
@@ -116,7 +122,10 @@ def reopened_by(bodies: list[str]) -> str | None:
 
 
 def target_path(body: str) -> str | None:
-    paths = TARGET_RE.findall(body or "")
+    """The leaf's own port target: the one its « Cible » line declares, else the first port
+    path of the body (a body with no such line is read as it always was)."""
+    text = body or ""
+    paths = CIBLE_RE.findall(text) or TARGET_RE.findall(text)
     return paths[0] if paths else None
 
 
