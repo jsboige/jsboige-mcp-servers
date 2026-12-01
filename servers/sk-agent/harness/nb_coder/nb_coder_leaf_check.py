@@ -35,7 +35,9 @@ import sys
 
 # A claim marker: the first non-space run of an issue comment. Mirrors the local script.
 MARK_RE = re.compile(r"^\[(CLAIMED|RELEASED|DELIVERED)\] lane (\S+)")
-RUST_PATH_RE = re.compile(r"MyIA\.AI\.Notebooks/\S+?-Rust\.ipynb")
+# A port target: the Rust notebook, or its C# twin (the harness ports to both, Q70 27/11).
+TARGET_RE = re.compile(r"MyIA\.AI\.Notebooks/\S+?-(?:Rust|CSharp)\.ipynb")
+SOURCE_SUFFIX = "-Python.ipynb"
 PARENT_RE = re.compile(r"Parent\s*:\s*#(\d+)")
 DEP_RE = re.compile(r":dep\s+\S+")
 
@@ -114,16 +116,31 @@ def reopened_by(bodies: list[str]) -> str | None:
 
 
 def target_path(body: str) -> str | None:
-    paths = RUST_PATH_RE.findall(body or "")
+    paths = TARGET_RE.findall(body or "")
     return paths[0] if paths else None
 
 
 def source_twin(target: str | None) -> str | None:
-    return target.replace("-Rust.ipynb", "-Python.ipynb") if target else None
+    if not target:
+        return None
+    stem = target[: -len(".ipynb")]
+    for suffix in ("-Rust", "-CSharp"):
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)] + SOURCE_SUFFIX
+    return None
 
 
 def csharp_twin(target: str | None) -> str | None:
     return target.replace("-Rust.ipynb", "-CSharp.ipynb") if target else None
+
+
+def target_on_main(v: dict) -> bool | None:
+    """Is the leaf's own target already on main: read on the target's language."""
+    if not v.get("target"):
+        return None
+    if v["target"].endswith("-CSharp.ipynb"):
+        return v.get("csharp_on_main")
+    return v.get("rust_on_main")
 
 
 def leaf_verdict(issue: int, *, gh, tree, lane: str, repo: str = "jsboige/CoursIA") -> dict:
@@ -157,8 +174,9 @@ def leaf_verdict(issue: int, *, gh, tree, lane: str, repo: str = "jsboige/CoursI
         "dep_lines": sorted(set(DEP_RE.findall(body)))[:8],
         "body_len": len(body),
     }
+    v["target_on_main"] = target_on_main(v)
     v["feedable"] = bool(v["state"] == "open" and not v["delivered_marker"] and not held
-                         and target and not v["rust_on_main"] and v["source_on_main"])
+                         and target and not v["target_on_main"] and v["source_on_main"])
     return v
 
 
@@ -179,7 +197,7 @@ def reject_reason(v: dict, item: dict | None = None) -> str | None:
         return "held-by-another-lane"
     if not v.get("target"):
         return "no-target"
-    if v.get("rust_on_main") is True:
+    if v.get("target_on_main", v.get("rust_on_main")) is True:
         return "target-on-main"
     if not item.get("from_spec") and v.get("source_on_main") is False:
         return "source-absent"

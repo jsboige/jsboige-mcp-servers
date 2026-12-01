@@ -119,7 +119,7 @@ def reopen_reason(v: dict, lane: str) -> str | None:
         return "delivered"
     if v["held_by"]:
         return "held-by-another-lane"
-    if v["target"] and v["rust_on_main"]:
+    if v["target"] and v.get("target_on_main", v["rust_on_main"]):
         return "target-on-main"
     return None
 
