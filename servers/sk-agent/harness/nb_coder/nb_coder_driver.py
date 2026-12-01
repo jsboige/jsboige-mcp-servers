@@ -7378,21 +7378,34 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
     `spec_body` (the lot spec's issue body, `spec_ref` e.g. `#28072`): its
     `## Tolerances` table downgrades the strict rule per cell -- a stochastic
     port judged against text its own RNG can never reproduce failed #28072
-    twice while the model correctly contested it."""
+    twice while the model correctly contested it. A spec WITHOUT a `## Tolerances` row
+    leaves every cell under the strict rule: the gate then records
+    `detail.spec_tolerances` (0) and states the cause and the remedy (ms#1949).
+    That count is of CELLS covered by a row, not of rows: one cell may carry
+    several, and it still counts 1."""
     if (_kernel_language(src_nb) or "").lower() != "python":
         return None
     try:
-        divs = _load_integrate_module().conformance_divergences(
-            src_nb, built_nb, spec_body=spec_body, spec_ref=spec_ref)
+        nbci = _load_integrate_module()
+        divs = nbci.conformance_divergences(src_nb, built_nb, spec_body=spec_body,
+                                            spec_ref=spec_ref)
     except Exception as e:  # the gate measures, it never crashes a build
         return {"gate": "rust-conformance", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
-    return {"gate": "rust-conformance", "ok": not divs,
-            "detail": {"measured": True,
-                       "cells": sorted({d["cell"] for d in divs})[:10],
+    try:  # cells covered (a cell may hold several rows: it still counts 1)
+        spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
+    except Exception:  # unknown is recorded as unknown, never read as 0
+        spec_tolerances = None
+    detail = {"measured": True,
+              "spec_tolerances": spec_tolerances,
+              "cells": sorted({d["cell"] for d in divs})[:10],
                        "findings": [{"cell": d["cell"],
                                      "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
-                                    for d in divs][:REPO_GUARD_FINDINGS_MAX]}}
+                                    for d in divs][:REPO_GUARD_FINDINGS_MAX]}
+    if divs and spec_tolerances == 0:
+        detail["cause"] = EMPTY_TOLERANCES_CAUSE
+        detail["remedy"] = EMPTY_TOLERANCES_REMEDY
+    return {"gate": "rust-conformance", "ok": not divs, "detail": detail}
 
 
 # The kernel's own extension-loading notice, one line per loaded package:
@@ -9070,6 +9083,17 @@ async def mcp_sessions(out_dir: Path):
 # language-info failed with canon None AND built None — nothing a cell edit can do).
 _GATE_NON_REPAIRABLE = {"language-info", "kernelspec"}
 
+# CoursIA#27133 (ms#1949): a Rust creation whose issue body carries no spec, so no
+# `## Tolerances` row, is judged by strict text equality on every cell. Measured 27/11 on
+# Search-11: seven cells that no port could make agree, three revision rounds that could
+# not converge, 968 282 input tokens. A revision cannot change a contract: the cause is
+# said in the gate, the remedy in every repair finding, and a --revise-from is refused.
+EMPTY_TOLERANCES_CAUSE = ("la spec ne déclare aucune tolérance (table `## Tolerances` absente "
+                          "ou vide, spec_tolerances: 0) : la porte compare chaque cellule à "
+                          "égalité stricte")
+EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Tolerances` de la spec "
+                           "(précédent CoursIA#28072) ; une révision du code ne change pas le contrat")
+
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
@@ -9177,6 +9201,16 @@ _GATE_FIX_TEXT = {
 _GATE_EXCERPT_GATES = {"coord-refs", "foreign-script"}
 
 
+def _failing_on_an_empty_tolerance_table(gates: list) -> bool:
+    """True when the rust-conformance gate failed and its own record says the spec
+    carried no cell under a `## Tolerances` row -- `spec_tolerances` counts cells,
+    not rows (ms#1949). A gate without the count says nothing."""
+    return any(g.get("gate") == "rust-conformance" and not g.get("ok")
+               and isinstance(g.get("detail"), dict)
+               and g["detail"].get("spec_tolerances") == 0
+               for g in gates or [] if isinstance(g, dict))
+
+
 def gate_repair_findings(rec: dict) -> list[dict]:
     """Synthesize verifier-shaped findings from the failing gates, so the EXISTING
     constructive loop can repair a gates-failed build instead of dying terminal.
@@ -9192,9 +9226,13 @@ def gate_repair_findings(rec: dict) -> list[dict]:
             # repo guards (21/11) name one defect per cell: one finding each, so the round
             # sees every cell to fix and not the first one only
             fix = _GATE_FIX_TEXT.get(g.get("gate"), "corrige la cellule pour satisfaire la porte")
+            tail = ""
+            if g.get("gate") == "rust-conformance"                     and isinstance(g.get("detail"), dict) and g["detail"].get("spec_tolerances") == 0:
+                tail = f" ; {EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
             for e in entries:
                 out.append({"cell": e.get("cell"), "severity": "major",
-                            "detail": f"porte {g.get('gate')} en échec — {fix} ; {e.get('text')}"})
+                            "detail": (f"porte {g.get('gate')} en échec — {fix} ; "
+                                       f"{e.get('text')}{tail}")})
             continue
         hits = (g.get("detail") or {}).get("hits") \
             if isinstance(g.get("detail"), dict) and g.get("gate") in _GATE_EXCERPT_GATES else None
@@ -9840,6 +9878,13 @@ async def run_revision(args, rec: dict) -> dict:
         if str(content_prior or "").startswith("gates-failed"):
             gate_resume = gate_repair_findings({"gates": prior.get("gates") or []})
             failing = [g.get("gate") for g in prior.get("gates") or [] if not g.get("ok")]
+            if _failing_on_an_empty_tolerance_table(prior.get("gates") or []):
+                # ms#1949: the strict-equality contract cannot be met by a code revision. A trace
+                # written before the gate recorded `spec_tolerances` carries no count and is
+                # not refused here (unknown is never 0).
+                rec["verdict"] = f"refused-revise-spec-without-tolerances:{content_prior}"
+                rec["refusal"] = f"{EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
+                return rec
             if not gate_resume and failing and all(f in _GATE_NON_REPAIRABLE for f in failing):
                 # 29/11 (CoursIA#29148): the build passed every gate a model turn can fix and
                 # failed language-info only -- a harness defect (a donor without a version),
