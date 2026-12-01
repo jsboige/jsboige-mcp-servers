@@ -1424,7 +1424,8 @@ def csharp_sibling(src_nb: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
-def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
+def build_view(nb_path: Path, max_chars: int = 120_000, cited=(),
+               lead_note: str | None = None) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
     view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
@@ -1434,7 +1435,11 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     not fit are indexed by name. The #1955 pattern of revision_view, for the verifier: on
     CoursIA#28944 the deliverable view stopped at 36 of 46 cells and the exact-comparison
     cells 36 and 38 were indexed, not shown. Without `cited` the output is exactly the old
-    one."""
+    one.
+
+    `lead_note` says where the leading cells come from, in place of « citées au rond
+    précédent », when the caller also leads with other cells (the verifier adds the cells of
+    the issue's `## Tolerances` table). None keeps the header unchanged."""
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     cells = nb.get("cells", [])
     lead: list[int] = []
@@ -1443,7 +1448,7 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
                 and i not in lead):
             lead.append(i)
     if lead:
-        return _build_view_cited_first(cells, max_chars, lead)
+        return _build_view_cited_first(cells, max_chars, lead, lead_note)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
         block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{_text(cell.get('source'))}"
@@ -1467,7 +1472,8 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     return head + "\n\n" + "\n\n".join(parts)
 
 
-def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str:
+def _build_view_cited_first(cells: list, max_chars: int, lead: list[int],
+                            lead_note: str | None = None) -> str:
     """build_view's `cited` branch: `lead` (valid, deduplicated indexes) whole and first,
     the rest in notebook order within what the lead left of the budget, the rest indexed."""
     def block(i: int) -> str:
@@ -1487,7 +1493,8 @@ def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str
         shown.append(i)
     hidden = others[len(shown):]
     head = (f"[Vue : {len(cells)} cellules au total ; {len(lead) + len(shown)} affichées en "
-            f"entier.]\n[Ordre de lecture — les cellules citées au rond précédent "
+            f"entier.]\n[Ordre de lecture — les cellules "
+            f"{lead_note or 'citées au rond précédent'} "
             f"({', '.join(str(i) for i in lead)}) sont affichées EN TÊTE et EN ENTIER ; les "
             "autres suivent dans l'ordre du carnet.]")
     if hidden:

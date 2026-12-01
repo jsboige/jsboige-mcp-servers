@@ -53,6 +53,8 @@ vi.mock('@vibesync/core/utils/logger', () => ({
 }));
 
 import {
+  aggregateCensusRows,
+  fetchTaggedDashboardCounts,
   fetchTaggedDashboardMessages,
   resetArchiveReaderForTests,
 } from '../roosync-dashboard-store.js';
@@ -211,4 +213,140 @@ describe('fetchTaggedDashboardMessages (#5002 — census du journal)', () => {
     const result = await fetchTaggedDashboardMessages(['degraded'], null, null);
     expect(result).toEqual({ messages: [], gap: null });
   }));
+
+  // #5042 — mesuré sur myia-po-2024 le 30/11 : `timeout` au premier census,
+  // puis `error` sur les deux suivants. Le pool borne la requête SOUS la
+  // course client : c'est PG qui la tue, avec le SQLSTATE 57014.
+  test('#5042 — le statement_timeout de PG (57014) est un timeout, pas une erreur', withPgUrl(async () => {
+    const pgError = Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+    primeReader(pgError);
+    expect(await fetchTaggedDashboardMessages(['degraded'], null, 'global'))
+      .toEqual({ messages: null, gap: 'timeout' });
+    primeReader(Object.assign(new Error('x'), { code: '57014' }));
+    expect(await fetchTaggedDashboardCounts(['degraded'], null, 'global'))
+      .toEqual({ counts: null, gap: 'timeout' });
+  }));
+});
+
+describe('census agrégé (#5042 — des comptes, aucun corps)', () => {
+  function withPgUrl(fn: () => void | Promise<void>): () => Promise<void> {
+    return async () => {
+      process.env.UNIFIED_STORE_PG_URL = 'postgres://t:t@localhost:5432/x';
+      try {
+        await fn();
+      } finally {
+        delete process.env.UNIFIED_STORE_PG_URL;
+      }
+    };
+  }
+
+  function primeReader(...responses: Array<{ rows: unknown[] } | Error>): void {
+    resetArchiveReaderForTests();
+    mockQuery.mockReset();
+    mockConnect.mockReset().mockResolvedValue({ query: mockQuery, release: vi.fn() });
+    mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] });
+    for (const response of responses) {
+      if (response instanceof Error) mockQuery.mockRejectedValueOnce(response);
+      else mockQuery.mockResolvedValueOnce(response);
+    }
+  }
+
+  beforeEach(() => {
+    mockConnect.mockReset().mockResolvedValue({ query: mockQuery, release: vi.fn() });
+  });
+
+  afterEach(() => {
+    resetArchiveReaderForTests();
+    mockQuery.mockReset().mockResolvedValue({ rows: [] });
+  });
+
+  const row = (over: Record<string, unknown>) => ({
+    dashboard_key: 'global',
+    author_machine: 'myia-ai-01',
+    author_workspace: 'roo-extensions',
+    tags: [] as string[],
+    leading_token: null as string | null,
+    created_at: '2026-11-01T10:00:00.000Z',
+    ...over,
+  });
+
+  test('la requête : mêmes lignes que le census complet, colonnes légères, jeton capturé par PG', withPgUrl(async () => {
+    primeReader({ rows: [] });
+    await fetchTaggedDashboardCounts(['ASK-USER', 'Degraded'], '2026-10-31T00:00:00Z', 'global');
+    const call = mockQuery.mock.calls.find(c => String(c[0]).includes('regexp_match'));
+    expect(call).toBeDefined();
+    const sql = String(call![0]);
+    expect(sql).not.toContain('SELECT *');
+    // the body is read by PG for the token, never selected: no `content` column travels
+    const columns = sql.slice(sql.indexOf('SELECT'), sql.indexOf('FROM'));
+    expect(columns.replace('regexp_match(content,', '')).not.toMatch(/\bcontent\b/);
+    expect(sql).toContain("(regexp_match(content, $2::text, 'i'))[3] AS leading_token");
+    expect(sql).toMatch(/OR content ~\* \$2::text/);
+    expect(sql).toContain('created_at >= $3::timestamptz');
+    expect(sql).toContain('dashboard_key = $4::text');
+    expect(call![1]).toEqual([
+      ['ask-user', 'degraded'],
+      leadingTokenPattern(['ask-user', 'degraded']),
+      '2026-10-31T00:00:00Z',
+      'global',
+    ]);
+  }));
+
+  test('la capture 3 du motif est le jeton de tête, métadonnées comprises', () => {
+    const re = asJs(leadingTokenPattern(['ask', 'ask-user']));
+    expect(re.exec('[ASK-USER] q')![3]).toBe('ASK-USER');
+    expect(re.exec('[msg: m-1]\n[tags: x]\n[ask] q')![3]).toBe('ask');
+    expect(re.exec('cite [ASK] en prose')).toBeNull();
+  });
+
+  test('servi → les comptes par tag, jour, auteur ; sans clé, aussi par dashboard', withPgUrl(async () => {
+    primeReader({ rows: [
+      row({ tags: ['ASK-USER'], created_at: new Date('2026-11-01T10:00:00.000Z') }),
+      row({ leading_token: 'DEGRADED', dashboard_key: 'workspace-x', author_machine: 'myia-po-2024',
+        created_at: new Date('2026-11-02T09:00:00.000Z') }),
+    ] });
+    const { counts, gap } = await fetchTaggedDashboardCounts(['ask-user', 'degraded'], null, null);
+    expect(gap).toBeNull();
+    expect(counts).toEqual({
+      total: 2,
+      firstAt: '2026-11-01T10:00:00.000Z',
+      lastAt: '2026-11-02T09:00:00.000Z',
+      byTag: { 'ask-user': 1, degraded: 1 },
+      byDay: { '2026-11-01': 1, '2026-11-02': 1 },
+      byDayTag: { '2026-11-01': { 'ask-user': 1 }, '2026-11-02': { degraded: 1 } },
+      byAuthor: { 'myia-ai-01:roo-extensions': 1, 'myia-po-2024:roo-extensions': 1 },
+      byDashboard: { global: 1, 'workspace-x': 1 },
+    });
+  }));
+
+  test('PG muet ou en erreur → aucun compte, jamais un compte partiel', withPgUrl(async () => {
+    primeReader(new Error('boom'));
+    expect(await fetchTaggedDashboardCounts(['degraded'], null, 'global')).toEqual({ counts: null, gap: 'error' });
+    delete process.env.UNIFIED_STORE_PG_URL;
+    expect(await fetchTaggedDashboardCounts(['degraded'], null, 'global')).toEqual({ counts: null, gap: 'no-url' });
+  }));
+
+  test('aggregateCensusRows : une ligne une fois au total, sous chacun de ses tags demandés', () => {
+    const counts = aggregateCensusRows([
+      // tag ET jeton identiques : compté une seule fois sous ce tag
+      row({ tags: ['ASK-USER', 'WARN'], leading_token: 'ask-user' }),
+      // deux tags demandés : une ligne, deux tags
+      row({ tags: ['DEGRADED'], leading_token: 'ERROR', created_at: '2026-11-01T23:59:59.000Z' }),
+      // ASK n'est pas ASK-USER
+      row({ leading_token: 'ASK', author_workspace: 'CoursIA', created_at: '2026-11-03T00:00:00.000Z' }),
+    ], ['ASK', 'ask-user', 'degraded', 'error'], false);
+    expect(counts.total).toBe(3);
+    expect(counts.byTag).toEqual({ ask: 1, 'ask-user': 1, degraded: 1, error: 1 });
+    expect(counts.byDay).toEqual({ '2026-11-01': 2, '2026-11-03': 1 });
+    expect(counts.byDayTag['2026-11-01']).toEqual({ 'ask-user': 1, degraded: 1, error: 1 });
+    expect(counts.byAuthor).toEqual({ 'myia-ai-01:CoursIA': 1, 'myia-ai-01:roo-extensions': 2 });
+    expect(counts.byDashboard).toBeUndefined();
+    expect(Object.keys(counts.byTag)).toEqual(['ask', 'ask-user', 'degraded', 'error']);
+  });
+
+  test('aggregateCensusRows : aucun rang → des comptes vides, pas null', () => {
+    expect(aggregateCensusRows([], ['degraded'], true)).toEqual({
+      total: 0, firstAt: null, lastAt: null, byTag: {}, byDay: {}, byDayTag: {}, byAuthor: {}, byDashboard: {},
+    });
+  });
 });
