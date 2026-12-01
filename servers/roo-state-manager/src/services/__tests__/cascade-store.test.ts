@@ -205,6 +205,51 @@ describe('rétention', () => {
         const versions = listCascadeVersions(store);
         expect(versions.map((v) => v.version)).toEqual(['b', 'a']);
     });
+
+    test('MUTANT #5043 — la rétention suit la date de publication, pas l’ordre lexical des labels', () => {
+        const store = freshStore();
+        const labels = ['2026-11-30-minimax-x', '2026-11-30-po2026-x', '2026-11-30-po2028-x', '2026-11-30-sonnet-x'];
+        // Le 31/10, puis cinq labels `2026-…` dans la journée du 30/11.
+        const oldest = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, now: '2026-10-31T14:44:15.862Z' });
+        expect(oldest.version?.version).toMatch(/^h/);
+        labels.forEach((label, i) => {
+            publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: label, now: `2026-11-30T1${i}:00:00.000Z` });
+        });
+        expect(listCascadeVersions(store)).toHaveLength(CASCADE_STORE_RETENTION);
+
+        // Un label qui se trie APRÈS tous les autres, publié en dernier : il
+        // survit, la tête se résout, et c'est le plus ancien (`vh…`) qui part.
+        const last = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: '2026-11-30-ai01-x', now: '2026-11-30T16:02:30.000Z' });
+        expect(last.published).toBe(true);
+        expect(last.pruned).toEqual([oldest.version!.dirName]);
+
+        const versions = listCascadeVersions(store);
+        expect(versions.map((v) => v.version)).toContain('2026-11-30-ai01-x');
+        expect(versions.some((v) => v.dirName === oldest.version!.dirName)).toBe(false);
+        expect(readLatestCascadePointer(store)?.dirName).toBe(last.version!.dirName);
+        expect(readLatestCascade(store)?.canonicalHash).toBe(last.version!.canonicalHash);
+    });
+
+    test('MUTANT #5043 — un manifeste illisible replie sur l’horodatage du nom, comparable aux dates ISO', () => {
+        const store = freshStore();
+        // Labels `b` à `f` : leur ordre lexical suit la date, donc le tri par nom
+        // ne peut pas être distingué du tri par date.
+        const v1 = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'b', now: '2026-10-30T11:00:00.000Z' });
+        const v2 = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'c', now: '2026-10-30T12:00:00.000Z' });
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'd', now: '2026-10-30T13:00:00.000Z' });
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'e', now: '2026-10-30T14:00:00.000Z' });
+        publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'f', now: '2026-10-30T15:00:00.000Z' });
+        // v2 perd son manifeste : sa date ne se lit plus que dans son nom (repli).
+        rmSync(join(cascadeStoreRoot(store), 'versions', v2.version!.dirName, 'manifest.json'));
+
+        // Label `a`, publié en dernier : il se trie avant tous les autres. La plus
+        // ancienne est `b` (date ISO), pas `c` (date du nom).
+        const last = publishCascadeCanon({ sharedStatePath: store, payload: PAYLOAD, version: 'a', now: '2026-10-30T20:00:00.000Z' });
+        expect(last.published).toBe(true);
+        expect(last.pruned).toEqual([v1.version!.dirName]);
+        expect(existsSync(join(cascadeStoreRoot(store), 'versions', v2.version!.dirName))).toBe(true);
+        expect(readLatestCascade(store)?.canonicalHash).toBe(last.version!.canonicalHash);
+    });
 });
 
 describe('readLatestCascade — la fraîcheur se date à la PUBLICATION', () => {

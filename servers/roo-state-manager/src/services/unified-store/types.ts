@@ -244,6 +244,20 @@ export interface RooSyncDashboardMessageRow {
 }
 
 /**
+ * #5042 — one census row WITHOUT its body: what the aggregate census counts.
+ * `leading_token` is the body's leading `[TAG]` token when it is one of the
+ * asked tags (extracted by PG with the census pattern), else null.
+ */
+export interface DashboardTagCensusRow {
+  dashboard_key: string;
+  author_machine: string;
+  author_workspace: string;
+  tags: string[];
+  leading_token: string | null;
+  created_at: string;
+}
+
+/**
  * One condensation batch of a dashboard key (#4131 residual, follow-up of the
  * #4929 diagnosis).
  *

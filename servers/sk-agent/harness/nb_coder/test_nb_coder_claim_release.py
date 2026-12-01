@@ -557,6 +557,23 @@ def test_the_seat_refusals_are_pinned_by_name():
     )
 
 
+
+
+@pytest.mark.parametrize("verdict", ["refused-branch-held:local", "refused-branch-held:pushed"])
+def test_a_held_branch_refusal_keeps_the_claim(tmp_path, verdict):
+    """The relaunch was refused before any call, and the grain's delivery is on that
+    branch (kept commits, or a pushed PR): releasing would hand the issue over it."""
+    claims = FakeClaims()
+    item = {"issue": 29058, "notebook": "SocialChoice/ChoixSocial-10-Rust.ipynb"}
+    sched = _sched(tmp_path, [item], lambda cmd: _RefusedDriver(verdict), claims)
+    sched.run()
+    assert claims.releases == [] and claims.reads == []
+    (skip,) = _events(sched, "claim-release-skipped")
+    assert skip["reason"] == "branch-held" and skip["verdict"] == verdict
+    (failed,) = _events(sched, "failed")
+    assert failed["verdict"] == verdict and failed["failure_class"] == "admission"
+
+
 def test_a_driver_that_prints_no_verdict_still_releases_as_before(tmp_path):
     """The kept claim is bound to the refusal's own verdict, never to a missing one."""
     class _Silent(_RefusedDriver):

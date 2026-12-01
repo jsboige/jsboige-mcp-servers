@@ -41,7 +41,9 @@ no GitHub).
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -53,6 +55,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+# The seat-wide slot semaphore (28/11). Loaded by path: the harness modules are run by
+# path (the driver, the offline tests), not as an installed package.
+_seat_spec = importlib.util.spec_from_file_location(
+    "nb_coder_seat", HERE / "nb_coder_seat.py")
+nb_coder_seat = importlib.util.module_from_spec(_seat_spec)
+_seat_spec.loader.exec_module(nb_coder_seat)
+SeatSlots = nb_coder_seat.SeatSlots
 
 # Item fields are a closed set: a queue line is operator-authored input, and an
 # unknown key almost always means a typo ("notebok") silently falling back to a
@@ -231,6 +241,20 @@ RELAY_HEALTH_TIMEOUT_S = 5.0
 # grain wait for ever -- after this the ordinary wall path applies, unchanged.
 RELAY_REFUND_MAX = 6
 
+# --- the seat-wide slot semaphore (28/11) ----------------------------------------------
+# A seat runs SEVERAL schedulers (one per batch) against a seat-wide cap of grains. The
+# cap was enforced by a shell check BEFORE each scheduler started — `running + new <=
+# cap`, read from the state files — which is not atomic: measured 28/11 on
+# po-2028:claudish, at 20:16Z two slots freed and seven waiting launchers all passed
+# that check within 33 s. A scheduler's own later relaunches (a grain re-offered after a
+# deferral) were not gated by anything seat-wide at all.
+# The semaphore is a directory of slot files (nb_coder_seat.SeatSlots): one per grain in
+# flight, taken atomically and given back when the grain's process ends. Unset
+# (--seat-dir / --seat-cap absent): the behaviour before, byte for byte.
+# How often the seat's saturation is named in the journal: the wait is a condition, not
+# an event.
+SEAT_FULL_EVENT_S = 300.0
+
 # A recent [RELEASED] is a TEMPORARY qualification refusal, not a cross-lane
 # collision and not a failed notebook. CoursIA's authoritative guard applies a
 # three-day window (coordination/tapis_rapide.py: RELACHE_J = 3). Its current
@@ -407,6 +431,11 @@ CONTENT_FAILURE_PREFIXES = (
     # origin/main while the port was built. The engine served the whole run; the port is
     # stale, so stage 5 refuses the push and a retry re-ports from the new source.
     "source-drifted",
+    # 24/11: plan, build and verify were served, then a repo guard replayed after
+    # the integration MEASURED red and stage 5 kept the branch unpushed. A served
+    # run: it proves the capacity and never blocks the ramp; the branch and the
+    # guards' tails are in the trace for the lane to repair.
+    "pr-integration-red",
 )
 
 
@@ -435,6 +464,16 @@ SEAT_REFUSAL_VERDICTS = (
 )
 ADMISSION_FAILURE_PREFIXES = (
     "refused-claim",
+    # 24/11 (ms#1912 review): a stage-5 relaunch whose deterministic delivery branch
+    # already exists -- refused by the driver's preflight BEFORE any model call. The
+    # first pass kept the branch (a `pr-integration-red` and its commits), so nothing
+    # is judged here either: the engine was never asked. Same class as the claim
+    # refusals -- it costs nothing and must not hold the ramp for the whole retry loop.
+    "refused-branch-held",
+    # ms#1949: a --revise-from whose trace failed rust-conformance with zero tolerance
+    # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
+    # spec's, never the engine's, so it judges nothing about the capacity either.
+    "refused-revise-spec-without-tolerances",
 ) + SEAT_REFUSAL_VERDICTS
 
 
@@ -1072,7 +1111,7 @@ class Scheduler:
     """Pure orchestration. spawn/gate/sleep/clock/git/claims are injectable for offline tests."""
 
     def __init__(self, args, spawn=None, gate=None, sleep=None, clock=None, probe=None,
-                 git=None, claims=None, relay_get=None):
+                 git=None, claims=None, relay_get=None, seat=None):
         self.args = args
         self.git = git or git_run
         # main() wires GuardClaims; left None, nothing is released (offline tests never
@@ -1091,6 +1130,20 @@ class Scheduler:
         self.session_launches = 0
         self._stop_announced = False
         self.state = self._load_state()
+        # The seat-wide semaphore (28/11): the cap belongs to the SEAT, not to this
+        # scheduler. Injected in the offline tests; built from the flags otherwise.
+        self.seat = seat
+        if self.seat is None and getattr(args, "seat_dir", None) \
+                and getattr(args, "seat_cap", 0):
+            self.seat = SeatSlots(args.seat_dir, args.seat_cap, os.getpid(),
+                                  clock=self.clock)
+        if self.seat is not None:
+            # a scheduler that dies without releasing leaves slots nobody holds: the
+            # next contender reclaims them (the slot file carries the pid).
+            atexit.register(self.seat.release_all)
+        self._seat_slots: dict[str, Path] = {}     # grain key -> the slot it holds
+        self._seat_full_ts: float | None = None
+
         # The relay's role, sampled while a grain runs (28/11). The getter is injected:
         # the offline tests never open a socket. Without --relay-health-url nothing is
         # sampled and nothing is written.
@@ -1829,6 +1882,42 @@ class Scheduler:
             if g["status"] in ("done", "failed"):
                 self._release_worktree(key, entry.get("item"))
             del self.active[key]
+            self._seat_release(key)
+
+    # ---------------------------------------------------------------- the seat's slots
+    def _seat_release(self, key: str) -> None:
+        """Give the seat's slot back when the grain's process ends.
+
+        Whatever the outcome (done, failed, deferred): the slot is the seat's room for
+        a PROCESS, not for a grain. A deferred grain holds no slot while it waits."""
+        path = self._seat_slots.pop(key, None)
+        if path is not None and self.seat is not None:
+            self.seat.release(path)
+
+    def _seat_bind(self, key: str, slot: Path) -> None:
+        """Hand the slot to the driver just launched (ms#1992 review, 29/11).
+
+        The slot then lives as long as the DRIVER: a scheduler that exits at its
+        `--timeout-s` deadline, or is killed, while the driver runs leaves the slot held,
+        and the scheduler relaunched on top of it cannot launch past the seat's cap. A
+        launch without a pid (a detached launch that never reported one) keeps the slot
+        on the scheduler; it reaps at once and gives the slot back."""
+        g = self.state["grains"][key]
+        pid = g.get("pid")
+        if self.seat is None or not isinstance(pid, int) or isinstance(pid, bool):
+            return
+        if not self.seat.bind(slot, pid, created=g.get("driver_create_time")):
+            self._event("seat-bind-failed", key=key, pid=pid, slot=str(slot))
+
+    def _seat_full(self, now: float) -> None:
+        """The seat is full: named at most once per SEAT_FULL_EVENT_S, with the holders."""
+        last = self._seat_full_ts
+        if last is not None and (now - last) < SEAT_FULL_EVENT_S:
+            return
+        self._seat_full_ts = now
+        holders = self.seat.held() if self.seat is not None else []
+        self._event("seat-full", cap=(self.seat.cap if self.seat is not None else 0),
+                    holders=holders, active=len(self.active))
 
     def resumable_trace(self, key: str, item: dict | None, verdict: str) -> Path | None:
         """The trace a FIRST content failure left, when its grain can be resumed on it.
@@ -1869,7 +1958,9 @@ class Scheduler:
         Never released: a foreign holder (late-claim refusals), our own [DELIVERED] or
         [RELEASED], an issue without markers, an issue another active grain of ours still
         builds (lot issues carry several notebooks), a launch the driver refused before
-        any call (SEAT_REFUSAL_VERDICTS), or an unreadable thread.
+        any call (SEAT_REFUSAL_VERDICTS), a relaunch refused on its held delivery branch
+        (`refused-branch-held`: the first pass's commits, or its pushed PR, are the
+        lane's own delivery), or an unreadable thread.
 
         Kept on a first content failure that left a resumable trace (26/11): the claim
         guard reads ANY [RELEASED] as a full close of the lane on the whole ISSUE and
@@ -1892,6 +1983,12 @@ class Scheduler:
             # SEAT_REFUSAL_VERDICTS). A kept claim goes stale after the guard's 48 h.
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="seat-refusal", verdict=verdict)
+        if (verdict or "").strip().startswith("refused-branch-held"):
+            # refused before any call too, and the grain's delivery sits on that branch
+            # (kept commits, or a pushed PR to follow): a [RELEASED] would hand the issue
+            # to another lane over it (ms#1912, merge of main 29/11).
+            return self._event("claim-release-skipped", key=key, issue=issue,
+                               reason="branch-held", verdict=verdict)
         trace = self.resumable_trace(key, item, verdict)
         if trace is not None:
             # the callee tolerates a key with no grain record (`.get(key, {})`); this write
@@ -2244,6 +2341,16 @@ class Scheduler:
                             held = "launch-gap"
                             held_extra["next_launch_in_s"] = round(wait, 1)
                             break
+                    # The seat's semaphore (28/11): a slot is taken BEFORE the launch,
+                    # and a seat that is full waits this tick (nothing is launched, the
+                    # grain's state is untouched).
+                    slot = None
+                    if self.seat is not None and not self.args.dry_run:
+                        slot = self.seat.acquire(key)
+                        if slot is None:
+                            held = held or "seat-full"
+                            self._seat_full(now)
+                            break
                     cmd = self.driver_command(
                         item, resume_from=self.state["grains"][key].get("resume_from"))
                     self.state["last_launch_ts"] = self.clock()
@@ -2252,6 +2359,9 @@ class Scheduler:
                         budget -= 1
                         continue
                     self._launch(key, item, cmd, self.clock())
+                    if slot is not None:
+                        self._seat_slots[key] = slot
+                        self._seat_bind(key, slot)
                     launched += 1
                     budget -= 1
         if held:
@@ -2445,6 +2555,13 @@ def parse_args(argv=None):
                          "driver, kill the pid recorded in state.json")
     ap.add_argument("--stop-file", default=None,
                     help="freeze new launches when this file exists (default <state-dir>/STOP)")
+    ap.add_argument("--seat-dir", default=None,
+                    help="the seat's slot directory: the seat-wide cap of grains in "
+                         "flight, shared by every scheduler of the seat (28/11). "
+                         "Needs --seat-cap; unset: no seat semaphore")
+    ap.add_argument("--seat-cap", type=int, default=0,
+                    help="the seat-wide cap of grains in flight (needs --seat-dir; "
+                         "0 = no seat semaphore)")
     ap.add_argument("--relay-health-url", default=None,
                     help="the seat proxy's /health URL. When set, a provider 429 met "
                          "while the relay is NOT nominal (or within 300 s of a "
@@ -2470,6 +2587,11 @@ def parse_args(argv=None):
             ap.error("--ramp steps must be increasing (a ramp that starts high measures nothing)")
     if args.launch_gap_s < 0:
         ap.error("--launch-gap-s must be >= 0")
+    if bool(args.seat_dir) != bool(args.seat_cap):
+        ap.error("--seat-dir and --seat-cap go together (a directory without a cap, "
+                 "or a cap without a directory, is not a seat)")
+    if args.seat_cap and args.seat_cap < 1:
+        ap.error("--seat-cap must be >= 1")
     if args.claim and not args.lane:
         ap.error("--claim requires --lane or NBCODER_LANE (same refusal as the driver, F1)")
     if args.claim_late and (not args.claim or args.max_stage < 5):
@@ -2488,6 +2610,10 @@ def parse_args(argv=None):
     # worktrees materialized under <repo>/.tmp/... instead of <vllm>/.tmp/...).
     for name in ("state_dir", "out_root", "worktree_root", "stop_file"):
         setattr(args, name, str(Path(getattr(args, name)).resolve()))
+    # The seat's directory is shared by SEVERAL schedulers, which do not share a cwd:
+    # a relative path here would give each of them its own semaphore.
+    if args.seat_dir:
+        args.seat_dir = str(Path(args.seat_dir).resolve())
     return args
 
 
@@ -2513,6 +2639,12 @@ def main(argv=None) -> int:
         print(json.dumps({"verdict": "interrupted", "active": len(sched.active),
                           "pids": [e.get("pid") for e in sched.active.values()]}))
         return 130
+    finally:
+        # The seat's slots are given back on the way out (28/11): a scheduler that
+        # exits must not shrink the seat's capacity. The atexit hook covers the exits
+        # this `finally` does not see (a signal, a kill).
+        if sched.seat is not None:
+            sched.seat.release_all()
 
 
 if __name__ == "__main__":

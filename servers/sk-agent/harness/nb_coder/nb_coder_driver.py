@@ -359,7 +359,50 @@ def _thread_entry(c: dict, body: str | None = None) -> str:
     return f"--- {c.get('login')} {c.get('created_at')}\n{c.get('body') if body is None else body}"
 
 
-def select_target_spec(issue: dict, comments: list[dict], target: str | None) -> dict:
+# The verifier's voices (24/11, CoursIA#28079; review 6104883650 of ms#1917): a coordination
+# word must reach the INDEPENDENT verifier whatever the account that wrote it, and a
+# producing agent's own lifecycle words must stay out. Sorting by ACCOUNT alone was wrong:
+# the 23/11 08:10:28Z [OVERRIDE] was posted by a lane bot and carried the criteria of the
+# delivered attempt (BigInteger, convergence affichée, tolérance déclarée) — the filter
+# dropped the very consigne the 11:52Z acceptance amendment amends. So the sort is by
+# MARKER first, and by ACCOUNT only for a comment that carries no coordination marker.
+VOICE_KEEP_MARKERS = frozenset({"OVERRIDE", "ASK"})
+VOICE_DROP_MARKERS = frozenset({"CLAIMED", "CLAIMED-AMEND", "RELEASED", "DELIVERED", "INFO"})
+VOICE_MARKER_RE = re.compile(r"(?m)^[ \t>*_]*\[\s*([A-Z][A-Z0-9_-]*)\s*\]")
+VOICE_AMENDMENT_RE = re.compile(r"(?im)^[ \t>*_]*\**\s*amendement\b")
+# A lifecycle marker is the comment's OWN word only on a line nothing quotes (review
+# 6104883650 of ms#1917, W3): `> [CLAIMED] …` is someone CITING a lane's word, and citing
+# it is not saying it. VOICE_MARKER_RE accepts any `>` in its prefix, so a human quoting a
+# lane's line was dropped like the lane itself — a regression on human voices.
+VOICE_OWN_DROP_RE = re.compile(
+    r"(?m)^[ \t*_]*\[\s*(?:" + "|".join(sorted(VOICE_DROP_MARKERS)) + r")\s*\]")
+
+
+def thread_voice_kept(c: dict) -> bool:
+    """Must this comment's word reach the independent verifier?
+
+    MARKER first: a coordination word ([OVERRIDE], [ASK]) or an amendment is kept whatever
+    the account; a lifecycle word ([CLAIMED], [CLAIMED-AMEND], [RELEASED], [DELIVERED],
+    [INFO]) is dropped whatever the account — unless every lifecycle line is a QUOTATION
+    (`> [CLAIMED] …`), which then falls through to the account rule. Only a comment with
+    NO own coordination marker is sorted by account: a lane bot's plain production chatter
+    stays out, a human's stays in (a bot account named `lane-bot` without the `[bot]`
+    suffix is NOT a bot).
+    """
+    body = c.get("body") or ""
+    m = VOICE_MARKER_RE.search(body)
+    marker = m.group(1).upper() if m else ""
+    if marker in VOICE_KEEP_MARKERS:
+        return True
+    if VOICE_AMENDMENT_RE.search(body):
+        return True
+    if marker in VOICE_DROP_MARKERS and VOICE_OWN_DROP_RE.search(body):
+        return False
+    return not str(c.get("login") or "").endswith("[bot]")
+
+
+def select_target_spec(issue: dict, comments: list[dict], target: str | None,
+                       voices: str = "all") -> dict:
     """Rewrite ``issue`` body/thread for ``target`` and return what was decided.
 
     status:
@@ -367,6 +410,14 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None) ->
       - ``no-spec-comments``  the thread has no targeted spec draft: nothing changes
       - ``selected``          the target's spec (the LATEST one if revised) joins the body
       - ``none-for-target``   the lot has specs, none for this notebook: the caller refuses
+
+    ``voices="non-bot"`` renders the coordination words of the thread — the INDEPENDENT
+    verifier reads acceptance words, never a production agent's own claims (24/11,
+    CoursIA#28079: the 11:52Z acceptance amendment was posted in the thread and the
+    verifier, fed the body alone, re-rejected on the very ground it struck, at 12:29Z and
+    00:33Z). The selection is by MARKER first, then by account (see
+    ``thread_voice_kept``): a coordination word posted by a lane bot still reaches the
+    verifier. Spec selection still reads every comment: specs are bot-posted by design.
     """
     specs = [(k, t) for k, c in enumerate(comments)
              if (t := spec_draft_target(c.get("body") or ""))]
@@ -380,6 +431,8 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None) ->
     chosen = mine[-1] if mine else None
     entries = []
     for k, c in enumerate(comments):
+        if voices == "non-bot" and not thread_voice_kept(c):
+            continue                      # a producing agent's own words never reach the verifier
         t = next((t for kk, t in specs if kk == k), None)
         if not tgt or t is None:
             entries.append(_thread_entry(c))
@@ -404,10 +457,12 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None) ->
     return info
 
 
-def fetch_issue(slug: str, n: int, token: str | None, target: str | None = None) -> dict:
+def fetch_issue(slug: str, n: int, token: str | None, target: str | None = None,
+                voices: str = "all") -> dict:
     """Issue body + thread. ``target`` (repo-relative notebook) scopes a lot issue's spec
     drafts to that notebook — see select_target_spec. ``issue["spec_comment"]`` records
-    the decision; ``none-for-target`` must stop the run before any token is spent."""
+    the decision; ``none-for-target`` must stop the run before any token is spent.
+    ``voices`` is passed through: the verifier asks for ``non-bot`` (see select_target_spec)."""
     rc, out = gh(["api", f"repos/{slug}/issues/{n}",
                   "--jq", '{"title":.title,"state":.state,"body":(.body // ""),"labels":[.labels[].name]}'],
                  token)
@@ -427,7 +482,7 @@ def fetch_issue(slug: str, n: int, token: str | None, target: str | None = None)
         issue["comments"] = f"(comments unparsable: {e})"
         issue["spec_comment"] = {"status": "comments-unreadable"}
         return issue
-    issue["spec_comment"] = select_target_spec(issue, comments, target)
+    issue["spec_comment"] = select_target_spec(issue, comments, target, voices=voices)
     return issue
 
 
@@ -1369,7 +1424,8 @@ def csharp_sibling(src_nb: Path) -> Path | None:
     return cand if cand.is_file() else None
 
 
-def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
+def build_view(nb_path: Path, max_chars: int = 120_000, cited=(),
+               lead_note: str | None = None) -> str:
     """Whole-notebook view. Overflow is DECLARED, never silent: a cut view makes the model
     plan against a notebook whose footer it cannot see (measured 14/11: 37-cell notebook,
     view cut at 20 000 chars -> plan said "insert a footer after cell 19", 17 cells lost).
@@ -1379,7 +1435,11 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     not fit are indexed by name. The #1955 pattern of revision_view, for the verifier: on
     CoursIA#28944 the deliverable view stopped at 36 of 46 cells and the exact-comparison
     cells 36 and 38 were indexed, not shown. Without `cited` the output is exactly the old
-    one."""
+    one.
+
+    `lead_note` says where the leading cells come from, in place of « citées au rond
+    précédent », when the caller also leads with other cells (the verifier adds the cells of
+    the issue's `## Tolerances` table). None keeps the header unchanged."""
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     cells = nb.get("cells", [])
     lead: list[int] = []
@@ -1388,7 +1448,7 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
                 and i not in lead):
             lead.append(i)
     if lead:
-        return _build_view_cited_first(cells, max_chars, lead)
+        return _build_view_cited_first(cells, max_chars, lead, lead_note)
     parts, used, shown = [], 0, 0
     for i, cell in enumerate(cells):
         block = f"=== cellule {i} | {cell.get('cell_type')} ===\n{_text(cell.get('source'))}"
@@ -1412,7 +1472,8 @@ def build_view(nb_path: Path, max_chars: int = 120_000, cited=()) -> str:
     return head + "\n\n" + "\n\n".join(parts)
 
 
-def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str:
+def _build_view_cited_first(cells: list, max_chars: int, lead: list[int],
+                            lead_note: str | None = None) -> str:
     """build_view's `cited` branch: `lead` (valid, deduplicated indexes) whole and first,
     the rest in notebook order within what the lead left of the budget, the rest indexed."""
     def block(i: int) -> str:
@@ -1432,7 +1493,8 @@ def _build_view_cited_first(cells: list, max_chars: int, lead: list[int]) -> str
         shown.append(i)
     hidden = others[len(shown):]
     head = (f"[Vue : {len(cells)} cellules au total ; {len(lead) + len(shown)} affichées en "
-            f"entier.]\n[Ordre de lecture — les cellules citées au rond précédent "
+            f"entier.]\n[Ordre de lecture — les cellules "
+            f"{lead_note or 'citées au rond précédent'} "
             f"({', '.join(str(i) for i in lead)}) sont affichées EN TÊTE et EN ENTIER ; les "
             "autres suivent dans l'ordre du carnet.]")
     if hidden:
@@ -5373,6 +5435,11 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         + ("## Issue — spec (plan des cellules, attendus, interdits)\n" if spec
            else "## Issue — critères d'acceptation\n")
         + f"TITRE : {issue['title']}\n\nCORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        # the build prompts have carried the thread tail since the lot workflow; the reviser
+        # did not (24/11, CoursIA#28079: an acceptance amendment lived in the thread only, and
+        # a reviser that cannot read it bends the notebook to a finding the thread struck).
+        + (f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
+           if issue.get("comments") else "")
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet actuel — sources ET sorties réelles\n{view}\n\n"
         + (f"## Jumeau source — code ET sorties de RÉFÉRENCE (les valeurs à reproduire)\n"
@@ -7340,21 +7407,34 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
     `spec_body` (the lot spec's issue body, `spec_ref` e.g. `#28072`): its
     `## Tolerances` table downgrades the strict rule per cell -- a stochastic
     port judged against text its own RNG can never reproduce failed #28072
-    twice while the model correctly contested it."""
+    twice while the model correctly contested it. A spec WITHOUT a `## Tolerances` row
+    leaves every cell under the strict rule: the gate then records
+    `detail.spec_tolerances` (0) and states the cause and the remedy (ms#1949).
+    That count is of CELLS covered by a row, not of rows: one cell may carry
+    several, and it still counts 1."""
     if (_kernel_language(src_nb) or "").lower() != "python":
         return None
     try:
-        divs = _load_integrate_module().conformance_divergences(
-            src_nb, built_nb, spec_body=spec_body, spec_ref=spec_ref)
+        nbci = _load_integrate_module()
+        divs = nbci.conformance_divergences(src_nb, built_nb, spec_body=spec_body,
+                                            spec_ref=spec_ref)
     except Exception as e:  # the gate measures, it never crashes a build
         return {"gate": "rust-conformance", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
-    return {"gate": "rust-conformance", "ok": not divs,
-            "detail": {"measured": True,
-                       "cells": sorted({d["cell"] for d in divs})[:10],
+    try:  # cells covered (a cell may hold several rows: it still counts 1)
+        spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
+    except Exception:  # unknown is recorded as unknown, never read as 0
+        spec_tolerances = None
+    detail = {"measured": True,
+              "spec_tolerances": spec_tolerances,
+              "cells": sorted({d["cell"] for d in divs})[:10],
                        "findings": [{"cell": d["cell"],
                                      "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
-                                    for d in divs][:REPO_GUARD_FINDINGS_MAX]}}
+                                    for d in divs][:REPO_GUARD_FINDINGS_MAX]}
+    if divs and spec_tolerances == 0:
+        detail["cause"] = EMPTY_TOLERANCES_CAUSE
+        detail["remedy"] = EMPTY_TOLERANCES_REMEDY
+    return {"gate": "rust-conformance", "ok": not divs, "detail": detail}
 
 
 # The kernel's own extension-loading notice, one line per loaded package:
@@ -7610,6 +7690,10 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
            "--out-dir", str(out_dir), "--timeout", str(args.verify_timeout)]
     if getattr(args, "verifier_model", None):    # #4831: the audit step's model, per pass
         cmd += ["--model", args.verifier_model]
+    if getattr(args, "conventions", None):
+        # without this the verifier read the verifier-side DEFAULT while the builder was
+        # handed whatever the caller chose: one judgment on one text (24/11).
+        cmd += ["--conventions", str(args.conventions)]
     if getattr(args, "notebook", None):
         # same spec scoping as the producer: on a lot issue, THIS notebook's [SPEC-DRAFT]
         cmd += ["--target", _norm_rel(args.notebook)]
@@ -7860,6 +7944,51 @@ def default_pr_branch(issue_n: int, notebook: str) -> str:
     return f"nbcoder/auto-{issue_n}-{stem or 'nb'}-{h}"
 
 
+def delivery_branch(args) -> str:
+    """The branch stage 5 will cut -- and the one the stage-5 preflight must look at.
+
+    One expression, two call sites on purpose (ms#1912 review, 24/11): a refusal that
+    computes the name differently from `checkout -b` would miss the collision it exists
+    to prevent."""
+    return args.pr_branch or default_pr_branch(args.issue, args.notebook)
+
+
+def held_branch(repo: Path, branch: str) -> dict | None:
+    """The LOCAL branch `<branch>` when it exists, with what a relaunch must know.
+
+    A stage-5 refusal (`pr-integration-red`) leaves its branch behind with its commits,
+    and `default_pr_branch` is deterministic: the next launch of the same grain re-pays
+    plan, build and verify, then dies at `checkout -b <same name>` with
+    `pr-branch-failed` -- a class `run` verdict that blocks the ramp (measured in the
+    ms#1912 review, 24/11). Read BEFORE any model call so that relaunch is refused
+    instead (`refused-branch-held`); `None` when the name is free.
+
+    `pushed` is true when the branch has an upstream, or when origin advertises it: a
+    push that TIMED OUT can have landed without `-u` having recorded the upstream --
+    `_push_branch` judges exactly that case by ls-remote, and this reads it the same
+    way. A remote that cannot be read is not evidence of a push: the branch is then
+    reported unpushed and the push that follows judges, as before."""
+    rc, out = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    if rc != 0 or not out.strip():
+        return None
+    head = out.strip()
+    urc, uout = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name",
+                     f"{branch}@{{upstream}}")
+    upstream = uout.strip() if urc == 0 and uout.strip() else None
+    pushed = bool(upstream)
+    if not pushed:
+        try:
+            lrc, lout = _git(repo, "ls-remote", "--heads", "origin",
+                             f"refs/heads/{branch}", timeout=120)
+        except subprocess.TimeoutExpired:
+            lrc, lout = 1, ""
+        pushed = lrc == 0 and bool(lout.strip())
+    arc, aout = _git(repo, "rev-list", "--count", f"origin/main..{branch}")
+    ahead = int(aout.strip()) if arc == 0 and aout.strip().isdigit() else None
+    return {"branch": branch, "head": head, "pushed": pushed, "upstream": upstream,
+            "commits_ahead": ahead}
+
+
 def pr_title(issue_n: int, desc: str, create_mode) -> str:
     """House form. A creation (port or spec twin) ADDS a notebook: `Add(notebooks,…)`.
     Titling a port `Fix(notebooks,…) — portage` was a maintainer Concern on CoursIA#27598."""
@@ -7934,7 +8063,12 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     grafts first when the source only gained markdown cells (23/11), then re-bases.
     ``base_rev`` is the revision the port was built on (``stage5_base_rev``);
     ``old_blob`` the source as a previous delivery attempt measured it (a build
-    already grafted is aligned with THAT source)."""
+    already grafted is aligned with THAT source).
+
+    24/11: a source twin that did NOT move no longer pins the branch to the
+    build base -- `none` starts it on the fetched origin/main too
+    (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
+    makes that same move itself, after the measure, on a first run."""
     rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main")
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
@@ -7948,7 +8082,37 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
         drift["rebased"] = rc == 0
         if rc != 0:
             drift["rebase_error"] = out[:300]
+    elif rebase and drift.get("drift") == "none":
+        drift["base_refresh"] = _stage5_base_refresh(wt_path)
     return drift
+
+
+def _stage5_base_refresh(wt_path: Path) -> dict:
+    """Start the branch on origin/main when main moved while the grain ran and
+    the source twin did not (24/11, po-2028 measure: CoursIA#28196 and #28200
+    were delivered on a base where `Scripts Tests (CPU)` fails on OTHER lanes'
+    pairs -- both green on the same head with main merged, no other change).
+    CI tests the PR head merged with main: the guards must read that tree, not
+    the build base. Read before the branch: stage 5 always cuts a FRESH branch
+    off a detached worktree, so the move adds no commit -- and it is refused
+    when the worktree holds commits outside origin/main (a `rev-list` the
+    instrument cannot read refuses too: not moving is the former behaviour).
+    It fails on a local change main would overwrite and is then only
+    reported -- fail-open, the replayed guards judge."""
+    head_rc, head = _git(wt_path, "rev-parse", "--short=10", "HEAD")
+    main_rc, main = _git(wt_path, "rev-parse", "--short=10", "origin/main")
+    if head_rc != 0 or main_rc != 0 or head == main:
+        return {"rebased": False, "why": "already on origin/main" if head == main
+                else "origin/main unreadable"}
+    ahead_rc, ahead = _git(wt_path, "rev-list", "--count", "origin/main..HEAD")
+    if ahead_rc != 0 or ahead.strip() != "0":
+        return {"rebased": False, "why": "worktree holds commits outside origin/main"
+                if ahead_rc == 0 else "rev-list origin/main..HEAD unreadable"}
+    rc, out = _git(wt_path, "checkout", "-q", "--detach", "origin/main")
+    rec = {"from": head, "to": main, "rebased": rc == 0}
+    if rc != 0:
+        rec["error"] = out[:300]
+    return rec
 
 
 def _nb_style(text: str, nb: dict) -> dict:
@@ -8038,7 +8202,9 @@ def operator_revision_pr_lines(entries) -> str:
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
-    reported as such -- never hidden, never a reason to abort the PR."""
+    reported as such -- never hidden. Since 24/11 a guard that MEASURED red
+    keeps the branch unpushed (stage5_pr); with --push-on-red-guards the PR
+    opens anyway and this section says what is red."""
     if not isinstance(integ, dict):
         return ""
     if integ.get("error"):
@@ -8047,11 +8213,18 @@ def integration_pr_lines(integ: dict | None) -> str:
                 f"rester rouges.")
     if integ.get("skipped"):
         return f"\n\n## Intégration dépôt\n\n- {integ['skipped']}."
+    marker_free = (integ.get("nav_form") or {}).get("form") == "marker-free"
     lines = ["## Intégration dépôt\n"]
     if integ.get("readme"):
         note = f" -- {integ['nav_note']}" if integ.get("nav_note") else ""
-        lines.append(f"- Ligne README (`{integ['readme']}`) et arête nav "
-                     f"(`{integ.get('nav')}`) ajoutées sur le jumeau Python{note}.")
+        edge = ("lien de jumeau" if marker_free else "arête nav")
+        lines.append(f"- Ligne README (`{integ['readme']}`) et {edge} "
+                     f"(`{integ.get('nav')}`) ajoutés sur le jumeau Python{note}.")
+    if marker_free:
+        lines.append("- Liens de jumeau **sans marqueur de navigation** : la série n'a pas "
+                     "encore d'arête de navigation interne (`not_judged` / "
+                     "`no_internal_nav_edge`) ; un lien marqué la ferait juger et ses "
+                     "autres carnets resteraient hors chaîne.")
     if integ.get("back"):
         lines.append(f"- Lien retour vers le jumeau d'origine ajouté au nouveau carnet "
                      f"(`{integ['back']}`, markdown seul).")
@@ -8082,8 +8255,9 @@ def integration_pr_lines(integ: dict | None) -> str:
         lines.append(f"- Paire « {reseal['pair']} » rescellée, attestation en "
                      f"dernière opération{tail}.")
     for g in integ.get("guards") or []:
-        mark = "OK" if g.get("rc") == 0 else f"ÉCHEC"
-        lines.append(f"- Garde `{g['guard']}` : exit {g.get('rc')} ({mark}).")
+        rc = g.get("rc")
+        mark = "OK" if rc == 0 else ("ÉCHEC" if isinstance(rc, int) else "NON MESURÉE")
+        lines.append(f"- Garde `{g['guard']}` : exit {rc} ({mark}).")
     if integ.get("guards_error"):
         lines.append(f"- Gardes non rejouées : `{integ['guards_error']}`.")
     return "\n\n" + "\n".join(lines)
@@ -8148,7 +8322,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     PR create, delivery comment on the issue."""
     t0 = time.time()
     nb_rel = args.notebook.replace("\\", "/")
-    branch = args.pr_branch or default_pr_branch(args.issue, args.notebook)
+    branch = delivery_branch(args)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
     entry: dict = {"branch": branch}
     executed_as, kernel_note = published_execution_kernel(args, rec)
@@ -8212,6 +8386,12 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 return
         elif pr_resume and not _rebase():
             return
+        elif drift.get("drift") == "none":
+            # A first run whose source twin did not move starts the branch on origin/main
+            # too (24/11, CoursIA#28196/#28200): the guards then read the tree CI tests.
+            # Measured above with rebase=False, so the move is made here, once; a resume
+            # has re-based already, and a worktree with commits of its own stays put.
+            drift["base_refresh"] = _stage5_base_refresh(wt_path)
     elif pr_resume and not _rebase():
         # no source twin to measure (edit mode, spec twin): the same start
         return
@@ -8264,6 +8444,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 if reg.get("registered"):
                     _git(wt_path, "add", "--", reg["file"])
                 entry["integration"] = {"files": integ["touched"],
+                                        "nav_form": integ.get("nav_form"),
                                         "nav": (integ["nav"] or {}).get("how"),
                                         "nav_note": (integ["nav"] or {}).get("note"),
                                         "back": (integ.get("back") or {}).get("how")
@@ -8334,12 +8515,16 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 if reseal.get("audit_files"):
                     _git(wt_path, "add", "--",
                          "scripts/notebook_tools/twin_pairs.d")
+                    # The same word as the integration commit and the PR body:
+                    # a marker-free twin link is not a nav edge.
+                    nav_word = ("lien de jumeau" if (integ.get("nav_form") or {})
+                                .get("form") == "marker-free" else "arête nav")
                     _git(wt_path, *_GIT_IDENTITY, "commit", "-m",
                          f"Chore(twin-parity,#{args.issue}): rescelle « {pair} » "
                          "après l'ajout du lien jumeau\n\n"
-                         "Le jumeau Python ne change qu'en markdown (navigation). "
+                         "Le jumeau Python ne change qu'en markdown. "
                          "Attestation écrite en DERNIÈRE opération, après carnet, "
-                         "ligne README et arête nav.\n\n"
+                         f"ligne README et {nav_word}.\n\n"
                          f"Lane: {args.lane}\n"
                          "Co-Authored-By: Claude Sonnet 5.5 "
                          "<noreply@anthropic.com>\n")
@@ -8349,6 +8534,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             integ["guards"] = nbci.replay_guards(wt_path, nb_rel)
         except Exception as e:
             integ["guards_error"] = f"{type(e).__name__}: {e}"[:300]
+
+    # A repo guard that MEASURED red after the integration keeps the branch
+    # unpushed (24/11, po-2028 measure: CoursIA#28199/#28282/#28288/#28291/#28293
+    # were opened with « Garde `check-nav-chain` : exit 1 (ÉCHEC) » printed in
+    # their own PR body, and the trace of #28293 records the same rc). CI raises
+    # the same red on the PR, and every repair push restarts its dwell. The
+    # commits, the branch and the guards' tails stay in the trace. A guard that
+    # could not run is unmeasured, never red; --push-on-red-guards restores the
+    # former behaviour.
+    red = _load_integrate_module().red_guards(integ.get("guards"))
+    if red and not getattr(args, "push_on_red_guards", False):
+        entry["error"] = (f"repo guards red after integration: {', '.join(red)} "
+                          f"-- branch not pushed")
+        rec["verdict"], rec["pr"] = f"pr-integration-red:{'+'.join(red)}", entry
+        return
 
     # A resume from `pr-create-failed` finds its OWN branch on origin: the previous attempt
     # pushed it, then died at `gh pr create`. Rebuilt on today's origin/main the new commit
@@ -8382,6 +8582,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["repo"] = repo_slug
     prev = lane_predecessor(repo_slug, args.lane, token)
     entry["grain_prev"] = prev if prev else "unreadable (tag declares no predecessor)"
+    refresh = (entry.get("source_drift") or {}).get("base_refresh") or {}
     pr_body = (
         f"{grain_tag(args.grain_tier, args.lane, prev=prev)}\n\n"
         f"**Grain** : lane `{args.lane}`. Issue #{args.issue}. "
@@ -8419,6 +8620,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
            f"{(entry.get('source_drift') or {}).get('main_blob')}, cellules de code "
            "identiques) : intégration rejouée sur la version fraîche."
            if (entry.get("source_drift") or {}).get("rebased") else "")
+        + (f"\n- Base `main` rafraîchie avant l'intégration (`{refresh['from']}` → "
+           f"`{refresh['to']}`) : les gardes sont lues sur l'arbre que la CI teste."
+           if refresh.get("rebased") else "")
         + (f"\n- Le jumeau source a **gagné {graft['count']} cellule(s) markdown** sur `main` "
            f"depuis la construction (indice(s) {graft_idx} sur le jumeau frais) : recopiée(s) "
            "telles quelles dans le portage aux mêmes indices — greffe déterministe, aucun "
@@ -8908,6 +9112,17 @@ async def mcp_sessions(out_dir: Path):
 # language-info failed with canon None AND built None — nothing a cell edit can do).
 _GATE_NON_REPAIRABLE = {"language-info", "kernelspec"}
 
+# CoursIA#27133 (ms#1949): a Rust creation whose issue body carries no spec, so no
+# `## Tolerances` row, is judged by strict text equality on every cell. Measured 27/11 on
+# Search-11: seven cells that no port could make agree, three revision rounds that could
+# not converge, 968 282 input tokens. A revision cannot change a contract: the cause is
+# said in the gate, the remedy in every repair finding, and a --revise-from is refused.
+EMPTY_TOLERANCES_CAUSE = ("la spec ne déclare aucune tolérance (table `## Tolerances` absente "
+                          "ou vide, spec_tolerances: 0) : la porte compare chaque cellule à "
+                          "égalité stricte")
+EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Tolerances` de la spec "
+                           "(précédent CoursIA#28072) ; une révision du code ne change pas le contrat")
+
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
@@ -9015,6 +9230,16 @@ _GATE_FIX_TEXT = {
 _GATE_EXCERPT_GATES = {"coord-refs", "foreign-script"}
 
 
+def _failing_on_an_empty_tolerance_table(gates: list) -> bool:
+    """True when the rust-conformance gate failed and its own record says the spec
+    carried no cell under a `## Tolerances` row -- `spec_tolerances` counts cells,
+    not rows (ms#1949). A gate without the count says nothing."""
+    return any(g.get("gate") == "rust-conformance" and not g.get("ok")
+               and isinstance(g.get("detail"), dict)
+               and g["detail"].get("spec_tolerances") == 0
+               for g in gates or [] if isinstance(g, dict))
+
+
 def gate_repair_findings(rec: dict) -> list[dict]:
     """Synthesize verifier-shaped findings from the failing gates, so the EXISTING
     constructive loop can repair a gates-failed build instead of dying terminal.
@@ -9030,9 +9255,13 @@ def gate_repair_findings(rec: dict) -> list[dict]:
             # repo guards (21/11) name one defect per cell: one finding each, so the round
             # sees every cell to fix and not the first one only
             fix = _GATE_FIX_TEXT.get(g.get("gate"), "corrige la cellule pour satisfaire la porte")
+            tail = ""
+            if g.get("gate") == "rust-conformance"                     and isinstance(g.get("detail"), dict) and g["detail"].get("spec_tolerances") == 0:
+                tail = f" ; {EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
             for e in entries:
                 out.append({"cell": e.get("cell"), "severity": "major",
-                            "detail": f"porte {g.get('gate')} en échec — {fix} ; {e.get('text')}"})
+                            "detail": (f"porte {g.get('gate')} en échec — {fix} ; "
+                                       f"{e.get('text')}{tail}")})
             continue
         hits = (g.get("detail") or {}).get("hits") \
             if isinstance(g.get("detail"), dict) and g.get("gate") in _GATE_EXCERPT_GATES else None
@@ -9569,9 +9798,13 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
 # gestures are worth retrying -- on the build as it is.
+# `pr-integration-red:` too (ms#1912, merge of main 29/11): the build was approved and only
+# a repo guard measured red after the integration, so the branch was kept unpushed. Once
+# the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
+# -- the recycling of a paid grain, never a rebuild.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "pr-push-failed", "pr-repo-unresolved", "pr-create-failed",
-                       "pr-rebase-failed")
+                       "pr-rebase-failed", "pr-integration-red:")
 
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
@@ -9674,6 +9907,13 @@ async def run_revision(args, rec: dict) -> dict:
         if str(content_prior or "").startswith("gates-failed"):
             gate_resume = gate_repair_findings({"gates": prior.get("gates") or []})
             failing = [g.get("gate") for g in prior.get("gates") or [] if not g.get("ok")]
+            if _failing_on_an_empty_tolerance_table(prior.get("gates") or []):
+                # ms#1949: the strict-equality contract cannot be met by a code revision. A trace
+                # written before the gate recorded `spec_tolerances` carries no count and is
+                # not refused here (unknown is never 0).
+                rec["verdict"] = f"refused-revise-spec-without-tolerances:{content_prior}"
+                rec["refusal"] = f"{EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
+                return rec
             if not gate_resume and failing and all(f in _GATE_NON_REPAIRABLE for f in failing):
                 # 29/11 (CoursIA#29148): the build passed every gate a model turn can fix and
                 # failed language-info only -- a harness defect (a donor without a version),
@@ -10339,6 +10579,54 @@ def _keep_prior_trace(out: Path, prefix: str) -> str:
     raise OSError(f"no free snapshot name beside {out}")   # never fall back to overwriting
 
 
+def _record_refusal(args, verdict: str, detail: str | None = None, **fields) -> None:
+    """Write a refusal's trace and ledger line before `ap.error`, preserving the record
+    it would overwrite. Factored out of `_preflight` (24/11, ms#1912 review) so that
+    every refusal before spend leaves the same evidence -- see `_preflight`: without
+    it a scheduled loop cannot tell "ran and refused" from "never ran".
+
+    An existing record is PRESERVED, never overwritten (o33): a relaunched or resumed
+    grain's out_dir is the OLD run directory, and the paid record of the first pass --
+    execution, findings, gates, the kept branch's commit -- is exactly what a refusal
+    of the second pass must not erase. `_keep_prior_trace` never replaces a copy: two
+    refusals in the same second (a retry loop) get two files.
+
+    `detail` -- the remedy `ap.error` is about to print -- goes into the record as
+    `refusal` and, cut at 600 characters, into the ledger line. The verdict line is
+    printed on stdout last, like main()'s: a detached driver reaps with an unknown
+    return code, so its scheduler reads the verdict from that line alone (28/11,
+    CoursIA#29058: a refusal without it read as '' -- a run failure -- and released
+    the grain's claim)."""
+    out_dir = Path(args.out_dir)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"issue-{args.issue}.json"
+        kept = None
+        if out.is_file():
+            prefix = ("pre-verify" if args.verify_from
+                      else "pre-revise" if args.revise_from else "pre-refusal")
+            kept = _keep_prior_trace(out, prefix)
+        rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
+               "finished": utcnow(), "lane": args.lane, "dry": True, "calls": [],
+               "verdict": verdict}
+        if detail is not None:
+            rec["refusal"] = detail
+        rec.update(fields)
+        if kept:
+            rec["preserved_prior_trace"] = kept
+        out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
+        with open(out_dir / "ledger.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({k: rec.get(k) for k in
+                                 ("issue", "notebook", "started", "finished", "verdict", "lane")}
+                                | {"calls": 0, "preserved_prior_trace": kept}
+                                | ({"refusal": detail[:600]} if detail is not None else {}),
+                                ensure_ascii=False) + "\n")
+    except OSError:
+        pass          # the refusal must not be masked by a failed trace write
+    print(json.dumps({"issue": args.issue, "verdict": verdict, "calls": 0},
+                     ensure_ascii=False), flush=True)
+
+
 def _server_modules(root: Path) -> list[str]:
     """The modules of `root` that its `sk_agent.py` loads: the closure of its local imports.
 
@@ -10694,44 +10982,97 @@ def _preflight(ap, args) -> None:
         detail = ("an agent this launch names is not one the seat's config defines — name an "
                   "id of that config (a per-step model is --coder-model / --verifier-model, "
                   "never an `id[model]` suffix): " + " | ".join(unknown))
-    out_dir = Path(args.out_dir)
-    try:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out = out_dir / f"issue-{args.issue}.json"
-        kept = None
-        if out.is_file():
-            prefix = ("pre-verify" if args.verify_from
-                      else "pre-revise" if args.revise_from else "pre-refusal")
-            kept = _keep_prior_trace(out, prefix)
-        rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
-               "finished": utcnow(), "lane": args.lane, "dry": True, "calls": [],
-               "verdict": verdict, "refusal": detail}
-        if missing:
-            rec["wiring_missing"] = missing
-        if drift:
-            rec["server_drift"] = drift
-        if credential:
-            rec["credential_missing"] = credential
-        if target_gap:
-            rec["target_gap"] = target_gap
-        if unknown:
-            rec["agent_unknown"] = unknown
-        if kept:
-            rec["preserved_prior_trace"] = kept
-        out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
-        with open(out_dir / "ledger.jsonl", "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({k: rec.get(k) for k in
-                                 ("issue", "notebook", "started", "finished", "verdict", "lane")}
-                                | {"calls": 0, "preserved_prior_trace": kept,
-                                   "refusal": detail[:600]}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass          # the refusal must not be masked by a failed trace write
-    # The verdict line on stdout, like main()'s: a detached driver reaps with an unknown
-    # return code, so its scheduler reads the verdict from this line alone. Without it the
-    # refusal read as '' (a run failure) and released the grain's claim -- measured 28/11 on
-    # CoursIA#29058: a queue item without source_nb, zero calls, path frozen 3 days.
-    print(json.dumps({"issue": args.issue, "verdict": verdict, "calls": 0},
-                     ensure_ascii=False), flush=True)
+    fields = {}
+    if missing:
+        fields["wiring_missing"] = missing
+    if drift:
+        fields["server_drift"] = drift
+    if credential:
+        fields["credential_missing"] = credential
+    if target_gap:
+        fields["target_gap"] = target_gap
+    if unknown:
+
+        fields["agent_unknown"] = unknown
+
+    # One recorder for every refusal before spend (ms#1912 review, 27/11): the trace,
+    # the ledger line and the stdout verdict line are written the same way here and
+    # in `_refuse_held_branch`.
+    _record_refusal(args, verdict, detail, **fields)
+    ap.error(detail)
+
+
+def _refuse_held_branch(ap, args) -> None:
+    """Refuse a stage-5 launch whose delivery branch is already there, before any spend.
+
+    ms#1912 review (24/11, myia-ai-01): a `pr-integration-red` grain keeps its branch
+    (deterministic name, `default_pr_branch`) with its commits, unpushed. The relaunch
+    of that grain re-paid plan, build and verify, then died at `checkout -b <same
+    name>` with `pr-branch-failed` -- class `run`, so it blocked the ramp too. Stage 5
+    is the only place a branch is cut, so a kept branch always means an earlier launch
+    reached it.
+
+    One launch is let through (merge of main, 29/11): the stage-5-only resume of #1885
+    (`--verify-from` a trace whose verdict is in PR_REFUSED_VERDICTS). It pays no model
+    call and re-creates ITS OWN branch (`checkout -B`, lease push): refusing it would
+    close the very path that recycles a `pr-integration-red` or `pr-create-failed`
+    grain. Every other launch -- fresh, `--revise-from`, `--verify-from` a crash -- cuts
+    with `checkout -b` and is refused as before.
+
+    The gate stands before `engine_tokens()` is read: zero model call. Two readings,
+    one per verdict suffix -- `:pushed` (origin holds the branch: the delivery exists,
+    follow the PR) and `:local` (the kept commits are local only: repair and push that
+    branch, or move it aside deliberately before a rebuild). Either way the commits are
+    NOT touched: the refusal is what keeps them."""
+    if getattr(args, "verify_from", None):
+        try:
+            prior_v = str((json.loads(Path(args.verify_from).read_text(encoding="utf-8"))
+                           or {}).get("verdict") or "")
+        except (OSError, ValueError, AttributeError):
+            prior_v = ""      # unreadable: run_revision refuses it, nothing is spent here
+        if prior_v.startswith(PR_REFUSED_VERDICTS):
+            return
+    held = held_branch(Path(args.repo), delivery_branch(args))
+    if not held:
+        return
+    # The first pass's own trace sits where this refusal is about to be written: read
+    # its verdict first (it names the guard that was red), then let the recorder keep it.
+    prior = Path(args.out_dir) / f"issue-{args.issue}.json"
+    held["prior_verdict"] = None
+    if prior.is_file():
+        try:
+            held["prior_verdict"] = (json.loads(prior.read_text(encoding="utf-8"))
+                                     or {}).get("verdict")
+        except (OSError, ValueError):
+            pass
+    branch, short = held["branch"], held["head"][:10]
+    n = held.get("commits_ahead")
+    count = (f"{n} commit(s) outside origin/main" if isinstance(n, int)
+             else "commit count unmeasured")
+    if held["pushed"]:
+        # `pushed` reads an upstream configured locally before it asks origin (the
+        # ls-remote runs only without one): name which of the two was read, never more
+        # (ms#1912 review, 27/11).
+        seen = (f"upstream {held['upstream']} configured, origin not re-read"
+                if held["upstream"] else "origin advertises it")
+        where = f"pushed ({held['upstream'] or 'advertised by origin'})"
+        recovery = (f"the branch was pushed ({seen}; local head {short}): a PR may "
+                    f"already exist -- check `gh pr list --head {branch}` and follow or "
+                    f"repair that one; do not relaunch the grain")
+    else:
+        where = "local, never pushed"
+        recovery = (f"the kept commits stay on `{branch}` ({short}, {count}): once the "
+                    f"red guard's cause is repaired, re-run stage 5 alone on the approved "
+                    f"build with `--verify-from <the first pass's trace>` (kept beside "
+                    f"this refusal, `preserved_prior_trace`); repair and push that branch "
+                    f"by hand, or -- to rebuild deliberately -- move it aside "
+                    f"first: `git -C {args.repo} branch -m {branch} {branch}-kept-{short}` "
+                    f"(never delete paid work)")
+    verdict = f"refused-branch-held:{'pushed' if held['pushed'] else 'local'}"
+    detail = (f"delivery branch {branch} already exists in {args.repo} ({short}, {where}) "
+              f"-- a relaunch would pay the whole build, then fail at `checkout -b`. "
+              f"Refused before any model call. Recovery: {recovery}")
+    _record_refusal(args, verdict, detail, held_branch=held, recovery=recovery)
     ap.error(detail)
 
 
@@ -10842,6 +11183,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="branch name (default nbcoder/auto-<issue>-<notebook stem>-<hash>: "
                          "one branch per grain, a lot issue holds several; seat-neutral, "
                          "#433 review)")
+    ap.add_argument("--push-on-red-guards", action="store_true",
+                    help="stage 5: push and open the PR although a replayed repo guard "
+                         "MEASURED red (the behaviour before 24/11: a PR born red, "
+                         "repaired by hand, each repair push restarting its dwell)")
     ap.add_argument("--timeout", type=int, default=1500)
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--repair-rounds", type=int, default=2,
@@ -10964,6 +11309,9 @@ def main() -> int:
                  "nothing, the spec turn would never run (declare --spec-mode skip)")
     if args.max_stage >= 1:   # stage 0 is git-only: a claim must not require the MCP wiring
         _preflight(ap, args)
+    if args.max_stage >= 5:   # stage 5 cuts the delivery branch: one of the same grain
+                              # already held would be paid for, then collide (ms#1912)
+        _refuse_held_branch(ap, args)
     rec = {"issue": args.issue, "notebook": args.notebook, "started": utcnow(),
            "lane": args.lane, "dry": args.max_stage < 5, "stages": {}, "calls": [],
            # declared per-step models (#4831): what the lane asked for -- what each turn

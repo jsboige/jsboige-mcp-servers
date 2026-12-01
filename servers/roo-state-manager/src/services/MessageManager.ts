@@ -650,6 +650,16 @@ export class MessageManager {
     // skips + WARNs with the resolved path instead of recreating it. mkdir
     // errors on a PRESENT root (EPERM, GDrive write-lock) stay swallowed
     // here as before — the constructor must not kill the server boot.
+    //
+    // #4596: when PG serves this channel, the shared-tree subdirectories are
+    // a legacy read surface, not the persistence path — and creating them at
+    // every host boot is what leaves the empty `messages` shells behind. The
+    // guard is default-on; UNIFIED_STORE_ENSURE_DIRS_GUARD=0 restores the
+    // pre-#4596 always-create behaviour. The outcome stays read off the store
+    // root, so an absent root is still reported as `skipped-store-absent`.
+    if (process.env.UNIFIED_STORE_ENSURE_DIRS_GUARD !== '0' && isChannelPgPrimary()) {
+      return existsSync(this.sharedStatePath) ? 'ensured' : 'skipped-store-absent';
+    }
     const segments: string[][] = [
       ['messages'],
       ['messages', 'inbox'],
@@ -1610,12 +1620,21 @@ export class MessageManager {
       // #3151 Phase D — PG-primary write: persist to roosync_messages and
       // skip the GDrive files entirely (GDrive = read-only legacy archive).
       // insertRooSyncMessagePrimary returns false on PG failure, falling
-      // through to the file path below — the send is never lost.
+      // through to the file path below — the send is never lost as long as
+      // the file path can still be written: see the lazy mkdir just below.
       if (isChannelPgPrimary() && await insertRooSyncMessagePrimary(message)) {
         this.addToCache(message);
         logger.info(`Message sent (PG primary): ${message.id}`);
         return message;
       }
+
+      // #4596 (review follow-up): on a PG-primary seat the constructor no
+      // longer creates these directories, so the fallback guarantees them
+      // itself — here and only here, i.e. reached only once PG has failed. A
+      // refused mkdir on a present root is NOT swallowed: the write would
+      // fail anyway, and the failure must stay the caller's to see.
+      ensureStoreSubdir(this.sharedStatePath, 'messages', 'inbox');
+      ensureStoreSubdir(this.sharedStatePath, 'messages', 'sent');
 
       // Sauvegarder dans inbox du destinataire
       const inboxFile = join(this.inboxPath, `${message.id}.json`);
