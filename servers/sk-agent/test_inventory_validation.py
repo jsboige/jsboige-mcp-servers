@@ -98,15 +98,18 @@ def test_template_counts_match_expected_baseline():
     43->44 agents (#1530): the mini-log-triager preset (verbatim line triage
     of logs, fan-out shard worker); the same change raises the frognano-4b
     model output budget 4096->8192.
+    11->12 conversations / 15->18 inline agents (vllm#663, user mandate
+    01/12): the pool-verify preset — two mini readers (frognano-4b), then a
+    verifier one tier above (swift-1.5-27b).
     """
     cfg = load_config(str(TEMPLATE_PATH))
     assert len(cfg.models) == 9, f"models: {len(cfg.models)}"
     assert len(cfg.agents) == 44, f"agents: {len(cfg.agents)}"
     assert len(cfg.mcps) == 6, f"mcps: {len(cfg.mcps)}"
-    assert len(cfg.conversations) == 11, f"conversations: {len(cfg.conversations)}"
+    assert len(cfg.conversations) == 12, f"conversations: {len(cfg.conversations)}"
 
     inline_total = sum(len(c.inline_agents) for c in cfg.conversations)
-    assert inline_total == 15, f"inline agents: {inline_total}"
+    assert inline_total == 18, f"inline agents: {inline_total}"
 
     enabled = sum(1 for m in cfg.models if m.enabled)
     assert enabled == 9, f"enabled models: {enabled}"
@@ -142,6 +145,77 @@ def test_template_lot_e_entries():
     for preset in (ta, ca):
         assert preset.model == "swift-1.5-27b"
         assert preset.memory.enabled is False
+
+
+def _pool_verify():
+    """The pool-verify preset of the template, resolved through load_config."""
+    cfg = load_config(str(TEMPLATE_PATH))
+    conv = cfg.get_conversation("pool-verify")
+    assert conv is not None, "pool-verify preset missing from the template"
+    return cfg, conv
+
+
+def test_template_pool_verify_is_producers_then_verifier():
+    """vllm#663: `pool-verify` runs the mini producers first, the verifier last.
+
+    The round-robin engine of a `sequential` conversation returns the text of
+    its last agent, so "the verifier concludes" is an order property: the
+    verifier is the last entry of `agents`, after at least one producer. Every
+    agent of the conversation is defined inline, so the preset stands alone.
+    """
+    _cfg, conv = _pool_verify()
+    assert conv.type == "sequential"
+    assert len(conv.agents) >= 2, "at least one producer before the verifier"
+    assert conv.agents[-1] == "pool-verifier"
+    assert conv.max_rounds == len(conv.agents)
+    assert set(conv.agents) == {ia.id for ia in conv.inline_agents}
+
+
+def test_template_pool_verify_verifier_is_never_a_producer():
+    """vllm#663 rule 1: the producer is never its own verifier.
+
+    Structural reading: the verifier runs on a model none of the producers
+    runs on. Every model is declared in the template's own pool.
+    """
+    cfg, conv = _pool_verify()
+    by_id = {ia.id: ia for ia in conv.inline_agents}
+    producers = [by_id[a] for a in conv.agents[:-1]]
+    verifier = by_id[conv.agents[-1]]
+    model_ids = {m.id for m in cfg.models}
+    for agent in (*producers, verifier):
+        assert agent.model in model_ids, (
+            f"pool-verify agent {agent.id!r} references unknown model {agent.model!r}"
+        )
+    producer_models = {p.model for p in producers}
+    assert verifier.model not in producer_models, (
+        f"the verifier (model {verifier.model!r}) is its own producer: "
+        f"producers run on {sorted(producer_models)!r}"
+    )
+
+
+def test_template_pool_verify_agents_are_toolless():
+    """vllm#663 rule 2: the verifier compares to the SOURCE, never elsewhere.
+
+    A reader or a verifier holding a tool (web search, terminal) or a memory
+    could ground a value outside the SOURCE the caller supplied. The pipeline
+    reads one source: every agent of the conversation is toolless, memory off.
+    """
+    _cfg, conv = _pool_verify()
+    for ia in conv.inline_agents:
+        assert ia.mcps == [], f"{ia.id} carries MCPs: {ia.mcps}"
+        assert ia.memory.enabled is False, f"{ia.id} carries memory"
+
+
+def test_template_pool_verify_does_not_shadow_shared_presets():
+    """An inline definition shadows a top-level preset of the same id.
+
+    The pool-verify agents are conversation-scoped readers: none may silently
+    replace a shared preset for the conversations that reference it.
+    """
+    cfg, conv = _pool_verify()
+    top_level = {a.id for a in cfg.agents}
+    shadowed = sorted(ia.id for ia in conv.inline_agents if ia.id in top_level)
+    assert shadowed == [], f"pool-verify inline agents shadow shared presets: {shadowed}"
 
 
 def test_template_all_agent_model_refs_resolve():
@@ -290,10 +364,10 @@ def test_deployment_doc_check_detects_drift():
         "| Metric | Count | Notes |\n|---|---|---|\n"
         "| **Models** | 9 | notes |\n"
         "| **Top-level agents** | 44 | notes |\n"
-        "| **Inline agents** (conversation-scoped) | 15 | notes |\n"
+        "| **Inline agents** (conversation-scoped) | 18 | notes |\n"
         "| **Memory-enabled agents** | 5 | notes |\n"
         "| **MCP plugins** | 6 | notes |\n"
-        "| **Conversations** | 11 | notes |\n"
+        "| **Conversations** | 12 | notes |\n"
     )
     bad = good.replace(
         "| **Top-level agents** | 44 |", "| **Top-level agents** | 13 |"
