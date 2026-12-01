@@ -2069,6 +2069,32 @@ def test_admission_records_the_warning_and_blocks_nothing(monkeypatch, tmp_path)
     assert "worktree" not in rec["stages"]                     # nothing reserved or opened
 
 
+def test_admission_warning_is_visible_before_reservation(monkeypatch, tmp_path, capsys):
+    from contextlib import contextmanager
+    args, issue = _admission_args(tmp_path, "Rust port of Search-11.")
+    args.claim = True
+    args.intention = "test"
+    monkeypatch.setattr(D, "refresh_gh_token", lambda repo: "t")
+    monkeypatch.setattr(D, "read_conventions", lambda p: "")
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"verdict": None})
+    monkeypatch.setattr(D, "claim_verdict", lambda seen: None)
+    monkeypatch.setattr(D, "fetch_issue", lambda *a: issue)
+
+    @contextmanager
+    def lock(*args):
+        yield {"held": True}
+
+    def reserve(*args):
+        assert D.EMPTY_ENVELOPE_WARNING in capsys.readouterr().err
+        return {"verdict": "test-stop"}
+
+    monkeypatch.setattr(D, "issue_claim_lock", lock)
+    monkeypatch.setattr(D, "reserve_claim", reserve)
+    rec = {"stages": {}, "calls": [], "admission_warnings": ["prior"]}
+    assert asyncio.run(D.run(args, rec))["verdict"] == "test-stop"
+    assert rec["admission_warnings"] == ["prior", D.EMPTY_ENVELOPE_WARNING]
+
+
 def test_admission_of_a_rust_correction_under_a_short_issue_never_warns(monkeypatch, tmp_path):
     args, issue = _admission_args(tmp_path, "Rust port of Search-11.", exists=True)
     monkeypatch.setattr(D, "refresh_gh_token", lambda repo: "t")

@@ -1364,6 +1364,8 @@ def tag_kernel(rel: str) -> str | None:
 # (968 282 input tokens), and nothing said why until the gate read its own tolerance count.
 # A warning is all this is: it blocks nothing, spends nothing, and is read from the same
 # predicate as the gate -- the presence of a section heading in the issue body.
+# That issue's body was edited on 27/11 and now carries `## Tolerances`: the predicate reads
+# the live body, so #27133 itself no longer warns -- the case it founded stays.
 _MD_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+\S", re.M)
 EMPTY_ENVELOPE_WARNING = ("le corps de l'issue ne porte aucun titre de section : une enveloppe "
                           "n'est pas une spec, aucune tolérance ne peut y être déclarée et "
@@ -10179,13 +10181,17 @@ async def run(args, rec: dict) -> dict:
     rec["stages"]["issue"] = {"title": issue["title"], "state": issue["state"],
                               "labels": issue["labels"], "body_chars": len(issue["body"]),
                               "spec_comment": issue.get("spec_comment")}
-    # ms#1949 ask 3: a warning only, recorded before anything is reserved or paid. `exists`
-    # is read on the --repo checkout: the worktree of the run is not open yet.
+    # ms#1949 ask 3: a warning only, recorded AND printed on stderr at the moment it is
+    # computed (review ms#2047: `rec` reaches disk at the end of run(), a refusal path
+    # rebuilds its own -- so a line held in memory only was never read before payment).
+    # Before anything is reserved or paid. `exists` is read on the --repo checkout: the
+    # worktree of the run is not open yet.
     envelope = empty_envelope_warning(claim_nb, issue.get("body"),
                                       exists=(repo / claim_nb).is_file())
     rec["stages"]["issue"]["admission_warning"] = envelope
     if envelope:
-        rec["admission_warnings"] = [envelope]
+        rec.setdefault("admission_warnings", []).append(envelope)
+        print(f"[admission warning] {envelope}", file=sys.stderr, flush=True)
     if (issue.get("spec_comment") or {}).get("status") == "none-for-target":
         # A lot issue whose spec drafts all name OTHER notebooks: building this one would
         # follow nobody's plan. Refused before the reservation, the worktree and any token.
