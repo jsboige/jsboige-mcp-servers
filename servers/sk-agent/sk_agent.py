@@ -78,6 +78,10 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import httpx
 from mcp.server.fastmcp import FastMCP
 from openai import AsyncOpenAI
+# The SDK's own Timeout class: httpx.Timeout under openai 1.x, httpx2.Timeout
+# from openai 3.x. httpx2 2.17 refuses an httpx.Timeout, so the pool clients
+# must be built with whatever class the installed SDK re-exports.
+from openai import Timeout as OpenAITimeout
 from pydantic import ValidationError
 
 from semantic_kernel import Kernel
@@ -1164,7 +1168,7 @@ class SKAgentManager:
                 client = AsyncOpenAI(
                     api_key=api_key,
                     base_url=model_cfg.base_url,
-                    timeout=httpx.Timeout(
+                    timeout=OpenAITimeout(
                         connect=(
                             model_cfg.connect_timeout_s
                             if model_cfg.connect_timeout_s is not None
@@ -2280,6 +2284,13 @@ class SKAgentManager:
                     )
                     return metrics.to_dict() if metrics.triggered else None
 
+        def thread_messages():
+            # Read lazily, at the first live rewrite: the thread the turn
+            # drains into, or None when there is none to read.
+            live_thread = self._threads.get(conv_id)
+            live = getattr(live_thread, "_chat_history", None) if live_thread else None
+            return list(live.messages) if live is not None else None
+
         return TurnController(
             conversation_id=conv_id,
             agent_id=agent_id,
@@ -2290,6 +2301,7 @@ class SKAgentManager:
             journal_log=log,
             replay_enabled=replay,
             mid_turn_condense=mid_turn_condense,
+            thread_messages=thread_messages,
         )
 
     def _load_journal_epoch(self, conv_id: str) -> EpochState | None:
@@ -2323,6 +2335,22 @@ class SKAgentManager:
         """
         # The turn reached its normal end: nothing left to roll back.
         self._turn_marks.pop(conv_id, None)
+        # A turn the live condenser rewrote was drained into the thread at
+        # shifted indices — rebuild it from the condensed request history
+        # before it is persisted or condensed (TurnController.reconciled_thread).
+        history = getattr(thread, "_chat_history", None)
+        if history is not None:
+            rebuilt = controller.reconciled_thread(list(history.messages))
+            if rebuilt is not None:
+                drained = len(history.messages)
+                history.messages[:] = rebuilt
+                log.info(
+                    "Thread of '%s' rebuilt from the condensed turn history "
+                    "(%d -> %d messages)",
+                    conv_id,
+                    drained,
+                    len(rebuilt),
+                )
         self._threads[conv_id] = thread
         await self._persist_conversation(conv_id, thread)
         result["conversation_id"] = conv_id
@@ -4910,7 +4938,7 @@ async def install_libreoffice(force: bool = False, custom_path: str = "") -> str
                     [custom_path, "--version"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=10,
                 )
                 version = (
@@ -4931,7 +4959,7 @@ async def install_libreoffice(force: bool = False, custom_path: str = "") -> str
                 [libreoffice_cmd, "--version"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=10,
             )
             version = result.stdout.strip() or result.stderr.strip()
@@ -4959,7 +4987,7 @@ async def install_libreoffice(force: bool = False, custom_path: str = "") -> str
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=300,
             )
             if result.returncode == 0:
@@ -4978,7 +5006,7 @@ async def install_libreoffice(force: bool = False, custom_path: str = "") -> str
                 [choco_path, "install", "libreoffice", "-y"],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=300,
             )
             if result.returncode == 0:

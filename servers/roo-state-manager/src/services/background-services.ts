@@ -33,7 +33,7 @@ import { readLockForAtomicity } from './lock-atomicity.js';
 
 // REMOVED: import * as toolExports — was unused, added 6s to startup by importing ALL tools
 import type { StoredConversation } from './unified-store/types.js';
-import { RooStorageDetectorError, RooStorageDetectorErrorCode, GenericErrorCode } from '../types/errors.js';
+import { RooStorageDetectorError, RooStorageDetectorErrorCode, GenericErrorCode } from '@vibesync/core/types/errors';
 // #1140: Lazy import — RooSyncService loads 17 heavy modules (~6s).
 // Only needed when HEARTBEAT_AUTO_START=true (disabled by default).
 // import { RooSyncService } from './RooSyncService.js';
@@ -1387,7 +1387,7 @@ async function verifyQdrantConsistency(state: ServerState): Promise<void> {
         }
 
         // FIX #1199: Wrap countPointsByHostOs with timeout to prevent hanging
-        let qdrantCount = 0;
+        let qdrantCount: number | null = null;
         try {
             const countPromise = taskIndexer.countPointsByHostOs(currentHostId);
             qdrantCount = await Promise.race([
@@ -1402,11 +1402,22 @@ async function verifyQdrantConsistency(state: ServerState): Promise<void> {
             return;
         }
 
+        if (qdrantCount === null) {
+            // #4928: no per-host number for this collection — `host_os` carries no payload
+            // index, or the read did not complete. The engine's "unknown" estimate is the
+            // same for every host, so comparing it warned on every seat. Not a verdict,
+            // so the check is not dated either.
+            console.log(`⏭️  Cohérence Qdrant-Squelettes non vérifiée : pas de nombre par hôte pour cette collection (champ host_os sans index de payload, ou lecture non aboutie) — #4928`);
+            return;
+        }
+
         state.lastQdrantConsistencyCheck = now;
 
         console.log(`📊 Cohérence Qdrant:`);
         console.log(`   - Squelettes locaux indexés: ${localIndexedCount}`);
-        console.log(`   - Points Qdrant (machine ${currentHostId}): ${qdrantCount}`);
+        // #4928: countPointsByHostOs asks Qdrant for a cardinality ESTIMATE (exact: false),
+        // so this number is approximate -- label it instead of implying a full count.
+        console.log(`   - Points Qdrant (machine ${currentHostId}): ${qdrantCount} (estimation)`);
 
         const discrepancy = Math.abs(localIndexedCount - qdrantCount);
         const threshold = Math.max(50, Math.floor(localIndexedCount * 0.25));

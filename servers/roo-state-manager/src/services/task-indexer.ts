@@ -2,7 +2,7 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import { Schemas } from '@qdrant/js-client-rest';
 import { getQdrantClient } from './qdrant.js';
-import { StateManagerError } from '../types/errors.js';
+import { StateManagerError } from '@vibesync/core/types/errors';
 
 // Import des nouveaux modules
 import { validateVectorGlobal } from './task-indexer/EmbeddingValidator.js';
@@ -197,9 +197,10 @@ export class TaskIndexer {
     }
 
     /**
-     * Compte les points dans Qdrant pour un host_os spécifique
+     * Compte les points dans Qdrant pour un host_os spécifique.
+     * `null` = aucun nombre par hôte pour cette collection (#4928) : l'appelant ne compare pas.
      */
-    async countPointsByHostOs(hostOs: string): Promise<number> {
+    async countPointsByHostOs(hostOs: string): Promise<number | null> {
         return countPointsByHostOsVector(hostOs);
     }
 

@@ -16,18 +16,43 @@
  *    `codebase_search` actually resolves for the workspace (probe reuse — risk 1)
  *    and never calls createCollection: the served collection's config is
  *    read-only to it (risk 2). A workspace with no served collection is refused,
- *    not bootstrapped.
+ *    not bootstrapped. The two payload indexes of #4938 are the one exception —
+ *    additive metadata its own count cannot work without, never a config change.
  *  - ID PARITY GATED ON EVIDENCE. Zoo's segmentHash embeds the ABSOLUTE writer
  *    path (`d:\dev\roo-extensions\docs\a.md`), not the relative one — so the
  *    prefix is a property of the corpus, and a run with the wrong prefix would
  *    mint twin ids for identical content. Before anything else the run
  *    recomputes sampled stored points' segmentHash under the given prefix and
  *    REFUSES unless at least one verifies (the P2 replay is the reference).
- *  - STALE PURGE BY filePath BEFORE the upsert. The corpus holds ≥2 generations
- *    of blocks for some files (P2 finding) — Zoo never garbage-collected
- *    re-chunked files (#2609/#2554). A changed file has every existing point
- *    under its filePath deleted, then its new blocks written: after the run the
- *    file owns exactly its current blocks.
+ *  - A CACHE HIT IS VALID ONLY WHILE THE CONTENT EXISTS (#4938). The cache
+ *    point carries the fileHash; the hash alone says the file did not change,
+ *    never that its blocks are still in the collection. Measured: 269 of 989
+ *    files cached at their current hash while owning zero points (coverage
+ *    0.728). Every hit is therefore verified by a per-file NON-EXACT count of
+ *    its content points (`exact: false` — an exact count timed out at 60 s on
+ *    a 16.3 M-point collection, #4928), batched, fail-closed. A hit with no
+ *    content is replanned and journaled as `cache_hit_without_content`.
+ *    `WS_WRITER_CACHE_CONTENT_CHECK=0` restores the unchecked skip.
+ *  - THE COUNT IS WORTH NOTHING WITHOUT A PAYLOAD INDEX (#4938, coordinator
+ *    decision of 27/11). With no index on `filePath`, Qdrant's non-exact count
+ *    answers the same estimate for EVERY path (measured on the served
+ *    collection: 169 003 for each of them), so the check above could never
+ *    answer 0 and the 268 orphaned files were never replanned. A write pass
+ *    that is about to issue the counts therefore ensures two `keyword` payload
+ *    indexes once — `filePath` and `type` — the module's single, ADDITIVE
+ *    schema gesture (nothing about vectors, quantization or the collection
+ *    itself is touched). An index already shown by the collection info is not
+ *    re-created. A dry run creates nothing and trusts the counts only when the
+ *    info read at resolution already shows both indexes. Whenever they cannot
+ *    be ensured, the pass journals `cache_check_unindexed`, issues no count and
+ *    replans every hit — fail-closed, never a blind skip.
+ *  - WRITE FIRST, COLLECT AFTER — BY ID. The corpus holds ≥2 generations of
+ *    blocks for some files (P2 finding): Zoo never garbage-collected re-chunked
+ *    files (#2609/#2554). A changed file's old points are collected AFTER its
+ *    new blocks landed, by id set difference, never by filePath: an id shared
+ *    by both generations is not stale, and deleting it would destroy the block
+ *    just written. A file whose batch failed keeps its previous points — it is
+ *    never emptied, and never cached.
  *  - DRY RUN IS THE DEFAULT, at the service boundary and the tool boundary
  *    alike: the only way to write is an explicit `dryRun: false`.
  *
@@ -58,7 +83,7 @@ import {
 } from './zoo-parity.js';
 import { classifyZooPath } from './zoo-eligibility.js';
 import { listGitVisiblePaths } from './git-visible.js';
-import { parseVectorsConfig, probeWorkspaceCollections, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
+import { parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 import {
 	isWsWriterCodeIndexingEnabled,
 	parseZooCodeContent,
@@ -87,6 +112,111 @@ export { WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 /** Deterministic id of a file's hash-cache point (RSM bookkeeping, type metadata). */
 export function wsWriterCachePointId(relativePath: string): string {
 	return uuidv5(`__rsm_ws_writer_cache__\u0000${relativePath}`, ZOO_CODE_BLOCK_NAMESPACE);
+}
+
+// ── Cache-content check (#4938) ───────────────────────────────────────────────
+
+/**
+ * Kill-switch of the cache-content check. `'0'` restores the pre-#4938 blind
+ * skip: a cache entry whose `fileHash` matches is trusted without asking the
+ * collection whether the file still owns content points. Any other value (or
+ * absent) keeps the check on — the default, because the hole it closes was
+ * measured at 269 empty files out of 989 (coverage 0.728).
+ */
+export const WS_WRITER_CACHE_CONTENT_CHECK_ENV = 'WS_WRITER_CACHE_CONTENT_CHECK';
+
+/** Whether a cache hit must be verified against actual content points. */
+export function isWsWriterCacheContentCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env[WS_WRITER_CACHE_CONTENT_CHECK_ENV] !== '0';
+}
+
+/**
+ * How many per-file content counts one batch carries. The counts of a batch
+ * travel together (bounded concurrency), never the whole corpus at once: each
+ * one is an estimate pass over the shared `ws-*` collection, and this seat is
+ * one of several readers.
+ */
+export const CACHE_CONTENT_CHECK_BATCH = 8;
+
+/**
+ * #4938 (coordinator decision of 27/11, option (a) — index in code) — the two
+ * payload indexes the cache-content count needs. Without an index on
+ * `filePath`, the non-exact `count` answers the collection's own estimate for
+ * every value (measured: the same 169 003 for each path), so the check can
+ * never answer 0; `type` carries the `must_not type=metadata` clause of the
+ * same filter. `keyword`: the filtered values are exact-match strings.
+ */
+export const CACHE_CONTENT_CHECK_INDEXES: ReadonlyArray<{ field: 'filePath' | 'type'; schema: 'keyword' }> = [
+	{ field: 'filePath', schema: 'keyword' },
+	{ field: 'type', schema: 'keyword' },
+];
+
+/** Outcome of ensuring the two indexes on a collection. */
+export interface CacheCheckIndexSetup {
+	/** Both indexes are in place after the call (created now, or already there). */
+	ensured: boolean;
+	/** Fields that could be neither created nor confirmed — counts stay untrusted. */
+	fields_failed: string[];
+	/** Fields whose creation call was actually issued. */
+	fields_called: string[];
+}
+
+/**
+ * Whether a collection info already shows both indexes **as `keyword`** — the
+ * schema an exact-match `count` needs. A field indexed as `text` (or
+ * `integer`, or `bool`) answers estimates like an unindexed field, so its
+ * presence alone is not the index this guard exists for (review Hermes,
+ * ms#2004). `indexes` = readPayloadIndexFields.
+ */
+export function hasCacheCheckPayloadIndexes(indexes: Record<string, string> | null): boolean {
+	return indexes !== null && CACHE_CONTENT_CHECK_INDEXES.every((ix) => indexes[ix.field] === ix.schema);
+}
+
+/**
+ * Create the indexes the cache-content count depends on, for the fields the
+ * caller's read did NOT already confirm as `keyword` (`before` = that read;
+ * null = unknown, every field is asked). Idempotent by construction: a
+ * collection info that already shows both is never asked again, and a server
+ * that answers "already exists" for a field is a success — unless the read
+ * showed that field carrying ANOTHER type, in which case "already exists"
+ * describes the wrong index and leaves the field unconfirmed (review Hermes,
+ * ms#2004).
+ *
+ * `wait: true` is a deliberate difference from the task indexer's payload
+ * indexes (VectorIndexer.ts uses `wait: false`): there an index only makes
+ * reads faster, here the count is meaningless until the index is BUILT — a
+ * pass that did not wait would trust exactly the estimate it is guarding
+ * against. The build runs once per collection (~169 k points here) and is a
+ * no-op on every later pass.
+ *
+ * Never throws: a failed field is reported and the caller fails closed.
+ */
+export async function ensureCacheCheckPayloadIndexes(
+	client: QdrantLike,
+	collection: string,
+	before: Record<string, string> | null = null,
+): Promise<CacheCheckIndexSetup> {
+	const setup: CacheCheckIndexSetup = { ensured: false, fields_failed: [], fields_called: [] };
+	for (const { field, schema } of CACHE_CONTENT_CHECK_INDEXES) {
+		// An index the read already confirms is not asked for again: creation is
+		// a write gesture on a shared collection.
+		if (before !== null && before[field] === schema) continue;
+		if (typeof client.createPayloadIndex !== 'function') {
+			setup.fields_failed.push(field);
+			continue;
+		}
+		setup.fields_called.push(field);
+		// "Already exists" can only be trusted when the read did not show another type.
+		const conflicting = before !== null && before[field] !== undefined && before[field] !== schema;
+		try {
+			await client.createPayloadIndex(collection, { field_name: field, field_schema: schema, wait: true });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			if (conflicting || !/already exists/i.test(message)) setup.fields_failed.push(field);
+		}
+	}
+	setup.ensured = setup.fields_failed.length === 0;
+	return setup;
 }
 
 /**
@@ -358,6 +488,21 @@ export interface WsIndexWriterReport {
 	writer_guard: { ok: boolean; previous_writer: string | null; took_over_from?: string };
 	files_considered: number;
 	files_skipped_unchanged: number;
+	/**
+	 * #4938 — cache hits whose `fileHash` matched but that owned NO content
+	 * point in the collection. They were replanned and re-embedded by this run.
+	 * The journal of the measured hole: > 0 after the first pass that carries
+	 * the check, 0 once the corpus is repaired.
+	 */
+	cache_hit_without_content: number;
+	/**
+	 * #4938 — whether this pass's counts were backed by the two payload indexes
+	 * (`filePath`, `type`): true when they were; false when the indexes could not
+	 * be ensured (no count issued, hits replanned, see `cache_check_unindexed` in
+	 * `warnings`); null when the check had nothing to decide (off, or no cache
+	 * hit to verify).
+	 */
+	cache_check_indexed: boolean | null;
 	files_to_index: number;
 	files_indexed: number;
 	/** Whether Zoo's code population was part of this run (#4819 switch, default on). */
@@ -433,6 +578,71 @@ async function contentPointIdsForFile(client: QdrantLike, collection: string, re
 	return ids;
 }
 
+/**
+ * #4938 — the cache hits that still own content points, verified file by file
+ * with a NON-EXACT count.
+ *
+ * Why the check: measured 269 of 989 files cached at the current `fileHash`
+ * while holding zero content points (coverage 0.728). The hash alone says the
+ * file did not change; only the collection says its blocks are still there.
+ *
+ * `exact: false` is not an optimisation, it is the only mode allowed here: an
+ * exact count is the engine's filtered counter, and on a 16.3 M-point
+ * collection it took the HTTP request down at 60 s (#4928). The estimate
+ * (`estimate_cardinality`) has no engine timer and answers in milliseconds —
+ * and a zero answer is unambiguous for our purpose: no block at all.
+ *
+ * Fail-closed: a count that cannot answer refuses the run. Reading it as "the
+ * cache is right" would restore exactly the blind skip this closes; reading it
+ * as "no content" would re-embed the whole corpus on a transient error.
+ */
+async function filesWithContentPoints(
+	client: QdrantLike,
+	collection: string,
+	relNativePaths: string[],
+): Promise<Set<string>> {
+	const withContent = new Set<string>();
+	if (relNativePaths.length === 0) return withContent;
+	if (typeof client.count !== 'function') {
+		throw new Error(
+			`qdrant client exposes no count (${relNativePaths.length} cache hit(s) to verify) — ` +
+			`refusing to trust a cache hit blind (#4938). Run with ${WS_WRITER_CACHE_CONTENT_CHECK_ENV}=0 ` +
+			`to restore the unchecked skip deliberately.`
+		);
+	}
+	for (let i = 0; i < relNativePaths.length; i += CACHE_CONTENT_CHECK_BATCH) {
+		const batch = relNativePaths.slice(i, i + CACHE_CONTENT_CHECK_BATCH);
+		await Promise.all(batch.map(async (relNative) => {
+			let res: any;
+			try {
+				res = await client.count!(collection, {
+					exact: false,
+					filter: {
+						must: [{ key: 'filePath', match: { value: relNative } }],
+						must_not: [{ key: 'type', match: { value: 'metadata' } }],
+					},
+				});
+			} catch (error) {
+				throw new Error(
+					`cannot count the content points of ${relNative} in ${collection} ` +
+					`(${error instanceof Error ? error.message : String(error)}) — refusing to trust a cache hit blind (#4938).`
+				);
+			}
+			// SDK-unwrapped (`{ count }`) first; the raw HTTP envelope tolerated
+			// for the same reason as responsePoints above.
+			const count = Number(res?.count ?? res?.result?.count);
+			if (!Number.isFinite(count)) {
+				throw new Error(
+					`count of ${relNative} in ${collection} answered ${JSON.stringify(res)} — ` +
+					`refusing to trust a cache hit blind (#4938).`
+				);
+			}
+			if (count > 0) withContent.add(relNative);
+		}));
+	}
+	return withContent;
+}
+
 /** Every RSM hash-cache point of the collection (the managed-file set). */
 async function scrollCachePoints(
 	client: QdrantLike,
@@ -481,11 +691,14 @@ async function deleteIds(client: QdrantLike, collection: string, ids: string[]):
  * One guarded incremental run over the served ws- collection.
  *
  * Order of operations is load-bearing: resolve → validate prefix → writer
- * guard → plan (cache skip) → [dry run stops] → claim sentinel → purge stale
- * points of changed/removed files → embed + upsert new blocks → write cache
- * points. A crash between purge and upsert leaves a file unindexed (the next
- * run re-indexes it — the cache was not written); it never leaves stale AND
- * fresh generations coexisting.
+ * guard → plan (cache skip, verified against content since #4938) → [dry run
+ * stops] → claim sentinel → parse + chunk budget → read the old ids → embed +
+ * upsert new blocks → collect the old generation by id → write cache points.
+ * A crash anywhere between the first upsert and the cache write leaves the
+ * file with its new blocks (plus maybe its old ones, never zero of its own —
+ * the cache is what would make the next run skip) and the next run replans it
+ * (no cache was written). It never leaves stale AND fresh generations
+ * consecrated as "unchanged".
  */
 export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndexWriterReport> {
 	const startedAt = Date.now();
@@ -502,6 +715,10 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	let collection: string;
 	let resolvedBy: 'explicit' | 'hash' | 'content-match';
 	let vectorConfig: { size: number; distance: string } | null = null;
+	// #4938 — payload indexes (field → data_type) on the resolved collection,
+	// read from the same getCollection answer that yields the vector config (no
+	// extra request).
+	let payloadFields: Record<string, string> | null = null;
 	if (deps.collection) {
 		collection = deps.collection;
 		resolvedBy = 'explicit';
@@ -510,6 +727,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		}
 		const info: any = await deps.client.getCollection(collection); // absent → throws → refuse
 		vectorConfig = parseVectorsConfig(info);
+		payloadFields = readPayloadIndexFields(info);
 	} else {
 		const probe = await probeWorkspaceCollections(deps.client, deps.workspaceRoot);
 		if (!probe.resolved) {
@@ -523,6 +741,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		collection = probe.resolved;
 		resolvedBy = probe.resolved_by === 'content-match' ? 'content-match' : 'hash';
 		vectorConfig = probe.resolved_vectors;
+		payloadFields = probe.resolved_payload_fields;
 	}
 	if (!vectorConfig) {
 		throw new Error(
@@ -628,8 +847,11 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	candidates.sort();
 	if (droppedOversize > 0) warnings.push(`${droppedOversize} file(s) over ${MAX_WS_WRITER_FILE_BYTES} bytes skipped (Zoo's scanner cap)`);
 
-	// 5. Cache lookup — batched retrieve by deterministic cache ids.
-	const cacheHits = new Map<string, string>();
+	// 5. Cache lookup — batched retrieve by deterministic cache ids. The record
+	// carries what the point WAS worth: `contentPoints` is how many blocks the
+	// run that wrote it landed (absent on entries from before #4938 → null,
+	// verified by count like any other).
+	const cacheHits = new Map<string, { fileHash: string; contentPoints: number | null }>();
 	if (typeof deps.client.retrieve === 'function') {
 		for (let i = 0; i < candidates.length; i += 500) {
 			const batch = candidates.slice(i, i + 500);
@@ -640,18 +862,31 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			});
 			for (const pt of responsePoints(res)) {
 				if (pt?.payload?.source === 'rsm-ws-writer-cache' && typeof pt.payload.filePath === 'string') {
-					cacheHits.set(String(pt.payload.filePath), String(pt.payload.fileHash ?? ''));
+					cacheHits.set(String(pt.payload.filePath), {
+						fileHash: String(pt.payload.fileHash ?? ''),
+						contentPoints: typeof pt.payload.contentPoints === 'number' ? pt.payload.contentPoints : null,
+					});
 				}
 			}
 		}
 	}
 
-	// 6. Plan: skip unchanged, read the rest.
-	const toIndex: { relPath: string; relNative: string; content: string; fileHash: string }[] = [];
-	let skippedUnchanged = 0;
-	let truncated = false;
+	// 6. Plan: read + hash every candidate, then verify the cache hits.
+	//
+	// #4938 — the hash alone is NOT a valid cache: measured 269 files cached at
+	// their current hash while owning zero content points (purge-then-write
+	// window, or a filePath purge issued elsewhere). A hit is trusted only once
+	// the collection confirms the file still has content; otherwise it is
+	// replanned like any miss and the report journals it.
+	const cacheCheckEnabled = isWsWriterCacheContentCheckEnabled();
+	const read: {
+		relPath: string;
+		relNative: string;
+		content: string;
+		fileHash: string;
+		hit: { fileHash: string; contentPoints: number | null } | null;
+	}[] = [];
 	for (const relPath of candidates) {
-		if (toIndex.length >= maxFiles) { truncated = true; break; }
 		let content: string;
 		try {
 			content = readFileSync(join(deps.workspaceRoot, relPath), 'utf8');
@@ -660,8 +895,84 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			continue;
 		}
 		const fileHash = fileHashOf(content);
-		if (cacheHits.get(relPath) === fileHash) { skippedUnchanged++; continue; }
-		toIndex.push({ relPath, relNative: toNativeRel(relPath), content, fileHash });
+		const entry = cacheHits.get(relPath);
+		read.push({
+			relPath,
+			relNative: toNativeRel(relPath),
+			content,
+			fileHash,
+			hit: entry && entry.fileHash === fileHash ? entry : null,
+		});
+	}
+
+	// 6b. Content check — only for the hits it can decide, batched, fail-closed.
+	// A hit whose cache says `contentPoints === 0` needs no count: the file was
+	// legitimately empty at write time and is unchanged since, so re-asking
+	// would replan it forever and the journal would never return to 0.
+	//
+	// #4938 — the count decides nothing unless `filePath` and `type` are
+	// indexed: without an index the non-exact count answers the same estimate
+	// for every path. A write pass that is about to count therefore ensures the
+	// two indexes, once per pass (one the collection info already shows is not
+	// re-created). A dry run writes nothing, so it trusts only what the info
+	// read shows. When the indexes cannot be ensured, NO count is issued and
+	// every hit is replanned: the pass journals `cache_check_unindexed`, not
+	// `cache_hit_without_content` — it holds no verdict on the content.
+	const hitsNeedingDecision = read.filter((r) => r.hit !== null && r.hit.contentPoints !== 0).map((r) => r.relNative);
+	let cacheCheckTrusted = false;
+	let cacheCheckIndexed: boolean | null = null;
+	if (cacheCheckEnabled && hitsNeedingDecision.length > 0) {
+		cacheCheckIndexed = false;
+		if (hasCacheCheckPayloadIndexes(payloadFields)) {
+			cacheCheckTrusted = true;
+		} else if (!dryRun) {
+			const setup = await ensureCacheCheckPayloadIndexes(deps.client, collection, payloadFields);
+			cacheCheckTrusted = setup.ensured;
+		}
+		if (!cacheCheckTrusted) {
+			warnings.push(
+				`cache_check_unindexed: ${collection} shows no confirmed keyword payload index on ` +
+				`${CACHE_CONTENT_CHECK_INDEXES.map((ix) => ix.field).join(' / ')} — ${hitsNeedingDecision.length} cache hit(s) ` +
+				`NOT verified and replanned, no count issued (an unindexed non-exact count answers the same estimate ` +
+				`for every path). A write pass creates the two indexes itself; a dry run only reads them (#4938).`
+			);
+		}
+		cacheCheckIndexed = cacheCheckTrusted;
+	}
+	const hitsToVerify = cacheCheckTrusted ? hitsNeedingDecision : [];
+	const hitsWithContent = await filesWithContentPoints(deps.client, collection, hitsToVerify);
+	let cacheHitWithoutContent = 0;
+
+	// 6c. Budget in candidate order: a verified hit costs no budget, an orphaned
+	// hit does (it is replanned).
+	const toIndex: { relPath: string; relNative: string; content: string; fileHash: string }[] = [];
+	let skippedUnchanged = 0;
+	let truncated = false;
+	for (const r of read) {
+		if (toIndex.length >= maxFiles) { truncated = true; break; }
+		if (r.hit !== null) {
+			if (!cacheCheckEnabled || r.hit.contentPoints === 0) {
+				// check off (blind skip restored), or legitimately empty at write time
+				skippedUnchanged++;
+				continue;
+			}
+			if (!cacheCheckTrusted) {
+				// untrusted count: replanned below, no verdict on the content (#4938)
+			} else if (hitsWithContent.has(r.relNative)) {
+				skippedUnchanged++;
+				continue;
+			} else {
+				cacheHitWithoutContent++;
+			}
+		}
+		toIndex.push({ relPath: r.relPath, relNative: r.relNative, content: r.content, fileHash: r.fileHash });
+	}
+
+	if (cacheHitWithoutContent > 0) {
+		warnings.push(
+			`${cacheHitWithoutContent} file(s) carried the current fileHash in the writer cache with NO content ` +
+			`point in ${collection} — replanned and re-embedded (cache_hit_without_content, #4938)`
+		);
 	}
 
 	// 7. Deleted-file GC over the MANAGED set only (our cache points). Zoo-era
@@ -687,6 +998,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		},
 		files_considered: candidates.length,
 		files_skipped_unchanged: skippedUnchanged,
+		cache_hit_without_content: cacheHitWithoutContent,
+		cache_check_indexed: cacheCheckIndexed,
 		files_to_index: toIndex.length,
 		files_indexed: 0,
 		code_indexing_enabled: codeEnabled,
@@ -756,23 +1069,21 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		planned.push({ item, blocks });
 	}
 
-	// 9. Purge stale points BEFORE any upsert (the P2 ≥2-generations finding),
-	// over the files this run fully rewrites.
-	let pointsDeleted = 0;
+	// 9. READ the old generation of every file this run fully rewrites — the
+	// deletion itself waits for the write (#4938). Purging first is what left a
+	// file with ZERO points when its embedding batch failed: until its
+	// replacement lands, the old generation is the file's only content.
+	// A read that cannot answer still refuses (same class as the prefix guard):
+	// an empty id list would leave the old generation beside the new one.
+	const oldIdsByFile = new Map<string, string[]>();
 	for (const { item } of planned) {
-		const ids = await contentPointIdsForFile(deps.client, collection, item.relNative);
-		await deleteIds(deps.client, collection, ids);
-		pointsDeleted += ids.length;
+		oldIdsByFile.set(item.relPath, await contentPointIdsForFile(deps.client, collection, item.relNative));
 	}
-	const removedCacheIds: string[] = [];
+	const oldIdsByRemoved = new Map<string, string[]>();
 	for (const filePath of removed) {
-		const ids = await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath));
-		await deleteIds(deps.client, collection, ids);
-		pointsDeleted += ids.length;
-		removedCacheIds.push(wsWriterCachePointId(filePath));
+		oldIdsByRemoved.set(filePath, await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath)));
 	}
-	await deleteIds(deps.client, collection, removedCacheIds);
-	report.points_deleted = pointsDeleted;
+	let pointsDeleted = 0;
 
 	// 10. Embed and upsert — Zoo ids, Zoo payload, nothing else. Every file in
 	// `planned` fits whole: the budget above already excluded the rest.
@@ -787,6 +1098,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 
 	let written = 0;
 	const writtenByFile = new Map<string, number>();
+	/** #4938 — the ids this run actually landed, per file (the GC's keep-set). */
+	const landedIdsByFile = new Map<string, Set<string>>();
 	const batchTotal = Math.ceil(pending.length / batchSize);
 	for (let i = 0; i < pending.length; i += batchSize) {
 		const batch = pending.slice(i, i + batchSize);
@@ -817,7 +1130,12 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			report.batches++;
 			report.chunks_embedded += batch.length;
 			written += batch.length;
-			for (const b of batch) writtenByFile.set(b.relPath, (writtenByFile.get(b.relPath) ?? 0) + 1);
+			for (const b of batch) {
+				writtenByFile.set(b.relPath, (writtenByFile.get(b.relPath) ?? 0) + 1);
+				let landed = landedIdsByFile.get(b.relPath);
+				if (!landed) { landed = new Set<string>(); landedIdsByFile.set(b.relPath, landed); }
+				landed.add(b.id);
+			}
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			report.batches_failed++;
@@ -835,6 +1153,29 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		([relPath, total]) => total > 0 && (writtenByFile.get(relPath) ?? 0) === total,
 	).length;
 
+	// 10b. Collect the old generation AFTER the write (#4938) — by ID, never by
+	// filePath. An id the new generation shares with the old one is NOT stale:
+	// deleting it would destroy the block just written, which is how a rewrite
+	// that shared a chunk silently lost it. Only a file whose blocks ALL landed
+	// is collected; a failed batch leaves the file its previous points instead
+	// of emptying it, and the next run replans it (no cache was written).
+	const collectIds: string[] = [];
+	for (const { item } of planned) {
+		const total = plannedByFile.get(item.relPath) ?? 0;
+		if ((writtenByFile.get(item.relPath) ?? 0) !== total) continue;
+		const landed = landedIdsByFile.get(item.relPath) ?? new Set<string>();
+		for (const id of oldIdsByFile.get(item.relPath) ?? []) {
+			if (!landed.has(id)) collectIds.push(id);
+		}
+	}
+	for (const filePath of removed) {
+		for (const id of oldIdsByRemoved.get(filePath) ?? []) collectIds.push(id);
+	}
+	await deleteIds(deps.client, collection, collectIds);
+	pointsDeleted = collectIds.length;
+	await deleteIds(deps.client, collection, removed.map((filePath) => wsWriterCachePointId(filePath)));
+	report.points_deleted = pointsDeleted;
+
 	// 11. Cache points for every file whose blocks ALL landed — the incremental
 	// skip key for the next run. A file spanning several batches that lost one
 	// of them is NEVER cached (#4736 P3 review CRITICAL: it used to be, and the
@@ -847,7 +1188,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		cacheUids.push(wsWriterCachePointId(item.relPath));
 	}
 	if (cacheUids.length > 0 && typeof deps.client.upsert === 'function') {
-		const byPath = new Map(planned.map(({ item }) => [wsWriterCachePointId(item.relPath), item]));
+		const byPath = new Map(planned.map(({ item, blocks }) => [wsWriterCachePointId(item.relPath), { item, blocks }]));
 		for (let i = 0; i < cacheUids.length; i += 500) {
 			const slice = cacheUids.slice(i, i + 500);
 			await deps.client.upsert(collection, {
@@ -858,8 +1199,12 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 					payload: {
 						type: 'metadata',
 						source: 'rsm-ws-writer-cache',
-						filePath: byPath.get(id)!.relPath,
-						fileHash: byPath.get(id)!.fileHash,
+						filePath: byPath.get(id)!.item.relPath,
+						fileHash: byPath.get(id)!.item.fileHash,
+						// #4938 — how many blocks this write landed. It is what lets
+						// the next run trust a legitimately empty file (0) without a
+						// count, and verify everyone else against the collection.
+						contentPoints: byPath.get(id)!.blocks.length,
 						writer: deps.writer,
 						since: now(),
 					},

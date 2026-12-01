@@ -434,14 +434,46 @@ function parseStepExcludeRaw(raw: string): { entries: CascadeStepExclusion[]; en
  * Les noms PRÉFIXÉS sont couverts (`ANTHROPIC_API_KEY=`, `DB_PASSWORD=`,
  * `AWS_SECRET_ACCESS_KEY=`, `HF_TOKEN=`) : un `.env` complet glissé dans un
  * champ string autorisé doit être rejeté, pas accepté.
+ *
+ * #1957 (GO (a) d'ai-01, 29/11) — cette liste est la MOITIÉ « refus » de la
+ * parité avec la couche de masquage partagée
+ * (`@vibesync/core/utils/secret-redaction`) : les DEUX couches reconnaissent un
+ * jeton, l'une le MASQUE à la publication, l'autre le REFUSE à l'écriture. Un
+ * jeton masqué mais accepté ici est un secret qui atterrit dans le `.env` d'un
+ * siège ; un jeton refusé mais non masqué est une prose qui disparaît d'un
+ * dashboard. Mesuré le 28/11 : 29 des 44 formes masquées n'étaient pas refusées,
+ * 2 refusées n'étaient pas masquées.
+ *
+ * Règle de parité : tout ce que le masqueur MASQUE est REFUSÉ ici. La borne
+ * gauche `\b` est retirée des familles GitHub et `Bearer`/`Basic` (un jeton
+ * COLLÉ à du texte est masqué, donc il doit être refusé), et la classe Slack est
+ * étendue à `xox[baprs]-`, celle du masqueur — ne couvrir que `xox[bp]-`
+ * laisserait `xoxa-`/`xoxr-`/`xoxs-` masqués et non refusés, la même famille de
+ * défaut.
+ *
+ * Écarts restants, tous dans le sens STRICT (cette couche refuse plus que le
+ * masqueur ne masque, jamais l'inverse) :
+ *  - `sk-` : seuil `16` ici contre `20` au masquage (ms#1619). Même borne gauche :
+ *    un préfixe précédé d'une LETTRE n'est une clé pour aucune des deux couches
+ *    (`task-`, `disk-`, `risk-`, `desk-`).
+ *  - `gh[opsur]_` : seuil `20` ici contre `36` au masquage — un jeton de 20 à 35
+ *    caractères est refusé ici, laissé tel quel par le masqueur.
+ *  - `Bearer` : même seuil (`1`), mais la classe est le SUPERSET des deux
+ *    (`[A-Za-z0-9_+/=.\-]`) — une valeur que le masqueur laisse (`+` ou `/` en
+ *    tête) est refusée quand même.
+ *
+ * `cascade-payload.test.ts` (§ « parité #1957 ») pinne la propriété sur les 44
+ * formes mesurées ET par balayage (8 contextes × corps de 1 à 48 caractères) :
+ * une correction de borne qui n'atterrirait que d'un côté y échoue.
  */
 const SECRET_PATTERNS: Array<{ re: RegExp; name: string }> = [
-    { re: /\bsk-[A-Za-z0-9_-]{16,}/, name: 'clé API sk-…' },
-    { re: /\bghp_[A-Za-z0-9]{20,}/, name: 'token GitHub' },
-    { re: /\bgho_[A-Za-z0-9]{20,}/, name: 'token GitHub OAuth' },
-    { re: /\bgithub_pat_[A-Za-z0-9_]{20,}/, name: 'token GitHub fine-grained' },
+    { re: /(?<![A-Za-z])sk-[A-Za-z0-9_-]{16,}/, name: 'clé API sk-…' },
+    { re: /gh[opsur]_[A-Za-z0-9]{20,}/, name: 'token GitHub' },
+    { re: /github_pat_[A-Za-z0-9_]{20,}/, name: 'token GitHub fine-grained' },
+    { re: /xox[baprs]-[A-Za-z0-9-]{10,}/, name: 'token Slack' },
     { re: /\b\w*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSPHRASE)\w*\s*[:=]/i, name: 'assignation de secret' },
-    { re: /\b(Bearer|Basic)\s+[A-Za-z0-9+/=]{20,}/i, name: 'header d\'authentification' },
+    { re: /Bearer\s+[A-Za-z0-9_+/=.\-]+/i, name: 'header d\'authentification Bearer' },
+    { re: /Basic\s+[A-Za-z0-9+/=]{20,}/i, name: 'header d\'authentification Basic' },
 ];
 
 /** Clés top-level autorisées — toute autre clé = refus (allow-list stricte). */

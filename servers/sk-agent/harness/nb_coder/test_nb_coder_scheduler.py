@@ -150,17 +150,73 @@ def test_capacity_deferred_is_retried_after_backoff(tmp_path):
     clock["t"] += 10
     sched.tick()                                  # reap -> deferred
     g = sched.state["grains"]["#1:Dir/N1.ipynb"]
-    assert g["status"] == "deferred" and g["attempts"] == 1
+    # a bare (pre-work) refusal judged nothing: its launch is refunded
+    assert g["status"] == "deferred" and g["attempts"] == 0
+    assert g["gate_refusals"] == 1
     assert g["not_before"] > clock["t"]
     clock["t"] += 5                               # still inside backoff
     assert sched.tick()["launched"] == 0
     clock["t"] = g["not_before"] + 1
-    assert sched.tick()["launched"] == 1 and g["attempts"] == 2
+    assert sched.tick()["launched"] == 1 and g["attempts"] == 1
+
+
+def test_prework_capacity_refusals_never_exhaust_attempts(tmp_path):
+    """Measured 28-29/11 (conveyor-20261128): the driver's own probe, 60-120 s after a
+    green launch, read red on a KV-saturated engine; 38 bare refusals were each counted
+    as a launch and CoursIA#29148/#29149/#29150 died `attempts-exhausted` with no
+    content failure. The refusals are refunded, and the backoff grows on their own
+    counter -- a refunded attempt would pin it at --backoff-s."""
+    clock = {"t": 1000.0}
+    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate", rc=1,
+                          done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_attempts=1)
+    sched.clock = lambda: clock["t"]
+    key = "#1:Dir/N1.ipynb"
+    waits = []
+    for _ in range(3):
+        assert sched.tick()["launched"] == 1      # launch
+        clock["t"] += 10
+        sched.tick()                              # reap -> deferred, refunded
+        g = sched.state["grains"][key]
+        assert g["status"] == "deferred" and g["attempts"] == 0
+        waits.append(g["not_before"] - clock["t"])
+        clock["t"] = g["not_before"] + 1
+    assert g["gate_refusals"] == 3
+    assert waits == [60.0, 120.0, 180.0]
+    events = [json.loads(l) for l in
+              (sched.state_dir / "scheduler.jsonl").read_text().splitlines()]
+    assert not any(e["kind"] == "attempts-exhausted" for e in events)
+    deferred = [e for e in events if e["kind"] == "deferred"]
+    assert all(e.get("refunded") is True for e in deferred) and len(deferred) == 3
+
+
+def test_gate_refusals_exhausted_becomes_terminal(tmp_path):
+    clock = {"t": 1000.0}
+    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate", rc=1,
+                          done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_gate_refusals=2)
+    sched.clock = lambda: clock["t"]
+    key = "#1:Dir/N1.ipynb"
+    for _ in range(2):
+        assert sched.tick()["launched"] == 1
+        clock["t"] += 10
+        sched.tick()
+        clock["t"] = sched.state["grains"][key]["not_before"] + 1
+    r = sched.tick()                              # cap reached -> failed, no relaunch
+    assert r["launched"] == 0
+    assert sched.state["grains"][key]["status"] == "failed"
+    events = [json.loads(l) for l in
+              (sched.state_dir / "scheduler.jsonl").read_text().splitlines()]
+    ex = [e for e in events if e["kind"] == "gate-refusals-exhausted"]
+    assert len(ex) == 1 and ex[0]["gate_refusals"] == 2 and ex[0]["attempts"] == 0
+    assert not any(e["kind"] == "attempts-exhausted" for e in events)
 
 
 def test_attempts_exhausted_becomes_terminal(tmp_path):
     clock = {"t": 1000.0}
-    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate", rc=1,
+    # a MID-RUN refusal (suffixed verdict) met real work: it still spends its launch
+    spawn = SpawnRecorder(verdict="deferred-by-capacity-gate: capacity gate refused "
+                                  "dispatch to swift (verdict red)", rc=1,
                           done_after=0)
     sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_attempts=1)
     sched.clock = lambda: clock["t"]
@@ -741,17 +797,224 @@ def test_same_issue_grains_are_not_serialized_by_the_scheduler(tmp_path):
     assert sched.tick()["launched"] == 2
 
 
-def test_implicit_occupation_deferral_is_retried_not_failed(tmp_path):
+def _parked(tmp_path, verdict="deferred-by-claim-implicit-occupation:#28852,#28861"):
+    """One grain launched once and PARKED on the occupation its verdict names (28/11,
+    CoursIA#27133 MGS-24: two PRs of myia-po-2028:claudish disjoint from the notebook)."""
     clock = {"t": 1000.0}
-    spawn = SpawnRecorder(verdict="deferred-by-claim-implicit-occupation:#27691",
-                          rc=1, done_after=0)
+    spawn = SpawnRecorder(verdict=verdict, rc=1, done_after=0)
     sched = make_sched(tmp_path, [item(1)], spawn=spawn)
     sched.clock = lambda: clock["t"]
-    sched.tick()
+    sched.tick()                                  # launch
     clock["t"] += 10
+    sched.tick()                                  # reap -> parked
+    return sched, clock, spawn, sched.state["grains"]["#1:Dir/N1.ipynb"]
+
+
+def _events(sched, kind):
+    path = sched.state_dir / "scheduler.jsonl"
+    return [json.loads(l) for l in path.read_text().splitlines()
+            if json.loads(l)["kind"] == kind]
+
+
+def test_implicit_occupation_parks_the_grain_instead_of_burning_launches(tmp_path, monkeypatch):
+    """Measured 28/11 on CoursIA#27133 (MGS-24): the guard's IMPLICIT leg names another
+    lane's open PRs (#28852 MGS-28, #28861 MGS-25) whose files are DISJOINT from the
+    notebook. The ordinary backoff re-launched the driver six times in 30 minutes -- 3-4
+    min of guard enumeration each, the same answer every time -- and the sixth exhausted
+    the launches: `attempts-exhausted`, grain `failed`, nothing judged, against an
+    occupation that had already lasted a day. A wait whose end is another lane's event
+    is PARKED: the launch is refunded, and no timer launches the grain again."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    assert g["status"] == "deferred"          # not failed
+    assert g["occupation_wait"] is True
+    assert g["occupation_prs"] == [28852, 28861]
+    assert g["attempts"] == 0, "the launch that met the occupation is refunded"
+    assert g["not_before"] == 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S
+    # The tick below runs the occupation probe. Unstubbed, it read the LIVE state of
+    # CoursIA#28852/#28861: both closed since, so the park cleared and the grain was
+    # launched -- red on every seat once those PRs closed (29/11). The timer is what this
+    # test pins; the PRs it waits on are held open here.
+    seen = _pr_states(monkeypatch, {28852: "open", 28861: "open"})
+    clock["t"] = g["not_before"] + 5 * S.IMPLICIT_OCCUPATION_PROBE_S
+    assert sched.tick()["launched"] == 0, "a parked grain is never launched on a timer"
+    assert seen == [28852, 28861], "the probe read the stub, never GitHub"
+    assert len(spawn.calls) == 1
+    assert len(_events(sched, "occupation-parked")) == 1
+    assert _events(sched, "occupation-parked")[0]["prs"] == ["#28852", "#28861"]
+
+
+def test_a_parked_grain_never_exhausts_its_launches(tmp_path):
+    """The sweep that makes an exhausted deferral terminal skips a parked grain: its
+    launches were refunded, and its wait has no end of its own to run out of."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    sched.args.max_attempts = 0
+    sched.state["grains"]["#1:Dir/N1.ipynb"]["attempts"] = 7
     sched.tick()
+    assert sched.state["grains"]["#1:Dir/N1.ipynb"]["status"] == "deferred"
+    assert not _events(sched, "attempts-exhausted")
+
+
+@pytest.mark.parametrize("status", ["deferred", "pending"])
+def test_a_retry_on_a_parked_grain_is_absorbed_and_keeps_the_park(tmp_path, status):
+    """Measured 28/11 on CoursIA#27133 (MGS-24): two raised retry generations, two
+    `retry-ignored`, park intact -- while the code comment claimed the operator's retry
+    clears the wait on another lane's PR. A parked grain is `deferred` or `pending`, never
+    `failed`, so it returns before the pops; the park ends when the other lane's PRs close.
+    The event now names the park (#1987). `pending` is the status MGS-24 was recorded at on
+    the seat (occupation_wait set, retry = 2); `deferred` is the one the reap writes."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    g["status"] = status
+    _requeue(sched, tmp_path, item(1) | {"retry": 1})
     g = sched.state["grains"]["#1:Dir/N1.ipynb"]
-    assert g["status"] == "deferred" and g["not_before"] > clock["t"]
+    assert g["status"] == status, "the park is not released by a retry"
+    assert g["retry"] == 1, "the generation is recorded even when it is absorbed"
+    assert g["occupation_wait"] is True
+    assert g["occupation_prs"] == [28852, 28861]
+    assert g.get("occupation_since") is not None
+    ev = _events(sched, "retry-ignored")[-1]
+    assert ev["status"] == status and ev["retry"] == 1
+    assert ev["occupation_wait"] is True
+    assert ev["occupation_prs"] == ["#28852", "#28861"]
+    assert len(spawn.calls) == 1, "an absorbed retry never launches the driver"
+
+
+def test_an_occupation_that_names_no_pr_keeps_the_ordinary_backoff(tmp_path):
+    """Nothing can be waited on when the verdict names no PR: the deferral stays the
+    ordinary one (deferred, launched again after backoff), never a park without a key."""
+    sched, clock, spawn, g = _parked(tmp_path, verdict="deferred-by-claim-implicit-occupation:")
+    assert g["status"] == "deferred" and not g.get("occupation_wait")
+    assert g["attempts"] == 1, "nothing was refunded: there was no PR to wait on"
+
+
+def _pr_states(monkeypatch, states):
+    """The PR-state reader as the probe calls it: one entry per call, in order."""
+    seen = []
+
+    def fake(number):
+        seen.append(number)
+        return states[number]
+    monkeypatch.setattr(S, "pull_request_state", fake)
+    return seen
+
+
+def test_a_parked_grain_is_reoffered_when_the_named_prs_close(tmp_path, monkeypatch):
+    """The occupation ends when the PRs close (merged or abandoned): the park clears, the
+    launches it burnt are refunded, and the guard alone judges the next launch."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    seen = _pr_states(monkeypatch, {28852: "closed", 28861: "closed"})
+    now = 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S + 1
+    sched._occupation_probe(now=now)
+    assert seen == [28852, 28861]
+    assert g["occupation_wait"] is False and g["occupation_prs"] == []
+    assert g["not_before"] == now and g["attempts"] == 0
+    assert len(_events(sched, "occupation-cleared")) == 1
+    clock["t"] = now + 1
+    sched.clock = lambda: clock["t"]
+    assert sched.tick()["launched"] == 1, "the grain is launched again for the guard to judge"
+
+
+def test_one_pr_still_open_keeps_the_park(tmp_path, monkeypatch):
+    sched, clock, spawn, g = _parked(tmp_path)
+    seen = _pr_states(monkeypatch, {28852: "closed", 28861: "open"})
+    now = 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S + 1
+    sched._occupation_probe(now=now)
+    assert seen == [28852, 28861]
+    assert g["occupation_wait"] is True and g["occupation_prs"] == [28852, 28861]
+    assert g["not_before"] == now + S.IMPLICIT_OCCUPATION_PROBE_S
+    assert not _events(sched, "occupation-cleared")
+    assert _events(sched, "occupation-holds")[0]["prs"] == {"#28852": "closed", "#28861": "open"}
+
+
+def test_an_unread_pr_state_keeps_the_park(tmp_path, monkeypatch):
+    """A read GitHub does not answer is not a closed PR: the park holds, and the reader
+    stops at the first unread state instead of spending the rest of its budget."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    seen = _pr_states(monkeypatch, {28852: None, 28861: "closed"})
+    now = 1010.0 + S.IMPLICIT_OCCUPATION_PROBE_S + 1
+    sched._occupation_probe(now=now)
+    assert seen == [28852]
+    assert g["occupation_wait"] is True and g["occupation_prs"] == [28852, 28861]
+    assert not _events(sched, "occupation-cleared")
+    assert _events(sched, "occupation-holds")[0]["prs"] == {"#28852": "unknown"}
+
+
+def test_a_hung_state_read_keeps_the_park_and_the_scheduler(tmp_path, monkeypatch):
+    """Review of this PR (myia-po-2028:claudish, replayed on the PR head): the reader's
+    docstring said "raises nothing", but a `gh` hung past CLAIM_READ_TIMEOUT_S raises
+    TimeoutExpired, and the probe called it with no try. The exception left tick(), and
+    run() catches nothing, so the scheduler exited with its running grains orphaned.
+    A hung read is a FAILED READ: the park holds and the scheduler survives it."""
+    sched, clock, spawn, g = _parked(tmp_path)
+
+    def hung(argv, **kw):
+        raise S.subprocess.TimeoutExpired(argv, S.CLAIM_READ_TIMEOUT_S)
+    monkeypatch.setattr(S.subprocess, "run", hung)
+    assert S.pull_request_state(28852) is None
+    clock["t"] = g["not_before"] + 1
+    sched.tick()                                # the probe runs inside: must not raise
+    assert g["occupation_wait"] is True and g["occupation_prs"] == [28852, 28861]
+    assert not _events(sched, "occupation-cleared")
+    assert _events(sched, "occupation-holds")[0]["prs"]["#28852"] == "unknown"
+    assert len(spawn.calls) == 1, "no launch: the grain stays parked"
+
+
+def test_a_missing_gh_is_a_failed_read_not_a_crash(monkeypatch):
+    """`gh` absent from PATH raises FileNotFoundError before any timeout: an OSError is
+    read as "GitHub did not answer", never propagated."""
+    def missing(argv, **kw):
+        raise FileNotFoundError(argv[0])
+    monkeypatch.setattr(S.subprocess, "run", missing)
+    assert S.pull_request_state(28861) is None
+
+
+def test_a_park_outliving_max_future_lets_the_batch_drain(tmp_path, monkeypatch):
+    """Review finding 2: each probe pushes the park's `not_before` one interval ahead, so
+    a batch that waits on the scheduler PID would never drain on a PR open for days.
+    The park is bounded like any deferral: past --max-future-s it is finished FOR NOW --
+    the batch drains and names it with its PRs, and the next batch picks it up. The
+    park itself is not ended by a drain, and --watch never drains."""
+    sched, clock, spawn, g = _parked(tmp_path)
+    _pr_states(monkeypatch, {28852: "open", 28861: "open"})
+    assert g["occupation_since"] == 1010.0, "the park keeps its own start"
+    clock["t"] = 1010.0 + 50 * S.IMPLICIT_OCCUPATION_PROBE_S       # ~4 h of probes
+    assert sched.unfinished() is True, "a young park keeps the batch alive"
+    sched.args.watch = False
+    clock["t"] = 1010.0 + sched.args.max_future_s + 1
+    assert sched.unfinished() is False, "a park older than --max-future-s drains the batch"
+    assert sched.run() == 0
+    drained = _events(sched, "drained")
+    assert len(drained) == 1
+    assert drained[0]["parked"] == {"#1:Dir/N1.ipynb": ["#28852", "#28861"]}
+    assert g["occupation_wait"] is True, "a drain does not end the park itself"
+    assert not _events(sched, "occupation-cleared")
+
+
+def test_the_occupation_probe_reads_one_pr_state_per_call(tmp_path, monkeypatch):
+    """The reader asks GitHub for the PR's state only -- never its files, never the
+    issue: the probe decides WHEN to re-offer, the guard decides the claim."""
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append((argv, kw))
+        return SimpleNamespace(returncode=0, stdout="open\n", stderr="")
+    monkeypatch.setattr(S.subprocess, "run", fake_run)
+    assert S.pull_request_state(28852) == "open"
+    assert calls[0][0] == ["gh", "api", "repos/jsboige/CoursIA/pulls/28852", "--jq", ".state"]
+    assert calls[0][1].get("timeout") == S.CLAIM_READ_TIMEOUT_S
+    monkeypatch.setattr(S.subprocess, "run",
+                        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="gh: no"))
+    assert S.pull_request_state(28852) is None
+
+
+def test_implicit_occupation_prs_reads_comma_joined_numbers():
+    """The driver joins the PRs with commas: a split on `:` would read one number out of
+    two, and the park would then wait on the first PR only."""
+    assert S.implicit_occupation_prs(
+        "deferred-by-claim-implicit-occupation:#28852,#28861") == [28852, 28861]
+    assert S.implicit_occupation_prs("deferred-by-claim-implicit-occupation:#27691") == [27691]
+    assert S.implicit_occupation_prs("deferred-by-claim-implicit-occupation:") == []
+    assert S.implicit_occupation_prs("deferred-by-capacity-gate:#12") == []
+    assert S.implicit_occupation_prs("refused-claim-implicit-occupation") == []
 
 
 # ---------------------------------------------------------------- verify-error recovery
@@ -1316,3 +1579,519 @@ def test_relache_release_epoch_refuses_what_it_cannot_date():
         [(_RELEASED_28018, "le [RELEASED] de 04:48Z est leve par ce geste")]) is None
     # a date without an offset would be read as local time: refused, not guessed
     assert S.relache_release_epoch([("2026-11-22T09:38:20", "[RELEASED] lane a:b -- fin")]) is None
+
+
+# ---------------------------------------------------------------- the seat semaphore (28/11)
+# Measured 28/11 on po-2028:claudish: the seat's cap is 4 grains, enforced by a shell
+# check BEFORE each scheduler started (`running + new <= cap`, read from the state
+# files). At 20:16Z two slots freed and seven waiting launchers all passed that check
+# within 33 s. The cap must belong to the seat, not to each scheduler's own count.
+class PidSpawn(SpawnRecorder):
+    """FakeProc drivers with their own pids, so a slot bound to one is told apart."""
+
+    def __init__(self, pids, **kw):
+        super().__init__(**kw)
+        self.pids = list(pids)
+
+    def __call__(self, cmd):
+        proc = super().__call__(cmd)
+        proc.pid = self.pids.pop(0)
+        return proc
+
+
+def _fake_liveness(seat, live):
+    """No real process is probed: `live` is the set of pids that run."""
+    seat.is_alive = lambda pid: pid in live
+    seat.identity = lambda pid: None
+
+
+def _seat_sched(tmp_path, verdict="built-executed-ok", done_after=0, cap=2,
+                seat_dir=None, live=None):
+    spawn = SpawnRecorder(verdict=verdict, done_after=done_after)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_active=2,
+                       seat_dir=str(seat_dir or (tmp_path / "seat")),
+                       seat_cap=cap)
+    # the test process runs; FakeProc's driver (pid 4242) runs only when a test says so
+    _fake_liveness(sched.seat, live if live is not None else {os.getpid()})
+    return sched, spawn
+
+
+def test_without_the_flags_there_is_no_seat_semaphore(tmp_path):
+    """Unset is today's behaviour, byte for byte: the scheduler launches as before and
+    no slot file is ever written."""
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_active=2)
+    assert sched.seat is None
+    assert sched.tick()["launched"] == 1
+    assert not (tmp_path / "seat").exists()
+
+
+def test_the_flags_need_each_other():
+    base = ["--queue", "q.jsonl", "--repo", "D:/CoursIA", "--state-dir", "state",
+            "--max-active", "1"]
+    with pytest.raises(SystemExit):
+        S.parse_args(base + ["--seat-dir", "D:/tmp/seat"])
+    with pytest.raises(SystemExit):
+        S.parse_args(base + ["--seat-cap", "4"])
+    args = S.parse_args(base + ["--seat-dir", "D:/tmp/seat", "--seat-cap", "4"])
+    # absolute, like every path handed across processes: the schedulers of a seat do
+    # not share a cwd, and a relative slot directory would give each its own semaphore
+    assert args.seat_dir == str(Path("D:/tmp/seat").resolve()) and args.seat_cap == 4
+
+
+def test_a_full_seat_holds_the_launch_and_leaves_the_grain_alone(tmp_path):
+    """The seat is full: nothing is launched this tick, the grain's state is untouched,
+    and the saturation is named in the journal."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    seat_dir = Path(sched.args.seat_dir)
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    holder = seat_dir / "slot-0.json"
+    holder.write_text(json.dumps({"pid": os.getpid(), "key": "other-batch",
+                                   "acquired_utc": "2026-11-28T20:16:00+00:00"}),
+                      encoding="utf-8")
+    r = sched.tick()
+    assert r["launched"] == 0 and r["held"] == "seat-full"
+    assert spawn.calls == []
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "pending" and g["attempts"] == 0
+    ev = _events(sched, "seat-full")
+    assert len(ev) == 1
+    assert ev[0]["holders"][0]["pid"] == os.getpid()
+    assert ev[0]["cap"] == 1
+
+
+def test_a_launch_happens_when_a_slot_frees(tmp_path):
+    """The seat frees a slot: the next tick launches, and takes the slot."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    seat_dir = Path(sched.args.seat_dir)
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    holder = seat_dir / "slot-0.json"
+    holder.write_text(json.dumps({"pid": os.getpid(), "key": "other-batch"}),
+                      encoding="utf-8")
+    assert sched.tick()["launched"] == 0
+    holder.unlink()
+    assert sched.tick()["launched"] == 1
+    slot = seat_dir / "slot-0.json"
+    assert slot.exists()
+    record = json.loads(slot.read_text(encoding="utf-8"))
+    assert record["owner"] == os.getpid() and record["key"] == "#1:Dir/N1.ipynb"
+
+
+def test_the_slot_names_the_driver_once_it_is_launched(tmp_path):
+    """ms#1992 review: the slot is the DRIVER's room. Once launched, the record names
+    the driver's pid (the process whose life it follows) and the scheduler as owner."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1, live={os.getpid(), 4242})
+    assert sched.tick()["launched"] == 1
+    record = json.loads((Path(sched.args.seat_dir) / "slot-0.json").read_text(
+        encoding="utf-8"))
+    assert record["pid"] == 4242 and record["owner"] == os.getpid()
+    assert record["key"] == "#1:Dir/N1.ipynb" and "bound_utc" in record
+    assert not _events(sched, "seat-bind-failed")
+
+
+def test_the_slot_comes_back_when_the_grain_ends(tmp_path):
+    """Whatever the outcome, the seat's room is given back when the process ends."""
+    for verdict in ("built-executed-ok", "deferred-by-capacity-gate"):
+        sched, spawn = _seat_sched(tmp_path / verdict, verdict=verdict, done_after=0)
+        assert sched.tick()["launched"] == 1
+        seat_dir = Path(sched.args.seat_dir)
+        assert (seat_dir / "slot-0.json").exists()
+        sched.tick()                                    # the grain's process ends
+        assert not (seat_dir / "slot-0.json").exists(), verdict
+        g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+        assert g["status"] == ("done" if verdict == "built-executed-ok" else "deferred")
+
+
+def test_a_deferred_grain_holds_no_slot_while_it_waits(tmp_path):
+    """The slot is the seat's room for a PROCESS: a grain waiting is not a process."""
+    sched, spawn = _seat_sched(tmp_path, verdict="deferred-by-capacity-gate",
+                               done_after=0)
+    sched.tick()                                        # launch
+    sched.tick()                                        # the grain defers
+    seat_dir = Path(sched.args.seat_dir)
+    assert not (seat_dir / "slot-0.json").exists()
+    assert sched.state["grains"]["#1:Dir/N1.ipynb"]["status"] == "deferred"
+
+
+def test_the_seat_is_named_at_most_once_per_five_minutes(tmp_path):
+    """The saturation is a condition, not an event: it is not written every tick."""
+    clock = {"t": 1000.0}
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    sched.clock = lambda: clock["t"]
+    seat_dir = Path(sched.args.seat_dir)
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    (seat_dir / "slot-0.json").write_text(
+        json.dumps({"pid": os.getpid(), "key": "other-batch"}), encoding="utf-8")
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    assert len(_events(sched, "seat-full")) == 1
+    clock["t"] += 301
+    sched.tick()
+    assert len(_events(sched, "seat-full")) == 2
+
+
+def test_the_scheduler_gives_its_slots_back_when_it_exits(tmp_path):
+    """A scheduler that exits must not shrink the seat's capacity: a slot whose driver
+    is gone comes back."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    sched.tick()                                        # launch: the slot is taken
+    seat_dir = Path(sched.args.seat_dir)
+    assert (seat_dir / "slot-0.json").exists()
+    assert sched.seat.release_all() == 1                # the driver (4242) is not running
+    assert not (seat_dir / "slot-0.json").exists()
+
+
+def test_a_relaunched_scheduler_never_launches_past_drivers_still_running(tmp_path):
+    """ms#1992 review (ai-01): with `--watch --timeout-s 86400`, `run()` returns at the
+    deadline while drivers still run, and so does a kill. When the slot named the
+    scheduler, its exit freed every slot and the scheduler relaunched on the seat
+    launched `cap` more on top of the drivers still mid-build. The slot now follows the
+    driver: a scheduler that exits leaves a running driver its slot."""
+    live = {os.getpid(), 5001, 5002, 6001, 6002}       # every driver runs until it ends
+    seat_dir = tmp_path / "seat"
+    first_spawn = PidSpawn([5001, 5002], done_after=99)
+    first = make_sched(tmp_path / "a", [item(1), item(2)], spawn=first_spawn, max_active=2,
+                       seat_dir=str(seat_dir), seat_cap=2)
+    _fake_liveness(first.seat, live)
+    assert first.tick()["launched"] == 2
+    assert first.seat.release_all() == 0               # what main() does on its way out
+    assert sorted(p.name for p in seat_dir.glob("slot-*.json")) == ["slot-0.json",
+                                                                   "slot-1.json"]
+    second_spawn = PidSpawn([6001, 6002], done_after=99)
+    second = make_sched(tmp_path / "b", [item(3), item(4)], spawn=second_spawn,
+                        max_active=2, seat_dir=str(seat_dir), seat_cap=2)
+    second.seat = S.SeatSlots(seat_dir, 2, os.getpid() + 1)   # another scheduler process
+    _fake_liveness(second.seat, live)
+    r = second.tick()
+    assert r["launched"] == 0 and r["held"] == "seat-full"
+    assert second_spawn.calls == []
+    live.discard(5001)                                  # one driver of the first batch ends
+    assert second.tick()["launched"] == 1               # exactly one slot came back
+    live.discard(5002)
+    assert second.tick()["launched"] == 1
+    holders = {json.loads(p.read_text(encoding="utf-8"))["pid"]
+               for p in seat_dir.glob("slot-*.json") if ".stale-" not in p.name}
+    assert holders == {6001, 6002}
+
+
+# ---------------------------------------------------------------- the seat relay (28/11)
+# Measured 28/11 on po-2028:claudish: the seat proxy's /health turned relay-autonomous
+# from 20:10:42Z to 20:13:09Z (the hub heartbeat flapped), so the LOCAL proxy answered
+# with another provider; a grain met a z.ai 429 (code 1308) at 20:10:59Z and the
+# scheduler read it as a provider wall: an hour of wait and one launch of four spent,
+# for a refusal the nominal provider never made. Two minutes later MiniMax accepted the
+# same call.
+class ControllableProc:
+    """A driver that finishes when the test says so (FakeProc finishes on its own)."""
+
+    def __init__(self, verdict):
+        self.verdict = verdict
+        self.pid = 4242
+        self.finished = False
+        self._polls = 0
+
+    def poll(self):
+        self._polls += 1
+        return 0 if self.finished else None
+
+    def communicate(self, timeout=None):
+        return json.dumps({"issue": 0, "verdict": self.verdict}), ""
+
+
+class FakeRelay:
+    """The seat proxy's /health, as a fake: no socket, no server, no real GET."""
+
+    def __init__(self, role="relay-nominal"):
+        self.role = role
+        self.readable = True
+        self.raises = False
+        self.calls = 0
+
+    def __call__(self, url, timeout=5.0):
+        self.calls += 1
+        if self.raises:
+            raise RuntimeError("the health endpoint exploded")
+        if not self.readable:
+            return None
+        return {"role": self.role}
+
+
+WALL_VERDICT = "deferred-by-provider-rate-limit:wall: Usage limit reached for 5 hour"
+
+
+def _relay_sched(tmp_path, verdict=WALL_VERDICT, relay=None, flag=True):
+    clock = {"t": 1000.0}
+    relay = relay if relay is not None else FakeRelay()
+    procs = []
+
+    def spawn(cmd):
+        p = ControllableProc(verdict)
+        procs.append(p)
+        return p
+
+    queue = write_queue(tmp_path, [item(1)])
+    argv = ["--queue", str(queue), "--state-dir", str(tmp_path / "state"),
+            "--repo", "D:/CoursIA", "--max-active", "2"]
+    if flag:
+        argv += ["--relay-health-url", "http://127.0.0.1:3000/health"]
+    args = S.parse_args(argv)
+    sched = S.Scheduler(args, spawn=spawn, gate=lambda: dict(GREEN),
+                        sleep=lambda s=0: None, clock=lambda: clock["t"],
+                        relay_get=relay)
+    loaded, digest = S.load_queue(queue)
+    sched.merge_queue(loaded, digest)
+    sched._save_state()
+    return sched, clock, relay, procs
+
+
+def test_without_the_flag_the_wall_path_is_unchanged(tmp_path):
+    """The flag unset is today's behaviour, byte for byte: the wall wait applies, the
+    launch is spent, and the health endpoint is never read."""
+    relay = FakeRelay("relay-autonomous")
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=relay, flag=False)
+    sched.tick()                                    # launch
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # reap: the provider refused
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred"
+    assert g["attempts"] == 1, "the launch is spent, as before"
+    assert g["not_before"] == 1010.0 + S.PROVIDER_WALL_WAIT_S
+    assert "relay_refunds" not in g
+    assert not _events(sched, "deferred-relay-not-nominal")
+    assert relay.calls == 0, "no health read when the flag is unset"
+
+
+def test_a_relay_that_is_not_nominal_refunds_the_launch_and_skips_the_wall(tmp_path):
+    """The refusal came from the local provider: the launch is refunded and the grain
+    waits the ordinary backoff, not the hourly wall."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    sched.tick()                                    # launch
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # reap: the sample is not nominal
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred"
+    assert g["attempts"] == 0, "the launch is refunded"
+    assert g["not_before"] == 1010.0 + sched.args.backoff_s
+    assert g["relay_refunds"] == 1
+    ev = _events(sched, "deferred-relay-not-nominal")
+    assert len(ev) == 1
+    assert ev[0]["role"] == "relay-autonomous"
+    assert "relay-autonomous" in ev[0]["roles"]
+    assert ev[0]["refunds"] == 1
+
+
+def test_a_flap_before_the_finish_refunds_even_when_the_relay_came_back(tmp_path):
+    """The grain met the flap: the relay was back to nominal 10 s before the finish,
+    and the refusal is still the local provider's."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    sched.tick()                                    # launch at 1000
+    clock["t"] += 10
+    sched.tick()                                    # 1010: the sample is not nominal
+    relay.role = "relay-nominal"
+    clock["t"] += 110
+    sched.tick()                                    # 1120: the sample is nominal again
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # 1130: the finish, 120 s after the flap
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 0
+    assert g["not_before"] == 1130.0 + sched.args.backoff_s
+    assert len(_events(sched, "deferred-relay-not-nominal")) == 1
+
+
+def test_a_flap_outside_the_window_keeps_the_wall_path(tmp_path):
+    """A flap 400 s earlier says nothing about this refusal: the ordinary path applies."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    sched.tick()                                    # launch at 1000
+    clock["t"] += 10
+    sched.tick()                                    # 1010: the sample is not nominal
+    relay.role = "relay-nominal"
+    clock["t"] += 390
+    sched.tick()                                    # 1400: nominal again
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # 1410: 400 s after the flap
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 1
+    assert g["not_before"] == 1410.0 + S.PROVIDER_WALL_WAIT_S
+    assert not _events(sched, "deferred-relay-not-nominal")
+
+
+def test_an_unreadable_health_is_not_nominal(tmp_path):
+    """A health endpoint that answers nothing, or explodes, cannot show a nominal
+    relay: the refusal is refunded like any other non-nominal one."""
+    relay = FakeRelay()
+    relay.readable = False
+    sched, clock, _relay, procs = _relay_sched(tmp_path, relay=relay)
+    sched.tick()
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 0 and g["relay_refunds"] == 1
+    assert g["not_before"] == 1010.0 + sched.args.backoff_s
+    relay = FakeRelay()
+    relay.raises = True
+    sched, clock, _relay, procs = _relay_sched(tmp_path / "raising", relay=relay)
+    sched.tick()
+    clock["t"] += 10
+    procs[0].finished = True
+    sched.tick()                                    # a raising getter never crashes the reap
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["attempts"] == 0 and g["relay_refunds"] == 1
+
+
+def test_the_refunds_are_bounded_and_the_wall_path_returns(tmp_path):
+    """A relay that never comes back must not make a grain wait for ever: past
+    RELAY_REFUND_MAX the ordinary wall path applies, unchanged."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-autonomous"))
+    for i in range(S.RELAY_REFUND_MAX):
+        sched.tick()                                # launch (the grain is eligible again)
+        clock["t"] += 10
+        procs[-1].finished = True
+        sched.tick()                                # reap -> refunded
+        g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+        assert g["relay_refunds"] == i + 1
+        assert g["attempts"] == 0
+        clock["t"] = g["not_before"]
+    sched.tick()                                    # the 7th launch
+    clock["t"] += 10
+    procs[-1].finished = True
+    sched.tick()                                    # the 7th refusal: the ordinary path
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["relay_refunds"] == S.RELAY_REFUND_MAX
+    assert g["attempts"] == 1, "past the bound the launch is spent"
+    assert g["not_before"] == clock["t"] + S.PROVIDER_WALL_WAIT_S
+    assert len(_events(sched, "deferred-relay-not-nominal")) == S.RELAY_REFUND_MAX
+
+
+def test_the_role_is_sampled_at_most_every_fifteen_seconds(tmp_path):
+    """The role changes on the hub's heartbeat, not on the grain's: the read is bounded
+    by the cadence, so a long batch does not hammer the health endpoint."""
+    sched, clock, relay, procs = _relay_sched(tmp_path, relay=FakeRelay("relay-nominal"))
+    sched.tick()                                    # launch; nothing runs yet, no read
+    assert relay.calls == 0
+    clock["t"] += 10
+    sched.tick()                                    # the first read
+    assert relay.calls == 1
+    clock["t"] += 10
+    sched.tick()                                    # 10 s later: still the same sample
+    assert relay.calls == 1
+    clock["t"] += 10
+    sched.tick()                                    # 20 s after the first read: a new one
+    assert relay.calls == 2
+
+
+def test_the_flag_is_off_by_default():
+    base = ["--queue", "q.jsonl", "--repo", "D:/CoursIA", "--state-dir", "state",
+            "--max-active", "1"]
+    assert S.parse_args(base).relay_health_url is None
+    assert S.parse_args(base + ["--relay-health-url", "http://127.0.0.1:3000/health"]
+                         ).relay_health_url == "http://127.0.0.1:3000/health"
+
+
+# ------------------------------------------- provider window wall: the announced reset (28/11)
+# MiniMax prints the reset of its five-hour window in UTC+8, not UTC — two observations,
+# named above PROVIDER_WALL_WAIT_S in the scheduler. Verbatim verdict of grain
+# CoursIA#29178, walled at 2026-11-28T21:08:10Z on po-2028:claudish: the reset it announces
+# (05:14:09 in UTC+8) is 21:14:09Z, 6 min later, where the hourly floor deferred the grain
+# until 22:08:10Z, 54 min past the announced reset.
+_WALL_2811 = ("deferred-by-provider-rate-limit:wall: reset at 2026-11-29 05:14:09', "
+              "'type': 'rate_limit_error', 'code': None}}\")")
+_NOW_2811 = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
+
+
+def test_the_announced_reset_is_waited_to_and_read_in_utc_plus_eight():
+    w = S.provider_wall_wait(_WALL_2811, _NOW_2811)
+    reset = datetime(2026, 11, 28, 21, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert w == reset - _NOW_2811 + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert 5 * 60 < w < 10 * 60          # about 7 min, not the hour
+    # read as UTC the same text is 8 h ahead — past the window, which is why the offset was
+    # recorded as unknown before (the old code read it as UTC and refused it).
+    as_utc = datetime(2026, 11, 29, 5, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert as_utc - _NOW_2811 > S.PROVIDER_WALL_WINDOW_S + S.PROVIDER_WALL_WINDOW_SLACK_S
+
+
+def test_the_first_measured_sample_reads_the_same_offset():
+    """23/11: a wall met at 00:09Z announced 08:48:53 — 00:48:53Z in UTC+8, about 40 min."""
+    now = datetime(2026, 11, 23, 0, 9, 0, tzinfo=timezone.utc).timestamp()
+    v = ("deferred-by-provider-rate-limit:wall: Usage limit reached for 5 hour. Your limit "
+         "will reset at 2026-11-23 08:48:53', 'type': 'rate_limit_error'")
+    w = S.provider_wall_wait(v, now)
+    reset = datetime(2026, 11, 23, 0, 48, 53, tzinfo=timezone.utc).timestamp()
+    assert w == reset - now + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert 35 * 60 < w < 45 * 60
+
+
+@pytest.mark.parametrize("excerpt", [
+    "x",                                   # no reset text at all
+    "reset at soon",                       # no clock to read
+    "reset at 2026-13-45 99:99:99",         # a date that does not exist
+    "reset at 2026-11-28 10:00:00",        # already past (02:00:00Z)
+    "reset at 2026-11-29 12:00:00",        # 6 h 52 min ahead: past the five-hour window
+])
+def test_a_reset_that_cannot_be_waited_on_keeps_the_hourly_floor(excerpt):
+    w = S.provider_wall_wait("deferred-by-provider-rate-limit:wall: " + excerpt, _NOW_2811)
+    assert w == S.PROVIDER_WALL_WAIT_S == 3600.0
+
+
+def test_the_window_bound_is_inclusive_up_to_its_slack():
+    """The bound is the window the provider names, plus a slack; it is closed."""
+    bound = S.PROVIDER_WALL_WINDOW_S + S.PROVIDER_WALL_WINDOW_SLACK_S
+    assert (S.PROVIDER_WALL_WINDOW_S, S.PROVIDER_WALL_WINDOW_SLACK_S) == (5 * 3600.0, 600.0)
+    for off in (bound - 1, bound, bound + 1):
+        at = _NOW_2811 + off
+        text = datetime.fromtimestamp(at + S.PROVIDER_WALL_RESET_TZ_OFFSET_S,
+                                      tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        w = S.provider_wall_wait("deferred-by-provider-rate-limit:wall: reset at " + text,
+                                 _NOW_2811)
+        if off <= bound:
+            assert w == off + S.PROVIDER_WALL_RESET_MARGIN_S, off
+        else:
+            assert w == S.PROVIDER_WALL_WAIT_S, off
+
+
+def test_the_reset_text_alone_never_arms_a_wall_wait():
+    """A reset in the excerpt is the provider's message; the `wall` PART is what makes it a
+    window wall. A KEY's credit wall (403, never `:wall`) keeps the ordinary backoff."""
+    for v in ("deferred-by-provider-rate-limit: reset at 2026-11-29 05:14:09",
+              "deferred-by-provider-rate-limit: firewall: reset at 2026-11-29 05:14:09",
+              "deferred-by-github-rate-limit:reset=5: reset at 2026-11-29 05:14:09",
+              "deferred-by-endpoint-unreachable: reset at 2026-11-29 05:14:09"):
+        assert S.provider_wall_wait(v, _NOW_2811) is None, v
+
+
+def test_the_wall_wait_never_raises_on_what_it_cannot_read():
+    """The `wall` part with no readable clock behind it: the floor, never an exception.
+    (An empty verdict is no deferral at all: None, like any other verdict.)"""
+    assert S.provider_wall_wait("", _NOW_2811) is None
+    for v in ("deferred-by-provider-rate-limit:wall:",
+              "deferred-by-provider-rate-limit:wall: reset at 9999-99-99 99:99:99",
+              "deferred-by-provider-rate-limit:wall: reset at 0000-00-00 00:00:00",
+              "deferred-by-provider-rate-limit:wall: reset at 2026-02-30 24:00:00"):
+        assert S.provider_wall_wait(v, _NOW_2811) == S.PROVIDER_WALL_WAIT_S, v
+
+
+def test_a_walled_grain_is_reoffered_at_its_announced_reset_not_an_hour_later(tmp_path):
+    """The scheduler's own path: the grain waits for the announced reset (read in UTC+8),
+    so it is re-offered about 53 min before the hourly floor would re-offer it
+    (21:15:09Z against 22:08:20Z)."""
+    clock = {"t": _NOW_2811}
+    spawn = SpawnRecorder(verdict=_WALL_2811, rc=1, done_after=0)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn)
+    sched.clock = lambda: clock["t"]
+    sched.tick()                                  # launch, met the wall at 21:08:10Z
+    clock["t"] += 10                              # reaped at 21:08:20Z
+    sched.tick()                                  # reap -> deferred
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and g["attempts"] == 1
+    reset = datetime(2026, 11, 28, 21, 14, 9, tzinfo=timezone.utc).timestamp()
+    assert g["not_before"] == reset + S.PROVIDER_WALL_RESET_MARGIN_S
+    assert g["not_before"] < _NOW_2811 + S.PROVIDER_WALL_WAIT_S     # not the hourly slot
+    clock["t"] = g["not_before"] - 1
+    assert sched.tick()["launched"] == 0          # the wall still holds
+    clock["t"] = g["not_before"] + 1
+    assert sched.tick()["launched"] == 1 and g["attempts"] == 2

@@ -12,10 +12,13 @@ describe('getSharedStatePath', () => {
 
     beforeEach(() => {
         delete process.env.ROOSYNC_SHARED_PATH;
+        // This suite tests the #1628 .env fallback itself: jest.setup.js turns it off.
+        vi.stubEnv('ROOSYNC_DOTENV_FALLBACK', '1');
         vi.resetModules();
     });
 
     afterEach(() => {
+        vi.unstubAllEnvs();
         if (originalEnv !== undefined) {
             process.env.ROOSYNC_SHARED_PATH = originalEnv;
         } else {

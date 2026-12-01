@@ -7,8 +7,8 @@ import getOpenAIClient, { getEmbeddingModel, getEmbeddingDimensions } from '../o
 import { validateVectorGlobal, sanitizePayload } from './EmbeddingValidator.js';
 import { extractChunksFromTask, extractChunksFromClaudeSession, splitChunk, Chunk, MAX_CHUNKS_PER_TASK, workspaceBasename } from './ChunkExtractor.js';
 import { networkMetrics } from './QdrantHealthMonitor.js';
-import { GenericError, GenericErrorCode } from '../../types/errors.js';
-import { getDefaultLogger } from '../../utils/logger.js';
+import { GenericError, GenericErrorCode } from '@vibesync/core/types/errors';
+import { getDefaultLogger } from '@vibesync/core/utils/logger';
 import { loadIndexedHashLedger, appendIndexedHashes, appendAbsentHashes, clearIndexedHashLedgers } from './IndexedHashLedger.js';
 
 type PointStruct = Schemas['PointStruct'];
@@ -2165,10 +2165,60 @@ export async function resetCollection(options?: { force?: boolean }): Promise<vo
 }
 
 /**
- * Compte les points dans Qdrant pour un host_os spécifique
+ * #4928: two values no point carries. The per-host count asks for them first: with
+ * a payload index the engine answers 0, without one it answers its "unknown"
+ * estimate, which is the same number for every value. Two and not one: a non-zero
+ * first answer is either that estimate or the exact count of a point that happens
+ * to carry the first value, and only a second absent value tells them apart.
  */
-export async function countPointsByHostOs(hostOs: string): Promise<number> {
+const HOST_OS_INDEX_PROBES = ['__rsm_probe_no_such_value__', '__rsm_probe_no_such_value_either__'] as const;
+
+/**
+ * Compte les points dans Qdrant pour un host_os spécifique.
+ *
+ * `null` = aucun nombre par hôte pour cette collection : le champ `host_os` n'a pas
+ * d'index de payload, ou la lecture n'a pas abouti. L'appelant ne compare pas alors.
+ */
+export async function countPointsByHostOs(hostOs: string): Promise<number | null> {
     try {
+        const qdrant = getQdrantClient();
+
+        // #4928: without a payload index on `host_os` the engine cannot estimate per
+        // host: it answers "unknown" — half the collection — for ANY value. Measured
+        // 29/11 on roo_tasks_semantic_index: a probe value and the seat's real host
+        // both answered 9,322,530 of 18,645,247, and the same probe on the indexed
+        // `workspace_name` answered 0. An absent value answered 0 means the field is
+        // indexed and the number asked below is the host's. Answered non-zero, it is
+        // either that estimate or one point too many carrying the probe value: the
+        // second value settles it, and non-zero twice means there is no per-host
+        // number here. The collection schema is not read instead: `getCollection()`
+        // runs an exhaustive point count (diagnose-index.tool.ts).
+        let indexed = false;
+        for (const probeValue of HOST_OS_INDEX_PROBES) {
+            const probe = await qdrant.count(COLLECTION_NAME, {
+                filter: {
+                    must: [
+                        {
+                            key: 'host_os',
+                            match: {
+                                value: probeValue
+                            }
+                        }
+                    ]
+                },
+                exact: false
+            });
+            networkMetrics.qdrantCalls++;
+            networkMetrics.bytesTransferred += 1024;
+            if (probe.count === 0) {
+                indexed = true;
+                break;
+            }
+        }
+        if (!indexed) {
+            return null;
+        }
+
         const result = await retryWithBackoff(async () => {
             const qdrant = getQdrantClient();
             return await qdrant.count(COLLECTION_NAME, {
@@ -2182,7 +2232,19 @@ export async function countPointsByHostOs(hostOs: string): Promise<number> {
                         }
                     ]
                 },
-                exact: true
+                // #4928: on ai-01 the collection holds 16.3M points and this count runs
+                // once per RSM process start (26 live hosts per seat): an exact per-host
+                // count is a full filtered scan that the caller abandons at 10s (#1199)
+                // while the engine keeps scanning to its own 60s timer — the abandoned
+                // count then opens a 12-15 min read-path block (32 of 49 blocks measured
+                // on ai-01). The result only feeds verifyQdrantConsistency's log, compared
+                // against a 25% tolerance, so a cheap cardinality estimate costs log
+                // precision, not correctness. The estimate is only a per-host count
+                // while `host_os` carries a payload index; without one the engine
+                // answers "unknown" = half the segment (measured on ai-01, 28/11:
+                // 8,964,150 for any host). Kept exact: the wipe guard (resetCollection)
+                // and the cleanup dry run.
+                exact: false
             });
         }, `Qdrant count pour host_os=${hostOs}`);
 
@@ -2191,7 +2253,7 @@ export async function countPointsByHostOs(hostOs: string): Promise<number> {
         return result.count;
     } catch (error) {
         console.error(`Could not count points for host_os=${hostOs}:`, error);
-        return 0; // Retourner 0 en cas d'erreur
+        return null; // #4928: une lecture en échec n'est pas un compte de zéro
     }
 }
 
@@ -2313,21 +2375,22 @@ export async function cleanupOldVectors(
 
     const filter = { must: mustConditions };
 
-    // Count candidates first
+    // #4928: on the live path this number is only a progress denominator, so it
+    // asks for a cardinality ESTIMATE (exact: false) — an exact count traverses
+    // every segment and was the first defective request in 32 of 49 read-path
+    // blocks on ai-01. The estimate never gates the deletion: the scroll loop
+    // decides what exists. A dry run answers "how many would be deleted", so it
+    // keeps the exact count.
     const countResult = await retryWithBackoff(async () => {
         const qdrant = getQdrantClient();
         return await qdrant.count(COLLECTION_NAME, {
             filter,
-            exact: true
+            exact: dryRun
         });
     }, `Qdrant cleanup count (age>${maxAgeDays}d)`);
 
     const candidateCount = countResult.count;
     networkMetrics.qdrantCalls++;
-
-    if (candidateCount === 0) {
-        return { deletedCount: 0, cutoffDate: cutoffIso, workspaceFilter };
-    }
 
     if (dryRun) {
         console.log(`[DRY RUN] ${candidateCount} vecteurs seraient supprimés (antérieurs à ${cutoffIso}${workspaceFilter ? `, workspace=${workspaceFilter}` : ''})`);
@@ -2378,7 +2441,7 @@ export async function cleanupOldVectors(
             networkMetrics.qdrantCalls++;
             totalDeleted += idsToDelete.length;
 
-            console.log(`✓ Cleanup batch: ${idsToDelete.length} vecteurs supprimés (total: ${totalDeleted}/${candidateCount})`);
+            console.log(`✓ Cleanup batch: ${idsToDelete.length} vecteurs supprimés (total: ${totalDeleted}/~${candidateCount} estimés)`);
 
             if (!scrolled.next_page_offset) {
                 hasMore = false;

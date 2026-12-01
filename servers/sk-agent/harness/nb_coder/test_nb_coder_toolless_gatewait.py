@@ -52,6 +52,8 @@ def test_plan_build_and_spec_tours_keep_their_tools(stage):
     "1-plan-repair", "2-build+2+repair", "2.6-mdrepair", "2.5-repair+1",
     "1-plan-format", "2-build+1-format", "2-build-format",
     "6-revise+1", "6-revise+2-format", "6-revise+1-repair+2",
+    # a build tranche's corrective re-ask (ms#2017): its prompt says the turn has no tool
+    "2-build+0+recover", "2-build+3+h1+recover",
 ])
 def test_repair_revision_and_format_tours_are_toolless(stage):
     assert d.stage_uses_tools(stage) is False
@@ -83,7 +85,9 @@ def _args():
                            coder_model=None)
 
 
-@pytest.mark.parametrize("stage, stripped", [("6-revise+1", True), ("2-build", False)])
+@pytest.mark.parametrize("stage, stripped", [("6-revise+1", True), ("2-build", False),
+                                             ("2-build+0+recover", True),
+                                             ("2-build+3+h1+recover", True)])
 def test_the_wire_payload_follows_the_stage(monkeypatch, stage, stripped):
     monkeypatch.setattr(d, "engine_tokens", lambda: {})
     sess = FakeSession()

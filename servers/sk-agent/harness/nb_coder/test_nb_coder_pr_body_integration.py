@@ -20,7 +20,7 @@ import nb_coder_driver as d
 
 
 def _sh(*cmd, cwd=None):
-    p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=cwd)
     assert p.returncode == 0, (cmd, p.stderr)
     return p.stdout
 
@@ -57,11 +57,13 @@ def _run_stage5(tmp_path, monkeypatch, fake_integrate):
            "calls": [], "conversation_id": "p",
            "gates": [{"gate": "kernel-metadata", "ok": True}]}
 
+    real = d._load_integrate_module()      # read before the fake replaces it
     fake = SimpleNamespace(
         integrate=fake_integrate,
         register_pair=lambda *a, **k: {"registered": False},
         find_twin_pair=lambda *a, **k: None,
-        replay_guards=lambda *a, **k: [{"guard": "readme-notebook-coverage", "rc": 0}])
+        replay_guards=lambda *a, **k: [{"guard": "readme-notebook-coverage", "rc": 0}],
+        red_guards=real.red_guards)
     monkeypatch.setattr(d, "_load_integrate_module", lambda: fake)
     monkeypatch.setattr(d, "lane_predecessor", lambda *a, **k: None)
     bodies = []

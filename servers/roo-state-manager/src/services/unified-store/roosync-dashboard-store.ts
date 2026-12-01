@@ -29,22 +29,25 @@
 
 import type { Dashboard, IntercomMessage } from '../../tools/roosync/dashboard-schemas.js';
 import type {
+  ArchivedDashboardBatchWindow,
+  ArchivePgGap,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  DashboardTagCensusRow,
   DashboardRetirementMark,
 } from './types.js';
 import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
 import type { RooSyncLockAcquireStatus, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
-import { withColdPoolResume } from './pg-cold-pool-resume.js';
+import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
-import { isPgFlagOn } from './pg-flags.js';
+import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import {
   isDashboardPgPrimaryEnabled,
   isDashboardReadPgEnabled,
-} from './pg-read-gates.js';
-import { createLogger } from '../../utils/logger.js';
+} from '@vibesync/core/services/unified-store/pg-read-gates';
+import { createLogger } from '@vibesync/core/utils/logger';
 
 const logger = createLogger('roosync-dashboard-store');
 
@@ -201,21 +204,7 @@ export function mapRowsToDashboard(
   row: RooSyncDashboardRow,
   messages: RooSyncDashboardMessageRow[]
 ): Dashboard {
-  const reconstructed: IntercomMessage[] = messages.map(m => {
-    const msg: IntercomMessage = {
-      id: m.message_id ?? `${m.author_machine}:${m.author_workspace}:pg-${m.id}`,
-      timestamp: m.created_at,
-      author: { machineId: m.author_machine, workspace: m.author_workspace },
-      content: m.content,
-    };
-    if (m.team_stage !== null) msg.teamStage = m.team_stage as IntercomMessage['teamStage'];
-    if (m.reply_to !== null) msg.reply_to = m.reply_to;
-    if (m.acknowledged_at && Object.keys(m.acknowledged_at).length > 0) {
-      msg.acknowledged_at = m.acknowledged_at;
-    }
-    if (m.tags && m.tags.length > 0) msg.tags = m.tags;
-    return msg;
-  });
+  const reconstructed: IntercomMessage[] = messages.map(mapRowToIntercomMessage);
 
   const dashboard: Dashboard = {
     type: row.type,
@@ -235,6 +224,30 @@ export function mapRowsToDashboard(
     dashboard.status.lastDiffCommit = row.status_json.lastDiffCommit;
   }
   return dashboard;
+}
+
+/**
+ * One journal row → one intercom message.
+ *
+ * The single mapping the live dashboard read and the archive batch read share
+ * (#4131 residual): a message must read the same from either surface, or the
+ * PG fallback of `read_archive` would hand the organ a shape the file path
+ * never produces.
+ */
+export function mapRowToIntercomMessage(m: RooSyncDashboardMessageRow): IntercomMessage {
+  const msg: IntercomMessage = {
+    id: m.message_id ?? `${m.author_machine}:${m.author_workspace}:pg-${m.id}`,
+    timestamp: m.created_at,
+    author: { machineId: m.author_machine, workspace: m.author_workspace },
+    content: m.content,
+  };
+  if (m.team_stage !== null) msg.teamStage = m.team_stage as IntercomMessage['teamStage'];
+  if (m.reply_to !== null) msg.reply_to = m.reply_to;
+  if (m.acknowledged_at && Object.keys(m.acknowledged_at).length > 0) {
+    msg.acknowledged_at = m.acknowledged_at;
+  }
+  if (m.tags && m.tags.length > 0) msg.tags = m.tags;
+  return msg;
 }
 
 /**
@@ -403,6 +416,367 @@ export async function fetchArchivedDashboardMessageIds(key: string, messageId?: 
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+// ─── Archive surface reads (#4131 residual — `read_archive` reads the mirror) ──
+//
+// `read_archive` lists and reads this seat's G: mirror only. Condensation
+// writes its `.md` on the seat that performs it, and the PG-primary gate no
+// longer maintains the G: dashboard copy (Phase D) — so the mirror is one
+// seat's archive window, not the fleet's. Measured po-2024 26/11:
+// `workspace-roo-extensions` had 9 condensation batches in PG over 30 h and 2
+// files on disk; the escalation organ reads that window and cannot name what
+// the listing does not list (a confident verdict over a blind window).
+//
+// The gate is the CAPACITY to query PG (the URL), not the dashboard read flag:
+// a listing is a decision input, exactly like the #3782 tombstones above, and
+// a seat whose content read gate is off still must not answer with its own
+// archive window alone. The fallback only ADDS batches that have no local
+// file; a present file keeps precedence for reads.
+//
+// A partial window is REPORTED, never silent: the three causes come back as
+// `gap` so the listing and the read can say that PG did not answer. The caller
+// keeps the file-only behaviour in every case — never a window smaller than
+// today's — but a consumer can no longer mistake the seat's mirror for the
+// fleet's archive (review ms#1934 : « garder visible une fenêtre partielle
+// lorsque PG ne répond pas »).
+
+const ARCHIVE_BATCH_TIMEOUT_MS = 3000;
+
+/**
+ * Server-side bound, strictly BELOW the client race. When the race wins, the
+ * caller stops awaiting but the query keeps running to the server's own
+ * `statement_timeout` — on a one-connection pool that orphan blocks every
+ * later read until then (review ms#1934, finding 3). Bounding the query
+ * itself means the server kills it before the client gives up on it.
+ */
+const ARCHIVE_STATEMENT_TIMEOUT_MS = 2500;
+
+/**
+ * CONNECT-phase bound, strictly below the same client race. Without it the
+ * pool keeps node-postgres' 15 000 ms default while the caller stops awaiting
+ * at 3 000 ms: on a host whose connect hangs (the cold-pool signature of
+ * #4731, measured 26/11) the orphan is still CONNECTING when the race is lost,
+ * and on a `poolMax: 1` pool that orphan holds the only slot — every later
+ * read of the batch listing waits on it. Bounding the connect means the pool
+ * gives up on its own before the caller does (review ms#1934, finding 3).
+ */
+const ARCHIVE_CONNECT_TIMEOUT_MS = 2500;
+
+/**
+ * Archive reads ride their OWN one-connection pool, never the shared reader:
+ * the bound above only holds on a pool whose config is ours, and an organ
+ * cycle's listing must neither starve the write path's pool nor be starved by
+ * it. One extra connection per host process — what the #3782 tombstones
+ * reader already does on a read-only seat.
+ */
+let dedicatedArchiveReader: PgUnifiedStoreReader | null = null;
+
+function getArchiveReader(pgUrl: string): PgUnifiedStoreReader {
+  if (!dedicatedArchiveReader) {
+    dedicatedArchiveReader = new PgUnifiedStoreReader({
+      connectionString: pgUrl,
+      poolMax: 1,
+      statementTimeoutMs: ARCHIVE_STATEMENT_TIMEOUT_MS,
+      connectionTimeoutMillis: ARCHIVE_CONNECT_TIMEOUT_MS,
+    });
+  }
+  return dedicatedArchiveReader;
+}
+
+export function resetArchiveReaderForTests(): void {
+  dedicatedArchiveReader = null;
+}
+
+/** The batch window PG holds for a key, and why it may be partial. */
+export async function fetchArchivedDashboardBatches(
+  key: string,
+): Promise<ArchivedDashboardBatchWindow> {
+  const pgUrl = process.env.UNIFIED_STORE_PG_URL;
+  if (!pgUrl) return { batches: [], gap: 'no-url' };
+  const reader = getArchiveReader(pgUrl);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([
+      reader.getArchivedRooSyncDashboardBatches(key),
+      timeout,
+    ]);
+    if (result === null && timedOut) {
+      logger.warn('[archive-pg] batch listing timed out — file-only listing stands', { key });
+      return { batches: [], gap: 'timeout' };
+    }
+    return { batches: result ?? [], gap: null };
+  } catch (error) {
+    // A connect-phase timeout is PG not ANSWERING in time, not a failed
+    // read. The dedicated pool now gives up on its own (ARCHIVE_CONNECT_TIMEOUT_MS,
+    // under the race), so what the race used to report as a timeout arrives
+    // here instead — same condition, same gap.
+    if (isPgConnectionTimeout(error)) {
+      logger.warn('[archive-pg] batch listing timed out (connection) — file-only listing stands', { key });
+      return { batches: [], gap: 'timeout' };
+    }
+    logger.warn('[archive-pg] batch listing failed — file-only listing stands', {
+      key,
+      error: String(error),
+    });
+    return { batches: [], gap: 'error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** One batch's journal rows, and `gap` when PG could not hand them over. */
+export interface ArchivedDashboardBatchRead {
+  /**
+   * The journal rows of one batch as intercom messages (oldest first). `[]`
+   * means the batch is known and empty — the caller answers "introuvable" for
+   * it, not a PG read. `null` = no PG story (`gap` says which).
+   */
+  messages: IntercomMessage[] | null;
+  gap: ArchivePgGap;
+}
+
+export async function fetchArchivedDashboardBatch(
+  key: string,
+  batchSecondIso: string,
+): Promise<ArchivedDashboardBatchRead> {
+  const pgUrl = process.env.UNIFIED_STORE_PG_URL;
+  if (!pgUrl) return { messages: null, gap: 'no-url' };
+  const reader = getArchiveReader(pgUrl);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([
+      reader.getArchivedRooSyncDashboardBatch(key, batchSecondIso),
+      timeout,
+    ]);
+    if (result === null && timedOut) {
+      logger.warn('[archive-pg] batch read timed out — the file answer stands', {
+        key,
+        batchSecondIso,
+      });
+      return { messages: null, gap: 'timeout' };
+    }
+    return { messages: result ? result.map(mapRowToIntercomMessage) : null, gap: null };
+  } catch (error) {
+    if (isPgConnectionTimeout(error)) {
+      logger.warn('[archive-pg] batch read timed out (connection) — the file answer stands', {
+        key,
+        batchSecondIso,
+      });
+      return { messages: null, gap: 'timeout' };
+    }
+    logger.warn('[archive-pg] batch read failed — the file answer stands', {
+      key,
+      batchSecondIso,
+      error: String(error),
+    });
+    return { messages: null, gap: 'error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** One census query's tagged journal rows, and `gap` when PG could not hand them over. */
+export interface TaggedDashboardCensus {
+  /**
+   * The archived rows carrying the asked tags, as intercom messages (oldest
+   * first). `[]` = the journal holds no such row; `null` = no PG story (`gap`
+   * says which). A census is never served PARTIAL: one query answers for the
+   * whole journal or it does not answer.
+   */
+  messages: IntercomMessage[] | null;
+  gap: ArchivePgGap;
+}
+
+/**
+ * #5002 — every archived journal row carrying one of `tags`, case folded,
+ * optionally bounded by `sinceIso` / restricted to `key`.
+ *
+ * Rides the dedicated archive reader like the batch reads: one query, the same
+ * connect and statement bounds, the same race, the same gap vocabulary.
+ *
+ * The rows are matched by tag OR by the leading [TAG] token of the body, so the
+ * query scans the body text. Measured 29/11 (127 061 archived rows, tags
+ * degraded+repaired, 1 313 rows served): without `key` 3.6 s on a cold cache,
+ * 0.61 s warm — the cold figure is past ARCHIVE_STATEMENT_TIMEOUT_MS and
+ * ARCHIVE_BATCH_TIMEOUT_MS, so the all-dashboards form can answer
+ * `gap: 'timeout'` (never a partial list). With `key`, ≤ 149 ms warm for the
+ * largest dashboard: callers that need a verdict read one key per call.
+ */
+export async function fetchTaggedDashboardMessages(
+  tags: string[],
+  sinceIso: string | null,
+  key: string | null,
+): Promise<TaggedDashboardCensus> {
+  const { value, gap } = await raceTaggedCensus(
+    reader => reader.getRooSyncDashboardMessagesByTags(tags, sinceIso, key),
+    key,
+    tags,
+  );
+  if (gap !== null) return { messages: null, gap };
+  return { messages: (value ?? []).map(mapRowToIntercomMessage), gap: null };
+}
+
+/**
+ * #5042 — PG's own `statement_timeout` (SQLSTATE 57014). The archive pool
+ * bounds every query at ARCHIVE_STATEMENT_TIMEOUT_MS, BELOW the client race, so
+ * a slow census is killed by the server first and surfaces as this error —
+ * measured on myia-po-2024 30/11: `timeout` on the first census call, then
+ * `error` on the two that followed. It is a timeout, and says so.
+ */
+function isPgStatementTimeout(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === '57014'
+    || /canceling statement due to statement timeout/i.test(String(error));
+}
+
+/**
+ * The census race, shared by the full and the aggregate census: the dedicated
+ * archive reader, the batch bound, the gap vocabulary. Never throws.
+ */
+async function raceTaggedCensus<T>(
+  read: (reader: PgUnifiedStoreReader) => Promise<T>,
+  key: string | null,
+  tags: string[],
+): Promise<{ value: T | null; gap: ArchivePgGap }> {
+  const pgUrl = process.env.UNIFIED_STORE_PG_URL;
+  if (!pgUrl) return { value: null, gap: 'no-url' };
+  const reader = getArchiveReader(pgUrl);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([read(reader), timeout]);
+    if (result === null && timedOut) {
+      logger.warn('[archive-pg] tagged census timed out — not served', { key, tags });
+      return { value: null, gap: 'timeout' };
+    }
+    return { value: result, gap: null };
+  } catch (error) {
+    if (isPgConnectionTimeout(error) || isPgStatementTimeout(error)) {
+      logger.warn('[archive-pg] tagged census timed out (connection or statement) — not served', {
+        key,
+        tags,
+        error: String(error),
+      });
+      return { value: null, gap: 'timeout' };
+    }
+    logger.warn('[archive-pg] tagged census failed — not served', {
+      key,
+      tags,
+      error: String(error),
+    });
+    return { value: null, gap: 'error' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** #5042 — what the aggregate census answers: counts, never bodies. */
+export interface DashboardCensusCounts {
+  /** Rows matched (each counted once, whatever the number of its tags). */
+  total: number;
+  firstAt: string | null;
+  lastAt: string | null;
+  /** Per asked tag: the rows carrying it as a tag OR as the leading token. A row with two asked tags counts under both. */
+  byTag: Record<string, number>;
+  /** Per UTC day of creation (`YYYY-MM-DD`): rows, each once. */
+  byDay: Record<string, number>;
+  /** Per UTC day, per asked tag (same rule as byTag). */
+  byDayTag: Record<string, Record<string, number>>;
+  /** Per author `machine:workspace`: rows, each once. */
+  byAuthor: Record<string, number>;
+  /** Per dashboard key: rows, each once. Present only when the census was not restricted to one key. */
+  byDashboard?: Record<string, number>;
+}
+
+function sortedRecord<V>(rec: Record<string, V>): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const k of Object.keys(rec).sort()) out[k] = rec[k];
+  return out;
+}
+
+/**
+ * #5042 — fold census rows into counts. The asked tags a row carries are its
+ * JSONB tags in the asked set, plus its leading token; `ASK` and `ASK-USER`
+ * stay distinct (the token pattern ends on `\]`, the tags compare whole).
+ */
+export function aggregateCensusRows(
+  rows: DashboardTagCensusRow[],
+  tags: string[],
+  perDashboard: boolean,
+): DashboardCensusCounts {
+  const asked = new Set(tags.map(t => String(t).trim().toLowerCase()).filter(Boolean));
+  const byTag: Record<string, number> = {};
+  const byDay: Record<string, number> = {};
+  const byDayTag: Record<string, Record<string, number>> = {};
+  const byAuthor: Record<string, number> = {};
+  const byDashboard: Record<string, number> = {};
+  let firstAt: string | null = null;
+  let lastAt: string | null = null;
+  for (const row of rows) {
+    const carried = new Set<string>();
+    for (const t of row.tags ?? []) {
+      const folded = String(t).trim().toLowerCase();
+      if (asked.has(folded)) carried.add(folded);
+    }
+    const token = row.leading_token ? row.leading_token.trim().toLowerCase() : '';
+    if (token && asked.has(token)) carried.add(token);
+    const day = String(row.created_at).slice(0, 10);
+    byDay[day] = (byDay[day] ?? 0) + 1;
+    const dayTags = (byDayTag[day] ??= {});
+    for (const t of carried) {
+      byTag[t] = (byTag[t] ?? 0) + 1;
+      dayTags[t] = (dayTags[t] ?? 0) + 1;
+    }
+    const author = `${row.author_machine}:${row.author_workspace}`;
+    byAuthor[author] = (byAuthor[author] ?? 0) + 1;
+    if (perDashboard) byDashboard[row.dashboard_key] = (byDashboard[row.dashboard_key] ?? 0) + 1;
+    if (firstAt === null || row.created_at < firstAt) firstAt = row.created_at;
+    if (lastAt === null || row.created_at > lastAt) lastAt = row.created_at;
+  }
+  const counts: DashboardCensusCounts = {
+    total: rows.length,
+    firstAt,
+    lastAt,
+    byTag: sortedRecord(byTag),
+    byDay: sortedRecord(byDay),
+    byDayTag: sortedRecord(Object.fromEntries(
+      Object.entries(byDayTag).map(([d, rec]) => [d, sortedRecord(rec)]),
+    )),
+    byAuthor: sortedRecord(byAuthor),
+  };
+  if (perDashboard) counts.byDashboard = sortedRecord(byDashboard);
+  return counts;
+}
+
+/**
+ * #5042 — the aggregate census: the same rows as fetchTaggedDashboardMessages,
+ * counted, without a single body. One call answers « how many per day, per
+ * tag, per author » where the full census was 15 paged calls on `global`.
+ * Same race, same gap vocabulary, never partial.
+ */
+export async function fetchTaggedDashboardCounts(
+  tags: string[],
+  sinceIso: string | null,
+  key: string | null,
+): Promise<{ counts: DashboardCensusCounts | null; gap: ArchivePgGap }> {
+  const { value, gap } = await raceTaggedCensus(
+    reader => reader.getRooSyncDashboardTagCensusRows(tags, sinceIso, key),
+    key,
+    tags,
+  );
+  if (gap !== null) return { counts: null, gap };
+  return { counts: aggregateCensusRows(value ?? [], tags, key === null), gap: null };
 }
 
 

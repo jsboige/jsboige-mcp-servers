@@ -41,9 +41,9 @@ import * as os from 'os';
 import { spawnSync } from 'child_process';
 import * as yaml from 'js-yaml';
 import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isSharedPathAccessible } from '../../utils/shared-state-path.js';
-import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '../../utils/secret-redaction.js';
+import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
 import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine } from '../../utils/message-helpers.js';
-import { createLogger, Logger } from '../../utils/logger.js';
+import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
 import {
   sendMentionNotificationsAsync,
@@ -66,6 +66,11 @@ import {
   dualWriteDashboardSyncChecked,
   probeDashboardJournalForHydration,
   fetchArchivedDashboardMessageIds,
+  fetchArchivedDashboardBatches,
+  fetchArchivedDashboardBatch,
+  fetchTaggedDashboardMessages,
+  fetchTaggedDashboardCounts,
+  type DashboardCensusCounts,
   getDashboardRetirement,
   listRetiredDashboardKeys,
   listRooSyncDashboardKeysFromPg,
@@ -75,8 +80,20 @@ import {
   readDashboardSharedLock,
   isDashboardPgPrimary,
 } from '../../services/unified-store/roosync-dashboard-store.js';
-import { isPgFlagOn, pgFlagState } from '../../services/unified-store/pg-flags.js';
-import { isDashboardReadPgEnabled } from '../../services/unified-store/pg-read-gates.js';
+import type { ArchivePgGap } from '../../services/unified-store/types.js';
+import { isPgFlagOn, pgFlagState } from '@vibesync/core/services/unified-store/pg-flags';
+import {
+  dashboardMirrorWriter,
+  isDesignatedMirrorWriter,
+  mirrorWriterDivergence,
+  mirrorWriterMachineId,
+  reconcileLockMachineId,
+  MIRROR_WRITER_ALL,
+  MIRROR_WRITER_ENV,
+  MIRROR_SKIP_REASON_NOT_DESIGNATED,
+  MIRROR_SKIP_REASON_APPEND_MIRROR_OFF,
+} from '../../services/unified-store/dashboard-mirror-writer.js';
+import { isDashboardReadPgEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
 // #4608 — état de condensation durable par clé (roosync_store_meta) : passe
 // morte, issue de passe, horloge de station au-dessus du seuil et contrôle
 // d'atterrissage (verdict ok vs moitié fichier qui n'a pas suivi).
@@ -603,6 +620,104 @@ const CONDENSE_LLM_MAX_TOKENS = 7200;
 const guardCloudMaxTokensForCap = (maxSizeBytes: number): number =>
   Math.min(CONDENSE_LLM_MAX_TOKENS, Math.ceil(maxSizeBytes / 2));
 
+// #4872 (30/11, ai-01:vllm — measured on the build that carried decisions 1 & 2):
+// the Summary guard's instruction cannot converge, by construction. Measured in
+// production (13:29:48Z) and replayed on a real 10.2 KB summary (cap 5 KB, the
+// three chain models, 12 + 9 calls): asked to "condense under N Ko" with the
+// cap/2 output budget, every model is CUT at 6.7-6.9 KB (finish `max_tokens`,
+// 2.66-2.77 bytes/token, not the 3 the budget assumed) — 0/3 under the cap; given
+// a free budget, two of them return the text unshortened (10.2 KB). Models cannot
+// count bytes. What they do follow is a COUNTABLE contract: keep every heading,
+// keep K bullets, each at most M characters — claude-sonnet 4.77 KB and 4.00 KB on
+// the first pass; glm 4.33 KB on the first pass; deepseek 7.36 → 5.94 → 4.90 KB
+// with the corrective passes below. 3/3 complete, 3/3 under the cap.
+//
+// Scope: the Summary leg only (`requiredSections` defined) — the leg whose
+// truncation was reported. The Status leg keeps its historical instruction.
+export interface GuardBulletContract {
+  /** Top-level bullets (`- `) in the text the contract is computed on. */
+  count: number;
+  /** Bullets the model may keep. */
+  K: number;
+  /** Maximum characters per bullet. */
+  M: number;
+  systemPrompt: string;
+}
+
+const GUARD_CONTRACT_OVERHEAD_BYTES = 300;      // title + section headings
+const GUARD_CONTRACT_BYTES_PER_CHAR = 1.05;     // French UTF-8, markdown bold
+const GUARD_CONTRACT_COMFORT_CHARS = 110;       // a bullet's natural length
+const GUARD_CONTRACT_MIN_CHARS = 40;            // under this a bullet says nothing
+const GUARD_CONTRACT_MIN_BULLETS = 3;           // below: prose, historical path
+const GUARD_CONTRACT_KEEP_SECTIONS_NOTE =
+  ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).';
+
+const guardContractPrompt = (K: number, M: number, keepAll: boolean, keepSections: boolean): string =>
+  `Tu es un expert en synthèse. Raccourcis le texte suivant SANS changer sa structure : tu conserves le titre et TOUS les titres de sections, dans le même ordre. `
+  + (keepAll
+    ? `Tu conserves TOUTES les ${K} puces, dans le même ordre. `
+    : `Tu gardes les ${K} puces les plus importantes (par ordre d'importance : décisions, chiffres, blocages, états encore debout), dans leur ordre d'apparition. `)
+  + `Tu raccourcis chaque puce EN PLACE : au plus ${M} caractères par puce (le gras de début compte). Dans chaque puce tu gardes en priorité : qui, quoi, le chiffre exact, la date, l'état. Chaque puce est une phrase complète, jamais coupée en milieu de phrase. Pas d'emojis, pas de prose, rien d'ajouté. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.`
+  + (keepSections ? GUARD_CONTRACT_KEEP_SECTIONS_NOTE : '');
+
+const guardBulletCount = (text: string): number =>
+  text.split('\n').filter(line => /^- /.test(line)).length;
+
+/**
+ * The countable contract for a text under a byte cap, or null when the text is not
+ * bullet-structured (fewer than 3 top-level bullets) — the caller then keeps its
+ * historical instruction.
+ */
+export function bulletContractFor(
+  text: string,
+  maxSizeBytes: number,
+  keepSections: boolean,
+): GuardBulletContract | null {
+  const count = guardBulletCount(text);
+  if (count < GUARD_CONTRACT_MIN_BULLETS) return null;
+  const available = Math.max(1, maxSizeBytes - GUARD_CONTRACT_OVERHEAD_BYTES);
+  const K = Math.min(count, Math.max(1, Math.floor(available / (GUARD_CONTRACT_COMFORT_CHARS * GUARD_CONTRACT_BYTES_PER_CHAR))));
+  const M = Math.max(GUARD_CONTRACT_MIN_CHARS, Math.floor(available / (K * GUARD_CONTRACT_BYTES_PER_CHAR)));
+  return { count, K, M, systemPrompt: guardContractPrompt(K, M, K === count, keepSections) };
+}
+
+/**
+ * The contract of the NEXT corrective pass: computed on the model's own answer and
+ * on its measured overshoot (M is divided by the overshoot, with a 10 % margin),
+ * never above what the answer's own bullet count allows under 90 % of the cap.
+ * When the answer carries more bullets than even the minimum length can hold, the
+ * pass keeps only the most important ones (the first-pass contract at 90 %).
+ * Null when the answer is no longer bullet-structured: the contract has nothing
+ * to shorten and this model is a non-converger.
+ */
+export function guardCorrectiveContract(
+  answer: string,
+  maxSizeBytes: number,
+  previousM: number,
+  keepSections: boolean,
+): GuardBulletContract | null {
+  const size = Buffer.byteLength(answer, 'utf8');
+  const count = guardBulletCount(answer);
+  if (count < GUARD_CONTRACT_MIN_BULLETS) return null;
+  const target = Math.floor(maxSizeBytes * 0.9);
+  const available = Math.max(1, target - GUARD_CONTRACT_OVERHEAD_BYTES);
+  if (count * GUARD_CONTRACT_MIN_CHARS * GUARD_CONTRACT_BYTES_PER_CHAR > available) {
+    return bulletContractFor(answer, target, keepSections); // too many bullets to keep them all
+  }
+  const byCount = Math.floor(available / (count * GUARD_CONTRACT_BYTES_PER_CHAR));
+  const overshoot = Math.max(1, size / maxSizeBytes);
+  const M = Math.max(GUARD_CONTRACT_MIN_CHARS, Math.min(Math.floor((previousM / overshoot) * 0.9), byCount));
+  return { count, K: count, M, systemPrompt: guardContractPrompt(count, M, true, keepSections) };
+}
+
+/** Corrective passes per model (default 2; `0` retires them). Read per call, like the other bounds. */
+export function guardCorrectivePasses(): number {
+  const raw = process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+  if (raw === undefined || raw.trim() === '') return 2;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2;
+}
+
 // #2426 Phase C+ follow-up: Detect LLM provider for thinking-mode control.
 // vLLM (local) supports chat_template_kwargs; z.ai and other remote APIs reject it (400).
 // When NOT vLLM, prepend /no_think to user prompt instead (same effect, compatible).
@@ -710,7 +825,14 @@ type CloudCondenseOnceResult =
   // answered-but-rejected shapes: an empty 200 body is a billed round-trip
   // (claudish#713 measured the hub answering empty two calls out of three).
   | { ok: true; content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage }
-  | { ok: false; retryable: boolean; error: string; elapsedMs: number; model: string; usage?: LLMTokenUsage }
+  | {
+      ok: false; retryable: boolean; error: string; elapsedMs: number; model: string; usage?: LLMTokenUsage;
+      // #4872 (decision 2, ai-01 28/11): a completion CUT by the output budget still
+      // answered — the text travels back so the caller can weigh it as a CANDIDATE
+      // (same section contract as any other, smaller than the best). It is never an
+      // output by itself: `ok` stays false and the chain moves on.
+      truncatedContent?: string;
+    }
   | null; // unconfigured (no API key)
 
 /**
@@ -721,6 +843,21 @@ type CloudCondenseOnceResult =
  */
 export function fallbackApiFormat(): 'openai' | 'anthropic' {
   return (process.env.FALLBACK_API_FORMAT ?? '').trim().toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
+}
+
+/**
+ * #4872 (decision 1, ai-01 28/11; switch asked by its review 30/11): the size
+ * guard's tighter pass and its non-converged candidates are ON by default and are
+ * switched off with `CONDENSE_TIGHTER_PASS=0` (any numeric spelling of zero, like the
+ * two leg switches) — a fix is active by default and cut with `=0`. Off, the guard's
+ * cloud chain keeps its historical order on BOTH orders
+ * (`CONDENSE_STATUS_CLOUD_FIRST` / `CONDENSE_SUMMARY_CLOUD_FIRST` only swap which tier
+ * goes first): one call per model, an answer that did not converge is not kept as a
+ * candidate. Read per call, so the `.env` hot reload applies without a host restart.
+ */
+export function tighterPassEnabled(): boolean {
+  const raw = process.env.CONDENSE_TIGHTER_PASS;
+  return !(raw !== undefined && raw.trim() !== '' && Number(raw) === 0);
 }
 
 /** The part of an Anthropic Messages response the condensation reads. */
@@ -901,7 +1038,10 @@ async function cloudCondenseOnce(
       logger.warn('#2719 cloud fallback stopped on its output budget — moving to the next model', {
         fbModel, finishReason, contentLength: content.length, elapsed: `${elapsedMs}ms`,
       });
-      return { ok: false, retryable: false, error: `truncated (finish_reason=${finishReason}, ${content.length} chars)`, elapsedMs, model: fbModel, usage: responseUsage };
+      // #4872 (decision 2): the cut text is no longer dropped here — it is carried
+      // back to the chain, which weighs it as a candidate. Still NOT ok: a cut
+      // completion is never the summary.
+      return { ok: false, retryable: false, error: `truncated (finish_reason=${finishReason}, ${content.length} chars)`, elapsedMs, model: fbModel, usage: responseUsage, truncatedContent: content };
     }
     if (!content) {
       logger.warn('#2719 cloud fallback returned empty content', { fbModel, elapsed: `${elapsedMs}ms` });
@@ -955,7 +1095,7 @@ function getFallbackModelChain(): string[] {
  * result, the errors of every model tried (if all failed), or null when the
  * fallback is unconfigured.
  */
-async function cloudCondenseWithRetry(
+export async function cloudCondenseWithRetry(
   systemPrompt: string,
   userPrompt: string,
   opts: {
@@ -968,10 +1108,41 @@ async function cloudCondenseWithRetry(
     // to the next model instead of the pass ending in truncation while a working
     // rescue model sits untried behind it.
     validate?: (content: string) => string | null;
+    // #4872 (decision 1, ai-01 28/11 03:56Z): the byte cap the caller enforces.
+    // Only the size guard passes it — the pass condensers do not, and their
+    // behaviour is unchanged (no over-cap concept there).
+    maxSizeBytes?: number;
+    // #4872 (decision 1): the SECOND, tighter pass handed to the model that just
+    // answered without converging (over the cap, or cut by its own output budget)
+    // — the same model, the same input, a shorter target. Undefined = the chain
+    // keeps its historical order (the answer is simply returned to the caller).
+    tightenedPass?: { systemPrompt: string; maxTokens: number };
+    // #4872 (30/11, ai-01:vllm): corrective passes on the model's OWN complete
+    // answer. A complete answer that is still over the cap is re-fed to the same
+    // model under a contract computed from its measured overshoot (see
+    // guardCorrectiveContract), up to `maxPasses` times. Undefined = no corrective
+    // pass (the pass condensers, the Status guard, and `CONDENSE_TIGHTER_PASS=0`).
+    corrective?: {
+      maxPasses: number;
+      maxTokens: number;
+      promptFor: (answer: string) => string | null;
+    };
+    // #4872 (b): the guard's process stamp (pid + served vintage), so the lines
+    // this chain writes for the guard carry it like the guard's own lines do.
+    provenance?: string;
   },
-): Promise<{ content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage } | { error: string; attempts: number; usage?: LLMTokenUsage } | null> {
+): Promise<
+  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number }
+  | { error: string; attempts: number; usage?: LLMTokenUsage; candidates?: { content: string; model: string; cut: boolean }[] }
+  | null
+> {
   const modelErrors: string[] = [];
   let attempts = 0;
+  // #4872 (decision 2): the answers that did not converge under the cap (over it,
+  // or cut by a model's own output budget) and passed the caller's guard, carried
+  // back as CANDIDATES. The caller decides whether one of them becomes its best
+  // candidate (it must be smaller).
+  const candidates: { content: string; model: string; cut: boolean }[] = [];
   // #4434 G2 (review 13/11): ACCUMULATED tokens of every answered cloud response,
   // across models and retries — a chain that fails entirely still reports all it
   // billed (empty 200s included), not just the last round-trip.
@@ -993,6 +1164,203 @@ async function cloudCondenseWithRetry(
       }
       const result = await cloudCondenseOnce(systemPrompt, userPrompt, opts, fbModel, attemptTimeoutMs);
       if (result === null) return null; // unconfigured (empty content is a stamped non-retryable error since the #2719 discriminant fix)
+
+      // #4872 (decisions 1 + 2, ai-01 28/11 03:56Z) — this regime applies to the
+      // SIZE GUARD's chain only (`tightenedPass` defined); the pass condensers keep
+      // their historical order. An answer that did NOT converge under the cap is of
+      // two kinds: a completion OVER the cap, or a completion CUT by the model's own
+      // output budget (it still answered — measured on po-2028, 29/11: 54 % of the
+      // windows). Both get the same treatment: it must pass the caller's guard (a
+      // section-dropping answer is a per-model failure, G7a-3 — and a tighter pass
+      // would only drop more), then it becomes a CANDIDATE for the caller's floor
+      // (decision 2) and its model gets ONE tighter pass before the chain moves on
+      // (decision 1).
+      const answerText = result.ok ? result.content : result.truncatedContent;
+      const overCap = result.ok
+        && opts.maxSizeBytes !== undefined
+        && Buffer.byteLength(result.content, 'utf8') > opts.maxSizeBytes;
+      const needsTightening = opts.tightenedPass !== undefined
+        && answerText !== undefined
+        && (!result.ok || overCap);
+      if ((opts.tightenedPass !== undefined || opts.corrective !== undefined) && answerText !== undefined) {
+        const answerReason = opts.validate ? opts.validate(answerText) : null;
+        if (answerReason !== null) {
+          // A guard-rejected answer is a per-model failure (same regime as #3962) —
+          // and NO tighter pass: a more aggressive condensation drops more sections.
+          attempts++;
+          lastError = `guard-rejected (${answerReason})`;
+          if (result.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, result.usage);
+          logger.warn(`#4872 cloud answer rejected by the caller guard — not a candidate, no tighter pass${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: result.model, reason: answerReason, contentLength: answerText.length, cut: !result.ok,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+          break; // the chain is the retry
+        }
+        if (needsTightening || (opts.corrective !== undefined && !result.ok)) {
+          // Decision 2: the answer is weighed as a candidate — the caller decides
+          // (it must be smaller than what the caller already has).
+          candidates.push({ content: answerText, model: result.model, cut: !result.ok });
+        }
+      }
+
+      // #4872 (30/11, ai-01:vllm — measured, see bulletContractFor): a COMPLETE,
+      // guard-valid answer that is still over the cap gets corrective passes on its
+      // OWN text — the same model, a contract computed from the measured overshoot
+      // — before the chain moves on. A pass that does not shrink the answer by 10 %
+      // makes this model a non-converger (measured: deepseek-flash once returned
+      // its input verbatim); the smallest complete answer stays a candidate for the
+      // caller's floor. The output never ends mid-sentence on a converged pass.
+      if (opts.corrective !== undefined && opts.maxSizeBytes !== undefined && result.ok && overCap) {
+        const cap = opts.maxSizeBytes;
+        const prov = opts.provenance ? ' ' + opts.provenance : '';
+        let answer = result;
+        let pass = 0;
+        attempts++; // the first answer was a round-trip (review ms#2035, po-2025:claudish)
+        let usageTotal = result.usage ? addTokenUsage(answeredUsageTotal, result.usage) : answeredUsageTotal;
+        while (pass < opts.corrective.maxPasses && Buffer.byteLength(answer.content, 'utf8') > cap) {
+          const previousSize = Buffer.byteLength(answer.content, 'utf8');
+          const nextPrompt = opts.corrective.promptFor(answer.content);
+          if (nextPrompt === null) {
+            logger.warn(`#4872 corrective pass skipped — the answer is no longer bullet-structured, moving to the next model${prov}`, {
+              model: answer.model, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const nextTimeoutMs = computeFallbackAttemptTimeoutMs(
+            Buffer.byteLength(nextPrompt + answer.content, 'utf8'), opts.passDeadlineMs);
+          if (nextTimeoutMs === null) {
+            logger.warn(`#4872 corrective pass refused — the pass deadline left no budget${prov}`, {
+              model: answer.model, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const next = await cloudCondenseOnce(
+            nextPrompt, answer.content,
+            { maxTokens: opts.corrective.maxTokens, temperature: opts.temperature },
+            fbModel, nextTimeoutMs);
+          attempts++;
+          pass++;
+          if (next === null) break;
+          if (next.usage) usageTotal = addTokenUsage(usageTotal, next.usage);
+          if (!next.ok) {
+            logger.warn(`#4872 corrective pass did not complete — moving to the next model${prov}`, {
+              model: next.model, pass, error: next.error, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const nextSize = Buffer.byteLength(next.content, 'utf8');
+          const nextReason = opts.validate ? opts.validate(next.content) : null;
+          if (nextReason !== null) {
+            logger.warn(`#4872 corrective pass rejected by the caller guard — the previous answer stays the candidate${prov}`, {
+              model: next.model, pass, reason: nextReason, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          if (nextSize <= cap) {
+            logger.info(`#4872 corrective pass condensed under cap${prov}`, {
+              model: next.model, pass, afterKB: `${(nextSize / 1024).toFixed(1)}KB`, capKB: `${(cap / 1024).toFixed(1)}KB`,
+              ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            return {
+              content: next.content, elapsedMs: next.elapsedMs, model: next.model,
+              usage: usageTotal, viaCorrectivePass: pass,
+            };
+          }
+          logger.info(`#4872 corrective pass still over the cap${prov}`, {
+            model: next.model, pass, beforeKB: `${(previousSize / 1024).toFixed(1)}KB`, afterKB: `${(nextSize / 1024).toFixed(1)}KB`, capKB: `${(cap / 1024).toFixed(1)}KB`,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+          if (nextSize >= previousSize * 0.9) {
+            logger.warn(`#4872 corrective pass did not shrink the answer by 10 % — non-converger, moving to the next model${prov}`, {
+              model: next.model, pass, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            if (nextSize < previousSize) answer = next;
+            break;
+          }
+          answer = next;
+        }
+        candidates.push({ content: answer.content, model: answer.model, cut: false });
+        // #4434 G2: this model billed its first answer and every corrective pass —
+        // fold them back on EVERY exit that hands off, or the next model's success
+        // (and a chain that fails entirely) under-reports what was spent.
+        answeredUsageTotal = usageTotal;
+        lastError = `not converged under the cap after ${pass} corrective pass(es)`;
+        break; // the chain is the retry: the next model takes over
+      }
+
+      // #4872 (decision 1): a model that answered but did NOT converge under the cap
+      // (answered over the cap, or was cut by its own budget) gets ONE tighter pass
+      // — the same model, the same input, a shorter target — BEFORE the chain moves
+      // to the next model. Measured on po-2028 (29/11 12:34Z): 49 % of the windows
+      // had a cloud answer above the cap and 54 % a cut answer; both went straight
+      // to the slow local primary, which failed in 100 % of the windows.
+      if (needsTightening) {
+        const answerSize = Buffer.byteLength(answerText!, 'utf8');
+        // The missing line of the closure measurement (po-2028, 29/11): a cloud
+        // answer that is NOT under the cap used to be invisible in the journals.
+        logger.warn(`#4872 cloud answered but not under the cap — one tighter pass to the same model (${result.ok ? 'over the cap' : 'cut by the output budget'})${opts.provenance ? ' ' + opts.provenance : ''}`, {
+          model: result.model,
+          afterKB: `${(answerSize / 1024).toFixed(1)}KB`,
+          capKB: opts.maxSizeBytes !== undefined ? `${(opts.maxSizeBytes / 1024).toFixed(1)}KB` : 'unreported',
+          ratio: opts.maxSizeBytes !== undefined ? (answerSize / opts.maxSizeBytes).toFixed(2) : 'unreported',
+          cut: !result.ok,
+          ...(opts.provenance ? { prov: opts.provenance } : {}),
+        });
+        // #4434 G2: the first answer is BILLED — account it before the tighter
+        // pass, so a chain that fails overall still reports everything it spent.
+        if (result.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, result.usage);
+        // The deadline shrinks as the pass spends time — recompute for the 2nd call,
+        // on the TIGHTER prompt's own size (it is not the first prompt's size).
+        const tightPromptBytes = Buffer.byteLength(opts.tightenedPass!.systemPrompt + userPrompt, 'utf8');
+        const tightTimeoutMs = computeFallbackAttemptTimeoutMs(tightPromptBytes, opts.passDeadlineMs);
+        const tight = tightTimeoutMs === null
+          ? null
+          : await cloudCondenseOnce(
+            opts.tightenedPass!.systemPrompt,
+            userPrompt,
+            { maxTokens: opts.tightenedPass!.maxTokens, temperature: opts.temperature },
+            fbModel,
+            tightTimeoutMs,
+          );
+        attempts++; // the first answer was a round-trip
+        if (tight !== null) {
+          attempts++; // the tighter pass is another round-trip
+          if (tight.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, tight.usage);
+        }
+        if (tight === null) {
+          logger.warn(`#4872 tighter pass refused — the pass deadline left no budget${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: fbModel,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+        } else if (tight.ok) {
+          const tightSize = Buffer.byteLength(tight.content, 'utf8');
+          const tightReason = opts.validate ? opts.validate(tight.content) : null;
+          if (tightReason === null && (opts.maxSizeBytes === undefined || tightSize <= opts.maxSizeBytes)) {
+            // The tighter pass converged: this model's answer IS the output.
+            return {
+              content: tight.content, elapsedMs: tight.elapsedMs, model: tight.model,
+              usage: answeredUsageTotal, viaTightenedPass: true,
+            };
+          }
+          // Still over the cap but guard-valid: a smaller candidate than the first
+          // answer, for the caller's floor.
+          if (tightReason === null) candidates.push({ content: tight.content, model: tight.model, cut: false });
+          logger.warn(`#4872 tighter pass did not converge under the cap — moving to the next model${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: tight.model,
+            afterKB: `${(tightSize / 1024).toFixed(1)}KB`,
+            capKB: opts.maxSizeBytes !== undefined ? `${(opts.maxSizeBytes / 1024).toFixed(1)}KB` : 'unreported',
+            reason: tightReason ?? 'over-cap',
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+        } else if (tight.truncatedContent !== undefined) {
+          const cutReason = opts.validate ? opts.validate(tight.truncatedContent) : null;
+          if (cutReason === null) candidates.push({ content: tight.truncatedContent, model: tight.model, cut: true });
+        }
+        // This model has had its turn: it answered, the tighter pass did not converge.
+        lastError = 'not converged under the cap after the tighter pass';
+        break; // the chain is the retry: the next model takes over
+      }
+
       if (result.ok) {
         // #3962 grain (h): an HTTP-200 content the caller's guard will reject must be
         // treated as a per-model FAILURE here, while the next model in the chain is
@@ -1040,7 +1408,7 @@ async function cloudCondenseWithRetry(
   const error = modelErrors.length === 1
     ? modelErrors[0].slice(modelErrors[0].indexOf(': ') + 2)
     : modelErrors.join(' | ');
-  return { error, attempts, usage: answeredUsageTotal };
+  return { error, attempts, usage: answeredUsageTotal, ...(candidates.length > 0 ? { candidates } : {}) };
 }
 
 /**
@@ -1644,6 +2012,101 @@ export async function writeArchiveAtomically(
     await fs.unlink(tmpPath).catch(() => undefined);
     throw error;
   }
+}
+
+/** #4982 — the G: archive file of a condensation pass could not be written. */
+export interface ArchiveFileFailure {
+  /** Truncated write error (e.g. `ENOENT … .md.tmp`). */
+  error: string;
+  /** Messages of the pass re-read from the PG journal before the trim. */
+  pgProvenMessages: number;
+}
+
+/**
+ * #4982 — proof that every message of a condensation pass has its row in the
+ * PG journal of `key`, re-read NOW: active (same id) or already archived. Rows
+ * are never deleted (`archived_at` stamp) and every dashboard write upserts
+ * the content of each message carrying an id, so a row found here is a copy
+ * of the message. A message without an id has no row by construction.
+ */
+async function proveMessagesInPgJournal(
+  key: string,
+  messages: IntercomMessage[]
+): Promise<{ proven: true } | { proven: false; reason: string }> {
+  const ids = messages.map((m) => m.id);
+  if (ids.some((id) => typeof id !== 'string' || id.length === 0)) {
+    return { proven: false, reason: 'message sans id, absent du journal PG par construction' };
+  }
+  const live = await readDashboardFromPgUngated(key);
+  if (!live) return { proven: false, reason: 'lecture PG impossible ou clé absente' };
+  const active = new Set(live.intercom.messages.map((m) => m.id));
+  const notActive = ids.filter((id) => !active.has(id));
+  if (notActive.length === 0) return { proven: true };
+  const archived = await fetchArchivedDashboardMessageIds(key);
+  if (!archived) {
+    return { proven: false, reason: `${notActive.length} id(s) hors des lignes actives, ids archivés illisibles` };
+  }
+  const missing = notActive.filter((id) => !archived.has(id));
+  if (missing.length > 0) {
+    return { proven: false, reason: `${missing.length}/${ids.length} id(s) absents du journal PG (ex. ${missing[0]})` };
+  }
+  return { proven: true };
+}
+
+/**
+ * #4982 — the archive write of a condensation pass, with its PG-primary
+ * fallback. Measured on ai-01 (28/11): DriveFS refused the `.md.tmp` with
+ * ENOENT and the whole pass aborted, so the dashboard kept growing to its cap.
+ *
+ * Under PG-primary the archive record is the PG journal: the condensed write
+ * that follows stamps `archived_at` on the removed rows in the SAME transaction
+ * as the trim (PgUnifiedStoreWriter), and read_archive serves that batch under
+ * the planned file name. So a failed file write no longer aborts the pass —
+ * once every message is proven in the journal BEFORE the live is trimmed.
+ * Anything short of that keeps the abort, and says why: not PG-primary
+ * (original error rethrown, as before), PG unreadable, one id missing.
+ *
+ * Returns null when the file was written, the failure when PG holds the batch.
+ */
+export async function writeArchiveOrProveInPg(
+  key: string,
+  archivePath: string,
+  content: string,
+  toArchive: IntercomMessage[]
+): Promise<ArchiveFileFailure | null> {
+  try {
+    await writeArchiveAtomically(archivePath, content);
+    return null;
+  } catch (error) {
+    if (!isDashboardPgPrimary()) throw error;
+    const writeError = truncateError(safeErrorString(error));
+    const proof = await proveMessagesInPgJournal(key, toArchive);
+    if (!proof.proven) {
+      logger.error('Archive file write failed and the PG journal does not prove the batch — condensation aborted, no message removed (#4982)', {
+        key,
+        archivePath,
+        writeError,
+        reason: proof.reason,
+      });
+      throw new Error(
+        `Condensation abandonnée (#4982) : archive non écrite (${writeError}) et journal PG non prouvé`
+        + ` (${proof.reason}). Aucun message retiré du vivant.`
+      );
+    }
+    logger.warn('Archive file write failed — batch proven in the PG journal, condensation proceeds (#4982)', {
+      key,
+      archivePath,
+      writeError,
+      pgProvenMessages: toArchive.length,
+    });
+    return { error: writeError, pgProvenMessages: toArchive.length };
+  }
+}
+
+/** #4982 — line the condensation notice carries when the archive file failed. */
+function archiveFileFailedClause(failure: ArchiveFileFailure): string {
+  return `\n[WARN] Fichier d'archive non écrit (${failure.error}) : le lot vit dans le journal PG`
+    + ` (${failure.pgProvenMessages} messages relus avant retrait), servi par read_archive.`;
 }
 
 /**
@@ -3023,6 +3486,13 @@ export interface WriteVerifyResult {
    * kill-switch `UNIFIED_STORE_DASHBOARD_APPEND_MIRROR` rétablit l'écriture.
    */
   gdriveSkipped?: true;
+  /**
+   * #4596 — pourquoi le miroir a été sauté, en une valeur stable
+   * (`not-designated-writer` / `append-mirror-off`). Posé par les mêmes sites
+   * que `gdriveSkipped`, et remonté tel quel dans `writeVerification` : un
+   * refus ne se déduit pas de l'état ambiant, il se lit dans le résultat.
+   */
+  gdriveSkippedReason?: string;
 }
 
 /**
@@ -3252,6 +3722,35 @@ function logForkSuspicion(key: string, filePath: string, wv: WriteVerifyResult):
     detail: wv.forkDetail,
     forkPath: wv.forkPath,
     remediation: 'DriveFS local probablement wedgé — relire le canonique, redémarrer DriveFS/VS Code de la machine, puis re-poster si absent (intercom-protocol §append expiré)'
+  });
+}
+
+/**
+ * #4596 — review round 3 (ai-01, 27/11). Les chemins de REFUS nomment déjà
+ * `seat` et `host` ; le chemin qui ÉCRIT ne disait rien quand les deux noms du
+ * siège divergent. Un siège désigné dont la déclaration et le hostname ne
+ * disent pas la même machine le dit ici, à CHAQUE écriture du miroir — le
+ * journal tourne (10 Mo par fichier, 7 jours de rétention), une seule ligne au
+ * démarrage de l'hôte repartirait au silence dès la rotation. Rien à dire sur
+ * un siège dont les deux noms s'accordent : la ligne n'existe que sur un siège
+ * qui a quelque chose à expliquer. `declared` : cas nominal d'un conteneur de
+ * la machine désignée, et aussi le cas d'un hôte étranger dont le `.env` a
+ * recopié la ligne — le coût écrit dans l'en-tête de `dashboard-mirror-writer`.
+ * `hostname` : la machine désignée par son nom, avec une déclaration fausse
+ * qui estampille aussi ses messages.
+ */
+function logMirrorWriterDivergence(key: string): void {
+  const divergence = mirrorWriterDivergence();
+  if (divergence === undefined) return;
+  logger.info('[MIRROR-WRITER #4596] ce siège écrit le miroir sous un nom que son hostname ne confirme pas', {
+    key,
+    writer: divergence.writer,
+    electedBy: divergence.electedBy,
+    seat: divergence.seat,
+    host: divergence.host,
+    note: divergence.electedBy === 'declared'
+      ? 'nominal pour un conteneur de la machine désignée ; sinon la ligne ROOSYNC_MACHINE_ID de ce siège a été recopiée — la corriger'
+      : 'la déclaration ROOSYNC_MACHINE_ID de ce siège est fausse : le hostname l’a élu, et la déclaration estampille ses messages — la corriger'
   });
 }
 
@@ -3530,6 +4029,28 @@ async function runGdriveFullWriteHalf(
   }, writeStartedAtMs, landedIds);
 }
 
+// #4596 — review round 3 (mineur, ai-01 27/11) : `mirrorRepairExport` était un
+// booléen — tout appelant TypeScript pouvait lever la désignation en posant
+// `true` « pour réparer ». L'habilitation est un type à marque : `true` ne
+// compile plus, et la seule porte est `mirrorRepairExportGrant()`.
+const mirrorRepairExportBrand: unique symbol = Symbol('dashboard.mirrorRepairExport');
+
+/** #4596 — « la désignation a été décidée plus haut » : cf. `writeDashboardFile`. */
+export interface MirrorRepairExportGrant {
+  readonly [mirrorRepairExportBrand]: true;
+}
+
+/**
+ * #4596 — the capability carried by the reconcile's repair export
+ * (`repairDashboardMirrorFromPg`, the only production holder): its seat was
+ * decided by the `mirrorArmed` branch BEFORE the fleet lock was asked, and
+ * this export's file is its deliverable. Not a flag any caller may raise.
+ */
+export function mirrorRepairExportGrant(): MirrorRepairExportGrant {
+  const grant: MirrorRepairExportGrant = { [mirrorRepairExportBrand]: true };
+  return grant;
+}
+
 /**
  * Écrit un dashboard dans le stockage au format Markdown avec frontmatter YAML
  */
@@ -3543,7 +4064,21 @@ export async function writeDashboardFile(
   // idempotent, mais surtout : si PG flanche entre les deux, le fallback
   // GDrive-first de CETTE fonction throwrait « aucune surface » alors que le
   // message est déjà publié côté PG — le throw serait mensonger).
-  internal?: { pgPrimaryPreWritten?: boolean; mirrorExportAt?: string }
+  // #4596 — `mirrorRepairExport` : cet appel EST l'export de réparation du
+  // reconcile (`repairDashboardMirrorFromPg`), dont le siège a déjà été décidé
+  // par la branche `mirrorArmed`/`isDesignatedMirrorWriter()` du module de
+  // réconciliation, AVANT l'acquisition du verrou de flotte. Re-tester la
+  // désignation ici ne renforcerait rien : cela rendrait injoignable le contrat
+  // de cette fonction, dont le FICHIER est le livrable (une moitié GDrive
+  // dégradée doit thrower, cf. `dashboard-mirror-repair.test.ts`) — un siège non
+  // désigné rendrait « réparé » sans avoir rien écrit. L'habilitation dit que
+  // la décision a eu lieu plus haut, elle ne dispense de rien — et le type
+  // l'empêche d'être posée par un booléen (review round 3).
+  internal?: {
+    pgPrimaryPreWritten?: boolean;
+    mirrorExportAt?: string;
+    mirrorRepairExport?: MirrorRepairExportGrant;
+  }
 ): Promise<WriteVerifyResult> {
   // #3584 — masquer AVANT toute persistance : ce choke point alimente à la fois le
   // fichier partagé et le miroir PostgreSQL (`dualWriteDashboardSync` ci-dessous), et
@@ -3636,6 +4171,43 @@ export async function writeDashboardFile(
       }
     }
     if (pgMirrorMode) {
+      // #4596 — 5ᵉ point gardé (review ai-01 du 27/11 05:11Z). Cette branche
+      // est la surface NON-append : la passe de condensation détachée, write,
+      // merge, archive, retire, cross-post et l'alerte de troncature y écrivent
+      // le fichier, depuis n'importe quel siège. Le verrou de flotte sérialise
+      // dans le temps, il n'élit personne — c'est le même défaut que les quatre
+      // autres points. PG tient déjà l'écriture vérifiée : le fichier n'est
+      // qu'un export, il appartient à l'écrivain désigné. Décidé AVANT tout
+      // travail Drive. Non gardé : le repli sur échec PG ci-dessus, où le
+      // fichier est la seule surface — et l'export de réparation du reconcile
+      // (`mirrorRepairExport`), dont la désignation est tenue par sa branche
+      // `mirrorArmed` : re-tester ici rendrait son contrat de throw injoignable.
+      if (!isDesignatedMirrorWriter() && internal?.mirrorRepairExport === undefined) {
+        logger.info('[MIRROR-EXPORT #4596] miroir fichier non écrit — ce siège n’est pas l’écrivain désigné du miroir', {
+          key,
+          writer: dashboardMirrorWriter(),
+          // Review 27/11 — the seat as THIS guard reads it, under both of its
+          // names: a seat neither of which is the writer must be able to see
+          // why in its own journal, not only in a result field.
+          seat: mirrorWriterMachineId(),
+          host: reconcileLockMachineId(),
+          restoreWith: `${MIRROR_WRITER_ENV}=${MIRROR_WRITER_ALL}`
+        });
+        wv = {
+          forkSuspected: false,
+          gdriveSkipped: true,
+          gdriveSkippedReason: MIRROR_SKIP_REASON_NOT_DESIGNATED,
+        };
+        // #3774 critère 2 — même verdict que les autres chemins : la relecture
+        // du store (primaire) qualifie l'atterrissage de l'écriture.
+        wv = mergeStoreVerification(wv, await verifyWriteVisibleInStore(key, landedIds));
+        if (wv.forkSuspected) logForkSuspicion(key, filePath, wv);
+        return wv;
+      }
+      // #4596 — review round 3 : le siège écrit. Si ses deux noms divergent
+      // (dont via l'habilitation de réparation, qui passe la garde ci-dessus),
+      // c'est dit ici, à chaque écriture du miroir — pas seulement au refus.
+      logMirrorWriterDivergence(key);
       // #4131 G-MES — ici seulement, le fichier est le miroir d'une écriture PG
       // déjà tenue : le marqueur est posé à l'instant du write (la fenêtre PG
       // peut avoir duré — l'écart mtime↔stamp doit rester celui de l'export).
@@ -3869,7 +4441,15 @@ async function appendDashboardIncremental(
   // (écriture en arrière-plan) reste atteignable par le kill-switch ; il ne
   // peut être choisi que là où le miroir était déjà différé, jamais ailleurs.
   const appendMirrorEnabled = isDashboardAppendMirrorEnabled();
-  const deferFileMirror = fileMirrorDeferrable && appendMirrorEnabled;
+  // #4596 — ONE publisher for the mirror. An operator who turned the per-append
+  // mirror back on asked for a mirror, not for a second writer on the same
+  // Drive item: on a seat that is not the designated one the request is
+  // honoured the same way the default is — the file is left to the publisher.
+  // Never acts alone: it folds into `skipFileMirror`, which already requires
+  // that PG took THIS append and that no reader depends on the file; a PG
+  // failure still falls back to the file-first path below, unguarded.
+  const mirrorWriterDesignated = isDesignatedMirrorWriter();
+  const deferFileMirror = fileMirrorDeferrable && appendMirrorEnabled && mirrorWriterDesignated;
   // #4131 G-B lot 2 — PG-PREMIER SOUS VERROU append : le verrou existe pour
   // sérialiser la course read→write last-writer-wins ; la surface primaire
   // doit donc être sérialisée comme l'était le fichier (le journal PG est
@@ -3923,8 +4503,27 @@ async function appendDashboardIncremental(
   // autoritaire de CET append. Si PG n'a pas pris (store en échec, siège sans
   // store), le fichier redevient la surface et il est écrit comme avant —
   // jamais de message perdu au nom d'un défaut.
-  const skipFileMirror = fileMirrorDeferrable && !appendMirrorEnabled && pgPrimaryOk;
-  if (skipFileMirror) {
+  const skipFileMirror =
+    fileMirrorDeferrable && (!appendMirrorEnabled || !mirrorWriterDesignated) && pgPrimaryOk;
+  // #4596 — review round 3 : quand cet append ÉCRIT réellement le miroir (le
+  // mode rallumé par un opérateur, sur le siège désigné, PG tenant l'append),
+  // la divergence des deux noms du siège est dite — à chaque miroir écrit,
+  // comme sur le chemin non-append. Un append dont le fichier est la seule
+  // surface (PG en échec) n'écrit pas un miroir et ne dit rien.
+  if (fileMirrorDeferrable && appendMirrorEnabled && mirrorWriterDesignated && pgPrimaryOk) {
+    logMirrorWriterDivergence(key);
+  }
+  if (skipFileMirror && appendMirrorEnabled) {
+    // #4596 — only the explicit request reaches this line: the default path
+    // keeps its own #4131 log below, unchanged on every seat.
+    logger.info('[GDRIVE-EXPORT #4596] miroir fichier non écrit à cet append — ce siège n’est pas l’écrivain désigné du miroir', {
+      key,
+      writer: dashboardMirrorWriter(),
+      seat: mirrorWriterMachineId(),
+      host: reconcileLockMachineId(),
+      restoreWith: `${MIRROR_WRITER_ENV}=${MIRROR_WRITER_ALL}`
+    });
+  } else if (skipFileMirror) {
     logger.info('[GDRIVE-EXPORT #4131] miroir fichier non écrit à cet append — G: est un export périodique, réparé depuis PG (#3230)', {
       key,
       restoreWith: `${DASHBOARD_APPEND_MIRROR_ENV}=0`
@@ -4297,7 +4896,16 @@ async function appendDashboardIncremental(
     // #4131 G-DASH — état NOMINAL du nouveau défaut, pas une panne : le
     // fichier suivra au prochain tick d'export. L'appelant le voit pour ne pas
     // conclure « fichier à jour » d'un succès.
-    wv = { ...wv, gdriveSkipped: true };
+    // #4596 — la raison suit le verdict jusque dans le résultat MCP (review
+    // ai-01 : le CLI la portait déjà, le résultat MCP non) : un miroir rallumé
+    // par l'opérateur mais refusé faute d'élection n'est pas le défaut #4131.
+    wv = {
+      ...wv,
+      gdriveSkipped: true,
+      gdriveSkippedReason: appendMirrorEnabled && !mirrorWriterDesignated
+        ? MIRROR_SKIP_REASON_NOT_DESIGNATED
+        : MIRROR_SKIP_REASON_APPEND_MIRROR_OFF,
+    };
   }
 
   if (pgPrimaryOk) {
@@ -4572,6 +5180,8 @@ export interface CondenseAttemptInfo {
   archivedMessageCount: number;
   /** #4434: the status leg died, the previous status was kept and the summary used. */
   statusKept?: true;
+  /** #4982: the archive FILE was not written; the PG journal holds the batch. */
+  archiveFileFailed?: ArchiveFileFailure;
   /** #4434 (critère refs/Ko) : densité d'ancres du statut condensé FINAL —
    * refs par Kio (`#NN` / taille UTF-8). Présent seulement sur les passes qui
    * régénèrent le statut ; `belowFloor: true` = prose-drift (WARN-only,
@@ -5471,6 +6081,18 @@ export async function condenseTextIfTooLarge(
   const MAX_ATTEMPTS = 2;
   let bestCandidate = text;
   let bestSize = sizeBytes;
+  // #4872 (review 30/11, decision 2): whether the CURRENT best candidate is a
+  // completion cut by the model's output budget. It follows the winner, not the last
+  // candidate pushed: a cut candidate stays eligible, but the output must say so.
+  let bestCandidateCut = false;
+  // Keep a non-cut candidate over a cut one of the same size.
+  const keepCandidate = (content: string, size: number, cut: boolean): void => {
+    if (size < bestSize || (size === bestSize && bestCandidateCut && !cut)) {
+      bestCandidate = content;
+      bestSize = size;
+      bestCandidateCut = cut;
+    }
+  };
 
   // #4872: the cloud chain's prompt + content guard, shared by the cloud-first order
   // below and the trailing primary-then-cloud order. Artifact check runs INSIDE the
@@ -5486,13 +6108,59 @@ export async function condenseTextIfTooLarge(
     return null;
   };
   const cloudSystemPrompt = `Tu es un expert en synthèse. Condense le texte sous ${capKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}`;
+  // #4872 (decision 1, ai-01 28/11 03:56Z): the model that answered WITHOUT
+  // converging gets ONE tighter pass (80 % of the cap) carrying the same aggressive
+  // note as the primary leg's 2nd attempt — BEFORE the chain moves to the next
+  // model. Its token budget is sized on the tighter target, so the answer is less
+  // likely to be cut again.
+  const tightTargetBytes = Math.max(1, Math.floor(maxSizeBytes * 0.8));
+  const tightTargetKb = Math.max(1, Math.floor(tightTargetBytes / 1024));
+  const tightAggressiveNote = `\n\nCRITIQUE : la version précédente dépassait ENCORE la limite. Sois plus agressif — vise ${tightTargetKb} Ko, fusionne/supprime davantage de redondance, SANS perdre aucune décision, métrique chiffrée ni blocage.`;
+  const tightenedCloudPrompt = `Tu es un expert en synthèse. Condense le texte sous ${tightTargetKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}${tightAggressiveNote}`;
+  // #4872 (30/11, ai-01:vllm): the Summary leg's guard asks a COUNTABLE contract
+  // (bulletContractFor — measured 3/3 under the cap where the byte instruction
+  // gave 0/3) with an output budget wide enough for the answer to COMPLETE
+  // (measured 1.7K-5.1K output tokens; a cut answer is never a summary), and
+  // corrects a complete over-cap answer on its own text. The Status leg and a
+  // non-bullet text keep the instruction and the cap/2 budget they had.
+  // The contract exists only WITH its corrective passes: switching either switch
+  // off (`CONDENSE_TIGHTER_PASS=0`, `CONDENSE_GUARD_CORRECTIVE_PASSES=0`) restores
+  // the historical instruction and the cap/2 budget, whole.
+  const contract = sectionsContract && tighterPassEnabled() && guardCorrectivePasses() > 0
+    ? bulletContractFor(text, maxSizeBytes, true)
+    : null;
+  const corrective = contract
+    ? (() => {
+      const state = { M: contract.M };
+      return {
+        maxPasses: guardCorrectivePasses(),
+        maxTokens: Math.min(CONDENSE_LLM_MAX_TOKENS, Math.ceil(maxSizeBytes * 1.25)),
+        promptFor: (answer: string): string | null => {
+          const next = guardCorrectiveContract(answer, maxSizeBytes, state.M, true);
+          if (next === null) return null;
+          state.M = next.M;
+          return next.systemPrompt;
+        },
+      };
+    })()
+    : undefined;
   const runCloudChain = () => cloudCondenseWithRetry(
-    cloudSystemPrompt,
+    contract ? contract.systemPrompt : cloudSystemPrompt,
     text,
     {
       // #4872 (c): budget sized to THIS guard's cap — see guardCloudMaxTokensForCap.
-      maxTokens: guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
+      maxTokens: contract && corrective ? corrective.maxTokens : guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
       validate: cloudGuardValidator,
+      // #4872 (decision 1): the cap this guard enforces, and the tighter pass the
+      // model that answered gets before the chain moves on. `CONDENSE_TIGHTER_PASS=0`
+      // retires the tighter pass — and with it the candidates (tighterPassEnabled).
+      maxSizeBytes,
+      ...(tighterPassEnabled() && !corrective
+        ? { tightenedPass: { systemPrompt: tightenedCloudPrompt, maxTokens: guardCloudMaxTokensForCap(tightTargetBytes) } }
+        : {}),
+      ...(corrective ? { corrective } : {}),
+      // #4872 (b): the guard's process stamp on the lines the chain writes for it.
+      provenance: prov,
     },
   );
 
@@ -5510,10 +6178,26 @@ export async function condenseTextIfTooLarge(
     if (cfCloud && 'content' in cfCloud) {
       const cfSize = Buffer.byteLength(cfCloud.content, 'utf8');
       if (cfSize <= maxSizeBytes) {
-        logger.info(`#4872 cloud-first condensed ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
+        // #4872 (decision 1): the answer may come from the TIGHTER pass — the line
+        // says which, the closure measurement reads them.
+        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
-      if (cfSize < bestSize) { bestCandidate = cfCloud.content; bestSize = cfSize; }
+      keepCandidate(cfCloud.content, cfSize, false);
+    }
+    // #4872 (decision 2): an answer that did NOT converge under the cap — over it,
+    // or cut by the model's own output budget — is a candidate. The chain already ran
+    // the section contract on it (G7a-3, same as any other candidate); it becomes the
+    // best candidate only if it is smaller. The deterministic floor stays the last
+    // resort — and returns an under-cap candidate as is.
+    if (cfCloud && 'error' in cfCloud && cfCloud.candidates) {
+      for (const cand of cfCloud.candidates) {
+        keepCandidate(cand.content, Buffer.byteLength(cand.content, 'utf8'), cand.cut);
+      }
+      logger.info(`#4872 ${cfCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
+        cut: cfCloud.candidates.filter(c => c.cut).length,
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
     }
     // Cloud absent / failed / still over cap → fall through to the primary attempts
     // (the repli). The trailing cloud block below is skipped: the chain already ran.
@@ -5620,7 +6304,7 @@ RÈGLES :
       if (newSize <= maxSizeBytes) return condensed;  // converged under cap — done
 
       // Still over cap: keep the smallest candidate seen, then retry tighter (or fall through).
-      if (newSize < bestSize) { bestCandidate = condensed; bestSize = newSize; }
+      keepCandidate(condensed, newSize, false);
       logger.warn(`Auto-condense ${label} attempt ${attempt} still over cap`, {
         afterKB: `${(newSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`
       });
@@ -5652,7 +6336,18 @@ RÈGLES :
         logger.info(`#2719 cloud fallback condensed ${label} under cap`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
         return fbCloud.content;
       }
-      if (fbSize < bestSize) { bestCandidate = fbCloud.content; bestSize = fbSize; }
+      keepCandidate(fbCloud.content, fbSize, false);
+    }
+    // #4872 (decision 2): same candidate rule as the cloud-first order — an answer
+    // that did not converge under the cap is weighed against the primary candidates.
+    if (fbCloud && 'error' in fbCloud && fbCloud.candidates) {
+      for (const cand of fbCloud.candidates) {
+        keepCandidate(cand.content, Buffer.byteLength(cand.content, 'utf8'), cand.cut);
+      }
+      logger.info(`#4872 ${fbCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
+        cut: fbCloud.candidates.filter(c => c.cut).length,
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
     }
   }
 
@@ -5663,6 +6358,15 @@ RÈGLES :
   logger.warn(`Auto-condense ${label}: LLM did not converge under ${capKb}KB, applying deterministic truncation ${prov}`, {
     bestKB: `${(bestSize / 1024).toFixed(1)}KB`
   });
+  // #4872 (review 30/11, decision 2): the winner is a completion cut by the model's
+  // own output budget — better than a raw truncation of the source, but the output
+  // must SAY it is cut (the status branch has no section contract to notice it).
+  if (bestCandidateCut) {
+    logger.warn(`#4872 the kept candidate was cut by the model's output budget — the output says so ${prov}`, {
+      bestKB: `${(bestSize / 1024).toFixed(1)}KB`,
+    });
+    return truncateWithCutMarker(bestCandidate, maxSizeBytes, label);
+  }
   return truncateWithOmissionMarker(bestCandidate, maxSizeBytes, label);
 }
 
@@ -6893,6 +7597,29 @@ export function truncateWithOmissionMarker(text: string, maxSizeBytes: number, l
 }
 
 /**
+ * #4872 (review ai-01 30/11, decision 2): marker of an output that is a completion
+ * CUT by the model's own output budget — the text stops where the budget ran out.
+ * Modeled on `… N lignes omises`, and placed first for the same reason: the reader
+ * must see it before reading the document as whole.
+ */
+export const CONDENSE_CUT_MARKER = '… réponse coupée par le budget du modèle';
+
+/**
+ * #4872 (review 30/11, decision 2): a cut candidate stays eligible for the floor (it
+ * beats a mechanical truncation of the source), but when it WINS the output carries
+ * the cut marker. The omission-marker wrapper alone does not say it: it returns an
+ * under-cap text as is, and on the status branch (no section contract) a mid-sentence
+ * cut then reads as a complete document. The marker's bytes are reserved from the cap
+ * — marker + body ≤ cap stays a hard invariant, whatever the body then needs.
+ */
+export function truncateWithCutMarker(text: string, maxSizeBytes: number, label: string): string {
+  const markerLine = `${CONDENSE_CUT_MARKER}\n`;
+  const markerBytes = Buffer.byteLength(markerLine, 'utf8');
+  if (markerBytes >= maxSizeBytes) return truncateWithOmissionMarker(text, maxSizeBytes, label);
+  return markerLine + truncateWithOmissionMarker(text, maxSizeBytes - markerBytes, label);
+}
+
+/**
  * #2719 (web1 c.450 §3, mesuré 14/09): sentinel prefix of the persistent Status-block
  * marker. Its job is to be findable where the truncation is *read*, and strippable so a
  * single marker always describes the LATEST pass (never an accumulation).
@@ -7181,8 +7908,11 @@ ${archiveMessages}
 `;
 
   // #4643 : atomique (temp+rename) — jamais de coque de 0 octet.
-  await writeArchiveAtomically(archivePath, archiveContent);
-  logger.info('Fallback truncation archive written', { key, count: toArchive.length, archivePath });
+  // #4982 : fichier refusé en PG-primaire → lot prouvé dans le journal PG.
+  const archiveFileFailed = await writeArchiveOrProveInPg(key, archivePath, archiveContent, toArchive);
+  if (!archiveFileFailed) {
+    logger.info('Fallback truncation archive written', { key, count: toArchive.length, archivePath });
+  }
 
   // #2825 (volet A / G5+G6): write a synthetic "task" mirroring the archive content
   // into the first detected Roo storage location, so the existing background indexer
@@ -7300,12 +8030,14 @@ ${archiveMessages}
       + (condenseCB.isOpen ? ' (OPEN)' : '') + '.\n'
       + `Duration: ${Math.round(totalElapsed / 1000)}s\n`
       + `Archive: \`archive/${path.basename(archivePath)}\``
+      + (archiveFileFailed ? archiveFileFailedClause(archiveFileFailed) : '')
   };
 
   if (diagnostic) {
     diagnostic.outcome = 'fallback-truncated';
     diagnostic.elapsedMs = totalElapsed;
     diagnostic.archivedMessageCount = toArchive.length;
+    if (archiveFileFailed) diagnostic.archiveFileFailed = archiveFileFailed;
     // #2998: Surface LLM stats (including fallbackAttempted/fallbackError) in the
     // truncation diagnostic so operators can distinguish "fallback unconfigured"
     // from "fallback attempted but rejected" — not just "LLM failed → truncated".
@@ -8093,8 +8825,11 @@ ${archiveMessages}
 `;
 
   // #4643 : atomique (temp+rename) — jamais de coque de 0 octet.
-  await writeArchiveAtomically(archivePath, archiveContent);
-  logger.info('Messages archivés', { key, count: toArchive.length, archivePath });
+  // #4982 : fichier refusé en PG-primaire → lot prouvé dans le journal PG.
+  const archiveFileFailed = await writeArchiveOrProveInPg(key, archivePath, archiveContent, toArchive);
+  if (!archiveFileFailed) {
+    logger.info('Messages archivés', { key, count: toArchive.length, archivePath });
+  }
 
   // Créer les messages système de condensation
   const now = new Date().toISOString();
@@ -8173,6 +8908,7 @@ ${archiveMessages}
       workspace: 'system'
     },
     content: `**CONDENSATION** - ${now}\n\n${toArchive.length} messages archivés dans \`archive/${path.basename(archivePath)}\`\n${toKeep.length} messages conservés (plus récents)\n${statusClause}, ${summaryClause}\nDurée: ${Math.round(totalElapsed / 1000)}s (status + summary parallèle: ${Math.round(tParallelElapsed / 1000)}s)`
+      + (archiveFileFailed ? archiveFileFailedClause(archiveFileFailed) : '')
   };
   systemMessages.push(condenseNotice);
 
@@ -8189,6 +8925,7 @@ ${archiveMessages}
       || (summaryCall.stats.fallbackUsed === true && summaryCall.stats.cloudFirst !== true);
     diagnostic.outcome = usedFallback ? 'fallback-cloud' : 'condensed';
     if (statusKeptOnLegFailure) diagnostic.statusKept = true;
+    if (archiveFileFailed) diagnostic.archiveFileFailed = archiveFileFailed;
     diagnostic.elapsedMs = totalElapsed;
     diagnostic.archivedMessageCount = toArchive.length;
   }
@@ -8387,6 +9124,50 @@ export interface DashboardResult {
   forks?: DashboardForkGroup[];
   archives?: string[];
   archiveData?: { key: string; archivedAt: string; messageCount: number; messages: IntercomMessage[] };
+  /**
+   * #5002 — (census) the archived journal rows carrying the requested tags,
+   * oldest first. Present only on a SERVED census; absent when `success:false`
+   * says PG did not answer, because a census is never served partial.
+   */
+  messages?: IntercomMessage[];
+  /**
+   * #5002 — (census) `'complete'` when one query answered for the whole
+   * journal; any other value is the reason no list was served at all.
+   */
+  pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
+  /**
+   * #5002 — (census) `true` when the rows were matched by tag OR by the
+   * leading `[TAG]` token of the body. The escalation organ counts a census
+   * only on this announcement: 97 of 215 repairs it reads carry the token
+   * alone, and a tags-only census rang declarations their repair had closed.
+   */
+  leadingTokens?: boolean;
+  /**
+   * #5042 — (census, aggregate:true) the counts of the rows a full census
+   * would serve, without their bodies. Present only on a served aggregate.
+   */
+  censusCounts?: DashboardCensusCounts;
+  /**
+   * #4131 residual (review ms#1934) — how complete the PG half of a
+   * `read_archive` answer is. `'complete'` = PG answered for the whole key;
+   * any other value is the reason the window may be this seat's mirror alone
+   * (the same reason `message` spells out). Present only when PG was actually
+   * consulted, so a fork-family name that PG cannot serve carries no field.
+   */
+  pgArchiveWindow?: 'complete' | Exclude<ArchivePgGap, null>;
+  /**
+   * Listing only (review ms#1934, po-2023 finding 1) — which identity budget
+   * stopped the file↔batch comparisons: `'comparisons'` = the 64-pair cap,
+   * `'time'` = the 1 500 ms clock, `null` = neither ran out.
+   */
+  identityBudgetStop?: 'comparisons' | 'time' | null;
+  /**
+   * #4981 — a `read_archive` that found no content, when this seat DOES list
+   * the file: `stat` sees it, the read returns ENOENT (DriveFS serving the name
+   * without its payload — ai-01 28/11, 1 215 archives). Absent when the file
+   * is not there at all, so « introuvable » alone keeps meaning absent.
+   */
+  localFile?: 'unreadable';
   overview?: Record<string, {
     key: string;
     status: string;
@@ -8573,6 +9354,11 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
     const resolvedMachineId = args.machineId ?? getLocalMachineId();
     const resolvedWorkspace = args.workspace ?? getLocalWorkspaceId();
     return handleReadOverview(resolvedMachineId, resolvedWorkspace, args, requestEcho);
+  }
+  // #5002 : le census lit le journal, pas un dashboard — `type` ne fait que le
+  // restreindre à une clé.
+  if (args.action === 'census') {
+    return handleCensus(args, requestEcho);
   }
 
   // #1935 Cluster B: refresh delegates to the inventory tool (no dashboard key).
@@ -9556,6 +10342,11 @@ async function handleAppend(
       type: args.type!,
       request: requestEcho,
       deduplicated: true,
+      // ms#1339 résidu 1 — un append sans `author` qui tombe sur la déduplication
+      // restait muet sur l'attribution : l'émetteur ne voyait la dérivation que
+      // sur le chemin qui écrit. Le champ suit la même règle que l'append réel
+      // (absent quand `author` est fourni).
+      authorResolution,
       messageCount: dashboard.intercom.messages.length,
       sizes: buildSizes(dashboard),
       warning,
@@ -12139,6 +12930,483 @@ async function handleDelete(key: string, args: DashboardArgs, requestEcho: Dashb
   }
 }
 
+// ─── #4131 residual — PG fallback of read_archive ──────────────────────────
+//
+// `handleReadArchive` lists and reads this seat's G: mirror only. Condensation
+// writes its `.md` on the seat that performs it (`writeArchiveAtomically`), and
+// the PG-primary gate no longer maintains the G: dashboard copy (Phase D): the
+// mirror is one seat's archive window, not the fleet's. Measured po-2024
+// 26/11 on `workspace-roo-extensions`: 9 condensation batches in PG over 30 h,
+// 2 files on disk. `check-degraded-escalations` reads that listing, so a
+// `[REPAIRED]` or a `[DEGRADED]` archived by another seat was invisible here —
+// a confident verdict over a blind window.
+//
+// The store of record is `roosync_dashboard_messages` (`archived_at IS NOT
+// NULL`). The listing gains the batches PG holds and no local file names; a
+// name this seat cannot read (file absent, or a DriveFS placeholder that reads
+// as a frontmatter-less husk — the exit-1 class of #4796) is served from its
+// PG batch in the SAME `archiveData` envelope a file read returns. A readable
+// file keeps precedence; no PG story = today's behaviour, never less.
+
+/** A listed archive whose content carries no frontmatter (husk / placeholder). */
+class ArchiveHuskError extends Error {}
+
+/**
+ * The writer's two name families: the canonical
+ * `<key>-YYYY-MM-DDTHH-MM-SS.md` (dashboard.ts:8029) and the truncation
+ * fallback `<key>-YYYY-MM-DDTHH-MM-SS-fallback.md` (#7088). Both carry the
+ * same stamp, so both must reach the PG fallback — a fallback husk is served
+ * like any other, and a fallback file is its batch's twin (review ms#1934,
+ * finding 1).
+ */
+const ARCHIVE_NAME_PATTERN = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-fallback)?$/;
+
+/**
+ * Name-stamp ↔ batch-stamp relation. The writer computes the file name BEFORE
+ * it writes the archive, and `archived_at` is stamped by the dashboard write
+ * that follows (merge, DriveFS lock, dual-write) — so the PG stamp lands AFTER
+ * the name stamp: 0-1 s measured, up to the G: write path's lock waits (~68 s,
+ * #3205). Six minutes one-sided covers it with margin. It is NOT below every
+ * inter-batch interval: two batches of `workspace-roo-extensions` were stamped
+ * 00:27:13 and 00:33:08 on 26/11 (5 min 55 s, #4947), so a name can sit in the
+ * window of two batches. The window only serves a FILE name; a name the listing
+ * derived from a batch (`archiveNameForBatch`) is matched exactly first, in
+ * `readArchiveFromPg`. The other direction is clock skew only.
+ */
+const ARCHIVE_BATCH_AFTER_NAME_MS = 6 * 60_000;
+const ARCHIVE_NAME_AFTER_BATCH_MS = 2_000;
+
+/** Epoch ms of the stamp `<key>-YYYY-MM-DDTHH-MM-SS.md` carries, else null. */
+function archiveNameStampMs(key: string, name: string): number | null {
+  if (!name.startsWith(`${key}-`) || !name.endsWith('.md')) return null;
+  const match = name.slice(key.length + 1, -3).match(ARCHIVE_NAME_PATTERN);
+  if (!match) return null;
+  const ms = Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}Z`);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/** The archive name PG derives for a batch — the writer's own naming rule. */
+function archiveNameForBatch(key: string, archivedAtIso: string): string | null {
+  const ms = Date.parse(archivedAtIso);
+  if (Number.isNaN(ms)) return null;
+  return `${key}-${new Date(ms).toISOString().replace(/[:.]/g, '-').substring(0, 19)}.md`;
+}
+
+/** True when a PG batch and an archive name stamp tell the same condensation. */
+function batchMatchesNameStamp(batchMs: number, nameStampMs: number): boolean {
+  const delta = batchMs - nameStampMs;
+  return delta >= -ARCHIVE_NAME_AFTER_BATCH_MS && delta <= ARCHIVE_BATCH_AFTER_NAME_MS;
+}
+
+/** A PG batch PG holds that a local file's stamp may or may not be about. */
+type ArchiveListing = {
+  archives: string[];
+  /** Batches PG named that no local file names. */
+  pgOnly: number;
+  /** Batches whose identity with a local file is PROVEN by message ids — listed once. */
+  mergedByIdentity: number;
+  /**
+   * Batches near a local file whose identity could NOT be proven. They are
+   * listed IN ADDITION to the file, never dropped: a stamp inside the window is
+   * a candidate, not a twin (coordinator pre-review 26/11 — « le listing écarte
+   * un lot PG si un fichier est proche de ≤6 min, sans identité commune »).
+   */
+  unprovenTwins: number;
+  /**
+   * Batches near a local file that the identity budget never got to COMPARE
+   * (or compared only in part). Said apart from `unprovenTwins`: a pair nobody
+   * looked at is not a pair refused — counted with the first, 70 pairs whose
+   * last 60 are true twins read as « 70 without proof » (review ms#1934, the
+   * cap limit). Listed in addition exactly like an unproven one.
+   */
+  uncheckedTwins: number;
+  /**
+   * Unproven pairs whose synthetic name already exists locally, so the listing
+   * cannot make the batch reachable (the read path serves the file for that
+   * name). Counted and said — never silently doubled, never silently dropped.
+   * Zero on `workspace-roo-extensions` at the 26/11 measurement: the 6 pairs
+   * whose stamps fell in the same second were all PROVEN twins.
+   */
+  shadowedTwins: number;
+  /** Why the PG half may be narrower than the key's history. */
+  gap: ArchivePgGap;
+  /**
+   * Which identity budget ran out first — `null` when neither did. The
+   * unchecked pairs do not all come from the same bound: 64 quick comparisons
+   * exhaust the count, a few slow PG answers exhaust the clock.
+   */
+  identityBudgetStop: 'comparisons' | 'time' | null;
+};
+
+/**
+ * A stamp inside the window makes a batch a CANDIDATE twin, not a twin:
+ * `archived_at` is stamped by three writers (the condensation, the reconcile
+ * archival pass #3151-D and the archive-scan heal) and no column records which
+ * one wrote it. Measured po-2024 26/11 on `workspace-roo-extensions`: 40
+ * candidate pairs, and one local file had TWO candidate batches — 11 rows and 21
+ * rows for a file carrying 21 ids — i.e. proximity alone would have swallowed a
+ * batch that is a different event. Identity is proven the only way it can be:
+ * every message id of the local file is a row of the batch.
+ *
+ * Cost, measured on the same seat: one file read 7 ms p50 / 23 ms max, one batch
+ * read 7 ms p50 / 12 ms max — 40 pairs cost 0.6 s. The cap only bounds a
+ * pathological key; past it a pair stays UNCHECKED and both are listed, so the
+ * budget never buys a lost batch. One counter for the whole listing, spent on
+ * every pair it examines — proven or not — so a run of unprovable pairs eats
+ * the budget of the true twins behind them; the listing says the unchecked
+ * ones apart from the ones checked and found without proof.
+ */
+const ARCHIVE_IDENTITY_CHECK_MAX = 64;
+
+/**
+ * Wall-clock bound on the identity phase, beside the count. The count alone
+ * bounds the NUMBER of comparisons, not the time they take: each one reads a
+ * file and asks PG, and a cold or degraded store answers a batch in up to
+ * 3 s (the client race in `fetchArchivedDashboardBatch`) — 64 of those is
+ * 3+ minutes inside a listing the escalation organ calls every cycle. The
+ * clock bounds when a comparison may START; one already started runs to the
+ * race, so the phase ends at the deadline plus at most one batch read.
+ * Past the deadline the pair stays UNCHECKED (counted with `uncheckedTwins`,
+ * listed in addition) — the time budget never buys a lost batch either.
+ */
+const ARCHIVE_IDENTITY_CHECK_BUDGET_MS = 1500;
+
+/** Says out loud that the PG half did not answer — a partial window, never a silent one. */
+function archiveGapNote(gap: ArchivePgGap): string {
+  switch (gap) {
+    case 'timeout':
+      return " [FENÊTRE PARTIELLE : le store PG n'a pas répondu à temps — seuls les fichiers locaux sont listés]";
+    case 'error':
+      return ' [FENÊTRE PARTIELLE : lecture PG en échec — seuls les fichiers locaux sont listés]';
+    case 'no-url':
+      return ' [FENÊTRE LOCALE : ce siège n\'a pas de capacité PG — seuls ses fichiers locaux sont listés]';
+    default:
+      return '';
+  }
+}
+
+/**
+ * #4981 — says the file IS on this seat but its content was not served (stat
+ * passes, the read returns ENOENT). The organ keys its « illisible » diagnosis
+ * on the phrase « illisible sur ce siège » — change both together.
+ */
+export const ARCHIVE_UNREADABLE_NOTE =
+  ' [fichier listé mais illisible sur ce siège : stat ok, lecture ENOENT — contenu non servi par le client de synchronisation, pas une absence]';
+
+/** Says out loud that the name's stamp lands on several batches — no identity to pick by. */
+function archiveAmbiguousNote(ambiguous: number): string {
+  return ambiguous > 0
+    ? ` [${ambiguous} lots PG tombent dans la fenêtre de cet horodatage — aucun ne peut être identifié sans le contenu du fichier]`
+    : '';
+}
+
+/**
+ * Says the unchecked pairs apart from the refused ones — and which budget
+ * stopped the check. Naming the bound matters: 64 comparisons is the plan
+ * holding up, 1 500 ms is the store being slow, and an operator reading the
+ * listing acts differently on each.
+ */
+function archiveUncheckedNote(count: number, stop: ArchiveListing['identityBudgetStop']): string {
+  const budget = stop === 'time'
+    ? `budget de temps d'identité épuisé (${ARCHIVE_IDENTITY_CHECK_BUDGET_MS} ms par listing)`
+    : `budget d'identité épuisé (${ARCHIVE_IDENTITY_CHECK_MAX} comparaisons par listing)`;
+  return ` [${count} lot(s) PG proche(s) d'un fichier local NON CONTRÔLÉS — ${budget} : identité ni prouvée ni réfutée, listés en plus]`;
+}
+
+/**
+ * The message ids a LOCAL archive carries, or null when identity cannot be
+ * proven from it: no id at all (a format older than the `[msg:]` emission), a
+ * header-shaped block without one (a mix cannot be shown to be only the batch's
+ * rows), or an unreadable file (a DriveFS husk, a file gone between readdir and
+ * read). Same block split and `[msg:]` anchor as the archive reader below.
+ */
+async function localArchiveMessageIds(archiveDir: string, name: string): Promise<Set<string> | null> {
+  let content: string;
+  try {
+    content = (await fs.readFile(path.join(archiveDir, name), 'utf8')).replace(/\r\n/g, '\n');
+  } catch {
+    return null;
+  }
+  const ids = new Set<string>();
+  let idless = 0;
+  const blocks = content.split(/(?=^### \[)/m).filter(b => b.trim());
+  for (const raw of blocks) {
+    const block = raw.replace(/\n---\s*$/, '').trim();
+    if (!block.startsWith('### [')) continue;
+    const header = block.match(/^### \[[^\]]+\]\s+[^|\n]+\|[^|\s\n]+(?: \[[^\]]+\])?\n([\s\S]+)/);
+    const id = header?.[1].match(/^\[msg: ([^\]]+)\]/);
+    if (id) ids.add(id[1]);
+    else idless++;
+  }
+  return ids.size === 0 || idless > 0 ? null : ids;
+}
+
+/**
+ * True when a PG batch and a local archive name are proven to tell the same
+ * condensation: the file and the batch carry the SAME message ids — every id
+ * of the file is a row of the batch, and the batch holds no row the file does
+ * not cite. A subset was not enough: a batch that also archives OTHER
+ * messages would have been taken for this file's twin and dropped from the
+ * listing, losing the rows only it carries (review ms#1934, finding 2).
+ * Equal counts are a NECESSARY part of that proof, not a proxy: a batch read
+ * truncated by the store's own bound would otherwise pass by subset and lose
+ * the tail it never handed over. Measured po-2024 26/11 with this rule in
+ * place (real handler, real store, this seat's mirror — 2 454 names, 1 289 ms):
+ * 41 candidate pairs, 40 PROVEN, 1 unproven, no budget spent — equality
+ * refused none of the twins the subset rule proved. A stamp inside the window
+ * is only what makes the pair worth checking; a file without ids, an
+ * unreadable file or a batch PG does not hand over prove nothing — the caller
+ * then lists both.
+ */
+async function batchIsProvenTwin(
+  key: string,
+  batch: { archivedAt: string },
+  candidate: string,
+  archiveDir: string
+): Promise<boolean> {
+  const fileIds = await localArchiveMessageIds(archiveDir, candidate);
+  if (!fileIds) return false;
+  const read = await fetchArchivedDashboardBatch(key, batch.archivedAt);
+  if (read.gap !== null || !read.messages || read.messages.length === 0) return false;
+  if (read.messages.length !== fileIds.size) return false;
+  const batchIds = new Set(read.messages.map(m => m.id));
+  return [...fileIds].every(id => batchIds.has(id));
+}
+
+/**
+ * Listing = this seat's files + the PG batches no local file names. Fail-open:
+ * no PG story returns the file listing unchanged — never a smaller window.
+ * Synthetic names use the writer's naming rule, so a consumer that dates an
+ * archive by its name (check-degraded-escalations) windows them like the rest.
+ *
+ * A batch is listed under its own name UNLESS a local file is proven to be its
+ * twin (the file and the batch carry the same message ids). A batch merely
+ * NEAR a file is listed in addition — `archived_at` is stamped by three passes
+ * and no column says which, so near is not same (review ms#1934, finding 2, and
+ * the coordinator's pre-review: a batch dropped on proximity is a completeness
+ * defect). The count of unproven pairs is reported, never hidden, and the
+ * pairs no budget ever compared are counted apart from them.
+ */
+async function listArchivesWithPgBatches(
+  key: string,
+  localArchives: string[],
+  archiveDir: string
+): Promise<ArchiveListing> {
+  const stampedLocal = localArchives
+    .map(name => ({ name, ms: archiveNameStampMs(key, name) }))
+    .filter((f): f is { name: string; ms: number } => f.ms !== null);
+  const { batches, gap } = await fetchArchivedDashboardBatches(key);
+  if (batches.length === 0) {
+    return { archives: localArchives, pgOnly: 0, mergedByIdentity: 0, unprovenTwins: 0, uncheckedTwins: 0, shadowedTwins: 0, gap, identityBudgetStop: null };
+  }
+  const extra: string[] = [];
+  const localNames = new Set(localArchives);
+  let mergedByIdentity = 0;
+  let unprovenTwins = 0;
+  let uncheckedTwins = 0;
+  let shadowedTwins = 0;
+  let checks = 0;
+  // The clock bounds when a comparison may START; one already started runs to
+  // the client race, so the phase ends at the deadline plus at most one read.
+  const deadline = Date.now() + ARCHIVE_IDENTITY_CHECK_BUDGET_MS;
+  // First budget that ran out wins: once the clock has passed, every pair
+  // behind it is unchecked for the same reason, and the count never gets to
+  // speak again. Reported so the listing says which bound held.
+  let identityBudgetStop: ArchiveListing['identityBudgetStop'] = null;
+  for (const batch of batches) {
+    const batchMs = Date.parse(batch.archivedAt);
+    if (Number.isNaN(batchMs)) continue;
+    const candidates = stampedLocal.filter(f => batchMatchesNameStamp(batchMs, f.ms));
+    let proven = false;
+    let compared = true;
+    for (const candidate of candidates) {
+      // Past a budget the pair stays UNCHECKED: listed twice, not lost. Not the
+      // same thing as checked-and-refused — a batch compared only in part has
+      // an identity nobody settled, and is counted with the unchecked.
+      if (identityBudgetStop === null) {
+        if (Date.now() >= deadline) identityBudgetStop = 'time';
+        else if (checks >= ARCHIVE_IDENTITY_CHECK_MAX) identityBudgetStop = 'comparisons';
+      }
+      if (identityBudgetStop !== null) {
+        compared = false;
+        break;
+      }
+      checks += 1;
+      if (await batchIsProvenTwin(key, batch, candidate.name, archiveDir)) {
+        proven = true;
+        break;
+      }
+    }
+    if (proven) {
+      mergedByIdentity += 1;
+      continue;
+    }
+    const name = archiveNameForBatch(key, batch.archivedAt);
+    if (candidates.length > 0) {
+      // Near but not proven: listed IN ADDITION — unless the name it would take
+      // already exists locally. The read path serves a readable file for that
+      // name, so the batch's rows would be unreachable under it; counted and
+      // said, rather than a duplicate name pretending to be a second archive.
+      if (name && localNames.has(name)) {
+        shadowedTwins += 1;
+        continue;
+      }
+      if (compared) unprovenTwins += 1;
+      else uncheckedTwins += 1;
+    }
+    if (name) extra.push(name);
+  }
+  if (extra.length === 0) {
+    return { archives: localArchives, pgOnly: 0, mergedByIdentity, unprovenTwins, uncheckedTwins, shadowedTwins, gap, identityBudgetStop };
+  }
+  // Same order rule as the file listing: the stamp sorts chronologically.
+  return {
+    archives: [...localArchives, ...extra].sort().reverse(),
+    // The unchecked are near a file too, so they are not « without a local file ».
+    pgOnly: extra.length - unprovenTwins - uncheckedTwins,
+    mergedByIdentity,
+    unprovenTwins,
+    uncheckedTwins,
+    shadowedTwins,
+    gap,
+    identityBudgetStop,
+  };
+}
+
+/**
+ * A name this seat cannot read, served from its PG batch. `data` null → the
+ * caller keeps today's answer (the file-only behaviour); `gap` says whether PG
+ * was even asked and answered; `ambiguous` counts the batches the name's stamp
+ * cannot choose between.
+ */
+async function readArchiveFromPg(
+  key: string,
+  archiveFile: string
+): Promise<{
+  data: { key: string; archivedAt: string; messageCount: number; messages: IntercomMessage[] } | null;
+  gap: ArchivePgGap;
+  ambiguous: number;
+}> {
+  const nameStampMs = archiveNameStampMs(key, archiveFile);
+  // Not a name the writer produces (fork copies, `-wt-cleanup-…`, `pre-merge`):
+  // PG has nothing to say about it, and neither did the code before this grain.
+  if (nameStampMs === null) return { data: null, gap: null, ambiguous: 0 };
+  const { batches, gap } = await fetchArchivedDashboardBatches(key);
+  if (gap !== null) return { data: null, gap, ambiguous: 0 };
+  const stamped = batches
+    .map(b => ({ batch: b, ms: Date.parse(b.archivedAt) }))
+    .filter(({ ms }) => !Number.isNaN(ms));
+  // #4947: the listing names a batch no local file names by the writer's rule
+  // (`archiveNameForBatch`), so such a name must read back to THAT batch, however
+  // many others its window holds — refusing it made a listed name unreadable and
+  // held the escalation organ at exit 1 on every seat. Only a unique exact match
+  // counts; two batches in the same second fall through to the window and refuse.
+  const named = stamped.filter(({ batch }) => archiveNameForBatch(key, batch.archivedAt) === archiveFile);
+  const candidates = named.length === 1
+    ? named
+    : stamped
+      .filter(({ ms }) => batchMatchesNameStamp(ms, nameStampMs))
+      .sort((a, b) => Math.abs(a.ms - nameStampMs) - Math.abs(b.ms - nameStampMs));
+  // Measured po-2024 26/11: a name CAN sit inside the window of two batches — a
+  // reconcile archival pass stamps `archived_at` minutes after the condensation
+  // (11 rows beside a 21-id file). With no content here there is no id to choose
+  // by, and serving the nearest would hand another event's messages under this
+  // name: refuse, and say how many candidates there were.
+  if (candidates.length === 0) return { data: null, gap: null, ambiguous: 0 };
+  if (candidates.length > 1) return { data: null, gap: null, ambiguous: candidates.length };
+  const batch = candidates[0].batch;
+  const read = await fetchArchivedDashboardBatch(key, batch.archivedAt);
+  if (read.gap !== null || !read.messages || read.messages.length === 0) {
+    return { data: null, gap: read.gap, ambiguous: 0 };
+  }
+  return {
+    data: { key, archivedAt: batch.archivedAt, messageCount: read.messages.length, messages: read.messages },
+    gap: null,
+    ambiguous: 0,
+  };
+}
+
+/**
+ * #5002 — `census` : the archived journal rows carrying the asked tags.
+ *
+ * The escalation organ is stateless: it reads the live intercom plus the
+ * condensation archives of the last 48 h. A `[DEGRADED]` whose last copy lives
+ * in an older archive left that window unread — no longer counted, no longer
+ * rung — and nothing said so (roo-extensions #5002). The journal is the
+ * permanent record behind that sliding window: one query answers for rows of
+ * ANY age, where the archive pass pays ~1 100 reads per run to see 48 h.
+ *
+ * Fail-closed like every store read here (#3459): a census PG could not answer
+ * is `success:false` with the reason in `pgCensusWindow` — never a shorter
+ * list that would read as « no other declaration ». What an unserved census
+ * means for a verdict is the caller's decision, not this handler's.
+ */
+async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
+  const tags = (args.tags ?? []).map(t => t.trim()).filter(Boolean);
+  const type = args.type ?? '';
+  const key = args.type
+    ? buildDashboardKey(args.type, args.machineId ?? getLocalMachineId(), args.workspace ?? getLocalWorkspaceId())
+    : '';
+  const since = args.since?.trim() || null;
+  if (since !== null && Number.isNaN(Date.parse(since))) {
+    return {
+      success: false,
+      action: 'census',
+      key,
+      type,
+      request: requestEcho,
+      message: `census refusé : 'since' n'est pas une date ISO-8601 lisible ('${since}')`,
+    };
+  }
+  const unserved = (gap: ArchivePgGap): DashboardResult => ({
+    success: false,
+    action: 'census',
+    key,
+    type,
+    request: requestEcho,
+    pgCensusWindow: gap ?? 'error',
+    message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
+      + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
+  });
+  const scope = `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`;
+  // #5042 — counts only: the same rows, no body travels.
+  if (args.aggregate === true) {
+    const { counts, gap } = await fetchTaggedDashboardCounts(tags, since, key || null);
+    if (gap !== null || counts === null) return unserved(gap);
+    return {
+      success: true,
+      action: 'census',
+      key,
+      type,
+      request: requestEcho,
+      messageCount: counts.total,
+      pgCensusWindow: 'complete',
+      leadingTokens: true,
+      message: `${counts.total} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
+        + ` (en tag ou en jeton de tête du corps)${scope} — comptes seuls (aggregate), aucun corps servi`,
+      censusCounts: counts,
+    };
+  }
+  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
+  if (gap !== null || messages === null) return unserved(gap);
+  // #5042 — the summary fields BEFORE the rows: a 30-day census of `global` is
+  // 4.86 MB, the tool output is cut at 300 000 characters, and a count placed
+  // after the rows was cut with them.
+  return {
+    success: true,
+    action: 'census',
+    key,
+    type,
+    request: requestEcho,
+    messageCount: messages.length,
+    pgCensusWindow: 'complete',
+    leadingTokens: true,
+    message: `${messages.length} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
+      + ` (en tag ou en jeton de tête du corps)${scope} — journal PG lu en une requête`,
+    messages,
+  };
+}
+
 async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
   // #3459: fail-closed. Le mkdir récursif ci-dessous recréerait la racine du store
   // et rendrait `existsSync(sharedPath)` vrai pour toutes les autres gardes.
@@ -12164,10 +13432,17 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
     try {
       const files = await fs.readdir(archiveDir);
       const keyPrefix = key + '-';
-      const archives = files
+      const localArchives = files
         .filter(f => f.startsWith(keyPrefix) && f.endsWith('.md'))
         .sort()
         .reverse(); // Plus récents en premier
+      // #4131 residual : un lot archivé par un AUTRE siège n'a pas de .md ici
+      // — le listing le nomme quand même (listArchivesWithPgBatches), et dit
+      // quand PG n'a pas répondu au lieu de laisser croire à une fenêtre pleine.
+      // Un lot n'est retiré que si un fichier local est PROUVÉ son jumeau (ids) ;
+      // proche mais non prouvé, il est listé EN PLUS et compté.
+      const { archives, pgOnly, mergedByIdentity, unprovenTwins, uncheckedTwins, shadowedTwins, gap, identityBudgetStop } =
+        await listArchivesWithPgBatches(key, localArchives, archiveDir);
       return {
         success: true,
         action: 'read_archive',
@@ -12175,7 +13450,23 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
         type: args.type ?? '',
         request: requestEcho,
         archives,
+        pgArchiveWindow: gap ?? 'complete',
+        // Which identity budget ran out (null = none did) — the witness that
+        // the listing bounded itself, without reading 64 log lines to find out.
+        identityBudgetStop,
         message: `${archives.length} archive(s) trouvée(s) pour '${key}'`
+          + (pgOnly > 0 ? ` (dont ${pgOnly} sans fichier local, servies par PG)` : '')
+          + (mergedByIdentity > 0
+            ? ` [${mergedByIdentity} lot(s) PG jumeaux d'un fichier local (identité prouvée par les ids de message), listés une seule fois]`
+            : '')
+          + (unprovenTwins > 0
+            ? ` [${unprovenTwins} lot(s) PG proche(s) d'un fichier local sans preuve d'identité — listés en plus, jamais écartés]`
+            : '')
+          + (uncheckedTwins > 0 ? archiveUncheckedNote(uncheckedTwins, identityBudgetStop) : '')
+          + (shadowedTwins > 0
+            ? ` [${shadowedTwins} lot(s) PG proche(s) d'un fichier local portent son nom sans preuve d'identité — non atteignables par ce nom]`
+            : '')
+          + archiveGapNote(gap)
       };
     } catch (error) {
       // #4643 : un readdir en échec n'est PAS « aucune archive » — la liste
@@ -12202,7 +13493,7 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
     // Parser le frontmatter
     const frontmatterMatch = content.match(/^---\n([\s\S]+?)\n---/);
     if (!frontmatterMatch) {
-      throw new Error(`Format archive invalide: frontmatter manquant dans ${archivePath}`);
+      throw new ArchiveHuskError(`Format archive invalide: frontmatter manquant dans ${archivePath}`);
     }
 
     const archiveFrontmatter = yaml.load(frontmatterMatch[1]) as {
@@ -12282,15 +13573,58 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
       message: `Archive '${args.archiveFile}' lue (${archiveFrontmatter.messageCount} messages)`
     };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+    const enoent = (error as NodeJS.ErrnoException).code === 'ENOENT';
+    // #4131 residual : un nom que ce siège ne peut pas lire — fichier absent,
+    // ou coque sans frontmatter (placeholder DriveFS non hydraté, la classe
+    // exit 1 de #4796) — peut nommer un lot que PG tient. Même enveloppe
+    // `archiveData` qu'une lecture fichier ; pas de lot → la réponse
+    // d'aujourd'hui, plus la raison quand la fenêtre PG était partielle.
+    let gap: ArchivePgGap = null;
+    let ambiguous = 0;
+    if (enoent || error instanceof ArchiveHuskError) {
+      const fromPg = await readArchiveFromPg(key, args.archiveFile);
+      gap = fromPg.gap;
+      ambiguous = fromPg.ambiguous;
+      if (fromPg.data) {
+        return {
+          success: true,
+          action: 'read_archive',
+          key,
+          type: args.type ?? '',
+          request: requestEcho,
+          archiveData: fromPg.data,
+          pgArchiveWindow: 'complete',
+          message: `Archive '${args.archiveFile}' lue depuis PG (${fromPg.data.messageCount} messages)`
+        };
+      }
+    }
+    if (enoent) {
+      // #4981 : ENOENT ne dit pas lequel des deux gestes a échoué. Sur G:
+      // (DriveFS), un nom listé peut passer `stat` et l'ouverture puis rendre
+      // ENOENT à la LECTURE — contenu non servi, pas fichier absent (ai-01
+      // 28/11 : 1 215 archives, mêmes comptes 12:29Z et 12:56Z). La réponse le
+      // dit : sinon l'organe d'escalade conclut « absente du miroir » et envoie
+      // chercher une archive qui est là. « introuvable » reste en tête pour les
+      // consommateurs qui ne connaissent que cette signature.
+      const unreadable = await fs.stat(archivePath).then(st => st.isFile(), () => false);
       return {
         success: false,
         action: 'read_archive',
         key,
         type: args.type ?? '',
         request: requestEcho,
-        message: `Archive '${args.archiveFile}' introuvable`
+        // Absent de la poche PG : le motif de fenêtre partielle dit que
+        // « introuvable » vaut pour ce que PG a pu montrer, pas pour la flotte.
+        ...(gap !== null ? { pgArchiveWindow: gap } : {}),
+        ...(unreadable ? { localFile: 'unreadable' as const } : {}),
+        message: `Archive '${args.archiveFile}' introuvable${unreadable ? ARCHIVE_UNREADABLE_NOTE : ''}${archiveAmbiguousNote(ambiguous)}${archiveGapNote(gap)}`
       };
+    }
+    if (error instanceof ArchiveHuskError && (gap !== null || ambiguous > 0)) {
+      // Illisible ET PG muet (ou plusieurs lots candidats) : la cause n'est pas
+      // « archive vide » seule, et un consommateur qui ne voit que « frontmatter
+      // manquant » conclurait à un transport sain (classe exit 1 de #4796).
+      throw new ArchiveHuskError(`${(error as Error).message}${archiveAmbiguousNote(ambiguous)}${archiveGapNote(gap)}`);
     }
     throw error;
   }

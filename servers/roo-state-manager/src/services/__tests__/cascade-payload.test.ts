@@ -23,6 +23,7 @@ import {
     CASCADE_PAYLOAD_SCHEMA_VERSION,
     type CascadePayload,
 } from '../cascade-payload.js';
+import { redactSecrets } from '@vibesync/core/utils/secret-redaction';
 
 /** Canon live verbatim (po-2025, 29/10 ~19:3xZ) — fixture dorée non-secrète. */
 const CANON = [
@@ -497,5 +498,245 @@ describe('cascade payload #4427 — validateCascadePayload', () => {
         const q = goldenPayload();
         q.exceptions = [{ machine: '   ', reason: 'x' }];
         expect(validateCascadePayload(q).errors.some(e => e.includes('sans machine'))).toBe(true);
+    });
+});
+
+/**
+ * #1957 point 2 — parité entre les deux couches qui reconnaissent un jeton `sk-`.
+ *
+ * La couche de PUBLICATION (`@vibesync/core/utils/secret-redaction`) fait autorité
+ * sur la FORME du jeton (ms#1619 : le préfixe n'est pas précédé d'une LETTRE).
+ * Le rejet d'écriture n'en diffère que par un seuil VOULU, plus bas. Ce qui est
+ * pinné : tout ce que le masqueur masque est refusé ici — une correction de
+ * borne qui n'atterrirait que d'un côté fait échouer cette suite.
+ */
+describe('cascade payload #1957 — parité masquage / rejet du jeton sk-', () => {
+    const masked = (text: string): boolean => redactSecrets(text) !== text;
+    const rejected = (text: string): boolean => {
+        const p = goldenPayload();
+        p.roles.SONNET.steps[0].note = text;
+        return validateCascadePayload(p).errors.some(e => e.includes('clé API sk-'));
+    };
+    /** Un corps de `n` caractères pris dans TOUTE la classe du motif (lettres, chiffres, `-`, `_`). */
+    const skToken = (n: number): string => 'sk-' + 'aZ0-_b9C'.repeat(6).slice(0, n);
+    /** Ce qui précède le préfixe : début de chaîne, séparateur, chiffre, `_`, lettre. */
+    const LEFT_CONTEXTS: Array<[string, string]> = [
+        ['', 'début'], [' ', 'espace'], ['=', 'égal'], ['-', 'tiret'], ['/', 'barre'],
+        ['9', 'chiffre'], ['_', 'underscore'], ['x', 'lettre'],
+    ];
+
+    test('tout jeton sk- que le masqueur masque est refusé à l\'écriture', () => {
+        const holes: string[] = [];
+        for (const [prefix, label] of LEFT_CONTEXTS) {
+            for (let n = 1; n <= 48; n++) {
+                const text = prefix + skToken(n);
+                if (masked(text) && !rejected(text)) holes.push(`« ${label} » + ${n} car.`);
+            }
+        }
+        expect(holes).toEqual([]);
+    });
+
+    test('la borne gauche est la MÊME dans les deux couches', () => {
+        // ms#1619 : `task-`, `disk-`, `risk-`, `desk-` ne sont pas des clés — ni masqués, ni refusés.
+        for (const word of ['task-', 'disk-', 'risk-', 'desk-']) {
+            expect(masked(word + 'a'.repeat(24))).toBe(false);
+            expect(rejected(word + 'a'.repeat(24))).toBe(false);
+        }
+        // Collé après un chiffre ou un `_` : la couche partagée le masque, donc l'écriture le refuse.
+        for (const prefix of ['9', '_']) {
+            expect(masked(prefix + skToken(24))).toBe(true);
+            expect(rejected(prefix + skToken(24))).toBe(true);
+        }
+    });
+
+    test('seul écart, VOULU : le seuil du rejet (16) est plus bas que celui du masquage (20)', () => {
+        // 16 à 19 caractères : refusé à l'écriture, laissé tel quel par le masqueur.
+        for (let n = 16; n <= 19; n++) {
+            expect(rejected(skToken(n))).toBe(true);
+            expect(masked(skToken(n))).toBe(false);
+        }
+        // 20 et plus : les deux couches.
+        for (let n = 20; n <= 40; n++) {
+            expect(rejected(skToken(n))).toBe(true);
+            expect(masked(skToken(n))).toBe(true);
+        }
+        // Sous 16 : aucune couche n'y voit une clé.
+        for (let n = 1; n <= 15; n++) {
+            expect(rejected(skToken(n))).toBe(false);
+            expect(masked(skToken(n))).toBe(false);
+        }
+    });
+});
+
+/**
+ * #1957 (arbitrage ai-01 du 29/11 : GO (a)) — parité des deux couches sur les 44 formes mesurées.
+ *
+ * Deux couches reconnaissent un jeton : la PUBLICATION (`@vibesync/core/utils/secret-redaction`,
+ * qui MASQUE) et l'ÉCRITURE du canon cascade (`SECRET_PATTERNS` de cascade-payload.ts, qui
+ * REFUSE). Mesuré le 28/11 : sur 44 formes, 29 étaient masquées sans être refusées (`ghp_`/`gho_`
+ * collés, `ghs_`/`ghu_`/`ghr_`, `xoxb-`/`xoxp-`, `Bearer` collé) et 2 refusées sans être masquées
+ * (`github_pat_`, `Basic`).
+ *
+ * Les 44 formes = 11 familles × 4 contextes de gauche. Ce qui est pinné :
+ *  - une forme secrète est masquée ET refusée, une forme qui n'est un jeton pour aucune des deux
+ *    couches n'est ni l'une ni l'autre (les 4 contextes) ;
+ *  - propriété balayée, au-delà des 44 formes : TOUT ce que le masqueur masque est refusé ;
+ *  - le refus est fermé : `ok === false`, le payload n'est pas validable.
+ *
+ * Toutes les valeurs ci-dessous sont SYNTHÉTIQUES — construites par répétition d'un alphabet,
+ * aucune valeur réelle ne figure dans ce fichier.
+ */
+describe('cascade payload #1957 — parité masquage / refus des 44 formes mesurées', () => {
+    const masked = (text: string): boolean => redactSecrets(text) !== text;
+    /** Refus PAR MOTIF DE SECRET, et refus FERMÉ : le payload n'est plus validable. */
+    const refused = (text: string): boolean => {
+        const p = goldenPayload();
+        p.roles.SONNET.steps[0].note = text;
+        const result = validateCascadePayload(p);
+        return result.ok === false && result.errors.some(e => e.includes('valeur secrète'));
+    };
+    /** Un corps de `n` caractères pris dans l'alphabet de la famille, par répétition. */
+    const body = (alphabet: string, n: number): string => alphabet.repeat(Math.ceil(n / alphabet.length)).slice(0, n);
+
+    /** Les 11 familles mesurées : préfixe, alphabet du corps, longueur réaliste du corps. */
+    const FAMILIES: Array<{ family: string; token: (n: number) => string; realistic: number }> = [
+        { family: 'sk-', token: n => 'sk-' + body('aZ0-_b9C', n), realistic: 24 },
+        { family: 'ghp_', token: n => 'ghp_' + body('A1b2C3d4', n), realistic: 36 },
+        { family: 'gho_', token: n => 'gho_' + body('A1b2C3d4', n), realistic: 36 },
+        { family: 'ghs_', token: n => 'ghs_' + body('A1b2C3d4', n), realistic: 36 },
+        { family: 'ghu_', token: n => 'ghu_' + body('A1b2C3d4', n), realistic: 36 },
+        { family: 'ghr_', token: n => 'ghr_' + body('A1b2C3d4', n), realistic: 36 },
+        { family: 'xoxb-', token: n => 'xoxb-' + body('A1b2-C3d4', n), realistic: 20 },
+        { family: 'xoxp-', token: n => 'xoxp-' + body('A1b2-C3d4', n), realistic: 20 },
+        { family: 'Bearer', token: n => 'Bearer ' + body('A1.b2_C3-d4', n), realistic: 32 },
+        { family: 'github_pat_', token: n => 'github_pat_' + body('A1_b2C3d4', n), realistic: 40 },
+        { family: 'Basic', token: n => 'Basic ' + body('A1b2C3d4+/=', n), realistic: 32 },
+    ];
+    /** Les 4 contextes de gauche de la mesure : début, lettre, chiffre, `_`. */
+    const FOUR_CONTEXTS: Array<[string, string]> = [
+        ['', 'début'], ['x', 'lettre'], ['9', 'chiffre'], ['_', 'underscore'],
+    ];
+    /** Les 8 contextes du balayage (mêmes que la suite `sk-` ci-dessus). */
+    const EIGHT_CONTEXTS: Array<[string, string]> = [
+        ['', 'début'], [' ', 'espace'], ['=', 'égal'], ['-', 'tiret'], ['/', 'barre'],
+        ['9', 'chiffre'], ['_', 'underscore'], ['x', 'lettre'],
+    ];
+
+    test('les 44 formes (11 familles × 4 contextes) : une forme secrète est masquée ET refusée', () => {
+        const notBoth: string[] = [];
+        for (const { family, token, realistic } of FAMILIES) {
+            for (const [prefix, context] of FOUR_CONTEXTS) {
+                const text = prefix + token(realistic);
+                // ms#1619 : un `sk-` collé à une LETTRE n'est pas une clé pour la couche partagée
+                // (`task-`, `disk-`, `risk-`, `desk-`) — donc pour aucune des deux. C'est la seule
+                // forme des 44 qui n'est pas secrète.
+                const isSecret = !(family === 'sk-' && context === 'lettre');
+                if (isSecret && !(masked(text) && refused(text))) notBoth.push(`${family} « ${context} »`);
+                if (!isSecret && (masked(text) || refused(text))) notBoth.push(`${family} « ${context} » (devrait être ignoré des deux côtés)`);
+            }
+        }
+        expect(notBoth).toEqual([]);
+    });
+
+    test('propriété balayée : TOUT ce que le masqueur masque est refusé (8 contextes × corps de 1 à 48)', () => {
+        const holes: string[] = [];
+        for (const { family, token } of FAMILIES) {
+            for (const [prefix, context] of EIGHT_CONTEXTS) {
+                for (let n = 1; n <= 48; n++) {
+                    const text = prefix + token(n);
+                    if (masked(text) && !refused(text)) holes.push(`${family} « ${context} » + ${n} car.`);
+                }
+            }
+        }
+        expect(holes).toEqual([]);
+    });
+
+    test('classe Slack complète, celle du masqueur : `xoxa-`, `xoxr-`, `xoxs-` aussi, pas seulement les deux mesurés', () => {
+        // L'arbitrage écrit `xox[bp]-` ; le masqueur reconnaît `xox[baprs]-`. Ne couvrir que
+        // `[bp]` laisserait trois préfixes masqués et non refusés — la même famille de défaut.
+        const holes: string[] = [];
+        for (const prefix of ['xoxb-', 'xoxp-', 'xoxa-', 'xoxr-', 'xoxs-']) {
+            for (const [left, context] of EIGHT_CONTEXTS) {
+                for (let n = 10; n <= 48; n++) {
+                    const text = left + prefix + body('A1b2-C3d4', n);
+                    if (masked(text) && !refused(text)) holes.push(`${prefix} « ${context} » + ${n} car.`);
+                }
+            }
+        }
+        expect(holes).toEqual([]);
+        // Ce n'est un jeton Slack pour aucune des deux couches : `xoxo-`, `xox-`, corps sous le seuil (10).
+        for (const text of ['xoxo-' + body('A1b2C3d4', 24), 'xox-' + body('A1b2C3d4', 24), 'xoxb-' + body('A1b2-C3d4', 9)]) {
+            expect(masked(text), text).toBe(false);
+            expect(refused(text), text).toBe(false);
+        }
+    });
+
+    test('la valeur COMMENCE par un caractère de sa classe : `-`, `_`, `.`, `+`, `/`, `=` en tête', () => {
+        // Un refus n'a besoin que d'un PRÉFIXE de valeur : une classe de refus trop étroite ne
+        // se voit que lorsque la valeur commence par le caractère qui lui manque.
+        const cases: Array<[string, string]> = [
+            ['Bearer', 'Bearer ' + '.' + body('A1.b2_C3-d4', 32)],
+            ['Bearer', 'Bearer ' + '-' + body('A1.b2_C3-d4', 32)],
+            ['Bearer', 'Bearer ' + '_' + body('A1.b2_C3-d4', 32)],
+            ['Bearer', 'Bearer ' + '=' + body('A1.b2_C3-d4', 32)],
+            ['xoxb-', 'xoxb-' + '-' + body('A1b2-C3d4', 20)],
+            ['github_pat_', 'github_pat_' + '_' + body('A1_b2C3d4', 40)],
+            ['Basic', 'Basic ' + '+' + body('A1b2C3d4+/=', 32)],
+            ['Basic', 'Basic ' + '/' + body('A1b2C3d4+/=', 32)],
+            ['Basic', 'Basic ' + '=' + body('A1b2C3d4+/=', 32)],
+        ];
+        for (const [family, text] of cases) {
+            expect(masked(text), `${family} — masquage`).toBe(true);
+            expect(refused(text), `${family} — refus`).toBe(true);
+        }
+        // Sens strict seulement : une valeur `Bearer` qui commence par `+` ou `/` n'est pas dans
+        // la classe du masqueur (donc pas masquée) mais reste refusée à l'écriture.
+        for (const first of ['+', '/']) {
+            const text = 'Bearer ' + first + body('A1.b2_C3-d4', 32);
+            expect(masked(text), `Bearer ${first}`).toBe(false);
+            expect(refused(text), `Bearer ${first}`).toBe(true);
+        }
+    });
+
+    test('le refus est FERMÉ : chaque forme secrète rend le payload non validable, en nommant le champ', () => {
+        for (const { family, token, realistic } of FAMILIES) {
+            for (const [prefix, context] of FOUR_CONTEXTS) {
+                if (family === 'sk-' && context === 'lettre') continue;
+                const p = goldenPayload();
+                p.roles.SONNET.steps[0].note = prefix + token(realistic);
+                const result = validateCascadePayload(p);
+                expect(result.ok, `${family} « ${context} »`).toBe(false);
+                expect(result.errors.some(e => e.includes('valeur secrète') && e.includes('steps[0].note')), `${family} « ${context} »`).toBe(true);
+            }
+        }
+    });
+
+    test('deux formes que le masqueur GAGNE : `github_pat_` et `Basic` sont désormais masqués, collés compris', () => {
+        const pat = FAMILIES.find(f => f.family === 'github_pat_')!.token(40);
+        const basic = FAMILIES.find(f => f.family === 'Basic')!.token(32);
+        for (const prefix of ['', 'x', '9', '_']) {
+            expect(redactSecrets(prefix + pat), `github_pat_ « ${prefix || 'début'} »`).not.toContain(pat);
+            expect(redactSecrets(prefix + pat)).toContain('<redacted-gh-pat>');
+            expect(redactSecrets(prefix + basic), `Basic « ${prefix || 'début'} »`).not.toContain(basic.slice('Basic '.length));
+            expect(redactSecrets(prefix + basic)).toContain('Basic <redacted>');
+        }
+    });
+
+    test('formes qui ne sont un jeton pour AUCUNE des deux couches : ni masquées, ni refusées', () => {
+        const controls: Array<[string, string]> = [
+            ['task-' + 'a'.repeat(24), 'task- n\'est pas une clé (ms#1619)'],
+            ['disk-' + 'a'.repeat(24), 'disk-'],
+            ['risk-' + 'a'.repeat(24), 'risk-'],
+            ['desk-' + 'a'.repeat(24), 'desk-'],
+            ['ghost_' + body('A1b2C3d4', 24), '`ghost_` n\'est aucun des cinq préfixes GitHub'],
+            ['ghp_' + body('A1b2C3d4', 19), 'un `ghp_` de 19 caractères : sous le seuil du rejet (20)'],
+            ['xoxo-' + body('A1b2C3d4', 24), '`xoxo-` n\'est aucun des préfixes Slack'],
+            ['Basic auth', '« Basic » suivi d\'un mot court : prose, sous le seuil (20)'],
+            ['Authorization: Basic', '« Basic » sans valeur'],
+        ];
+        for (const [text, label] of controls) {
+            expect(masked(text), `masquage — ${label}`).toBe(false);
+            expect(refused(text), `refus — ${label}`).toBe(false);
+        }
     });
 });

@@ -54,13 +54,25 @@ class FakeQdrant implements QdrantLike {
 	points = new Map<string, { vector: number[]; payload: any }>();
 	upsertCalls = 0;
 	deleteCalls = 0;
+	/** #4938 — field → index data_type, and every creation request as received. */
+	payloadSchema: Record<string, string> = {};
+	createPayloadIndexCalls: Array<{ collection: string; body: any }> = [];
 	constructor(public size = 4, public distance = 'Cosine') {}
 
 	async getCollection() {
 		return {
 			points_count: this.points.size,
 			config: { params: { vectors: { size: this.size, distance: this.distance } } },
+			payload_schema: Object.fromEntries(
+				Object.entries(this.payloadSchema).map(([field, dataType]) => [field, { data_type: dataType, points: 0 }]),
+			),
 		};
+	}
+	/** #4938 — the index is BUILT when a `wait: true` call answers (no update queue here). */
+	async createPayloadIndex(collection: string, body: any) {
+		this.createPayloadIndexCalls.push({ collection, body });
+		this.payloadSchema[String(body?.field_name)] = String(body?.field_schema);
+		return { operation_id: this.createPayloadIndexCalls.length, status: 'completed' };
 	}
 	async getCollections() {
 		return { collections: [{ name: COLLECTION }] };
@@ -85,6 +97,15 @@ class FakeQdrant implements QdrantLike {
 	async upsert(_name: string, body: any) {
 		this.upsertCalls++;
 		for (const p of body?.points ?? []) this.points.set(String(p.id), { vector: p.vector, payload: p.payload });
+	}
+	/** #4938 — a cache hit is verified against real content (SDK-shaped `{ count }`). */
+	async count(_name: string, body: any) {
+		const must: any[] = body?.filter?.must ?? [];
+		const mustNot: any[] = body?.filter?.must_not ?? [];
+		const matches = (payload: any) =>
+			must.every((m: any) => String(payload?.[m.key]) === String(m.match?.value))
+			&& mustNot.every((m: any) => String(payload?.[m.key]) !== String(m.match?.value));
+		return { count: [...this.points.values()].filter((p) => matches(p.payload)).length };
 	}
 	async delete(_name: string, body: any) {
 		this.deleteCalls++;
