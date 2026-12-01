@@ -25,6 +25,7 @@ import type {
   RooSyncMessageRow,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  DashboardTagCensusRow,
   DashboardRetirementMark,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
@@ -66,6 +67,36 @@ export function leadingTokenPattern(tokens: string[]): string {
     .map(t => t.replace(/[\\^$.|?*+()[\]{}]/g, '\\$&'));
   if (escaped.length === 0) return 'a^';
   return `^(\\s*\\[(msg|reply-to|ack|tags):[^]]*\\])*\\s*\\[(${escaped.join('|')})\\]`;
+}
+
+/**
+ * #5002/#5042 — the census WHERE clause, shared by the full and the aggregate
+ * census so both select exactly the same rows. `$1` = the folded tags, `$2` =
+ * the leading-token pattern (the aggregate read captures its token from it);
+ * the optional bounds are plain predicates, never `OR $n IS NULL`.
+ */
+function tagCensusWhere(
+  tags: string[],
+  sinceIso: string | null,
+  key: string | null,
+): { where: string; params: unknown[] } {
+  const lowered = tags.map(t => String(t).toLowerCase());
+  const clauses = [
+    'archived_at IS NOT NULL',
+    `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))
+        OR content ~* $2::text)`,
+  ];
+  const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
+  if (sinceIso !== null) {
+    params.push(sinceIso);
+    clauses.push(`created_at >= $${params.length}::timestamptz`);
+  }
+  if (key !== null) {
+    params.push(key);
+    clauses.push(`dashboard_key = $${params.length}::text`);
+  }
+  return { where: clauses.join(' AND '), params };
 }
 
 export class PgUnifiedStoreReader implements IUnifiedStoreReader {
@@ -531,29 +562,53 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const lowered = tags.map(t => String(t).toLowerCase());
-    const clauses = [
-      'archived_at IS NOT NULL',
-      `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
-                WHERE lower(t.tag) = ANY($1::text[]))
-        OR content ~* $2::text)`,
-    ];
-    const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
-    if (sinceIso !== null) {
-      params.push(sinceIso);
-      clauses.push(`created_at >= $${params.length}::timestamptz`);
-    }
-    if (key !== null) {
-      params.push(key);
-      clauses.push(`dashboard_key = $${params.length}::text`);
-    }
+    const { where, params } = tagCensusWhere(tags, sinceIso, key);
     const result = await this.pool.query(
       `SELECT * FROM roosync_dashboard_messages
-       WHERE ${clauses.join(' AND ')}
+       WHERE ${where}
        ORDER BY created_at ASC, id ASC`,
       params,
     );
     return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
+  }
+
+  /**
+   * #5042 — the census rows WITHOUT their bodies, for the aggregate census.
+   *
+   * Measured 30/11 on the real journal: a 30-day census of `global` on the six
+   * tags the meta-analyst reads is 2 139 rows and 4.86 MB of bodies — cut at
+   * 300 000 characters by the tool output, so the caller read the OLDEST ~130
+   * rows and lost the trailing `messageCount`. Counting needs nothing of the
+   * body but its leading token: PG extracts it (capture 3 of the census
+   * pattern, the same ARE that `~*` matched) and only the light columns travel.
+   */
+  async getRooSyncDashboardTagCensusRows(
+    tags: string[],
+    sinceIso: string | null,
+    key: string | null,
+  ): Promise<DashboardTagCensusRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const { where, params } = tagCensusWhere(tags, sinceIso, key);
+    const result = await this.pool.query(
+      `SELECT dashboard_key, author_machine, author_workspace, tags, created_at,
+              (regexp_match(content, $2::text, 'i'))[3] AS leading_token
+       FROM roosync_dashboard_messages
+       WHERE ${where}
+       ORDER BY created_at ASC, id ASC`,
+      params,
+    );
+    return result.rows.map(row => ({
+      dashboard_key: row.dashboard_key,
+      author_machine: row.author_machine,
+      author_workspace: row.author_workspace,
+      tags: Array.isArray(row.tags) ? row.tags : [],
+      leading_token: row.leading_token ?? null,
+      created_at: row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at),
+    }));
   }
 
   async getRooSyncDashboardRetirement(key: string): Promise<DashboardRetirementMark | null> {

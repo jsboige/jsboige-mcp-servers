@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 const libPath = new URL('../../../scripts/lib/vintage-store.mjs', import.meta.url);
 const {
     hashTree, vintageNameFor, vintageNameOnDisk, stagingPathFor, cleanStaleStaging,
-    listVintages, pruneVintages, vintageHasLiveRef,
+    listVintages, pruneVintages, vintageHasLiveRef, workspaceDependencies, findInstalledPackage,
 } = await import(libPath.href);
 
 let tmpRoot: string;
@@ -189,5 +189,101 @@ describe('staging trees', () => {
         expect(fs.existsSync(live)).toBe(true);
         expect(fs.existsSync(path.join(tmpRoot, 'build-cccccccccccccccc', 'index.js'))).toBe(true);
         expect(fs.existsSync(path.join(tmpRoot, 'build-dddddddddddddddd.staging', 'index.js'))).toBe(true);
+    });
+});
+
+// #5000 — a worktree whose node_modules is a junction to another tree. The
+// install tree of a dependency is read off its REAL path: a dependency behind
+// such a junction stays a regular dependency, so the publish does not ask it
+// for a dist/ it never had. A workspace member never does.
+describe('workspaceDependencies — the install tree of the real path (#5000)', () => {
+    let seat: string;            // the checkout the worktree points at
+    let server: string;          // the server package whose dependencies are read
+    let plainServer: string;     // the same server, with a node_modules of its own
+    const links: string[] = [];  // the directory links — removed before the tree
+
+    function write(rel: string, content: string): void {
+        const target = path.join(seat, rel);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content, 'utf-8');
+    }
+
+    /** A directory link: a junction on Windows (no privilege needed), a symlink elsewhere. */
+    function linkDir(target: string, at: string): string {
+        fs.mkdirSync(path.dirname(at), { recursive: true });
+        fs.symlinkSync(target, at, 'junction');
+        links.push(at);
+        return at;
+    }
+
+    function manifest(dir: string, dependencies: Record<string, string>): void {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(
+            path.join(dir, 'package.json'),
+            JSON.stringify({ name: 'roo-state-manager', type: 'module', dependencies }),
+            'utf-8',
+        );
+    }
+
+    beforeEach(() => {
+        seat = fs.mkdtempSync(path.join(os.tmpdir(), 'vintage-store-junction-'));
+
+        // The tree the worktree's node_modules points at.
+        write('main/node_modules/dotenv/package.json', JSON.stringify({ name: 'dotenv', version: '17.0.0' }));
+
+        // A workspace member, linked the way npm links it: from elsewhere.
+        write('ws/packages/plain/package.json', JSON.stringify({ name: '@ws/plain', version: '0.1.0' }));
+        linkDir(path.join(seat, 'ws', 'packages', 'plain'), path.join(seat, 'main', 'node_modules', '@ws', 'plain'));
+
+        // A workspace member whose SOURCE sits under a folder named node_modules (ms#1910).
+        write('ws/node_modules/foo/packages/nested/package.json', JSON.stringify({ name: '@ws/nested', version: '0.1.0' }));
+        linkDir(path.join(seat, 'ws', 'node_modules', 'foo', 'packages', 'nested'), path.join(seat, 'main', 'node_modules', '@ws', 'nested'));
+
+        // The worktree: its node_modules IS the junction.
+        server = path.join(seat, 'worktree', 'servers', 'roo-state-manager');
+        manifest(server, { dotenv: '*', '@ws/plain': '*', '@ws/nested': '*' });
+        linkDir(path.join(seat, 'main', 'node_modules'), path.join(server, 'node_modules'));
+
+        // The same server, with an install tree of its own.
+        plainServer = path.join(seat, 'plain', 'servers', 'roo-state-manager');
+        manifest(plainServer, { dotenv: '*' });
+        write('plain/servers/roo-state-manager/node_modules/dotenv/package.json', JSON.stringify({ name: 'dotenv', version: '17.0.0' }));
+    });
+
+    afterEach(() => {
+        // The links go first and are not followed — removing a link removes the
+        // link, never its target.
+        for (const l of links.splice(0).reverse()) {
+            if (process.platform === 'win32') fs.rmdirSync(l);
+            else fs.unlinkSync(l);
+        }
+        fs.rmSync(seat, { recursive: true, force: true });
+    });
+
+    it('keeps a dependency regular when its node_modules is a junction', () => {
+        // Read off the entry, the real path left that tree: every dependency of
+        // the worktree read as a workspace, and the publish refused them all
+        // for a dist/ they never had.
+        // The dependency must be FOUND first: an uninstalled one is skipped
+        // silently, and the assertion below would then hold for the wrong reason.
+        expect(findInstalledPackage('dotenv', server)).toBeTruthy();
+        expect(workspaceDependencies(server).map((b) => b.name)).not.toContain('dotenv');
+    });
+
+    it('keeps a dependency regular when its install tree is its own', () => {
+        expect(findInstalledPackage('dotenv', plainServer)).toBeTruthy();
+        expect(workspaceDependencies(plainServer).map((b) => b.name)).not.toContain('dotenv');
+    });
+
+    it('still bundles a workspace member linked from elsewhere', () => {
+        expect(workspaceDependencies(server).map((b) => b.name)).toContain('@ws/plain');
+    });
+
+    it('still bundles a workspace member whose source sits under a folder named node_modules', () => {
+        expect(workspaceDependencies(server).map((b) => b.name)).toContain('@ws/nested');
+    });
+
+    it('bundles the workspace members and nothing else', () => {
+        expect(workspaceDependencies(server).map((b) => b.name).sort()).toEqual(['@ws/nested', '@ws/plain']);
     });
 });
