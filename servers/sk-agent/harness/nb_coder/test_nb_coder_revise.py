@@ -2003,3 +2003,93 @@ def test_repair_findings_carry_the_remedy_only_for_an_empty_tolerance_table():
     for other in (2, None):
         detail = D.gate_repair_findings({"gates": [gate(other)]})[0]["detail"]
         assert "## Tolerances" not in detail, other
+
+
+# ---- ms#1949 ask 3: warning at the admission of a Rust creation with an envelope issue
+
+def _admission_args(tmp_path, body, notebook="X-08-Rust.ipynb", exists=False):
+    import subprocess
+    import types
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "https://github.com/jsboige/CoursIA.git"], check=True)
+    if exists:
+        (repo / notebook).parent.mkdir(parents=True, exist_ok=True)
+        (repo / notebook).write_text("{}", encoding="utf-8")
+    return types.SimpleNamespace(
+        out_dir=str(tmp_path / "out"), repo=str(repo), issue=27133, lane="t",
+        notebook=notebook, conventions=str(tmp_path / "conv.md"), allow_foreign_origin=False,
+        max_stage=1, claim=False), {"title": "Search-11", "state": "open", "labels": [],
+                                    "body": body, "spec_comment": None}
+
+
+@pytest.mark.parametrize("body", [
+    "", "Rust port of Search-11.", "#pasUnTitre",          # an envelope, no heading
+    "ligne\n=====\n", "colonne | valeur\n--- | ---\n", "    # quatre espaces = code"])   # setext, table and code lines are not headings
+def test_an_envelope_body_has_no_section_heading(body):
+    assert D.issue_has_section_heading(body) is False
+
+
+@pytest.mark.parametrize("body", [
+    "# Spec", "## Tolerances", "###### six", "   ### indenté", "#\tTabulé", "texte\n\n## Spec\nsuite"])
+def test_a_body_with_a_heading_has_one(body):
+    assert D.issue_has_section_heading(body) is True
+
+
+@pytest.mark.parametrize("body", [None, 27133, ["# Spec"], {"body": "# Spec"}])
+def test_a_body_that_cannot_be_read_never_reads_as_an_envelope(body):
+    assert D.issue_has_section_heading(body) is True
+
+
+def test_the_warning_names_a_rust_creation_only():
+    envelope = "Rust port of Search-11."
+    assert D.empty_envelope_warning("X-08-Rust.ipynb", envelope) == D.EMPTY_ENVELOPE_WARNING
+    assert D.empty_envelope_warning("d/X-08-Rust.ipynb", envelope) == D.EMPTY_ENVELOPE_WARNING
+    assert D.empty_envelope_warning("X-08-Rust.ipynb", "## Spec\n") is None
+    assert D.empty_envelope_warning("X-08-Rust.ipynb", envelope, exists=True) is None
+    for other in ("X-08-CSharp.ipynb", "X-08-Python.ipynb", "X-08.ipynb", "Rust.ipynb", ""):
+        assert D.empty_envelope_warning(other, envelope) is None, other
+    assert "titre de section" in D.EMPTY_ENVELOPE_WARNING
+
+
+def test_admission_records_the_warning_and_blocks_nothing(monkeypatch, tmp_path):
+    args, issue = _admission_args(tmp_path, "Rust port of Search-11.")
+    monkeypatch.setattr(D, "refresh_gh_token", lambda repo: "t")
+    monkeypatch.setattr(D, "read_conventions", lambda p: "")
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"verdict": None})
+    monkeypatch.setattr(D, "claim_verdict", lambda seen: None)
+    monkeypatch.setattr(D, "fetch_issue", lambda *a: issue)
+    rec = {"stages": {}, "calls": []}
+    got = asyncio.run(D.run(args, rec))
+    assert got["verdict"] == "refused-no-reservation"          # the run is NOT refused by it
+    assert rec["admission_warnings"] == [D.EMPTY_ENVELOPE_WARNING]
+    assert rec["stages"]["issue"]["admission_warning"] == D.EMPTY_ENVELOPE_WARNING
+    assert "worktree" not in rec["stages"]                     # nothing reserved or opened
+
+
+def test_admission_of_a_rust_correction_under_a_short_issue_never_warns(monkeypatch, tmp_path):
+    args, issue = _admission_args(tmp_path, "Rust port of Search-11.", exists=True)
+    monkeypatch.setattr(D, "refresh_gh_token", lambda repo: "t")
+    monkeypatch.setattr(D, "read_conventions", lambda p: "")
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"verdict": None})
+    monkeypatch.setattr(D, "claim_verdict", lambda seen: None)
+    monkeypatch.setattr(D, "fetch_issue", lambda *a: issue)
+    rec = {"stages": {}, "calls": []}
+    asyncio.run(D.run(args, rec))
+    assert rec["stages"]["issue"]["admission_warning"] is None
+    assert "admission_warnings" not in rec
+
+
+def test_admission_of_a_rust_creation_with_a_spec_carries_no_warning(monkeypatch, tmp_path):
+    args, issue = _admission_args(tmp_path, "# Spec\n\n## Tolerances\n| cell | règle |\n")
+    monkeypatch.setattr(D, "refresh_gh_token", lambda repo: "t")
+    monkeypatch.setattr(D, "read_conventions", lambda p: "")
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"verdict": None})
+    monkeypatch.setattr(D, "claim_verdict", lambda seen: None)
+    monkeypatch.setattr(D, "fetch_issue", lambda *a: issue)
+    rec = {"stages": {}, "calls": []}
+    asyncio.run(D.run(args, rec))
+    assert rec["stages"]["issue"]["admission_warning"] is None
+    assert "admission_warnings" not in rec

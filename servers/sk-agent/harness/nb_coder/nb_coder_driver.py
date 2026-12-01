@@ -1358,6 +1358,39 @@ def tag_kernel(rel: str) -> str | None:
     return TAG_KERNELS.get(stem.rsplit("-", 1)[1]) if "-" in stem else None
 
 
+# ms#1949 ask 3 -- a warning at admission. CoursIA#27133 (Search-11, Rust port, 27/11) came
+# in as an envelope: a title, a one-line body, no section heading. Every cell then fell back
+# on strict text equality, three repair rounds went to a contract no code could meet
+# (968 282 input tokens), and nothing said why until the gate read its own tolerance count.
+# A warning is all this is: it blocks nothing, spends nothing, and is read from the same
+# predicate as the gate -- the presence of a section heading in the issue body.
+_MD_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+\S", re.M)
+EMPTY_ENVELOPE_WARNING = ("le corps de l'issue ne porte aucun titre de section : une enveloppe "
+                          "n'est pas une spec, aucune tolérance ne peut y être déclarée et "
+                          "chaque cellule sera jugée à l'égalité de texte stricte")
+
+
+def issue_has_section_heading(body: str) -> bool:
+    """True when the issue body carries at least one Markdown section heading. Only the
+    line-leading `#` form counts: setext underlines belong to tables here as often as to
+    headings. Unknown is never "empty": a body that is not a string reads as one WITH a
+    heading, so nothing warns on a shape it cannot read."""
+    if not isinstance(body, str):
+        return True
+    return _MD_HEADING_RE.search(body) is not None
+
+
+def empty_envelope_warning(rel: str, body: str, exists: bool = False) -> str | None:
+    """Admission warning (ms#1949 ask 3): EMPTY_ENVELOPE_WARNING for a Rust CREATION whose
+    issue body has no section heading, None otherwise. Creation is read from the target's
+    language tag (`...-Rust.ipynb`, the same tag `tag_kernel` reads) AND `exists` False: a
+    correction of a Rust notebook under a short issue is not the case measured, and never
+    warns."""
+    if tag_kernel(rel) != "rust" or exists:
+        return None
+    return None if issue_has_section_heading(body) else EMPTY_ENVELOPE_WARNING
+
+
 def meta_for_kernel(repo: Path, rel: str, kernel_name: str) -> dict:
     """kernelspec + language_info of an existing notebook whose kernelspec IS kernel_name:
     the target's folder first (tag siblings, then any), then the notebook tree's siblings
@@ -10146,6 +10179,13 @@ async def run(args, rec: dict) -> dict:
     rec["stages"]["issue"] = {"title": issue["title"], "state": issue["state"],
                               "labels": issue["labels"], "body_chars": len(issue["body"]),
                               "spec_comment": issue.get("spec_comment")}
+    # ms#1949 ask 3: a warning only, recorded before anything is reserved or paid. `exists`
+    # is read on the --repo checkout: the worktree of the run is not open yet.
+    envelope = empty_envelope_warning(claim_nb, issue.get("body"),
+                                      exists=(repo / claim_nb).is_file())
+    rec["stages"]["issue"]["admission_warning"] = envelope
+    if envelope:
+        rec["admission_warnings"] = [envelope]
     if (issue.get("spec_comment") or {}).get("status") == "none-for-target":
         # A lot issue whose spec drafts all name OTHER notebooks: building this one would
         # follow nobody's plan. Refused before the reservation, the worktree and any token.
