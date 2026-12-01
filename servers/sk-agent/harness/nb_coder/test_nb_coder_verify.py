@@ -802,3 +802,97 @@ def test_main_hands_the_prior_rounds_cells_first_and_records_the_views(monkeypat
     p = prompts[0]
     livrable = p[p.index("## LIVRABLE"):]
     assert livrable.index("=== cellule 3 |") < livrable.index("=== cellule 0 |")
+
+
+_TOL_SPEC = """## Objet
+Porter le carnet.
+
+## Tolérances (une par cellule numérique)
+| Cellule (source) | Grandeur comparée | Tolérance | Comparé à |
+|---|---|---|---|
+| **31**, 33 | Assigns | exacte | sortie Python cellule 31 |
+| 38 | Backtracks | exacte | sortie Python cellule 38 |
+| 36 | Succès | exacte | sortie Python cellule 36 |
+| 99 | hors carnet | exacte | sortie Python |
+
+## Suite
+| Cellule 7 | ne fait pas partie de la table | x | y |
+"""
+
+
+def test_issue_tolerance_cells_reads_the_spec_table_and_fails_safe():
+    """ms#1974 point 1: the cells the spec asks the grain to prove, sorted, deduplicated."""
+    assert v.issue_tolerance_cells({"body": _TOL_SPEC}) == [31, 33, 36, 38, 99]
+    for nothing in (None, {}, {"body": None}, {"body": ""}, {"body": "pas de table"}):
+        assert v.issue_tolerance_cells(nothing) == []
+
+
+def test_issue_tolerance_cells_never_crashes_on_a_parser_error(monkeypatch):
+    class Boom:
+        @staticmethod
+        def parse_spec_tolerance_rows(_body):
+            raise ValueError("malformed")
+    monkeypatch.setattr(v.nbcd, "_load_integrate_module", lambda: Boom)
+    assert v.issue_tolerance_cells({"body": _TOL_SPEC}) == []
+
+
+def test_verifier_lead_puts_the_prior_round_first_then_the_tolerance_cells():
+    prior = {"findings": [{"cell": 38}, {"cell": 5}]}
+    lead, note = v.verifier_lead(prior, {"body": _TOL_SPEC})
+    assert lead == [5, 38, 31, 33, 36, 99], "prior round first, union without duplicates"
+    assert "rond précédent" in note and "Tolérances" in note
+    lead, note = v.verifier_lead(None, {"body": _TOL_SPEC})
+    assert lead == [31, 33, 36, 38, 99] and note == "nommées par la table Tolérances de la spec"
+    assert v.verifier_lead(prior, None) == ([5, 38], None), "no table: the old header"
+    assert v.verifier_lead(None, None) == ([], None)
+
+
+def test_the_spec_tolerance_cells_lead_both_views_whole_past_the_budget(tmp_path):
+    """CoursIA#28944: cells 36 and 38 (exact comparisons) sat in the range a capped view
+    indexed without showing. Named by the table, they now come first and whole on both sides,
+    and the header says why."""
+    src = _sized_nb(tmp_path, "src.ipynb", 46, 4_000)
+    built = _sized_nb(tmp_path, "built.ipynb", 46, 6_000)   # 276 000 chars: past 200 000
+    plain = v.nbcd.build_view(built, max_chars=v.VERIFY_BUILT_VIEW_CAP)
+    assert "# cellule-38" not in plain.split("Index du reste")[0], "the measured blind spot"
+    sv, bv = v.verifier_views(src, built, None, {"body": _TOL_SPEC})
+    for view, size in ((sv, 4_000), (bv, 6_000)):
+        head, body = view.split("\n\n", 1)
+        assert "nommées par la table Tolérances de la spec (31, 33, 36, 38)" in head
+        order = [body.index(f"=== cellule {i} |") for i in (31, 33, 36, 38, 0)]
+        assert order == sorted(order), "tolerance cells lead, then notebook order"
+        block38 = body.split("=== cellule 38 |", 1)[1].split("=== cellule", 1)[0]
+        assert ("x" * (size - 20)) in block38, "the tolerance cell is whole"
+
+
+def test_without_a_table_or_a_prior_round_the_views_are_the_old_ones(tmp_path):
+    s, b = _sized_nb(tmp_path, "s.ipynb", 5, 100), _sized_nb(tmp_path, "b.ipynb", 5, 100)
+    old = (_old_build_view(s), _old_build_view(b))
+    assert v.verifier_views(s, b, None) == old
+    assert v.verifier_views(s, b, None, {"body": "## Objet\nrien"}) == old
+    assert v.verifier_views(s, b, None, None) == old
+
+
+def test_main_records_the_tolerance_cells_and_leads_with_them(monkeypatch, tmp_path):
+    prompts = []
+
+    async def fake_call(args, prompt):
+        prompts.append(prompt)
+        return {"response": '```json\n{"verdict": "approve", "findings": []}\n```'}, 1.0
+
+    spec = "## Tolérances\n| Cellule (source) | G | T | C |\n|---|---|---|---|\n| 3 | x | exacte | y |\n"
+    src = _sized_nb(tmp_path, "src.ipynb", 4, 50)
+    built = _sized_nb(tmp_path, "built.ipynb", 4, 50)
+    monkeypatch.setattr(v.nbcd, "app_token", lambda _p: None)
+    monkeypatch.setattr(v.nbcd, "fetch_issue",
+                        lambda *a, **k: {"title": "t", "body": spec, "comments": ""})
+    monkeypatch.setattr(v, "call_verifier", fake_call)
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["nb_coder_verify.py", "--issue", "8", "--source-nb",
+                                      str(src), "--built-nb", str(built), "--out-dir",
+                                      str(out)])
+    assert v.main() == 0
+    t = json.loads((out / "verify-8.json").read_text(encoding="utf-8"))
+    assert t["views"]["tolerance_cells"] == [3] and t["views"]["cited"] == []
+    livrable = prompts[0][prompts[0].index("## LIVRABLE"):]
+    assert livrable.index("=== cellule 3 |") < livrable.index("=== cellule 0 |")

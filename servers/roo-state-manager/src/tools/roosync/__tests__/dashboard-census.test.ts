@@ -22,8 +22,9 @@ vi.mock('../heartbeat-activity.js', () => ({
   recordSchedulerRunAsync: vi.fn(),
 }));
 
-const { mockFetchCensus } = vi.hoisted(() => ({
+const { mockFetchCensus, mockFetchCounts } = vi.hoisted(() => ({
   mockFetchCensus: vi.fn().mockResolvedValue({ messages: [], gap: null }),
+  mockFetchCounts: vi.fn().mockResolvedValue({ counts: null, gap: 'error' }),
 }));
 vi.mock('../../../services/unified-store/roosync-dashboard-store.js', async (importOriginal) => {
   const actual = await importOriginal<
@@ -32,6 +33,7 @@ vi.mock('../../../services/unified-store/roosync-dashboard-store.js', async (imp
   return {
     ...actual,
     fetchTaggedDashboardMessages: mockFetchCensus,
+    fetchTaggedDashboardCounts: mockFetchCounts,
   };
 });
 
@@ -111,5 +113,60 @@ describe('roosync_dashboard(action="census") (#5002)', () => {
   it('sans `type`, l\'action est acceptée (le journal entier)', async () => {
     const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
     expect(res.success).toBe(true);
+  });
+
+  it('#5042 — le compte et la fenêtre précèdent les lignes (une sortie coupée les garde)', async () => {
+    mockFetchCensus.mockResolvedValue({ messages: [message], gap: null });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'] });
+    const keys = Object.keys(res);
+    expect(keys.indexOf('messageCount')).toBeLessThan(keys.indexOf('messages'));
+    expect(keys.indexOf('pgCensusWindow')).toBeLessThan(keys.indexOf('messages'));
+  });
+});
+
+describe('roosync_dashboard(action="census", aggregate:true) (#5042)', () => {
+  const counts = {
+    total: 3,
+    firstAt: '2026-11-01T10:00:00.000Z',
+    lastAt: '2026-11-02T09:00:00.000Z',
+    byTag: { 'ask-user': 2, degraded: 1 },
+    byDay: { '2026-11-01': 2, '2026-11-02': 1 },
+    byDayTag: { '2026-11-01': { 'ask-user': 1, degraded: 1 }, '2026-11-02': { 'ask-user': 1 } },
+    byAuthor: { 'myia-ai-01:roo-extensions': 3 },
+  };
+
+  beforeEach(() => {
+    mockFetchCensus.mockReset().mockResolvedValue({ messages: [], gap: null });
+    mockFetchCounts.mockReset().mockResolvedValue({ counts, gap: null });
+  });
+
+  it('comptes seuls : censusCounts et messageCount, AUCUN corps, le census complet jamais appelé', async () => {
+    const res = await roosyncDashboard({
+      action: 'census', tags: ['ASK-USER', 'degraded'], type: 'global', aggregate: true,
+      since: '2026-10-31T00:00:00Z',
+    });
+    expect(res.success).toBe(true);
+    expect(res.censusCounts).toEqual(counts);
+    expect(res.messageCount).toBe(3);
+    expect(res.messages).toBeUndefined();
+    expect(res.pgCensusWindow).toBe('complete');
+    expect(res.leadingTokens).toBe(true);
+    expect(res.message).toContain('aggregate');
+    expect(mockFetchCounts).toHaveBeenCalledWith(['ASK-USER', 'degraded'], '2026-10-31T00:00:00Z', 'global');
+    expect(mockFetchCensus).not.toHaveBeenCalled();
+  });
+
+  it('PG muet → success:false et la raison, aucun compte partiel', async () => {
+    mockFetchCounts.mockResolvedValue({ counts: null, gap: 'timeout' });
+    const res = await roosyncDashboard({ action: 'census', tags: ['degraded'], aggregate: true });
+    expect(res.success).toBe(false);
+    expect(res.pgCensusWindow).toBe('timeout');
+    expect(res.censusCounts).toBeUndefined();
+  });
+
+  it('aggregate:false garde le census complet', async () => {
+    await roosyncDashboard({ action: 'census', tags: ['degraded'], aggregate: false });
+    expect(mockFetchCensus).toHaveBeenCalledTimes(1);
+    expect(mockFetchCounts).not.toHaveBeenCalled();
   });
 });
