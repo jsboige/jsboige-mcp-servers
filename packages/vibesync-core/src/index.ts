@@ -10,6 +10,7 @@ export * from './utils/int-validator.js';
 export * from './utils/server-capabilities.js';
 export * from './utils/secret-redaction.js';
 export * from './config/tool-timeouts.js';
+export * from './config/server-config.js';
 export * from './utils/logger.js';
 export * from './services/unified-store/pg-flags.js';
 export * from './services/unified-store/pg-backfill-marker.js';
