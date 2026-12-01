@@ -82,7 +82,7 @@ import {
 	type ZooCodeBlock,
 } from './zoo-parity.js';
 import { classifyZooPath } from './zoo-eligibility.js';
-import { listGitVisiblePaths } from './git-visible.js';
+import { listWsWriterPopulationPaths } from './git-visible.js';
 import { parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 import {
 	isWsWriterCodeIndexingEnabled,
@@ -820,7 +820,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	const codeEnabled = isWsWriterCodeIndexingEnabled();
 	const listed = deps.listFiles
 		? await deps.listFiles()
-		: await listGitVisiblePaths(deps.workspaceRoot);
+		: await listWsWriterPopulationPaths(deps.workspaceRoot);
 	if (listed === null) {
 		throw new Error(`not a git workspace (or git unavailable): ${deps.workspaceRoot}`);
 	}

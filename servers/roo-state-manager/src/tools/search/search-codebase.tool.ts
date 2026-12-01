@@ -12,7 +12,7 @@ import { classifySearchError, formatClassifiedError, isNetworkErrorLike, isTimeo
 import { getQdrantClient } from '../../services/qdrant.js';
 import { resolveSearchClientTimeoutMs } from './search-client-timeout.js';
 import { resolveWorkspace } from '../../utils/workspace-resolver.js';
-import { listGitVisiblePaths } from '../../services/code-index/git-visible.js';
+import { listWsWriterPopulationPaths } from '../../services/code-index/git-visible.js';
 import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'path';
 import { ZOO_ELIGIBLE_EXTENSIONS, classifyZooPath, isZooSkippedDir } from '../../services/code-index/zoo-eligibility.js';
@@ -407,7 +407,7 @@ function countEligibleWorkspaceFiles(workspaceRoot: string): number {
  * Measured on ai-01, 25/10: the walk finds 10,856 eligible files under D:/roo-extensions,
  * git sees 7,604, and 7,017 of the 7,018 files indexed in ws-59e7574de63c6e62 are among
  * those 7,604 (none under a gitignored `build-*` dir). In a git workspace the denominator
- * is therefore the git-visible set: tracked files, submodules included, plus untracked
+ * is therefore the git-visible set: tracked files plus untracked
  * files that are not ignored. Zoo also skips files over 1 MB; no eligible tracked file
  * was that large, so the size is not checked. Null = not a git workspace (walk instead).
  *
@@ -420,8 +420,9 @@ async function countGitVisibleFiles(workspaceRoot: string): Promise<{ eligible: 
 	try {
 		// #4352 (a3): the git listing lives in services/code-index/git-visible.ts —
 		// the supplement index selects from the SAME list, so the two cannot drift on
-		// what "git-visible" means (tracked + untracked-not-ignored, no submodule recursion).
-		const paths = await listGitVisiblePaths(workspaceRoot, { includeSubmodules: true });
+		// what "git-visible" means. #2609: same population as the `ws-` writer —
+		// the parent's files plus the populated first-hand submodule(s), no other.
+		const paths = await listWsWriterPopulationPaths(workspaceRoot);
 		if (paths === null || paths.length === 0) return null;
 		let eligible = 0;
 		const blindSpots: BlindSpotInfo = { files: 0, kinds: {} };
