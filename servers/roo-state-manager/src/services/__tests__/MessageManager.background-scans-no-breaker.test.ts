@@ -299,7 +299,26 @@ describe('#4731 lever (a) — background sweeps never fail the interactive inbox
     await manager.sendExpiryReminders();
 
     expect(mocks.wholeCalls).toBe(2);
-    expect(mocks.wholeOpts).toEqual([{ bodyChars: 0 }, { bodyChars: 0 }]);
+    expect(mocks.wholeOpts).toEqual([
+      { bodyChars: 0, autoDestructOnly: true },
+      { bodyChars: 0, autoDestructOnly: true },
+    ]);
+  });
+
+  test('#4731 lever 6 — both sweeps ask for the auto-destruct rows only (server-side filter)', async () => {
+    // Neither consumer can act on a row without one of
+    // options.expires_at / auto_destruct / destruct_after, so the rows are
+    // left out of the query instead of being fetched and skipped. The option
+    // must be asked for by BOTH sweep call sites, kill-switch or not.
+    setPgPrimaryEnv();
+    mocks.wholeFails = false;
+
+    await manager.cleanupExpiredMessages();
+    await manager.sendExpiryReminders();
+
+    expect(mocks.wholeCalls).toBe(2);
+    expect(mocks.wholeOpts.map((o) => (o as { autoDestructOnly?: boolean }).autoDestructOnly))
+      .toEqual([true, true]);
   });
 
   test('#4731 — kill-switch ROOSYNC_CHANNEL_SWEEP_BODYLESS=0 restores the full body (diagnosis only)', async () => {
@@ -312,5 +331,7 @@ describe('#4731 lever (a) — background sweeps never fail the interactive inbox
 
     expect(mocks.wholeCalls).toBe(1);
     expect((mocks.wholeOpts[0] as { bodyChars?: number }).bodyChars).toBeUndefined();
+    // The row filter is not a projection: the kill-switch restores the body only.
+    expect((mocks.wholeOpts[0] as { autoDestructOnly?: boolean }).autoDestructOnly).toBe(true);
   });
 });

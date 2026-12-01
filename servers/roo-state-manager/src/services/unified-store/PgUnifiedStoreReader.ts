@@ -347,6 +347,17 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       : bodyChars > 0 ? 'LEFT(body, $1) AS body' : "'' AS body";
     const params: number[] = [];
     if (bodyChars !== undefined && bodyChars > 0) params.push(bodyChars);
+    // #4731 lever 6 — row filter, asked for by the two sweeps only. The
+    // consumers decide on `options` alone (cleanupExpiredIn:
+    // expires_at + auto_destruct; expiryReminderMinutesLeft: the same plus
+    // destruct_after), so a live row without any of these keys is fetched
+    // for nothing. `options` is JSONB NOT NULL DEFAULT '{}' (migrations/005).
+    const liveSetFilter = opts?.autoDestructOnly === true
+      ? `status <> 'archived'
+         AND destroyed_at IS NULL
+         AND (options ? 'expires_at' OR options ? 'auto_destruct' OR options ? 'destruct_after')`
+      : `status <> 'archived'
+         AND destroyed_at IS NULL`;
 
     const result = await this.pool.query(
       `SELECT id, thread_id, from_machine, from_workspace, to_machine, to_workspace,
@@ -354,8 +365,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
               reply_to, read_by, read_by_workspace, options, destroyed_at, destroyed_reason,
               reminder_sent_at
        FROM roosync_messages
-       WHERE status <> 'archived'
-         AND destroyed_at IS NULL
+       WHERE ${liveSetFilter}
        ORDER BY created_at DESC`,
       params,
     );

@@ -2646,7 +2646,13 @@ export class MessageManager {
       // (cleanup: options.expires_at/auto_destruct; reminders: options +
       // subject/id/from/to). Default bodyless, kill-switch
       // ROOSYNC_CHANNEL_SWEEP_BODYLESS=0 restores the full body.
-      const pgPool = await readWholeChannelFromPg(pgReader, { bodyChars: channelSweepBodyChars() });
+      // #4731 lever 6 — the rows without any auto-destruct key are left out
+      // of the query: this sweep cannot act on them. Not a projection, so
+      // the kill-switch above does not turn it off.
+      const pgPool = await readWholeChannelFromPg(pgReader, {
+        bodyChars: channelSweepBodyChars(),
+        autoDestructOnly: true,
+      });
       noteChannelPgSweepDuration(Date.now() - startedAt);
       if (pgPool !== null) {
         noteChannelPgReadSuccess();
@@ -2731,8 +2737,13 @@ export class MessageManager {
       }
       noteChannelPgReminderProbe();
       const startedAt = Date.now();
-      // #4731 — same bodyless projection as the cleanup sweep (see above).
-      const pgPool = await readWholeChannelFromPg(pgReader, { bodyChars: channelSweepBodyChars() });
+      // #4731 — same bodyless projection and same row filter as the cleanup
+      // sweep (see above). `destruct_after` is one of the filtered keys, so
+      // every row expiryReminderMinutesLeft can act on is kept.
+      const pgPool = await readWholeChannelFromPg(pgReader, {
+        bodyChars: channelSweepBodyChars(),
+        autoDestructOnly: true,
+      });
       noteChannelPgSweepDuration(Date.now() - startedAt);
       if (pgPool !== null) {
         logger.info(`[channel-pg] reminder scan served from PG in ${Date.now() - startedAt}ms (${pgPool.length} messages)`);

@@ -693,6 +693,43 @@ describe('PgUnifiedStoreReader channel SQL shape', () => {
     expect(mockQuery.mock.calls.at(-1)![1]).toEqual([]);
   });
 
+  test('whole-channel read with autoDestructOnly narrows the row set server-side (#4731 lever 6)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    await reader.getRooSyncChannelMessages({ bodyChars: 0, autoDestructOnly: true });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+
+    // The two sweeps only ever act on a row that carries one of these keys
+    // (cleanupExpiredIn, expiryReminderMinutesLeft); every other live row is
+    // fetched today for nothing.
+    for (const key of ['expires_at', 'auto_destruct', 'destruct_after']) {
+      expect(sql).toContain(`options ? '${key}'`);
+    }
+    expect(sql).toContain(' OR ');
+    // It is a row filter: inside the WHERE clause, before the ordering.
+    const predicateAt = sql.indexOf("options ? 'expires_at'");
+    expect(predicateAt).toBeGreaterThan(sql.indexOf('WHERE'));
+    expect(predicateAt).toBeLessThan(sql.indexOf('ORDER BY'));
+    // No bind parameter is added; the body projection is unchanged.
+    expect(mockQuery.mock.calls.at(-1)![1]).toEqual([]);
+    expect(sql).toContain("'' AS body");
+  });
+
+  test('whole-channel read without autoDestructOnly keeps the full live set (default unchanged)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    await reader.getRooSyncChannelMessages({ bodyChars: 0 });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+
+    expect(sql).not.toContain("options ? '");
+  });
+
   test('by-id lookup is a primary-key select', async () => {
     const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
     const reader = new PgUnifiedStoreReader({

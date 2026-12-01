@@ -49,6 +49,14 @@ import type {
  */
 export interface RooSyncMailboxReadOptions {
   bodyChars?: number;
+  /**
+   * Whole-channel reads only (#4731 lever 6). Narrows the live set to the
+   * rows carrying `options.expires_at`, `options.auto_destruct` or
+   * `options.destruct_after`: the two background sweeps (auto-destruct
+   * cleanup, expiry reminders) cannot act on any other row. Off by default —
+   * every other caller keeps the full live set.
+   */
+  autoDestructOnly?: boolean;
 }
 
 export interface UnifiedStoreReaderConfig {
@@ -184,7 +192,9 @@ export interface IUnifiedStoreReader {
    * mailbox read is recipient-scoped and cannot express them.
    *
    * #4731 — `opts.bodyChars` bounds the body exactly as the mailbox read
-   * does; the sweeps pass `{ bodyChars: 0 }` (neither consumer reads it).
+   * does; the sweeps pass `{ bodyChars: 0, autoDestructOnly: true }`
+   * (neither consumer reads it, and neither can act on a row without an
+   * auto-destruct key).
    */
   getRooSyncChannelMessages(opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]>;
 
