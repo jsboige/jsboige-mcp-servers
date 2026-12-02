@@ -1152,7 +1152,8 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     written = set(re.findall(r'rec\["verdict"\], rec\["pr"\] = (\S+), entry', fn))
     names = {w.strip('",') for w in written if not w.startswith("f")}
     assert names == {"pr-branch-failed", "pr-git-failed", "pr-push-failed",
-                     "pr-repo-unresolved", "pr-create-failed", "source-drifted:graft-failed",
+                     "pr-auth-shadowed", "pr-repo-unresolved",
+                     "pr-create-failed", "source-drifted:graft-failed",
                      "pr-rebase-failed"}
     prefixes = set(D.PR_REFUSED_VERDICTS)
     assert "source-drifted:" in prefixes          # the gate of every source-drifted:<class>

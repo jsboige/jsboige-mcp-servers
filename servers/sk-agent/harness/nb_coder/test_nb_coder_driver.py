@@ -1320,3 +1320,532 @@ def test_a_kernel_start_alone_is_not_an_execution_measurement():
     d.note_execution_kernel(ran, "rust")
     assert ran["executed_kernel"]["name"] == "rust"     # a failed cell still RAN
     assert ran["executed_kernel"]["kernel_id"] == "k1"
+
+# ---- stage 5 re-mints the App token and hands git a live one (CoursIA #29186, 29/11) ----
+# A revision round was approved in 12 min, then its push died on "Invalid username or token":
+# the launcher had baked an App token (1-hour life), minted hours before while the grain waited
+# its turn, into an http.extraheader passed through GIT_CONFIG_*. git never reads GH_TOKEN.
+
+def _b64_header(tok):
+    import base64
+    return "AUTHORIZATION: basic " + base64.b64encode(
+        f"x-access-token:{tok}".encode("utf-8")).decode("ascii")
+
+
+_STALE = _b64_header("ghs_stale")
+
+
+def _app_env(monkeypatch, pairs):
+    """A launch with the App wired and `pairs` passed through GIT_CONFIG_*."""
+    monkeypatch.setenv("NBCODER_GH_APP_ID", "5751481")
+    monkeypatch.setenv("NBCODER_GH_KEY", "k.pem")
+    for i in range(8):
+        monkeypatch.delenv(f"GIT_CONFIG_KEY_{i}", raising=False)
+        monkeypatch.delenv(f"GIT_CONFIG_VALUE_{i}", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(pairs)))
+    for i, (k, v) in enumerate(pairs):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", k)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", v)
+
+
+def test_git_auth_env_rewrites_every_launch_auth_header_in_place(monkeypatch):
+    import os
+    _app_env(monkeypatch, [("http.extraheader", _STALE),
+                           ("core.autocrlf", "false"),
+                           ("http.https://github.com/.extraheader", "Authorization: Basic eA=="),
+                           ("http.extraheader", "X-Trace: 1")])
+    env = d.git_auth_env("ghs_fresh")
+    assert env is not None and env["GIT_CONFIG_COUNT"] == "4"          # nothing added
+    assert env["GIT_CONFIG_VALUE_0"] == env["GIT_CONFIG_VALUE_2"] == _b64_header("ghs_fresh")
+    assert env["GIT_CONFIG_VALUE_1"] == "false"                         # not a header
+    assert env["GIT_CONFIG_VALUE_3"] == "X-Trace: 1"                    # not an auth header
+    assert os.environ["GIT_CONFIG_VALUE_0"] == _STALE, "the driver's own env is untouched"
+
+
+@pytest.mark.parametrize("case", ["no-app", "no-token", "credential-helper", "bad-count",
+                                  "no-count", "other-header"])
+def test_git_auth_env_inherits_when_there_is_nothing_to_refresh(monkeypatch, case):
+    pairs = {"credential-helper": [("credential.helper", ""),
+                                   ("credential.helper", "!bash cred.sh")],
+             "other-header": [("http.extraheader", "X-Trace: 1")]}.get(
+        case, [("http.extraheader", _STALE)])
+    _app_env(monkeypatch, pairs)
+    token = "ghs_fresh"
+    if case == "no-app":
+        monkeypatch.delenv("NBCODER_GH_APP_ID")
+    elif case == "no-token":
+        token = None
+    elif case == "bad-count":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "one")
+    elif case == "no-count":
+        monkeypatch.delenv("GIT_CONFIG_COUNT")
+    assert d.git_auth_env(token) is None
+
+
+def test_the_refreshed_environment_reaches_git(tmp_path, monkeypatch):
+    """A real git reads the rewritten header from the child's environment."""
+    wt, _ = _push_repo(tmp_path)
+    _app_env(monkeypatch, [("http.extraheader", _STALE)])
+    env = d.git_auth_env("ghs_fresh")
+    rc, out = d._git(wt, "config", "--get-all", "http.extraheader", env=env)
+    assert rc == 0 and out == _b64_header("ghs_fresh")
+    rc, out = d._git(wt, "config", "--get-all", "http.extraheader")
+    assert rc == 0 and out == _STALE                     # without env=: inherited, as before
+
+
+def test_push_branch_hands_its_environment_to_both_calls_that_reach_origin(tmp_path,
+                                                                         monkeypatch):
+    import subprocess
+    seen = []
+
+    def git(w, *a, timeout=300, **k):
+        seen.append((a[0], k))
+        if a[0] == "push":
+            raise subprocess.TimeoutExpired(["git", *a], timeout)
+        return 0, ""
+    monkeypatch.setattr(d, "_git", git)
+    env = {"GIT_CONFIG_COUNT": "0"}
+    d._push_branch(tmp_path, "b", timeout=5, env=env)
+    # the local rev-parse between them never reaches origin: it inherits
+    assert seen == [("push", {"env": env}), ("rev-parse", {}), ("ls-remote", {"env": env})]
+    seen.clear()
+    d._push_branch(tmp_path, "b", timeout=5)
+    assert seen == [("push", {}), ("rev-parse", {}), ("ls-remote", {})]   # None: no env=
+
+
+def _stage5_auth(tmp_path, monkeypatch, refreshed, prepare=None, expect_verdict="pr-created",
+                 push_real=True):
+    """A real stage 5 (branch, commit, push to a bare origin) with fake gh: what token
+    each gh leg got, what environment the push and the drift fetch got."""
+    from types import SimpleNamespace
+
+    wt, _ = _push_repo(tmp_path)
+    if prepare:
+        prepare(wt)
+    nb_rel = "Series/Planners-05c-Rust.ipynb"
+    (wt / "Series").mkdir()
+    built = tmp_path / "built.ipynb"
+    built.write_text("{}", encoding="utf-8")
+    args = SimpleNamespace(
+        issue=29186, notebook=nb_rel, pr_branch="nbcoder/auth-29186", agent="producer",
+        verifier_agent="critic", grain_tier="MED", lane="myia-po-2028:claudish",
+        pr_base="main", pr_repo="jsboige/CoursIA", out_dir=str(tmp_path),
+        kernel_override=None, repo=str(wt))
+    seen = {"mints": 0, "tokens": [], "push": None, "drift": None}
+    monkeypatch.setattr(d, "lane_predecessor", lambda *a: None)
+
+    def refresh(repo_dir):
+        seen["mints"] += 1
+        return refreshed
+
+    def fake_gh(argv, token=None, timeout=60):
+        seen["tokens"].append(token)
+        if argv[1].endswith("/pulls"):
+            return 0, json.dumps({"number": 29300, "html_url": "pr-url"})
+        return 0, "{}"
+    real_push = d._push_branch
+
+    def push(w, branch, **k):
+        seen["push"] = k.get("env")
+        return real_push(w, branch, **k) if push_real else (0, "")
+
+    def drift(*a, **k):
+        seen["drift"] = k.get("env")
+        return {"drift": "none"}
+    monkeypatch.setattr(d, "refresh_gh_token", refresh)
+    monkeypatch.setattr(d, "gh", fake_gh)
+    monkeypatch.setattr(d, "_push_branch", push)
+    monkeypatch.setattr(d, "stage5_source_drift", drift)
+    monkeypatch.setattr(d, "_load_integrate_module", lambda: SimpleNamespace(
+        integrate=lambda *a, **k: {"touched": [], "nav": {}, "readme": {}, "pair": None},
+        register_pair=lambda *a, **k: {"registered": False},
+        find_twin_pair=lambda *a: None, replay_guards=lambda *a: [],
+        # main (ms#1912) reads the repo guards measured red after the integration
+        red_guards=lambda guards: []))
+    rec = {**_STALE_KERNEL_TRACE,
+           "create_mode": {"source": "Series/Planners-05c-Python.ipynb", "target": nb_rel}}
+    d.stage5_pr(args, rec, wt, built, {"issue": 29186}, "ghs_run_start")
+    assert rec["verdict"] == expect_verdict, rec.get("pr")
+    return rec, seen
+
+
+def test_stage5_re_mints_before_it_reaches_github(tmp_path, monkeypatch):
+    _app_env(monkeypatch, [("http.extraheader", _STALE)])
+    rec, seen = _stage5_auth(tmp_path, monkeypatch, refreshed="ghs_fresh")
+    assert seen["mints"] == 1
+    assert seen["tokens"] and set(seen["tokens"]) == {"ghs_fresh"}       # every gh leg
+    for leg in ("push", "drift"):
+        assert seen[leg]["GIT_CONFIG_VALUE_0"] == _b64_header("ghs_fresh"), leg
+    assert rec["pr"]["gh_token"] == "re-minted"
+    assert rec["pr"]["git_auth"] == "launch-header-refreshed"
+    assert "ghs_fresh" not in json.dumps(rec), "the token never lands in the record"
+
+
+def test_a_failed_mint_keeps_the_token_the_stage_was_given(tmp_path, monkeypatch):
+    _app_env(monkeypatch, [("http.extraheader", _STALE)])
+    rec, seen = _stage5_auth(tmp_path, monkeypatch, refreshed=None)
+    assert set(seen["tokens"]) == {"ghs_run_start"}
+    assert seen["push"]["GIT_CONFIG_VALUE_0"] == _b64_header("ghs_run_start")
+    assert rec["pr"]["gh_token"] == "mint-failed"
+
+
+def test_without_an_app_stage5_mints_nothing_and_git_inherits(tmp_path, monkeypatch):
+    _app_env(monkeypatch, [("http.extraheader", _STALE)])
+    monkeypatch.delenv("NBCODER_GH_APP_ID")
+    rec, seen = _stage5_auth(tmp_path, monkeypatch, refreshed="ghs_fresh")
+    assert seen["mints"] == 0 and set(seen["tokens"]) == {"ghs_run_start"}
+    assert seen["push"] is None and seen["drift"] is None
+    assert rec["pr"]["gh_token"] == "no-app" and rec["pr"]["git_auth"] == "inherited"
+
+
+
+# ---- 30/11: what git would SEND is read FROM GIT (review myia-web2:roo-extensions) ----
+
+_GH_ORIGIN = "https://github.com/example/example.git"
+
+
+def _gh_origin(wt, url=_GH_ORIGIN):
+    import subprocess
+    subprocess.run(["git", "-C", str(wt), "remote", "set-url", "origin", url], check=True,
+                   capture_output=True)
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("launch-header", "launch-header-refreshed"),
+    ("local-origin", "launch-header-refreshed"),
+    ("no-header", "not-in-env"),
+    ("no-app", "inherited"),
+    ("file-url-section", "shadowed"),
+    ("file-plain-key", "shadowed"),
+    ("command-line", "shadowed"),
+    ("undecodable", "shadowed"),
+    ("other-host", "launch-header-refreshed"),
+    ("same-token-other-case", "launch-header-refreshed"),
+    ("non-auth-header", "launch-header-refreshed"),
+    ("scoped-more-specific-stale", "shadowed"),
+    ("scoped-less-specific-stale", "shadowed"),
+    ("scoped-earlier-more-specific-fresh", "launch-header-refreshed"),
+    ("wildcard-base", "shadowed"),
+    ("wildcard-other-host", "launch-header-refreshed"),
+    ("scoped-other-scheme", "launch-header-refreshed"),
+    ("scoped-other-port", "launch-header-refreshed"),
+    ("scoped-other-path", "launch-header-refreshed"),
+])
+def test_git_auth_state_is_read_from_git(tmp_path, monkeypatch, case, expected):
+    """The rewrite is only a claim about ONE channel. Measured 30/11 on git 2.56.0, the
+    headers read ON THE WIRE: git sends SEVERAL extraheaders for one origin -- the
+    root's, a wildcard host's, an exact host's, a shorter and a longer path's -- but the
+    SET depends on the config ORDER: the collector keeps a base unless it is STRICTLY
+    worse than one read before it. So the truth is asked of git, not of the environment
+    we built, and `scoped-earlier-more-specific-fresh` is the case that distinguishes
+    the two readings: the shorter STALE base, written after a more specific FRESH one,
+    is never on the wire, so the push is safe (the over-inclusive reading refused it)."""
+    wt, sh = _push_repo(tmp_path)
+    origin = ("https://foo.example.com/base/x.git" if case.startswith("wildcard-")
+              else "https://example.com/base/x.git" if case.startswith("scoped-")
+              else _GH_ORIGIN)
+    if case != "local-origin":
+        _gh_origin(wt, origin)
+    pairs, token = [("http.extraheader", _STALE)], "ghs_fresh"
+    if case == "no-header":
+        pairs = [("http.extraheader", "X-Trace: 1")]
+    elif case == "file-url-section":
+        sh("git", "-C", str(wt), "config", "http.https://github.com/.extraheader", _STALE)
+    elif case == "file-plain-key":
+        sh("git", "-C", str(wt), "config", "--add", "http.extraheader", _STALE)
+    elif case == "command-line":
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'http.extraheader={_STALE}'")
+    elif case == "undecodable":
+        sh("git", "-C", str(wt), "config", "http.https://github.com/.extraheader",
+           "Authorization: Basic !!!not-base64!!!")
+    elif case == "other-host":
+        sh("git", "-C", str(wt), "config", "http.https://gitlab.com/.extraheader", _STALE)
+    elif case == "same-token-other-case":
+        sh("git", "-C", str(wt), "config", "http.https://github.com/.extraheader",
+           "authorization: basic " + _b64_header("ghs_fresh").split("basic ")[1])
+    elif case == "non-auth-header":
+        pairs = [("http.extraheader", _STALE), ("http.extraheader", "X-Trace: 1")]
+    elif case == "wildcard-base":
+        # a wildcard HOST stands for one label: it reaches example.com, so git sends it
+        sh("git", "-C", str(wt), "config", "http.https://*.example.com/.extraheader", _STALE)
+    elif case == "wildcard-other-host":
+        # the wildcard stands for one label of ANOTHER host: it reaches nothing
+        sh("git", "-C", str(wt), "config", "http.https://*.other.com/.extraheader", _STALE)
+    elif case == "scoped-other-scheme":
+        sh("git", "-C", str(wt), "config", "http.http://example.com/base.extraheader", _STALE)
+    elif case == "scoped-other-port":
+        sh("git", "-C", str(wt), "config", "http.https://example.com:8443/base.extraheader", _STALE)
+    elif case == "scoped-other-path":
+        sh("git", "-C", str(wt), "config", "http.https://example.com/other.extraheader", _STALE)
+    elif case == "scoped-earlier-more-specific-fresh":
+        # the more specific FRESH base is read FIRST; the shorter STALE base written
+        # after it is STRICTLY worse, so git never sends it -- a safe push. The
+        # over-inclusive "every base that matches" reading refused this one.
+        sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader",
+           _b64_header("ghs_fresh"))
+        sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
+    elif case.startswith("scoped-"):
+        # TWO bases match origin and git sends BOTH: a stale one is a dead token
+        # whatever its specificity
+        stale_key = ("http.https://example.com/.extraheader"
+                     if case == "scoped-less-specific-stale"
+                     else "http.https://example.com/base.extraheader")
+        fresh_key = ("http.https://example.com/base.extraheader"
+                     if case == "scoped-less-specific-stale"
+                     else "http.https://example.com/.extraheader")
+        sh("git", "-C", str(wt), "config", stale_key, _STALE)
+        sh("git", "-C", str(wt), "config", fresh_key, _b64_header("ghs_fresh"))
+    _app_env(monkeypatch, pairs)
+    if case == "no-app":
+        monkeypatch.delenv("NBCODER_GH_APP_ID")
+    state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
+    assert state == expected, (case, state, sources)
+    if expected == "shadowed":
+        assert sources and all("ghs_" not in s for s in sources)
+    if case == "scoped-more-specific-stale":
+        assert any("example.com/base.extraheader" in s for s in sources), sources
+        assert not any("example.com/.extraheader" in s for s in sources), sources
+    if case == "scoped-less-specific-stale":
+        assert any("example.com/.extraheader" in s for s in sources), sources
+        assert not any("example.com/base.extraheader" in s for s in sources), sources
+    if case == "wildcard-base":
+        assert any("*.example.com" in s for s in sources), sources
+
+
+def test_stage5_refuses_to_push_when_git_would_send_a_dead_token(tmp_path, monkeypatch):
+    """The rewrite is recorded only when git agrees. A config FILE holding an
+    Authorization extraheader for origin makes the record say `shadowed` and refuses the
+    delivery before any git gesture -- nothing dead goes on the wire."""
+    def prepare(wt):
+        _gh_origin(wt)
+        d._git(wt, "config", "http.https://github.com/.extraheader", _STALE)
+
+    _app_env(monkeypatch, [("http.extraheader", _STALE)])
+    rec, seen = _stage5_auth(tmp_path, monkeypatch, refreshed="ghs_fresh", prepare=prepare,
+                             expect_verdict="pr-auth-shadowed", push_real=False)
+    assert seen["push"] is None and seen["drift"] is None, "refused before any gesture"
+    assert rec["pr"]["gh_token"] == "re-minted" and rec["pr"]["git_auth"] == "shadowed"
+    assert rec["pr"]["git_auth_sources"], "the record says where the other header lives"
+    assert "ghs_stale" not in json.dumps(rec) and "ghs_fresh" not in json.dumps(rec)
+    assert "not the fresh token" in rec["pr"]["error"]
+
+
+def test_a_stale_base_kept_by_the_order_is_held(tmp_path, monkeypatch):
+    """Measured 30/11 on git 2.56.0, on the wire: the shorter and the longer base ride
+    together -- but only in THIS order. The shorter STALE base is read first, so it is
+    the best so far and kept; the longer FRESH one is read after and is not strictly
+    worse, so it is kept too. Both are on the wire, so the oracle holds the stale one
+    and refuses. (The mirror order -- the longer FRESH base first -- sends only that
+    one: `scoped-earlier-more-specific-fresh` above.) A note of mine held only the
+    longest base, which is not git's rule either."""
+    wt, sh = _push_repo(tmp_path)
+    _gh_origin(wt, "https://example.com/base/x.git")
+    sh("git", "-C", str(wt), "config", "http.https://example.com/.extraheader", _STALE)
+    sh("git", "-C", str(wt), "config", "http.https://example.com/base.extraheader",
+       _b64_header("ghs_fresh"))
+    _app_env(monkeypatch, [("http.extraheader", _b64_header("ghs_fresh"))])
+    token = "ghs_fresh"
+    state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
+    assert state == "shadowed", (state, sources)
+    assert any("example.com/.extraheader" in s for s in sources), sources
+    assert not any("example.com/base.extraheader" in s for s in sources), sources
+
+
+def test_two_values_of_the_same_key_are_both_held(tmp_path, monkeypatch):
+    """vllm-f3, 30/11: one key may carry several values, and git sends them ALL --
+    `{ROOT, ROOT}` puts two Authorization headers on the request. The oracle iterates
+    entries, never a dict keyed by name, so a stale value written beside a fresh one of
+    the SAME key is still held and refused. A refactor to `{key: value}` would drop the
+    dead token here, so this pin is the guard against it."""
+    wt, sh = _push_repo(tmp_path)
+    _gh_origin(wt)
+    # two values of the same `http.extraheader`: a stale one first, then the fresh one
+    sh("git", "-C", str(wt), "config", "--add", "http.extraheader", _STALE)
+    sh("git", "-C", str(wt), "config", "--add", "http.extraheader", _b64_header("ghs_fresh"))
+    _app_env(monkeypatch, [("http.extraheader", _b64_header("ghs_fresh"))])
+    token = "ghs_fresh"
+    state, sources = d.git_auth_state(wt, token, d.git_auth_env(token))
+    assert state == "shadowed", (state, sources)
+    assert any("http.extraheader" in s for s in sources), sources
+
+
+_MATCH_RULE_CASES = [
+    ("https://example.com/base", "https://example.com/base/x.git", True),
+    ("https://example.com/base", "https://example.com/basefoo", False),
+    ("https://example.com/base/", "https://example.com/base", True),
+    ("https://example.com/", "https://example.com/x", True),
+    ("https://example.com", "https://example.com.evil.org/x.git", False),
+    ("https://example.com:443", "https://example.com/x.git", True),
+    ("https://example.com", "https://example.com:8443/x.git", False),
+    ("https://example.com:8443", "https://example.com/x.git", False),
+    ("https://EXAMPLE.com/base", "https://example.com/base/x.git", True),
+    ("HTTPS://example.com", "https://example.com/x.git", True),
+    ("http://example.com/base", "https://example.com/base/x.git", False),
+    ("https://*.example.com", "https://foo.example.com/x.git", True),
+    ("https://*.example.com", "https://bar.foo.example.com/x.git", False),
+    ("https://*.example.com", "https://example.com/x.git", False),
+    ("https://f*.example.com", "https://foo.example.com/x.git", False),
+    ("https://*.example.com/base", "https://foo.example.com/base/x.git", True),
+    ("https://*.example.com/base", "https://foo.example.com/other/x.git", False),
+    ("https://user@example.com", "https://example.com/x.git", False),
+    ("https://user@example.com", "https://user@example.com/x.git", True),
+    ("https://example.com", "https://user@example.com/x.git", True),
+]
+
+
+def test_the_match_rule_is_gits_own(tmp_path):
+    """The matcher is git's rule, base by base: the same question is put to git --
+    `git config --get-urlmatch`, with only that base configured, read outside any
+    repository so no local config can answer -- and to the matcher. They must answer
+    the same. Measured 30/11 on git 2.56.0."""
+    import os
+    import subprocess
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for base, url, expected in _MATCH_RULE_CASES:
+        env = dict(os.environ)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        for k in list(env):
+            if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(k)
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = f"http.{base}.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = "PROBE"
+        p = subprocess.run(["git", "config", "--get-urlmatch", "http.extraheader", url],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, cwd=str(outside))
+        git_says = p.stdout.strip() == "PROBE"
+        assert git_says == expected, ("git disagrees with the table", base, url,
+                                      p.stdout, p.stderr)
+        assert d._base_reaches(base, url) == git_says, ("the matcher disagrees with git",
+                                                         base, url)
+
+
+def test_the_wire_set_is_the_collector_replayed(tmp_path):
+    """Measured 30/11 on git 2.56.0, read ON THE WIRE by a local server that records
+    what it receives, over THREE config orders of the same three bases (root, a
+    wildcard host, the exact host). The wire set is not "every base that matches":
+    the collector of `urlmatch.c` keeps a base unless it is STRICTLY worse than one
+    read before it, so the ORDER decides, and the root key is not always sent. Each
+    order's wire tokens are ALSO compared with `_kept_bases` replayed over the same
+    entries, so the oracle and git are held together: a git that changes the rule, or
+    a replay that drifts from it, is caught here rather than in a refused -- or a
+    wrongly allowed -- delivery."""
+    import base64
+    import http.server
+    import os
+    import subprocess
+    import threading
+
+    received = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(self.headers.get_all("Authorization") or [])
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="probe"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    except OSError as exc:                     # a seat that forbids the socket: no wire
+        pytest.skip(f"no loopback listener here: {exc}")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def wire_token(h):
+        raw = base64.b64decode(h.split(" ", 1)[1].strip()).decode("utf-8", "replace")
+        return raw.split(":", 1)[1] if ":" in raw else raw
+
+    def run(order):
+        """`order`: [(key, token)], key carrying a `{port}` placeholder. Returns the
+        tokens git PUT ON THE WIRE and the tokens `_kept_bases` predicts for the same
+        entries in the same read order."""
+        env = dict(os.environ)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_ASKPASS"] = ""            # a seat that sets one would make git ask
+        env["SSH_ASKPASS"] = ""
+        for k in list(env):
+            if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(k)
+        env["GIT_CONFIG_COUNT"] = str(len(order))
+        entries = []
+        for i, (key, tok) in enumerate(order):
+            key = key.format(port=port)
+            value = "" if tok is None else _b64_header(tok)
+            env[f"GIT_CONFIG_KEY_{i}"] = key
+            env[f"GIT_CONFIG_VALUE_{i}"] = value
+            entries.append(("", key, value))
+        received.clear()
+        try:
+            subprocess.run(["git", "ls-remote", f"http://127.0.0.1:{port}/x.git"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", env=env, cwd=str(outside), timeout=60)
+        except subprocess.TimeoutExpired:
+            pytest.skip("git did not answer on the wire here")
+        on_wire = [wire_token(h) for h in received[0]] if received else None
+        predicted = [d._auth_header_token(v) for (_o, _k, v)
+                     in d._kept_bases(entries, f"http://127.0.0.1:{port}/x.git")]
+        return on_wire, predicted
+
+    ROOT = ("http.extraheader", "ghs_root")
+    HOST = ("http.http://127.0.0.1:{port}.extraheader", "ghs_host")
+    WILD = ("http.http://*.0.0.1:{port}.extraheader", "ghs_wild")
+    TRAIL = ("http.http://127.0.0.*:{port}.extraheader", "ghs_trail")
+    SKEY = "http.http://127.0.0.1:{port}.extraheader"
+    try:
+        on_wire, predicted = run([HOST, ROOT])        # root read LAST: strictly worse
+        assert on_wire is not None, "git sent nothing: the wire was not read"
+        assert sorted(on_wire) == ["ghs_host"], on_wire
+        assert sorted(predicted) == ["ghs_host"], predicted
+
+        on_wire, predicted = run([ROOT, HOST, WILD])  # wildcard (host text 7) after exact (9)
+        assert sorted(on_wire) == ["ghs_host", "ghs_root"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([ROOT, WILD, HOST])  # exact (9) after wildcard (7): all ride
+        assert sorted(on_wire) == ["ghs_host", "ghs_root", "ghs_wild"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([HOST, TRAIL])       # equal host text (9, 9): equality passes
+        assert sorted(on_wire) == ["ghs_host", "ghs_trail"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        # EMPTY value (measured 30/11, nine vectors): a KEPT entry whose value is empty
+        # resets the accumulated list; a skipped (strictly-worse) one is inert. `None`
+        # as the token poses an EMPTY config value.
+        on_wire, predicted = run([ROOT, (SKEY, None)])   # scoped empty WINS: clears all
+        assert on_wire == [], on_wire
+        assert predicted == [], predicted
+
+        on_wire, predicted = run([(SKEY, None), ROOT])   # empty first: later root loses
+        assert on_wire == [], on_wire
+        assert predicted == [], predicted
+
+        on_wire, predicted = run([ROOT, (SKEY, "ghs_host"), (ROOT[0], None)])
+        # a root-empty AFTER a more specific scoped winner is INERT: both survive
+        assert sorted(on_wire) == ["ghs_host", "ghs_root"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([(ROOT[0], None), (SKEY, "ghs_host")])
+        # J: a kept-empty does NOT block a LATER, better entry from feeding the list
+        assert sorted(on_wire) == ["ghs_host"], on_wire
+        assert sorted(predicted) == sorted(on_wire), (predicted, on_wire)
+
+        on_wire, predicted = run([ROOT, (SKEY, None), (ROOT[0], "ghs_b")])
+        # K: after a clear, `best` is NOT reset -- the later root=B is still strictly
+        # worse than the scoped winner and stays out. A mutant that reset `best` would
+        # emit ghs_b and is killed here (the empty-clear must not reopen the list).
+        assert on_wire == [], on_wire
+        assert predicted == [], predicted
+    finally:
+        srv.shutdown()

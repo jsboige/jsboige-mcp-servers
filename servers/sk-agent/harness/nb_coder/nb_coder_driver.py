@@ -211,6 +211,11 @@ def refresh_gh_token(repo_dir: Path) -> str | None:
     return tok
 
 
+def gh_app_configured() -> bool:
+    """A GitHub App mints this run's tokens: each one lives 1 hour."""
+    return bool(os.environ.get("NBCODER_GH_APP_ID") and os.environ.get("NBCODER_GH_KEY"))
+
+
 _CONTENT_VERDICTS = ("verify-reject", "verify-approved", "verify-same-served-model",
                      "gates-ok", "built-executed-ok", "built-executed-counts-broken")
 
@@ -7759,17 +7764,326 @@ _GIT_IDENTITY = ("-c", "user.name=nb-coder",
                  "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
-def _git(wt: Path, *git_args: str, timeout: int = 300) -> tuple[int, str]:
+def _git(wt: Path, *git_args: str, timeout: int = 300,
+         env: dict | None = None) -> tuple[int, str]:
     p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout)
+                       encoding="utf-8", errors="replace", timeout=timeout, env=env)
     return p.returncode, (p.stdout or p.stderr).strip()
+
+
+# Measured 29/11 on CoursIA#29186: a revision round was built, re-executed and APPROVED in
+# 12 min, then its push died on "Invalid username or token" and the scheduler released the
+# claim. The launcher had minted an App token (1-hour life) hours before, while it waited
+# for its turn, and baked it into an `http.extraheader` passed through GIT_CONFIG_*. The
+# driver re-mints GH_TOKEN at run start, which kept every gh leg alive, but git never reads
+# GH_TOKEN: it sent the header. Stage 5 now re-mints and hands git the fresh token.
+_AUTH_HEADER_RE = re.compile(r"\s*authorization\s*:\s*basic\s", re.IGNORECASE)
+
+
+def git_auth_env(token: str | None) -> dict | None:
+    """The environment for a git call that reaches origin: every AUTHORIZATION extraheader
+    the launch passed through GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n now carries `token`.
+
+    Rewritten in place: same count, same order, nothing added, so git and the LFS pre-push
+    hook read the shape they read before, with a live token. None (the inherited
+    environment, unchanged) without a GitHub App (git has its own credentials, as before),
+    without a token, when the launch baked no such header (a credential helper already
+    mints per call), or when GIT_CONFIG_COUNT is not a count. Never logged: the token only
+    lives in the child's environment, like GH_TOKEN."""
+    if not token or not gh_app_configured():
+        return None
+    raw = (os.environ.get("GIT_CONFIG_COUNT") or "0").strip()
+    if not raw.isdigit():
+        return None
+    header = "AUTHORIZATION: basic " + base64.b64encode(
+        f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    env, rewritten = {**os.environ}, 0
+    for i in range(int(raw)):
+        key = (env.get(f"GIT_CONFIG_KEY_{i}") or "").strip().lower()
+        if (key.startswith("http.") and key.endswith(".extraheader")
+                and _AUTH_HEADER_RE.match(env.get(f"GIT_CONFIG_VALUE_{i}") or "")):
+            env[f"GIT_CONFIG_VALUE_{i}"] = header
+            rewritten += 1
+    return env if rewritten else None
+
+
+def _auth_header_token(value: str) -> str | None:
+    """The token an AUTHORIZATION extraheader carries; None when it carries none.
+
+    Compared by the TOKEN the value decodes to, never by its bytes: the same token
+    written in another case or another spacing is the same token. A value that says
+    `basic` and does not decode carries NOBODY's token (`""`): a header git would send
+    that cannot be read as ours is held against the fresh one."""
+    m = _AUTH_HEADER_RE.match(value or "")
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode((value[m.end():] or "").strip().encode("ascii"),
+                               validate=True).decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return raw.split(":", 1)[1] if ":" in raw else ""
+
+
+def _extraheader_entries(out: str) -> list[tuple[str, str, str]]:
+    """(origin, key, value) for every extraheader git can see.
+
+    `git config --get-regexp --null --show-origin` prints an origin token, then a
+    `key\nvalue` token, each NUL-terminated (measured 30/11)."""
+    entries, prev = [], ""
+    for tok in (out or "").split("\0"):
+        if not tok:
+            continue
+        if "\n" in tok:
+            key, value = tok.split("\n", 1)
+            entries.append((prev, key.strip(), value))
+            prev = ""
+        else:
+            prev = tok.strip()
+    return entries
+
+
+def _extraheader_base(key: str) -> str | None:
+    """The base URL of a scoped `http.<base>.extraheader` key.
+
+    "" for the root key `http.extraheader` -- it reaches every URL. None for a key
+    that is not an extraheader of the http family at all."""
+    if key == "http.extraheader":
+        return ""
+    if key.startswith("http.") and key.endswith(".extraheader"):
+        return key[len("http."):-len(".extraheader")]
+    return None
+
+
+_DEFAULT_PORTS = {"http": "80", "https": "443", "git": "9418"}
+
+
+def _url_parts(url: str) -> tuple[str, str, str, str, str] | None:
+    """(scheme, user, host, port, path) the way git reads a URL, or None when git reads
+    nothing at all (no `scheme://`, no host).
+
+    Measured 30/11 on git 2.56.0, base by base: the scheme and the host are compared
+    without case, the scheme's default port IS the port's absence (`https://h:443`
+    reaches `https://h`, and `https://h` does NOT reach `https://h:8443`), the query
+    and the fragment are cut."""
+    u = (url or "").strip()
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", u)
+    if not m:
+        return None
+    scheme = m.group(1).lower()
+    rest = u[m.end():]
+    for sep in "?#":
+        i = rest.find(sep)
+        if i != -1:
+            rest = rest[:i]
+    slash = rest.find("/")
+    path = ""
+    if slash != -1:
+        path, rest = rest[slash:], rest[:slash]
+    at = rest.rfind("@")
+    user, hostport = ("", rest) if at == -1 else (rest[:at], rest[at + 1:])
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            return None
+        host, tail = hostport[1:end], hostport[end + 1:]
+        port = tail[1:] if tail.startswith(":") else ""
+    else:
+        colon = hostport.rfind(":")
+        host, port = (hostport, "") if colon == -1 else (hostport[:colon], hostport[colon + 1:])
+    if not host:
+        return None
+    if port and port == _DEFAULT_PORTS.get(scheme):
+        port = ""
+    return scheme, user, host.lower(), port, path
+
+
+def _host_matches(pattern: str, host: str) -> bool:
+    """git's host match (measured 30/11): the labels are aligned one for one, and a
+    label that is EXACTLY `*` stands for any one label; a `*` inside a label is a
+    literal (`f*.example.com` reaches nothing, `*.example.com` reaches
+    `foo.example.com` but not `bar.foo.example.com`)."""
+    p, u = pattern.split("."), host.split(".")
+    if len(p) != len(u):
+        return False
+    return all(pp == "*" or pp == uu for pp, uu in zip(p, u))
+
+
+def _path_reaches(base_path: str, url_path: str) -> bool:
+    """The base's path is a prefix of the URL's path, on a `/` boundary (measured
+    30/11: `/base` reaches `/base` and `/base/x.git`, never `/basefoo`; a trailing `/`
+    in the base changes nothing)."""
+    p = (base_path or "").strip()
+    if p in ("", "/"):
+        return True
+    if p.endswith("/"):
+        p = p[:-1]
+    if not p.startswith("/"):
+        p = "/" + p
+    u = (url_path or "").strip() or "/"
+    return u == p or u.startswith(p + "/")
+
+
+def _urlmatch_score(base: str, url: str) -> tuple[int, int, int] | None:
+    """git's own rule for a URL-specific section, AS A SCORE — None when it does not
+    match at all (measured 30/11 on git 2.56.0, base by base against
+    `git config --get-urlmatch`, and read on the wire).
+
+    The scheme is equal, the port is equal once the scheme's default is dropped, the
+    host is equal without case (a label that is exactly `*` stands for one label),
+    the user info -- when the base carries one -- is equal, and the base's path is a
+    prefix of the URL's path on a `/` boundary.
+
+    The score is `urlmatch`'s comparison key -- `(hostmatch_len, pathmatch_len,
+    user_matched)` -- where the host length is the length of the BASE's host TEXT, not
+    a measure of specificity: `127.0.0.*` (9 characters) ties with `127.0.0.1` (9),
+    while `*.0.0.1` (7) loses to it. The root key is a candidate like any other and
+    scores `(0, 0, 0)`."""
+    if base == "":
+        return (0, 0, 0)                  # the root key reaches every URL, and scores nothing
+    b, u = _url_parts(base), _url_parts(url)
+    if not b or not u:
+        return None
+    b_scheme, b_user, b_host, b_port, b_path = b
+    u_scheme, u_user, u_host, u_port, u_path = u
+    if b_scheme != u_scheme or b_port != u_port:
+        return None
+    if b_user and b_user != u_user:
+        return None
+    if not _host_matches(b_host, u_host):
+        return None
+    if not _path_reaches(b_path, u_path):
+        return None
+    return (len(b_host), len(b_path or ""), 1 if b_user else 0)
+
+
+def _base_reaches(base: str, url: str) -> bool:
+    """Does this base match that URL at all? git's rule, without the ordering."""
+    return _urlmatch_score(base, url) is not None
+
+
+def _kept_bases(entries: list[tuple[str, str, str]], url: str) -> list[tuple[str, str, str]]:
+    """The `(origin, key, value)` entries whose extraheader git PUTS ON THE WIRE, in
+    config order -- the collector of `urlmatch.c`, which keeps a candidate unless it is
+    STRICTLY worse than the best it has already seen.
+
+    Measured 30/11 on git 2.56.0.windows.2, read on the wire with the same bases in
+    different orders: `ROOT, HOSTPORT, *.0.0.1` sends ROOT and HOSTPORT, while
+    `ROOT, *.0.0.1, HOSTPORT` sends all three; `HOSTPORT, ROOT` sends HOSTPORT ALONE.
+    So the order of the config decides, and the root key is a candidate like any other.
+
+    The comparison is non-strict on purpose: a base of equal score is kept (`127.0.0.*`
+    and `127.0.0.1` both nine characters, both sent).
+
+    An EMPTY value carried by a KEPT entry clears the accumulated list; an empty carried
+    by a skipped (strictly-worse) entry is inert. Measured 30/11, nine vectors: a root
+    empty AFTER a more specific scoped winner leaves both surviving, while a scoped
+    empty BEFORE the root drops the root too -- `{root=A, scoped=""}` sends nothing but
+    `{root=A, scoped=A, root=""}` sends both. (Vectors from the vllm lane, re-measured
+    here.)"""
+    kept, best = [], (-1, -1, -1)
+    for entry in entries:
+        _, key, value = entry
+        base = _extraheader_base(key)
+        if base is None:
+            continue                      # not an extraheader of the http family
+        score = _urlmatch_score(base, url)
+        if score is None:
+            continue                      # git does not match this base at all
+        if score < best:
+            continue                      # strictly less specific than one read before it
+        best = score
+        if value == "":
+            kept.clear()                  # an EMPTY value on a KEPT entry resets the list
+            continue
+        kept.append(entry)
+    return kept
+
+
+def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[str, list[str]]:
+    """What git would SEND as an Authorization header for origin -- read FROM GIT
+    (30/11, review myia-web2:roo-extensions, point 3b).
+
+    ``git_auth_env`` rewrites the AUTHORIZATION extraheaders the launch baked into
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n. That is exact for THAT channel, and says
+    nothing about the others git reads. Measured 30/11 on git 2.56.0.windows.2, the
+    headers read ON THE WIRE by a local server that records what it receives:
+
+    - several extraheaders go out on one request -- a wildcard host and the exact host
+      together, a shorter and a longer path together, every value of a multi-valued
+      key -- but not simply "every base that matches": the collector of `urlmatch.c`
+      keeps a candidate unless it is STRICTLY worse than the best it has already seen,
+      so the ORDER of the config decides. Same bases, order swapped, different wire
+      set: `ROOT, HOSTPORT, *.0.0.1` sends two headers, `ROOT, *.0.0.1, HOSTPORT`
+      sends three, and `HOSTPORT, ROOT` sends the scoped one ALONE -- the root key is a
+      candidate like any other, not an always-sent one.
+    - `git config --get-urlmatch http.extraheader <url>` names only the BEST match: it
+      is not the wire set. (A note of mine read it as one on 30/11: corrected here.)
+      "Every base that reaches origin" is not the wire set either: it over-includes, and
+      an oracle built on it can refuse a delivery while naming a base git never sends.
+      Both readings are mine, both measured false on the same day.
+
+    `_kept_bases` replays that collector over the entries in the order git EMITS them
+    (`--get-regexp --show-origin`), never re-sorted: the order IS the rule. Every entry
+    is a candidate of its own, duplicates of one key included (`{ROOT, ROOT}` sends
+    both). An EMPTY value carried by a KEPT entry resets the accumulated list, and is
+    replayed too (git's `http.extraHeader` doc, measured on the wire 30/11 across nine
+    vectors -- see `_kept_bases`): an empty on a base the collector keeps clears what
+    came before it, an empty on a base it skips is inert. Direction of error is now
+    removed: the oracle judges exactly what git sends. (Vectors: vllm lane, re-measured
+    here.)
+
+    A rewrite could therefore be recorded as effective while a dead token still went
+    out. So the truth is asked of git: every extraheader it can see is read, the ones
+    git would send for origin are kept, and every kept AUTHORIZATION header must carry
+    THIS token. A kept one that does not is a refusal that names its source: a dead
+    token that can reach the wire is never let through.
+
+    States, one meaning each:
+    - "inherited": no App token in hand -- git keeps its own credentials, as before;
+    - "not-in-env": an App token is in hand and git holds no Authorization extraheader
+      for origin -- nothing to rewrite, git will use its own credentials;
+    - "launch-header-refreshed": every Authorization extraheader that reaches origin
+      carries this token;
+    - "shadowed": one does not, or none can be read -- the delivery is refused rather
+      than pushed with a dead token.
+
+    The sources are "origin key" pairs as git reports them; never a value, never a
+    token. Never raises: an unreadable config is a refusal, not a crash."""
+    if not token or not gh_app_configured():
+        return "inherited", []
+    _, url = _git(wt, "remote", "get-url", "origin", timeout=60)
+    url = (url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        url = ""          # no HTTP origin: only a plain http.extraheader can reach it
+    rc, out = _git(wt, "config", "--get-regexp", "--null", "--show-origin",
+                   r"(^|\.)extraheader$", timeout=60, env=git_env)
+    if rc not in (0, 1):
+        return "shadowed", [f"git config unreadable (rc {rc})"]
+    stale, fresh = [], False
+    for origin, key, value in _kept_bases(_extraheader_entries(out), url):
+        carried = _auth_header_token(value)
+        if carried is None:
+            continue                      # not an Authorization header: not ours to judge
+        if carried == token:
+            fresh = True
+        else:
+            stale.append(f"{origin} {key}".strip())
+    if stale:
+        return "shadowed", stale
+    return ("launch-header-refreshed" if fresh else "not-in-env"), []
+
+
+def _env_kw(env: dict | None) -> dict:
+    """`env=` for _git only when there is one: a None keeps the inherited environment."""
+    return {"env": env} if env is not None else {}
 
 
 PUSH_TIMEOUT_S = 900
 
 
 def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
-                 lease: str | None = None) -> tuple[int, str]:
+                 lease: str | None = None, env: dict | None = None) -> tuple[int, str]:
     """`git push -u origin <branch>` that never crashes the grain (22/11, CoursIA#28018).
 
     CoursIA's pre-push hook is `git lfs pre-push`: a manual push of #28018 took 85 s, the
@@ -7782,15 +8096,20 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
     (a resume from `pr-create-failed`, #1885 review). The push then carries
     `--force-with-lease=refs/heads/<branch>:<sha>`: origin is replaced only while it still
     sits on that commit, and refuses anything else. Never set on a first run, or on a
-    resume that has no such record -- a same-named branch is then refused, as before."""
+    resume that has no such record -- a same-named branch is then refused, as before.
+
+    `env` (29/11, ``git_auth_env``) is the environment of the two calls that reach origin:
+    the push, and the ls-remote that judges a timed-out one. None inherits the driver's."""
     extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
     try:
-        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout)
+        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
+                    **_env_kw(env))
     except subprocess.TimeoutExpired:
         pass
     try:
         _, head = _git(wt, "rev-parse", "HEAD", timeout=60)
-        lrc, lout = _git(wt, "ls-remote", "origin", f"refs/heads/{branch}", timeout=120)
+        lrc, lout = _git(wt, "ls-remote", "origin", f"refs/heads/{branch}", timeout=120,
+                         **_env_kw(env))
     except subprocess.TimeoutExpired:
         return 1, f"push timed out after {timeout} s; remote not readable either"
     if lrc == 0 and lout.split()[:1] == [head]:
@@ -8046,7 +8365,8 @@ def stage5_base_rev(wt_path: Path, rec: dict) -> str:
 
 
 def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
-                        base_rev: str = "HEAD", old_blob: str | None = None) -> dict:
+                        base_rev: str = "HEAD", old_blob: str | None = None,
+                        env: dict | None = None) -> dict:
     """Did the port's source twin move on origin/main since the port was built?
 
     22/11, CoursIA main red for every open PR: #27805 ported Sudoku-07-Norvig while
@@ -8063,13 +8383,15 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     grafts first when the source only gained markdown cells (23/11), then re-bases.
     ``base_rev`` is the revision the port was built on (``stage5_base_rev``);
     ``old_blob`` the source as a previous delivery attempt measured it (a build
-    already grafted is aligned with THAT source).
+    already grafted is aligned with THAT source). ``env`` is the fetch's environment
+    (``git_auth_env``): a header the launch baked with a dead token fails the fetch, and
+    the comparison would silently fall back to a stale origin/main.
 
     24/11: a source twin that did NOT move no longer pins the branch to the
     build base -- `none` starts it on the fetched origin/main too
     (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
     makes that same move itself, after the measure, on a first run."""
-    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main")
+    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main", **_env_kw(env))
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
                                                   old_blob=old_blob)
@@ -8321,10 +8643,33 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     row + inbound nav link + C# pair registration), twin-parity reseal LAST, REST
     PR create, delivery comment on the issue."""
     t0 = time.time()
+    # 29/11 (CoursIA#29186, see git_auth_env): the token handed to this stage was minted at
+    # run start, and git authenticates with what the launch baked. An App token lives 1 h:
+    # it is re-minted here, before the first gesture that reaches GitHub, for the gh legs
+    # and for git. A failed mint keeps the token the stage was given.
+    gh_token_state = "no-app"
+    if gh_app_configured():
+        fresh = refresh_gh_token(Path(getattr(args, "repo", None) or "."))
+        gh_token_state = "re-minted" if fresh else "mint-failed"
+        token = fresh or token
+    git_env = git_auth_env(token)
+    git_auth, git_auth_sources = git_auth_state(wt_path, token, git_env)
     nb_rel = args.notebook.replace("\\", "/")
     branch = delivery_branch(args)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
-    entry: dict = {"branch": branch}
+    entry: dict = {"branch": branch, "gh_token": gh_token_state,
+                   "git_auth": git_auth}
+    if git_auth == "shadowed":
+        # 30/11 (review myia-web2:roo-extensions, point 3b): the launch's header
+        # was rewritten, but another Authorization extraheader reaches git for
+        # origin -- a more specific section wins, or both ride. A dead token is
+        # never pushed: the delivery is refused, and the record says WHERE the
+        # other header lives (origin + key, never its value).
+        entry["git_auth_sources"] = git_auth_sources
+        entry["error"] = ("an Authorization extraheader git would send for origin"
+                          " is not the fresh token: no push with a dead token")
+        rec["verdict"], rec["pr"] = "pr-auth-shadowed", entry
+        return
     executed_as, kernel_note = published_execution_kernel(args, rec)
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
@@ -8355,7 +8700,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         base_rev = stage5_base_rev(wt_path, rec)
         old_blob = ((rec.get("stages") or {}).get("pr_resume") or {}).get("main_blob")
         drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
-                                    old_blob=old_blob)
+                                    old_blob=old_blob, **_env_kw(git_env))
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
         if drift.get("drift") in ("structure", "code", "deleted"):
@@ -8557,7 +8902,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # recorded at its push: origin is replaced only while it still sits there. A first run,
     # and every other resume, pushes without one and is refused as before.
     lease = ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
-    rc, out = _push_branch(wt_path, branch, lease=lease)
+    rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
         rec["verdict"], rec["pr"] = "pr-push-failed", entry
@@ -9803,8 +10148,9 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 # the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
 # -- the recycling of a paid grain, never a rebuild.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
-                       "pr-push-failed", "pr-repo-unresolved", "pr-create-failed",
-                       "pr-rebase-failed", "pr-integration-red:")
+                       "pr-push-failed", "pr-auth-shadowed", "pr-repo-unresolved",
+                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:")
+
 
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
