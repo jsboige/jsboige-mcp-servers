@@ -213,14 +213,22 @@ def citation_check(answer: dict, prompt: str) -> dict:
     The verdict is NOT changed: the model's judgement stays its own, and a fabricated
     citation on a real divergence must not launder itself into a pass. The harness records
     the doubt where an operator and the ledger can see it.
+
+    Nothing is skipped in silence (ms#2055 review, 02/12): a `findings` that is not a
+    list, a finding that is not an object or a `detail` that is not a string RAISES, and
+    the caller records `instrument-error`. Skipped, each of the three read `clean` — the
+    same record as "every cited fingerprint was found".
     """
     cited, unknown = [], []
-    for f in answer.get("findings") or []:
+    findings = answer.get("findings", [])
+    if not isinstance(findings, list):
+        raise TypeError(f"findings is {type(findings).__name__}, not a list")
+    for i, f in enumerate(findings):
         if not isinstance(f, dict):
-            continue
+            raise TypeError(f"findings[{i}] is {type(f).__name__}, not an object")
         detail = f.get("detail")
         if not isinstance(detail, str):
-            continue
+            raise TypeError(f"findings[{i}].detail is {type(detail).__name__}, not a string")
         tokens = _FP_RE.findall(detail)
         cited.extend(tokens)
         bad = sorted({t for t in tokens if t not in prompt})
@@ -243,7 +251,8 @@ def recorded_citation_check(answer: dict, prompt: str) -> dict:
 
     The guard never becomes the verdict: on an answer of a shape it cannot read, it says
     so (`instrument-error`) — never `clean`, and never an exception that would replace a
-    verdict the model earned.
+    verdict the model earned. The verdict is written by `main` from the stored answer,
+    which this function never touches.
     """
     try:
         judged = copy.deepcopy(answer)
