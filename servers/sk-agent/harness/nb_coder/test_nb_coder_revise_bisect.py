@@ -410,6 +410,36 @@ def test_a_half_that_timed_out_defers_the_round_and_applies_nothing(monkeypatch,
     assert built.read_bytes() == before          # the judged draft is the draft kept
 
 
+def test_a_half_whose_format_repair_timed_out_defers_the_round(monkeypatch, tmp_path):
+    """ms#2057 review (02/12): a half answered in unreadable JSON and its format repair died
+    on its time budget. The repair's timeout reaches the walk like the half's own would."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    answers = {"6-revise+0": _cut(),
+               "6-revise+0/a": {"response": '```json\n{"cells": [oops]}\n```'},
+               "6-revise+0/a-format": {"response": "", "error": REVISE_TIMEOUT}}
+    calls = _engine(monkeypatch, answers, [])
+    stages: list = []
+
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        stages.append(stage)          # the repair continues the half's conversation
+        rec["calls"].append({"stage": stage})
+        env = dict(answers[stage])
+        env.setdefault("conversation_id", f"c-{stage}")
+        return env
+
+    monkeypatch.setattr(D, "sk_call_retry", fake_sk)
+    rec = _rec([_finding(1), _finding(3)])
+    e = _loop(rec, built, tmp_path)
+    assert stages == ["6-revise+0", "6-revise+0/a", "6-revise+0/a-format"]
+    assert rec["verdict"] == "deferred-by-revise-timeout: 6-revise+0"
+    assert rec["last_content_verdict"] == "verify-reject"
+    leaf = e["bisect"]["leaves"][-1]
+    assert leaf["result"] == "deferred-by-revise-timeout: 6-revise+0/a"
+    assert "apply" not in e and not calls["verify"]
+    assert built.read_bytes() == before
+
+
 def test_every_half_lost_keeps_the_old_unparsed_round(monkeypatch, tmp_path):
     built = _nb(tmp_path)
     before = built.read_bytes()

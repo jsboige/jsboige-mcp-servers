@@ -522,6 +522,61 @@ def test_a_timed_out_revision_round_defers_the_run_and_keeps_the_reject(
     assert built.read_bytes() == before              # the judged draft is the draft kept
 
 
+def test_a_timed_out_format_repair_of_the_revision_defers_the_run(monkeypatch, tmp_path):
+    """ms#2057 review (02/12): the revision answered, but not in readable JSON, and the ONE
+    format-repair call died on its time budget. parse_or_repair handed back the original
+    answer, so the round read as `unparsed` and fell through to the reject. The repair's
+    timeout reaches the revision: the run defers and keeps the reject."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    calls = {"sk": []}
+
+    @contextlib.asynccontextmanager
+    async def fake_sessions(out_dir):
+        yield "SK", "PM"
+
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        calls["sk"].append(stage)
+        if stage.endswith("-format"):
+            return {"response": "", "error": REVISE_TIMEOUT, "conversation_id": "cx"}
+        # ends on its fence (not a cut), does not decode: the format repair is asked
+        return {"response": '```json\n{"cells": [oops]}\n```', "conversation_id": "cx"}
+
+    def never(*a, **k):
+        raise AssertionError("a timed-out round pays no kernel, no gate and no verifier")
+
+    monkeypatch.setattr(D, "mcp_sessions", fake_sessions)
+    monkeypatch.setattr(D, "sk_call_retry", fake_sk)
+    monkeypatch.setattr(D, "start_kernel", never)
+    monkeypatch.setattr(D, "run_gates", never)
+    monkeypatch.setattr(D, "stage4_verify", never)
+    rec = _rejected_rec()
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert calls["sk"] == ["6-revise+0", "6-revise+0-format"]
+    assert rec["verdict"] == "deferred-by-revise-timeout: 6-revise+0"
+    assert rec["last_content_verdict"] == "verify-reject"
+    assert rec["format_repairs"][0]["ok"] is False
+    assert built.read_bytes() == before              # the judged draft is the draft kept
+
+
+def test_a_build_format_repair_timeout_keeps_the_original_answer():
+    """The flag is the revision's only: a build call keeps parse_or_repair's old contract
+    (the original answer back, so its own verdicts and raw tail stay as they were)."""
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        return {"response": "", "error": REVISE_TIMEOUT, "conversation_id": "cx"}
+
+    original = {"response": '```json\n{"cells": [oops]}\n```', "conversation_id": "c0"}
+    rec: dict = {"calls": []}
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(D, "sk_call_retry", fake_sk)
+        obj, env = asyncio.run(D.parse_or_repair("SK", SimpleNamespace(), rec, "2-build",
+                                                 original, "c0"))
+    finally:
+        mp.undo()
+    assert obj is None and env is original
+
+
 def test_the_revise_timeout_verdict_is_one_the_scheduler_defers_on():
     import nb_coder_scheduler as S
     assert S.REVISE_TIMEOUT_VERDICT == D.REVISE_TIMEOUT_VERDICT

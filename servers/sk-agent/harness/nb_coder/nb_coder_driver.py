@@ -6055,7 +6055,9 @@ def defer_refusal(env: dict) -> str:
 # released for a repair nobody heard. A timed-out round judged nothing, exactly like a
 # walled one: the run defers, the reject is kept in `last_content_verdict`, and the
 # relaunches are bounded by the scheduler's --max-attempts (an exhausted grain keeps its
-# claim). Scoped to the revision: a timed-out BUILD keeps its own `stage2-timeout:` verdict.
+# claim). Scoped to the revision (its own call, each bisect half, and their format repair):
+# a timed-out BUILD keeps its own verdicts (`stage2-timeout:` for a segmented build,
+# `build-call-failed:` for a single-call one).
 REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
 
 
@@ -6196,15 +6198,20 @@ FORMAT_REPAIR_PROMPT = (
 
 
 async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, env: dict,
-                          conv: str | None, max_tokens: int | None = None
-                          ) -> tuple[dict | None, dict]:
+                          conv: str | None, max_tokens: int | None = None,
+                          timeout_defers: bool = False) -> tuple[dict | None, dict]:
     """Parse a model answer; if it does not decode, ONE format-repair turn, then give up.
 
     The repair sends the decoder's own error back on the same conversation and asks for the
     same content re-emitted. It is skipped when there is nothing to repair: an error envelope
     or a gate refusal (no answer at all), an empty answer, or a truncated one (see
     `looks_truncated`). Returns (parsed, env): the repair's env when it parsed, the original
-    otherwise, so the caller's raw-tail diagnostics keep showing the answer that broke."""
+    otherwise, so the caller's raw-tail diagnostics keep showing the answer that broke.
+
+    `timeout_defers` (revision calls only): a repair call that died on its time budget is
+    handed back too, so the revision reads it as `deferred-by-revise-timeout` instead of an
+    `unparsed` round that falls through to the reject. Build calls keep their own timeout
+    verdicts and leave it off."""
     text = env.get("response") or ""
     obj, err = parse_json_report(text)
     if obj is not None or env.get("error") or not text.strip() or looks_truncated(env):
@@ -6223,7 +6230,8 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     # A gate refusal, a provider 429 or a cut transport on the repair call is a deferral,
     # and the caller reads it from env: handing back the ORIGINAL (unparsed, error-less)
     # answer would name the grain `unparsed` — a failure — for a refusal that says retry.
-    return ((obj2, env2) if obj2 is not None or defer_refusal(env2)
+    return ((obj2, env2) if (obj2 is not None or defer_refusal(env2)
+                             or (timeout_defers and call_timed_out(env2)))
             else (None, env))
 
 
@@ -9875,7 +9883,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                     twin_view=twin, api_block=api_block, modules=mods),
                     None, max_tokens=BUILD_MAX_TOKENS)
                 return await parse_or_repair(sk, args, rec, stage, e, None,
-                                             max_tokens=BUILD_MAX_TOKENS)
+                                             max_tokens=BUILD_MAX_TOKENS,
+                                             timeout_defers=True)
 
             part, env = await ask(findings, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
