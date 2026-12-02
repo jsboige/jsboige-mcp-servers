@@ -6048,6 +6048,22 @@ def defer_refusal(env: dict) -> str:
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
+# A revision call that died on its time budget answered nothing (02/12, measured by
+# ai-01:vllm on CoursIA#29787, #29793 and #29796; #29790 also timed out after a revision).
+# `call_timed_out` was true, but no deferral class matched, so the round fell through to
+# the reject it was meant to answer: `verify-reject`, a content failure, the reservation
+# released for a repair nobody heard. A timed-out round judged nothing, exactly like a
+# walled one: the run defers, the reject is kept in `last_content_verdict`, and the
+# relaunches are bounded by the scheduler's --max-attempts (an exhausted grain keeps its
+# claim). Scoped to the revision: a timed-out BUILD keeps its own `stage2-timeout:` verdict.
+REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
+
+
+def revise_timeout_refusal(env: dict, stage: str) -> str:
+    """The deferral for a revision call that died on its time budget, or ""."""
+    return f"{REVISE_TIMEOUT_VERDICT}: {stage}" if call_timed_out(env) else ""
+
+
 def looks_truncated(env: dict) -> bool:
     """An answer cut by max_tokens ends inside the JSON, not on its fence or brace. Asking
     the model to re-emit it under the same budget would cut it again: that case is the
@@ -9886,7 +9902,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             if not part:
                 entry["result"] = (gate_refusal(env) or call_failure(env) or "unparsed")
                 entry["raw_tail"] = (env.get("response") or "")[-1500:]
-                refusal = defer_refusal(env)
+                refusal = (defer_refusal(env)
+                           or revise_timeout_refusal(env, f"6-revise+{rnd}"))
                 if refusal:
                     # scheduler defer contract: the round was never held, so the reject it
                     # would have answered is not this run's last word either. Measured 23/11

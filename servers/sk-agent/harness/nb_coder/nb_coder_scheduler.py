@@ -176,6 +176,11 @@ ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
 # loop is bounded by --max-gate-refusals instead of --max-attempts.
 CAPACITY_GATE_PREWORK_VERDICT = "deferred-by-capacity-gate"
 EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
+# deferred-by-revise-timeout (02/12): a revision call that died on its time budget answered
+# nothing; it used to fall through to the reject it was meant to answer (`verify-reject`,
+# reservation released). Measured by ai-01:vllm on CoursIA#29787, #29793 and #29796.
+# Ordinary backoff; the launch is NOT refunded, so --max-attempts bounds the relaunches.
+REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -184,6 +189,7 @@ DEFERRED_VERDICT_PREFIXES = (
     PROVIDER_RATE_LIMIT_VERDICT,
     ENDPOINT_UNREACHABLE_VERDICT,
     EMPTY_CUT_VERDICT,
+    REVISE_TIMEOUT_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
