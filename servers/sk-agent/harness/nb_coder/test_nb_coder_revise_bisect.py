@@ -373,6 +373,73 @@ def test_a_half_that_says_retry_defers_the_round_and_applies_nothing(monkeypatch
     assert built.read_bytes() == before          # the judged draft is the draft kept
 
 
+# The model client's timeout envelope, as REVISE_TIMEOUT in test_nb_coder_revise.py.
+REVISE_TIMEOUT = ("(\"<class 'semantic_kernel.connectors.ai.open_ai.services.open_ai_chat_"
+                  "completion.OpenAIChatCompletion'> service failed to complete the prompt\", "
+                  "APITimeoutError('Request timed out.'))")
+
+
+@pytest.mark.parametrize("a, b, stages", [
+    ({"response": "", "error": REVISE_TIMEOUT}, None, ["6-revise+0", "6-revise+0/a"]),
+    (_answer(1), {"response": "", "error": REVISE_TIMEOUT},
+     ["6-revise+0", "6-revise+0/a", "6-revise+0/b"]),
+])
+def test_a_half_that_timed_out_defers_the_round_and_applies_nothing(monkeypatch, tmp_path,
+                                                                     a, b, stages):
+    """ms#2057 review (vllm-a9, 02/12): a half whose call died on its time budget answered
+    nothing. Marked `lost`, the other half would be applied and judged, and the reject that
+    follows would name a content failure for a repair nobody heard. The half defers the
+    round like a RETRY envelope: the walk stops there, nothing is applied, the reject is
+    kept for a --revise-from resume."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    fs = [_finding(1), _finding(3)]
+    answers = {"6-revise+0": _cut(), "6-revise+0/a": a}
+    if b is not None:
+        answers["6-revise+0/b"] = b
+    calls = _engine(monkeypatch, answers, [])
+    rec = _rec(fs)
+    e = _loop(rec, built, tmp_path)
+    assert calls["stages"] == stages                     # the walk stops at the timed-out half
+    assert rec["verdict"] == "deferred-by-revise-timeout: 6-revise+0"
+    assert rec["last_content_verdict"] == "verify-reject"
+    assert e["result"].startswith("call-failed: ") and "apply" not in e
+    timed_out = e["bisect"]["leaves"][-1]
+    assert timed_out["result"] == f"deferred-by-revise-timeout: {stages[-1]}"
+    assert not timed_out.get("lost") and e["bisect"]["lost_findings"] == 0
+    assert built.read_bytes() == before          # the judged draft is the draft kept
+
+
+def test_a_half_whose_format_repair_timed_out_defers_the_round(monkeypatch, tmp_path):
+    """ms#2057 review (02/12): a half answered in unreadable JSON and its format repair died
+    on its time budget. The repair's timeout reaches the walk like the half's own would."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    answers = {"6-revise+0": _cut(),
+               "6-revise+0/a": {"response": '```json\n{"cells": [oops]}\n```'},
+               "6-revise+0/a-format": {"response": "", "error": REVISE_TIMEOUT}}
+    calls = _engine(monkeypatch, answers, [])
+    stages: list = []
+
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        stages.append(stage)          # the repair continues the half's conversation
+        rec["calls"].append({"stage": stage})
+        env = dict(answers[stage])
+        env.setdefault("conversation_id", f"c-{stage}")
+        return env
+
+    monkeypatch.setattr(D, "sk_call_retry", fake_sk)
+    rec = _rec([_finding(1), _finding(3)])
+    e = _loop(rec, built, tmp_path)
+    assert stages == ["6-revise+0", "6-revise+0/a", "6-revise+0/a-format"]
+    assert rec["verdict"] == "deferred-by-revise-timeout: 6-revise+0"
+    assert rec["last_content_verdict"] == "verify-reject"
+    leaf = e["bisect"]["leaves"][-1]
+    assert leaf["result"] == "deferred-by-revise-timeout: 6-revise+0/a"
+    assert "apply" not in e and not calls["verify"]
+    assert built.read_bytes() == before
+
+
 def test_every_half_lost_keeps_the_old_unparsed_round(monkeypatch, tmp_path):
     built = _nb(tmp_path)
     before = built.read_bytes()
