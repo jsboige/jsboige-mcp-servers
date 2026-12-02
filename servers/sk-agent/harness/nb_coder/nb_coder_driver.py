@@ -6068,6 +6068,26 @@ def looks_truncated(env: dict) -> bool:
 # and the walk stops where the findings can no longer be halved. 0 disables.
 REVISE_BISECT_DEPTH = 2
 
+# A revision answer has a cap of its OWN, under the build's (02/12, measured on ai-01). The
+# bisect starts only when an answer REACHES its cap, and at the build cap an answer does not
+# under load: of the 311 revision turns recorded through 02/12, the 100 that answered with
+# usage ran at a median 22.7 tok/s (a tenth 13.5, the slowest 7.0), so 32 768 tokens ask
+# 1 443 s of the median stream and 2 427 s of the slow tenth -- past the 1 500 s request
+# timeout of the model entry. The cap was reached once (#29488, round 2, 27 tok/s); 11 turns
+# died on the timeout with nothing to bisect, 4 of them in the 8 failed resumes of 02/12
+# 13:37-16:05Z (#29787, #29793, #29796, #29790 round 3). At this cap the slow tenth is cut
+# at 910 s, the median at 541 s, and the walk asks each half on its own.
+REVISE_MAX_TOKENS = 12288
+
+
+def revise_cap(args) -> int:
+    """The token cap of ONE revision answer: --revise-max-tokens, the constant when the flag
+    is absent (the tests call revise_loop on a namespace without it); 0 or less asks for the
+    build cap again, as before this cap existed."""
+    value = getattr(args, "revise_max_tokens", None)
+    n = REVISE_MAX_TOKENS if value is None else int(value)
+    return n if n > 0 else BUILD_MAX_TOKENS
+
 
 def revision_cut(env: dict, max_tokens: int | None) -> bool:
     """The revision answer was cut by its token cap: no error envelope, the text ends inside
@@ -9847,6 +9867,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             mods = (local_modules(src_nb)
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
+            answer_cap = revise_cap(args)  # every revision call of this loop, halves included
+
             async def ask(findings: list, stage: str):
                 # `findings` = what THIS call answers: the round's, or one half of them
                 e = await sk_call_retry(
@@ -9855,26 +9877,25 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                     findings, conventions,
                                     spec=bool(getattr(args, "from_spec", False)),
                                     twin_view=twin, api_block=api_block, modules=mods),
-                    None, max_tokens=BUILD_MAX_TOKENS)
-                return await parse_or_repair(sk, args, rec, stage, e, None,
-                                             max_tokens=BUILD_MAX_TOKENS)
+                    None, max_tokens=answer_cap)
+                return await parse_or_repair(sk, args, rec, stage, e, None, max_tokens=answer_cap)
 
             part, env = await ask(findings, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
             depth = max(0, int(getattr(args, "revise_bisect_depth", REVISE_BISECT_DEPTH)
                                or 0))
-            if (not part and depth and revision_cut(env, BUILD_MAX_TOKENS)
+            if (not part and depth and revision_cut(env, answer_cap)
                     and split_findings_by_cell(findings)):
                 # The one answer for every finding was cut at its cap: each half of the
                 # findings is asked on its own (see REVISE_BISECT_DEPTH, CoursIA#29148).
                 leaves: list = []
-                bis = {"why": "cut",
+                bis = {"why": "cut", "max_tokens": answer_cap,
                        "completion_tokens": (usage_fields(env).get("usage") or {}).get(
                            "completion_tokens"),
                        "cut_tail": (env.get("response") or "")[-300:], "leaves": leaves}
                 entry["bisect"] = bis
                 parts, refusal_env = await bisect_revision(
-                    ask, findings, f"6-revise+{rnd}", depth, leaves, BUILD_MAX_TOKENS)
+                    ask, findings, f"6-revise+{rnd}", depth, leaves, answer_cap)
                 bis["lost_findings"] = sum(lf["findings"] for lf in leaves if lf.get("lost"))
                 if refusal_env is not None:
                     env = refusal_env        # the defer contract below reads this envelope
@@ -11557,6 +11578,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="a revision answer cut at its token cap is re-asked per half of "
                          "the findings (split by cited cell), halving again up to this "
                          "depth (0 = the cut round stays unparsed, as before)")
+    ap.add_argument("--revise-max-tokens", type=int, default=REVISE_MAX_TOKENS,
+                    help="token cap of ONE revision answer. An answer that reaches it is "
+                         "cut and re-asked per half of the findings (--revise-bisect-depth); "
+                         "the build cap is too far for a loaded stream to reach inside the "
+                         "model entry's request timeout, so a long revision died there with "
+                         "nothing to bisect (0 = the build cap, as before)")
     ap.add_argument("--revise-from", default=None,
                     help="resume a REJECTED grain from its issue-<N>.json trace: no new "
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
