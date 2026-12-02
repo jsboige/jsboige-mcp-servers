@@ -16,7 +16,10 @@ const CORE_MODULE_GROUPS: Record<string, string> = {
   // (extracted to @vibesync/core in #4886 S2 grain 2).
   logger: 'packages/vibesync-core/src/utils/logger.ts',
   // Server configuration and per-tool timeout policy.
-  'server-config': 'src/config/server-config.ts',
+  // Extracted to @vibesync/core (#4886 S2 grain 5; the file left at src/config/
+  // is the seat adapter that reads the version from package.json, keeps
+  // createMcpServer and re-exports the trunk).
+  'server-config': 'packages/vibesync-core/src/config/server-config.ts',
   // Extracted to @vibesync/core (#4886 S2 grain 1).
   'tool-timeouts': 'packages/vibesync-core/src/config/tool-timeouts.ts',
   // Shared-state paths and lane identity (extracted to @vibesync/core in #4886
