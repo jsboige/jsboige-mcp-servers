@@ -542,6 +542,23 @@ def test_a_seat_refusal_keeps_the_claim(tmp_path, verdict):
     assert failed["verdict"] == verdict and failed["failure_class"] == "admission"
 
 
+def test_the_seat_refusals_are_pinned_by_name():
+    """The test above follows the tuple: dropping a member shrinks its parameters
+    instead of reddening -- measured 30/11, removing `refused-agent-unknown` left
+    every test green. This one names the five. A dropped verdict would let the
+    scheduler release the claim of a launch that was merely refused, which is the
+    three frozen days of CoursIA#29058, and no other test would say so."""
+    assert S.SEAT_REFUSAL_VERDICTS == (
+        "refused-wiring-unresolved",
+        "refused-server-drift",
+        "refused-credential-unresolved",
+        "refused-target-unresolved",
+        "refused-agent-unknown",
+    )
+
+
+
+
 @pytest.mark.parametrize("verdict", ["refused-branch-held:local", "refused-branch-held:pushed"])
 def test_a_held_branch_refusal_keeps_the_claim(tmp_path, verdict):
     """The relaunch was refused before any call, and the grain's delivery is on that
@@ -658,6 +675,25 @@ def test_other_failures_are_not_plan_recoveries(tmp_path, verdict):
     g = _launch_and_reap(sched, clock)
     assert g["status"] == "failed" and "plan_recoveries" not in g
     assert not _events(sched, "plan-recovery") and len(sched.claims.releases) == 1
+
+
+def test_a_deferred_repair_tour_costs_no_plan_recovery(tmp_path):
+    """The one repair re-ask of an unaddressable plan can itself be refused -- capacity
+    gate, provider 429, cut transport (`repair_creation_plan`, 29/11) -- and answers then
+    with a deferral. A deferral is not a plan failure: the grain's ONE plan recovery is
+    still whole when the model really answers badly on the next launch."""
+    spawn = _Verdicts([("deferred-by-capacity-gate: yellow", 1), (PLAN, 1),
+                       ("built-executed-ok", 0)])
+    sched, clock = _plan_sched(tmp_path, spawn)
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "deferred" and "plan_recoveries" not in g
+    assert not _events(sched, "plan-recovery") and sched.claims.releases == []
+    g = _launch_and_reap(sched, clock)
+    assert g["status"] == "deferred" and g["plan_recoveries"] == 1
+    assert len(_events(sched, "plan-recovery")) == 1
+    _launch_and_reap(sched, clock)
+    assert g["status"] == "done" and len(spawn.calls) == 3
+    assert sched.claims.releases == []
 
 
 def _requeue_plan(sched, tmp_path, items):

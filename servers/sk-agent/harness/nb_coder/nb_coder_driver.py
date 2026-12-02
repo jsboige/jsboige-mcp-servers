@@ -3073,17 +3073,31 @@ def creation_plan_repair_prompt(errors: list[str], n_src_cells: int) -> str:
 
 
 async def repair_creation_plan(session, args, rec: dict, conv: str | None,
-                               errors: list[str], n_src_cells: int) -> list | None:
+                               errors: list[str], n_src_cells: int) -> dict:
     """ONE bounded corrected-plan re-ask on the same conversation.
 
-    Returns the plan's cells, or None when nothing usable came back. The caller
-    re-validates: a repair that still overruns keeps the terminal verdict, with both
-    error sets recorded in rec['creation_plan_repair']."""
+    Returns the TOUR OUTCOME — {"status", "cells", "failure"} — never bare cells: a tour
+    that never answered must not read in the trace like a model that answered badly
+    (port of vllm 6c1ca772ef, follow-up to vllm#519, signaled by ai-01 21/11: a refusal
+    or a timeout was indistinguishable from an invalid plan in rec['creation_plan_repair']).
+    "ok" carries the answered cells (usable or not — the caller re-validates and records
+    both error sets); a refusal that says RETRY (gate, provider 429, cut transport — read
+    through the same `defer_refusal` the stage-1 call sites use) sets the scheduler defer
+    contract, so the grain comes back DEFERRED and its one plan recovery is not spent on
+    a call that judged nothing (ms#2000)."""
     env = await sk_call_retry(session, args, rec, "1-plan-repair",
                               creation_plan_repair_prompt(errors, n_src_cells), conv)
+    refusal = defer_refusal(env)
+    if refusal:
+        rec["verdict"] = refusal        # scheduler defer contract
+        return {"status": "deferred", "cells": None, "failure": ""}
+    if env.get("error"):
+        return {"status": "call-failed", "cells": None,
+                "failure": call_failure(env) or _excerpt(env["error"])}
     plan = parse_json_block(env.get("response") or "")
     cells = (plan or {}).get("cells") or []
-    return cells or None
+    return {"status": "ok" if cells else "unparseable",
+            "cells": cells or None, "failure": ""}
 
 
 async def create_segments(session, args, rec: dict, conv: str | None, plan_cells: list,
@@ -3118,14 +3132,29 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         # defect is the cheapest one to state back). The repaired plan is
         # re-validated; a still-unaddressable answer keeps the honest verdict
         # with BOTH error sets recorded.
-        repaired = await repair_creation_plan(session, args, rec, conv,
-                                              addressing_errors, n_src_cells)
-        if creation_plan_seq_fill(repaired or [], n_src_cells):
+        outcome = await repair_creation_plan(session, args, rec, conv,
+                                             addressing_errors, n_src_cells)
+        if outcome["status"] == "deferred":
+            # The defer-contract verdict is set; record that the repair tour was
+            # the refused call, then stop — nothing was judged, so the grain's
+            # one plan recovery is not spent (ms#2000) and the scheduler retries.
+            rec["creation_plan_repair"] = {"status": outcome["status"],
+                                           "errors_before": addressing_errors}
+            return {}
+        # Only an ANSWERED tour is re-validated: on call-failed/unparseable the
+        # empty re-validation would invent "every cell missing" errors that the
+        # model never saw — the original defect stands, named as such.
+        repaired = outcome["cells"] or []
+        if outcome["status"] == "ok" and creation_plan_seq_fill(repaired, n_src_cells):
             rec["creation_plan_seq_fill"] = {"cells": len(repaired), "source": "repair"}
-        after = creation_plan_addressing(repaired or [], n_src_cells)
-        rec["creation_plan_repair"] = {"errors_before": addressing_errors,
+        after = (creation_plan_addressing(repaired, n_src_cells)
+                 if outcome["status"] == "ok" else addressing_errors)
+        rec["creation_plan_repair"] = {"status": outcome["status"],
+                                       "errors_before": addressing_errors,
                                        "errors_after": after, "kept": not after}
-        if not after:
+        if outcome["failure"]:
+            rec["creation_plan_repair"]["failure"] = outcome["failure"]
+        if outcome["status"] == "ok" and not after:
             plan_cells[:] = repaired   # in place: rec['plan']['cells'] is this same list,
                                        # so the trace carries the REPAIRED (built) plan
         addressing_errors = after
@@ -10687,10 +10716,12 @@ def _seat_credential_gaps(args) -> list[str]:
 
     Refuses on NAMES only -- role, agent, model entry, environment variable -- never on a
     value, and only the certain case: the variable sk-agent will read is empty here AND the
-    entry carries no literal it would fall back to. Everything this cannot read (an
-    unreadable config, an unknown preset, a model entry it cannot find) is left to sk-agent,
-    which refuses those by name. `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a
-    seat whose endpoint serves without a key.
+    entry carries no literal it would fall back to. Everything this cannot read is left
+    alone: an unreadable config (the path check owns it), a model entry it cannot find
+    (sk-agent refuses that by name), and an agent it cannot find -- there is no credential
+    to judge, so that one is `_unknown_agents`'s question, asked by the same `_preflight`.
+    `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a seat whose endpoint serves
+    without a key.
     """
     if os.environ.get("NBCODER_PREFLIGHT_CREDENTIALS", "").strip() == "0":
         return []
@@ -10720,6 +10751,71 @@ def _seat_credential_gaps(args) -> list[str]:
             gaps.append(f"{role}: agent {agent_id} -> model {ref} reads its key from "
                         f"${var}, which is not set in this environment")
     return gaps
+
+
+def _unknown_agents(args) -> list[str]:
+    """Agent ids this launch names that the seat's config does not define (29/11).
+
+    Port of vllm b402fadca7 (vllm#455, 16/11: `unknown_agent`), on the premise this tree
+    was measured to have. Every nb_coder call -- the coder's through `sk_call`, the
+    verifier's through `nb_coder_verify.py` -- sends an `agent_spec` whose `extends` is the
+    agent id, and the server reads that id two ways (sk_agent.py, "Resolve agent /
+    agent_spec"; measured 29/11 22:42-22:44Z against this tree's server, on a probe config
+    whose single model listens on a closed local port -- zero model token):
+
+    - a NON-EMPTY id is looked up exactly as written: `agent_spec.extends '<id>' not
+      found`, plus the configured ids. A typo is therefore refused BY NAME -- but on the
+      first model call, after the worktree was cut and the claim posted, and it reads
+      back as `stage1-call-failed`, a failure of class `run`;
+    - a KNOWN id carrying a `[model]` suffix is refused the same way: the legacy
+      resolution strips that suffix, the spec path does not;
+    - an EMPTY id (`--agent ""`, an unset shell variable) leaves `extends` falsy, and the
+      server falls to that legacy resolution: the config's DEFAULT agent is created and
+      its model is called, with no refusal anywhere. That is the substitution the 16/11
+      commit was written for; it is still reachable here, through the empty id.
+
+    `_seat_credential_gaps` skips an agent it cannot find (nothing to judge), so the two
+    checks are complementary. Judged: the ids the launch will pass, coder and (from stage
+    4) verifier -- the roles `_seat_credential_gaps` reads. Only a readable config that
+    defines at least one agent accuses; on any read error, or a config that defines none
+    (a stub `{}`, not a seat), nothing is refused. The ids are read the way the server
+    builds its own map (`sk_agent_config.py`): `agents[].id` on a version-2 config, one
+    agent per enabled model once a version-1 config is migrated.
+    """
+    try:
+        cfg = json.loads(Path(SK_CONFIG).read_text(encoding="utf-8"))
+        if cfg.get("config_version", 0) < 2:     # the server migrates v1: an agent per model
+            ids = {m["id"] for m in cfg.get("models") or []
+                   if isinstance(m, dict) and m.get("id") and m.get("enabled", True)}
+        else:
+            ids = {a["id"] for a in cfg.get("agents") or [] if isinstance(a, dict) and a.get("id")}
+    except Exception:
+        return []                 # not this check's question: the path check above already ran
+    if not ids:
+        # A config that defines no agent at all is not a name-resolution question: it
+        # cannot serve anything (`{}` is the shape of a stub, not of a seat), and the
+        # server answers the first call with its own error. Fail OPEN, as for any other
+        # config this check cannot read.
+        return []
+    shown = ", ".join(sorted(str(i) for i in ids)[:8]) + (" …" if len(ids) > 8 else "")
+    roles = [("coder", "--agent", args.agent)]
+    if args.max_stage >= 4:       # the verifier is a separate process on the same config + env
+        roles.append(("verifier", "--verifier-agent", args.verifier_agent))
+    unknown: list[str] = []
+    judged: set[str] = set()
+    for role, flag, agent_id in roles:
+        name = str(agent_id or "")
+        if name in ids or name in judged:
+            continue
+        judged.add(name)
+        if not name:
+            unknown.append(f"{role}: {flag} names no agent — sk-agent then serves the config's "
+                           "DEFAULT agent (an empty shell variable?)")
+        else:
+            unknown.append(f"{role}: {flag} {name!r} is not an agent this seat's config defines "
+                           f"({SK_CONFIG.name}: {shown or '(none)'}) — the server looks an id up "
+                           "exactly as written, a [model] suffix included")
+    return unknown
 
 
 def _tree_has(repo: Path, rev: str, rel: str) -> str | None:
@@ -10819,11 +10915,14 @@ def _preflight(ap, args) -> None:
     where two refusals land in the same second: the second copy would silently replace the
     first. `_keep_prior_trace` never replaces an existing copy, it adds a suffix instead.
 
-    Four refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
+    Five refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
     a SERVER that is not the tree this driver runs from (`_server_drift`, 28/11), a model
     CREDENTIAL that does not resolve here (`_seat_credential_gaps`, 24/11), a TARGET the
-    launch cannot reach (`_launch_target_gap`, 24/11). Each is asked only once the previous
-    one is clean, and each names its own remedy in its own verdict.
+    launch cannot reach (`_launch_target_gap`, 24/11) and a model AGENT id the seat's config
+    does not define (`_unknown_agents`, 29/11). Each is asked only once the previous one is
+    clean, in the order the launch meets them -- the target is resolved before the worktree
+    is cut (stage 0), the agent id is read at the first model call -- and each names its own
+    remedy in its own verdict.
     """
     missing = [f"{name}={path}" for name, path, ok in (
         ("sk_agent.py (NBCODER_SK_DIR)", SK_DIR / "sk_agent.py", (SK_DIR / "sk_agent.py").is_file()),
@@ -10835,7 +10934,8 @@ def _preflight(ap, args) -> None:
     drift = None if missing else _server_drift()
     credential = [] if (missing or drift) else _seat_credential_gaps(args)
     target_gap = None if (missing or drift or credential) else _launch_target_gap(args)
-    if not missing and not drift and not credential and not target_gap:
+    unknown = [] if (missing or drift or credential or target_gap) else _unknown_agents(args)
+    if not missing and not drift and not credential and not target_gap and not unknown:
         return
     if missing:
         verdict = "refused-wiring-unresolved"
@@ -10856,9 +10956,9 @@ def _preflight(ap, args) -> None:
                   "config or on a command line); sk-agent sends no usable key and the first "
                   "call answers 401: " + " | ".join(credential)
                   + " | NBCODER_PREFLIGHT_CREDENTIALS=0 disables this check")
-    else:
+    elif target_gap:
         verdict = "refused-target-unresolved"
-        gap = target_gap or {}
+        gap = target_gap
         sha = gap.get("origin_main")
         reason = gap.get("reason")
         if reason == "source-nb-absent":
@@ -10877,6 +10977,11 @@ def _preflight(ap, args) -> None:
                       "names no twin — a creation grain passes --source-nb <repo-relative twin> "
                       "(or --from-spec with --meta-from); a correction names a notebook that "
                       "exists on origin/main")
+    else:
+        verdict = "refused-agent-unknown"
+        detail = ("an agent this launch names is not one the seat's config defines — name an "
+                  "id of that config (a per-step model is --coder-model / --verifier-model, "
+                  "never an `id[model]` suffix): " + " | ".join(unknown))
     fields = {}
     if missing:
         fields["wiring_missing"] = missing
@@ -10886,6 +10991,10 @@ def _preflight(ap, args) -> None:
         fields["credential_missing"] = credential
     if target_gap:
         fields["target_gap"] = target_gap
+    if unknown:
+
+        fields["agent_unknown"] = unknown
+
     # One recorder for every refusal before spend (ms#1912 review, 27/11): the trace,
     # the ledger line and the stdout verdict line are written the same way here and
     # in `_refuse_held_branch`.
@@ -11128,6 +11237,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
+    # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
+    # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
+    # absolute directory -- so a RELATIVE --out-dir made stage 2 execute a file that does
+    # not exist from where the server stands. Measured 16/11 (CoursIA#26804): the build was
+    # produced (83 407 B) and then every one of 11 cells returned "Notebook file not
+    # found", verdict built-execution-failed. Resolving at the build alone would leave the
+    # same trap in the other consumers (the claim lock sits beside this directory: one
+    # directory spelled two ways is two locks); here it cannot come back. The default was
+    # absolute already -- only an explicit relative path is rewritten.
+    args.out_dir = str(Path(args.out_dir).resolve())
     # Fail loud, never quiet (F1/F2, vllm#438): a claim under an identity the operator did not
     # choose breaks the registry guard itself, and a per-seat --repo default is a fourth
     # resolution path the README does not document.
