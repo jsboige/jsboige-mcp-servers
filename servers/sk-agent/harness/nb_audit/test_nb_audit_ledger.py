@@ -180,11 +180,102 @@ def test_deliverer_rereads_the_ledger_and_keys_messages_by_source(tmp_path, monk
 
 
 def test_deliverer_unreadable_ledger_holds_the_records(tmp_path, monkeypatch, capsys):
-    landing = landing_with_ledger_records(tmp_path, tmp_path / "absent.json", [R + "A/X-CSharp.ipynb"])
+    bad = tmp_path / "bad.json"
+    bad.write_text("{half a ledger", encoding="utf-8")  # a write caught mid-flight
+    landing = landing_with_ledger_records(tmp_path, bad, [R + "A/X-CSharp.ipynb"])
     monkeypatch.setattr(sys, "argv", ["nb_audit_deliver.py", "--landing", str(landing),
                                       "--work-dir", str(tmp_path / "work")])
     assert deliver.main() == 1
-    assert "ledger unreadable" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"ledger {bad} unreadable" in out and "1 record(s) NOT delivered this pass" in out
+
+
+# ---- follow-up of the ms#2026 review (myia-ai-01:roo-extensions, Hermes, 30/11) -------------
+def test_rule_b_matches_the_twin_and_its_sibling_without_case(tmp_path):
+    """19 keys of the real ledger carried "-Csharp" on 30/11; an exact test skipped them."""
+    L = write_ledger(tmp_path, {
+        R + "A/X-Python.ipynb": {"status": "audité"},
+        R + "A/X-Csharp.ipynb": {"status": "non-audité"},       # case variant of the twin: kept
+        R + "A/Y-python.ipynb": {"status": "audité"},           # case variant of the sibling
+        R + "A/Y-RUST.ipynb": {"status": "non-audité"},         # kept
+        R + "A/Z-csharp.ipynb": {"status": "rename → A/Z-CSharp.ipynb"},  # the measured status: out
+    })
+    assert runner.ledger_todo(L) == [R + "A/X-Csharp.ipynb", R + "A/Y-RUST.ipynb"]
+
+
+@pytest.mark.parametrize("root", [[], ["a"], "text", 3])
+def test_a_ledger_whose_root_is_not_an_object_is_unreadable(tmp_path, root):
+    """Was an AttributeError, which no caller's except caught."""
+    p = tmp_path / "ledger.json"
+    p.write_text(json.dumps(root), encoding="utf-8")
+    with pytest.raises(ValueError, match="not an object"):
+        runner.ledger_todo(p)
+
+
+def two_ledger_landing(tmp_path: Path, groups: list[tuple[Path, list[str]]]) -> Path:
+    """One `ledger-Hermes` series whose records name DIFFERENT ledgers (a restarted bot)."""
+    landing = tmp_path / "landing"
+    d = landing / "ledger-Hermes"
+    d.mkdir(parents=True)
+    records, i = {}, 0
+    for ledger, rels in groups:
+        for rel in rels:
+            name = runner.slug(rel) + ".json"
+            (d / name).write_text(json.dumps({"parsed": True, "rel": rel}), encoding="utf-8")
+            records[rel] = {"file": name, "owner": "Hermes", "issue": None, "sha256": f"{i:064x}",
+                            "verdict": "ok", "ledger": str(ledger)}
+            i += 1
+    (d / "index.json").write_text(json.dumps({"records": records}), encoding="utf-8")
+    return landing
+
+
+def test_a_restarted_bot_still_gets_the_records_of_its_new_ledger(tmp_path, monkeypatch, capsys):
+    """The review's scenario: the oldest record names a ledger that is gone. ms#2026 read the
+    first record's path for the whole series and stopped every delivery; now the gone ledger
+    orphans its own records and the live one delivers."""
+    old_rel, new_rel = R + "A/Old-CSharp.ipynb", R + "A/New-CSharp.ipynb"
+    live = tmp_path / "audit-2" / "ledger.json"
+    live.parent.mkdir()
+    live.write_text(json.dumps({R + "A/New-Python.ipynb": {"status": "audité"},
+                                new_rel: {"status": "non-audité"}}), encoding="utf-8")
+    gone = tmp_path / "audit-1" / "ledger.json"           # never created: the old process dir
+    landing = two_ledger_landing(tmp_path, [(gone, [old_rel]), (live, [new_rel])])
+    work = tmp_path / "work"
+    monkeypatch.setattr(sys, "argv", ["nb_audit_deliver.py", "--landing", str(landing),
+                                      "--work-dir", str(work)])
+    assert deliver.main() == 0                            # an orphan is not an error
+    out = capsys.readouterr().out
+    assert f"ledger {gone} no longer exists -- 1 orphaned record(s) dropped this pass: Old-CSharp.ipynb" in out
+    sent = list(work.glob("*.txt"))
+    assert len(sent) == 1
+    body = sent[0].read_text(encoding="utf-8")
+    assert "New-CSharp.ipynb" in body and "Old-CSharp.ipynb" not in body
+
+
+def test_an_unreadable_ledger_holds_only_its_own_records(tmp_path, monkeypatch, capsys):
+    a, b = R + "A/X-CSharp.ipynb", R + "A/Y-Rust.ipynb"
+    good = write_ledger(tmp_path, {R + "A/Y-Python.ipynb": {"status": "audité"}, b: {"status": "non-audité"}})
+    listed = tmp_path / "list.json"
+    listed.write_text("[]", encoding="utf-8")             # root is a list: unreadable, not a crash
+    landing = two_ledger_landing(tmp_path, [(listed, [a]), (good, [b])])
+    work = tmp_path / "work"
+    monkeypatch.setattr(sys, "argv", ["nb_audit_deliver.py", "--landing", str(landing),
+                                      "--work-dir", str(work)])
+    deliver.main()
+    out = capsys.readouterr().out
+    assert f"ledger {listed} unreadable (ledger root is a list, not an object)" in out
+    body = next(work.glob("*.txt")).read_text(encoding="utf-8")
+    assert "Y-Rust.ipynb" in body and "X-CSharp.ipynb" not in body
+
+
+def test_ledger_filter_returns_kept_superseded_and_failures(tmp_path):
+    a, b = R + "A/X-CSharp.ipynb", R + "A/Y-Rust.ipynb"
+    L = write_ledger(tmp_path, {R + "A/X-Python.ipynb": {"status": "audité"}, a: {"status": "non-audité"},
+                                R + "A/Y-Python.ipynb": {"status": "audité"}, b: {"status": "audité"}})
+    recs = [(a, {"ledger": str(L)}), (b, {"ledger": str(L)}), (R + "A/Z-Lean.ipynb", {})]
+    keep, stale, failed = deliver.ledger_filter("ledger-Hermes", recs)
+    assert [rel for rel, _ in keep] == [a] and stale == [b]
+    assert failed == 1                                    # the record with no ledger path
 
 
 def test_series_message_ids_are_unchanged():

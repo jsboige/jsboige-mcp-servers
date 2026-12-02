@@ -228,14 +228,29 @@ def ledger_todo(path: Path) -> list[str]:
     folder is "audité". The ledger is the bot's own partition, so no partition filter here;
     open-PR collisions are skipped by the caller, as for checklists. Sorted for a stable
     order. Statuses are NFC-normalised: an NFD "é" would otherwise silently match nothing.
+
+    The twin suffix and the "-Python" sibling are matched without case: on 30/11 19 keys of
+    Hermes's ledger carried "-Csharp", which an exact "-CSharp" test would skip in silence
+    (all were "rename → ..." that day, so the hole was latent). A key that differs only in
+    case from its file on disk is then named unresolved by the caller, never dropped.
+    Outside the rule, on purpose: a "non-audité" notebook that is not a twin (16 of 100 on
+    30/11) stays out of this source, as it stays out of every checklist.
+    A ledger whose root is not a JSON object raises ValueError, which every caller already
+    treats as an unreadable source.
     """
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"ledger root is a {type(data).__name__}, not an object")
     status = {k: unicodedata.normalize("NFC", v.get("status") or "")
               for k, v in data.items() if isinstance(v, dict)}
+    folded = {k.lower(): st for k, st in status.items()}
     todo = []
     for rel, st in status.items():
-        twin = next((s for s in LEDGER_TWINS if rel.endswith(s)), None)
-        if st == LEDGER_TODO and twin and status.get(rel[: -len(twin)] + "-Python.ipynb") == LEDGER_DONE:
+        twin = next((s for s in LEDGER_TWINS if rel.lower().endswith(s.lower())), None)
+        if st != LEDGER_TODO or not twin:
+            continue
+        sibling = rel[: -len(twin)] + "-Python.ipynb"
+        if status.get(sibling, folded.get(sibling.lower())) == LEDGER_DONE:
             todo.append(rel)
     return sorted(todo)
 
