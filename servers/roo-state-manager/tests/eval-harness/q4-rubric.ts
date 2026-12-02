@@ -55,8 +55,17 @@ export interface RubricGroup {
 }
 
 /**
- * A human-authored passage about a decision: long enough, not machine output, not a
- * harness-injected turn, on topic.
+ * A passage about a decision, in the FORM of human prose: long enough, not
+ * machine output, not a harness-injected turn, on topic.
+ *
+ * ms#1957 point 1 — what this does NOT prove: the author. The index carries no
+ * structural provenance for a user message (measured 2026-11-30: no injected /
+ * synthetic / author field on a chunk or in the task-indexer), and the harness
+ * writes into the `user` role, so `role: "user"` says nothing about who wrote
+ * the line. The four tests below establish a form. The harness turns excluded
+ * here are the ones whose OPENING is known from their writer; a harness turn
+ * that does not open with one of those envelopes is an ACCEPTED false positive,
+ * to be named here with its writer when one is measured.
  *
  * #4939: the harness writes into the `user` role — a compaction summary, a resume
  * instruction, a scheduler prompt — and those turns carry the coordination
