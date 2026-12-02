@@ -20,6 +20,7 @@ a normaliser. `test_signed_zero_is_deliberately_not_normalised` exists so nobody
 
 Skipped when `mcp` is not importable (the module imports the MCP client at load).
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -896,3 +897,96 @@ def test_main_records_the_tolerance_cells_and_leads_with_them(monkeypatch, tmp_p
     assert t["views"]["tolerance_cells"] == [3] and t["views"]["cited"] == []
     livrable = prompts[0][prompts[0].index("## LIVRABLE"):]
     assert livrable.index("=== cellule 3 |") < livrable.index("=== cellule 0 |")
+
+
+# ------------------------------- a CITED fingerprint was in the prompt (vllm#452, vllm#447)
+
+
+def test_a_cited_fingerprint_absent_from_the_prompt_is_flagged():
+    """Measured 16/11: the verifier cited `b9ce2ddb`/`f6794a99` while the prompt held
+    `d2af8bec`/`2a3c17cf`. The finding was right, the evidence invented — and an invented
+    citation decides a reader who does not redo the computation."""
+    prompt = ("## Annexe\nSOURCE : [{\"cell\": 2, \"sha\": \"d2af8bec\"}]\n"
+              "LIVRABLE : [{\"cell\": 2, \"sha\": \"2a3c17cf\"}]\n")
+    ans = {"verdict": "reject", "findings": [
+        {"cell": 2, "detail": "empreinte source d2af8bec contre livrable 2a3c17cf"},
+        {"cell": 2, "detail": "empreinte source b9ce2ddb contre livrable f6794a99"},
+    ]}
+    chk = v.citation_check(ans, prompt)
+    assert chk["unknown"] == ["b9ce2ddb", "f6794a99"]
+    assert chk["status"] == "suspected-fabrication"
+    assert chk["cited"] == 4
+    assert "fabricated_citations" not in ans["findings"][0]      # the real citation is clean
+    assert ans["findings"][1]["fabricated_citations"] == ["b9ce2ddb", "f6794a99"]
+
+
+def test_the_citation_guard_does_not_change_the_verdict():
+    """A fabricated citation on a real divergence must not launder itself into a pass,
+    and a clean citation must not be promoted to a reject: the model's judgement stands,
+    the harness records the doubt beside it."""
+    prompt = "sha d2af8bec"
+    ans = {"verdict": "reject", "findings": [{"cell": 1, "detail": "sha 00000000"}]}
+    v.citation_check(ans, prompt)
+    assert ans["verdict"] == "reject"
+    assert v.citation_check({"verdict": "approve", "findings": []}, prompt)["status"] == "clean"
+
+
+def _reject(detail: str) -> dict:
+    """A well-formed reject envelope whose only finding says `detail`."""
+    body = json.dumps({"verdict": "reject",
+                       "findings": [{"cell": 0, "severity": "major", "detail": detail}]})
+    return {"response": f"```json\n{body}\n```"}
+
+
+# _run_main's SOURCE cell displays `a\n`: this is the digest its annex carries.
+_REAL = hashlib.sha1(b"a\n").hexdigest()[:8]
+_INVENTED = "b9ce2ddb"          # absent from every text _run_main builds a prompt from
+
+
+def test_main_records_the_doubt_beside_the_verdict_and_keeps_the_answer(monkeypatch, tmp_path,
+                                                                        capsys):
+    """The doubt is in the trace and in the printed summary; the verdict is the model's.
+    The STORED answer is the model's too: the driver copies `findings` out of this trace
+    and hands them back to both models at the next round, so a harness mark on a finding
+    would be read by them. `marked` keeps the tie an operator needs: which cell, which token."""
+    detail = f"source {_REAL} contre livrable {_INVENTED}"
+    rc, t = _run_main(monkeypatch, tmp_path, [_reject(detail)])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"] == {"cited": 2, "unknown": [_INVENTED],
+                                   "status": "suspected-fabrication",
+                                   "marked": [{"cell": 0, "fabricated_citations": [_INVENTED]}]}
+    assert t["answer"]["findings"] == [{"cell": 0, "severity": "major", "detail": detail}]
+    assert json.loads(capsys.readouterr().out)["citation_check"] == t["citation_check"]
+
+
+def test_a_clean_citation_is_recorded_clean(monkeypatch, tmp_path):
+    rc, t = _run_main(monkeypatch, tmp_path, [_reject(f"source {_REAL} contre livrable autre")])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"] == {"cited": 1, "unknown": [], "status": "clean", "marked": []}
+
+
+def test_the_guard_judges_against_the_prompt_the_retry_received(monkeypatch, tmp_path):
+    """The retry's prompt is the first one plus a note: a token that lives in the note was
+    received, so citing it is not an invention."""
+    monkeypatch.setattr(v, "TRUNCATED_NOTE", v.TRUNCATED_NOTE + " Référence : abcdef01.")
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [_CUT, _reject("voir abcdef01")])
+    assert rc == 1 and t["verdict"] == "reject" and t["verify_retry"] == "truncated"
+    assert len(prompts) == 2 and prompts[1].endswith(v.TRUNCATED_NOTE)
+    assert t["citation_check"] == {"cited": 1, "unknown": [], "status": "clean", "marked": []}
+
+
+def test_an_answer_the_guard_cannot_read_never_loses_its_verdict(monkeypatch, tmp_path):
+    """`findings` of a shape the guard cannot walk: the verdict is the one the model earned,
+    exactly as without the guard, and the record names the instrument -- never `clean`."""
+    bad = {"response": '```json\n{"verdict": "reject", "findings": 5}\n```'}
+    rc, t = _run_main(monkeypatch, tmp_path, [bad])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"]["status"] == "instrument-error"
+    assert "TypeError" in t["citation_check"]["error"]
+
+
+def test_an_unparsable_answer_carries_no_citation_record(monkeypatch, tmp_path):
+    """No JSON object, nothing to read a citation from: no record, and the verdict is the
+    one the unparsable path always wrote."""
+    rc, t = _run_main(monkeypatch, tmp_path, [{"response": "no json here"}])
+    assert rc == 2 and t["verdict"] == "error:unparsable" and "citation_check" not in t

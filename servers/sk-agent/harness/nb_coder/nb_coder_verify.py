@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -190,6 +192,68 @@ def cell_diffs(src_path: Path, built_path: Path) -> list[dict]:
                 d[k] = _cut_declared(d[k], budget)
             budget -= len(d[k])
     return diffs
+
+
+# Our fingerprints are sha1[:8]; the same shape appears in the notebook views, so a token that
+# a legitimate finding may cite is present in the prompt by construction.
+_FP_RE = re.compile(r"\b[0-9a-f]{8}\b")
+
+
+def citation_check(answer: dict, prompt: str) -> dict:
+    """A CITED fingerprint must exist in the prompt (vllm#447).
+
+    Measured 16/11 (po-2028:claudish, pair 26820, `notebook-coder-minimax`): the verifier
+    cited `b9ce2ddb` / `f6794a99` while the prompt it had received held `d2af8bec` /
+    `2a3c17cf`. The substantive finding was right — the cited EVIDENCE was invented.
+
+    An invented citation is worse than no citation: it is checkable, plausible, and it
+    decides a reader who does not redo the computation. The control is free (one `in` per
+    token) and independent of the model, which is the whole point.
+
+    The verdict is NOT changed: the model's judgement stays its own, and a fabricated
+    citation on a real divergence must not launder itself into a pass. The harness records
+    the doubt where an operator and the ledger can see it.
+    """
+    cited, unknown = [], []
+    for f in answer.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        detail = f.get("detail")
+        if not isinstance(detail, str):
+            continue
+        tokens = _FP_RE.findall(detail)
+        cited.extend(tokens)
+        bad = sorted({t for t in tokens if t not in prompt})
+        if bad:
+            f["fabricated_citations"] = bad
+            unknown.extend(bad)
+    return {"cited": len(cited), "unknown": sorted(set(unknown)),
+            "status": "suspected-fabrication" if unknown else "clean"}
+
+
+def recorded_citation_check(answer: dict, prompt: str) -> dict:
+    """`citation_check` as stage 4 records it — on a COPY of the answer.
+
+    `citation_check` marks the findings it is handed. The marked object is not the one
+    kept: the driver copies `findings` out of this trace (nb_coder_driver.py, stage4_verify)
+    and hands them back to both models at the next round, so a mark on the stored answer
+    would be a harness note inside a model-facing prompt. The doubt stays beside the
+    verdict (`marked` ties each invented token to its cell), and the models keep reading
+    the verifier's own words.
+
+    The guard never becomes the verdict: on an answer of a shape it cannot read, it says
+    so (`instrument-error`) — never `clean`, and never an exception that would replace a
+    verdict the model earned.
+    """
+    try:
+        judged = copy.deepcopy(answer)
+        chk = citation_check(judged, prompt)
+        chk["marked"] = [{"cell": f.get("cell"), "fabricated_citations": f["fabricated_citations"]}
+                         for f in judged.get("findings") or []
+                         if isinstance(f, dict) and f.get("fabricated_citations")]
+        return chk
+    except Exception as exc:
+        return {"status": "instrument-error", "error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
 def built_outputs_annex(nb_path: Path) -> dict:
@@ -712,6 +776,7 @@ def main() -> int:
                                         if args.mode != "spec" else None))
         rec["prompt_chars"] = len(prompt)
         env, dt = asyncio.run(call_verifier(args, prompt))
+        sent_prompt = prompt       # what the ANSWERING call received: a retry appends a note
         retry = verify_retry_reason(env, args.max_tokens)
         if retry:
             # 18/11 wave-1c: critic (GLM-5.3) returned 200-empty TWICE (308 s and
@@ -726,6 +791,7 @@ def main() -> int:
             env2, dt2 = asyncio.run(call_verifier(args, prompt + note))
             if (env2.get("response") or "").strip() or env2.get("error"):
                 env, dt = env2, round(dt + dt2, 1)
+                sent_prompt = prompt + note
         rec["elapsed_s"] = dt
         rec["model_used"] = env.get("model_used")
         rec |= nbcd.served_fields(env)     # what actually served the verifier, when known
@@ -740,6 +806,11 @@ def main() -> int:
         if call_error:
             rec["call_error"] = call_error[:600]
         ans = nbcd.parse_json_block(env.get("response") or "")
+        if isinstance(ans, dict):
+            # vllm#452 (vllm#447): a fingerprint the verifier CITES was in the prompt it
+            # received, or the evidence is invented. Recorded beside the verdict; the
+            # verdict and the stored answer are the model's own.
+            rec["citation_check"] = recorded_citation_check(ans, sent_prompt)
         rec["answer"] = ans
         if not ans or ans.get("verdict") not in ("approve", "reject"):
             rec["verdict"] = (f"error:call-failed: {call_error[:200]}"
@@ -763,7 +834,8 @@ def main() -> int:
                       "findings": (rec.get("answer") or {}).get("findings"),
                       "diff_cells": rec.get("diff_cells"),
                       "elapsed_s": rec.get("elapsed_s"),
-                      "model_used": rec.get("model_used")}, ensure_ascii=False, indent=1))
+                      "model_used": rec.get("model_used"),
+                      "citation_check": rec.get("citation_check")}, ensure_ascii=False, indent=1))
     return rc
 
 
