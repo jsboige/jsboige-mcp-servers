@@ -985,6 +985,32 @@ def test_an_answer_the_guard_cannot_read_never_loses_its_verdict(monkeypatch, tm
     assert "TypeError" in t["citation_check"]["error"]
 
 
+@pytest.mark.parametrize("findings, unreadable", [
+    (["sha b9ce2ddb"], "findings[0] is str, not an object"),
+    ("b9ce2ddb", "findings is str, not a list"),
+    ([{"cell": 3, "detail": ["b9ce2ddb"]}], "findings[0].detail is list, not a string"),
+])
+def test_a_finding_the_guard_cannot_read_is_never_clean(monkeypatch, tmp_path, findings,
+                                                        unreadable):
+    """ms#2055 review (02/12): three shapes the guard could not read and skipped with a
+    silent `continue`, so the record read `clean` — the same record as "every cited
+    fingerprint was found in the prompt". Each is now an instrument error that names the
+    place it stopped; the verdict and the stored answer stay the model's."""
+    body = json.dumps({"verdict": "reject", "findings": findings})
+    rc, t = _run_main(monkeypatch, tmp_path, [{"response": f"```json\n{body}\n```"}])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"]["status"] == "instrument-error"
+    assert t["citation_check"]["error"] == f"TypeError: {unreadable}"
+    assert t["answer"]["findings"] == findings
+
+
+def test_non_list_findings_are_unreadable():
+    """Falsy values are not an empty findings list and must not silently read clean."""
+    for other in (None, 0, "", False, {}, {"findings": 1}):
+        with pytest.raises(TypeError):
+            v.citation_check({"verdict": "approve", "findings": other}, "sha d2af8bec")
+
+
 def test_an_unparsable_answer_carries_no_citation_record(monkeypatch, tmp_path):
     """No JSON object, nothing to read a citation from: no record, and the verdict is the
     one the unparsable path always wrote."""
