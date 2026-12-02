@@ -29,7 +29,7 @@ import type { Message } from '../MessageManager.js';
 import type { RooSyncMessageUpdate } from './types.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
 import { mapMessageToRow } from './roosync-channel-dual-write.js';
-import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
+import { isPgFlagExplicitlyOff, isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
 import { isChannelPgPrimaryEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
 import { createLogger } from '@vibesync/core/utils/logger';
 
@@ -76,16 +76,62 @@ export function isChannelPgPrimary(): boolean {
 }
 
 /**
+ * True when this seat is CONFIGURED for a PG-primary channel — a PG URL is
+ * set, dual write is not cut off, and the primary flag is not explicitly off
+ * (#4596 option a, ai-01 decision 01/12).
+ *
+ * This is NOT `isChannelPgPrimary()`: the boolean gate answers "is PG the
+ * primary surface FOR THIS CALL", and its default is gated on DATA — the
+ * backfill marker, whose cache starts at `unknown` and resolves in the
+ * background. At BOOT the singleton is constructed before the markers
+ * initialize (`src/index.ts`: auto-archive daemon at :516, markers at :356),
+ * so the boolean reads FALSE on a marker-dependent seat and the constructor
+ * created the four `messages/` subdirectories on every host boot — the empty
+ * shells this issue exists to stop. The constructor asks a CONFIG question,
+ * not a data question: a seat that would skip the directories once the
+ * marker says complete must skip them at boot too, whatever the marker
+ * happens to read at that instant.
+ *
+ * Reads `isChannelPgWritable()` (URL + dual write not cut off — the Null
+ * writer guard) and refuses only the EXPLICIT `UNIFIED_STORE_CHANNEL_PG_PRIMARY=0`
+ * kill-switch: flag unset means "follow the default", and the default on a
+ * PG-configured seat is PG. The kill switch
+ * `UNIFIED_STORE_ENSURE_DIRS_GUARD=0` keeps its own semantics: it restores
+ * the pre-#4596 always-create behaviour regardless of this predicate.
+ */
+export function isChannelPgPrimaryConfigured(): boolean {
+  return isChannelPgWritable()
+    && !isPgFlagExplicitlyOff('UNIFIED_STORE_CHANNEL_PG_PRIMARY');
+}
+
+/**
  * PG-primary insert of a sent message (send and reply).
  *
  * @returns true when the row was persisted — the caller MUST then skip the
  *   GDrive file writes. false on any PG failure — the caller falls back to
  *   the GDrive write path (which re-attempts the PG mirror via dual-write).
+ *
+ * #4596 option a: the row must be verifiably held, not assumed. The legacy
+ * void writer resolves (does not throw) on retry exhaustion and on an open
+ * breaker, so a "did not throw" read loses the message when PG is down
+ * (measured 01/12: gate open, PG refused → "sent", no row, no file). The
+ * Checked writer surfaces every terminal state; this gate keeps only
+ * `written` as success. `disabled` (Null writer) cannot happen here — the
+ * writability precondition refuses that config — but is treated as a failure
+ * all the same: fail-open on an unexpected writer would recreate the hole.
  */
 export async function insertRooSyncMessagePrimary(message: Message): Promise<boolean> {
   try {
-    await getUnifiedStoreWriter().insertRooSyncMessage(mapMessageToRow(message));
-    return true;
+    const outcome = await getUnifiedStoreWriter().insertRooSyncMessageChecked(mapMessageToRow(message));
+    if (outcome.ok && outcome.reason === 'written') {
+      return true;
+    }
+    logger.warn('[channel-pg] PG-primary insert did not commit — falling back to GDrive write', {
+      id: message.id,
+      reason: outcome.reason,
+      detail: 'detail' in outcome ? outcome.detail : undefined,
+    });
+    return false;
   } catch (error) {
     logger.warn('[channel-pg] PG-primary insert failed — falling back to GDrive write', {
       id: message.id,
