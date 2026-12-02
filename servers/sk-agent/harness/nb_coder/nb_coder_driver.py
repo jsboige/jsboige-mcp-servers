@@ -6150,8 +6150,10 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     round's own call + parse, so a half pays exactly what a round pays. A half whose answer
     is cut again is halved once more while `depth` allows. Returns (parts, refusal_env): the
     parsed answers in cell order, and the first envelope that says RETRY (defer contract:
-    the walk stops there and the caller applies nothing). Every leaf is recorded in
-    `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
+    the walk stops there and the caller applies nothing). A half whose call died on its time
+    budget is such an envelope too (`revise_timeout_refusal`): marking it `lost` and applying
+    the other half would send a reject nobody heard to the verifier. Every leaf is recorded
+    in `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
     silently dropped -- the verifier still judges the whole notebook against all of them."""
     halves = split_findings_by_cell(findings) or ()
     parts: list = []
@@ -6161,7 +6163,7 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
         leaf = {"stage": st, "cells": cited_cells(half), "findings": len(half),
                 "conversation_id": env.get("conversation_id")}
         leaves.append(leaf)
-        refusal = defer_refusal(env)
+        refusal = defer_refusal(env) or revise_timeout_refusal(env, st)
         if refusal:
             leaf["result"] = refusal[:200]
             return parts, env
