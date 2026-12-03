@@ -1185,6 +1185,23 @@ def test_driver_command_forwards_revise_from_and_drops_creation_fields(tmp_path)
     assert "--verify-from" in ca and ca[ca.index("--out-dir") + 1] != str(Path(trace).parent)
 
 
+def test_driver_command_forwards_the_revision_answer_cap(tmp_path):
+    """The scheduler can reach --revise-max-tokens (review of ms#2058, non-blocking point 1):
+    a seat-level override and a per-grain one, 0 included (it restores the build cap). Unset
+    = the flag is OMITTED, so the driver's default is never duplicated here."""
+    plain = make_sched(tmp_path, [{"issue": 1, "notebook": "A/X.ipynb"}])
+    assert "--revise-max-tokens" not in plain.driver_command(plain.items_by_key["#1:A/X.ipynb"])
+    seat = make_sched(tmp_path / "s", [{"issue": 1, "notebook": "A/X.ipynb"}],
+                      revise_max_tokens=0)
+    cmd = seat.driver_command(seat.items_by_key["#1:A/X.ipynb"])
+    assert cmd[cmd.index("--revise-max-tokens") + 1] == "0"
+    grain = make_sched(tmp_path / "g", [{"issue": 1, "notebook": "A/X.ipynb",
+                                         "revise_max_tokens": 8192}],
+                       revise_max_tokens=12288)
+    cmd = grain.driver_command(grain.items_by_key["#1:A/X.ipynb"])
+    assert cmd[cmd.index("--revise-max-tokens") + 1] == "8192"
+
+
 @pytest.mark.parametrize("item,match", [
     ({"revise_from": "t.json", "verify_from": "t.json"}, "exclusive"),
     ({"revise_from": "t.json", "source_nb": "A/T-Python.ipynb"}, "creation mode"),
