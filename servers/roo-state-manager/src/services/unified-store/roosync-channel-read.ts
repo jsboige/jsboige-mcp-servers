@@ -305,8 +305,22 @@ export async function countChannelInboxFromPg(
   workspaceId?: string
 ): Promise<{ total: number; unread: number; read: number } | null> {
   try {
-    // #4131 B15 — count only: no consumer below reads the body (statuses come
-    // from read_by/read_by_workspace/options), so the query skips it entirely.
+    // #4731 lever 3 (a) — one aggregate instead of the whole mailbox. The
+    // SQL reproduces perReaderStatus branch for branch (broadcast, machine-
+    // wide, targeted); the row-counting path below stays as the fallback for
+    // an untyped reader double that predates the method (the method is on
+    // IUnifiedStoreReader, but several test doubles are cast, not typed), and
+    // as the reference the aggregate was checked against.
+    // Parity note: the JS path hands the RAW machineId to matchesRecipient /
+    // perReaderStatus, which canonicalize it themselves; the aggregate
+    // canonicalizes once before binding, so a legacy short form ("po-2024")
+    // resolves to the same machine on both paths.
+    if (typeof reader.countRooSyncMailbox === 'function') {
+      return await withColdPoolResume(
+        () => reader.countRooSyncMailbox(parseMachineWorkspace(machineId).machineId, workspaceId),
+        'channel:count'
+      );
+    }
     const rows = await withColdPoolResume(
       () => reader.getRooSyncMailbox(parseMachineWorkspace(machineId).machineId, { bodyChars: 0 }),
       'channel:count'

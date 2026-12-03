@@ -37,6 +37,7 @@ import type {
   ConversationListFilters,
   ConversationListRow,
 } from './UnifiedStoreReader.js';
+import { canonicalMachineId, normalizeWorkspaceId, parseMachineWorkspace } from '../../utils/message-helpers.js';
 
 /**
  * Normalise a `pg` timestamp to ISO 8601 (strings in, strings out).
@@ -351,6 +352,123 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     );
 
     return result.rows.map(row => this.mapRooSyncMessageRow(row));
+  }
+
+  /**
+   * #4731 lever 3 (a) — inbox counts as ONE aggregate, no row transfer.
+   *
+   * Effective status = `perReaderStatus` (message-helpers.ts) translated
+   * branch by branch:
+   *   - broadcast ('all'/'All'): read_by @> [machine] => read; present read_by
+   *     without the machine => unread; NULL OR EMPTY read_by => legacy global
+   *     status;
+   *   - machine-wide (to_workspace NULL/''), workspace reader: this workspace
+   *     in read_by_workspace => read; ANY workspace tracked => unread; none
+   *     tracked => legacy global status (#3960);
+   *   - machine-wide, workspace-less reader: global status (perReaderStatus
+   *     returns null — it cannot discriminate);
+   *   - targeted row: global status (perReaderStatus returns null).
+   *
+   * "Empty = legacy" is not a detail: `mapRowToMessage` only sets `read_by` /
+   * `read_by_workspace` when the array is non-empty, so the JS verdict path
+   * (perReaderStatus ?? row.status) sees `undefined` for `'[]'` and answers
+   * with the global status. A broadcast read under the global status before
+   * #629 per-machine tracking lands in exactly that shape.
+   *
+   * read_by/read_by_workspace are JSONB NOT NULL DEFAULT '[]' (migrations
+   * 005/010), so `jsonb_typeof(...) = 'null'` covers a JSON null and the
+   * length guards cover "nothing tracked". The candidate clause is the
+   * mailbox read's (index parity, D5). The recipient predicate is
+   * `matchesRecipient`: a row addressed to another workspace is excluded; a
+   * machine-wide row, and a broadcast WITHOUT a workspace half, are visible to
+   * every workspace. A broadcast carrying a workspace half ("all:<ws>") is
+   * rejected there (parseMachineWorkspace("all:<ws>").machineId !== the local
+   * machine), so it is excluded here too.
+   */
+  async countRooSyncMailbox(
+    machineId: string,
+    workspaceId?: string
+  ): Promise<{ total: number; unread: number; read: number }> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const params: Array<string | string[]> = [[machineId, 'all', 'All']];
+    // $1 = [machineId, 'all', 'All'] (the mailbox candidate clause, index
+    // parity); $2 = the reader workspace label as given, $3 = its
+    // normalizeWorkspaceId form (basename + lowercase), $4 = the canonical
+    // machine id (canonicalMachineId). $2/$3 are NULL for a workspace-less
+    // reader.
+    // An empty label is "no workspace" for matchesRecipient / perReaderStatus
+    // (both test the raw truthiness), so it binds as NULL here as well.
+    const readerWorkspace = workspaceId ? workspaceId : null;
+    const normalizedWorkspace = workspaceId ? normalizeWorkspaceId(workspaceId) : null;
+    const canonicalMachine = canonicalMachineId(parseMachineWorkspace(machineId).machineId);
+    params.push(
+      readerWorkspace as unknown as string,
+      normalizedWorkspace as unknown as string,
+      canonicalMachine,
+    );
+
+    // Broadcast branch: read_by decides per machine (#629) — a JSONB array of
+    // machine ids, tested by containment. NULL and '[]' are both the legacy
+    // shape (mapRowToMessage drops an empty array, see the doc comment).
+    const broadcastRead = `to_machine IN ('all', 'All') AND (
+      CASE
+        WHEN read_by IS NULL OR jsonb_typeof(read_by) = 'null' THEN status = 'read'
+        WHEN jsonb_array_length(read_by) = 0 THEN status = 'read'
+        WHEN read_by @> to_jsonb(ARRAY[$4::text]) THEN true
+        ELSE false
+      END)`;
+    // Machine-wide branch: read_by_workspace decides per workspace (#3960).
+    // The JS builds the entry as canonicalizeFullId(machine + ':' + workspaceId):
+    // the machine half is canonicalized, the workspace half is kept verbatim —
+    // so the entry is compared as given, and only for the reader's own machine.
+    const workspaceEntryMatch = `EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(read_by_workspace) AS entry
+        WHERE entry = ($4::text || ':' || $2::text)
+      )`;
+    const machineWideRead = `to_machine NOT IN ('all', 'All') AND (to_workspace IS NULL OR to_workspace = '') AND (
+      CASE
+        WHEN $2::text IS NULL THEN status = 'read'
+        WHEN read_by_workspace IS NULL OR jsonb_typeof(read_by_workspace) = 'null' THEN status = 'read'
+        WHEN ${workspaceEntryMatch} THEN true
+        WHEN jsonb_array_length(read_by_workspace) > 0 THEN false
+        ELSE status = 'read'
+      END)`;
+    const targetedRead = `to_machine NOT IN ('all', 'All') AND to_workspace IS NOT NULL AND to_workspace <> '' AND status = 'read'`;
+    const effectiveRead = `(${broadcastRead}) OR (${machineWideRead}) OR (${targetedRead})`;
+
+    // matchesRecipient: a row addressed to a workspace only reaches that
+    // workspace — normalizeWorkspaceId on BOTH sides (basename + lowercase:
+    // "D:\\vllm" and "vllm" are one workspace). A machine-wide row is visible
+    // to every workspace; a broadcast only when it carries NO workspace half
+    // (see the doc comment). The basename mirrors `path.basename` on a
+    // backslash-normalised value: trailing slashes are dropped first, then
+    // everything up to the last separator.
+    const workspaceBasename = `regexp_replace(rtrim(replace(to_workspace, '\\', '/'), '/'), '^.*/', '')`;
+    const recipientVisible = `(to_workspace IS NULL OR to_workspace = ''
+      OR (to_machine NOT IN ('all', 'All')
+          AND $2::text IS NOT NULL
+          AND lower(${workspaceBasename}) = $3::text))`;
+
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE NOT (${effectiveRead}))::int AS unread,
+              COUNT(*) FILTER (WHERE ${effectiveRead})::int AS read
+       FROM roosync_messages
+       WHERE status <> 'archived'
+         AND destroyed_at IS NULL
+         AND to_machine = ANY($1::text[])
+         AND ${recipientVisible}`,
+      params,
+    );
+
+    const row = result.rows[0] ?? { total: 0, unread: 0, read: 0 };
+    return {
+      total: Number(row.total) || 0,
+      unread: Number(row.unread) || 0,
+      read: Number(row.read) || 0,
+    };
   }
 
   async getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null> {
