@@ -256,18 +256,35 @@ export class ConfigSharingService implements IConfigSharingService {
 
     this.logger.info('Publication terminée', { machineId, version, path: versionDir });
 
-    // #2121: Cap versioned snapshots to 3 most recent per machine
+    // #2121: keep the 3 most recent versioned snapshots per machine in place.
+    // User decision of 01/12/2026 (RX179, option b): older ones are MOVED to
+    // `_archive/`, never deleted. The order comes from the publish timestamp
+    // suffix, not the whole name: names carry a semver with dots (`v1.0.0-…`),
+    // which the former `!e.includes('.')` filter dropped (nothing was ever
+    // capped), and a lexical sort of the whole name orders by version string.
+    // `_archive` does not start with `v`: the readers that enumerate `v*`
+    // (compare-config, ClaudeSettingsService) never see it.
     try {
-      const entries = await fs.readdir(machineConfigDir);
-      const versionDirs = entries
-        .filter(e => e.startsWith('v') && !e.includes('.'))
-        .sort()
-        .reverse(); // newest first
-      if (versionDirs.length > 3) {
-        for (const old of versionDirs.slice(3)) {
-          await fs.rm(join(machineConfigDir, old), { recursive: true, force: true });
+      const SNAPSHOT_TS = /-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)$/;
+      const entries = await fs.readdir(machineConfigDir, { withFileTypes: true });
+      const snapshots = entries
+        .filter(e => e.isDirectory() && e.name.startsWith('v') && SNAPSHOT_TS.test(e.name))
+        .map(e => ({ name: e.name, ts: (SNAPSHOT_TS.exec(e.name) as RegExpExecArray)[1] }))
+        .sort((a, b) => b.ts.localeCompare(a.ts)); // newest first
+      const toArchive = snapshots.slice(3);
+      if (toArchive.length > 0) {
+        ensureStoreSubdir(sharedStatePath, 'configs', machineId, '_archive');
+        let archived = 0;
+        for (const { name } of toArchive) {
+          const target = join(machineConfigDir, '_archive', name);
+          if (existsSync(target)) {
+            this.logger.warn(`#2121: archive target exists, snapshot left in place: ${name}`);
+            continue;
+          }
+          await fs.rename(join(machineConfigDir, name), target);
+          archived++;
         }
-        this.logger.info(`#2121: Pruned ${versionDirs.length - 3} old config snapshots for ${machineId}`);
+        this.logger.info(`#2121: Archived ${archived} old config snapshot(s) for ${machineId} into _archive/`);
       }
     } catch (err) {
       this.logger.debug('#2121: Config snapshot cap failed', { error: String(err) });

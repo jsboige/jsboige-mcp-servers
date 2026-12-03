@@ -34,7 +34,7 @@ of one harness was the mistake this cutover ends.
 | `nb_coder/nb_coder_verify.py` | stage 4 — independent verifier (producer ≠ verifier) |
 | `nb_coder/nb_coder_window_replay.py` | #4816 criterion 3 — the 262 144-token window witness: replays the CoursIA#27027 morphology through the REAL turn machinery (SK OpenAI connector over real HTTP) against an engine enforcing the incident contract; red (no condensation → 400 mid-turn) vs green (seat-entry condensation → turn completes under the window). `--live-probe` pins the modeled contract against a real engine with ONE over-window request |
 | `nb_coder/issue_from_finding.py` | deterministic issue body from an nb_audit finding |
-| `nb_audit/nb_audit_runner.py` | hourly pre-audit runner (series scoping, PR-skip, record writing) |
+| `nb_audit/nb_audit_runner.py` | hourly pre-audit runner over two sources — checklist series (`--series`) and a bot's own ledger (`--ledger OWNER=PATH`, Hermes rule (b)) — with PR-skip and record writing |
 | `nb_audit/nb_audit_driver.py` | per-notebook audit driver through sk-agent (sk-agent stdio) |
 | `nb_audit/nb_audit_deliver.py` | delivers new records to the owning bot (DM) |
 | `nb_audit/sk_call.py` | one-shot `call_agent` smoke tool |
@@ -72,7 +72,7 @@ own `-Repo` parameter — launcher configuration, not harness configuration.
 
 `nb_coder_driver.py` refuses at launch, writes a trace + ledger line, and exits 2 with the
 remedy on stderr (a scheduled loop reads the refusal back instead of mistaking it for a
-quiet run). Four families, each with its own verdict, asked in this order:
+quiet run). Five families, each with its own verdict, asked in this order:
 
 | verdict | what it means | the remedy it names |
 |---|---|---|
@@ -80,12 +80,14 @@ quiet run). Four families, each with its own verdict, asked in this order:
 | `refused-server-drift` | `NBCODER_SK_DIR` points the sk-agent **server** at another checkout than the tree this driver runs from, and a module that server loads differs (line endings ignored) — a fix merged into the driver's tree would not reach it | point `NBCODER_SK_DIR` at the driver's own sk-agent root (`NBCODER_SK_PY` / `NBCODER_SK_CONFIG` keep the seat's venv and config) |
 | `refused-credential-unresolved` | a model this launch calls reads its key through `api_key_env`, and that variable is empty here (sk-agent would send `no-key` and the first call would answer `401 invalid proxy authentication`) | export the named variable in the launching shell |
 | `refused-target-unresolved` | the launch's own target cannot be reached from a freshly fetched `origin/main` — absent with no twin, a named twin absent, a creation flag on an existing target, a `--meta-from` absent | fix the queue line (`--source-nb`, `--from-spec`, or the path) |
+| `refused-agent-unknown` | `--agent` or `--verifier-agent` names an id the seat's config does not define, or names none. Every call sends the id as `agent_spec.extends`, which the server looks up exactly as written: a non-empty unknown id (a typo, an `id[model]` suffix) is refused by the server on the FIRST call — after the worktree and the claim — and an EMPTY id makes it serve the config's DEFAULT agent, with no refusal at all | name an id of that config; a per-step model is `--coder-model` / `--verifier-model` |
 
 Only names are printed — role, agent, model entry, variable, path — never a value. Every
-check fails OPEN on what it cannot read (unreadable config, unknown preset, literal key, a
+check fails OPEN on what it cannot read (unreadable config, a config that defines no agent
+at all, literal key, a
 git ref it cannot resolve, a path git reports as `exists on disk` with another spelling),
-and it never speaks for a resume (`--revise-from` / `--verify-from` read their creation
-mode from the trace). `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the credential check
+and the target check never speaks for a resume (`--revise-from` / `--verify-from` read
+their creation mode from the trace). `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the credential check
 alone, for a seat whose endpoint deliberately serves without a key;
 `NBCODER_PREFLIGHT_SERVER_DRIFT=0` disables the server check alone, for a seat that runs
 an older server on purpose. The server check compares only the modules `sk_agent.py`

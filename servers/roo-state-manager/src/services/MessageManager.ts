@@ -54,6 +54,7 @@ import {
 // these invert it, so GDrive becomes the read-only legacy archive.
 import {
   isChannelPgPrimary,
+  isChannelPgPrimaryConfigured,
   isChannelPgWritable,
   insertRooSyncMessagePrimary,
   updateRooSyncMessagePrimary,
@@ -651,13 +652,20 @@ export class MessageManager {
     // errors on a PRESENT root (EPERM, GDrive write-lock) stay swallowed
     // here as before — the constructor must not kill the server boot.
     //
-    // #4596: when PG serves this channel, the shared-tree subdirectories are
-    // a legacy read surface, not the persistence path — and creating them at
-    // every host boot is what leaves the empty `messages` shells behind. The
-    // guard is default-on; UNIFIED_STORE_ENSURE_DIRS_GUARD=0 restores the
-    // pre-#4596 always-create behaviour. The outcome stays read off the store
-    // root, so an absent root is still reported as `skipped-store-absent`.
-    if (process.env.UNIFIED_STORE_ENSURE_DIRS_GUARD !== '0' && isChannelPgPrimary()) {
+    // #4596 (option a, ai-01 decision 01/12): when this seat is CONFIGURED
+    // for a PG-primary channel, the shared-tree subdirectories are a legacy
+    // read surface, not the persistence path — and creating them at every
+    // host boot is what leaves the empty `messages` shells behind. The boot
+    // guard asks the CONFIG predicate, not the boolean call-time gate: the
+    // singleton is constructed before the backfill markers initialize
+    // (src/index.ts), so the marker-dependent gate reads FALSE at boot and
+    // the old guard recreated the directories on every host start. Each
+    // directory is then born at its first file write
+    // (send → inbox+sent, archive → archive). The guard is default-on;
+    // UNIFIED_STORE_ENSURE_DIRS_GUARD=0 restores the pre-#4596 always-create
+    // behaviour. The outcome stays read off the store root, so an absent
+    // root is still reported as `skipped-store-absent`.
+    if (process.env.UNIFIED_STORE_ENSURE_DIRS_GUARD !== '0' && isChannelPgPrimaryConfigured()) {
       return existsSync(this.sharedStatePath) ? 'ensured' : 'skipped-store-absent';
     }
     const segments: string[][] = [
@@ -2665,7 +2673,13 @@ export class MessageManager {
       // (cleanup: options.expires_at/auto_destruct; reminders: options +
       // subject/id/from/to). Default bodyless, kill-switch
       // ROOSYNC_CHANNEL_SWEEP_BODYLESS=0 restores the full body.
-      const pgPool = await readWholeChannelFromPg(pgReader, { bodyChars: channelSweepBodyChars() });
+      // #4731 lever 6 — the rows without any auto-destruct key are left out
+      // of the query: this sweep cannot act on them. Not a projection, so
+      // the kill-switch above does not turn it off.
+      const pgPool = await readWholeChannelFromPg(pgReader, {
+        bodyChars: channelSweepBodyChars(),
+        autoDestructOnly: true,
+      });
       noteChannelPgSweepDuration(Date.now() - startedAt);
       if (pgPool !== null) {
         noteChannelPgReadSuccess();
@@ -2750,8 +2764,13 @@ export class MessageManager {
       }
       noteChannelPgReminderProbe();
       const startedAt = Date.now();
-      // #4731 — same bodyless projection as the cleanup sweep (see above).
-      const pgPool = await readWholeChannelFromPg(pgReader, { bodyChars: channelSweepBodyChars() });
+      // #4731 — same bodyless projection and same row filter as the cleanup
+      // sweep (see above). `destruct_after` is one of the filtered keys, so
+      // every row expiryReminderMinutesLeft can act on is kept.
+      const pgPool = await readWholeChannelFromPg(pgReader, {
+        bodyChars: channelSweepBodyChars(),
+        autoDestructOnly: true,
+      });
       noteChannelPgSweepDuration(Date.now() - startedAt);
       if (pgPool !== null) {
         logger.info(`[channel-pg] reminder scan served from PG in ${Date.now() - startedAt}ms (${pgPool.length} messages)`);
@@ -2943,6 +2962,12 @@ export class MessageManager {
 
       // Déplacer vers archive
       const archiveFile = join(this.archivePath, `${messageId}.json`);
+      // #4596 option a — the boot guard no longer creates `archive/` on a
+      // PG-configured seat, so the first archive write creates it here: the
+      // send path only ensures inbox/ and sent/. Same sanctioned writer as
+      // every store subdir (#3459); on an absent root it skips + WARNs and
+      // the writeFile below then fails into the catch, as before.
+      ensureStoreSubdir(this.sharedStatePath, 'messages', 'archive');
       const payload = JSON.stringify(message, null, 2);
       // #3482 — ré-archivage d'une inbox résuscitée par la sync : le canonique
       // existe déjà. Réécrire un nom occupé est le geste qui produit une

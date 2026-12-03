@@ -430,6 +430,58 @@ describe('clés harnais serré #3657 (canon settings #3924) — v2 allow-list', 
   });
 });
 
+describe('env.CLAUDE_CODE_SUBAGENT_MODEL — publié en clair dans le snapshot (rx#5065)', () => {
+  const PATH = 'env.CLAUDE_CODE_SUBAGENT_MODEL';
+
+  test('allow-listé et classé CRITICAL (même classe que les ANTHROPIC_DEFAULT_*_MODEL)', () => {
+    expect(isAllowedKeyPath(PATH)).toBe(true);
+    expect(ALLOWED_KEY_PATHS).toContain(PATH);
+    expect(KEY_PATH_SEVERITY[PATH]).toBe('CRITICAL');
+    expect(isObserveOnlyKeyPath(PATH)).toBe(false);
+  });
+
+  test('le snapshot porte le nom ET la valeur, jamais un digest masqué', async () => {
+    writeSettings({
+      env: {
+        ANTHROPIC_DEFAULT_SONNET_MODEL: 'glm-5.2[1m]',
+        CLAUDE_CODE_SUBAGENT_MODEL: 'sonnet',
+        ANTHROPIC_API_KEY: 'sk-ant-should-stay-masked-0123456789',
+      },
+    });
+    const read = await readClaudeSettingsFile(settingsPath);
+    const snap = buildSnapshot(read, 'test-seat', '2026-12-01T00:00:00.000Z');
+
+    expect(snap.harmonization[PATH]).toBe('sonnet');
+    expect(snap.harmonization['env.ANTHROPIC_DEFAULT_SONNET_MODEL']).toBe('glm-5.2[1m]');
+    expect(snap.maskedEnvKeys).not.toHaveProperty('CLAUDE_CODE_SUBAGENT_MODEL');
+    expect(snap.maskedEnvKeys.ANTHROPIC_API_KEY).toMatch(/^<set:len=\d+:sha256=[0-9a-f]{8}>$/);
+    expect(snap.otherTopLevelKeys).not.toContain(PATH);
+  });
+
+  test('absent du fichier => absent de la projection (pas de valeur fabriquée)', async () => {
+    writeSettings({ env: { ANTHROPIC_DEFAULT_SONNET_MODEL: 'glm-5.2[1m]' } });
+    const read = await readClaudeSettingsFile(settingsPath);
+    const snap = buildSnapshot(read, 'test-seat', '2026-12-01T00:00:00.000Z');
+    expect(snap.harmonization).not.toHaveProperty(PATH);
+    expect(Object.keys(snap.harmonization)).toEqual(['env.ANTHROPIC_DEFAULT_SONNET_MODEL']);
+  });
+
+  test('un canon peut imposer la clé (apply write), comme les autres chemins de modèle', async () => {
+    writeSettings({ env: { ANTHROPIC_DEFAULT_SONNET_MODEL: 'glm-5.2[1m]' } });
+    const v = validateCanon({ version: '2026.12.01-1', mode: 'enforce-value', keys: { [PATH]: 'sonnet' } });
+    expect(v.valid).toBe(true);
+    const res = await applyCanonToFile(
+      settingsPath,
+      { version: '2026.12.01-1', mode: 'enforce-value', keys: { [PATH]: 'sonnet' } },
+      { dryRun: false }
+    );
+    expect(res.applied).toBe(true);
+    const onDisk = JSON.parse(readFileSync(settingsPath, 'utf-8')) as Record<string, { env: Record<string, string> }>;
+    expect(onDisk.env.CLAUDE_CODE_SUBAGENT_MODEL).toBe('sonnet');
+    expect(onDisk.env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe('glm-5.2[1m]');
+  });
+});
+
 describe('libellés /model + sémantique « absent » (ASK claudish 22/10)', () => {
   const labelPaths = [
     'env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION',

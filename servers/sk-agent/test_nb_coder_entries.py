@@ -64,6 +64,13 @@ OPERATORS = (
 
 SWIFT_MODEL_ID = "swift-1.5-27b-nbcoder"
 
+#: #4816 (suite of ms#2009) — the claudish stable aliases of the nb-coder
+#: variants. Their engine is chosen behind the hub and may change without this
+#: config noticing, so the window declared here is a SAFE FLOOR, not a
+#: measurement of any engine's maximum.
+ALIAS_MODEL_IDS = ("nb-luna", "nb-minimax", "nb-haiku")
+ALIAS_WINDOW_FLOOR = 131_072
+
 
 @pytest.fixture(scope="module")
 def fragment():
@@ -413,3 +420,44 @@ class TestSwiftEntryDeclaresTheEngineWindow:
         ).resolved().trigger_fraction
         assert int(ModelConfig.from_dict(entry).context_window * fraction) == 183_500
         assert int(ModelConfig.from_dict(undeclared).context_window * fraction) == 89_600
+
+
+class TestAliasEntriesDeclareASafeWindowFloor:
+    """#4816 (suite of ms#2009): the nb-coder alias variants run with
+    ``condensation.enabled`` true, so the mid-turn condenser triggers on a
+    fraction of whatever window their model entry declares. Left undeclared,
+    a non-vision model on a local base_url infers 32 000 (``_infer_context_window``)
+    and the BALANCED trigger fires at 22 400 estimated tokens — the silent
+    over-condensation ms#2009 measured (22 condensations instead of 1 on the
+    70-round witness). The aliases resolve behind the hub to engines measured
+    far wider (ai-01, 02/12: 237 932 input tokens accepted), so a floor of
+    131 072 removes most of the over-condensation while staying under every
+    plausible engine — declaring over the real window would turn it into a
+    mid-turn 400, the very failure #4816 exists to prevent."""
+
+    @pytest.mark.parametrize("model_id", ALIAS_MODEL_IDS)
+    def test_declares_the_floor(self, fragment, model_id):
+        model = ModelConfig.from_dict(_model_by_id(fragment, model_id))
+        assert model.context_window == ALIAS_WINDOW_FLOOR
+
+    @pytest.mark.parametrize("model_id", ALIAS_MODEL_IDS)
+    def test_floor_is_under_the_measured_engine(self, model_id):
+        """Safety invariant, not a derivation: the floor must stay BELOW the
+        smallest window the alias family was measured to accept, with margin.
+        The measured figure is the ai-01 02/12 probe (non-repetitive content,
+        prompt_tokens read back from the served response)."""
+        measured_min = 237_932
+        assert ALIAS_WINDOW_FLOOR * 1.5 <= measured_min
+
+    @pytest.mark.parametrize("model_id", ALIAS_MODEL_IDS)
+    def test_undeclared_the_trigger_lands_at_a_quarter_of_the_floor(self, fragment, model_id):
+        """Positive control: the field is load-bearing. Without it the alias
+        infers 32 000 and the BALANCED trigger fires at 22 400 estimated
+        tokens instead of 91 750 — a 4x over-condensation."""
+        entry = _model_by_id(fragment, model_id)
+        undeclared = {k: v for k, v in entry.items() if k != "context_window"}
+        fraction = CondensationConfig.from_dict(
+            {"enabled": True, "preset": "balanced"}
+        ).resolved().trigger_fraction
+        assert int(ModelConfig.from_dict(entry).context_window * fraction) == 91_750
+        assert int(ModelConfig.from_dict(undeclared).context_window * fraction) == 22_400

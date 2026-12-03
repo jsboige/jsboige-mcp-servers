@@ -28,6 +28,19 @@ SERVER from a seat checkout without #1978, and both died on the MiniMax 400 (201
 fix prevents. Pinned: what is compared (the modules the server loads, line endings
 ignored), when it is asked (the override is set, a sibling server exists, the two differ),
 its place in the order (after the wiring, before the credential) and its kill switch.
+
+29/11 adds a fifth refusal, `refused-agent-unknown` (port of vllm b402fadca7 / vllm#455, on
+the premise re-measured here): every nb_coder call sends its agent id as
+`agent_spec.extends`, and the server looks that id up exactly as written -- a non-empty
+unknown id is refused by name on the FIRST call, after the worktree and the claim; an EMPTY
+id is served by the config's default agent, with no refusal anywhere. Pinned: the typo and
+the `id[model]` suffix, the empty id, the two roles and the stage the verifier joins at, what
+cannot accuse (an unreadable config, a config that defines no agent at all, a version-1
+config read as the server migrates it),
+its place in the order (after the target) and the shared trace/ledger/stdout contract.
+
+The argument boundary (29/11, port of vllm 0045cbce69): `--out-dir` is made absolute once,
+right after parse_args, so its first reader never meets a relative spelling.
 """
 import json
 import subprocess
@@ -418,3 +431,187 @@ def test_the_server_is_asked_after_the_wiring_and_before_the_credential(monkeypa
         D.main()
     rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
     assert rec["verdict"] == "refused-wiring-unresolved" and "server_drift" not in rec
+
+
+# ---------------------------------------------------------------- agent (29/11)
+_AGENTS = [{"id": "notebook-coder-sol", "model": "nb-sol"},
+           {"id": "critic-terra", "model": "nb-terra"},
+           {"id": "seat-default", "model": "nb-sol"}]
+
+
+def _agents_seat(monkeypatch, tmp_path, agents=_AGENTS):
+    """A seat whose config is version 2 and defines `agents`."""
+    seat = _seat(monkeypatch, tmp_path)
+    (seat / "sk_agent_config.json").write_text(
+        json.dumps({"config_version": 2, "agents": list(agents), "models": []}), encoding="utf-8")
+    return seat
+
+
+def test_a_typo_in_the_agent_id_is_refused_before_any_worktree(monkeypatch, tmp_path, capsys):
+    """Measured 29/11: the server answers `agent_spec.extends '<id>' not found` -- on the
+    first model call, so after stage 0 and the claim. The same answer costs zero here."""
+    _repo_with(tmp_path)                       # origin/main holds S/Present.ipynb: a correction
+    _agents_seat(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path, "--notebook", "S/Present.ipynb",
+                                           "--agent", "notebook-coder-minmax"))
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-agent-unknown"
+    (found,) = rec["agent_unknown"]
+    assert found.startswith("coder:") and "'notebook-coder-minmax'" in found
+    for known in ("critic-terra", "notebook-coder-sol", "seat-default"):
+        assert known in found, "the refusal lists what the config does define"
+    assert "target_gap" not in rec and "credential_missing" not in rec
+    assert not (tmp_path / "wt").exists(), "no worktree may be built before this refusal"
+    led = json.loads((tmp_path / "out" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert led["verdict"] == "refused-agent-unknown" and "notebook-coder-minmax" in led["refusal"]
+    out = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
+    assert json.loads(out[-1]) == {"issue": 28079, "verdict": "refused-agent-unknown", "calls": 0}
+    assert "--coder-model" in led["refusal"], "the remedy names the per-step model flags"
+
+
+def test_a_model_suffix_on_the_agent_id_is_refused_like_a_typo(monkeypatch, tmp_path):
+    """Measured 29/11: `agent_spec.extends 'notebook-coder-sol[fake-local]' not found` -- the
+    server strips an `id[model]` suffix on its legacy resolution, not on the spec path every
+    nb_coder call takes. vllm#455 pinned the opposite; this tree measures this."""
+    _agents_seat(monkeypatch, tmp_path)
+    (found,) = D._unknown_agents(_args(tmp_path, agent="notebook-coder-sol[fake-local]",
+                                       max_stage=1))
+    assert "'notebook-coder-sol[fake-local]'" in found and "exactly as written" in found
+
+
+def test_an_empty_agent_id_is_refused_naming_the_default_agent(monkeypatch, tmp_path):
+    """Measured 29/11: `--agent ""` leaves `extends` falsy, the server creates the config's
+    DEFAULT agent and calls its model -- the 16/11 substitution, through the empty id."""
+    _agents_seat(monkeypatch, tmp_path)
+    (found,) = D._unknown_agents(_args(tmp_path, agent="", max_stage=1))
+    assert "names no agent" in found and "DEFAULT agent" in found
+
+
+def test_a_configured_agent_refuses_nothing_and_the_verifier_joins_at_stage_4(monkeypatch, tmp_path):
+    """The same roles the credential check reads: stage 3 never calls the verifier."""
+    _agents_seat(monkeypatch, tmp_path)
+    assert D._unknown_agents(_args(tmp_path)) == []
+    assert D._unknown_agents(_args(tmp_path, max_stage=1, spec_mode="run")) == []
+    assert D._unknown_agents(_args(tmp_path, max_stage=3, verifier_agent="critic-terrra")) == []
+    (found,) = D._unknown_agents(_args(tmp_path, max_stage=4, verifier_agent="critic-terrra"))
+    assert found.startswith("verifier:") and "--verifier-agent" in found
+
+
+def test_a_model_override_does_not_exempt_the_agent_id(monkeypatch, tmp_path):
+    """`--coder-model` rides beside the id; the id is still sent as `agent_spec.extends`."""
+    _agents_seat(monkeypatch, tmp_path)
+    (found,) = D._unknown_agents(_args(tmp_path, agent="notebook-coder-minmax",
+                                       coder_model="nb-sol", max_stage=1))
+    assert "'notebook-coder-minmax'" in found
+
+
+def test_one_unknown_id_shared_by_both_roles_is_named_once(monkeypatch, tmp_path):
+    _agents_seat(monkeypatch, tmp_path)
+    found = D._unknown_agents(_args(tmp_path, agent="ghost", verifier_agent="ghost"))
+    assert len(found) == 1 and found[0].startswith("coder:")
+
+
+def test_a_resume_is_asked_too(monkeypatch, tmp_path):
+    """The target check stays out of a resume (it reads its creation mode from the trace);
+    the agent id a resume passes is still read by the first call it makes."""
+    _agents_seat(monkeypatch, tmp_path)
+    assert D._unknown_agents(_args(tmp_path, verify_from=str(tmp_path / "t.json"),
+                                   verifier_agent="ghost")) != []
+    assert D._unknown_agents(_args(tmp_path, revise_from=str(tmp_path / "t.json"),
+                                   agent="ghost")) != []
+
+
+def test_what_the_check_cannot_read_accuses_nobody(monkeypatch, tmp_path):
+    """An unreadable config is the path check's question; so is a config that defines no
+    agent at all (`{}` is a stub, not a seat -- three other modules run main() against one,
+    and a check that accused there would refuse a launch that has nothing to do with it);
+    a version-1 config is read as the server migrates it -- one agent per ENABLED model,
+    named after the model."""
+    seat = _seat(monkeypatch, tmp_path)
+    (seat / "sk_agent_config.json").write_text("{not json", encoding="utf-8")
+    assert D._unknown_agents(_args(tmp_path, agent="whatever")) == []
+    (seat / "sk_agent_config.json").write_text("{}\n", encoding="utf-8")
+    assert D._unknown_agents(_args(tmp_path)) == []
+    assert D._unknown_agents(_args(tmp_path, max_stage=4, verifier_agent="ghost")) == []
+    (seat / "sk_agent_config.json").write_text(json.dumps(
+        {"models": [{"id": "nb-sol"}, {"id": "nb-off", "enabled": False}]}), encoding="utf-8")
+    assert D._unknown_agents(_args(tmp_path, agent="nb-sol", max_stage=1)) == []
+    (found,) = D._unknown_agents(_args(tmp_path, agent="nb-sol[glm-5.3]", max_stage=1))
+    assert "'nb-sol[glm-5.3]'" in found and "nb-off" not in found
+    (found,) = D._unknown_agents(_args(tmp_path, agent="notebook-coder-sol", max_stage=1))
+    assert "(none)" not in found and "nb-sol" in found
+
+
+def test_the_credential_check_and_the_agent_check_are_complementary(monkeypatch, tmp_path):
+    """An agent the config does not define has no credential to judge: one check skips it,
+    the other refuses it. Neither answers the other's question."""
+    seat = _seat(monkeypatch, tmp_path)
+    (seat / "sk_agent_config.json").write_text(json.dumps(
+        {"config_version": 2, "agents": [{"id": "unknown-preset"}], "models": []}),
+        encoding="utf-8")
+    assert D._seat_credential_gaps(_args(tmp_path)) == []
+    assert D._unknown_agents(_args(tmp_path))
+    (seat / "sk_agent_config.json").write_text(json.dumps(
+        {"config_version": 2, "agents": _GAPPED_AGENTS, "models": _GAPPED_MODELS}),
+        encoding="utf-8")
+    monkeypatch.delenv("NBC_PF_CODER_KEY", raising=False)
+    assert D._unknown_agents(_args(tmp_path)) == []
+    assert len(D._seat_credential_gaps(_args(tmp_path, max_stage=1))) == 1
+
+
+def test_the_agent_is_asked_after_the_target(monkeypatch, tmp_path):
+    """The launch meets its target before the worktree is cut, its agent id at the first
+    model call: a queue line wrong on both is refused for the target, and the agent check
+    is not asked (`_launch_target_gap` fetches; nothing is fetched for a refused launch)."""
+    _repo_with(tmp_path)                       # S/N.ipynb is a creation target without its twin
+    _agents_seat(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path, "--agent", "notebook-coder-minmax"))
+    asked = []
+    monkeypatch.setattr(D, "_unknown_agents",
+                        lambda args: asked.append(1) or ["coder: --agent 'x'"])
+    with pytest.raises(SystemExit):
+        D.main()
+    rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-target-unresolved" and "agent_unknown" not in rec
+    assert asked == [], "the agent check is asked only once the target is clean"
+
+
+# --- the argument boundary (29/11) ------------------------------------------------------
+
+@pytest.mark.parametrize("spelled", ["relative", "absolute"])
+def test_the_out_dir_is_absolute_before_its_first_reader(monkeypatch, tmp_path, spelled):
+    """Port of vllm 0045cbce69 (vllm#453 review): the build hands the papermill server the
+    built notebook's path, and that server stands in PM_CWD -- a RELATIVE --out-dir made
+    stage 2 execute a file it could not see (16/11, CoursIA#26804: the build was produced,
+    then 11 of 11 cells "Notebook file not found"). Normalised once, right after
+    parse_args, so no reader meets the relative spelling; an absolute one is left as it
+    is. `_preflight` is the first reader a launch meets (the refusal it writes is the
+    first write under this directory), and it is the one read here: the seat is empty,
+    so the wiring check refuses before any fetch, worktree or model call."""
+    seat = tmp_path / "empty-seat"               # nothing wired resolves under it
+    for name in ("SK_DIR", "SK_PY", "SK_CONFIG", "PM_PY", "PM_CWD"):
+        monkeypatch.setattr(D, name, seat / name.lower())
+    monkeypatch.chdir(tmp_path)
+    seen = {}
+    real = D._preflight
+
+    def spy(ap, args):
+        seen["out_dir"] = args.out_dir
+        return real(ap, args)
+
+    monkeypatch.setattr(D, "_preflight", spy)
+    out = "out" if spelled == "relative" else str(tmp_path / "out")
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py", "--issue", "28079",
+                                      "--notebook", "S/N.ipynb", "--repo", str(tmp_path / "repo"),
+                                      "--max-stage", "1", "--out-dir", out,
+                                      "--worktree", "wt", "--agent", "notebook-coder-sol"])
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    assert Path(seen["out_dir"]).is_absolute(), seen
+    assert seen["out_dir"] == str((tmp_path / "out").resolve())
+    rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-wiring-unresolved"

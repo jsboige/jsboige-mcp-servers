@@ -211,6 +211,11 @@ def refresh_gh_token(repo_dir: Path) -> str | None:
     return tok
 
 
+def gh_app_configured() -> bool:
+    """A GitHub App mints this run's tokens: each one lives 1 hour."""
+    return bool(os.environ.get("NBCODER_GH_APP_ID") and os.environ.get("NBCODER_GH_KEY"))
+
+
 _CONTENT_VERDICTS = ("verify-reject", "verify-approved", "verify-same-served-model",
                      "gates-ok", "built-executed-ok", "built-executed-counts-broken")
 
@@ -3121,17 +3126,31 @@ def creation_plan_repair_prompt(errors: list[str], n_src_cells: int) -> str:
 
 
 async def repair_creation_plan(session, args, rec: dict, conv: str | None,
-                               errors: list[str], n_src_cells: int) -> list | None:
+                               errors: list[str], n_src_cells: int) -> dict:
     """ONE bounded corrected-plan re-ask on the same conversation.
 
-    Returns the plan's cells, or None when nothing usable came back. The caller
-    re-validates: a repair that still overruns keeps the terminal verdict, with both
-    error sets recorded in rec['creation_plan_repair']."""
+    Returns the TOUR OUTCOME — {"status", "cells", "failure"} — never bare cells: a tour
+    that never answered must not read in the trace like a model that answered badly
+    (port of vllm 6c1ca772ef, follow-up to vllm#519, signaled by ai-01 21/11: a refusal
+    or a timeout was indistinguishable from an invalid plan in rec['creation_plan_repair']).
+    "ok" carries the answered cells (usable or not — the caller re-validates and records
+    both error sets); a refusal that says RETRY (gate, provider 429, cut transport — read
+    through the same `defer_refusal` the stage-1 call sites use) sets the scheduler defer
+    contract, so the grain comes back DEFERRED and its one plan recovery is not spent on
+    a call that judged nothing (ms#2000)."""
     env = await sk_call_retry(session, args, rec, "1-plan-repair",
                               creation_plan_repair_prompt(errors, n_src_cells), conv)
+    refusal = defer_refusal(env)
+    if refusal:
+        rec["verdict"] = refusal        # scheduler defer contract
+        return {"status": "deferred", "cells": None, "failure": ""}
+    if env.get("error"):
+        return {"status": "call-failed", "cells": None,
+                "failure": call_failure(env) or _excerpt(env["error"])}
     plan = parse_json_block(env.get("response") or "")
     cells = (plan or {}).get("cells") or []
-    return cells or None
+    return {"status": "ok" if cells else "unparseable",
+            "cells": cells or None, "failure": ""}
 
 
 async def create_segments(session, args, rec: dict, conv: str | None, plan_cells: list,
@@ -3166,14 +3185,29 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         # defect is the cheapest one to state back). The repaired plan is
         # re-validated; a still-unaddressable answer keeps the honest verdict
         # with BOTH error sets recorded.
-        repaired = await repair_creation_plan(session, args, rec, conv,
-                                              addressing_errors, n_src_cells)
-        if creation_plan_seq_fill(repaired or [], n_src_cells):
+        outcome = await repair_creation_plan(session, args, rec, conv,
+                                             addressing_errors, n_src_cells)
+        if outcome["status"] == "deferred":
+            # The defer-contract verdict is set; record that the repair tour was
+            # the refused call, then stop — nothing was judged, so the grain's
+            # one plan recovery is not spent (ms#2000) and the scheduler retries.
+            rec["creation_plan_repair"] = {"status": outcome["status"],
+                                           "errors_before": addressing_errors}
+            return {}
+        # Only an ANSWERED tour is re-validated: on call-failed/unparseable the
+        # empty re-validation would invent "every cell missing" errors that the
+        # model never saw — the original defect stands, named as such.
+        repaired = outcome["cells"] or []
+        if outcome["status"] == "ok" and creation_plan_seq_fill(repaired, n_src_cells):
             rec["creation_plan_seq_fill"] = {"cells": len(repaired), "source": "repair"}
-        after = creation_plan_addressing(repaired or [], n_src_cells)
-        rec["creation_plan_repair"] = {"errors_before": addressing_errors,
+        after = (creation_plan_addressing(repaired, n_src_cells)
+                 if outcome["status"] == "ok" else addressing_errors)
+        rec["creation_plan_repair"] = {"status": outcome["status"],
+                                       "errors_before": addressing_errors,
                                        "errors_after": after, "kept": not after}
-        if not after:
+        if outcome["failure"]:
+            rec["creation_plan_repair"]["failure"] = outcome["failure"]
+        if outcome["status"] == "ok" and not after:
             plan_cells[:] = repaired   # in place: rec['plan']['cells'] is this same list,
                                        # so the trace carries the REPAIRED (built) plan
         addressing_errors = after
@@ -6062,6 +6096,24 @@ def defer_refusal(env: dict) -> str:
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
+# A revision call that died on its time budget answered nothing (02/12, measured by
+# ai-01:vllm on CoursIA#29787, #29793 and #29796; #29790 also timed out after a revision).
+# `call_timed_out` was true, but no deferral class matched, so the round fell through to
+# the reject it was meant to answer: `verify-reject`, a content failure, the reservation
+# released for a repair nobody heard. A timed-out round judged nothing, exactly like a
+# walled one: the run defers, the reject is kept in `last_content_verdict`, and the
+# relaunches are bounded by the scheduler's --max-attempts (an exhausted grain keeps its
+# claim). Scoped to the revision (its own call, each bisect half, and their format repair):
+# a timed-out BUILD keeps its own verdicts (`stage2-timeout:` for a segmented build,
+# `build-call-failed:` for a single-call one).
+REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
+
+
+def revise_timeout_refusal(env: dict, stage: str) -> str:
+    """The deferral for a revision call that died on its time budget, or ""."""
+    return f"{REVISE_TIMEOUT_VERDICT}: {stage}" if call_timed_out(env) else ""
+
+
 def looks_truncated(env: dict) -> bool:
     """An answer cut by max_tokens ends inside the JSON, not on its fence or brace. Asking
     the model to re-emit it under the same budget would cut it again: that case is the
@@ -6081,6 +6133,26 @@ def looks_truncated(env: dict) -> bool:
 # terminal leaves: every intermediate cut is paid and recorded too (review ms#2022, 29/11),
 # and the walk stops where the findings can no longer be halved. 0 disables.
 REVISE_BISECT_DEPTH = 2
+
+# A revision answer has a cap of its OWN, under the build's (02/12, measured on ai-01). The
+# bisect starts only when an answer REACHES its cap, and at the build cap an answer does not
+# under load: of the 311 revision turns recorded through 02/12, the 100 that answered with
+# usage ran at a median 22.7 tok/s (a tenth 13.5, the slowest 7.0), so 32 768 tokens ask
+# 1 443 s of the median stream and 2 427 s of the slow tenth -- past the 1 500 s request
+# timeout of the model entry. The cap was reached once (#29488, round 2, 27 tok/s); 11 turns
+# died on the timeout with nothing to bisect, 4 of them in the 8 failed resumes of 02/12
+# 13:37-16:05Z (#29787, #29793, #29796, #29790 round 3). At this cap the slow tenth is cut
+# at 910 s, the median at 541 s, and the walk asks each half on its own.
+REVISE_MAX_TOKENS = 12288
+
+
+def revise_cap(args) -> int:
+    """The token cap of ONE revision answer: --revise-max-tokens, the constant when the flag
+    is absent (the tests call revise_loop on a namespace without it); 0 or less asks for the
+    build cap again, as before this cap existed."""
+    value = getattr(args, "revise_max_tokens", None)
+    n = REVISE_MAX_TOKENS if value is None else int(value)
+    return n if n > 0 else BUILD_MAX_TOKENS
 
 
 def revision_cut(env: dict, max_tokens: int | None) -> bool:
@@ -6148,8 +6220,10 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     round's own call + parse, so a half pays exactly what a round pays. A half whose answer
     is cut again is halved once more while `depth` allows. Returns (parts, refusal_env): the
     parsed answers in cell order, and the first envelope that says RETRY (defer contract:
-    the walk stops there and the caller applies nothing). Every leaf is recorded in
-    `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
+    the walk stops there and the caller applies nothing). A half whose call died on its time
+    budget is such an envelope too (`revise_timeout_refusal`): marking it `lost` and applying
+    the other half would send a reject nobody heard to the verifier. Every leaf is recorded
+    in `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
     silently dropped -- the verifier still judges the whole notebook against all of them."""
     halves = split_findings_by_cell(findings) or ()
     parts: list = []
@@ -6159,7 +6233,7 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
         leaf = {"stage": st, "cells": cited_cells(half), "findings": len(half),
                 "conversation_id": env.get("conversation_id")}
         leaves.append(leaf)
-        refusal = defer_refusal(env)
+        refusal = defer_refusal(env) or revise_timeout_refusal(env, st)
         if refusal:
             leaf["result"] = refusal[:200]
             return parts, env
@@ -6192,15 +6266,20 @@ FORMAT_REPAIR_PROMPT = (
 
 
 async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, env: dict,
-                          conv: str | None, max_tokens: int | None = None
-                          ) -> tuple[dict | None, dict]:
+                          conv: str | None, max_tokens: int | None = None,
+                          timeout_defers: bool = False) -> tuple[dict | None, dict]:
     """Parse a model answer; if it does not decode, ONE format-repair turn, then give up.
 
     The repair sends the decoder's own error back on the same conversation and asks for the
     same content re-emitted. It is skipped when there is nothing to repair: an error envelope
     or a gate refusal (no answer at all), an empty answer, or a truncated one (see
     `looks_truncated`). Returns (parsed, env): the repair's env when it parsed, the original
-    otherwise, so the caller's raw-tail diagnostics keep showing the answer that broke."""
+    otherwise, so the caller's raw-tail diagnostics keep showing the answer that broke.
+
+    `timeout_defers` (revision calls only): a repair call that died on its time budget is
+    handed back too, so the revision reads it as `deferred-by-revise-timeout` instead of an
+    `unparsed` round that falls through to the reject. Build calls keep their own timeout
+    verdicts and leave it off."""
     text = env.get("response") or ""
     obj, err = parse_json_report(text)
     if obj is not None or env.get("error") or not text.strip() or looks_truncated(env):
@@ -6219,7 +6298,8 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     # A gate refusal, a provider 429 or a cut transport on the repair call is a deferral,
     # and the caller reads it from env: handing back the ORIGINAL (unparsed, error-less)
     # answer would name the grain `unparsed` — a failure — for a refusal that says retry.
-    return ((obj2, env2) if obj2 is not None or defer_refusal(env2)
+    return ((obj2, env2) if (obj2 is not None or defer_refusal(env2)
+                             or (timeout_defers and call_timed_out(env2)))
             else (None, env))
 
 
@@ -7778,17 +7858,326 @@ _GIT_IDENTITY = ("-c", "user.name=nb-coder",
                  "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
-def _git(wt: Path, *git_args: str, timeout: int = 300) -> tuple[int, str]:
+def _git(wt: Path, *git_args: str, timeout: int = 300,
+         env: dict | None = None) -> tuple[int, str]:
     p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout)
+                       encoding="utf-8", errors="replace", timeout=timeout, env=env)
     return p.returncode, (p.stdout or p.stderr).strip()
+
+
+# Measured 29/11 on CoursIA#29186: a revision round was built, re-executed and APPROVED in
+# 12 min, then its push died on "Invalid username or token" and the scheduler released the
+# claim. The launcher had minted an App token (1-hour life) hours before, while it waited
+# for its turn, and baked it into an `http.extraheader` passed through GIT_CONFIG_*. The
+# driver re-mints GH_TOKEN at run start, which kept every gh leg alive, but git never reads
+# GH_TOKEN: it sent the header. Stage 5 now re-mints and hands git the fresh token.
+_AUTH_HEADER_RE = re.compile(r"\s*authorization\s*:\s*basic\s", re.IGNORECASE)
+
+
+def git_auth_env(token: str | None) -> dict | None:
+    """The environment for a git call that reaches origin: every AUTHORIZATION extraheader
+    the launch passed through GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n now carries `token`.
+
+    Rewritten in place: same count, same order, nothing added, so git and the LFS pre-push
+    hook read the shape they read before, with a live token. None (the inherited
+    environment, unchanged) without a GitHub App (git has its own credentials, as before),
+    without a token, when the launch baked no such header (a credential helper already
+    mints per call), or when GIT_CONFIG_COUNT is not a count. Never logged: the token only
+    lives in the child's environment, like GH_TOKEN."""
+    if not token or not gh_app_configured():
+        return None
+    raw = (os.environ.get("GIT_CONFIG_COUNT") or "0").strip()
+    if not raw.isdigit():
+        return None
+    header = "AUTHORIZATION: basic " + base64.b64encode(
+        f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+    env, rewritten = {**os.environ}, 0
+    for i in range(int(raw)):
+        key = (env.get(f"GIT_CONFIG_KEY_{i}") or "").strip().lower()
+        if (key.startswith("http.") and key.endswith(".extraheader")
+                and _AUTH_HEADER_RE.match(env.get(f"GIT_CONFIG_VALUE_{i}") or "")):
+            env[f"GIT_CONFIG_VALUE_{i}"] = header
+            rewritten += 1
+    return env if rewritten else None
+
+
+def _auth_header_token(value: str) -> str | None:
+    """The token an AUTHORIZATION extraheader carries; None when it carries none.
+
+    Compared by the TOKEN the value decodes to, never by its bytes: the same token
+    written in another case or another spacing is the same token. A value that says
+    `basic` and does not decode carries NOBODY's token (`""`): a header git would send
+    that cannot be read as ours is held against the fresh one."""
+    m = _AUTH_HEADER_RE.match(value or "")
+    if not m:
+        return None
+    try:
+        raw = base64.b64decode((value[m.end():] or "").strip().encode("ascii"),
+                               validate=True).decode("utf-8", "replace")
+    except Exception:
+        return ""
+    return raw.split(":", 1)[1] if ":" in raw else ""
+
+
+def _extraheader_entries(out: str) -> list[tuple[str, str, str]]:
+    """(origin, key, value) for every extraheader git can see.
+
+    `git config --get-regexp --null --show-origin` prints an origin token, then a
+    `key\nvalue` token, each NUL-terminated (measured 30/11)."""
+    entries, prev = [], ""
+    for tok in (out or "").split("\0"):
+        if not tok:
+            continue
+        if "\n" in tok:
+            key, value = tok.split("\n", 1)
+            entries.append((prev, key.strip(), value))
+            prev = ""
+        else:
+            prev = tok.strip()
+    return entries
+
+
+def _extraheader_base(key: str) -> str | None:
+    """The base URL of a scoped `http.<base>.extraheader` key.
+
+    "" for the root key `http.extraheader` -- it reaches every URL. None for a key
+    that is not an extraheader of the http family at all."""
+    if key == "http.extraheader":
+        return ""
+    if key.startswith("http.") and key.endswith(".extraheader"):
+        return key[len("http."):-len(".extraheader")]
+    return None
+
+
+_DEFAULT_PORTS = {"http": "80", "https": "443", "git": "9418"}
+
+
+def _url_parts(url: str) -> tuple[str, str, str, str, str] | None:
+    """(scheme, user, host, port, path) the way git reads a URL, or None when git reads
+    nothing at all (no `scheme://`, no host).
+
+    Measured 30/11 on git 2.56.0, base by base: the scheme and the host are compared
+    without case, the scheme's default port IS the port's absence (`https://h:443`
+    reaches `https://h`, and `https://h` does NOT reach `https://h:8443`), the query
+    and the fragment are cut."""
+    u = (url or "").strip()
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", u)
+    if not m:
+        return None
+    scheme = m.group(1).lower()
+    rest = u[m.end():]
+    for sep in "?#":
+        i = rest.find(sep)
+        if i != -1:
+            rest = rest[:i]
+    slash = rest.find("/")
+    path = ""
+    if slash != -1:
+        path, rest = rest[slash:], rest[:slash]
+    at = rest.rfind("@")
+    user, hostport = ("", rest) if at == -1 else (rest[:at], rest[at + 1:])
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            return None
+        host, tail = hostport[1:end], hostport[end + 1:]
+        port = tail[1:] if tail.startswith(":") else ""
+    else:
+        colon = hostport.rfind(":")
+        host, port = (hostport, "") if colon == -1 else (hostport[:colon], hostport[colon + 1:])
+    if not host:
+        return None
+    if port and port == _DEFAULT_PORTS.get(scheme):
+        port = ""
+    return scheme, user, host.lower(), port, path
+
+
+def _host_matches(pattern: str, host: str) -> bool:
+    """git's host match (measured 30/11): the labels are aligned one for one, and a
+    label that is EXACTLY `*` stands for any one label; a `*` inside a label is a
+    literal (`f*.example.com` reaches nothing, `*.example.com` reaches
+    `foo.example.com` but not `bar.foo.example.com`)."""
+    p, u = pattern.split("."), host.split(".")
+    if len(p) != len(u):
+        return False
+    return all(pp == "*" or pp == uu for pp, uu in zip(p, u))
+
+
+def _path_reaches(base_path: str, url_path: str) -> bool:
+    """The base's path is a prefix of the URL's path, on a `/` boundary (measured
+    30/11: `/base` reaches `/base` and `/base/x.git`, never `/basefoo`; a trailing `/`
+    in the base changes nothing)."""
+    p = (base_path or "").strip()
+    if p in ("", "/"):
+        return True
+    if p.endswith("/"):
+        p = p[:-1]
+    if not p.startswith("/"):
+        p = "/" + p
+    u = (url_path or "").strip() or "/"
+    return u == p or u.startswith(p + "/")
+
+
+def _urlmatch_score(base: str, url: str) -> tuple[int, int, int] | None:
+    """git's own rule for a URL-specific section, AS A SCORE — None when it does not
+    match at all (measured 30/11 on git 2.56.0, base by base against
+    `git config --get-urlmatch`, and read on the wire).
+
+    The scheme is equal, the port is equal once the scheme's default is dropped, the
+    host is equal without case (a label that is exactly `*` stands for one label),
+    the user info -- when the base carries one -- is equal, and the base's path is a
+    prefix of the URL's path on a `/` boundary.
+
+    The score is `urlmatch`'s comparison key -- `(hostmatch_len, pathmatch_len,
+    user_matched)` -- where the host length is the length of the BASE's host TEXT, not
+    a measure of specificity: `127.0.0.*` (9 characters) ties with `127.0.0.1` (9),
+    while `*.0.0.1` (7) loses to it. The root key is a candidate like any other and
+    scores `(0, 0, 0)`."""
+    if base == "":
+        return (0, 0, 0)                  # the root key reaches every URL, and scores nothing
+    b, u = _url_parts(base), _url_parts(url)
+    if not b or not u:
+        return None
+    b_scheme, b_user, b_host, b_port, b_path = b
+    u_scheme, u_user, u_host, u_port, u_path = u
+    if b_scheme != u_scheme or b_port != u_port:
+        return None
+    if b_user and b_user != u_user:
+        return None
+    if not _host_matches(b_host, u_host):
+        return None
+    if not _path_reaches(b_path, u_path):
+        return None
+    return (len(b_host), len(b_path or ""), 1 if b_user else 0)
+
+
+def _base_reaches(base: str, url: str) -> bool:
+    """Does this base match that URL at all? git's rule, without the ordering."""
+    return _urlmatch_score(base, url) is not None
+
+
+def _kept_bases(entries: list[tuple[str, str, str]], url: str) -> list[tuple[str, str, str]]:
+    """The `(origin, key, value)` entries whose extraheader git PUTS ON THE WIRE, in
+    config order -- the collector of `urlmatch.c`, which keeps a candidate unless it is
+    STRICTLY worse than the best it has already seen.
+
+    Measured 30/11 on git 2.56.0.windows.2, read on the wire with the same bases in
+    different orders: `ROOT, HOSTPORT, *.0.0.1` sends ROOT and HOSTPORT, while
+    `ROOT, *.0.0.1, HOSTPORT` sends all three; `HOSTPORT, ROOT` sends HOSTPORT ALONE.
+    So the order of the config decides, and the root key is a candidate like any other.
+
+    The comparison is non-strict on purpose: a base of equal score is kept (`127.0.0.*`
+    and `127.0.0.1` both nine characters, both sent).
+
+    An EMPTY value carried by a KEPT entry clears the accumulated list; an empty carried
+    by a skipped (strictly-worse) entry is inert. Measured 30/11, nine vectors: a root
+    empty AFTER a more specific scoped winner leaves both surviving, while a scoped
+    empty BEFORE the root drops the root too -- `{root=A, scoped=""}` sends nothing but
+    `{root=A, scoped=A, root=""}` sends both. (Vectors from the vllm lane, re-measured
+    here.)"""
+    kept, best = [], (-1, -1, -1)
+    for entry in entries:
+        _, key, value = entry
+        base = _extraheader_base(key)
+        if base is None:
+            continue                      # not an extraheader of the http family
+        score = _urlmatch_score(base, url)
+        if score is None:
+            continue                      # git does not match this base at all
+        if score < best:
+            continue                      # strictly less specific than one read before it
+        best = score
+        if value == "":
+            kept.clear()                  # an EMPTY value on a KEPT entry resets the list
+            continue
+        kept.append(entry)
+    return kept
+
+
+def git_auth_state(wt: Path, token: str | None, git_env: dict | None) -> tuple[str, list[str]]:
+    """What git would SEND as an Authorization header for origin -- read FROM GIT
+    (30/11, review myia-web2:roo-extensions, point 3b).
+
+    ``git_auth_env`` rewrites the AUTHORIZATION extraheaders the launch baked into
+    GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n. That is exact for THAT channel, and says
+    nothing about the others git reads. Measured 30/11 on git 2.56.0.windows.2, the
+    headers read ON THE WIRE by a local server that records what it receives:
+
+    - several extraheaders go out on one request -- a wildcard host and the exact host
+      together, a shorter and a longer path together, every value of a multi-valued
+      key -- but not simply "every base that matches": the collector of `urlmatch.c`
+      keeps a candidate unless it is STRICTLY worse than the best it has already seen,
+      so the ORDER of the config decides. Same bases, order swapped, different wire
+      set: `ROOT, HOSTPORT, *.0.0.1` sends two headers, `ROOT, *.0.0.1, HOSTPORT`
+      sends three, and `HOSTPORT, ROOT` sends the scoped one ALONE -- the root key is a
+      candidate like any other, not an always-sent one.
+    - `git config --get-urlmatch http.extraheader <url>` names only the BEST match: it
+      is not the wire set. (A note of mine read it as one on 30/11: corrected here.)
+      "Every base that reaches origin" is not the wire set either: it over-includes, and
+      an oracle built on it can refuse a delivery while naming a base git never sends.
+      Both readings are mine, both measured false on the same day.
+
+    `_kept_bases` replays that collector over the entries in the order git EMITS them
+    (`--get-regexp --show-origin`), never re-sorted: the order IS the rule. Every entry
+    is a candidate of its own, duplicates of one key included (`{ROOT, ROOT}` sends
+    both). An EMPTY value carried by a KEPT entry resets the accumulated list, and is
+    replayed too (git's `http.extraHeader` doc, measured on the wire 30/11 across nine
+    vectors -- see `_kept_bases`): an empty on a base the collector keeps clears what
+    came before it, an empty on a base it skips is inert. Direction of error is now
+    removed: the oracle judges exactly what git sends. (Vectors: vllm lane, re-measured
+    here.)
+
+    A rewrite could therefore be recorded as effective while a dead token still went
+    out. So the truth is asked of git: every extraheader it can see is read, the ones
+    git would send for origin are kept, and every kept AUTHORIZATION header must carry
+    THIS token. A kept one that does not is a refusal that names its source: a dead
+    token that can reach the wire is never let through.
+
+    States, one meaning each:
+    - "inherited": no App token in hand -- git keeps its own credentials, as before;
+    - "not-in-env": an App token is in hand and git holds no Authorization extraheader
+      for origin -- nothing to rewrite, git will use its own credentials;
+    - "launch-header-refreshed": every Authorization extraheader that reaches origin
+      carries this token;
+    - "shadowed": one does not, or none can be read -- the delivery is refused rather
+      than pushed with a dead token.
+
+    The sources are "origin key" pairs as git reports them; never a value, never a
+    token. Never raises: an unreadable config is a refusal, not a crash."""
+    if not token or not gh_app_configured():
+        return "inherited", []
+    _, url = _git(wt, "remote", "get-url", "origin", timeout=60)
+    url = (url or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        url = ""          # no HTTP origin: only a plain http.extraheader can reach it
+    rc, out = _git(wt, "config", "--get-regexp", "--null", "--show-origin",
+                   r"(^|\.)extraheader$", timeout=60, env=git_env)
+    if rc not in (0, 1):
+        return "shadowed", [f"git config unreadable (rc {rc})"]
+    stale, fresh = [], False
+    for origin, key, value in _kept_bases(_extraheader_entries(out), url):
+        carried = _auth_header_token(value)
+        if carried is None:
+            continue                      # not an Authorization header: not ours to judge
+        if carried == token:
+            fresh = True
+        else:
+            stale.append(f"{origin} {key}".strip())
+    if stale:
+        return "shadowed", stale
+    return ("launch-header-refreshed" if fresh else "not-in-env"), []
+
+
+def _env_kw(env: dict | None) -> dict:
+    """`env=` for _git only when there is one: a None keeps the inherited environment."""
+    return {"env": env} if env is not None else {}
 
 
 PUSH_TIMEOUT_S = 900
 
 
 def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
-                 lease: str | None = None) -> tuple[int, str]:
+                 lease: str | None = None, env: dict | None = None) -> tuple[int, str]:
     """`git push -u origin <branch>` that never crashes the grain (22/11, CoursIA#28018).
 
     CoursIA's pre-push hook is `git lfs pre-push`: a manual push of #28018 took 85 s, the
@@ -7801,15 +8190,20 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
     (a resume from `pr-create-failed`, #1885 review). The push then carries
     `--force-with-lease=refs/heads/<branch>:<sha>`: origin is replaced only while it still
     sits on that commit, and refuses anything else. Never set on a first run, or on a
-    resume that has no such record -- a same-named branch is then refused, as before."""
+    resume that has no such record -- a same-named branch is then refused, as before.
+
+    `env` (29/11, ``git_auth_env``) is the environment of the two calls that reach origin:
+    the push, and the ls-remote that judges a timed-out one. None inherits the driver's."""
     extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
     try:
-        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout)
+        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
+                    **_env_kw(env))
     except subprocess.TimeoutExpired:
         pass
     try:
         _, head = _git(wt, "rev-parse", "HEAD", timeout=60)
-        lrc, lout = _git(wt, "ls-remote", "origin", f"refs/heads/{branch}", timeout=120)
+        lrc, lout = _git(wt, "ls-remote", "origin", f"refs/heads/{branch}", timeout=120,
+                         **_env_kw(env))
     except subprocess.TimeoutExpired:
         return 1, f"push timed out after {timeout} s; remote not readable either"
     if lrc == 0 and lout.split()[:1] == [head]:
@@ -8065,7 +8459,8 @@ def stage5_base_rev(wt_path: Path, rec: dict) -> str:
 
 
 def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
-                        base_rev: str = "HEAD", old_blob: str | None = None) -> dict:
+                        base_rev: str = "HEAD", old_blob: str | None = None,
+                        env: dict | None = None) -> dict:
     """Did the port's source twin move on origin/main since the port was built?
 
     22/11, CoursIA main red for every open PR: #27805 ported Sudoku-07-Norvig while
@@ -8082,13 +8477,15 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     grafts first when the source only gained markdown cells (23/11), then re-bases.
     ``base_rev`` is the revision the port was built on (``stage5_base_rev``);
     ``old_blob`` the source as a previous delivery attempt measured it (a build
-    already grafted is aligned with THAT source).
+    already grafted is aligned with THAT source). ``env`` is the fetch's environment
+    (``git_auth_env``): a header the launch baked with a dead token fails the fetch, and
+    the comparison would silently fall back to a stale origin/main.
 
     24/11: a source twin that did NOT move no longer pins the branch to the
     build base -- `none` starts it on the fetched origin/main too
     (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
     makes that same move itself, after the measure, on a first run."""
-    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main")
+    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main", **_env_kw(env))
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
                                                   old_blob=old_blob)
@@ -8340,10 +8737,33 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     row + inbound nav link + C# pair registration), twin-parity reseal LAST, REST
     PR create, delivery comment on the issue."""
     t0 = time.time()
+    # 29/11 (CoursIA#29186, see git_auth_env): the token handed to this stage was minted at
+    # run start, and git authenticates with what the launch baked. An App token lives 1 h:
+    # it is re-minted here, before the first gesture that reaches GitHub, for the gh legs
+    # and for git. A failed mint keeps the token the stage was given.
+    gh_token_state = "no-app"
+    if gh_app_configured():
+        fresh = refresh_gh_token(Path(getattr(args, "repo", None) or "."))
+        gh_token_state = "re-minted" if fresh else "mint-failed"
+        token = fresh or token
+    git_env = git_auth_env(token)
+    git_auth, git_auth_sources = git_auth_state(wt_path, token, git_env)
     nb_rel = args.notebook.replace("\\", "/")
     branch = delivery_branch(args)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
-    entry: dict = {"branch": branch}
+    entry: dict = {"branch": branch, "gh_token": gh_token_state,
+                   "git_auth": git_auth}
+    if git_auth == "shadowed":
+        # 30/11 (review myia-web2:roo-extensions, point 3b): the launch's header
+        # was rewritten, but another Authorization extraheader reaches git for
+        # origin -- a more specific section wins, or both ride. A dead token is
+        # never pushed: the delivery is refused, and the record says WHERE the
+        # other header lives (origin + key, never its value).
+        entry["git_auth_sources"] = git_auth_sources
+        entry["error"] = ("an Authorization extraheader git would send for origin"
+                          " is not the fresh token: no push with a dead token")
+        rec["verdict"], rec["pr"] = "pr-auth-shadowed", entry
+        return
     executed_as, kernel_note = published_execution_kernel(args, rec)
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
@@ -8374,7 +8794,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         base_rev = stage5_base_rev(wt_path, rec)
         old_blob = ((rec.get("stages") or {}).get("pr_resume") or {}).get("main_blob")
         drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
-                                    old_blob=old_blob)
+                                    old_blob=old_blob, **_env_kw(git_env))
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
         if drift.get("drift") in ("structure", "code", "deleted"):
@@ -8576,7 +8996,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # recorded at its push: origin is replaced only while it still sits there. A first run,
     # and every other resume, pushes without one and is refused as before.
     lease = ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
-    rc, out = _push_branch(wt_path, branch, lease=lease)
+    rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
         rec["verdict"], rec["pr"] = "pr-push-failed", entry
@@ -9521,6 +9941,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             mods = (local_modules(src_nb)
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
+            answer_cap = revise_cap(args)  # every revision call of this loop, halves included
+
             async def ask(findings: list, stage: str):
                 # `findings` = what THIS call answers: the round's, or one half of them
                 e = await sk_call_retry(
@@ -9529,26 +9951,27 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                     findings, conventions,
                                     spec=bool(getattr(args, "from_spec", False)),
                                     twin_view=twin, api_block=api_block, modules=mods),
-                    None, max_tokens=BUILD_MAX_TOKENS)
+                    None, max_tokens=answer_cap)
                 return await parse_or_repair(sk, args, rec, stage, e, None,
-                                             max_tokens=BUILD_MAX_TOKENS)
+                                             max_tokens=answer_cap,
+                                             timeout_defers=True)
 
             part, env = await ask(findings, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
             depth = max(0, int(getattr(args, "revise_bisect_depth", REVISE_BISECT_DEPTH)
                                or 0))
-            if (not part and depth and revision_cut(env, BUILD_MAX_TOKENS)
+            if (not part and depth and revision_cut(env, answer_cap)
                     and split_findings_by_cell(findings)):
                 # The one answer for every finding was cut at its cap: each half of the
                 # findings is asked on its own (see REVISE_BISECT_DEPTH, CoursIA#29148).
                 leaves: list = []
-                bis = {"why": "cut",
+                bis = {"why": "cut", "max_tokens": answer_cap,
                        "completion_tokens": (usage_fields(env).get("usage") or {}).get(
                            "completion_tokens"),
                        "cut_tail": (env.get("response") or "")[-300:], "leaves": leaves}
                 entry["bisect"] = bis
                 parts, refusal_env = await bisect_revision(
-                    ask, findings, f"6-revise+{rnd}", depth, leaves, BUILD_MAX_TOKENS)
+                    ask, findings, f"6-revise+{rnd}", depth, leaves, answer_cap)
                 bis["lost_findings"] = sum(lf["findings"] for lf in leaves if lf.get("lost"))
                 if refusal_env is not None:
                     env = refusal_env        # the defer contract below reads this envelope
@@ -9560,7 +9983,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             if not part:
                 entry["result"] = (gate_refusal(env) or call_failure(env) or "unparsed")
                 entry["raw_tail"] = (env.get("response") or "")[-1500:]
-                refusal = defer_refusal(env)
+                refusal = (defer_refusal(env)
+                           or revise_timeout_refusal(env, f"6-revise+{rnd}"))
                 if refusal:
                     # scheduler defer contract: the round was never held, so the reject it
                     # would have answered is not this run's last word either. Measured 23/11
@@ -9822,8 +10246,9 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 # the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
 # -- the recycling of a paid grain, never a rebuild.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
-                       "pr-push-failed", "pr-repo-unresolved", "pr-create-failed",
-                       "pr-rebase-failed", "pr-integration-red:")
+                       "pr-push-failed", "pr-auth-shadowed", "pr-repo-unresolved",
+                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:")
+
 
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
@@ -10735,10 +11160,12 @@ def _seat_credential_gaps(args) -> list[str]:
 
     Refuses on NAMES only -- role, agent, model entry, environment variable -- never on a
     value, and only the certain case: the variable sk-agent will read is empty here AND the
-    entry carries no literal it would fall back to. Everything this cannot read (an
-    unreadable config, an unknown preset, a model entry it cannot find) is left to sk-agent,
-    which refuses those by name. `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a
-    seat whose endpoint serves without a key.
+    entry carries no literal it would fall back to. Everything this cannot read is left
+    alone: an unreadable config (the path check owns it), a model entry it cannot find
+    (sk-agent refuses that by name), and an agent it cannot find -- there is no credential
+    to judge, so that one is `_unknown_agents`'s question, asked by the same `_preflight`.
+    `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the check for a seat whose endpoint serves
+    without a key.
     """
     if os.environ.get("NBCODER_PREFLIGHT_CREDENTIALS", "").strip() == "0":
         return []
@@ -10768,6 +11195,71 @@ def _seat_credential_gaps(args) -> list[str]:
             gaps.append(f"{role}: agent {agent_id} -> model {ref} reads its key from "
                         f"${var}, which is not set in this environment")
     return gaps
+
+
+def _unknown_agents(args) -> list[str]:
+    """Agent ids this launch names that the seat's config does not define (29/11).
+
+    Port of vllm b402fadca7 (vllm#455, 16/11: `unknown_agent`), on the premise this tree
+    was measured to have. Every nb_coder call -- the coder's through `sk_call`, the
+    verifier's through `nb_coder_verify.py` -- sends an `agent_spec` whose `extends` is the
+    agent id, and the server reads that id two ways (sk_agent.py, "Resolve agent /
+    agent_spec"; measured 29/11 22:42-22:44Z against this tree's server, on a probe config
+    whose single model listens on a closed local port -- zero model token):
+
+    - a NON-EMPTY id is looked up exactly as written: `agent_spec.extends '<id>' not
+      found`, plus the configured ids. A typo is therefore refused BY NAME -- but on the
+      first model call, after the worktree was cut and the claim posted, and it reads
+      back as `stage1-call-failed`, a failure of class `run`;
+    - a KNOWN id carrying a `[model]` suffix is refused the same way: the legacy
+      resolution strips that suffix, the spec path does not;
+    - an EMPTY id (`--agent ""`, an unset shell variable) leaves `extends` falsy, and the
+      server falls to that legacy resolution: the config's DEFAULT agent is created and
+      its model is called, with no refusal anywhere. That is the substitution the 16/11
+      commit was written for; it is still reachable here, through the empty id.
+
+    `_seat_credential_gaps` skips an agent it cannot find (nothing to judge), so the two
+    checks are complementary. Judged: the ids the launch will pass, coder and (from stage
+    4) verifier -- the roles `_seat_credential_gaps` reads. Only a readable config that
+    defines at least one agent accuses; on any read error, or a config that defines none
+    (a stub `{}`, not a seat), nothing is refused. The ids are read the way the server
+    builds its own map (`sk_agent_config.py`): `agents[].id` on a version-2 config, one
+    agent per enabled model once a version-1 config is migrated.
+    """
+    try:
+        cfg = json.loads(Path(SK_CONFIG).read_text(encoding="utf-8"))
+        if cfg.get("config_version", 0) < 2:     # the server migrates v1: an agent per model
+            ids = {m["id"] for m in cfg.get("models") or []
+                   if isinstance(m, dict) and m.get("id") and m.get("enabled", True)}
+        else:
+            ids = {a["id"] for a in cfg.get("agents") or [] if isinstance(a, dict) and a.get("id")}
+    except Exception:
+        return []                 # not this check's question: the path check above already ran
+    if not ids:
+        # A config that defines no agent at all is not a name-resolution question: it
+        # cannot serve anything (`{}` is the shape of a stub, not of a seat), and the
+        # server answers the first call with its own error. Fail OPEN, as for any other
+        # config this check cannot read.
+        return []
+    shown = ", ".join(sorted(str(i) for i in ids)[:8]) + (" …" if len(ids) > 8 else "")
+    roles = [("coder", "--agent", args.agent)]
+    if args.max_stage >= 4:       # the verifier is a separate process on the same config + env
+        roles.append(("verifier", "--verifier-agent", args.verifier_agent))
+    unknown: list[str] = []
+    judged: set[str] = set()
+    for role, flag, agent_id in roles:
+        name = str(agent_id or "")
+        if name in ids or name in judged:
+            continue
+        judged.add(name)
+        if not name:
+            unknown.append(f"{role}: {flag} names no agent — sk-agent then serves the config's "
+                           "DEFAULT agent (an empty shell variable?)")
+        else:
+            unknown.append(f"{role}: {flag} {name!r} is not an agent this seat's config defines "
+                           f"({SK_CONFIG.name}: {shown or '(none)'}) — the server looks an id up "
+                           "exactly as written, a [model] suffix included")
+    return unknown
 
 
 def _tree_has(repo: Path, rev: str, rel: str) -> str | None:
@@ -10867,11 +11359,14 @@ def _preflight(ap, args) -> None:
     where two refusals land in the same second: the second copy would silently replace the
     first. `_keep_prior_trace` never replaces an existing copy, it adds a suffix instead.
 
-    Four refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
+    Five refusals, one per thing a seat gets wrong: a wired PATH that does not resolve here,
     a SERVER that is not the tree this driver runs from (`_server_drift`, 28/11), a model
     CREDENTIAL that does not resolve here (`_seat_credential_gaps`, 24/11), a TARGET the
-    launch cannot reach (`_launch_target_gap`, 24/11). Each is asked only once the previous
-    one is clean, and each names its own remedy in its own verdict.
+    launch cannot reach (`_launch_target_gap`, 24/11) and a model AGENT id the seat's config
+    does not define (`_unknown_agents`, 29/11). Each is asked only once the previous one is
+    clean, in the order the launch meets them -- the target is resolved before the worktree
+    is cut (stage 0), the agent id is read at the first model call -- and each names its own
+    remedy in its own verdict.
     """
     missing = [f"{name}={path}" for name, path, ok in (
         ("sk_agent.py (NBCODER_SK_DIR)", SK_DIR / "sk_agent.py", (SK_DIR / "sk_agent.py").is_file()),
@@ -10883,7 +11378,8 @@ def _preflight(ap, args) -> None:
     drift = None if missing else _server_drift()
     credential = [] if (missing or drift) else _seat_credential_gaps(args)
     target_gap = None if (missing or drift or credential) else _launch_target_gap(args)
-    if not missing and not drift and not credential and not target_gap:
+    unknown = [] if (missing or drift or credential or target_gap) else _unknown_agents(args)
+    if not missing and not drift and not credential and not target_gap and not unknown:
         return
     if missing:
         verdict = "refused-wiring-unresolved"
@@ -10904,9 +11400,9 @@ def _preflight(ap, args) -> None:
                   "config or on a command line); sk-agent sends no usable key and the first "
                   "call answers 401: " + " | ".join(credential)
                   + " | NBCODER_PREFLIGHT_CREDENTIALS=0 disables this check")
-    else:
+    elif target_gap:
         verdict = "refused-target-unresolved"
-        gap = target_gap or {}
+        gap = target_gap
         sha = gap.get("origin_main")
         reason = gap.get("reason")
         if reason == "source-nb-absent":
@@ -10925,6 +11421,11 @@ def _preflight(ap, args) -> None:
                       "names no twin — a creation grain passes --source-nb <repo-relative twin> "
                       "(or --from-spec with --meta-from); a correction names a notebook that "
                       "exists on origin/main")
+    else:
+        verdict = "refused-agent-unknown"
+        detail = ("an agent this launch names is not one the seat's config defines — name an "
+                  "id of that config (a per-step model is --coder-model / --verifier-model, "
+                  "never an `id[model]` suffix): " + " | ".join(unknown))
     fields = {}
     if missing:
         fields["wiring_missing"] = missing
@@ -10934,6 +11435,10 @@ def _preflight(ap, args) -> None:
         fields["credential_missing"] = credential
     if target_gap:
         fields["target_gap"] = target_gap
+    if unknown:
+
+        fields["agent_unknown"] = unknown
+
     # One recorder for every refusal before spend (ms#1912 review, 27/11): the trace,
     # the ledger line and the stdout verdict line are written the same way here and
     # in `_refuse_held_branch`.
@@ -11150,6 +11655,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="a revision answer cut at its token cap is re-asked per half of "
                          "the findings (split by cited cell), halving again up to this "
                          "depth (0 = the cut round stays unparsed, as before)")
+    ap.add_argument("--revise-max-tokens", type=int, default=REVISE_MAX_TOKENS,
+                    help="token cap of ONE revision answer. An answer that reaches it is "
+                         "cut and re-asked per half of the findings (--revise-bisect-depth); "
+                         "the build cap is too far for a loaded stream to reach inside the "
+                         "model entry's request timeout, so a long revision died there with "
+                         "nothing to bisect (0 = the build cap, as before)")
     ap.add_argument("--revise-from", default=None,
                     help="resume a REJECTED grain from its issue-<N>.json trace: no new "
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
@@ -11176,6 +11687,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
+    # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
+    # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
+    # absolute directory -- so a RELATIVE --out-dir made stage 2 execute a file that does
+    # not exist from where the server stands. Measured 16/11 (CoursIA#26804): the build was
+    # produced (83 407 B) and then every one of 11 cells returned "Notebook file not
+    # found", verdict built-execution-failed. Resolving at the build alone would leave the
+    # same trap in the other consumers (the claim lock sits beside this directory: one
+    # directory spelled two ways is two locks); here it cannot come back. The default was
+    # absolute already -- only an explicit relative path is rewritten.
+    args.out_dir = str(Path(args.out_dir).resolve())
     # Fail loud, never quiet (F1/F2, vllm#438): a claim under an identity the operator did not
     # choose breaks the registry guard itself, and a per-seat --repo default is a fourth
     # resolution path the README does not document.

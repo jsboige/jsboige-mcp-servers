@@ -86,6 +86,49 @@ def test_the_target_already_on_main_rejects():
     assert v["rust_on_main"] is True and L.reject_reason(v) == "target-on-main"
 
 
+CS = "MyIA.AI.Notebooks/Sudoku/S-01-CSharp.ipynb"
+
+
+def test_a_csharp_target_is_a_target():
+    # 01/12: a C#-target leaf (lot #29786-#29810) was dropped `no-target`: the regex read Rust only.
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=f"Cible : {CS}")), tree={PY}, lane="me:lane")
+    assert v["target"] == CS and v["source_on_main"] is True and v["target_on_main"] is False
+    assert v["feedable"] is True and L.reject_reason(v) is None
+
+
+def test_a_csharp_target_already_on_main_rejects_on_its_own_language():
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=f"Cible : {CS}")), tree={PY, CS, RUST},
+                       lane="me:lane")
+    assert v["target_on_main"] is True and L.reject_reason(v) == "target-on-main"
+
+
+def test_a_rust_twin_mentioned_in_a_csharp_body_does_not_override_the_target():
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=f"Cible : {CS}\n(jumeau lu : {RUST})")),
+                       tree={PY, RUST}, lane="me:lane")
+    assert v["target"] == CS and v["target_on_main"] is False and v["feedable"] is True
+
+
+def test_a_csharp_twin_cited_before_the_target_does_not_override_it():
+    # 01/12: 12 open Rust leaves cite their C# twin on a « Voir : » line, before « - Cible : ».
+    # Read on the first port path, 4 leaves still to port were rejected `target-on-main` because
+    # the twin is on main (#28880, #29181, #29186, #29188).
+    body = f"Voir : jumeau C# `{CS}` (lot #29786).\n\n- Source Python : `{PY}`\n- Cible : `{RUST}`"
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=body)), tree={PY, CS}, lane="me:lane")
+    assert v["target"] == RUST and v["rust_on_main"] is False and v["csharp_on_main"] is True
+    assert v["target_on_main"] is False and v["feedable"] is True and L.reject_reason(v) is None
+    # The declared line is read in the three real shapes of the lot specs.
+    for head in ("- Cible : ", "- **Cible** : "):
+        assert L.target_path(f"{head}`{CS}`\n(jumeau lu : {RUST})") == CS
+    assert L.target_path(f"- Cible C# : `{CS}`") == CS
+
+
+def test_a_body_with_no_declared_target_is_read_on_its_first_port_path():
+    # #28542 cites Rust notebooks already on main and declares no target: same verdict as before.
+    body = f"Les carnets Rust déjà sur `main` : `{RUST}`."
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=body)), tree={PY, RUST}, lane="me:lane")
+    assert v["target"] == RUST and L.reject_reason(v) == "target-on-main"
+
+
 def test_a_missing_source_twin_rejects_a_port_grain():
     v = L.leaf_verdict(1, gh=gh_factory(issue()), tree=set(), lane="me:lane")
     assert v["source_on_main"] is False and L.reject_reason(v) == "source-absent"

@@ -49,6 +49,14 @@ import type {
  */
 export interface RooSyncMailboxReadOptions {
   bodyChars?: number;
+  /**
+   * Whole-channel reads only (#4731 lever 6). Narrows the live set to the
+   * rows carrying `options.expires_at`, `options.auto_destruct` or
+   * `options.destruct_after`: the two background sweeps (auto-destruct
+   * cleanup, expiry reminders) cannot act on any other row. Off by default —
+   * every other caller keeps the full live set.
+   */
+  autoDestructOnly?: boolean;
 }
 
 export interface UnifiedStoreReaderConfig {
@@ -130,6 +138,14 @@ export interface ConversationListRow extends ConversationRow {
 export interface IUnifiedStoreReader {
   init(): Promise<void>;
   close(): Promise<void>;
+  /**
+   * #4731 lever 4 — replace the connection pool after a PG host cut, dropping
+   * the dead idle clients at once instead of one per failed read. Optional:
+   * only the real PG reader has a pool to recycle; other implementations
+   * (Null, tests, in-memory doubles) simply do not expose it.
+   * @returns false when there was no pool to recycle.
+   */
+  recyclePool?(): boolean;
   /** Lookup a single conversation by task_id. */
   getConversation(taskId: string): Promise<ConversationRow | null>;
   /**
@@ -175,6 +191,25 @@ export interface IUnifiedStoreReader {
    * `RooSyncMailboxReadOptions`).
    */
   getRooSyncMailbox(machineId: string, opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]>;
+  /**
+   * #4731 lever 3 (a) — inbox counts as a server-side aggregate.
+   *
+   * `getFilteredCount` needs three numbers; counting them in JS fetched the
+   * whole live mailbox for every call. The aggregate keeps the SAME candidate
+   * clause as the mailbox read (mailbox index, D5) and reproduces
+   * `perReaderStatus` (broadcast / machine-wide / targeted) in a CASE, so the
+   * counts are identical to the row-counting path without a single row
+   * crossing the wire. It counts the UNREAD verdict and takes read as its
+   * complement, as that path does.
+   *
+   * Precondition: `machineId` is a BARE machine id. The caller
+   * (`countChannelInboxFromPg`) keeps a composite id and a broadcast word on
+   * the row-counting path, where the raw id is what gets compared.
+   */
+  countRooSyncMailbox(
+    machineId: string,
+    workspaceId?: string
+  ): Promise<{ total: number; unread: number; read: number }>;
   /** Full-fidelity lookup of one channel message by id (any status). */
   getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null>;
   /**
@@ -184,7 +219,9 @@ export interface IUnifiedStoreReader {
    * mailbox read is recipient-scoped and cannot express them.
    *
    * #4731 — `opts.bodyChars` bounds the body exactly as the mailbox read
-   * does; the sweeps pass `{ bodyChars: 0 }` (neither consumer reads it).
+   * does; the sweeps pass `{ bodyChars: 0, autoDestructOnly: true }`
+   * (neither consumer reads it, and neither can act on a row without an
+   * auto-destruct key).
    */
   getRooSyncChannelMessages(opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]>;
 
@@ -338,6 +375,9 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async ping(): Promise<boolean> { return false; }
   isNull(): boolean { return true; }
   async getRooSyncMailbox(_machineId: string, _opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]> { return []; }
+  async countRooSyncMailbox(_machineId: string, _workspaceId?: string): Promise<{ total: number; unread: number; read: number }> {
+    return { total: 0, unread: 0, read: 0 };
+  }
   async getRooSyncMessageById(_id: string): Promise<RooSyncMessageRow | null> { return null; }
   async getRooSyncChannelMessages(): Promise<RooSyncMessageRow[]> { return []; }
   async getRooSyncDashboard(_key: string): Promise<{

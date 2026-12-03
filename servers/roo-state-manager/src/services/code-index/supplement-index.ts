@@ -30,7 +30,7 @@ import { createHash } from 'crypto';
 import { closeSync, openSync, readFileSync, readSync, statSync } from 'fs';
 import { join } from 'path';
 import { classifyZooPath } from './zoo-eligibility.js';
-import { listGitVisiblePaths, readOriginUrl } from './git-visible.js';
+import { listWsWriterPopulationPaths, readOriginUrl } from './git-visible.js';
 import { responsePoints } from './ws-index-writer.js';
 // #4736 P1: the vectors-config parser is shared with the ws-* probe so the sup-
 // template read and the ws-* probe can never drift on the shape they parse.
@@ -369,7 +369,7 @@ export async function selectSupplementFiles(
 	options: { maxFileBytes?: number } = {},
 ): Promise<SupplementSelection> {
 	const maxBytes = options.maxFileBytes ?? MAX_SUPPLEMENT_FILE_BYTES;
-	const paths = await listGitVisiblePaths(workspaceRoot);
+	const paths = await listWsWriterPopulationPaths(workspaceRoot);
 	if (paths === null) {
 		throw new Error(`not a git workspace (or git unavailable): ${workspaceRoot}`);
 	}

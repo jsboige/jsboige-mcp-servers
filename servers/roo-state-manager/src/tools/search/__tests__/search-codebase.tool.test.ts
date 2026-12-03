@@ -6,6 +6,7 @@
  */
 
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
+import { join } from 'path';
 
 const { mockGetQdrantClient, mockQdrant, mockEmbeddingCreate, mockExistsSync, mockReaddirSync, mockReadFileSync, mockStatSync } = vi.hoisted(() => ({
 	mockGetQdrantClient: vi.fn(),
@@ -1875,23 +1876,34 @@ describe('search-codebase.tool', () => {
 				mockQdrant.scroll.mockResolvedValue({
 					points: ['src/a.ts', 'src/b.ts', 'mcps/internal/src/c.ts'].map(filePath => ({ payload: { filePath } }))
 				});
-				mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout?: string) => void) =>
-					args.includes('--recurse-submodules')
-						? cb(null, ['src/a.ts', 'src/b.ts', 'mcps/internal/src/c.ts', 'scripts/x.ps1', '.claude/rules/r.md', 'node_modules/p/i.js'].join('\0') + '\0')
-						: cb(null, 'notes.txt\0'));
+				// #2609: same population as the `ws-` writer — the parent's files plus the
+				// populated first-hand submodule (listed as a gitlink), no other submodule.
+				const gitByRepo = (root: string, tracked: string[], untracked: string[]) =>
+					(_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout?: string) => void) =>
+						(args.includes('--others') ? cb(null, untracked) : cb(null, tracked.join('\0') + (tracked.length ? '\0' : '')));
+				mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout?: string) => void) => {
+					const root = args[1];
+					if (root === '/ws/4352-git') return gitByRepo(root, ['src/a.ts', 'src/b.ts', 'mcps/internal', 'roo-code', 'scripts/x.ps1', '.claude/rules/r.md', 'node_modules/p/i.js'], 'notes.txt\0')(_cmd, args, _opts, cb);
+					if (root === join('/ws/4352-git', 'mcps/internal')) return gitByRepo(root, ['src/c.ts'], '')(_cmd, args, _opts, cb);
+					cb(Object.assign(new Error(`unexpected repo ${root}`), { code: 'ENOENT' }));
+				});
 				// The walk would see 50 gitignored files: it must not be consulted.
 				mockReaddirSync.mockImplementation(() => Array.from({ length: 50 }, (_, i) => ({ name: `ignored${i}.ts`, isDirectory: () => false, isFile: () => true })));
 				try {
 					const parsed = JSON.parse((await handleCodebaseSearch({ query: 'git probe', workspace: '/ws/4352-git' })).content[0].text);
 					expect(parsed.status).toBe('success');
-					// Eligible: src/a.ts, src/b.ts, mcps/internal/src/c.ts (submodule), notes.txt (untracked, not ignored).
-					// Not eligible: .ps1 (extension), .claude/** (hidden), node_modules/**.
+					// Eligible: src/a.ts, src/b.ts, mcps/internal/src/c.ts (first-hand submodule), notes.txt (untracked, not ignored).
+					// Not eligible: .ps1 (extension), .claude/** (hidden), node_modules/**; roo-code (gitlink, not first-hand) is not recursed.
 					expect(parsed.coverage.eligible_files).toBe(4);
 					expect(parsed.coverage.indexed_files).toBe(3);
 					expect(parsed.coverage.coverage_ratio).toBe(0.75);
 					const gitCalls = mockExecFile.mock.calls.map(c => (c[1] as string[]).join(' '));
-					expect(gitCalls).toContain('-C /ws/4352-git ls-files --recurse-submodules -z');
+					expect(gitCalls).toContain('-C /ws/4352-git ls-files -z');
 					expect(gitCalls).toContain('-C /ws/4352-git ls-files --others --exclude-standard -z');
+					expect(gitCalls).toContain(`-C ${join('/ws/4352-git', 'mcps/internal')} ls-files -z`);
+					// the reference checkout is never listed
+					expect(gitCalls.some(c => c.includes('roo-code ls-files'))).toBe(false);
+					expect(gitCalls.some(c => c.includes('--recurse-submodules'))).toBe(false);
 				} finally {
 					mockExecFile.mockImplementation(gitFails);
 				}
@@ -1902,10 +1914,10 @@ describe('search-codebase.tool', () => {
 			test('a git workspace reports the files Zoo never indexes, at the top level (#4352 a1)', async () => {
 				mockQdrant.scroll.mockResolvedValue({ points: [{ payload: { filePath: 'src/a.ts' } }] });
 				mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: unknown, cb: (err: Error | null, stdout?: string) => void) =>
-					args.includes('--recurse-submodules')
-						? cb(null, ['src/a.ts', 'scripts/x.ps1', 'scripts/y.ps1', 'tools/read.mjs', '.claude/rules/r.md',
-							'docs/img/a.png', 'node_modules/p/i.ps1'].join('\0') + '\0')
-						: cb(null, ''));
+					args.includes('--others')
+						? cb(null, '')
+						: cb(null, ['src/a.ts', 'scripts/x.ps1', 'scripts/y.ps1', 'tools/read.mjs', '.claude/rules/r.md',
+							'docs/img/a.png', 'node_modules/p/i.ps1'].join('\0') + '\0'));
 				try {
 					const parsed = JSON.parse((await handleCodebaseSearch({ query: 'blind probe', workspace: '/ws/4352-blind' })).content[0].text);
 					expect(parsed.status).toBe('success');

@@ -69,10 +69,19 @@ import {
   mapRowToMessage,
   mapRowToListItem,
   readChannelInboxFromPg,
+  readChannelMailboxFromPg,
+  readWholeChannelFromPg,
+  readChannelSweepRowsFromPg,
   countChannelInboxFromPg,
   getChannelMessageFromPg,
 } from '../roosync-channel-read.js';
 import { mapMessageToRow } from '../roosync-channel-dual-write.js';
+import {
+  channelPgBreakerState,
+  noteChannelPgReadFailure,
+  resetChannelPgBreakerForTests,
+} from '../channel-pg-breaker.js';
+import type { IUnifiedStoreReader } from '../UnifiedStoreReader.js';
 import { setBackfillMarkerState } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 import { MessageManager } from '../../MessageManager.js';
 
@@ -616,6 +625,100 @@ describe('markAsRead broadcast mirror (#3151 Phase B)', () => {
   }
 });
 
+// ─── Lever 4 (#4731): the failure class travels to the breaker ────────
+//
+// The helpers return null on failure and MessageManager owns the breaker
+// note — so the only road for the error's class is a report made in the
+// catch, consumed by the note that follows. A host-gone failure also asks
+// the reader to drop its idle pooled clients: pg-pool hands them back out
+// one per read, and each dead one costs a failed read.
+
+describe('lever 4 (#4731) — a failed read reports its class to the breaker', () => {
+  let savedMs: string | undefined;
+  let savedHostMs: string | undefined;
+
+  beforeEach(() => {
+    resetChannelPgBreakerForTests();
+    savedMs = process.env.CHANNEL_PG_BREAKER_MS;
+    savedHostMs = process.env.CHANNEL_PG_BREAKER_HOST_MS;
+    process.env.CHANNEL_PG_BREAKER_MS = '300000';
+    delete process.env.CHANNEL_PG_BREAKER_HOST_MS;
+  });
+
+  afterEach(() => {
+    resetChannelPgBreakerForTests();
+    if (savedMs === undefined) delete process.env.CHANNEL_PG_BREAKER_MS;
+    else process.env.CHANNEL_PG_BREAKER_MS = savedMs;
+    if (savedHostMs === undefined) delete process.env.CHANNEL_PG_BREAKER_HOST_MS;
+    else process.env.CHANNEL_PG_BREAKER_HOST_MS = savedHostMs;
+  });
+
+  /** A reader whose every read rejects with `error`, plus a recycle seam. */
+  function failingReader(error: Error): { reader: IUnifiedStoreReader; recyclePool: ReturnType<typeof vi.fn> } {
+    const reject = vi.fn().mockRejectedValue(error);
+    const recyclePool = vi.fn(() => true);
+    const reader = {
+      isNull: () => false,
+      getRooSyncMailbox: reject,
+      getRooSyncMessageById: reject,
+      getRooSyncChannelMessages: reject,
+      recyclePool,
+    } as unknown as IUnifiedStoreReader;
+    return { reader, recyclePool };
+  }
+
+  /** What MessageManager does right after a helper returned null. */
+  function noteIt(): string | null {
+    noteChannelPgReadFailure();
+    return channelPgBreakerState().lastTripKind;
+  }
+
+  const hostRefused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' });
+  const statementTimeout = Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+
+  test('host gone → reported to the breaker, and the reader pool is recycled', async () => {
+    const { reader, recyclePool } = failingReader(hostRefused);
+
+    expect(await readChannelInboxFromPg(reader, 'myia-ai-01')).toBeNull();
+
+    expect(recyclePool).toHaveBeenCalledTimes(1);
+    expect(noteIt()).toBe('host-gone');
+  });
+
+  test('seat fault → reported as such, the pool is left alone', async () => {
+    const { reader, recyclePool } = failingReader(statementTimeout);
+
+    expect(await readChannelInboxFromPg(reader, 'myia-ai-01')).toBeNull();
+
+    expect(recyclePool).not.toHaveBeenCalled();
+    expect(noteIt()).toBe('seat-fault');
+  });
+
+  test('a reader without the recycle seam is still served (the method is optional)', async () => {
+    const reader = { ...getReaderDouble() } as IUnifiedStoreReader; // no recyclePool
+    mockGetRooSyncMailbox.mockRejectedValueOnce(hostRefused);
+
+    expect(await readChannelInboxFromPg(reader, 'myia-ai-01')).toBeNull();
+    expect(noteIt()).toBe('host-gone');
+  });
+
+  test.each([
+    ['readChannelInboxFromPg', (reader: IUnifiedStoreReader) => readChannelInboxFromPg(reader, 'myia-ai-01')],
+    ['readChannelMailboxFromPg', (reader: IUnifiedStoreReader) => readChannelMailboxFromPg(reader, 'myia-ai-01')],
+    ['countChannelInboxFromPg', (reader: IUnifiedStoreReader) => countChannelInboxFromPg(reader, 'myia-ai-01')],
+    ['readWholeChannelFromPg', (reader: IUnifiedStoreReader) => readWholeChannelFromPg(reader)],
+    ['readChannelSweepRowsFromPg', (reader: IUnifiedStoreReader) => readChannelSweepRowsFromPg(reader, 'myia-ai-01')],
+    ['getChannelMessageFromPg', (reader: IUnifiedStoreReader) => getChannelMessageFromPg(reader, 'msg-1')],
+  ])('%s — host gone: null returned, class reported, pool recycled once', async (_label, read) => {
+    const { reader, recyclePool } = failingReader(hostRefused);
+
+    expect(await read(reader)).toBeNull();
+
+    expect(recyclePool).toHaveBeenCalledTimes(1);
+    expect(noteIt()).toBe('host-gone');
+  });
+});
+
 // ─── PgUnifiedStoreReader SQL shape ─────────────────────────────────
 
 describe('PgUnifiedStoreReader channel SQL shape', () => {
@@ -691,6 +794,43 @@ describe('PgUnifiedStoreReader channel SQL shape', () => {
     expect(bodylessSql).not.toContain('SELECT *');
     // Constant '' — no bind parameter for the body.
     expect(mockQuery.mock.calls.at(-1)![1]).toEqual([]);
+  });
+
+  test('whole-channel read with autoDestructOnly narrows the row set server-side (#4731 lever 6)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    await reader.getRooSyncChannelMessages({ bodyChars: 0, autoDestructOnly: true });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+
+    // The two sweeps only ever act on a row that carries one of these keys
+    // (cleanupExpiredIn, expiryReminderMinutesLeft); every other live row is
+    // fetched today for nothing.
+    for (const key of ['expires_at', 'auto_destruct', 'destruct_after']) {
+      expect(sql).toContain(`options ? '${key}'`);
+    }
+    expect(sql).toContain(' OR ');
+    // It is a row filter: inside the WHERE clause, before the ordering.
+    const predicateAt = sql.indexOf("options ? 'expires_at'");
+    expect(predicateAt).toBeGreaterThan(sql.indexOf('WHERE'));
+    expect(predicateAt).toBeLessThan(sql.indexOf('ORDER BY'));
+    // No bind parameter is added; the body projection is unchanged.
+    expect(mockQuery.mock.calls.at(-1)![1]).toEqual([]);
+    expect(sql).toContain("'' AS body");
+  });
+
+  test('whole-channel read without autoDestructOnly keeps the full live set (default unchanged)', async () => {
+    const { PgUnifiedStoreReader } = await import('../PgUnifiedStoreReader.js');
+    const reader = new PgUnifiedStoreReader({
+      connectionString: 'postgres://t:t@localhost:5432/x',
+    });
+
+    await reader.getRooSyncChannelMessages({ bodyChars: 0 });
+    const sql = String(mockQuery.mock.calls.at(-1)![0]);
+
+    expect(sql).not.toContain("options ? '");
   });
 
   test('by-id lookup is a primary-key select', async () => {
