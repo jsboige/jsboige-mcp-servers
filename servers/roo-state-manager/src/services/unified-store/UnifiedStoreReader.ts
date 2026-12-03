@@ -191,6 +191,25 @@ export interface IUnifiedStoreReader {
    * `RooSyncMailboxReadOptions`).
    */
   getRooSyncMailbox(machineId: string, opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]>;
+  /**
+   * #4731 lever 3 (a) — inbox counts as a server-side aggregate.
+   *
+   * `getFilteredCount` needs three numbers; counting them in JS fetched the
+   * whole live mailbox for every call. The aggregate keeps the SAME candidate
+   * clause as the mailbox read (mailbox index, D5) and reproduces
+   * `perReaderStatus` (broadcast / machine-wide / targeted) in a CASE, so the
+   * counts are identical to the row-counting path without a single row
+   * crossing the wire. It counts the UNREAD verdict and takes read as its
+   * complement, as that path does.
+   *
+   * Precondition: `machineId` is a BARE machine id. The caller
+   * (`countChannelInboxFromPg`) keeps a composite id and a broadcast word on
+   * the row-counting path, where the raw id is what gets compared.
+   */
+  countRooSyncMailbox(
+    machineId: string,
+    workspaceId?: string
+  ): Promise<{ total: number; unread: number; read: number }>;
   /** Full-fidelity lookup of one channel message by id (any status). */
   getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null>;
   /**
@@ -356,6 +375,9 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async ping(): Promise<boolean> { return false; }
   isNull(): boolean { return true; }
   async getRooSyncMailbox(_machineId: string, _opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]> { return []; }
+  async countRooSyncMailbox(_machineId: string, _workspaceId?: string): Promise<{ total: number; unread: number; read: number }> {
+    return { total: 0, unread: 0, read: 0 };
+  }
   async getRooSyncMessageById(_id: string): Promise<RooSyncMessageRow | null> { return null; }
   async getRooSyncChannelMessages(): Promise<RooSyncMessageRow[]> { return []; }
   async getRooSyncDashboard(_key: string): Promise<{

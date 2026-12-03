@@ -34,7 +34,7 @@ import { isChannelReadPgEnabled } from '@vibesync/core/services/unified-store/pg
 import { ensureBackfillMarkersFresh } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 import { withColdPoolResume } from './pg-cold-pool-resume.js';
 import { noteChannelPgReadError } from './channel-pg-breaker.js';
-import { parseMachineWorkspace, matchesRecipient, perReaderStatus, isMachineWideTarget } from '../../utils/message-helpers.js';
+import { parseMachineWorkspace, matchesRecipient, perReaderStatus, canonicalMachineId, isMachineWideTarget } from '../../utils/message-helpers.js';
 import { applyReadTracking } from '../../utils/read-tracking.js';
 import { updateRooSyncMessagePrimary } from './roosync-channel-write.js';
 import { mapMessageToRow } from './roosync-channel-dual-write.js';
@@ -305,8 +305,30 @@ export async function countChannelInboxFromPg(
   workspaceId?: string
 ): Promise<{ total: number; unread: number; read: number } | null> {
   try {
-    // #4131 B15 — count only: no consumer below reads the body (statuses come
-    // from read_by/read_by_workspace/options), so the query skips it entirely.
+    // #4731 lever 3 (a) — one aggregate instead of the whole mailbox. The
+    // SQL reproduces perReaderStatus branch for branch (broadcast, machine-
+    // wide, targeted); the row-counting path below stays as the fallback for
+    // an untyped reader double that predates the method (the method is on
+    // IUnifiedStoreReader, but several test doubles are cast, not typed), and
+    // as the reference the aggregate was checked against.
+    //
+    // Eligibility — a BARE machine id. The aggregate binds the PARSED machine,
+    // which is what the row-counting path compares only when the id it got IS
+    // that machine: matchesRecipient canonicalizes the raw id by alias and
+    // never splits it. A composite id ("machine:workspace") or a broadcast
+    // word would let the parsed form accept rows the raw comparison rejects,
+    // so those readers keep the row-counting path — a count must agree with
+    // the list the same reader gets. A legacy short form ("po-2024") is bare
+    // and stays on the aggregate: both paths canonicalize it to one machine.
+    const parsedMachineId = parseMachineWorkspace(machineId).machineId;
+    const aggregateEligible = canonicalMachineId(machineId) === parsedMachineId
+      && parsedMachineId !== 'all' && parsedMachineId !== 'All';
+    if (typeof reader.countRooSyncMailbox === 'function' && aggregateEligible) {
+      return await withColdPoolResume(
+        () => reader.countRooSyncMailbox(parsedMachineId, workspaceId),
+        'channel:count'
+      );
+    }
     const rows = await withColdPoolResume(
       () => reader.getRooSyncMailbox(parseMachineWorkspace(machineId).machineId, { bodyChars: 0 }),
       'channel:count'
