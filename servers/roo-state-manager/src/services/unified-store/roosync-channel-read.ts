@@ -34,7 +34,7 @@ import { isChannelReadPgEnabled } from '@vibesync/core/services/unified-store/pg
 import { ensureBackfillMarkersFresh } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 import { withColdPoolResume } from './pg-cold-pool-resume.js';
 import { noteChannelPgReadError } from './channel-pg-breaker.js';
-import { parseMachineWorkspace, matchesRecipient, perReaderStatus, isMachineWideTarget } from '../../utils/message-helpers.js';
+import { parseMachineWorkspace, matchesRecipient, perReaderStatus, canonicalMachineId, isMachineWideTarget } from '../../utils/message-helpers.js';
 import { applyReadTracking } from '../../utils/read-tracking.js';
 import { updateRooSyncMessagePrimary } from './roosync-channel-write.js';
 import { mapMessageToRow } from './roosync-channel-dual-write.js';
@@ -311,13 +311,21 @@ export async function countChannelInboxFromPg(
     // an untyped reader double that predates the method (the method is on
     // IUnifiedStoreReader, but several test doubles are cast, not typed), and
     // as the reference the aggregate was checked against.
-    // Parity note: the JS path hands the RAW machineId to matchesRecipient /
-    // perReaderStatus, which canonicalize it themselves; the aggregate
-    // canonicalizes once before binding, so a legacy short form ("po-2024")
-    // resolves to the same machine on both paths.
-    if (typeof reader.countRooSyncMailbox === 'function') {
+    //
+    // Eligibility — a BARE machine id. The aggregate binds the PARSED machine,
+    // which is what the row-counting path compares only when the id it got IS
+    // that machine: matchesRecipient canonicalizes the raw id by alias and
+    // never splits it. A composite id ("machine:workspace") or a broadcast
+    // word would let the parsed form accept rows the raw comparison rejects,
+    // so those readers keep the row-counting path — a count must agree with
+    // the list the same reader gets. A legacy short form ("po-2024") is bare
+    // and stays on the aggregate: both paths canonicalize it to one machine.
+    const parsedMachineId = parseMachineWorkspace(machineId).machineId;
+    const aggregateEligible = canonicalMachineId(machineId) === parsedMachineId
+      && parsedMachineId !== 'all' && parsedMachineId !== 'All';
+    if (typeof reader.countRooSyncMailbox === 'function' && aggregateEligible) {
       return await withColdPoolResume(
-        () => reader.countRooSyncMailbox(parseMachineWorkspace(machineId).machineId, workspaceId),
+        () => reader.countRooSyncMailbox(parsedMachineId, workspaceId),
         'channel:count'
       );
     }

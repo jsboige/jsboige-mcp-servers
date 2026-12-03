@@ -357,33 +357,44 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   /**
    * #4731 lever 3 (a) — inbox counts as ONE aggregate, no row transfer.
    *
-   * Effective status = `perReaderStatus` (message-helpers.ts) translated
-   * branch by branch:
-   *   - broadcast ('all'/'All'): read_by @> [machine] => read; present read_by
-   *     without the machine => unread; NULL OR EMPTY read_by => legacy global
-   *     status;
-   *   - machine-wide (to_workspace NULL/''), workspace reader: this workspace
-   *     in read_by_workspace => read; ANY workspace tracked => unread; none
-   *     tracked => legacy global status (#3960);
+   * `countChannelInboxFromPg` counts a row as UNREAD when
+   * `perReaderStatus(...) ?? row.status` is 'unread', and files everything
+   * else under read. The aggregate mirrors that verdict branch by branch —
+   * and mirrors it on the UNREAD side: a live row whose status is neither
+   * 'read' nor 'unread' counts as READ there. The column is TEXT without a
+   * CHECK (migrations/002), so the type union is not what keeps that row out;
+   * counting "not read" as unread would file it the other way.
+   *
+   *   - broadcast ('all'/'All'): read_by holds the machine => read; a
+   *     non-empty read_by without it => unread; NULL OR EMPTY read_by =>
+   *     legacy global status (#629);
+   *   - machine-wide (to_workspace NULL/''), workspace reader: this
+   *     workspace in read_by_workspace => read; another workspace tracked =>
+   *     unread (#3960); nothing tracked and status 'read' => legacy global;
+   *     anything else => unread;
    *   - machine-wide, workspace-less reader: global status (perReaderStatus
    *     returns null — it cannot discriminate);
    *   - targeted row: global status (perReaderStatus returns null).
    *
    * "Empty = legacy" is not a detail: `mapRowToMessage` only sets `read_by` /
    * `read_by_workspace` when the array is non-empty, so the JS verdict path
-   * (perReaderStatus ?? row.status) sees `undefined` for `'[]'` and answers
-   * with the global status. A broadcast read under the global status before
-   * #629 per-machine tracking lands in exactly that shape.
+   * sees `undefined` for `'[]'`. A broadcast read under the global status
+   * before #629 per-machine tracking lands in exactly that shape.
    *
    * read_by/read_by_workspace are JSONB NOT NULL DEFAULT '[]' (migrations
    * 005/010), so `jsonb_typeof(...) = 'null'` covers a JSON null and the
-   * length guards cover "nothing tracked". The candidate clause is the
-   * mailbox read's (index parity, D5). The recipient predicate is
-   * `matchesRecipient`: a row addressed to another workspace is excluded; a
-   * machine-wide row, and a broadcast WITHOUT a workspace half, are visible to
-   * every workspace. A broadcast carrying a workspace half ("all:<ws>") is
-   * rejected there (parseMachineWorkspace("all:<ws>").machineId !== the local
-   * machine), so it is excluded here too.
+   * length guards cover "nothing tracked". Each branch is a CASE, so
+   * `jsonb_array_elements_text` never runs on a scalar (PostgreSQL does not
+   * define the evaluation order of AND/OR for expressions that can raise).
+   * The candidate clause is the mailbox read's (index parity, D5). The
+   * recipient predicate is `matchesRecipient`: a row addressed to another
+   * workspace is excluded; a machine-wide row, and a broadcast WITHOUT a
+   * workspace half, are visible to every workspace. A broadcast carrying a
+   * workspace half ("all:<ws>") is rejected there (parseMachineWorkspace
+   * ("all:<ws>").machineId !== the local machine), so it is excluded here too.
+   *
+   * Precondition — a BARE machine id: `countChannelInboxFromPg` keeps a
+   * composite id and the broadcast word on the row-counting path.
    */
   async countRooSyncMailbox(
     machineId: string,
@@ -409,34 +420,45 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       canonicalMachine,
     );
 
-    // Broadcast branch: read_by decides per machine (#629) — a JSONB array of
-    // machine ids, tested by containment. NULL and '[]' are both the legacy
-    // shape (mapRowToMessage drops an empty array, see the doc comment).
-    const broadcastRead = `to_machine IN ('all', 'All') AND (
-      CASE
-        WHEN read_by IS NULL OR jsonb_typeof(read_by) = 'null' THEN status = 'read'
-        WHEN jsonb_array_length(read_by) = 0 THEN status = 'read'
-        WHEN read_by @> to_jsonb(ARRAY[$4::text]) THEN true
-        ELSE false
-      END)`;
+    // Branch shapes. Together they partition the rows the WHERE leaves — the
+    // same partition perReaderStatus sees: broadcast (literal 'all'/'All'),
+    // machine-wide (no workspace half), targeted (a workspace half).
+    const isBroadcast = `to_machine IN ('all', 'All')`;
+    const isMachineWide = `to_machine NOT IN ('all', 'All') AND (to_workspace IS NULL OR to_workspace = '')`;
+    const isTargeted = `to_machine NOT IN ('all', 'All') AND to_workspace IS NOT NULL AND to_workspace <> ''`;
+
+    // Broadcast branch: read_by decides per machine (#629). NULL and '[]' are
+    // both the legacy shape (mapRowToMessage drops an empty array, see the doc
+    // comment), where the verdict is the global status.
+    const broadcastUnread = `(${isBroadcast} AND (CASE
+        WHEN read_by IS NULL OR jsonb_typeof(read_by) = 'null' THEN status = 'unread'
+        WHEN jsonb_array_length(read_by) = 0 THEN status = 'unread'
+        WHEN read_by @> to_jsonb(ARRAY[$4::text]) THEN false
+        ELSE true
+      END))`;
     // Machine-wide branch: read_by_workspace decides per workspace (#3960).
     // The JS builds the entry as canonicalizeFullId(machine + ':' + workspaceId):
     // the machine half is canonicalized, the workspace half is kept verbatim —
     // so the entry is compared as given, and only for the reader's own machine.
+    // With nothing tracked, the verdict is the global status; perReaderStatus
+    // answers 'unread' for any status other than 'read'.
     const workspaceEntryMatch = `EXISTS (
         SELECT 1 FROM jsonb_array_elements_text(read_by_workspace) AS entry
         WHERE entry = ($4::text || ':' || $2::text)
       )`;
-    const machineWideRead = `to_machine NOT IN ('all', 'All') AND (to_workspace IS NULL OR to_workspace = '') AND (
-      CASE
-        WHEN $2::text IS NULL THEN status = 'read'
-        WHEN read_by_workspace IS NULL OR jsonb_typeof(read_by_workspace) = 'null' THEN status = 'read'
-        WHEN ${workspaceEntryMatch} THEN true
-        WHEN jsonb_array_length(read_by_workspace) > 0 THEN false
-        ELSE status = 'read'
-      END)`;
-    const targetedRead = `to_machine NOT IN ('all', 'All') AND to_workspace IS NOT NULL AND to_workspace <> '' AND status = 'read'`;
-    const effectiveRead = `(${broadcastRead}) OR (${machineWideRead}) OR (${targetedRead})`;
+    const machineWideUnread = `(${isMachineWide} AND (CASE
+        WHEN $2::text IS NULL THEN status = 'unread'
+        WHEN read_by_workspace IS NULL OR jsonb_typeof(read_by_workspace) = 'null' THEN status <> 'read'
+        WHEN ${workspaceEntryMatch} THEN false
+        WHEN jsonb_array_length(read_by_workspace) > 0 THEN true
+        ELSE status <> 'read'
+      END))`;
+    // Targeted rows keep the global status (perReaderStatus returns null).
+    const targetedUnread = `(${isTargeted} AND status = 'unread')`;
+    // The verdict the row-counting path sends to `unread` — nothing else does:
+    // read is the complement, exactly as `isUnreadForMachine` in
+    // roosync-channel-read.ts divides the rows.
+    const effectiveUnread = `((${broadcastUnread}) OR (${machineWideUnread}) OR (${targetedUnread}))`;
 
     // matchesRecipient: a row addressed to a workspace only reaches that
     // workspace — normalizeWorkspaceId on BOTH sides (basename + lowercase:
@@ -453,8 +475,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
     const result = await this.pool.query(
       `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE NOT (${effectiveRead}))::int AS unread,
-              COUNT(*) FILTER (WHERE ${effectiveRead})::int AS read
+              COUNT(*) FILTER (WHERE ${effectiveUnread})::int AS unread,
+              COUNT(*) FILTER (WHERE NOT (${effectiveUnread}))::int AS read
        FROM roosync_messages
        WHERE status <> 'archived'
          AND destroyed_at IS NULL

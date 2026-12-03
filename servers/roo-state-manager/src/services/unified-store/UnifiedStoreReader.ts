@@ -199,7 +199,12 @@ export interface IUnifiedStoreReader {
    * clause as the mailbox read (mailbox index, D5) and reproduces
    * `perReaderStatus` (broadcast / machine-wide / targeted) in a CASE, so the
    * counts are identical to the row-counting path without a single row
-   * crossing the wire.
+   * crossing the wire. It counts the UNREAD verdict and takes read as its
+   * complement, as that path does.
+   *
+   * Precondition: `machineId` is a BARE machine id. The caller
+   * (`countChannelInboxFromPg`) keeps a composite id and a broadcast word on
+   * the row-counting path, where the raw id is what gets compared.
    */
   countRooSyncMailbox(
     machineId: string,

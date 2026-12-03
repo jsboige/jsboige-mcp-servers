@@ -8,10 +8,11 @@
  * per call, not the SQL latency (15-17 ms measured by ai-01 on 14/11).
  *
  * These tests pin the replacement: a single COUNT(*) FILTER query whose
- * effective-status CASE reproduces `perReaderStatus` branch for branch —
- * broadcast (read_by per machine), machine-wide (read_by_workspace with the
- * legacy global-status fallback), targeted (global status) — and whose
- * recipient predicate reproduces `matchesRecipient`.
+ * unread verdict reproduces `perReaderStatus` branch for branch — broadcast
+ * (read_by per machine), machine-wide (read_by_workspace with the legacy
+ * global-status fallback), targeted (global status) — and whose recipient
+ * predicate reproduces `matchesRecipient`. It counts the UNREAD side, the
+ * only verdict the row-counting path files there; read is the complement.
  *
  * The three pre-existing per-reader count tests in roosync-channel-read.test.ts
  * keep exercising the ROW-COUNTING fallback (their double has no aggregate
@@ -95,17 +96,21 @@ describe('#4731 lever 3 (a) — countRooSyncMailbox aggregate', () => {
     expect(sql).toContain('read_by');
     // Broadcast with NULL or '[]' read_by is the LEGACY shape: mapRowToMessage
     // only sets read_by when non-empty, so the JS verdict falls back to the
-    // global status. Without this arm the SQL reports '[]' as unread.
+    // global status.
     expect(sql).toContain('jsonb_array_length(read_by) = 0');
     // Machine-wide: this workspace in read_by_workspace => read ...
     expect(sql).toContain('read_by_workspace');
     // ... ANY workspace tracked but not this one => unread (#3960) ...
     expect(sql).toContain('jsonb_array_length');
-    // ... no workspace tracked => legacy global status. The query expresses
-    // the READ side (`status = 'read'`) and counts unread as its complement
-    // with NOT (...) — asserting the literal "status = 'unread'" would pin a
-    // spelling, not a behaviour.
-    expect(sql).toContain("status = 'read'");
+    // ... nothing tracked => the global status, which perReaderStatus answers
+    // as 'unread' for anything but 'read'. The query counts the UNREAD side —
+    // the only verdict the row-counting path files there — and takes read as
+    // the complement; `status <> 'read'` is that legacy arm on its unread face.
+    // (Pinning it matters: the column is TEXT with no CHECK, migrations/002,
+    // so a status outside the type union must be filed the way the JS files
+    // it, not the way "not read" would file it.)
+    expect(sql).toContain("status = 'unread'");
+    expect(sql).toContain("status <> 'read'");
     expect(sql).toContain('COUNT(*) FILTER (WHERE NOT (');
     // Targeted rows keep the global status.
     expect(sql).toContain('CASE');
@@ -136,7 +141,9 @@ describe('#4731 lever 3 (a) — countRooSyncMailbox aggregate', () => {
   test('the wrapper TAKES the aggregate path — never enumerates rows', async () => {
     // The pre-existing count tests use a double without this method, so they
     // exercise the row-counting fallback. This is the proof that the production
-    // path reaches the SQL at all.
+    // path reaches the SQL at all. Production hands the machine and the
+    // workspace SEPARATELY (tools/roosync/read.ts splits a composite
+    // `workspace` argument before getFilteredCount is called).
     const count = vi.fn().mockResolvedValue({ total: 7, unread: 3, read: 4 });
     const getMailbox = vi.fn().mockRejectedValue(new Error('rows must not be fetched'));
     const reader = {
@@ -145,18 +152,57 @@ describe('#4731 lever 3 (a) — countRooSyncMailbox aggregate', () => {
       countRooSyncMailbox: count,
     } as unknown as Parameters<typeof countChannelInboxFromPg>[0];
 
-    const counts = await countChannelInboxFromPg(reader, 'myia-web2:roo-extensions', 'roo-extensions');
+    const counts = await countChannelInboxFromPg(reader, 'myia-web2', 'roo-extensions');
 
     expect(counts).toEqual({ total: 7, unread: 3, read: 4 });
     expect(count).toHaveBeenCalledWith('myia-web2', 'roo-extensions');
     expect(getMailbox).not.toHaveBeenCalled();
   });
+
+  test('a legacy short machine id stays on the aggregate, bound canonically', async () => {
+    const count = vi.fn().mockResolvedValue({ total: 1, unread: 1, read: 0 });
+    const getMailbox = vi.fn().mockRejectedValue(new Error('rows must not be fetched'));
+    const reader = {
+      isNull: () => false,
+      getRooSyncMailbox: getMailbox,
+      countRooSyncMailbox: count,
+    } as unknown as Parameters<typeof countChannelInboxFromPg>[0];
+
+    const counts = await countChannelInboxFromPg(reader, 'po-2024', 'roo-extensions');
+
+    expect(counts).toEqual({ total: 1, unread: 1, read: 0 });
+    expect(count).toHaveBeenCalledWith('myia-po-2024', 'roo-extensions');
+    expect(getMailbox).not.toHaveBeenCalled();
+  });
+
+  test('a composite id or a broadcast word keeps the row-counting path', async () => {
+    // matchesRecipient compares the RAW id (alias lookup, never split), so with
+    // such an id the row-counting path — and the inbox LIST the same reader
+    // gets — see no machine-addressed row. The aggregate binds the PARSED
+    // machine and would count those rows: a count above the list. Parity wins
+    // over the aggregate for these ids.
+    for (const machineId of ['myia-web2:roo-extensions', 'myia-web2:', 'all', 'All']) {
+      const count = vi.fn().mockResolvedValue({ total: 9, unread: 9, read: 0 });
+      const getMailbox = vi.fn().mockResolvedValue([]);
+      const reader = {
+        isNull: () => false,
+        getRooSyncMailbox: getMailbox,
+        countRooSyncMailbox: count,
+      } as unknown as Parameters<typeof countChannelInboxFromPg>[0];
+
+      const counts = await countChannelInboxFromPg(reader, machineId, 'roo-extensions');
+
+      expect(counts, machineId).toEqual({ total: 0, unread: 0, read: 0 });
+      expect(count, machineId).not.toHaveBeenCalled();
+      expect(getMailbox, machineId).toHaveBeenCalledTimes(1);
+    }
+  });
 });
 
 /**
- * Semantic oracle — the SQL CASE, written out a second time in JS and checked
- * against the AUTHORITATIVE predicates (perReaderStatus + matchesRecipient)
- * on a corpus that exercises every branch.
+ * Semantic oracle — the SQL verdict, written out a second time in JS and
+ * checked against the AUTHORITATIVE predicates (perReaderStatus +
+ * matchesRecipient) on a corpus that exercises every branch.
  *
  * Why this is needed: the tests above assert the query TEXT. A shape test
  * passes on a query whose CASE is subtly wrong (e.g. testing the broadcast
@@ -166,14 +212,21 @@ describe('#4731 lever 3 (a) — countRooSyncMailbox aggregate', () => {
  * second, independently written implementation is the executable spec the
  * aggregate was written against.
  *
- * Mapping, branch by branch (see PgUnifiedStoreReader.countRooSyncMailbox):
- *   broadcast  → read_by @> [canonicalMachine] ⇒ read; else unread;
- *                NULL read_by ⇒ legacy status;
+ * The mirror answers the ONE question the aggregate answers — "is this row
+ * unread for this reader?" — because that is the side the query counts; read
+ * is its complement, exactly as the row-counting path divides the rows.
+ *
+ * Branch by branch (see PgUnifiedStoreReader.countRooSyncMailbox):
+ *   broadcast  → read_by holds the canonical machine ⇒ read; a present
+ *                non-empty read_by without it ⇒ unread; NULL/[] read_by ⇒
+ *                global status ('unread' ⇔ status = 'unread');
  *   machine-wide (to_workspace empty), workspace reader →
  *                entry `${machine}:${workspaceId}` present ⇒ read;
- *                read_by_workspace non-empty ⇒ unread; else legacy status;
- *   machine-wide, workspace-less reader → legacy status;
- *   targeted   → global status;
+ *                read_by_workspace non-empty without it ⇒ unread (#3960);
+ *                nothing tracked ⇒ the global status, which perReaderStatus
+ *                answers as 'unread' for any status but 'read';
+ *   machine-wide, workspace-less reader → unread ⇔ status = 'unread';
+ *   targeted   → unread ⇔ status = 'unread';
  *   recipient  → to_workspace empty ⇒ visible; else basename+lowercase of
  *                the stored workspace equals the reader's normalized one.
  */
@@ -188,25 +241,25 @@ type Row = {
 };
 
 /** Executable mirror of the SQL CASE (second, independent implementation). */
-function sqlEffectiveStatus(row: Row, machineId: string, workspaceId?: string): string {
+function sqlIsUnread(row: Row, machineId: string, workspaceId?: string): boolean {
   const isBroadcast = row.to_machine === 'all' || row.to_machine === 'All';
   const isMachineWide = !isBroadcast && !row.to_workspace;
 
   if (isBroadcast) {
     // NULL and [] are the legacy shape: mapRowToMessage drops an empty array,
     // so perReaderStatus sees `undefined` and answers null -> global status.
-    if (row.read_by == null || row.read_by.length === 0) return row.status;
-    return row.read_by.includes(machineId) ? 'read' : 'unread'; // @> [machine]
+    if (row.read_by == null || row.read_by.length === 0) return row.status === 'unread';
+    return !row.read_by.includes(machineId);                    // NOT (@> [machine])
   }
   if (isMachineWide) {
-    if (!workspaceId) return row.status;                        // $2 IS NULL
-    if (row.read_by_workspace == null) return row.status;
-    const entry = `${machineId}:${workspaceId}`;                // verbatim ws half
-    if (row.read_by_workspace.includes(entry)) return 'read';
-    if (row.read_by_workspace.length > 0) return 'unread';      // #3960
-    return row.status;                                          // legacy global
+    if (!workspaceId) return row.status === 'unread';            // $2 IS NULL
+    if (row.read_by_workspace == null) return row.status !== 'read';
+    const entry = `${machineId}:${workspaceId}`;                 // verbatim ws half
+    if (row.read_by_workspace.includes(entry)) return false;      // read
+    if (row.read_by_workspace.length > 0) return true;           // #3960 unread
+    return row.status !== 'read';                                // legacy global
   }
-  return row.status;                                            // targeted
+  return row.status === 'unread';                                // targeted
 }
 
 /** Executable mirror of the recipient predicate. */
@@ -279,6 +332,16 @@ describe('#4731 lever 3 (a) — semantic oracle vs perReaderStatus/matchesRecipi
     ['ws-targeted path-shaped, same basename', { to_machine: 'myia-web2', to_workspace: 'C:\\dev\\Roo-Extensions', status: 'unread', read_by: [], read_by_workspace: [] }],
     // path.basename drops trailing separators; the SQL basename must too.
     ['ws-targeted trailing separator, same workspace', { to_machine: 'myia-web2', to_workspace: 'roo-extensions/', status: 'unread', read_by: [], read_by_workspace: [] }],
+    // `status` is TEXT with no CHECK (migrations/002): only the type union and
+    // the write paths keep live rows to read/unread. The row-counting path
+    // files ANY verdict but 'unread' under read, so the SQL must too — one row
+    // per branch where the global status is what decides.
+    ['targeted third status', { to_machine: 'myia-web2', to_workspace: 'roo-extensions', status: 'purged', read_by: [], read_by_workspace: [] }],
+    ['broadcast null read_by, third status', { to_machine: 'all', to_workspace: '', status: 'purged', read_by: null, read_by_workspace: [] }],
+    ['broadcast empty read_by, third status', { to_machine: 'All', to_workspace: '', status: 'purged', read_by: [], read_by_workspace: [] }],
+    ['machine-wide nothing tracked, third status', { to_machine: 'myia-web2', to_workspace: '', status: 'purged', read_by: [], read_by_workspace: [] }],
+    ['machine-wide null read_by_workspace, third status', { to_machine: 'myia-web2', to_workspace: '', status: 'purged', read_by: [], read_by_workspace: null }],
+    ['machine-wide another workspace tracked, third status', { to_machine: 'myia-web2', to_workspace: '', status: 'purged', read_by: [], read_by_workspace: ['myia-web2:vllm'] }],
   ];
 
   test('every row agrees with the authoritative predicates (workspace reader)', () => {
@@ -287,8 +350,8 @@ describe('#4731 lever 3 (a) — semantic oracle vs perReaderStatus/matchesRecipi
       const visible = sqlRecipientVisible(row, 'myia-web2', 'roo-extensions');
       expect({ label, visible }).toEqual({ label, visible: expected !== null });
       if (expected !== null) {
-        expect({ label, got: sqlEffectiveStatus(row, 'myia-web2', 'roo-extensions') })
-          .toEqual({ label, got: expected });
+        expect({ label, unread: sqlIsUnread(row, 'myia-web2', 'roo-extensions') })
+          .toEqual({ label, unread: expected === 'unread' });
       }
     }
   });
@@ -299,8 +362,8 @@ describe('#4731 lever 3 (a) — semantic oracle vs perReaderStatus/matchesRecipi
       const visible = sqlRecipientVisible(row, 'myia-web2', undefined);
       expect({ label, visible }).toEqual({ label, visible: expected !== null });
       if (expected !== null) {
-        expect({ label, got: sqlEffectiveStatus(row, 'myia-web2', undefined) })
-          .toEqual({ label, got: expected });
+        expect({ label, unread: sqlIsUnread(row, 'myia-web2', undefined) })
+          .toEqual({ label, unread: expected === 'unread' });
       }
     }
   });
@@ -311,7 +374,7 @@ describe('#4731 lever 3 (a) — semantic oracle vs perReaderStatus/matchesRecipi
       const bySql = { total: 0, unread: 0, read: 0 };
       for (const [, row] of visible) {
         bySql.total++;
-        if (sqlEffectiveStatus(row, 'myia-web2', ws) === 'unread') bySql.unread++;
+        if (sqlIsUnread(row, 'myia-web2', ws)) bySql.unread++;
         else bySql.read++;
       }
       const byJs = { total: 0, unread: 0, read: 0 };
