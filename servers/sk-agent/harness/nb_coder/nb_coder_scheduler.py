@@ -182,10 +182,18 @@ EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
 # reservation released). Measured by ai-01:vllm on CoursIA#29787, #29793 and #29796.
 # Ordinary backoff; the launch is NOT refunded, so --max-attempts bounds the relaunches.
 REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
+# deferred-by-claim-guard-transient (03/12): the claim guard could not MEASURE the
+# open-PR legs because GitHub's side failed -- `gh api graphql` answered HTTP 502 for
+# a few minutes, and the guard answered its fail-closed rc=2, which says "absence de
+# mesure", not BLOCKED. The driver read that as a scope problem and burned four grains
+# (CoursIA#29799, #29803, #29808, #29805), two of them [RELEASED] for a GitHub outage.
+# The grain did nothing wrong: it waits, and the next launch re-reads the claim.
+CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
     "deferred-by-claim-implicit-occupation",
+    "deferred-by-claim-guard-transient",
     "deferred-by-github-rate-limit",
     PROVIDER_RATE_LIMIT_VERDICT,
     ENDPOINT_UNREACHABLE_VERDICT,
