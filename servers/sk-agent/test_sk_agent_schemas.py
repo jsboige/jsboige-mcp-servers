@@ -1298,7 +1298,7 @@ class TestMiniTierTemplate:
         assert cfg.get_model(MINI_MODEL_ID) is not None
         assert cfg.get_model(MINI_MODEL_ID).enabled is True
 
-    def test_mini_model_is_no_thinking_with_an_env_key_reference(self):
+    def test_mini_model_thinks_with_an_env_key_reference(self):
         import re
 
         from sk_agent_schemas import _API_KEY_PLACEHOLDER_PATTERN
@@ -1306,15 +1306,17 @@ class TestMiniTierTemplate:
         payload, cfg = _validated_template()
         model = cfg.get_model(MINI_MODEL_ID)
 
-        # #4085 c.6022769664: at thinking=true the 4B spends the whole budget
-        # on reasoning and returns empty — the flag is a correctness guard,
-        # not a tuning preference.
-        assert model.capabilities.thinking is False
+        # 2026-12-03 (po-2025:vllm, jsboige/vllm#667): the engine behind this
+        # id is now SenseNova-Loop-9B-AWQ, and on its oracle set thinking ON
+        # beats OFF (83.5/91 vs 73.0/91). The old guard (#4085 c.6022769664:
+        # the 4B burned its whole budget at thinking=true) described the 4B;
+        # the template must not force the losing arm on every delegation.
+        assert model.capabilities.thinking is True
         assert (
             model.extra_body.get("chat_template_kwargs", {}).get(
                 "enable_thinking"
             )
-            is False
+            is True
         ), (
             "enable_thinking must also be declared via extra_body so the "
             "profile holds on the conversation path, not only call_agent "
