@@ -2354,8 +2354,8 @@ def local_module_block(modules: list | None) -> str:
     return (head + "\n\n".join(parts) +
             "\nPORTE les fonctions utilisées — mêmes seuils, mêmes constantes, mêmes "
             "libellés de verdict. N'invente JAMAIS une heuristique à la place d'une "
-            "fonction d'un module ci-dessus : le vérificateur compare au module source "
-            "et rejette toute réimplémentation non équivalente (mesuré CoursIA#28208 : "
+            "fonction d'un module ci-dessus : une réimplémentation non équivalente "
+            "n'est jamais acceptée par le contrôle d'équivalence (mesuré CoursIA#28208 : "
             "six tours perdus à ce motif).\n")
 
 
