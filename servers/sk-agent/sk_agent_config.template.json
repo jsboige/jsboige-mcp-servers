@@ -152,7 +152,7 @@
       "model_id": "voltron-harness@voltron-harness",
       "vision": false,
       "thinking": false,
-      "description": "Harnais voltron (LFM3-1.7B + façade à gates, po-2028). UNE tâche JSON par appel ; le service exécute et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). Pas de chat libre. Mesuré sur le siège le 27/11, hôte dégagé : 96,3 tok/s de décode (passage le plus rapide), 3 673 tok/s agrégés à N=64.",
+      "description": "Harnais voltron (LFM3-1.7B + façade à gates, po-2028). UNE tâche JSON par appel ; le service exécute et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). Pas de chat libre. Mesuré sur le siège : 96,3 tok/s de décode (passage le plus rapide, 27/11, hôte dégagé) et 3 673 tok/s agrégés à N=64 (17/11).",
       "context_window": 32768
     }
   ],
