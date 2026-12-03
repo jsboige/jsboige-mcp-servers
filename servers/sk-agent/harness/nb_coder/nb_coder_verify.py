@@ -394,6 +394,21 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
                   "LIVRABLE et ses sorties. Un constat réellement traité ne se répète pas ; un "
                   "constat contesté à tort se maintient, preuve à l'appui ; un défaut introduit "
                   "par la révision est un constat comme un autre.\n"
+                  # 03/12 (#5098): the contest was arbitrated by nobody — the producer
+                  # contested the same major twice and each round cost a full re-execution
+                  # and a verify. The verifier now RULES on each contested claim, against
+                  # the conservation clauses of its own reference, and says the ruling out.
+                  "**Arbitrage des contestations** : chaque entrée de `contested` affirme "
+                  "qu'un constat est faux. Tranche chacune et dis-le dans `contests` : "
+                  "`upheld` (tu ACCUEILLES la contestation — le constat était un faux "
+                  "positif, ne le reproduis pas) ou `rejected` (tu la REFUSES — le constat "
+                  "tient). Avant d'accueillir une contestation, confronte-la aux clauses de "
+                  "CONSERVATION de ta référence (en mode SPEC : les clauses Objet et "
+                  "Acceptation ; en mode SOURCE : le carnet d'origine et les critères "
+                  "d'acceptation, ton point « contenu perdu ») : une contestation qui "
+                  "contredit une clause de conservation est refusée, et tu cites la clause "
+                  "dans `detail`. Un constat contesté qui tient reste un constat : il ne "
+                  "disparaît pas parce que le producteur a plaidé.\n"
                   f"{nbcd._cut(json.dumps(prior, ensure_ascii=False, indent=1), 12000, 'tour précédent')}\n\n")
     return (
         "MODE VÉRIFICATION — tu es le vérificateur INDÉPENDENT d'un carnet produit par un autre "
@@ -549,7 +564,10 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "exactement ces voisins.\n\n"
         "Rends UNIQUEMENT un bloc ```json :\n"
         '{"verdict":"approve|reject","findings":[{"cell":<index du LIVRABLE>,"severity":"major|minor",'
-        '"detail":"..."}],"checked":["..."]}\n'
+        '"detail":"..."}],"contests":[{"cell":<index>,"ruling":"upheld|rejected","detail":"..."}],'
+        '"checked":["..."]}\n'
+        '`contests` est FACULTATIF : il ne porte que les contestations que tu as arbitrées '
+        '(une par entrée de `contested` du tour précédent).\n'
         'Réponds "reject" si un contenu du LIVRABLE a été perdu ou inventé hors du geste demandé, '
         'ou si un critère d\'acceptation n\'est pas satisfait PAR LE LIVRABLE ; "approve" sinon. '
         'Base chaque constat sur les deux vues.'
@@ -757,6 +775,9 @@ def main() -> int:
         rec["verdict"] = f"error:{type(exc).__name__}: {exc}"
         rc = 2
     rec["finished"] = utcnow()
+    # 03/12 (#5098): the mint's own outcome -- rc and stderr tail -- travels with the trace,
+    # so a 401 here is readable next to the reason the mint died (defect, unreachable, hang).
+    rec["token_mint"] = nbcd.token_mint_record()
     trace = out_dir / f"verify-{args.issue}.json"
     trace.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps({"verdict": rec.get("verdict"), "trace": str(trace),

@@ -187,7 +187,8 @@ REVISION = ('```json\n{"cells":[{"idx":1,"cell_type":"code",'
 
 
 def _loop_args(**kw):
-    base = dict(revise_rounds=2, max_stage=4, from_spec=True, repair_rounds=0)
+    base = dict(revise_rounds=2, max_stage=4, from_spec=True, repair_rounds=0,
+                issue=7, notebook="Dir/A.ipynb")
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -678,6 +679,176 @@ def test_a_verifier_can_resolve_a_contested_finding_without_an_edit(monkeypatch,
     assert rec["verdict"] == "verify-approved" and built.read_bytes() == before
     assert rec["revisions"][0]["result"] == "verify-approved"
     assert calls["kernels"] == 0
+
+
+# ---------------------------------------------------------------- needs-operator (03/12, #5098)
+# CoursIA#29955 (o136): the coder contested the same major twice and introduced a second
+# one -- two model calls, two full re-executions, two verifies, for a draft nobody had
+# arbitrated. One contested round on the same major is paid; the next is the operator's.
+CONTESTING = ('```json\n{"cells":[{"idx":2,"cell_type":"markdown","source":"Synthèse corrigée."}],'
+              '"addressed":[{"cell":2,"how":"précision corrigée"}],'
+              '"contested":[{"cell":1,"why":"un critère sur les blocs nouveaux ne retire pas '
+              'un bloc de la source"}]}\n```')
+WHY = "un critère sur les blocs nouveaux ne retire pas un bloc de la source"
+
+
+def test_a_contested_major_goes_to_the_operator_instead_of_a_second_round(monkeypatch, tmp_path):
+    """The builder edited a cell AND contested the major on cell 1; the verifier maintains
+    it. The old loop paid every round of that; the loop now stops after the one it paid."""
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [CONTESTING, REVISION], [("reject", FINDINGS)])
+    rec = _rejected_rec()
+    _loop(_loop_args(revise_rounds=3), rec, built, tmp_path)
+    assert rec["verdict"] == "verify-reject"            # the verdict the resume gate reads
+    assert rec["state"] == "needs-operator"
+    assert len(rec["revisions"]) == 1 and len(calls["sk"]) == 1    # no second paid round
+    assert calls["kernels"] == 1 and len(calls["verify"]) == 1     # one re-execution, one verify
+    (r,) = rec["revisions"]
+    assert r["contest"] == "maintained" and r["result"] == "verify-reject"
+    no = rec["needs_operator"]
+    assert no["reason"] == "contested-major-maintained" and no["cells"] == [1]
+    assert no["round"] == 0 and no["contested"] == [{"cell": 1, "why": WHY}]
+    assert [f["cell"] for f in no["standing"]] == [1]            # the majors that still stand
+    assert no["contests"] == []                                  # no ruling came with this one
+    # the next move is written out: the trace to resume, the cells file to fill
+    assert no["queue_line"] == {"issue": 7, "notebook": "Dir/A.ipynb",
+                                "revise_from": no["trace"],
+                                "operator_cells": no["operator_cells"],
+                                "revise_rounds": 3, "max_stage": 4}
+    template = Path(no["operator_cells"])
+    assert template.parent == tmp_path and template.is_file()
+    written = json.loads(template.read_text(encoding="utf-8"))
+    assert written["cells"] == []                                # never a placeholder source
+    assert written["_contested_by_builder"] == [{"cell": 1, "why": WHY}]
+    assert [f["cell"] for f in written["_standing_majors"]] == [1]
+    assert "contested" not in written                    # the builder's claims are not the operator's
+    payload, info = D.load_operator_cells(str(template))
+    assert payload is None and "no cells" in info["error"]          # refused until it is filled
+    filled = written | {"cells": [{"idx": 1, "cell_type": "code", "source": "print(1)"}]}
+    template.write_text(json.dumps(filled), encoding="utf-8")
+    payload, info = D.load_operator_cells(str(template))
+    assert payload is not None and info["cells"] == [1]
+
+
+def test_the_verifiers_rulings_travel_with_the_hand_over(monkeypatch, tmp_path):
+    rulings = [{"cell": 1, "ruling": "rejected",
+                "detail": "Acceptation : « aucune cellule de la source n'est retirée »"}]
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [CONTESTING], [("reject", FINDINGS)])
+    real_verify = D.stage4_verify
+
+    def verify_with_rulings(args, rec, src_nb, built_nb, out_dir, prior=None):
+        real_verify(args, rec, src_nb, built_nb, out_dir, prior=prior)
+        rec["verify"]["contests"] = rulings
+
+    monkeypatch.setattr(D, "stage4_verify", verify_with_rulings)
+    rec = _rejected_rec()
+    _loop(_loop_args(revise_rounds=3), rec, built, tmp_path)
+    assert rec["state"] == "needs-operator"
+    assert rec["needs_operator"]["contests"] == rulings
+    template = Path(rec["needs_operator"]["operator_cells"])
+    assert json.loads(template.read_text(encoding="utf-8"))["_verifier_rulings"] == rulings
+
+
+def test_a_contested_only_major_names_the_operator_too(monkeypatch, tmp_path):
+    """The no-edit path already stopped on a maintained contest (CoursIA#27288); it now
+    says WHY it stopped, with the same hand-over."""
+    built = _nb(tmp_path)
+    answer = '```json\n{"cells":[],"addressed":[],"contested":[{"cell":1,"why":"corpus absents"}]}\n```'
+    calls = _fake_engine(monkeypatch, [answer], [("reject", FINDINGS)])
+    rec = _rejected_rec()
+    _loop(_loop_args(revise_rounds=3), rec, built, tmp_path)
+    assert rec["state"] == "needs-operator"
+    assert rec["needs_operator"]["cells"] == [1] and calls["kernels"] == 0
+    assert rec["needs_operator"]["contested"] == [{"cell": 1, "why": "corpus absents"}]
+
+
+def test_a_lifted_contest_does_not_go_to_the_operator(monkeypatch, tmp_path):
+    """The verifier dropped the contested major and rejects elsewhere: the loop goes on
+    handing the new finding to the builder, as before."""
+    built = _nb(tmp_path)
+    elsewhere = [{"cell": 3, "severity": "major", "detail": "autre défaut"}]
+    calls = _fake_engine(monkeypatch, [CONTESTING, REVISION],
+                         [("reject", elsewhere), ("approve", [])])
+    rec = _rejected_rec()
+    _loop(_loop_args(revise_rounds=2), rec, built, tmp_path)
+    assert "state" not in rec and rec["verdict"] == "verify-approved"
+    assert len(calls["sk"]) == 2 and "autre défaut" in calls["sk"][1]["prompt"]
+
+
+def test_a_contested_minor_does_not_go_to_the_operator(monkeypatch, tmp_path):
+    # REVISION contests cell 2, a minor: only a contested MAJOR is the operator's
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [REVISION, REVISION],
+                         [("reject", FINDINGS), ("approve", [])])
+    rec = _rejected_rec()
+    _loop(_loop_args(revise_rounds=2), rec, built, tmp_path)
+    assert "state" not in rec and rec["verdict"] == "verify-approved"
+    assert len(calls["sk"]) == 2
+
+
+def test_a_contested_cell_a_broken_gate_cites_is_not_a_verifier_contest(monkeypatch, tmp_path):
+    """The builder contested cell 1 and the rewrite broke a gate ON CELL 1: a mechanical
+    gate is not argued with, so it is not a contested VERIFIER major and the loop keeps
+    its rounds."""
+    built = _nb(tmp_path)
+    broken = {"gate": "uncommented-code", "ok": False,
+              "detail": {"measured": True, "cells": [1], "flagged": 1,
+                         "findings": [{"cell": 1, "text": "cellule 1 : 89 lignes, 0 commentaire"}]}}
+    gate_runs = iter([[broken], [{"gate": "g", "ok": True}]])
+    calls = _fake_engine(monkeypatch, [CONTESTING, REVISION], [("approve", [])])
+    monkeypatch.setattr(D, "run_gates", lambda *a, **kw: next(gate_runs))
+    rec = _rejected_rec()
+    _loop(_loop_args(revise_rounds=2), rec, built, tmp_path)
+    assert "state" not in rec and "needs_operator" not in rec
+    assert len(calls["sk"]) == 2 and rec["verdict"] == "verify-approved"
+
+
+@pytest.mark.parametrize("contested, findings, want", [
+    ([{"cell": 1}], [{"cell": 1, "severity": "major"}], [1]),
+    ([{"cell": 1}], [{"cell": 1, "severity": "minor"}], []),      # only a major is contested
+    ([{"cell": 2}], [{"cell": 1, "severity": "major"}], []),      # lifted
+    ([{"cell": 1}, {"cell": 3}], [{"cell": 3, "severity": "major"}], [3]),
+    (["pas un dict"], [{"cell": 1, "severity": "major"}], []),
+    ([{"cell": 1}], "pas une liste", []),
+])
+def test_contested_majors_standing_reads_the_cells(contested, findings, want):
+    assert D.contested_majors_standing(contested, findings) == want
+
+
+def test_the_verifier_arbitrates_the_contested_claims():
+    """03/12 (#5098): the contest was arbitrated by nobody. The verifier rules each one,
+    against the conservation clauses of its own reference, and says the ruling out."""
+    prior = {"round": 0, "findings": [{"cell": 8, "severity": "major", "detail": "bloc retiré"}],
+             "addressed": [], "contested": [{"cell": 8, "why": "le critère l'exige"}]}
+    p = V.verify_prompt({"title": "T", "body": "B"}, "S", "B", {}, "", mode="spec", prior=prior)
+    assert "Arbitrage des contestations" in p and "upheld" in p and "rejected" in p
+    assert "CONSERVATION" in p and "contredit une clause de conservation" in p
+    assert '"contests":[{"cell":<index>,"ruling":"upheld|rejected","detail":"..."}]' in p
+    assert "`contests` est FACULTATIF" in p
+    source = V.verify_prompt({"title": "T", "body": "B"}, "S", "B", {}, "", mode="source",
+                             prior=prior)
+    assert "carnet d'origine" in source and "contenu perdu" in source
+
+
+def test_the_verifiers_rulings_and_the_mint_journal_reach_the_record(monkeypatch, tmp_path):
+    (tmp_path / "verify-5.json").write_text(json.dumps({
+        "verdict": "reject",
+        "answer": {"findings": [{"cell": 1, "severity": "major", "detail": "bloc retiré"}],
+                   "contests": [{"cell": 1, "ruling": "rejected", "detail": "clause"}]},
+        "token_mint": {"token_source": "github-app", "ok": False, "rc": 2,
+                       "stderr_tail": "UNREACHABLE: POST app/installations/9/access_tokens"}}),
+        encoding="utf-8")
+    monkeypatch.setattr(D, "_archive_verify_trace", lambda *a, **kw: None)
+    monkeypatch.setattr(D.subprocess, "run",
+                        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    args = SimpleNamespace(issue=5, verifier_agent="critic", verify_timeout=10, from_spec=True)
+    rec: dict = {}
+    D.stage4_verify(args, rec, tmp_path / "s.ipynb", tmp_path / "b.ipynb", tmp_path,
+                    prior={"round": 0, "findings": [{"cell": 1}]})
+    assert rec["verdict"] == "verify-reject"
+    assert rec["verify"]["contests"] == [{"cell": 1, "ruling": "rejected", "detail": "clause"}]
+    assert rec["verify"]["token_mint"]["rc"] == 2
 
 
 def test_a_revision_that_applies_nothing_stops(monkeypatch, tmp_path):

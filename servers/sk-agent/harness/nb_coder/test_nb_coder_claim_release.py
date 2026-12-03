@@ -468,9 +468,60 @@ def test_release_cause_reads_an_execution_failure():
     ({"verdict": "gates-failed:x", "gates": [{"gate": "a", "ok": True}]}, "gates-failed:x"),
     ({"verdict": "built-execution-failed", "execution": "garbled"}, "built-execution-failed"),
     (REJECTED, ""),
+    # a needs-operator state for ANOTHER verdict is never cited
+    ({"verdict": "verify-reject", "state": "needs-operator",
+      "needs_operator": {"cells": [1]}}, "verify-approved"),
 ])
 def test_release_cause_degrades_to_empty(rec, verdict):
     assert S.release_cause(rec, verdict) == ""
+
+
+# 03/12 (roo-extensions #5098): the builder contested a major, the verifier maintained it,
+# the driver stopped paying rounds and named the operator's next move. The release says so
+# before it says the finding: the operator is the reader of this note.
+
+def test_release_cause_names_the_needs_operator_state():
+    rec = {"verdict": "verify-reject", "state": "needs-operator",
+           "needs_operator": {"cells": [29, 32], "round": 2},
+           "verify": {"verdict": "reject",
+                      "findings": [{"cell": 29, "severity": "major", "detail": "bloc retiré"}]}}
+    cause = S.release_cause(rec, "verify-reject")
+    assert "needs operator cells" in cause and "29" in cause and "32" in cause
+    assert "round 2" in cause
+    note = S.release_note("verify-reject", cause)
+    assert len([c for c in note.split(";")]) == 3        # the cause carries no clause of its own
+    assert "motif: verify-reject" in note
+
+
+def test_a_needs_operator_grain_keeps_the_hand_over_on_its_state(tmp_path):
+    """The operator reads the grain's state file, not the whole trace: the contested
+    claims, the standing majors and the resume line travel with the grain."""
+    rec = {"verdict": "verify-reject", "built_notebook": "nb_27133_built.ipynb",
+           "state": "needs-operator",
+           "needs_operator": {"reason": "contested-major-maintained", "round": 2,
+                              "cells": [29], "operator_cells": "op.json",
+                              "queue_line": {"issue": 27133}}}
+    claims = FakeClaims()
+    sched = _sched(tmp_path, [LOT5], _leaving(rec, "verify-reject", 1), claims)
+    sched.run()
+    g = sched.state["grains"]["#27133:Dir/Search-11-Rust.ipynb"]
+    assert g["needs_operator"]["cells"] == [29]
+    assert g["needs_operator"]["queue_line"] == {"issue": 27133}
+    failed, = _events(sched, "failed")
+    assert failed["state"] == "needs-operator"
+    assert failed["needs_operator_cells"] == [29] and failed["needs_operator_round"] == 2
+
+
+def test_a_grain_whose_record_is_not_its_own_never_carries_a_hand_over(tmp_path):
+    """A stale record (a resumed driver that died early) is never cited."""
+    rec = {"verdict": "verify-approved", "built_notebook": "nb_27133_built.ipynb",
+           "state": "needs-operator", "needs_operator": {"cells": [29]}}
+    claims = FakeClaims()
+    sched = _sched(tmp_path, [LOT5], _leaving(rec, "verify-reject", 1), claims)
+    sched.run()
+    g = sched.state["grains"]["#27133:Dir/Search-11-Rust.ipynb"]
+    assert "needs_operator" not in g
+    assert "state" not in _events(sched, "failed")[0]
 
 
 # 28/11 — the release declares its motif. CoursIA's RELACHEE organ freezes a fresh [RELEASED]

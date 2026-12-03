@@ -588,6 +588,18 @@ def release_cause(rec, verdict: str) -> str:
     try:
         if not isinstance(rec, dict) or not verdict or rec.get("verdict") != verdict:
             return ""
+        if rec.get("state") == "needs-operator" and isinstance(rec.get("needs_operator"), dict):
+            # 03/12 (#5098): the builder contested a major, the verifier maintained it, and
+            # the driver stopped paying rounds. The next actor is the lane's OPERATOR: say
+            # so before the finding itself -- the resume line (revise_from + the operator
+            # cells template) is in the trace's `needs_operator` block.
+            block = rec["needs_operator"]
+            cells = ",".join(str(c) for c in block.get("cells") or []) or "?"
+            return _one_line(f"needs operator cells: the builder contested a major on cell(s) "
+                             f"{cells}, the verifier maintained it after round "
+                             f"{block.get('round', '?')} -- resume from the trace with "
+                             "operator_cells (queue_line in its needs_operator block)",
+                             RELEASE_CAUSE_MAX)
         v = rec.get("verify")
         findings = v.get("findings") if isinstance(v, dict) else None
         if verdict.startswith("verify-reject") and isinstance(findings, list):
@@ -1927,8 +1939,9 @@ class Scheduler:
                 cls = failure_class(verdict)
                 counter = FAILURE_COUNTERS[cls]
                 ramp[counter] = ramp.get(counter, 0) + 1
+                handover = self._note_needs_operator(key, entry.get("item"), verdict)
                 self._event("failed", key=key, rc=rc, verdict=verdict,
-                            elapsed_s=elapsed, failure_class=cls)
+                            elapsed_s=elapsed, failure_class=cls, **handover)
                 self._release_claim(key, entry.get("item"), verdict)
             if g["status"] in ("done", "failed"):
                 self._release_worktree(key, entry.get("item"))
@@ -2027,6 +2040,33 @@ class Scheduler:
         approved = (rec.get("last_content_verdict") == "verify-approved"
                     and isinstance(verify, dict) and verify.get("verdict") == "approve")
         return path if approved else None
+
+    def _note_needs_operator(self, key: str, item: dict | None, verdict: str) -> dict:
+        """A failed grain whose OWN record hands the draft over to the operator keeps that
+        hand-over on its grain: the contested claims, the majors that still stand, the
+        operator-cells template and the ready queue line — the operator reads the state
+        file, not the whole trace.
+
+        Nothing when the record does not say it, or says it for ANOTHER verdict: a resumed
+        driver that died early leaves the previous round's record in place, and a stale
+        hand-over must never be cited. Never raises."""
+        try:
+            path = self.launch_record(item) if item else None
+            if path is None:
+                return {}
+            rec = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(rec, dict) or rec.get("verdict") != verdict:
+                return {}
+            block = rec.get("needs_operator")
+            if rec.get("state") != "needs-operator" or not isinstance(block, dict):
+                return {}
+            grain = (self.state.get("grains") or {}).get(key)
+            if grain is not None:
+                grain["needs_operator"] = block
+            return {"state": "needs-operator", "needs_operator_cells": block.get("cells"),
+                    "needs_operator_round": block.get("round")}
+        except Exception:
+            return {}
 
     def _release_claim(self, key: str, item: dict | None, verdict: str) -> None:
         """Release our [CLAIMED] on a failed grain's issue, when it is the last marker there.
