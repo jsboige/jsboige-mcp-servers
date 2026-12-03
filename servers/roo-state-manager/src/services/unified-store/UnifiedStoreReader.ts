@@ -138,6 +138,14 @@ export interface ConversationListRow extends ConversationRow {
 export interface IUnifiedStoreReader {
   init(): Promise<void>;
   close(): Promise<void>;
+  /**
+   * #4731 lever 4 — replace the connection pool after a PG host cut, dropping
+   * the dead idle clients at once instead of one per failed read. Optional:
+   * only the real PG reader has a pool to recycle; other implementations
+   * (Null, tests, in-memory doubles) simply do not expose it.
+   * @returns false when there was no pool to recycle.
+   */
+  recyclePool?(): boolean;
   /** Lookup a single conversation by task_id. */
   getConversation(taskId: string): Promise<ConversationRow | null>;
   /**

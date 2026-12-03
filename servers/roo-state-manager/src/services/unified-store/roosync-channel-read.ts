@@ -33,6 +33,7 @@ import { getUnifiedStoreReader } from './reader-factory.js';
 import { isChannelReadPgEnabled } from '@vibesync/core/services/unified-store/pg-read-gates';
 import { ensureBackfillMarkersFresh } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 import { withColdPoolResume } from './pg-cold-pool-resume.js';
+import { noteChannelPgReadError } from './channel-pg-breaker.js';
 import { parseMachineWorkspace, matchesRecipient, perReaderStatus, isMachineWideTarget } from '../../utils/message-helpers.js';
 import { applyReadTracking } from '../../utils/read-tracking.js';
 import { updateRooSyncMessagePrimary } from './roosync-channel-write.js';
@@ -66,6 +67,29 @@ export function getChannelPgReader(): IUnifiedStoreReader | null {
   const reader = getUnifiedStoreReader();
   if (reader.isNull()) return null;
   return reader;
+}
+
+/**
+ * #4731 lever 4 — report the error a helper just caught, before returning the
+ * `null` that sends the caller to its degraded path.
+ *
+ * The caller notes the failure as before (`noteChannelPgReadFailure`); the
+ * breaker consumes the class reported HERE, so a PG host restart is told apart
+ * from a seat's own fault without changing any helper's signature. On a host
+ * cut the reader's pool is recycled at once: a pool that outlived a restart
+ * hands its dead idle clients back out one per read, and each of them costs
+ * another failed read.
+ *
+ * Never throws — the helpers' contract is "log, then null", and a recycling
+ * problem must not replace the PG error the caller is about to handle.
+ */
+function reportChannelPgReadError(reader: IUnifiedStoreReader, error: unknown): void {
+  if (noteChannelPgReadError(error) !== 'host-gone') return;
+  try {
+    reader.recyclePool?.();
+  } catch (recycleError) {
+    logger.warn('[channel-pg] pool recycle failed — the next read decides', { error: String(recycleError) });
+  }
 }
 
 /**
@@ -184,6 +208,7 @@ export async function readChannelInboxFromPg(
     );
     return filterMailboxRows(rows, machineId, status, workspaceId);
   } catch (error) {
+    reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] mailbox read failed — caller should fall back to GDrive', { error: String(error) });
     return null;
   }
@@ -224,6 +249,7 @@ export async function readChannelMailboxFromPg(
     }
     return messages;
   } catch (error) {
+    reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] mailbox enumeration failed — caller should fall back to GDrive', { error: String(error) });
     return null;
   }
@@ -262,6 +288,7 @@ export async function readWholeChannelFromPg(
     const rows = await reader.getRooSyncChannelMessages(opts);
     return rows.map(mapRowToMessage);
   } catch (error) {
+    reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] channel pool read failed — caller should fall back to GDrive', { error: String(error) });
     return null;
   }
@@ -307,6 +334,7 @@ export async function countChannelInboxFromPg(
 
     return { total, unread, read };
   } catch (error) {
+    reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] mailbox count failed — caller should fall back to GDrive', { error: String(error) });
     return null;
   }
@@ -338,6 +366,7 @@ export async function readChannelSweepRowsFromPg(
     // created_at/read_by/status only; the body never crosses the wire.
     return await reader.getRooSyncMailbox(parseMachineWorkspace(machineId).machineId, { bodyChars: 0 });
   } catch (error) {
+    reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] sweep read failed — caller should fall back to GDrive', { error: String(error) });
     return null;
   }
@@ -362,6 +391,7 @@ export async function getChannelMessageFromPg(
     if (!row) return null;
     return mapRowToMessage(row);
   } catch (error) {
+    reportChannelPgReadError(reader, error);
     logger.warn('[channel-pg] message fetch failed — caller should fall back to GDrive', { error: String(error) });
     return null;
   }
