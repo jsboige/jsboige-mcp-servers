@@ -19,13 +19,20 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Message } from '../../MessageManager.js';
 import type { RooSyncMessageRow } from '../types.js';
+import type { UnifiedStoreWriteOutcome } from '../UnifiedStoreWriter.js';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { existsSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'fs';
 
 // ─── Writer factory mock (module scope: vi.mock factories are hoisted) ──
 
-const mockInsertRooSyncMessage = vi.fn().mockResolvedValue(undefined);
+// #4596 option a: the PG-primary send reads the CHECKED insert. The legacy
+// void method resolves on retry exhaustion (it never throws — withRetry
+// discards the outcome), so a rejection was a failure shape production never
+// produces: these tests pin the shapes the real writer returns.
+const WRITTEN: UnifiedStoreWriteOutcome = { ok: true, reason: 'written' };
+const EXHAUSTED: UnifiedStoreWriteOutcome = { ok: false, reason: 'exhausted', detail: 'connect ECONNREFUSED' };
+const mockInsertRooSyncMessageChecked = vi.fn().mockResolvedValue(WRITTEN);
 // #4131 B9: returns rowCount (Promise<number>) — 0 means the UPDATE matched no row.
 const mockUpdateRooSyncMessage = vi.fn().mockResolvedValue(1);
 const mockDeleteRooSyncAttachment = vi.fn().mockResolvedValue(undefined);
@@ -33,7 +40,7 @@ const mockPurgeArchivedRooSyncMessages = vi.fn().mockResolvedValue(0);
 
 vi.mock('../writer-factory.js', () => ({
   getUnifiedStoreWriter: () => ({
-    insertRooSyncMessage: mockInsertRooSyncMessage,
+    insertRooSyncMessageChecked: mockInsertRooSyncMessageChecked,
     updateRooSyncMessage: mockUpdateRooSyncMessage,
     deleteRooSyncAttachment: mockDeleteRooSyncAttachment,
     purgeArchivedRooSyncMessages: mockPurgeArchivedRooSyncMessages,
@@ -65,13 +72,18 @@ vi.mock('pg', () => ({ default: { Pool: vi.fn(() => mockPool) } }));
 // Import AFTER the factory mocks are registered.
 import {
   isChannelPgPrimary,
+  isChannelPgPrimaryConfigured,
   insertRooSyncMessagePrimary,
   updateRooSyncMessagePrimary,
   destroyRooSyncMessageInStore,
   purgeArchivedChannelMessages,
 } from '../roosync-channel-write.js';
 import { getChannelPgReader } from '../roosync-channel-read.js';
-import { setBackfillMarkerState } from '@vibesync/core/services/unified-store/pg-backfill-marker';
+import {
+  resetBackfillMarkerCache,
+  getBackfillMarkerState,
+  setBackfillMarkerState,
+} from '@vibesync/core/services/unified-store/pg-backfill-marker';
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
 import { MessageManager } from '../../MessageManager.js';
 
@@ -204,6 +216,73 @@ describe('isChannelPgPrimary (env gate)', () => {
   );
 });
 
+// ─── Boot guard predicate (#4596 option a) ────────────────────────────
+
+describe('isChannelPgPrimaryConfigured (the question the BOOT asks — #4596 option a)', () => {
+  afterEach(() => {
+    delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+    delete process.env.UNIFIED_STORE_PG_URL;
+    delete process.env.UNIFIED_STORE_DUAL_WRITE;
+    setBackfillMarkerState('channel', 'absent');
+  });
+
+  // The defect in one assertion: on a marker-dependent seat the boolean gate
+  // reads FALSE at boot (marker cache `unknown`, lookup answers in the
+  // background), so a guard phrased on it created the four directories at
+  // every host start. The config predicate reads TRUE there.
+  test('boot on a marker-dependent PG seat: the call-time gate is closed, the config predicate is not', () => {
+    delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+    process.env.UNIFIED_STORE_PG_URL = 'postgres://t:t@localhost:5432/x';
+    delete process.env.UNIFIED_STORE_DUAL_WRITE;
+    resetBackfillMarkerCache();
+
+    expect(getBackfillMarkerState('channel')).toBe('unknown');
+    expect(isChannelPgPrimary()).toBe(false);
+    expect(isChannelPgPrimaryConfigured()).toBe(true);
+  });
+
+  test.each(['complete', 'absent'] as const)('marker %s: PG configured → true (the marker does not decide the boot)', (markerState) => {
+    delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+    process.env.UNIFIED_STORE_PG_URL = 'postgres://t:t@localhost:5432/x';
+    delete process.env.UNIFIED_STORE_DUAL_WRITE;
+    setBackfillMarkerState('channel', markerState);
+    expect(isChannelPgPrimaryConfigured()).toBe(true);
+  });
+
+  test('primary flag explicitly on → true', () => {
+    process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY = '1';
+    process.env.UNIFIED_STORE_PG_URL = 'postgres://t:t@localhost:5432/x';
+    process.env.UNIFIED_STORE_DUAL_WRITE = '1';
+    expect(isChannelPgPrimaryConfigured()).toBe(true);
+  });
+
+  // A gate closed EXPLICITLY is a seat whose files ARE the persistence path:
+  // the boot keeps creating the four directories there.
+  test.each(['0', 'false', 'off', 'disabled'])(
+    'primary flag explicitly off (%s) → false: the files are the persistence path',
+    (value) => {
+      process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY = value;
+      process.env.UNIFIED_STORE_PG_URL = 'postgres://t:t@localhost:5432/x';
+      delete process.env.UNIFIED_STORE_DUAL_WRITE;
+      expect(isChannelPgPrimaryConfigured()).toBe(false);
+    }
+  );
+
+  test('dual write cut off (Null writer) → false', () => {
+    delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+    process.env.UNIFIED_STORE_PG_URL = 'postgres://t:t@localhost:5432/x';
+    process.env.UNIFIED_STORE_DUAL_WRITE = '0';
+    expect(isChannelPgPrimaryConfigured()).toBe(false);
+  });
+
+  test('no PG URL → false (a seat without PG sees no change)', () => {
+    delete process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY;
+    delete process.env.UNIFIED_STORE_PG_URL;
+    delete process.env.UNIFIED_STORE_DUAL_WRITE;
+    expect(isChannelPgPrimaryConfigured()).toBe(false);
+  });
+});
+
 // ─── MessageManager PG-primary behaviors ─────────────────────────────
 
 describe('MessageManager PG-primary write path', () => {
@@ -212,7 +291,7 @@ describe('MessageManager PG-primary write path', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockInsertRooSyncMessage.mockResolvedValue(undefined);
+    mockInsertRooSyncMessageChecked.mockResolvedValue(WRITTEN);
     mockUpdateRooSyncMessage.mockResolvedValue(undefined);
     mockGetRooSyncMessageById.mockResolvedValue(null);
     testPath = join(tmpdir(), `rsm-pg-primary-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -240,16 +319,16 @@ describe('MessageManager PG-primary write path', () => {
         'myia-po-2023:roo-extensions', 'myia-ai-01', '[TASK]', 'body'
       );
       expect(sent.id).toMatch(/^msg-/);
-      expect(mockInsertRooSyncMessage).toHaveBeenCalledTimes(1);
+      expect(mockInsertRooSyncMessageChecked).toHaveBeenCalledTimes(1);
       expect(existsSync(join(testPath, 'messages/inbox', `${sent.id}.json`))).toBe(false);
       expect(existsSync(join(testPath, 'messages/sent', `${sent.id}.json`))).toBe(false);
     })
   );
 
   test(
-    'send: PG insert failure → GDrive fallback, files written',
+    'send: PG insert not committed (retries exhausted — the real writer never throws) → GDrive fallback, files written',
     withPrimaryGate(async () => {
-      mockInsertRooSyncMessage.mockRejectedValue(new Error('PG down'));
+      mockInsertRooSyncMessageChecked.mockResolvedValue(EXHAUSTED);
       const sent = await messageManager.sendMessage(
         'myia-po-2023:roo-extensions', 'myia-ai-01', '[TASK]', 'body'
       );
@@ -475,7 +554,7 @@ describe('MessageManager PG-primary write path', () => {
     withPrimaryGate(async () => {
       // Send-time PG failure → GDrive fallback files exist. The refs update
       // failing on PG again is a mirror miss, not a loss: the files carry them.
-      mockInsertRooSyncMessage.mockRejectedValue(new Error('PG down'));
+      mockInsertRooSyncMessageChecked.mockResolvedValue(EXHAUSTED);
       mockUpdateRooSyncMessage.mockRejectedValue(new Error('PG down'));
       const sent = await messageManager.sendMessage(
         'myia-po-2023:roo-extensions', 'myia-ai-01', '[TASK]', 'body'
@@ -555,8 +634,8 @@ describe('roosync-channel-write helpers (failure contract)', () => {
     delete process.env.UNIFIED_STORE_PG_URL;
   });
 
-  test('insertRooSyncMessagePrimary resolves true on success', async () => {
-    mockInsertRooSyncMessage.mockResolvedValue(undefined);
+  test('insertRooSyncMessagePrimary resolves true when the row is written', async () => {
+    mockInsertRooSyncMessageChecked.mockResolvedValue(WRITTEN);
     const message: Message = {
       id: 'msg-1', from: 'myia-po-2023', to: 'myia-ai-01',
       subject: 's', body: 'b', priority: 'MEDIUM',
@@ -565,8 +644,32 @@ describe('roosync-channel-write helpers (failure contract)', () => {
     await expect(insertRooSyncMessagePrimary(message)).resolves.toBe(true);
   });
 
-  test('insertRooSyncMessagePrimary resolves false (never throws) on PG failure', async () => {
-    mockInsertRooSyncMessage.mockRejectedValue(new Error('PG down'));
+  // #4596 option a — the measured defect: the legacy void insert RESOLVES
+  // when PG refuses every attempt (withRetry discards the outcome), so a
+  // "did not throw" read reported "sent" with no row and no file. Every
+  // non-written terminal state is a failure: the caller falls back to GDrive.
+  test.each<{
+    label: string;
+    outcome: UnifiedStoreWriteOutcome;
+  }>([
+    { label: 'retries exhausted', outcome: { ok: false, reason: 'exhausted', detail: 'connect ECONNREFUSED' } },
+    { label: 'circuit breaker open (write never attempted)', outcome: { ok: false, reason: 'breaker-skip', detail: 'circuit breaker OPEN' } },
+    { label: 'deterministic data error (#3342)', outcome: { ok: false, reason: 'deterministic', detail: 'invalid byte sequence' } },
+    { label: 'Null writer (no PG half)', outcome: { ok: false, reason: 'disabled' } },
+    { label: 'a designed no-op that is not a commit', outcome: { ok: true, reason: 'retired-skip' } },
+  ])('insertRooSyncMessagePrimary resolves false when the insert did not commit: $label', async ({ outcome }) => {
+    mockInsertRooSyncMessageChecked.mockResolvedValue(outcome);
+    const message: Message = {
+      id: 'msg-pg-down', from: 'myia-po-2023:roo-extensions', to: 'myia-ai-01',
+      subject: 's', body: 'b', priority: 'MEDIUM',
+      timestamp: '2026-08-23T10:00:00.000Z', status: 'unread',
+    };
+    await expect(insertRooSyncMessagePrimary(message)).resolves.toBe(false);
+    expect(mockInsertRooSyncMessageChecked).toHaveBeenCalledTimes(1);
+  });
+
+  test('insertRooSyncMessagePrimary resolves false (never throws) when the writer itself throws', async () => {
+    mockInsertRooSyncMessageChecked.mockRejectedValue(new Error('PG down'));
     const message: Message = {
       id: 'msg-pg-down', from: 'myia-po-2023:roo-extensions', to: 'myia-ai-01',
       subject: 's', body: 'b', priority: 'MEDIUM',
@@ -575,7 +678,7 @@ describe('roosync-channel-write helpers (failure contract)', () => {
     // #2996 cousin: the row mapping runs BEFORE the writer call — with a
     // well-formed message, the rejection that fires IS the mocked 'PG down'.
     await expect(insertRooSyncMessagePrimary(message)).resolves.toBe(false);
-    expect(mockInsertRooSyncMessage).toHaveBeenCalledTimes(1);
+    expect(mockInsertRooSyncMessageChecked).toHaveBeenCalledTimes(1);
   });
 
   test('insertRooSyncMessagePrimary resolves false on a malformed message (mapping throws pre-writer)', async () => {
@@ -584,7 +687,7 @@ describe('roosync-channel-write helpers (failure contract)', () => {
     // that a malformed message degrades to the GDrive fallback, never crashes
     // the send (#2996 indexOf cousin, root-caused 2026-08-24).
     await expect(insertRooSyncMessagePrimary({} as Message)).resolves.toBe(false);
-    expect(mockInsertRooSyncMessage).not.toHaveBeenCalled();
+    expect(mockInsertRooSyncMessageChecked).not.toHaveBeenCalled();
   });
 
   test('updateRooSyncMessagePrimary resolves false on PG failure', async () => {
@@ -724,5 +827,53 @@ describe('PgUnifiedStoreWriter — Phase D additions', () => {
     const writer = createWriter();
     await expect(writer.purgeArchivedRooSyncMessages(0)).resolves.toBe(0);
     expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  // ── #4596 option a — the checked insert ──
+  // The legacy void insert RESOLVES when PG refuses every attempt: withRetry
+  // discards the outcome. Measured 01/12 with PG really unreachable: resolved
+  // in 1520 ms, upsertsFailed 2, no throw — so the PG-primary send, which
+  // read "did not throw" as "row written", skipped the GDrive files and
+  // reported a send that existed nowhere.
+
+  test('insertRooSyncMessageChecked: committed → written', async () => {
+    const writer = createWriter();
+    await expect(writer.insertRooSyncMessageChecked(sampleRow())).resolves.toEqual({
+      ok: true,
+      reason: 'written',
+    });
+    expect(mockQuery.mock.calls.some((c) => String(c[0]).includes('INSERT INTO roosync_messages'))).toBe(true);
+  });
+
+  test('insertRooSyncMessageChecked: every attempt refused → exhausted, never throws', async () => {
+    mockConnect.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:5432'));
+    const writer = createWriter(); // maxRetries: 0 → exactly one attempt
+    const outcome = await writer.insertRooSyncMessageChecked(sampleRow());
+    expect(outcome).toEqual({ ok: false, reason: 'exhausted', detail: 'connect ECONNREFUSED 127.0.0.1:5432' });
+    expect(mockConnect).toHaveBeenCalledTimes(1);
+  });
+
+  test('insertRooSyncMessageChecked: breaker open → breaker-skip, the write is never attempted', async () => {
+    mockConnect.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:5432'));
+    const writer = createWriter();
+    // Default breaker threshold: 3 exhausted operations open it.
+    for (let i = 0; i < 3; i++) {
+      await writer.insertRooSyncMessageChecked(sampleRow({ id: `msg-refused-${i}` }));
+    }
+    expect(writer.getBreakerState()).toBe('OPEN');
+    const attemptsBefore = mockConnect.mock.calls.length;
+
+    const outcome = await writer.insertRooSyncMessageChecked(sampleRow({ id: 'msg-breaker-skip' }));
+
+    expect(outcome).toMatchObject({ ok: false, reason: 'breaker-skip' });
+    expect(mockConnect.mock.calls.length).toBe(attemptsBefore);
+  });
+
+  test('insertRooSyncMessage (legacy void): still resolves undefined when refused — the dual-write contract is unchanged', async () => {
+    mockConnect.mockRejectedValue(new Error('connect ECONNREFUSED 127.0.0.1:5432'));
+    const writer = createWriter();
+    // Fire-and-forget dual-write callers (mirror, reconcile, backfill CLI)
+    // await this method and read nothing: no behaviour change for them.
+    await expect(writer.insertRooSyncMessage(sampleRow())).resolves.toBeUndefined();
   });
 });

@@ -97,6 +97,28 @@ function manifestPayloadHash(dirPath: string): string | null {
     }
 }
 
+/** `publishedAt` du manifeste d'une version, `null` si absent ou illisible. */
+function publishedAtOf(dirPath: string): string | null {
+    const manifestPath = join(dirPath, 'manifest.json');
+    if (!existsSync(manifestPath)) return null;
+    try {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { publishedAt?: unknown };
+        return typeof manifest.publishedAt === 'string' && manifest.publishedAt ? manifest.publishedAt : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Suffixe d'horodatage d'un nom de répertoire `v<version>-<stamp>`, remis sous
+ * la forme ISO de `publishedAt` pour que les deux sources se comparent entre
+ * elles (le nom a ses `:` et `.` remplacés par `-`).
+ */
+function stampOfDirName(dirName: string): string {
+    const m = dirName.match(/-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/);
+    return m ? `${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z` : '';
+}
+
 /**
  * Liste les versions publiées, de la plus récente à la plus ancienne.
  *
@@ -358,15 +380,34 @@ export function publishCascadeCanon(args: PublishCascadeArgs): CascadePublishOut
  * Ne considère QUE les répertoires `v*` sous `versions/` : `latest.json` vit à
  * la racine du magasin et n'est jamais un candidat. Rend les noms retirés —
  * une rétention qui ne dit pas ce qu'elle a supprimé n'est pas observable.
+ *
+ * L'ordre de rétention est la date de PUBLICATION (`publishedAt` du manifeste),
+ * jamais le nom : le nom commence par le label choisi par l'appelant, et un
+ * tri lexical retire un canon fraîchement publié au profit d'un plus ancien
+ * (#5043). Le répertoire que désigne `latest.json` n'est jamais retiré.
  */
 function pruneVersions(root: string): string[] {
     const dir = versionsDir(root);
     if (!existsSync(dir)) return [];
+    let latestDir: string | null = null;
+    const latestPath = join(root, 'latest.json');
+    if (existsSync(latestPath)) {
+        try {
+            const parsed = JSON.parse(readFileSync(latestPath, 'utf8')) as { dirName?: unknown };
+            if (typeof parsed.dirName === 'string') latestDir = parsed.dirName;
+        } catch {
+            // Tête illisible : seul l'ordre par date décide.
+        }
+    }
+    // La tête compte dans le quota seulement si son répertoire existe : une tête
+    // pendante ne doit pas réduire la rétention d'une unité.
+    const keep = CASCADE_STORE_RETENTION - (latestDir && existsSync(join(dir, latestDir)) ? 1 : 0);
     const names = readdirSync(dir)
-        .filter((n) => n.startsWith('v'))
-        .sort()
-        .reverse();
-    const doomed = names.slice(CASCADE_STORE_RETENTION);
+        .filter((n) => n.startsWith('v') && n !== latestDir)
+        .map((name) => ({ name, at: publishedAtOf(join(dir, name)) ?? stampOfDirName(name) }))
+        .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : a.name < b.name ? 1 : a.name > b.name ? -1 : 0))
+        .map((e) => e.name);
+    const doomed = names.slice(Math.max(keep, 0));
     const pruned: string[] = [];
     for (const name of doomed) {
         try {

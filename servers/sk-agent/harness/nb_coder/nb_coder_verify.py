@@ -282,14 +282,44 @@ def prior_cited_cells(prior: dict | None) -> list[int]:
     return nbcd.cited_cells(named)
 
 
-def verifier_views(src_p: Path, built_p: Path, prior: dict | None) -> tuple[str, str]:
-    """The verifier's two source views: the cells the previous round named first and whole
-    (both sides — a port keeps its source's cell indexes), and the deliverable on its own
-    budget. With no prior round and a deliverable under 120 000 characters, both views are
-    exactly the plain build_view."""
+def issue_tolerance_cells(issue: dict | None) -> list[int]:
+    """The cells the spec's `## Tolerances` table names (ms#1974 point 1): what the grain is
+    asked to prove. Measured on CoursIA#28944: the exact comparisons of cells 36 and 38 sat in
+    the range a 120 000-character view cut. No table, no body, or a body the parser chokes on
+    -> [] (the view stays what it was)."""
+    body = (issue or {}).get("body")
+    if not body:
+        return []
+    try:
+        rows = nbcd._load_integrate_module().parse_spec_tolerance_rows(body)
+    except Exception:  # the view is a reading aid, it never crashes a verdict
+        return []
+    return sorted(i for i in rows if isinstance(i, int) and i >= 0)
+
+
+def verifier_lead(prior: dict | None, issue: dict | None) -> tuple[list[int], str | None]:
+    """The cells shown first and whole, and the header naming where they come from: the
+    previous round's cells, then the spec's tolerance cells not already among them."""
     cited = prior_cited_cells(prior)
-    return (nbcd.build_view(src_p, cited=cited),
-            nbcd.build_view(built_p, max_chars=VERIFY_BUILT_VIEW_CAP, cited=cited))
+    extra = [i for i in issue_tolerance_cells(issue) if i not in cited]
+    if not extra:
+        return cited, None
+    if not cited:
+        return extra, "nommées par la table Tolérances de la spec"
+    return cited + extra, ("citées au rond précédent, puis celles nommées par la table "
+                           "Tolérances de la spec")
+
+
+def verifier_views(src_p: Path, built_p: Path, prior: dict | None,
+                   issue: dict | None = None) -> tuple[str, str]:
+    """The verifier's two source views: the cells the previous round named and the cells the
+    spec's tolerance table names, first and whole (both sides — a port keeps its source's cell
+    indexes), and the deliverable on its own budget. With neither, and a deliverable under
+    120 000 characters, both views are exactly the plain build_view."""
+    lead, note = verifier_lead(prior, issue)
+    return (nbcd.build_view(src_p, cited=lead, lead_note=note),
+            nbcd.build_view(built_p, max_chars=VERIFY_BUILT_VIEW_CAP, cited=lead,
+                            lead_note=note))
 
 
 def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
@@ -374,6 +404,29 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
            "l'issue.\n\n")
         + f"## Issue — critères d'acceptation\nTITRE : {issue['title']}\n\n"
         f"CORPS :\n{nbcd._cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        # The build prompts have carried the thread tail all along; this prompt did not, and
+        # an acceptance amendment lives in the THREAD (24/11, CoursIA#28079: the 11:52Z
+        # amendment struck the "arithmetic parity" ground the 12:29Z and 00:33Z rejects rested
+        # on). The thread is filtered by WORD, not by account (fetch_issue voices="non-bot",
+        # thread_voice_kept): an amendment, an [OVERRIDE] or an [ASK] is rendered whatever the
+        # account, a lifecycle word never is. The prompt must say so — the text below described
+        # the old account sort (review 6104883650, W1), and a model reading "[ASK]" without
+        # this could weigh an agent's open question like an acceptance amendment.
+        + (f"## Fil de l'issue — extrait récent (parole d'acceptation)\n"
+           "Ce fil est trié par la parole, pas par le compte. Y figurent : un amendement "
+           "d'acceptation ; une consigne marquée `[OVERRIDE]` ; une question marquée `[ASK]` ; "
+           "et ce qu'écrit un compte humain. N'y figurent pas les mots de cycle d'un agent de "
+           "production (`[CLAIMED]`, `[RELEASED]`, `[DELIVERED]`, `[INFO]`).\n"
+           "- Un amendement d'acceptation ou une consigne `[OVERRIDE]` fait foi comme le "
+           "corps : un motif qu'il déclare non recevable ne fonde pas un rejet.\n"
+           "- Un `[ASK]` est une question OUVERTE, de la part de qui qu'elle vienne : il "
+           "demande, il ne décide pas. Il ne modifie ni les critères ni l'acceptation, et tu "
+           "n'as pas à y répondre.\n"
+           "- Ce qu'un compte bot écrit hors de ces marqueurs n'atteint pas ce fil. Une "
+           "affirmation de fait d'un agent de production reste à contre-vérifier comme les "
+           "faits mécaniques, marqueur ou pas.\n"
+           f"{nbcd._cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
+           if issue.get("comments") else "")
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + (f"## SOURCE — jumeau de spec (plan imposé, généré par le harnais)\n{src_view}\n\n"
            if spec else
@@ -612,7 +665,7 @@ def main() -> int:
                 rec["verdict"] = f"error:input-missing:{p}"
                 raise SystemExit(2)
         issue = nbcd.fetch_issue("jsboige/CoursIA", args.issue, nbcd.app_token(Path("d:/CoursIA")),
-                                 args.target)
+                                 args.target, voices="non-bot")
         rec["spec_comment"] = issue.get("spec_comment")
         if (issue.get("spec_comment") or {}).get("status") == "none-for-target":
             # the verifier must judge against THIS notebook's plan, never another one's
@@ -641,10 +694,11 @@ def main() -> int:
         # cells' outputs were « [tronqué] » and their values « absents de la SOURCE ».
         twin_view = (nbcd.twin_reference_view(src_p) if args.mode != "spec" else "")
         rec["twin_view_chars"] = len(twin_view)
-        src_view, built_view = verifier_views(src_p, built_p, prior)
+        src_view, built_view = verifier_views(src_p, built_p, prior, issue)
         rec["views"] = {"source": src_view.split("\n", 1)[0],
                         "built": built_view.split("\n", 1)[0],
-                        "cited": prior_cited_cells(prior)}
+                        "cited": prior_cited_cells(prior),
+                        "tolerance_cells": issue_tolerance_cells(issue)}
         prompt = verify_prompt(issue, src_view, built_view,
                                facts, conventions,
                                outputs_digest(src_p), outputs_digest(built_p), diffs,

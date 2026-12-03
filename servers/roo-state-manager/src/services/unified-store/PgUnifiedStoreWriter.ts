@@ -346,43 +346,60 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   // ─── RooSync Channel Operations (#3151 Phase A) ────────────────
 
   async insertRooSyncMessage(row: RooSyncMessageRow): Promise<void> {
-    await this.withRetry('insertRooSyncMessage', async () => {
-      if (!this.pool) await this.init();
-      if (!this.pool) throw new Error('Pool not initialized');
-      const client = await this.pool.connect();
-      try {
-        const sql = `
-          INSERT INTO roosync_messages
-            (id, thread_id, from_machine, from_workspace, to_machine, to_workspace,
-             subject, body, priority, status, tags, attachment_refs, created_at,
-             reply_to, read_by, options)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-          ON CONFLICT (id) DO NOTHING
-        `;
-        const params = [
-          row.id,
-          row.thread_id ?? null,
-          row.from_machine,
-          row.from_workspace,
-          row.to_machine,
-          row.to_workspace,
-          row.subject,
-          row.body,
-          row.priority,
-          row.status,
-          // jsonb params must be stringified (pg does not auto-cast objects)
-          JSON.stringify(row.tags ?? []),
-          JSON.stringify(row.attachment_refs ?? []),
-          row.created_at,
-          row.reply_to ?? null,
-          JSON.stringify(row.read_by ?? []),
-          JSON.stringify(row.options ?? {}),
-        ];
-        await client.query(sql, params);
-      } finally {
-        client.release();
-      }
-    });
+    await this.withRetry('insertRooSyncMessage', () => this.insertRooSyncMessageTx(row));
+  }
+
+  /**
+   * Checked variant (#4596 option a): same INSERT, outcome RETURNED instead
+   * of swallowed — the PG-primary send gates its GDrive skip on it. Same
+   * pattern as syncRooSyncDashboardChecked (rework #1134): one transaction
+   * body, two retry wrappers, so the two can never drift apart.
+   *
+   * Why: withRetry resolves (never throws) on retry exhaustion and on an open
+   * breaker. Measured 01/12 with PG really unreachable: the void insert
+   * returned normally after 3 refused attempts, the send read that as "row
+   * written" and skipped the GDrive files — the message existed nowhere.
+   */
+  async insertRooSyncMessageChecked(row: RooSyncMessageRow): Promise<UnifiedStoreWriteOutcome> {
+    return this.withRetryResult('insertRooSyncMessage', () => this.insertRooSyncMessageTx(row));
+  }
+
+  private async insertRooSyncMessageTx(row: RooSyncMessageRow): Promise<void> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      const sql = `
+        INSERT INTO roosync_messages
+          (id, thread_id, from_machine, from_workspace, to_machine, to_workspace,
+           subject, body, priority, status, tags, attachment_refs, created_at,
+           reply_to, read_by, options)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+        ON CONFLICT (id) DO NOTHING
+      `;
+      const params = [
+        row.id,
+        row.thread_id ?? null,
+        row.from_machine,
+        row.from_workspace,
+        row.to_machine,
+        row.to_workspace,
+        row.subject,
+        row.body,
+        row.priority,
+        row.status,
+        // jsonb params must be stringified (pg does not auto-cast objects)
+        JSON.stringify(row.tags ?? []),
+        JSON.stringify(row.attachment_refs ?? []),
+        row.created_at,
+        row.reply_to ?? null,
+        JSON.stringify(row.read_by ?? []),
+        JSON.stringify(row.options ?? {}),
+      ];
+      await client.query(sql, params);
+    } finally {
+      client.release();
+    }
   }
 
   /**

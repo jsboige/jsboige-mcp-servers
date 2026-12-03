@@ -1185,6 +1185,23 @@ def test_driver_command_forwards_revise_from_and_drops_creation_fields(tmp_path)
     assert "--verify-from" in ca and ca[ca.index("--out-dir") + 1] != str(Path(trace).parent)
 
 
+def test_driver_command_forwards_the_revision_answer_cap(tmp_path):
+    """The scheduler can reach --revise-max-tokens (review of ms#2058, non-blocking point 1):
+    a seat-level override and a per-grain one, 0 included (it restores the build cap). Unset
+    = the flag is OMITTED, so the driver's default is never duplicated here."""
+    plain = make_sched(tmp_path, [{"issue": 1, "notebook": "A/X.ipynb"}])
+    assert "--revise-max-tokens" not in plain.driver_command(plain.items_by_key["#1:A/X.ipynb"])
+    seat = make_sched(tmp_path / "s", [{"issue": 1, "notebook": "A/X.ipynb"}],
+                      revise_max_tokens=0)
+    cmd = seat.driver_command(seat.items_by_key["#1:A/X.ipynb"])
+    assert cmd[cmd.index("--revise-max-tokens") + 1] == "0"
+    grain = make_sched(tmp_path / "g", [{"issue": 1, "notebook": "A/X.ipynb",
+                                         "revise_max_tokens": 8192}],
+                       revise_max_tokens=12288)
+    cmd = grain.driver_command(grain.items_by_key["#1:A/X.ipynb"])
+    assert cmd[cmd.index("--revise-max-tokens") + 1] == "8192"
+
+
 @pytest.mark.parametrize("item,match", [
     ({"revise_from": "t.json", "verify_from": "t.json"}, "exclusive"),
     ({"revise_from": "t.json", "source_nb": "A/T-Python.ipynb"}, "creation mode"),
@@ -1579,6 +1596,200 @@ def test_relache_release_epoch_refuses_what_it_cannot_date():
         [(_RELEASED_28018, "le [RELEASED] de 04:48Z est leve par ce geste")]) is None
     # a date without an offset would be read as local time: refused, not guessed
     assert S.relache_release_epoch([("2026-11-22T09:38:20", "[RELEASED] lane a:b -- fin")]) is None
+
+
+# ---------------------------------------------------------------- the seat semaphore (28/11)
+# Measured 28/11 on po-2028:claudish: the seat's cap is 4 grains, enforced by a shell
+# check BEFORE each scheduler started (`running + new <= cap`, read from the state
+# files). At 20:16Z two slots freed and seven waiting launchers all passed that check
+# within 33 s. The cap must belong to the seat, not to each scheduler's own count.
+class PidSpawn(SpawnRecorder):
+    """FakeProc drivers with their own pids, so a slot bound to one is told apart."""
+
+    def __init__(self, pids, **kw):
+        super().__init__(**kw)
+        self.pids = list(pids)
+
+    def __call__(self, cmd):
+        proc = super().__call__(cmd)
+        proc.pid = self.pids.pop(0)
+        return proc
+
+
+def _fake_liveness(seat, live):
+    """No real process is probed: `live` is the set of pids that run."""
+    seat.is_alive = lambda pid: pid in live
+    seat.identity = lambda pid: None
+
+
+def _seat_sched(tmp_path, verdict="built-executed-ok", done_after=0, cap=2,
+                seat_dir=None, live=None):
+    spawn = SpawnRecorder(verdict=verdict, done_after=done_after)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_active=2,
+                       seat_dir=str(seat_dir or (tmp_path / "seat")),
+                       seat_cap=cap)
+    # the test process runs; FakeProc's driver (pid 4242) runs only when a test says so
+    _fake_liveness(sched.seat, live if live is not None else {os.getpid()})
+    return sched, spawn
+
+
+def test_without_the_flags_there_is_no_seat_semaphore(tmp_path):
+    """Unset is today's behaviour, byte for byte: the scheduler launches as before and
+    no slot file is ever written."""
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(1)], spawn=spawn, max_active=2)
+    assert sched.seat is None
+    assert sched.tick()["launched"] == 1
+    assert not (tmp_path / "seat").exists()
+
+
+def test_the_flags_need_each_other():
+    base = ["--queue", "q.jsonl", "--repo", "D:/CoursIA", "--state-dir", "state",
+            "--max-active", "1"]
+    with pytest.raises(SystemExit):
+        S.parse_args(base + ["--seat-dir", "D:/tmp/seat"])
+    with pytest.raises(SystemExit):
+        S.parse_args(base + ["--seat-cap", "4"])
+    args = S.parse_args(base + ["--seat-dir", "D:/tmp/seat", "--seat-cap", "4"])
+    # absolute, like every path handed across processes: the schedulers of a seat do
+    # not share a cwd, and a relative slot directory would give each its own semaphore
+    assert args.seat_dir == str(Path("D:/tmp/seat").resolve()) and args.seat_cap == 4
+
+
+def test_a_full_seat_holds_the_launch_and_leaves_the_grain_alone(tmp_path):
+    """The seat is full: nothing is launched this tick, the grain's state is untouched,
+    and the saturation is named in the journal."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    seat_dir = Path(sched.args.seat_dir)
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    holder = seat_dir / "slot-0.json"
+    holder.write_text(json.dumps({"pid": os.getpid(), "key": "other-batch",
+                                   "acquired_utc": "2026-11-28T20:16:00+00:00"}),
+                      encoding="utf-8")
+    r = sched.tick()
+    assert r["launched"] == 0 and r["held"] == "seat-full"
+    assert spawn.calls == []
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "pending" and g["attempts"] == 0
+    ev = _events(sched, "seat-full")
+    assert len(ev) == 1
+    assert ev[0]["holders"][0]["pid"] == os.getpid()
+    assert ev[0]["cap"] == 1
+
+
+def test_a_launch_happens_when_a_slot_frees(tmp_path):
+    """The seat frees a slot: the next tick launches, and takes the slot."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    seat_dir = Path(sched.args.seat_dir)
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    holder = seat_dir / "slot-0.json"
+    holder.write_text(json.dumps({"pid": os.getpid(), "key": "other-batch"}),
+                      encoding="utf-8")
+    assert sched.tick()["launched"] == 0
+    holder.unlink()
+    assert sched.tick()["launched"] == 1
+    slot = seat_dir / "slot-0.json"
+    assert slot.exists()
+    record = json.loads(slot.read_text(encoding="utf-8"))
+    assert record["owner"] == os.getpid() and record["key"] == "#1:Dir/N1.ipynb"
+
+
+def test_the_slot_names_the_driver_once_it_is_launched(tmp_path):
+    """ms#1992 review: the slot is the DRIVER's room. Once launched, the record names
+    the driver's pid (the process whose life it follows) and the scheduler as owner."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1, live={os.getpid(), 4242})
+    assert sched.tick()["launched"] == 1
+    record = json.loads((Path(sched.args.seat_dir) / "slot-0.json").read_text(
+        encoding="utf-8"))
+    assert record["pid"] == 4242 and record["owner"] == os.getpid()
+    assert record["key"] == "#1:Dir/N1.ipynb" and "bound_utc" in record
+    assert not _events(sched, "seat-bind-failed")
+
+
+def test_the_slot_comes_back_when_the_grain_ends(tmp_path):
+    """Whatever the outcome, the seat's room is given back when the process ends."""
+    for verdict in ("built-executed-ok", "deferred-by-capacity-gate"):
+        sched, spawn = _seat_sched(tmp_path / verdict, verdict=verdict, done_after=0)
+        assert sched.tick()["launched"] == 1
+        seat_dir = Path(sched.args.seat_dir)
+        assert (seat_dir / "slot-0.json").exists()
+        sched.tick()                                    # the grain's process ends
+        assert not (seat_dir / "slot-0.json").exists(), verdict
+        g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+        assert g["status"] == ("done" if verdict == "built-executed-ok" else "deferred")
+
+
+def test_a_deferred_grain_holds_no_slot_while_it_waits(tmp_path):
+    """The slot is the seat's room for a PROCESS: a grain waiting is not a process."""
+    sched, spawn = _seat_sched(tmp_path, verdict="deferred-by-capacity-gate",
+                               done_after=0)
+    sched.tick()                                        # launch
+    sched.tick()                                        # the grain defers
+    seat_dir = Path(sched.args.seat_dir)
+    assert not (seat_dir / "slot-0.json").exists()
+    assert sched.state["grains"]["#1:Dir/N1.ipynb"]["status"] == "deferred"
+
+
+def test_the_seat_is_named_at_most_once_per_five_minutes(tmp_path):
+    """The saturation is a condition, not an event: it is not written every tick."""
+    clock = {"t": 1000.0}
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    sched.clock = lambda: clock["t"]
+    seat_dir = Path(sched.args.seat_dir)
+    seat_dir.mkdir(parents=True, exist_ok=True)
+    (seat_dir / "slot-0.json").write_text(
+        json.dumps({"pid": os.getpid(), "key": "other-batch"}), encoding="utf-8")
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    assert len(_events(sched, "seat-full")) == 1
+    clock["t"] += 301
+    sched.tick()
+    assert len(_events(sched, "seat-full")) == 2
+
+
+def test_the_scheduler_gives_its_slots_back_when_it_exits(tmp_path):
+    """A scheduler that exits must not shrink the seat's capacity: a slot whose driver
+    is gone comes back."""
+    sched, spawn = _seat_sched(tmp_path, done_after=99, cap=1)
+    sched.tick()                                        # launch: the slot is taken
+    seat_dir = Path(sched.args.seat_dir)
+    assert (seat_dir / "slot-0.json").exists()
+    assert sched.seat.release_all() == 1                # the driver (4242) is not running
+    assert not (seat_dir / "slot-0.json").exists()
+
+
+def test_a_relaunched_scheduler_never_launches_past_drivers_still_running(tmp_path):
+    """ms#1992 review (ai-01): with `--watch --timeout-s 86400`, `run()` returns at the
+    deadline while drivers still run, and so does a kill. When the slot named the
+    scheduler, its exit freed every slot and the scheduler relaunched on the seat
+    launched `cap` more on top of the drivers still mid-build. The slot now follows the
+    driver: a scheduler that exits leaves a running driver its slot."""
+    live = {os.getpid(), 5001, 5002, 6001, 6002}       # every driver runs until it ends
+    seat_dir = tmp_path / "seat"
+    first_spawn = PidSpawn([5001, 5002], done_after=99)
+    first = make_sched(tmp_path / "a", [item(1), item(2)], spawn=first_spawn, max_active=2,
+                       seat_dir=str(seat_dir), seat_cap=2)
+    _fake_liveness(first.seat, live)
+    assert first.tick()["launched"] == 2
+    assert first.seat.release_all() == 0               # what main() does on its way out
+    assert sorted(p.name for p in seat_dir.glob("slot-*.json")) == ["slot-0.json",
+                                                                   "slot-1.json"]
+    second_spawn = PidSpawn([6001, 6002], done_after=99)
+    second = make_sched(tmp_path / "b", [item(3), item(4)], spawn=second_spawn,
+                        max_active=2, seat_dir=str(seat_dir), seat_cap=2)
+    second.seat = S.SeatSlots(seat_dir, 2, os.getpid() + 1)   # another scheduler process
+    _fake_liveness(second.seat, live)
+    r = second.tick()
+    assert r["launched"] == 0 and r["held"] == "seat-full"
+    assert second_spawn.calls == []
+    live.discard(5001)                                  # one driver of the first batch ends
+    assert second.tick()["launched"] == 1               # exactly one slot came back
+    live.discard(5002)
+    assert second.tick()["launched"] == 1
+    holders = {json.loads(p.read_text(encoding="utf-8"))["pid"]
+               for p in seat_dir.glob("slot-*.json") if ".stale-" not in p.name}
+    assert holders == {6001, 6002}
 
 
 # ---------------------------------------------------------------- the seat relay (28/11)

@@ -469,6 +469,125 @@ def test_a_walled_revision_round_defers_the_run_and_keeps_the_reject(
     assert built.read_bytes() == before              # the judged draft is the draft kept
 
 
+# The model client's timeout envelope, as MGS28_TIMEOUT in test_nb_coder_create.py: a call
+# that died on its time budget comes back with no response at all.
+REVISE_TIMEOUT = ("(\"<class 'semantic_kernel.connectors.ai.open_ai.services.open_ai_chat_"
+                  "completion.OpenAIChatCompletion'> service failed to complete the prompt\", "
+                  "APITimeoutError('Request timed out.'))")
+
+
+@pytest.mark.parametrize("source, seeded, origin", [
+    (None, None, None),
+    ("execution", "exec_repair", "built-execution-failed"),
+    ("gates", "gate_repair", "gates-failed:parity"),
+])
+def test_a_timed_out_revision_round_defers_the_run_and_keeps_the_reject(
+        monkeypatch, tmp_path, source, seeded, origin):
+    """02/12, measured by ai-01:vllm on CoursIA#29787, #29793 and #29796: the revise call
+    timed out, `call_timed_out` was true, but no deferral class matched, so the round fell
+    through to `verify-reject` -- a content failure, the reservation released for a repair
+    nobody heard. A timed-out round judged nothing: the run defers, the reject is kept for
+    a --revise-from resume, and the exhaustion-restore does not trade it back."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    calls = {"sk": []}
+
+    @contextlib.asynccontextmanager
+    async def fake_sessions(out_dir):
+        yield "SK", "PM"
+
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        calls["sk"].append(stage)
+        return {"response": "", "error": REVISE_TIMEOUT, "conversation_id": "cx"}
+
+    def never(*a, **k):
+        raise AssertionError("a timed-out round pays no kernel, no gate and no verifier")
+
+    monkeypatch.setattr(D, "mcp_sessions", fake_sessions)
+    monkeypatch.setattr(D, "sk_call_retry", fake_sk)
+    monkeypatch.setattr(D, "start_kernel", never)
+    monkeypatch.setattr(D, "run_gates", never)
+    monkeypatch.setattr(D, "stage4_verify", never)
+    rec = _rejected_rec()
+    if source:
+        rec["verify"] = {"verdict": "exec-reject" if source == "execution" else "gate-reject",
+                         "findings": list(FINDINGS), "source": source}
+        rec[seeded] = {"from": origin, "findings": len(FINDINGS), "seeded": 1,
+                       "resumed": True}
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert calls["sk"] == ["6-revise+0"]             # one call, no second round
+    assert rec["verdict"] == "deferred-by-revise-timeout: 6-revise+0"
+    assert rec["last_content_verdict"] == "verify-reject"
+    assert rec["revisions"][0]["result"].startswith("call-failed: ")   # the cause, by name
+    assert built.read_bytes() == before              # the judged draft is the draft kept
+
+
+def test_a_timed_out_format_repair_of_the_revision_defers_the_run(monkeypatch, tmp_path):
+    """ms#2057 review (02/12): the revision answered, but not in readable JSON, and the ONE
+    format-repair call died on its time budget. parse_or_repair handed back the original
+    answer, so the round read as `unparsed` and fell through to the reject. The repair's
+    timeout reaches the revision: the run defers and keeps the reject."""
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    calls = {"sk": []}
+
+    @contextlib.asynccontextmanager
+    async def fake_sessions(out_dir):
+        yield "SK", "PM"
+
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        calls["sk"].append(stage)
+        if stage.endswith("-format"):
+            return {"response": "", "error": REVISE_TIMEOUT, "conversation_id": "cx"}
+        # ends on its fence (not a cut), does not decode: the format repair is asked
+        return {"response": '```json\n{"cells": [oops]}\n```', "conversation_id": "cx"}
+
+    def never(*a, **k):
+        raise AssertionError("a timed-out round pays no kernel, no gate and no verifier")
+
+    monkeypatch.setattr(D, "mcp_sessions", fake_sessions)
+    monkeypatch.setattr(D, "sk_call_retry", fake_sk)
+    monkeypatch.setattr(D, "start_kernel", never)
+    monkeypatch.setattr(D, "run_gates", never)
+    monkeypatch.setattr(D, "stage4_verify", never)
+    rec = _rejected_rec()
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert calls["sk"] == ["6-revise+0", "6-revise+0-format"]
+    assert rec["verdict"] == "deferred-by-revise-timeout: 6-revise+0"
+    assert rec["last_content_verdict"] == "verify-reject"
+    assert rec["format_repairs"][0]["ok"] is False
+    assert built.read_bytes() == before              # the judged draft is the draft kept
+
+
+def test_a_build_format_repair_timeout_keeps_the_original_answer():
+    """The flag is the revision's only: a build call keeps parse_or_repair's old contract
+    (the original answer back, so its own verdicts and raw tail stay as they were)."""
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+        return {"response": "", "error": REVISE_TIMEOUT, "conversation_id": "cx"}
+
+    original = {"response": '```json\n{"cells": [oops]}\n```', "conversation_id": "c0"}
+    rec: dict = {"calls": []}
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(D, "sk_call_retry", fake_sk)
+        obj, env = asyncio.run(D.parse_or_repair("SK", SimpleNamespace(), rec, "2-build",
+                                                 original, "c0"))
+    finally:
+        mp.undo()
+    assert obj is None and env is original
+
+
+def test_the_revise_timeout_verdict_is_one_the_scheduler_defers_on():
+    import nb_coder_scheduler as S
+    assert S.REVISE_TIMEOUT_VERDICT == D.REVISE_TIMEOUT_VERDICT
+    verdict = D.revise_timeout_refusal({"error": REVISE_TIMEOUT}, "6-revise+0")
+    assert verdict.startswith(S.DEFERRED_VERDICT_PREFIXES)
+    # only a timeout: an empty answer, an auth failure or a gate refusal is not one
+    assert D.revise_timeout_refusal({"response": "je ne sais pas"}, "6-revise+0") == ""
+    assert D.revise_timeout_refusal(
+        {"error": "403 unauthorized (upstream timed out)"}, "6-revise+0") == ""
+
+
 def test_an_ordinary_dead_answer_in_a_round_still_keeps_the_reject(monkeypatch, tmp_path):
     """The control: an answer that is merely unparsed is no refusal — the reject stands."""
     built = _nb(tmp_path)
@@ -1045,6 +1164,21 @@ def test_verify_from_redelivers_an_approved_build_without_a_model_turn(monkeypat
     assert build["build"]["changed"] is False and build["build"]["by"] == "sha256"
 
 
+def test_a_red_guard_delivery_is_recycled_without_a_model_turn(monkeypatch, tmp_path):
+    """ms#1912 (merge of main, 29/11): a build approved, then kept unpushed because a repo
+    guard measured red after the integration (CoursIA#29300: check-nav-chain, 8
+    orphan_entry). Once the guard's cause is repaired, stage 5 alone is re-run on that
+    build -- the paid grain is recycled, never rebuilt."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    red = "pr-integration-red:check-nav-chain"
+    got = _resume(_verify_args(tmp_path, _pr_trace(tmp_path, verdict=red)))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and seen["loop"] == 0
+    assert got["calls"] == []
+    assert got["stages"]["pr_resume"]["from"] == red
+    assert got["stages"]["pr_resume"]["pushed_sha"] is None     # never pushed: no lease
+
+
 def test_a_pr_resume_stops_below_stage_5(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
     monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
@@ -1137,13 +1271,17 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     written = set(re.findall(r'rec\["verdict"\], rec\["pr"\] = (\S+), entry', fn))
     names = {w.strip('",') for w in written if not w.startswith("f")}
     assert names == {"pr-branch-failed", "pr-git-failed", "pr-push-failed",
-                     "pr-repo-unresolved", "pr-create-failed", "source-drifted:graft-failed",
+                     "pr-auth-shadowed", "pr-repo-unresolved",
+                     "pr-create-failed", "source-drifted:graft-failed",
                      "pr-rebase-failed"}
     prefixes = set(D.PR_REFUSED_VERDICTS)
     assert "source-drifted:" in prefixes          # the gate of every source-drifted:<class>
     assert all(n in prefixes or any(n.startswith(p) for p in prefixes) for n in names)
-    # …and the f-string ones (source-drifted:<class>) are covered by that prefix
-    assert all(w.startswith('f"source-drifted:') for w in written if w.startswith("f"))
+    # …and the f-string ones (source-drifted:<class>, pr-integration-red:<guards>) are
+    # covered by their prefix
+    assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:'))
+               for w in written if w.startswith("f"))
+    assert "pr-integration-red:" in prefixes      # a red-guard delivery is recyclable (ms#1912)
 
 
 @pytest.mark.parametrize("verdict, recorded, lease", [
@@ -1912,3 +2050,76 @@ def test_the_prompt_declares_the_markdown_only_exception():
     p = D.revision_prompt({"title": "T", "body": "B"}, "V", [], spec=True)
     assert "réexécute TOUT le carnet" in p                  # a code change: unchanged
     assert "ne touche QUE du markdown" in p and "LISANT dans une sortie affichée" in p
+
+
+
+# CoursIA#27133 (ms#1949, 27/11): a Rust creation whose issue carried no spec -- so no
+# `## Tolerances` row -- was judged by strict text equality on every cell. Three revision
+# rounds could not converge, for a contract no code can meet.
+RC_NO_TOL = {"gate": "rust-conformance", "ok": False,
+             "detail": {"measured": True, "spec_tolerances": 0, "cells": [13],
+                        "findings": [{"cell": 13, "text": "cellule 13 (c13_text) : x"}]}}
+
+
+def test_revise_from_refuses_a_spec_without_tolerances_before_any_turn(monkeypatch, tmp_path):
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _trace(tmp_path, verdict="gates-failed:rust-conformance", gates=[RC_NO_TOL])
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "refused-revise-spec-without-tolerances:gates-failed:rust-conformance"
+    assert seen["loop"] == 0 and seen["pr"] == 0
+    assert "## Tolerances" in got["refusal"] and "#28072" in got["refusal"]
+    assert D.EMPTY_TOLERANCES_CAUSE in got["refusal"]
+
+
+def test_revise_from_still_repairs_when_the_table_has_rows_or_is_not_recorded(monkeypatch, tmp_path):
+    """A declared table makes the divergence the port's own; a trace written before the
+    gate counted the rows says nothing (unknown is never 0)."""
+    seen = _stub_resume(monkeypatch)
+    for count in (2, None):
+        gate = json.loads(json.dumps(RC_NO_TOL))
+        if count is None:
+            del gate["detail"]["spec_tolerances"]
+        else:
+            gate["detail"]["spec_tolerances"] = count
+        trace = _trace(tmp_path, verdict="gates-failed:rust-conformance", gates=[gate])
+        got = _resume(_rev_args(tmp_path, trace))
+        assert got["verdict"] == "pr-created", count
+        assert got["verify"]["source"] == "gates"
+    assert seen["loop"] == 2 and seen["pr"] == 2
+
+
+def test_a_gate_that_passed_with_no_tolerance_row_never_refuses_a_revision(monkeypatch, tmp_path):
+    """Only a FAILING rust-conformance gate is read: when the port agreed under the
+    strict rule, another gate's divergence stays repairable."""
+    seen = _stub_resume(monkeypatch)
+    passed = json.loads(json.dumps(RC_NO_TOL))
+    passed["ok"] = True
+    passed["detail"]["findings"] = []
+    gates = [passed, {"gate": "machine-path", "ok": False,
+                      "detail": {"cells": [15], "build_hits": [15]}}]
+    trace = _trace(tmp_path, verdict="gates-failed:machine-path", gates=gates)
+    got = _resume(_rev_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["loop"] == 1
+    assert D._failing_on_an_empty_tolerance_table(gates) is False
+
+
+def test_a_refusal_for_a_spec_without_tolerances_costs_the_ramp_nothing():
+    import nb_coder_scheduler as S
+    verdict = "refused-revise-spec-without-tolerances:gates-failed:rust-conformance"
+    assert S.failure_class(verdict) == "admission"
+    assert S.failure_class("refused-revise-not-rejected:x") == "run"     # unchanged
+
+
+def test_repair_findings_carry_the_remedy_only_for_an_empty_tolerance_table():
+    def gate(count):
+        return {"gate": "rust-conformance", "ok": False,
+                "detail": {"spec_tolerances": count,
+                           "findings": [{"cell": 13, "text": "cellule 13 (c13_text) : x"}]}}
+    empty = D.gate_repair_findings({"gates": [gate(0)]})
+    assert len(empty) == 1 and empty[0]["cell"] == 13
+    assert empty[0]["detail"].endswith(D.EMPTY_TOLERANCES_REMEDY)
+    assert D.EMPTY_TOLERANCES_CAUSE in empty[0]["detail"]
+    for other in (2, None):
+        detail = D.gate_repair_findings({"gates": [gate(other)]})[0]["detail"]
+        assert "## Tolerances" not in detail, other

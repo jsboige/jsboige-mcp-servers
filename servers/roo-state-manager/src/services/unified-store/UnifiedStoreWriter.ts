@@ -77,6 +77,17 @@ export interface IUnifiedStoreWriter {
    */
   insertRooSyncMessage(row: RooSyncMessageRow): Promise<void>;
   /**
+   * RooSync channel — the same INSERT, outcome RETURNED instead of swallowed
+   * (#4596 option a). Same rationale as syncRooSyncDashboardChecked (rework
+   * #1134): the PG-primary send SKIPS the GDrive files on the assumption
+   * "PG holds this now", so it must be able to tell a committed row from a
+   * silent skip. The legacy void method resolves on retry exhaustion and on
+   * an open breaker — a caller reading its return as success loses the
+   * message with no signal (measured 01/12: gate open, PG refused → "sent",
+   * no row, no file).
+   */
+  insertRooSyncMessageChecked(row: RooSyncMessageRow): Promise<UnifiedStoreWriteOutcome>;
+  /**
    * RooSync channel reconcile (#3292) — ids present in the store at or after
    * `sinceId` (lexicographic; ids embed their UTC timestamp, so the caller's
    * date cutoff can be compared as a string). Indexed range scan on the PK.
@@ -295,6 +306,9 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async upsertConversationOnly(_row: ConversationRow): Promise<void> {}
   async upsertMessages(_rows: MessageRow[]): Promise<void> {}
   async insertRooSyncMessage(_row: RooSyncMessageRow): Promise<void> {}
+  async insertRooSyncMessageChecked(_row: RooSyncMessageRow): Promise<UnifiedStoreWriteOutcome> {
+    return { ok: false, reason: 'disabled' };
+  }
   async listRooSyncMessageIds(_sinceId: string): Promise<string[]> { return []; }
   async updateRooSyncMessage(_id: string, _fields: RooSyncMessageUpdate): Promise<number> { return 0; }
   async insertRooSyncAttachment(_row: RooSyncAttachmentRow): Promise<void> {}

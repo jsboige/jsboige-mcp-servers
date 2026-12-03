@@ -229,6 +229,8 @@ export const DashboardArgsSchema = z.object({
   // Pour census (#5002)
   since: z.string().optional()
     .describe('(census) Lower bound on the row creation time, ISO-8601. Omit to read the whole journal.'),
+  aggregate: z.boolean().optional()
+    .describe('(census, #5042) true = counts only, no message bodies: censusCounts = total, firstAt/lastAt, byTag, byDay (UTC), byDayTag, byAuthor (machine:workspace), and byDashboard when no type restricts the census. One call answers what the full census needs many paged calls for (30 days of global on 6 tags: 2 139 rows, 4.86 MB of bodies). Read the bodies afterwards with a narrow since/tag window.'),
 
   // Pour append — Team pipeline stage (#1853)
   teamStage: TeamStageSchema.optional()

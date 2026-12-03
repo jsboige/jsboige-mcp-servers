@@ -58,11 +58,12 @@ class TestConnectTimeoutConfig(unittest.TestCase):
 
 
 class TestClientTimeoutShape(unittest.TestCase):
-    """_init_model_pool must hand each client an httpx.Timeout with a bounded
-    connect phase while read/write/pool keep the request budget."""
+    """_init_model_pool must hand each client the SDK's Timeout (httpx.Timeout
+    under openai 1.x, httpx2.Timeout from 3.x) with a bounded connect phase
+    while read/write/pool keep the request budget."""
 
     def test_clients_get_bounded_connect_and_legacy_budget(self):
-        import httpx
+        import openai
         from sk_agent import SKAgentManager
 
         cfg = SKAgentConfig(
@@ -93,7 +94,7 @@ class TestClientTimeoutShape(unittest.TestCase):
         t_undeclared = manager._openai_clients["undeclared"].timeout
         t_budgeted = manager._openai_clients["budgeted"].timeout
 
-        self.assertIsInstance(t_declared, httpx.Timeout)
+        self.assertIsInstance(t_declared, openai.Timeout)
         self.assertEqual(t_declared.connect, 2.0)
         self.assertEqual(t_undeclared.connect, DEFAULT_MODEL_CONNECT_TIMEOUT_S)
         # read/write/pool keep the request budget (scalar-timeout legacy)

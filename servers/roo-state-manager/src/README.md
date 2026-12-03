@@ -79,7 +79,7 @@ Compteurs mesurés sur l'arbre au 14/11/2026, fichiers de tests inclus.
 ### [`config/`](config/) (3 modules)
 **Configuration centralisée** du serveur et constantes.
 
-- [`server-config.ts`](config/server-config.ts:1) — `SERVER_CONFIG`, `CACHE_CONFIG`, `INDEXING_CONFIG`, `OUTPUT_CONFIG`, `ANTI_LEAK_CONFIG`, `createMcpServer()`
+- [`server-config.ts`](config/server-config.ts:1) — adaptateur de siège : `SERVER_CONFIG` (version lue dans `package.json`), `createMcpServer()` (SDK MCP) + ré-export de `@vibesync/core/config/server-config` (`ServerConfig`, `CACHE_CONFIG`, `INDEXING_CONFIG`, `OUTPUT_CONFIG`, `ANTI_LEAK_CONFIG`)
 - [`roosync-config.ts`](config/roosync-config.ts:1) — configuration de la synchronisation inter-machines
 - [`tool-timeouts.ts`](config/tool-timeouts.ts:1) — délais d'exécution par outil
 

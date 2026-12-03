@@ -45,7 +45,23 @@ it registers its reader through `registerDotenvFallback()` at import time and
 re-exports this module, so no import site changed. With no reader registered the
 module reads the environment only.
 
-The remaining trunk modules (`message-helpers`, `server-config`,
+Grain 5 added the server configuration — the `ServerConfig` shape and the four
+constant tables (`CACHE_CONFIG`, `INDEXING_CONFIG`, `OUTPUT_CONFIG`,
+`ANTI_LEAK_CONFIG`):
+
+| Module | Source before |
+|---|---|
+| `config/server-config` | `servers/roo-state-manager/src/config/server-config.ts` |
+
+Two parts did **not** move. The version comes from the server's own
+`package.json`, so the trunk builds the descriptor from a version it is given
+(`createServerConfig(version)`) and exports the name as `SERVER_NAME`. And
+`createMcpServer()` needs the MCP SDK, which is not a dependency of this
+package. The RSM keeps a thin adapter at the old path
+(`src/config/server-config.ts`) that owns both and re-exports the trunk, so no
+import site and no `vi.mock` changed.
+
+The remaining trunk modules (`message-helpers`,
 `unified-store/*` stores, `openai`) stay in the RSM for later grains: their fan-in measured
 1000+ import sites, which is not reviewable as one change.
 

@@ -25,6 +25,7 @@ import type {
   RooSyncMessageRow,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  DashboardTagCensusRow,
   DashboardRetirementMark,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
@@ -36,6 +37,7 @@ import type {
   ConversationListFilters,
   ConversationListRow,
 } from './UnifiedStoreReader.js';
+import { canonicalMachineId, normalizeWorkspaceId, parseMachineWorkspace } from '../../utils/message-helpers.js';
 
 /**
  * Normalise a `pg` timestamp to ISO 8601 (strings in, strings out).
@@ -68,6 +70,36 @@ export function leadingTokenPattern(tokens: string[]): string {
   return `^(\\s*\\[(msg|reply-to|ack|tags):[^]]*\\])*\\s*\\[(${escaped.join('|')})\\]`;
 }
 
+/**
+ * #5002/#5042 — the census WHERE clause, shared by the full and the aggregate
+ * census so both select exactly the same rows. `$1` = the folded tags, `$2` =
+ * the leading-token pattern (the aggregate read captures its token from it);
+ * the optional bounds are plain predicates, never `OR $n IS NULL`.
+ */
+function tagCensusWhere(
+  tags: string[],
+  sinceIso: string | null,
+  key: string | null,
+): { where: string; params: unknown[] } {
+  const lowered = tags.map(t => String(t).toLowerCase());
+  const clauses = [
+    'archived_at IS NOT NULL',
+    `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))
+        OR content ~* $2::text)`,
+  ];
+  const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
+  if (sinceIso !== null) {
+    params.push(sinceIso);
+    clauses.push(`created_at >= $${params.length}::timestamptz`);
+  }
+  if (key !== null) {
+    params.push(key);
+    clauses.push(`dashboard_key = $${params.length}::text`);
+  }
+  return { where: clauses.join(' AND '), params };
+}
+
 export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   private pool: pg.Pool | null = null;
   private readonly config: UnifiedStoreReaderConfig;
@@ -79,10 +111,13 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
   // ─── Lifecycle ─────────────────────────────────────────────────
 
-  async init(): Promise<void> {
-    if (this.initialized && this.pool) return;
-
-    this.pool = new pg.Pool({
+  /**
+   * #4731 lever 4 — the pool options live in ONE place: the first pool and
+   * every replacement `recyclePool()` builds come from this same call, so a
+   * recycled pool has the same limits, timeouts and error guard.
+   */
+  private createPool(): pg.Pool {
+    const pool = new pg.Pool({
       connectionString: this.config.connectionString,
       max: this.config.poolMax ?? 5,
       // #4131 B15: 5 s statement timeout fired 189× on 22/10 under mailbox
@@ -100,9 +135,16 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // Idle-client errors are emitted on the POOL with no awaited query to
     // reject — unhandled, they crash the process (see the writer's identical
     // handler for the #3292 incident note). In-flight reads reject normally.
-    this.pool.on('error', err => {
+    pool.on('error', err => {
       console.warn('[PgUnifiedStoreReader] Idle pool client error — pool stays usable', err?.message ?? err);
     });
+    return pool;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized && this.pool) return;
+
+    this.pool = this.createPool();
 
     // Verify connectivity
     const client = await this.pool.connect();
@@ -114,6 +156,34 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
     this.initialized = true;
     console.error('[PgUnifiedStoreReader] Pool initialized and connected');
+  }
+
+  /**
+   * #4731 lever 4 — replace the pool after a PG host cut.
+   *
+   * A pool that outlived a restart holds idle clients that are dead until
+   * proven otherwise, and pg-pool hands them back out ONE per read: each would
+   * cost a failed read and a breaker trip. The swap drops them all at once.
+   * It is synchronous and never leaves the reader pool-less: `this.pool` goes
+   * straight from the old pool to the new one, reads in flight finish on the
+   * connection they hold, the old pool drains behind (a dead socket can hold
+   * that drain open until its TCP timeout — it is not awaited, and it holds
+   * no client).
+   *
+   * @returns false when there was no pool yet (nothing to recycle).
+   */
+  recyclePool(): boolean {
+    const previous = this.pool;
+    if (!previous) return false;
+    this.pool = this.createPool();
+    this.initialized = true; // the next read connects lazily, no `SELECT 1` gate
+    void previous.end().catch((error: unknown) => {
+      console.warn(
+        '[PgUnifiedStoreReader] Previous pool did not drain cleanly — it is left behind, the recycled pool serves',
+        error instanceof Error ? error.message : String(error)
+      );
+    });
+    return true;
   }
 
   async close(): Promise<void> {
@@ -284,6 +354,145 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     return result.rows.map(row => this.mapRooSyncMessageRow(row));
   }
 
+  /**
+   * #4731 lever 3 (a) — inbox counts as ONE aggregate, no row transfer.
+   *
+   * `countChannelInboxFromPg` counts a row as UNREAD when
+   * `perReaderStatus(...) ?? row.status` is 'unread', and files everything
+   * else under read. The aggregate mirrors that verdict branch by branch —
+   * and mirrors it on the UNREAD side: a live row whose status is neither
+   * 'read' nor 'unread' counts as READ there. The column is TEXT without a
+   * CHECK (migrations/002), so the type union is not what keeps that row out;
+   * counting "not read" as unread would file it the other way.
+   *
+   *   - broadcast ('all'/'All'): read_by holds the machine => read; a
+   *     non-empty read_by without it => unread; NULL OR EMPTY read_by =>
+   *     legacy global status (#629);
+   *   - machine-wide (to_workspace NULL/''), workspace reader: this
+   *     workspace in read_by_workspace => read; another workspace tracked =>
+   *     unread (#3960); nothing tracked and status 'read' => legacy global;
+   *     anything else => unread;
+   *   - machine-wide, workspace-less reader: global status (perReaderStatus
+   *     returns null — it cannot discriminate);
+   *   - targeted row: global status (perReaderStatus returns null).
+   *
+   * "Empty = legacy" is not a detail: `mapRowToMessage` only sets `read_by` /
+   * `read_by_workspace` when the array is non-empty, so the JS verdict path
+   * sees `undefined` for `'[]'`. A broadcast read under the global status
+   * before #629 per-machine tracking lands in exactly that shape.
+   *
+   * read_by/read_by_workspace are JSONB NOT NULL DEFAULT '[]' (migrations
+   * 005/010), so `jsonb_typeof(...) = 'null'` covers a JSON null and the
+   * length guards cover "nothing tracked". Each branch is a CASE, so
+   * `jsonb_array_elements_text` never runs on a scalar (PostgreSQL does not
+   * define the evaluation order of AND/OR for expressions that can raise).
+   * The candidate clause is the mailbox read's (index parity, D5). The
+   * recipient predicate is `matchesRecipient`: a row addressed to another
+   * workspace is excluded; a machine-wide row, and a broadcast WITHOUT a
+   * workspace half, are visible to every workspace. A broadcast carrying a
+   * workspace half ("all:<ws>") is rejected there (parseMachineWorkspace
+   * ("all:<ws>").machineId !== the local machine), so it is excluded here too.
+   *
+   * Precondition — a BARE machine id: `countChannelInboxFromPg` keeps a
+   * composite id and the broadcast word on the row-counting path.
+   */
+  async countRooSyncMailbox(
+    machineId: string,
+    workspaceId?: string
+  ): Promise<{ total: number; unread: number; read: number }> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const params: Array<string | string[]> = [[machineId, 'all', 'All']];
+    // $1 = [machineId, 'all', 'All'] (the mailbox candidate clause, index
+    // parity); $2 = the reader workspace label as given, $3 = its
+    // normalizeWorkspaceId form (basename + lowercase), $4 = the canonical
+    // machine id (canonicalMachineId). $2/$3 are NULL for a workspace-less
+    // reader.
+    // An empty label is "no workspace" for matchesRecipient / perReaderStatus
+    // (both test the raw truthiness), so it binds as NULL here as well.
+    const readerWorkspace = workspaceId ? workspaceId : null;
+    const normalizedWorkspace = workspaceId ? normalizeWorkspaceId(workspaceId) : null;
+    const canonicalMachine = canonicalMachineId(parseMachineWorkspace(machineId).machineId);
+    params.push(
+      readerWorkspace as unknown as string,
+      normalizedWorkspace as unknown as string,
+      canonicalMachine,
+    );
+
+    // Branch shapes. Together they partition the rows the WHERE leaves — the
+    // same partition perReaderStatus sees: broadcast (literal 'all'/'All'),
+    // machine-wide (no workspace half), targeted (a workspace half).
+    const isBroadcast = `to_machine IN ('all', 'All')`;
+    const isMachineWide = `to_machine NOT IN ('all', 'All') AND (to_workspace IS NULL OR to_workspace = '')`;
+    const isTargeted = `to_machine NOT IN ('all', 'All') AND to_workspace IS NOT NULL AND to_workspace <> ''`;
+
+    // Broadcast branch: read_by decides per machine (#629). NULL and '[]' are
+    // both the legacy shape (mapRowToMessage drops an empty array, see the doc
+    // comment), where the verdict is the global status.
+    const broadcastUnread = `(${isBroadcast} AND (CASE
+        WHEN read_by IS NULL OR jsonb_typeof(read_by) = 'null' THEN status = 'unread'
+        WHEN jsonb_array_length(read_by) = 0 THEN status = 'unread'
+        WHEN read_by @> to_jsonb(ARRAY[$4::text]) THEN false
+        ELSE true
+      END))`;
+    // Machine-wide branch: read_by_workspace decides per workspace (#3960).
+    // The JS builds the entry as canonicalizeFullId(machine + ':' + workspaceId):
+    // the machine half is canonicalized, the workspace half is kept verbatim —
+    // so the entry is compared as given, and only for the reader's own machine.
+    // With nothing tracked, the verdict is the global status; perReaderStatus
+    // answers 'unread' for any status other than 'read'.
+    const workspaceEntryMatch = `EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(read_by_workspace) AS entry
+        WHERE entry = ($4::text || ':' || $2::text)
+      )`;
+    const machineWideUnread = `(${isMachineWide} AND (CASE
+        WHEN $2::text IS NULL THEN status = 'unread'
+        WHEN read_by_workspace IS NULL OR jsonb_typeof(read_by_workspace) = 'null' THEN status <> 'read'
+        WHEN ${workspaceEntryMatch} THEN false
+        WHEN jsonb_array_length(read_by_workspace) > 0 THEN true
+        ELSE status <> 'read'
+      END))`;
+    // Targeted rows keep the global status (perReaderStatus returns null).
+    const targetedUnread = `(${isTargeted} AND status = 'unread')`;
+    // The verdict the row-counting path sends to `unread` — nothing else does:
+    // read is the complement, exactly as `isUnreadForMachine` in
+    // roosync-channel-read.ts divides the rows.
+    const effectiveUnread = `((${broadcastUnread}) OR (${machineWideUnread}) OR (${targetedUnread}))`;
+
+    // matchesRecipient: a row addressed to a workspace only reaches that
+    // workspace — normalizeWorkspaceId on BOTH sides (basename + lowercase:
+    // "D:\\vllm" and "vllm" are one workspace). A machine-wide row is visible
+    // to every workspace; a broadcast only when it carries NO workspace half
+    // (see the doc comment). The basename mirrors `path.basename` on a
+    // backslash-normalised value: trailing slashes are dropped first, then
+    // everything up to the last separator.
+    const workspaceBasename = `regexp_replace(rtrim(replace(to_workspace, '\\', '/'), '/'), '^.*/', '')`;
+    const recipientVisible = `(to_workspace IS NULL OR to_workspace = ''
+      OR (to_machine NOT IN ('all', 'All')
+          AND $2::text IS NOT NULL
+          AND lower(${workspaceBasename}) = $3::text))`;
+
+    const result = await this.pool.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE ${effectiveUnread})::int AS unread,
+              COUNT(*) FILTER (WHERE NOT (${effectiveUnread}))::int AS read
+       FROM roosync_messages
+       WHERE status <> 'archived'
+         AND destroyed_at IS NULL
+         AND to_machine = ANY($1::text[])
+         AND ${recipientVisible}`,
+      params,
+    );
+
+    const row = result.rows[0] ?? { total: 0, unread: 0, read: 0 };
+    return {
+      total: Number(row.total) || 0,
+      unread: Number(row.unread) || 0,
+      read: Number(row.read) || 0,
+    };
+  }
+
   async getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
@@ -316,6 +525,17 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       : bodyChars > 0 ? 'LEFT(body, $1) AS body' : "'' AS body";
     const params: number[] = [];
     if (bodyChars !== undefined && bodyChars > 0) params.push(bodyChars);
+    // #4731 lever 6 — row filter, asked for by the two sweeps only. The
+    // consumers decide on `options` alone (cleanupExpiredIn:
+    // expires_at + auto_destruct; expiryReminderMinutesLeft: the same plus
+    // destruct_after), so a live row without any of these keys is fetched
+    // for nothing. `options` is JSONB NOT NULL DEFAULT '{}' (migrations/005).
+    const liveSetFilter = opts?.autoDestructOnly === true
+      ? `status <> 'archived'
+         AND destroyed_at IS NULL
+         AND (options ? 'expires_at' OR options ? 'auto_destruct' OR options ? 'destruct_after')`
+      : `status <> 'archived'
+         AND destroyed_at IS NULL`;
 
     const result = await this.pool.query(
       `SELECT id, thread_id, from_machine, from_workspace, to_machine, to_workspace,
@@ -323,8 +543,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
               reply_to, read_by, read_by_workspace, options, destroyed_at, destroyed_reason,
               reminder_sent_at
        FROM roosync_messages
-       WHERE status <> 'archived'
-         AND destroyed_at IS NULL
+       WHERE ${liveSetFilter}
        ORDER BY created_at DESC`,
       params,
     );
@@ -531,29 +750,53 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const lowered = tags.map(t => String(t).toLowerCase());
-    const clauses = [
-      'archived_at IS NOT NULL',
-      `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
-                WHERE lower(t.tag) = ANY($1::text[]))
-        OR content ~* $2::text)`,
-    ];
-    const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
-    if (sinceIso !== null) {
-      params.push(sinceIso);
-      clauses.push(`created_at >= $${params.length}::timestamptz`);
-    }
-    if (key !== null) {
-      params.push(key);
-      clauses.push(`dashboard_key = $${params.length}::text`);
-    }
+    const { where, params } = tagCensusWhere(tags, sinceIso, key);
     const result = await this.pool.query(
       `SELECT * FROM roosync_dashboard_messages
-       WHERE ${clauses.join(' AND ')}
+       WHERE ${where}
        ORDER BY created_at ASC, id ASC`,
       params,
     );
     return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
+  }
+
+  /**
+   * #5042 — the census rows WITHOUT their bodies, for the aggregate census.
+   *
+   * Measured 30/11 on the real journal: a 30-day census of `global` on the six
+   * tags the meta-analyst reads is 2 139 rows and 4.86 MB of bodies — cut at
+   * 300 000 characters by the tool output, so the caller read the OLDEST ~130
+   * rows and lost the trailing `messageCount`. Counting needs nothing of the
+   * body but its leading token: PG extracts it (capture 3 of the census
+   * pattern, the same ARE that `~*` matched) and only the light columns travel.
+   */
+  async getRooSyncDashboardTagCensusRows(
+    tags: string[],
+    sinceIso: string | null,
+    key: string | null,
+  ): Promise<DashboardTagCensusRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const { where, params } = tagCensusWhere(tags, sinceIso, key);
+    const result = await this.pool.query(
+      `SELECT dashboard_key, author_machine, author_workspace, tags, created_at,
+              (regexp_match(content, $2::text, 'i'))[3] AS leading_token
+       FROM roosync_dashboard_messages
+       WHERE ${where}
+       ORDER BY created_at ASC, id ASC`,
+      params,
+    );
+    return result.rows.map(row => ({
+      dashboard_key: row.dashboard_key,
+      author_machine: row.author_machine,
+      author_workspace: row.author_workspace,
+      tags: Array.isArray(row.tags) ? row.tags : [],
+      leading_token: row.leading_token ?? null,
+      created_at: row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at),
+    }));
   }
 
   async getRooSyncDashboardRetirement(key: string): Promise<DashboardRetirementMark | null> {

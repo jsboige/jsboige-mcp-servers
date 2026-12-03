@@ -69,6 +69,8 @@ import {
   fetchArchivedDashboardBatches,
   fetchArchivedDashboardBatch,
   fetchTaggedDashboardMessages,
+  fetchTaggedDashboardCounts,
+  type DashboardCensusCounts,
   getDashboardRetirement,
   listRetiredDashboardKeys,
   listRooSyncDashboardKeysFromPg,
@@ -618,6 +620,104 @@ const CONDENSE_LLM_MAX_TOKENS = 7200;
 const guardCloudMaxTokensForCap = (maxSizeBytes: number): number =>
   Math.min(CONDENSE_LLM_MAX_TOKENS, Math.ceil(maxSizeBytes / 2));
 
+// #4872 (30/11, ai-01:vllm — measured on the build that carried decisions 1 & 2):
+// the Summary guard's instruction cannot converge, by construction. Measured in
+// production (13:29:48Z) and replayed on a real 10.2 KB summary (cap 5 KB, the
+// three chain models, 12 + 9 calls): asked to "condense under N Ko" with the
+// cap/2 output budget, every model is CUT at 6.7-6.9 KB (finish `max_tokens`,
+// 2.66-2.77 bytes/token, not the 3 the budget assumed) — 0/3 under the cap; given
+// a free budget, two of them return the text unshortened (10.2 KB). Models cannot
+// count bytes. What they do follow is a COUNTABLE contract: keep every heading,
+// keep K bullets, each at most M characters — claude-sonnet 4.77 KB and 4.00 KB on
+// the first pass; glm 4.33 KB on the first pass; deepseek 7.36 → 5.94 → 4.90 KB
+// with the corrective passes below. 3/3 complete, 3/3 under the cap.
+//
+// Scope: the Summary leg only (`requiredSections` defined) — the leg whose
+// truncation was reported. The Status leg keeps its historical instruction.
+export interface GuardBulletContract {
+  /** Top-level bullets (`- `) in the text the contract is computed on. */
+  count: number;
+  /** Bullets the model may keep. */
+  K: number;
+  /** Maximum characters per bullet. */
+  M: number;
+  systemPrompt: string;
+}
+
+const GUARD_CONTRACT_OVERHEAD_BYTES = 300;      // title + section headings
+const GUARD_CONTRACT_BYTES_PER_CHAR = 1.05;     // French UTF-8, markdown bold
+const GUARD_CONTRACT_COMFORT_CHARS = 110;       // a bullet's natural length
+const GUARD_CONTRACT_MIN_CHARS = 40;            // under this a bullet says nothing
+const GUARD_CONTRACT_MIN_BULLETS = 3;           // below: prose, historical path
+const GUARD_CONTRACT_KEEP_SECTIONS_NOTE =
+  ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).';
+
+const guardContractPrompt = (K: number, M: number, keepAll: boolean, keepSections: boolean): string =>
+  `Tu es un expert en synthèse. Raccourcis le texte suivant SANS changer sa structure : tu conserves le titre et TOUS les titres de sections, dans le même ordre. `
+  + (keepAll
+    ? `Tu conserves TOUTES les ${K} puces, dans le même ordre. `
+    : `Tu gardes les ${K} puces les plus importantes (par ordre d'importance : décisions, chiffres, blocages, états encore debout), dans leur ordre d'apparition. `)
+  + `Tu raccourcis chaque puce EN PLACE : au plus ${M} caractères par puce (le gras de début compte). Dans chaque puce tu gardes en priorité : qui, quoi, le chiffre exact, la date, l'état. Chaque puce est une phrase complète, jamais coupée en milieu de phrase. Pas d'emojis, pas de prose, rien d'ajouté. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.`
+  + (keepSections ? GUARD_CONTRACT_KEEP_SECTIONS_NOTE : '');
+
+const guardBulletCount = (text: string): number =>
+  text.split('\n').filter(line => /^- /.test(line)).length;
+
+/**
+ * The countable contract for a text under a byte cap, or null when the text is not
+ * bullet-structured (fewer than 3 top-level bullets) — the caller then keeps its
+ * historical instruction.
+ */
+export function bulletContractFor(
+  text: string,
+  maxSizeBytes: number,
+  keepSections: boolean,
+): GuardBulletContract | null {
+  const count = guardBulletCount(text);
+  if (count < GUARD_CONTRACT_MIN_BULLETS) return null;
+  const available = Math.max(1, maxSizeBytes - GUARD_CONTRACT_OVERHEAD_BYTES);
+  const K = Math.min(count, Math.max(1, Math.floor(available / (GUARD_CONTRACT_COMFORT_CHARS * GUARD_CONTRACT_BYTES_PER_CHAR))));
+  const M = Math.max(GUARD_CONTRACT_MIN_CHARS, Math.floor(available / (K * GUARD_CONTRACT_BYTES_PER_CHAR)));
+  return { count, K, M, systemPrompt: guardContractPrompt(K, M, K === count, keepSections) };
+}
+
+/**
+ * The contract of the NEXT corrective pass: computed on the model's own answer and
+ * on its measured overshoot (M is divided by the overshoot, with a 10 % margin),
+ * never above what the answer's own bullet count allows under 90 % of the cap.
+ * When the answer carries more bullets than even the minimum length can hold, the
+ * pass keeps only the most important ones (the first-pass contract at 90 %).
+ * Null when the answer is no longer bullet-structured: the contract has nothing
+ * to shorten and this model is a non-converger.
+ */
+export function guardCorrectiveContract(
+  answer: string,
+  maxSizeBytes: number,
+  previousM: number,
+  keepSections: boolean,
+): GuardBulletContract | null {
+  const size = Buffer.byteLength(answer, 'utf8');
+  const count = guardBulletCount(answer);
+  if (count < GUARD_CONTRACT_MIN_BULLETS) return null;
+  const target = Math.floor(maxSizeBytes * 0.9);
+  const available = Math.max(1, target - GUARD_CONTRACT_OVERHEAD_BYTES);
+  if (count * GUARD_CONTRACT_MIN_CHARS * GUARD_CONTRACT_BYTES_PER_CHAR > available) {
+    return bulletContractFor(answer, target, keepSections); // too many bullets to keep them all
+  }
+  const byCount = Math.floor(available / (count * GUARD_CONTRACT_BYTES_PER_CHAR));
+  const overshoot = Math.max(1, size / maxSizeBytes);
+  const M = Math.max(GUARD_CONTRACT_MIN_CHARS, Math.min(Math.floor((previousM / overshoot) * 0.9), byCount));
+  return { count, K: count, M, systemPrompt: guardContractPrompt(count, M, true, keepSections) };
+}
+
+/** Corrective passes per model (default 2; `0` retires them). Read per call, like the other bounds. */
+export function guardCorrectivePasses(): number {
+  const raw = process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+  if (raw === undefined || raw.trim() === '') return 2;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 2;
+}
+
 // #2426 Phase C+ follow-up: Detect LLM provider for thinking-mode control.
 // vLLM (local) supports chat_template_kwargs; z.ai and other remote APIs reject it (400).
 // When NOT vLLM, prepend /no_think to user prompt instead (same effect, compatible).
@@ -725,7 +825,14 @@ type CloudCondenseOnceResult =
   // answered-but-rejected shapes: an empty 200 body is a billed round-trip
   // (claudish#713 measured the hub answering empty two calls out of three).
   | { ok: true; content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage }
-  | { ok: false; retryable: boolean; error: string; elapsedMs: number; model: string; usage?: LLMTokenUsage }
+  | {
+      ok: false; retryable: boolean; error: string; elapsedMs: number; model: string; usage?: LLMTokenUsage;
+      // #4872 (decision 2, ai-01 28/11): a completion CUT by the output budget still
+      // answered — the text travels back so the caller can weigh it as a CANDIDATE
+      // (same section contract as any other, smaller than the best). It is never an
+      // output by itself: `ok` stays false and the chain moves on.
+      truncatedContent?: string;
+    }
   | null; // unconfigured (no API key)
 
 /**
@@ -736,6 +843,21 @@ type CloudCondenseOnceResult =
  */
 export function fallbackApiFormat(): 'openai' | 'anthropic' {
   return (process.env.FALLBACK_API_FORMAT ?? '').trim().toLowerCase() === 'anthropic' ? 'anthropic' : 'openai';
+}
+
+/**
+ * #4872 (decision 1, ai-01 28/11; switch asked by its review 30/11): the size
+ * guard's tighter pass and its non-converged candidates are ON by default and are
+ * switched off with `CONDENSE_TIGHTER_PASS=0` (any numeric spelling of zero, like the
+ * two leg switches) — a fix is active by default and cut with `=0`. Off, the guard's
+ * cloud chain keeps its historical order on BOTH orders
+ * (`CONDENSE_STATUS_CLOUD_FIRST` / `CONDENSE_SUMMARY_CLOUD_FIRST` only swap which tier
+ * goes first): one call per model, an answer that did not converge is not kept as a
+ * candidate. Read per call, so the `.env` hot reload applies without a host restart.
+ */
+export function tighterPassEnabled(): boolean {
+  const raw = process.env.CONDENSE_TIGHTER_PASS;
+  return !(raw !== undefined && raw.trim() !== '' && Number(raw) === 0);
 }
 
 /** The part of an Anthropic Messages response the condensation reads. */
@@ -916,7 +1038,10 @@ async function cloudCondenseOnce(
       logger.warn('#2719 cloud fallback stopped on its output budget — moving to the next model', {
         fbModel, finishReason, contentLength: content.length, elapsed: `${elapsedMs}ms`,
       });
-      return { ok: false, retryable: false, error: `truncated (finish_reason=${finishReason}, ${content.length} chars)`, elapsedMs, model: fbModel, usage: responseUsage };
+      // #4872 (decision 2): the cut text is no longer dropped here — it is carried
+      // back to the chain, which weighs it as a candidate. Still NOT ok: a cut
+      // completion is never the summary.
+      return { ok: false, retryable: false, error: `truncated (finish_reason=${finishReason}, ${content.length} chars)`, elapsedMs, model: fbModel, usage: responseUsage, truncatedContent: content };
     }
     if (!content) {
       logger.warn('#2719 cloud fallback returned empty content', { fbModel, elapsed: `${elapsedMs}ms` });
@@ -970,7 +1095,7 @@ function getFallbackModelChain(): string[] {
  * result, the errors of every model tried (if all failed), or null when the
  * fallback is unconfigured.
  */
-async function cloudCondenseWithRetry(
+export async function cloudCondenseWithRetry(
   systemPrompt: string,
   userPrompt: string,
   opts: {
@@ -983,10 +1108,41 @@ async function cloudCondenseWithRetry(
     // to the next model instead of the pass ending in truncation while a working
     // rescue model sits untried behind it.
     validate?: (content: string) => string | null;
+    // #4872 (decision 1, ai-01 28/11 03:56Z): the byte cap the caller enforces.
+    // Only the size guard passes it — the pass condensers do not, and their
+    // behaviour is unchanged (no over-cap concept there).
+    maxSizeBytes?: number;
+    // #4872 (decision 1): the SECOND, tighter pass handed to the model that just
+    // answered without converging (over the cap, or cut by its own output budget)
+    // — the same model, the same input, a shorter target. Undefined = the chain
+    // keeps its historical order (the answer is simply returned to the caller).
+    tightenedPass?: { systemPrompt: string; maxTokens: number };
+    // #4872 (30/11, ai-01:vllm): corrective passes on the model's OWN complete
+    // answer. A complete answer that is still over the cap is re-fed to the same
+    // model under a contract computed from its measured overshoot (see
+    // guardCorrectiveContract), up to `maxPasses` times. Undefined = no corrective
+    // pass (the pass condensers, the Status guard, and `CONDENSE_TIGHTER_PASS=0`).
+    corrective?: {
+      maxPasses: number;
+      maxTokens: number;
+      promptFor: (answer: string) => string | null;
+    };
+    // #4872 (b): the guard's process stamp (pid + served vintage), so the lines
+    // this chain writes for the guard carry it like the guard's own lines do.
+    provenance?: string;
   },
-): Promise<{ content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage } | { error: string; attempts: number; usage?: LLMTokenUsage } | null> {
+): Promise<
+  | { content: string; elapsedMs: number; model: string; usage?: LLMTokenUsage; viaTightenedPass?: boolean; viaCorrectivePass?: number }
+  | { error: string; attempts: number; usage?: LLMTokenUsage; candidates?: { content: string; model: string; cut: boolean }[] }
+  | null
+> {
   const modelErrors: string[] = [];
   let attempts = 0;
+  // #4872 (decision 2): the answers that did not converge under the cap (over it,
+  // or cut by a model's own output budget) and passed the caller's guard, carried
+  // back as CANDIDATES. The caller decides whether one of them becomes its best
+  // candidate (it must be smaller).
+  const candidates: { content: string; model: string; cut: boolean }[] = [];
   // #4434 G2 (review 13/11): ACCUMULATED tokens of every answered cloud response,
   // across models and retries — a chain that fails entirely still reports all it
   // billed (empty 200s included), not just the last round-trip.
@@ -1008,6 +1164,203 @@ async function cloudCondenseWithRetry(
       }
       const result = await cloudCondenseOnce(systemPrompt, userPrompt, opts, fbModel, attemptTimeoutMs);
       if (result === null) return null; // unconfigured (empty content is a stamped non-retryable error since the #2719 discriminant fix)
+
+      // #4872 (decisions 1 + 2, ai-01 28/11 03:56Z) — this regime applies to the
+      // SIZE GUARD's chain only (`tightenedPass` defined); the pass condensers keep
+      // their historical order. An answer that did NOT converge under the cap is of
+      // two kinds: a completion OVER the cap, or a completion CUT by the model's own
+      // output budget (it still answered — measured on po-2028, 29/11: 54 % of the
+      // windows). Both get the same treatment: it must pass the caller's guard (a
+      // section-dropping answer is a per-model failure, G7a-3 — and a tighter pass
+      // would only drop more), then it becomes a CANDIDATE for the caller's floor
+      // (decision 2) and its model gets ONE tighter pass before the chain moves on
+      // (decision 1).
+      const answerText = result.ok ? result.content : result.truncatedContent;
+      const overCap = result.ok
+        && opts.maxSizeBytes !== undefined
+        && Buffer.byteLength(result.content, 'utf8') > opts.maxSizeBytes;
+      const needsTightening = opts.tightenedPass !== undefined
+        && answerText !== undefined
+        && (!result.ok || overCap);
+      if ((opts.tightenedPass !== undefined || opts.corrective !== undefined) && answerText !== undefined) {
+        const answerReason = opts.validate ? opts.validate(answerText) : null;
+        if (answerReason !== null) {
+          // A guard-rejected answer is a per-model failure (same regime as #3962) —
+          // and NO tighter pass: a more aggressive condensation drops more sections.
+          attempts++;
+          lastError = `guard-rejected (${answerReason})`;
+          if (result.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, result.usage);
+          logger.warn(`#4872 cloud answer rejected by the caller guard — not a candidate, no tighter pass${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: result.model, reason: answerReason, contentLength: answerText.length, cut: !result.ok,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+          break; // the chain is the retry
+        }
+        if (needsTightening || (opts.corrective !== undefined && !result.ok)) {
+          // Decision 2: the answer is weighed as a candidate — the caller decides
+          // (it must be smaller than what the caller already has).
+          candidates.push({ content: answerText, model: result.model, cut: !result.ok });
+        }
+      }
+
+      // #4872 (30/11, ai-01:vllm — measured, see bulletContractFor): a COMPLETE,
+      // guard-valid answer that is still over the cap gets corrective passes on its
+      // OWN text — the same model, a contract computed from the measured overshoot
+      // — before the chain moves on. A pass that does not shrink the answer by 10 %
+      // makes this model a non-converger (measured: deepseek-flash once returned
+      // its input verbatim); the smallest complete answer stays a candidate for the
+      // caller's floor. The output never ends mid-sentence on a converged pass.
+      if (opts.corrective !== undefined && opts.maxSizeBytes !== undefined && result.ok && overCap) {
+        const cap = opts.maxSizeBytes;
+        const prov = opts.provenance ? ' ' + opts.provenance : '';
+        let answer = result;
+        let pass = 0;
+        attempts++; // the first answer was a round-trip (review ms#2035, po-2025:claudish)
+        let usageTotal = result.usage ? addTokenUsage(answeredUsageTotal, result.usage) : answeredUsageTotal;
+        while (pass < opts.corrective.maxPasses && Buffer.byteLength(answer.content, 'utf8') > cap) {
+          const previousSize = Buffer.byteLength(answer.content, 'utf8');
+          const nextPrompt = opts.corrective.promptFor(answer.content);
+          if (nextPrompt === null) {
+            logger.warn(`#4872 corrective pass skipped — the answer is no longer bullet-structured, moving to the next model${prov}`, {
+              model: answer.model, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const nextTimeoutMs = computeFallbackAttemptTimeoutMs(
+            Buffer.byteLength(nextPrompt + answer.content, 'utf8'), opts.passDeadlineMs);
+          if (nextTimeoutMs === null) {
+            logger.warn(`#4872 corrective pass refused — the pass deadline left no budget${prov}`, {
+              model: answer.model, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const next = await cloudCondenseOnce(
+            nextPrompt, answer.content,
+            { maxTokens: opts.corrective.maxTokens, temperature: opts.temperature },
+            fbModel, nextTimeoutMs);
+          attempts++;
+          pass++;
+          if (next === null) break;
+          if (next.usage) usageTotal = addTokenUsage(usageTotal, next.usage);
+          if (!next.ok) {
+            logger.warn(`#4872 corrective pass did not complete — moving to the next model${prov}`, {
+              model: next.model, pass, error: next.error, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          const nextSize = Buffer.byteLength(next.content, 'utf8');
+          const nextReason = opts.validate ? opts.validate(next.content) : null;
+          if (nextReason !== null) {
+            logger.warn(`#4872 corrective pass rejected by the caller guard — the previous answer stays the candidate${prov}`, {
+              model: next.model, pass, reason: nextReason, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            break;
+          }
+          if (nextSize <= cap) {
+            logger.info(`#4872 corrective pass condensed under cap${prov}`, {
+              model: next.model, pass, afterKB: `${(nextSize / 1024).toFixed(1)}KB`, capKB: `${(cap / 1024).toFixed(1)}KB`,
+              ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            return {
+              content: next.content, elapsedMs: next.elapsedMs, model: next.model,
+              usage: usageTotal, viaCorrectivePass: pass,
+            };
+          }
+          logger.info(`#4872 corrective pass still over the cap${prov}`, {
+            model: next.model, pass, beforeKB: `${(previousSize / 1024).toFixed(1)}KB`, afterKB: `${(nextSize / 1024).toFixed(1)}KB`, capKB: `${(cap / 1024).toFixed(1)}KB`,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+          if (nextSize >= previousSize * 0.9) {
+            logger.warn(`#4872 corrective pass did not shrink the answer by 10 % — non-converger, moving to the next model${prov}`, {
+              model: next.model, pass, ...(opts.provenance ? { prov: opts.provenance } : {}),
+            });
+            if (nextSize < previousSize) answer = next;
+            break;
+          }
+          answer = next;
+        }
+        candidates.push({ content: answer.content, model: answer.model, cut: false });
+        // #4434 G2: this model billed its first answer and every corrective pass —
+        // fold them back on EVERY exit that hands off, or the next model's success
+        // (and a chain that fails entirely) under-reports what was spent.
+        answeredUsageTotal = usageTotal;
+        lastError = `not converged under the cap after ${pass} corrective pass(es)`;
+        break; // the chain is the retry: the next model takes over
+      }
+
+      // #4872 (decision 1): a model that answered but did NOT converge under the cap
+      // (answered over the cap, or was cut by its own budget) gets ONE tighter pass
+      // — the same model, the same input, a shorter target — BEFORE the chain moves
+      // to the next model. Measured on po-2028 (29/11 12:34Z): 49 % of the windows
+      // had a cloud answer above the cap and 54 % a cut answer; both went straight
+      // to the slow local primary, which failed in 100 % of the windows.
+      if (needsTightening) {
+        const answerSize = Buffer.byteLength(answerText!, 'utf8');
+        // The missing line of the closure measurement (po-2028, 29/11): a cloud
+        // answer that is NOT under the cap used to be invisible in the journals.
+        logger.warn(`#4872 cloud answered but not under the cap — one tighter pass to the same model (${result.ok ? 'over the cap' : 'cut by the output budget'})${opts.provenance ? ' ' + opts.provenance : ''}`, {
+          model: result.model,
+          afterKB: `${(answerSize / 1024).toFixed(1)}KB`,
+          capKB: opts.maxSizeBytes !== undefined ? `${(opts.maxSizeBytes / 1024).toFixed(1)}KB` : 'unreported',
+          ratio: opts.maxSizeBytes !== undefined ? (answerSize / opts.maxSizeBytes).toFixed(2) : 'unreported',
+          cut: !result.ok,
+          ...(opts.provenance ? { prov: opts.provenance } : {}),
+        });
+        // #4434 G2: the first answer is BILLED — account it before the tighter
+        // pass, so a chain that fails overall still reports everything it spent.
+        if (result.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, result.usage);
+        // The deadline shrinks as the pass spends time — recompute for the 2nd call,
+        // on the TIGHTER prompt's own size (it is not the first prompt's size).
+        const tightPromptBytes = Buffer.byteLength(opts.tightenedPass!.systemPrompt + userPrompt, 'utf8');
+        const tightTimeoutMs = computeFallbackAttemptTimeoutMs(tightPromptBytes, opts.passDeadlineMs);
+        const tight = tightTimeoutMs === null
+          ? null
+          : await cloudCondenseOnce(
+            opts.tightenedPass!.systemPrompt,
+            userPrompt,
+            { maxTokens: opts.tightenedPass!.maxTokens, temperature: opts.temperature },
+            fbModel,
+            tightTimeoutMs,
+          );
+        attempts++; // the first answer was a round-trip
+        if (tight !== null) {
+          attempts++; // the tighter pass is another round-trip
+          if (tight.usage) answeredUsageTotal = addTokenUsage(answeredUsageTotal, tight.usage);
+        }
+        if (tight === null) {
+          logger.warn(`#4872 tighter pass refused — the pass deadline left no budget${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: fbModel,
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+        } else if (tight.ok) {
+          const tightSize = Buffer.byteLength(tight.content, 'utf8');
+          const tightReason = opts.validate ? opts.validate(tight.content) : null;
+          if (tightReason === null && (opts.maxSizeBytes === undefined || tightSize <= opts.maxSizeBytes)) {
+            // The tighter pass converged: this model's answer IS the output.
+            return {
+              content: tight.content, elapsedMs: tight.elapsedMs, model: tight.model,
+              usage: answeredUsageTotal, viaTightenedPass: true,
+            };
+          }
+          // Still over the cap but guard-valid: a smaller candidate than the first
+          // answer, for the caller's floor.
+          if (tightReason === null) candidates.push({ content: tight.content, model: tight.model, cut: false });
+          logger.warn(`#4872 tighter pass did not converge under the cap — moving to the next model${opts.provenance ? ' ' + opts.provenance : ''}`, {
+            model: tight.model,
+            afterKB: `${(tightSize / 1024).toFixed(1)}KB`,
+            capKB: opts.maxSizeBytes !== undefined ? `${(opts.maxSizeBytes / 1024).toFixed(1)}KB` : 'unreported',
+            reason: tightReason ?? 'over-cap',
+            ...(opts.provenance ? { prov: opts.provenance } : {}),
+          });
+        } else if (tight.truncatedContent !== undefined) {
+          const cutReason = opts.validate ? opts.validate(tight.truncatedContent) : null;
+          if (cutReason === null) candidates.push({ content: tight.truncatedContent, model: tight.model, cut: true });
+        }
+        // This model has had its turn: it answered, the tighter pass did not converge.
+        lastError = 'not converged under the cap after the tighter pass';
+        break; // the chain is the retry: the next model takes over
+      }
+
       if (result.ok) {
         // #3962 grain (h): an HTTP-200 content the caller's guard will reject must be
         // treated as a per-model FAILURE here, while the next model in the chain is
@@ -1055,7 +1408,7 @@ async function cloudCondenseWithRetry(
   const error = modelErrors.length === 1
     ? modelErrors[0].slice(modelErrors[0].indexOf(': ') + 2)
     : modelErrors.join(' | ');
-  return { error, attempts, usage: answeredUsageTotal };
+  return { error, attempts, usage: answeredUsageTotal, ...(candidates.length > 0 ? { candidates } : {}) };
 }
 
 /**
@@ -5728,6 +6081,18 @@ export async function condenseTextIfTooLarge(
   const MAX_ATTEMPTS = 2;
   let bestCandidate = text;
   let bestSize = sizeBytes;
+  // #4872 (review 30/11, decision 2): whether the CURRENT best candidate is a
+  // completion cut by the model's output budget. It follows the winner, not the last
+  // candidate pushed: a cut candidate stays eligible, but the output must say so.
+  let bestCandidateCut = false;
+  // Keep a non-cut candidate over a cut one of the same size.
+  const keepCandidate = (content: string, size: number, cut: boolean): void => {
+    if (size < bestSize || (size === bestSize && bestCandidateCut && !cut)) {
+      bestCandidate = content;
+      bestSize = size;
+      bestCandidateCut = cut;
+    }
+  };
 
   // #4872: the cloud chain's prompt + content guard, shared by the cloud-first order
   // below and the trailing primary-then-cloud order. Artifact check runs INSIDE the
@@ -5743,13 +6108,59 @@ export async function condenseTextIfTooLarge(
     return null;
   };
   const cloudSystemPrompt = `Tu es un expert en synthèse. Condense le texte sous ${capKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}`;
+  // #4872 (decision 1, ai-01 28/11 03:56Z): the model that answered WITHOUT
+  // converging gets ONE tighter pass (80 % of the cap) carrying the same aggressive
+  // note as the primary leg's 2nd attempt — BEFORE the chain moves to the next
+  // model. Its token budget is sized on the tighter target, so the answer is less
+  // likely to be cut again.
+  const tightTargetBytes = Math.max(1, Math.floor(maxSizeBytes * 0.8));
+  const tightTargetKb = Math.max(1, Math.floor(tightTargetBytes / 1024));
+  const tightAggressiveNote = `\n\nCRITIQUE : la version précédente dépassait ENCORE la limite. Sois plus agressif — vise ${tightTargetKb} Ko, fusionne/supprime davantage de redondance, SANS perdre aucune décision, métrique chiffrée ni blocage.`;
+  const tightenedCloudPrompt = `Tu es un expert en synthèse. Condense le texte sous ${tightTargetKb} Ko en préservant TOUTE information critique (décisions, métriques chiffrées, dates, blocages). Fusionne les redondances, supprime le verbeux. Pas d'emojis, pas de prose. LAST-KNOWN-STATE WINS (#1502). N'extrapole rien qui ne soit pas dans le texte source.${sectionsContract ? ' CONSERVE les titres de sections du texte source — la condensation réduit, elle ne supprime aucune section (#4434).' : ''}${tightAggressiveNote}`;
+  // #4872 (30/11, ai-01:vllm): the Summary leg's guard asks a COUNTABLE contract
+  // (bulletContractFor — measured 3/3 under the cap where the byte instruction
+  // gave 0/3) with an output budget wide enough for the answer to COMPLETE
+  // (measured 1.7K-5.1K output tokens; a cut answer is never a summary), and
+  // corrects a complete over-cap answer on its own text. The Status leg and a
+  // non-bullet text keep the instruction and the cap/2 budget they had.
+  // The contract exists only WITH its corrective passes: switching either switch
+  // off (`CONDENSE_TIGHTER_PASS=0`, `CONDENSE_GUARD_CORRECTIVE_PASSES=0`) restores
+  // the historical instruction and the cap/2 budget, whole.
+  const contract = sectionsContract && tighterPassEnabled() && guardCorrectivePasses() > 0
+    ? bulletContractFor(text, maxSizeBytes, true)
+    : null;
+  const corrective = contract
+    ? (() => {
+      const state = { M: contract.M };
+      return {
+        maxPasses: guardCorrectivePasses(),
+        maxTokens: Math.min(CONDENSE_LLM_MAX_TOKENS, Math.ceil(maxSizeBytes * 1.25)),
+        promptFor: (answer: string): string | null => {
+          const next = guardCorrectiveContract(answer, maxSizeBytes, state.M, true);
+          if (next === null) return null;
+          state.M = next.M;
+          return next.systemPrompt;
+        },
+      };
+    })()
+    : undefined;
   const runCloudChain = () => cloudCondenseWithRetry(
-    cloudSystemPrompt,
+    contract ? contract.systemPrompt : cloudSystemPrompt,
     text,
     {
       // #4872 (c): budget sized to THIS guard's cap — see guardCloudMaxTokensForCap.
-      maxTokens: guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
+      maxTokens: contract && corrective ? corrective.maxTokens : guardCloudMaxTokensForCap(maxSizeBytes), temperature: 0.3, passDeadlineMs,
       validate: cloudGuardValidator,
+      // #4872 (decision 1): the cap this guard enforces, and the tighter pass the
+      // model that answered gets before the chain moves on. `CONDENSE_TIGHTER_PASS=0`
+      // retires the tighter pass — and with it the candidates (tighterPassEnabled).
+      maxSizeBytes,
+      ...(tighterPassEnabled() && !corrective
+        ? { tightenedPass: { systemPrompt: tightenedCloudPrompt, maxTokens: guardCloudMaxTokensForCap(tightTargetBytes) } }
+        : {}),
+      ...(corrective ? { corrective } : {}),
+      // #4872 (b): the guard's process stamp on the lines the chain writes for it.
+      provenance: prov,
     },
   );
 
@@ -5767,10 +6178,26 @@ export async function condenseTextIfTooLarge(
     if (cfCloud && 'content' in cfCloud) {
       const cfSize = Buffer.byteLength(cfCloud.content, 'utf8');
       if (cfSize <= maxSizeBytes) {
-        logger.info(`#4872 cloud-first condensed ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
+        // #4872 (decision 1): the answer may come from the TIGHTER pass — the line
+        // says which, the closure measurement reads them.
+        logger.info(`#4872 ${cfCloud.viaCorrectivePass ? `corrective pass ${cfCloud.viaCorrectivePass} condensed` : cfCloud.viaTightenedPass ? 'tighter pass condensed' : 'cloud-first condensed'} ${label} under cap ${prov}`, { afterKB: `${(cfSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`, model: cfCloud.model });
         return cfCloud.content;
       }
-      if (cfSize < bestSize) { bestCandidate = cfCloud.content; bestSize = cfSize; }
+      keepCandidate(cfCloud.content, cfSize, false);
+    }
+    // #4872 (decision 2): an answer that did NOT converge under the cap — over it,
+    // or cut by the model's own output budget — is a candidate. The chain already ran
+    // the section contract on it (G7a-3, same as any other candidate); it becomes the
+    // best candidate only if it is smaller. The deterministic floor stays the last
+    // resort — and returns an under-cap candidate as is.
+    if (cfCloud && 'error' in cfCloud && cfCloud.candidates) {
+      for (const cand of cfCloud.candidates) {
+        keepCandidate(cand.content, Buffer.byteLength(cand.content, 'utf8'), cand.cut);
+      }
+      logger.info(`#4872 ${cfCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
+        cut: cfCloud.candidates.filter(c => c.cut).length,
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
     }
     // Cloud absent / failed / still over cap → fall through to the primary attempts
     // (the repli). The trailing cloud block below is skipped: the chain already ran.
@@ -5877,7 +6304,7 @@ RÈGLES :
       if (newSize <= maxSizeBytes) return condensed;  // converged under cap — done
 
       // Still over cap: keep the smallest candidate seen, then retry tighter (or fall through).
-      if (newSize < bestSize) { bestCandidate = condensed; bestSize = newSize; }
+      keepCandidate(condensed, newSize, false);
       logger.warn(`Auto-condense ${label} attempt ${attempt} still over cap`, {
         afterKB: `${(newSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`
       });
@@ -5909,7 +6336,18 @@ RÈGLES :
         logger.info(`#2719 cloud fallback condensed ${label} under cap`, { afterKB: `${(fbSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB` });
         return fbCloud.content;
       }
-      if (fbSize < bestSize) { bestCandidate = fbCloud.content; bestSize = fbSize; }
+      keepCandidate(fbCloud.content, fbSize, false);
+    }
+    // #4872 (decision 2): same candidate rule as the cloud-first order — an answer
+    // that did not converge under the cap is weighed against the primary candidates.
+    if (fbCloud && 'error' in fbCloud && fbCloud.candidates) {
+      for (const cand of fbCloud.candidates) {
+        keepCandidate(cand.content, Buffer.byteLength(cand.content, 'utf8'), cand.cut);
+      }
+      logger.info(`#4872 ${fbCloud.candidates.length} non-converged cloud answer(s) kept as candidate(s) for ${label} ${prov}`, {
+        cut: fbCloud.candidates.filter(c => c.cut).length,
+        bestKB: `${(bestSize / 1024).toFixed(1)}KB`, capKB: `${capKb}KB`,
+      });
     }
   }
 
@@ -5920,6 +6358,15 @@ RÈGLES :
   logger.warn(`Auto-condense ${label}: LLM did not converge under ${capKb}KB, applying deterministic truncation ${prov}`, {
     bestKB: `${(bestSize / 1024).toFixed(1)}KB`
   });
+  // #4872 (review 30/11, decision 2): the winner is a completion cut by the model's
+  // own output budget — better than a raw truncation of the source, but the output
+  // must SAY it is cut (the status branch has no section contract to notice it).
+  if (bestCandidateCut) {
+    logger.warn(`#4872 the kept candidate was cut by the model's output budget — the output says so ${prov}`, {
+      bestKB: `${(bestSize / 1024).toFixed(1)}KB`,
+    });
+    return truncateWithCutMarker(bestCandidate, maxSizeBytes, label);
+  }
   return truncateWithOmissionMarker(bestCandidate, maxSizeBytes, label);
 }
 
@@ -6340,6 +6787,15 @@ export function scrubFabricatedGitHubStates(
     const line = rawLine;
     const lower = line.toLowerCase();
 
+    // #4434 G9 (d): the guard now runs before the summary cap AND after it (the
+    // re-condenser is an LLM and can fabricate again). A line it already flagged
+    // passes through as is — a second pass must neither stack the prefix nor
+    // count the line twice.
+    if (/^[ \t]*[-*]\s+\[unsourced state stripped #3771\]/.test(line)) {
+      outLines.push(line);
+      continue;
+    }
+
     // #3771 review (po-2026, 22/09): markdown bold is the dominant idiom of our real
     // status sections ("Livrables récents", "Décisions actées") and neither regex above
     // can cross a `**` — the raw-line detection missed the majority of the live class.
@@ -6665,26 +7121,31 @@ export function truncateBySections(text: string, maxSizeBytes: number, label: st
   // Removable ranges [next, to): the body lines of every section except
   // « Blocages », plus any preamble before the first heading. The last line of
   // the document is never removable.
-  const segments: Array<{ next: number; to: number; bytes: number }> = [];
-  const pushSegment = (from: number, to: number) => {
+  const segments: Array<{ next: number; to: number; bytes: number; protected: boolean }> = [];
+  const pushSegment = (from: number, to: number, protectedSection = false) => {
     const end = Math.min(to, lastIdx);
     let segBytes = 0;
     for (let i = from; i < end; i++) segBytes += Buffer.byteLength(lines[i], 'utf8') + 1;
-    if (end > from) segments.push({ next: from, to: end, bytes: segBytes });
+    if (end > from) segments.push({ next: from, to: end, bytes: segBytes, protected: protectedSection });
   };
   if (headingIdx[0] > 0) pushSegment(0, headingIdx[0]);
   for (let k = 0; k < headingIdx.length; k++) {
     if (blocages && headingIdx[k] === blocages.start) continue;
     const to = k + 1 < headingIdx.length ? headingIdx[k + 1] : lines.length;
-    pushSegment(headingIdx[k] + 1, to);
+    const heading = lines[headingIdx[k]].replace(/^#{1,6}\s*/, '').trim()
+      .normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+    const protect = label === 'Summary' && process.env.CONDENSE_SUMMARY_TRANSVERSE_LAST !== '0'
+      && heading === 'etats transverses';
+    pushSegment(headingIdx[k] + 1, to, protect);
   }
 
   // Dropping one line removes the line and one separator, because at least the
   // two headings always remain: size accounting stays exact at the byte.
   while (size > maxSizeBytes) {
     let pick = -1;
+    const ordinaryRemain = segments.some(s => !s.protected && s.next < s.to);
     for (let s = 0; s < segments.length; s++) {
-      if (segments[s].next >= segments[s].to) continue;
+      if (segments[s].next >= segments[s].to || (ordinaryRemain && segments[s].protected)) continue;
       if (pick === -1 || segments[s].bytes >= segments[pick].bytes) pick = s;
     }
     if (pick === -1) return null; // the protected skeleton alone is over the cap
@@ -7150,6 +7611,29 @@ export function truncateWithOmissionMarker(text: string, maxSizeBytes: number, l
 }
 
 /**
+ * #4872 (review ai-01 30/11, decision 2): marker of an output that is a completion
+ * CUT by the model's own output budget — the text stops where the budget ran out.
+ * Modeled on `… N lignes omises`, and placed first for the same reason: the reader
+ * must see it before reading the document as whole.
+ */
+export const CONDENSE_CUT_MARKER = '… réponse coupée par le budget du modèle';
+
+/**
+ * #4872 (review 30/11, decision 2): a cut candidate stays eligible for the floor (it
+ * beats a mechanical truncation of the source), but when it WINS the output carries
+ * the cut marker. The omission-marker wrapper alone does not say it: it returns an
+ * under-cap text as is, and on the status branch (no section contract) a mid-sentence
+ * cut then reads as a complete document. The marker's bytes are reserved from the cap
+ * — marker + body ≤ cap stays a hard invariant, whatever the body then needs.
+ */
+export function truncateWithCutMarker(text: string, maxSizeBytes: number, label: string): string {
+  const markerLine = `${CONDENSE_CUT_MARKER}\n`;
+  const markerBytes = Buffer.byteLength(markerLine, 'utf8');
+  if (markerBytes >= maxSizeBytes) return truncateWithOmissionMarker(text, maxSizeBytes, label);
+  return markerLine + truncateWithOmissionMarker(text, maxSizeBytes - markerBytes, label);
+}
+
+/**
  * #2719 (web1 c.450 §3, mesuré 14/09): sentinel prefix of the persistent Status-block
  * marker. Its job is to be findable where the truncation is *read*, and strippable so a
  * single marker always describes the LATEST pass (never an accumulation).
@@ -7313,6 +7797,113 @@ export async function appendFallbackCensusLine(key: string, status: string): Pro
   const line = `${FALLBACK_CENSUS_MARKER_PREFIX} ${recent} archive${recent === 1 ? '' : 's'} on this key`
     + ` in the last 48h — machine-counted from the archive listing (#3962)`;
   return `${stripped}\n\n${line}`;
+}
+
+const OMISSION_MARKER_LINE_RE = /^… (\d+) lignes omises$/;
+// The lines the pass appends to the status AFTER its cap ran (#1502, #3803).
+// The census line is matched by FALLBACK_CENSUS_MARKER_PREFIX.
+const STATUS_TAIL_ADDITION_LINE_RE = /^(?:<!-- #1502 CONTRADICTION:.*-->|<!-- #3803 RECONCILED:.*-->)$/;
+
+export interface StatusRecapResult {
+  /** The status to publish — re-capped, or the input as is when `applied` is false. */
+  text: string;
+  /** false: already within the cap, or nothing cuttable left (head + additions fill the cap). */
+  applied: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  /** Bytes reserved for what follows the body: the additions and their separators. */
+  tailBytes: number;
+  /** Lines the head marker already announced as omitted before this pass. */
+  priorOmitted: number;
+  /** Lines this pass cut from the body. */
+  removedLines: number;
+}
+
+/**
+ * #4434 G9 (d) — re-apply the status cap AFTER the pass's last addition (decision
+ * c.7280397209, defect #4942).
+ *
+ * The cap runs on the status right after its LLM leg (`condenseTextIfTooLarge`,
+ * MAX_STATUS_SIZE_BYTES), then the pass keeps adding to it: the #3771 audit
+ * prefixes, the #1502/#3803 markers, the census line — and nothing re-applied the
+ * cap. Production published statuses up to 16 012 bytes for a 15 360 cap (#4942).
+ *
+ * Reserve, don't drop: the exact bytes of those additions are reserved, the floor
+ * (`truncateWithOmissionMarker`) runs on the BODY only, and the omission count stays
+ * true — a head marker already there (the cap's own, under a #4872 cut marker if
+ * any) is merged with the lines this pass cuts. An addition is never cut: when the
+ * head and the additions alone fill the cap, the status is returned unchanged and
+ * the caller logs it.
+ *
+ * Budget: the existing head marker's bytes are reserved on top of the additions;
+ * the floor reserves its own. Merging the two markers never needs more than their
+ * sum (a count's digit width only shrinks on addition), so head + marker + body +
+ * additions ≤ cap on one pass — at the cost of reserving ≤ ~21 bytes more than
+ * the merged marker when both markers exist.
+ */
+export function reapplyStatusCapAfterAdditions(
+  status: string,
+  maxSizeBytes: number = MAX_STATUS_SIZE_BYTES,
+  label: string = 'Status'
+): StatusRecapResult {
+  const beforeBytes = Buffer.byteLength(status, 'utf8');
+  const unchanged = (tailBytes = 0, priorOmitted = 0): StatusRecapResult => ({
+    text: status, applied: false, beforeBytes, afterBytes: beforeBytes, tailBytes, priorOmitted, removedLines: 0,
+  });
+  if (beforeBytes <= maxSizeBytes) return unchanged();
+
+  const lines = status.split('\n');
+  // Head: the #4872 cut marker, then the cap's own omission marker.
+  let start = 0;
+  let head = '';
+  if (lines[0] === CONDENSE_CUT_MARKER) { head = `${lines[0]}\n`; start = 1; }
+  let priorOmitted = 0;
+  const headMatch = (lines[start] ?? '').match(OMISSION_MARKER_LINE_RE);
+  if (headMatch) { priorOmitted = parseInt(headMatch[1], 10); start += 1; }
+
+  // Tail: the additions, walked back from the end — marker lines and the blank
+  // separators between them. The first ordinary line closes the body.
+  let tailStart = lines.length;
+  let sawAddition = false;
+  for (let i = lines.length - 1; i >= start; i--) {
+    const isAddition = STATUS_TAIL_ADDITION_LINE_RE.test(lines[i])
+      || lines[i].startsWith(FALLBACK_CENSUS_MARKER_PREFIX);
+    if (isAddition) { sawAddition = true; tailStart = i; continue; }
+    if (sawAddition && lines[i].trim() === '') { tailStart = i; continue; }
+    break;
+  }
+  if (!sawAddition) tailStart = lines.length;
+
+  const body = lines.slice(start, tailStart).join('\n');
+  const tail = tailStart < lines.length ? `\n${lines.slice(tailStart).join('\n')}` : '';
+  const tailBytes = Buffer.byteLength(tail, 'utf8');
+  const headBytes = Buffer.byteLength(head, 'utf8');
+  const reserve = priorOmitted > 0 ? Buffer.byteLength(`… ${priorOmitted} lignes omises\n`, 'utf8') : 0;
+  const budget = maxSizeBytes - headBytes - tailBytes - reserve;
+  if (budget <= 0 || tailStart <= start) return unchanged(tailBytes, priorOmitted);
+
+  const floored = truncateWithOmissionMarker(body, budget, label);
+  // The floor's marker is never sized down to a budget smaller than itself:
+  // under 20 bytes of budget it still publishes a 20-byte marker (sweep of
+  // dashboard.g9-floor.test.ts: a 120-byte census line under a 125-byte cap
+  // gave a 5-byte budget and a 140-byte status). The marker is the price of a
+  // true count — no bytes to pay it, nothing is cut, and the caller is told.
+  if (Buffer.byteLength(floored, 'utf8') > budget) return unchanged(tailBytes, priorOmitted);
+  const floorMatch = floored.match(/^… (\d+) lignes omises\n/);
+  // The floor's marker line is dropped: its count is merged into ours below.
+  const kept = floorMatch ? floored.slice(floorMatch[0].length) : floored;
+  const removedLines = floorMatch ? parseInt(floorMatch[1], 10) : 0;
+  const totalOmitted = priorOmitted + removedLines;
+  const text = `${head}${totalOmitted > 0 ? `… ${totalOmitted} lignes omises\n` : ''}${kept}${tail}`;
+  return {
+    text,
+    applied: true,
+    beforeBytes,
+    afterBytes: Buffer.byteLength(text, 'utf8'),
+    tailBytes,
+    priorOmitted,
+    removedLines,
+  };
 }
 
 async function executeTruncationFallback(
@@ -8158,22 +8749,36 @@ async function condenseIntercom(
   // #4434 G7a-3: the summary leg's shrink pass carries the section contract — a
   // 5 Ko re-condensation must not silently amputate the « États transverses »
   // section the generating leg's guard just secured.
+  // #4434 G9 (d) — the #3771 scrub BEFORE the summary cap (decision c.7280397209).
+  // It ran after the floor: the bytes it frees were freed too late (lines cut for
+  // bytes the published summary no longer carried) and its audit prefixes were
+  // published OVER the cap. `CONDENSE_SCRUB_BEFORE_CAP=0` restores the base order.
+  const scrubSources = [previousStatus, ...safeMessages.map(m => m.content)];
+  let summaryPreScrub: { scrubbed: string; stripped: number; strippedRefs: string[] } =
+    { scrubbed: llmSummary, stripped: 0, strippedRefs: [] };
+  if (process.env.CONDENSE_SCRUB_BEFORE_CAP !== '0') {
+    summaryPreScrub = scrubFabricatedGitHubStates(llmSummary, scrubSources);
+    llmSummary = summaryPreScrub.scrubbed;
+  }
   llmSummary = await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled());
 
   // #3771: Post-LLM guardrail — the LLM has no GitHub API access and has been measured
   // fabricating terminal states (MERGÉ/CLOSED/« Merge validé ») for PR/issue numbers
   // that were OPEN. Strip any line that asserts a terminal state on a #NNNN token without
   // verbatim sourcing in the messages or previous status.
+  // G9 (d): still needed after the cap — the re-condenser is an LLM, its answer can
+  // fabricate again. On a floor-only pass it is a no-op (flagged lines pass through).
   {
-      const statusScrub = scrubFabricatedGitHubStates(newStatus, [previousStatus, ...safeMessages.map(m => m.content)]);
-      const summaryScrub = scrubFabricatedGitHubStates(llmSummary, [previousStatus, ...safeMessages.map(m => m.content)]);
-      const totalStripped = statusScrub.stripped + summaryScrub.stripped;
+      const statusScrub = scrubFabricatedGitHubStates(newStatus, scrubSources);
+      const summaryScrub = scrubFabricatedGitHubStates(llmSummary, scrubSources);
+      const totalStripped = statusScrub.stripped + summaryPreScrub.stripped + summaryScrub.stripped;
       if (totalStripped > 0) {
         logger.warn('Stripped fabricated GitHub terminal-state assertions (#3771)', {
           key,
           strippedStatus: statusScrub.stripped,
-          strippedSummary: summaryScrub.stripped,
-          strippedRefs: [...statusScrub.strippedRefs, ...summaryScrub.strippedRefs],
+          strippedSummary: summaryPreScrub.stripped + summaryScrub.stripped,
+          strippedSummaryBeforeCap: summaryPreScrub.stripped,
+          strippedRefs: [...summaryPreScrub.strippedRefs, ...statusScrub.strippedRefs, ...summaryScrub.strippedRefs],
         });
       }
       newStatus = statusScrub.scrubbed;
@@ -8258,6 +8863,34 @@ async function condenseIntercom(
     newStatus = await appendFallbackCensusLine(key, newStatus!);
   }
 
+  // #4434 G9 (d) — the census line is the pass's LAST addition: re-apply the
+  // status cap here (decision c.7280397209, defect #4942). The cap ran above, then
+  // the scrub, the #1502/#3803 markers and the census line were published over it.
+  // The body alone is cut; the additions keep their bytes; the omission count stays
+  // true. `CONDENSE_STATUS_RECAP=0` restores the base behaviour. Same guard as the
+  // census line: a kept status (#4205 skip) stays byte-identical.
+  let statusRecap: StatusRecapResult | undefined;
+  if (statusUpdated && process.env.CONDENSE_STATUS_RECAP !== '0'
+      && Buffer.byteLength(newStatus!, 'utf8') > MAX_STATUS_SIZE_BYTES) {
+    statusRecap = reapplyStatusCapAfterAdditions(newStatus!);
+    if (statusRecap.applied) {
+      newStatus = statusRecap.text;
+    }
+    logger[statusRecap.applied ? 'info' : 'warn'](
+      statusRecap.applied
+        ? 'Status over its cap after the pass additions — cap re-applied to the body (#4434 G9)'
+        : 'Status over its cap and the body alone cannot give the bytes back (#4434 G9)',
+      {
+        key,
+        beforeBytes: statusRecap.beforeBytes,
+        afterBytes: statusRecap.afterBytes,
+        limitBytes: MAX_STATUS_SIZE_BYTES,
+        tailBytes: statusRecap.tailBytes,
+        priorOmitted: statusRecap.priorOmitted,
+        removedLines: statusRecap.removedLines,
+      });
+  }
+
   // #4434 (critère « refs/Ko >= 4,0 », WARN-only) : mesurer le statut FINAL —
   // après chaque garde qui le mute (scrub #3771, réconciliation #3803, census
   // #3962) — et signaler la prose-drift quand il rend moins de 4 ancres `#NN`
@@ -8322,7 +8955,17 @@ async function condenseIntercom(
     // the audit (G7c) reads archives, not logs; without this the stamp is a label
     // with no reason attached.
     ...(summaryCall.stats.finalOutcome === 'ok-guard-rejected' && summaryCall.stats.lastError
-      ? { summaryLegError: truncateError(summaryCall.stats.lastError) } : {})
+      ? { summaryLegError: truncateError(summaryCall.stats.lastError) } : {}),
+    // #4434 G9 (d): the status came out of the pass over its cap and the body was
+    // cut to give the additions their bytes back — on disk, like the legs above.
+    ...(statusRecap?.applied ? {
+      statusRecap: {
+        beforeBytes: statusRecap.beforeBytes,
+        afterBytes: statusRecap.afterBytes,
+        removedLines: statusRecap.removedLines,
+        tailBytes: statusRecap.tailBytes,
+      },
+    } : {})
   });
 
   // #3151 Phase C residual (incident po-2025 07/10, message « adjoint ») : la
@@ -8672,6 +9315,11 @@ export interface DashboardResult {
    * alone, and a tags-only census rang declarations their repair had closed.
    */
   leadingTokens?: boolean;
+  /**
+   * #5042 — (census, aggregate:true) the counts of the rows a full census
+   * would serve, without their bodies. Present only on a served aggregate.
+   */
+  censusCounts?: DashboardCensusCounts;
   /**
    * #4131 residual (review ms#1934) — how complete the PG half of a
    * `read_archive` answer is. `'complete'` = PG answered for the whole key;
@@ -9867,6 +10515,11 @@ async function handleAppend(
       type: args.type!,
       request: requestEcho,
       deduplicated: true,
+      // ms#1339 résidu 1 — un append sans `author` qui tombe sur la déduplication
+      // restait muet sur l'attribution : l'émetteur ne voyait la dérivation que
+      // sur le chemin qui écrit. Le champ suit la même règle que l'append réel
+      // (absent quand `author` est fourni).
+      authorResolution,
       messageCount: dashboard.intercom.messages.length,
       sizes: buildSizes(dashboard),
       warning,
@@ -12878,33 +13531,52 @@ async function handleCensus(args: DashboardArgs, requestEcho: DashboardRequestEc
       message: `census refusé : 'since' n'est pas une date ISO-8601 lisible ('${since}')`,
     };
   }
-  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
-  if (gap !== null || messages === null) {
+  const unserved = (gap: ArchivePgGap): DashboardResult => ({
+    success: false,
+    action: 'census',
+    key,
+    type,
+    request: requestEcho,
+    pgCensusWindow: gap ?? 'error',
+    message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
+      + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
+  });
+  const scope = `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`;
+  // #5042 — counts only: the same rows, no body travels.
+  if (args.aggregate === true) {
+    const { counts, gap } = await fetchTaggedDashboardCounts(tags, since, key || null);
+    if (gap !== null || counts === null) return unserved(gap);
     return {
-      success: false,
+      success: true,
       action: 'census',
       key,
       type,
       request: requestEcho,
-      pgCensusWindow: gap ?? 'error',
-      message: `census NON servi (${gap ?? 'sans réponse'}) — le journal PG n'a pas répondu pour les tags `
-        + `[${tags.join(', ')}] : aucune liste partielle n'est servie (#5002).`,
+      messageCount: counts.total,
+      pgCensusWindow: 'complete',
+      leadingTokens: true,
+      message: `${counts.total} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
+        + ` (en tag ou en jeton de tête du corps)${scope} — comptes seuls (aggregate), aucun corps servi`,
+      censusCounts: counts,
     };
   }
+  const { messages, gap } = await fetchTaggedDashboardMessages(tags, since, key || null);
+  if (gap !== null || messages === null) return unserved(gap);
+  // #5042 — the summary fields BEFORE the rows: a 30-day census of `global` is
+  // 4.86 MB, the tool output is cut at 300 000 characters, and a count placed
+  // after the rows was cut with them.
   return {
     success: true,
     action: 'census',
     key,
     type,
     request: requestEcho,
-    messages,
     messageCount: messages.length,
     pgCensusWindow: 'complete',
     leadingTokens: true,
     message: `${messages.length} message(s) archivé(s) porte(nt) un des tags [${tags.join(', ')}]`
-      + ' (en tag ou en jeton de tête du corps)'
-      + `${since ? ` depuis ${since}` : ''}${key ? ` dans '${key}'` : ' (tous dashboards)'}`
-      + ' — journal PG lu en une requête',
+      + ` (en tag ou en jeton de tête du corps)${scope} — journal PG lu en une requête`,
+    messages,
   };
 }
 

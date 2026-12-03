@@ -327,6 +327,22 @@ Until g3 publishes them the hub 404s on these three ids — expected, the
 variants arm themselves once the aliases land. If g3 ships different names,
 the edit is the three `model` references in the agents (one line each).
 
+**Alias `context_window` (#4816, suite of ms#2009):** each `nb-*` entry declares
+`context_window: 131072` — a **safe floor**, not a measurement of the engine's
+maximum. Without it a non-vision model on a local `base_url` infers **32 000**
+(`_infer_context_window`) and the BALANCED condenser fires at **22 400**
+estimated tokens — the silent over-condensation ms#2009 measured on the Swift
+entry (here it is worse: 22 condensations instead of 1 on the 70-round
+witness). Measured on ai-01 02/12: `nb-minimax` and `nb-haiku` are both served
+by **MiniMax-M3.1-Flash** and accepted **237 932** input tokens (200 OK,
+non-repetitive content, `prompt_tokens` read back from the served response).
+131 072 keeps ≥1.5× margin under that measurement; raising it further needs a
+new measurement, and declaring **over** the real window would turn the
+over-condensation into a mid-turn 400 — the failure #4816 exists to prevent.
+Measured on ai-01 also: **`nb-luna` is not served** (hub 403 `unknown model
+nb-luna`); its floor is inferred from the alias family, re-measure where it is
+published.
+
 **Why the sidecar, not the hub in direct (g4, CoursIA#26534
 c.6885222101):** routing the `nb-*` entries at the seat sidecar
 (`http://127.0.0.1:<port>/v1`) instead of the fleet hub gives two things the

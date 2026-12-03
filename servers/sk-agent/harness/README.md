@@ -30,10 +30,11 @@ of one harness was the mistake this cutover ends.
 | `nb_coder/nb_coder_invoke.py` | the ONE entry for every caller — spec/code/audit, JSON in, envelope JSON out (#4832) |
 | `nb_coder/nb_coder_driver.py` | stages 0-5 of issue → notebook → PR (claim, plan, build, gates, verify, harness PR) |
 | `nb_coder/nb_coder_scheduler.py` | capacity-aware batch scheduler above the driver (in-flight cap against the live engine gauge, ramp, STOP file) |
+| `nb_coder/nb_coder_seat.py` | the seat-wide slot semaphore (`--seat-dir` / `--seat-cap`): one slot file per grain in flight, shared by every scheduler of the seat; the slot follows the DRIVER's life (pid + create time), so a scheduler that exits leaves a running driver its slot; reclaimed when its holder is dead (28/11, ms#1992 review) |
 | `nb_coder/nb_coder_verify.py` | stage 4 — independent verifier (producer ≠ verifier) |
 | `nb_coder/nb_coder_window_replay.py` | #4816 criterion 3 — the 262 144-token window witness: replays the CoursIA#27027 morphology through the REAL turn machinery (SK OpenAI connector over real HTTP) against an engine enforcing the incident contract; red (no condensation → 400 mid-turn) vs green (seat-entry condensation → turn completes under the window). `--live-probe` pins the modeled contract against a real engine with ONE over-window request |
 | `nb_coder/issue_from_finding.py` | deterministic issue body from an nb_audit finding |
-| `nb_audit/nb_audit_runner.py` | hourly pre-audit runner (series scoping, PR-skip, record writing) |
+| `nb_audit/nb_audit_runner.py` | hourly pre-audit runner over two sources — checklist series (`--series`) and a bot's own ledger (`--ledger OWNER=PATH`, Hermes rule (b)) — with PR-skip and record writing |
 | `nb_audit/nb_audit_driver.py` | per-notebook audit driver through sk-agent (sk-agent stdio) |
 | `nb_audit/nb_audit_deliver.py` | delivers new records to the owning bot (DM) |
 | `nb_audit/sk_call.py` | one-shot `call_agent` smoke tool |
@@ -71,7 +72,7 @@ own `-Repo` parameter — launcher configuration, not harness configuration.
 
 `nb_coder_driver.py` refuses at launch, writes a trace + ledger line, and exits 2 with the
 remedy on stderr (a scheduled loop reads the refusal back instead of mistaking it for a
-quiet run). Four families, each with its own verdict, asked in this order:
+quiet run). Five families, each with its own verdict, asked in this order:
 
 | verdict | what it means | the remedy it names |
 |---|---|---|
@@ -79,12 +80,14 @@ quiet run). Four families, each with its own verdict, asked in this order:
 | `refused-server-drift` | `NBCODER_SK_DIR` points the sk-agent **server** at another checkout than the tree this driver runs from, and a module that server loads differs (line endings ignored) — a fix merged into the driver's tree would not reach it | point `NBCODER_SK_DIR` at the driver's own sk-agent root (`NBCODER_SK_PY` / `NBCODER_SK_CONFIG` keep the seat's venv and config) |
 | `refused-credential-unresolved` | a model this launch calls reads its key through `api_key_env`, and that variable is empty here (sk-agent would send `no-key` and the first call would answer `401 invalid proxy authentication`) | export the named variable in the launching shell |
 | `refused-target-unresolved` | the launch's own target cannot be reached from a freshly fetched `origin/main` — absent with no twin, a named twin absent, a creation flag on an existing target, a `--meta-from` absent | fix the queue line (`--source-nb`, `--from-spec`, or the path) |
+| `refused-agent-unknown` | `--agent` or `--verifier-agent` names an id the seat's config does not define, or names none. Every call sends the id as `agent_spec.extends`, which the server looks up exactly as written: a non-empty unknown id (a typo, an `id[model]` suffix) is refused by the server on the FIRST call — after the worktree and the claim — and an EMPTY id makes it serve the config's DEFAULT agent, with no refusal at all | name an id of that config; a per-step model is `--coder-model` / `--verifier-model` |
 
 Only names are printed — role, agent, model entry, variable, path — never a value. Every
-check fails OPEN on what it cannot read (unreadable config, unknown preset, literal key, a
+check fails OPEN on what it cannot read (unreadable config, a config that defines no agent
+at all, literal key, a
 git ref it cannot resolve, a path git reports as `exists on disk` with another spelling),
-and it never speaks for a resume (`--revise-from` / `--verify-from` read their creation
-mode from the trace). `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the credential check
+and the target check never speaks for a resume (`--revise-from` / `--verify-from` read
+their creation mode from the trace). `NBCODER_PREFLIGHT_CREDENTIALS=0` disables the credential check
 alone, for a seat whose endpoint deliberately serves without a key;
 `NBCODER_PREFLIGHT_SERVER_DRIFT=0` disables the server check alone, for a seat that runs
 an older server on purpose. The server check compares only the modules `sk_agent.py`
@@ -158,3 +161,29 @@ powershell.exe -NoProfile -File harness/nb_audit/register_hourly.ps1
 `test-sk-agent` CI job) is the guard that the copy carries **no seat binding**: it loads
 the modules from this tree, asserts the sibling resolution, the env override, and the
 writer contract that keeps notebook sources in list-of-lines form (CoursIA convention).
+
+## What the verifier reads (producer ≠ verifier, 24/11)
+
+`nb_coder_verify.py` judges on the issue **title, body and a filtered thread** plus the source,
+the deliverable, the mechanical facts and its own previous round. The filter
+(`fetch_issue(..., voices="non-bot")` → `thread_voice_kept`) sorts by **word first, by account
+only otherwise** (review 6104883650 of ms#1917):
+
+| The comment carries… | Rendered to the verifier? |
+|---|---|
+| an amendment, an `[OVERRIDE]` or an `[ASK]` | **Yes**, whatever the account — the 23/11 08:10:28Z `[OVERRIDE]` of #28079 was lane-bot-posted and carried the criteria the 11:52Z amendment amends |
+| an own lifecycle word (`[CLAIMED]`, `[CLAIMED-AMEND]`, `[RELEASED]`, `[DELIVERED]`, `[INFO]`) | **No**, whatever the account |
+| only lifecycle lines as **quotations** (`> [CLAIMED] …`) | falls through to the account rule — citing a lane's word is not saying it |
+| no coordination marker | by account: a `[bot]` suffix stays out, anything else stays in |
+
+So "independent" is not just a rule on models. The prompt names the rules to the verifier: an
+amendment and an `[OVERRIDE]` carry the weight of the body, an `[ASK]` is an **open question**
+that decides nothing. Spec drafts are bot-posted by design and are unaffected: the selection
+of a target's spec still reads every comment.
+
+The reviser (`revision_prompt`) gets the same thread tail as the build prompts, so it can contest
+a finding an amendment has struck instead of bending the notebook to it. The driver forwards its
+`--conventions` to the verifier: the builder and the verifier judge delivery against one text.
+
+Pins: `nb_coder/test_nb_coder_acceptance_thread.py` (measured on CoursIA#28079 — the 23/11 11:52Z
+amendment, then two rejects resting on the ground it had struck).
