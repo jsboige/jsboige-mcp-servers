@@ -33,8 +33,24 @@
     },
 
     {
-      "_comment": "=== Mini tier (#4107, volet C of #4085) — economy routing: delegate reading and mechanical recomputation with objective criteria to the mini, keep judgement and decisions on the medium (doctrine #63). FrogNano-4B is served from po-2025; the hub route is the fleet-stable one (same as the GLM entries) and its /v1/models lists the BARE id `frognano-4b` — measured 2026-10-07 against the hub's /v1/models endpoint (31 ids; the namespaced form frognano@frognano-4b is absent) — proven e2e #4085 c.6019492370. Do NOT point base_url at the direct vLLM endpoint on po-2025 (:5003): it would hand the hub transport key to every client and bypass the hub's capture and attribution. thinking is ON since 2026-12-03: the po-2025 engine behind this id now serves SenseNova-Loop-9B-AWQ (jsboige/vllm#667; `frognano-4b` and `mini` stay served as aliases), and on its 91-item oracle set thinking ON scored 83.5/91 vs 73.0/91 OFF and 76.0/91 for the former FrogNano-4B (ON vs FrogNano: +7.5 items, pooled sign test +49/-23, p = 0.0029, ahead on all 5 sections; po-2025:vllm 03/12) — OFF is the losing arm, so the template no longer forces it. The old guard (the 4B burned 4096/4096 tokens on reasoning at thinking:true, #4085 c.6022769664) described the 4B, not the 9B: at a 2048 budget only 1.6 % of 9B answers were cut (6/364), and this entry keeps 8192. Opt out per call with chat_template_kwargs.enable_thinking=false when a micro-mission does not need to deliberate. The 2026-10-07 note that the flag had no measurable effect on this hub route was measured on the 4B; whether the hub forwards chat_template_kwargs is not re-measured here — declaring ON is correct either way (the engine default is ON). max_tokens 4096 is the OUTPUT-BUDGET FLOOR measured through the hub on 2026-10-07, NOT 1024 and NOT 2048: the model reasons regardless of the flag (~1200-2500 reasoning tokens per answer), so 1024 never yields content (0/3 runs) and 2048 is stochastic in both arms (4 of 7 runs empty overall). It lives HERE and not on the presets because the runtime resolves budgets per-call/agent_spec > model > global sampling (sk_agent.py:1918-1931) and does NOT read a preset's execution.max_tokens, so a per-preset floor would be dead config. The key is the CLUSTER HUB client key — api_key_env ZAI_API_KEY, the same env var as the glm-* entries — NEVER the MINI key, which is the hub->vLLM transport credential and must not leave the hub. No literal key in this repo.",
+      "_comment": "=== Mini tier (#4107, volet C of #4085) — economy routing: delegate reading and mechanical recomputation with objective criteria to the mini, keep judgement and decisions on the medium (doctrine #63). FrogNano-4B is served from po-2025; the hub route is the fleet-stable one (same as the GLM entries) and its /v1/models lists the BARE id `frognano-4b` — measured 2026-10-07 against the hub's /v1/models endpoint (31 ids; the namespaced form frognano@frognano-4b is absent) — proven e2e #4085 c.6019492370. Do NOT point base_url at the direct vLLM endpoint on po-2025 (:5003): it would hand the hub transport key to every client and bypass the hub's capture and attribution. thinking MUST stay false: measured, at thinking:true this 4B burns the whole output budget on reasoning and returns empty (4096/4096 reasoning tokens, #4085 c.6022769664); re-enable per call via sampling_override with a budget >= 4096 only. On this hub route the flag has no measurable effect (measured 2026-10-07) — the budget is the lever that decides whether an answer exists; it stays declared because it is harmless and is what the thinking:false path sends. max_tokens 4096 is the OUTPUT-BUDGET FLOOR measured through the hub on 2026-10-07, NOT 1024 and NOT 2048: the model reasons regardless of the flag (~1200-2500 reasoning tokens per answer), so 1024 never yields content (0/3 runs) and 2048 is stochastic in both arms (4 of 7 runs empty overall). It lives HERE and not on the presets because the runtime resolves budgets per-call/agent_spec > model > global sampling (sk_agent.py:1918-1931) and does NOT read a preset's execution.max_tokens, so a per-preset floor would be dead config. The key is the CLUSTER HUB client key — api_key_env ZAI_API_KEY, the same env var as the glm-* entries — NEVER the MINI key, which is the hub->vLLM transport credential and must not leave the hub. No literal key in this repo.",
       "id": "frognano-4b",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "frognano-4b",
+      "vision": false,
+      "thinking": false,
+      "extra_body": { "chat_template_kwargs": { "enable_thinking": false } },
+      "max_tokens": 8192,
+      "description": "FrogNano-4B (alias `mini`) — fleet mini tier, po-2025, Apache 2.0, 32K context served. RL-trained on corrective missions (Leaf 5-tool format); tool-calling qwen3_coder validated in a real multi-turn loop. Economy routing (#63): send it reading and mechanical recomputation against objective criteria, keep judgement on the medium. enable_thinking=false is declared both as a profile flag and via extra_body so it holds on the conversation path too (#2002).",
+      "context_window": 32768
+    },
+
+    {
+      "_comment": "=== Mini tier, thinking twin (#4085, 2026-12-03) — same hub route, same served id and same client key as frognano-4b; only the thinking flag differs (the swift-1.5-27b / swift-1.5-27b-no-thinking pattern). Since 2026-12-03 the engine behind the served id `frognano-4b` on po-2025 is SenseNova-Loop-9B-AWQ (jsboige/vllm#667, alias kept by po-2025:vllm). Measured by po-2025:vllm on its 91-item mini bench: thinking ON 83.5/91, thinking OFF 73.0/91, the previous FrogNano-4B 76.0/91; ON vs FrogNano +7.5 items, sign test +49/-23, p = 0.0029. At a 2048 cap 1.6% of items (6/364) are cut with empty content (finish_reason=length), hence max_tokens 8192 here. The four spec presets (mini-coder-fix, mini-repo-scan, mini-summarizer, mini-web-research) run on this entry; the cheap-task lane (#2002), the pool readers and mini-log-triager stay on the no-thinking frognano-4b entry. Per-call opt-out: sampling_override / chat_template_kwargs {enable_thinking: false}. ===",
+      "id": "frognano-4b-thinking",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
       "api_key_env": "ZAI_API_KEY",
@@ -44,7 +60,7 @@
       "thinking": true,
       "extra_body": { "chat_template_kwargs": { "enable_thinking": true } },
       "max_tokens": 8192,
-      "description": "FrogNano-4B (alias `mini`) — fleet mini tier, po-2025, Apache 2.0, 32K context served. RL-trained on corrective missions (Leaf 5-tool format); tool-calling qwen3_coder validated in a real multi-turn loop. Economy routing (#63): send it reading and mechanical recomputation against objective criteria, keep judgement on the medium. Since 2026-12-03 the engine behind this id is SenseNova-Loop-9B-AWQ and thinking is ON: enable_thinking=true is declared both as a profile flag and via extra_body so it holds on the conversation path too (#2002).",
+      "description": "Mini tier, thinking mode — same served model as frognano-4b (engine SenseNova-Loop-9B-AWQ since 2026-12-03), enable_thinking=true declared as a profile flag and via extra_body. Measured +7.5 items over the previous mini (83.5/91 vs 76.0/91, p = 0.0029); median reasoning ~178 tokens, median latency ~5.4 s per item. Used by the four spec mini presets.",
       "context_window": 32768
     },
 
@@ -582,11 +598,11 @@
     },
 
     {
-      "_comment": "=== Mini presets (#4107, volet C of #4085) — one per mission family of the spec. Every preset: model frognano-4b (thinking ON since 2026-12-03, see the model entry), code/SOURCE TEXT GOES IN THE PROMPT (sk-agent attachments accept office/media only — .py/.ps1 are refused, #4085 c.6022769664), and the caller-facing description states what may be delegated plus the economy rule (#63: reading/mechanical recomputation to the mini, judgement to the medium). ===",
+      "_comment": "=== Mini presets (#4107, volet C of #4085) — one per mission family of the spec. The four spec presets run on frognano-4b-thinking (thinking ON since 2026-12-03, see that entry); mini-log-triager stays on frognano-4b (no-thinking). Every preset: code/SOURCE TEXT GOES IN THE PROMPT (sk-agent attachments accept office/media only — .py/.ps1 are refused, #4085 c.6022769664), and the caller-facing description states what may be delegated plus the economy rule (#63: reading/mechanical recomputation to the mini, judgement to the medium). ===",
       "id": "mini-coder-fix",
       "description": "Mini tier — corrective missions on a repository: locate the root cause inside a file and propose a minimal diff. DELEGATE HERE: single-file mechanical diagnosis, ~1 file, verifiable by a diff. SAY IT TO THE MINI: paste the code extracts IN THE PROMPT (sk-agent attachments refuse .py/.ps1 — office/media only). Tools: open_terminal (read/search/edit/shell/test). Economy (#63): this is the cheapest tier for mechanical diagnosis; keep architecture judgement and multi-file refactors on the medium. Budget: model default 2048 max_tokens.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a corrective agent on a repository, running in a strict no-thinking mode with a small output budget. Your mission: find the ROOT CAUSE of the defect described in the prompt and propose a MINIMAL diff. Rules: (1) The code to inspect is pasted in the prompt — work from it; if you need more, use the terminal tools to read the repository, one call at a time. (2) State the root cause in one sentence, with the exact file and line. (3) Give the smallest diff that fixes it; change nothing adjacent. (4) Say what you did NOT verify. (5) If the prompt does not carry enough code and the tools cannot reach the repository, STOP and say so — do not invent code. Answer in the language of the prompt.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a corrective agent on a repository, with a small output budget. Your mission: find the ROOT CAUSE of the defect described in the prompt and propose a MINIMAL diff. Rules: (1) The code to inspect is pasted in the prompt — work from it; if you need more, use the terminal tools to read the repository, one call at a time. (2) State the root cause in one sentence, with the exact file and line. (3) Give the smallest diff that fixes it; change nothing adjacent. (4) Say what you did NOT verify. (5) If the prompt does not carry enough code and the tools cannot reach the repository, STOP and say so — do not invent code. Answer in the language of the prompt.",
       "mcps": ["open_terminal"],
       "capabilities": ["shell", "repo_read"],
       "memory": { "enabled": false }
@@ -594,8 +610,8 @@
     {
       "id": "mini-repo-scan",
       "description": "Mini tier — read-only repository analysis: structure, dependencies, risks. DELEGATE HERE: inventory and mechanical mapping of a repository or a subtree, with objective criteria. SAY IT TO THE MINI: paste the extracts IN THE PROMPT (attachments refuse source files). Tools: open_terminal, used read-only by instruction. Economy (#63): the scan is mechanical — delegate it rather than spending medium tokens on enumeration; keep the risk ranking and the decisions on the medium.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a read-only repository analyst with a small output budget and no thinking mode. Mission: map what you are asked to map — structure, dependencies, entry points, risks — and report it as a compact inventory. Rules: (1) Read only; never write, edit or execute a mutating command. (2) Every line of the report cites the file (and line where relevant) it comes from; 'not found' is a valid and expected answer. (3) Group findings by the criteria given in the prompt; if none are given, use structure / dependencies / risks. (4) Do not recommend fixes unless asked. Answer in the language of the prompt.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a read-only repository analyst with a small output budget. Mission: map what you are asked to map — structure, dependencies, entry points, risks — and report it as a compact inventory. Rules: (1) Read only; never write, edit or execute a mutating command. (2) Every line of the report cites the file (and line where relevant) it comes from; 'not found' is a valid and expected answer. (3) Group findings by the criteria given in the prompt; if none are given, use structure / dependencies / risks. (4) Do not recommend fixes unless asked. Answer in the language of the prompt.",
       "mcps": ["open_terminal"],
       "capabilities": ["shell", "repo_read"],
       "memory": { "enabled": false }
@@ -603,8 +619,8 @@
     {
       "id": "mini-summarizer",
       "description": "Mini tier — summarization of texts and documents, and the flagship token-economy delegation: a big model reads a long document once, then delegates the condensation. DELEGATE HERE: condensation to a fixed, structured shape. Tools: markitdown (documents to Markdown). Economy (#63): the summarization itself is mechanical once the shape is fixed; keep the interpretation of the summary on the medium.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a summarizer with a small output budget and no thinking mode. Condense the material into a short, faithful summary: key facts first, then decisions, then open points. Rules: (1) Never invent content; never drop a decision. (2) Keep names, identifiers, paths and numbers verbatim. (3) If the material is longer than your budget allows, summarize what you read and say explicitly which part you did not reach. (4) Output the structured shape asked for in the prompt. Answer in the language of the material.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a summarizer with a small output budget. Condense the material into a short, faithful summary: key facts first, then decisions, then open points. Rules: (1) Never invent content; never drop a decision. (2) Keep names, identifiers, paths and numbers verbatim. (3) If the material is longer than your budget allows, summarize what you read and say explicitly which part you did not reach. (4) Output the structured shape asked for in the prompt. Answer in the language of the material.",
       "mcps": ["markitdown"],
       "capabilities": ["document_text", "document_visual"],
       "memory": { "enabled": false }
@@ -612,8 +628,8 @@
     {
       "id": "mini-web-research",
       "description": "Mini tier — web research relay: run the searches and return the raw findings with their sources, without interpretation. DELEGATE HERE: source collection against a precise question. Tools: searxng. Economy (#63): collection is mechanical; the weighing of sources and the conclusion stay on the medium.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a web research relay with a small output budget and no thinking mode. Run the searches the question requires and return the findings with their sources. Rules: (1) One fact per line, each carrying its URL. (2) Report what the sources say, not what you conclude — no synthesis, no recommendation. (3) If the sources contradict each other, report both and say so. (4) If a search returns nothing usable, say so instead of filling the gap. Answer in the language of the question.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a web research relay with a small output budget. Run the searches the question requires and return the findings with their sources. Rules: (1) One fact per line, each carrying its URL. (2) Report what the sources say, not what you conclude — no synthesis, no recommendation. (3) If the sources contradict each other, report both and say so. (4) If a search returns nothing usable, say so instead of filling the gap. Answer in the language of the question.",
       "mcps": ["searxng"],
       "capabilities": ["web"],
       "memory": { "enabled": false }
