@@ -6048,6 +6048,24 @@ def defer_refusal(env: dict) -> str:
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
+# A revision call that died on its time budget answered nothing (02/12, measured by
+# ai-01:vllm on CoursIA#29787, #29793 and #29796; #29790 also timed out after a revision).
+# `call_timed_out` was true, but no deferral class matched, so the round fell through to
+# the reject it was meant to answer: `verify-reject`, a content failure, the reservation
+# released for a repair nobody heard. A timed-out round judged nothing, exactly like a
+# walled one: the run defers, the reject is kept in `last_content_verdict`, and the
+# relaunches are bounded by the scheduler's --max-attempts (an exhausted grain keeps its
+# claim). Scoped to the revision (its own call, each bisect half, and their format repair):
+# a timed-out BUILD keeps its own verdicts (`stage2-timeout:` for a segmented build,
+# `build-call-failed:` for a single-call one).
+REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
+
+
+def revise_timeout_refusal(env: dict, stage: str) -> str:
+    """The deferral for a revision call that died on its time budget, or ""."""
+    return f"{REVISE_TIMEOUT_VERDICT}: {stage}" if call_timed_out(env) else ""
+
+
 def looks_truncated(env: dict) -> bool:
     """An answer cut by max_tokens ends inside the JSON, not on its fence or brace. Asking
     the model to re-emit it under the same budget would cut it again: that case is the
@@ -6154,8 +6172,10 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     round's own call + parse, so a half pays exactly what a round pays. A half whose answer
     is cut again is halved once more while `depth` allows. Returns (parts, refusal_env): the
     parsed answers in cell order, and the first envelope that says RETRY (defer contract:
-    the walk stops there and the caller applies nothing). Every leaf is recorded in
-    `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
+    the walk stops there and the caller applies nothing). A half whose call died on its time
+    budget is such an envelope too (`revise_timeout_refusal`): marking it `lost` and applying
+    the other half would send a reject nobody heard to the verifier. Every leaf is recorded
+    in `leaves`; a half that stays cut or unparsed is marked `lost` with its findings, never
     silently dropped -- the verifier still judges the whole notebook against all of them."""
     halves = split_findings_by_cell(findings) or ()
     parts: list = []
@@ -6165,7 +6185,7 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
         leaf = {"stage": st, "cells": cited_cells(half), "findings": len(half),
                 "conversation_id": env.get("conversation_id")}
         leaves.append(leaf)
-        refusal = defer_refusal(env)
+        refusal = defer_refusal(env) or revise_timeout_refusal(env, st)
         if refusal:
             leaf["result"] = refusal[:200]
             return parts, env
@@ -6198,15 +6218,20 @@ FORMAT_REPAIR_PROMPT = (
 
 
 async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, env: dict,
-                          conv: str | None, max_tokens: int | None = None
-                          ) -> tuple[dict | None, dict]:
+                          conv: str | None, max_tokens: int | None = None,
+                          timeout_defers: bool = False) -> tuple[dict | None, dict]:
     """Parse a model answer; if it does not decode, ONE format-repair turn, then give up.
 
     The repair sends the decoder's own error back on the same conversation and asks for the
     same content re-emitted. It is skipped when there is nothing to repair: an error envelope
     or a gate refusal (no answer at all), an empty answer, or a truncated one (see
     `looks_truncated`). Returns (parsed, env): the repair's env when it parsed, the original
-    otherwise, so the caller's raw-tail diagnostics keep showing the answer that broke."""
+    otherwise, so the caller's raw-tail diagnostics keep showing the answer that broke.
+
+    `timeout_defers` (revision calls only): a repair call that died on its time budget is
+    handed back too, so the revision reads it as `deferred-by-revise-timeout` instead of an
+    `unparsed` round that falls through to the reject. Build calls keep their own timeout
+    verdicts and leave it off."""
     text = env.get("response") or ""
     obj, err = parse_json_report(text)
     if obj is not None or env.get("error") or not text.strip() or looks_truncated(env):
@@ -6225,7 +6250,8 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     # A gate refusal, a provider 429 or a cut transport on the repair call is a deferral,
     # and the caller reads it from env: handing back the ORIGINAL (unparsed, error-less)
     # answer would name the grain `unparsed` — a failure — for a refusal that says retry.
-    return ((obj2, env2) if obj2 is not None or defer_refusal(env2)
+    return ((obj2, env2) if (obj2 is not None or defer_refusal(env2)
+                             or (timeout_defers and call_timed_out(env2)))
             else (None, env))
 
 
@@ -9878,7 +9904,9 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                     spec=bool(getattr(args, "from_spec", False)),
                                     twin_view=twin, api_block=api_block, modules=mods),
                     None, max_tokens=answer_cap)
-                return await parse_or_repair(sk, args, rec, stage, e, None, max_tokens=answer_cap)
+                return await parse_or_repair(sk, args, rec, stage, e, None,
+                                             max_tokens=answer_cap,
+                                             timeout_defers=True)
 
             part, env = await ask(findings, f"6-revise+{rnd}")
             entry["conversation_id"] = env.get("conversation_id")
@@ -9907,7 +9935,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             if not part:
                 entry["result"] = (gate_refusal(env) or call_failure(env) or "unparsed")
                 entry["raw_tail"] = (env.get("response") or "")[-1500:]
-                refusal = defer_refusal(env)
+                refusal = (defer_refusal(env)
+                           or revise_timeout_refusal(env, f"6-revise+{rnd}"))
                 if refusal:
                     # scheduler defer contract: the round was never held, so the reject it
                     # would have answered is not this run's last word either. Measured 23/11

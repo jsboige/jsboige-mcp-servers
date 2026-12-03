@@ -110,10 +110,13 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
   // ─── Lifecycle ─────────────────────────────────────────────────
 
-  async init(): Promise<void> {
-    if (this.initialized && this.pool) return;
-
-    this.pool = new pg.Pool({
+  /**
+   * #4731 lever 4 — the pool options live in ONE place: the first pool and
+   * every replacement `recyclePool()` builds come from this same call, so a
+   * recycled pool has the same limits, timeouts and error guard.
+   */
+  private createPool(): pg.Pool {
+    const pool = new pg.Pool({
       connectionString: this.config.connectionString,
       max: this.config.poolMax ?? 5,
       // #4131 B15: 5 s statement timeout fired 189× on 22/10 under mailbox
@@ -131,9 +134,16 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     // Idle-client errors are emitted on the POOL with no awaited query to
     // reject — unhandled, they crash the process (see the writer's identical
     // handler for the #3292 incident note). In-flight reads reject normally.
-    this.pool.on('error', err => {
+    pool.on('error', err => {
       console.warn('[PgUnifiedStoreReader] Idle pool client error — pool stays usable', err?.message ?? err);
     });
+    return pool;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized && this.pool) return;
+
+    this.pool = this.createPool();
 
     // Verify connectivity
     const client = await this.pool.connect();
@@ -145,6 +155,34 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
     this.initialized = true;
     console.error('[PgUnifiedStoreReader] Pool initialized and connected');
+  }
+
+  /**
+   * #4731 lever 4 — replace the pool after a PG host cut.
+   *
+   * A pool that outlived a restart holds idle clients that are dead until
+   * proven otherwise, and pg-pool hands them back out ONE per read: each would
+   * cost a failed read and a breaker trip. The swap drops them all at once.
+   * It is synchronous and never leaves the reader pool-less: `this.pool` goes
+   * straight from the old pool to the new one, reads in flight finish on the
+   * connection they hold, the old pool drains behind (a dead socket can hold
+   * that drain open until its TCP timeout — it is not awaited, and it holds
+   * no client).
+   *
+   * @returns false when there was no pool yet (nothing to recycle).
+   */
+  recyclePool(): boolean {
+    const previous = this.pool;
+    if (!previous) return false;
+    this.pool = this.createPool();
+    this.initialized = true; // the next read connects lazily, no `SELECT 1` gate
+    void previous.end().catch((error: unknown) => {
+      console.warn(
+        '[PgUnifiedStoreReader] Previous pool did not drain cleanly — it is left behind, the recycled pool serves',
+        error instanceof Error ? error.message : String(error)
+      );
+    });
+    return true;
   }
 
   async close(): Promise<void> {
