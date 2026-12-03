@@ -101,9 +101,12 @@ def test_template_counts_match_expected_baseline():
     11->12 conversations / 15->18 inline agents (vllm#663, user mandate
     01/12): the pool-verify preset — two mini readers (frognano-4b), then a
     verifier one tier above (swift-1.5-27b).
+    9->10 models (10/10 enabled, #4085, 2026-12-03): frognano-4b-thinking,
+    the thinking twin of the mini entry (same route and served id); the four
+    spec mini presets move to it, the cheap-task lane stays no-thinking.
     """
     cfg = load_config(str(TEMPLATE_PATH))
-    assert len(cfg.models) == 9, f"models: {len(cfg.models)}"
+    assert len(cfg.models) == 10, f"models: {len(cfg.models)}"
     assert len(cfg.agents) == 44, f"agents: {len(cfg.agents)}"
     assert len(cfg.mcps) == 6, f"mcps: {len(cfg.mcps)}"
     assert len(cfg.conversations) == 12, f"conversations: {len(cfg.conversations)}"
@@ -112,7 +115,7 @@ def test_template_counts_match_expected_baseline():
     assert inline_total == 18, f"inline agents: {inline_total}"
 
     enabled = sum(1 for m in cfg.models if m.enabled)
-    assert enabled == 9, f"enabled models: {enabled}"
+    assert enabled == 10, f"enabled models: {enabled}"
 
     mem_agents = sum(1 for a in cfg.agents if a.memory.enabled)
     assert mem_agents == 5, f"memory-enabled agents: {mem_agents}"
@@ -362,7 +365,7 @@ def test_deployment_doc_check_detects_drift():
     good = (
         "# Deployment\n\n"
         "| Metric | Count | Notes |\n|---|---|---|\n"
-        "| **Models** | 9 | notes |\n"
+        "| **Models** | 10 | notes |\n"
         "| **Top-level agents** | 44 | notes |\n"
         "| **Inline agents** (conversation-scoped) | 18 | notes |\n"
         "| **Memory-enabled agents** | 5 | notes |\n"

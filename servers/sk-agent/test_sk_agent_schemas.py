@@ -1249,6 +1249,10 @@ def test_v2_rejects_duplicate_inline_agent_ids_single_reference():
 # ---------------------------------------------------------------------------
 
 MINI_MODEL_ID = "frognano-4b"
+#: Thinking twin of the mini entry (#4085, 2026-12-03): same route and served id,
+#: thinking ON. The four spec presets resolve to it; the no-thinking entry above
+#: keeps the cheap-task lane (#2002), the pool readers and mini-log-triager.
+MINI_THINKING_MODEL_ID = "frognano-4b-thinking"
 DELEGATING_PRESET_ID = "swift-delegator"
 MEDIUM_MODEL_ID = "swift-1.5-27b"
 
@@ -1336,6 +1340,43 @@ class TestMiniTierTemplate:
             "literal — the repo is public"
         )
 
+    def test_mini_thinking_twin_shares_the_route_and_thinks(self):
+        """Measured by po-2025:vllm on 2026-12-03 (engine SenseNova-Loop-9B
+        behind the served id): thinking ON 83.5/91 vs OFF 73.0/91. The twin
+        differs from the no-thinking entry by the thinking flag only."""
+        import re
+
+        from sk_agent_schemas import _API_KEY_PLACEHOLDER_PATTERN
+
+        payload, cfg = _validated_template()
+        twin = cfg.get_model(MINI_THINKING_MODEL_ID)
+        base = cfg.get_model(MINI_MODEL_ID)
+        assert twin is not None and twin.enabled is True
+
+        assert twin.capabilities.thinking is True
+        assert (
+            twin.extra_body.get("chat_template_kwargs", {}).get(
+                "enable_thinking"
+            )
+            is True
+        ), "enable_thinking must also be declared via extra_body (#2002)"
+
+        # Same hub route, same served id, same client key: one deployment,
+        # two profiles (the swift-1.5-27b pair pattern).
+        assert twin.base_url == base.base_url
+        assert twin.model_id == base.model_id
+        assert twin.api_key_env == base.api_key_env == "ZAI_API_KEY"
+        raw = next(
+            m for m in payload["models"] if m.get("id") == MINI_THINKING_MODEL_ID
+        )
+        assert re.compile(_API_KEY_PLACEHOLDER_PATTERN).fullmatch(
+            raw["api_key"]
+        ), "the key must be a placeholder in the template, never a literal"
+
+        # Reasoning precedes the answer: a 2048 cap cut 1.6% of items to an
+        # empty content, so the twin keeps the 8192 budget of its sibling.
+        assert twin.max_tokens >= 8192
+
     def test_mini_budget_floor_lives_on_the_model_entry(self):
         """The floor binds where the runtime actually reads the budget.
 
@@ -1349,12 +1390,12 @@ class TestMiniTierTemplate:
         """
         from sk_agent_schemas import ExecutionProfile
 
-        model = _validated_template()[1].get_model(MINI_MODEL_ID)
+        model = _validated_template()[1].get_model(MINI_THINKING_MODEL_ID)
         default_exec = ExecutionProfile()
 
         for preset_id, (_, floor) in MINI_PRESETS.items():
             preset = _preset_by_id(preset_id)
-            assert preset.model == MINI_MODEL_ID
+            assert preset.model == MINI_THINKING_MODEL_ID
             assert model.max_tokens >= floor, (
                 f"{preset_id} needs an output budget >= {floor}, but the "
                 f"model entry it resolves to declares {model.max_tokens}"

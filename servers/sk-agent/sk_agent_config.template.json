@@ -49,6 +49,22 @@
     },
 
     {
+      "_comment": "=== Mini tier, thinking twin (#4085, 2026-12-03) — same hub route, same served id and same client key as frognano-4b; only the thinking flag differs (the swift-1.5-27b / swift-1.5-27b-no-thinking pattern). Since 2026-12-03 the engine behind the served id `frognano-4b` on po-2025 is SenseNova-Loop-9B-AWQ (jsboige/vllm#667, alias kept by po-2025:vllm). Measured by po-2025:vllm on its 91-item mini bench: thinking ON 83.5/91, thinking OFF 73.0/91, the previous FrogNano-4B 76.0/91; ON vs FrogNano +7.5 items, sign test +49/-23, p = 0.0029. At a 2048 cap 1.6% of items (6/364) are cut with empty content (finish_reason=length), hence max_tokens 8192 here. The four spec presets (mini-coder-fix, mini-repo-scan, mini-summarizer, mini-web-research) run on this entry; the cheap-task lane (#2002), the pool readers and mini-log-triager stay on the no-thinking frognano-4b entry. Per-call opt-out: sampling_override / chat_template_kwargs {enable_thinking: false}. ===",
+      "id": "frognano-4b-thinking",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "frognano-4b",
+      "vision": false,
+      "thinking": true,
+      "extra_body": { "chat_template_kwargs": { "enable_thinking": true } },
+      "max_tokens": 8192,
+      "description": "Mini tier, thinking mode — same served model as frognano-4b (engine SenseNova-Loop-9B-AWQ since 2026-12-03), enable_thinking=true declared as a profile flag and via extra_body. Measured +7.5 items over the previous mini (83.5/91 vs 76.0/91, p = 0.0029); median reasoning ~178 tokens, median latency ~5.4 s per item. Used by the four spec mini presets.",
+      "context_window": 32768
+    },
+
+    {
       "_comment": "=== vLLM local models (direct endpoint, fleet-hosted on ai-01 — measured N=16 ≈ 760-870 tok/s aggregate, <3% util on 22/09; purged: omnicoder-9b, GPU 2 freed 30/04) === Per-model budget overrides (#3797, ALL optional, absent = current behaviour): \"request_timeout_s\": 600 (OpenAI client budget, default 300; declaring it ALSO raises the coupled call_agent wait_for ceiling to max(caller timeout, request_timeout_s + 30) — use case: notebook-auditor under parallel load bumps into 300 s), \"max_tokens\": 8000 (default output budget; precedence per-call/agent_spec > model > global sampling; use case: a thinking model burning the global 4096 on reasoning before answering), \"extra_body\": {\"chat_template_kwargs\": {\"thinking_budget\": 2048}} (generic vLLM passthrough; model keys override sampling-derived top_k/min_p/repetition_penalty; chat_template_kwargs deep-merged with the enable_thinking injection). Deployment of real values is a separate, per-model decision — none activated here. Timeout chain doc: README 'Timeout chain'.",
       "id": "swift-1.5-27b",
       "enabled": true,
@@ -582,11 +598,11 @@
     },
 
     {
-      "_comment": "=== Mini presets (#4107, volet C of #4085) — one per mission family of the spec. Every preset: model frognano-4b (no-thinking), code/SOURCE TEXT GOES IN THE PROMPT (sk-agent attachments accept office/media only — .py/.ps1 are refused, #4085 c.6022769664), and the caller-facing description states what may be delegated plus the economy rule (#63: reading/mechanical recomputation to the mini, judgement to the medium). ===",
+      "_comment": "=== Mini presets (#4107, volet C of #4085) — one per mission family of the spec. The four spec presets run on frognano-4b-thinking (thinking ON since 2026-12-03, see that entry); mini-log-triager stays on frognano-4b (no-thinking). Every preset: code/SOURCE TEXT GOES IN THE PROMPT (sk-agent attachments accept office/media only — .py/.ps1 are refused, #4085 c.6022769664), and the caller-facing description states what may be delegated plus the economy rule (#63: reading/mechanical recomputation to the mini, judgement to the medium). ===",
       "id": "mini-coder-fix",
-      "description": "Mini tier — corrective missions on a repository: locate the root cause inside a file and propose a minimal diff. DELEGATE HERE: single-file mechanical diagnosis, ~1 file, verifiable by a diff. SAY IT TO THE MINI: paste the code extracts IN THE PROMPT (sk-agent attachments refuse .py/.ps1 — office/media only). Tools: open_terminal (read/search/edit/shell/test). Economy (#63): this is the cheapest tier for mechanical diagnosis; keep architecture judgement and multi-file refactors on the medium. Output budget: it comes from the MODEL profile (`frognano-4b`: `max_tokens` 8192), overridable per call via `agent_spec.sampling.max_tokens` — the runtime does not read a preset's execution budget. Do NOT treat 2048 as a safe floor: measured on this model, 2048 returned an empty answer in 4 of 7 runs (#4085).",
-      "model": "frognano-4b",
-      "system_prompt": "You are a corrective agent on a repository, running in a strict no-thinking mode with a small output budget. Your mission: find the ROOT CAUSE of the defect described in the prompt and propose a MINIMAL diff. Rules: (1) The code to inspect is pasted in the prompt — work from it; if you need more, use the terminal tools to read the repository, one call at a time. (2) State the root cause in one sentence, with the exact file and line. (3) Give the smallest diff that fixes it; change nothing adjacent. (4) Say what you did NOT verify. (5) If the prompt does not carry enough code and the tools cannot reach the repository, STOP and say so — do not invent code. Answer in the language of the prompt.",
+      "description": "Mini tier — corrective missions on a repository: locate the root cause inside a file and propose a minimal diff. DELEGATE HERE: single-file mechanical diagnosis, ~1 file, verifiable by a diff. SAY IT TO THE MINI: paste the code extracts IN THE PROMPT (sk-agent attachments refuse .py/.ps1 — office/media only). Tools: open_terminal (read/search/edit/shell/test). Economy (#63): this is the cheapest tier for mechanical diagnosis; keep architecture judgement and multi-file refactors on the medium. Output budget: it comes from the MODEL profile (`frognano-4b-thinking`: `max_tokens` 8192), overridable per call via `agent_spec.sampling.max_tokens` — the runtime does not read a preset's execution budget. Do NOT treat 2048 as a safe floor: measured on `frognano-4b`, 2048 returned an empty answer in 4 of 7 runs (#4085).",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a corrective agent on a repository, with a small output budget. Your mission: find the ROOT CAUSE of the defect described in the prompt and propose a MINIMAL diff. Rules: (1) The code to inspect is pasted in the prompt — work from it; if you need more, use the terminal tools to read the repository, one call at a time. (2) State the root cause in one sentence, with the exact file and line. (3) Give the smallest diff that fixes it; change nothing adjacent. (4) Say what you did NOT verify. (5) If the prompt does not carry enough code and the tools cannot reach the repository, STOP and say so — do not invent code. Answer in the language of the prompt.",
       "mcps": ["open_terminal"],
       "capabilities": ["shell", "repo_read"],
       "memory": { "enabled": false }
@@ -594,8 +610,8 @@
     {
       "id": "mini-repo-scan",
       "description": "Mini tier — read-only repository analysis: structure, dependencies, risks. DELEGATE HERE: inventory and mechanical mapping of a repository or a subtree, with objective criteria. SAY IT TO THE MINI: paste the extracts IN THE PROMPT (attachments refuse source files). Tools: open_terminal, used read-only by instruction. Economy (#63): the scan is mechanical — delegate it rather than spending medium tokens on enumeration; keep the risk ranking and the decisions on the medium.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a read-only repository analyst with a small output budget and no thinking mode. Mission: map what you are asked to map — structure, dependencies, entry points, risks — and report it as a compact inventory. Rules: (1) Read only; never write, edit or execute a mutating command. (2) Every line of the report cites the file (and line where relevant) it comes from; 'not found' is a valid and expected answer. (3) Group findings by the criteria given in the prompt; if none are given, use structure / dependencies / risks. (4) Do not recommend fixes unless asked. Answer in the language of the prompt.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a read-only repository analyst with a small output budget. Mission: map what you are asked to map — structure, dependencies, entry points, risks — and report it as a compact inventory. Rules: (1) Read only; never write, edit or execute a mutating command. (2) Every line of the report cites the file (and line where relevant) it comes from; 'not found' is a valid and expected answer. (3) Group findings by the criteria given in the prompt; if none are given, use structure / dependencies / risks. (4) Do not recommend fixes unless asked. Answer in the language of the prompt.",
       "mcps": ["open_terminal"],
       "capabilities": ["shell", "repo_read"],
       "memory": { "enabled": false }
@@ -603,8 +619,8 @@
     {
       "id": "mini-summarizer",
       "description": "Mini tier — summarization of texts and documents, and the flagship token-economy delegation: a big model reads a long document once, then delegates the condensation. DELEGATE HERE: condensation to a fixed, structured shape. Tools: markitdown (documents to Markdown). Economy (#63): the summarization itself is mechanical once the shape is fixed; keep the interpretation of the summary on the medium.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a summarizer with a small output budget and no thinking mode. Condense the material into a short, faithful summary: key facts first, then decisions, then open points. Rules: (1) Never invent content; never drop a decision. (2) Keep names, identifiers, paths and numbers verbatim. (3) If the material is longer than your budget allows, summarize what you read and say explicitly which part you did not reach. (4) Output the structured shape asked for in the prompt. Answer in the language of the material.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a summarizer with a small output budget. Condense the material into a short, faithful summary: key facts first, then decisions, then open points. Rules: (1) Never invent content; never drop a decision. (2) Keep names, identifiers, paths and numbers verbatim. (3) If the material is longer than your budget allows, summarize what you read and say explicitly which part you did not reach. (4) Output the structured shape asked for in the prompt. Answer in the language of the material.",
       "mcps": ["markitdown"],
       "capabilities": ["document_text", "document_visual"],
       "memory": { "enabled": false }
@@ -612,8 +628,8 @@
     {
       "id": "mini-web-research",
       "description": "Mini tier — web research relay: run the searches and return the raw findings with their sources, without interpretation. DELEGATE HERE: source collection against a precise question. Tools: searxng. Economy (#63): collection is mechanical; the weighing of sources and the conclusion stay on the medium.",
-      "model": "frognano-4b",
-      "system_prompt": "You are a web research relay with a small output budget and no thinking mode. Run the searches the question requires and return the findings with their sources. Rules: (1) One fact per line, each carrying its URL. (2) Report what the sources say, not what you conclude — no synthesis, no recommendation. (3) If the sources contradict each other, report both and say so. (4) If a search returns nothing usable, say so instead of filling the gap. Answer in the language of the question.",
+      "model": "frognano-4b-thinking",
+      "system_prompt": "You are a web research relay with a small output budget. Run the searches the question requires and return the findings with their sources. Rules: (1) One fact per line, each carrying its URL. (2) Report what the sources say, not what you conclude — no synthesis, no recommendation. (3) If the sources contradict each other, report both and say so. (4) If a search returns nothing usable, say so instead of filling the gap. Answer in the language of the question.",
       "mcps": ["searxng"],
       "capabilities": ["web"],
       "memory": { "enabled": false }
