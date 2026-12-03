@@ -5914,18 +5914,31 @@ def endpoint_unreachable(env: dict) -> str:
 # own timeout cure, and their envelopes carry no call duration to read.
 CONNECT_TIMEOUT_MAX_S = 60.0
 
+# #2031 review, option (a): the deferral is for the MODEL call only. `call_timed_out` reads any
+# timeout, and its own docstring covers an MCP read as well — but an MCP read timeout is RAISED
+# by the stdio client (`call_verifier` does not catch it: no envelope, no trace), so an error
+# string carrying one could only come from a wrapper. Requiring the model client to name
+# itself keeps the two apart by construction, in the one place that reads these strings.
+_MODEL_CLIENT_TIMEOUT_RE = re.compile(r"service failed to complete the prompt", re.I)
+
 
 def connect_timeout_refusal(err: str, elapsed_s) -> str:
     """The bare endpoint-unreachable deferral for a timeout that came back too fast to be a
     spent request budget, or "".
 
     `elapsed_s` is the call's own duration, as the verifier records it. A missing, negative
-    or non-numeric duration proves nothing, and the timeout then stays a crash as before."""
+    or non-numeric duration proves nothing, and the timeout then stays a crash as before.
+    Only a timeout whose error names its model client is read (#2031 review, (a)): an MCP
+    read shares the word and nothing else."""
     err = (err or "").strip()
     if (not err or isinstance(elapsed_s, bool) or not isinstance(elapsed_s, (int, float))
             or not 0 < elapsed_s < CONNECT_TIMEOUT_MAX_S):
         return ""
     if not call_timed_out({"error": err}):
+        return ""
+    if not _MODEL_CLIENT_TIMEOUT_RE.search(err):
+        # an MCP-read timeout or any other timeout that names no model client keeps its
+        # own cure: this deferral never widens to it (#2031 review, option (a))
         return ""
     hit = _TIMEOUT_RE.search(err).group(0).lower()
     return (f"{ENDPOINT_UNREACHABLE_VERDICT}: connect timeout after {elapsed_s:.1f} s: "

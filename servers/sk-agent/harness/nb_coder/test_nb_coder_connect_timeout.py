@@ -63,6 +63,15 @@ def test_the_measured_timeout_is_a_cut_transport(elapsed):
     assert v.startswith(S.DEFERRED_VERDICT_PREFIXES)
 
 
+def test_a_timeout_that_names_no_model_client_stays_a_crash():
+    """The deferral belongs to the MODEL call (#2031 review, option (a)). An MCP read
+    timeout shares the word "timeout" and nothing else: it carries no model client, so it
+    keeps its own cure instead of keeping the claim and waiting on a trace."""
+    err = "TimeoutError('timed out') in unhandled errors in a TaskGroup (MCP read)"
+    assert d._TIMEOUT_RE.search(err)                    # it IS a timeout by the bare reading
+    assert d.connect_timeout_refusal(err, 14.9) == ""    # ... and still not a cut transport
+
+
 def test_the_bare_classifiers_still_keep_every_timeout_out():
     """Without a duration nothing changes: a timeout is not a cut transport for the build
     stages, whose timeout cure stays theirs."""
