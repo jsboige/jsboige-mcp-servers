@@ -298,6 +298,13 @@ describe('PG-premier, GDrive miroir borné (#4131 G-B lot 2)', () => {
   it('PG en échec : repli intégral sur le chemin GDrive-first du lot 1 (fichier + dual-write void)', async () => {
     mockIsDashboardPgPrimary.mockReturnValue(true);
     mockDualWriteSyncChecked.mockResolvedValue({ ok: false, reason: 'exhausted' });
+    // Ce test ne mesure PAS la borne : il exige que la moitié GDrive RÉUSSISSE
+    // sur de vraies I/O disque (staging, copie, relecture). Les 150 ms du
+    // beforeEach mordaient sur un runner CI chargé (échec du 03/12, run
+    // 47075948896 : « 150 ms dépassés (borne GDrive #4131) » → aucune surface
+    // ne portait le message). Défaut de production (30 s) ici, comme au test
+    // « le fichier reste SYNCHRONE » plus bas.
+    process.env.UNIFIED_STORE_DASHBOARD_GDRIVE_WRITE_TIMEOUT_MS = '30000';
 
     const result = await roosyncDashboard({
       action: 'append',
