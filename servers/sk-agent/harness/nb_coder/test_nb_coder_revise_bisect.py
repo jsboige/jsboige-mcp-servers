@@ -15,7 +15,12 @@ repair on a cut answer (the same budget would cut the re-emission), so the round
 now asks each half of the findings on its own -- split by cited cell, halved again while
 --revise-bisect-depth allows -- merges what came back and goes on as for one answer. A half
 that says RETRY defers the whole round and applies nothing (defer contract). No engine, no
-MCP session, no GitHub."""
+MCP session, no GitHub.
+
+The cut is read against the revision's own cap (REVISE_MAX_TOKENS, 02/12), not the build's:
+that answer of 32 768 tokens now meets its cap almost three times earlier. Under the build
+cap a loaded stream reaches the model entry's request timeout first (11 turns through 02/12,
+the answered ones at a median 22.7 tok/s), so nothing is cut and nothing is bisected."""
 import asyncio
 import contextlib
 import json
@@ -35,7 +40,9 @@ CUT_END_29148 = ("es deux dynamiques reste descriptive : une seule paire\\n// de
                  "constitue pas une demonstration statistique d'equivalence.\\ndouble "
                  "ecartDescriptif")
 CUT = '```json\n{"cells":[{"idx":1,"cell_type":"code","source":"' + CUT_END_29148
-CAP = D.BUILD_MAX_TOKENS
+# The revision's own cap: the cut answers below carry that many completion tokens, where the
+# measured answer of 29/11 carried the build cap.
+CAP = D.REVISE_MAX_TOKENS
 
 # The window wall pinned in test_nb_coder_revise.py (CoursIA#28069, 23/11 00:08Z).
 PROVIDER_WALL = ('("<class \'semantic_kernel.connectors.ai.open_ai.services.open_ai_chat_completion.'
@@ -84,9 +91,10 @@ def _cut(comp=CAP):
     return {"response": CUT, "usage": {"prompt_tokens": 55633, "completion_tokens": comp}}
 
 
-def _engine(monkeypatch, answers: dict, verdicts: list):
-    """answers: stage -> envelope. verdicts: one (verdict, findings) per verifier call."""
-    calls = {"stages": [], "prompts": {}, "kernels": 0, "verify": []}
+def _engine(monkeypatch, answers: dict, verdicts: list, cap=CAP):
+    """answers: stage -> envelope. verdicts: one (verdict, findings) per verifier call.
+    cap: the max_tokens every revision call of the loop must ask for."""
+    calls = {"stages": [], "caps": {}, "prompts": {}, "kernels": 0, "verify": []}
 
     @contextlib.asynccontextmanager
     async def fake_sessions(out_dir):
@@ -94,8 +102,9 @@ def _engine(monkeypatch, answers: dict, verdicts: list):
 
     async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
         calls["stages"].append(stage)
+        calls["caps"][stage] = max_tokens
         calls["prompts"][stage] = prompt
-        assert conv is None and max_tokens == CAP     # fresh conversation, full budget
+        assert conv is None and max_tokens == cap     # fresh conversation, the revision budget
         rec["calls"].append({"stage": stage})
         env = dict(answers[stage])
         env.setdefault("conversation_id", f"c-{stage}")
@@ -468,3 +477,50 @@ def test_no_bisect_keeps_one_call_and_the_unparsed_round(monkeypatch, tmp_path, 
     assert calls["stages"] == ["6-revise+0"]
     assert e["result"] == "unparsed" and "bisect" not in e
     assert rec["verdict"] == "verify-reject"
+
+
+# ------------------------------------------------------------------- the revision's own cap
+def test_the_revision_answer_has_a_cap_of_its_own_under_the_build_one():
+    """The bisect starts when an answer REACHES its cap. At the build cap a loaded stream
+    never does: it dies on the model entry's request timeout first (measured 02/12 on
+    ai-01, 100 answered turns at a median 22.7 tok/s against a 1 500 s timeout)."""
+    assert 0 < D.REVISE_MAX_TOKENS < D.BUILD_MAX_TOKENS
+    assert D.revise_cap(SimpleNamespace()) == D.REVISE_MAX_TOKENS              # flag absent
+    assert D.revise_cap(SimpleNamespace(revise_max_tokens=None)) == D.REVISE_MAX_TOKENS
+    assert D.revise_cap(SimpleNamespace(revise_max_tokens=0)) == D.BUILD_MAX_TOKENS
+    assert D.revise_cap(SimpleNamespace(revise_max_tokens=4096)) == 4096
+    args = D.build_parser().parse_args(["--issue", "1", "--notebook", "n.ipynb"])
+    assert args.revise_max_tokens == D.REVISE_MAX_TOKENS
+
+
+def test_every_revision_call_asks_for_the_revision_cap_halves_included(monkeypatch,
+                                                                      tmp_path):
+    built = _nb(tmp_path)
+    fs = [_finding(1), _finding(3), _finding(5), _finding(7)]
+    calls = _engine(monkeypatch, {"6-revise+0": _cut(), "6-revise+0/a": _answer(1, 3),
+                                  "6-revise+0/b": _answer(5, 7)}, [("approve", [])])
+    e = _loop(_rec(fs), built, tmp_path)
+    assert calls["caps"] == {st: D.REVISE_MAX_TOKENS for st in
+                             ("6-revise+0", "6-revise+0/a", "6-revise+0/b")}
+    assert e["bisect"]["max_tokens"] == D.REVISE_MAX_TOKENS
+    assert e["apply"]["replaced"] == [1, 3, 5, 7]
+
+
+def test_an_answer_of_the_revision_cap_is_a_cut_there_and_none_at_the_build_cap():
+    """The shape of the 02/12 resumes (#29787, #29793, #29796, #29790 round 3): under the
+    build cap the answer is no cut, so the round has nothing to halve."""
+    env = _cut()
+    assert D.revision_cut(env, D.revise_cap(SimpleNamespace())) is True
+    assert D.revision_cut(env, D.revise_cap(SimpleNamespace(revise_max_tokens=0))) is False
+
+
+def test_zero_restores_the_build_cap_and_the_unparsed_round(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    calls = _engine(monkeypatch, {"6-revise+0": _cut()}, [], cap=D.BUILD_MAX_TOKENS)
+    rec = _rec([_finding(1), _finding(3)])
+    e = _loop(rec, built, tmp_path, revise_max_tokens=0)
+    assert calls["caps"] == {"6-revise+0": D.BUILD_MAX_TOKENS}
+    assert calls["stages"] == ["6-revise+0"] and "bisect" not in e
+    assert e["result"] == "unparsed" and rec["verdict"] == "verify-reject"
+    assert built.read_bytes() == before

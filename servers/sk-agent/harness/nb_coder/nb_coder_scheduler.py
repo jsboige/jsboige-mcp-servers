@@ -97,6 +97,7 @@ ITEM_FIELDS = {
     "max_tokens": int,
     "repair_rounds": int,
     "revise_rounds": int,      # constructive-review rounds after a verify-reject
+    "revise_max_tokens": int,  # --revise-max-tokens: per-grain cap of ONE revision answer
     "allow_foreign_origin": bool,
     "revise_from": str,        # --revise-from <issue-N.json> (22/11): RESUME a content failure
                                # (verify-reject / gates-failed / built-execution-failed) on its
@@ -1546,6 +1547,9 @@ class Scheduler:
             ("--max-tokens", item.get("max_tokens", a.max_tokens)),
             ("--repair-rounds", item.get("repair_rounds", a.repair_rounds)),
             ("--revise-rounds", item.get("revise_rounds", a.revise_rounds)),
+            # None = OMITTED, the driver's own default applies (never a scheduler-side copy
+            # of it). 0 is forwarded: it restores the build cap (revise_cap maps <=0).
+            ("--revise-max-tokens", item.get("revise_max_tokens", a.revise_max_tokens)),
         ]
         for flag, val in opt:
             if val not in (None, ""):
@@ -2587,6 +2591,10 @@ def parse_args(argv=None):
     ap.add_argument("--revise-rounds", type=int, default=2,
                     help="constructive-review rounds after a verify-reject with findings "
                          "(driver flag, 0=off)")
+    ap.add_argument("--revise-max-tokens", type=int, default=None,
+                    help="token cap of ONE revision answer (driver flag). Unset = the flag "
+                         "is omitted and the driver's own default applies; 0 restores the "
+                         "build cap. A queue line may override it with revise_max_tokens")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="block",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
