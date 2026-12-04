@@ -5,6 +5,7 @@ Niveau 1 SDDD : Tests avec mocks, sans dependances externes
 
 import json
 import os
+import tempfile
 import pytest
 from datetime import datetime
 from pathlib import Path
@@ -509,3 +510,79 @@ class TestIntegrationScenarios:
         call_args = mock_pm_execute.call_args
         assert call_args[1]["parameters"] == {"param1": "value1"}
         assert call_args[1]["kernel_name"] == "python3"
+
+
+class TestExecutedNotebookLineEndings:
+    """The executed notebook is written by papermill, not by our own writer.
+
+    papermill's LocalHandler.write opens output_path in text mode without
+    newline=, so on Windows every line of the executed notebook -- the one
+    that carries the cell outputs -- comes back with a CR. The byte-level
+    fix of FileUtils.write_notebook never reaches that path (measured by
+    myia-po-2024, 04/12: 45 CRLF / 45 LF / 798 bytes).
+    """
+
+    CRLF_NOTEBOOK = b'{\r\n "cells": [],\r\n "nbformat": 4\r\n}\r\n'
+
+    @pytest.fixture
+    def paths(self):
+        # Not pytest's tmp_path: the module-wide fixture stubs Path.mkdir, and
+        # tmp_path creates its directory through it.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            input_path = Path(temp_dir) / "in.ipynb"
+            input_path.write_text(
+                '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}',
+                encoding="utf-8",
+            )
+            yield input_path, Path(temp_dir) / "out.ipynb"
+
+    def _write_like_papermill(self, monkeypatch, raise_after_write=False):
+        """Replace pm.execute_notebook with papermill's write behaviour.
+
+        CRLF is forced rather than produced: LocalHandler.write only translates
+        on Windows, and this test must discriminate on the ubuntu CI too.
+        """
+
+        def fake_execute_notebook(**kwargs):
+            Path(kwargs["output_path"]).write_bytes(self.CRLF_NOTEBOOK)
+            if raise_after_write:
+                # papermill's exception takes six positional arguments, no
+                # defaults: cell_index, exec_count, source, ename, evalue, traceback.
+                raise PapermillExecutionError(
+                    0, 1, "print(1)", "Boom", "boom", ["traceback"]
+                )
+            return Mock(cells=[])
+
+        monkeypatch.setattr(
+            "papermill_mcp.core.papermill_executor.pm.execute_notebook",
+            fake_execute_notebook,
+        )
+
+    @pytest.mark.unit
+    def test_successful_execution_returns_an_lf_notebook(
+        self, executor, paths, monkeypatch
+    ):
+        input_path, output_path = paths
+        self._write_like_papermill(monkeypatch)
+
+        result = executor._execute_papermill_sync(
+            str(input_path), str(output_path), None, "python3", 30, ExecutionMetrics()
+        )
+
+        assert result.success is True
+        assert b"\r" not in output_path.read_bytes()
+
+    @pytest.mark.unit
+    def test_failed_execution_also_returns_an_lf_notebook(
+        self, executor, paths, monkeypatch
+    ):
+        """papermill writes output_path before it raises, partial run included."""
+        input_path, output_path = paths
+        self._write_like_papermill(monkeypatch, raise_after_write=True)
+
+        result = executor._execute_papermill_sync(
+            str(input_path), str(output_path), None, "python3", 30, ExecutionMetrics()
+        )
+
+        assert result.success is False
+        assert b"\r" not in output_path.read_bytes()

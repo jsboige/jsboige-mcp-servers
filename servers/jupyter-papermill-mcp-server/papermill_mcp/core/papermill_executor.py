@@ -22,6 +22,7 @@ from papermill.exceptions import PapermillExecutionError
 
 from ..config import get_config, MCPConfig
 from ..utils.dotnet_environment import inject_dotnet_environment
+from ..utils.file_utils import FileUtils
 
 
 @dataclass
@@ -508,6 +509,10 @@ class PapermillExecutor:
                     metrics.total_cells / metrics.execution_time_seconds
                 )
 
+            # papermill wrote output_path in text mode: normalize what it left
+            # before anything reads it back.
+            self._normalize_output_newlines(output_path)
+
             # Read output content for potential return
             output_content = None
             if os.path.exists(output_path):
@@ -535,6 +540,10 @@ class PapermillExecutor:
             metrics.execution_time_seconds = (
                 metrics.end_time - metrics.start_time
             ).total_seconds()
+
+            # papermill writes output_path before it raises: a failed run
+            # leaves its partial notebook with the same CRLF line endings.
+            self._normalize_output_newlines(output_path)
 
             # Extract educational error context
             error_details = self._extract_error_context(e)
@@ -572,6 +581,23 @@ class PapermillExecutor:
             )
 
         return context
+
+    def _normalize_output_newlines(self, output_path: str) -> None:
+        """Best effort: line endings must never turn a run into a failure.
+
+        papermill writes output_path itself, in text mode without newline=
+        (its LocalHandler.write), so on Windows every line of the executed
+        notebook -- the one with the cell outputs, the one a course keeps in
+        git -- comes back with a CR. FileUtils.normalize_newlines rewrites the
+        bytes; it answers False when there is nothing to do or no output.
+        """
+        try:
+            if FileUtils.normalize_newlines(output_path):
+                self.logger.info(f"Output notebook normalized to LF: {output_path}")
+        except OSError as e:
+            self.logger.warning(
+                f"Could not normalize line endings of {output_path}: {e}"
+            )
 
     async def list_available_kernels(self) -> Dict[str, Dict[str, Any]]:
         """
