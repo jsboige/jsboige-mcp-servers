@@ -41,6 +41,8 @@ import {
 import {
   getChannelPgReader,
   readChannelInboxFromPg,
+  readChannelInboxPageFromPg,
+  planChannelInboxPage,
   readChannelMailboxFromPg,
   countChannelInboxFromPg,
   getChannelMessageFromPg,
@@ -1881,16 +1883,32 @@ export class MessageManager {
         }
       } else {
         const startedAt = Date.now();
-        const pgItems = await readChannelInboxFromPg(pgReader, machineId, status, effectiveWorkspaceId);
+        // #4731 lever 3 (b) — the page window in SQL when the call allows it
+        // (bare machine id, no filter, an explicit window). Null otherwise:
+        // the historic full-mailbox read applies, unchanged.
+        const pagePlan = typeof pgReader.getRooSyncMailboxPage === 'function'
+          ? planChannelInboxPage({
+              machineId,
+              page,
+              perPage,
+              limit,
+              hasFilters: !!(fromFilter || subjectFilter || priorityFilter),
+            })
+          : null;
+        const pgItems = pagePlan
+          ? await readChannelInboxPageFromPg(pgReader, machineId, status, effectiveWorkspaceId, pagePlan)
+          : await readChannelInboxFromPg(pgReader, machineId, status, effectiveWorkspaceId);
         if (pgItems !== null) {
           noteChannelPgReadSuccess();
           // #3351: filters apply BEFORE pagination so limit/page slice the
           // filtered set on the PG path too, never the raw one.
           const matching = this.applyInboxFilters(pgItems, fromFilter, subjectFilter, priorityFilter);
           logger.info(
-            `[channel-pg] inbox served from PG in ${Date.now() - startedAt}ms (${matching.length}/${pgItems.length} items)`
+            `[channel-pg] inbox ${pagePlan ? 'page' : 'list'} served from PG in ${Date.now() - startedAt}ms (${matching.length}/${pgItems.length} items)`
           );
-          return this.paginateItems(matching, limit, page, perPage);
+          // A page is ALREADY the window — re-slicing it in JS would cut it
+          // twice, and the second cut lands past its end.
+          return pagePlan ? matching : this.paginateItems(matching, limit, page, perPage);
         }
         noteChannelPgReadFailure();
         // #4131 B16 — under PG_PRIMARY: stale cache or fail-closed, BEFORE the

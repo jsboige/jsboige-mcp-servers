@@ -215,6 +215,109 @@ export async function readChannelInboxFromPg(
 }
 
 /**
+ * The window of a PAGED inbox read — the SQL LIMIT/OFFSET, or null when the
+ * call must keep the historic full-mailbox read.
+ */
+export interface ChannelInboxPagePlan {
+  /** Rows to return. */
+  limit: number;
+  /** Rows to skip. */
+  offset: number;
+}
+
+/**
+ * #4731 lever 3 (b) — the page window, or null when the call cannot be
+ * paged in SQL.
+ *
+ * Eligibility, and why each rule exists:
+ *   - no filter (from / subject / priority): those apply BEFORE the
+ *     pagination (#3351), so a SQL window would slice the RAW set — a page of
+ *     the wrong rows. The caller keeps the JS path for them.
+ *   - a BARE machine id: the SQL binds the PARSED machine, so a composite id
+ *     ("machine:workspace") or the broadcast word would let the SQL accept
+ *     rows the raw comparison rejects. Same rule as the count aggregate:
+ *     parity with the list wins over the server-side window.
+ *   - an explicit window: `page`/`perPage` first, then `limit`, then the whole
+ *     mailbox — the #638 semantics `paginateItems` applies, in that order.
+ */
+export function planChannelInboxPage(opts: {
+  machineId: string;
+  page?: number;
+  perPage?: number;
+  limit?: number;
+  hasFilters: boolean;
+}): ChannelInboxPagePlan | null {
+  if (opts.hasFilters) return null;
+
+  const parsedMachineId = parseMachineWorkspace(opts.machineId).machineId;
+  if (canonicalMachineId(opts.machineId) !== parsedMachineId) return null;
+  if (parsedMachineId === 'all' || parsedMachineId === 'All') return null;
+
+  const page = opts.page;
+  const perPage = opts.perPage;
+  if (page !== undefined && perPage !== undefined && perPage > 0) {
+    if (!Number.isInteger(page) || page < 1) return null;
+    if (!Number.isInteger(perPage)) return null;
+    return { limit: perPage, offset: (page - 1) * perPage };
+  }
+  const limit = opts.limit;
+  if (limit !== undefined && Number.isInteger(limit) && limit > 0) {
+    return { limit, offset: 0 };
+  }
+  return null;
+}
+
+/**
+ * #4731 lever 3 (b) — read ONE page of the inbox from PG.
+ *
+ * @returns The page (newest first), or **null** when PG is unavailable — the
+ *   caller must then fall back to the GDrive path. An empty array is a valid,
+ *   authoritative answer (a page past the end).
+ */
+export async function readChannelInboxPageFromPg(
+  reader: IUnifiedStoreReader,
+  machineId: string,
+  status: 'unread' | 'read' | 'all' | undefined,
+  workspaceId: string | undefined,
+  plan: ChannelInboxPagePlan
+): Promise<MessageListItem[] | null> {
+  const pageMethod = reader.getRooSyncMailboxPage;
+  if (typeof pageMethod !== 'function') return null;
+  try {
+    // 101 body chars, exactly as the full read: the preview is
+    // substring(0,100) + length>100 ellipsis — parity on the first 101 chars
+    // (perReaderStatus never reads the body).
+    const rows = await withColdPoolResume(
+      () => pageMethod.call(reader, parseMachineWorkspace(machineId).machineId, {
+        workspaceId,
+        status,
+        limit: plan.limit,
+        offset: plan.offset,
+        bodyChars: 101,
+      }),
+      'channel:mailbox'
+    );
+    // The verdict stays the JS one: the rows go through the SAME
+    // `filterMailboxRows` the full read uses, so the item status is
+    // `perReaderStatus` — the single source of truth. The SQL already
+    // applied the recipient and status predicates; this pass is idempotent,
+    // and a row dropped here is a PARITY signal, not a silent loss.
+    const items = filterMailboxRows(rows, machineId, status, workspaceId);
+    if (items.length !== rows.length) {
+      logger.warn('[channel-pg] paged mailbox read dropped rows the SQL kept — verdict drift', {
+        rows: rows.length,
+        kept: items.length,
+      });
+    }
+    return items;
+  } catch (error) {
+    reportChannelPgReadError(reader, error);
+    logger.warn('[channel-pg] paged mailbox read failed — caller should fall back to GDrive', { error: String(error) });
+    return null;
+  }
+}
+
+/**
  * #4285 — full-message mailbox enumeration for the bulk operations and stats.
  *
  * `readChannelInboxFromPg` returns condensed list items (no `tags`, no
