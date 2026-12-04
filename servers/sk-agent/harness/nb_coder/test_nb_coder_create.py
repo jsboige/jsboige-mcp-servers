@@ -1239,5 +1239,65 @@ def test_the_verifier_block_stays_under_its_measured_bound():
     assert D.local_module_verifier_block(None) == "" == D.local_module_verifier_block([])
 
 
+# ------------------------------- the two corrections ms#1885 did not carry (review ai-01, 23/11)
+
+def test_a_comma_import_list_names_every_module(tmp_path):
+    """Review ai-01 (23/11): `import a, b` named `a` alone. A notebook importing two local
+    modules on one line was shown one of them, and was left to invent the other
+    (CoursIA#28208, the « matière absente » refusal)."""
+    (tmp_path / "limit_sets.py").write_text("def detect_regime(t):\n    return 'point_fixe'\n",
+                                            encoding="utf-8")
+    (tmp_path / "matrices.py").write_text("def payoff(a, b):\n    return 0.0\n", encoding="utf-8")
+    src = write_nb(tmp_path / "T-Python.ipynb", [
+        {"cell_type": "code",
+         "source": "import limit_sets, matrices\nimport os.path, limit_sets as ls\n",
+         "metadata": {}},
+    ])
+    files = [m["file"] for m in D.local_modules(src)]
+    assert files == ["limit_sets.py", "matrices.py"], \
+        "both names of the list, once each; `os` resolves no file here"
+    assert D._import_statements(json.loads(src.read_text(encoding="utf-8"))) == [
+        ("limit_sets", []), ("matrices", []), ("os.path", []), ("limit_sets", [])], \
+        "one entry per item of the list, the alias stripped"
+
+
+def test_a_signature_whose_default_calls_is_published_whole(tmp_path):
+    """Review ai-01 (23/11): a read up to the FIRST `)` published
+    `tol_of(x, scale=max(1e-3, EPS)` -- half a signature, for a default that calls."""
+    (tmp_path / "limit_sets.py").write_text(
+        "EPS = 1e-9\n"
+        "def tol_of(x, scale=max(1e-3, EPS)):\n"
+        "    return x * scale\n\n"
+        "def pair(a: tuple[int, int] = (0, 0)) -> tuple[int, int]:\n"
+        "    return a\n\n"
+        "def broken(x=(1:\n"
+        "    pass\n", encoding="utf-8")
+    src = write_nb(tmp_path / "T-Python.ipynb", [
+        {"cell_type": "code", "source": "import limit_sets\n", "metadata": {}},
+    ])
+    assert D.local_modules(src)[0]["defs"] == [
+        "tol_of(x, scale=max(1e-3, EPS))", "pair(a: tuple[int, int] = (0, 0))"], \
+        "both signatures whole; the one that never closes is left out"
+
+
+def test_a_parenthesis_inside_a_string_or_a_comment_of_a_signature_opens_nothing(tmp_path):
+    """A raw character count mistakes a `(` in a string or a comment for an opening
+    parenthesis; a raw regex includes the comment in the signature. Tokens distinguish
+    both from the parameter list and leave later definitions intact."""
+    (tmp_path / "limit_sets.py").write_text(
+        "def open_only(s=\" (\"):\n"
+        "    return s.strip()\n\n"
+        "def scaled(x,  # factor (relative\n"
+        "           factor=1.0):\n"
+        "    return x * factor\n\n"
+        "def plain(a, b):\n"
+        "    return a + b\n", encoding="utf-8")
+    src = write_nb(tmp_path / "T-Python.ipynb", [
+        {"cell_type": "code", "source": "import limit_sets\n", "metadata": {}},
+    ])
+    assert D.local_modules(src)[0]["defs"] == [
+        "open_only(s=\" (\")", "scaled(x, factor=1.0)", "plain(a, b)"]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

@@ -1363,6 +1363,41 @@ def tag_kernel(rel: str) -> str | None:
     return TAG_KERNELS.get(stem.rsplit("-", 1)[1]) if "-" in stem else None
 
 
+# ms#1949 ask 3 -- a warning at admission. CoursIA#27133 (Search-11, Rust port, 27/11) came
+# in as an envelope: a title, a one-line body, no section heading. Every cell then fell back
+# on strict text equality, three repair rounds went to a contract no code could meet
+# (968 282 input tokens), and nothing said why until the gate read its own tolerance count.
+# A warning is all this is: it blocks nothing, spends nothing, and is read from the same
+# predicate as the gate -- the presence of a section heading in the issue body.
+# That issue's body was edited on 27/11 and now carries `## Tolerances`: the predicate reads
+# the live body, so #27133 itself no longer warns -- the case it founded stays.
+_MD_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+\S", re.M)
+EMPTY_ENVELOPE_WARNING = ("le corps de l'issue ne porte aucun titre de section : une enveloppe "
+                          "n'est pas une spec, aucune tolérance ne peut y être déclarée et "
+                          "chaque cellule sera jugée à l'égalité de texte stricte")
+
+
+def issue_has_section_heading(body: str) -> bool:
+    """True when the issue body carries at least one Markdown section heading. Only the
+    line-leading `#` form counts: setext underlines belong to tables here as often as to
+    headings. Unknown is never "empty": a body that is not a string reads as one WITH a
+    heading, so nothing warns on a shape it cannot read."""
+    if not isinstance(body, str):
+        return True
+    return _MD_HEADING_RE.search(body) is not None
+
+
+def empty_envelope_warning(rel: str, body: str, exists: bool = False) -> str | None:
+    """Admission warning (ms#1949 ask 3): EMPTY_ENVELOPE_WARNING for a Rust CREATION whose
+    issue body has no section heading, None otherwise. Creation is read from the target's
+    language tag (`...-Rust.ipynb`, the same tag `tag_kernel` reads) AND `exists` False: a
+    correction of a Rust notebook under a short issue is not the case measured, and never
+    warns."""
+    if tag_kernel(rel) != "rust" or exists:
+        return None
+    return None if issue_has_section_heading(body) else EMPTY_ENVELOPE_WARNING
+
+
 def meta_for_kernel(repo: Path, rel: str, kernel_name: str) -> dict:
     """kernelspec + language_info of an existing notebook whose kernelspec IS kernel_name:
     the target's folder first (tag siblings, then any), then the notebook tree's siblings
@@ -2003,14 +2038,55 @@ LOCAL_MODULE_SIBLING_SOURCE_CAP = 4    # extra leaves promoted to SOURCE (pass 1
 
 
 def _top_level_defs(p: Path) -> list[str]:
+    """`name(args)` for each top-level `def` of a module, its parameter list closed.
+
+    The signature may span lines (detect_regime does) and a default may itself call
+    (`scale=max(1e-3, EPS)`): a read up to the FIRST `)` published half of it (review
+    ai-01, 23/11). Read from the tokens, as `_logical_lines` reads a cell: the list
+    closes on its own `)` -- a parenthesis inside a string or a comment opens nothing --
+    and a signature that never closes is left out, never published truncated. Two tokens
+    of one row keep the source text between them; a row change joins with one space.
+    """
     try:
         txt = p.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return []
-    # the signature may span lines (detect_regime does) — `[^)]*` crosses newlines
-    return [f"{fn}({' '.join(a.split())})"[:160]
-            for fn, a in re.findall(r"^def\s+(\w+)\s*\(([^)]*)\)", txt, re.M)
-            ][:LOCAL_MODULE_DEF_CAP]
+    src = txt.replace("\r\n", "\n").replace("\r", "\n")
+    lines = src.split("\n")
+    toks: list = []
+    try:
+        toks.extend(tokenize.generate_tokens(io.StringIO(src).readline))
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        pass        # lexed to where the module stops closing: a bracket or a quote left open
+    out: list[str] = []
+    i = 0
+    while i < len(toks) and len(out) < LOCAL_MODULE_DEF_CAP:
+        d = toks[i]
+        i += 1
+        if d.type != tokenize.NAME or d.string != "def" or d.start[1] != 0:
+            continue
+        parts: list[str] = []
+        prev, depth = None, 0
+        while i < len(toks):
+            u = toks[i]
+            i += 1
+            if u.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                break                                   # the statement ends: never closed
+            if u.type in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            if prev is not None:
+                parts.append(lines[prev[0] - 1][prev[1]:u.start[1]] if prev[0] == u.start[0]
+                             else " ")
+            parts.append(u.string)
+            prev = u.end
+            if u.string == "(":
+                depth += 1
+            elif u.string == ")" and depth:
+                depth -= 1
+                if not depth:
+                    out.append(" ".join("".join(parts).split())[:160])
+                    break
+    return out
 
 
 def _ancestor_roots(folder: Path) -> list[Path]:
@@ -2098,8 +2174,9 @@ def _import_statements(nb) -> list[tuple[str, list[str]]]:
 
     `from ict import basin_family as bf` -> ("ict", ["basin_family"]) — the LEAF,
     which `_resolve_import` alone never sees. `import ict.meta_proxy` ->
-    ("ict.meta_proxy", []). Names strip their `as` alias and the parenthesised
-    form, on one line or across several (`_logical_lines`).
+    ("ict.meta_proxy", []). A comma list is one entry per item: `import numpy,
+    limit_sets` -> ("numpy", []), ("limit_sets", []). Names strip their `as` alias
+    and the parenthesised form, on one line or across several (`_logical_lines`).
     """
     out: list[tuple[str, list[str]]] = []
     for cell in nb.get("cells") or []:
@@ -2112,9 +2189,15 @@ def _import_statements(nb) -> list[tuple[str, list[str]]]:
                          for n in m.group(2).strip("()").split(",")]
                 out.append((m.group(1), [n for n in names if n]))
                 continue
-            m = re.match(r"\s*import\s+([A-Za-z_][\w.]*)", line)
+            m = re.match(r"\s*import\s+(.+)$", line)
             if m:
-                out.append((m.group(1), []))
+                # `import a, b as c, d.e` names three modules: `a`, `b` and `d.e`. One entry
+                # per item -- a read of the first name alone hid the second module of a comma
+                # list from every prompt (review ai-01, 23/11; CoursIA#28208)
+                for item in m.group(1).split(","):
+                    n = re.match(r"\s*([A-Za-z_][\w.]*)", item.strip("()"))
+                    if n:
+                        out.append((n.group(1), []))
     return out
 
 
@@ -5993,6 +6076,59 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# A CONNECT timeout says as little about the grain as a cut transport. Measured 30/11 on
+# ai-01:vllm, batch conveyor-20261130b: the claudish hub that the `critic` agent calls
+# (`glm-5.3-critic`, served on po-2025) went unreachable from about 10:46Z to 11:51Z. The
+# host had gone to sleep, and a Wake-on-LAN packet brought it back; while it slept, ping and
+# every TCP port timed out. The verifier calls of CoursIA#29114 (11:04:08Z) and #29141
+# (11:16:29Z) both came back
+# `APITimeoutError('Request timed out.')` after 14.9 s and 16.3 s with `model_used` null.
+# That model declares an 800 s request budget with max_retries 0, and sk-agent bounds its
+# connect phase at 5 s (DEFAULT_MODEL_CONNECT_TIMEOUT_S, #4085). The scheduler read each
+# call as a verifier crash, spent its one recovery on the same dead hub and posted
+# [RELEASED]. CoursIA's claim guard then held both issues RELACHEE for three days, for
+# every lane, although both builds had green gates and nothing had judged them.
+#
+# `endpoint_unreachable` keeps every timeout out on purpose: a spent request budget is the
+# call's own problem, with its own cure. The openai client, however, names a connect timeout
+# and a read timeout with the same words, and only the call's duration tells them apart. A
+# timeout that came back in less than CONNECT_TIMEOUT_MAX_S cannot be a spent request budget,
+# because the shortest budget a verifier model runs under is sk-agent's default of 300 s.
+# This reading is wired at the verifier only, the measured site. The build stages keep their
+# own timeout cure, and their envelopes carry no call duration to read.
+CONNECT_TIMEOUT_MAX_S = 60.0
+
+# #2031 review, option (a): the deferral is for the MODEL call only. `call_timed_out` reads any
+# timeout, and its own docstring covers an MCP read as well — but an MCP read timeout is RAISED
+# by the stdio client (`call_verifier` does not catch it: no envelope, no trace), so an error
+# string carrying one could only come from a wrapper. Requiring the model client to name
+# itself keeps the two apart by construction, in the one place that reads these strings.
+_MODEL_CLIENT_TIMEOUT_RE = re.compile(r"service failed to complete the prompt", re.I)
+
+
+def connect_timeout_refusal(err: str, elapsed_s) -> str:
+    """The bare endpoint-unreachable deferral for a timeout that came back too fast to be a
+    spent request budget, or "".
+
+    `elapsed_s` is the call's own duration, as the verifier records it. A missing, negative
+    or non-numeric duration proves nothing, and the timeout then stays a crash as before.
+    Only a timeout whose error names its model client is read (#2031 review, (a)): an MCP
+    read shares the word and nothing else."""
+    err = (err or "").strip()
+    if (not err or isinstance(elapsed_s, bool) or not isinstance(elapsed_s, (int, float))
+            or not 0 < elapsed_s < CONNECT_TIMEOUT_MAX_S):
+        return ""
+    if not call_timed_out({"error": err}):
+        return ""
+    if not _MODEL_CLIENT_TIMEOUT_RE.search(err):
+        # an MCP-read timeout or any other timeout that names no model client keeps its
+        # own cure: this deferral never widens to it (#2031 review, option (a))
+        return ""
+    hit = _TIMEOUT_RE.search(err).group(0).lower()
+    return (f"{ENDPOINT_UNREACHABLE_VERDICT}: connect timeout after {elapsed_s:.1f} s: "
+            f"{_excerpt(err, hit)}")
+
+
 # An answer that spent the WHOLE output budget and left almost nothing visible says as little
 # about the grain as a refusal: the model reasoned to the cap and never wrote. Measured
 # 28/11 16:39-22:21Z on po-2028:claudish, run records of batches o74b, o76b, o81b, o88b and
@@ -7925,7 +8061,11 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         # CoursIA#29108): read with the build stages' own helper, from the full call error
         # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
         # every reader of that verdict is unchanged; the scheduler reads `deferral`.
-        deferral = defer_refusal({"error": str(t.get("call_error") or "")})
+        # A timeout too fast to be a spent request budget is a connect timeout (30/11,
+        # CoursIA#29114/#29141): read from the verifier's own call duration.
+        call_error = str(t.get("call_error") or "")
+        deferral = (defer_refusal({"error": call_error})
+                    or connect_timeout_refusal(call_error, t.get("elapsed_s")))
     entry["identity"] = served_identity(rec.get("calls") or [], entry)
     rec["verify"] = entry
     rec["stage4_s"] = entry["elapsed_s"]
@@ -10735,6 +10875,17 @@ async def run(args, rec: dict) -> dict:
     rec["stages"]["issue"] = {"title": issue["title"], "state": issue["state"],
                               "labels": issue["labels"], "body_chars": len(issue["body"]),
                               "spec_comment": issue.get("spec_comment")}
+    # ms#1949 ask 3: a warning only, recorded AND printed on stderr at the moment it is
+    # computed (review ms#2047: `rec` reaches disk at the end of run(), a refusal path
+    # rebuilds its own -- so a line held in memory only was never read before payment).
+    # Before anything is reserved or paid. `exists` is read on the --repo checkout: the
+    # worktree of the run is not open yet.
+    envelope = empty_envelope_warning(claim_nb, issue.get("body"),
+                                      exists=(repo / claim_nb).is_file())
+    rec["stages"]["issue"]["admission_warning"] = envelope
+    if envelope:
+        rec.setdefault("admission_warnings", []).append(envelope)
+        print(f"[admission warning] {envelope}", file=sys.stderr, flush=True)
     if (issue.get("spec_comment") or {}).get("status") == "none-for-target":
         # A lot issue whose spec drafts all name OTHER notebooks: building this one would
         # follow nobody's plan. Refused before the reservation, the worktree and any token.
