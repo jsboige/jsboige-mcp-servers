@@ -429,6 +429,35 @@ def test_cli_refuses_operator_cells_without_a_revise_from(monkeypatch, capsys):
     assert "--revise-from resume only" in capsys.readouterr().err
 
 
+def test_cli_refuses_zero_revise_rounds_without_operator_cells(monkeypatch, capsys):
+    # the guard survives for a model-only resume: a reject with nothing to answer it
+    # would buy zero rounds and call it a revision.
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py", "--issue", "1", "--notebook",
+                                      "S/N.ipynb", "--repo", "D:/repo", "--max-stage", "4",
+                                      "--revise-from", "trace.json", "--revise-rounds", "0"])
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    assert "unless --operator-cells" in capsys.readouterr().err
+
+
+def test_cli_accepts_zero_revise_rounds_with_operator_cells(monkeypatch, capsys, tmp_path):
+    # 03/12 (#30168): a mechanical payload IS the repair; no model round may rewrite it.
+    # Reaching the trace check proves the argument guard let this launch through.
+    (tmp_path / "out").mkdir()
+    monkeypatch.setattr(D, "_preflight", lambda ap, args: None)
+    monkeypatch.setattr(sys, "argv", [
+        "nb_coder_driver.py", "--issue", "1", "--notebook", "S/N.ipynb",
+        "--repo", str(tmp_path), "--out-dir", str(tmp_path / "out"), "--max-stage", "4",
+        "--revise-from", str(tmp_path / "missing.json"), "--revise-rounds", "0",
+        "--operator-cells", str(tmp_path / "op.json")])
+    D.main()
+    err = capsys.readouterr().err
+    assert "revise-rounds" not in err
+    rec = json.loads((tmp_path / "out" / "issue-1.json").read_text(encoding="utf-8"))
+    assert rec["verdict"].startswith("refused-revise-trace-missing")
+
+
 def test_scheduler_forwards_operator_cells_with_revise_from(tmp_path):
     import test_nb_coder_scheduler as TS
     op = _payload(tmp_path, OP)
