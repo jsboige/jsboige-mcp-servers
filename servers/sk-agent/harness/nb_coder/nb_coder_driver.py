@@ -2038,14 +2038,55 @@ LOCAL_MODULE_SIBLING_SOURCE_CAP = 4    # extra leaves promoted to SOURCE (pass 1
 
 
 def _top_level_defs(p: Path) -> list[str]:
+    """`name(args)` for each top-level `def` of a module, its parameter list closed.
+
+    The signature may span lines (detect_regime does) and a default may itself call
+    (`scale=max(1e-3, EPS)`): a read up to the FIRST `)` published half of it (review
+    ai-01, 23/11). Read from the tokens, as `_logical_lines` reads a cell: the list
+    closes on its own `)` -- a parenthesis inside a string or a comment opens nothing --
+    and a signature that never closes is left out, never published truncated. Two tokens
+    of one row keep the source text between them; a row change joins with one space.
+    """
     try:
         txt = p.read_text(encoding="utf-8", errors="replace")
     except Exception:
         return []
-    # the signature may span lines (detect_regime does) — `[^)]*` crosses newlines
-    return [f"{fn}({' '.join(a.split())})"[:160]
-            for fn, a in re.findall(r"^def\s+(\w+)\s*\(([^)]*)\)", txt, re.M)
-            ][:LOCAL_MODULE_DEF_CAP]
+    src = txt.replace("\r\n", "\n").replace("\r", "\n")
+    lines = src.split("\n")
+    toks: list = []
+    try:
+        toks.extend(tokenize.generate_tokens(io.StringIO(src).readline))
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        pass        # lexed to where the module stops closing: a bracket or a quote left open
+    out: list[str] = []
+    i = 0
+    while i < len(toks) and len(out) < LOCAL_MODULE_DEF_CAP:
+        d = toks[i]
+        i += 1
+        if d.type != tokenize.NAME or d.string != "def" or d.start[1] != 0:
+            continue
+        parts: list[str] = []
+        prev, depth = None, 0
+        while i < len(toks):
+            u = toks[i]
+            i += 1
+            if u.type in (tokenize.NEWLINE, tokenize.ENDMARKER):
+                break                                   # the statement ends: never closed
+            if u.type in (tokenize.NL, tokenize.COMMENT, tokenize.INDENT, tokenize.DEDENT):
+                continue
+            if prev is not None:
+                parts.append(lines[prev[0] - 1][prev[1]:u.start[1]] if prev[0] == u.start[0]
+                             else " ")
+            parts.append(u.string)
+            prev = u.end
+            if u.string == "(":
+                depth += 1
+            elif u.string == ")" and depth:
+                depth -= 1
+                if not depth:
+                    out.append(" ".join("".join(parts).split())[:160])
+                    break
+    return out
 
 
 def _ancestor_roots(folder: Path) -> list[Path]:
@@ -2133,8 +2174,9 @@ def _import_statements(nb) -> list[tuple[str, list[str]]]:
 
     `from ict import basin_family as bf` -> ("ict", ["basin_family"]) — the LEAF,
     which `_resolve_import` alone never sees. `import ict.meta_proxy` ->
-    ("ict.meta_proxy", []). Names strip their `as` alias and the parenthesised
-    form, on one line or across several (`_logical_lines`).
+    ("ict.meta_proxy", []). A comma list is one entry per item: `import numpy,
+    limit_sets` -> ("numpy", []), ("limit_sets", []). Names strip their `as` alias
+    and the parenthesised form, on one line or across several (`_logical_lines`).
     """
     out: list[tuple[str, list[str]]] = []
     for cell in nb.get("cells") or []:
@@ -2147,9 +2189,15 @@ def _import_statements(nb) -> list[tuple[str, list[str]]]:
                          for n in m.group(2).strip("()").split(",")]
                 out.append((m.group(1), [n for n in names if n]))
                 continue
-            m = re.match(r"\s*import\s+([A-Za-z_][\w.]*)", line)
+            m = re.match(r"\s*import\s+(.+)$", line)
             if m:
-                out.append((m.group(1), []))
+                # `import a, b as c, d.e` names three modules: `a`, `b` and `d.e`. One entry
+                # per item -- a read of the first name alone hid the second module of a comma
+                # list from every prompt (review ai-01, 23/11; CoursIA#28208)
+                for item in m.group(1).split(","):
+                    n = re.match(r"\s*([A-Za-z_][\w.]*)", item.strip("()"))
+                    if n:
+                        out.append((n.group(1), []))
     return out
 
 
