@@ -6028,6 +6028,59 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# A CONNECT timeout says as little about the grain as a cut transport. Measured 30/11 on
+# ai-01:vllm, batch conveyor-20261130b: the claudish hub that the `critic` agent calls
+# (`glm-5.3-critic`, served on po-2025) went unreachable from about 10:46Z to 11:51Z. The
+# host had gone to sleep, and a Wake-on-LAN packet brought it back; while it slept, ping and
+# every TCP port timed out. The verifier calls of CoursIA#29114 (11:04:08Z) and #29141
+# (11:16:29Z) both came back
+# `APITimeoutError('Request timed out.')` after 14.9 s and 16.3 s with `model_used` null.
+# That model declares an 800 s request budget with max_retries 0, and sk-agent bounds its
+# connect phase at 5 s (DEFAULT_MODEL_CONNECT_TIMEOUT_S, #4085). The scheduler read each
+# call as a verifier crash, spent its one recovery on the same dead hub and posted
+# [RELEASED]. CoursIA's claim guard then held both issues RELACHEE for three days, for
+# every lane, although both builds had green gates and nothing had judged them.
+#
+# `endpoint_unreachable` keeps every timeout out on purpose: a spent request budget is the
+# call's own problem, with its own cure. The openai client, however, names a connect timeout
+# and a read timeout with the same words, and only the call's duration tells them apart. A
+# timeout that came back in less than CONNECT_TIMEOUT_MAX_S cannot be a spent request budget,
+# because the shortest budget a verifier model runs under is sk-agent's default of 300 s.
+# This reading is wired at the verifier only, the measured site. The build stages keep their
+# own timeout cure, and their envelopes carry no call duration to read.
+CONNECT_TIMEOUT_MAX_S = 60.0
+
+# #2031 review, option (a): the deferral is for the MODEL call only. `call_timed_out` reads any
+# timeout, and its own docstring covers an MCP read as well — but an MCP read timeout is RAISED
+# by the stdio client (`call_verifier` does not catch it: no envelope, no trace), so an error
+# string carrying one could only come from a wrapper. Requiring the model client to name
+# itself keeps the two apart by construction, in the one place that reads these strings.
+_MODEL_CLIENT_TIMEOUT_RE = re.compile(r"service failed to complete the prompt", re.I)
+
+
+def connect_timeout_refusal(err: str, elapsed_s) -> str:
+    """The bare endpoint-unreachable deferral for a timeout that came back too fast to be a
+    spent request budget, or "".
+
+    `elapsed_s` is the call's own duration, as the verifier records it. A missing, negative
+    or non-numeric duration proves nothing, and the timeout then stays a crash as before.
+    Only a timeout whose error names its model client is read (#2031 review, (a)): an MCP
+    read shares the word and nothing else."""
+    err = (err or "").strip()
+    if (not err or isinstance(elapsed_s, bool) or not isinstance(elapsed_s, (int, float))
+            or not 0 < elapsed_s < CONNECT_TIMEOUT_MAX_S):
+        return ""
+    if not call_timed_out({"error": err}):
+        return ""
+    if not _MODEL_CLIENT_TIMEOUT_RE.search(err):
+        # an MCP-read timeout or any other timeout that names no model client keeps its
+        # own cure: this deferral never widens to it (#2031 review, option (a))
+        return ""
+    hit = _TIMEOUT_RE.search(err).group(0).lower()
+    return (f"{ENDPOINT_UNREACHABLE_VERDICT}: connect timeout after {elapsed_s:.1f} s: "
+            f"{_excerpt(err, hit)}")
+
+
 # An answer that spent the WHOLE output budget and left almost nothing visible says as little
 # about the grain as a refusal: the model reasoned to the cap and never wrote. Measured
 # 28/11 16:39-22:21Z on po-2028:claudish, run records of batches o74b, o76b, o81b, o88b and
@@ -7814,7 +7867,11 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         # CoursIA#29108): read with the build stages' own helper, from the full call error
         # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
         # every reader of that verdict is unchanged; the scheduler reads `deferral`.
-        deferral = defer_refusal({"error": str(t.get("call_error") or "")})
+        # A timeout too fast to be a spent request budget is a connect timeout (30/11,
+        # CoursIA#29114/#29141): read from the verifier's own call duration.
+        call_error = str(t.get("call_error") or "")
+        deferral = (defer_refusal({"error": call_error})
+                    or connect_timeout_refusal(call_error, t.get("elapsed_s")))
     entry["identity"] = served_identity(rec.get("calls") or [], entry)
     rec["verify"] = entry
     rec["stage4_s"] = entry["elapsed_s"]
