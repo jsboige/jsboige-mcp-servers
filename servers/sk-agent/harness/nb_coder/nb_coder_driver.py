@@ -9933,13 +9933,57 @@ def needs_operator_block(args, rec: dict, entry: dict, standing: list, out_dir: 
             "findings": findings, "trace": str(trace), "operator_cells": str(template),
             "queue_line": {"issue": issue, "notebook": _norm_rel(getattr(args, "notebook", "")),
                            "revise_from": str(trace), "operator_cells": str(template),
-                           "revise_rounds": getattr(args, "revise_rounds", None),
+                           # 04/12 (#5114 ask 3): the advised resume is an OPERATOR pass --
+                           # the operator's cells, judged again, with no coder round paid on
+                           # top (default_revise_rounds). Naming the old run's rounds here
+                           # handed the queue a line that re-armed the builder.
+                           "revise_rounds": 0,
                            "max_stage": getattr(args, "max_stage", None)}}
 
 
 def hand_over_to_operator(args, rec: dict, entry: dict, standing: list, out_dir: Path) -> None:
     rec["state"] = NEEDS_OPERATOR_STATE
     rec["needs_operator"] = needs_operator_block(args, rec, entry, standing, out_dir)
+
+
+# 04/12 (roo-extensions #5114, asks 2-3). An operator resume's `contested` travelled to the
+# verifier as the previous round's claims, but nothing read the verifier's ruling back: the
+# coder round ran whatever the verifier had ruled (or not ruled), and the operator's word
+# left no trace. The ruling now lands on the operator entry, and a claim the verifier
+# ARBITRATED NEITHER WAY buys no coder round -- the builder would re-argue a finding the
+# operator already answered better.
+def rule_operator_contest(rec: dict, entry: dict) -> dict:
+    """Read the verifier's `contests` back onto the operator's own contested cells."""
+    contested = [c for c in (entry.get("contested") or [])
+                 if isinstance(c, dict) and isinstance(c.get("cell"), int)]
+    verify = rec.get("verify") or {}
+    rulings = [c for c in verify.get("contests") or [] if isinstance(c, dict)]
+    claimed, ruled = _cell_ids(contested), _cell_ids(rulings) & _cell_ids(contested)
+    out = {"claimed": sorted(claimed), "ruled": sorted(ruled), "rulings": rulings}
+    judged = (verify.get("source") is None
+              and str(rec.get("verdict") or "").startswith("verify-"))
+    if contested and judged:
+        out["unruled"] = sorted(claimed - ruled)
+    return out
+
+
+def unarbitrated_operator_block(args, rec: dict, entry: dict, rule: dict, out_dir: Path) -> dict:
+    """The hand-over when the verifier ruled on NONE of the operator's contested cells."""
+    issue = getattr(args, "issue", None)
+    findings = [f for f in (rec.get("verify") or {}).get("findings") or []
+                if isinstance(f, dict)]
+    unruled = set(rule.get("unruled") or [])
+    return {"reason": "operator-contest-unarbitrated", "round": "operator",
+            "cells": sorted(unruled), "contested": entry.get("contested") or [],
+            "contests": rule.get("rulings") or [],
+            "standing": [f for f in findings if f.get("cell") in unruled],
+            "findings": findings, "trace": str(Path(out_dir) / f"issue-{issue}.json"),
+            "operator_cells": entry.get("path"),
+            "advice": ("Le vérificateur n'a arbitré aucune des cellules contestées (ni "
+                       "`upheld` ni `rejected`) : le tour coder n'a pas été payé. Reprends "
+                       "avec `--revise-rounds N` explicite pour laisser le producteur "
+                       "essayer, ou corrige le payload ; la boucle ne reprend qu'une fois la "
+                       "contestation tranchée.")}
 
 
 async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path: Path,
@@ -10269,6 +10313,10 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
     shutil.copy2(built, backup)
     entry: dict = {k: info.get(k) for k in ("path", "sha256", "cells")} | {
         "note": (payload.get("note") or "")[:500], "draft_backup": str(backup),
+        # 04/12 (#5114 ask 2): the operator's claims are written in the trace, not only in
+        # the one prompt they travelled in -- the verifier's rulings are read back onto them.
+        "addressed": payload.get("addressed") or [],
+        "contested": payload.get("contested") or [],
         "applied": utcnow()}
     entries.append(entry)
     rep = apply_revision(built, payload)
@@ -10622,6 +10670,18 @@ async def run_revision(args, rec: dict) -> dict:
         gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
                           prior=op_prior, spec_body=issue.get("body"),
                           spec_ref=_spec_ref(args, issue))
+        op_entry = rec["operator_revisions"][-1]
+        op_rule = rule_operator_contest(rec, op_entry)
+        op_entry["contest_ruling"] = op_rule
+        if rec.get("verdict") == "verify-reject" and op_rule.get("unruled"):
+            # #5114 ask 3: the verifier judged and ruled on NONE of the operator's contested
+            # cells. A coder round would pay the builder to answer what the operator -- who
+            # runs the grain and sees the harness -- already answered; hand it back instead.
+            rec["state"] = NEEDS_OPERATOR_STATE
+            rec["needs_operator"] = unarbitrated_operator_block(
+                args, rec, op_entry, op_rule, out_dir)
+            rec["finished"] = utcnow()
+            return rec
     elif resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
@@ -11586,6 +11646,23 @@ def _refuse_held_branch(ap, args) -> None:
     ap.error(detail)
 
 
+REVISE_ROUNDS_DEFAULT = 2
+
+
+def default_revise_rounds(args) -> int:
+    """The `--revise-rounds` a run gets when the flag is absent (roo-extensions #5114, ask 3).
+
+    An operator resume (`--revise-from` + `--operator-cells`) takes ZERO coder rounds by
+    default. ms#2070 only ADMITTED an explicit 0, so a resume launched without the flag still
+    armed two model rounds on the very cells the operator had just restored (measured
+    CoursIA#30168, batch o157: the builder rewrote them, 485 chars against a source of 478).
+    The payload is the lane's own tested repair; a coder round on top is an explicit choice
+    (`--revise-rounds N`). Every other run keeps the historical default of 2."""
+    if getattr(args, "revise_rounds", None) is not None:
+        return int(args.revise_rounds)
+    return 0 if getattr(args, "operator_cells", None) else REVISE_ROUNDS_DEFAULT
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--issue", type=int, required=True, help="CoursIA issue number")
@@ -11708,11 +11785,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="tokens a repair turn may need on its conversation (history + "
                          "prompt + answer) before it starts a fresh one (default: the "
                          "served --max-model-len)")
-    ap.add_argument("--revise-rounds", type=int, default=2,
+    ap.add_argument("--revise-rounds", type=int, default=None,
                     help="constructive-review rounds after a verify-reject WITH findings: "
                          "the builder rewrites cells from the findings, the harness "
                          "re-executes, re-gates and re-verifies (0 disables; needs "
-                         "--max-stage >= 4)")
+                         "--max-stage >= 4). Default: 2, or 0 when --operator-cells carries "
+                         "a mechanical repair (a resumed operator pass pays no coder round)")
     ap.add_argument("--revise-extend", type=int, default=REVISE_EXTEND_DEFAULT,
                     help="extra review rounds granted one at a time while the last round "
                          "strictly reduced the major findings of the same source "
@@ -11764,6 +11842,7 @@ def main() -> int:
     # directory spelled two ways is two locks); here it cannot come back. The default was
     # absolute already -- only an explicit relative path is rewritten.
     args.out_dir = str(Path(args.out_dir).resolve())
+    args.revise_rounds = default_revise_rounds(args)
     # Fail loud, never quiet (F1/F2, vllm#438): a claim under an identity the operator did not
     # choose breaks the registry guard itself, and a per-seat --repo default is a fourth
     # resolution path the README does not document.

@@ -498,6 +498,54 @@ def test_prompt_fences_out_pr_stage_repo_artifacts():
     assert "satisfait par le harnais" in p
 
 
+def test_prompt_tells_the_verifier_the_cell_count_is_imposed():
+    """roo-extensions #5114 (04/12), CoursIA#30168 (batch, Search-05d-TSP): in creation
+    mode the gate `verify_structure_create` imposes the SOURCE's cell count and type
+    signature, and a revision can only rewrite an EXISTING cell. The verifier nonetheless
+    rejected for « placer l'attestation dans une nouvelle cellule finale distincte » --
+    a cell that cannot exist -- and moved the demand between cells 11 and 13 from one
+    round to the next. A finding that needs a cell added or removed is unexecutable: the
+    prompt must say so where the non-reject reasons live, and name the executable form
+    (the attestation in the foot of the existing last cell -- approved on CoursIA#29805,
+    PR #30292, zero finding)."""
+    issue = {"title": "t", "body": "b"}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    scope = p[p.index("## Périmètre — ce qui ne justifie PAS un rejet"):]
+    scope = scope[:scope.index("Rends UNIQUEMENT")]
+    assert "nombre et le type des cellules sont IMPOSÉS" in scope
+    assert "`verify_structure_create`" in scope
+    assert "cellule EN PLUS ou EN MOINS" in scope and "inexécutable" in scope
+    assert "EXIGENCE DE CONTENU" in scope and "jamais comme une cellule à créer" in scope
+    assert "CoursIA#29805" in scope and "CoursIA#30168" in scope
+
+
+def test_the_spec_twin_prompt_says_its_plan_imposes_the_cells():
+    """Same rule for a creation from a spec: the plan fixes the cells, so a finding that
+    needs one more is unexecutable there too."""
+    p = v.verify_prompt({"title": "t", "body": "b"}, "SRC", "BUILT", {}, "", [], [], [],
+                        mode="spec")
+    assert "IMPOSÉS par le plan" in p and "cellule EN PLUS ou EN MOINS est inexécutable" in p
+
+
+def test_the_prompt_names_the_operator_as_the_author_of_an_operator_round():
+    """#5114 ask 2: on an operator resume the previous round's answer is the OPERATOR's,
+    not the builder's. Left unnamed, the verifier read the operator's `contested` as the
+    producer pleading again -- and its word carries a measured constraint the producer
+    does not have (the real gate refused the cell the verifier demanded)."""
+    issue = {"title": "t", "body": "b"}
+    prior = {"round": "operator", "findings": [], "addressed": [],
+             "contested": [{"cell": 11, "why": "le gate impose le nombre de cellules"}]}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [], prior=prior)
+    assert "réponse de l'OPÉRATEUR de la lane" in p
+    assert "ce que l'OPÉRATEUR de la lane affirme" in p
+    assert "Cette réponse vient de l'OPÉRATEUR, pas du producteur" in p
+    assert "faits mécaniques" in p
+    # a builder round keeps its own author, and never the operator's sentence
+    b = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [],
+                        prior=prior | {"round": 1})
+    assert "réponse du producteur" in b and "OPÉRATEUR" not in b
+
+
 def test_prompt_does_not_demand_a_solved_exercise_and_judges_parity_against_the_twin():
     """CoursIA#28208 (23/11): the verifier rejected EIGHT revision rounds on a single
     major -- « la bisection sur les verdicts mesurés ne localise pas le mur w=l à

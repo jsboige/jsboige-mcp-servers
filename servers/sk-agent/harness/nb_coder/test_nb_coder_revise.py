@@ -711,10 +711,12 @@ def test_a_contested_major_goes_to_the_operator_instead_of_a_second_round(monkey
     assert [f["cell"] for f in no["standing"]] == [1]            # the majors that still stand
     assert no["contests"] == []                                  # no ruling came with this one
     # the next move is written out: the trace to resume, the cells file to fill
+    # (rx#5114: the advised resume is an OPERATOR pass -- zero coder rounds, never the
+    # original run's budget, which handed the queue a line that re-armed the builder)
     assert no["queue_line"] == {"issue": 7, "notebook": "Dir/A.ipynb",
                                 "revise_from": no["trace"],
                                 "operator_cells": no["operator_cells"],
-                                "revise_rounds": 3, "max_stage": 4}
+                                "revise_rounds": 0, "max_stage": 4}
     template = Path(no["operator_cells"])
     assert template.parent == tmp_path and template.is_file()
     written = json.loads(template.read_text(encoding="utf-8"))
@@ -829,6 +831,25 @@ def test_the_verifier_arbitrates_the_contested_claims():
     source = V.verify_prompt({"title": "T", "body": "B"}, "S", "B", {}, "", mode="source",
                              prior=prior)
     assert "carnet d'origine" in source and "contenu perdu" in source
+
+
+def test_a_conservation_clause_cannot_demand_a_cell_that_cannot_exist():
+    """04/12, roo-extensions #5114 ask 1b (CoursIA#30168): the arbiter was told that a
+    contested claim contradicting a CONSERVATION clause is refused. It then refused the
+    contest of a finding that demanded « une nouvelle cellule finale distincte » -- the
+    one placement the creation gate forbids -- so the only executable option was ruled
+    out. A clause that leaves no physically possible placement never grounds `rejected`:
+    uphold, or name the executable placement."""
+    prior = {"round": 0, "findings": [{"cell": 11, "severity": "major", "detail": "attestation"}],
+             "addressed": [], "contested": [{"cell": 11, "why": "le gate impose le compte"}]}
+    for mode in ("source", "spec"):
+        p = V.verify_prompt({"title": "T", "body": "B"}, "S", "B", {}, "", mode=mode,
+                            prior=prior)
+        assert "ne peut jamais fonder un" in p and "`rejected`" in p
+        assert "physiquement impossible" in p
+        assert "placement EXÉCUTABLE" in p and "sous sa navigation" in p
+        # the conservation clause keeps its force everywhere else
+        assert "contredit une clause de conservation est refusée" in p
 
 
 def test_the_verifiers_rulings_and_the_mint_journal_reach_the_record(monkeypatch, tmp_path):

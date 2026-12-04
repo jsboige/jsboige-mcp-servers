@@ -152,6 +152,36 @@ motif de release (`needs operator cells: …`). La politique de claim est inchan
 défaillance de contenu, le claim est gardé et `resumable_trace` nomme la trace ; sur un
 lancement déjà repris, il est libéré comme avant.
 
+### Reprise opérateur — sa contestation est arbitrée, et aucun tour coder n'est payé par défaut (04/12, roo-extensions #5114)
+
+Mesuré sur CoursIA#30168 (`Search-05d-TSP`) : le vérificateur exigeait « une nouvelle cellule
+finale distincte » — impossible, `verify_structure_create` impose le compte et la signature de
+types de la SOURCE, et une révision ne réécrit qu'une cellule existante — et déplaçait la
+même exigence entre deux cellules d'un tour à l'autre. Quatre règles, depuis :
+
+- **Le compte est imposé, et le prompt le dit.** Un bullet du bloc « Périmètre — ce qui ne
+  justifie PAS un rejet » (mode SOURCE), une clause du plan en mode SPEC, et dans l'arbitre
+  ms#2068 : une clause de conservation qui ne laisse aucun placement physiquement possible
+  ne fonde jamais un `rejected` — accueillir la contestation, ou nommer le placement
+  EXÉCUTABLE (le pied de la dernière cellule existante, sous sa navigation ; forme approuvée
+  CoursIA#29805 / PR #30292).
+- **L'auteur du tour précédent est nommé.** Sur une reprise `--operator-cells`, le bloc
+  « Tour précédent » dit que la réponse vient de l'OPÉRATEUR, pas du producteur ; ses
+  `contested` sont écrites sur l'entrée `operator_revisions`, et l'arbitrage du vérificateur
+  est relu dessus (`contest_ruling` : `claimed`, `ruled`, `rulings`, `unruled`).
+- **Aucun tour coder par défaut.** `--revise-rounds` absent vaut 0 dès que `--operator-cells`
+  est là — ms#2070 n'admettait qu'un 0 EXPLICITE, si bien que le défaut du driver (2) et
+  celui du scheduler, écrit sur chaque ligne de commande, armaient encore deux tours sur les
+  cellules que l'opérateur venait de restaurer. Le scheduler transmet 0 à une ligne
+  `operator_cells` qui ne déclare pas de budget, et refuse au chargement un budget nul sur
+  une ligne `revise_from` sans `operator_cells`. Un tour coder au-dessus du payload reste un
+  choix explicite (`--revise-rounds N`).
+- **Une contestation d'opérateur non arbitrée ne paie rien.** Si le payload porte un
+  `contested` et que le vérificateur n'a tranché aucune de ces cellules (ni `upheld` ni
+  `rejected`), le tour coder est refusé : `state: "needs-operator"`,
+  `reason: "operator-contest-unarbitrated"`, et le motif de release le dit en propres termes
+  (`needs operator: the operator contested …`).
+
 Tests : `test_nb_coder_revise.py`, `test_nb_coder_gh_pin.py`,
 `test_nb_coder_claim_release.py`.
 
