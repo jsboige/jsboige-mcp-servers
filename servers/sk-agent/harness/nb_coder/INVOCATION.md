@@ -177,13 +177,15 @@ même exigence entre deux cellules d'un tour à l'autre. Quatre règles, depuis 
   une ligne `revise_from` sans `operator_cells`. Un tour coder au-dessus du payload reste un
   choix explicite (`--revise-rounds N`).
 - **Une contestation d'opérateur non arbitrée ne paie rien.** Si le payload porte un
-  `contested` et que le vérificateur n'a tranché aucune de ces cellules (ni `upheld` ni
-  `rejected`), le tour coder est refusé : `state: "needs-operator"`,
+  `contested` et que le vérificateur n'a pas tranché TOUTES ces cellules (au moins une reste
+  sans `upheld` ni `rejected`), le tour coder est refusé : `state: "needs-operator"`,
   `reason: "operator-contest-unarbitrated"`, et le motif de release le dit en propres termes
-  (`needs operator: the operator contested …`).
+  (`needs operator: the operator contested …`). Le remède est le **PAYLOAD** : corriger et
+  re-soumets la contestation — un `--revise-rounds N` explicite ne paie pas le tour tant que
+  la contestation n'est pas tranchée (le producteur n'est pas consulté).
 
-Tests : `test_nb_coder_revise.py`, `test_nb_coder_gh_pin.py`,
-`test_nb_coder_claim_release.py`.
+Tests : `test_nb_coder_operator_cells.py`, `test_nb_coder_revise.py`,
+`test_nb_coder_verify.py`, `test_nb_coder_claim_release.py`.
 
 ### audit — vérification indépendante (producteur ≠ vérificateur)
 

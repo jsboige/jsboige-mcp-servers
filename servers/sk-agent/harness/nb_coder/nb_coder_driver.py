@@ -9811,7 +9811,7 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     # honest verdict comes back from the re-run gates below inside the loop. Rounds and
     # the stage guard stay those of the review loop (no second budget to reason about).
     if (str(rec.get("verdict") or "").startswith("gates-failed")
-            and getattr(args, "revise_rounds", 0) > 0 and args.max_stage >= 4):
+            and revise_rounds_of(args) > 0 and args.max_stage >= 4):
         findings = gate_repair_findings(rec)
         if findings:
             rec["gate_repair"] = {"from": rec["verdict"], "findings": len(findings)}
@@ -9822,7 +9822,7 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     # loop a revised draft that fails again is re-seeded from ITS errors, so each round
     # answers the current failures, not the first ones.
     if (rec.get("verdict") == "built-execution-failed"
-            and getattr(args, "revise_rounds", 0) > 0 and args.max_stage >= 4
+            and revise_rounds_of(args) > 0 and args.max_stage >= 4
             and built_path.is_file()):
         findings = exec_repair_findings(rec, built_path)
         if findings:
@@ -9960,15 +9960,27 @@ def rule_operator_contest(rec: dict, entry: dict) -> dict:
     rulings = [c for c in verify.get("contests") or [] if isinstance(c, dict)]
     claimed, ruled = _cell_ids(contested), _cell_ids(rulings) & _cell_ids(contested)
     out = {"claimed": sorted(claimed), "ruled": sorted(ruled), "rulings": rulings}
-    judged = (verify.get("source") is None
-              and str(rec.get("verdict") or "").startswith("verify-"))
+    # 04/12 (review R2, myia-po-2024): `startswith("verify-")` also matched `verify-error`,
+    # which this file posts as NOT a verdict (the verifier crashed on an instrument
+    # failure): the trace then claimed the verifier "ruled on none of them" while it had
+    # judged nothing at all, and that annotation survives the next resume. Only a
+    # REJECTION is a ruling; a crash leaves the contest unarbitrated, and says so by
+    # saying nothing.
+    judged = (verify.get("source") is None and rec.get("verdict") == "verify-reject")
     if contested and judged:
         out["unruled"] = sorted(claimed - ruled)
     return out
 
 
 def unarbitrated_operator_block(args, rec: dict, entry: dict, rule: dict, out_dir: Path) -> dict:
-    """The hand-over when the verifier ruled on NONE of the operator's contested cells."""
+    """The hand-over when the verifier left AT LEAST ONE of the operator's contested cells
+    unarbitrated.
+
+    Review F1 (myia-po-2024): the trigger is `unruled` NON-EMPTY -- one cell is enough --
+    while this docstring and INVOCATION.md said "none". The CODE is kept (a partially
+    arbitrated contest must not buy a coder round: the builder would re-argue a cell the
+    verifier already settled while the operator waits) and the two texts are aligned on it.
+    """
     issue = getattr(args, "issue", None)
     findings = [f for f in (rec.get("verify") or {}).get("findings") or []
                 if isinstance(f, dict)]
@@ -9976,14 +9988,22 @@ def unarbitrated_operator_block(args, rec: dict, entry: dict, rule: dict, out_di
     return {"reason": "operator-contest-unarbitrated", "round": "operator",
             "cells": sorted(unruled), "contested": entry.get("contested") or [],
             "contests": rule.get("rulings") or [],
+            # Review F2 (myia-po-2024): `standing` promotes the findings ON the cells the
+            # operator still owes an answer on -- not every major of the draft. A major
+            # outside the contested set is not what this hand-over is about; the full
+            # `findings` list below carries it, so nothing is lost.
             "standing": [f for f in findings if f.get("cell") in unruled],
             "findings": findings, "trace": str(Path(out_dir) / f"issue-{issue}.json"),
             "operator_cells": entry.get("path"),
-            "advice": ("Le vérificateur n'a arbitré aucune des cellules contestées (ni "
-                       "`upheld` ni `rejected`) : le tour coder n'a pas été payé. Reprends "
-                       "avec `--revise-rounds N` explicite pour laisser le producteur "
-                       "essayer, ou corrige le payload ; la boucle ne reprend qu'une fois la "
-                       "contestation tranchée.")}
+            # Review R1 (myia-po-2024): the old advice named `--revise-rounds N` as the
+            # remedy -- a remedy the code REFUSES (the producer is never consulted while
+            # the contest is unarbitrated, whatever the budget). The remedy is the payload:
+            # correct it and re-submit the contest.
+            "advice": ("Le vérificateur n'a pas tranché TOUTES les cellules contestées (au "
+                       "moins une reste sans `upheld` ni `rejected`) : le tour coder n'a pas "
+                       "été payé, et un `--revise-rounds N` explicite ne le paierait pas "
+                       "davantage. Corrige le payload et re-soumets la contestation ; la "
+                       "boucle ne reprend qu'une fois la contestation tranchée.")}
 
 
 async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path: Path,
@@ -9996,11 +10016,11 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
     notebook in a fresh kernel with the kernel-error repair rounds, re-runs the gates and
     the verifier, which sees its previous findings and the builder's addressed/contested
     answer. Every rejected draft is kept next to the deliverable (`.r<k>` copy)."""
-    if getattr(args, "revise_rounds", 0) <= 0 or args.max_stage < 4:
+    if revise_rounds_of(args) <= 0 or args.max_stage < 4:
         return
     revisions = rec.setdefault("revisions", [])
     first = len(revisions)
-    budget = args.revise_rounds
+    budget = revise_rounds_of(args)
     extend = max(0, int(getattr(args, "revise_extend", REVISE_EXTEND_DEFAULT) or 0))
     cap = budget + extend
     done = 0
@@ -10294,6 +10314,21 @@ def load_operator_cells(path: str | None) -> tuple[dict | None, dict]:
     for key in ("addressed", "contested"):
         if key in payload and not isinstance(payload[key], list):
             return None, info | {"error": f"{key} must be a list"}
+        # Review F3 (myia-po-2024): the claims were only checked as LISTS, while
+        # `rule_operator_contest` counts an entry only when its `cell` is an integer -- a
+        # malformed claim ("cell": "1") was dropped SILENTLY, so it was neither claimed nor
+        # unruled and the coder round it was meant to avoid was paid. This file fails loud
+        # everywhere else ("the type is required: a payload written for another notebook
+        # then fails loud"); the claims are held to the same rule.
+        for k, e in enumerate(payload.get(key) or []):
+            if not isinstance(e, dict):
+                return None, info | {"error": f"{key} #{k} is not an object"}
+            cell = e.get("cell")
+            if not isinstance(cell, int) or isinstance(cell, bool) or cell < 0:
+                return None, info | {"error": f"{key} #{k}: cell must be a non-negative integer"}
+            for field in ("why", "how", "detail"):
+                if field in e and not isinstance(e[field], str):
+                    return None, info | {"error": f"{key} #{k}: {field} must be a string"}
     if "note" in payload and not isinstance(payload["note"], str):
         return None, info | {"error": "note must be a string"}
     info["cells"] = sorted(seen)
@@ -11661,6 +11696,21 @@ def default_revise_rounds(args) -> int:
     if getattr(args, "revise_rounds", None) is not None:
         return int(args.revise_rounds)
     return 0 if getattr(args, "operator_cells", None) else REVISE_ROUNDS_DEFAULT
+
+
+def revise_rounds_of(args) -> int:
+    """The coder-round budget the guards read, never the `None` sentinel (review F4).
+
+    `--revise-rounds` defaults to None and `main()` resolves it per run. A caller that
+    builds `args` in process and skips `main()` would otherwise read `None > 0` -- a
+    TypeError where this file wants a clear refusal. An ABSENT attribute still means no
+    budget was asked for (0); the None sentinel is resolved exactly as `main()` does."""
+    if not hasattr(args, "revise_rounds"):
+        return 0
+    value = getattr(args, "revise_rounds")
+    if value is None:
+        return default_revise_rounds(args)
+    return int(value)
 
 
 def build_parser() -> argparse.ArgumentParser:

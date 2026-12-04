@@ -611,10 +611,16 @@ def release_cause(rec, verdict: str) -> str:
             block = rec["needs_operator"]
             cells = ",".join(str(c) for c in block.get("cells") or []) or "?"
             if block.get("reason") == "operator-contest-unarbitrated":
-                # 04/12 (#5114): the OPERATOR contested, the verifier ruled on none of it.
+                # 04/12 (#5114): the OPERATOR contested, the verifier left at least one of
+                # those cells unarbitrated. Review R1 (myia-po-2024): the old wording named
+                # "an explicit revise_rounds" as the remedy -- a remedy the code REFUSES
+                # (the producer is not consulted while the contest is unarbitrated, whatever
+                # the budget). The remedy is the payload: correct it and re-submit the
+                # contest.
                 return _one_line(f"needs operator: the operator contested cell(s) {cells}, "
-                                 "the verifier ruled on neither -- no coder round was paid, "
-                                 "resume with an explicit revise_rounds to let the builder try",
+                                 "the verifier left at least one of them unarbitrated -- no "
+                                 "coder round was paid, correct the payload and re-submit "
+                                 "the contest",
                                  RELEASE_CAUSE_MAX)
             return _one_line(f"needs operator cells: the builder contested a major on cell(s) "
                              f"{cells}, the verifier maintained it after round "
