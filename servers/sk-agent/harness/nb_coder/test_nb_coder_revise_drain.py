@@ -167,7 +167,7 @@ def test_a_finding_named_nowhere_is_unanswered_and_a_named_one_is_not():
     part = {"cells": [{"idx": 3, "source": "x"}], "addressed": [{"cell": 1}],
             "contested": [{"cell": 5, "why": "w"}]}
     assert D.unanswered_findings(fs, part) == []
-    assert D.unnamed_findings(fs, part) == [fs[3]]
+    assert D.unnamed_findings(fs) == [fs[3]]
     # a rewritten cell counts as answered even when `addressed` forgets it
     assert D.unanswered_findings([_finding(7)], {"cells": [{"idx": 7, "source": "x"}]}) == []
 
@@ -225,6 +225,35 @@ def test_a_partial_answer_is_drained_then_executed_and_verified_once(monkeypatch
     assert "constat-5" in prompt and "constat-7" in prompt
     assert "constat-1" not in prompt and "constat-3" not in prompt
     assert "x1 = 1 * 10" in prompt
+
+
+def test_minor_alone_stays_in_trace_without_a_drain_call(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    fs = [_finding(1), _finding(7, severity="minor")]
+    calls = _engine(monkeypatch, {"6-revise+0": _answer(1)}, [("approve", [])])
+    e = _loop(_rec(fs), built, tmp_path)
+    assert calls["stages"] == ["6-revise+0"]
+    assert e["drain"]["calls"] == [] and e["drain"]["left"] == [7]
+
+
+def test_only_unanswered_major_is_drained(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    fs = [_finding(1), _finding(5), _finding(7, severity="minor")]
+    calls = _engine(monkeypatch, {"6-revise+0": _answer(1),
+                                  "6-revise+0/d1": _answer(5)}, [("approve", [])])
+    e = _loop(_rec(fs), built, tmp_path)
+    assert calls["stages"] == ["6-revise+0", "6-revise+0/d1"]
+    assert "constat-5" in calls["prompts"]["6-revise+0/d1"]
+    assert "constat-7" not in calls["prompts"]["6-revise+0/d1"]
+    assert e["drain"]["left"] == [7] and len(e["drain"]["calls"]) == 1
+
+
+def test_disabled_drain_does_not_trace_unnamed_findings(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    fs = [_finding(1), {"cell": None, "severity": "major", "detail": "aucune cellule"}]
+    calls = _engine(monkeypatch, {"6-revise+0": _answer(1)}, [("approve", [])])
+    e = _loop(_rec(fs), built, tmp_path, revise_drain=0)
+    assert calls["stages"] == ["6-revise+0"] and "drain" not in e
 
 
 def test_the_walk_is_bounded_and_names_what_it_left(monkeypatch, tmp_path):

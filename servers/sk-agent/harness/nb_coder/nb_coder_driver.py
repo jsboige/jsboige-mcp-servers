@@ -6388,8 +6388,8 @@ def unanswered_findings(findings: list, part: dict) -> list:
             if isinstance(f, dict) and cited_cells([f]) and not (set(cited_cells([f])) & answers)]
 
 
-def unnamed_findings(findings: list, part: dict) -> list:
-    """The findings of `part` that cite no cell at all, for the trace only."""
+def unnamed_findings(findings: list) -> list:
+    """The findings that cite no cell at all, for the trace only."""
     return [f for f in findings or [] if isinstance(f, dict) and not cited_cells([f])]
 
 
@@ -6423,10 +6423,11 @@ def merge_apply_report(final: dict, earlier: dict) -> dict:
 async def drain_revision(ask, findings: list, part: dict, built_path: Path, max_calls: int,
                          stage: str, max_tokens: int | None = None
                          ) -> tuple[dict, dict | None, dict | None]:
-    """Ask the findings `part` left unanswered, up to `max_calls` answers, then return the
-    merged answer. `ask(findings, stage, view_path=...)` is the round's own call, so a walk
+    """Ask unanswered major findings, up to `max_calls` answers, then return the merged answer.
+    Other unanswered findings remain in the trace without triggering calls.
+    `ask(findings, stage, view_path=...)` is the round's own call, so a walk
     pays exactly what a round pays. Returns (part, info, base_report): `info` is None when the
-    first answer left nothing actionable (no call, no working copy), and `base_report` is the
+    drain is disabled or no findings need tracing, and `base_report` is the
     report of applying the first answer to the working copy -- its `bad`/`unknown_idx`/
     `type_changed` entries must survive into the real apply's report.
 
@@ -6434,17 +6435,18 @@ async def drain_revision(ask, findings: list, part: dict, built_path: Path, max_
     first answer already holds is applied and judged as before, and the silent findings stay
     for the next round. A defer here is deliberately NOT the round's verdict -- the builder
     call failed, not the round, and the verifier judges a draft that is really there."""
+    if max_calls <= 0:
+        return part, None, None
     silent = unanswered_findings(findings, part)
-    unnamed = unnamed_findings(findings, part)
+    unnamed = unnamed_findings(findings)
+    actionable = [f for f in silent if f.get("severity") == "major"]
     info: dict = {"stage": stage, "silent_before": len(silent), "calls": [],
                   "unnamed": [f.get("detail") for f in unnamed][:8], "left": 0}
-    if not silent or max_calls <= 0:
-        # Nothing actionable: no call, no working copy. The info exists then only to name the
-        # findings the reply left UNATTRIBUTABLE (no cited cell) -- a verifier signal worth
-        # keeping in the trace, and the reason `left` counts what a disabled drain would ask.
+    if not actionable:
+        # Keep unanswered optional findings visible without paying for a call.
         info["silent_after"] = len(silent)
         info["left"] = cited_cells(silent)
-        return part, (info if unnamed else None), None
+        return part, (info if unnamed or silent else None), None
     draft = built_path.with_name(f"{built_path.stem}.drain{built_path.suffix}")
     shutil.copy2(built_path, draft)
     try:
@@ -6453,11 +6455,12 @@ async def drain_revision(ask, findings: list, part: dict, built_path: Path, max_
         contested = list(part.get("contested") or [])
         named_extra = [{"cell": i} for i in base.get("replaced") or []]
         for k in range(max_calls):
-            if not silent:
+            actionable = [f for f in silent if f.get("severity") == "major"]
+            if not actionable:
                 break
             st = f"{stage}/d{k + 1}"
-            walk, env = await ask(silent, st, view_path=draft)
-            call = {"stage": st, "cells": cited_cells(silent), "findings": len(silent),
+            walk, env = await ask(actionable, st, view_path=draft)
+            call = {"stage": st, "cells": cited_cells(actionable), "findings": len(actionable),
                     "conversation_id": env.get("conversation_id")}
             info["calls"].append(call)
             # The refusal is read BEFORE the answer, as in the bisect walk: an envelope that
@@ -11929,10 +11932,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "model entry's request timeout, so a long revision died there with "
                          "nothing to bisect (0 = the build cap, as before)")
     ap.add_argument("--revise-drain", type=int, default=REVISE_DRAIN_DEFAULT,
-                    help="after a parsed revision answer, ask again the findings it named "
-                         "nowhere (neither addressed nor contested), up to this many answers "
-                         "in the same round, then execute and verify ONCE (0 = a partial "
-                         "answer is applied as is and the rest waits for the next round)")
+                    help="after a parsed revision answer, ask again unanswered major findings, "
+                         "up to this many answers in the same round, then execute and verify "
+                         "ONCE (0 = disabled, no drain trace block; the partial answer is "
+                         "applied as is and the rest waits for the next round)")
     ap.add_argument("--revise-from", default=None,
                     help="resume a REJECTED grain from its issue-<N>.json trace: no new "
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
