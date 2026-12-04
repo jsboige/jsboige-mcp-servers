@@ -11,6 +11,7 @@ reader involved is the scheduler's own `load_queue`, because that is the gate th
 file must pass on the seat that consumes it."""
 import json
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,9 @@ import nb_coder_recycle as R  # noqa: E402
 import nb_coder_scheduler as S  # noqa: E402
 
 NB = "MyIA.AI.Notebooks/IIT/ICT-Series/ICT-34-X-CSharp.ipynb"
+# an attested seat, as a real caller passes it: a resume line is never emitted with a guessed
+# or defaulted seat (the trace's `models` are model ids, not presets)
+SEATS = ("--agent", "nb-luna-oai", "--verifier-agent", "nb-terra")
 
 
 def _trace(tmp_path: Path, issue=5, verdict="verify-reject", findings=2,
@@ -35,7 +39,9 @@ def _trace(tmp_path: Path, issue=5, verdict="verify-reject", findings=2,
     t = {"issue": issue, "notebook": nb, "verdict": verdict, "started": started,
          "built_notebook": {"path": str(built_p) if built else ""},
          "stages": {"worktree": {"path": str(wt_p) if wt else "", "head": head}},
-         "models": models or {"spec": None, "coder": "nb-luna-oai", "verifier": "nb-terra"},
+         # the driver writes MODEL IDs here (args.coder_model / args.verifier_model), never
+         # presets: no test may read a seat out of this block (revue ai-01 du 04/12).
+         "models": models or {"spec": None, "coder": "gpt-6.1-terra", "verifier": "gpt-6.2-sol"},
          "kernel": {"kernel_name": kernel}}
     if verdict == "verify-reject":
         t["verify"] = {"verdict": "reject", "findings": [
@@ -147,26 +153,64 @@ def test_one_line_per_group_the_newest_resumable_trace(tmp_path):
     assert d["chosen"]["mode"] == "revise_from"      # resumable in kind, blocked on disk
 
 
+def test_an_out_path_whose_parent_is_missing_is_named_not_a_traceback(tmp_path, capsys):
+    """Minor finding of the 04/12 review: a mistyped `--out` must fail at the last moment
+    as a named refusal, not as a FileNotFoundError after the whole corpus was scanned."""
+    _trace(tmp_path, issue=5)
+    code = R.main(["--runs", str(tmp_path), "--out", str(tmp_path / "nope" / "q.jsonl"), *SEATS])
+    assert code == 2 and "le dossier parent n'existe pas" in capsys.readouterr().err
+
+
+def test_a_newer_terminal_trace_closes_the_group(tmp_path, capsys):
+    """Second blocking finding of the 04/12 review: a grain delivered since its last rejection
+    must not be re-queued from the older `verify-reject`. The terminal verdict wins over
+    anything before it, and the older trace is named as closed rather than silently skipped."""
+    old = _trace(tmp_path, issue=5, started="2026-12-04T09:00:00+00:00")
+    new = _trace(tmp_path, issue=5, tag="done", verdict="verify-approved",
+                 started="2026-12-04T12:00:00+00:00")
+    pairs = [(p, R.read_trace(p)) for p in R.trace_paths([tmp_path])]
+    (d,) = R.decide(pairs)
+    assert d["chosen"]["path"] == new and d["chosen"]["mode"] == ""
+    assert [s["path"] for s in d["skipped"]] == [old]
+    code, out = _run(tmp_path)
+    assert code == 3 and not out.exists()
+    assert f"groupe clos par {new.name} (verify-approved)" in capsys.readouterr().err
+
+
 # ------------------------------------------------------------------- the file
-def _run(tmp_path, *extra):
+def _run(tmp_path, *extra, seats=("nb-luna-oai", "nb-terra")):
+    """Run `main` against `tmp_path`. A resume line needs an ATTESTED seat (never a default,
+    never the trace's model ids), so unless the test is about the seats themselves the caller
+    attests one here, exactly as a real caller would with the flags. `seats=None` leaves the
+    seat question open -- that is what the seat tests exercise."""
     out = tmp_path / "queue.jsonl"
-    code = R.main(["--runs", str(tmp_path), "--out", str(out), *extra])
+    given = {"--agent", "--verifier-agent", "--launch-from"} & set(extra)
+    base = ["--runs", str(tmp_path), "--out", str(out)]
+    if seats and not given:
+        base += ["--agent", seats[0], "--verifier-agent", seats[1]]
+    code = R.main([*base, *extra])
     return code, out
 
 
-def test_the_queue_is_read_by_the_scheduler_itself_and_reuses_the_measured_seats(tmp_path):
-    a = _trace(tmp_path, issue=5, findings=6, models={"coder": "nb-luna-oai", "verifier": "nb-terra"})
-    b = _trace(tmp_path, issue=7, verdict="verify-error", tag="xyz",
-               models={"spec": "nb-terra", "coder": "nb-terra", "verifier": "nb-sol-oai"},
-               kernel="python3", nb="MyIA.AI.Notebooks/Y/Z.ipynb")
-    code, out = _run(tmp_path)
+def test_the_queue_is_read_by_the_scheduler_itself_and_reuses_the_waves_seats(tmp_path):
+    a = _trace(tmp_path, issue=5, findings=6)
+    b = _trace(tmp_path, issue=7, verdict="verify-error", tag="xyz", kernel="python3",
+               nb="MyIA.AI.Notebooks/Y/Z.ipynb")
+    _scheduler_log(tmp_path, issue=5)
+    _scheduler_log(tmp_path, issue=7, nb="MyIA.AI.Notebooks/Y/Z.ipynb",
+                   agent="notebook-coder-sol", verifier="critic-terra")
+    code, out = _run(tmp_path, seats=None)       # the journals beside the runs attest the seats
     assert code == 0 and out.is_file()
     items, _digest = S.load_queue(out)               # the consuming seat's own reader
     assert [(i["issue"], i["notebook"]) for i in items] == [(5, NB), (7, "MyIA.AI.Notebooks/Y/Z.ipynb")]
     first, second = items
     assert Path(first["revise_from"]) == a.resolve() and "verify_from" not in first
     assert Path(second["verify_from"]) == b.resolve() and "revise_from" not in second
-    assert first["agent"] == "nb-luna-oai" and first["verifier_agent"] == "nb-terra"
+    assert first["agent"] == "notebook-coder-terra" and first["verifier_agent"] == "critic-sol"
+    assert second["agent"] == "notebook-coder-sol" and second["verifier_agent"] == "critic-terra"
+    # the trace's `models` block holds MODEL ids (args.coder_model / args.verifier_model):
+    # none of them may surface as a seat
+    assert "gpt-6." not in json.dumps(items)
     assert first["kernel_override"] == ".net-csharp" and second["kernel_override"] == "python3"
     assert first["revise_rounds"] == R.REVISE_ROUNDS_DEFAULT == 3
     assert first["max_stage"] == 5 and first["claim"] is True
@@ -199,7 +243,7 @@ def test_the_table_goes_to_stderr_and_dry_run_writes_nothing(tmp_path, capsys):
     _trace(tmp_path, issue=5)
     _trace(tmp_path, issue=9, verdict="pr-created", tag="pr")
     out = tmp_path / "queue.jsonl"
-    assert R.main(["--runs", str(tmp_path), "--out", str(out), "--dry-run"]) == 0
+    assert R.main(["--runs", str(tmp_path), "--out", str(out), "--dry-run", *SEATS]) == 0
     assert not out.exists()
     err = capsys.readouterr().err
     assert "REPRIS -> revise_from" in err and "#5" in err
@@ -215,7 +259,7 @@ def test_nothing_to_recycle_is_exit_3_and_no_file(tmp_path):
 
 def test_stdout_mode_prints_the_file(tmp_path, capsys):
     _trace(tmp_path, issue=5)
-    assert R.main(["--runs", str(tmp_path)]) == 0
+    assert R.main(["--runs", str(tmp_path), *SEATS]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["issue"] == 5
 
@@ -235,7 +279,8 @@ def _scheduler_log(where: Path, issue=5, nb=NB,
     `where` is the `--runs` directory it sits beside (the default reading), unless the
     caller points `--launch-from` at it."""
     p = where / "scheduler.jsonl"
-    p.write_text("\n".join([
+    lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
+    lines += [
         json.dumps({"kind": "queued", "key": f"#{issue}:{nb}",
                     "ts": "2026-12-04T11:33:21+00:00"}),
         json.dumps({"kind": "launched", "key": f"#{issue}:{nb}",
@@ -247,7 +292,8 @@ def _scheduler_log(where: Path, issue=5, nb=NB,
                             "--repair-rounds", "2", "--revise-rounds", "1",
                             "--claim", "--claim-late",
                             "--revise-from", "older-trace.json"]}),
-    ]) + "\n", encoding="utf-8")
+    ]
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return p
 
 
@@ -257,13 +303,27 @@ def test_a_trace_without_seats_is_blocked_until_a_journal_sits_beside_the_runs(t
     under the OpenAI mandate. The journal that ran the wave lives BESIDE it, so the seats are
     read with no typed path -- and with no journal the grain is refused, named, not guessed."""
     _trace(tmp_path, issue=5, models={"spec": None, "coder": None, "verifier": None})
-    code, out = _run(tmp_path)
+    code, out = _run(tmp_path, seats=None)
     assert code == 3 and not out.exists()
-    assert "siege agent ni dans la trace, ni dans le journal de la vague, ni en --agent" in \
-        capsys.readouterr().err
+    assert "siege agent ni dans le journal de la vague" in capsys.readouterr().err
     _scheduler_log(tmp_path)                     # beside the runs: read without any flag
-    code, out = _run(tmp_path)
+    code, out = _run(tmp_path, seats=None)
     assert code == 0 and S.load_queue(out)[0][0]["agent"] == "notebook-coder-terra"
+
+
+def test_the_traces_models_are_model_ids_and_never_a_seat(tmp_path, capsys):
+    """Blocking finding of the 04/12 review: the driver writes MODEL ids into `models`
+    (`args.coder_model` / `args.verifier_model`, nb_coder_driver.py:11879-11880). Reading
+    them as seats would emit `--agent gpt-6.1-terra`, which the driver's preflight refuses
+    (`refused-agent-unknown`) -- a line that looks attested and burns a launch slot. The
+    pass-through fields are the launch record's only."""
+    t = _trace(tmp_path, issue=5)                # models: model ids, as a real trace carries
+    assert R.resolved_seats(R.read_trace(t), {}, types.SimpleNamespace(
+        agent=None, verifier_agent=None)) == {"agent": None, "verifier_agent": None}
+    code, out = _run(tmp_path, seats=None)
+    assert code == 3 and not out.exists()
+    err = capsys.readouterr().err
+    assert "siege agent" in err and "gpt-6" not in err
 
 
 def test_a_batch_takes_each_wave_own_journal_with_no_typed_path(tmp_path):
@@ -324,7 +384,7 @@ def test_a_launch_record_without_our_grain_does_not_fabricate_a_seat(tmp_path, c
     assert code == 3 and not out.exists()
     err = capsys.readouterr().err
     assert "aucune mise en file" not in err              # the common case stays silent
-    assert "siege agent ni dans la trace" in err          # and the gap is the group's line
+    assert "siege agent ni dans le journal de la vague" in err   # the gap is the group's line
 
 
 def test_a_launch_value_the_scheduler_rejects_is_named_and_dropped(tmp_path, capsys):
@@ -348,14 +408,14 @@ def test_an_excluded_issue_is_named_not_silently_dropped(tmp_path, capsys):
     instead of the grain vanishing from the corpus."""
     _trace(tmp_path, issue=5)
     _trace(tmp_path, issue=7, tag="b", nb="MyIA.AI.Notebooks/Y/Z.ipynb")
-    code = R.main(["--runs", str(tmp_path), "--exclude", "5", "--dry-run"])
+    code = R.main(["--runs", str(tmp_path), "--exclude", "5", "--dry-run", *SEATS])
     assert code == 0
     err = capsys.readouterr().err
     assert "#5" in err and "exclu par --exclude (contrat de campagne)" in err
     assert "#7" in err and "REPRIS -> revise_from" in err
     out = tmp_path / "queue.jsonl"
     assert R.main(["--runs", str(tmp_path), "--exclude", "5", "--exclude", "7",
-                   "--out", str(out)]) == 3 and not out.exists()
+                   "--out", str(out), *SEATS]) == 3 and not out.exists()
 
 
 def test_an_issue_dump_named_issue_n_is_not_a_trace(tmp_path, capsys):
@@ -367,7 +427,7 @@ def test_an_issue_dump_named_issue_n_is_not_a_trace(tmp_path, capsys):
         {"assignees": [], "body": "See #13737.", "number": 14623}), encoding="utf-8")
     assert not R.is_trace({"assignees": [], "body": "x"})
     assert R.is_trace(R.read_trace(good))
-    assert R.main(["--runs", str(tmp_path)]) == 0
+    assert R.main(["--runs", str(tmp_path), *SEATS]) == 0
     err = capsys.readouterr().err
     assert "#None" not in err and "1 fichier(s) ignore(s) (pas une trace)" in err
 
@@ -375,10 +435,10 @@ def test_an_issue_dump_named_issue_n_is_not_a_trace(tmp_path, capsys):
 def test_since_bounds_the_corpus_and_a_naive_date_means_utc(tmp_path, capsys):
     _trace(tmp_path, issue=5, started="2026-11-01T10:00:00+00:00")
     p = _trace(tmp_path, issue=7, tag="new", started="2026-12-04T10:00:00+00:00")
-    assert R.main(["--runs", str(tmp_path), "--since", "2026-12-03"]) == 0
+    assert R.main(["--runs", str(tmp_path), "--since", "2026-12-03", *SEATS]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["issue"] == 7                       # the November trace is out
-    assert R.main(["--runs", str(tmp_path), "--since", "2026-12-05"]) == 3
+    assert R.main(["--runs", str(tmp_path), "--since", "2026-12-05", *SEATS]) == 3
     err = capsys.readouterr().err
     assert "anterieure a --since" in err
-    assert R.main(["--runs", str(tmp_path), "--since", "pas-une-date"]) == 2
+    assert R.main(["--runs", str(tmp_path), "--since", "pas-une-date", *SEATS]) == 2

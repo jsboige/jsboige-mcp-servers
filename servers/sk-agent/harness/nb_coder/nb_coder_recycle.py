@@ -264,6 +264,7 @@ def decide(pairs: list[tuple[Path, dict]], since: datetime | None = None,
     corpus : une trace anterieure est ecartee comme telle (les vagues d'il y a des semaines
     portent des reservations depuis longtemps relachees)."""
     launches = launches or {}
+    excluded = {str(x) for x in (getattr(args, "exclude", None) or ())}
     groups: dict[tuple, list[dict]] = {}
     for path, data in pairs:
         mode, reason = classify(data)
@@ -274,7 +275,6 @@ def decide(pairs: list[tuple[Path, dict]], since: datetime | None = None,
         key = (data.get("issue"), str(data.get("notebook") or ""))
         if mode and args is not None:
             row_blockers = row_blockers + seat_blockers(data, launches.get(key) or {}, args)
-        excluded = {str(x) for x in (getattr(args, "exclude", None) or ())}
         if str(data.get("issue")) in excluded:
             row_blockers = row_blockers + ["exclu par --exclude (contrat de campagne)"]
         row = {"path": path, "trace": data, "mode": mode, "reason": reason,
@@ -283,12 +283,18 @@ def decide(pairs: list[tuple[Path, dict]], since: datetime | None = None,
     out: list[dict] = []
     for key, rows in groups.items():
         rows.sort(key=lambda r: r["when"], reverse=True)
+        newest = rows[0]
         usable = [r for r in rows if r["mode"] and not r["blockers"]]
-        if usable:
+        if not newest["mode"]:
+            # Une trace TERMINALE plus recente clot le groupe (revue ai-01 du 04/12 12:54Z) :
+            # se rabattre sur une `verify-reject` plus ancienne remettrait en file un grain
+            # deja livre. Le verdict terminal l'emporte sur tout ce qui precede.
+            chosen, skipped = newest, rows[1:]
+        elif usable:
             chosen = usable[0]
             skipped = [r for r in rows if r is not chosen]
         else:
-            chosen = rows[0]
+            chosen = newest
             skipped = rows[1:]
         out.append({"issue": key[0], "notebook": key[1], "chosen": chosen,
                     "skipped": skipped})
@@ -297,15 +303,18 @@ def decide(pairs: list[tuple[Path, dict]], since: datetime | None = None,
 
 
 def resolved_seats(trace: dict, launch: dict, args) -> dict:
-    """Siege par role : le drapeau de l'appelant l'emporte, puis la mise en file precedente,
-    puis les presets nommes par la trace. Aucun defaut du driver n'est suppose -- sous le
-    mandat OpenAI du 03/12, un `agent` par defaut (`notebook-auditor`) n'est pas le siege
-    voulu, et une file qui le laisserait passer sans le dire travaillerait ailleurs."""
-    models = trace.get("models") or {}
+    """Siege par role : le drapeau de l'appelant l'emporte, puis la mise en file precedente.
+
+    Le bloc `models` de la trace n'est JAMAIS un siege : le driver y ecrit les MODELES
+    (`args.coder_model` / `args.verifier_model`, nb_coder_driver.py:11879-11880), pas des
+    presets ; un modele pose comme `agent` est refuse par le preflight du driver
+    (`refused-agent-unknown`), donc la ligne perdrait un creneau de lancement en se
+    presentant comme attestee (revue ai-01 du 04/12 12:54Z). Aucun defaut du driver n'est
+    suppose non plus -- sous le mandat OpenAI du 03/12, un `agent` par defaut
+    (`notebook-auditor`) n'est pas le siege voulu."""
     return {
-        "agent": args.agent or launch.get("agent") or models.get("coder"),
-        "verifier_agent": (args.verifier_agent or launch.get("verifier_agent")
-                           or models.get("verifier")),
+        "agent": args.agent or launch.get("agent"),
+        "verifier_agent": args.verifier_agent or launch.get("verifier_agent"),
     }
 
 
@@ -314,8 +323,8 @@ def seat_blockers(trace: dict, launch: dict, args) -> list[str]:
     out = []
     for role, flag in (("agent", "--agent"), ("verifier_agent", "--verifier-agent")):
         if not seats[role]:
-            out.append(f"siege {role} ni dans la trace, ni dans le journal de la vague, "
-                       f"ni en {flag}")
+            out.append(f"siege {role} ni dans le journal de la vague "
+                       f"(`<runs>/scheduler.jsonl` ou --launch-from), ni en {flag}")
     return out
 
 
@@ -365,8 +374,11 @@ def _print_table(decisions: list[dict], items: list[dict], emit_drain: bool,
             state = "EXCLU : " + c["reason"]
         print(f"#{d['issue']}  {verdict:26s}  {state}  [{c['path'].name}]", file=sys.stderr)
         for s in d["skipped"]:
-            why = ("plus ancienne" if s["mode"] and not s["blockers"]
-                   else " ; ".join(s["blockers"]) or s["reason"])
+            if not c["mode"]:
+                why = f"groupe clos par {c['path'].name} ({verdict})"
+            else:
+                why = ("plus ancienne" if s["mode"] and not s["blockers"]
+                       else " ; ".join(s["blockers"]) or s["reason"])
             print(f"    ecartee : {s['path'].name} -- {why}", file=sys.stderr)
     print(f"{len(decisions)} groupe(s), {len(items)} ligne(s) de file"
           + (f", {ignored} fichier(s) ignore(s) (pas une trace)" if ignored else "")
@@ -426,6 +438,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if since.tzinfo is None:
             since = since.replace(tzinfo=timezone.utc)
+
+    if args.out:
+        parent = Path(args.out).parent
+        if not parent.is_dir():                   # jamais une FileNotFoundError en fin de course
+            print(f"--out : le dossier parent n'existe pas : {parent}", file=sys.stderr)
+            return 2
 
     sys.path.insert(0, str(HERE))
     import nb_coder_scheduler as sched
