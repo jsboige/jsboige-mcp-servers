@@ -241,20 +241,53 @@ def note_content_verdict(rec: dict, verdict: str) -> str:
     return verdict
 
 
+# 03/12 (roo-extensions #5098): a failed mint was written nowhere. o135's third verify died
+# 13:41:50Z on "Bad credentials (401)" and its trace carried only the 401 -- a quota wall
+# (mint rc=2 UNREACHABLE), a dead credential (rc=1 DEFECT) and a hung forge (timeout) were
+# indistinguishable. TOKEN_MINT journals the last mint's return code and stderr tail; the
+# token, the key and stdout (which carries the token on success) never enter it.
+TOKEN_MINT: dict = {}
+_TOKEN_MINT_TAIL = 300
+_TOKEN_LIKE = re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
+
+
+def _note_token_mint(ok: bool | None, rc: int | None, stderr_tail: str | None,
+                     fallback: str | None) -> None:
+    tail = _TOKEN_LIKE.sub("[redacted]", (stderr_tail or "").strip())[-_TOKEN_MINT_TAIL:]
+    TOKEN_MINT.update(token_source="github-app" if fallback is None else "pinned", ok=ok, rc=rc,
+                      stderr_tail=tail or None, fallback=fallback, at=utcnow())
+
+
+def token_mint_record() -> dict:
+    """The last mint's outcome, for the traces. Never a token, a key, nor stdout."""
+    return dict(TOKEN_MINT)
+
+
 def app_token(repo_dir: Path) -> str | None:
     """Requirement #5: 1-hour installation token, never persisted, never in the model context.
-    Without a GitHub App, the token of a logged-in gh account that can push (pinned_gh_token)."""
+    Without a GitHub App, the token of a logged-in gh account that can push (pinned_gh_token).
+    A configured App whose mint fails gets NO fallback: the run must stop rather than spend
+    under the active account (run_revision refuses on it)."""
     app_id = os.environ.get("NBCODER_GH_APP_ID")
     key = os.environ.get("NBCODER_GH_KEY")
     if not app_id or not key:
+        _note_token_mint(None, None, None, "app-unconfigured")
         return pinned_gh_token()
     script = repo_dir / "scripts/secrets/github_app_token.py"
     if not script.is_file():
+        _note_token_mint(None, None, None, "mint-script-missing")
         return pinned_gh_token()
-    p = subprocess.run([sys.executable, str(script), "--app-id", app_id, "--key", key,
-                        "--repo", "jsboige/CoursIA", "--quiet"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-    tok = (p.stdout or "").strip().splitlines()[-1] if p.returncode == 0 else ""
+    try:
+        p = subprocess.run([sys.executable, str(script), "--app-id", app_id, "--key", key,
+                            "--repo", "jsboige/CoursIA", "--quiet"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60)
+    except subprocess.TimeoutExpired:
+        _note_token_mint(False, None, "mint timed out after 60s", None)
+        raise
+    lines = (p.stdout or "").strip().splitlines()
+    tok = lines[-1] if p.returncode == 0 and lines else ""   # rc=0 with an empty stdout is a failed mint
+    _note_token_mint(bool(tok), p.returncode, p.stderr, None)
     if tok:
         GH_IDENTITY.update(source="github-app", login=None)
     return tok or None
@@ -7910,7 +7943,13 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         t = json.loads(trace.read_text(encoding="utf-8"))
         entry |= {"verdict": t.get("verdict"), "model_used": t.get("model_used"),
                   "findings": (t.get("answer") or {}).get("findings"),
+                  # 03/12 (#5098): the verifier's RULING on the builder's contested claims
+                  # — the operator needs it to arbitrate, and the driver to know a contest
+                  # was settled instead of repeated.
+                  "contests": (t.get("answer") or {}).get("contests"),
                   "conversation_id": t.get("conversation_id"), **served_fields(t)}
+        if t.get("token_mint"):
+            entry["token_mint"] = t["token_mint"]
         # The verifier's call never answered for a reason that says RETRY (29/11,
         # CoursIA#29108): read with the build stages' own helper, from the full call error
         # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
@@ -8843,8 +8882,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     nb_rel = args.notebook.replace("\\", "/")
     branch = delivery_branch(args)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
-    entry: dict = {"branch": branch, "gh_token": gh_token_state,
-                   "git_auth": git_auth}
+    entry: dict = {"branch": branch, "gh_token": gh_token_state, "git_auth": git_auth}
+    if gh_token_state != "no-app":
+        entry["token_mint"] = token_mint_record()      # the re-mint's own outcome (#5098)
     if git_auth == "shadowed":
         # 30/11 (review myia-web2:roo-extensions, point 3b): the launch's header
         # was rewritten, but another Authorization extraheader reaches git for
@@ -9984,6 +10024,65 @@ def contest_maintained(contested, findings) -> bool:
     return not cells or bool(cells & _cell_ids(findings))
 
 
+# 03/12 (roo-extensions #5098). The stop rule above reads the CONTESTED-ONLY round only. A
+# builder that edits cells AND contests a major keeps the loop paying: measured on
+# CoursIA#29955 (o136, --revise-from, two rounds) the coder contested the same major twice
+# and introduced a second one -- two model calls, two full real-LLM re-executions and two
+# verifies, for a draft nobody had arbitrated. One contested round on the same major is
+# paid; the second belongs to the OPERATOR. The verdict stays verify-reject (the resume
+# gate and the release motif read it); the state is said beside it.
+NEEDS_OPERATOR_STATE = "needs-operator"
+
+
+def contested_majors_standing(contested, findings) -> list:
+    """Cells the builder CONTESTED on which the verifier's judgment still puts a MAJOR."""
+    majors = {f.get("cell") for f in (findings or [])
+              if isinstance(f, dict) and f.get("severity") == "major"}
+    return sorted(c for c in _cell_ids(contested) & majors if isinstance(c, int))
+
+
+def needs_operator_block(args, rec: dict, entry: dict, standing: list, out_dir: Path) -> dict:
+    """The hand-over: the contested claims (the builder's, the verifier's rulings), the
+    majors that still stand, and the ready-made resume line -- revise_from on this run's
+    trace + an operator-cells template written next to it. Nothing re-reads the trace."""
+    issue = getattr(args, "issue", None)
+    trace = Path(out_dir) / f"issue-{issue}.json"
+    template = Path(out_dir) / f"operator-cells-issue-{issue}-r{entry.get('round')}.json"
+    findings = [f for f in (rec.get("verify") or {}).get("findings") or []
+                if isinstance(f, dict)]
+    contested = entry.get("contested") or []
+    rulings = [c for c in (rec.get("verify") or {}).get("contests") or []
+               if isinstance(c, dict)]
+    kept = [f for f in findings
+            if f.get("severity") == "major" and f.get("cell") in standing]
+    template.write_text(json.dumps({
+        "_read_me": ("nb_coder needs-operator (roo-extensions #5098): the builder contested a "
+                     "major and the verifier maintained it. Fill `cells` with the cells YOU "
+                     "rewrite: [{\"idx\": <int>, \"cell_type\": \"code|markdown\", \"source\": "
+                     "\"...\"}]. An empty `cells` is refused on purpose, before any spend. "
+                     "`contested`/`addressed` here would be YOUR claims, never the builder's: "
+                     "leave them out unless you contest a standing finding yourself."),
+        "cells": [],
+        "_standing_majors": kept,
+        "_other_findings": [f for f in findings if f not in kept],
+        "_contested_by_builder": contested,
+        "_verifier_rulings": rulings,
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"reason": "contested-major-maintained", "round": entry.get("round"),
+            "cells": standing, "contested": contested, "contests": rulings,
+            "standing": kept,
+            "findings": findings, "trace": str(trace), "operator_cells": str(template),
+            "queue_line": {"issue": issue, "notebook": _norm_rel(getattr(args, "notebook", "")),
+                           "revise_from": str(trace), "operator_cells": str(template),
+                           "revise_rounds": getattr(args, "revise_rounds", None),
+                           "max_stage": getattr(args, "max_stage", None)}}
+
+
+def hand_over_to_operator(args, rec: dict, entry: dict, standing: list, out_dir: Path) -> None:
+    rec["state"] = NEEDS_OPERATOR_STATE
+    rec["needs_operator"] = needs_operator_block(args, rec, entry, standing, out_dir)
+
+
 async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path: Path,
                       kname: str, exec_dir: Path, conventions: str, create_mode: bool,
                       wt_path: Path, out_dir: Path) -> None:
@@ -10167,6 +10266,13 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             entry["majors_out"] = sum(1 for f in out if f.get("severity") == "major")
         entry["elapsed_s"] = round(time.time() - t0, 1)
         done += 1
+        judged = [f for f in (rec.get("verify") or {}).get("findings") or []
+                  if isinstance(f, dict)]
+        # The VERIFIER's own judgment only (no `source`: a gate- or execution-reject keeps
+        # its rounds, a mechanical gate is not argued with) on a verify-* verdict.
+        standing = (contested_majors_standing(entry.get("contested"), judged)
+                    if (rec.get("verify") or {}).get("source") is None
+                    and str(rec.get("verdict") or "").startswith("verify-") else [])
         if contested_only:
             # The unchanged draft was independently judged once more. A reject that still
             # stands on a cell the builder CONTESTED is final for this invocation: looping
@@ -10175,14 +10281,21 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             # revision. A reject whose contested cells were all LIFTED is another matter:
             # it rests on findings the builder has never seen, and the loop goes on to hand
             # them over (fournée o20, CoursIA#27742 — contest_maintained).
-            out = [f for f in (rec.get("verify") or {}).get("findings") or []
-                   if isinstance(f, dict)]
+            out = judged
             if (not str(rec.get("verdict") or "").startswith("verify-") or not out):
                 break               # not re-judged, or nothing actionable: as before
             entry["contest"] = ("maintained" if contest_maintained(entry.get("contested"), out)
                                 else "lifted")
             if entry["contest"] == "maintained":
+                if standing:
+                    hand_over_to_operator(args, rec, entry, standing, out_dir)
                 break
+        elif standing:
+            # The builder changed cells AND contested a major the verifier maintains: one
+            # such round is paid, the next is the operator's (NEEDS_OPERATOR_STATE).
+            entry["contest"] = "maintained"
+            hand_over_to_operator(args, rec, entry, standing, out_dir)
+            break
         if (rec.get("verdict") == "verify-reject"
                 and revise_round_extends(done, budget, cap, source_in,
                                          (rec.get("verify") or {}).get("source"),
@@ -10562,6 +10675,7 @@ async def run_revision(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-foreign-origin:{origin or 'no-origin'}"
         return rec
     token = refresh_gh_token(repo)
+    rec["token_mint"] = token_mint_record()
     if not token and (os.environ.get("NBCODER_GH_APP_ID") or os.environ.get("NBCODER_GH_KEY")):
         # spending under dead credentials cost two waves of poisoned traces on 23/11
         rec["verdict"] = "refused-gh-token-refresh"
@@ -10693,6 +10807,7 @@ async def run(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-foreign-origin:{origin or 'no-origin'}"
         return rec
     token = refresh_gh_token(repo)
+    rec["token_mint"] = token_mint_record()
     if not token and (os.environ.get("NBCODER_GH_APP_ID") or os.environ.get("NBCODER_GH_KEY")):
         rec["verdict"] = "refused-gh-token-refresh"
         return rec
@@ -11892,6 +12007,9 @@ def main() -> int:
         rec["verdict"] = f"crashed:{type(exc).__name__}: {str(exc)[:300]}"
         if github_rate_limited(str(exc)):
             rec["verdict"] = rate_limit_verdict(github_core_reset())
+        if TOKEN_MINT and not rec.get("token_mint"):
+            # a mint that raised (hung forge) never reached rec["token_mint"]: journal it here (#5098)
+            rec["token_mint"] = token_mint_record()
         # `dry` is NOT forced here: it says "the run stopped before stage 5", which a crash on
         # --max-stage 5 does not mean (co-review of #442, F4-1). rec already carries the true
         # value from main() — a crash is a crash, not a dry run.
@@ -11909,7 +12027,8 @@ def main() -> int:
     out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
     with open(Path(args.out_dir) / "ledger.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps({k: rec.get(k) for k in
-                             ("issue", "notebook", "started", "finished", "verdict", "lane")}
+                             ("issue", "notebook", "started", "finished", "verdict", "lane",
+                              "state", "token_mint")}
                             | {"stage0_s": rec.get("stage0_s"), "stage1_s": rec.get("stage1_s"),
                                "stage2_s": rec.get("stage2_s"), "stage4_s": rec.get("stage4_s"),
                                "stage5_s": rec.get("stage5_s"),
@@ -11924,7 +12043,7 @@ def main() -> int:
                               ensure_ascii=False) + "\n")
     print(json.dumps({k: rec.get(k) for k in
                       ("issue", "verdict", "stage0_s", "stage1_s", "stage2_s", "stage4_s",
-                       "stage5_s", "kernel_id")}
+                       "stage5_s", "kernel_id", "state")}
                      | {"verify": (rec.get("verify") or {}).get("verdict"),
                         "revisions": [r.get("result") for r in rec.get("revisions") or []],
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))

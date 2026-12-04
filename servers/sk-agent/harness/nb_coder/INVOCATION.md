@@ -117,6 +117,44 @@ Verdicts `ok` : `built-executed-ok`, `gates-ok`, `stage0-only`, `stage1-only`,
 `verify-approved`, `pr-created`. Sous `max_stage 5` le run est **sec** : ni
 branche, ni commit, ni push, ni PR.
 
+### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
+
+Mesuré sur CoursIA#29955 (o136) : le producteur conteste le même majeur à chaque tour et en
+introduit un autre — deux appels, deux ré-exécutions réelles, deux vérifications, sans
+arbitrage. Trois règles, depuis :
+
+- **Un seul tour contesté sur un même majeur est payé.** Le vérificateur ayant maintenu un
+  `major` sur une cellule que le producteur a **contestée** (édition de cellules ou réponse
+  sans édition), la boucle s'arrête : `verdict` reste `verify-reject` (la reprise et le motif
+  de release le lisent) et la trace porte `state: "needs-operator"` avec un bloc
+  `needs_operator` — les affirmations du producteur (`contested`), l'arbitrage du
+  vérificateur (`contests`), les majeurs qui tiennent (`standing`), et la **ligne de file
+  prête** (`queue_line` : `revise_from` sur cette trace + `operator_cells`). Un gabarit
+  `operator-cells-issue-<N>-r<tour>.json` est écrit à côté de la trace, `cells` **vide** :
+  `load_operator_cells` le refuse (« no cells ») jusqu'à ce que l'opérateur le remplisse —
+  jamais une source substitut ne s'applique. Un constat contesté que le vérificateur
+  **lève** ne passe rien : la boucle continue (CoursIA#27742). Un défaut de porte cité sur
+  la cellule contestée n'est pas un constat du vérificateur : il garde ses tours.
+- **Le vérificateur arbitre chaque contestation** (option (a) de l'issue : la vérification
+  contre les clauses de conservation de sa propre référence — SPEC en mode création, SOURCE
+  et critères d'acceptation sinon — plutôt qu'une ligne de précédence ajoutée à la spec).
+  Sa réponse porte `contests: [{cell, ruling: upheld|rejected, detail}]`, et une
+  contestation qui contredit une clause de conservation est refusée en citant la clause.
+  Le `detail` est ce que l'opérateur lit pour trancher.
+- **Le mint App est journalisé** (`token_mint` dans la trace du driver et du vérificateur,
+  `state` et `token_mint` dans `ledger.jsonl`) : code de retour et queue de stderr de
+  `github_app_token.py` (`DEFECT:` clé morte, `UNREACHABLE:` mur de quota, délai dépassé).
+  Jusqu'ici un 401 sur `fetch_issue` ne laissait que le 401. Le jeton, la clé et stdout
+  n'y entrent jamais ; un motif de jeton dans stderr est masqué.
+
+Le scheduler expose l'état sur le grain (`needs_operator`), l'événement `failed` et le
+motif de release (`needs operator cells: …`). La politique de claim est inchangée : première
+défaillance de contenu, le claim est gardé et `resumable_trace` nomme la trace ; sur un
+lancement déjà repris, il est libéré comme avant.
+
+Tests : `test_nb_coder_revise.py`, `test_nb_coder_gh_pin.py`,
+`test_nb_coder_claim_release.py`.
+
 ### audit — vérification indépendante (producteur ≠ vérificateur)
 
 | clé | requis | sens |
