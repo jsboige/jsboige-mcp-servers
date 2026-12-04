@@ -11671,8 +11671,18 @@ def main() -> int:
     if args.revise_from and (args.from_spec or args.source_nb or args.meta_from):
         ap.error("--revise-from reads the creation mode from the trace: do not pass "
                  "--from-spec / --source-nb / --meta-from with it")
-    if args.revise_from and args.revise_rounds <= 0:
-        ap.error("--revise-from needs --revise-rounds >= 1")
+    if args.revise_from and args.revise_rounds <= 0 and not args.operator_cells:
+        # Zero is admitted only where nothing is left for the coder to attack: an
+        # operator-cells resume has already ANSWERED the carried findings, and the
+        # verifier alone judges that answer. Measured twice on po-2028 (03-04/12):
+        # o160b, the CLI floor of 1 spent two coder turns (~100k prompt tokens) after
+        # an operator verdict and left the notebook worse than the operator state;
+        # o161a, the same 1 became THREE turns through revise_extend. At 0 the loop
+        # returns before either budget is read, so a reject simply stands and the
+        # trace stays resumable with a corrected payload.
+        ap.error("--revise-from needs --revise-rounds >= 1 unless --operator-cells "
+                 "carries the answer: an operator round is judged by the verifier "
+                 "alone, and a reject stays resumable with a corrected payload")
     if args.operator_cells and not args.revise_from:
         ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
                  "--verify-from recovery has no prior judgment for the operator to answer")

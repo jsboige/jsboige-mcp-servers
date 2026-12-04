@@ -96,7 +96,8 @@ ITEM_FIELDS = {
     "timeout": int,
     "max_tokens": int,
     "repair_rounds": int,
-    "revise_rounds": int,      # constructive-review rounds after a verify-reject
+    "revise_rounds": int,      # constructive-review rounds after a verify-reject; 0 is the
+                               # operator-answered mode (with operator_cells only, 04/12)
     "revise_max_tokens": int,  # --revise-max-tokens: per-grain cap of ONE revision answer
     "allow_foreign_origin": bool,
     "revise_from": str,        # --revise-from <issue-N.json> (22/11): RESUME a content failure
@@ -814,6 +815,11 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
             if not Path(item["operator_cells"]).is_file():
                 raise QueueError(f"queue line {lineno}: operator_cells file not found: "
                                  f"{item['operator_cells']}")
+        if (item.get("revise_from") and item.get("revise_rounds") == 0
+                and not item.get("operator_cells")):
+            raise QueueError(f"queue line {lineno}: a resumed grain with revise_rounds 0 needs "
+                             "operator_cells — zero is the operator-answered mode, not a way to "
+                             "run a resume with no one to answer the findings")
         if len(item.get("intention") or "") > INTENTION_MAX_CHARS:
             raise QueueError(
                 f"queue line {lineno}: intention is {len(item['intention'])} chars, more "

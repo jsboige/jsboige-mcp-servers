@@ -14,7 +14,9 @@ tested 12/12 rode the intention, never reached the coder, and the resume failed 
 very finding that cell fixed. `--operator-cells <file.json>` carries such cells in the
 schema of a model revision answer. The harness applies them before any model turn, then
 re-executes, gates and verifies the notebook independently. A reject takes the normal
-model rounds.
+model rounds — unless the lane declares `--revise-rounds 0` (04/12, admitted with
+operator cells only): the operator's answer is then the whole answer, the reject stands
+and the trace stays resumable with a corrected payload.
 
 Pinned here:
 - the payload's validation, which fails closed before any spend;
@@ -323,6 +325,28 @@ def test_a_reject_after_the_operator_round_takes_the_model_rounds(monkeypatch, t
     assert len(got["revisions"]) == 1 and got["operator_revisions"][0]["result"] == "applied"
 
 
+def test_a_zero_round_operator_resume_spends_no_coder_turn_on_a_reject(monkeypatch, tmp_path):
+    """revise_rounds 0 is the operator-answered mode the CLI admits with --operator-cells
+    (04/12): the operator answered the carried findings, the verifier alone judges, and a
+    reject is NOT attacked by the coder — the trace stays resumable with a corrected
+    payload. Measured need (o160b, 03/12): the CLI floor of 1 spent two coder turns
+    (~100k prompt tokens) after an operator verdict and left the notebook worse than the
+    operator state it started from."""
+    new = [{"cell": 1, "severity": "major", "detail": "toujours trois chiffres"}]
+    calls = _harness(monkeypatch, verdicts=[("reject", new)])
+    got = _resume(_args(tmp_path, _trace(tmp_path), _payload(tmp_path, OP),
+                        revise_rounds=0))
+    assert got["verdict"] == "verify-reject"
+    # zero rounds never enter the loop: no coder turn was paid and the trace carries no
+    # `revisions` list at all (every reader already goes through .get(...) or [])
+    assert calls["sk"] == [] and not got.get("revisions")
+    assert [p["round"] for p in calls["verify"]] == ["operator"]
+    entry, = got["operator_revisions"]
+    assert entry["result"] == "applied" and entry["exec"] == "built-executed-ok"
+    # still resumable: the carried judgment is the operator round's own reject
+    assert got["verify"]["findings"] == new
+
+
 def test_a_failed_execution_after_the_operator_round_is_seeded_into_the_loop(monkeypatch,
                                                                              tmp_path):
     calls = _harness(monkeypatch, fail_cells=(1,), real_loop=False)
@@ -429,6 +453,29 @@ def test_cli_refuses_operator_cells_without_a_revise_from(monkeypatch, capsys):
     assert "--revise-from resume only" in capsys.readouterr().err
 
 
+def test_cli_admits_zero_revise_rounds_when_operator_cells_carry_the_answer(monkeypatch,
+                                                                             tmp_path):
+    """The positive half of the guard test_nb_coder_revise.py pins: 0 without operator
+    cells is still refused there; 0 WITH them reaches the resume unchanged."""
+    seen = {}
+
+    async def fake_rev(args, rec):
+        seen["revise_rounds"] = args.revise_rounds
+        rec["verdict"] = "verify-reject"
+        return rec
+
+    monkeypatch.setattr(D, "run_revision", fake_rev)
+    monkeypatch.setattr(D, "_preflight", lambda ap, args: None)
+    monkeypatch.setattr(D, "engine_tokens", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py", "--issue", "1", "--notebook",
+                                      "S/N.ipynb", "--repo", "D:/repo", "--max-stage", "4",
+                                      "--out-dir", str(tmp_path), "--revise-from", "t.json",
+                                      "--operator-cells", "op.json",
+                                      "--revise-rounds", "0"])
+    D.main()
+    assert seen["revise_rounds"] == 0
+
+
 def test_scheduler_forwards_operator_cells_with_revise_from(tmp_path):
     import test_nb_coder_scheduler as TS
     op = _payload(tmp_path, OP)
@@ -444,6 +491,8 @@ def test_scheduler_forwards_operator_cells_with_revise_from(tmp_path):
     ({"operator_cells": "OP"}, "revise_from resume only"),
     ({"revise_from": "D:/t/issue-44.json", "operator_cells": "ABSENT"},
      "operator_cells file not found"),
+    ({"revise_from": "D:/t/issue-44.json", "revise_rounds": 0},
+     "revise_rounds 0 needs operator_cells"),
     ({"intention": "x" * 2001}, "intention is 2001 chars"),
 ])
 def test_scheduler_refuses_a_misused_operator_field_or_a_long_intention(tmp_path, item, needle):
@@ -462,3 +511,19 @@ def test_scheduler_accepts_an_intention_at_the_bound(tmp_path):
                                    "intention": "x" * TS.S.INTENTION_MAX_CHARS}])
     items, _ = TS.S.load_queue(q)
     assert len(items) == 1
+
+
+def test_scheduler_accepts_and_forwards_a_zero_round_operator_resume(tmp_path):
+    """0 WITH operator_cells is the operator-answered mode: the queue accepts it and the
+    driver command carries it verbatim (a dropped or defaulted 0 would silently re-open
+    the coder rounds this mode exists to avoid)."""
+    import test_nb_coder_scheduler as TS
+    op = _payload(tmp_path, OP)
+    sched = TS.make_sched(tmp_path, [{"issue": 44, "notebook": "A/D.ipynb", "max_stage": 5,
+                                      "revise_from": "D:/t/issue-44.json",
+                                      "operator_cells": str(op), "revise_rounds": 0}])
+    item = sched.items_by_key["#44:A/D.ipynb"]
+    assert item["revise_rounds"] == 0
+    cmd = sched.driver_command(item)
+    i = cmd.index("--revise-rounds")
+    assert cmd[i + 1] == 0 or cmd[i + 1] == "0"
