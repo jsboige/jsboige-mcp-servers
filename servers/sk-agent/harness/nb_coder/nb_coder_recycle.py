@@ -34,6 +34,12 @@ les autres sont nommees comme ecartees, jamais silencieuses.
 Les presets (`agent`, `verifier_agent`) et le kernel sont RELUS dans la trace mesuree, pas
 retapes : `--agent` / `--verifier-agent` / `--kernel` ne servent qu'a forcer une autre valeur.
 
+`revise_from` est absolu et `blockers()` / `worktree_to_restore()` lisent le disque local :
+la file est liee a l'hote qui l'a construite. `trace_paths` exclut les copies
+`issue-N.pre-*.json` : la comparaison porte sur les vagues (repertoires de run), pas sur
+les fichiers d'un meme repertoire. Un refus qui reecrit `issue-N.json` dans ce repertoire
+masque l'ancien rejet ; ne pas conclure « rien a recycler » depuis un seul repertoire.
+
 `--revise-drain` n'est emis que si le scheduler de CET arbre connait le champ : une file
 produite ici reste lisible par un harnais anterieur au drain.
 """
@@ -49,6 +55,7 @@ HERE = Path(__file__).resolve().parent
 
 RESUME_REJECT = "verify-reject"
 RESUME_CRASH = "verify-error"
+DELIVERED_VERDICTS = frozenset({"verify-approved", "pr-created"})
 
 REVISE_ROUNDS_DEFAULT = 3
 MAX_STAGE_DEFAULT = 5
@@ -126,6 +133,7 @@ def blockers(trace: dict) -> list[str]:
 
 
 def _when(trace: dict) -> datetime:
+    times = []
     for key in ("started", "finished"):
         raw = trace.get(key)
         if not raw:
@@ -134,8 +142,8 @@ def _when(trace: dict) -> datetime:
             dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
         except ValueError:
             continue
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    return datetime(1970, 1, 1, tzinfo=timezone.utc)
+        times.append(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc))
+    return max(times, default=datetime(1970, 1, 1, tzinfo=timezone.utc))
 
 
 def read_trace(path: Path) -> dict | None:
@@ -285,10 +293,8 @@ def decide(pairs: list[tuple[Path, dict]], since: datetime | None = None,
         rows.sort(key=lambda r: r["when"], reverse=True)
         newest = rows[0]
         usable = [r for r in rows if r["mode"] and not r["blockers"]]
-        if not newest["mode"]:
-            # Une trace TERMINALE plus recente clot le groupe (revue ai-01 du 04/12 12:54Z) :
-            # se rabattre sur une `verify-reject` plus ancienne remettrait en file un grain
-            # deja livre. Le verdict terminal l'emporte sur tout ce qui precede.
+        if content_verdict(newest["trace"]) in DELIVERED_VERDICTS:
+            # Seule une livraison clot le groupe, pas un refus ou deferral d'instrument.
             chosen, skipped = newest, rows[1:]
         elif usable:
             chosen = usable[0]
@@ -329,7 +335,8 @@ def seat_blockers(trace: dict, launch: dict, args) -> list[str]:
 
 
 def item_for(trace: dict, mode: str, trace_path: Path, args, known_fields: set,
-             launch: dict) -> dict:
+             launch: dict, notes: list | None = None) -> dict:
+    notes = notes if notes is not None else []
     item = {
         "issue": int(trace["issue"]),
         "notebook": str(trace["notebook"]),
@@ -345,6 +352,14 @@ def item_for(trace: dict, mode: str, trace_path: Path, args, known_fields: set,
                   "max_tokens", "timeout", "repair_rounds", "claim_late"):
         if field in launch:
             item[field] = launch[field]
+    if item.get("claim_late") and (item["claim"] is False or item["max_stage"] < 5):
+        # Les deux refus du lecteur du scheduler, appliques a la source : un `claim_late`
+        # recopie du journal ne voyage ni avec `--no-claim` ni sous l'etape 5 (mesure
+        # 04/12 sur le corpus po-2028 : `queue line 2: claim_late defers claim`).
+        why = ("claim false (--no-claim)" if item["claim"] is False
+               else f"max_stage={item['max_stage']} < 5")
+        notes.append(f"#{item['issue']} : claim_late du journal omis ({why})")
+        item.pop("claim_late")
     kernel = args.kernel or launch.get("kernel_override") or (trace.get("kernel") or {}).get(
         "kernel_name")
     if kernel:
@@ -374,7 +389,7 @@ def _print_table(decisions: list[dict], items: list[dict], emit_drain: bool,
             state = "EXCLU : " + c["reason"]
         print(f"#{d['issue']}  {verdict:26s}  {state}  [{c['path'].name}]", file=sys.stderr)
         for s in d["skipped"]:
-            if not c["mode"]:
+            if verdict in DELIVERED_VERDICTS:
                 why = f"groupe clos par {c['path'].name} ({verdict})"
             else:
                 why = ("plus ancienne" if s["mode"] and not s["blockers"]
@@ -402,7 +417,11 @@ def _validated(items: list[dict], out: Path | None) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=(
+        "La file est liee a l'hote : revise_from est absolu et les verrous lisent le disque "
+        "local. trace_paths exclut issue-N.pre-*.json : la comparaison porte sur les vagues "
+        "(repertoires de run). Un refus reecrivant issue-N.json dans le meme repertoire "
+        "masque l'ancien rejet ; un seul repertoire ne prouve pas qu'il n'y a rien a recycler."))
     ap.add_argument("--runs", action="append", required=True, metavar="DIR",
                     help="repertoire de runs a fouiller (repetable)")
     ap.add_argument("--out", default=None, help="fichier de file JSONL (defaut : stdout)")
@@ -483,21 +502,26 @@ def main(argv: list[str] | None = None) -> int:
     chosen = [(d, d["chosen"]) for d in decisions
               if d["chosen"]["mode"] and not d["chosen"]["blockers"]]
     items = [item_for(x["trace"], x["mode"], x["path"], args, known,
-                      launches.get((d["issue"], d["notebook"])) or {})
+                      launches.get((d["issue"], d["notebook"])) or {}, launch_notes)
              for d, x in chosen]
     emit_drain = "revise_drain" in known and args.revise_drain is not None
     for note in launch_notes:
         print(note, file=sys.stderr)
+    if items:
+        try:
+            text = _validated(items, Path(args.out) if args.out else None)
+        except Exception as exc:                  # QueueError et toute autre forme
+            print(f"file refusee par le lecteur du scheduler : {exc}", file=sys.stderr)
+            return 2
     _print_table(decisions, items, emit_drain, ignored)
     if args.dry_run:
-        return 0
+        print("dry-run : " + ("file validee par load_queue ; " if items else
+                            "aucune ligne a valider ; ") +
+              "aucune file publiee ; execution du driver et reservation non verifiees",
+              file=sys.stderr)
+        return 0 if items else 3
     if not items:
         return 3                                  # rien a recycler : ce n'est pas une faute
-    try:
-        text = _validated(items, Path(args.out) if args.out else None)
-    except Exception as exc:                      # QueueError et toute autre forme
-        print(f"file refusee par le lecteur du scheduler : {exc}", file=sys.stderr)
-        return 2
     if args.out:
         out = Path(args.out)
         tmp = out.with_suffix(out.suffix + ".tmp")

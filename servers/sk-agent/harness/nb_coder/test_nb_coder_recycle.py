@@ -161,12 +161,13 @@ def test_an_out_path_whose_parent_is_missing_is_named_not_a_traceback(tmp_path, 
     assert code == 2 and "le dossier parent n'existe pas" in capsys.readouterr().err
 
 
-def test_a_newer_terminal_trace_closes_the_group(tmp_path, capsys):
+@pytest.mark.parametrize("verdict", ["verify-approved", "pr-created"])
+def test_a_newer_terminal_trace_closes_the_group(tmp_path, capsys, verdict):
     """Second blocking finding of the 04/12 review: a grain delivered since its last rejection
     must not be re-queued from the older `verify-reject`. The terminal verdict wins over
     anything before it, and the older trace is named as closed rather than silently skipped."""
     old = _trace(tmp_path, issue=5, started="2026-12-04T09:00:00+00:00")
-    new = _trace(tmp_path, issue=5, tag="done", verdict="verify-approved",
+    new = _trace(tmp_path, issue=5, tag="done", verdict=verdict,
                  started="2026-12-04T12:00:00+00:00")
     pairs = [(p, R.read_trace(p)) for p in R.trace_paths([tmp_path])]
     (d,) = R.decide(pairs)
@@ -174,7 +175,46 @@ def test_a_newer_terminal_trace_closes_the_group(tmp_path, capsys):
     assert [s["path"] for s in d["skipped"]] == [old]
     code, out = _run(tmp_path)
     assert code == 3 and not out.exists()
-    assert f"groupe clos par {new.name} (verify-approved)" in capsys.readouterr().err
+    assert f"groupe clos par {new.name} ({verdict})" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("verdict", ["refused-agent-unknown", "kernel-start-failed",
+                                    "deferred-by-provider-rate-limit:wall"])
+def test_newer_instrument_failure_does_not_hide_older_reject(tmp_path, capsys, verdict):
+    old = _trace(tmp_path, started="2026-12-04T09:00:00+00:00")
+    _trace(tmp_path, run="run-b", tag="new", verdict=verdict,
+           started="2026-12-04T12:00:00+00:00")
+    code, out = _run(tmp_path)
+    assert code == 0
+    items, _ = S.load_queue(out)
+    assert len(items) == 1 and Path(items[0]["revise_from"]) == old.resolve()
+    assert "groupe clos" not in capsys.readouterr().err
+
+
+def test_latest_finished_run_wins_even_if_it_started_earlier(tmp_path):
+    long = _trace(tmp_path, started="2026-12-04T09:00:00+00:00",
+                  extra={"finished": "2026-12-04T12:00:00+00:00"})
+    _trace(tmp_path, run="run-b", started="2026-12-04T10:00:00+00:00",
+           extra={"finished": "2026-12-04T11:00:00+00:00"})
+    (decision,) = R.decide([(p, R.read_trace(p)) for p in R.trace_paths([tmp_path])])
+    assert decision["chosen"]["path"] == long
+
+
+def test_validation_failure_precedes_table_including_dry_run(tmp_path, capsys, monkeypatch):
+    _trace(tmp_path)
+    def reject(_path):
+        raise ValueError("invalid queue")
+    monkeypatch.setattr(S, "load_queue", reject)
+    for extra in ([], ["--dry-run"]):
+        assert R.main(["--runs", str(tmp_path), *SEATS, *extra]) == 2
+        captured = capsys.readouterr()
+        assert "invalid queue" in captured.err and "REPRIS" not in captured.err
+        assert not captured.out
+
+
+def test_empty_dry_run_returns_nothing_exit_code(tmp_path, capsys):
+    assert R.main(["--runs", str(tmp_path), "--dry-run"]) == 3
+    assert "aucune ligne a valider" in capsys.readouterr().err
 
 
 # ------------------------------------------------------------------- the file
@@ -370,6 +410,23 @@ def test_the_launch_record_carries_the_seats_and_limits_never_the_revision_budge
     assert item["repair_rounds"] == 2
     assert item["revise_rounds"] == R.REVISE_ROUNDS_DEFAULT      # NOT the launch's 1
     assert "revise_from" in item and Path(item["revise_from"]) == t.resolve()
+
+
+@pytest.mark.parametrize("extra,why", [
+    (["--no-claim"], "claim false (--no-claim)"),
+    (["--max-stage", "4"], "max_stage=4 < 5"),
+])
+def test_a_copied_claim_late_never_contradicts_its_own_line(tmp_path, capsys, extra, why):
+    """Measured 04/12 on the po-2028 corpus: a wave launched with `--claim-late` and rebuilt
+    with `--no-claim` emitted `claim: false` beside `claim_late: true`, and the scheduler's
+    own reader refused the whole file (`queue line 2: claim_late defers claim`). The launch
+    record's flag yields to the line it would contradict, and the omission is named."""
+    _trace(tmp_path, issue=5, models={"spec": None, "coder": None, "verifier": None})
+    code, out = _run(tmp_path, "--launch-from", str(_scheduler_log(tmp_path)), *extra)
+    assert code == 0
+    (item,) = S.load_queue(out)[0]
+    assert "claim_late" not in item and "revise_from" in item
+    assert f"#5 : claim_late du journal omis ({why})" in capsys.readouterr().err
 
 
 def test_a_launch_record_without_our_grain_does_not_fabricate_a_seat(tmp_path, capsys):
