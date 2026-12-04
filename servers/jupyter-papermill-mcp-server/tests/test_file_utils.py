@@ -173,6 +173,46 @@ class TestFileUtils:
             assert notebook_path.read_bytes() == before
             assert [p.name for p in Path(temp_dir).iterdir()] == ["keep.ipynb"]
 
+    def test_write_notebook_uses_lf_line_endings(self):
+        """A written notebook holds no CR byte: the MCP must not turn LF into CRLF.
+
+        os.fdopen(fd, "w") without newline= translates every "\n" of
+        nbformat.writes() into os.linesep, so on Windows the only authorized
+        notebook editor rewrites an LF notebook as CRLF at every save.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            notebook_path = Path(temp_dir) / "lf.ipynb"
+            notebook = FileUtils.create_empty_notebook()
+            notebook = FileUtils.add_cell(notebook, "code", "x = 1\ny = 2\n")
+
+            FileUtils.write_notebook(notebook, notebook_path)
+
+            data = notebook_path.read_bytes()
+            assert b"\r" not in data
+            assert data.endswith(b"\n")
+
+    def test_write_notebook_opens_the_stream_with_lf_newline(self, monkeypatch):
+        """The write stream is opened with newline="\\n" -- checked on every platform.
+
+        The byte-level test above can only go red on Windows; this one pins
+        the contract where CI runs (ubuntu) too.
+        """
+        import os
+
+        seen = {}
+        real_fdopen = os.fdopen
+
+        def recording_fdopen(fd, *args, **kwargs):
+            seen["newline"] = kwargs.get("newline")
+            return real_fdopen(fd, *args, **kwargs)
+
+        monkeypatch.setattr(os, "fdopen", recording_fdopen)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            FileUtils.write_notebook(FileUtils.create_empty_notebook(), Path(temp_dir) / "nl.ipynb")
+
+        assert seen.get("newline") == "\n"
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
     def test_write_notebook_keeps_file_mode(self):
         """The temp-file swap must not narrow an existing 0644 notebook to mkstemp's 0600."""

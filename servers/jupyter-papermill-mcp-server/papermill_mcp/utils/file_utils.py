@@ -121,7 +121,10 @@ class FileUtils:
             mode = 0o666 & ~umask
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            # newline="\n": in text mode a bare "w" translates every "\n" of
+            # nbformat.writes() into os.linesep, so on Windows each save of an
+            # LF notebook rewrites it as CRLF (reported by the EPITA lane, 04/12).
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
