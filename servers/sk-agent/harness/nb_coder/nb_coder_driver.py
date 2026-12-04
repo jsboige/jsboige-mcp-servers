@@ -11785,8 +11785,15 @@ def main() -> int:
     if args.revise_from and (args.from_spec or args.source_nb or args.meta_from):
         ap.error("--revise-from reads the creation mode from the trace: do not pass "
                  "--from-spec / --source-nb / --meta-from with it")
-    if args.revise_from and args.revise_rounds <= 0:
-        ap.error("--revise-from needs --revise-rounds >= 1")
+    if args.revise_from and args.revise_rounds <= 0 and not args.operator_cells:
+        # 03/12 (#30168, batch o157): an operator payload is a MECHANICAL repair the lane
+        # already executed and tested; with >=1 model round the builder rewrote the very
+        # cells the payload had just restored verbatim (built 485/1900 chars against a
+        # source of 478/2183). Zero rounds is what makes the payload authoritative: the
+        # resumed build is re-executed, gated and judged like any revision, and a reject
+        # surfaces as verify-reject instead of buying a model rewrite.
+        ap.error("--revise-from needs --revise-rounds >= 1 unless --operator-cells "
+                 "carries the repair (a mechanical payload takes 0 model rounds)")
     if args.operator_cells and not args.revise_from:
         ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
                  "--verify-from recovery has no prior judgment for the operator to answer")
