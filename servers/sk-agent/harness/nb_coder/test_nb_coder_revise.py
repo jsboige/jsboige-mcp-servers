@@ -1868,6 +1868,34 @@ def test_main_keeps_the_revised_trace(monkeypatch, tmp_path):
     assert led["revised_from"] is True
 
 
+def test_main_journals_a_mint_that_raised(monkeypatch, tmp_path):
+    # #5098: a hung forge raises out of refresh_gh_token before rec["token_mint"] is set;
+    # the crash trace and the ledger must still name the mint's outcome
+    out = tmp_path / "issue-1.json"
+    out.write_text('{"verdict": "verify-error"}', encoding="utf-8")
+
+    async def hung_rev(args, rec):
+        D._note_token_mint(False, None, "mint timed out after 60s", None)
+        raise D.subprocess.TimeoutExpired(cmd=["mint"], timeout=60)
+
+    D.TOKEN_MINT.clear()
+    monkeypatch.setattr(D, "run_revision", hung_rev)
+    monkeypatch.setattr(D, "_preflight", lambda ap, args: None)
+    monkeypatch.setattr(D, "engine_tokens", lambda: {})
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py", "--issue", "1", "--notebook",
+                                      "S/N.ipynb", "--repo", "D:/repo", "--max-stage", "4",
+                                      "--out-dir", str(tmp_path), "--verify-from", str(out)])
+    try:
+        D.main()
+        new = json.loads(out.read_text(encoding="utf-8"))
+        assert new["verdict"].startswith("crashed:TimeoutExpired")
+        assert new["token_mint"]["ok"] is False and "timed out" in new["token_mint"]["stderr_tail"]
+        led = json.loads((tmp_path / "ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        assert led["token_mint"]["ok"] is False
+    finally:
+        D.TOKEN_MINT.clear()
+
+
 def test_main_keeps_the_verify_trace(monkeypatch, tmp_path):
     out = tmp_path / "issue-1.json"
     out.write_text('{"verdict": "verify-error"}', encoding="utf-8")

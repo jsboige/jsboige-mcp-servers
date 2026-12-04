@@ -285,7 +285,8 @@ def app_token(repo_dir: Path) -> str | None:
     except subprocess.TimeoutExpired:
         _note_token_mint(False, None, "mint timed out after 60s", None)
         raise
-    tok = (p.stdout or "").strip().splitlines()[-1] if p.returncode == 0 else ""
+    lines = (p.stdout or "").strip().splitlines()
+    tok = lines[-1] if p.returncode == 0 and lines else ""   # rc=0 with an empty stdout is a failed mint
     _note_token_mint(bool(tok), p.returncode, p.stderr, None)
     if tok:
         GH_IDENTITY.update(source="github-app", login=None)
@@ -11848,6 +11849,9 @@ def main() -> int:
         rec["verdict"] = f"crashed:{type(exc).__name__}: {str(exc)[:300]}"
         if github_rate_limited(str(exc)):
             rec["verdict"] = rate_limit_verdict(github_core_reset())
+        if TOKEN_MINT and not rec.get("token_mint"):
+            # a mint that raised (hung forge) never reached rec["token_mint"]: journal it here (#5098)
+            rec["token_mint"] = token_mint_record()
         # `dry` is NOT forced here: it says "the run stopped before stage 5", which a crash on
         # --max-stage 5 does not mean (co-review of #442, F4-1). rec already carries the true
         # value from main() — a crash is a crash, not a dry run.
