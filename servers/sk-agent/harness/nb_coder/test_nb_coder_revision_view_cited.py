@@ -142,6 +142,12 @@ def test_prompt_states_that_a_cited_cell_keeps_its_number():
 
 
 def test_the_revision_loop_passes_the_findings_to_the_view():
+    """Exactly one call site builds the revision view, and it ALWAYS cites the findings'
+    cells. Since 04/12 that site reads the drain's working copy when a walk runs (`view_path`
+    is the notebook already holding the first answer) and the built notebook otherwise -- a
+    walk that read the pre-revision notebook would undo the first rewrite in its own view."""
     source = Path(D.__file__).read_text(encoding="utf-8")
-    assert source.count("revision_view(built_path, cited=cited_cells(findings))") == 1
-    assert source.count("revision_view(built_path)") == 0
+    flat = " ".join(source.split())     # the call is wrapped; judge the call, not the wrap
+    assert flat.count(
+        "revision_view(view_path or built_path, cited=cited_cells(findings))") == 1
+    assert flat.count("revision_view(") == 2            # the definition + this one call site

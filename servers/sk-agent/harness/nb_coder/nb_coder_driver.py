@@ -6210,6 +6210,152 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     return parts, None
 
 
+# ------------------------------------------------------------------ draining a partial answer
+# 04/12 (po-2028 OpenAI campaign, measured on four stuck grains): a revision answer that is NOT
+# cut can still leave findings unanswered, and nothing saw it. #29786 r1 asked 12 findings and
+# `addressed` 6 cells (the verifier lifted exactly 6); r2 asked 7 and answered 2; #29787 asked
+# 12 and answered 6. Each of those rounds paid a WHOLE re-execution and a WHOLE independent
+# verification -- the most expensive reader of the loop -- to fix half the list, and the next
+# round asked the rest again. A --revise-from resume with one round per launch then cost the
+# lane one launch per single finding.
+#
+# The drain keeps the round: after a parsed answer, the findings whose cited cells were named
+# by NEITHER `addressed` NOR `contested` (nor rewritten) are asked again, one answer per walk,
+# against a WORKING COPY so the second answer sees the first one's sources. The notebook is
+# applied, executed, gated and verified ONCE, as for one answer.
+REVISE_DRAIN_DEFAULT = 2
+
+
+def _answered_cells(part: dict) -> set:
+    """The cells a revision answer names: `addressed` and `contested` name the cited cell's
+    number in `cell`, a rewritten cell is named by its `idx`. Anything not a non-negative
+    integer is ignored, never guessed (same reading as `cited_cells`)."""
+    found: set = set()
+    for k in ("addressed", "contested"):
+        for x in (part.get(k) if isinstance(part.get(k), list) else []):
+            if isinstance(x, dict):
+                found.update(cited_cells([{"cell": x.get("cell")}]))
+    for c in (part.get("cells") if isinstance(part.get("cells"), list) else []):
+        if isinstance(c, dict):
+            found.update(cited_cells([{"cell": c.get("idx")}]))
+    return found
+
+
+def unanswered_findings(findings: list, part: dict) -> list:
+    """The findings a parsed revision answer neither addressed, contested nor rewrote: none of
+    the cells a finding cites is named by `addressed`, `contested` or `cells`. A finding that
+    cites NO cell cannot be attributed to any answer (the reply only names cells) and is left
+    out -- draining it would re-ask the same unattributable text until the bound; the trace
+    names such findings separately (`unnamed`)."""
+    answers = _answered_cells(part)
+    return [f for f in findings or []
+            if isinstance(f, dict) and cited_cells([f]) and not (set(cited_cells([f])) & answers)]
+
+
+def unnamed_findings(findings: list, part: dict) -> list:
+    """The findings of `part` that cite no cell at all, for the trace only."""
+    return [f for f in findings or [] if isinstance(f, dict) and not cited_cells([f])]
+
+
+def draft_cells(origin: Path, draft: Path) -> list[dict]:
+    """Every cell of `draft` whose source differs from `origin`, in cell order. The two files
+    have the same structure (only `apply_revision` wrote the draft, and it refuses a type
+    change), so a diff is the merged answer: a cell two walk answers touched keeps the LAST
+    source -- the one written after the model had seen the earlier rewrite."""
+    a, b = _cells(origin), _cells(draft)
+    if len(a) != len(b):        # apply_revision cannot change the count; never zip silently
+        raise RuntimeError(f"brouillon de revision : {len(b)} cellules contre {len(a)}")
+    out: list[dict] = []
+    for i, (ca, cb) in enumerate(zip(a, b)):
+        src = _text(cb.get("source"))
+        if _text(ca.get("source")) != src:
+            out.append({"idx": i, "cell_type": cb.get("cell_type"), "source": src})
+    return out
+
+
+def merge_apply_report(final: dict, earlier: dict) -> dict:
+    """The report of the real apply, plus what the working copy's apply had refused (`bad`,
+    `unknown_idx`, `type_changed`): the merged answer only carries the cells the copy did
+    replace, so without this a malformed cell entry of the first answer would vanish from the
+    trace. Duplicates are not repeated."""
+    for k in ("bad", "unknown_idx", "type_changed"):
+        final[k] = list(final.get(k) or []) + [x for x in earlier.get(k) or []
+                                              if x not in (final.get(k) or [])]
+    return final
+
+
+async def drain_revision(ask, findings: list, part: dict, built_path: Path, max_calls: int,
+                         stage: str, max_tokens: int | None = None
+                         ) -> tuple[dict, dict | None, dict | None]:
+    """Ask the findings `part` left unanswered, up to `max_calls` answers, then return the
+    merged answer. `ask(findings, stage, view_path=...)` is the round's own call, so a walk
+    pays exactly what a round pays. Returns (part, info, base_report): `info` is None when the
+    first answer left nothing actionable (no call, no working copy), and `base_report` is the
+    report of applying the first answer to the working copy -- its `bad`/`unknown_idx`/
+    `type_changed` entries must survive into the real apply's report.
+
+    A walk answer that is refused (defer, timeout), cut or unparsed STOPS the walk: what the
+    first answer already holds is applied and judged as before, and the silent findings stay
+    for the next round. A defer here is deliberately NOT the round's verdict -- the builder
+    call failed, not the round, and the verifier judges a draft that is really there."""
+    silent = unanswered_findings(findings, part)
+    unnamed = unnamed_findings(findings, part)
+    info: dict = {"stage": stage, "silent_before": len(silent), "calls": [],
+                  "unnamed": [f.get("detail") for f in unnamed][:8], "left": 0}
+    if not silent or max_calls <= 0:
+        # Nothing actionable: no call, no working copy. The info exists then only to name the
+        # findings the reply left UNATTRIBUTABLE (no cited cell) -- a verifier signal worth
+        # keeping in the trace, and the reason `left` counts what a disabled drain would ask.
+        info["silent_after"] = len(silent)
+        info["left"] = cited_cells(silent)
+        return part, (info if unnamed else None), None
+    draft = built_path.with_name(f"{built_path.stem}.drain{built_path.suffix}")
+    shutil.copy2(built_path, draft)
+    try:
+        base = apply_revision(draft, part)
+        addressed = list(part.get("addressed") or [])
+        contested = list(part.get("contested") or [])
+        named_extra = [{"cell": i} for i in base.get("replaced") or []]
+        for k in range(max_calls):
+            if not silent:
+                break
+            st = f"{stage}/d{k + 1}"
+            walk, env = await ask(silent, st, view_path=draft)
+            call = {"stage": st, "cells": cited_cells(silent), "findings": len(silent),
+                    "conversation_id": env.get("conversation_id")}
+            info["calls"].append(call)
+            # The refusal is read BEFORE the answer, as in the bisect walk: an envelope that
+            # says RETRY (or died on its time budget) is never a parsed answer, even if the
+            # repair path handed one back.
+            refusal = defer_refusal(env) or revise_timeout_refusal(env, st)
+            if refusal:
+                call["result"] = refusal
+                break
+            if not walk:
+                call["result"] = ("cut" if revision_cut(env, max_tokens)
+                                  else (call_failure(env) or "unparsed"))
+                call["raw_tail"] = (env.get("response") or "")[-300:]
+                break
+            rep = apply_revision(draft, walk)
+            call["result"] = "parsed"
+            call["returned"] = [c.get("idx") for c in walk.get("cells") or []
+                                if isinstance(c, dict)]
+            call["applied"] = rep["replaced"]
+            addressed += list(walk.get("addressed") or [])
+            contested += list(walk.get("contested") or [])
+            named_extra += [{"cell": i} for i in rep["replaced"]]
+            silent = unanswered_findings(silent, {"addressed": addressed + named_extra,
+                                                  "contested": contested})
+        merged = {"cells": draft_cells(built_path, draft), "addressed": addressed,
+                  "contested": contested}
+        info["silent_after"] = len(silent)
+        info["left"] = cited_cells(silent)
+        return merged, info, base
+    finally:
+        with contextlib.suppress(OSError):
+            draft.unlink()
+
+
 FORMAT_REPAIR_PROMPT = (
     "Ta réponse précédente ne se lit pas comme du JSON. Erreur du décodeur : {err}\n\n"
     "Rends EXACTEMENT le même contenu (mêmes cellules, mêmes champs, aucune modification "
@@ -9883,6 +10029,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         t0 = time.time()
         applied = False
         contested_only = False
+        base_rep = None          # what the drain's working copy refused, if it ran
         async with mcp_sessions(out_dir) as (sk, pm):
             api_block = ""
             if source_in == "execution" and kname.startswith(".net"):
@@ -9894,12 +10041,17 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
             answer_cap = revise_cap(args)  # every revision call of this loop, halves included
+            drains = max(0, int(getattr(args, "revise_drain", 0) or 0))
 
-            async def ask(findings: list, stage: str):
-                # `findings` = what THIS call answers: the round's, or one half of them
+            async def ask(findings: list, stage: str, view_path: Path | None = None):
+                # `findings` = what THIS call answers: the round's, one half of them, or the
+                # ones a previous answer of the round left unanswered (`view_path`: the
+                # working copy, so a drain answer sees the sources already rewritten)
+                # noinspection PyTypeChecker
                 e = await sk_call_retry(
                     sk, args, rec, stage,
-                    revision_prompt(issue, revision_view(built_path, cited=cited_cells(findings)),
+                    revision_prompt(issue, revision_view(view_path or built_path,
+                                                        cited=cited_cells(findings)),
                                     findings, conventions,
                                     spec=bool(getattr(args, "from_spec", False)),
                                     twin_view=twin, api_block=api_block, modules=mods),
@@ -9948,7 +10100,15 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                     # naming the cause.
                     rec["last_content_verdict"] = rec["verdict"]
                     rec["verdict"] = refusal
-            elif not part.get("cells") and part.get("contested"):
+            else:
+                # The parsed answer is drained of what it left unanswered (04/12), on a working
+                # copy; `base_rep` carries what the copy's apply refused into the real report.
+                part, drain_info, base_rep = await drain_revision(
+                    ask, findings, part, built_path, drains, f"6-revise+{rnd}",
+                    max_tokens=answer_cap)
+                if drain_info:
+                    entry["drain"] = drain_info
+            if part and not part.get("cells") and part.get("contested"):
                 # A valid, cell-free answer is the documented contest path, not a malformed
                 # reply. CoursIA#27288 (23/11, o1/Terra): the builder correctly explained
                 # that the twin's gitignored Ciqual/RecipeML corpora were absent; the old
@@ -9957,11 +10117,15 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                 # the contest, and a maintained reject stops this invocation.
                 entry["apply"] = {"replaced": [], "unknown_idx": [], "bad": [],
                                   "type_changed": []}
+                if base_rep:
+                    entry["apply"] = merge_apply_report(entry["apply"], base_rep)
                 entry["addressed"] = part.get("addressed") or []
                 entry["contested"] = part.get("contested")
                 entry["result"] = "contested-only"
-            else:
+            elif part:
                 rep = apply_revision(built_path, part)
+                if base_rep:
+                    rep = merge_apply_report(rep, base_rep)
                 entry["apply"] = rep
                 entry["addressed"] = part.get("addressed") or []
                 entry["contested"] = part.get("contested") or []
@@ -11613,6 +11777,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "the build cap is too far for a loaded stream to reach inside the "
                          "model entry's request timeout, so a long revision died there with "
                          "nothing to bisect (0 = the build cap, as before)")
+    ap.add_argument("--revise-drain", type=int, default=REVISE_DRAIN_DEFAULT,
+                    help="after a parsed revision answer, ask again the findings it named "
+                         "nowhere (neither addressed nor contested), up to this many answers "
+                         "in the same round, then execute and verify ONCE (0 = a partial "
+                         "answer is applied as is and the rest waits for the next round)")
     ap.add_argument("--revise-from", default=None,
                     help="resume a REJECTED grain from its issue-<N>.json trace: no new "
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
