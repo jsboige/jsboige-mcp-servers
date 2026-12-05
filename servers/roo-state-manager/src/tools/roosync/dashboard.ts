@@ -54,7 +54,7 @@ import type OpenAI from 'openai';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
 // #3226(a): global read cursor — advances ONLY on an effective read of the
 // global dashboard so the [NOTIF] footer can report what the reader has missed.
-import { advanceGlobalSeenCursor } from '../../notifications/GlobalNotifState.js';
+import { advanceGlobalSeenCursor, advanceMachineSeenCursor, isEffectiveMachineRead } from '../../notifications/GlobalNotifState.js';
 // #3151 Phase C: PG persistence for dashboards (read PG-primary, dual-write)
 // #4131 G-B lot 2: + write-primary gate (PG first, GDrive bounded mirror)
 import {
@@ -3358,6 +3358,19 @@ async function withRedirectNote(
  */
 export async function readGlobalIntercomMessages(): Promise<IntercomMessage[] | null> {
   const dashboard = await readDashboardFile('global');
+  return dashboard ? dashboard.intercom.messages : null;
+}
+
+/**
+ * #5139: snapshot of the reader's OWN machine dashboard intercom for the
+ * background notification check (same tick as the global one). The key is built
+ * by `buildDashboardKey` — the store's own normalisation — and only the
+ * CANONICAL key is read: `readDashboardFile` never falls back to a DriveFS
+ * alias twin (`machine-<id> (1)`, #4439), so an alias dashboard never notifies.
+ * Returns null when the dashboard does not exist yet — nothing to notify about.
+ */
+export async function readMachineIntercomMessages(machineId: string): Promise<IntercomMessage[] | null> {
+  const dashboard = await readDashboardFile(buildDashboardKey('machine', machineId, getLocalWorkspaceId()));
   return dashboard ? dashboard.intercom.messages : null;
 }
 
@@ -10150,6 +10163,32 @@ async function handleRead(
     }
   }
 
+  // #5139: an effective read of the reader's OWN machine dashboard advances the
+  // machine cursor — the machine twin of the rule above. Own machine only: the
+  // machineId argument is absent or names the local machine, so reading ANOTHER
+  // machine's dashboard never marks the reader's own mail as read. Section
+  // intercom|all only (status is a glance at the header, not the news).
+  // A local sub-ms write; never fails the read it belongs to.
+  if (
+    args.type === 'machine' &&
+    isEffectiveMachineRead(
+      { action: args.action, type: args.type, section: readSection, machineId: resolvedMachineId },
+      getLocalMachineId()
+    )
+  ) {
+    try {
+      const messages = dashboard.intercom.messages;
+      // Max timestamp, not the last element — same clock-skew rule as the
+      // global cursor; lastModified seeds the empty case.
+      const seenUpTo = messages.reduce(
+        (max, m) => (m.timestamp > max ? m.timestamp : max),
+        dashboard.lastModified
+      );
+      await advanceMachineSeenCursor(getLocalMachineId(), resolvedWorkspace, seenUpTo);
+    } catch (err) {
+      logger.warn('Machine read cursor advance failed (non-critical)', { key, error: String(err) });
+    }
+  }
   return jsonResult;
 }
 
