@@ -97,10 +97,14 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('This feature is unsupported on this seat').class).toBe('unsupported_feature');
     });
 
-    test('mauvais usage: a command the caller wrote exited non-zero', () => {
+    test('a command the caller wrote exited non-zero: its own class, not a broken contract (#5125)', () => {
         const r = classifyToolErrorText('Exit code 128 fatal: Invalid path \'/!scripts\'');
-        expect(r.class).toBe('contract_violation');
+        expect(r.class).toBe('command_nonzero_exit');
         expect(r.rule).toBe('command_nonzero_exit');
+        // A non-zero exit is the caller's own command failing — `grep` with no
+        // match, `git diff --quiet`, `test -f` all exit 1 on a CORRECT call.
+        // It must not read as a violation of the call contract.
+        expect(r.class).not.toBe('contract_violation');
         // Exit code 0 is not an error text — the rule must not swallow one.
         expect(classifyToolErrorText('The exit code 0 was fine').rule).not.toBe('command_nonzero_exit');
     });
