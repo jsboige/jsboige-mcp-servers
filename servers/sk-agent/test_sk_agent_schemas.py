@@ -1310,9 +1310,12 @@ class TestMiniTierTemplate:
         payload, cfg = _validated_template()
         model = cfg.get_model(MINI_MODEL_ID)
 
-        # #4085 c.6022769664: at thinking=true the 4B spends the whole budget
-        # on reasoning and returns empty — the flag is a correctness guard,
-        # not a tuning preference.
+        # The fast arm of the mini tier stays no-thinking: #2002's cheap-task
+        # lane buys latency, and the guard was measured on the FrogNano-4B
+        # engine (#4085 c.6022769664: at thinking=true the 4B spends the whole
+        # budget on reasoning and returns empty). The thinking arm is the
+        # separate frognano-4b-thinking entry, which the four mini presets
+        # resolve to.
         assert model.capabilities.thinking is False
         assert (
             model.extra_body.get("chat_template_kwargs", {}).get(
@@ -1325,7 +1328,10 @@ class TestMiniTierTemplate:
             "(#2002)"
         )
         assert model.capabilities.vision is False
-        assert model.context_window == 32768
+        # 65 536 is the window the engine actually reports since the switch to
+        # SenseNova-Loop-9B-AWQ (2026-12-03); the hub side declares the same
+        # value. Measured 2026-12-05.
+        assert model.context_window == 65536
 
         # The key stays an environment reference; the template carries a
         # placeholder that the schema folds to api_key_env (#3406). The mini
@@ -1373,9 +1379,13 @@ class TestMiniTierTemplate:
             raw["api_key"]
         ), "the key must be a placeholder in the template, never a literal"
 
-        # Reasoning precedes the answer: a 2048 cap cut 1.6% of items to an
-        # empty content, so the twin keeps the 8192 budget of its sibling.
-        assert twin.max_tokens >= 8192
+        # Reasoning precedes the answer, so the budget has to leave room for
+        # it: at a 2048 cap, 1.6% of items (6/364) came back with an empty
+        # content (finish_reason=length). 4096 is the measured floor — on the
+        # 2026-12-05 bench, ON@4096 was item-for-item identical to ON@8192
+        # (median reasoning ~178 tokens, 2 runaway items in both arms), so
+        # 8192 would only buy a longer worst case.
+        assert twin.max_tokens == 4096
 
     def test_mini_budget_floor_lives_on_the_model_entry(self):
         """The floor binds where the runtime actually reads the budget.
