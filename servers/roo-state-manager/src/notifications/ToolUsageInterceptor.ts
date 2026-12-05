@@ -17,8 +17,16 @@
  * CLUSTER-HEALTH per tour; never INFO/ACK/DONE). The cursor advances ONLY on an
  * effective global read — see GlobalNotifState.
  *
+ * #5139: the same tick also checks the reader's OWN machine dashboard (the
+ * canonical `machine-<machineId>` key, never another machine, never an alias)
+ * against the reader's lastMachineSeenAt cursor and builds its own [NOTIF]
+ * line — the §4 filter plus HANDOVER, the reader's own lane excluded. It is
+ * emitted in the same footer block as the global line: at most one block per
+ * tool response. The cursor advances ONLY on an effective read of that
+ * dashboard.
+ *
  * @module ToolUsageInterceptor
- * @version 4.0.0 — #3226 global dashboard [NOTIF] footer
+ * @version 4.1.0 — #5139 machine dashboard [NOTIF] footer
  */
 
 import { NotificationService, NotificationEvent } from './NotificationService.js';
@@ -27,6 +35,7 @@ import { scanDiskForNewTasks } from '../tools/task/disk-scanner.js';
 import { SkeletonHeader } from '../types/conversation.js';
 import { getLocalWorkspaceId } from '../utils/message-helpers.js';
 import { isSharedPathAccessible } from '../utils/shared-state-path.js';
+import { isOwnMachineDashboardRead } from './GlobalNotifState.js';
 
 /**
  * Fields the notification path consumes from an inbox item. MessageListItem
@@ -58,6 +67,9 @@ export interface InterceptorConfig {
   /** #3226(a): activer la vérification du dashboard global (footer [NOTIF]) */
   checkGlobal?: boolean;
 
+  /** #5139: activer la vérification du dashboard machine du lecteur (footer [NOTIF] machine) */
+  checkMachine?: boolean;
+
   /** Activer le refresh du cache de conversations */
   refreshCache: boolean;
 
@@ -86,6 +98,8 @@ export class ToolUsageInterceptor {
   private lastUnreadCount = 0;
   /** #3226(a): pre-built global-dashboard footer, annexed to next tool response */
   private pendingGlobalFooter: string | null = null;
+  /** #5139: pre-built machine-dashboard footer, annexed to the next tool response (same block as the global one) */
+  private pendingMachineFooter: string | null = null;
 
   constructor(
     notificationService: NotificationService,
@@ -105,7 +119,7 @@ export class ToolUsageInterceptor {
       minPriority: config.minPriority
     });
 
-    if (config.checkInbox || config.checkGlobal) {
+    if (config.checkInbox || config.checkGlobal || config.checkMachine) {
       this.startBackgroundCheck();
     }
   }
@@ -159,6 +173,18 @@ export class ToolUsageInterceptor {
     ) {
       this.pendingGlobalFooter = null;
     }
+    // #5139: same staleness rule for the machine footer, narrowed to a read of
+    // the reader's OWN machine dashboard — another machine's dashboard is not
+    // the reader's mail, that read keeps the footer (the push stays).
+    // Guarded by the pending flag: the predicate is only consulted when a
+    // machine footer is actually waiting.
+    if (
+      this.pendingMachineFooter &&
+      toolName === 'roosync_dashboard' &&
+      isOwnMachineDashboardRead(args ?? {}, this.config.machineId)
+    ) {
+      this.pendingMachineFooter = null;
+    }
     // #3459: fail-closed banner. When the shared store is unreachable, the
     // counts cached from an earlier tick are STALE — publishing them would
     // assert a read the very same tool cannot honor (the exact contradiction
@@ -167,6 +193,7 @@ export class ToolUsageInterceptor {
     if (!isSharedPathAccessible()) {
       this.pendingFooter = null;
       this.pendingGlobalFooter = null;
+      this.pendingMachineFooter = null;
     }
     let footers = '';
     if (this.pendingFooter) {
@@ -176,6 +203,12 @@ export class ToolUsageInterceptor {
     if (this.pendingGlobalFooter) {
       footers += this.pendingGlobalFooter;
       this.pendingGlobalFooter = null;
+    }
+    // #5139: appended straight after the global one — no separator, so global
+    // and machine news land in ONE footer block, two [NOTIF] lines.
+    if (this.pendingMachineFooter) {
+      footers += this.pendingMachineFooter;
+      this.pendingMachineFooter = null;
     }
     if (footers) {
       return this.appendFooter(result, footers);
@@ -269,6 +302,12 @@ export class ToolUsageInterceptor {
       if (this.config.checkGlobal) {
         await this.backgroundGlobalCheck();
       }
+      // #5139: the reader's own machine dashboard — same tick, right after the
+      // global one, so both lines are ready for the same response. Fails soft
+      // the same way.
+      if (this.config.checkMachine) {
+        await this.backgroundMachineCheck();
+      }
     } catch (error) {
       console.error('⚠️ [ToolUsageInterceptor] Background inbox check failed:', error);
     } finally {
@@ -303,6 +342,47 @@ export class ToolUsageInterceptor {
     } catch (error) {
       console.error('⚠️ [ToolUsageInterceptor] Global dashboard check failed:', error);
       this.pendingGlobalFooter = null;
+    }
+  }
+
+  /**
+   * #5139: background machine-dashboard check.
+   * Reads the intercom snapshot of the reader's OWN machine dashboard — the
+   * canonical `machine-<machineId>` key only (readMachineIntercomMessages never
+   * serves an alias twin, and no other machine is ever asked for) — filters
+   * per §4 (+ HANDOVER) against the reader's lastMachineSeenAt cursor, the
+   * reader's own lane excluded, and builds the [NOTIF] machine footer.
+   * The §4 grace period is the global one (GLOBAL_NOTIF_ERROR_DELAY_MIN): one
+   * filter, one setting.
+   * Heavy imports are dynamic — deferred to the first tick, off the startup path.
+   * @private
+   */
+  private async backgroundMachineCheck(): Promise<void> {
+    try {
+      const { getMachineSeenCursor, filterNotifiableMachineMessages, buildMachineFooter } =
+        await import('./GlobalNotifState.js');
+      const { readMachineIntercomMessages } = await import('../tools/roosync/dashboard.js');
+
+      const messages = await readMachineIntercomMessages(this.config.machineId);
+      // No (canonical) machine dashboard to read: a footer kept from an earlier
+      // tick would urge a read the tool cannot honor — drop it (#3459 rule).
+      if (!messages) {
+        this.pendingMachineFooter = null;
+        return;
+      }
+
+      const workspace = getLocalWorkspaceId();
+      const cursor = await getMachineSeenCursor(this.config.machineId, workspace);
+      const errorDelayMin = parseInt(process.env.GLOBAL_NOTIF_ERROR_DELAY_MIN || '15', 10);
+      const summary = filterNotifiableMachineMessages(messages, cursor, Date.now(), {
+        selfMachineId: this.config.machineId,
+        selfWorkspace: workspace,
+        errorDelayMin: Number.isFinite(errorDelayMin) ? errorDelayMin : undefined
+      });
+      this.pendingMachineFooter = buildMachineFooter(summary, this.config.machineId);
+    } catch (error) {
+      console.error('⚠️ [ToolUsageInterceptor] Machine dashboard check failed:', error);
+      this.pendingMachineFooter = null;
     }
   }
 
@@ -412,6 +492,7 @@ export class ToolUsageInterceptor {
     this.notifiedMessageIds.clear();
     this.pendingFooter = null;
     this.pendingGlobalFooter = null;
+    this.pendingMachineFooter = null;
   }
   
   /**
@@ -494,11 +575,11 @@ export class ToolUsageInterceptor {
    * @param config Nouvelle configuration (partielle)
    */
   updateConfig(config: Partial<InterceptorConfig>): void {
-    const wasChecking = this.config.checkInbox || this.config.checkGlobal;
+    const wasChecking = this.config.checkInbox || this.config.checkGlobal || this.config.checkMachine;
     this.config = { ...this.config, ...config };
     console.error('⚙️ [ToolUsageInterceptor] Config updated:', this.config);
 
-    const isChecking = this.config.checkInbox || this.config.checkGlobal;
+    const isChecking = this.config.checkInbox || this.config.checkGlobal || this.config.checkMachine;
     if (!wasChecking && isChecking) {
       this.startBackgroundCheck();
     } else if (wasChecking && !isChecking) {

@@ -764,6 +764,11 @@ class RooStateManagerServer {
                     checkGlobal:
                         process.env.GLOBAL_NOTIF_ENABLED !== 'false' &&
                         process.env.NOTIFICATIONS_FOOTER_ENABLED !== 'false',
+                    // #5139: machine dashboard [NOTIF] footer — same two switches,
+                    // its own one (MACHINE_NOTIF_ENABLED=false disables it alone).
+                    checkMachine:
+                        process.env.MACHINE_NOTIF_ENABLED !== 'false' &&
+                        process.env.NOTIFICATIONS_FOOTER_ENABLED !== 'false',
                     refreshCache: true,
                     machineId
                 }
