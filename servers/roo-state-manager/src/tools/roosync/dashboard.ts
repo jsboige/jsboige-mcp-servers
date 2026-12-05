@@ -5277,6 +5277,18 @@ export interface LLMCallStats {
   primaryTokens?: LLMTokenUsage;
   /** Same accounting for the cloud tier's answered responses. */
   fallbackTokens?: LLMTokenUsage;
+  // #5106 (b): the model the hub ACTUALLY served this leg, read from its failover
+  // banner before the banner was stripped from the content. `fallbackModel` names
+  // the role that was requested (`claude-sonnet-5-5`); these say who answered.
+  // Absent = no banner: the nominal model served the call.
+  /** Served model, e.g. `GPT-6.1 Terra (po-2025)`. */
+  servedBy?: string;
+  /** Served model's provider/route id, e.g. `cx@gpt-6.1-terra`. */
+  servedByProvider?: string;
+  /** The nominal role that was requested, e.g. `sonnet`. */
+  servedByNominal?: string;
+  /** Why the hub substituted — its rank in the cascade and stated equivalence. */
+  fallbackReason?: string;
 }
 
 /**
@@ -8468,6 +8480,158 @@ export function isModelFailureStatus(
 }
 
 /**
+ * #5106 — the claudish hub appends a failover banner to the completion text when
+ * the model serving a request is not the nominal one (budget-substitution cascade).
+ * Persisted verbatim, that banner became STATUS content on every dashboard of the
+ * fleet (118 archived files measured 29/10–03/12, live ones at filing): a public
+ * status channel carrying the hub's plan names, cascade order and provider
+ * exhaustion, and ~5 lines re-inflating the status the deterministic budget pass
+ * (#4434) had just trimmed.
+ *
+ * This strips the banner from an LLM output BEFORE it is written and hands back
+ * the facts it carried as structured telemetry (#5106 (b)): which model actually
+ * served the call and why the hub substituted — the machine-readable form of the
+ * notice, next to `condensedBy` / `fallbackError`.
+ *
+ * Anchoring, measured over ~150 dashboard files: the banner ALWAYS opens on a
+ * line `**[claudish] Failover model active.**` and is the TAIL of the completion
+ * (English and French wordings both observed, with or without a served-model
+ * bullet). A lane CITING the phrase in prose never opens a line that way, so it
+ * is left alone.
+ */
+export interface HubFailoverNotice {
+  /** The nominal role the call asked for, e.g. `sonnet`. */
+  nominalRole?: string;
+  /** The model the hub actually served, e.g. `GPT-6.1 Terra (po-2025)`. */
+  servedBy?: string;
+  /** The served model's provider/route id, e.g. `cx@gpt-6.1-terra`. */
+  servedByProvider?: string;
+  /** Why the hub substituted, e.g. `the 1st fallback, roughly equivalent to the nominal model`. */
+  fallbackReason?: string;
+}
+
+const FAILOVER_BANNER_START = /^\s*\*{0,2}\s*\[claudish\]\s+Failover model active\b/i;
+// Served-model bullet, EN `is being served by` / FR `est servi par`, `servi par`.
+const FAILOVER_ROLE_BULLET = /`([^`]+)`\s+(?:is being served by|est servi par|servi par)\s+\*\*(.+?)\*\*\s*\(`([^`]+)`\)\s*(?:[—–]\s*(.+?))?\s*$/i;
+// Closing sentence: EN `cascade of budget substitutions` / FR `cascade de substitutions budgétaires`.
+const FAILOVER_BANNER_CLOSE = /cascade (?:of budget substitutions|de substitutions budg[ée]taires)/i;
+
+/**
+ * #5106 review — the banner block is BOUNDED. The strip used to take every blank or
+ * indented line that followed the opening line, with no cap: a legitimate indented
+ * block (a code/quote sample of the status) or a long run of lines after the banner
+ * was eaten with it.
+ *
+ * The cap is derived from the wordings measured in the fixtures
+ * (`dashboard.failover-banner.test.ts`): the longest block has 4 continuation lines
+ * after its opening line (EN full and the deep-cascade variant: blank, served-model
+ * bullet, blank, closing sentence). Six is that plus two rows: the French full
+ * wording already wraps its served-model bullet onto an indented row, and the same
+ * wording with a blank, its closing sentence and one more wrap row reaches 6. Past
+ * that, a run of blank or indented lines is not the hub's banner and is left in place.
+ */
+const FAILOVER_BANNER_MAX_CONTINUATION_LINES = 6;
+
+/**
+ * A line that belongs to the banner block: blank, served-model bullet, closing
+ * sentence, or a WRAP of the served-model bullet that precedes it. An indented row
+ * is part of the banner only as a continuation of a served-model bullet (the French
+ * full wording measured on the fleet); after the opening line or the closing
+ * sentence an indented block is real content and STOPS the banner (#5106 review).
+ */
+function isFailoverBannerContinuation(line: string, previousNonBlankLine: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed === '') return true;
+  if (/^\s+\S/.test(line)) return FAILOVER_ROLE_BULLET.test(previousNonBlankLine.trim());
+  return FAILOVER_ROLE_BULLET.test(trimmed) || FAILOVER_BANNER_CLOSE.test(trimmed);
+}
+
+function parseFailoverNotice(block: string[]): HubFailoverNotice {
+  for (const line of block) {
+    const m = line.trim().match(FAILOVER_ROLE_BULLET);
+    if (m) {
+      return {
+        nominalRole: m[1].trim(),
+        servedBy: m[2].trim(),
+        servedByProvider: m[3].trim(),
+        ...(m[4] ? { fallbackReason: m[4].trim().replace(/[.。]\s*$/, '') } : {}),
+      };
+    }
+  }
+  // The banner without a served-model bullet: a substitution happened, the hub
+  // did not say which model took it.
+  return { fallbackReason: 'failover-active (no served-model line)' };
+}
+
+/**
+ * #5106 — remove the hub's failover banner from an LLM output and return the facts
+ * it carried. Idempotent: a text without the banner is returned byte-identical.
+ */
+export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
+  const lines = text.split('\n');
+  const start = lines.findIndex(line => FAILOVER_BANNER_START.test(line));
+  if (start === -1) return { content: text, notice: null };
+  // The block runs from its opening line through every row that belongs to it and
+  // stops at the first real content row (`## heading`, `---`, an ordinary status
+  // bullet) or at the continuation cap (#5106 review). On the measured data the
+  // banner is the tail, so this reaches EOF.
+  let end = start;
+  let previousNonBlank = lines[start];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (end - start >= FAILOVER_BANNER_MAX_CONTINUATION_LINES) break;
+    if (!isFailoverBannerContinuation(lines[i], previousNonBlank)) break;
+    end = i;
+    if (lines[i].trim() !== '') previousNonBlank = lines[i];
+  }
+  const notice = parseFailoverNotice(lines.slice(start, end + 1));
+  const before = lines.slice(0, start);
+  const after = lines.slice(end + 1);
+  while (before.length > 0 && before[before.length - 1].trim() === '') before.pop();
+  while (after.length > 0 && after[0].trim() === '') after.shift();
+  return { content: [...before, ...after].join('\n'), notice };
+}
+
+/**
+ * #5106 (a), élargie par l'arbitrage coordinateur du 05/12 (fait neuf web1
+ * 03:52Z) — la passe ne persiste que le corps qu'elle a demandé. Le format
+ * imposé du résumé s'ouvre sur un titre (`## Résumé des N messages archivés`) ;
+ * un modèle qui répond à la consigne d'identité de son prompt écrit un PRÉAMBULE
+ * avant lui — mesuré deux fois (« Je ne suis pas Claude. Je suis un assistant IA
+ * développé par Anthropic… », et une variante DeepSeek) — et
+ * `validateSummaryCompleteness` le laisse passer : les quatre sections sont bien
+ * présentes en dessous. Tout ce qui précède le premier titre n'est pas le corps
+ * demandé et est jeté.
+ *
+ * Limité au RÉSUMÉ, volontairement. Un statut peut légitimement s'ouvrir sur une
+ * ligne qui n'est pas un titre — le marqueur `> [!WARNING]` de repli (#2719), un
+ * marqueur d'omission du plafond — et son garde de refus (#3962) lit la PREMIÈRE
+ * ligne : lui retirer son préambule masquerait un refus. Lui garde le seul
+ * retrait de la bannière (sa queue mesurée).
+ */
+export function stripLeadingPreamble(text: string): string {
+  const lines = text.split('\n');
+  const firstHeading = lines.findIndex(line => /^#{1,6}\s/.test(line));
+  return firstHeading > 0 ? lines.slice(firstHeading).join('\n') : text;
+}
+
+/**
+ * #5106 review — first line of the deterministic size floor's OWN output
+ * (`… N lignes omises`, or the #4872 cut marker `… réponse coupée par le budget du
+ * modèle`). It is instrumentation that says the cap was reached lossily, not a model
+ * preamble, and it must survive the summary's preamble strip: a strip after the
+ * guard would otherwise drop exactly the line that declares the document incomplete.
+ */
+const CONDENSE_FLOOR_MARKER_FIRST_LINE = /^…\s/;
+
+/** #5106 (b): report what the hub said it served, on the leg's own stats. */
+function stampServedBy(stats: LLMCallStats, notice: HubFailoverNotice): void {
+  if (notice.servedBy) stats.servedBy = notice.servedBy;
+  if (notice.servedByProvider) stats.servedByProvider = notice.servedByProvider;
+  if (notice.nominalRole) stats.servedByNominal = notice.nominalRole;
+  if (notice.fallbackReason) stats.fallbackReason = notice.fallbackReason;
+}
+
+/**
  * Condense les messages intercom : archive les anciens, conserve les récents.
  * Met à jour le statut avec les informations des messages archivés (#858 Phase 2).
  * Si le statut ou le résumé dépasse les limites de taille, auto-condense via LLM.
@@ -8613,6 +8777,14 @@ async function condenseIntercom(
   }
   let newStatus = statusCall.content;
   let llmSummary = summaryCall.content;
+  // #5106 — strip the hub's failover banner from every LLM output before it is
+  // written as STATUS/SUMMARY content, and keep what it said as structured
+  // telemetry. Both legs can carry their own banner (they are separate calls).
+  const statusFailover = newStatus !== null ? stripFailoverNotice(newStatus) : null;
+  const summaryFailover = llmSummary !== null ? stripFailoverNotice(llmSummary) : null;
+  if (statusFailover) { newStatus = statusFailover.content; if (statusFailover.notice) stampServedBy(statusCall.stats, statusFailover.notice); }
+  // The summary also sheds any preamble before its first heading (arbitration 05/12).
+  if (summaryFailover) { llmSummary = stripLeadingPreamble(summaryFailover.content); if (summaryFailover.notice) stampServedBy(summaryCall.stats, summaryFailover.notice); }
   const tParallelElapsed = Date.now() - tParallel;
   logger.info('LLM calls completed (parallel)', {
     elapsed: `${tParallelElapsed}ms`,
@@ -8758,7 +8930,12 @@ async function condenseIntercom(
   // Both operations succeeded — now auto-condense if outputs exceed size limits
   // #4872: each guard inherits ITS leg's cloud-first switch (#4434) — same lever
   // as the generating call above, so a flipped leg condenses cloud-first end to end.
-  newStatus = await condenseTextIfTooLarge(newStatus, MAX_STATUS_SIZE_BYTES, 'Status', passDeadlineMs, undefined, statusCloudFirstEnabled());
+  // #5106: the guard's own LLM call can bring a fresh banner back — strip its output too.
+  {
+    const guard = stripFailoverNotice(await condenseTextIfTooLarge(newStatus, MAX_STATUS_SIZE_BYTES, 'Status', passDeadlineMs, undefined, statusCloudFirstEnabled()));
+    newStatus = guard.content;
+    if (guard.notice && !statusCall.stats.servedBy) stampServedBy(statusCall.stats, guard.notice);
+  }
   // #4434 G7a-3: the summary leg's shrink pass carries the section contract — a
   // 5 Ko re-condensation must not silently amputate the « États transverses »
   // section the generating leg's guard just secured.
@@ -8773,7 +8950,18 @@ async function condenseIntercom(
     summaryPreScrub = scrubFabricatedGitHubStates(llmSummary, scrubSources);
     llmSummary = summaryPreScrub.scrubbed;
   }
-  llmSummary = await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled());
+  {
+    const guard = stripFailoverNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled()));
+    llmSummary = guard.content;
+    if (guard.notice && !summaryCall.stats.servedBy) stampServedBy(summaryCall.stats, guard.notice);
+    // #5106 review — the guard makes its OWN LLM call, and a model answering that
+    // prompt can write a fresh identity preamble before the summary's first heading,
+    // exactly as the generating leg did (the strip above ran on another text). The
+    // same rule applies: the summary keeps only the body that was asked for.
+    // Summary leg only — a status starts on its first line by contract (the #3962
+    // refusal guard reads it). The deterministic floor's marker is not a preamble.
+    if (!CONDENSE_FLOOR_MARKER_FIRST_LINE.test(llmSummary)) llmSummary = stripLeadingPreamble(llmSummary);
+  }
 
   // #3771: Post-LLM guardrail — the LLM has no GitHub API access and has been measured
   // fabricating terminal states (MERGÉ/CLOSED/« Merge validé ») for PR/issue numbers
@@ -8964,6 +9152,16 @@ async function condenseIntercom(
     ...(summaryCall.stats.cloudFirst === true ? { summaryCloudFirst: true } : {}),
     ...(summaryCall.stats.primaryTokens ? { summaryPrimaryTokens: summaryCall.stats.primaryTokens } : {}),
     ...(summaryCall.stats.fallbackTokens ? { summaryFallbackTokens: summaryCall.stats.fallbackTokens } : {}),
+    // #5106 (b): the model the hub ACTUALLY served each leg and why it
+    // substituted, parsed from its failover banner before the banner was stripped
+    // from the content — the machine-readable form of the notice, on disk like
+    // the legs' fallbackModel/fallbackError above.
+    ...(statusCall.stats.servedBy ? { statusServedBy: statusCall.stats.servedBy } : {}),
+    ...(statusCall.stats.servedByProvider ? { statusServedByProvider: statusCall.stats.servedByProvider } : {}),
+    ...(statusCall.stats.fallbackReason ? { statusFallbackReason: truncateError(statusCall.stats.fallbackReason) } : {}),
+    ...(summaryCall.stats.servedBy ? { summaryServedBy: summaryCall.stats.servedBy } : {}),
+    ...(summaryCall.stats.servedByProvider ? { summaryServedByProvider: summaryCall.stats.servedByProvider } : {}),
+    ...(summaryCall.stats.fallbackReason ? { summaryFallbackReason: truncateError(summaryCall.stats.fallbackReason) } : {}),
     // #4434 G7a-3: an accepted-but-guard-rejected summary says WHY it is partial —
     // the audit (G7c) reads archives, not logs; without this the stamp is a label
     // with no reason attached.
