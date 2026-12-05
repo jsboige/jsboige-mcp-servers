@@ -76,12 +76,12 @@ Compteurs mesurés sur l'arbre au 14/11/2026, fichiers de tests inclus.
 
 [`start.ts`](start.ts:1) et [`preload.ts`](preload.ts:1) portent le bootstrap (chargement d'environnement, préchargement des modules).
 
-### [`config/`](config/) (3 modules)
+### [`config/`](config/) (2 modules, 1 extrait vers `@vibesync/core`)
 **Configuration centralisée** du serveur et constantes.
 
 - [`server-config.ts`](config/server-config.ts:1) — adaptateur de siège : `SERVER_CONFIG` (version lue dans `package.json`), `createMcpServer()` (SDK MCP) + ré-export de `@vibesync/core/config/server-config` (`ServerConfig`, `CACHE_CONFIG`, `INDEXING_CONFIG`, `OUTPUT_CONFIG`, `ANTI_LEAK_CONFIG`)
 - [`roosync-config.ts`](config/roosync-config.ts:1) — configuration de la synchronisation inter-machines
-- [`tool-timeouts.ts`](config/tool-timeouts.ts:1) — délais d'exécution par outil
+- [`tool-timeouts.ts`](../../../packages/vibesync-core/src/config/tool-timeouts.ts:1) — délais d'exécution par outil (vit dans `@vibesync/core`, extrait du serveur par #4886)
 
 ### [`services/`](services/) (60 modules racine, 12 sous-dossiers)
 **Services métier** (état, indexation, recherche, synthèse, export, RooSync, stockage unifié).
@@ -156,10 +156,10 @@ Outils à la racine de `tools/` : [`claudish-traffic.ts`](tools/claudish-traffic
 **Fonctions utilitaires** réutilisables.
 
 - [`server-helpers.ts`](utils/server-helpers.ts:1) — `truncateResult()`, `handleTouchMcpSettings()`, `handleExportConversationJson()`, `handleExportConversationCsv()`
-- [`logger.ts`](utils/logger.ts:1) — journalisation
+- [`logger.ts`](../../../packages/vibesync-core/src/utils/logger.ts:1) — journalisation (vit dans `@vibesync/core`, extrait du serveur par #4886)
 - [`shared-state-path.ts`](utils/shared-state-path.ts:1) — adaptateur de siège : repli `.env` (#1628) + ré-export de `@vibesync/core/utils/shared-state-path` (résolution du store partagé RooSync)
 - [`roo-storage-detector.ts`](utils/roo-storage-detector.ts:1) — détection du stockage Roo
-- [`secret-redaction.ts`](utils/secret-redaction.ts:1) — masquage des secrets
+- [`secret-redaction.ts`](../../../packages/vibesync-core/src/utils/secret-redaction.ts:1) — masquage des secrets (vit dans `@vibesync/core`, extrait du serveur par #4886)
 
 ### Transport, notifications et validation
 
