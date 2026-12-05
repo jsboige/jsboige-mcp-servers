@@ -23,7 +23,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as http from 'http';
 import { AddressInfo } from 'net';
-import { createEmbeddingFailoverFetch, type EmbeddingFetch } from '../embedding-endpoints.js';
+import { createEmbeddingFailoverFetch, type EmbeddingFetch } from '../src/services/embedding-endpoints.js';
 
 const SDK_LIKE_INIT: RequestInit = {
 	method: 'POST',

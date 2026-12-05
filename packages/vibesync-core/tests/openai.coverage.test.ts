@@ -80,7 +80,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
         test('empty-string "" falls back to default 1536 because || (not ??)', async () => {
             // '' is falsy → '' || '1536' → 1536. If modernized to ??, '' survives → parseInt('') = NaN → 1536 (same result, but via a different path). Pin the || contract.
             process.env.EMBEDDING_DIMENSIONS = '';
-            const { getEmbeddingDimensions } = await import('../openai.js');
+            const { getEmbeddingDimensions } = await import('../src/services/openai.js');
             expect(getEmbeddingDimensions()).toBe(1536);
         });
     });
@@ -94,7 +94,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.EMBEDDING_TIMEOUT_MS = '45000';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const mod = await import('../openai.js');
+            const mod = await import('../src/services/openai.js');
             mod.default();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -108,7 +108,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.EMBEDDING_API_BASE_URL = '';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const mod = await import('../openai.js');
+            const mod = await import('../src/services/openai.js');
             mod.default();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -129,7 +129,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             // as truncation. Re-adding `|| EMBEDDING_API_KEY` (in openai.ts or in
             // chat-key.ts) makes this init succeed and REDDENS this test.
             process.env.EMBEDDING_API_KEY = 'embed-only-key';
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             expect(() => getChatOpenAIClient()).toThrow('No chat API key configured');
             expect(MockOpenAI).not.toHaveBeenCalled();
         });
@@ -138,7 +138,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.OPENAI_API_KEY = 'chat-key';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             const client = getChatOpenAIClient();
 
             expect(client).toBeDefined();
@@ -151,7 +151,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.VLLM_API_KEY_MEDIUM = 'vllm-key';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             getChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -165,7 +165,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.EMBEDDING_API_KEY = 'embed-never';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             getChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -181,7 +181,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.OPENAI_API_KEY = 'key';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             getChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -199,7 +199,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.EMBEDDING_TIMEOUT_MS = '45000';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             getChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -212,7 +212,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             const instance = { singleton: true };
             MockOpenAI.mockImplementation(function () { return instance; });
 
-            const { getChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient } = await import('../src/services/openai.js');
             const first = getChatOpenAIClient();
             const second = getChatOpenAIClient();
 
@@ -224,7 +224,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.OPENAI_API_KEY = 'key';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getChatOpenAIClient, resetChatOpenAIClient } = await import('../openai.js');
+            const { getChatOpenAIClient, resetChatOpenAIClient } = await import('../src/services/openai.js');
             getChatOpenAIClient();
             expect(MockOpenAI).toHaveBeenCalledTimes(1);
 
@@ -241,19 +241,19 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
     describe('resolveChatApiKey — source naming (chat-key.ts)', () => {
         test('VLLM_API_KEY_MEDIUM alone → { apiKey, source: VLLM_API_KEY_MEDIUM }', async () => {
             process.env.VLLM_API_KEY_MEDIUM = 'v';
-            const { resolveChatApiKey } = await import('../chat-key.js');
+            const { resolveChatApiKey } = await import('../src/services/chat-key.js');
             expect(resolveChatApiKey()).toEqual({ apiKey: 'v', source: 'VLLM_API_KEY_MEDIUM' });
         });
 
         test('OPENAI_API_KEY fallback → source OPENAI_API_KEY', async () => {
             process.env.OPENAI_API_KEY = 'o';
-            const { resolveChatApiKey } = await import('../chat-key.js');
+            const { resolveChatApiKey } = await import('../src/services/chat-key.js');
             expect(resolveChatApiKey()).toEqual({ apiKey: 'o', source: 'OPENAI_API_KEY' });
         });
 
         test('null when neither set — EMBEDDING_API_KEY does not qualify as a chat key', async () => {
             process.env.EMBEDDING_API_KEY = 'e';
-            const { resolveChatApiKey } = await import('../chat-key.js');
+            const { resolveChatApiKey } = await import('../src/services/chat-key.js');
             expect(resolveChatApiKey()).toBeNull();
         });
     });
@@ -263,19 +263,19 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
     // ============================================================
     describe('getLLMModelId — cold function (L93-94)', () => {
         test('returns default qwen3.6-35b-a3b when env not set (L94)', async () => {
-            const { getLLMModelId } = await import('../openai.js');
+            const { getLLMModelId } = await import('../src/services/openai.js');
             expect(getLLMModelId()).toBe('qwen3.6-35b-a3b');
         });
 
         test('returns custom model from OPENAI_CHAT_MODEL_ID (L94)', async () => {
             process.env.OPENAI_CHAT_MODEL_ID = 'gpt-4o-mini';
-            const { getLLMModelId } = await import('../openai.js');
+            const { getLLMModelId } = await import('../src/services/openai.js');
             expect(getLLMModelId()).toBe('gpt-4o-mini');
         });
 
         test('empty-string OPENAI_CHAT_MODEL_ID falls back to default (L94 ||)', async () => {
             process.env.OPENAI_CHAT_MODEL_ID = '';
-            const { getLLMModelId } = await import('../openai.js');
+            const { getLLMModelId } = await import('../src/services/openai.js');
             expect(getLLMModelId()).toBe('qwen3.6-35b-a3b');
         });
     });
@@ -291,7 +291,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.FALLBACK_BASE_URL = 'https://fallback.endpoint/v1';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getFallbackChatOpenAIClient } = await import('../openai.js');
+            const { getFallbackChatOpenAIClient } = await import('../src/services/openai.js');
             getFallbackChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -305,7 +305,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.FALLBACK_BASE_URL = 'https://fallback.loses/v1';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getFallbackChatOpenAIClient } = await import('../openai.js');
+            const { getFallbackChatOpenAIClient } = await import('../src/services/openai.js');
             getFallbackChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -320,7 +320,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.FALLBACK_TIMEOUT_MS = '15000';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getFallbackChatOpenAIClient } = await import('../openai.js');
+            const { getFallbackChatOpenAIClient } = await import('../src/services/openai.js');
             getFallbackChatOpenAIClient();
 
             expect(MockOpenAI).toHaveBeenCalledWith(
@@ -332,7 +332,7 @@ describe('openai — branch coverage (#833 C3, source-grounded)', () => {
             process.env.ZAI_API_KEY = 'k';
             MockOpenAI.mockImplementation(function () { return { mock: true }; });
 
-            const { getFallbackChatOpenAIClient } = await import('../openai.js');
+            const { getFallbackChatOpenAIClient } = await import('../src/services/openai.js');
             getFallbackChatOpenAIClient();
 
             // #3016: default raised 30000 → 120000 (covers the summary condensation call);
