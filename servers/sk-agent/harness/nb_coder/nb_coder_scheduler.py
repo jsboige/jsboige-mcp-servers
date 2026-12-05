@@ -98,6 +98,7 @@ ITEM_FIELDS = {
     "repair_rounds": int,
     "revise_rounds": int,      # constructive-review rounds after a verify-reject
     "revise_max_tokens": int,  # --revise-max-tokens: per-grain cap of ONE revision answer
+    "revise_drain": int,        # --revise-drain: extra answers to the findings an answer left unanswered
     "allow_foreign_origin": bool,
     "revise_from": str,        # --revise-from <issue-N.json> (22/11): RESUME a content failure
                                # (verify-reject / gates-failed / built-execution-failed) on its
@@ -1562,6 +1563,7 @@ class Scheduler:
             # None = OMITTED, the driver's own default applies (never a scheduler-side copy
             # of it). 0 is forwarded: it restores the build cap (revise_cap maps <=0).
             ("--revise-max-tokens", item.get("revise_max_tokens", a.revise_max_tokens)),
+            ("--revise-drain", item.get("revise_drain", getattr(a, "revise_drain", None))),
         ]
         for flag, val in opt:
             if val not in (None, ""):
@@ -2635,6 +2637,12 @@ def parse_args(argv=None):
                     help="token cap of ONE revision answer (driver flag). Unset = the flag "
                          "is omitted and the driver's own default applies; 0 restores the "
                          "build cap. A queue line may override it with revise_max_tokens")
+    ap.add_argument("--revise-drain", type=int, default=None,
+                    help="after a parsed revision answer, ask again the findings it "
+                         "named nowhere, up to this many answers in the same round "
+                         "(driver flag). Unset = the flag is omitted and the driver's "
+                         "own default applies; 0 disables. A queue line may override "
+                         "it with revise_drain")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="block",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
