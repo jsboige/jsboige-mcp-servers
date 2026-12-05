@@ -8503,11 +8503,33 @@ const FAILOVER_ROLE_BULLET = /`([^`]+)`\s+(?:is being served by|est servi par|se
 // Closing sentence: EN `cascade of budget substitutions` / FR `cascade de substitutions budgétaires`.
 const FAILOVER_BANNER_CLOSE = /cascade (?:of budget substitutions|de substitutions budg[ée]taires)/i;
 
-/** A line that belongs to the banner block: blank, served-model bullet, closing sentence, or an indented continuation of a bullet. */
-function isFailoverBannerContinuation(line: string): boolean {
+/**
+ * #5106 review — the banner block is BOUNDED. The strip used to take every blank or
+ * indented line that followed the opening line, with no cap: a legitimate indented
+ * block (a code/quote sample of the status) or a long run of lines after the banner
+ * was eaten with it.
+ *
+ * The cap is derived from the wordings measured in the fixtures
+ * (`dashboard.failover-banner.test.ts`): the longest block has 4 continuation lines
+ * after its opening line (EN full and the deep-cascade variant: blank, served-model
+ * bullet, blank, closing sentence). Six is that plus two rows: the French full
+ * wording already wraps its served-model bullet onto an indented row, and the same
+ * wording with a blank, its closing sentence and one more wrap row reaches 6. Past
+ * that, a run of blank or indented lines is not the hub's banner and is left in place.
+ */
+const FAILOVER_BANNER_MAX_CONTINUATION_LINES = 6;
+
+/**
+ * A line that belongs to the banner block: blank, served-model bullet, closing
+ * sentence, or a WRAP of the served-model bullet that precedes it. An indented row
+ * is part of the banner only as a continuation of a served-model bullet (the French
+ * full wording measured on the fleet); after the opening line or the closing
+ * sentence an indented block is real content and STOPS the banner (#5106 review).
+ */
+function isFailoverBannerContinuation(line: string, previousNonBlankLine: string): boolean {
   const trimmed = line.trim();
   if (trimmed === '') return true;
-  if (/^\s+\S/.test(line)) return true;
+  if (/^\s+\S/.test(line)) return FAILOVER_ROLE_BULLET.test(previousNonBlankLine.trim());
   return FAILOVER_ROLE_BULLET.test(trimmed) || FAILOVER_BANNER_CLOSE.test(trimmed);
 }
 
@@ -8538,10 +8560,15 @@ export function stripFailoverNotice(text: string): { content: string; notice: Hu
   if (start === -1) return { content: text, notice: null };
   // The block runs from its opening line through every row that belongs to it and
   // stops at the first real content row (`## heading`, `---`, an ordinary status
-  // bullet). On the measured data the banner is the tail, so this reaches EOF.
+  // bullet) or at the continuation cap (#5106 review). On the measured data the
+  // banner is the tail, so this reaches EOF.
   let end = start;
-  for (let i = start + 1; i < lines.length && isFailoverBannerContinuation(lines[i]); i++) {
+  let previousNonBlank = lines[start];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (end - start >= FAILOVER_BANNER_MAX_CONTINUATION_LINES) break;
+    if (!isFailoverBannerContinuation(lines[i], previousNonBlank)) break;
     end = i;
+    if (lines[i].trim() !== '') previousNonBlank = lines[i];
   }
   const notice = parseFailoverNotice(lines.slice(start, end + 1));
   const before = lines.slice(0, start);
@@ -8573,6 +8600,15 @@ export function stripLeadingPreamble(text: string): string {
   const firstHeading = lines.findIndex(line => /^#{1,6}\s/.test(line));
   return firstHeading > 0 ? lines.slice(firstHeading).join('\n') : text;
 }
+
+/**
+ * #5106 review — first line of the deterministic size floor's OWN output
+ * (`… N lignes omises`, or the #4872 cut marker `… réponse coupée par le budget du
+ * modèle`). It is instrumentation that says the cap was reached lossily, not a model
+ * preamble, and it must survive the summary's preamble strip: a strip after the
+ * guard would otherwise drop exactly the line that declares the document incomplete.
+ */
+const CONDENSE_FLOOR_MARKER_FIRST_LINE = /^…\s/;
 
 /** #5106 (b): report what the hub said it served, on the leg's own stats. */
 function stampServedBy(stats: LLMCallStats, notice: HubFailoverNotice): void {
@@ -8905,6 +8941,13 @@ async function condenseIntercom(
     const guard = stripFailoverNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled()));
     llmSummary = guard.content;
     if (guard.notice && !summaryCall.stats.servedBy) stampServedBy(summaryCall.stats, guard.notice);
+    // #5106 review — the guard makes its OWN LLM call, and a model answering that
+    // prompt can write a fresh identity preamble before the summary's first heading,
+    // exactly as the generating leg did (the strip above ran on another text). The
+    // same rule applies: the summary keeps only the body that was asked for.
+    // Summary leg only — a status starts on its first line by contract (the #3962
+    // refusal guard reads it). The deterministic floor's marker is not a preamble.
+    if (!CONDENSE_FLOOR_MARKER_FIRST_LINE.test(llmSummary)) llmSummary = stripLeadingPreamble(llmSummary);
   }
 
   // #3771: Post-LLM guardrail — the LLM has no GitHub API access and has been measured

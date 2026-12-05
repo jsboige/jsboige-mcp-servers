@@ -83,6 +83,61 @@ describe('#5106 stripFailoverNotice — removal', () => {
   });
 });
 
+describe('#5106 stripFailoverNotice — the block is BOUNDED (review)', () => {
+  it('keeps an indented content block that follows a blank line after the banner line', () => {
+    // An indented row belongs to the banner only as a wrap of the SERVED-MODEL bullet.
+    // After the opening line, an indented block is real content (a code/quote excerpt
+    // of a status) and must survive.
+    const text = [
+      '- état avant.',
+      '',
+      '**[claudish] Failover model active.**',
+      '',
+      '    extrait de statut, ligne 1',
+      '    extrait de statut, ligne 2',
+      '',
+      '### Section',
+      '- keep me.',
+    ].join('\n');
+    const { content } = stripFailoverNotice(text);
+    expect(content).not.toMatch(/\[claudish\]/i);
+    expect(content).toContain('    extrait de statut, ligne 1');
+    expect(content).toContain('    extrait de statut, ligne 2');
+    expect(content).toContain('### Section');
+    expect(content).toContain('- keep me.');
+  });
+
+  it('keeps an indented content block that follows the closing sentence', () => {
+    const text = [
+      '**[claudish] Failover model active.**',
+      '',
+      `This is a cascade of budget substitutions, not an error ${EM} x.`,
+      '',
+      '    extrait de statut après la phrase de clôture',
+    ].join('\n');
+    const { content } = stripFailoverNotice(text);
+    expect(content).not.toMatch(/\[claudish\]/i);
+    expect(content).not.toMatch(/cascade of budget substitutions/i);
+    expect(content).toContain('    extrait de statut après la phrase de clôture');
+  });
+
+  it('removes at most the capped block out of a long run of lines after the banner', () => {
+    // FAILOVER_BANNER_MAX_CONTINUATION_LINES = 6 (longest measured wording: 4).
+    const bullets = Array.from({ length: 12 }, (_, i) =>
+      `- \`sonnet\` is being served by **GPT-${i}** (\`cx@gpt-${i}\`) ${EM} the ${i + 1}th fallback, roughly equivalent to the nominal model.`);
+    const text = ['## heading', '', '**[claudish] Failover model active.**', ...bullets, '### Reprise', '- keep me.'].join('\n');
+    const { content, notice } = stripFailoverNotice(text);
+    expect(content).not.toMatch(/\[claudish\]/i);
+    expect(content.split('\n').filter(line => line.includes('is being served by'))).toHaveLength(6);
+    expect(content).not.toContain('GPT-5');   // 6th continuation, removed
+    expect(content).toContain('GPT-6');       // 7th, first kept
+    expect(content).toContain('### Reprise');
+    expect(content).toContain('- keep me.');
+    // The telemetry is parsed from the block that WAS the banner, cap included.
+    expect(notice?.servedBy).toBe('GPT-0');
+  });
+});
+
 describe('#5106 stripFailoverNotice — untouched inputs', () => {
   it('returns a banner-free text byte-identical, notice null', () => {
     const clean = '## [ws] — État\n\n### Résumé\n- rien.';

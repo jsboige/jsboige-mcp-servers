@@ -58,6 +58,25 @@ const BANNER = `\n\n**[claudish] Failover model active.** This condensation, and
 const IDENTITY_PREAMBLE = `Je ne suis pas Claude. Je suis un assistant IA développé par Anthropic — plus précisément, je suis Claude, créé par Anthropic. Je réponds donc honnêtement : je suis Claude, modèle d'Anthropic.
 
 ---`;
+// A four-section summary OVER the 5 KB summary cap: the generating leg's answer is
+// valid, so the pass reaches the summary SIZE GUARD (`condenseTextIfTooLarge` — a
+// SECOND LLM call on the summary leg) with it.
+const OVERSIZED_SUMMARY = `## Résumé des 3 messages archivés
+
+### Thèmes principaux
+${Array.from({ length: 60 }, (_, i) => `- thème ${i} : synthèse factuelle d'une décision réelle des messages archivés, avec la machine et la date.`).join('\n')}
+
+### Actions et résultats
+- [DONE] test
+
+### Décisions et métriques
+- aucune
+
+### États transverses
+- aucun`;
+// System prompt of the summary size guard's own call (the countable contract #4872,
+// or the historical instruction) — tells it apart from both generating legs.
+const SIZE_GUARD_PROMPT = /Raccourcis le texte suivant|Condense le texte sous \d+ Ko/;
 
 interface CondenseDiag { outcome: string; llm?: { status?: { servedBy?: string; servedByProvider?: string }; summary?: { servedBy?: string } } }
 
@@ -116,6 +135,40 @@ describe('#5106 failover banner — end to end through the cloud tier', { timeou
     throw new Error('dashboard never condensed within 25 appends');
   }
 
+  // The CONDENSATION-SUMMARY message body as persisted. (The dashboard writer escapes
+  // a leading `## ` to `\#\# ` in message bodies by design, see
+  // dashboard-section-heading-escape; unescape before checking.)
+  function summaryMessageBody(md: string): string {
+    const idx = md.indexOf('**CONDENSATION-SUMMARY**');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    return md.slice(idx).split('\n').slice(1).join('\n').trimStart().replace(/^\\#\\# /gm, '## ');
+  }
+
+  // #4872 switch hermeticity for the size-guard tests: the guard's two switches are
+  // pinned to their defaults (a seat .env may cut them). Returns the restore.
+  function pinGuardSwitches(): () => void {
+    const savedTighterPass = process.env.CONDENSE_TIGHTER_PASS;
+    const savedCorrectivePasses = process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+    process.env.CONDENSE_TIGHTER_PASS = '1';
+    process.env.CONDENSE_GUARD_CORRECTIVE_PASSES = '2';
+    return () => {
+      if (savedTighterPass === undefined) delete process.env.CONDENSE_TIGHTER_PASS;
+      else process.env.CONDENSE_TIGHTER_PASS = savedTighterPass;
+      if (savedCorrectivePasses === undefined) delete process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+      else process.env.CONDENSE_GUARD_CORRECTIVE_PASSES = savedCorrectivePasses;
+    };
+  }
+
+  // The cloud tier answers from the SYSTEM prompt it is handed: the summary
+  // generating leg (`inter-agents`), the summary size guard (SIZE_GUARD_PROMPT), or
+  // the status leg.
+  function mockCloud(answerFor: (systemPrompt: string) => string): void {
+    mockFallbackCreate.mockImplementation(async (req: { messages: Array<{ role: string; content: string }> }) => {
+      const system = req.messages.find(m => m.role === 'system')?.content ?? '';
+      return { choices: [{ message: { content: answerFor(system) }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } };
+    });
+  }
+
   it('strips the banner and the identity preamble from the written dashboard, and stamps servedBy telemetry', async () => {
     await roosyncDashboard({ action: 'write', type: 'workspace', content: '# Init', createIfNotExists: true });
     const diags = await driveUntilCondensed();
@@ -158,5 +211,83 @@ describe('#5106 failover banner — end to end through the cloud tier', { timeou
     expect(archive).toContain('summaryServedBy: GPT-6.1 Terra (po-2025)');
     // The archive's own copy of the messages/status carries no banner either.
     expect(archive).not.toMatch(/\[claudish\] Failover model active/i);
+  });
+
+  it('strips a preamble and a banner written afresh by the summary SIZE GUARD (its own LLM call)', async () => {
+    // Review of the first cut: the summary size guard (`condenseTextIfTooLarge`) is a
+    // SECOND LLM call on the summary leg, and its answer was only stripped of the
+    // banner — a model answering that prompt could write a fresh identity preamble
+    // and it was persisted as the head of the CONDENSATION-SUMMARY message.
+    const restore = pinGuardSwitches();
+    try {
+      // The guard's own answer: a valid four-section body under the cap — the only
+      // text carrying this marker, so its presence proves the guard's answer is the
+      // one that was persisted.
+      const GUARD_SUMMARY = `## Résumé des 3 messages archivés
+
+### Thèmes principaux
+- corps condensé par le garde de taille
+
+### Actions et résultats
+- [DONE] test
+
+### Décisions et métriques
+- aucune
+
+### États transverses
+- aucun`;
+      expect(Buffer.byteLength(OVERSIZED_SUMMARY, 'utf8')).toBeGreaterThan(5 * 1024);
+      expect(Buffer.byteLength(`${IDENTITY_PREAMBLE}\n\n${GUARD_SUMMARY}${BANNER}`, 'utf8')).toBeLessThanOrEqual(5 * 1024);
+      mockCloud(system => {
+        if (system.includes('inter-agents')) return OVERSIZED_SUMMARY; // the GENERATING leg
+        // The summary size guard's call — a preamble AND a banner before/after the body.
+        if (SIZE_GUARD_PROMPT.test(system)) return `${IDENTITY_PREAMBLE}\n\n${GUARD_SUMMARY}${BANNER}`;
+        return `${STATUS_BODY}${BANNER}`;
+      });
+      await roosyncDashboard({ action: 'write', type: 'workspace', content: '# Init', createIfNotExists: true });
+      const diags = await driveUntilCondensed();
+      const md = await readFile(path.join(tmpDir, 'dashboards', 'workspace-ws.md'), 'utf8');
+
+      // 1. The guard DID answer, and its answer is the persisted summary.
+      expect(md).toContain('- corps condensé par le garde de taille');
+      expect(md).not.toContain('thème 59 :');
+      // 2. Its banner and its fresh identity preamble are both gone.
+      expect(md).not.toMatch(/\[claudish\]/i);
+      expect(md).not.toMatch(/Failover model active/i);
+      expect(md).not.toMatch(/Je ne suis pas Claude/i);
+      expect(md).not.toMatch(/développé par Anthropic/i);
+      // 3. The CONDENSATION-SUMMARY message opens on its heading — nothing before it.
+      expect(summaryMessageBody(md).startsWith('## Résumé')).toBe(true);
+      // 4. The guard's banner fed the leg's telemetry (the generating leg carried none).
+      const withLlm = diags.find(d => d.llm?.summary);
+      expect(withLlm).toBeTruthy();
+      expect(withLlm!.llm!.summary!.servedBy).toBe('GPT-6.1 Terra (po-2025)');
+    } finally {
+      restore();
+    }
+  });
+
+  it('keeps the size floor’s own omission marker at the head of the summary (it is not a preamble)', async () => {
+    // When the guard's LLM never converges, the summary comes out of
+    // `truncateWithOmissionMarker` — `… N lignes omises` FIRST, on purpose (the reader
+    // sees the hole before the document). The summary preamble strip must not eat that
+    // line: it is instrumentation, not model prose, and everything above the next
+    // heading would go with it.
+    const restore = pinGuardSwitches();
+    try {
+      mockCloud(system => {
+        if (system.includes('inter-agents')) return OVERSIZED_SUMMARY; // the GENERATING leg
+        // The guard's model answers without the imposed sections: never a candidate,
+        // the chain fails and the deterministic floor takes over.
+        if (SIZE_GUARD_PROMPT.test(system)) return 'réponse du garde sans les sections imposées';
+        return `${STATUS_BODY}${BANNER}`;
+      });
+      await roosyncDashboard({ action: 'write', type: 'workspace', content: '# Init', createIfNotExists: true });
+      await driveUntilCondensed();
+      const md = await readFile(path.join(tmpDir, 'dashboards', 'workspace-ws.md'), 'utf8');
+      expect(summaryMessageBody(md)).toMatch(/^… \d+ lignes omises\n/);
+    } finally {
+      restore();
+    }
   });
 });
