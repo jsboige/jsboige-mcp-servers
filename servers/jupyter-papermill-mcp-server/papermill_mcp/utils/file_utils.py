@@ -150,6 +150,12 @@ class FileUtils:
         ``write_notebook`` would also reorder the JSON formatting papermill
         chose; replacing the bytes changes the line endings and nothing else.
 
+        It has NO content guard: any file holding a 0x0D byte is rewritten,
+        a binary included (a PNG signature ``89 50 4E 47 0D 0A 1A 0A`` would
+        come back corrupted). That is safe only because the single caller
+        hands it the ``.ipynb`` papermill just wrote -- do not point it at an
+        arbitrary path without checking the suffix first.
+
         Args:
             path: File to rewrite
 
