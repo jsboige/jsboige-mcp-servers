@@ -308,7 +308,7 @@
       "memory": { "enabled": false }
     },
     {
-      "_comment": "=== #2002 cheap-task lane: task-tuned no-thinking profiles on the same local model as analyst (thinking). Short outputs, no tools, no memory — offloading epic #2404 ===",
+      "_comment": "=== #2002 cheap-task lane: task-tuned profiles with short outputs, no tools, no memory (thinking follows the model entry — frognano-4b runs it ON since 2026-12-05, opt out per call). Offloading epic #2404 ===",
       "id": "summarizer-local",
       "description": "Condenses logs, conversations, dumps and documents into short structured summaries — frognano-4b since #1748 casting (concise_summary measured on the previous FrogNano-4B engine: fastest of the park at 2.5 s median, 4.5/5 heuristic, no oracle gap on this task; swift-1.5-27b-no-thinking was 29.8 s). The served mini has been SenseNova-Loop-9B-AWQ with thinking ON since 2026-12-03 (see the frognano-4b entry; per-call opt-out via chat_template_kwargs {enable_thinking: false}), so expect more reasoning tokens and latency than the 2.5 s figure. 65k context (window 65,536): no caller-side chunking or swift fallback is implemented in sk-agent — the caller keeps inputs within the window. Cheap lane of #2002/#2404",
       "model": "frognano-4b",
@@ -611,7 +611,7 @@
     },
 
     {
-      "_comment": "=== Mini presets (#4107, volet C of #4085) — one per mission family of the spec. The four spec presets run on frognano-4b-thinking (thinking ON since 2026-12-03, see that entry); mini-log-triager stays on frognano-4b (no-thinking). Every preset: code/SOURCE TEXT GOES IN THE PROMPT (sk-agent attachments accept office/media only — .py/.ps1 are refused, #4085 c.6022769664), and the caller-facing description states what may be delegated plus the economy rule (#63: reading/mechanical recomputation to the mini, judgement to the medium). ===",
+      "_comment": "=== Mini presets (#4107, volet C of #4085) — one per mission family of the spec. The four spec presets run on frognano-4b-thinking (thinking ON, see that entry); mini-log-triager and summarizer-local cite frognano-4b, which since 2026-12-05 also runs thinking ON — pass chat_template_kwargs {enable_thinking: false} when a verbatim shard or a latency-bound summary wants the old path. Every preset: code/SOURCE TEXT GOES IN THE PROMPT (sk-agent attachments accept office/media only — .py/.ps1 are refused, #4085 c.6022769664), and the caller-facing description states what may be delegated plus the economy rule (#63: reading/mechanical recomputation to the mini, judgement to the medium). ===",
       "id": "mini-coder-fix",
       "description": "Mini tier — corrective missions on a repository: locate the root cause inside a file and propose a minimal diff. DELEGATE HERE: single-file mechanical diagnosis, ~1 file, verifiable by a diff. SAY IT TO THE MINI: paste the code extracts IN THE PROMPT (sk-agent attachments refuse .py/.ps1 — office/media only). Tools: open_terminal (read/search/edit/shell/test). Economy (#63): this is the cheapest tier for mechanical diagnosis; keep architecture judgement and multi-file refactors on the medium. Output budget: it comes from the MODEL profile (`frognano-4b-thinking`: `max_tokens` 8192), overridable per call via `agent_spec.sampling.max_tokens` — the runtime does not read a preset's execution budget. Do NOT treat 2048 as a safe floor: measured on `frognano-4b`, 2048 returned an empty answer in 4 of 7 runs (#4085).",
       "model": "frognano-4b-thinking",
