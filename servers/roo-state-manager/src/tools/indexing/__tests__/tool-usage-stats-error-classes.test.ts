@@ -150,7 +150,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(parsed.errors_total).toBe(6);
         expect(parsed.error_class_sum).toBe(6);
         expect(Object.keys(parsed.error_class_totals)).toEqual([
-            'contract_violation', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified',
+            'contract_violation', 'command_nonzero_exit', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified',
         ]);
         expect(Object.values(parsed.error_class_totals).reduce((s: number, c: any) => s + c.errors, 0)).toBe(6);
         expect(parsed.error_class_totals.transport_or_host).toEqual(row(1, 0, 0));
@@ -161,7 +161,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
 
         // Every rule names its class.
         for (const row of parsed.error_rule_totals) {
-            expect(['contract_violation', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified']).toContain(row.class);
+            expect(['contract_violation', 'command_nonzero_exit', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified']).toContain(row.class);
         }
         expect(parsed.error_rule_totals.map((r: any) => r.rule).sort()).toEqual([
             'connection_error', 'invalid_enum_value', 'no_rule_matched', 'synthesis_disabled', 'tool_timeout',
@@ -312,6 +312,42 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         const afterOtherRules = await run();
         expect(afterOtherRules.cache_misses).toBe(first.cache_misses);
         expect(afterOtherRules.error_class_totals).toEqual(first.error_class_totals);
+    });
+
+    test('a non-zero exit is counted in its own class, and the contract class keeps only real violations (#5125)', async () => {
+        await writeClaudeSession(tmpDir, [
+            // A command the caller wrote, exiting non-zero. On a correct call
+            // (`grep` with no match, `git diff --quiet`, `test -f`) this is an
+            // ordinary outcome, NOT a violation of the call contract.
+            use('A', 'Bash', '2026-09-10T10:00:00Z'), err('A', 'Exit code 1\ngrep: pattern not found'),
+            use('B', 'Bash', '2026-09-10T10:01:00Z'), err('B', 'Exit code 1\ngrep: pattern not found'),
+            // A real contract violation, for contrast.
+            use('C', CB, '2026-09-10T10:02:00Z'), err('C', 'Valeur invalide pour "view_mode" : "foo".'),
+        ]);
+
+        const parsed = await run();
+        // The class exists and is visible in the fleet totals.
+        expect(parsed.error_class_totals.command_nonzero_exit).toBeDefined();
+        expect(parsed.error_class_totals.command_nonzero_exit.errors).toBe(2);
+        // The contract class no longer carries the shell exits.
+        expect(parsed.error_class_totals.contract_violation.errors).toBe(1);
+        // The sum of the classes still equals the error total: the exits are
+        // counted, not dropped.
+        expect(parsed.errors_total).toBe(3);
+        expect(parsed.error_class_sum).toBe(3);
+        expect(Object.values(parsed.error_class_totals).reduce((s: number, c: any) => s + c.errors, 0)).toBe(3);
+
+        // Per tool, the exits land in the same class.
+        const bash = parsed.tools.find((tool: any) => tool.tool_name === 'Bash');
+        expect(bash.error_classes.command_nonzero_exit).toBeDefined();
+        expect(bash.error_classes.contract_violation).toBeUndefined();
+        expect(bash.error_class_sum).toBe(2);
+
+        // The rule behind the class says which class it is. The second Bash
+        // error follows the first one, same tool: it is one retry.
+        expect(parsed.error_rule_totals.find((r: any) => r.rule === 'command_nonzero_exit')).toEqual({
+            rule: 'command_nonzero_exit', class: 'command_nonzero_exit', errors: 2, retries: 1, errors_retried: 1,
+        });
     });
 
     test('the unclassified total is the unclassified class of the fleet totals', async () => {

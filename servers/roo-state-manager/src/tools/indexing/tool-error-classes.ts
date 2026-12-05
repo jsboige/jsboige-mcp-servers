@@ -22,6 +22,7 @@ import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redact
 
 export const TOOL_ERROR_CLASSES = [
     'contract_violation',
+    'command_nonzero_exit',
     'unsupported_feature',
     'tool_failure',
     'transport_or_host',
@@ -44,9 +45,11 @@ const APOS = "['’]";
  *
  *   1. **the caller wrote the command**: a non-zero exit is the caller's
  *      command failing, whatever the command printed on its way out (a
- *      deprecation warning must not turn it into a "feature disabled"). Then
- *      the store's own wording: a relation the tool's SQL names is not a
- *      reference the caller gave;
+ *      deprecation warning must not turn it into a "feature disabled"). It
+ *      has its OWN class (`command_nonzero_exit`, #5125): a `grep` with no
+ *      match is a correct call, not a broken contract. Then the store's own
+ *      wording: a relation the tool's SQL names is not a reference the caller
+ *      gave;
  *   2. **the client refused the call**: `<tool_use_error>` is a rejected call
  *      by construction, and a sibling call cancelled in a parallel batch is
  *      an interruption, not a misuse — it is matched before the wrapper, and
@@ -77,7 +80,13 @@ const APOS = "['’]";
  */
 export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // ---- the caller's own command ----
-    { id: 'command_nonzero_exit', class: 'contract_violation', pattern: /^Exit code [1-9]\d*/i },
+    // A non-zero exit is the caller's own command failing — `grep` with no
+    // match, `git diff --quiet`, `test -f` all exit 1 on a CORRECT call. It is
+    // not a violation of the call contract, so it has its own class (#5125):
+    // folded into `contract_violation` it made 90% of that class, and the two
+    // rules that really move (`client_tool_use_error`, `caller_path_not_found`)
+    // drowned in it.
+    { id: 'command_nonzero_exit', class: 'command_nonzero_exit', pattern: /^Exit code [1-9]\d*/i },
     // The store refused the tool's own statement — the SQL is the tool's, and
     // its wording ("relation … does not exist") must not reach the caller's
     // references below.
