@@ -228,6 +228,45 @@ class TestFileUtils:
 
             assert notebook_path.stat().st_mode & 0o777 == 0o644
 
+    def test_normalize_newlines_drops_every_cr_and_nothing_else(self):
+        """CR line terminators go; every other byte stays, escaped ones included.
+
+        papermill writes the executed notebook in text mode without newline=
+        (LocalHandler.write), so on Windows the file lands with CRLF. Forcing
+        the bytes here makes the test discriminate on every platform.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "out.ipynb"
+            # "\\r" inside a JSON string is a backslash and an r: content, not
+            # a line terminator, and it must survive untouched. The lone \r is
+            # the classic-Mac form and ends a line all the same.
+            path.write_bytes(
+                b'{\r\n "cells": [],\r "a": "x\\ry",\r\n "nbformat": 4\r\n}\r\n'
+            )
+
+            assert FileUtils.normalize_newlines(path) is True
+
+            assert path.read_bytes() == b'{\n "cells": [],\n "a": "x\\ry",\n "nbformat": 4\n}\n'
+            # The swap goes through a sibling temp file, not a truncate.
+            assert [p.name for p in Path(temp_dir).iterdir()] == ["out.ipynb"]
+
+    def test_normalize_newlines_leaves_an_lf_file_alone(self):
+        """Nothing to do means no write, and a missing output is not an error.
+
+        papermill leaves no output when it fails before the first write; that
+        is a normal outcome for the caller, not an exception to raise.
+        """
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "out.ipynb"
+            path.write_bytes(b'{\n "cells": []\n}\n')
+
+            assert FileUtils.normalize_newlines(path) is False
+            assert (
+                FileUtils.normalize_newlines(Path(temp_dir) / "never-written.ipynb")
+                is False
+            )
+            assert [p.name for p in Path(temp_dir).iterdir()] == ["out.ipynb"]
+
     def test_read_nonexistent_notebook(self):
         """Test reading non-existent notebook."""
         with pytest.raises(FileNotFoundError):
