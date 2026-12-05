@@ -158,6 +158,31 @@ test('ASK on machine-<local> → [NOTIF] machine annexed to the next tool respon
   interceptor.dispose();
 });
 
+test('an UPPERCASE machine id still reads the lowercase machine dashboard and renders the footer', async () => {
+  // buildDashboardKey builds `machine-<id>` from the id verbatim; the store's
+  // identity (and the cursor key) is lowercase. An upper-case ROOSYNC_MACHINE_ID
+  // must therefore be folded at the read call site, or it reads a key that never
+  // exists and the footer disappears with no signal.
+  // The mock is key-sensitive, like the real store: only the lowercase file
+  // `machine-myia-fixture.md` exists.
+  mockReadMachineIntercomMessages.mockImplementation(async (machineId: string) => (
+    machineId === 'myia-fixture'
+      ? [mkMsg('m1', 'MYIA-FIXTURE', OTHER_LANE, '[ASK] upper-case env id')]
+      : null
+  ));
+  const interceptor = makeInterceptor({ machineId: 'MYIA-FIXTURE' });
+  // Same reader key whatever the case (machineReaderKey lowercases).
+  await advanceMachineSeenCursor('MYIA-FIXTURE', READER, '2026-12-05T10:00:00Z');
+
+  await runTick(interceptor);
+
+  expect(mockReadMachineIntercomMessages).toHaveBeenCalledTimes(1);
+  expect(mockReadMachineIntercomMessages).toHaveBeenCalledWith('myia-fixture');
+  const result = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');
+  expect(result).toContain('[NOTIF] machine MYIA-FIXTURE : 1 nouveau(x) depuis ta dernière lecture');
+  interceptor.dispose();
+});
+
 test('a fresh reader bootstraps to NOW: messages older than its first tick are not replayed', async () => {
   // A lane that never read its machine dashboard (no cursor): the first tick
   // bootstraps it to now — the dashboard's backlog is NOT announced (the noise

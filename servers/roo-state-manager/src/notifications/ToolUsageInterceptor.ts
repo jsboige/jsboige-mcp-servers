@@ -363,7 +363,14 @@ export class ToolUsageInterceptor {
         await import('./GlobalNotifState.js');
       const { readMachineIntercomMessages } = await import('../tools/roosync/dashboard.js');
 
-      const messages = await readMachineIntercomMessages(this.config.machineId);
+      // #5139 (review nit): `buildDashboardKey` builds `machine-<id>` from the
+      // id VERBATIM (it does not lowercase), while the store identity and the
+      // cursor key are lowercase. An upper-case env id would therefore read a
+      // dashboard file that never exists and the footer would vanish silently.
+      // Fold the read key here, at the call site — the shared key derivation is
+      // left untouched (other callers depend on its exact normalisation).
+      const machineKey = this.config.machineId.trim().toLowerCase();
+      const messages = await readMachineIntercomMessages(machineKey);
       // No (canonical) machine dashboard to read: a footer kept from an earlier
       // tick would urge a read the tool cannot honor — drop it (#3459 rule).
       if (!messages) {
