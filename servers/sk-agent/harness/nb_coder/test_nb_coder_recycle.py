@@ -58,6 +58,7 @@ def _trace(tmp_path: Path, issue=5, verdict="verify-reject", findings=2,
     ("gates-failed:dotnet-format", "revise_from"),
     ("built-execution-failed:3", "revise_from"),
     ("verify-error", "verify_from"),
+    ("verify-same-served-model", "verify_from"),
     ("verify-approved", ""),
     ("pr-created", ""),
     ("refused-claim-not-qualified", ""),
@@ -75,6 +76,21 @@ def test_a_content_verdict_names_its_resume_path_or_its_refusal(verdict, mode):
 def test_the_content_verdict_wins_over_a_late_instrument_refusal():
     t = {"verdict": "verify-error", "last_content_verdict": "verify-reject"}
     assert R.content_verdict(t) == "verify-reject" and R.classify(t)[0] == "revise_from"
+
+
+def test_an_approval_by_the_producer_model_reverifies_instead_of_revising_the_old_reject(
+        tmp_path):
+    # measured 05/12 (vllm, ms#2075): without a branch, the newest same-model approval was not
+    # usable, so the group fell back on its OLD verify-reject and asked for a revision of a
+    # draft nobody rejected -- the deliverable waits for ANOTHER verifier, not for a coder turn.
+    older = _trace(tmp_path, issue=5, tag="old", started="2026-12-04T10:00:00+00:00")
+    newer = _trace(tmp_path, issue=5, tag="new", verdict="verify-same-served-model",
+                  started="2026-12-04T11:00:00+00:00")
+    code, out = _run(tmp_path)
+    assert code == 0
+    (item,) = S.load_queue(out)[0]
+    assert Path(item["verify_from"]) == newer.resolve() and "revise_from" not in item
+    assert Path(item["verify_from"]) != older.resolve()
 
 
 def test_blockers_name_what_would_make_the_resume_fail(tmp_path):

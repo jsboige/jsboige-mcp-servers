@@ -22,6 +22,7 @@ Ce qui est repris, et par quel chemin du driver :
 | `gates-failed:*`                      | revise_from | reprise sur le livrable deja construit|
 | `built-execution-failed:*`            | revise_from | reprise sur l'execution en echec      |
 | `verify-error`                        | verify_from | verificateur plante, zero tour modele |
+| `verify-same-served-model`            | verify_from | approbation signee par le modele producteur |
 
 Tout le reste (livre, PR creee, refus d'instrument, deferral fournisseur) n'est PAS recycle :
 une trace deferree n'a pas echoue, et un livrable approuve n'a rien a reprendre.
@@ -55,6 +56,11 @@ HERE = Path(__file__).resolve().parent
 
 RESUME_REJECT = "verify-reject"
 RESUME_CRASH = "verify-error"
+# Le driver note ce verdict quand le verificateur approuve mais que le modele SERVI est celui
+# du producteur (`nb_coder_driver.py`, identite `same`) : ce n'est pas une verification, et le
+# livrable n'est pas rejete -- il attend un AUTRE verificateur. Sans branche ici, le groupe
+# retombait sur un ancien `verify-reject` (mesure vllm du 05/12 sur ms#2075).
+RESUME_SAME_MODEL = "verify-same-served-model"
 DELIVERED_VERDICTS = frozenset({"verify-approved", "pr-created"})
 
 REVISE_ROUNDS_DEFAULT = 3
@@ -74,6 +80,9 @@ def classify(trace: dict) -> tuple[str, str]:
         return "revise_from", "refus de verification : constats a repondre"
     if v == RESUME_CRASH:
         return "verify_from", "verificateur plante : re-verifier le meme livrable"
+    if v == RESUME_SAME_MODEL:
+        return "verify_from", ("approbation du meme modele servi : re-verifier avec un autre "
+                               "verificateur")
     if v.startswith("gates-failed"):
         return "revise_from", "portes en echec : reprise sur le livrable"
     if v.startswith("built-execution-failed"):
