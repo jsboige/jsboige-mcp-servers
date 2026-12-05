@@ -97,6 +97,122 @@ def test_guard_result_keeps_the_qualification_line(tmp_path):
     assert nbcd.claim_verdict(cc) == "refused-claim-not-qualified:RELACHEE"
 
 
+# --- 03/12: a GitHub outage is not a claim verdict ----------------------------
+# Measured 07:51 -> 09:10Z on CoursIA#29799, #29803, #29808 and #29805: `gh api graphql`
+# answered HTTP 502 for a few minutes, the guard could not read its open-PR legs and
+# answered its fail-closed rc=2 -- "l'absence de mesure", in its own words (#28869).
+# The driver read that as a scope problem (`refused-claim-check-not-scoped`): four
+# grains burned, two of them [RELEASED], for a GitHub outage. The lines below are the
+# real guard's, captured by an offline run of scripts/check_lane_claim.py: its stderr
+# was 1 776 chars, `gh: HTTP 502` at offsets 96 and 422.
+_OUTAGE = "gh api graphql failed (exit 1): gh: HTTP 502 (https://api.github.com/graphql)"
+_WARN_PR_LEG = (
+    "WARN: la jambe PR-ouverte n'a pas pu tourner sur `--paths` (gh api graphql failed "
+    "(exit 1): gh: HTTP 502 (https://api.github.com/graphql)) : ce CLEAR ne dit rien "
+    "des PRs OUVERTES touchant ces chemins. Verifier a la main avec "
+    "`check_lane_claim.py --lane myia-ai-01:vllm --paths ...` (sans numero d'issue) "
+    "avant d'editer (cf. #16570).")
+_WARN_IMPLICIT = (
+    "WARN: la jambe IMPLICIT (#14300) n'a pas pu tourner (gh api graphql failed "
+    "(exit 1): gh: HTTP 502 (https://api.github.com/graphql)) : le verdict ci-dessous "
+    "ne dit rien des PRs OUVERTES d'une autre lane referencant ce grain. Verifier a la "
+    "main avec `gh pr list --state open --search \"<N>\"` avant d'editer.")
+_WARN_GLOB = ('WARN: glob sans correspondance : "MyIA.AI.Notebooks/GenAI/Texte/'
+              '13c_Agent_Gouvernance-CSharp.ipynb" (lane myia-ai-01:vllm)')
+_SCOPE_DEAD_GLOB = (
+    "SCOPE_DEAD_GLOB: your declared scope contains globs that match zero tracked files "
+    "in this repo: 'MyIA.AI.Notebooks/GenAI/Texte/13c_Agent_Gouvernance-CSharp.ipynb'. "
+    "The live globs (if any) continue to carry disjointness. Those are syntactically "
+    "valid -- read as a CREATION scope (#12862): the paths are expected not to exist "
+    "yet. The verdict below clears if no lane blocks.")
+_SCOPE_ZERO_COVERAGE = (
+    "SCOPE_ZERO_COVERAGE: your declared claim scope "
+    "['MyIA.AI.Notebooks/GenAI/Texte/13c_Agent_Gouvernance-CSharp.ipynb'] matches zero "
+    "tracked files in the repo. The claim is recorded, but the lock is empty -- reissue "
+    "with valid globs.")
+_IMPLICIT_UNMEASURED = (
+    "IMPLICIT_UNMEASURED: la jambe IMPLICIT (#14300) a ete demandee sur #29799 et n'a "
+    "pas pu tourner : l'organe ne dit rien des PRs OUVERTES d'une autre lane qui "
+    "referencent ce grain, et ne rend donc PAS CLEAR (#28869). Le WARN ci-dessus nomme "
+    "la cause (slug `GH_REPO`, `gh` joignable) ; la corriger et relancer. `exit 2` : "
+    "l'appelant branche sur l'absence de mesure, sans la lire comme un BLOCKED d'une "
+    "autre lane.")
+# The guard's other rc=2: the call SUCCEEDED but its answer covers nothing (#21742).
+# Not an outage -- the refusal must stand.
+_WARN_NOT_TRANSIENT = (
+    "WARN: la jambe IMPLICIT (#14300) n'a pas pu tourner (depot introuvable dans la "
+    "reponse GraphQL: jsboige/CoursIA) : le verdict ci-dessous ne dit rien des PRs "
+    "OUVERTES d'une autre lane referencant ce grain.")
+
+
+def test_a_github_outage_on_the_claim_guard_defers_instead_of_refusing():
+    v = nbcd.claim_verdict
+    deferred = nbcd.CLAIM_GUARD_TRANSIENT_VERDICT
+    assert deferred == "deferred-by-claim-guard-transient"
+    assert v({"rc": 2, "out": "{}", "warnings": "\n".join(
+        [_WARN_PR_LEG, _WARN_IMPLICIT, _IMPLICIT_UNMEASURED])}) == deferred
+    # stderr only (no stdout): the cause rides in `out`
+    assert v({"rc": 2, "out": _WARN_PR_LEG}) == deferred
+    # the guard's bounded GraphQL call expiring is the same outage
+    assert v({"rc": 2, "out": "la jambe IMPLICIT (#14300) n'a pas pu tourner "
+              "(delai de l'appel GraphQL depasse (60s))"}) == deferred
+    assert v({"rc": 2, "out": "gh repo view timed out after 60s"}) == deferred
+    # a deferred probe never stops a run midway: it is not a collision
+    assert deferred not in nbcd.MIDRUN_COLLISIONS
+
+
+def test_the_outage_cause_survives_the_guard_capture():
+    """The cause sits at the HEAD of the guard's stderr and its verdict at the tail.
+    The capture kept the tail alone (600 chars) and cut the cause off before
+    claim_verdict ran -- measured on the real guard under a 502: 1 776 chars of
+    stderr, `gh: HTTP 502` at offsets 96 and 422, both gone from the tail slice,
+    and the grain refused with a verdict that named nothing."""
+    from types import SimpleNamespace
+    # the real guard's stderr, line for line (its length is the capture's)
+    stderr = "\n".join([_WARN_PR_LEG, _WARN_IMPLICIT, _WARN_GLOB, _SCOPE_DEAD_GLOB,
+                        _SCOPE_ZERO_COVERAGE, "", _IMPLICIT_UNMEASURED])
+    assert len(stderr) == 1775 and stderr.find("HTTP 502") == 96
+    assert _OUTAGE not in stderr[-600:]                      # what the old slice kept
+    p = SimpleNamespace(returncode=2, stdout='{"implicit_occupation_measured": false}',
+                        stderr=stderr + "\n")
+    cc = nbcd._guard_result(p, "MyIA.AI.Notebooks/x.ipynb")
+    assert _OUTAGE in cc["warnings"] and _IMPLICIT_UNMEASURED in cc["warnings"]
+    assert nbcd.claim_verdict(cc) == nbcd.CLAIM_GUARD_TRANSIENT_VERDICT
+    # the head was added, the tail is kept: a long stderr still ends in its last line
+    long_err = "\n".join(["WARN: " + "y" * 300 for _ in range(10)] + [_RELACHEE_LINE])
+    p = SimpleNamespace(returncode=1, stdout="{}", stderr=long_err + "\n")
+    assert nbcd.claim_verdict(nbcd._guard_result(p, "x.ipynb")) == \
+        "refused-claim-not-qualified:RELACHEE"
+
+
+def test_rc2_that_names_no_outage_still_refuses():
+    """Fail-closed stands: only a failure on GitHub's side is a wait."""
+    v = nbcd.claim_verdict
+    assert v({"rc": 2}) == "refused-claim-check-not-scoped"
+    assert v({"rc": 2, "out": "NOT_SCOPED: this call did not pass `--paths`"}) == \
+        "refused-claim-check-not-scoped"
+    assert v({"rc": 2, "out": _WARN_NOT_TRANSIENT}) == "refused-claim-check-not-scoped"
+    # a dead credential names itself: an operator problem, never a deferral loop
+    assert v({"rc": 2, "out": "gh api graphql failed (exit 1): gh: Bad credentials "
+              "(HTTP 401)"}) == "refused-claim-check-not-scoped"
+    # the outage is read on rc=2 only: a clear check stays clear
+    assert v({"rc": 0, "warnings": _WARN_PR_LEG}) is None
+    # ... and a real collision (rc=1) stays a collision, whatever else its output says
+    assert v({"rc": 1, "warnings": _WARN_PR_LEG}) == "refused-claim-held-by-another-lane"
+
+
+def test_the_reservation_defers_on_an_outage_at_the_post_and_the_re_read():
+    deferred = nbcd.CLAIM_GUARD_TRANSIENT_VERDICT
+    outage = {"rc": 2, "out": "{}", "warnings": _WARN_PR_LEG}
+    clear = {"rc": 0, "ok": True}
+    assert nbcd.claim_reservation_verdict(outage, {"rc": None}) == deferred
+    assert nbcd.claim_reservation_verdict(clear, outage) == deferred
+    # a real collision is refused as before, at either leg
+    blocked = {"rc": 1, "out": "BLOCKED: another lane holds an active claim"}
+    assert nbcd.claim_reservation_verdict(blocked, clear) == "refused-claim-post-failed"
+    assert nbcd.claim_reservation_verdict(clear, blocked) == "refused-claim-not-verified"
+
+
 def test_start_kernel_sends_working_dir(monkeypatch, tmp_path):
     """#27021: the kernel cwd must be the source notebook's directory, not the out-dir."""
     captured = {}

@@ -595,6 +595,25 @@ CLAIM_NOT_QUALIFIED_VERDICT = "refused-claim-not-qualified"
 _QUALIFICATION_RE = re.compile(r"\[QUALIFICATION\]\s+([A-Z][A-Z_]*)\s*:")
 # GitHub's PR payload previews at most 100 files: a list that long may hide ours.
 _PR_FILES_PREVIEW_CAP = 100
+# 03/12 (CoursIA#29799, #29803, #29808, #29805): `gh api graphql` answered HTTP 502
+# for a few minutes and the guard, which could not read the open-PR legs, answered its
+# fail-closed rc=2 -- which says "absence de mesure", not BLOCKED (its own words,
+# #28869). The driver read that as a scope problem and burned four grains, two of
+# them [RELEASED] (a three-day RELACHEE) for a GitHub outage. The buckets were intact
+# an hour later (core 4789/5000, graphql 4172/5000). These are the guard's own
+# wordings for a failure on GitHub's side (`_gh_graphql`, `gh repo view`):
+CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
+_CLAIM_GUARD_TRANSIENT_RE = re.compile(
+    r"HTTP 50[234]"                        # gh: HTTP 502 / 503 / 504
+    r"|gh api graphql failed"              # the GraphQL leg's transport died
+    r"|delai de l'appel GraphQL depasse"   # ... or its bounded call expired (#21436)
+    r"|timed out|timeout",                 # a transport that expired (gh's, the guard's)
+    re.I)
+# A dead credential names itself otherwise and is NOT an outage: the token is rebound
+# at every launch (refresh_gh_token), so a revoked one is an operator problem, and a
+# deferral loop would hide it (23/11: a dead token read as a claim collision).
+_CLAIM_GUARD_CREDENTIAL_RE = re.compile(
+    r"HTTP 401|Bad credentials|not logged in|authentication required", re.I)
 
 
 def _guard_report(stdout: str) -> dict | None:
@@ -609,16 +628,26 @@ def _guard_report(stdout: str) -> dict | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _bounded_stream(text: str | None) -> str:
+    """Head AND tail of one guard stream, bounded.
+
+    The verdict lines are at the END of a stream ([QUALIFICATION] is the guard's
+    last word on rc=1; IMPLICIT_UNMEASURED on rc=2), but the CAUSE of an unmeasured
+    leg is at its BEGINNING: the WARN that names it. Measured 03/12 on the real
+    guard under a GraphQL 502: 1 776 chars of stderr, `gh: HTTP 502` at offsets 96
+    and 422, and the tail-only slice the harness kept (600 chars) cut BOTH off."""
+    text = (text or "").strip()
+    return text if len(text) <= 2000 else text[:1200] + "\n[...]\n" + text[-800:]
+
+
 def _guard_result(p, notebook: str) -> dict:
     """rc + a bounded copy of the guard's output that keeps its VERDICT.
 
     The verdict lines follow the JSON summary: the old `[:2000]` kept the head of the
     JSON and cut the verdict off, so a refusal recorded no reason (#27133, rc=3)."""
-    text = (p.stdout or p.stderr or "").strip()
-    out = text if len(text) <= 2000 else text[:1200] + "\n[...]\n" + text[-800:]
-    res: dict = {"rc": p.returncode, "out": out}
+    res: dict = {"rc": p.returncode, "out": _bounded_stream(p.stdout or p.stderr)}
     if p.stdout and p.stderr:
-        res["warnings"] = p.stderr.strip()[-600:]
+        res["warnings"] = _bounded_stream(p.stderr)
     doc = _guard_report(p.stdout) or {}
     mine = (doc.get("active_claims") or {}).get(doc.get("my_lane") or "")
     if isinstance(mine, dict):
@@ -850,6 +879,18 @@ def qualification_code(cc: dict) -> str | None:
     return None
 
 
+def claim_guard_transient(cc: dict) -> bool:
+    """True when the guard's output names a failure on GITHUB's side.
+
+    The guard stays fail-closed by design and is not touched: an rc=2 that names no
+    GitHub failure (an old script without --paths, a typo'd scope, a malformed
+    GH_REPO, a dead credential) keeps the hard refusal. Only an outage is a wait."""
+    text = "\n".join(str(cc.get(k) or "") for k in ("out", "warnings"))
+    if not text.strip() or _CLAIM_GUARD_CREDENTIAL_RE.search(text):
+        return False
+    return bool(_CLAIM_GUARD_TRANSIENT_RE.search(text))
+
+
 def claim_verdict(cc: dict) -> str | None:
     """Fail-closed reading of a SCOPED claim check (#466).
 
@@ -858,7 +899,8 @@ def claim_verdict(cc: dict) -> str | None:
              Otherwise a live claim conflicts on THIS notebook's path: refuse.
     rc=2  -> the scoped check still cannot decide (old script without --paths, path
              absent from every open diff): refuse rather than run unprotected -- the
-             pre-#466 driver treated this as pass-through.
+             pre-#466 driver treated this as pass-through. When the output names a
+             GitHub outage, that is no verdict on the claim: deferred, not refused.
     rc=3  -> IMPLICIT: an open PR of another lane references the issue. Refused if it
              may touch this notebook, deferred if its files are disjoint (#27133).
     no rc -> the guard itself is absent/broken: refuse crash-free (it used to KeyError).
@@ -879,6 +921,8 @@ def claim_verdict(cc: dict) -> str | None:
     if rc == 3:
         return implicit_verdict(cc)
     if rc != 0:
+        if claim_guard_transient(cc):
+            return CLAIM_GUARD_TRANSIENT_VERDICT
         return "refused-claim-check-not-scoped"
     return None
 
@@ -916,7 +960,10 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
     A guard that timed out is deferred, never admitted: after a post timeout the
     comment state is UNKNOWN (same residue as refused-claim-post-failed), and the
     retry's first act is the scoped pre-check -- the re-read of the thread that
-    residue requires. The guard resumes our own claim instead of colliding with it."""
+    residue requires. The guard resumes our own claim instead of colliding with it.
+
+    A GitHub outage on the post or the re-read is deferred for the same reason: no
+    model call was made, and the next launch starts with that same re-read."""
     if post.get("timed_out"):
         return f"{CLAIM_TIMEOUT_VERDICT}:post"
     if post.get("rc") == 3:
@@ -924,6 +971,11 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
         # (#26751): nothing landed, so this is not the UNKNOWN residue of a failed post.
         return implicit_verdict(post)
     if post.get("rc") != 0:
+        # rc=2, the guard's "not measured": it posts only after a clear check, so
+        # nothing landed -- or its write was not confirmed, the residue a timeout
+        # leaves too. An outage is a wait; any other rc=2 fails as before.
+        if post.get("rc") == 2 and claim_guard_transient(post):
+            return CLAIM_GUARD_TRANSIENT_VERDICT
         return "refused-claim-post-failed"
     if verify.get("timed_out"):
         return f"{CLAIM_TIMEOUT_VERDICT}:verify"
@@ -932,8 +984,10 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
         # lane on the issue reads as IMPLICIT. Residue: one claim comment, no admission.
         v = implicit_verdict(verify)
         return v if v.startswith(CLAIM_IMPLICIT_VERDICT) else "refused-claim-not-verified"
-    if claim_verdict(verify) is not None:
-        return "refused-claim-not-verified"
+    v = claim_verdict(verify)
+    if v is not None:
+        # The re-read met an outage: ONE claim comment of ours, no admission.
+        return v if v == CLAIM_GUARD_TRANSIENT_VERDICT else "refused-claim-not-verified"
     return None
 
 
