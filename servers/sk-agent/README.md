@@ -756,7 +756,7 @@ debugging plugin wiring, not for a per-agent inventory.
 
 - **Engine identity corrected**: the served id `frognano-4b` is **SenseNova-Loop-9B-AWQ** since 2026-12-03 (jsboige/vllm#667), not FrogNano-4B; the hub publishes the bare ids `frognano-4b`, `mini`, `sensenova-9b` (measured 2026-12-05, 39 ids). The "thinking must stay false" rule was measured on the 4B and is scoped in the config to the fast arm + #2002 lane — the thinking arm is the existing `frognano-4b-thinking` entry, which the four mini presets already resolve to
 - **`context_window` 32768 → 65536** on both mini entries — what the engine reports; the hub side already declares 65 536
-- **`max_tokens` 8192 → 4096** on the thinking twin: on the 2026-12-05 bench, `ON@4096` was item-for-item identical to `ON@8192` (median reasoning ~178 tokens, 2 runaway items in both arms), so 8192 only bought a longer worst case; 4096 stays the measured floor (2048 cut 1.6 % of items with empty content)
+- **`max_tokens` 8192 → 4096** on both mini entries; on the 2026-12-05 bench (thinking arm), `ON@4096` was item-for-item identical to `ON@8192` (median reasoning ~178 tokens, 2 runaway items in both arms), so 8192 only bought a longer worst case; 4096 stays the measured floor (2048 cut 1.6 % of items with empty content)
 - **No preset re-pointing in the template** — it already bound the four mini presets to the thinking twin; a seat whose live config still points them at the no-thinking entry measures the −28-item tier and must be resynced (that was the whole gap)
 - 11 models / 48 agents
 
