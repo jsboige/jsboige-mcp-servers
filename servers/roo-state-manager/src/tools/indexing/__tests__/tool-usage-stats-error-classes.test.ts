@@ -52,6 +52,7 @@ vi.mock('os', async (importOriginal) => {
 
 import { handleRooSyncIndexing, roosyncIndexingTool } from '../roosync-indexing.tool.js';
 import { roosyncIndexingDefinition } from '../../tool-definitions.js';
+import { TOOL_ERROR_CLASSES } from '../tool-error-classes.js';
 
 const CB = 'mcp__roo-state-manager__conversation_browser';
 
@@ -146,12 +147,11 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
         expect(read.errors).toBe(0);
         expect(read).not.toHaveProperty('error_classes');
 
-        // Fleet-wide: every class is present, zeros included, and the sum is the error total.
+        // Fleet-wide: every class is present, zeros included, in the table's
+        // order, and the sum is the error total.
         expect(parsed.errors_total).toBe(6);
         expect(parsed.error_class_sum).toBe(6);
-        expect(Object.keys(parsed.error_class_totals)).toEqual([
-            'contract_violation', 'command_nonzero_exit', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified',
-        ]);
+        expect(Object.keys(parsed.error_class_totals)).toEqual([...TOOL_ERROR_CLASSES]);
         expect(Object.values(parsed.error_class_totals).reduce((s: number, c: any) => s + c.errors, 0)).toBe(6);
         expect(parsed.error_class_totals.transport_or_host).toEqual(row(1, 0, 0));
         // The bounded companion of the retry count: 5 of the 6 errors were
@@ -161,7 +161,7 @@ describe('tool_usage_stats — partition of a tool\'s errors by class (#4985)', 
 
         // Every rule names its class.
         for (const row of parsed.error_rule_totals) {
-            expect(['contract_violation', 'command_nonzero_exit', 'unsupported_feature', 'tool_failure', 'transport_or_host', 'unclassified']).toContain(row.class);
+            expect(TOOL_ERROR_CLASSES).toContain(row.class);
         }
         expect(parsed.error_rule_totals.map((r: any) => r.rule).sort()).toEqual([
             'connection_error', 'invalid_enum_value', 'no_rule_matched', 'synthesis_disabled', 'tool_timeout',
