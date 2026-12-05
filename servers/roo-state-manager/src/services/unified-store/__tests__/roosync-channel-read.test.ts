@@ -29,12 +29,23 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs';
 
 const mockGetRooSyncMailbox = vi.fn().mockResolvedValue([]);
 const mockGetRooSyncMessageById = vi.fn().mockResolvedValue(null);
+// #4731 lever 3 (b) — the double simulates the SQL WINDOW: given the mailbox
+// the test armed, it hands back the slice the paged query would return. A
+// readInbox that re-sliced that page in JS would cut it twice — and land
+// past its end.
+const mockGetRooSyncMailboxPage = vi.fn(
+  async (_machineId: string, opts: { limit: number; offset: number }) => {
+    const rows = await mockGetRooSyncMailbox(_machineId, { bodyChars: 101 });
+    return rows.slice(opts.offset, opts.offset + opts.limit);
+  }
+);
 
 vi.mock('../reader-factory.js', () => ({
   getUnifiedStoreReader: () => ({
     isNull: () => false,
     getRooSyncMailbox: mockGetRooSyncMailbox,
     getRooSyncMessageById: mockGetRooSyncMessageById,
+    getRooSyncMailboxPage: mockGetRooSyncMailboxPage,
   }),
   resetReaderInstance: vi.fn(),
 }));
@@ -464,6 +475,53 @@ describe('MessageManager PG-first reads (#3151 Phase B)', () => {
 
       const page2 = await messageManager.readInbox('myia-ai-01', 'all', undefined, undefined, 2, 2);
       expect(page2.map((i) => i.id)).toEqual(['c']);
+      // #4731 lever 3 (b): the window is asked of the READER (SQL side), and
+      // the page it returns is served AS IS. A second JS slice (rows 2..4 of
+      // a page that holds one row) would render this page EMPTY.
+      expect(mockGetRooSyncMailboxPage).toHaveBeenCalledWith(
+        'myia-ai-01',
+        expect.objectContaining({ limit: 2, offset: 2, bodyChars: 101 })
+      );
+    })
+  );
+
+  test(
+    '#4731 lever 3 (b) — a limit alone is a first page in SQL; a filter keeps the full read',
+    withReadGate(async () => {
+      mockGetRooSyncMailbox.mockResolvedValue([
+        sampleRow({ id: 'a', subject: 'x' }),
+        sampleRow({ id: 'b', subject: 'y' }),
+      ]);
+
+      // A filter applies BEFORE the pagination (#3351): the SQL window cannot
+      // express it, so the full mailbox is read and sliced in JS.
+      const filtered = await messageManager.readInbox(
+        'myia-ai-01', 'all', 1, undefined, undefined, undefined, undefined, undefined, 'y'
+      );
+      expect(filtered.map((i) => i.id)).toEqual(['b']);
+      expect(mockGetRooSyncMailboxPage).not.toHaveBeenCalled();
+
+      const limited = await messageManager.readInbox('myia-ai-01', 'all', 1);
+      expect(limited.map((i) => i.id)).toEqual(['a']);
+      expect(mockGetRooSyncMailboxPage).toHaveBeenCalledTimes(1);
+      expect(mockGetRooSyncMailboxPage).toHaveBeenCalledWith(
+        'myia-ai-01',
+        expect.objectContaining({ limit: 1, offset: 0 })
+      );
+    })
+  );
+
+  test(
+    '#4731 lever 3 (b) — no window means no SQL page: the whole mailbox is read',
+    withReadGate(async () => {
+      mockGetRooSyncMailbox.mockResolvedValue([
+        sampleRow({ id: 'a' }),
+        sampleRow({ id: 'b' }),
+      ]);
+
+      const all = await messageManager.readInbox('myia-ai-01', 'all');
+      expect(all.map((i) => i.id)).toEqual(['a', 'b']);
+      expect(mockGetRooSyncMailboxPage).not.toHaveBeenCalled();
     })
   );
 

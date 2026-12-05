@@ -34,9 +34,17 @@ import type {
   IUnifiedStoreReader,
   UnifiedStoreReaderConfig,
   RooSyncMailboxReadOptions,
+  RooSyncMailboxPageOptions,
   ConversationListFilters,
   ConversationListRow,
 } from './UnifiedStoreReader.js';
+import {
+  mailboxColumnsSql,
+  mailboxEffectiveReadSql,
+  mailboxEffectiveUnreadSql,
+  mailboxRecipientVisibleSql,
+  type MailboxSqlPlaceholders,
+} from './roosync-mailbox-predicates.js';
 import { canonicalMachineId, normalizeWorkspaceId, parseMachineWorkspace } from '../../utils/message-helpers.js';
 
 /**
@@ -339,10 +347,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (bodyChars !== undefined && bodyChars > 0) params.push(bodyChars);
 
     const result = await this.pool.query(
-      `SELECT id, thread_id, from_machine, from_workspace, to_machine, to_workspace,
-              subject, ${bodyExpr}, priority, status, tags, attachment_refs, created_at,
-              reply_to, read_by, read_by_workspace, options, destroyed_at, destroyed_reason,
-              reminder_sent_at
+      `SELECT ${mailboxColumnsSql(bodyExpr)}
        FROM roosync_messages
        WHERE status <> 'archived'
          AND destroyed_at IS NULL
@@ -420,58 +425,14 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       canonicalMachine,
     );
 
-    // Branch shapes. Together they partition the rows the WHERE leaves — the
-    // same partition perReaderStatus sees: broadcast (literal 'all'/'All'),
-    // machine-wide (no workspace half), targeted (a workspace half).
-    const isBroadcast = `to_machine IN ('all', 'All')`;
-    const isMachineWide = `to_machine NOT IN ('all', 'All') AND (to_workspace IS NULL OR to_workspace = '')`;
-    const isTargeted = `to_machine NOT IN ('all', 'All') AND to_workspace IS NOT NULL AND to_workspace <> ''`;
-
-    // Broadcast branch: read_by decides per machine (#629). NULL and '[]' are
-    // both the legacy shape (mapRowToMessage drops an empty array, see the doc
-    // comment), where the verdict is the global status.
-    const broadcastUnread = `(${isBroadcast} AND (CASE
-        WHEN read_by IS NULL OR jsonb_typeof(read_by) = 'null' THEN status = 'unread'
-        WHEN jsonb_array_length(read_by) = 0 THEN status = 'unread'
-        WHEN read_by @> to_jsonb(ARRAY[$4::text]) THEN false
-        ELSE true
-      END))`;
-    // Machine-wide branch: read_by_workspace decides per workspace (#3960).
-    // The JS builds the entry as canonicalizeFullId(machine + ':' + workspaceId):
-    // the machine half is canonicalized, the workspace half is kept verbatim —
-    // so the entry is compared as given, and only for the reader's own machine.
-    // With nothing tracked, the verdict is the global status; perReaderStatus
-    // answers 'unread' for any status other than 'read'.
-    const workspaceEntryMatch = `EXISTS (
-        SELECT 1 FROM jsonb_array_elements_text(read_by_workspace) AS entry
-        WHERE entry = ($4::text || ':' || $2::text)
-      )`;
-    const machineWideUnread = `(${isMachineWide} AND (CASE
-        WHEN $2::text IS NULL THEN status = 'unread'
-        WHEN read_by_workspace IS NULL OR jsonb_typeof(read_by_workspace) = 'null' THEN status <> 'read'
-        WHEN ${workspaceEntryMatch} THEN false
-        WHEN jsonb_array_length(read_by_workspace) > 0 THEN true
-        ELSE status <> 'read'
-      END))`;
-    // Targeted rows keep the global status (perReaderStatus returns null).
-    const targetedUnread = `(${isTargeted} AND status = 'unread')`;
-    // The verdict the row-counting path sends to `unread` — nothing else does:
-    // read is the complement, exactly as `isUnreadForMachine` in
-    // roosync-channel-read.ts divides the rows.
-    const effectiveUnread = `((${broadcastUnread}) OR (${machineWideUnread}) OR (${targetedUnread}))`;
-
-    // matchesRecipient: a row addressed to a workspace only reaches that
-    // workspace — normalizeWorkspaceId on BOTH sides (basename + lowercase:
-    // "D:\\vllm" and "vllm" are one workspace). A machine-wide row is visible
-    // to every workspace; a broadcast only when it carries NO workspace half
-    // (see the doc comment). The basename mirrors `path.basename` on a
-    // backslash-normalised value: trailing slashes are dropped first, then
-    // everything up to the last separator.
-    const workspaceBasename = `regexp_replace(rtrim(replace(to_workspace, '\\', '/'), '/'), '^.*/', '')`;
-    const recipientVisible = `(to_workspace IS NULL OR to_workspace = ''
-      OR (to_machine NOT IN ('all', 'All')
-          AND $2::text IS NOT NULL
-          AND lower(${workspaceBasename}) = $3::text))`;
+    // The predicates live in roosync-mailbox-predicates.ts — SHARED with the
+    // paged read (lever 3 (b)), which must select EXACTLY the rows this
+    // aggregate counts: a count that disagrees with the list it counts is
+    // worse than no count at all. The three branches (broadcast / machine-wide
+    // / targeted), their `perReaderStatus` counterparts and the recipient
+    // predicate are documented there.
+    const effectiveUnread = mailboxEffectiveUnreadSql();
+    const recipientVisible = mailboxRecipientVisibleSql();
 
     const result = await this.pool.query(
       `SELECT COUNT(*)::int AS total,
@@ -491,6 +452,106 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       unread: Number(row.unread) || 0,
       read: Number(row.read) || 0,
     };
+  }
+
+  /**
+   * #4731 lever 3 (b) — ONE page of the inbox, the window applied in SQL.
+   *
+   * `readInbox` fetched the recipient's whole live mailbox and sliced the page
+   * in JS: a caller asking for ONE window (`page`/`per_page`, or a `limit`)
+   * still had the whole mailbox cross the wire. This selects the same rows
+   * `countRooSyncMailbox` counts — same candidate clause, same recipient
+   * predicate, same `perReaderStatus` branches (shared in
+   * roosync-mailbox-predicates.ts) — and applies LIMIT/OFFSET server-side.
+   *
+   * `ORDER BY created_at DESC, id DESC`: the mailbox read orders by created_at
+   * alone, which is enough when the whole set comes back; an OFFSET page needs
+   * a TOTAL order, or two rows sharing a timestamp may repeat on one page and
+   * vanish from the next.
+   *
+   * `status: 'read'` binds `mailboxEffectiveReadSql()`, NOT the complement of
+   * the unread verdict: a live row whose status is neither 'read' nor
+   * 'unread' is filed under read by the count, and EXCLUDED from both pages
+   * by the list (the JS filter compares the EFFECTIVE status with the asked
+   * one). A page is a slice of the list, not of the count.
+   *
+   * Precondition — a BARE machine id, exactly as for the count.
+   */
+  async getRooSyncMailboxPage(
+    machineId: string,
+    opts: RooSyncMailboxPageOptions
+  ): Promise<RooSyncMessageRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const limit = opts.limit;
+    const offset = opts.offset;
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new RangeError(`getRooSyncMailboxPage: invalid limit ${limit}`);
+    }
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new RangeError(`getRooSyncMailboxPage: invalid offset ${offset}`);
+    }
+
+    // PostgreSQL numbers the placeholders by position and infers each one's
+    // type from where it is REFERENCED. A value that is bound but never
+    // referenced has no inferable type: the server then refuses the WHOLE
+    // query ("could not determine data type of parameter $4", measured live
+    // on 04/12 for the canonical machine under status 'all'). The SQL and its
+    // parameters are therefore built TOGETHER, in ONE pass: each value is
+    // bound at the moment the fragment that uses it is written, and the
+    // numbering is contiguous by construction.
+    const params: Array<string | number | string[] | null> = [];
+    const bind = (value: string | number | string[] | null): string => {
+      params.push(value);
+      return `$${params.length}`;
+    };
+
+    // $1 = the candidate array (mailbox index). $2/$3 = the reader workspace
+    // (raw / normalized) — an empty label is "no workspace" for
+    // matchesRecipient / perReaderStatus (both test the raw truthiness), so it
+    // binds as NULL here as well.
+    const candidates = bind([machineId, 'all', 'All']);
+    const ph: MailboxSqlPlaceholders = {
+      readerWorkspace: bind(opts.workspaceId ? opts.workspaceId : null),
+      normalizedWorkspace: bind(opts.workspaceId ? normalizeWorkspaceId(opts.workspaceId) : null),
+    };
+    // The canonical machine is needed ONLY by the verdict predicates. Binding
+    // it unconditionally would leave an unreferenced placeholder — and a hole
+    // in the numbering — when no verdict is asked for (status 'all').
+    if (opts.status === 'unread' || opts.status === 'read') {
+      ph.canonicalMachine = bind(canonicalMachineId(parseMachineWorkspace(machineId).machineId));
+    }
+
+    const statusPredicate = opts.status === 'unread'
+      ? `\n         AND ${mailboxEffectiveUnreadSql(ph)}`
+      : opts.status === 'read'
+        ? `\n         AND ${mailboxEffectiveReadSql(ph)}`
+        : '';
+
+    // The body bound, when there is one, is bound BEFORE the window so that
+    // the placeholders stay in the order they are written.
+    const bodyChars = opts.bodyChars;
+    const bodyExpr = bodyChars === undefined
+      ? 'body'
+      : bodyChars > 0 ? `LEFT(body, ${bind(bodyChars)}) AS body` : "'' AS body";
+
+    const limitPh = bind(limit);
+    const offsetPh = bind(offset);
+
+    const result = await this.pool.query(
+      `SELECT ${mailboxColumnsSql(bodyExpr)}
+       FROM roosync_messages
+       WHERE status <> 'archived'
+         AND destroyed_at IS NULL
+         AND to_machine = ANY(${candidates}::text[])
+         AND ${mailboxRecipientVisibleSql(ph)}${statusPredicate}
+       ORDER BY created_at DESC, id DESC
+       LIMIT ${limitPh} OFFSET ${offsetPh}`,
+      params,
+    );
+
+    return result.rows.map(row => this.mapRooSyncMessageRow(row));
   }
 
   async getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null> {
