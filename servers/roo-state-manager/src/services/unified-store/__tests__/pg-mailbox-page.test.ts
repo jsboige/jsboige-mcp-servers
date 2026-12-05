@@ -443,6 +443,20 @@ describe('#4731 lever 3 (b) — the eligibility plan', () => {
     expect(planChannelInboxPage({ machineId: 'myia-web2', limit: 0 })).toBeNull();
     expect(planChannelInboxPage({ machineId: 'myia-web2', limit: -5 })).toBeNull();
   });
+
+  test('a window beyond the safe-integer range falls back to the full read', () => {
+    // `Number.isInteger(1e20)` is true, so an integer-only bound would hand
+    // PostgreSQL a bigint overflow — which takes the "PG outage" path
+    // (closes the read, opens the breaker) on a caller input the historic
+    // `slice()` accepted. A null plan keeps the historic full read: the
+    // caller never reaches the paged method, so no paged query is emitted.
+    expect(planChannelInboxPage({ machineId: 'myia-web2', limit: 1e20 })).toBeNull();
+    expect(planChannelInboxPage({ machineId: 'myia-web2', page: 1e10, perPage: 1e10 })).toBeNull();
+    // Each field alone is safe here; only the DERIVED offset overflows — the
+    // bound has to cover the computed window, not just its inputs.
+    expect(planChannelInboxPage({ machineId: 'myia-web2', page: 1e10, perPage: 1 }))
+      .toEqual({ limit: 1, offset: 1e10 - 1 });
+  });
 });
 
 describe('#4731 lever 3 (b) — the paged read fallback', () => {

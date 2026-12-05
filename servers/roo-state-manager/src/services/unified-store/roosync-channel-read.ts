@@ -256,12 +256,19 @@ export function planChannelInboxPage(opts: {
   const page = opts.page;
   const perPage = opts.perPage;
   if (page !== undefined && perPage !== undefined && perPage > 0) {
-    if (!Number.isInteger(page) || page < 1) return null;
-    if (!Number.isInteger(perPage)) return null;
-    return { limit: perPage, offset: (page - 1) * perPage };
+    // Safe integers, not merely integers: `Number.isInteger(1e20)` is true,
+    // and a window beyond 2^53 fails in PostgreSQL's bigint bind — which
+    // takes the "PG outage" path (closes the read, opens the breaker) on a
+    // caller input the historic `slice()` accepted. MAX_SAFE_INTEGER (9.0e15)
+    // sits below the bigint bound (9.2e18), so no constant is invented here.
+    if (!Number.isSafeInteger(page) || page < 1) return null;
+    if (!Number.isSafeInteger(perPage)) return null;
+    const offset = (page - 1) * perPage;
+    if (!Number.isSafeInteger(offset)) return null;
+    return { limit: perPage, offset };
   }
   const limit = opts.limit;
-  if (limit !== undefined && Number.isInteger(limit) && limit > 0) {
+  if (limit !== undefined && Number.isSafeInteger(limit) && limit > 0) {
     return { limit, offset: 0 };
   }
   return null;
