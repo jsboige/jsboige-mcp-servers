@@ -15,6 +15,8 @@
  * - the footer is dropped on the very response of an own-machine read, and
  *   survives any other roosync_dashboard call
  * - checkMachine=false never touches the machine dashboard
+ * - a fresh reader bootstraps to NOW on its first tick: the dashboard's
+ *   backlog is not replayed as notifications
  */
 
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -47,7 +49,6 @@ vi.mock('../../tools/roosync/dashboard.js', () => ({
 import { ToolUsageInterceptor } from '../ToolUsageInterceptor.js';
 import { NotificationService } from '../NotificationService.js';
 import {
-  MACHINE_NEVER_SEEN,
   advanceGlobalSeenCursor,
   advanceMachineSeenCursor,
   getMachineSeenCursor,
@@ -122,6 +123,10 @@ beforeEach(async () => {
   mockReader.workspace = READER;
   mockReadGlobalIntercomMessages.mockResolvedValue(null);
   mockReadMachineIntercomMessages.mockResolvedValue(null);
+  // The machine cursor bootstraps to NOW on a reader's first use (fresh install
+  // must not replay the backlog) — seat the default reader at its last machine
+  // read so the 12:00 fixtures below are unseen news.
+  await advanceMachineSeenCursor(LOCAL, READER, '2026-12-05T10:00:00Z');
 });
 
 afterEach(async () => {
@@ -153,11 +158,38 @@ test('ASK on machine-<local> → [NOTIF] machine annexed to the next tool respon
   interceptor.dispose();
 });
 
+test('a fresh reader bootstraps to NOW: messages older than its first tick are not replayed', async () => {
+  // A lane that never read its machine dashboard (no cursor): the first tick
+  // bootstraps it to now — the dashboard's backlog is NOT announced (the noise
+  // #3226 refuses).
+  mockReader.workspace = 'fresh-lane';
+  const interceptor = makeInterceptor();
+  mockReadMachineIntercomMessages.mockResolvedValue(askOnMachine()); // 12:00, before now (12:30)
+
+  await runTick(interceptor);
+  const result = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');
+  expect(result).toBe('raw');
+  // The bootstrap is the reason — and it is persisted.
+  expect(await getMachineSeenCursor(LOCAL, 'fresh-lane')).toBe('2026-12-05T12:30:00.000Z');
+
+  // A message that lands AFTER the bootstrap is news on the next tick.
+  mockReadMachineIntercomMessages.mockResolvedValue([
+    ...askOnMachine(),
+    mkMsg('m2', LOCAL, OTHER_LANE, '[ASK] après le bootstrap', '2026-12-05T12:31:00Z'),
+  ]);
+  vi.setSystemTime(new Date('2026-12-05T12:32:00Z'));
+  await runTick(interceptor);
+  const later = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');
+  expect(later).toContain(`${MACHINE_HEADER}1 nouveau(x) depuis ta dernière lecture`);
+  interceptor.dispose();
+});
+
 test('every lane of the machine is told, the authoring lane is not (self-authored never notifies)', async () => {
   mockReadMachineIntercomMessages.mockResolvedValue(askOnMachine());
 
   for (const lane of ['lane-a', 'lane-b']) {
     mockReader.workspace = lane;
+    await advanceMachineSeenCursor(LOCAL, lane, '2026-12-05T10:00:00Z'); // see beforeEach
     const interceptor = makeInterceptor();
     await runTick(interceptor);
     const result = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');
@@ -167,6 +199,7 @@ test('every lane of the machine is told, the authoring lane is not (self-authore
 
   // The lane that authored the message (same machine AND same workspace) is the self.
   mockReader.workspace = OTHER_LANE;
+  await advanceMachineSeenCursor(LOCAL, OTHER_LANE, '2026-12-05T10:00:00Z');
   const author = makeInterceptor();
   await runTick(author);
   const own = await author.interceptToolCall('conversation_browser', {}, async () => 'raw');
@@ -176,14 +209,20 @@ test('every lane of the machine is told, the authoring lane is not (self-authore
 
 test('no lane of another machine is told, although the news is on this machine’s dashboard', async () => {
   mockReadMachineIntercomMessages.mockImplementation(async (machineId: string) => (
-    machineId === LOCAL ? askOnMachine() : [mkMsg('x', 'myia-po-2024', 'ws', '[INFO] rien')]
+    machineId === LOCAL ? askOnMachine() : [mkMsg('x', 'myia-po-2024', 'ws', '[ASK] pour po-2024')]
   ));
+  // Both readers have read before (no bootstrap effect): the scoping alone keeps
+  // the po-2025 news away from the po-2024 lane.
+  await advanceMachineSeenCursor('myia-po-2024', READER, '2026-12-05T10:00:00Z');
 
   const foreignLane = makeInterceptor({ machineId: 'myia-po-2024' });
   await runTick(foreignLane);
   expect(mockReadMachineIntercomMessages).toHaveBeenCalledWith('myia-po-2024');
+  // Its own dashboard has an ASK, so it IS told — about ITS news, and never
+  // about machine-test-machine's.
   const result = await foreignLane.interceptToolCall('conversation_browser', {}, async () => 'raw');
-  expect(result).toBe('raw');
+  expect(result).toContain('[NOTIF] machine myia-po-2024 : ');
+  expect(result).not.toContain('test-machine');
   foreignLane.dispose();
 });
 
@@ -277,7 +316,7 @@ test('the cursor moves on the read only — never on footer emission', async () 
   // Footer emitted (annexed to a response): the cursor has NOT moved.
   const emitted = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');
   expect(emitted).toContain(MACHINE_HEADER);
-  expect(await getMachineSeenCursor(LOCAL, READER)).toBe(MACHINE_NEVER_SEEN);
+  expect(await getMachineSeenCursor(LOCAL, READER)).toBe('2026-12-05T10:00:00Z'); // the seed
   // So the news is still there on the next tick, and notified again.
   await runTick(interceptor);
   const again = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');

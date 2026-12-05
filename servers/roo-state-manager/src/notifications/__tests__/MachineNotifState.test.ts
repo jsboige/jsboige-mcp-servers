@@ -12,7 +12,6 @@ import { tmpdir } from 'os';
 import path from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  MACHINE_NEVER_SEEN,
   advanceGlobalSeenCursor,
   advanceMachineSeenCursor,
   buildGlobalFooter,
@@ -264,9 +263,19 @@ describe('machine cursor persistence — #5139', () => {
 
   const cursorFile = () => path.join(stateDir, 'global-notif-cursor.json');
 
-  it('a reader that never read has seen nothing, and nothing is written', async () => {
-    expect(await getMachineSeenCursor(LOCAL, READER_WORKSPACE)).toBe(MACHINE_NEVER_SEEN);
-    await expect(readFile(cursorFile(), 'utf8')).rejects.toThrow();
+  it('bootstraps to ~now on first read (no backlog replay) and persists it', async () => {
+    const before = Date.now();
+    const cursor = await getMachineSeenCursor(LOCAL, READER_WORKSPACE);
+    const after = Date.now();
+    expect(Date.parse(cursor)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(cursor)).toBeLessThanOrEqual(after);
+
+    // Second read returns the persisted value, not a fresh now.
+    expect(await getMachineSeenCursor(LOCAL, READER_WORKSPACE)).toBe(cursor);
+
+    const raw = JSON.parse(await readFile(cursorFile(), 'utf8'));
+    expect(raw.lastMachineSeenAt[`${LOCAL}|${READER_WORKSPACE}`]).toBe(cursor);
+    expect(raw.lastGlobalSeenAt).toEqual({}); // the other cursor is untouched
   });
 
   it('advances on the read path and is monotonic (a stale advance never rewinds)', async () => {
@@ -277,10 +286,19 @@ describe('machine cursor persistence — #5139', () => {
   });
 
   it('keeps readers isolated per (machineId, workspace), machine id folded to lowercase', async () => {
-    await advanceMachineSeenCursor('MYIA-PO-2025', READER_WORKSPACE, '2026-12-05T11:00:00Z');
-    expect(await getMachineSeenCursor(LOCAL, READER_WORKSPACE)).toBe('2026-12-05T11:00:00Z');
-    expect(await getMachineSeenCursor(LOCAL, 'Argumentum')).toBe(MACHINE_NEVER_SEEN);
-    expect(await getMachineSeenCursor('myia-po-2024', READER_WORKSPACE)).toBe(MACHINE_NEVER_SEEN);
+    await advanceMachineSeenCursor('MYIA-PO-2025', READER_WORKSPACE, '2999-01-01T00:00:00Z');
+    // One reader whatever the case of the machine id.
+    expect(await getMachineSeenCursor(LOCAL, READER_WORKSPACE)).toBe('2999-01-01T00:00:00Z');
+
+    // Another workspace of the same machine, another machine: separate readers,
+    // each bootstrapping on its own — never inheriting the value above.
+    const otherWorkspace = await getMachineSeenCursor(LOCAL, 'Argumentum');
+    const otherMachine = await getMachineSeenCursor('myia-po-2024', READER_WORKSPACE);
+    expect(otherWorkspace).not.toBe('2999-01-01T00:00:00Z');
+    expect(otherMachine).not.toBe('2999-01-01T00:00:00Z');
+    expect(Date.parse(otherWorkspace)).not.toBeNaN();
+    expect(Date.parse(otherMachine)).not.toBeNaN();
+    expect(await getMachineSeenCursor(LOCAL, READER_WORKSPACE)).toBe('2999-01-01T00:00:00Z');
   });
 
   it('loads a file written before #5139 (no lastMachineSeenAt field)', async () => {
@@ -291,8 +309,13 @@ describe('machine cursor persistence — #5139', () => {
     );
     // The old global cursor stays valid…
     expect(await getGlobalSeenCursor(LOCAL, READER_WORKSPACE)).toBe('2026-12-05T09:00:00Z');
-    // …and the missing machine cursor means "never read".
-    expect(await getMachineSeenCursor(LOCAL, READER_WORKSPACE)).toBe(MACHINE_NEVER_SEEN);
+    // …and the missing machine cursor bootstraps like the global one: to now,
+    // not to the backlog of a dashboard nobody has read yet.
+    const before = Date.now();
+    const machine = await getMachineSeenCursor(LOCAL, READER_WORKSPACE);
+    expect(Date.parse(machine)).toBeGreaterThanOrEqual(before);
+    // …without clobbering the global cursor it shares the file with.
+    expect(await getGlobalSeenCursor(LOCAL, READER_WORKSPACE)).toBe('2026-12-05T09:00:00Z');
   });
 
   it('writing one cursor preserves the other (no clobbering between the two fields)', async () => {
@@ -316,6 +339,8 @@ describe('machine cursor persistence — #5139', () => {
     expect(Date.parse(bootstrapped)).not.toBeNaN();
     const raw = JSON.parse(await readFile(cursorFile(), 'utf8'));
     expect(raw.lastMachineSeenAt).toEqual({});
-    expect(await getMachineSeenCursor(LOCAL, 'Argumentum')).toBe(MACHINE_NEVER_SEEN);
+    // The machine cursor bootstraps on its own first use, on the same file.
+    expect(Date.parse(await getMachineSeenCursor(LOCAL, 'Argumentum'))).not.toBeNaN();
+    expect(Date.parse(await getGlobalSeenCursor(LOCAL, 'Argumentum'))).toBe(Date.parse(bootstrapped));
   });
 });

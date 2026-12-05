@@ -65,7 +65,7 @@ interface CursorFileShape {
   /**
    * #5139: readerKey → ISO timestamp of the last effective read of the reader's
    * OWN machine dashboard. Absent from every file written before #5139 — the
-   * loader normalises it to `{}`, i.e. "never read".
+   * loader normalises it to `{}`, i.e. "no cursor yet" (first use bootstraps).
    */
   lastMachineSeenAt: Record<string, string>;
 }
@@ -88,8 +88,8 @@ async function readCursorFile(): Promise<CursorFileShape> {
     const raw = await readFile(cursorFilePath(), 'utf8');
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && typeof parsed.lastGlobalSeenAt === 'object' && parsed.lastGlobalSeenAt !== null) {
-      // #5139: an older file carries no machine cursor — load it as "never read"
-      // rather than rejecting the file (the global cursor it holds stays valid).
+      // #5139: an older file carries no machine cursor — load it as "no cursor
+      // yet" rather than rejecting the file (the global cursor it holds stays valid).
       return {
         ...parsed,
         lastMachineSeenAt: isPlainObject(parsed.lastMachineSeenAt) ? parsed.lastMachineSeenAt : {}
@@ -151,9 +151,6 @@ export async function getGlobalSeenCursor(machineId: string, workspace: string):
 // #5139 — machine dashboard cursor (same file, same reader key, own rule)
 // ============================================================================
 
-/** A reader that never read its machine dashboard has seen nothing (#5139). */
-export const MACHINE_NEVER_SEEN = '1970-01-01T00:00:00.000Z';
-
 /**
  * Reader key of the machine cursor. The machine id is folded to the store's
  * identity form (lowercase — `resolveMachineIdentity` lowercases it): the read
@@ -186,14 +183,26 @@ export async function advanceMachineSeenCursor(
 }
 
 /**
- * #5139: get the machine-dashboard cursor for a reader. No bootstrap: a missing
- * cursor means "never read", so everything notifiable on the dashboard is news
- * until the first effective read advances it — that read, and only it, does
- * (emitting the footer never moves the cursor). Nothing is written here.
+ * #5139: get the machine-dashboard cursor for a reader. First call ever
+ * bootstraps to NOW (persisted), exactly like the global cursor: a fresh
+ * install must not replay the whole machine dashboard as notifications —
+ * that burst is exactly the noise this design refuses (#3226). Same
+ * enqueueWrite double-check: two concurrent first calls for one reader
+ * persist a single value. The cursor then moves only on an effective read
+ * (emitting the footer never moves it).
  */
 export async function getMachineSeenCursor(machineId: string, workspace: string): Promise<string> {
+  const key = machineReaderKey(machineId, workspace);
   const shape = await readCursorFile();
-  return shape.lastMachineSeenAt[machineReaderKey(machineId, workspace)] ?? MACHINE_NEVER_SEEN;
+  const existing = shape.lastMachineSeenAt[key];
+  if (existing) return existing;
+  const now = new Date().toISOString();
+  await enqueueWrite(async () => {
+    const fresh = await readCursorFile();
+    fresh.lastMachineSeenAt[key] = fresh.lastMachineSeenAt[key] ?? now;
+    await writeCursorFileAtomic(fresh);
+  });
+  return now;
 }
 
 /** Machine-id equality the way the store normalises ids (case-insensitive). */
