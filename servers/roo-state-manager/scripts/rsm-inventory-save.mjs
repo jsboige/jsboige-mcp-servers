@@ -2,7 +2,8 @@
 /**
  * #4131 grain G-INV — publish a LOCALLY-produced inventory JSON through the
  * InventoryService save path: PG first (row `inventory:{machineId}`), GDrive
- * mirror written ONLY when PG did not take the write (down or unconfigured).
+ * mirror written ONLY when PG is unconfigured — or when the kill-switch
+ * `UNIFIED_STORE_INVENTORY_PG_PRIMARY=0` is on (decision ai-01, 04/12).
  *
  * WHY: the daily scheduled task `Claude-InventoryCollector` →
  * `Bootstrap-AllInventories.ps1` → `Get-MachineInventory.ps1` writes
@@ -19,10 +20,12 @@
  *     refused);
  *   - there is no flag to force the G: write: the kill-switch
  *     `UNIFIED_STORE_INVENTORY_PG_PRIMARY=0` (read at call time by the
- *     service) is the only way the mirror is written after a PG success.
+ *     service) is the only way the mirror is written while PG is configured.
  *
  * Exit codes: 0 published (PG or mirror — the JSON output says which) ·
- * 1 nothing saved (PG and mirror both failed) · 2 usage / contract violation
+ * 1 nothing saved (under PG_PRIMARY: PG failed and the mirror is
+ * deliberately NOT written; with PG unconfigured: PG absent and the mirror
+ * failed) · 2 usage / contract violation
  * (unreadable file, invalid JSON, missing machineId).
  *
  * Usage (from servers/roo-state-manager/):
@@ -76,9 +79,9 @@ if (args.includes('--help') || args.includes('-h')) {
   --file <f>    Inventory JSON produced locally (Get-MachineInventory.ps1).
                 The data is published as-is; machineId is normalized to
                 lowercase before the PG row key. PG is written first; the
-                GDrive mirror only when PG did not take the write.
+                GDrive mirror only when PG is unconfigured.
                 UNIFIED_STORE_INVENTORY_PG_PRIMARY=0 restores the mirror
-                after a PG success (kill-switch, read at call time).
+                (kill-switch, read at call time).
 
 Exit 0 published (JSON output says pgSaved/mirrorSaved) · 1 nothing saved ·
 2 usage / contract violation. Loads .env automatically.`);
@@ -137,7 +140,7 @@ try {
 }
 
 if (!outcome.pgSaved && !outcome.mirrorSaved) {
-  console.error(`ERREUR: AUCUNE sauvegarde réussie pour '${inventory.machineId}' (PG et GDrive en échec) — voir le journal RSM`);
+  console.error(`ERREUR: AUCUNE sauvegarde réussie pour '${inventory.machineId}' — voir le journal RSM`);
   process.exit(1);
 }
 

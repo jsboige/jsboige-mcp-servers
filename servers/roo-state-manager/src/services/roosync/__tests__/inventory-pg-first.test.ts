@@ -9,8 +9,13 @@
  *          fallback to a stale file.
  *   write: PG upsert first; after a PG success the G: file is no longer
  *          written (end of dual-write, 03/11) unless the kill-switch
- *          UNIFIED_STORE_INVENTORY_PG_PRIMARY=0 is set; a PG failure or no
- *          PG at all does not lose the publish (mirror written).
+ *          UNIFIED_STORE_INVENTORY_PG_PRIMARY=0 is set. Since the ai-01
+ *          decision of 04/12 (comment 7422365817), a PG FAILURE under
+ *          PG_PRIMARY no longer writes the mirror either — the PG row is the
+ *          surface and the next save retries; the kill-switch restores the
+ *          historical file fallback. No PG at all still keeps the mirror as
+ *          the only channel. A transient PG failure (timeout, connection
+ *          terminated) gets ONE bounded retry; a query error gets none.
  *
  * Same hoisted-mock harness as InventoryService.coverage.test.ts.
  */
@@ -289,8 +294,69 @@ describe('#4131 Phase D — saveToSharedState, end of dual-write (03/11)', () =>
     expect(fsPromises.writeFile).toHaveBeenCalledTimes(1);
   });
 
-  it('PG save fails → mirror still written (only surface left), no throw', async () => {
+  // #4131 Phase D — décision ai-01 (04/12 19:46Z, commentaire 7422365817) :
+  // sous PG_PRIMARY, un ÉCHEC PG n'écrit PLUS le miroir (le repli était un
+  // écrivain G: comme un autre, qui rendait le gel de la Phase D intenable
+  // par construction). Le kill-switch `PG_PRIMARY=0` garde le chemin
+  // fichier historique.
+  it('PG failure under PG_PRIMARY → NO mirror written, named log line present', async () => {
     delete process.env[INVENTORY_PG_PRIMARY_ENV];
+    mockStoreMeta.upsertStoreMetaValue.mockRejectedValue(new Error('pg down'));
+    const svc = InventoryService.getInstance();
+
+    await (svc as any).saveToSharedState(inventoryFor('myia-a'));
+
+    expect(fsPromises.writeFile).not.toHaveBeenCalled();
+    const errored = mockLog.error.map((args) => JSON.stringify(args)).join('\n');
+    // La ligne nommée, ÉPINGLÉE en littéral (pas via le formateur qui la
+    // produit) : c'est un contrat de sonde. Pluriel fixe — un échec NON
+    // transitoire ne tente qu'une fois, et doit rester visible au grep.
+    expect(errored).toContain('[inventory] PG save failed after 1 attempts — mirror NOT written (PG_PRIMARY)');
+  });
+
+  it('PG failure (transient) → retried ONCE (2 attempts), then no mirror', async () => {
+    delete process.env[INVENTORY_PG_PRIMARY_ENV];
+    mockStoreMeta.upsertStoreMetaValue.mockRejectedValue(new Error('timeout expired'));
+    const svc = InventoryService.getInstance();
+
+    await (svc as any).saveToSharedState(inventoryFor('myia-a'));
+
+    expect(mockStoreMeta.upsertStoreMetaValue).toHaveBeenCalledTimes(2);
+    expect(fsPromises.writeFile).not.toHaveBeenCalled();
+    const errored = mockLog.error.map((args) => JSON.stringify(args)).join('\n');
+    expect(errored).toContain('[inventory] PG save failed after 2 attempts — mirror NOT written (PG_PRIMARY)');
+  });
+
+  it('PG failure that is NOT transient (query error) → NOT retried', async () => {
+    delete process.env[INVENTORY_PG_PRIMARY_ENV];
+    mockStoreMeta.upsertStoreMetaValue.mockRejectedValue(
+      new Error('duplicate key value violates unique constraint "inventory_pkey"')
+    );
+    const svc = InventoryService.getInstance();
+
+    await (svc as any).saveToSharedState(inventoryFor('myia-a'));
+
+    expect(mockStoreMeta.upsertStoreMetaValue).toHaveBeenCalledTimes(1);
+    expect(fsPromises.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('PG success at the 2nd attempt → NO mirror written, no failure line', async () => {
+    delete process.env[INVENTORY_PG_PRIMARY_ENV];
+    mockStoreMeta.upsertStoreMetaValue
+      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
+      .mockResolvedValueOnce(undefined);
+    const svc = InventoryService.getInstance();
+
+    await (svc as any).saveToSharedState(inventoryFor('myia-a'));
+
+    expect(mockStoreMeta.upsertStoreMetaValue).toHaveBeenCalledTimes(2);
+    expect(fsPromises.writeFile).not.toHaveBeenCalled();
+    const errored = mockLog.error.map((args) => JSON.stringify(args)).join('\n');
+    expect(errored).not.toContain('mirror NOT written (PG_PRIMARY)');
+  });
+
+  it('kill-switch =0 → historical behaviour: the mirror is written even on a PG failure', async () => {
+    process.env[INVENTORY_PG_PRIMARY_ENV] = '0';
     mockStoreMeta.upsertStoreMetaValue.mockRejectedValue(new Error('pg down'));
     const svc = InventoryService.getInstance();
 
@@ -413,7 +479,9 @@ describe('#4131 — la cause d’un échec PG reste lisible au journal', () => {
     expect(errored).toContain('timeout expired');
     expect(errored).toContain('XX000');
     expect(errored).not.toContain('[object Object]');
-    // PG en échec → le miroir GDrive reste la surface de secours
-    expect(fsPromises.writeFile).toHaveBeenCalledTimes(1);
+    // PG en échec sous PG_PRIMARY → le miroir n'est PAS écrit (décision ai-01
+    // du 04/12) : la ligne PG fait foi, et la sauvegarde suivante réessaie.
+    expect(fsPromises.writeFile).not.toHaveBeenCalled();
+    expect(errored).toContain('[inventory] PG save failed after 2 attempts — mirror NOT written (PG_PRIMARY)');
   });
 });
