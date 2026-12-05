@@ -175,6 +175,12 @@ interface ToolUsageCacheFile {
     version: number;
     normalizer_version: string;
     files: Record<string, ToolUsageCacheEntry>;
+    /**
+     * #5108: when a scan last found every discovered file covered by its cache
+     * entry. Optional so a cache written before this field still loads; `null`
+     * only while no complete scan has finished since.
+     */
+    last_scan_at?: string | null;
 }
 
 function emptyDayBucket(): DayBucket {
@@ -416,8 +422,11 @@ function scanRooMessages(messages: any[]): FileAggregates {
     return agg;
 }
 
+/** #5108: a scan that exhausts its synchronous budget abandons the current file. */
+class ToolUsageBudgetExceeded extends Error {}
+
 /** #753: parse a Claude Code *.jsonl session into per-file aggregates. Throws on unreadable stream. */
-async function parseClaudeFileAggregates(jsonlPath: string): Promise<FileAggregates> {
+async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = Infinity): Promise<FileAggregates> {
     const agg = emptyFileAggregates();
     const localIdMap = new Map<string, string>();
     let lastToolName = '';
@@ -437,7 +446,14 @@ async function parseClaudeFileAggregates(jsonlPath: string): Promise<FileAggrega
         const readline = await import('readline');
         const rl = readline.createInterface({ input: createReadStream(jsonlPath, 'utf-8'), crlfDelay: Infinity });
 
+        let linesRead = 0;
         for await (const line of rl) {
+            // #5108: one 6 GB transcript can outlast the whole client budget, so
+            // the deadline is checked inside the file too, not only between files.
+            if ((++linesRead & 0xfff) === 0 && Date.now() > deadline) {
+                rl.close();
+                throw new ToolUsageBudgetExceeded(`tool_usage_stats budget expired inside ${jsonlPath}`);
+            }
             const trimmed = line.trim();
             if (!trimmed) continue;
             let entry: any;
@@ -522,7 +538,8 @@ async function parseClaudeFileAggregates(jsonlPath: string): Promise<FileAggrega
                 }
             }
         }
-    } catch {
+    } catch (error) {
+        if (error instanceof ToolUsageBudgetExceeded) throw error;
         throw new Error(`unreadable Claude session: ${jsonlPath}`);
     }
     return agg;
@@ -608,6 +625,233 @@ async function saveToolUsageCache(cachePath: string, cache: ToolUsageCacheFile, 
     } catch {
         // fail-open
     }
+}
+
+// --- #5108: freshness-aware scan orchestration ------------------------------
+// Measured cause (po-2024, 05/12/2026): a cold scan of a real seat's corpus —
+// 23.8 GiB of Claude transcripts over ~500 files (one of them 6.3 GB) plus the
+// Roo histories, 619 files parsed — took 225.6 s, i.e. 75 % of an MCP client's
+// 300 s budget on THAT seat; a larger or slower one exceeds it (po-2028 did,
+// twice). The per-file cache lives in os.tmpdir(), so it is lost to a temp
+// sweep, to a normalizer change, or on a seat's first call after an upgrade:
+// every one of those makes the next call a full cold scan.
+//
+// The scan is therefore BOUNDED. It parses what it can inside a synchronous
+// budget, serves whatever the cache already holds, and says what it served
+// (`state`, `as_of`, `files_pending`), finishing the rest in the background.
+// `save_snapshot` runs the same scan UNBOUNDED: a snapshot must be a real
+// measurement, never a re-save of a previous one.
+
+// The default is an interactive-caller budget, not a scan duration. Measured on
+// the same cold corpus: the call returns after 16.4 s with state=partial (167
+// files parsed inside the budget) and the pass completes in the background. An
+// ordinary incremental delta (a few MB) parses in well under a second, so calls
+// stay fresh; a big backlog is served from the cache as `stale`/`partial`
+// instead of blocking the caller for minutes.
+const TOOL_USAGE_SYNC_BUDGET_MS_DEFAULT = 15_000;
+
+function getToolUsageSyncBudgetMs(): number {
+    const raw = process.env.ROOSYNC_TOOL_USAGE_BUDGET_MS;
+    if (raw === undefined || raw === '') return TOOL_USAGE_SYNC_BUDGET_MS_DEFAULT;
+    const value = Number(raw);
+    return Number.isFinite(value) && value >= 0 ? value : TOOL_USAGE_SYNC_BUDGET_MS_DEFAULT;
+}
+
+interface ToolUsageSourceFile {
+    path: string;
+    source: 'roo' | 'claude';
+    mtimeMs: number;
+    size: number;
+}
+
+/** #5108: every transcript the scan would read, with its stat — the cheap pass. */
+async function discoverToolUsageFiles(fs: typeof import('fs/promises')): Promise<{ files: ToolUsageSourceFile[]; filesScanned: number }> {
+    const os = await import('os');
+    const files: ToolUsageSourceFile[] = [];
+    let filesScanned = 0;
+
+    const storageLocations = await RooStorageDetector.detectStorageLocations();
+    for (const loc of storageLocations) {
+        const tasksPath = path.join(loc, 'tasks');
+        let taskDirs: string[];
+        try { taskDirs = await fs.readdir(tasksPath); } catch { continue; }
+        for (const taskId of taskDirs) {
+            const apiPath = path.join(tasksPath, taskId, 'api_conversation_history.json');
+            filesScanned++;
+            try {
+                const st = await fs.stat(apiPath);
+                files.push({ path: apiPath, source: 'roo', mtimeMs: st.mtimeMs, size: st.size });
+            } catch { /* unreadable path: counted, not parsed */ }
+        }
+    }
+
+    const claudeBase = path.join(os.homedir(), '.claude', 'projects');
+    let projectDirs: string[] = [];
+    try { projectDirs = await fs.readdir(claudeBase); } catch { projectDirs = []; }
+    for (const projDir of projectDirs) {
+        const projPath = path.join(claudeBase, projDir);
+        let dirStat;
+        try { dirStat = await fs.stat(projPath); } catch { continue; }
+        if (!dirStat.isDirectory()) continue;
+        let jsonlFiles: string[];
+        try { jsonlFiles = (await fs.readdir(projPath)).filter(f => f.endsWith('.jsonl')); } catch { continue; }
+        for (const jsonlFile of jsonlFiles) {
+            const jsonlPath = path.join(projPath, jsonlFile);
+            filesScanned++;
+            try {
+                const st = await fs.stat(jsonlPath);
+                files.push({ path: jsonlPath, source: 'claude', mtimeMs: st.mtimeMs, size: st.size });
+            } catch { /* unreadable path: counted, not parsed */ }
+        }
+    }
+    return { files, filesScanned };
+}
+
+interface ToolUsageScanOutcome {
+    mergedPerDay: Record<string, DayBucket>;
+    filesScanned: number;
+    cacheHits: number;
+    cacheMisses: number;
+    /** Discovered files whose cache entry is missing or outdated at return time. */
+    filesPending: number;
+    /** Of those, the ones with no cached aggregates at all (a coverage hole). */
+    filesMissing: number;
+    /** `fresh`: full coverage, just computed · `stale`: full coverage, lagging
+     *  entries · `partial`: coverage holes · `computing`: nothing served yet. */
+    state: 'fresh' | 'stale' | 'partial' | 'computing';
+    /** When the last COMPLETE scan finished; null if none has since this field existed. */
+    asOf: string | null;
+    rescan: 'none' | 'started' | 'in_progress';
+}
+
+/** #5108: single-flight guard — one background rescan per process at a time. */
+let toolUsageRefresh: Promise<void> | null = null;
+
+/** #5108: await the in-flight background rescan (save_snapshot needs it before its own). */
+export async function settleToolUsageRefresh(): Promise<void> {
+    while (toolUsageRefresh) await toolUsageRefresh;
+}
+
+/** #5108: finish a scan out of the client's budget; the next call reads its cache. */
+function startToolUsageRefresh(): 'started' {
+    toolUsageRefresh = (async () => {
+        try { await runToolUsageScan({ complete: true }); }
+        catch { /* fail-open: the cache keeps what it has */ }
+        finally { toolUsageRefresh = null; }
+    })();
+    return 'started';
+}
+
+/**
+ * #5108: one scan pass, bounded unless `complete`. Merges the per-file cache
+ * (hits, plus the previous aggregates of files it could not re-parse in time),
+ * persists it, and reports what the caller is actually being served.
+ */
+async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<ToolUsageScanOutcome> {
+    const fs = await import('fs/promises');
+    const os = await import('os');
+
+    const { files, filesScanned } = await discoverToolUsageFiles(fs);
+    const normalizerVersion = getToolUsageNormalizerVersion();
+    const cachePath = getToolUsageCacheFilePath(os.hostname(), os.tmpdir());
+    const usageCache = await loadToolUsageCache(cachePath, normalizerVersion, fs);
+    const previousLastScanAt = usageCache.last_scan_at ?? null;
+
+    // A background rescan already in flight owns the cache: an interactive call
+    // must not start a second full pass beside it, so it parses nothing.
+    const rescanRunning = toolUsageRefresh !== null;
+    const budgetMs = opts.complete ? Infinity : (rescanRunning ? 0 : getToolUsageSyncBudgetMs());
+    const deadline = budgetMs === Infinity ? Infinity : Date.now() + budgetMs;
+
+    const mergedPerDay: Record<string, DayBucket> = {};
+    const absorbEntry = (fileAgg: FileAggregates): void => {
+        mergeFileAggregates({ perDay: mergedPerDay }, fileAgg);
+    };
+
+    let cacheHits = 0;
+    let cacheMisses = 0;
+    let cacheDirty = false;
+    const discoveredPaths = new Set<string>();
+
+    for (const file of files) {
+        discoveredPaths.add(file.path);
+
+        const cached = usageCache.files[file.path];
+        if (cached && cached.mtimeMs === file.mtimeMs && cached.size === file.size) {
+            cacheHits++;
+            absorbEntry({ perDay: cached.perDay });
+            continue;
+        }
+
+        cacheMisses++;
+        // #5108: out of budget — serve this file's previous aggregates. A
+        // half-parsed file is never cached (it would be trusted as complete by
+        // every later call); the background pass re-parses it whole. `>=` so a
+        // zero budget means "parse nothing" even within the same millisecond.
+        if (Date.now() >= deadline) {
+            if (cached) absorbEntry({ perDay: cached.perDay });
+            continue;
+        }
+
+        try {
+            const fileAgg = file.source === 'roo'
+                ? await parseRooFileAggregates(file.path)
+                : await parseClaudeFileAggregates(file.path, deadline);
+            usageCache.files[file.path] = { mtimeMs: file.mtimeMs, size: file.size, source: file.source, perDay: fileAgg.perDay };
+            cacheDirty = true;
+            absorbEntry(fileAgg);
+        } catch (error) {
+            if (error instanceof ToolUsageBudgetExceeded && cached) {
+                absorbEntry({ perDay: cached.perDay });
+            }
+            // unreadable/invalid/budget → cache miss, nothing cached (fail-open)
+        }
+    }
+
+    // #753 GC: drop cache entries whose files no longer exist (only when discovery was real).
+    if (discoveredPaths.size > 0) {
+        for (const cachedPath of Object.keys(usageCache.files)) {
+            if (!discoveredPaths.has(cachedPath)) {
+                delete usageCache.files[cachedPath];
+                cacheDirty = true;
+            }
+        }
+    }
+
+    let filesPending = 0;
+    let filesMissing = 0;
+    for (const file of files) {
+        const entry = usageCache.files[file.path];
+        if (!entry) { filesPending++; filesMissing++; continue; }
+        if (entry.mtimeMs !== file.mtimeMs || entry.size !== file.size) filesPending++;
+    }
+
+    const complete = filesPending === 0;
+    if (complete && (cacheMisses > 0 || !previousLastScanAt)) {
+        usageCache.last_scan_at = new Date().toISOString();
+        cacheDirty = true;
+    }
+    // The refresh owns the cache while it runs; a concurrent FOREGROUND writer
+    // would drop the entries it has just parsed (atomic rename, last writer wins).
+    // The refresh itself (`complete`) and save_snapshot must write.
+    const foregroundBesideRefresh = rescanRunning && !opts.complete;
+    if (cacheDirty && !foregroundBesideRefresh) {
+        await saveToolUsageCache(cachePath, usageCache, fs);
+    }
+
+    const asOf = complete ? (usageCache.last_scan_at ?? null) : previousLastScanAt;
+    let state: ToolUsageScanOutcome['state'];
+    if (complete) state = 'fresh';
+    else if (Object.keys(usageCache.files).length === 0) state = 'computing';
+    else if (filesMissing > 0) state = 'partial';
+    else state = 'stale';
+
+    let rescan: ToolUsageScanOutcome['rescan'] = 'none';
+    if (!complete && !opts.complete) {
+        rescan = rescanRunning ? 'in_progress' : startToolUsageRefresh();
+    }
+
+    return { mergedPerDay, filesScanned, cacheHits, cacheMisses, filesPending, filesMissing, state, asOf, rescan };
 }
 
 /** #753: reduce merged per-day buckets back into the global tool_usage_stats aggregates. */
@@ -869,6 +1113,14 @@ export interface RooSyncIndexingArgs {
      * its unclassified texts. The corpus-wide text list is capped, so a small
      * tool's leftovers are otherwise drowned out. */
     tool_name?: string;
+
+    /**
+     * #5108: internal, not part of the MCP schema. `save_snapshot` sets it so its
+     * recursive tool_usage_stats call runs the scan UNBOUNDED — a weekly snapshot
+     * must be a real measurement, never a re-save of the cached answer an
+     * interactive budget allowed.
+     */
+    requireCompleteScan?: boolean;
 }
 
 /**
@@ -2519,12 +2771,11 @@ export async function handleRooSyncIndexing(
         }
 
         case 'tool_usage_stats': {
-            // #2336 D2: Parse tool calls directly from JSONL files (Roo + Claude Code)
+            // #2336 D2: Parse tool calls directly from the JSONL transcripts (Roo + Claude Code)
             // Previous implementation queried Qdrant for chunk_type=tool_interaction which
             // returned 0 results (ChunkExtractor never populates msg.tool_calls).
-            const fs = await import('fs/promises');
-            const os = await import('os');
-
+            // #5108: the scan itself lives in runToolUsageScan — bounded synchronous
+            // pass, honest freshness state, background completion.
             try {
                 // Resolve date range
                 const endDate = args.end_date ? new Date(args.end_date) : new Date();
@@ -2542,114 +2793,15 @@ export async function handleRooSyncIndexing(
                     return { isError: true, content: [{ type: 'text', text: 'Invalid start_date or end_date format. Use ISO 8601 or YYYY-MM-DD.' }] };
                 }
 
-                // #753 Bug 2: incremental per-file cache (path, mtimeMs, size). Closed files
-                // never change, so their per-file aggregates are cached and only new/modified
-                // files are re-parsed (was a full ~88s scan on every call). Per-day buckets
-                // (po-2025 2026-07-19, Option A) keep arbitrary [start,end] re-filtering.
-                const mergedPerDay: Record<string, DayBucket> = {};
-                const normalizerVersion = getToolUsageNormalizerVersion();
-                const cachePath = getToolUsageCacheFilePath(os.hostname(), os.tmpdir());
-                const usageCache = await loadToolUsageCache(cachePath, normalizerVersion, fs);
-                const discoveredPaths = new Set<string>();
+                // #5108: save_snapshot asks for a complete pass and must not re-save
+                // a previous measurement, so it waits for any background rescan first.
+                if (args.requireCompleteScan) await settleToolUsageRefresh();
+                const scan = await runToolUsageScan({ complete: args.requireCompleteScan === true });
+                const mergedPerDay = scan.mergedPerDay;
+                const filesScanned = scan.filesScanned;
+                const cacheHits = scan.cacheHits;
+                const cacheMisses = scan.cacheMisses;
                 let totalCalls = 0;
-                let filesScanned = 0;
-                let cacheHits = 0;
-                let cacheMisses = 0;
-                let cacheDirty = false;
-
-                const absorbEntry = (fileAgg: FileAggregates): void => {
-                    mergeFileAggregates({ perDay: mergedPerDay }, fileAgg);
-                };
-
-                // --- Scan Roo tasks (api_conversation_history.json) ---
-                const storageLocations = await RooStorageDetector.detectStorageLocations();
-                for (const loc of storageLocations) {
-                    const tasksPath = path.join(loc, 'tasks');
-                    let taskDirs: string[];
-                    try { taskDirs = await fs.readdir(tasksPath); } catch { continue; }
-
-                    for (const taskId of taskDirs) {
-                        const apiPath = path.join(tasksPath, taskId, 'api_conversation_history.json');
-                        filesScanned++;
-
-                        let st;
-                        try { st = await fs.stat(apiPath); } catch { continue; }
-                        discoveredPaths.add(apiPath);
-
-                        const cached = usageCache.files[apiPath];
-                        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-                            cacheHits++;
-                            absorbEntry({ perDay: cached.perDay });
-                            continue;
-                        }
-
-                        cacheMisses++;
-                        try {
-                            const fileAgg = await parseRooFileAggregates(apiPath);
-                            usageCache.files[apiPath] = { mtimeMs: st.mtimeMs, size: st.size, source: 'roo', perDay: fileAgg.perDay };
-                            cacheDirty = true;
-                            absorbEntry(fileAgg);
-                        } catch {
-                            // unreadable/invalid → cache miss, do not cache (fail-open)
-                        }
-                    }
-                }
-
-                // --- Scan Claude Code sessions (*.jsonl) ---
-                const claudeBase = path.join(os.homedir(), '.claude', 'projects');
-                let projectDirs: string[];
-                try { projectDirs = await fs.readdir(claudeBase); } catch { projectDirs = []; }
-
-                for (const projDir of projectDirs) {
-                    const projPath = path.join(claudeBase, projDir);
-                    let stat;
-                    try { stat = await fs.stat(projPath); } catch { continue; }
-                    if (!stat.isDirectory()) continue;
-
-                    let jsonlFiles: string[];
-                    try { jsonlFiles = (await fs.readdir(projPath)).filter(f => f.endsWith('.jsonl')); } catch { continue; }
-
-                    for (const jsonlFile of jsonlFiles) {
-                        const jsonlPath = path.join(projPath, jsonlFile);
-                        filesScanned++;
-
-                        let jstat;
-                        try { jstat = await fs.stat(jsonlPath); } catch { continue; }
-                        discoveredPaths.add(jsonlPath);
-
-                        const cached = usageCache.files[jsonlPath];
-                        if (cached && cached.mtimeMs === jstat.mtimeMs && cached.size === jstat.size) {
-                            cacheHits++;
-                            absorbEntry({ perDay: cached.perDay });
-                            continue;
-                        }
-
-                        cacheMisses++;
-                        try {
-                            const fileAgg = await parseClaudeFileAggregates(jsonlPath);
-                            usageCache.files[jsonlPath] = { mtimeMs: jstat.mtimeMs, size: jstat.size, source: 'claude', perDay: fileAgg.perDay };
-                            cacheDirty = true;
-                            absorbEntry(fileAgg);
-                        } catch {
-                            // unreadable → cache miss, do not cache (fail-open)
-                        }
-                    }
-                }
-
-                // #753 GC: drop cache entries whose files no longer exist (only when discovery was real).
-                if (discoveredPaths.size > 0) {
-                    for (const cachedPath of Object.keys(usageCache.files)) {
-                        if (!discoveredPaths.has(cachedPath)) {
-                            delete usageCache.files[cachedPath];
-                            cacheDirty = true;
-                        }
-                    }
-                }
-
-                // #753: persist only when something changed (misses or GC) — skip the write on a pure-hit scan.
-                if (cacheDirty) {
-                    await saveToolUsageCache(cachePath, usageCache, fs);
-                }
 
                 // --- Finalize aggregates from the merged per-day buckets ---
                 const agg = aggregateToolUsage(mergedPerDay, startDate, endDate);
@@ -2878,6 +3030,19 @@ export async function handleRooSyncIndexing(
                             files_scanned: filesScanned,
                             cache_hits: cacheHits,
                             cache_misses: cacheMisses,
+                            // #5108: what this answer is. `fresh` = every discovered
+                            // file matched its cache entry at call time; `stale` =
+                            // full coverage from a previous pass, some entries
+                            // outdated; `partial` = some files have no cached
+                            // aggregates at all (a total here UNDERCOUNTS);
+                            // `computing` = nothing served yet. `as_of` is when the
+                            // last complete scan finished. A background rescan
+                            // (`rescan`) completes the pass either way.
+                            state: scan.state,
+                            as_of: scan.asOf,
+                            files_pending: scan.filesPending,
+                            files_missing: scan.filesMissing,
+                            rescan: scan.rescan,
                             total_tool_calls: totalCalls,
                             unique_tools: Object.keys(toolCounts).length,
                             source_distribution: sourceCounts,
@@ -2899,7 +3064,10 @@ export async function handleRooSyncIndexing(
                             unclassified_errors_truncated: unclassifiedErrorsTruncated,
                             tools: sortedTools,
                             weekly_trend: sortedWeeks,
-                            summary: `${totalCalls} tool calls across ${Object.keys(toolCounts).length} tools, ${sortedWeeks.length} weeks (${startDate.toISOString().slice(0, 10)} → ${endDate.toISOString().slice(0, 10)}). Errors: ${Object.values(errorCounts).reduce((s, c) => s + c, 0)}, Retries: ${Object.values(retryCounts).reduce((s, c) => s + c, 0)}, Downstream actions: ${Object.values(downstreamActionCounts).reduce((s, c) => s + c, 0)}, Unknown server tools: ${unknownServerToolsTotal}`,
+                            summary: `${totalCalls} tool calls across ${Object.keys(toolCounts).length} tools, ${sortedWeeks.length} weeks (${startDate.toISOString().slice(0, 10)} → ${endDate.toISOString().slice(0, 10)}). Errors: ${Object.values(errorCounts).reduce((s, c) => s + c, 0)}, Retries: ${Object.values(retryCounts).reduce((s, c) => s + c, 0)}, Downstream actions: ${Object.values(downstreamActionCounts).reduce((s, c) => s + c, 0)}, Unknown server tools: ${unknownServerToolsTotal}` +
+                                (scan.state === 'fresh'
+                                    ? ''
+                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan}]`),
                         }, null, 2)
                     }]
                 };
@@ -2917,9 +3085,11 @@ export async function handleRooSyncIndexing(
             const os = await import('os');
 
             try {
-                // 1. Compute tool_usage_stats by recursing into the handler
+                // 1. Compute tool_usage_stats by recursing into the handler.
+                // #5108: requireCompleteScan — a snapshot is a measurement, never a
+                // re-save of a stale (or empty) answer the interactive budget allowed.
                 const statsResult = await handleRooSyncIndexing(
-                    { action: 'tool_usage_stats', start_date: args.start_date, end_date: args.end_date },
+                    { action: 'tool_usage_stats', start_date: args.start_date, end_date: args.end_date, requireCompleteScan: true },
                     conversationCache, ensureCacheFreshCallback, saveSkeletonCallback, qdrantIndexQueue, setQdrantIndexingEnabled, rebuildHandler, indexingState,
                 );
                 if (statsResult.isError) return statsResult;
