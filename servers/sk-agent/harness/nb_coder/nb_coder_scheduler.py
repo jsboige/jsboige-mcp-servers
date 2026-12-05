@@ -580,6 +580,21 @@ def _one_line(text, limit: int) -> str:
     return s if len(s) <= limit else s[:max(limit - 1, 0)].rstrip() + "…"
 
 
+def grain_revise_rounds(item: dict, default) -> int | None:
+    """The `--revise-rounds` a queue line forwards (roo-extensions #5114, ask 3).
+
+    An operator line (`operator_cells`) that declares no budget of its own forwards ZERO
+    coder rounds: the payload is the lane's tested repair. Before this, the scheduler's own
+    default (2) was written on the driver command line for every line, so a line copied from
+    a needs-operator hand-over that named no budget armed two model rounds on the very cells
+    the operator had restored. A declared `revise_rounds` always wins; any other line keeps
+    the scheduler's value."""
+    declared = item.get("revise_rounds")
+    if declared is not None:
+        return declared
+    return 0 if item.get("operator_cells") else default
+
+
 def release_cause(rec, verdict: str) -> str:
     """One line saying why a content failure ended without a PR, read from the run record:
     the verifier's most severe finding, the first failed gate, or the first failed cell.
@@ -596,6 +611,18 @@ def release_cause(rec, verdict: str) -> str:
             # cells template) is in the trace's `needs_operator` block.
             block = rec["needs_operator"]
             cells = ",".join(str(c) for c in block.get("cells") or []) or "?"
+            if block.get("reason") == "operator-contest-unarbitrated":
+                # 04/12 (#5114): the OPERATOR contested, the verifier left at least one of
+                # those cells unarbitrated. Review R1 (myia-po-2024): the old wording named
+                # "an explicit revise_rounds" as the remedy -- a remedy the code REFUSES
+                # (the producer is not consulted while the contest is unarbitrated, whatever
+                # the budget). The remedy is the payload: correct it and re-submit the
+                # contest.
+                return _one_line(f"needs operator: the operator contested cell(s) {cells}, "
+                                 "the verifier left at least one of them unarbitrated -- no "
+                                 "coder round was paid, correct the payload and re-submit "
+                                 "the contest",
+                                 RELEASE_CAUSE_MAX)
             return _one_line(f"needs operator cells: the builder contested a major on cell(s) "
                              f"{cells}, the verifier maintained it after round "
                              f"{block.get('round', '?')} -- resume from the trace with "
@@ -827,6 +854,13 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
             if not Path(item["operator_cells"]).is_file():
                 raise QueueError(f"queue line {lineno}: operator_cells file not found: "
                                  f"{item['operator_cells']}")
+        if (item.get("revise_from") and isinstance(item.get("revise_rounds"), int)
+                and item["revise_rounds"] <= 0 and not item.get("operator_cells")):
+            # The driver's own refusal (04/12, #5114): a zero budget on a --revise-from
+            # resume is the operator pass's, and is refused here at load, before a spawn.
+            raise QueueError(f"queue line {lineno}: revise_rounds {item['revise_rounds']} on a "
+                             "revise_from resume needs operator_cells (the driver refuses the "
+                             "line otherwise)")
         if len(item.get("intention") or "") > INTENTION_MAX_CHARS:
             raise QueueError(
                 f"queue line {lineno}: intention is {len(item['intention'])} chars, more "
@@ -1559,7 +1593,7 @@ class Scheduler:
             ("--timeout", item.get("timeout", a.timeout)),
             ("--max-tokens", item.get("max_tokens", a.max_tokens)),
             ("--repair-rounds", item.get("repair_rounds", a.repair_rounds)),
-            ("--revise-rounds", item.get("revise_rounds", a.revise_rounds)),
+            ("--revise-rounds", grain_revise_rounds(item, a.revise_rounds)),
             # None = OMITTED, the driver's own default applies (never a scheduler-side copy
             # of it). 0 is forwarded: it restores the build cap (revise_cap maps <=0).
             ("--revise-max-tokens", item.get("revise_max_tokens", a.revise_max_tokens)),

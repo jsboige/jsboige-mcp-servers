@@ -493,6 +493,30 @@ def test_release_cause_names_the_needs_operator_state():
     assert "motif: verify-reject" in note
 
 
+def test_release_cause_names_an_unarbitrated_operator_contest():
+    """04/12, roo-extensions #5114: a second way to land in needs-operator. The OPERATOR
+    contested and the verifier left at least one of those cells unarbitrated -- the release
+    must tell that hand-over and not retell the builder's maintained contest. Review R1
+    (myia-po-2024): the remedy it names is the PAYLOAD, never "an explicit revise_rounds",
+    which the driver refuses while the contest is unarbitrated."""
+    rec = {"verdict": "verify-reject", "state": "needs-operator",
+           "needs_operator": {"reason": "operator-contest-unarbitrated", "round": "operator",
+                              "cells": [11, 13], "contested": [{"cell": 11}], "contests": []},
+           "verify": {"verdict": "reject",
+                      "findings": [{"cell": 11, "severity": "major",
+                                    "detail": "une nouvelle cellule finale"}]}}
+    cause = S.release_cause(rec, "verify-reject")
+    assert "needs operator: the operator contested" in cause and "11,13" in cause
+    assert "left at least one of them unarbitrated" in cause
+    assert "no coder round was paid" in cause
+    assert "correct the payload and re-submit the contest" in cause
+    assert "revise_rounds" not in cause          # R1: a remedy the code refuses is not named
+    assert "builder contested" not in cause and "maintained it" not in cause
+    assert len(cause) <= S.RELEASE_CAUSE_MAX and ";" not in cause
+    note = S.release_note("verify-reject", cause)
+    assert len([c for c in note.split(";")]) == 3        # the cause carries no clause of its own
+
+
 def test_a_needs_operator_grain_keeps_the_hand_over_on_its_state(tmp_path):
     """The operator reads the grain's state file, not the whole trace: the contested
     claims, the standing majors and the resume line travel with the grain."""

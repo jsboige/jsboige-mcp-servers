@@ -180,10 +180,15 @@ def _harness(monkeypatch, *, verdicts=(), responses=(), kernel_ok=True, fail_cel
         return {}
 
     def fake_verify(args, rec, src_nb, built_nb, out_dir, prior=None):
-        verdict, findings = verdicts[len(calls["verify"])]
+        # (verdict, findings) or (verdict, findings, contests): the third is the
+        # verifier's arbitration of the contested claims (rx#5098), None when it gave none
+        call = verdicts[len(calls["verify"])]
+        verdict, findings = call[0], call[1]
         calls["verify"].append(prior)
-        rec["verify"] = {"verdict": verdict, "findings": findings}
-        rec["verdict"] = {"approve": "verify-approved", "reject": "verify-reject"}[verdict]
+        rec["verify"] = {"verdict": verdict, "findings": findings,
+                         "contests": call[2] if len(call) > 2 else None}
+        rec["verdict"] = {"approve": "verify-approved", "reject": "verify-reject",
+                          "error": "verify-error"}[verdict]
 
     def fake_pr(args, rec, wt, built, issue, token):
         calls["pr"] += 1
@@ -245,6 +250,13 @@ def test_a_bom_payload_is_read(tmp_path):
      "addressed must be a list"),
     ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}], "contested": {}},
      "contested must be a list"),
+    # Review F3 (myia-po-2024): a claim whose `cell` is not an integer used to be dropped
+    # SILENTLY -- neither claimed nor unruled -- and the coder round it was meant to avoid
+    # was paid. The file fails loud everywhere else; the claims are held to the same rule.
+    ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}],
+      "contested": [{"cell": "1", "why": "w"}]}, "cell must be a non-negative integer"),
+    ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}],
+      "addressed": ["x"]}, "addressed #0 is not an object"),
     ({"cells": [{"idx": 1, "cell_type": "code", "source": "x"}], "note": 3},
      "note must be a string"),
 ])
@@ -321,6 +333,181 @@ def test_a_reject_after_the_operator_round_takes_the_model_rounds(monkeypatch, t
     assert [p["round"] for p in calls["verify"]] == ["operator", 0]
     assert calls["verify"][1]["findings"] == new
     assert len(got["revisions"]) == 1 and got["operator_revisions"][0]["result"] == "applied"
+
+
+# ---------------------------------------------------------------- roo-extensions #5114 (04/12)
+def test_an_operator_resume_defaults_to_zero_coder_rounds():
+    """Ask 3: ms#2070 only ADMITTED an explicit 0. The flag absent, the driver default (2)
+    still armed two model rounds on the very cells the operator had just restored (measured
+    CoursIA#30168, batch o157: the builder rewrote them). An operator payload now takes 0
+    by default, a declared budget always wins, any other run keeps 2."""
+    opt, = [a for a in D.build_parser()._actions if "--revise-rounds" in a.option_strings]
+    assert opt.default is None                        # a sentinel, resolved per run
+    assert D.default_revise_rounds(SimpleNamespace(revise_rounds=None,
+                                                   operator_cells="op.json")) == 0
+    assert D.default_revise_rounds(SimpleNamespace(revise_rounds=None,
+                                                   operator_cells=None)) == 2
+    assert D.default_revise_rounds(SimpleNamespace(revise_rounds=1,
+                                                   operator_cells="op.json")) == 1
+    assert D.default_revise_rounds(SimpleNamespace(revise_rounds=0, operator_cells=None)) == 0
+
+
+def test_a_reject_after_the_operator_round_takes_no_model_round_unless_asked(monkeypatch,
+                                                                              tmp_path):
+    """The queue line of a hand-over names no budget: the operator's cells are executed,
+    gated and judged, and a reject surfaces as verify-reject -- the builder is never asked."""
+    new = [{"cell": 1, "severity": "major", "detail": "trois chiffres ne suffisent pas"}]
+    calls = _harness(monkeypatch, verdicts=[("reject", new)], responses=[REVISION])
+    args = _args(tmp_path, _trace(tmp_path), _payload(tmp_path, OP), revise_rounds=None)
+    args.revise_rounds = D.default_revise_rounds(args)   # what main() does with the flag absent
+    assert args.revise_rounds == 0
+    got = _resume(args)
+    assert got["verdict"] == "verify-reject"
+    assert calls["sk"] == [] and not got.get("revisions")   # no model turn was paid
+    assert [p["round"] for p in calls["verify"]] == ["operator"]
+    assert calls["pr"] == 0
+
+
+def test_an_operator_contest_nobody_arbitrated_buys_no_coder_round(monkeypatch, tmp_path):
+    """Asks 2-3: the operator CONTESTED a finding (a cell the gate cannot let exist), the
+    verifier judged again and ruled on NONE of it. Before: the claim rode one prompt and
+    left no trace, and the coder round ran regardless -- the builder re-arguing what the
+    operator, who runs the grain, had already answered. The claims and the (absent) ruling
+    are written in the trace, and the round is refused with a named state."""
+    new = [{"cell": 1, "severity": "major",
+            "detail": "placer l'attestation dans une nouvelle cellule finale distincte"}]
+    calls = _harness(monkeypatch, verdicts=[("reject", new, [])], responses=[REVISION])
+    payload = OP | {"contested": [{"cell": 1, "why": "le gate impose le nombre de cellules"}]}
+    got = _resume(_args(tmp_path, _trace(tmp_path), _payload(tmp_path, payload), revise_rounds=2))
+    assert got["verdict"] == "verify-reject" and got["state"] == D.NEEDS_OPERATOR_STATE
+    block = got["needs_operator"]
+    assert block["reason"] == "operator-contest-unarbitrated"
+    assert block["cells"] == [1] and block["contested"] == payload["contested"]
+    assert block["contests"] == [] and [f["cell"] for f in block["standing"]] == [1]
+    assert Path(block["trace"]).name == "issue-8.json" and block["operator_cells"]
+    entry, = got["operator_revisions"]
+    assert entry["contested"] == payload["contested"] and entry["addressed"] == OP["addressed"]
+    assert entry["contest_ruling"] == {"claimed": [1], "ruled": [], "rulings": [],
+                                       "unruled": [1]}
+    assert calls["sk"] == [] and not got.get("revisions")       # the builder was never asked
+    assert calls["verify"] == [{"round": "operator", "findings": FINDINGS,
+                                "addressed": OP["addressed"], "contested": payload["contested"]}]
+
+
+def test_an_arbitrated_operator_contest_lets_the_declared_rounds_run(monkeypatch, tmp_path):
+    """The verifier RULED on the operator's claim (rx#5098 `contests`): the round it was
+    denied above is the operator's declared choice again, and the ruling stays in the trace."""
+    new = [{"cell": 1, "severity": "major", "detail": "en pied de la dernière cellule"}]
+    ruling = [{"cell": 1, "ruling": "rejected", "detail": "un placement exécutable existe"}]
+    calls = _harness(monkeypatch, verdicts=[("reject", new, ruling), ("approve", [])],
+                     responses=[REVISION])
+    payload = OP | {"contested": [{"cell": 1, "why": "w"}]}
+    got = _resume(_args(tmp_path, _trace(tmp_path), _payload(tmp_path, payload), revise_rounds=2))
+    assert got["verdict"] == "pr-created" and got.get("needs_operator") is None
+    entry, = got["operator_revisions"]
+    assert entry["contest_ruling"]["ruled"] == [1] and entry["contest_ruling"]["rulings"] == ruling
+    assert entry["contest_ruling"]["unruled"] == []              # every claim was ruled
+    assert [c["stage"] for c in calls["sk"]] == ["6-revise+0"]
+
+
+def test_a_partially_arbitrated_contest_still_buys_no_coder_round(monkeypatch, tmp_path):
+    """Review F1 (myia-po-2024): the trigger is `unruled` NON-EMPTY -- ONE contested cell is
+    enough -- while the docstring and INVOCATION.md said "none". The code is kept (a partly
+    arbitrated contest must not buy a coder round: the builder would re-argue a cell the
+    verifier already settled) and the texts now say "at least one". The two tests above
+    cover the extremes (all / none); the divergence lived in the partial case."""
+    new = [{"cell": 3, "severity": "major", "detail": "cellule 3 contestée"},
+           {"cell": 9, "severity": "major", "detail": "un majeur hors du jeu contesté"}]
+    ruling = [{"cell": 1, "ruling": "upheld", "detail": "cellule 1 arbitrée"}]
+    calls = _harness(monkeypatch, verdicts=[("reject", new, ruling)], responses=[REVISION])
+    payload = OP | {"contested": [{"cell": 1, "why": "w1"}, {"cell": 3, "why": "w3"}]}
+    got = _resume(_args(tmp_path, _trace(tmp_path), _payload(tmp_path, payload), revise_rounds=2))
+    assert got["verdict"] == "verify-reject" and got["state"] == D.NEEDS_OPERATOR_STATE
+    block = got["needs_operator"]
+    assert block["reason"] == "operator-contest-unarbitrated" and block["cells"] == [3]
+    # Review F2: `standing` promotes the findings on the cells still owed an answer, not
+    # every major of the draft -- and the full list travels beside it, so nothing is lost.
+    assert [f["cell"] for f in block["standing"]] == [3]
+    assert [f["cell"] for f in block["findings"]] == [3, 9]
+    assert block["contests"] == ruling and block["contested"] == payload["contested"]
+    assert "`--revise-rounds N` explicite ne le paierait pas" in block["advice"]
+    entry, = got["operator_revisions"]
+    assert entry["contest_ruling"]["claimed"] == [1, 3]
+    assert entry["contest_ruling"]["ruled"] == [1]      # cell 1 WAS arbitrated
+    assert entry["contest_ruling"]["unruled"] == [3]    # cell 3 was NOT: enough to hand over
+    assert calls["sk"] == [] and not got.get("revisions")   # the builder was never asked
+
+
+def test_a_crashed_verifier_is_not_a_ruling(monkeypatch, tmp_path):
+    """Review R2 (myia-po-2024): `startswith("verify-")` also matched `verify-error`, which
+    the driver itself posts as NOT a verdict (the verifier crashed on an instrument
+    failure). The trace then carried `unruled: [1]`, claiming the verifier had arbitrated
+    none of the claims while it had judged nothing at all -- a durable annotation the next
+    resume would read. A crash leaves the contest unarbitrated and says so by saying
+    nothing: no hand-over, no `unruled`."""
+    new = [{"cell": 1, "severity": "major", "detail": "jamais atteint"}]
+    calls = _harness(monkeypatch, verdicts=[("error", new)], responses=[REVISION])
+    payload = OP | {"contested": [{"cell": 1, "why": "w"}]}
+    got = _resume(_args(tmp_path, _trace(tmp_path), _payload(tmp_path, payload), revise_rounds=2))
+    assert got["verdict"] == "verify-error" and got.get("needs_operator") is None
+    entry, = got["operator_revisions"]
+    assert "unruled" not in entry["contest_ruling"]
+    assert entry["contest_ruling"]["claimed"] == [1]
+    assert entry["contest_ruling"]["ruled"] == [] and entry["contest_ruling"]["rulings"] == []
+    assert calls["sk"] == [] and calls["pr"] == 0
+
+
+def test_the_round_budget_never_reads_the_none_sentinel():
+    """Review F4 (myia-po-2024): `--revise-rounds` defaults to None and `main()` resolves
+    it per run. A caller that builds `args` in process and skips `main()` would have read
+    `None > 0` -- a TypeError where the file wants a clear refusal. The guards now read an
+    int: the sentinel resolves exactly as `main()` does, an ABSENT attribute still means
+    that no budget was asked for."""
+    assert D.revise_rounds_of(SimpleNamespace(revise_rounds=None,
+                                               operator_cells=None)) == 2
+    assert D.revise_rounds_of(SimpleNamespace(revise_rounds=None,
+                                               operator_cells="op.json")) == 0
+    assert D.revise_rounds_of(SimpleNamespace(revise_rounds=3, operator_cells="op.json")) == 3
+    assert D.revise_rounds_of(SimpleNamespace(revise_rounds=0)) == 0
+    assert D.revise_rounds_of(SimpleNamespace()) == 0
+
+
+def test_scheduler_forwards_zero_rounds_to_an_operator_line_without_a_budget(tmp_path):
+    """The scheduler wrote its own default (2) on every driver command line, so a line
+    copied from a hand-over that named no budget armed two coder rounds on the operator's
+    cells -- the driver's new default never saw the light. An operator line now forwards 0,
+    a declared budget still wins, a plain model resume keeps the scheduler's value."""
+    import test_nb_coder_scheduler as TS
+    op = _payload(tmp_path, OP)
+    sched = TS.make_sched(tmp_path, [
+        {"issue": 44, "notebook": "A/D.ipynb", "max_stage": 4, "revise_from": "D:/t/44.json",
+         "operator_cells": str(op)},
+        {"issue": 45, "notebook": "A/D.ipynb", "max_stage": 4, "revise_from": "D:/t/45.json",
+         "operator_cells": str(op), "revise_rounds": 1},
+        {"issue": 46, "notebook": "A/D.ipynb", "max_stage": 4, "revise_from": "D:/t/46.json"},
+    ])
+
+    def rounds(issue):
+        cmd = sched.driver_command(sched.items_by_key[f"#{issue}:A/D.ipynb"])
+        return int(cmd[cmd.index("--revise-rounds") + 1])
+    assert (rounds(44), rounds(45), rounds(46)) == (0, 1, 2)
+    # the pure rule: a scheduler without a default OMITS the flag rather than inventing one
+    assert TS.S.grain_revise_rounds({"revise_from": "x"}, None) is None
+    assert TS.S.grain_revise_rounds({"revise_from": "x", "operator_cells": "o"}, None) == 0
+
+
+def test_a_zero_budget_resume_without_an_operator_payload_is_refused_at_load(tmp_path):
+    """The driver's own refusal (ms#2070), raised at load instead of burning a spawn."""
+    import test_nb_coder_scheduler as TS
+    op = _payload(tmp_path, OP)
+    bad = TS.write_queue(tmp_path, [{"issue": 44, "notebook": "A/D.ipynb", "max_stage": 4,
+                                     "revise_from": "D:/t/issue-44.json", "revise_rounds": 0}])
+    with pytest.raises(TS.S.QueueError, match="needs operator_cells"):
+        TS.S.load_queue(bad)
+    ok = TS.write_queue(tmp_path, [{"issue": 44, "notebook": "A/D.ipynb", "max_stage": 4,
+                                    "revise_from": "D:/t/issue-44.json", "revise_rounds": 0,
+                                    "operator_cells": str(op)}])
+    TS.S.load_queue(ok)                  # the operator pass's zero is admitted, as on the CLI
 
 
 def test_a_failed_execution_after_the_operator_round_is_seeded_into_the_loop(monkeypatch,
