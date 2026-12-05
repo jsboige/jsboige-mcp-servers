@@ -141,6 +141,19 @@
       "thinking": true,
       "description": "OWUI Expert Vision (wrapper Swift via owui-swift-1.5-27b, vision+thinking).",
       "context_window": 131072
+    },
+    {
+      "_comment": "=== Harnais voltron (po-2028) === Le service du siège expose les contrats contrôlés par un gate — extract/classify/numbers/diff. Route hub, comme les entrées glm-* et frognano-4b ci-dessus : même ${HUB_BASE_URL} et même clé client ZAI_API_KEY — jamais la clé entrante du service, qui ne quitte pas po-2028, et jamais l'endpoint direct du siège (il contournerait la capture et l'attribution du hub). PRÉCONDITION MESURÉE AU 03/12 : le hub ne liste pas encore voltron-harness. La demande est jsboige/claudish#1351 : le pass-through compose est FUSIONNÉ (PR #1377, 03/12 06:03Z), l'entrée customEndpoints + le recreate drainé restent côté po-2025:claudish. Tant qu'elle manque, ces presets sont déclarés et non résolvables ; sur po-2028 la voie de travail est le driver loopback du §6b de myia_vllm/docs/voltron-harness-adoption.md. L'id passé sur le fil est la forme adressable du hub, voltron-harness@voltron-harness (docs/settings-reference.md §7.5) ; l'id local reste court pour que les presets le référencent.",
+      "id": "voltron-harness",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "voltron-harness@voltron-harness",
+      "vision": false,
+      "thinking": false,
+      "description": "Harnais voltron (LFM3-1.7B + façade à gates, po-2028). UNE tâche JSON par appel ; le service exécute et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). Pas de chat libre. Mesuré sur le siège : 96,3 tok/s de décode (passage le plus rapide, 27/11, hôte dégagé) et 3 673 tok/s agrégés à N=64 (17/11).",
+      "context_window": 32768
     }
   ],
 
@@ -663,6 +676,46 @@
       "mcps": ["open_terminal"],
       "capabilities": ["shell", "repo_read"],
       "memory": { "enabled": false }
+    },
+    {
+      "id": "voltron-extract",
+      "model": "voltron-harness",
+      "description": "Extraction structurée verbatim par le harnais voltron (po-2028). Contrat : une tâche JSON par appel, livrable dans answer, refus expliqué dans detail.",
+      "system_prompt": "Extraction structurée verbatim par le harnais voltron (po-2028). Le message utilisateur est UN objet JSON de tâche : {\"type\": \"extract\", \"data\": \"<texte de 20 000 caractères maxi>\", \"fields\": [\"score\", \"duree_s\"], \"verbatim\": true}. Il passe tel quel : le service exécute UNE tâche par appel et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). answer est le livrable ; detail dit pourquoi ok=false. Pas de chat libre, pas de lot (un lot passe par POST /v1/jobs).",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "voltron-classify",
+      "model": "voltron-harness",
+      "description": "Classification avec preuve citée par le harnais voltron (po-2028) ; gate = classe de la taxonomie + ligne citée mot pour mot.",
+      "system_prompt": "Classification avec preuve citée par le harnais voltron (po-2028). Tâche : {\"type\": \"classify\", \"data\": \"<fenêtre de log>\", \"classes\": [\"oom\", \"engine-init\", \"benign-boot\"], \"class_definitions\": {\"oom\": \"mémoire épuisée\"}}. Gate : classe dans TA taxonomie + ligne_cle recopiée mot pour mot (8 caractères mini). Fournir class_definitions aide les cas courts (4/6 contre 3/6, mesuré) ; les cas ambigus restent à ton jugement. Une tâche par appel.",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "voltron-numbers",
+      "model": "voltron-harness",
+      "description": "Rapport chiffré fidèle par le harnais voltron (po-2028) ; gate = chaque nombre cité existe dans la source, le modèle ne calcule jamais.",
+      "system_prompt": "Rapport chiffré fidèle par le harnais voltron (po-2028). Tâche : {\"type\": \"numbers\", \"data\": \"<source>\", \"report_prompt\": \"Rapport d'une phrase citant mémoire GPU et température.\", \"numbers\": [\"455\", \"44\"]}. Gate : chaque nombre fourni est cité, aucun nombre absent de la source. Le modèle ne calcule jamais : pour compter, l'appelant compte. Une tâche par appel.",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "voltron-diff",
+      "model": "voltron-harness",
+      "description": "Rapport de divergence entre deux configs JSON par le harnais voltron (po-2028) ; le diff est calculé par l'outil, le modèle le rédige.",
+      "system_prompt": "Rapport de divergence entre deux configs JSON par le harnais voltron (po-2028). Tâche : {\"type\": \"diff\", \"a\": \"{...}\", \"b\": \"{...}\"}. Le diff de premier niveau est CALCULÉ par l'outil ; le modèle rédige le rapport (chaque clé divergente et ses deux valeurs). Gate : zéro clé inventée. Une tâche par appel.",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
     }
   ],
 
