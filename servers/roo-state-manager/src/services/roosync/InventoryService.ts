@@ -15,10 +15,15 @@ import { findRooExtensionsRoot as findRepoRoot } from '../../utils/repo-root.js'
 import {
   inventoryMetaKey,
   readStoreMetaValue,
-  upsertStoreMetaValue,
   storeMetaUrl
 } from '../unified-store/store-meta.js';
 import { isPgFlagExplicitlyOff } from '@vibesync/core/services/unified-store/pg-flags';
+// #4131 Phase D (décision ai-01, 04/12 19:46Z) — retry borné sur les pannes
+// PG transitoires, et refus du repli miroir sous PG_PRIMARY.
+import {
+  formatPgSaveFailedLog,
+  saveInventoryToPgWithBoundedRetry
+} from './inventory-pg-save.js';
 import { describeError } from '../../utils/error-format.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 
@@ -515,7 +520,9 @@ private async collectMcpServers(): Promise<McpServerInfo[]> {
    * (Get-MachineInventory.ps1 via le CLI scripts/rsm-inventory-save.mjs) : la
    * donnée du fichier fait foi, la collecte n'est PAS relancée. Même chemin
    * que la collecte interne — PG d'abord (clé inventory:{machineId}), miroir
-   * GDrive seulement si PG n'a pas pris l'écriture (#4131 Phase D, 03/11).
+   * GDrive seulement si PG n'est pas configuré ou kill-switch `PG_PRIMARY=0`
+   * (#4131 Phase D ; décision ai-01 04/12 : un échec PG n'écrit plus le
+   * miroir).
    *
    * La clé est normalisée (trim + minuscules) AVANT la garde d'identité : un
    * fichier produit avec une casse mixte ou des blancs en bordure publie la
@@ -536,11 +543,19 @@ private async collectMcpServers(): Promise<McpServerInfo[]> {
    * @param inventory - L'inventaire à sauvegarder
    *
    * #4131 Phase D : la ligne PG (`inventory:{machineId}`) est la surface ;
-   * le fichier GDrive n'est écrit que si PG n'a PAS pris l'écriture (non
-   * configuré ou en échec) — fin du double-écriture du 03/11, nouveau défaut.
+   * le fichier GDrive n'est écrit que si PG n'est PAS configuré — fin du
+   * double-écriture du 03/11, nouveau défaut.
+   *
+   * Décision ai-01 (04/12 19:46Z, commentaire 7422365817) : sous PG_PRIMARY,
+   * un ÉCHEC PG ne réécrit plus le miroir — le repli était un écrivain G:
+   * comme un autre. Une ligne de log nommée le dit, et la sauvegarde suivante
+   * réessaie. Échec transitoire (`timeout expired`, `Connection terminated
+   * unexpectedly`) : un retry borné (2 tentatives) avant de conclure à l'échec.
+   *
    * Kill-switch `UNIFIED_STORE_INVENTORY_PG_PRIMARY=0` (lu à l'appel) : le
-   * miroir est réécrit après chaque succès PG. Les DEUX en échec = une ligne
-   * d'erreur, jamais un silence.
+   * chemin fichier historique — le miroir est réécrit après chaque tentative
+   * PG, en succès comme en échec. C'est le levier de retour arrière. Sur ce
+   * chemin, les DEUX en échec = une ligne d'erreur, jamais un silence.
    */
   private async saveToSharedState(inventory: FullInventory): Promise<InventorySaveOutcome> {
     const masked = maskSecretTextForPublication(JSON.stringify(inventory, null, 2));
@@ -590,27 +605,50 @@ private async collectMcpServers(): Promise<McpServerInfo[]> {
     }
 
     let pgSaved = false;
-    if (storeMetaUrl()) {
-      try {
-        await upsertStoreMetaValue(inventoryMetaKey(inventory.machineId), masked);
+    let pgAttempts = 0;
+    const pgAttempted = storeMetaUrl() !== null;
+    if (pgAttempted) {
+      // #4131 Phase D (décision ai-01, 04/12 19:46Z) : retry BORNÉ sur les
+      // pannes transitoires (2 tentatives, backoff court). Une erreur de
+      // requête (contrainte, schéma) n'est pas rejouée.
+      const outcome = await saveInventoryToPgWithBoundedRetry(
+        inventoryMetaKey(inventory.machineId),
+        masked
+      );
+      pgAttempts = outcome.attempts;
+      if (outcome.saved) {
         pgSaved = true;
         invLogger().info(`[inventory] '${inventory.machineId}' sauvegardé dans PG (#4131)`);
-      } catch (error) {
+      } else {
         // #4131 (file d, ai-01) : `String(error)` rend "[object Object]" pour un
         // rejet non-Error (mesuré au journal 02/11 12:10:40Z) — la cause doit
         // rester lisible au moment où elle sert.
         invLogger().error('[inventory] sauvegarde PG impossible', {
           machineId: inventory.machineId,
-          error: describeError(error)
+          attempts: outcome.attempts,
+          error: describeError(outcome.error)
         });
       }
     }
 
-    if (pgSaved && !isPgFlagExplicitlyOff(INVENTORY_PG_PRIMARY_ENV)) {
+    const pgPrimary = !isPgFlagExplicitlyOff(INVENTORY_PG_PRIMARY_ENV);
+
+    if (pgSaved && pgPrimary) {
       invLogger().info(
         `[inventory] miroir GDrive non écrit : la ligne PG fait foi (${INVENTORY_PG_PRIMARY_ENV}=0 le rétablit)`
       );
       return { pgSaved: true, mirrorSaved: false };
+    }
+
+    // #4131 Phase D (décision ai-01, 04/12 19:46Z) : sous PG_PRIMARY, un
+    // ÉCHEC PG ne réécrit plus le miroir. Le repli était un écrivain G: comme
+    // un autre — il rendait le gel de la Phase D intenable par construction.
+    // La ligne PG reste la surface ; la sauvegarde suivante réessaie.
+    // PG NON CONFIGURÉ n'est pas un échec : le chemin fichier historique
+    // reste le seul canal disponible sur ce siège.
+    if (!pgSaved && pgAttempted && pgPrimary) {
+      invLogger().error(formatPgSaveFailedLog(pgAttempts));
+      return { pgSaved: false, mirrorSaved: false };
     }
 
     let mirrorSaved = false;

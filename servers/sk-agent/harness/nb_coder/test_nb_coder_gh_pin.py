@@ -153,6 +153,17 @@ def test_a_hung_mint_is_journalled_before_it_raises(monkeypatch, tmp_path):
     assert rec["ok"] is False and rec["rc"] is None and "timed out" in rec["stderr_tail"]
 
 
+def test_a_success_code_with_no_token_is_a_journalled_failure(monkeypatch, tmp_path):
+    # rc=0 with an empty stdout used to raise IndexError before the journal was written,
+    # leaving the previous mint's `ok: true` in the record
+    _mint_script(monkeypatch, tmp_path)
+    d.TOKEN_MINT.update(ok=True, rc=0)
+    _fake_mint(monkeypatch, 0, stdout="", stderr="")
+    assert d.app_token(tmp_path) is None
+    rec = d.token_mint_record()
+    assert rec["ok"] is False and rec["rc"] == 0
+
+
 def test_a_missing_forge_script_journals_the_fallback(monkeypatch, tmp_path):
     monkeypatch.setenv("NBCODER_GH_APP_ID", "123")
     monkeypatch.setenv("NBCODER_GH_KEY", str(tmp_path / "key.pem"))

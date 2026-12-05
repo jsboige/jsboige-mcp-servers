@@ -9661,6 +9661,11 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
         // I/O) : la marque de retraite se lit ici, toujours AVANT les verrous.
         // Fail-open : marque invisible (PG injoignable) ⇒ merge autorisé — le
         // merge reste le geste de réparation de dernier recours.
+        // #4596 (écart 2, ai-01 02/12) — le refus ne conseille plus de « lever
+        // la marque » : `unretireDashboardKeyChecked` n'a aucun appelant hors
+        // tests, donc le remède nommé était inaccessible à un opérateur. Le
+        // refus dit ce qui est vérifiable depuis un outil (la cible) et qui peut
+        // agir sur la marque, au lieu d'un geste qui n'existe pas.
         const sourceMark = await getDashboardRetirement(sourceKey);
         if (sourceMark) {
           return {
@@ -9668,7 +9673,13 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
             key,
             type: args.type ?? '',
             success: false,
-            message: `⛔ REFUSÉ: la source '${sourceKey}' est retirée (marque #3782 : merge vers '${sourceMark.targetKey}' par ${sourceMark.retiredBy}) — son contenu vit déjà dans '${sourceMark.targetKey}'. Pour réparer la marque : la lever, puis re-merger.`,
+            message:
+              `⛔ REFUSÉ: la source '${sourceKey}' est retirée (marque #3782 : merge vers '${sourceMark.targetKey}' ` +
+              `par ${sourceMark.retiredBy} le ${sourceMark.retiredAt}) — un merge ne pose cette marque qu'une fois ` +
+              `l'union confirmée en base, et toute écriture adressée à cette clé est redirigée vers '${sourceMark.targetKey}'. ` +
+              `Rien à fusionner ici : vérifier le contenu côté cible (action "read" ou "census"). ` +
+              `Si la marque est erronée, sa levée n'est exposée par aucun outil — la signaler au coordinateur ` +
+              `(ne pas recréer la clé : anti-rebirth #3782).`,
           };
         }
         const targetMark = await getDashboardRetirement(key);

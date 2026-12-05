@@ -7,7 +7,11 @@
  *
  *   - ligne PG (contenu masqué) = la surface ; le fichier horodaté n'est plus
  *     écrit après un succès PG, sauf kill-switch UNIFIED_STORE_INVENTORY_PG_PRIMARY=0 ;
- *   - PG en échec ou non configuré → le fichier horodaté reste le repli ;
+ *   - PG en échec sous PG_PRIMARY → PLUS de fichier horodaté (décision ai-01
+ *     du 04/12 : le repli était un écrivain G: comme un autre) ; une ligne de
+ *     journal nommée, et la sauvegarde suivante réessaie. Kill-switch =0 :
+ *     le fichier reste le repli historique. PG non configuré → le fichier
+ *     reste le seul canal ;
  *   - une publication non canonique (majuscules) n'écrit NULLE part — même
  *     règle (a) qu'InventoryService, la clé étant normalisée en minuscules ;
  *   - la cause d'un échec PG reste lisible au journal (describeError, jamais
@@ -142,19 +146,54 @@ describe('#4131 — InventoryCollector.saveToSharedState, PG-first', () => {
     expect(String(mockWriteFile.mock.calls[0][0])).toMatch(/inventories[\\/]myia-a-.+\.json$/);
   });
 
-  it('échec PG → repli fichier horodaté, cause LISIBLE au journal (pas "[object Object]")', async () => {
+  // #4131 Phase D — décision ai-01 (04/12 19:46Z, commentaire 7422365817) :
+  // sous PG_PRIMARY, l'échec PG n'écrit PLUS le fichier horodaté ; le
+  // kill-switch `PG_PRIMARY=0` garde le chemin fichier historique.
+  it('échec PG sous PG_PRIMARY → AUCUN fichier horodaté, ligne nommée au journal', async () => {
+    mockStoreMeta.upsertStoreMetaValue.mockRejectedValue({ message: 'timeout expired', code: 'XX000' });
+    const collector = new InventoryCollector();
+
+    await (collector as any).saveToSharedState(inventoryFor('myia-a'));
+
+    expect(mockWriteFile).not.toHaveBeenCalled();
+    // JSON.stringify des args : String([msg, obj]) rend précisément le
+    // "[object Object]" qu'on chasse.
+    const errored = mockLog.error.map((args) => JSON.stringify(args)).join('\n');
+    expect(errored).toContain('timeout expired');
+    expect(errored).toContain('XX000');
+    expect(errored).not.toContain('[object Object]');
+    // La ligne nommée, ÉPINGLÉE en littéral — même forme qu'InventoryService.
+    expect(errored).toContain('[inventory] PG save failed after 2 attempts — mirror NOT written (PG_PRIMARY)');
+  });
+
+  it('échec PG + kill-switch =0 → le repli fichier horodaté reste (historique)', async () => {
+    process.env[INVENTORY_PG_PRIMARY_ENV] = '0';
     mockStoreMeta.upsertStoreMetaValue.mockRejectedValue({ message: 'timeout expired', code: 'XX000' });
     const collector = new InventoryCollector();
 
     await (collector as any).saveToSharedState(inventoryFor('myia-a'));
 
     expect(mockWriteFile).toHaveBeenCalledTimes(1);
-    // JSON.stringify des args : String([msg, obj]) rend précisément le
-    // "[object Object]" qu'on chasse.
     const warned = mockLog.warn.map((args) => JSON.stringify(args)).join('\n');
     expect(warned).toContain('timeout expired');
     expect(warned).toContain('XX000');
     expect(warned).not.toContain('[object Object]');
+    // Chemin historique INCHANGÉ : aucune ligne d'erreur ajoutée, la ligne
+    // nommée « mirror NOT written » n'apparaît pas (le miroir EST écrit).
+    expect(mockLog.error).toHaveLength(0);
+    expect(warned).not.toContain('mirror NOT written (PG_PRIMARY)');
+  });
+
+  it('succès PG à la 2e tentative → aucun fichier horodaté', async () => {
+    mockStoreMeta.upsertStoreMetaValue
+      .mockRejectedValueOnce(new Error('Connection terminated unexpectedly'))
+      .mockResolvedValueOnce(undefined);
+    const collector = new InventoryCollector();
+
+    await (collector as any).saveToSharedState(inventoryFor('myia-a'));
+
+    expect(mockStoreMeta.upsertStoreMetaValue).toHaveBeenCalledTimes(2);
+    expect(mockWriteFile).not.toHaveBeenCalled();
   });
 
   it('PG non configuré → upsert jamais appelé, fichier horodaté écrit', async () => {

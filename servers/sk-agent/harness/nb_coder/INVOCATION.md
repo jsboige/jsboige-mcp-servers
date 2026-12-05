@@ -185,7 +185,7 @@ même exigence entre deux cellules d'un tour à l'autre. Quatre règles, depuis 
   la contestation n'est pas tranchée (le producteur n'est pas consulté).
 
 Tests : `test_nb_coder_operator_cells.py`, `test_nb_coder_revise.py`,
-`test_nb_coder_verify.py`, `test_nb_coder_claim_release.py`.
+`test_nb_coder_gh_pin.py`, `test_nb_coder_verify.py`, `test_nb_coder_claim_release.py`.
 
 ### audit — vérification indépendante (producteur ≠ vérificateur)
 

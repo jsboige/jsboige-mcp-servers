@@ -286,6 +286,40 @@ describe('#3782 suite — merge refuse une clé retirée (source comme cible)', 
     expect(fileText(FORK_KEY + '.md')).toBe(forkBefore);
   });
 
+  // #4596 (écart 2, ai-01 02/12) — `unretireDashboardKeyChecked` n'a aucun
+  // appelant hors tests : un refus qui conseille de « lever la marque » nomme
+  // un remède inaccessible à l'opérateur. Rouge sur le message d'avant.
+  it('source retirée → le remède nommé est accessible (aucune levée conseillée)', async () => {
+    seedDashboard(CANONICAL_KEY + '.md', 'machine', '2026-09-20T10:00:00.000Z', [
+      { id: 'm2', timestamp: '2026-09-20T10:00:00.000Z', content: 'm2 — cible seule' },
+    ]);
+    seedDashboard(FORK_KEY + '.md', 'machine', '2026-09-24T12:00:00.000Z', [
+      { id: 'm3', timestamp: '2026-09-24T12:00:00.000Z', content: 'm3 — fork seul' },
+    ]);
+    const mark = markOf(FORK_KEY, CANONICAL_KEY);
+    getRetirementSpy.mockImplementation(async (k: string) =>
+      k === FORK_KEY ? mark : null);
+
+    const result = await roosyncDashboard({
+      action: 'merge', type: 'machine', machineId: 'myia-po-2025',
+      sourceKey: FORK_KEY, deleteSource: false
+    }) as any;
+
+    expect(result.success).toBe(false);
+    const message = String(result.message);
+    // La marque est signée et datée : l'opérateur sait QUI a retiré, et QUAND.
+    expect(message).toContain(`${mark.retiredBy} le ${mark.retiredAt}`);
+    // Ce qui est vérifiable depuis un outil, et qui peut agir sur la marque.
+    expect(message).toContain('"read"');
+    expect(message).toContain('coordinateur');
+    // Le remède inaccessible n'est plus conseillé.
+    expect(message).not.toMatch(/\bla lever\b/);
+    expect(message).not.toContain('re-merger');
+    // Toujours AUCUN merge exécuté.
+    expect(retireCheckedSpy).not.toHaveBeenCalled();
+    expect(pgDeleteCheckedSpy).not.toHaveBeenCalled();
+  });
+
   it('cible retirée → REFUS pointant vers la cible finale de la marque', async () => {
     seedDashboard(FORK_KEY + '.md', 'machine', '2026-09-24T12:00:00.000Z', [
       { id: 'm3', timestamp: '2026-09-24T12:00:00.000Z', content: 'm3 — fork seul' },
