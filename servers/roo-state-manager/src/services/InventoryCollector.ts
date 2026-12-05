@@ -19,9 +19,15 @@ import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getGitHelpers, type GitHelpers } from '../utils/git-helpers.js';
 import { getSharedStatePath, ensureStoreSubdir } from '../utils/shared-state-path.js';
 import type { BootResilienceInfo } from '../types/inventory.js';
-import { inventoryMetaKey, readStoreMetaValue, storeMetaUrl, upsertStoreMetaValue } from './unified-store/store-meta.js';
+import { inventoryMetaKey, readStoreMetaValue, storeMetaUrl } from './unified-store/store-meta.js';
 import { isPgFlagExplicitlyOff } from '@vibesync/core/services/unified-store/pg-flags';
 import { INVENTORY_PG_PRIMARY_ENV } from './roosync/InventoryService.js';
+// #4131 Phase D (décision ai-01, 04/12 19:46Z) — retry borné sur les pannes
+// PG transitoires, et refus du repli fichier sous PG_PRIMARY (ce writer est
+// le second chemin de publication de l'inventaire : il doit décider comme
+// `InventoryService.saveToSharedState`, sinon l'un des deux reste un
+// écrivain G: après un échec PG).
+import { formatPgSaveFailedLog, saveInventoryToPgWithBoundedRetry } from './roosync/inventory-pg-save.js';
 import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
 import { describeError } from '../utils/error-format.js';
 
@@ -744,8 +750,15 @@ export class InventoryCollector {
    * sans aucune porte PG — après le 03/11, tout siège local sans ligne PG ni
    * fichier (collecte fraîche, `:291-310`) serait reparti sur G:. Même gating
    * que `InventoryService.saveToSharedState` : la ligne PG (contenu masqué)
-   * est la surface ; le fichier horodaté n'est plus écrit qu'en repli — PG en
-   * échec ou non configuré — ou kill-switch `UNIFIED_STORE_INVENTORY_PG_PRIMARY=0`.
+   * est la surface ; le fichier horodaté n'est écrit que si PG n'est PAS
+   * configuré, ou kill-switch `UNIFIED_STORE_INVENTORY_PG_PRIMARY=0`.
+   *
+   * Décision ai-01 (04/12 19:46Z, commentaire 7422365817) : sous PG_PRIMARY,
+   * un ÉCHEC PG n'écrit PLUS le fichier horodaté — le repli était un écrivain
+   * G: comme un autre. Une ligne de log nommée le dit, la sauvegarde suivante
+   * réessaie, et un retry borné (2 tentatives) ne rejoue que les pannes
+   * transitoires. Le kill-switch garde le chemin fichier historique, inchangé.
+   *
    * Même règle (a) qu'InventoryService : une publication non canonique
    * (majuscules) n'écrit NULLE part — la clé est normalisée en minuscules et
    * l'écrasement silencieux est le défaut que la garde ferme.
@@ -759,16 +772,37 @@ export class InventoryCollector {
       return;
     }
     if (storeMetaUrl()) {
-      try {
-        const masked = maskSecretTextForPublication(JSON.stringify(inventory, null, 2));
-        await upsertStoreMetaValue(inventoryMetaKey(inventory.machineId), masked);
-        if (!isPgFlagExplicitlyOff(INVENTORY_PG_PRIMARY_ENV)) {
+      const pgPrimary = !isPgFlagExplicitlyOff(INVENTORY_PG_PRIMARY_ENV);
+      const masked = maskSecretTextForPublication(JSON.stringify(inventory, null, 2));
+      // #4131 Phase D (décision ai-01, 04/12 19:46Z) : retry BORNÉ sur les
+      // pannes transitoires (2 tentatives, backoff court) ; une erreur de
+      // requête (contrainte, schéma) n'est pas rejouée.
+      const outcome = await saveInventoryToPgWithBoundedRetry(
+        inventoryMetaKey(inventory.machineId),
+        masked
+      );
+      if (outcome.saved) {
+        if (pgPrimary) {
           this.logger.info(`💾 Inventaire sauvegardé dans PG: ${inventoryMetaKey(inventory.machineId)} (#4131)`);
           return;
         }
-      } catch (error) {
-        // Non-bloquant : repli fichier horodaté, la cause reste lisible.
-        this.logger.warn(`⚠️ Sauvegarde PG impossible — repli fichier horodaté`, { error: describeError(error) });
+      } else if (pgPrimary) {
+        // Sous PG_PRIMARY, l'échec PG n'écrit PLUS le fichier horodaté : le
+        // repli était un écrivain G: comme un autre. Le kill-switch
+        // `PG_PRIMARY=0` garde le chemin fichier historique.
+        this.logger.error('[inventory] sauvegarde PG impossible', {
+          machineId: inventory.machineId,
+          attempts: outcome.attempts,
+          error: describeError(outcome.error)
+        });
+        this.logger.error(formatPgSaveFailedLog(outcome.attempts));
+        return;
+      } else {
+        // Kill-switch `PG_PRIMARY=0` : chemin historique INCHANGÉ — une seule
+        // ligne, le warn d'origine ; la cause reste lisible.
+        this.logger.warn(`⚠️ Sauvegarde PG impossible — repli fichier horodaté`, {
+          error: describeError(outcome.error)
+        });
       }
     }
     try {

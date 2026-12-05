@@ -104,10 +104,14 @@ def test_template_counts_match_expected_baseline():
     9->10 models (10/10 enabled, #4085, 2026-12-03): frognano-4b-thinking,
     the thinking twin of the mini entry (same route and served id); the four
     spec mini presets move to it, the cheap-task lane stays no-thinking.
+    10->11 models (11/11 enabled) / 44->48 agents (vllm#663, rx#5089 G3/G4,
+    2026-12-03): the voltron-harness model (the gated-contract harness of
+    po-2028, reached through the fleet hub) and its four presets
+    (voltron-extract, voltron-classify, voltron-numbers, voltron-diff).
     """
     cfg = load_config(str(TEMPLATE_PATH))
-    assert len(cfg.models) == 10, f"models: {len(cfg.models)}"
-    assert len(cfg.agents) == 44, f"agents: {len(cfg.agents)}"
+    assert len(cfg.models) == 11, f"models: {len(cfg.models)}"
+    assert len(cfg.agents) == 48, f"agents: {len(cfg.agents)}"
     assert len(cfg.mcps) == 6, f"mcps: {len(cfg.mcps)}"
     assert len(cfg.conversations) == 12, f"conversations: {len(cfg.conversations)}"
 
@@ -115,7 +119,7 @@ def test_template_counts_match_expected_baseline():
     assert inline_total == 18, f"inline agents: {inline_total}"
 
     enabled = sum(1 for m in cfg.models if m.enabled)
-    assert enabled == 10, f"enabled models: {enabled}"
+    assert enabled == 11, f"enabled models: {enabled}"
 
     mem_agents = sum(1 for a in cfg.agents if a.memory.enabled)
     assert mem_agents == 5, f"memory-enabled agents: {mem_agents}"
@@ -219,6 +223,60 @@ def test_template_pool_verify_does_not_shadow_shared_presets():
     top_level = {a.id for a in cfg.agents}
     shadowed = sorted(ia.id for ia in conv.inline_agents if ia.id in top_level)
     assert shadowed == [], f"pool-verify inline agents shadow shared presets: {shadowed}"
+
+
+def _voltron_presets():
+    """The voltron-* presets of the template, resolved through load_config."""
+    cfg = load_config(str(TEMPLATE_PATH))
+    return cfg, [a for a in cfg.agents if a.id.startswith("voltron-")]
+
+
+def test_template_voltron_presets_carry_the_task_and_nothing_else():
+    """vllm#663 / claudish#1351: a voltron preset carries the task, nothing else.
+
+    The gated-contract harness of po-2028 executes the task and returns an
+    already gated JSON; the preset's only job is to hand it ONE task. So every
+    voltron-* preset runs on the voltron-harness entry and holds no tool and
+    no memory: either would let an answer come from anywhere but the gated
+    service.
+    """
+    _cfg, presets = _voltron_presets()
+    assert sorted(a.id for a in presets) == [
+        "voltron-classify", "voltron-diff", "voltron-extract", "voltron-numbers",
+    ]
+    for preset in presets:
+        assert preset.model == "voltron-harness", preset.id
+        assert preset.mcps == [], f"{preset.id} carries MCPs: {preset.mcps}"
+        assert preset.memory.enabled is False, f"{preset.id} carries memory"
+        assert preset.system_prompt, f"{preset.id} carries no task contract"
+
+
+def test_template_voltron_model_takes_the_hub_route_of_the_mini_tier():
+    """vllm#663 / claudish#1351: voltron-harness reaches the fleet through the hub.
+
+    Same route as frognano-4b — the hub endpoint and the hub client key — so
+    the seat's direct endpoint and its incoming key are never handed to a
+    client: the direct route would bypass the hub's capture and attribution.
+    Compared through the loader rather than as a literal: the loader expands
+    the placeholder from a provisioned environment. Declared without thinking
+    and without vision: the service serves four text contracts.
+
+    The WIRE id is the hub's addressable form, not the service's own id: a
+    claudish customEndpoint is reached as `<endpoint>@<model>` (claudish
+    docs/settings-reference.md §7.5, and the DoD of #1351 names exactly
+    `voltron-harness@voltron-harness`). The local `id` stays bare so the
+    presets reference it by a short name.
+    """
+    cfg = load_config(str(TEMPLATE_PATH))
+    model = next((m for m in cfg.models if m.id == "voltron-harness"), None)
+    mini = next((m for m in cfg.models if m.id == "frognano-4b"), None)
+    assert model is not None, "voltron-harness model missing from the pool"
+    assert mini is not None, "frognano-4b model missing from the pool"
+    assert model.enabled is True
+    assert model.model_id == "voltron-harness@voltron-harness"
+    assert model.base_url == mini.base_url
+    assert model.api_key_env == mini.api_key_env
+    assert model.vision is False and model.thinking is False
 
 
 def test_template_all_agent_model_refs_resolve():
@@ -365,15 +423,15 @@ def test_deployment_doc_check_detects_drift():
     good = (
         "# Deployment\n\n"
         "| Metric | Count | Notes |\n|---|---|---|\n"
-        "| **Models** | 10 | notes |\n"
-        "| **Top-level agents** | 44 | notes |\n"
+        "| **Models** | 11 | notes |\n"
+        "| **Top-level agents** | 48 | notes |\n"
         "| **Inline agents** (conversation-scoped) | 18 | notes |\n"
         "| **Memory-enabled agents** | 5 | notes |\n"
         "| **MCP plugins** | 6 | notes |\n"
         "| **Conversations** | 12 | notes |\n"
     )
     bad = good.replace(
-        "| **Top-level agents** | 44 |", "| **Top-level agents** | 13 |"
+        "| **Top-level agents** | 48 |", "| **Top-level agents** | 13 |"
     )
     with tempfile.TemporaryDirectory() as td:
         inv = Path(td) / "AGENT_INVENTORY.md"

@@ -59,6 +59,28 @@ export interface RooSyncMailboxReadOptions {
   autoDestructOnly?: boolean;
 }
 
+/**
+ * #4731 lever 3 (b) — the window of a PAGED mailbox read.
+ *
+ * The page is applied in SQL (LIMIT/OFFSET), so the whole live mailbox no
+ * longer crosses the wire to render ten rows. `status` is the per-reader
+ * verdict filter ('unread' / 'read'), reproduced from `perReaderStatus` in
+ * SQL; `workspaceId` is the reader's workspace, whose half of
+ * `read_by_workspace` is compared verbatim.
+ */
+export interface RooSyncMailboxPageOptions {
+  /** The reader's workspace label, as given (undefined = workspace-less reader). */
+  workspaceId?: string;
+  /** The per-reader status filter. Omitted or 'all' = no status predicate. */
+  status?: 'unread' | 'read' | 'all';
+  /** Page size — the number of rows to return. */
+  limit: number;
+  /** Rows to skip — the page offset. */
+  offset: number;
+  /** Bounds the one unbounded column (`body`), as the mailbox read does. */
+  bodyChars?: number;
+}
+
 export interface UnifiedStoreReaderConfig {
   connectionString: string;
   poolMax?: number;
@@ -210,6 +232,24 @@ export interface IUnifiedStoreReader {
     machineId: string,
     workspaceId?: string
   ): Promise<{ total: number; unread: number; read: number }>;
+  /**
+   * #4731 lever 3 (b) — ONE page of the inbox, the window applied in SQL.
+   *
+   * Selects the same rows `countRooSyncMailbox` counts (shared predicates) and
+   * returns only the requested window, so a ten-row page no longer drags the
+   * whole live mailbox across the wire.
+   *
+   * OPTIONAL on the interface: several test doubles are cast, not typed, and
+   * the caller falls back to the historic full-mailbox read when the method is
+   * absent — the same guard the count path uses.
+   *
+   * Precondition: `machineId` is a BARE machine id (the caller keeps a
+   * composite id and the broadcast word on the row-counting path).
+   */
+  getRooSyncMailboxPage?(
+    machineId: string,
+    opts: RooSyncMailboxPageOptions
+  ): Promise<RooSyncMessageRow[]>;
   /** Full-fidelity lookup of one channel message by id (any status). */
   getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null>;
   /**

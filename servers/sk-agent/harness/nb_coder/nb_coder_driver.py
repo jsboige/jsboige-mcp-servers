@@ -241,20 +241,53 @@ def note_content_verdict(rec: dict, verdict: str) -> str:
     return verdict
 
 
+# 03/12 (roo-extensions #5098): a failed mint was written nowhere. o135's third verify died
+# 13:41:50Z on "Bad credentials (401)" and its trace carried only the 401 -- a quota wall
+# (mint rc=2 UNREACHABLE), a dead credential (rc=1 DEFECT) and a hung forge (timeout) were
+# indistinguishable. TOKEN_MINT journals the last mint's return code and stderr tail; the
+# token, the key and stdout (which carries the token on success) never enter it.
+TOKEN_MINT: dict = {}
+_TOKEN_MINT_TAIL = 300
+_TOKEN_LIKE = re.compile(r"(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")
+
+
+def _note_token_mint(ok: bool | None, rc: int | None, stderr_tail: str | None,
+                     fallback: str | None) -> None:
+    tail = _TOKEN_LIKE.sub("[redacted]", (stderr_tail or "").strip())[-_TOKEN_MINT_TAIL:]
+    TOKEN_MINT.update(token_source="github-app" if fallback is None else "pinned", ok=ok, rc=rc,
+                      stderr_tail=tail or None, fallback=fallback, at=utcnow())
+
+
+def token_mint_record() -> dict:
+    """The last mint's outcome, for the traces. Never a token, a key, nor stdout."""
+    return dict(TOKEN_MINT)
+
+
 def app_token(repo_dir: Path) -> str | None:
     """Requirement #5: 1-hour installation token, never persisted, never in the model context.
-    Without a GitHub App, the token of a logged-in gh account that can push (pinned_gh_token)."""
+    Without a GitHub App, the token of a logged-in gh account that can push (pinned_gh_token).
+    A configured App whose mint fails gets NO fallback: the run must stop rather than spend
+    under the active account (run_revision refuses on it)."""
     app_id = os.environ.get("NBCODER_GH_APP_ID")
     key = os.environ.get("NBCODER_GH_KEY")
     if not app_id or not key:
+        _note_token_mint(None, None, None, "app-unconfigured")
         return pinned_gh_token()
     script = repo_dir / "scripts/secrets/github_app_token.py"
     if not script.is_file():
+        _note_token_mint(None, None, None, "mint-script-missing")
         return pinned_gh_token()
-    p = subprocess.run([sys.executable, str(script), "--app-id", app_id, "--key", key,
-                        "--repo", "jsboige/CoursIA", "--quiet"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-    tok = (p.stdout or "").strip().splitlines()[-1] if p.returncode == 0 else ""
+    try:
+        p = subprocess.run([sys.executable, str(script), "--app-id", app_id, "--key", key,
+                            "--repo", "jsboige/CoursIA", "--quiet"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=60)
+    except subprocess.TimeoutExpired:
+        _note_token_mint(False, None, "mint timed out after 60s", None)
+        raise
+    lines = (p.stdout or "").strip().splitlines()
+    tok = lines[-1] if p.returncode == 0 and lines else ""   # rc=0 with an empty stdout is a failed mint
+    _note_token_mint(bool(tok), p.returncode, p.stderr, None)
     if tok:
         GH_IDENTITY.update(source="github-app", login=None)
     return tok or None
@@ -1397,7 +1430,6 @@ def empty_envelope_warning(rel: str, body: str, exists: bool = False) -> str | N
         return None
     return None if issue_has_section_heading(body) else EMPTY_ENVELOPE_WARNING
 
-
 def meta_for_kernel(repo: Path, rel: str, kernel_name: str) -> dict:
     """kernelspec + language_info of an existing notebook whose kernelspec IS kernel_name:
     the target's folder first (tag siblings, then any), then the notebook tree's siblings
@@ -2088,7 +2120,6 @@ def _top_level_defs(p: Path) -> list[str]:
                     break
     return out
 
-
 def _ancestor_roots(folder: Path) -> list[Path]:
     """The notebook's folder and its first two ancestors -- never past the worktree root.
 
@@ -2199,7 +2230,6 @@ def _import_statements(nb) -> list[tuple[str, list[str]]]:
                     if n:
                         out.append((n.group(1), []))
     return out
-
 
 def _module_entry(folder: Path, p: Path, name: str, source: bool) -> dict:
     """One material entry. `source=True` inlines the file's text (capped); the
@@ -6346,6 +6376,155 @@ async def bisect_revision(ask, findings: list, stage: str, depth: int, leaves: l
     return parts, None
 
 
+# ------------------------------------------------------------------ draining a partial answer
+# 04/12 (po-2028 OpenAI campaign, measured on four stuck grains): a revision answer that is NOT
+# cut can still leave findings unanswered, and nothing saw it. #29786 r1 asked 12 findings and
+# `addressed` 6 cells (the verifier lifted exactly 6); r2 asked 7 and answered 2; #29787 asked
+# 12 and answered 6. Each of those rounds paid a WHOLE re-execution and a WHOLE independent
+# verification -- the most expensive reader of the loop -- to fix half the list, and the next
+# round asked the rest again. A --revise-from resume with one round per launch then cost the
+# lane one launch per single finding.
+#
+# The drain keeps the round: after a parsed answer, the findings whose cited cells were named
+# by NEITHER `addressed` NOR `contested` (nor rewritten) are asked again, one answer per walk,
+# against a WORKING COPY so the second answer sees the first one's sources. The notebook is
+# applied, executed, gated and verified ONCE, as for one answer.
+REVISE_DRAIN_DEFAULT = 2
+
+
+def _answered_cells(part: dict) -> set:
+    """The cells a revision answer names: `addressed` and `contested` name the cited cell's
+    number in `cell`, a rewritten cell is named by its `idx`. Anything not a non-negative
+    integer is ignored, never guessed (same reading as `cited_cells`)."""
+    found: set = set()
+    for k in ("addressed", "contested"):
+        for x in (part.get(k) if isinstance(part.get(k), list) else []):
+            if isinstance(x, dict):
+                found.update(cited_cells([{"cell": x.get("cell")}]))
+    for c in (part.get("cells") if isinstance(part.get("cells"), list) else []):
+        if isinstance(c, dict):
+            found.update(cited_cells([{"cell": c.get("idx")}]))
+    return found
+
+
+def unanswered_findings(findings: list, part: dict) -> list:
+    """The findings a parsed revision answer neither addressed, contested nor rewrote: none of
+    the cells a finding cites is named by `addressed`, `contested` or `cells`. A finding that
+    cites NO cell cannot be attributed to any answer (the reply only names cells) and is left
+    out -- draining it would re-ask the same unattributable text until the bound; the trace
+    names such findings separately (`unnamed`)."""
+    answers = _answered_cells(part)
+    return [f for f in findings or []
+            if isinstance(f, dict) and cited_cells([f]) and not (set(cited_cells([f])) & answers)]
+
+
+def unnamed_findings(findings: list) -> list:
+    """The findings that cite no cell at all, for the trace only."""
+    return [f for f in findings or [] if isinstance(f, dict) and not cited_cells([f])]
+
+
+def draft_cells(origin: Path, draft: Path) -> list[dict]:
+    """Every cell of `draft` whose source differs from `origin`, in cell order. The two files
+    have the same structure (only `apply_revision` wrote the draft, and it refuses a type
+    change), so a diff is the merged answer: a cell two walk answers touched keeps the LAST
+    source -- the one written after the model had seen the earlier rewrite."""
+    a, b = _cells(origin), _cells(draft)
+    if len(a) != len(b):        # apply_revision cannot change the count; never zip silently
+        raise RuntimeError(f"brouillon de revision : {len(b)} cellules contre {len(a)}")
+    out: list[dict] = []
+    for i, (ca, cb) in enumerate(zip(a, b)):
+        src = _text(cb.get("source"))
+        if _text(ca.get("source")) != src:
+            out.append({"idx": i, "cell_type": cb.get("cell_type"), "source": src})
+    return out
+
+
+def merge_apply_report(final: dict, earlier: dict) -> dict:
+    """The report of the real apply, plus what the working copy's apply had refused (`bad`,
+    `unknown_idx`, `type_changed`): the merged answer only carries the cells the copy did
+    replace, so without this a malformed cell entry of the first answer would vanish from the
+    trace. Duplicates are not repeated."""
+    for k in ("bad", "unknown_idx", "type_changed"):
+        final[k] = list(final.get(k) or []) + [x for x in earlier.get(k) or []
+                                              if x not in (final.get(k) or [])]
+    return final
+
+
+async def drain_revision(ask, findings: list, part: dict, built_path: Path, max_calls: int,
+                         stage: str, max_tokens: int | None = None
+                         ) -> tuple[dict, dict | None, dict | None]:
+    """Ask unanswered major findings, up to `max_calls` answers, then return the merged answer.
+    Other unanswered findings remain in the trace without triggering calls.
+    `ask(findings, stage, view_path=...)` is the round's own call, so a walk
+    pays exactly what a round pays. Returns (part, info, base_report): `info` is None when the
+    drain is disabled or no findings need tracing, and `base_report` is the
+    report of applying the first answer to the working copy -- its `bad`/`unknown_idx`/
+    `type_changed` entries must survive into the real apply's report.
+
+    A walk answer that is refused (defer, timeout), cut or unparsed STOPS the walk: what the
+    first answer already holds is applied and judged as before, and the silent findings stay
+    for the next round. A defer here is deliberately NOT the round's verdict -- the builder
+    call failed, not the round, and the verifier judges a draft that is really there."""
+    if max_calls <= 0:
+        return part, None, None
+    silent = unanswered_findings(findings, part)
+    unnamed = unnamed_findings(findings)
+    actionable = [f for f in silent if f.get("severity") == "major"]
+    info: dict = {"stage": stage, "silent_before": len(silent), "calls": [],
+                  "unnamed": [f.get("detail") for f in unnamed][:8], "left": 0}
+    if not actionable:
+        # Keep unanswered optional findings visible without paying for a call.
+        info["silent_after"] = len(silent)
+        info["left"] = cited_cells(silent)
+        return part, (info if unnamed or silent else None), None
+    draft = built_path.with_name(f"{built_path.stem}.drain{built_path.suffix}")
+    shutil.copy2(built_path, draft)
+    try:
+        base = apply_revision(draft, part)
+        addressed = list(part.get("addressed") or [])
+        contested = list(part.get("contested") or [])
+        named_extra = [{"cell": i} for i in base.get("replaced") or []]
+        for k in range(max_calls):
+            actionable = [f for f in silent if f.get("severity") == "major"]
+            if not actionable:
+                break
+            st = f"{stage}/d{k + 1}"
+            walk, env = await ask(actionable, st, view_path=draft)
+            call = {"stage": st, "cells": cited_cells(actionable), "findings": len(actionable),
+                    "conversation_id": env.get("conversation_id")}
+            info["calls"].append(call)
+            # The refusal is read BEFORE the answer, as in the bisect walk: an envelope that
+            # says RETRY (or died on its time budget) is never a parsed answer, even if the
+            # repair path handed one back.
+            refusal = defer_refusal(env) or revise_timeout_refusal(env, st)
+            if refusal:
+                call["result"] = refusal
+                break
+            if not walk:
+                call["result"] = ("cut" if revision_cut(env, max_tokens)
+                                  else (call_failure(env) or "unparsed"))
+                call["raw_tail"] = (env.get("response") or "")[-300:]
+                break
+            rep = apply_revision(draft, walk)
+            call["result"] = "parsed"
+            call["returned"] = [c.get("idx") for c in walk.get("cells") or []
+                                if isinstance(c, dict)]
+            call["applied"] = rep["replaced"]
+            addressed += list(walk.get("addressed") or [])
+            contested += list(walk.get("contested") or [])
+            named_extra += [{"cell": i} for i in rep["replaced"]]
+            silent = unanswered_findings(silent, {"addressed": addressed + named_extra,
+                                                  "contested": contested})
+        merged = {"cells": draft_cells(built_path, draft), "addressed": addressed,
+                  "contested": contested}
+        info["silent_after"] = len(silent)
+        info["left"] = cited_cells(silent)
+        return merged, info, base
+    finally:
+        with contextlib.suppress(OSError):
+            draft.unlink()
+
+
 FORMAT_REPAIR_PROMPT = (
     "Ta réponse précédente ne se lit pas comme du JSON. Erreur du décodeur : {err}\n\n"
     "Rends EXACTEMENT le même contenu (mêmes cellules, mêmes champs, aucune modification "
@@ -7910,7 +8089,13 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         t = json.loads(trace.read_text(encoding="utf-8"))
         entry |= {"verdict": t.get("verdict"), "model_used": t.get("model_used"),
                   "findings": (t.get("answer") or {}).get("findings"),
+                  # 03/12 (#5098): the verifier's RULING on the builder's contested claims
+                  # — the operator needs it to arbitrate, and the driver to know a contest
+                  # was settled instead of repeated.
+                  "contests": (t.get("answer") or {}).get("contests"),
                   "conversation_id": t.get("conversation_id"), **served_fields(t)}
+        if t.get("token_mint"):
+            entry["token_mint"] = t["token_mint"]
         # The verifier's call never answered for a reason that says RETRY (29/11,
         # CoursIA#29108): read with the build stages' own helper, from the full call error
         # (the trace's `verdict` keeps only its head). The verdict stays verify-error, so
@@ -8843,8 +9028,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     nb_rel = args.notebook.replace("\\", "/")
     branch = delivery_branch(args)
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
-    entry: dict = {"branch": branch, "gh_token": gh_token_state,
-                   "git_auth": git_auth}
+    entry: dict = {"branch": branch, "gh_token": gh_token_state, "git_auth": git_auth}
+    if gh_token_state != "no-app":
+        entry["token_mint"] = token_mint_record()      # the re-mint's own outcome (#5098)
     if git_auth == "shadowed":
         # 30/11 (review myia-web2:roo-extensions, point 3b): the launch's header
         # was rewritten, but another Authorization extraheader reaches git for
@@ -9912,7 +10098,7 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     # honest verdict comes back from the re-run gates below inside the loop. Rounds and
     # the stage guard stay those of the review loop (no second budget to reason about).
     if (str(rec.get("verdict") or "").startswith("gates-failed")
-            and getattr(args, "revise_rounds", 0) > 0 and args.max_stage >= 4):
+            and revise_rounds_of(args) > 0 and args.max_stage >= 4):
         findings = gate_repair_findings(rec)
         if findings:
             rec["gate_repair"] = {"from": rec["verdict"], "findings": len(findings)}
@@ -9923,7 +10109,7 @@ def gates_then_verify(args, rec: dict, src_nb: Path, built_path: Path, create_mo
     # loop a revised draft that fails again is re-seeded from ITS errors, so each round
     # answers the current failures, not the first ones.
     if (rec.get("verdict") == "built-execution-failed"
-            and getattr(args, "revise_rounds", 0) > 0 and args.max_stage >= 4
+            and revise_rounds_of(args) > 0 and args.max_stage >= 4
             and built_path.is_file()):
         findings = exec_repair_findings(rec, built_path)
         if findings:
@@ -9984,6 +10170,129 @@ def contest_maintained(contested, findings) -> bool:
     return not cells or bool(cells & _cell_ids(findings))
 
 
+# 03/12 (roo-extensions #5098). The stop rule above reads the CONTESTED-ONLY round only. A
+# builder that edits cells AND contests a major keeps the loop paying: measured on
+# CoursIA#29955 (o136, --revise-from, two rounds) the coder contested the same major twice
+# and introduced a second one -- two model calls, two full real-LLM re-executions and two
+# verifies, for a draft nobody had arbitrated. One contested round on the same major is
+# paid; the second belongs to the OPERATOR. The verdict stays verify-reject (the resume
+# gate and the release motif read it); the state is said beside it.
+NEEDS_OPERATOR_STATE = "needs-operator"
+
+
+def contested_majors_standing(contested, findings) -> list:
+    """Cells the builder CONTESTED on which the verifier's judgment still puts a MAJOR."""
+    majors = {f.get("cell") for f in (findings or [])
+              if isinstance(f, dict) and f.get("severity") == "major"}
+    return sorted(c for c in _cell_ids(contested) & majors if isinstance(c, int))
+
+
+def needs_operator_block(args, rec: dict, entry: dict, standing: list, out_dir: Path) -> dict:
+    """The hand-over: the contested claims (the builder's, the verifier's rulings), the
+    majors that still stand, and the ready-made resume line -- revise_from on this run's
+    trace + an operator-cells template written next to it. Nothing re-reads the trace."""
+    issue = getattr(args, "issue", None)
+    trace = Path(out_dir) / f"issue-{issue}.json"
+    template = Path(out_dir) / f"operator-cells-issue-{issue}-r{entry.get('round')}.json"
+    findings = [f for f in (rec.get("verify") or {}).get("findings") or []
+                if isinstance(f, dict)]
+    contested = entry.get("contested") or []
+    rulings = [c for c in (rec.get("verify") or {}).get("contests") or []
+               if isinstance(c, dict)]
+    kept = [f for f in findings
+            if f.get("severity") == "major" and f.get("cell") in standing]
+    template.write_text(json.dumps({
+        "_read_me": ("nb_coder needs-operator (roo-extensions #5098): the builder contested a "
+                     "major and the verifier maintained it. Fill `cells` with the cells YOU "
+                     "rewrite: [{\"idx\": <int>, \"cell_type\": \"code|markdown\", \"source\": "
+                     "\"...\"}]. An empty `cells` is refused on purpose, before any spend. "
+                     "`contested`/`addressed` here would be YOUR claims, never the builder's: "
+                     "leave them out unless you contest a standing finding yourself."),
+        "cells": [],
+        "_standing_majors": kept,
+        "_other_findings": [f for f in findings if f not in kept],
+        "_contested_by_builder": contested,
+        "_verifier_rulings": rulings,
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"reason": "contested-major-maintained", "round": entry.get("round"),
+            "cells": standing, "contested": contested, "contests": rulings,
+            "standing": kept,
+            "findings": findings, "trace": str(trace), "operator_cells": str(template),
+            "queue_line": {"issue": issue, "notebook": _norm_rel(getattr(args, "notebook", "")),
+                           "revise_from": str(trace), "operator_cells": str(template),
+                           # 04/12 (#5114 ask 3): the advised resume is an OPERATOR pass --
+                           # the operator's cells, judged again, with no coder round paid on
+                           # top (default_revise_rounds). Naming the old run's rounds here
+                           # handed the queue a line that re-armed the builder.
+                           "revise_rounds": 0,
+                           "max_stage": getattr(args, "max_stage", None)}}
+
+
+def hand_over_to_operator(args, rec: dict, entry: dict, standing: list, out_dir: Path) -> None:
+    rec["state"] = NEEDS_OPERATOR_STATE
+    rec["needs_operator"] = needs_operator_block(args, rec, entry, standing, out_dir)
+
+
+# 04/12 (roo-extensions #5114, asks 2-3). An operator resume's `contested` travelled to the
+# verifier as the previous round's claims, but nothing read the verifier's ruling back: the
+# coder round ran whatever the verifier had ruled (or not ruled), and the operator's word
+# left no trace. The ruling now lands on the operator entry, and a claim the verifier
+# ARBITRATED NEITHER WAY buys no coder round -- the builder would re-argue a finding the
+# operator already answered better.
+def rule_operator_contest(rec: dict, entry: dict) -> dict:
+    """Read the verifier's `contests` back onto the operator's own contested cells."""
+    contested = [c for c in (entry.get("contested") or [])
+                 if isinstance(c, dict) and isinstance(c.get("cell"), int)]
+    verify = rec.get("verify") or {}
+    rulings = [c for c in verify.get("contests") or [] if isinstance(c, dict)]
+    claimed, ruled = _cell_ids(contested), _cell_ids(rulings) & _cell_ids(contested)
+    out = {"claimed": sorted(claimed), "ruled": sorted(ruled), "rulings": rulings}
+    # 04/12 (review R2, myia-po-2024): `startswith("verify-")` also matched `verify-error`,
+    # which this file posts as NOT a verdict (the verifier crashed on an instrument
+    # failure): the trace then claimed the verifier "ruled on none of them" while it had
+    # judged nothing at all, and that annotation survives the next resume. Only a
+    # REJECTION is a ruling; a crash leaves the contest unarbitrated, and says so by
+    # saying nothing.
+    judged = (verify.get("source") is None and rec.get("verdict") == "verify-reject")
+    if contested and judged:
+        out["unruled"] = sorted(claimed - ruled)
+    return out
+
+
+def unarbitrated_operator_block(args, rec: dict, entry: dict, rule: dict, out_dir: Path) -> dict:
+    """The hand-over when the verifier left AT LEAST ONE of the operator's contested cells
+    unarbitrated.
+
+    Review F1 (myia-po-2024): the trigger is `unruled` NON-EMPTY -- one cell is enough --
+    while this docstring and INVOCATION.md said "none". The CODE is kept (a partially
+    arbitrated contest must not buy a coder round: the builder would re-argue a cell the
+    verifier already settled while the operator waits) and the two texts are aligned on it.
+    """
+    issue = getattr(args, "issue", None)
+    findings = [f for f in (rec.get("verify") or {}).get("findings") or []
+                if isinstance(f, dict)]
+    unruled = set(rule.get("unruled") or [])
+    return {"reason": "operator-contest-unarbitrated", "round": "operator",
+            "cells": sorted(unruled), "contested": entry.get("contested") or [],
+            "contests": rule.get("rulings") or [],
+            # Review F2 (myia-po-2024): `standing` promotes the findings ON the cells the
+            # operator still owes an answer on -- not every major of the draft. A major
+            # outside the contested set is not what this hand-over is about; the full
+            # `findings` list below carries it, so nothing is lost.
+            "standing": [f for f in findings if f.get("cell") in unruled],
+            "findings": findings, "trace": str(Path(out_dir) / f"issue-{issue}.json"),
+            "operator_cells": entry.get("path"),
+            # Review R1 (myia-po-2024): the old advice named `--revise-rounds N` as the
+            # remedy -- a remedy the code REFUSES (the producer is never consulted while
+            # the contest is unarbitrated, whatever the budget). The remedy is the payload:
+            # correct it and re-submit the contest.
+            "advice": ("Le vérificateur n'a pas tranché TOUTES les cellules contestées (au "
+                       "moins une reste sans `upheld` ni `rejected`) : le tour coder n'a pas "
+                       "été payé, et un `--revise-rounds N` explicite ne le paierait pas "
+                       "davantage. Corrige le payload et re-soumets la contestation ; la "
+                       "boucle ne reprend qu'une fois la contestation tranchée.")}
+
+
 async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path: Path,
                       kname: str, exec_dir: Path, conventions: str, create_mode: bool,
                       wt_path: Path, out_dir: Path) -> None:
@@ -9994,11 +10303,11 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
     notebook in a fresh kernel with the kernel-error repair rounds, re-runs the gates and
     the verifier, which sees its previous findings and the builder's addressed/contested
     answer. Every rejected draft is kept next to the deliverable (`.r<k>` copy)."""
-    if getattr(args, "revise_rounds", 0) <= 0 or args.max_stage < 4:
+    if revise_rounds_of(args) <= 0 or args.max_stage < 4:
         return
     revisions = rec.setdefault("revisions", [])
     first = len(revisions)
-    budget = args.revise_rounds
+    budget = revise_rounds_of(args)
     extend = max(0, int(getattr(args, "revise_extend", REVISE_EXTEND_DEFAULT) or 0))
     cap = budget + extend
     done = 0
@@ -10023,6 +10332,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         t0 = time.time()
         applied = False
         contested_only = False
+        base_rep = None          # what the drain's working copy refused, if it ran
         async with mcp_sessions(out_dir) as (sk, pm):
             api_block = ""
             if source_in == "execution" and kname.startswith(".net"):
@@ -10034,12 +10344,17 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
             answer_cap = revise_cap(args)  # every revision call of this loop, halves included
+            drains = max(0, int(getattr(args, "revise_drain", 0) or 0))
 
-            async def ask(findings: list, stage: str):
-                # `findings` = what THIS call answers: the round's, or one half of them
+            async def ask(findings: list, stage: str, view_path: Path | None = None):
+                # `findings` = what THIS call answers: the round's, one half of them, or the
+                # ones a previous answer of the round left unanswered (`view_path`: the
+                # working copy, so a drain answer sees the sources already rewritten)
+                # noinspection PyTypeChecker
                 e = await sk_call_retry(
                     sk, args, rec, stage,
-                    revision_prompt(issue, revision_view(built_path, cited=cited_cells(findings)),
+                    revision_prompt(issue, revision_view(view_path or built_path,
+                                                        cited=cited_cells(findings)),
                                     findings, conventions,
                                     spec=bool(getattr(args, "from_spec", False)),
                                     twin_view=twin, api_block=api_block, modules=mods),
@@ -10088,7 +10403,15 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                     # naming the cause.
                     rec["last_content_verdict"] = rec["verdict"]
                     rec["verdict"] = refusal
-            elif not part.get("cells") and part.get("contested"):
+            else:
+                # The parsed answer is drained of what it left unanswered (04/12), on a working
+                # copy; `base_rep` carries what the copy's apply refused into the real report.
+                part, drain_info, base_rep = await drain_revision(
+                    ask, findings, part, built_path, drains, f"6-revise+{rnd}",
+                    max_tokens=answer_cap)
+                if drain_info:
+                    entry["drain"] = drain_info
+            if part and not part.get("cells") and part.get("contested"):
                 # A valid, cell-free answer is the documented contest path, not a malformed
                 # reply. CoursIA#27288 (23/11, o1/Terra): the builder correctly explained
                 # that the twin's gitignored Ciqual/RecipeML corpora were absent; the old
@@ -10097,11 +10420,15 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                 # the contest, and a maintained reject stops this invocation.
                 entry["apply"] = {"replaced": [], "unknown_idx": [], "bad": [],
                                   "type_changed": []}
+                if base_rep:
+                    entry["apply"] = merge_apply_report(entry["apply"], base_rep)
                 entry["addressed"] = part.get("addressed") or []
                 entry["contested"] = part.get("contested")
                 entry["result"] = "contested-only"
-            else:
+            elif part:
                 rep = apply_revision(built_path, part)
+                if base_rep:
+                    rep = merge_apply_report(rep, base_rep)
                 entry["apply"] = rep
                 entry["addressed"] = part.get("addressed") or []
                 entry["contested"] = part.get("contested") or []
@@ -10167,6 +10494,13 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             entry["majors_out"] = sum(1 for f in out if f.get("severity") == "major")
         entry["elapsed_s"] = round(time.time() - t0, 1)
         done += 1
+        judged = [f for f in (rec.get("verify") or {}).get("findings") or []
+                  if isinstance(f, dict)]
+        # The VERIFIER's own judgment only (no `source`: a gate- or execution-reject keeps
+        # its rounds, a mechanical gate is not argued with) on a verify-* verdict.
+        standing = (contested_majors_standing(entry.get("contested"), judged)
+                    if (rec.get("verify") or {}).get("source") is None
+                    and str(rec.get("verdict") or "").startswith("verify-") else [])
         if contested_only:
             # The unchanged draft was independently judged once more. A reject that still
             # stands on a cell the builder CONTESTED is final for this invocation: looping
@@ -10175,14 +10509,21 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             # revision. A reject whose contested cells were all LIFTED is another matter:
             # it rests on findings the builder has never seen, and the loop goes on to hand
             # them over (fournée o20, CoursIA#27742 — contest_maintained).
-            out = [f for f in (rec.get("verify") or {}).get("findings") or []
-                   if isinstance(f, dict)]
+            out = judged
             if (not str(rec.get("verdict") or "").startswith("verify-") or not out):
                 break               # not re-judged, or nothing actionable: as before
             entry["contest"] = ("maintained" if contest_maintained(entry.get("contested"), out)
                                 else "lifted")
             if entry["contest"] == "maintained":
+                if standing:
+                    hand_over_to_operator(args, rec, entry, standing, out_dir)
                 break
+        elif standing:
+            # The builder changed cells AND contested a major the verifier maintains: one
+            # such round is paid, the next is the operator's (NEEDS_OPERATOR_STATE).
+            entry["contest"] = "maintained"
+            hand_over_to_operator(args, rec, entry, standing, out_dir)
+            break
         if (rec.get("verdict") == "verify-reject"
                 and revise_round_extends(done, budget, cap, source_in,
                                          (rec.get("verify") or {}).get("source"),
@@ -10278,6 +10619,21 @@ def load_operator_cells(path: str | None) -> tuple[dict | None, dict]:
     for key in ("addressed", "contested"):
         if key in payload and not isinstance(payload[key], list):
             return None, info | {"error": f"{key} must be a list"}
+        # Review F3 (myia-po-2024): the claims were only checked as LISTS, while
+        # `rule_operator_contest` counts an entry only when its `cell` is an integer -- a
+        # malformed claim ("cell": "1") was dropped SILENTLY, so it was neither claimed nor
+        # unruled and the coder round it was meant to avoid was paid. This file fails loud
+        # everywhere else ("the type is required: a payload written for another notebook
+        # then fails loud"); the claims are held to the same rule.
+        for k, e in enumerate(payload.get(key) or []):
+            if not isinstance(e, dict):
+                return None, info | {"error": f"{key} #{k} is not an object"}
+            cell = e.get("cell")
+            if not isinstance(cell, int) or isinstance(cell, bool) or cell < 0:
+                return None, info | {"error": f"{key} #{k}: cell must be a non-negative integer"}
+            for field in ("why", "how", "detail"):
+                if field in e and not isinstance(e[field], str):
+                    return None, info | {"error": f"{key} #{k}: {field} must be a string"}
     if "note" in payload and not isinstance(payload["note"], str):
         return None, info | {"error": "note must be a string"}
     info["cells"] = sorted(seen)
@@ -10297,6 +10653,10 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
     shutil.copy2(built, backup)
     entry: dict = {k: info.get(k) for k in ("path", "sha256", "cells")} | {
         "note": (payload.get("note") or "")[:500], "draft_backup": str(backup),
+        # 04/12 (#5114 ask 2): the operator's claims are written in the trace, not only in
+        # the one prompt they travelled in -- the verifier's rulings are read back onto them.
+        "addressed": payload.get("addressed") or [],
+        "contested": payload.get("contested") or [],
         "applied": utcnow()}
     entries.append(entry)
     rep = apply_revision(built, payload)
@@ -10562,6 +10922,7 @@ async def run_revision(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-foreign-origin:{origin or 'no-origin'}"
         return rec
     token = refresh_gh_token(repo)
+    rec["token_mint"] = token_mint_record()
     if not token and (os.environ.get("NBCODER_GH_APP_ID") or os.environ.get("NBCODER_GH_KEY")):
         # spending under dead credentials cost two waves of poisoned traces on 23/11
         rec["verdict"] = "refused-gh-token-refresh"
@@ -10649,6 +11010,18 @@ async def run_revision(args, rec: dict) -> dict:
         gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
                           prior=op_prior, spec_body=issue.get("body"),
                           spec_ref=_spec_ref(args, issue))
+        op_entry = rec["operator_revisions"][-1]
+        op_rule = rule_operator_contest(rec, op_entry)
+        op_entry["contest_ruling"] = op_rule
+        if rec.get("verdict") == "verify-reject" and op_rule.get("unruled"):
+            # #5114 ask 3: the verifier judged and ruled on NONE of the operator's contested
+            # cells. A coder round would pay the builder to answer what the operator -- who
+            # runs the grain and sees the harness -- already answered; hand it back instead.
+            rec["state"] = NEEDS_OPERATOR_STATE
+            rec["needs_operator"] = unarbitrated_operator_block(
+                args, rec, op_entry, op_rule, out_dir)
+            rec["finished"] = utcnow()
+            return rec
     elif resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was
@@ -10693,6 +11066,7 @@ async def run(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-foreign-origin:{origin or 'no-origin'}"
         return rec
     token = refresh_gh_token(repo)
+    rec["token_mint"] = token_mint_record()
     if not token and (os.environ.get("NBCODER_GH_APP_ID") or os.environ.get("NBCODER_GH_KEY")):
         rec["verdict"] = "refused-gh-token-refresh"
         return rec
@@ -11623,6 +11997,38 @@ def _refuse_held_branch(ap, args) -> None:
     ap.error(detail)
 
 
+REVISE_ROUNDS_DEFAULT = 2
+
+
+def default_revise_rounds(args) -> int:
+    """The `--revise-rounds` a run gets when the flag is absent (roo-extensions #5114, ask 3).
+
+    An operator resume (`--revise-from` + `--operator-cells`) takes ZERO coder rounds by
+    default. ms#2070 only ADMITTED an explicit 0, so a resume launched without the flag still
+    armed two model rounds on the very cells the operator had just restored (measured
+    CoursIA#30168, batch o157: the builder rewrote them, 485 chars against a source of 478).
+    The payload is the lane's own tested repair; a coder round on top is an explicit choice
+    (`--revise-rounds N`). Every other run keeps the historical default of 2."""
+    if getattr(args, "revise_rounds", None) is not None:
+        return int(args.revise_rounds)
+    return 0 if getattr(args, "operator_cells", None) else REVISE_ROUNDS_DEFAULT
+
+
+def revise_rounds_of(args) -> int:
+    """The coder-round budget the guards read, never the `None` sentinel (review F4).
+
+    `--revise-rounds` defaults to None and `main()` resolves it per run. A caller that
+    builds `args` in process and skips `main()` would otherwise read `None > 0` -- a
+    TypeError where this file wants a clear refusal. An ABSENT attribute still means no
+    budget was asked for (0); the None sentinel is resolved exactly as `main()` does."""
+    if not hasattr(args, "revise_rounds"):
+        return 0
+    value = getattr(args, "revise_rounds")
+    if value is None:
+        return default_revise_rounds(args)
+    return int(value)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--issue", type=int, required=True, help="CoursIA issue number")
@@ -11745,11 +12151,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="tokens a repair turn may need on its conversation (history + "
                          "prompt + answer) before it starts a fresh one (default: the "
                          "served --max-model-len)")
-    ap.add_argument("--revise-rounds", type=int, default=2,
+    ap.add_argument("--revise-rounds", type=int, default=None,
                     help="constructive-review rounds after a verify-reject WITH findings: "
                          "the builder rewrites cells from the findings, the harness "
                          "re-executes, re-gates and re-verifies (0 disables; needs "
-                         "--max-stage >= 4)")
+                         "--max-stage >= 4). Default: 2, or 0 when --operator-cells carries "
+                         "a mechanical repair (a resumed operator pass pays no coder round)")
     ap.add_argument("--revise-extend", type=int, default=REVISE_EXTEND_DEFAULT,
                     help="extra review rounds granted one at a time while the last round "
                          "strictly reduced the major findings of the same source "
@@ -11764,6 +12171,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "the build cap is too far for a loaded stream to reach inside the "
                          "model entry's request timeout, so a long revision died there with "
                          "nothing to bisect (0 = the build cap, as before)")
+    ap.add_argument("--revise-drain", type=int, default=REVISE_DRAIN_DEFAULT,
+                    help="after a parsed revision answer, ask again unanswered major findings, "
+                         "up to this many answers in the same round, then execute and verify "
+                         "ONCE (0 = disabled, no drain trace block; the partial answer is "
+                         "applied as is and the rest waits for the next round)")
     ap.add_argument("--revise-from", default=None,
                     help="resume a REJECTED grain from its issue-<N>.json trace: no new "
                          "plan/build, no new [CLAIMED] comment (the reservation in the "
@@ -11801,6 +12213,7 @@ def main() -> int:
     # directory spelled two ways is two locks); here it cannot come back. The default was
     # absolute already -- only an explicit relative path is rewritten.
     args.out_dir = str(Path(args.out_dir).resolve())
+    args.revise_rounds = default_revise_rounds(args)
     # Fail loud, never quiet (F1/F2, vllm#438): a claim under an identity the operator did not
     # choose breaks the registry guard itself, and a per-seat --repo default is a fourth
     # resolution path the README does not document.
@@ -11892,6 +12305,9 @@ def main() -> int:
         rec["verdict"] = f"crashed:{type(exc).__name__}: {str(exc)[:300]}"
         if github_rate_limited(str(exc)):
             rec["verdict"] = rate_limit_verdict(github_core_reset())
+        if TOKEN_MINT and not rec.get("token_mint"):
+            # a mint that raised (hung forge) never reached rec["token_mint"]: journal it here (#5098)
+            rec["token_mint"] = token_mint_record()
         # `dry` is NOT forced here: it says "the run stopped before stage 5", which a crash on
         # --max-stage 5 does not mean (co-review of #442, F4-1). rec already carries the true
         # value from main() — a crash is a crash, not a dry run.
@@ -11909,7 +12325,8 @@ def main() -> int:
     out.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
     with open(Path(args.out_dir) / "ledger.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps({k: rec.get(k) for k in
-                             ("issue", "notebook", "started", "finished", "verdict", "lane")}
+                             ("issue", "notebook", "started", "finished", "verdict", "lane",
+                              "state", "token_mint")}
                             | {"stage0_s": rec.get("stage0_s"), "stage1_s": rec.get("stage1_s"),
                                "stage2_s": rec.get("stage2_s"), "stage4_s": rec.get("stage4_s"),
                                "stage5_s": rec.get("stage5_s"),
@@ -11924,7 +12341,7 @@ def main() -> int:
                               ensure_ascii=False) + "\n")
     print(json.dumps({k: rec.get(k) for k in
                       ("issue", "verdict", "stage0_s", "stage1_s", "stage2_s", "stage4_s",
-                       "stage5_s", "kernel_id")}
+                       "stage5_s", "kernel_id", "state")}
                      | {"verify": (rec.get("verify") or {}).get("verdict"),
                         "revisions": [r.get("result") for r in rec.get("revisions") or []],
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))

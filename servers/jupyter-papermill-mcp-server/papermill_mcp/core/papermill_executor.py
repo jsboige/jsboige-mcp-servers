@@ -22,6 +22,7 @@ from papermill.exceptions import PapermillExecutionError
 
 from ..config import get_config, MCPConfig
 from ..utils.dotnet_environment import inject_dotnet_environment
+from ..utils.file_utils import FileUtils
 
 
 @dataclass
@@ -386,6 +387,13 @@ class PapermillExecutor:
         insuffisant du processus MCP parent vers le kernel .NET enfant.
         """
 
+        # papermill runs INSIDE notebook_dir (safe_working_directory below), so a
+        # relative output_path would be written under notebook_dir while the
+        # read-back and the normalization below run under the caller's cwd --
+        # a silent no-op, or a rewrite of an unrelated sibling file. Pin it
+        # once, against the cwd it was given in, before any chdir.
+        output_path = os.path.abspath(output_path)
+
         try:
             # CORRECTION BUG CRITIQUE : Context manager robuste pour working directory
             notebook_dir = os.path.dirname(os.path.abspath(input_path))
@@ -508,6 +516,12 @@ class PapermillExecutor:
                     metrics.total_cells / metrics.execution_time_seconds
                 )
 
+            # papermill wrote output_path in text mode (newline= unset): on
+            # Windows that means a CR per line. normalize_newlines answers
+            # b"\r" in the bytes, so the read below would translate it anyway --
+            # but the file on disk would keep the CR. The finally does it.
+            # (see the finally clause: every exit path, not just this one)
+
             # Read output content for potential return
             output_content = None
             if os.path.exists(output_path):
@@ -536,6 +550,10 @@ class PapermillExecutor:
                 metrics.end_time - metrics.start_time
             ).total_seconds()
 
+            # papermill writes output_path before it raises: a failed run
+            # leaves its partial notebook with the same CRLF line endings.
+            # Normalized by the finally below, which also covers this case.
+
             # Extract educational error context
             error_details = self._extract_error_context(e)
 
@@ -546,6 +564,15 @@ class PapermillExecutor:
                 metrics=metrics,
                 errors=[f"Papermill execution error: {str(e)}"] + error_details,
             )
+
+        finally:
+            # Every exit path, not the two we happened to think of: a timeout
+            # raises CellTimeoutError, which papermill does NOT wrap in
+            # PapermillExecutionError, after its engine saved the partial
+            # notebook -- that one reached the outer except Exception of
+            # execute_notebook with no normalization at all. The helper is
+            # idempotent and best effort, so a third call site costs nothing.
+            self._normalize_output_newlines(output_path)
 
     def _extract_error_context(self, error: PapermillExecutionError) -> List[str]:
         """Extract meaningful error context for MCP responses."""
@@ -572,6 +599,26 @@ class PapermillExecutor:
             )
 
         return context
+
+    def _normalize_output_newlines(self, output_path: str) -> None:
+        """Best effort: line endings must never turn a run into a failure.
+
+        papermill writes output_path itself, in text mode without newline=
+        (its LocalHandler.write), so on Windows every line of the executed
+        notebook -- the one with the cell outputs, the one a course keeps in
+        git -- comes back with a CR. FileUtils.normalize_newlines rewrites the
+        bytes; it answers False when there is nothing to do or no output.
+        """
+        try:
+            if FileUtils.normalize_newlines(output_path):
+                self.logger.info(f"Output notebook normalized to LF: {output_path}")
+        except Exception as e:  # noqa: BLE001 -- the promise is literal
+            # Not just OSError: normalize_newlines reads the whole file, and a
+            # MemoryError (or a ValueError on an odd path) is not an OSError.
+            # "line endings never fail a run" has to hold for those too.
+            self.logger.warning(
+                f"Could not normalize line endings of {output_path}: {e}"
+            )
 
     async def list_available_kernels(self) -> Dict[str, Dict[str, Any]]:
         """

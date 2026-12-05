@@ -98,6 +98,7 @@ ITEM_FIELDS = {
     "repair_rounds": int,
     "revise_rounds": int,      # constructive-review rounds after a verify-reject
     "revise_max_tokens": int,  # --revise-max-tokens: per-grain cap of ONE revision answer
+    "revise_drain": int,        # --revise-drain: extra answers to the findings an answer left unanswered
     "allow_foreign_origin": bool,
     "revise_from": str,        # --revise-from <issue-N.json> (22/11): RESUME a content failure
                                # (verify-reject / gates-failed / built-execution-failed) on its
@@ -579,6 +580,21 @@ def _one_line(text, limit: int) -> str:
     return s if len(s) <= limit else s[:max(limit - 1, 0)].rstrip() + "…"
 
 
+def grain_revise_rounds(item: dict, default) -> int | None:
+    """The `--revise-rounds` a queue line forwards (roo-extensions #5114, ask 3).
+
+    An operator line (`operator_cells`) that declares no budget of its own forwards ZERO
+    coder rounds: the payload is the lane's tested repair. Before this, the scheduler's own
+    default (2) was written on the driver command line for every line, so a line copied from
+    a needs-operator hand-over that named no budget armed two model rounds on the very cells
+    the operator had restored. A declared `revise_rounds` always wins; any other line keeps
+    the scheduler's value."""
+    declared = item.get("revise_rounds")
+    if declared is not None:
+        return declared
+    return 0 if item.get("operator_cells") else default
+
+
 def release_cause(rec, verdict: str) -> str:
     """One line saying why a content failure ended without a PR, read from the run record:
     the verifier's most severe finding, the first failed gate, or the first failed cell.
@@ -588,6 +604,30 @@ def release_cause(rec, verdict: str) -> str:
     try:
         if not isinstance(rec, dict) or not verdict or rec.get("verdict") != verdict:
             return ""
+        if rec.get("state") == "needs-operator" and isinstance(rec.get("needs_operator"), dict):
+            # 03/12 (#5098): the builder contested a major, the verifier maintained it, and
+            # the driver stopped paying rounds. The next actor is the lane's OPERATOR: say
+            # so before the finding itself -- the resume line (revise_from + the operator
+            # cells template) is in the trace's `needs_operator` block.
+            block = rec["needs_operator"]
+            cells = ",".join(str(c) for c in block.get("cells") or []) or "?"
+            if block.get("reason") == "operator-contest-unarbitrated":
+                # 04/12 (#5114): the OPERATOR contested, the verifier left at least one of
+                # those cells unarbitrated. Review R1 (myia-po-2024): the old wording named
+                # "an explicit revise_rounds" as the remedy -- a remedy the code REFUSES
+                # (the producer is not consulted while the contest is unarbitrated, whatever
+                # the budget). The remedy is the payload: correct it and re-submit the
+                # contest.
+                return _one_line(f"needs operator: the operator contested cell(s) {cells}, "
+                                 "the verifier left at least one of them unarbitrated -- no "
+                                 "coder round was paid, correct the payload and re-submit "
+                                 "the contest",
+                                 RELEASE_CAUSE_MAX)
+            return _one_line(f"needs operator cells: the builder contested a major on cell(s) "
+                             f"{cells}, the verifier maintained it after round "
+                             f"{block.get('round', '?')} -- resume from the trace with "
+                             "operator_cells (queue_line in its needs_operator block)",
+                             RELEASE_CAUSE_MAX)
         v = rec.get("verify")
         findings = v.get("findings") if isinstance(v, dict) else None
         if verdict.startswith("verify-reject") and isinstance(findings, list):
@@ -814,6 +854,13 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
             if not Path(item["operator_cells"]).is_file():
                 raise QueueError(f"queue line {lineno}: operator_cells file not found: "
                                  f"{item['operator_cells']}")
+        if (item.get("revise_from") and isinstance(item.get("revise_rounds"), int)
+                and item["revise_rounds"] <= 0 and not item.get("operator_cells")):
+            # The driver's own refusal (04/12, #5114): a zero budget on a --revise-from
+            # resume is the operator pass's, and is refused here at load, before a spawn.
+            raise QueueError(f"queue line {lineno}: revise_rounds {item['revise_rounds']} on a "
+                             "revise_from resume needs operator_cells (the driver refuses the "
+                             "line otherwise)")
         if len(item.get("intention") or "") > INTENTION_MAX_CHARS:
             raise QueueError(
                 f"queue line {lineno}: intention is {len(item['intention'])} chars, more "
@@ -1546,10 +1593,11 @@ class Scheduler:
             ("--timeout", item.get("timeout", a.timeout)),
             ("--max-tokens", item.get("max_tokens", a.max_tokens)),
             ("--repair-rounds", item.get("repair_rounds", a.repair_rounds)),
-            ("--revise-rounds", item.get("revise_rounds", a.revise_rounds)),
+            ("--revise-rounds", grain_revise_rounds(item, a.revise_rounds)),
             # None = OMITTED, the driver's own default applies (never a scheduler-side copy
             # of it). 0 is forwarded: it restores the build cap (revise_cap maps <=0).
             ("--revise-max-tokens", item.get("revise_max_tokens", a.revise_max_tokens)),
+            ("--revise-drain", item.get("revise_drain", getattr(a, "revise_drain", None))),
         ]
         for flag, val in opt:
             if val not in (None, ""):
@@ -1927,8 +1975,9 @@ class Scheduler:
                 cls = failure_class(verdict)
                 counter = FAILURE_COUNTERS[cls]
                 ramp[counter] = ramp.get(counter, 0) + 1
+                handover = self._note_needs_operator(key, entry.get("item"), verdict)
                 self._event("failed", key=key, rc=rc, verdict=verdict,
-                            elapsed_s=elapsed, failure_class=cls)
+                            elapsed_s=elapsed, failure_class=cls, **handover)
                 self._release_claim(key, entry.get("item"), verdict)
             if g["status"] in ("done", "failed"):
                 self._release_worktree(key, entry.get("item"))
@@ -2027,6 +2076,33 @@ class Scheduler:
         approved = (rec.get("last_content_verdict") == "verify-approved"
                     and isinstance(verify, dict) and verify.get("verdict") == "approve")
         return path if approved else None
+
+    def _note_needs_operator(self, key: str, item: dict | None, verdict: str) -> dict:
+        """A failed grain whose OWN record hands the draft over to the operator keeps that
+        hand-over on its grain: the contested claims, the majors that still stand, the
+        operator-cells template and the ready queue line — the operator reads the state
+        file, not the whole trace.
+
+        Nothing when the record does not say it, or says it for ANOTHER verdict: a resumed
+        driver that died early leaves the previous round's record in place, and a stale
+        hand-over must never be cited. Never raises."""
+        try:
+            path = self.launch_record(item) if item else None
+            if path is None:
+                return {}
+            rec = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(rec, dict) or rec.get("verdict") != verdict:
+                return {}
+            block = rec.get("needs_operator")
+            if rec.get("state") != "needs-operator" or not isinstance(block, dict):
+                return {}
+            grain = (self.state.get("grains") or {}).get(key)
+            if grain is not None:
+                grain["needs_operator"] = block
+            return {"state": "needs-operator", "needs_operator_cells": block.get("cells"),
+                    "needs_operator_round": block.get("round")}
+        except Exception:
+            return {}
 
     def _release_claim(self, key: str, item: dict | None, verdict: str) -> None:
         """Release our [CLAIMED] on a failed grain's issue, when it is the last marker there.
@@ -2595,6 +2671,12 @@ def parse_args(argv=None):
                     help="token cap of ONE revision answer (driver flag). Unset = the flag "
                          "is omitted and the driver's own default applies; 0 restores the "
                          "build cap. A queue line may override it with revise_max_tokens")
+    ap.add_argument("--revise-drain", type=int, default=None,
+                    help="after a parsed revision answer, ask again the findings it "
+                         "named nowhere, up to this many answers in the same round "
+                         "(driver flag). Unset = the flag is omitted and the driver's "
+                         "own default applies; 0 disables. A queue line may override "
+                         "it with revise_drain")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="block",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
