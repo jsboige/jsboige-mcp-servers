@@ -3,7 +3,8 @@
 # `ade95cd68a` (`_outputs_text` read no `application/json`, `is_nontext_mime` excluded it),
 # reproduced and fixed on the archive copy in jsboige/vllm#671 (`assert 'da39a3ee' !=
 # 'da39a3ee'` on the base), and ported here where the harness actually serves. This tree is
-# the source of truth; the vllm copy stays frozen — never re-copy it over this tree.
+# the source of truth; the vllm copy of the modules it touches stays frozen at
+# 7a09e1caec22441d9402ab25a222206c8905bfe1 — never re-copy it over this tree.
 # -----------------------------------------------------------------------------
 """A JSON display is a value, not a picture: nothing printed it, so a cell whose only output
 is `application/json` contributed an empty string on both sides and every value change stayed
