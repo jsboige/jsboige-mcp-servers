@@ -3778,8 +3778,8 @@ function logMirrorWriterDivergence(key: string): void {
  *   injoignable, aucun id à vérifier). **Limite assumée**, jamais un succès
  *   implicite : l'appelant peut la rendre visible.
  * - `pgChecked:true` + `storeKey === key` — les messages neufs sont lisibles
- *   sous la clé demandée dans le store — ou sortis du journal actif par une
- *   condensation concurrente : archivés, pas perdus (ms#2095).
+ *   sous la clé demandée dans le store — ou déjà aux tombstones : sortis du
+ *   journal actif, pas perdus (ms#2095).
  * - `pgChecked:true` + `storeKey === ''` — le store répond mais **sans** nos
  *   messages : la flotte ne les lira pas, quoi que dise le fichier.
  */
@@ -3819,23 +3819,42 @@ export async function verifyWriteVisibleInStore(
   // (dédoublonné en amont, #3276/#3782) ; pour un writer qui réécrit un
   // dashboard, l'id vérifié est celui du dernier message, déjà là — son
   // archivage n'est pas un fork.
+  // Lecture CIBLÉE des tombstones (ms#2095, revue po-2023 remarque 3) : la forme
+  // `messageId` fait un `LIMIT 1`, et `stillMissing` fait d'ordinaire un seul id
+  // — charger tous les ids archivés de la clé est un coût inutile. Une réponse
+  // null (pas d'URL PG, échec, timeout) retire le pardon à TOUS : les archives
+  // ne sont pas réputées disponibles tant qu'une lecture ne répond pas.
   let stillMissing = landedIds.filter(id => !present.has(id));
-  const missingBeforeArchives = stillMissing.length;
+  const pardoned: string[] = [];
   if (stillMissing.length > 0) {
-    let archived: Set<string> | null = null;
-    try {
-      archived = await fetchArchivedDashboardMessageIds(key);
-    } catch {
-      archived = null; // indisponible : la garde ne pardonne rien
+    let archivesAvailable = true;
+    for (const id of stillMissing) {
+      let archived: Set<string> | null = null;
+      try {
+        archived = await fetchArchivedDashboardMessageIds(key, id);
+      } catch {
+        archived = null; // indisponible : la garde ne pardonne rien
+      }
+      if (!archived) {
+        archivesAvailable = false;
+        break;
+      }
+      if (archived.has(id)) pardoned.push(id);
     }
-    if (archived) {
-      stillMissing = stillMissing.filter(id => !archived!.has(id));
+    if (archivesAvailable) {
+      stillMissing = stillMissing.filter(id => !pardoned.includes(id));
     }
   }
   if (stillMissing.length === 0) {
-    logger.info('[STORE-GUARD #2095] ids sortis du journal actif mais présents aux archives — condensés par une condensation concurrente, la garde ne s\'arme pas', {
+    // La ligne dit ce qui est MESURÉ — sorti du journal actif, présent aux
+    // tombstones — et porte les ids (ms#2095, revue po-2023 remarques 1 et 2).
+    // La cause (condensation concurrente, ou id archivé avant l'écriture) n'est
+    // pas mesurée ici : la nommer ferait passer une divergence fichier↔store
+    // pour une course observée.
+    logger.info('[STORE-GUARD #2095] ids absents du journal actif mais présents aux tombstones — sortis du journal actif, pas perdus ; la garde ne s\'arme pas', {
       key,
-      pardonedIds: missingBeforeArchives
+      pardonedIds: pardoned,
+      pardonedCount: pardoned.length
     });
     return { pgChecked: true, storeKey: key };
   }

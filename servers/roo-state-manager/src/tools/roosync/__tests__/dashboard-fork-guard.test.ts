@@ -38,6 +38,7 @@ import {
   readDashboardFromPg,
   fetchArchivedDashboardMessageIds
 } from '../../../services/unified-store/roosync-dashboard-store.js';
+import { Logger } from '@vibesync/core/utils/logger';
 import {
   verifyDashboardWriteLanded,
   verifyWriteVisibleInStore,
@@ -330,7 +331,7 @@ describe('verifyWriteVisibleInStore (#3774 critère 2)', () => {
     expect(r.pgChecked).toBe(true);
     expect(r.storeKey).toBe('workspace-CoursIA');
     expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledTimes(1);
-    expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledWith('workspace-CoursIA');
+    expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledWith('workspace-CoursIA', 'm1');
   });
 
   it('ms#2095 — absent du store ET des archives : la garde s arme toujours', async () => {
@@ -354,8 +355,46 @@ describe('verifyWriteVisibleInStore (#3774 critère 2)', () => {
     mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
     const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
     expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledTimes(1);
+    expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledWith('workspace-CoursIA', 'm1');
     expect(r.pgChecked).toBe(true);
     expect(r.storeKey).toBe('');
+  });
+
+  it('ms#2095 — plusieurs ids manquants : une lecture CIBLÉE par id (LIMIT 1), pas la liste entière de la clé', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds.mockResolvedValue(new Set<string>());
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1', 'm2']);
+    expect(mockedFetchArchivedDashboardMessageIds.mock.calls).toEqual([
+      ['workspace-CoursIA', 'm1'],
+      ['workspace-CoursIA', 'm2']
+    ]);
+    expect(r.storeKey).toBe('');
+  });
+
+  it('ms#2095 — un null sur un id retire le pardon à tous : archives non réputées disponibles', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds
+      .mockResolvedValueOnce(new Set(['m1']))
+      .mockResolvedValueOnce(null);
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1', 'm2']);
+    expect(r.storeKey).toBe('');
+  });
+
+  it('ms#2095 — le journal porte les ids pardonnés et dit ce qui est MESURÉ, pas la cause (revue po-2023)', async () => {
+    const infoSpy = vi.spyOn(Logger.prototype, 'info').mockImplementation(() => undefined);
+    try {
+      mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+      mockedFetchArchivedDashboardMessageIds.mockResolvedValue(new Set(['m1']));
+      const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
+      expect(r.storeKey).toBe('workspace-CoursIA');
+      const call = infoSpy.mock.calls.find(c => String(c[0]).includes('#2095'));
+      expect(call).toBeDefined();
+      expect(call![0]).toMatch(/tombstones/);
+      expect(call![0]).not.toMatch(/condensation concurrente/);
+      expect(call![1]).toMatchObject({ pardonedIds: ['m1'], pardonedCount: 1 });
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 
   it('ms#2095 — lecture des tombstones en erreur (throw) : pas de pardon, et l écriture n échoue pas', async () => {
