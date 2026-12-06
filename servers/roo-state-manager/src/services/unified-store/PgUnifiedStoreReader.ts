@@ -752,12 +752,17 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
+    // Pinned trace rows are born archived and are not archive content. They are
+    // recognised by the SAME identity as the head queries (tag AND `:pinned-`
+    // id): before #5148 `PINNED` was a free-form tag any lane could put on an
+    // ordinary message, and that archived message must stay readable here.
     const result = await this.pool.query(
       `SELECT date_trunc('second', archived_at) AS batch_at,
               COUNT(*)::int AS message_count
        FROM roosync_dashboard_messages
        WHERE dashboard_key = $1 AND archived_at IS NOT NULL
-         AND NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)
+         AND NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false)
+                  AND COALESCE(message_id, '') LIKE '%:pinned-%')
        GROUP BY 1
        ORDER BY 1 DESC`,
       [key],
@@ -783,7 +788,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       `SELECT * FROM roosync_dashboard_messages
        WHERE dashboard_key = $1 AND archived_at IS NOT NULL
          AND date_trunc('second', archived_at) = $2::timestamptz
-         AND NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)
+         AND NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false)
+                  AND COALESCE(message_id, '') LIKE '%:pinned-%')
        ORDER BY created_at ASC, id ASC`,
       [key, batchSecondIso],
     );

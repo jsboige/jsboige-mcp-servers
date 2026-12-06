@@ -118,7 +118,7 @@ describe.skipIf(!E2E_ENABLED)('pinned dashboard blocks e2e (ms#2097 N6) — Post
     expect(clash.detail).toContain('identifiant de trace déjà pris');
   });
 
-  test('5. une ligne PINNED sans forme `:pinned-` n’est pas une tête (N4)', async () => {
+  test('5. une ligne PINNED sans forme `:pinned-` n’est pas une tête (N4) et reste lisible aux archives', async () => {
     await raw.query(
       `INSERT INTO roosync_dashboard_messages
          (dashboard_key, message_id, author_machine, author_workspace, content, tags, created_at, archived_at)
@@ -127,5 +127,12 @@ describe.skipIf(!E2E_ENABLED)('pinned dashboard blocks e2e (ms#2097 N6) — Post
     );
     const heads = await reader.getRooSyncPinnedHeads(KEY);
     expect(heads.some(h => h.author_machine === 'e2e-g')).toBe(false);
+
+    // The archive reads drop the pinned trace rows of tests 1-4, never this
+    // ordinary archived message (independent review of ms#2097, finding 1).
+    const batches = await reader.getArchivedRooSyncDashboardBatches(KEY);
+    expect(batches.reduce((n, b) => n + b.messageCount, 0)).toBe(1);
+    const rows = await reader.getArchivedRooSyncDashboardBatch(KEY, batches[0].archivedAt);
+    expect(rows.map(r => r.message_id)).toEqual(['ic-legacy-0001']);
   });
 });

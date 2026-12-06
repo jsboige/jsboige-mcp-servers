@@ -413,17 +413,17 @@ describe('#5148 writeRooSyncPinnedBlock (transaction)', () => {
     expect(inserts()).toHaveLength(0);
   });
 
-  test('les listings d’archives excluent les lignes PINNED (pas de lot fantôme)', async () => {
+  test('les listings d’archives excluent les lignes de trace épinglées — tag ET id `:pinned-` (pas de lot fantôme, pas de message historique masqué)', async () => {
     const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
     mockQuery.mockResolvedValueOnce({ rows: [{ '1': 1 }] }).mockResolvedValueOnce({ rows: [] });
     await reader.getArchivedRooSyncDashboardBatches('global');
     const firstSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
-    expect(firstSql).toContain(`NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)`);
+    expect(firstSql).toContain(`NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false) AND COALESCE(message_id, '') LIKE '%:pinned-%')`);
 
     mockQuery.mockResolvedValueOnce({ rows: [] });
     await reader.getArchivedRooSyncDashboardBatch('global', '2026-12-01T00:00:00.000Z');
     const secondSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
-    expect(secondSql).toContain(`NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)`);
+    expect(secondSql).toContain(`NOT (COALESCE(tags @> '["PINNED"]'::jsonb, false) AND COALESCE(message_id, '') LIKE '%:pinned-%')`);
   });
 
   // ─── ms#2097 review points ──────────────────────────────────────

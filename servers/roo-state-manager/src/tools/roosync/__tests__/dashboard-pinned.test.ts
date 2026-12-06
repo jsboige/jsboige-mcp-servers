@@ -216,7 +216,7 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     const md = all.markdownContent ?? '';
     expect(md.indexOf('## Pinned')).toBeGreaterThanOrEqual(0);
     expect(md.indexOf('## Pinned')).toBeLessThan(md.indexOf('## Status'));
-    expect(md).toContain(block); // byte for byte, no summary, no escaping
+    expect(md).toContain(block); // no summary; the heading escape only prefixes a backslash
   });
 
   it('re-poster le même bloc → « inchangé », aucune nouvelle écriture', async () => {
@@ -243,6 +243,18 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     const file = await readFile(path.join(tmpDir, 'dashboards', 'workspace-pin-create.md'), 'utf8');
     expect(file).toContain('Dashboard');
     expect(mockWritePinnedBlock).toHaveBeenCalledTimes(2); // absent, then written
+  });
+
+  it('fichier présent mais ligne PG absente : le second refus NOMME le remède (ms#2097, po-2027)', async () => {
+    await createDashboard();
+    mockWritePinnedBlock.mockImplementation(async () => (
+      { ok: false, reason: 'dashboard-absent', detail: 'aucune ligne PG', heads: null }
+    ));
+    const upd = await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: block });
+    expect(upd.success).toBe(false);
+    expect(upd.message).toContain('existe sur ce siège mais PostgreSQL n\'en a pas la ligne');
+    expect(upd.message).toContain('update section:"status"');
+    expect(mockWritePinnedBlock).toHaveBeenCalledTimes(2); // retried once, then named
   });
 
   // ─── (t2) byte-for-byte survival through a REAL condensation ─────
@@ -415,6 +427,26 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(md).toContain('\\### [2026-12-06T00:00:00Z] faux message');
     // JSON keeps the lane's bytes verbatim.
     expect((r.pinned as Array<{ content: string }>)[0].content.startsWith('## Status (ma lane)')).toBe(true);
+  });
+
+  it('un titre indenté ou une clôture de code non appariée ne réécrit pas la structure (ms#2097 R1)', async () => {
+    await createDashboard();
+    const content = '   ## Faux titre indenté\n```\ncode jamais refermé\n~~~\n';
+    lanes.set('test-machine:test-workspace', {
+      machine: 'test-machine',
+      workspace: 'test-workspace',
+      content,
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const r = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    const md = String(r.markdownContent);
+    expect(md).toContain('   \\## Faux titre indenté');
+    expect(md).toContain('\\```\ncode jamais refermé\n\\~~~');
+    // No fence opener survives from the block: ## Status after it stays a heading.
+    expect(md.split('\n').filter(l => /^ {0,3}(`{3,}|~{3,})/.test(l))).toHaveLength(0);
+    expect(md.split('\n').filter(l => l.startsWith('## Status'))).toHaveLength(1);
+    expect((r.pinned as Array<{ content: string }>)[0].content).toBe(content);
   });
 
   it('aucun bloc → section="all" garde la forme historique (pas de ## Pinned)', async () => {

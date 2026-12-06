@@ -10132,7 +10132,9 @@ function buildMarkdownOutput(
           // ms#2097 review (po-2027 B): a block line starting with a heading opened
           // a FAKE section in the read output (the #4434 hole, reopened here).
           // Escaped in the markdown response only; pinned[].content stays verbatim.
-          parts.push(block.content.replace(/^(#{1,6} )/gm, '\\$1'));
+          // R1 (web2 review): headings indented by up to 3 spaces are headings too,
+          // and an unmatched code fence swallows every section rendered after it.
+          parts.push(block.content.replace(/^( {0,3})(#{1,6}(?: |$)|`{3,}|~{3,})/gm, '$1\\$2'));
           parts.push('');
         }
         parts.push(
@@ -14484,7 +14486,11 @@ async function handleUpdatePinned(
           ? `Bloc REFUSÉ (#5148) : ${detail}. Un dashboard retiré par merge (#3782) n'accepte plus d'écriture — écrire sur la cible de la fusion.`
           : outcome.reason === 'disabled'
             ? `Bloc REFUSÉ (#5148) : les blocs épinglés vivent uniquement dans PostgreSQL et cet hôte n'a pas de moitié PG (UNIFIED_STORE_PG_URL absent, ou UNIFIED_STORE_DUAL_WRITE off). Aucune écriture.`
-            : `Bloc NON écrit (#5148) : ${outcome.reason}${detail ? ` — ${detail}` : ''}.`;
+            // ms#2097 review (po-2027, minor): the retry above skips the creation
+            // when the FILE exists, so a file without its PG row lands here twice.
+            : outcome.reason === 'dashboard-absent'
+              ? `Bloc NON écrit (#5148) : le fichier de '${key}' existe sur ce siège mais PostgreSQL n'en a pas la ligne (magasin restauré, partition). Remède : une écriture ordinaire du dashboard (update section:"status") republie la ligne depuis le fichier, puis réessayer le bloc — rien n'a été écrit.`
+              : `Bloc NON écrit (#5148) : ${outcome.reason}${detail ? ` — ${detail}` : ''}.`;
     return refuse(message, { pinnedUpdate });
   }
 
