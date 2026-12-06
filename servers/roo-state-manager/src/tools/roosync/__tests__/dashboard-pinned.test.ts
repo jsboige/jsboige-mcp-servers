@@ -67,7 +67,7 @@ import { toPinnedView } from '@/services/unified-store/roosync-dashboard-pinned.
 
 const testTmpBase = path.join(os.tmpdir(), 'dashboard-pinned-');
 
-const DEFAULT_CAPS = { maxBlockBytes: 2048, maxDashboardBytes: 12800, staleDays: 7 };
+const DEFAULT_CAPS = { maxBlockBytes: 4096, maxDashboardBytes: 12800, staleDays: 7 };
 
 interface Lane {
   machine: string;
@@ -286,11 +286,11 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
 
   it('(t3) bloc trop gros → REFUSÉ, les chiffres sont nommés, rien n’est écrit', async () => {
     await createDashboard();
-    const tooBig = 'x'.repeat(2049);
+    const tooBig = 'x'.repeat(4097);
     const r = await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: tooBig });
     expect(r.success).toBe(false);
     expect(r.message).toContain('REFUSÉ');
-    expect(r.message).toContain('2049 octets > limite 2048');
+    expect(r.message).toContain('4097 octets > limite 4096');
     expect(r.pinnedUpdate?.reason).toBe('cap-block');
     expect(lanes.size).toBe(0);
   });

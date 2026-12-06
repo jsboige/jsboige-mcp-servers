@@ -180,21 +180,22 @@ describe('#5148 pinned view (pure)', () => {
     expect(view.blocks[0].ageDays).toBe(35);
   });
 
-  test('caps : 2 Ko par bloc et 25 % du budget par défaut, surchargeables', () => {
+  test('caps : 4 Ko par bloc et 25 % du budget par défaut, surchargeables', () => {
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
     delete process.env.ROOSYNC_PINNED_STALE_DAYS;
+    // 4 KB, not 2: measured 06/12, the real ASK-USER entries weigh 2.6–4.5 KB.
     expect(pinnedCaps(50 * 1024)).toEqual({
-      maxBlockBytes: 2048,
+      maxBlockBytes: 4096,
       maxDashboardBytes: 12800,
       staleDays: 7,
     });
 
-    process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES = '4096';
+    process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES = '8192';
     process.env.ROOSYNC_PINNED_DASHBOARD_PCT = '10';
     process.env.ROOSYNC_PINNED_STALE_DAYS = '2';
     expect(pinnedCaps(50 * 1024)).toEqual({
-      maxBlockBytes: 4096,
+      maxBlockBytes: 8192,
       maxDashboardBytes: 5120,
       staleDays: 2,
     });
@@ -202,7 +203,7 @@ describe('#5148 pinned view (pure)', () => {
     // Hors bornes : on retombe sur les défauts plutôt que de désarmer la garde.
     process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES = '0';
     process.env.ROOSYNC_PINNED_DASHBOARD_PCT = '250';
-    expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(2048);
+    expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(4096);
     expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(12800);
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;

@@ -74,7 +74,13 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 }
 
 export interface PinnedCaps {
-  /** Max bytes of one block (default 2 KB, ROOSYNC_PINNED_BLOCK_MAX_BYTES). */
+  /**
+   * Max bytes of one block (default 4 KB, ROOSYNC_PINNED_BLOCK_MAX_BYTES).
+   * 4 KB, not the 2 KB first suggested on #5148: measured 06/12, the real
+   * `ASK-USER` entries weigh 2.6–4.5 KB (po-2027's own 3 459 B / 6 questions,
+   * po-2024's compact 3 673 B) — a default that refuses the normal case
+   * refuses the feature. The dashboard cap below is what bounds the total.
+   */
   maxBlockBytes: number;
   /** Max bytes of all live blocks on one dashboard (default 25% of the budget). */
   maxDashboardBytes: number;
@@ -87,7 +93,7 @@ export function pinnedCaps(dashboardBudgetBytes: number): PinnedCaps {
   const pctRaw = Number(process.env.ROOSYNC_PINNED_DASHBOARD_PCT);
   const pct = Number.isFinite(pctRaw) && pctRaw > 0 && pctRaw <= 100 ? pctRaw : 25;
   return {
-    maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 2048),
+    maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 4096),
     maxDashboardBytes: Math.floor((dashboardBudgetBytes * pct) / 100),
     staleDays: positiveInt(process.env.ROOSYNC_PINNED_STALE_DAYS, 7),
   };
