@@ -75,17 +75,20 @@ def test_the_twins_are_outputs_never_sources():
     assert r["counts"]["sources"] == 1
 
 
-def test_a_source_whose_target_is_on_the_ref_is_refused_by_blank_specs_own_sentence():
+def test_a_source_whose_target_is_on_the_ref_is_refused_by_blank_specs_own_rule():
     r = run([SRC, CS], {SRC: nb_json(code("x = 1"))})
     assert r["entries"] == []
-    assert [x["reason"] for x in r["excluded"]] == \
-        [f"Search-07-Demo-Python.ipynb: target {CS} is already on the ref"]
+    assert r["excluded"] == [{"source": SRC, "reason": "target-exists"}]
+    # the authority, pinned both ways: the selector drops exactly what check_refusals raises on
+    m = bs.Measure(sha="", nb={"cells": []}, target_on_ref=True, rust_on_ref=False, csharp_on_ref=True)
+    with pytest.raises(bs.SpecError):
+        bs.check_refusals({"file": "f", "target": CS}, m, bs.LANGS["csharp"])
 
 
 def test_a_rust_request_needs_the_csharp_prerequisite():
     r = run([SRC], {SRC: nb_json(code("x = 1"))}, limits={"langs": ("rust",)})
     assert r["entries"] == []
-    assert "no C# twin on the ref" in r["excluded"][0]["reason"]
+    assert r["excluded"] == [{"source": SRC, "reason": "no-csharp-prerequisite"}]
     r2 = run([SRC, CS], {SRC: nb_json(code("x = 1"))}, limits={"langs": ("rust",)})
     assert (r2["entries"][0]["target"], r2["entries"][0]["lang"]) == (RS, "rust")
 
@@ -93,7 +96,7 @@ def test_a_rust_request_needs_the_csharp_prerequisite():
 def test_a_csharp_request_is_refused_when_the_rust_twin_claims_it_first():
     r = run([SRC, RS], {SRC: nb_json(code("x = 1"))})
     assert r["entries"] == []
-    assert "the Rust twin is on the ref" in r["excluded"][0]["reason"]
+    assert r["excluded"] == [{"source": SRC, "reason": "rust-twin-exists"}]
 
 
 def test_a_bare_notebook_is_paired_like_a_python_one():
@@ -133,6 +136,10 @@ def test_network_and_missing_libraries_penalise_the_tier_in_that_order():
              f"{FOLDER}/A.ipynb": gap, f"{FOLDER}/B.ipynb": both})
     tiers = {e["source"]: e["tier"] for e in r["entries"]}
     assert tiers == {SRC: "a", BARE: "b", f"{FOLDER}/A.ipynb": "b", f"{FOLDER}/B.ipynb": "c"}
+    by = {e["source"]: e for e in r["entries"]}
+    assert by[f"{FOLDER}/A.ipynb"]["no_equivalent"] == ["networkx"]    # the family, not a flag
+    assert by[BARE]["network_cells"] == [0]                             # the cell index, not a flag
+    assert by[f"{FOLDER}/B.ipynb"]["no_equivalent"] == ["scipy `stats`"]
     assert r["entries"][0]["source"] == SRC           # tier a first
     assert [e["tier"] for e in r["entries"]] == ["a", "b", "b", "c"]
 
@@ -184,9 +191,58 @@ def test_both_languages_are_requested_but_one_is_eligible_at_a_time():
     assert reads == [SRC, BARE]                        # one blob read per source, whatever the langs
     r2 = cand.select([SRC, CS], read, cand.Limits(langs=("csharp", "rust")))
     assert [(e["source"], e["lang"]) for e in r2["entries"]] == [(SRC, "rust")]
+    assert r2["excluded"] == []                    # a Rust candidate, not an exclusion beside it
+    both_twins = cand.select([SRC, CS, RS], read, cand.Limits(langs=("csharp", "rust")))
+    assert both_twins["entries"] == []
+    assert [x["reason"] for x in both_twins["excluded"]] == ["target-exists"]   # once per source
+
+
+def test_a_notebook_whose_kernel_is_not_python_is_never_a_source():
+    """The kernelspec shapes of the measured census (CoursIA origin/main 67e80de5ec)."""
+    def kernel(language, name):
+        return {"cells": [code("x = 1")], "metadata": {"kernelspec": {"language": language, "name": name}}}
+
+    lean = f"{FOLDER}/SymbolicAI/Lean-05-Tactics.ipynb"
+    net = f"{FOLDER}/SymbolicAI/RDF.Net.ipynb"
+    bridged = f"{FOLDER}/Lean-02-Python.ipynb"       # `python3-lean`: Python's, kept
+    bare = f"{FOLDER}/Legacy-NoKernelspec.ipynb"
+    env = f"{FOLDER}/Audio-03-Python.ipynb"          # kernel named after its environment
+    r = run([lean, net, bridged, bare, env],
+            {lean: json.dumps(kernel("lean4", "lean4-wsl")),
+             net: json.dumps(kernel("C#", ".net-csharp")),
+             bridged: json.dumps(kernel("python", "python3-lean")),
+             bare: nb_json(code("x = 1")),
+             env: json.dumps(kernel("coursia-genai-audio", "coursia-genai-audio"))})
+    assert [x["reason"] for x in r["excluded"]] == ["not-python", "not-python"]
+    assert {x["source"] for x in r["excluded"]} == {lean, net}
+    assert {e["source"] for e in r["entries"]} == {bridged, bare, env}
+    assert not cand.is_python(kernel(None, "lean4-wsl"))     # language absent, name says Lean
 
 
 # ---- the real reader and the CLI -------------------------------------------------------
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
+def test_the_batch_reader_reads_in_order_and_survives_a_missing_path(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("A.ipynb", "B.ipynb"):
+        (repo / name).write_text(nb_json(code(name)), encoding="utf-8")
+    for cmd in (["init", "-q"], ["add", "-A"],
+                ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True)
+    tree = bs.GitTree(str(repo), "HEAD")
+    got = list(tree.iter_blobs(["A.ipynb", "absent.ipynb", "B.ipynb"]))
+    assert [p for p, _ in got] == ["A.ipynb", "absent.ipynb", "B.ipynb"]
+    assert got[1][1] is None                            # missing: reported, stream continues
+    assert json.loads(got[2][1])["cells"][0]["source"] == "B.ipynb"
+
+
+def test_a_batch_reader_drops_one_unreadable_source_and_keeps_the_rest():
+    pairs = [(SRC, None), (BARE, nb_json(code("x = 1")))]   # one unreadable, one fine
+    r = cand.select([SRC, BARE], cand.BatchReader(pairs), cand.Limits())
+    assert [e["source"] for e in r["entries"]] == [BARE]
+    assert {"source": SRC, "reason": "not-notebook"} in r["excluded"]
+
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
 def test_end_to_end_on_a_throwaway_repository(tmp_path):
@@ -207,7 +263,7 @@ def test_end_to_end_on_a_throwaway_repository(tmp_path):
                       "--report", str(report), "--specs", str(specs), "--parent", "30321"]) == 2
     data = json.loads(report.read_text(encoding="utf-8"))
     assert {"source": other, "reason": "known"} in data["excluded"]
-    assert "is already on the ref" in [x["reason"] for x in data["excluded"] if x["source"] == SRC][0]
+    assert {"source": SRC, "reason": "target-exists"} in data["excluded"]
 
     assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--report", str(report),
                       "--specs", str(specs), "--parent", "30321"]) == 0

@@ -523,6 +523,44 @@ class GitTree:
                             f"{r.stderr.decode('utf-8', 'replace').strip()[:200]}")
         return [ln for ln in r.stdout.decode("utf-8").splitlines() if ln]
 
+    def iter_blobs(self, paths):
+        """Yield `(path, text)` in the given order over ONE `git cat-file --batch`.
+
+        A per-blob `rev-parse` + `cat-file -p` pair costs two process spawns; a tree sweep of
+        the CoursIA notebooks measured ~25 min with it. One batch process reads the same tree
+        in seconds. A path the ref does not hold, a non-blob, and a blob that is not UTF-8 all
+        yield `(path, None)` and the sweep CONTINUES: one unreadable file must not blind the
+        caller to the ones after it (a generator that raised here would be dead).
+        """
+        paths = list(paths)
+        if not paths:
+            return
+        proc = subprocess.Popen(["git", "-C", self.repo, "cat-file", "--batch"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            for path in paths:
+                proc.stdin.write(f"{self.ref}:{path}\n".encode("utf-8"))
+                proc.stdin.flush()
+                header = proc.stdout.readline().decode("utf-8", "replace").rstrip("\n")
+                parts = header.split()
+                if len(parts) != 3:                  # `<spec> missing` / `ambiguous`
+                    yield path, None
+                    continue
+                sha, kind, size = parts
+                data = proc.stdout.read(int(size))
+                proc.stdout.read(1)                  # the newline that follows the content
+                if kind != "blob":
+                    yield path, None
+                    continue
+                try:
+                    yield path, data.decode("utf-8")
+                except UnicodeDecodeError:
+                    yield path, None
+        finally:
+            proc.stdin.close()
+            proc.kill()
+            proc.wait()
+
 
 def measure(tree, spec: dict) -> Measure:
     sha, raw = tree.blob(spec["source"])

@@ -19,7 +19,12 @@ report alone when the lane only wants the list.
 
 Eligibility is ``blank_spec.check_refusals`` itself, called on a measured ``Measure`` —
 never re-implemented here, so the two cannot disagree. This tool only adds what
-``blank_spec`` does not judge: whether a grain is a GOOD one.
+``blank_spec`` does not judge: whether a grain is a GOOD one. An exclusion is per SOURCE: a
+notebook whose C# twin exists and whose Rust one does not is a Rust candidate, never an
+exclusion with an entry beside it.
+
+The tree is read over ONE ``git cat-file --batch`` (``GitTree.iter_blobs``): the per-blob pair
+of process spawns measured ~25 min on the CoursIA notebooks, the batch 29 s for the same tree.
 
 Measured per candidate (all on the source blob at the ref):
 * ``code_cells``      — a notebook with none is not a grain;
@@ -65,6 +70,26 @@ NETWORK_RE = re.compile(
     r"|\bcurl\s+http|\bs3://|\bgs://|\bdownload\(",
 )
 TIER_OF = {(False, False): "a", (True, False): "b", (False, True): "b", (True, True): "c"}
+# Markers of a non-Python kernel, read on `kernelspec.name` then `.language`.
+NOT_PYTHON_RE = re.compile(r"lean|c#|csharp|\.net|dotnet|rust|evcxr|javascript|typescript|julia")
+
+
+def is_python(nb: dict) -> bool:
+    """The notebook's kernel is Python's — a port's SOURCE is a Python notebook.
+
+    The twin suffix does not say it: measured on CoursIA origin/main `67e80de5ec` over the 1 810
+    notebooks whose name carries no twin suffix, 121 run a `C#` / `.net-csharp` kernel and ~70 a
+    `lean4` / `lean` one (`RDF.Net.ipynb`, `Lean-05-Tactics-Lean.ipynb`), i.e. outputs of other
+    pipelines that would head the list as "Python sources". A `python3-lean` kernel is Python's;
+    a kernel named after an environment (`coursia-genai-audio`) or no kernelspec at all is
+    Python by default — the repository's.
+    """
+    kernelspec = (nb.get("metadata") or {}).get("kernelspec") or {}
+    name = str(kernelspec.get("name") or "")
+    language = str(kernelspec.get("language") or "")
+    if name.lower().startswith("python") or language.lower() == "python":
+        return True
+    return language.strip().lower() != "r" and not NOT_PYTHON_RE.search(f"{name}\n{language}")
 
 
 class TreeUnavailable(RuntimeError):
@@ -107,13 +132,12 @@ def measure(nb: dict, size: int) -> dict:
     network = [i for i, cell in blank.code_cells(nb)
                if NETWORK_RE.search(blank.cell_source(cell))]
     gaps = [label for label, _ in blank.detect_no_equivalent(nb)]
-    network, gaps = (bool(network), bool(gaps))
     return {
         "code_cells": len(cells),
         "bytes": size,
         "network_cells": network,
         "no_equivalent": gaps,
-        "tier": TIER_OF[(network, gaps)],
+        "tier": TIER_OF[(bool(network), bool(gaps))],
     }
 
 
@@ -126,12 +150,25 @@ def entry(source: str, lang_key: str, parent: int | None, metrics: dict) -> dict
     return spec
 
 
+def refusal_code(m, lang_key: str) -> str:
+    """The label of a refusal `blank_spec.check_refusals` has ALREADY raised — never the decision.
+
+    The reason must be a short stable code (the report counts by it); the sentence stays where
+    it is authored. Read after the authority refused, off the same measured booleans.
+    """
+    if m.target_on_ref:
+        return "target-exists"
+    return "rust-twin-exists" if lang_key == "csharp" else "no-csharp-prerequisite"
+
+
 def select(paths: list[str], read: Callable[[str], str], limits: Limits,
            known: frozenset[str] = frozenset(), parent: int | None = None) -> dict:
     """The whole decision, as a pure function over an already-listed tree and a blob reader.
 
     ``paths`` are every path of the ref under the root (non-notebooks included: twin
     existence is a set membership, not another git call); ``read`` returns a blob's text.
+    An exclusion is per SOURCE: a notebook whose C# twin exists but whose Rust one does not
+    is a Rust candidate, not an exclusion with an entry beside it.
     """
     present = set(paths)
     sources = sorted(p for p in paths if is_source(p))
@@ -156,37 +193,68 @@ def select(paths: list[str], read: Callable[[str], str], limits: Limits,
         if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
             drop(source, "not-notebook")
             continue
+        if not is_python(nb):
+            drop(source, "not-python")             # a C#/Lean notebook without the twin suffix
+            continue
+        metrics = measure(nb, len(raw.encode("utf-8")))
+        if metrics["code_cells"] == 0:
+            drop(source, "no-code-cell")
+            continue
+        if metrics["bytes"] > limits.max_bytes:
+            drop(source, "too-large")
+            continue
+        if metrics["code_cells"] > limits.max_cells:
+            drop(source, "too-many-cells")
+            continue
+        if limits.exclude_network and metrics["network_cells"]:
+            drop(source, "network-dependency")
+            continue
+        refused = None
         for lang_key in limits.langs:
-            proposed = entry(source, lang_key, parent, {})
-            m = blank.Measure(sha="", nb=nb,
-                              target_on_ref=proposed["target"] in present,
+            proposed = entry(source, lang_key, parent, metrics)
+            m = blank.Measure(sha="", nb=nb, target_on_ref=proposed["target"] in present,
                               rust_on_ref=blank.twin_of(source, "rust") in present,
                               csharp_on_ref=blank.twin_of(source, "csharp") in present)
             try:
-                blank.check_refusals(proposed, m, blank.LANGS[lang_key])
-            except blank.SpecError as exc:           # the eligibility authority, not a copy
-                drop(source, str(exc).split(" -- ")[0].split(" (set ")[0])
+                blank.check_refusals(proposed, m, blank.LANGS[lang_key])   # the authority
+            except blank.SpecError:
+                refused = refused or refusal_code(m, lang_key)
                 continue
-            metrics = measure(nb, len(raw.encode("utf-8")))
-            if metrics["code_cells"] == 0:
-                drop(source, "no-code-cell")
-                continue
-            if metrics["bytes"] > limits.max_bytes:
-                drop(source, "too-large")
-                continue
-            if metrics["code_cells"] > limits.max_cells:
-                drop(source, "too-many-cells")
-                continue
-            if limits.exclude_network and metrics["network_cells"]:
-                drop(source, "network-dependency")
-                continue
-            entries.append(entry(source, lang_key, parent, metrics))
+            entries.append(proposed)
+        if refused is not None and not any(e["source"] == source for e in entries):
+            drop(source, refused)
 
     entries.sort(key=lambda e: (e["tier"], -e["code_cells"], e["source"]))
     if limits.limit:
         entries = entries[:limits.limit]
     return {"counts": counts, "eligible": len(entries), "entries": entries,
             "excluded": excluded}
+
+
+class BatchReader:
+    """A `read(path)` callable backed by one `git cat-file --batch` stream.
+
+    `select()` reads only what it needs (a `--known` source is skipped unread), so the stream
+    can be behind by a few paths: read forward until the asked path has been seen. A path the
+    ref cannot hand back becomes a `SpecError` here, which `select()` drops as one candidate
+    instead of ending the sweep.
+    """
+
+    def __init__(self, pairs) -> None:
+        self._it = iter(pairs)
+        self._ahead: dict[str, str | None] = {}
+
+    def __call__(self, path: str) -> str:
+        while path not in self._ahead:
+            try:
+                seen, text = next(self._it)
+            except StopIteration:
+                raise blank.SpecError(f"{path} is not on the ref") from None
+            self._ahead[seen] = text
+        text = self._ahead.pop(path)
+        if text is None:
+            raise blank.SpecError(f"{path} is unreadable on the ref")
+        return text
 
 
 def read_known(path: Path) -> frozenset[str]:
@@ -235,7 +303,8 @@ def main(argv=None) -> int:
         known = read_known(args.known) if args.known else frozenset()
     except Refusal as exc:
         return exc.code
-    report = select(paths, lambda p: tree.blob(p)[1], limits, known, args.parent)
+    report = select(paths, BatchReader(tree.iter_blobs(p for p in paths if is_source(p))),
+                    limits, known, args.parent)
     report["ref"] = args.ref
     report["ref_sha"] = sha[:10]
     report["repo"] = args.repo
