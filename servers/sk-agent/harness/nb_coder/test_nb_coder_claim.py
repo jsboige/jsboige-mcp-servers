@@ -1071,110 +1071,143 @@ def test_belt_out_of_budget_or_without_a_reader_makes_no_call(monkeypatch, tmp_p
     assert not any(p.startswith(str(tmp_path)) for p in sys.path)
 
 
-def _guard_siblings(guard: Path) -> tuple[str, ...]:
-    """The guard's module-level sibling imports, DERIVED from the guard itself.
+_CLOSURE_MARKER = "__CLOSURE__"
+_CLOSURE_PROBE = r"""
+import importlib.util, json, sys
+from pathlib import Path
 
-    The list used to be written by hand (`grain_tag`, `claim_cap_advice`), so a guard
-    that gains a sibling import broke this test with a bare `ModuleNotFoundError` --
-    measured on `pr_catalogue` (CoursIA, 24/11): the belt answered `unavailable` and the
-    guard was never exercised, on every seat that carries a CoursIA checkout (CI skips
-    the test, so the CI stayed green while the seat was red).
+guard = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(guard.parent))
+spec = importlib.util.spec_from_file_location("_guard_closure_probe", guard)
+module = importlib.util.module_from_spec(spec)
+sys.modules["_guard_closure_probe"] = module
+spec.loader.exec_module(module)
+files = sorted({v.__file__ for v in list(sys.modules.values())
+                if getattr(v, "__file__", None)})
+sys.stdout.write("\n__CLOSURE__" + json.dumps(files))
+"""
 
-    Derived here: the sibling is whatever the guard imports at module level from its own
-    directory, in BOTH statement forms, and whatever those siblings import in turn. A
-    stdlib import (`json`, `datetime`) has no `scripts/<name>.py` and is filtered out by
-    the existence test; a dotted import (`scripts.ci.…`) is a package path, not a
-    sibling, and is skipped.
 
-    Both forms, because the first derivation read `from X import` only and the guard
-    then gained `import pr_provenance` (CoursIA `49921a9bd5`, #28938, 29/11 08:07Z): the
-    belt answered `unavailable` again, the same way. Followed transitively, because a
-    sibling that gains its own sibling import would break the copy the same way.
+def _guard_closure(guard: Path) -> tuple[str, ...]:
+    """The files the guard pulls in, as paths relative to the repository root.
+
+    MEASURED, never listed by hand. The guard is imported in a CHILD interpreter (so the
+    test's own sys.modules and sys.path stay clean) and every file it loaded is collected.
+    That is its FULL import closure, whatever shape the next import takes: a sibling of
+    `scripts/`, a predicate in `scripts/coordination/`, the reader the guard reaches
+    through a directory it puts on sys.path itself (`scripts/notebook_tools/`).
+
+    Two hand-derivations died on this, each answering `unavailable` on a checkout the
+    guard itself loads fine: `from coordination import plafond_epic` (CoursIA #30504,
+    a package-qualified import) and `import rename_ledger_io` (#30717, `notebook_tools/`).
+    An AST walk saw neither; importing the guard measures both, and the next form too.
     """
-    import ast
-    names: list[str] = []
-    todo = [guard]
-    while todo:
-        tree = ast.parse(todo.pop(0).read_text(encoding="utf-8"))
-        for node in tree.body:                  # module level only: a lazy import is not
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                modules = [node.module]
-            else:
-                continue
-            for module in modules:
-                if "." in module or module == "__future__" or module in names:
-                    continue
-                path = guard.parent / f"{module}.py"
-                if not path.is_file():
-                    # CoursIA#13737 moved the claim predicates to `scripts/coordination/`,
-                    # and the guard puts that directory on its own sys.path before
-                    # importing them: a sibling is a file in either place.
-                    path = guard.parent / "coordination" / f"{module}.py"
-                if path.is_file() and path != guard:
-                    names.append(module)
-                    todo.append(path)
-    return tuple(names)
+    import json
+    import subprocess
+    out = subprocess.run([sys.executable, "-B", "-c", _CLOSURE_PROBE, str(guard)],
+                         capture_output=True, text=True, timeout=120)
+    line = next((l for l in out.stdout.splitlines()
+                 if l.startswith(_CLOSURE_MARKER)), None)
+    if line is None:
+        raise AssertionError(
+            f"the guard's import closure was not measured (rc={out.returncode}): "
+            f"{out.stderr[-400:]}")
+    root = guard.parent.parent.resolve()     # <repo>/scripts/check_lane_claim.py
+    rel = []
+    for raw in json.loads(line[len(_CLOSURE_MARKER):]):
+        try:
+            rel.append(Path(raw).resolve().relative_to(root).as_posix())
+        except ValueError:
+            continue                         # a stdlib/site-package file: not to mirror
+    return tuple(sorted(rel))
 
 
-def test_a_sibling_relocated_to_the_coordination_dir_is_found(tmp_path):
-    """CoursIA#13737 moved `claim_cap_advice` / `lift_grammar` under scripts/coordination/
-    and the guard's own sys.path insert made them importable there. The derivation looked
-    at scripts/ alone: measured 05/12, the real-reader test (and the belt's copy) failed
-    with `ModuleNotFoundError: No module named 'claim_cap_advice'` on a checkout the guard
-    itself loads fine."""
-    scripts = tmp_path / "scripts"
-    (scripts / "coordination").mkdir(parents=True)
-    (scripts / "grain_tag.py").write_text("x = 1\n", encoding="utf-8")
-    (scripts / "coordination" / "claim_cap_advice.py").write_text("y = 2\n", encoding="utf-8")
-    guard = scripts / "check_lane_claim.py"
-    guard.write_text("from grain_tag import extract_lane\n"
-                     "from claim_cap_advice import cap_action_line\n", encoding="utf-8")
-    assert _guard_siblings(guard) == ("grain_tag", "claim_cap_advice")
+def _under(path, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
-def test_guard_siblings_are_derived_from_the_guard(tmp_path):
-    """The derivation, on a guard that gains a sibling: the new one is found, the stdlib
-    one is not, and the list does not depend on a hand-written tuple."""
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    (scripts / "grain_tag.py").write_text("x = 1\n", encoding="utf-8")
-    (scripts / "pr_catalogue.py").write_text("y = 2\n", encoding="utf-8")
-    guard = scripts / "check_lane_claim.py"
-    guard.write_text(
+def _purge_mirror(root: Path) -> None:
+    """Nothing of the mirror outlives the test: the modules the guard loaded (and the
+    paths it put on sys.path itself) are removed, so no later test imports a temp tree."""
+    root = root.resolve()
+    for name, mod in list(sys.modules.items()):
+        here = [getattr(mod, "__file__", None)] + list(getattr(mod, "__path__", None) or [])
+        if any(p and _under(p, root) for p in here):
+            sys.modules.pop(name, None)
+    sys.path[:] = [p for p in sys.path if not _under(p, root)]
+
+
+def _fake_guard_repo(root: Path) -> Path:
+    """A stand-in checkout carrying the two imports that broke the mirror."""
+    scripts = root / "scripts"
+    (scripts / "coordination").mkdir(parents=True)      # a namespace package: no __init__
+    (scripts / "notebook_tools").mkdir()
+    (scripts / "grain_tag.py").write_text("def extract_lane():\n    return None\n",
+                                          encoding="utf-8")
+    (scripts / "coordination" / "plafond_epic.py").write_text("CLOSE = 1\n", encoding="utf-8")
+    (scripts / "notebook_tools" / "rename_ledger_io.py").write_text(
+        "def rows():\n    return []\n", encoding="utf-8")
+    (scripts / "lazy_sibling.py").write_text("x = 1\n", encoding="utf-8")
+    (scripts / "not_imported.py").write_text("x = 1\n", encoding="utf-8")
+    (scripts / "check_lane_claim.py").write_text(
         "import json\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "_NB_TOOLS = str(Path(__file__).resolve().parent / 'notebook_tools')\n"
+        "if _NB_TOOLS not in sys.path:\n"
+        "    sys.path.insert(0, _NB_TOOLS)\n"
         "from grain_tag import extract_lane\n"
-        "from pr_catalogue import est_catalogue\n"
-        "from scripts.ci.emit_dead_scope_warnings import _missing_comma_tokens\n",
-        encoding="utf-8")
-    assert _guard_siblings(guard) == ("grain_tag", "pr_catalogue")
-
-
-def test_guard_siblings_follow_the_import_form_and_the_siblings_own_imports(tmp_path):
-    """`import pr_provenance` (the form the guard gained on 29/11) is a sibling too, and so
-    is what a sibling imports at module level. A lazy import inside a function is not
-    followed, and neither is an existing file nobody imports. The CI sees this test, while
-    it skips the real-reader test below."""
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    (scripts / "grain_tag.py").write_text("import os\n", encoding="utf-8")
-    (scripts / "pr_catalogue.py").write_text("import deep_sibling\n", encoding="utf-8")
-    (scripts / "pr_provenance.py").write_text("import re, subprocess\n", encoding="utf-8")
-    (scripts / "deep_sibling.py").write_text("z = 3\n", encoding="utf-8")
-    (scripts / "lazy_sibling.py").write_text("", encoding="utf-8")
-    (scripts / "not_imported.py").write_text("", encoding="utf-8")
-    guard = scripts / "check_lane_claim.py"
-    guard.write_text(
-        "import json\n"
-        "from grain_tag import extract_lane\n"
-        "from pr_catalogue import est_catalogue\n"
-        "import pr_provenance\n"
+        "from coordination import plafond_epic\n"
+        "import rename_ledger_io\n"
         "def later():\n"
         "    import lazy_sibling\n",
         encoding="utf-8")
-    assert _guard_siblings(guard) == ("grain_tag", "pr_catalogue", "pr_provenance",
-                                      "deep_sibling")
+    return root
+
+
+def test_the_closure_is_measured_and_carries_every_import_form(tmp_path):
+    """The two forms that broke the mirror are in the measured closure -- `from
+    coordination import plafond_epic` (#30504) and `import rename_ledger_io` (#30717, a
+    module the guard reaches through a directory it puts on sys.path itself). A stdlib
+    import, a lazy import inside a function and an existing file nobody imports are not.
+    The CI sees this test; it skips the real-reader test below."""
+    repo = _fake_guard_repo(tmp_path / "repo")
+    assert _guard_closure(repo / "scripts" / "check_lane_claim.py") == (
+        "scripts/check_lane_claim.py",
+        "scripts/coordination/plafond_epic.py",
+        "scripts/grain_tag.py",
+        "scripts/notebook_tools/rename_ledger_io.py")
+
+
+def test_the_mirror_carries_each_module_at_its_relative_location(tmp_path):
+    """A copy of the closure must LOAD where the guard looks for it: its siblings beside
+    it, `coordination/` and `notebook_tools/` at their own sub-directories. Each module is
+    then imported FROM THE MIRROR, not from the checkout it was measured in."""
+    import importlib.util
+    import shutil
+    repo = _fake_guard_repo(tmp_path / "repo")
+    mirror = tmp_path / "mirror"
+    for rel in _guard_closure(repo / "scripts" / "check_lane_claim.py"):
+        dst = mirror / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / rel, dst)
+    sys.path.insert(0, str(mirror / "scripts"))      # what the reader does before exec
+    spec = importlib.util.spec_from_file_location(
+        "check_lane_claim", mirror / "scripts" / "check_lane_claim.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["check_lane_claim"] = module
+    try:
+        spec.loader.exec_module(module)
+        assert module.plafond_epic.CLOSE == 1 and module.rename_ledger_io.rows() == []
+        for name in ("grain_tag", "coordination.plafond_epic", "rename_ledger_io"):
+            assert _under(sys.modules[name].__file__, mirror), name
+    finally:
+        sys.modules.pop("check_lane_claim", None)
+        _purge_mirror(mirror)
 
 
 def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
@@ -1188,17 +1221,10 @@ def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
     guard = repo / "scripts" / "check_lane_claim.py"
     if not guard.is_file():
         pytest.skip("no CoursIA checkout on this seat")
-    siblings = _guard_siblings(guard)
-    (tmp_path / "scripts").mkdir()
-    shutil.copyfile(guard, tmp_path / "scripts" / guard.name)
-    for module in siblings:      # a sibling lives in scripts/ or scripts/coordination/
-        src_m = repo / "scripts" / f"{module}.py"
-        rel = Path("scripts") / f"{module}.py"
-        if not src_m.is_file():
-            src_m = repo / "scripts" / "coordination" / f"{module}.py"
-            rel = Path("scripts") / "coordination" / f"{module}.py"
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src_m, tmp_path / rel)
+    for rel in _guard_closure(guard):     # the guard's full closure, at its relative path
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(repo / rel, dst)
     pages = [[_belt_pr(1, f"lane {BELT_LANE} -- ours\n\nCloses #27130"),
               _belt_pr(28250, "Lot 2.\n\n[DELIVERED] lane myia-po-2024:CoursIA-2 -- five ports\n\n"
                               "Closes #27130"),
@@ -1209,8 +1235,7 @@ def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
     try:
         belt = nbcd.occupation_belt(tmp_path, 27130, BELT_LANE, LOT2)
     finally:
-        for module in siblings:                  # the guard's siblings, cached
-            sys.modules.pop(module, None)
+        _purge_mirror(tmp_path)       # the guard's modules and the paths it inserted
     assert belt["status"] == "ok" and belt["citing"] == 1, belt
     assert [(f["number"], f["lane"], f["touches_notebook"], f["source"])
             for f in belt["findings"]] == [(28250, "myia-po-2024:CoursIA-2", True, "belt")]
