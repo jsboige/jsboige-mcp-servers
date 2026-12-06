@@ -515,6 +515,14 @@ class GitTree:
         r = self._git("ls-tree", "--name-only", self.ref, folder.rstrip("/") + "/")
         return [ln for ln in r.stdout.decode("utf-8").splitlines() if ln]
 
+    def list_tree(self, root: str) -> list[str]:
+        """Every path of the ref under `root`, recursively (candidate selection reads it once)."""
+        r = self._git("ls-tree", "-r", "--name-only", self.ref, "--", root.rstrip("/") + "/")
+        if r.returncode != 0:
+            raise SpecError(f"cannot list {root} on {self.ref}: "
+                            f"{r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+        return [ln for ln in r.stdout.decode("utf-8").splitlines() if ln]
+
 
 def measure(tree, spec: dict) -> Measure:
     sha, raw = tree.blob(spec["source"])

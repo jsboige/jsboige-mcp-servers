@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+# --- provenance (roo-extensions #4781 harness mutualisation) -----------------
+# Authored here (#2094 candidate selection). Replaces the hand-kept ISSUE lists the
+# lane fed by hand (feed_*_2026120*.py); this tree is the source of truth.
+# -----------------------------------------------------------------------------
+"""Tests of the candidate selector: every refusal and every tier is measured, never asserted.
+
+A fake tree (`paths` + a blob reader) drives the pure `select()`; one end-to-end test builds a
+throwaway git repository in tmp_path to exercise the real reader and the CLI.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load(name: str):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bs = _load("nb_coder_blank_spec")
+cand = _load("nb_coder_candidates")
+
+FOLDER = "MyIA.AI.Notebooks/Search/Part1"
+SRC = f"{FOLDER}/Search-07-Demo-Python.ipynb"
+CS = f"{FOLDER}/Search-07-Demo-CSharp.ipynb"
+RS = f"{FOLDER}/Search-07-Demo-Rust.ipynb"
+BARE = f"{FOLDER}/Search-08-Native.ipynb"          # no language suffix at all
+
+
+def code(src: str) -> dict:
+    return {"cell_type": "code", "source": src, "outputs": [], "metadata": {}, "execution_count": 1}
+
+
+def md(src: str) -> dict:
+    return {"cell_type": "markdown", "source": src, "metadata": {}}
+
+
+def nb_json(*cells) -> str:
+    return json.dumps({"cells": list(cells), "metadata": {}, "nbformat": 4})
+
+
+def run(paths, blobs, **kw):
+    limits = cand.Limits(**kw.pop("limits", {}))
+    return cand.select(paths, lambda p: blobs[p], limits, **kw)
+
+
+# ---- eligibility is blank_spec's own rule, not a copy -----------------------------------------
+
+def test_a_python_source_without_a_csharp_twin_is_a_tier_a_candidate():
+    r = run([SRC], {SRC: nb_json(md("# Démo"), code("x = 1"))})
+    e = r["entries"][0]
+    assert (e["source"], e["target"], e["lang"]) == (SRC, CS, "csharp")
+    assert (e["tier"], e["code_cells"], e["grain"]) == ("a", 1, "Search-07-Demo")
+    assert e["title"] == "Parité C# : Search-07-Demo"
+    assert r["counts"]["sources"] == 1 and r["eligible"] == 1
+
+
+def test_the_twins_are_outputs_never_sources():
+    other_cs = f"{FOLDER}/Search-01-Other-CSharp.ipynb"
+    r = run([SRC, other_cs], {SRC: nb_json(code("x = 1"))})
+    assert [e["source"] for e in r["entries"]] == [SRC]
+    assert r["counts"]["sources"] == 1
+
+
+def test_a_source_whose_target_is_on_the_ref_is_refused_by_blank_specs_own_sentence():
+    r = run([SRC, CS], {SRC: nb_json(code("x = 1"))})
+    assert r["entries"] == []
+    assert [x["reason"] for x in r["excluded"]] == \
+        [f"Search-07-Demo-Python.ipynb: target {CS} is already on the ref"]
+
+
+def test_a_rust_request_needs_the_csharp_prerequisite():
+    r = run([SRC], {SRC: nb_json(code("x = 1"))}, limits={"langs": ("rust",)})
+    assert r["entries"] == []
+    assert "no C# twin on the ref" in r["excluded"][0]["reason"]
+    r2 = run([SRC, CS], {SRC: nb_json(code("x = 1"))}, limits={"langs": ("rust",)})
+    assert (r2["entries"][0]["target"], r2["entries"][0]["lang"]) == (RS, "rust")
+
+
+def test_a_csharp_request_is_refused_when_the_rust_twin_claims_it_first():
+    r = run([SRC, RS], {SRC: nb_json(code("x = 1"))})
+    assert r["entries"] == []
+    assert "the Rust twin is on the ref" in r["excluded"][0]["reason"]
+
+
+def test_a_bare_notebook_is_paired_like_a_python_one():
+    r = run([BARE], {BARE: nb_json(code("x = 1"))})
+    assert r["entries"][0]["target"] == f"{FOLDER}/Search-08-Native-CSharp.ipynb"
+    assert r["entries"][0]["grain"] == "Search-08-Native"
+
+
+# ---- what blank_spec does not judge: is this a GOOD grain --------------------------------
+
+def test_a_notebook_without_a_code_cell_is_not_a_grain():
+    r = run([SRC], {SRC: nb_json(md("# seulement du texte"))})
+    assert r["excluded"] == [{"source": SRC, "reason": "no-code-cell"}]
+
+
+def test_a_broken_or_non_notebook_blob_is_dropped_not_ranked():
+    bad = {SRC: "{not json", BARE: json.dumps(["a list"])}
+    r = run([SRC, BARE], bad)
+    assert [x["reason"] for x in r["excluded"]] == ["not-notebook", "not-notebook"]
+
+
+def test_a_source_too_large_for_one_grain_is_dropped_with_its_own_reason():
+    big = nb_json(*[code(f"v{i} = {i}") for i in range(5)])
+    r = run([SRC], {SRC: big}, limits={"max_cells": 4})
+    assert r["excluded"] == [{"source": SRC, "reason": "too-many-cells"}]
+    r2 = run([SRC], {SRC: nb_json(code("x = 1"))}, limits={"max_bytes": 10})
+    assert r2["excluded"] == [{"source": SRC, "reason": "too-large"}]
+
+
+def test_network_and_missing_libraries_penalise_the_tier_in_that_order():
+    clean = nb_json(code("print(1)"))
+    net = nb_json(code("!pip install foo"), code("print(1)"))
+    gap = nb_json(code("import networkx as nx"))
+    both = nb_json(code("!wget http://x/y.csv"), code("from scipy import stats"))
+    r = run([SRC, BARE, f"{FOLDER}/A.ipynb", f"{FOLDER}/B.ipynb"],
+            {SRC: clean, BARE: net,
+             f"{FOLDER}/A.ipynb": gap, f"{FOLDER}/B.ipynb": both})
+    tiers = {e["source"]: e["tier"] for e in r["entries"]}
+    assert tiers == {SRC: "a", BARE: "b", f"{FOLDER}/A.ipynb": "b", f"{FOLDER}/B.ipynb": "c"}
+    assert r["entries"][0]["source"] == SRC           # tier a first
+    assert [e["tier"] for e in r["entries"]] == ["a", "b", "b", "c"]
+
+
+def test_within_a_tier_more_cells_win_then_the_path():
+    a = f"{FOLDER}/A.ipynb"
+    b = f"{FOLDER}/B.ipynb"
+    r = run([b, a, SRC], {SRC: nb_json(code("x = 1")),
+                          a: nb_json(*[code("y = 1") for _ in range(3)]),
+                          b: nb_json(code("z = 1"))})
+    assert [e["source"] for e in r["entries"]] == [a, b, SRC]
+
+
+def test_exclude_network_drops_instead_of_penalising():
+    net = nb_json(code("!pip install foo"))
+    r = run([SRC], {SRC: net}, limits={"exclude_network": True})
+    assert r["excluded"] == [{"source": SRC, "reason": "network-dependency"}]
+    r2 = run([SRC], {SRC: net})
+    assert r2["entries"][0]["tier"] == "b"
+
+
+# ---- idempotence and bounds -------------------------------------------------------------
+
+def test_a_known_source_is_skipped_so_a_cycle_stays_idempotent():
+    r = run([SRC, BARE], {SRC: nb_json(code("x = 1")), BARE: nb_json(code("y = 1"))},
+            known=frozenset({SRC}))
+    assert [e["source"] for e in r["entries"]] == [BARE]
+    assert {"source": SRC, "reason": "known"} in r["excluded"]
+
+
+def test_the_limit_keeps_the_best_first_and_zero_keeps_everything():
+    paths = [f"{FOLDER}/N{i}.ipynb" for i in range(3)]
+    blobs = {p: nb_json(*[code("q = 1") for _ in range(i + 1)]) for i, p in enumerate(paths)}
+    assert [e["source"] for e in run(paths, blobs, limits={"limit": 2})["entries"]] == \
+        [paths[2], paths[1]]
+    assert len(run(paths, blobs, limits={"limit": 0})["entries"]) == 3
+
+
+def test_both_languages_are_requested_but_one_is_eligible_at_a_time():
+    """The C# grain comes first: once its twin exists the Rust one opens, never both."""
+    reads = []
+
+    def read(p):
+        reads.append(p)
+        return nb_json(code("x = 1"))
+
+    r = cand.select([SRC, BARE], read, cand.Limits(langs=("csharp", "rust")))
+    assert [(e["source"], e["lang"]) for e in r["entries"]] == [(SRC, "csharp"), (BARE, "csharp")]
+    assert reads == [SRC, BARE]                        # one blob read per source, whatever the langs
+    r2 = cand.select([SRC, CS], read, cand.Limits(langs=("csharp", "rust")))
+    assert [(e["source"], e["lang"]) for e in r2["entries"]] == [(SRC, "rust")]
+
+
+# ---- the real reader and the CLI -------------------------------------------------------
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
+def test_end_to_end_on_a_throwaway_repository(tmp_path):
+    other = f"{FOLDER}/Search-09-Other-Python.ipynb"
+    other_cs = f"{FOLDER}/Search-09-Other-CSharp.ipynb"
+    repo = tmp_path / "repo"
+    (repo / FOLDER).mkdir(parents=True)
+    for rel in (SRC, CS, other):
+        (repo / rel).write_text(nb_json(code("x = 1")), encoding="utf-8")
+    for cmd in (["init", "-q"], ["add", "-A"],
+                ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
+        subprocess.run(["git", "-C", str(repo), *cmd], check=True)
+    report = tmp_path / "report.json"
+    specs = tmp_path / "specs.json"
+    known = tmp_path / "known.txt"
+    known.write_text("# fed on 04/12\n" + other + "\n", encoding="utf-8")
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--known", str(known),
+                      "--report", str(report), "--specs", str(specs), "--parent", "30321"]) == 2
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert {"source": other, "reason": "known"} in data["excluded"]
+    assert "is already on the ref" in [x["reason"] for x in data["excluded"] if x["source"] == SRC][0]
+
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--report", str(report),
+                      "--specs", str(specs), "--parent", "30321"]) == 0
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert [e["source"] for e in data["entries"]] == [other]
+    written = json.loads(specs.read_text(encoding="utf-8"))
+    assert written["defaults"] == {"parent": 30321}
+    assert written["specs"] == [{"file": "Search-09-Other-Python.ipynb",
+                                 "title": "Parité C# : Search-09-Other", "grain": "Search-09-Other",
+                                 "parent": 30321, "source": other, "target": other_cs, "lang": "csharp"}]
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--specs", str(specs)]) == 2
