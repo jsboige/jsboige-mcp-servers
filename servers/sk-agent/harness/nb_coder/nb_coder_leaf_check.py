@@ -44,6 +44,10 @@ TARGET_RE = re.compile(r"MyIA\.AI\.Notebooks/\S+?-(?:Rust|CSharp)\.ipynb")
 CIBLE_RE = re.compile(
     r"^[ \t>*_-]*Cible\b[^\n]*?(MyIA\.AI\.Notebooks/\S+?-(?:Rust|CSharp)\.ipynb)", re.M)
 SOURCE_SUFFIX = "-Python.ipynb"
+# The declared source, as blank_spec writes it. A source without the -Python suffix
+# (`2.2-Descente-de-gradient.ipynb` -> `...-CSharp.ipynb`) cannot be derived from its target.
+SOURCE_RE = re.compile(
+    r"^[ \t>*_-]*Source Python\s*:\s*`(MyIA\.AI\.Notebooks/[^`\n]+?\.ipynb)`", re.M)
 PARENT_RE = re.compile(r"Parent\s*:\s*#(\d+)")
 DEP_RE = re.compile(r":dep\s+\S+")
 
@@ -139,6 +143,13 @@ def source_twin(target: str | None) -> str | None:
     return None
 
 
+def source_path(body: str, target: str | None) -> str | None:
+    """The leaf's source notebook: the one its « Source Python » line declares, else the
+    -Python twin derived from the target."""
+    m = SOURCE_RE.search(body or "")
+    return m.group(1) if m else source_twin(target)
+
+
 def csharp_twin(target: str | None) -> str | None:
     return target.replace("-Rust.ipynb", "-CSharp.ipynb") if target else None
 
@@ -165,7 +176,7 @@ def leaf_verdict(issue: int, *, gh, tree, lane: str, repo: str = "jsboige/CoursI
     marks = parse_marks(bodies)
     held = holder_of(marks, lane)
     target = target_path(body)
-    src = source_twin(target)
+    src = source_path(body, target)
     cs = csharp_twin(target)
     v = {
         "issue": issue,
@@ -176,6 +187,7 @@ def leaf_verdict(issue: int, *, gh, tree, lane: str, repo: str = "jsboige/CoursI
         "last_marker": marks[-1] if marks else None,
         "reopened_by": reopened_by(bodies),
         "target": target,
+        "source": src,
         "rust_on_main": (target in tree) if target else None,
         "source_on_main": (src in tree) if src else None,
         "csharp_on_main": (cs in tree) if cs else None,
