@@ -211,6 +211,19 @@ describe('#5106 failover banner — end to end through the cloud tier', { timeou
     expect(archive).toContain('summaryServedBy: GPT-6.1 Terra (po-2025)');
     // The archive's own copy of the messages/status carries no banner either.
     expect(archive).not.toMatch(/\[claudish\] Failover model active/i);
+
+    // 7. #5166 — the CONDENSATION notice NAMES the model that answered. It says
+    //    who SERVED the call (read from the banner), not the role that was
+    //    requested: `claude-sonnet-5-5` is the cloud tier's model id in this
+    //    harness, and naming it would repeat the constat (vllm#651) — « via
+    //    cloud » read as a cloud synthesis when the answer came from elsewhere.
+    const noticeIdx = md.indexOf('**CONDENSATION**');
+    expect(noticeIdx).toBeGreaterThanOrEqual(0);
+    const notice = md.slice(noticeIdx, noticeIdx + 1500);
+    expect(notice).toContain('servi par GPT-6.1 Terra (po-2025)');
+    expect(notice).not.toContain('servi par claude-sonnet-5-5');
+    // The route marker is untouched: the name is added after it, never in its place.
+    expect(notice).toContain('via cloud (cloud-first #4434)');
   });
 
   it('strips a preamble and a banner written afresh by the summary SIZE GUARD (its own LLM call)', async () => {

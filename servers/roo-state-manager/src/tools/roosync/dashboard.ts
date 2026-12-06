@@ -8692,6 +8692,25 @@ function stampServedBy(stats: LLMCallStats, notice: HubFailoverNotice): void {
 }
 
 /**
+ * #5166 : le nom du modèle qui a RÉPONDU, quand il est connu.
+ *
+ * `servedBy` (#5106 b) dit QUI a servi l'appel (le hub a substitué un modèle) ;
+ * `fallbackModel` est le RÔLE demandé au tier cloud. Priorité au premier : le
+ * second peut nommer un modèle qui n'a pas répondu. Sans ce nom, la clause
+ * « via cloud » attribue au cloud une sortie locale (constat vllm#651, 29/11 :
+ * 5 condensations mesurées, signature max_tokens=2560 ua=OpenAI/JS, fin en
+ * stop=max_tokens — un 4B local tronqué, publié comme une synthèse cloud).
+ *
+ * La clause reste lisible sans ce suffixe : il s'ajoute à la fin, la taille
+ * et le marqueur de provenance (« cloud-first #4434 », « via fallback cloud »)
+ * ne bougent pas.
+ */
+function servedModelSuffix(stats: { servedBy?: string; fallbackModel?: string }): string {
+  const model = stats.servedBy ?? stats.fallbackModel;
+  return model ? ` — servi par ${model}` : '';
+}
+
+/**
  * Condense les messages intercom : archive les anciens, conserve les récents.
  * Met à jour le statut avec les informations des messages archivés (#858 Phase 2).
  * Si le statut ou le résumé dépasse les limites de taille, auto-condense via LLM.
@@ -9329,20 +9348,28 @@ ${archiveMessages}
   // makes the pass `fallback-cloud` even when the summary came from the primary.
   // Qualify the status line with its own provenance so the two surfaces agree.
   const statusViaCloud = statusCall.stats.fallbackUsed === true;
-  const summaryClause = !llmSummary
+  const summaryClauseBase = !llmSummary
     ? `RÉSUMÉ ABSENT (échec LLM) — messages archivés SANS résumé : \`archive/${path.basename(archivePath)}\``
     : summaryViaCloud && summaryCall.stats.cloudFirst === true
       ? `résumé généré via cloud (cloud-first #4434, ${(summarySizeBytes / 1024).toFixed(1)}KB)`
       : summaryViaCloud
         ? `résumé généré via fallback cloud (${(summarySizeBytes / 1024).toFixed(1)}KB, modèle primaire en échec)`
         : `résumé LLM généré (${(summarySizeBytes / 1024).toFixed(1)}KB)`;
+  // #5166 : un résumé PUBLIÉ nomme le modèle qui l'a produit ; la branche
+  // « RÉSUMÉ ABSENT » n'en publie aucun et reste telle quelle.
+  const summaryClause = llmSummary ? summaryClauseBase + servedModelSuffix(summaryCall.stats) : summaryClauseBase;
   // #4205 honesty : même algebra que summaryClause — une passe skippée dit
   // « Statut conservé », pas « Statut mis à jour ».
-  const statusClause = !statusDecision.regenerate
+  const statusClauseBase = !statusDecision.regenerate
     ? `Statut conservé (skip #4205, ${statusDecision.reason})`
     : statusKeptOnLegFailure
       ? `Statut conservé (jambe statut en échec : ${statusCall.stats.finalOutcome} — résumé gardé, #4434)`
       : `Statut mis à jour${statusViaCloud ? (statusCall.stats.cloudFirst === true ? ' via cloud (cloud-first #4434)' : ' via fallback cloud') : ''} (${(statusSizeBytes / 1024).toFixed(1)}KB)`;
+  // #5166 : même règle — seul un statut ÉCRIT nomme son modèle ; un statut
+  // conservé (skip ou jambe en échec) n'a pas de modèle à revendiquer.
+  const statusClause = statusDecision.regenerate && !statusKeptOnLegFailure
+    ? statusClauseBase + servedModelSuffix(statusCall.stats)
+    : statusClauseBase;
   const totalElapsed = Date.now() - condensationStart;
   const condenseNotice: IntercomMessage = {
     id: generateMessageId('system', 'system'),

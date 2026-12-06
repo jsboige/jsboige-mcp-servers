@@ -207,6 +207,33 @@ describe('#2719 condensation notice honesty (silent summary failure)', { timeout
     expect(md).not.toContain('via fallback cloud');
   });
 
+  it('(t5) #5166 — the notice NAMES the model that answered, not only the route', async () => {
+    // Le constat (vllm#651, 29/11) : « via cloud » se lit comme une synthèse
+    // cloud alors que le modèle qui a répondu peut être un 4B LOCAL de dernier
+    // repli (signature max_tokens=2560 ua=OpenAI/JS, fin en stop=max_tokens).
+    // Le libellé nomme donc le modèle servi.
+    process.env.CONDENSE_STATUS_CLOUD_FIRST = '0';
+    process.env.CONDENSE_SUMMARY_CLOUD_FIRST = '0';
+    mockGetPrimaryClient.mockReturnValue({
+      chat: { completions: { create: mockPrimaryCreate } },
+    });
+    mockPrimaryCreate.mockRejectedValue(new Error('vLLM down'));
+    mockGetFallbackClient.mockReturnValue({
+      chat: { completions: { create: mockFallbackCreate } },
+    });
+    mockFallbackCreate.mockResolvedValue({
+      choices: [{ message: { content: '## Cloud summary\n\n### Thèmes principaux\n- Salvaged by the cloud tier.\n\n### Actions et résultats\n- [DONE] test\n\n### Décisions et métriques\n- none\n\n### États transverses\n- aucun' } }],
+    });
+
+    await fillUntilCondensed();
+
+    const md = await readDashboardFile();
+    // The route marker is unchanged — the model name is ADDED, nothing is replaced.
+    expect(md).toContain('résumé généré via fallback cloud');
+    // #5166 : the model that answered is named (the cloud tier's model id here).
+    expect(md).toContain('servi par glm-5.3-flash');
+  });
+
   it('(t4) status leg salvaged by cloud, summary from primary → notice carries the status provenance, message carries the cloud marker', async () => {
     // Route the PRIMARY by prompt: the summary leg (system prompt "synthèse de
     // communications inter-agents") succeeds on the primary, the status leg
