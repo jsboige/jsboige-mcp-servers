@@ -19,7 +19,7 @@
  *     content is that lane's removal.
  *
  * Caps are enforced in the writer transaction under a per-key advisory lock
- * (two lanes cannot both pass "total + mine ≤ cap"): 2 KB per block and 25% of
+ * (two lanes cannot both pass "total + mine ≤ cap"): 4 KB per block and 25% of
  * the dashboard budget by default, both env-tunable, refusals naming the
  * numbers. Age is read from the head row's `created_at`; a block older than
  * `ROOSYNC_PINNED_STALE_DAYS` is FLAGGED on read, never deleted silently.
