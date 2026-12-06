@@ -7428,6 +7428,22 @@ export interface StatusBudgetPassResult {
  * testable : aucun log, aucun I/O ; l'appelant télémètre et archive.
  */
 export function enforceStatusBudget(status: string, now: Date = new Date()): StatusBudgetPassResult {
+  // #5106 R2 (arbitrage coordinateur 06/12) — the deterministic pass re-emits a
+  // status and moves whole bullets into its archive section with NO LLM in
+  // between, so a hub failover banner already in the input status survives every
+  // reflow between two LLM condensations. Strip it on the pass's own input: both
+  // the re-emitted status and the moved bullets derive from `lines` below, so one
+  // call here cleans both, at every call site (success path + kept-status
+  // fallback). Also drop the two measured model-identity preambles, but only when
+  // they precede a level-2 status heading; preserve refusal/omission markers and
+  // arbitrary leading content. Banner-free inputs stay byte-identical, so budget
+  // accounting is unchanged for ordinary statuses.
+  status = stripFailoverNotice(status).content;
+  const statusLines = status.split('\n');
+  const statusHeading = statusLines.findIndex(line => /^##\s/.test(line));
+  if (statusHeading > 0 && statusLines.slice(0, statusHeading).some(line => MODEL_IDENTITY_PREAMBLE_START.test(line))) {
+    status = statusLines.slice(statusHeading).join('\n');
+  }
   const bytesBefore = Buffer.byteLength(status, 'utf8');
   const lines = status.split('\n');
   const headingIdx: number[] = [];
@@ -8565,6 +8581,10 @@ const FAILOVER_BANNER_START = /^\s*\*{0,2}\s*\[claudish\]\s+Failover model activ
 const FAILOVER_ROLE_BULLET = /`([^`]+)`\s+(?:is being served by|est servi par|servi par)\s+\*\*(.+?)\*\*\s*\(`([^`]+)`\)\s*(?:[—–]\s*(.+?))?\s*$/i;
 // Closing sentence: EN `cascade of budget substitutions` / FR `cascade de substitutions budgétaires`.
 const FAILOVER_BANNER_CLOSE = /cascade (?:of budget substitutions|de substitutions budg[ée]taires)/i;
+// #5106 R2: measured model-identity prose that can precede a valid status body.
+// Keep this narrow: arbitrary status preambles (notably #2719 refusal markers)
+// are meaningful and must not be removed.
+const MODEL_IDENTITY_PREAMBLE_START = /^\s*Je ne suis pas Claude\.\s+Je suis un assistant IA développ[ée] par (?:Anthropic|DeepSeek)\b/i;
 
 /**
  * #5106 review — the banner block is BOUNDED. The strip used to take every blank or
