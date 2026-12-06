@@ -28,10 +28,16 @@ import type {
   RooSyncMessageUpdate,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  RooSyncPinnedBlockInput,
+  RooSyncPinnedHeadRow,
+  RooSyncPinnedWriteOutcome,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
 import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+
+/** Terminal failure states the shared retry engine produces (#5148 generic). */
+type RetryFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
 
 // ─── Circuit Breaker ───────────────────────────────────────────────
 
@@ -791,6 +797,174 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     }
   }
 
+  // ─── #5148 — pinned dashboard blocks ───────────────────────────
+
+  /**
+   * Write (or remove) one lane's pinned block as a BORN-ARCHIVED journal row.
+   *
+   * Why born archived: the live set is `archived_at IS NULL`. Condensation reads
+   * that set, regenerates the status from it and stamps only rows in it — so a
+   * pinned row is invisible to every condensation by construction (byte for
+   * byte) while the census (archived predicate) keeps the whole trace history.
+   *
+   * The advisory lock makes the caps true across seats: without it two lanes
+   * could both pass "total + mine ≤ cap" and land over it. Everything else is
+   * single-statement and idempotent (the trace id is unique).
+   */
+  async writeRooSyncPinnedBlock(input: RooSyncPinnedBlockInput): Promise<RooSyncPinnedWriteOutcome> {
+    return this.withRetryGeneric<RooSyncPinnedWriteOutcome>(
+      'writeRooSyncPinnedBlock',
+      () => this.writeRooSyncPinnedBlockTx(input),
+      (reason, detail) => ({ ok: false, reason: 'error', detail: `${reason}: ${detail}`, heads: null }),
+      () => ({ ok: true, reason: 'written', heads: null }),
+    );
+  }
+
+  private async writeRooSyncPinnedBlockTx(input: RooSyncPinnedBlockInput): Promise<RooSyncPinnedWriteOutcome> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`roosync-pinned:${input.dashboardKey}`]);
+
+      // Same retired-skip contract as every dashboard write (#4596 (ii)): a
+      // merged-away key takes no new rows, and the caller is told so.
+      const retiredMark = await client.query(
+        `SELECT 1 FROM roosync_dashboard_retirements
+         WHERE source_key = $1 AND lifted_at IS NULL
+         LIMIT 1`,
+        [input.dashboardKey]
+      );
+      if (retiredMark.rows.length > 0) {
+        await client.query('COMMIT');
+        return { ok: false, reason: 'retired-skip', detail: `clé retirée (#3782) : ${input.dashboardKey}`, heads: null };
+      }
+
+      const exists = await client.query(
+        `SELECT 1 FROM roosync_dashboards WHERE key = $1 LIMIT 1`,
+        [input.dashboardKey]
+      );
+      if (exists.rows.length === 0) {
+        await client.query('COMMIT');
+        return { ok: false, reason: 'dashboard-absent', detail: `aucune ligne PG pour ${input.dashboardKey}`, heads: null };
+      }
+
+      const heads = await this.readPinnedHeads(client, input.dashboardKey);
+      const laneHead = heads.find(h => h.author_machine === input.machine && h.author_workspace === input.workspace);
+      const blockBytes = Buffer.byteLength(input.content, 'utf8');
+      const otherBytes = heads
+        .filter(h => !(h.author_machine === input.machine && h.author_workspace === input.workspace))
+        .reduce((sum, h) => sum + Buffer.byteLength(h.content, 'utf8'), 0);
+      const afterBytes = otherBytes + blockBytes;
+
+      if (input.content === '' && !laneHead) {
+        // Removing a block that does not exist is a no-op, not a trace row.
+        await client.query('COMMIT');
+        return { ok: true, reason: 'unchanged', blockBytes: 0, dashboardBytes: otherBytes, heads };
+      }
+
+      // ms#2097 review A: an identical re-post on a head already flagged stale writes
+      // a fresh head (at most one row per stale period per lane), so confirming a
+      // block lifts the flag. Same floor-of-days rule as the reader's ageDays.
+      const headStale =
+        !!laneHead && input.staleDays !== undefined &&
+        Math.floor(Math.max(0, Date.now() - new Date(laneHead.created_at).getTime()) / 86_400_000) >= input.staleDays;
+      if (laneHead && laneHead.content === input.content && !headStale) {
+        await client.query('COMMIT');
+        return { ok: true, reason: 'unchanged', blockBytes, dashboardBytes: otherBytes + Buffer.byteLength(laneHead.content, 'utf8'), heads };
+      }
+
+      // Caps: refusal names the numbers, nothing is written.
+      if (blockBytes > input.maxBlockBytes) {
+        await client.query('COMMIT');
+        return {
+          ok: false,
+          reason: 'cap-block',
+          detail: `bloc ${blockBytes} octets > limite ${input.maxBlockBytes} (ROOSYNC_PINNED_BLOCK_MAX_BYTES)`,
+          blockBytes,
+          dashboardBytes: otherBytes + Buffer.byteLength(laneHead?.content ?? '', 'utf8'),
+          heads,
+        };
+      }
+      // ms#2097 review N1: a removal can only lower the total — never refuse it, even
+      // when the other lanes already sit over a cap lowered after they wrote.
+      if (input.content !== '' && afterBytes > input.maxDashboardBytes) {
+        await client.query('COMMIT');
+        return {
+          ok: false,
+          reason: 'cap-dashboard',
+          detail: `total ${afterBytes} octets > limite ${input.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_PCT du budget dashboard)`,
+          blockBytes,
+          dashboardBytes: otherBytes + Buffer.byteLength(laneHead?.content ?? '', 'utf8'),
+          heads,
+        };
+      }
+
+      const tags = input.actorTag ? ['PINNED', input.actorTag] : ['PINNED'];
+      const inserted = await client.query(
+        `INSERT INTO roosync_dashboard_messages
+           (dashboard_key, message_id, author_machine, author_workspace,
+            content, tags, team_stage, reply_to, acknowledged_at, created_at, archived_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NULL, NULL, NULL, NOW(), NOW())
+         ON CONFLICT (dashboard_key, message_id) DO NOTHING`,
+        [input.dashboardKey, input.messageId, input.machine, input.workspace, input.content, JSON.stringify(tags)]
+      );
+      // ms#2097 review N2: DO NOTHING keeps the write idempotent, but a trace-id
+      // collision would have answered "written" with nothing written. A same-call
+      // retry never lands here (its head already matches → `unchanged` above).
+      if (inserted.rowCount === 0) {
+        await client.query('COMMIT');
+        return {
+          ok: false,
+          reason: 'error',
+          detail: `identifiant de trace déjà pris (${input.messageId}) — rien écrit, reposter le bloc`,
+          blockBytes,
+          dashboardBytes: otherBytes + Buffer.byteLength(laneHead?.content ?? '', 'utf8'),
+          heads,
+        };
+      }
+      const after = await this.readPinnedHeads(client, input.dashboardKey);
+
+      await client.query('COMMIT');
+      return { ok: true, reason: 'written', blockBytes, dashboardBytes: afterBytes, heads: after };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async readPinnedHeads(
+    client: pg.PoolClient,
+    key: string
+  ): Promise<RooSyncPinnedHeadRow[]> {
+    const result = await client.query(
+      `SELECT DISTINCT ON (author_machine, author_workspace)
+              id, message_id, author_machine, author_workspace, content, tags, created_at
+       FROM roosync_dashboard_messages
+       WHERE dashboard_key = $1
+         AND archived_at IS NOT NULL
+         AND tags @> '["PINNED"]'::jsonb
+         AND message_id LIKE '%:pinned-%'
+       ORDER BY author_machine ASC, author_workspace ASC, id DESC`,
+      [key]
+    );
+    return result.rows.map((row: Record<string, unknown>) => ({
+      id: Number(row.id),
+      message_id: String(row.message_id ?? ''),
+      author_machine: String(row.author_machine),
+      author_workspace: String(row.author_workspace),
+      content: String(row.content ?? ''),
+      tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
+      created_at:
+        row.created_at instanceof Date
+          ? row.created_at.toISOString()
+          : String(row.created_at),
+    }));
+  }
+
   /**
    * Drop a dashboard row + its journal (FK ON DELETE CASCADE, migrations/002).
    * Called when the GDrive file itself is deleted (handleDelete) — archives on
@@ -1169,6 +1343,28 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     label: string,
     fn: () => Promise<UnifiedStoreWriteOutcome | void>
   ): Promise<UnifiedStoreWriteOutcome> {
+    return this.withRetryGeneric<UnifiedStoreWriteOutcome>(
+      label,
+      fn,
+      ((reason, detail) => ({ ok: false, reason, detail })) as (
+        reason: RetryFailureReason,
+        detail: string
+      ) => UnifiedStoreWriteOutcome,
+      () => ({ ok: true, reason: 'written' }),
+    );
+  }
+
+  /**
+   * #5148 — the engine above, typed for an outcome family other than
+   * `UnifiedStoreWriteOutcome` (the pinned writer answers with caps, sizes and
+   * the heads it read). Each family supplies how its terminal states read.
+   */
+  private async withRetryGeneric<T>(
+    label: string,
+    fn: () => Promise<T | void>,
+    toFailure: (reason: RetryFailureReason, detail: string) => T,
+    toWritten: () => T,
+  ): Promise<T> {
     this.metrics.upsertsTotal++;
 
     if (!this.breaker.allow()) {
@@ -1176,7 +1372,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       const state = this.breaker.getState();
       const detail = `circuit breaker ${state}`;
       console.warn(`[PgUnifiedStoreWriter] Circuit breaker ${state}, skipping ${label}`);
-      return { ok: false, reason: 'breaker-skip', detail };
+      return toFailure('breaker-skip', detail);
     }
 
     let lastError: Error | null = null;
@@ -1185,7 +1381,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         const outcome = await fn();
         this.breaker.recordSuccess();
         this.metrics.upsertsSuccess++;
-        return outcome ?? { ok: true, reason: 'written' };
+        return outcome ?? toWritten();
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
 
@@ -1200,7 +1396,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
           console.error(
             `[PgUnifiedStoreWriter] ${label} failed (deterministic data error, not retried): ${lastError.message}`
           );
-          return { ok: false, reason: 'deterministic', detail: lastError.message };
+          return toFailure('deterministic', lastError.message);
         }
 
         if (attempt < this.maxRetries) {
@@ -1228,7 +1424,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     console.error(
       `[PgUnifiedStoreWriter] ${label} failed after ${this.maxRetries + 1} attempts: ${lastError?.message}. Circuit breaker: ${this.breaker.getState()}`
     );
-    return { ok: false, reason: 'exhausted', detail: lastError?.message ?? 'unknown error' };
+    return toFailure('exhausted', lastError?.message ?? 'unknown error');
   }
 
   // ─── Observability ────────────────────────────────────────────

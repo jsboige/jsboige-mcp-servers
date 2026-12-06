@@ -32,6 +32,7 @@ import type {
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
   DashboardTagCensusRow,
+  RooSyncPinnedHeadRow,
   DashboardRetirementMark,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
@@ -340,6 +341,17 @@ export interface IUnifiedStoreReader {
    */
   getRooSyncDashboardTagCensusRows(tags: string[], sinceIso: string | null, key: string | null): Promise<DashboardTagCensusRow[]>;
 
+  /**
+   * #5148 — the newest pinned trace row of EVERY lane on a key, one row per
+   * `(author_machine, author_workspace)`, ordered by lane. Pinned rows are
+   * born archived, so they only ever live on this archived predicate; the
+   * caller treats an empty `content` head as "the lane removed its block".
+   * Empty array = no lane pinned anything on that key; an unreachable store
+   * THROWS (the caller reads that as "pinned state not served", never as
+   * "nothing pinned").
+   */
+  getRooSyncPinnedHeads(key: string): Promise<RooSyncPinnedHeadRow[]>;
+
   // ─── RooSync attachment reads (#3151 §7.5.2) ─────────────────────
 
   /**
@@ -432,6 +444,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardMessagesByTags(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardTagCensusRows(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<DashboardTagCensusRow[]> { return []; }
+  async getRooSyncPinnedHeads(_key: string): Promise<RooSyncPinnedHeadRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
   async scanRooSyncAttachments(_messageId?: string): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
