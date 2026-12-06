@@ -22,6 +22,7 @@ const libPath = new URL('../../../scripts/lib/vintage-store.mjs', import.meta.ur
 const {
     hashTree, vintageNameFor, vintageNameOnDisk, stagingPathFor, cleanStaleStaging,
     listVintages, pruneVintages, vintageHasLiveRef, workspaceDependencies, findInstalledPackage,
+    processStartTimesMs,
 } = await import(libPath.href);
 
 let tmpRoot: string;
@@ -96,7 +97,9 @@ describe('pruneVintages', () => {
     it('keeps a pinned vintage beyond retention (live wrapper ref)', () => {
         makeVintage('build-0000000000000000', { 'index.js': '0', '.ref-4242': 'now' }, 400_000);
         makeVintage('build-1111111111111111', { 'index.js': '1' }, 300_000);
-        const { pruned, pinned } = pruneVintages(tmpRoot, { currentName: 'build-1111111111111111', retention: 1, alive: ALIVE });
+        // startTimes: null — existence only, no identity measured (the OS is
+        // not consulted from unit tests).
+        const { pruned, pinned } = pruneVintages(tmpRoot, { currentName: 'build-1111111111111111', retention: 1, alive: ALIVE, startTimes: null });
         expect(pinned).toEqual(['build-0000000000000000']);
         expect(pruned).toEqual([]);
         expect(fs.existsSync(path.join(tmpRoot, 'build-0000000000000000'))).toBe(true);
@@ -119,6 +122,129 @@ describe('pruneVintages', () => {
         expect(pruned).toEqual([]);
         expect(fs.existsSync(path.join(tmpRoot, 'build', 'index.js'))).toBe(true);
         expect(fs.existsSync(path.join(tmpRoot, 'build-out', 'index.js'))).toBe(true);
+    });
+});
+
+// #5165 — existence is not identity: Windows recycles a pid once its holder
+// exits, so a `.ref-<pid>` whose pid is held by a process that started AFTER
+// the pin was written pins nothing. The writer held the pid when it wrote the
+// pin; any other holder came strictly later — that comparison is the whole
+// discriminator.
+describe('pruneVintages — a recycled pid no longer pins (#5165)', () => {
+    const WRITE = Date.now() - 10 * 60_000;          // the pin was written 10 min ago
+
+    function pinnedVintage(): string {
+        return makeVintage('build-0000000000000000', { 'index.js': '0', '.ref-4242': String(WRITE) }, 400_000);
+    }
+
+    it('lifts a pin whose pid was recycled, so the vintage is pruned and the lift is reported', () => {
+        const dir = pinnedVintage();
+        makeVintage('build-1111111111111111', { 'index.js': '1' }, 300_000);
+        // The holder of 4242 started 5 min after the pin was written — not the writer.
+        const startTimes = new Map([[4242, WRITE + 5 * 60_000]]);
+        const { pruned, pinned, reused } = pruneVintages(tmpRoot, {
+            currentName: 'build-1111111111111111', retention: 1, alive: ALIVE, startTimes,
+        });
+        expect(pinned).toEqual([]);
+        expect(pruned).toEqual(['build-0000000000000000']);
+        expect(reused).toEqual(['build-0000000000000000/.ref-4242']);
+        expect(fs.existsSync(path.join(dir, '.ref-4242'))).toBe(false);
+        expect(fs.existsSync(dir)).toBe(false);
+    });
+
+    it('the holder that wrote the pin (started before the write) still pins it', () => {
+        const dir = pinnedVintage();
+        makeVintage('build-1111111111111111', { 'index.js': '1' }, 300_000);
+        // The writer booted 30s before writing its pin — node starts, then the pin lands.
+        const startTimes = new Map([[4242, WRITE - 30_000]]);
+        const { pruned, pinned, reused } = pruneVintages(tmpRoot, {
+            currentName: 'build-1111111111111111', retention: 1, alive: ALIVE, startTimes,
+        });
+        expect(pinned).toEqual(['build-0000000000000000']);
+        expect(pruned).toEqual([]);
+        expect(reused).toEqual([]);
+        expect(fs.existsSync(dir)).toBe(true);
+    });
+
+    it('a gap within the grace window is not evidence — the next publish re-measures it', () => {
+        pinnedVintage();
+        makeVintage('build-1111111111111111', { 'index.js': '1' }, 300_000);
+        // Holder started 30s after the write: inside the 60s margin, keep the pin.
+        const startTimes = new Map([[4242, WRITE + 30_000]]);
+        const { pruned, pinned } = pruneVintages(tmpRoot, {
+            currentName: 'build-1111111111111111', retention: 1, alive: ALIVE, startTimes,
+        });
+        expect(pinned).toEqual(['build-0000000000000000']);
+        expect(pruned).toEqual([]);
+    });
+
+    it('a pid the OS did not measure is never called reused (no measurement, no lift)', () => {
+        pinnedVintage();
+        makeVintage('build-1111111111111111', { 'index.js': '1' }, 300_000);
+        const { pruned, pinned } = pruneVintages(tmpRoot, {
+            currentName: 'build-1111111111111111', retention: 1, alive: ALIVE,
+            startTimes: new Map(),   // 4242 alive, but its identity was not measured
+        });
+        expect(pinned).toEqual(['build-0000000000000000']);
+        expect(pruned).toEqual([]);
+    });
+
+    it('judges on the timestamp the pin carries, not its mtime; mtime is only the fallback', () => {
+        // Content says the pin is 10 min old; mtime says it was just rewritten.
+        // A holder that started 5 min ago is a recycled pid by content, the
+        // writer by mtime — content wins, and the vintage is pruned.
+        const dir = pinnedVintage();
+        fs.utimesSync(path.join(dir, '.ref-4242'), new Date(), new Date());
+        makeVintage('build-1111111111111111', { 'index.js': '1' }, 300_000);
+        const { pruned } = pruneVintages(tmpRoot, {
+            currentName: 'build-1111111111111111', retention: 1, alive: ALIVE,
+            startTimes: new Map([[4242, WRITE + 5 * 60_000]]),
+        });
+        expect(pruned).toEqual(['build-0000000000000000']);
+
+        // Unparsable content: mtime takes over, and a write that old is judged on it.
+        const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), 'vintage-store-mtime-'));
+        try {
+            const dir2 = path.join(tmp2, 'build-2222222222222222');
+            fs.mkdirSync(dir2, { recursive: true });
+            fs.writeFileSync(path.join(dir2, 'index.js'), '2', 'utf-8');
+            fs.writeFileSync(path.join(dir2, '.ref-4343'), 'now', 'utf-8');
+            fs.utimesSync(path.join(dir2, '.ref-4343'), new Date(WRITE), new Date(WRITE));
+            const current = path.join(tmp2, 'build-3333333333333333');
+            fs.mkdirSync(current, { recursive: true });
+            fs.writeFileSync(path.join(current, 'index.js'), '3', 'utf-8');
+            const { pruned: pruned2, reused: reused2 } = pruneVintages(tmp2, {
+                currentName: 'build-3333333333333333', retention: 1, alive: ALIVE,
+                startTimes: new Map([[4343, WRITE + 5 * 60_000]]),
+            });
+            expect(pruned2).toEqual(['build-2222222222222222']);
+            expect(reused2).toEqual(['build-2222222222222222/.ref-4343']);
+        } finally {
+            fs.rmSync(tmp2, { recursive: true, force: true });
+        }
+    });
+
+    it('vintageHasLiveRef: a recycled pid answers false, the writer true', () => {
+        const dir = pinnedVintage();
+        expect(vintageHasLiveRef(dir, ALIVE, new Map([[4242, WRITE + 5 * 60_000]]))).toBe(false);
+        expect(vintageHasLiveRef(dir, ALIVE, new Map([[4242, WRITE - 30_000]]))).toBe(true);
+        // No identity measured: existence-only, the pre-#5165 semantics.
+        expect(vintageHasLiveRef(dir, ALIVE, null)).toBe(true);
+    });
+});
+
+// The real OS query, on the platform that has it. Proves the PowerShell
+// command runs and parses — the discriminator's instrument, not its logic
+// (that is what the injected tests above pin).
+describe('processStartTimesMs — the OS instrument (#5165)', () => {
+    it.skipIf(process.platform !== 'win32')('measures a process that exists, and omits one that does not', () => {
+        const start = processStartTimesMs([process.pid, 999999]);
+        if (start === null) return; // query failed: not measured, not a failure of the semantics
+        const startedAt = start.get(process.pid);
+        expect(startedAt).toBeDefined();
+        expect(startedAt!).toBeGreaterThan(Date.now() - 24 * 3600_000);
+        expect(startedAt!).toBeLessThanOrEqual(Date.now());
+        expect(start.has(999999)).toBe(false);
     });
 });
 

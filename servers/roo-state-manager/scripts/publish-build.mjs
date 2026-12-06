@@ -51,12 +51,13 @@
  * Usage: invoked by the `build` npm script after `tsc`.
  * Env: `RSM_BUILD_RETENTION` — number of recent vintages to keep (default 3).
  *
- * @version 1.3.0 — ms#2096 (final rename waited out when another process
- *   holds a handle inside the staged tree; bounded, refusal reported with its
- *   code and paths); 1.2.0 — ms#1910 review (staged publication, hash verified on the
- *   copy, existing same-id tree refused when incomplete); 1.1.0 — issue #4918
- *   (bundled workspace dependencies); 1.0.0 — #3713 (build addressed by
- *   content + hot-swap)
+ * @version 1.4.0 — issue #5165 (a pin whose pid was recycled is lifted, and the
+ *   lift is reported); 1.3.0 — ms#2096 (final rename waited out when another
+ *   process holds a handle inside the staged tree; bounded, refusal reported
+ *   with its code and paths); 1.2.0 — ms#1910 review (staged publication, hash
+ *   verified on the copy, existing same-id tree refused when incomplete);
+ *   1.1.0 — issue #4918 (bundled workspace dependencies); 1.0.0 — #3713 (build
+ *   addressed by content + hot-swap)
  */
 
 import * as fs from 'node:fs';
@@ -215,6 +216,7 @@ fs.writeFileSync(`${markerFile}.tmp`, `${vintageId}\n`, 'utf-8');
 fs.renameSync(`${markerFile}.tmp`, markerFile);
 console.log(`[publish-build] marker → ${vintageId}`);
 
-const { pruned, pinned } = pruneVintages(root, { currentName: vintageId, retention: RETENTION });
+const { pruned, pinned, reused } = pruneVintages(root, { currentName: vintageId, retention: RETENTION });
+for (const r of reused) console.log(`[publish-build] lift ${r} (pid recycled: its holder started after the pin was written, #5165)`);
 for (const p of pinned) console.log(`[publish-build] keep ${p} (live wrapper ref)`);
 for (const p of pruned) console.log(`[publish-build] pruned ${p}`);

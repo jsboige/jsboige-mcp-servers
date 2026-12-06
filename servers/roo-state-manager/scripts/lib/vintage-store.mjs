@@ -31,7 +31,10 @@
  * The id IS the completion witness — a first-copied file (package.json) says
  * nothing about the files that follow it.
  *
- * @version 1.3.0 — issue #5000 (a dependency is regular when its real path is
+ * @version 1.4.0 — issue #5165 (a `.ref-<pid>` pin survives its writer when the
+ *   pid is reused; a pin whose pid now names a process that started AFTER the
+ *   pin was written is lifted, so retention is no longer held open by a dead
+ *   pin); 1.3.0 — issue #5000 (a dependency is regular when its real path is
  *   its own name under its own install tree, so a worktree whose node_modules
  *   is a junction publishes like the checkout it points at); 1.2.0 — ms#1910
  *   review (staged publication, hash verified on the
@@ -40,6 +43,7 @@
  *   the install tree); 1.1.0 — issue #4918 (bundled workspace dependencies);
  *   1.0.0 — #3713
  */
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -304,12 +308,110 @@ export function isPidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
-/** A vintage is pinned while any `.ref-<pid>` names a live process. */
-export function vintageHasLiveRef(dir, alive = isPidAlive) {
+/** 1601-01-01 to 1970-01-01, in ms — Win32 filetime ticks convert to epoch ms through it. */
+const EPOCH_1601_MS = 11644473600000n;
+
+/**
+ * When each of `pids` — the processes holding them NOW — started, in ms since
+ * the epoch, as a Map. Existence says nothing about identity: Windows hands a
+ * pid to a new process once its holder exits (#5165), so "alive" never means
+ * "the process that wrote the pin".
+ *
+ * Windows only, one batched query for the whole set (pruneVintages judges
+ * every pin at once): `Get-Process` reads the creation time through the
+ * documented process API, printed as raw filetime ticks and converted here.
+ * Returns null when the question cannot be answered — another platform, a
+ * failed or timed-out query — and the caller must then keep the
+ * existence-only semantics: an identity that was not measured is never a
+ * licence to delete. A pid the map does not mention was not measured either.
+ */
+export function processStartTimesMs(pids) {
+  const wanted = [...new Set(pids)];
+  if (wanted.length === 0) return new Map();
+  if (process.platform !== 'win32') return null;
+  // One spawn for every pid: per-pin processes would make a publish with a
+  // hundred pins pay a hundred shell startups.
+  const script = [
+    'foreach ($p in @(' + wanted.join(',') + ')) {',
+    '  try {',
+    '    $t = (Get-Process -Id $p -ErrorAction Stop).StartTime.ToUniversalTime().ToFileTimeUtc()',
+    '    Write-Output "$p=$t"',
+    '  } catch { }',
+    '}',
+  ].join('\r\n');
+  try {
+    const encoded = Buffer.from(script, 'utf16le').toString('base64');
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+      encoding: 'utf-8', timeout: 20000, windowsHide: true,
+      // stderr ignored: PowerShell writes its module-preparation progress there,
+      // and a caller reading stdout must not be shown the noise.
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const map = new Map();
+    for (const line of out.split(/\r?\n/)) {
+      const m = /^(\d+)=(\d+)$/.exec(line.trim());
+      if (m) {
+        const ms = Number(BigInt(m[2]) / 10000n - EPOCH_1601_MS);
+        map.set(Number.parseInt(m[1], 10), ms);
+      }
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How far the holder's start may sit past the pin's write before the pin is
+ * called reused. The true writer always starts BEFORE it writes (node boots,
+ * then the pin lands), so the margin absorbs wall-clock adjustments and coarse
+ * filesystem timestamps without ever endangering a live pin — and a gap it
+ * hides only delays the lift: the next publish measures the same gap again.
+ */
+const PID_REUSE_GRACE_MS = 60_000;
+
+/**
+ * The moment a `.ref-<pid>` was written: the timestamp it carries (the wrapper
+ * writes `Date.now()` into it), falling back to its mtime for a pin without
+ * usable content. Either way the writer was already running at that instant.
+ */
+function refWrittenAtMs(file) {
+  try {
+    const carried = Number.parseInt(fs.readFileSync(file, 'utf-8').trim(), 10);
+    if (Number.isFinite(carried) && carried > 0) return carried;
+  } catch {}
+  try { return fs.statSync(file).mtimeMs; } catch { return null; }
+}
+
+/**
+ * Has `pid` been recycled since `file` was written? The writer held the pid
+ * when it wrote the pin, so any OTHER holder started strictly later than the
+ * write — that comparison is the whole discriminator (#5165). `startTimes` is
+ * the OS's answer for the pids it could see; an unmeasured pid (no entry, or
+ * null) is never "reused": no measurement, no lift.
+ */
+function refIsStaleByReuse(file, pid, startTimes) {
+  if (!startTimes) return false;
+  const startedAt = startTimes.get(pid);
+  if (startedAt === undefined) return false;
+  const writtenAt = refWrittenAtMs(file);
+  if (writtenAt === null) return false;
+  return startedAt > writtenAt + PID_REUSE_GRACE_MS;
+}
+
+/**
+ * A vintage is pinned while any `.ref-<pid>` names a live process that is not
+ * a recycled pid. `startTimes` (from `processStartTimesMs`) is optional:
+ * without it the check is existence-only, the pre-#5165 semantics.
+ */
+export function vintageHasLiveRef(dir, alive = isPidAlive, startTimes = null) {
   try {
     return fs.readdirSync(dir).some((f) => {
       const m = /^\.ref-(\d+)$/.exec(f);
-      return m && alive(Number.parseInt(m[1], 10));
+      if (!m) return false;
+      const pid = Number.parseInt(m[1], 10);
+      if (!alive(pid)) return false;
+      return !refIsStaleByReuse(path.join(dir, f), pid, startTimes);
     });
   } catch { return false; }
 }
@@ -317,16 +419,37 @@ export function vintageHasLiveRef(dir, alive = isPidAlive) {
 /**
  * Apply retention in place: keep the current vintage, the (retention-1) most
  * recent others, and anything pinned by a live wrapper ref; prune the rest.
- * Dead `.ref-<pid>` files are removed first so they never count as pins.
- * Returns { pruned: string[], kept: string[], pinned: string[] }.
+ * `.ref-<pid>` files are lifted first — a dead pid, or one recycled into a
+ * process that started after the pin was written (#5165) — so they never
+ * count as pins. Reused pins that were lifted are listed in `reused` for the
+ * caller to report: a lifted pin is the reason a vintage died, and a
+ * destructive path owes its audit trail.
+ * Returns { pruned: string[], kept: string[], pinned: string[], reused: string[] }.
  */
-export function pruneVintages(root, { currentName, retention = 3, alive = isPidAlive }) {
+export function pruneVintages(root, { currentName, retention = 3, alive = isPidAlive, startTimes } = {}) {
+  // Identity is asked of the OS once, for every pid that existence already
+  // says is taken — a pin nobody holds is dead without any comparison.
+  const takenPids = [];
   for (const v of listVintages(root)) {
     const dir = path.join(root, v.name);
     for (const f of fs.readdirSync(dir)) {
       const m = /^\.ref-(\d+)$/.exec(f);
-      if (m && !alive(Number.parseInt(m[1], 10))) {
-        try { fs.unlinkSync(path.join(dir, f)); } catch {}
+      if (m && alive(Number.parseInt(m[1], 10))) takenPids.push(Number.parseInt(m[1], 10));
+    }
+  }
+  const identities = startTimes === undefined ? processStartTimesMs(takenPids) : startTimes;
+
+  const reused = [];
+  for (const v of listVintages(root)) {
+    const dir = path.join(root, v.name);
+    for (const f of fs.readdirSync(dir)) {
+      const m = /^\.ref-(\d+)$/.exec(f);
+      if (!m) continue;
+      const pid = Number.parseInt(m[1], 10);
+      const file = path.join(dir, f);
+      if (!alive(pid) || refIsStaleByReuse(file, pid, identities)) {
+        if (alive(pid)) reused.push(`${v.name}/${f}`);
+        try { fs.unlinkSync(file); } catch {}
       }
     }
   }
@@ -343,7 +466,7 @@ export function pruneVintages(root, { currentName, retention = 3, alive = isPidA
   for (const v of vintages) {
     if (keep.has(v.name)) continue;
     const dir = path.join(root, v.name);
-    if (vintageHasLiveRef(dir, alive)) {
+    if (vintageHasLiveRef(dir, alive, identities)) {
       pinned.push(v.name);
       continue;
     }
@@ -353,6 +476,7 @@ export function pruneVintages(root, { currentName, retention = 3, alive = isPidA
   return {
     pruned,
     pinned,
+    reused,
     kept: vintages.filter((v) => keep.has(v.name)).map((v) => v.name),
   };
 }
