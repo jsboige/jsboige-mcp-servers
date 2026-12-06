@@ -35,6 +35,12 @@ vi.mock('@vibesync/core/utils/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
+// The facade's writer (writePinnedBlock only): lets a test read what reaches the store.
+const mockWritePinned = vi.fn();
+vi.mock('../writer-factory.js', () => ({
+  getUnifiedStoreWriter: () => ({ writeRooSyncPinnedBlock: mockWritePinned }),
+}));
+
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
 import { PgUnifiedStoreReader } from '../PgUnifiedStoreReader.js';
 import {
@@ -42,6 +48,7 @@ import {
   pinnedCaps,
   resetPinnedReaderForTests,
   toPinnedView,
+  writePinnedBlock,
 } from '../roosync-dashboard-pinned.js';
 import type { RooSyncPinnedHeadRow } from '../types.js';
 
@@ -77,6 +84,8 @@ function armWriter(opts: {
   dashboard?: boolean;
   headsBefore?: HeadSeed[];
   headsAfter?: HeadSeed[];
+  /** rowCount the INSERT reports (real pg: 1 written, 0 on ON CONFLICT DO NOTHING). */
+  insertRowCount?: number;
 }) {
   const calls: Array<{ sql: string; params?: unknown[] }> = [];
   let headsReads = 0;
@@ -97,7 +106,9 @@ function armWriter(opts: {
         : opts.headsAfter ?? [];
       return { rows: seeds.map(headRow) };
     }
-    if (sql.includes('INSERT INTO roosync_dashboard_messages')) return { rows: [] };
+    if (sql.includes('INSERT INTO roosync_dashboard_messages')) {
+      return opts.insertRowCount === undefined ? { rows: [] } : { rows: [], rowCount: opts.insertRowCount };
+    }
     return { rows: [] };
   });
   return {
@@ -413,5 +424,83 @@ describe('#5148 writeRooSyncPinnedBlock (transaction)', () => {
     await reader.getArchivedRooSyncDashboardBatch('global', '2026-12-01T00:00:00.000Z');
     const secondSql = String(mockQuery.mock.calls.at(-1)![0]).replace(/\s+/g, ' ');
     expect(secondSql).toContain(`NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)`);
+  });
+
+  // ─── ms#2097 review points ──────────────────────────────────────
+
+  test('(A) re-post identique sur une tête PÉRIMÉE → tête neuve écrite (confirmer lève le drapeau)', async () => {
+    const { inserts } = armWriter({
+      headsBefore: [{
+        id: 7, machine: 'myia-ai-01', workspace: 'roo-extensions', content: '## Ma lane\n\npoint 1',
+        createdAt: new Date(Date.now() - 8 * 86_400_000),
+      }],
+    });
+    const outcome = await newWriter().writeRooSyncPinnedBlock(blockInput({ staleDays: 7 }));
+    expect(outcome).toMatchObject({ ok: true, reason: 'written' });
+    expect(inserts()).toHaveLength(1);
+  });
+
+  test('(A) re-post identique sur une tête FRAÎCHE → toujours `unchanged`, aucune ligne', async () => {
+    const { inserts } = armWriter({
+      headsBefore: [{
+        id: 7, machine: 'myia-ai-01', workspace: 'roo-extensions', content: '## Ma lane\n\npoint 1',
+        createdAt: new Date(Date.now() - 6 * 86_400_000),
+      }],
+    });
+    const outcome = await newWriter().writeRooSyncPinnedBlock(blockInput({ staleDays: 7 }));
+    expect(outcome).toMatchObject({ ok: true, reason: 'unchanged' });
+    expect(inserts()).toHaveLength(0);
+  });
+
+  test('(N1) un retrait passe même quand les autres lanes dépassent déjà le plafond', async () => {
+    const { inserts } = armWriter({
+      headsBefore: [
+        { id: 1, machine: 'a', workspace: 'w', content: 'x'.repeat(300) },
+        { id: 2, machine: 'myia-ai-01', workspace: 'roo-extensions', content: 'mon bloc' },
+      ],
+    });
+    const outcome = await newWriter().writeRooSyncPinnedBlock(
+      blockInput({ maxDashboardBytes: 250, content: '' }),
+    );
+    expect(outcome).toMatchObject({ ok: true, reason: 'written', blockBytes: 0 });
+    expect(inserts()).toHaveLength(1);
+  });
+
+  test('(N2) collision d’identifiant (INSERT 0 ligne) → jamais annoncée `written`', async () => {
+    const { calls } = armWriter({ headsBefore: [], insertRowCount: 0 });
+    const outcome = await newWriter().writeRooSyncPinnedBlock(blockInput());
+    expect(outcome.ok).toBe(false);
+    expect(outcome.reason).toBe('error');
+    expect(outcome.detail).toContain('identifiant de trace déjà pris');
+    expect(calls.at(-1)!.sql).toBe('COMMIT');
+  });
+
+  test('(N4) les deux lectures de têtes ne retiennent que la forme `:pinned-` de message_id', async () => {
+    const { calls } = armWriter({ headsBefore: [] });
+    await newWriter().writeRooSyncPinnedBlock(blockInput());
+    const writerHeads = calls.find(c => c.sql.includes('DISTINCT ON (author_machine'))!.sql;
+    expect(writerHeads).toContain(`message_id LIKE '%:pinned-%'`);
+
+    const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    await reader.getRooSyncPinnedHeads('global');
+    expect(String(mockQuery.mock.calls.at(-1)![0])).toContain(`message_id LIKE '%:pinned-%'`);
+  });
+});
+
+describe('ms#2097 review N3 — writePinnedBlock (facade)', () => {
+  test('la machine est normalisée en minuscules : `Test-Machine` n’ouvre pas une seconde lane', async () => {
+    mockWritePinned.mockReset().mockResolvedValue({ ok: true, reason: 'written', heads: [] });
+    await writePinnedBlock({
+      dashboardKey: 'global',
+      machine: 'Test-Machine',
+      workspace: 'test-workspace',
+      content: 'bloc',
+      caps: { maxBlockBytes: 4096, maxDashboardBytes: 12800, staleDays: 7 },
+    });
+    const input = mockWritePinned.mock.calls[0][0];
+    expect(input.machine).toBe('test-machine');
+    expect(input.messageId.startsWith('test-machine:test-workspace:pinned-')).toBe(true);
+    expect(input.staleDays).toBe(7);
   });
 });

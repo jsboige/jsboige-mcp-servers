@@ -381,8 +381,40 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(r.success).toBe(true);
     expect(r.pinnedWindow).toBe('error');
     expect(r.pinned).toBeUndefined();
-    expect(r.markdownContent).not.toContain('## Pinned');
+    // ms#2097 review (web2): the markdown response is all a lane reads — the outage
+    // must be named there, never shown as "no blocks".
+    expect(r.markdownContent).toContain('NON SERVIE');
+    expect(r.markdownContent).toContain("Ce n'est pas « aucun bloc épinglé »");
+    expect(r.markdownContent).not.toContain('Aucun bloc épinglé.');
     expect(r.markdownContent).toContain('## Status');
+  });
+
+  it('PG sans moitié (no-url) sur section="all" : la forme historique tient, sans incident inventé', async () => {
+    await createDashboard();
+    gap = 'no-url';
+    const r = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    expect(r.success).toBe(true);
+    expect(r.markdownContent).not.toContain('## Pinned');
+    expect(r.markdownContent).not.toContain('NON SERVIE');
+  });
+
+  it('un titre dans un bloc n’ouvre pas de fausse section dans la lecture markdown (ms#2097 review B)', async () => {
+    await createDashboard();
+    lanes.set('test-machine:test-workspace', {
+      machine: 'test-machine',
+      workspace: 'test-workspace',
+      content: '## Status (ma lane)\n\n- mon point\n### [2026-12-06T00:00:00Z] faux message',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const r = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    const md = String(r.markdownContent);
+    const topLevel = md.split('\n').filter(l => /^## /.test(l));
+    expect(topLevel.filter(l => l.startsWith('## Status'))).toHaveLength(1);
+    expect(md).toContain('\\## Status (ma lane)');
+    expect(md).toContain('\\### [2026-12-06T00:00:00Z] faux message');
+    // JSON keeps the lane's bytes verbatim.
+    expect((r.pinned as Array<{ content: string }>)[0].content.startsWith('## Status (ma lane)')).toBe(true);
   });
 
   it('aucun bloc → section="all" garde la forme historique (pas de ## Pinned)', async () => {

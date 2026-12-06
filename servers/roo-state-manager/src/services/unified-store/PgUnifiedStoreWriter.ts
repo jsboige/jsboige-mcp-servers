@@ -864,7 +864,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         return { ok: true, reason: 'unchanged', blockBytes: 0, dashboardBytes: otherBytes, heads };
       }
 
-      if (laneHead && laneHead.content === input.content) {
+      // ms#2097 review A: an identical re-post on a head already flagged stale writes
+      // a fresh head (at most one row per stale period per lane), so confirming a
+      // block lifts the flag. Same floor-of-days rule as the reader's ageDays.
+      const headStale =
+        !!laneHead && input.staleDays !== undefined &&
+        Math.floor(Math.max(0, Date.now() - new Date(laneHead.created_at).getTime()) / 86_400_000) >= input.staleDays;
+      if (laneHead && laneHead.content === input.content && !headStale) {
         await client.query('COMMIT');
         return { ok: true, reason: 'unchanged', blockBytes, dashboardBytes: otherBytes + Buffer.byteLength(laneHead.content, 'utf8'), heads };
       }
@@ -881,7 +887,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
           heads,
         };
       }
-      if (afterBytes > input.maxDashboardBytes) {
+      // ms#2097 review N1: a removal can only lower the total — never refuse it, even
+      // when the other lanes already sit over a cap lowered after they wrote.
+      if (input.content !== '' && afterBytes > input.maxDashboardBytes) {
         await client.query('COMMIT');
         return {
           ok: false,
@@ -894,7 +902,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       }
 
       const tags = input.actorTag ? ['PINNED', input.actorTag] : ['PINNED'];
-      await client.query(
+      const inserted = await client.query(
         `INSERT INTO roosync_dashboard_messages
            (dashboard_key, message_id, author_machine, author_workspace,
             content, tags, team_stage, reply_to, acknowledged_at, created_at, archived_at)
@@ -902,6 +910,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
          ON CONFLICT (dashboard_key, message_id) DO NOTHING`,
         [input.dashboardKey, input.messageId, input.machine, input.workspace, input.content, JSON.stringify(tags)]
       );
+      // ms#2097 review N2: DO NOTHING keeps the write idempotent, but a trace-id
+      // collision would have answered "written" with nothing written. A same-call
+      // retry never lands here (its head already matches → `unchanged` above).
+      if (inserted.rowCount === 0) {
+        await client.query('COMMIT');
+        return {
+          ok: false,
+          reason: 'error',
+          detail: `identifiant de trace déjà pris (${input.messageId}) — rien écrit, reposter le bloc`,
+          blockBytes,
+          dashboardBytes: otherBytes + Buffer.byteLength(laneHead?.content ?? '', 'utf8'),
+          heads,
+        };
+      }
       const after = await this.readPinnedHeads(client, input.dashboardKey);
 
       await client.query('COMMIT');
@@ -925,6 +947,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
        WHERE dashboard_key = $1
          AND archived_at IS NOT NULL
          AND tags @> '["PINNED"]'::jsonb
+         AND message_id LIKE '%:pinned-%'
        ORDER BY author_machine ASC, author_workspace ASC, id DESC`,
       [key]
     );

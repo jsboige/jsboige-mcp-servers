@@ -10110,7 +10110,16 @@ function buildMarkdownOutput(
   // rendered byte for byte: it is the lanes' declaration, not our summary.
   if (section === 'pinned' || section === 'all') {
     const blocks = pinnedView?.blocks ?? [];
-    if (section === 'pinned' || blocks.length > 0) {
+    // ms#2097 review (web2): on 'all' the outage rode only pinnedWindow, a JSON
+    // field the markdown response never carries — the blocks vanished in silence.
+    const gap = pinnedView?.gap ?? null;
+    if (section === 'all' && gap !== null && gap !== 'no-url') {
+      parts.push('## Pinned\n');
+      parts.push(
+        `⚠️ Vue épinglée NON SERVIE — PostgreSQL n'a pas répondu (${gap}). ` +
+        `Ce n'est pas « aucun bloc épinglé ».`,
+      );
+    } else if (section === 'pinned' || blocks.length > 0) {
       parts.push('## Pinned\n');
       if (blocks.length === 0) {
         parts.push('*Aucun bloc épinglé.*');
@@ -10120,7 +10129,10 @@ function buildMarkdownOutput(
             ? `⚠️ ${block.ageDays} j — périmé (> ${pinnedView!.caps.staleDays} j), à rafraîchir ou retirer`
             : `${block.ageDays} j`;
           parts.push(`### ${block.lane} — ${block.bytes} o, ${age}\n`);
-          parts.push(block.content);
+          // ms#2097 review (po-2027 B): a block line starting with a heading opened
+          // a FAKE section in the read output (the #4434 hole, reopened here).
+          // Escaped in the markdown response only; pinned[].content stays verbatim.
+          parts.push(block.content.replace(/^(#{1,6} )/gm, '\\$1'));
           parts.push('');
         }
         parts.push(

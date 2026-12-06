@@ -214,16 +214,20 @@ export async function writePinnedBlock(args: {
   actorTag?: string;
   caps: PinnedCaps;
 }): Promise<RooSyncPinnedWriteOutcome> {
+  // ms#2097 review (N3): the identity gate is case-insensitive on the machine, so
+  // the lane key must be too — `Test-Machine` must not open a second lane.
+  const machine = args.machine.toLowerCase();
   try {
     return await getUnifiedStoreWriter().writeRooSyncPinnedBlock({
       dashboardKey: args.dashboardKey,
-      machine: args.machine,
+      machine,
       workspace: args.workspace,
       content: args.content,
       actorTag: args.actorTag,
-      messageId: pinnedMessageId(args.machine, args.workspace),
+      messageId: pinnedMessageId(machine, args.workspace),
       maxBlockBytes: args.caps.maxBlockBytes,
       maxDashboardBytes: args.caps.maxDashboardBytes,
+      staleDays: args.caps.staleDays,
     });
   } catch (error) {
     logger.warn('[pinned-pg] write failed', { key: args.dashboardKey, error: String(error) });

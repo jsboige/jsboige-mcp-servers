@@ -346,6 +346,12 @@ export interface RooSyncPinnedBlockInput {
   /** Caps, computed by the caller from its configured block/pct limits. */
   maxBlockBytes: number;
   maxDashboardBytes: number;
+  /**
+   * Stale threshold (days) the reader flags a head with. An identical re-post on a
+   * head already that old writes a fresh head (ms#2097 review A): confirming a block
+   * must lift the "stale" flag, or a live lane reads like a dead one. Omitted = never.
+   */
+  staleDays?: number;
 }
 
 /**

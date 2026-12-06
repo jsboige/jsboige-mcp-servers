@@ -809,6 +809,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
        WHERE dashboard_key = $1
          AND archived_at IS NOT NULL
          AND tags @> '["PINNED"]'::jsonb
+         AND message_id LIKE '%:pinned-%'
        ORDER BY author_machine ASC, author_workspace ASC, id DESC`,
       [key],
     );
