@@ -212,9 +212,9 @@ def test_the_deliverer_announces_the_exact_notebook_path():
     assert "| `X-CSharp.ipynb` |" not in body
 
 
-def test_the_b64_block_names_the_notebook_by_its_path(tmp_path):
-    """The block heading is the other name the DM carries: the consumer must find the
-    notebook to open by the path it was given."""
+def test_the_b64_block_keeps_the_dossier_file_name(tmp_path):
+    """The block heading is the decode contract (the consumer names what it decodes by it);
+    the notebook path is announced in the header table, never in the heading."""
     rel = R + "A/X-CSharp.ipynb"
     landing = tmp_path / "landing"
     d = landing / "ledger-Hermes"
@@ -228,5 +228,6 @@ def test_the_b64_block_names_the_notebook_by_its_path(tmp_path):
                                                                "owner": "Hermes", "issue": None})],
                                   landing, "b64body", 48000, False)
     body = msgs[0]["body"]
-    assert f"#### {rel}" in body
-    assert f"#### {name}" not in body
+    assert f"#### {name}" in body
+    assert f"#### {rel}" not in body
+    assert f"| `{rel}` |" in body
