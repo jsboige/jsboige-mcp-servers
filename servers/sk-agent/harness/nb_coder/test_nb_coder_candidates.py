@@ -2,6 +2,7 @@
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
 # Authored here (#2094 candidate selection). Replaces the hand-kept ISSUE lists the
 # lane fed by hand (feed_*_2026120*.py); this tree is the source of truth.
+# Harness base is the vllm re-copy @ 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
 """Tests of the candidate selector: every refusal and every tier is measured, never asserted.
 
@@ -153,6 +154,17 @@ def test_within_a_tier_more_cells_win_then_the_path():
     assert [e["source"] for e in r["entries"]] == [a, b, SRC]
 
 
+def test_a_magic_or_comment_line_is_not_network_an_install_is():
+    """`%matplotlib` and MiniZinc `%` comments were 41 false positives of the census."""
+    quiet = nb_json(code("%matplotlib inline\nimport math"), code("% MiniZinc: var int: x;"))
+    loud = [nb_json(code(src)) for src in
+            ("%pip install foo", "!!git clone https://x/y", "  !conda install -y z")]
+    paths = [SRC] + [f"{FOLDER}/L{i}.ipynb" for i in range(len(loud))]
+    r = run(paths, dict(zip(paths, [quiet, *loud])))
+    tiers = {e["source"]: e["tier"] for e in r["entries"]}
+    assert tiers == {SRC: "a", **{p: "b" for p in paths[1:]}}
+
+
 def test_exclude_network_drops_instead_of_penalising():
     net = nb_json(code("!pip install foo"))
     r = run([SRC], {SRC: net}, limits={"exclude_network": True})
@@ -221,15 +233,22 @@ def test_a_notebook_whose_kernel_is_not_python_is_never_a_source():
 
 # ---- the real reader and the CLI -------------------------------------------------------
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
-def test_the_batch_reader_reads_in_order_and_survives_a_missing_path(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    for name in ("A.ipynb", "B.ipynb"):
-        (repo / name).write_text(nb_json(code(name)), encoding="utf-8")
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
+
+
+def git_repo(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
     for cmd in (["init", "-q"], ["add", "-A"],
                 ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
-        subprocess.run(["git", "-C", str(repo), *cmd], check=True)
+        subprocess.run(["git", "-C", str(root), *cmd], check=True)
+    return root
+
+
+@needs_git
+def test_the_batch_reader_reads_in_order_and_survives_a_missing_path(tmp_path):
+    repo = git_repo(tmp_path / "repo", {name: nb_json(code(name)) for name in ("A.ipynb", "B.ipynb")})
     tree = bs.GitTree(str(repo), "HEAD")
     got = list(tree.iter_blobs(["A.ipynb", "absent.ipynb", "B.ipynb"]))
     assert [p for p, _ in got] == ["A.ipynb", "absent.ipynb", "B.ipynb"]
@@ -244,17 +263,32 @@ def test_a_batch_reader_drops_one_unreadable_source_and_keeps_the_rest():
     assert {"source": SRC, "reason": "not-notebook"} in r["excluded"]
 
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="git absent")
+@needs_git
+def test_a_non_ascii_path_is_listed_and_read_not_c_quoted(tmp_path):
+    accented = f"{FOLDER}/Créateur de mail personnalisé.ipynb"
+    repo = git_repo(tmp_path / "repo", {accented: nb_json(code("x = 1"))})
+    tree = bs.GitTree(str(repo), "HEAD")
+    assert tree.list_tree("MyIA.AI.Notebooks") == [accented]
+    assert tree.list_dir(FOLDER) == [accented]
+    [(path, text)] = tree.iter_blobs([accented])
+    assert path == accented and text is not None
+
+
+@needs_git
+def test_an_unknown_ref_or_repo_fails_closed_with_exit_1(tmp_path, capsys):
+    repo = git_repo(tmp_path / "repo", {SRC: nb_json(code("x = 1"))})
+    assert cand.main(["--repo", str(repo), "--ref", "origin/does-not-exist"]) == 1
+    assert cand.main(["--repo", str(tmp_path / "absent"), "--ref", "HEAD"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""                       # no report, never an empty selection
+    assert captured.err.count("live read failed") == 2
+
+
+@needs_git
 def test_end_to_end_on_a_throwaway_repository(tmp_path):
     other = f"{FOLDER}/Search-09-Other-Python.ipynb"
     other_cs = f"{FOLDER}/Search-09-Other-CSharp.ipynb"
-    repo = tmp_path / "repo"
-    (repo / FOLDER).mkdir(parents=True)
-    for rel in (SRC, CS, other):
-        (repo / rel).write_text(nb_json(code("x = 1")), encoding="utf-8")
-    for cmd in (["init", "-q"], ["add", "-A"],
-                ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"]):
-        subprocess.run(["git", "-C", str(repo), *cmd], check=True)
+    repo = git_repo(tmp_path / "repo", {rel: nb_json(code("x = 1")) for rel in (SRC, CS, other)})
     report = tmp_path / "report.json"
     specs = tmp_path / "specs.json"
     known = tmp_path / "known.txt"

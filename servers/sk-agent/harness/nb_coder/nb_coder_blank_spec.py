@@ -512,16 +512,20 @@ class GitTree:
             raise SpecError(f"{path} on {self.ref} is not UTF-8 text ({exc.reason} at byte {exc.start})") from None
 
     def list_dir(self, folder: str) -> list[str]:
-        r = self._git("ls-tree", "--name-only", self.ref, folder.rstrip("/") + "/")
-        return [ln for ln in r.stdout.decode("utf-8").splitlines() if ln]
+        r = self._git("ls-tree", "-z", "--name-only", self.ref, folder.rstrip("/") + "/")
+        return [p for p in r.stdout.decode("utf-8").split("\0") if p]
 
     def list_tree(self, root: str) -> list[str]:
-        """Every path of the ref under `root`, recursively (candidate selection reads it once)."""
-        r = self._git("ls-tree", "-r", "--name-only", self.ref, "--", root.rstrip("/") + "/")
+        """Every path of the ref under `root`, recursively (candidate selection reads it once).
+
+        `-z`: without it git C-quotes a non-ASCII path (`"GenAI/.../Cr\\303\\251ateur...ipynb"`),
+        which then names no blob.
+        """
+        r = self._git("ls-tree", "-r", "-z", "--name-only", self.ref, "--", root.rstrip("/") + "/")
         if r.returncode != 0:
             raise SpecError(f"cannot list {root} on {self.ref}: "
                             f"{r.stderr.decode('utf-8', 'replace').strip()[:200]}")
-        return [ln for ln in r.stdout.decode("utf-8").splitlines() if ln]
+        return [p for p in r.stdout.decode("utf-8").split("\0") if p]
 
     def iter_blobs(self, paths):
         """Yield `(path, text)` in the given order over ONE `git cat-file --batch`.

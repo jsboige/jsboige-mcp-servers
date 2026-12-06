@@ -3,6 +3,7 @@
 # Authored here (#2094 candidate selection). The lane-local originals it replaces
 # were hand-kept ISSUE lists (D:/vllm/.tmp/nbcoder/feed_*_2026120*.py) — the vivier
 # went empty on 04/12 and nothing rebuilt it.
+# Harness base is the vllm re-copy @ 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
 """Pick the next C#/Rust parity grains from the tree: measured, read-only, no GitHub call.
 
@@ -29,8 +30,8 @@ of process spawns measured ~25 min on the CoursIA notebooks, the batch 29 s for 
 Measured per candidate (all on the source blob at the ref):
 * ``code_cells``      — a notebook with none is not a grain;
 * ``bytes``/``cells`` — a source too large to port as one grain is dropped, not ranked;
-* ``network_cells``   — code cells that install, download or call out (``!``/``%`` lines,
-  ``urlopen``, ``requests``, ``gdown``, ``kaggle``...). The port is BCL/std only, so a
+* ``network_cells``   — code cells that install, download or call out (``!pip``/``%conda``
+  lines, ``urlopen``, ``requests``, ``gdown``, ``kaggle``...). The port is BCL/std only, so a
   source that fetches its data cannot be reproduced: penalised, and dropped entirely with
   ``--exclude-network``;
 * ``no_equivalent``   — the library families of ``blank_spec.NO_EQUIVALENT`` the source
@@ -65,8 +66,11 @@ import nb_coder_blank_spec as blank  # noqa: E402
 
 LANGS = tuple(sorted(blank.LANGS))
 TWIN_NAMES = tuple(lang.suffix for lang in blank.LANGS.values())
+# A shell/magic line counts only when it installs or fetches: `%matplotlib inline` and a
+# MiniZinc `% comment` are not network (41 false positives on the census before this).
 NETWORK_RE = re.compile(
-    r"(?m)^\s*[!%]|\burlopen\b|\brequests\.|\bhttpx\.|\bgdown\b|\bkaggle\b|\bwget\b"
+    r"(?m)^\s*[!%]{1,2}\s*(?:pip|uv|conda|mamba|apt(?:-get)?|wget|curl|git\s+clone|gdown|kaggle)\b"
+    r"|\burlopen\b|\brequests\.|\bhttpx\.|\bgdown\b|\bkaggle\b|\bwget\b"
     r"|\bcurl\s+http|\bs3://|\bgs://|\bdownload\(",
 )
 TIER_OF = {(False, False): "a", (True, False): "b", (False, True): "b", (True, True): "c"}
@@ -291,14 +295,16 @@ def main(argv=None) -> int:
                     max_bytes=args.max_bytes, exclude_network=args.exclude_network)
     tree = blank.GitTree(args.repo, args.ref)
     try:
-        sha = tree._git("rev-parse", args.ref).stdout.decode("utf-8").strip()
-        if not sha:
-            raise TreeUnavailable(f"{args.ref} does not resolve in {args.repo}")
+        # `--verify --quiet`: a bare `rev-parse <unknown>` echoes the name on stdout and the
+        # guard would read it as a sha.
+        r = tree._git("rev-parse", "--verify", "--quiet", f"{args.ref}^{{commit}}")
+        sha = r.stdout.decode("utf-8").strip()
+        if r.returncode != 0 or not sha:
+            raise TreeUnavailable(f"{args.ref} does not resolve to a commit in {args.repo}")
         paths = tree.list_tree(args.root)
-    except TreeUnavailable as exc:
-        raise SystemExit(f"live read failed: {exc}") from None
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f"live read failed: {exc}") from None
+    except (TreeUnavailable, blank.SpecError, OSError, subprocess.SubprocessError) as exc:
+        print(f"live read failed: {exc}", file=sys.stderr)
+        return 1
     try:
         known = read_known(args.known) if args.known else frozenset()
     except Refusal as exc:
