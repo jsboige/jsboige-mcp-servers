@@ -430,3 +430,24 @@ chaîne, ou une clause nommée `{"clause": "readme_defer", "prs": [29124], "path
 `executed`, `printed`). La sortie est un **brouillon** que la lane relit avant de créer l'issue ;
 `grain_tag.py` du dépôt est rejoué sur chaque corps quand il existe. Tests :
 `test_nb_coder_blank_spec.py` (carnets synthétiques, plus un dépôt git jetable pour le lecteur réel).
+
+## 9. Sélection des candidats — `nb_coder_candidates.py`
+
+L'étape **avant** la spec à blanc : quels carnets sources valent un grain. Lecture seule de l'arbre
+git (un seul `git cat-file --batch`), aucun appel GitHub, aucun token modèle — ~30 s sur l'arbre
+CoursIA. L'éligibilité est `check_refusals()` de `nb_coder_blank_spec.py` **appelé**, jamais recopié ;
+le sélecteur ajoute seulement le jugement de qualité : noyau non Python exclu (le suffixe ne dit pas
+la langue), carnet sans cellule de code ou trop gros exclu, palier `a`/`b`/`c` selon le code réseau
+(`!pip`, `%conda`, `urlopen`, `requests`…) et les familles sans équivalent BCL/std.
+
+```bash
+python -X utf8 nb_coder_candidates.py --repo <checkout CoursIA> --lang both --limit 20 \
+  --known deja_servis.txt --report r.json --specs specs.json --parent <lot>
+python -X utf8 nb_coder_blank_spec.py --repo <checkout CoursIA> --specs specs.json --out <dossier>
+```
+
+`--known` (un chemin source par ligne) rend un cycle idempotent ; `--exclude-network` exclut au
+lieu de pénaliser. Sorties : 0 rapport écrit ; 2 rien d'éligible ou `--specs` sans `--parent` ; 1
+lecture vivante impossible (ref ou dépôt introuvable) — jamais une sélection vide par accident.
+Le choix du lot parent et la création des issues restent des gestes de la lane. Tests :
+`test_nb_coder_candidates.py`.

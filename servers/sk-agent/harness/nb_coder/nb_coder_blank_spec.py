@@ -512,8 +512,58 @@ class GitTree:
             raise SpecError(f"{path} on {self.ref} is not UTF-8 text ({exc.reason} at byte {exc.start})") from None
 
     def list_dir(self, folder: str) -> list[str]:
-        r = self._git("ls-tree", "--name-only", self.ref, folder.rstrip("/") + "/")
-        return [ln for ln in r.stdout.decode("utf-8").splitlines() if ln]
+        r = self._git("ls-tree", "-z", "--name-only", self.ref, folder.rstrip("/") + "/")
+        return [p for p in r.stdout.decode("utf-8").split("\0") if p]
+
+    def list_tree(self, root: str) -> list[str]:
+        """Every path of the ref under `root`, recursively (candidate selection reads it once).
+
+        `-z`: without it git C-quotes a non-ASCII path (`"GenAI/.../Cr\\303\\251ateur...ipynb"`),
+        which then names no blob.
+        """
+        r = self._git("ls-tree", "-r", "-z", "--name-only", self.ref, "--", root.rstrip("/") + "/")
+        if r.returncode != 0:
+            raise SpecError(f"cannot list {root} on {self.ref}: "
+                            f"{r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+        return [p for p in r.stdout.decode("utf-8").split("\0") if p]
+
+    def iter_blobs(self, paths):
+        """Yield `(path, text)` in the given order over ONE `git cat-file --batch`.
+
+        A per-blob `rev-parse` + `cat-file -p` pair costs two process spawns; a tree sweep of
+        the CoursIA notebooks measured ~25 min with it. One batch process reads the same tree
+        in seconds. A path the ref does not hold, a non-blob, and a blob that is not UTF-8 all
+        yield `(path, None)` and the sweep CONTINUES: one unreadable file must not blind the
+        caller to the ones after it (a generator that raised here would be dead).
+        """
+        paths = list(paths)
+        if not paths:
+            return
+        proc = subprocess.Popen(["git", "-C", self.repo, "cat-file", "--batch"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            for path in paths:
+                proc.stdin.write(f"{self.ref}:{path}\n".encode("utf-8"))
+                proc.stdin.flush()
+                header = proc.stdout.readline().decode("utf-8", "replace").rstrip("\n")
+                parts = header.split()
+                if len(parts) != 3:                  # `<spec> missing` / `ambiguous`
+                    yield path, None
+                    continue
+                sha, kind, size = parts
+                data = proc.stdout.read(int(size))
+                proc.stdout.read(1)                  # the newline that follows the content
+                if kind != "blob":
+                    yield path, None
+                    continue
+                try:
+                    yield path, data.decode("utf-8")
+                except UnicodeDecodeError:
+                    yield path, None
+        finally:
+            proc.stdin.close()
+            proc.kill()
+            proc.wait()
 
 
 def measure(tree, spec: dict) -> Measure:

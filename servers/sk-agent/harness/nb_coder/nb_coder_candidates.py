@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+# --- provenance (roo-extensions #4781 harness mutualisation) -----------------
+# Authored here (#2094 candidate selection). The lane-local originals it replaces
+# were hand-kept ISSUE lists (D:/vllm/.tmp/nbcoder/feed_*_2026120*.py) — the vivier
+# went empty on 04/12 and nothing rebuilt it.
+# Harness base is the vllm re-copy @ 7a09e1caec22441d9402ab25a222206c8905bfe1.
+# -----------------------------------------------------------------------------
+"""Pick the next C#/Rust parity grains from the tree: measured, read-only, no GitHub call.
+
+The pipeline this feeds already exists and is not duplicated here:
+
+* ``nb_coder_blank_spec.py`` renders a grain's issue body from an entry and REFUSES the
+  ineligible ones itself (target already on the ref, Rust without its C# prerequisite);
+* ``nb_coder_driver.py`` ports, the verifier and the feeder do the rest.
+
+What was missing is the step BEFORE: which source notebooks are worth a grain. This tool
+answers it from the tree alone, so a cycle costs no search quota and no model tokens. It
+emits the ``specs.json`` that ``blank_spec`` consumes (``--specs`` + ``--parent``), or a
+report alone when the lane only wants the list.
+
+Eligibility is ``blank_spec.check_refusals`` itself, called on a measured ``Measure`` —
+never re-implemented here, so the two cannot disagree. This tool only adds what
+``blank_spec`` does not judge: whether a grain is a GOOD one. An exclusion is per SOURCE: a
+notebook whose C# twin exists and whose Rust one does not is a Rust candidate, never an
+exclusion with an entry beside it.
+
+The tree is read over ONE ``git cat-file --batch`` (``GitTree.iter_blobs``): the per-blob pair
+of process spawns measured ~25 min on the CoursIA notebooks, the batch 29 s for the same tree.
+
+Measured per candidate (all on the source blob at the ref):
+* ``code_cells``      — a notebook with none is not a grain;
+* ``bytes``/``cells`` — a source too large to port as one grain is dropped, not ranked;
+* ``network_cells``   — code cells that install, download or call out (``!pip``/``%conda``
+  lines, ``urlopen``, ``requests``, ``gdown``, ``kaggle``...). The port is BCL/std only, so a
+  source that fetches its data cannot be reproduced: penalised, and dropped entirely with
+  ``--exclude-network``;
+* ``no_equivalent``   — the library families of ``blank_spec.NO_EQUIVALENT`` the source
+  uses (they must be re-implemented faithfully): penalised.
+
+Tiers, in the order the lane should work them: ``a`` = neither penalty, ``b`` = one,
+``c`` = both. Within a tier, more code cells first (more value per grain), then path.
+
+``--known FILE`` (one source path per line, ``#`` comments ignored) is how a cycle stays
+idempotent: what the lane has already turned into an issue is skipped, with its own
+``known`` reason, instead of resurfacing as a fresh candidate.
+
+Exit codes: 0 report written; 2 a refusal (no ``--parent`` with ``--specs``, unreadable
+known file, nothing eligible); 1 a live read failed (the ref does not resolve, git cannot
+list it) — never an empty selection by accident, same rule as ``nb_coder_reserve``.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Callable
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:                     # import the sibling by name, tests included
+    sys.path.insert(0, str(_HERE))
+import nb_coder_blank_spec as blank  # noqa: E402
+
+LANGS = tuple(sorted(blank.LANGS))
+TWIN_NAMES = tuple(lang.suffix for lang in blank.LANGS.values())
+# A shell/magic line counts only when it installs or fetches: `%matplotlib inline` and a
+# MiniZinc `% comment` are not network (41 false positives on the census before this).
+NETWORK_RE = re.compile(
+    r"(?m)^\s*[!%]{1,2}\s*(?:pip|uv|conda|mamba|apt(?:-get)?|wget|curl|git\s+clone|gdown|kaggle)\b"
+    r"|\burlopen\b|\brequests\.|\bhttpx\.|\bgdown\b|\bkaggle\b|\bwget\b"
+    r"|\bcurl\s+http|\bs3://|\bgs://|\bdownload\(",
+)
+TIER_OF = {(False, False): "a", (True, False): "b", (False, True): "b", (True, True): "c"}
+# Markers of a non-Python kernel, read on `kernelspec.name` then `.language`.
+NOT_PYTHON_RE = re.compile(r"lean|c#|csharp|\.net|dotnet|rust|evcxr|javascript|typescript|julia")
+
+
+def is_python(nb: dict) -> bool:
+    """The notebook's kernel is Python's — a port's SOURCE is a Python notebook.
+
+    The twin suffix does not say it: measured on CoursIA origin/main `67e80de5ec` over the 1 810
+    notebooks whose name carries no twin suffix, 121 run a `C#` / `.net-csharp` kernel and ~70 a
+    `lean4` / `lean` one (`RDF.Net.ipynb`, `Lean-05-Tactics-Lean.ipynb`), i.e. outputs of other
+    pipelines that would head the list as "Python sources". A `python3-lean` kernel is Python's;
+    a kernel named after an environment (`coursia-genai-audio`) or no kernelspec at all is
+    Python by default — the repository's.
+    """
+    kernelspec = (nb.get("metadata") or {}).get("kernelspec") or {}
+    name = str(kernelspec.get("name") or "")
+    language = str(kernelspec.get("language") or "")
+    if name.lower().startswith("python") or language.lower() == "python":
+        return True
+    return language.strip().lower() != "r" and not NOT_PYTHON_RE.search(f"{name}\n{language}")
+
+
+class TreeUnavailable(RuntimeError):
+    """A live read of the ref failed: the selection is unmeasured, never empty-by-accident."""
+
+
+class Refusal(SystemExit):
+    """A caller error, exit 2 (documented), with the sentence on stderr."""
+
+    def __init__(self, message: str) -> None:
+        print(message, file=sys.stderr)
+        super().__init__(2)
+
+
+@dataclass(frozen=True)
+class Limits:
+    langs: tuple[str, ...] = ("csharp",)
+    limit: int = 10                                  # 0 = every eligible candidate
+    max_cells: int = 200
+    max_bytes: int = 2_000_000
+    exclude_network: bool = False
+
+
+def is_source(path: str) -> bool:
+    """A notebook that is not already a port: the twins are outputs, never sources."""
+    return path.endswith(".ipynb") and not path.endswith(TWIN_NAMES)
+
+
+def grain_names(source: str, lang_key: str) -> tuple[str, str]:
+    """``(grain, title)``: the source's stem, and the issue title convention in use
+    (CoursIA#30321 « Parité C# : ICT-02-PhiTrajectories »)."""
+    stem = blank.twin_of(source, lang_key)
+    stem = PurePosixPath(stem).name[:-len(blank.LANGS[lang_key].suffix)]
+    return stem, f"Parité {blank.LANGS[lang_key].label} : {stem}"
+
+
+def measure(nb: dict, size: int) -> dict:
+    """What a grain would cost and how cleanly it ports — measured, nothing asserted."""
+    cells = [cell for _, cell in blank.code_cells(nb)]
+    network = [i for i, cell in blank.code_cells(nb)
+               if NETWORK_RE.search(blank.cell_source(cell))]
+    gaps = [label for label, _ in blank.detect_no_equivalent(nb)]
+    return {
+        "code_cells": len(cells),
+        "bytes": size,
+        "network_cells": network,
+        "no_equivalent": gaps,
+        "tier": TIER_OF[(bool(network), bool(gaps))],
+    }
+
+
+def entry(source: str, lang_key: str, parent: int | None, metrics: dict) -> dict:
+    grain, title = grain_names(source, lang_key)
+    spec = {"file": PurePosixPath(source).name, "title": title, "grain": grain,
+            "parent": parent, "source": source, "target": blank.twin_of(source, lang_key),
+            "lang": lang_key}
+    spec.update(metrics)
+    return spec
+
+
+def refusal_code(m, lang_key: str) -> str:
+    """The label of a refusal `blank_spec.check_refusals` has ALREADY raised — never the decision.
+
+    The reason must be a short stable code (the report counts by it); the sentence stays where
+    it is authored. Read after the authority refused, off the same measured booleans.
+    """
+    if m.target_on_ref:
+        return "target-exists"
+    return "rust-twin-exists" if lang_key == "csharp" else "no-csharp-prerequisite"
+
+
+def select(paths: list[str], read: Callable[[str], str], limits: Limits,
+           known: frozenset[str] = frozenset(), parent: int | None = None) -> dict:
+    """The whole decision, as a pure function over an already-listed tree and a blob reader.
+
+    ``paths`` are every path of the ref under the root (non-notebooks included: twin
+    existence is a set membership, not another git call); ``read`` returns a blob's text.
+    An exclusion is per SOURCE: a notebook whose C# twin exists but whose Rust one does not
+    is a Rust candidate, not an exclusion with an entry beside it.
+    """
+    present = set(paths)
+    sources = sorted(p for p in paths if is_source(p))
+    counts = {"sources": len(sources)}
+    excluded: list[dict] = []
+    entries: list[dict] = []
+
+    def drop(source: str, reason: str) -> None:
+        excluded.append({"source": source, "reason": reason})
+        counts[reason] = counts.get(reason, 0) + 1
+
+    for source in sources:
+        if source in known:
+            drop(source, "known")
+            continue
+        try:
+            raw = read(source)
+            nb = json.loads(raw)
+        except (ValueError, blank.SpecError):
+            drop(source, "not-notebook")             # unreadable or invalid JSON alike
+            continue
+        if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+            drop(source, "not-notebook")
+            continue
+        if not is_python(nb):
+            drop(source, "not-python")             # a C#/Lean notebook without the twin suffix
+            continue
+        metrics = measure(nb, len(raw.encode("utf-8")))
+        if metrics["code_cells"] == 0:
+            drop(source, "no-code-cell")
+            continue
+        if metrics["bytes"] > limits.max_bytes:
+            drop(source, "too-large")
+            continue
+        if metrics["code_cells"] > limits.max_cells:
+            drop(source, "too-many-cells")
+            continue
+        if limits.exclude_network and metrics["network_cells"]:
+            drop(source, "network-dependency")
+            continue
+        refused = None
+        for lang_key in limits.langs:
+            proposed = entry(source, lang_key, parent, metrics)
+            m = blank.Measure(sha="", nb=nb, target_on_ref=proposed["target"] in present,
+                              rust_on_ref=blank.twin_of(source, "rust") in present,
+                              csharp_on_ref=blank.twin_of(source, "csharp") in present)
+            try:
+                blank.check_refusals(proposed, m, blank.LANGS[lang_key])   # the authority
+            except blank.SpecError:
+                refused = refused or refusal_code(m, lang_key)
+                continue
+            entries.append(proposed)
+        if refused is not None and not any(e["source"] == source for e in entries):
+            drop(source, refused)
+
+    entries.sort(key=lambda e: (e["tier"], -e["code_cells"], e["source"]))
+    if limits.limit:
+        entries = entries[:limits.limit]
+    return {"counts": counts, "eligible": len(entries), "entries": entries,
+            "excluded": excluded}
+
+
+class BatchReader:
+    """A `read(path)` callable backed by one `git cat-file --batch` stream.
+
+    `select()` reads only what it needs (a `--known` source is skipped unread), so the stream
+    can be behind by a few paths: read forward until the asked path has been seen. A path the
+    ref cannot hand back becomes a `SpecError` here, which `select()` drops as one candidate
+    instead of ending the sweep.
+    """
+
+    def __init__(self, pairs) -> None:
+        self._it = iter(pairs)
+        self._ahead: dict[str, str | None] = {}
+
+    def __call__(self, path: str) -> str:
+        while path not in self._ahead:
+            try:
+                seen, text = next(self._it)
+            except StopIteration:
+                raise blank.SpecError(f"{path} is not on the ref") from None
+            self._ahead[seen] = text
+        text = self._ahead.pop(path)
+        if text is None:
+            raise blank.SpecError(f"{path} is unreadable on the ref")
+        return text
+
+
+def read_known(path: Path) -> frozenset[str]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise Refusal(f"--known {path}: {exc}") from None
+    return frozenset(line.strip() for line in text.splitlines()
+                     if line.strip() and not line.lstrip().startswith("#"))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--repo", required=True, help="checkout of the notebook repository (read-only use)")
+    ap.add_argument("--ref", default="origin/main")
+    ap.add_argument("--root", default="MyIA.AI.Notebooks")
+    ap.add_argument("--lang", choices=LANGS + ("both",), default="csharp")
+    ap.add_argument("--limit", type=int, default=10, help="candidates kept, best first (0 = all)")
+    ap.add_argument("--max-cells", type=int, default=Limits.max_cells)
+    ap.add_argument("--max-bytes", type=int, default=Limits.max_bytes)
+    ap.add_argument("--exclude-network", action="store_true",
+                    help="drop a source whose code downloads/installs instead of penalising it")
+    ap.add_argument("--known", type=Path, default=None, help="already-used sources, one path per line")
+    ap.add_argument("--parent", type=int, default=None, help="lot issue number for --specs")
+    ap.add_argument("--report", type=Path, default=None, help="write the JSON report here (default stdout)")
+    ap.add_argument("--specs", type=Path, default=None, help="write the blank_spec specs file here")
+    args = ap.parse_args(argv)
+
+    if args.specs and args.parent is None:
+        print("--specs needs --parent (a grain's body cites « Parent : #N »)", file=sys.stderr)
+        return 2
+    langs = LANGS if args.lang == "both" else (args.lang,)
+    limits = Limits(langs=langs, limit=args.limit, max_cells=args.max_cells,
+                    max_bytes=args.max_bytes, exclude_network=args.exclude_network)
+    tree = blank.GitTree(args.repo, args.ref)
+    try:
+        # `--verify --quiet`: a bare `rev-parse <unknown>` echoes the name on stdout and the
+        # guard would read it as a sha.
+        r = tree._git("rev-parse", "--verify", "--quiet", f"{args.ref}^{{commit}}")
+        sha = r.stdout.decode("utf-8").strip()
+        if r.returncode != 0 or not sha:
+            raise TreeUnavailable(f"{args.ref} does not resolve to a commit in {args.repo}")
+        paths = tree.list_tree(args.root)
+    except (TreeUnavailable, blank.SpecError, OSError, subprocess.SubprocessError) as exc:
+        print(f"live read failed: {exc}", file=sys.stderr)
+        return 1
+    try:
+        known = read_known(args.known) if args.known else frozenset()
+    except Refusal as exc:
+        return exc.code
+    report = select(paths, BatchReader(tree.iter_blobs(p for p in paths if is_source(p))),
+                    limits, known, args.parent)
+    report["ref"] = args.ref
+    report["ref_sha"] = sha[:10]
+    report["repo"] = args.repo
+    text = json.dumps(report, ensure_ascii=False, indent=1)
+    if args.report:
+        args.report.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    if args.specs:
+        specs = {"defaults": {"parent": args.parent},
+                 "specs": [{k: e[k] for k in ("file", "title", "grain", "parent", "source", "target", "lang")}
+                           for e in report["entries"]]}
+        args.specs.write_text(json.dumps(specs, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    return 0 if report["eligible"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
