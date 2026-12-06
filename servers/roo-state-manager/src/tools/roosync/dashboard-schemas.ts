@@ -12,6 +12,7 @@
 
 import { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
+import { PINNED_TAG } from '../../services/unified-store/types.js';
 
 // === Author Schema ===
 
@@ -117,6 +118,16 @@ export function normalizeDashboardTags(tags: string[]): string[] {
   return out;
 }
 
+/**
+ * #5148 — the pinned tag is RESERVED: pinned blocks are journal rows the
+ * pinned writer creates, never intercom messages. Any spelling that would be
+ * read back as a pinned row (case, surrounding brackets) is refused on
+ * `append` — a condensed message must never become a phantom block.
+ */
+export function isReservedPinnedTag(raw: string): boolean {
+  return raw.trim().replace(/^\[+|\]+$/g, '').trim().toUpperCase() === PINNED_TAG;
+}
+
 // === Mentions v3 (#1363) ===
 // userId = { machineId, workspace } tuple. Exactly one of userId/messageId (XOR).
 
@@ -203,8 +214,8 @@ export const DashboardArgsSchema = z.object({
     .describe('Workspace (default: current)'),
 
   // Pour read/update — section semantics depend on action
-  section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics']).optional()
-    .describe('Section to read (status/intercom/all) or update (v3: status only — create-or-replace on the same keys as write; legacy machine/global/decisions/metrics sections of the monolithic DASHBOARD.md no longer exist). Default for update: status.'),
+  section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
+    .describe('Section to read (status/intercom/all/pinned) or update (v3: status or pinned — create-or-replace on the same keys as write; legacy machine/global/decisions/metrics sections of the monolithic DASHBOARD.md no longer exist). \"pinned\" (#5148) is the per-lane part condensation never rewrites: `update` writes YOUR lane\'s block (keyed by author), `read` lists the blocks with their age. Default for update: status.'),
   intercomLimit: z.number().optional()
     .describe('Max messages to return (default: all)'),
   mentionsOnly: z.boolean().optional()
@@ -214,7 +225,7 @@ export const DashboardArgsSchema = z.object({
 
   // Pour write/append
   content: z.string().optional()
-    .describe('Markdown for write (replaces status), append (new message), or update (section content)'),
+    .describe('Markdown for write (replaces status), append (new message), or update (section content). With section=\"pinned\" (update): the block replaces yours as a whole; an EMPTY string removes your block (#5148).'),
   author: AuthorSchema.optional()
     .describe('Author (write/append)'),
   createIfNotExists: z.boolean().optional()
@@ -264,7 +275,7 @@ export const DashboardArgsSchema = z.object({
 
   // Pour update (#1935 Cluster B, réécrit v3 #3549)
   mode: z.enum(['replace', 'append', 'prepend']).optional()
-    .describe('(update) Update mode for the status section: replace, append, prepend (default: replace)')
+    .describe('(update) Update mode for the status section: replace, append, prepend (default: replace). A pinned block always replaces as a whole (mode is refused with a reason, #5148).')
 }).passthrough().refine(
   // #2307 Phase 2: type is required EXCEPT for actions that don't need it.
   // #3549: update rejoint la famille v3 — même exigence de type que
@@ -280,6 +291,14 @@ export const DashboardArgsSchema = z.object({
 ).refine(
   (data) => data.action !== 'census' || (Array.isArray(data.tags) && data.tags.length > 0),
   { message: 'tags is required for action=census (at least one tag selects the journal rows)', path: ['tags'] }
+).refine(
+  // #5148 — the pinned tag identifies pinned trace rows only. Accepting it on
+  // an intercom message would let a condensed message resurface as a lane's
+  // block (a phantom write), so the reserved tag is refused at the boundary.
+  (data) => data.action !== 'append'
+    || !Array.isArray(data.tags)
+    || !data.tags.some(isReservedPinnedTag),
+  { message: 'tags: PINNED est réservé (#5148) — un bloc épinglé s\'écrit via action=update, section="pinned", jamais comme message intercom', path: ['tags'] }
 );
 
 export type DashboardArgs = z.infer<typeof DashboardArgsSchema> & Record<string, any>;
@@ -290,7 +309,7 @@ export type DashboardArgs = z.infer<typeof DashboardArgsSchema> & Record<string,
 
 export const dashboardToolMetadata = {
   name: 'roosync_dashboard',
-  description: 'Shared dashboards (global/machine/workspace). Actions: read, write, append, list, delete, merge, read_archive, read_overview, refresh, update (v3 create-or-replace on the status section, same keys as write; intercom is append-only via append), census (#5002: the archived journal rows carrying the given tags — as a tag or as the leading [TAG] token of the body, leadingTokens:true — of any age — success:false with pgCensusWindow when PG did not answer; never a partial list; without type it scans every dashboard and can time out on a cold cache — pass type (+ machineId/workspace) to read one dashboard per call). Team stages supported. For agent-parseable output, use format="json" on read/read_overview actions. Default is human-readable markdown. Gotchas: (1) Only 3 types exist: global, machine, workspace. (2) If response contains "written to file:", use Read tool on that file path. (3) Auto-condensation at 92% — no manual condense needed. (4) merge is the only key-repair operation (fork/twin keys) — pass the raw sourceKey listed by action=list; it writes BOTH artifacts (GDrive file + PG), archives the source via atomic rename, and removes the source only when the PG half verifiably holds the union. (5) delete destroys the whole dashboard and refuses a passed messageId — there is no message-scoped delete; the gesture is refused with the reason (#4553), the dashboard stays intact.',
+  description: 'Shared dashboards (global/machine/workspace). Actions: read, write, append, list, delete, merge, read_archive, read_overview, refresh, update (v3 create-or-replace on the status section, same keys as write; intercom is append-only via append), census (#5002: the archived journal rows carrying the given tags — as a tag or as the leading [TAG] token of the body, leadingTokens:true — of any age — success:false with pgCensusWindow when PG did not answer; never a partial list; without type it scans every dashboard and can time out on a cold cache — pass type (+ machineId/workspace) to read one dashboard per call). Team stages supported. For agent-parseable output, use format="json" on read/read_overview actions. Default is human-readable markdown. Gotchas: (1) Only 3 types exist: global, machine, workspace. (2) If response contains "written to file:", use Read tool on that file path. (3) Auto-condensation at 92% — no manual condense needed. (4) merge is the only key-repair operation (fork/twin keys) — pass the raw sourceKey listed by action=list; it writes BOTH artifacts (GDrive file + PG), archives the source via atomic rename, and removes the source only when the PG half verifiably holds the union. (5) delete destroys the whole dashboard and refuses a passed messageId — there is no message-scoped delete; the gesture is refused with the reason (#4553), the dashboard stays intact. (6) section="pinned" (#5148) is the per-lane part condensation NEVER rewrites: update section="pinned" writes YOUR block (keyed by author, empty content removes it), read shows the blocks with their age first; blocks are capped (2 KB each, 25% of the dashboard budget by default) and refusals name the numbers.',
   inputSchema: (() => {
     const schema = zodToJsonSchema(DashboardArgsSchema as any, { target: 'openApi3' }) as any;
     // #2307 Phase 2: Removed blanket 'type' required push — Zod .refine() now handles

@@ -297,6 +297,85 @@ export interface ArchivedDashboardBatchWindow {
 }
 
 /**
+ * #5148 — the reserved journal tag of pinned dashboard blocks. `append`
+ * refuses it (a condensed intercom message must never become a phantom
+ * block); only the pinned writer sets it, and it is always the row's ONLY
+ * canonical tag (an optional `actor:machine:workspace` free tag may follow).
+ */
+export const PINNED_TAG = 'PINNED';
+
+/**
+ * #5148 — the newest pinned trace row of one lane (`machine:workspace`) on a
+ * dashboard key.
+ *
+ * Pinned blocks are journal rows tagged exactly `['PINNED']`, born ARCHIVED
+ * (`archived_at` set at INSERT). That single choice buys the whole property:
+ * the live set (`archived_at IS NULL`) never sees them, so condensation — which
+ * reads the live set, regenerates the status and stamps only live rows — cannot
+ * rewrite, feed or archive a pinned block; and the census, which reads archived
+ * rows, still holds their whole history. The block of a lane is its newest row
+ * (max BIGSERIAL id); a newer row with empty content is a removal.
+ */
+export interface RooSyncPinnedHeadRow {
+  /** BIGSERIAL of the trace row — the order the newest row is picked by. */
+  id: number;
+  message_id: string;
+  author_machine: string;
+  author_workspace: string;
+  /** Block markdown; `''` on the head row means the lane removed its block. */
+  content: string;
+  tags: string[];
+  created_at: string;
+}
+
+/**
+ * #5148 — one pinned-block write, already masked by the caller (the tool layer
+ * owns secret redaction; the writer persists what it is given).
+ */
+export interface RooSyncPinnedBlockInput {
+  dashboardKey: string;
+  /** The lane whose block this is — the `author` of the call. */
+  machine: string;
+  workspace: string;
+  /** Masked block markdown; `''` removes the lane's block (head row with empty content). */
+  content: string;
+  /** Actor lanes differ from the block owner only when acting through `as` (tag `actor:m:w`). */
+  actorTag?: string;
+  /** Trace-row id key: `<machine>:<workspace>:pinned-<ts>-<rand>`. */
+  messageId: string;
+  /** Caps, computed by the caller from its configured block/pct limits. */
+  maxBlockBytes: number;
+  maxDashboardBytes: number;
+}
+
+/**
+ * #5148 — why a pinned write did or did not land. `unchanged` is a success: the
+ * lane's head already carries these exact bytes, no trace row is written
+ * (re-posting a pinned block every cycle must not grow the journal).
+ */
+export type RooSyncPinnedWriteReason =
+  | 'written'
+  | 'unchanged'
+  | 'cap-block'
+  | 'cap-dashboard'
+  | 'dashboard-absent'
+  | 'retired-skip'
+  | 'disabled'
+  | 'error';
+
+export interface RooSyncPinnedWriteOutcome {
+  ok: boolean;
+  reason: RooSyncPinnedWriteReason;
+  detail?: string;
+  /** Bytes of the written block (or of the head that made the write `unchanged`). */
+  blockBytes?: number;
+  /** Sum of the live pinned blocks' bytes after the write (or at refusal). */
+  dashboardBytes?: number;
+  /** The heads the writer read inside its transaction (`null` = never read). */
+  heads?: RooSyncPinnedHeadRow[] | null;
+}
+
+/**
  * A row of `harmonization_campaigns` (migrations/013, #3544).
  *
  * The queryable columns duplicate the cheap filters (status, target, canon

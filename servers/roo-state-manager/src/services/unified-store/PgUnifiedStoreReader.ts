@@ -26,6 +26,7 @@ import type {
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
   DashboardTagCensusRow,
+  RooSyncPinnedHeadRow,
   DashboardRetirementMark,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
@@ -756,6 +757,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
               COUNT(*)::int AS message_count
        FROM roosync_dashboard_messages
        WHERE dashboard_key = $1 AND archived_at IS NOT NULL
+         AND NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)
        GROUP BY 1
        ORDER BY 1 DESC`,
       [key],
@@ -781,10 +783,44 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       `SELECT * FROM roosync_dashboard_messages
        WHERE dashboard_key = $1 AND archived_at IS NOT NULL
          AND date_trunc('second', archived_at) = $2::timestamptz
+         AND NOT COALESCE(tags @> '["PINNED"]'::jsonb, false)
        ORDER BY created_at ASC, id ASC`,
       [key, batchSecondIso],
     );
     return result.rows.map(r => this.mapRooSyncDashboardMessageRow(r));
+  }
+
+  /**
+   * #5148 — the newest pinned trace row of every lane on a key. Pinned rows are
+   * born archived (`archived_at` set at INSERT), so this predicate is the only
+   * place they live: the live set never sees them (condensation cannot rewrite
+   * or feed on a block) and the census can still read the whole history.
+   * `DISTINCT ON` + `id DESC` picks each lane's head; an empty `content` head
+   * is the lane's removal of its block.
+   */
+  async getRooSyncPinnedHeads(key: string): Promise<RooSyncPinnedHeadRow[]> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const result = await this.pool.query(
+      `SELECT DISTINCT ON (author_machine, author_workspace)
+              id, message_id, author_machine, author_workspace, content, tags, created_at
+       FROM roosync_dashboard_messages
+       WHERE dashboard_key = $1
+         AND archived_at IS NOT NULL
+         AND tags @> '["PINNED"]'::jsonb
+       ORDER BY author_machine ASC, author_workspace ASC, id DESC`,
+      [key],
+    );
+    return result.rows.map((row: Record<string, unknown>) => ({
+      id: Number(row.id),
+      message_id: String(row.message_id ?? ''),
+      author_machine: String(row.author_machine),
+      author_workspace: String(row.author_workspace),
+      content: String(row.content ?? ''),
+      tags: Array.isArray(row.tags) ? (row.tags as string[]) : [],
+      created_at: toIsoString(row.created_at) ?? String(row.created_at),
+    }));
   }
 
   /**
