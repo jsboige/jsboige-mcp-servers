@@ -152,7 +152,10 @@ def test_a_refusal_recorded_before_the_class_reclassifies_from_its_verdict(tmp_p
 # The four grains burned that day (CoursIA#29799, #29803, #29808, #29805) were
 # counted as admission failures and their claims were [RELEASED] for a GitHub
 # outage. The deferral must cost the ramp nothing and must not release the claim.
-TRANSIENT = "deferred-by-claim-guard-transient"
+# One definition, no recopy (review 05/12): the scheduler's own constant, whose
+# equality with the driver's is pinned in test_nb_coder_rate_limit.py (loading the
+# driver here would pull `mcp` into a test that needs only the scheduler).
+TRANSIENT = S.CLAIM_GUARD_TRANSIENT_VERDICT
 
 
 def test_a_guard_outage_is_not_an_admission_failure():

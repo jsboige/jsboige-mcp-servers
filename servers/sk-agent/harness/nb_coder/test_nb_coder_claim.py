@@ -161,6 +161,39 @@ def test_a_github_outage_on_the_claim_guard_defers_instead_of_refusing():
     assert deferred not in nbcd.MIDRUN_COLLISIONS
 
 
+def test_the_residual_github_wordings_defer_and_the_bucket_is_read(monkeypatch):
+    """The three wordings the 03/12 fix left out (review, 05/12): GraphQL's own
+    `RATE_LIMITED` error, a non-JSON payload, and a DNS/TCP failure. All three are
+    GitHub's side, so none is a verdict on the claim."""
+    v = nbcd.claim_verdict
+    # the GraphQL bucket draining is a wait WITH its own reset, not the core one's
+    seen = []
+    monkeypatch.setattr(nbcd, "github_reset",
+                        lambda bucket="core", token=None: seen.append(bucket) or 1795237229)
+    rate = v({"rc": 2, "out": 'GraphQL a retourne des erreurs: [{"type":"RATE_LIMITED"}]'})
+    assert rate == "deferred-by-github-rate-limit:reset=1795237229"
+    assert seen == ["graphql"]
+    assert nbcd.github_rate_bucket('issue fetch failed rc=1: {"message": '
+                                   '"API rate limit exceeded for user ID 3159389."}') == "core"
+    assert nbcd.github_rate_bucket('gh api graphql returned non-JSON: Rate limit exceeded') \
+        == "graphql"
+    # transport failures that carry no rate limit: the ordinary backoff
+    assert v({"rc": 2, "out": "gh api graphql returned non-JSON: <html>502</html>"}) == \
+        nbcd.CLAIM_GUARD_TRANSIENT_VERDICT
+    assert v({"rc": 2, "out": "gh repo view failed (exit 1): Get "
+              '"https://api.github.com/graphql": dial tcp: lookup api.github.com: '
+              'no such host'}) == nbcd.CLAIM_GUARD_TRANSIENT_VERDICT
+    # the reservation carries the same wait on both legs, reset included
+    clear = {"rc": 0, "ok": True}
+    assert nbcd.claim_reservation_verdict(
+        {"rc": 2, "out": 'GraphQL a retourne des erreurs: [{"type":"RATE_LIMITED"}]'},
+        clear) == "deferred-by-github-rate-limit:reset=1795237229"
+    assert nbcd.claim_reservation_verdict(clear, {"rc": 2, "out": "gh repo view failed "
+                                                  "(exit 1): dial tcp: lookup api.github.com: "
+                                                  "no such host"}) == \
+        nbcd.CLAIM_GUARD_TRANSIENT_VERDICT
+
+
 def test_the_outage_cause_survives_the_guard_capture():
     """The cause sits at the HEAD of the guard's stderr and its verdict at the tail.
     The capture kept the tail alone (600 chars) and cut the cause off before
@@ -1074,10 +1107,31 @@ def _guard_siblings(guard: Path) -> tuple[str, ...]:
                 if "." in module or module == "__future__" or module in names:
                     continue
                 path = guard.parent / f"{module}.py"
+                if not path.is_file():
+                    # CoursIA#13737 moved the claim predicates to `scripts/coordination/`,
+                    # and the guard puts that directory on its own sys.path before
+                    # importing them: a sibling is a file in either place.
+                    path = guard.parent / "coordination" / f"{module}.py"
                 if path.is_file() and path != guard:
                     names.append(module)
                     todo.append(path)
     return tuple(names)
+
+
+def test_a_sibling_relocated_to_the_coordination_dir_is_found(tmp_path):
+    """CoursIA#13737 moved `claim_cap_advice` / `lift_grammar` under scripts/coordination/
+    and the guard's own sys.path insert made them importable there. The derivation looked
+    at scripts/ alone: measured 05/12, the real-reader test (and the belt's copy) failed
+    with `ModuleNotFoundError: No module named 'claim_cap_advice'` on a checkout the guard
+    itself loads fine."""
+    scripts = tmp_path / "scripts"
+    (scripts / "coordination").mkdir(parents=True)
+    (scripts / "grain_tag.py").write_text("x = 1\n", encoding="utf-8")
+    (scripts / "coordination" / "claim_cap_advice.py").write_text("y = 2\n", encoding="utf-8")
+    guard = scripts / "check_lane_claim.py"
+    guard.write_text("from grain_tag import extract_lane\n"
+                     "from claim_cap_advice import cap_action_line\n", encoding="utf-8")
+    assert _guard_siblings(guard) == ("grain_tag", "claim_cap_advice")
 
 
 def test_guard_siblings_are_derived_from_the_guard(tmp_path):
@@ -1137,8 +1191,14 @@ def test_belt_against_the_real_guard_reader(monkeypatch, tmp_path):
     siblings = _guard_siblings(guard)
     (tmp_path / "scripts").mkdir()
     shutil.copyfile(guard, tmp_path / "scripts" / guard.name)
-    for module in siblings:
-        shutil.copyfile(repo / "scripts" / f"{module}.py", tmp_path / "scripts" / f"{module}.py")
+    for module in siblings:      # a sibling lives in scripts/ or scripts/coordination/
+        src_m = repo / "scripts" / f"{module}.py"
+        rel = Path("scripts") / f"{module}.py"
+        if not src_m.is_file():
+            src_m = repo / "scripts" / "coordination" / f"{module}.py"
+            rel = Path("scripts") / "coordination" / f"{module}.py"
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_m, tmp_path / rel)
     pages = [[_belt_pr(1, f"lane {BELT_LANE} -- ours\n\nCloses #27130"),
               _belt_pr(28250, "Lot 2.\n\n[DELIVERED] lane myia-po-2024:CoursIA-2 -- five ports\n\n"
                               "Closes #27130"),

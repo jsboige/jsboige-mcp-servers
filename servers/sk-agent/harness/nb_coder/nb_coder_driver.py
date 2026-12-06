@@ -172,23 +172,41 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
     return p.returncode, (p.stdout or p.stderr).strip()
 
 
-# GitHub's two refusals for a drained bucket: "API rate limit exceeded for user ID …" (core)
-# and "You have exceeded a secondary rate limit" (abuse). Neither says anything about the
-# grain, so a run that dies on one is deferred, not failed (21/11, CoursIA#27134 2.3c).
-_GH_RATE_LIMIT_RE = re.compile(r"API rate limit exceeded|secondary rate limit", re.I)
+# GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
+# "You have exceeded a secondary rate limit" (abuse), and the GraphQL leg's own
+# `[{"type": "RATE_LIMITED"}]` — a SEPARATE bucket, and the one the claim guard drains
+# first (it reads the open-PR legs through GraphQL). None says anything about the grain,
+# so a run that dies on one is deferred, not failed (21/11, CoursIA#27134 2.3c;
+# 04/12, CoursIA#30328: a verifier's issue fetch, 35.4 M prompt tokens in).
+_GH_RATE_LIMIT_RE = re.compile(
+    r"API rate limit exceeded|secondary rate limit"
+    r'|"type"\s*:\s*"RATE_LIMITED"', re.I)
 
 
 def github_rate_limited(text: str) -> bool:
     return bool(_GH_RATE_LIMIT_RE.search(text or ""))
 
 
-def github_core_reset(token: str | None = None) -> int | None:
-    """Epoch at which the core bucket refills. /rate_limit does not count against it."""
+def github_rate_bucket(text: str) -> str:
+    """The bucket a drained-bucket refusal names: GraphQL's when its own wording says so,
+    the core one otherwise (`issue fetch failed rc=1: {"message": "API rate limit
+    exceeded…"}` is the REST bucket; `gh api graphql` and `RATE_LIMITED` are GraphQL's).
+    Reading the wrong bucket's reset walks the grain into a wall that is still up."""
+    return "graphql" if "graphql" in (text or "").lower() else "core"
+
+
+def github_reset(bucket: str = "core", token: str | None = None) -> int | None:
+    """Epoch at which that bucket refills. /rate_limit does not count against either."""
     try:
-        rc, out = gh(["api", "rate_limit", "--jq", ".resources.core.reset"], token, timeout=20)
+        rc, out = gh(["api", "rate_limit", "--jq", f".resources.{bucket}.reset"],
+                     token, timeout=20)
         return int(out) if rc == 0 else None
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
+
+
+def github_core_reset(token: str | None = None) -> int | None:
+    return github_reset("core", token)
 
 
 def rate_limit_verdict(reset: int | None) -> str:
@@ -574,6 +592,8 @@ _CLAIM_GUARD_TRANSIENT_RE = re.compile(
     r"HTTP 50[234]"                        # gh: HTTP 502 / 503 / 504
     r"|gh api graphql failed"              # the GraphQL leg's transport died
     r"|delai de l'appel GraphQL depasse"   # ... or its bounded call expired (#21436)
+    r"|gh api graphql returned non-JSON"   # a proxy/HTML page in place of the payload
+    r"|dial tcp|no such host"              # GitHub unreachable from this seat (DNS/TCP)
     r"|timed out|timeout",                 # a transport that expired (gh's, the guard's)
     re.I)
 # A dead credential names itself otherwise and is NOT an outage: the token is rebound
@@ -858,6 +878,24 @@ def claim_guard_transient(cc: dict) -> bool:
     return bool(_CLAIM_GUARD_TRANSIENT_RE.search(text))
 
 
+def claim_guard_deferral(cc: dict) -> str | None:
+    """The WAIT a guard call's output names, or None when it names no GitHub failure.
+
+    Two waits, told apart because they answer differently: a DRAINED BUCKET carries a
+    reset to wait for (`deferred-by-github-rate-limit:reset=…`, the scheduler's
+    reset-aware wait), an outage has none (the ordinary backoff) -- and the two
+    buckets are read separately, since GraphQL's refills on its own clock. Both say
+    nothing about the grain, which is why neither may be minted as a refusal."""
+    text = "\n".join(str(cc.get(k) or "") for k in ("out", "warnings"))
+    if not text.strip() or _CLAIM_GUARD_CREDENTIAL_RE.search(text):
+        return None
+    if github_rate_limited(text):
+        return rate_limit_verdict(github_reset(github_rate_bucket(text)))
+    if claim_guard_transient(cc):
+        return CLAIM_GUARD_TRANSIENT_VERDICT
+    return None
+
+
 def claim_verdict(cc: dict) -> str | None:
     """Fail-closed reading of a SCOPED claim check (#466).
 
@@ -867,7 +905,8 @@ def claim_verdict(cc: dict) -> str | None:
     rc=2  -> the scoped check still cannot decide (old script without --paths, path
              absent from every open diff): refuse rather than run unprotected -- the
              pre-#466 driver treated this as pass-through. When the output names a
-             GitHub outage, that is no verdict on the claim: deferred, not refused.
+             GitHub outage OR a drained bucket, that is no verdict on the claim:
+             deferred (the bucket with its reset), not refused.
     rc=3  -> IMPLICIT: an open PR of another lane references the issue. Refused if it
              may touch this notebook, deferred if its files are disjoint (#27133).
     no rc -> the guard itself is absent/broken: refuse crash-free (it used to KeyError).
@@ -888,9 +927,7 @@ def claim_verdict(cc: dict) -> str | None:
     if rc == 3:
         return implicit_verdict(cc)
     if rc != 0:
-        if claim_guard_transient(cc):
-            return CLAIM_GUARD_TRANSIENT_VERDICT
-        return "refused-claim-check-not-scoped"
+        return claim_guard_deferral(cc) or "refused-claim-check-not-scoped"
     return None
 
 
@@ -940,9 +977,9 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
     if post.get("rc") != 0:
         # rc=2, the guard's "not measured": it posts only after a clear check, so
         # nothing landed -- or its write was not confirmed, the residue a timeout
-        # leaves too. An outage is a wait; any other rc=2 fails as before.
-        if post.get("rc") == 2 and claim_guard_transient(post):
-            return CLAIM_GUARD_TRANSIENT_VERDICT
+        # leaves too. An outage or a drained bucket is a wait; any other rc=2 fails.
+        if post.get("rc") == 2 and (wait := claim_guard_deferral(post)):
+            return wait
         return "refused-claim-post-failed"
     if verify.get("timed_out"):
         return f"{CLAIM_TIMEOUT_VERDICT}:verify"
@@ -953,8 +990,9 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
         return v if v.startswith(CLAIM_IMPLICIT_VERDICT) else "refused-claim-not-verified"
     v = claim_verdict(verify)
     if v is not None:
-        # The re-read met an outage: ONE claim comment of ours, no admission.
-        return v if v == CLAIM_GUARD_TRANSIENT_VERDICT else "refused-claim-not-verified"
+        # The re-read met an outage or a drained bucket: ONE claim comment of ours,
+        # no admission. The wait is carried as-is so the scheduler can honour its reset.
+        return v if v.startswith("deferred-by-") else "refused-claim-not-verified"
     return None
 
 
@@ -6094,11 +6132,28 @@ def empty_cut_refusal(env: dict) -> str:
     return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
 
 
+def github_rate_refusal(env: dict) -> str:
+    """A GitHub bucket drained under a STAGE's own gh call: a wait, with its reset.
+
+    Measured 04/12 (CoursIA#30328): the verifier's `issue fetch failed rc=1:
+    {"message": "API rate limit exceeded for user ID 3159389…"}` arrived after
+    35.4 M prompt tokens; this helper had no member for that class, so the stage
+    ended `verify-error` -- a verdict on the run for a wait on GitHub -- and the
+    spend was lost. The bucket is read from the wording: GraphQL refills on its own
+    clock, and waiting on the wrong one walks the grain back into a wall still up."""
+    err = (env.get("error") or "").strip()
+    if not github_rate_limited(err):
+        return ""
+    return rate_limit_verdict(github_reset(github_rate_bucket(err)))
+
+
 def defer_refusal(env: dict) -> str:
-    """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, cut
-    transport, empty cut. The verdict sites call this single helper so a new deferrable class
-    is wired everywhere at once, not into six of the seven places a verdict is minted."""
+    """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, a
+    drained GitHub bucket, cut transport, empty cut. The verdict sites call this single
+    helper so a new deferrable class is wired everywhere at once, not into six of the
+    seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
+            or github_rate_refusal(env)
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
