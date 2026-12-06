@@ -48,6 +48,25 @@ import {
 
 vi.unmock('fs');
 
+// #5170 — `advanceTimersByTimeAsync()` starts the daemon's run but cannot drive
+// its libuv fs/PG callbacks, which are real. A fixed spin of real setImmediates
+// can exhaust its bound before a loaded runner finishes one read: measured in
+// CI, the pass had taken only its cadence CHECK row (one acquire) when the
+// assertion ran, `[ 9720000 ]` instead of two. `lastRun` is assigned by the
+// daemon strictly after `await reconcileDashboardsFromGDrive(...)` resolves,
+// i.e. after every acquire that pass will make — the honest completion signal.
+// Wait on it with a REAL timer so the wait spends wall-clock time, not
+// iterations. Captured before any `vi.useFakeTimers()`.
+const realSetTimeout = setTimeout;
+async function waitForDaemonRun(
+  lastRunBefore: ReturnType<typeof getDashboardReconcileStatus>['lastRun']
+): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    if (getDashboardReconcileStatus().lastRun !== lastRunBefore) return;
+    await new Promise<void>((resolve) => realSetTimeout(resolve, 10));
+  }
+}
+
 // The daemon resolves its reader/writer through the factories (no injection
 // seam there by design): the two daemon tests at the end of the suite hook
 // these, so "the daemon passes the window" is measured on a real daemon run.
@@ -567,7 +586,6 @@ describe('dashboard reconcile — main-pass lock (#4850)', () => {
   // ─── Daemon wiring — the deployed window IS the daemon's interval ────────
 
   test('le daemon arme la fenêtre depuis son intervalle (3 h → tampon 2,7 h)', async () => {
-    const realSetImmediate = setImmediate;
     vi.useFakeTimers();
     try {
       daemonHooks.writer = writerDouble;
@@ -576,14 +594,7 @@ describe('dashboard reconcile — main-pass lock (#4850)', () => {
 
       startDashboardReconcileDaemon({ dashboardsDir: dir, intervalHours: 3 });
       await vi.advanceTimersByTimeAsync(90_000); // the initial delay only
-      for (
-        let i = 0;
-        i < 500 && getDashboardReconcileStatus().lastRun === lastRunBefore;
-        i++
-      ) {
-        // Real immediates let the fs callbacks (libuv, not fake timers) run.
-        await new Promise<void>((resolve) => realSetImmediate(resolve));
-      }
+      await waitForDaemonRun(lastRunBefore);
 
       // The stamp TTL names the window the daemon actually armed: 90 % of 3 h.
       expect(acquireCalls.filter((c) => c.key === mainPassCadenceKey()).map((c) => c.ttl)).toEqual([
@@ -600,7 +611,6 @@ describe('dashboard reconcile — main-pass lock (#4850)', () => {
   });
 
   test('le daemon refuse un tick décalé quand la machine a déjà une passe complète', async () => {
-    const realSetImmediate = setImmediate;
     locks.set(mainPassCadenceKey(), JSON.stringify({ machine: 'sibling', pid: 4242 }));
     lockAcquiredAt.set(mainPassCadenceKey(), Date.now());
     vi.useFakeTimers();
@@ -611,13 +621,7 @@ describe('dashboard reconcile — main-pass lock (#4850)', () => {
 
       startDashboardReconcileDaemon({ dashboardsDir: dir, intervalHours: 6 });
       await vi.advanceTimersByTimeAsync(90_000);
-      for (
-        let i = 0;
-        i < 500 && getDashboardReconcileStatus().lastRun === lastRunBefore;
-        i++
-      ) {
-        await new Promise<void>((resolve) => realSetImmediate(resolve));
-      }
+      await waitForDaemonRun(lastRunBefore);
 
       const lastRun = getDashboardReconcileStatus().lastRun;
       expect(lastRun?.result?.mainPassSkipped).toBe('cadence');

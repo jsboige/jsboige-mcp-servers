@@ -80,7 +80,17 @@ import {
   readDashboardSharedLock,
   isDashboardPgPrimary,
 } from '../../services/unified-store/roosync-dashboard-store.js';
-import type { ArchivePgGap } from '../../services/unified-store/types.js';
+import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
+// #5148 — pinned per-lane blocks: condensation-blind by construction (journal
+// rows born archived), capped in the writer's transaction.
+import {
+  pinnedCaps,
+  fetchPinnedView,
+  writePinnedBlock,
+  toPinnedView,
+  type PinnedBlock,
+  type PinnedView,
+} from '../../services/unified-store/roosync-dashboard-pinned.js';
 import { isPgFlagOn, pgFlagState } from '@vibesync/core/services/unified-store/pg-flags';
 import {
   dashboardMirrorWriter,
@@ -3778,7 +3788,8 @@ function logMirrorWriterDivergence(key: string): void {
  *   injoignable, aucun id à vérifier). **Limite assumée**, jamais un succès
  *   implicite : l'appelant peut la rendre visible.
  * - `pgChecked:true` + `storeKey === key` — les messages neufs sont lisibles
- *   sous la clé demandée dans le store.
+ *   sous la clé demandée dans le store — ou déjà aux tombstones : sortis du
+ *   journal actif, pas perdus (ms#2095).
  * - `pgChecked:true` + `storeKey === ''` — le store répond mais **sans** nos
  *   messages : la flotte ne les lira pas, quoi que dise le fichier.
  */
@@ -3808,6 +3819,55 @@ export async function verifyWriteVisibleInStore(
   }
   const present = new Set(stored.intercom.messages.map(m => m.id));
   if (landedIds.every(id => present.has(id))) return { pgChecked: true, storeKey: key };
+  // Course #4527 (ms#2095) : une condensation DÉTACHÉE a pu archiver un de ces
+  // messages entre l'écriture et cette relecture — fraîchement tombstoné, il
+  // est condensé, pas perdu. Même repli que la garde canonique du merge
+  // (#4439) : les tombstones sont relus À L'INSTANT de la garde, et null (pas
+  // d'URL PG, échec, timeout) ne pardonne rien.
+  // Pas de filtre d'âge, comme au merge : un id archivé AVANT l'écriture est
+  // pardonné aussi. L'append à id explicite déjà archivé ne vient pas jusqu'ici
+  // (dédoublonné en amont, #3276/#3782) ; pour un writer qui réécrit un
+  // dashboard, l'id vérifié est celui du dernier message, déjà là — son
+  // archivage n'est pas un fork.
+  // Lecture CIBLÉE des tombstones (ms#2095, revue po-2023 remarque 3) : la forme
+  // `messageId` fait un `LIMIT 1`, et `stillMissing` fait d'ordinaire un seul id
+  // — charger tous les ids archivés de la clé est un coût inutile. Une réponse
+  // null (pas d'URL PG, échec, timeout) retire le pardon à TOUS : les archives
+  // ne sont pas réputées disponibles tant qu'une lecture ne répond pas.
+  let stillMissing = landedIds.filter(id => !present.has(id));
+  const pardoned: string[] = [];
+  if (stillMissing.length > 0) {
+    let archivesAvailable = true;
+    for (const id of stillMissing) {
+      let archived: Set<string> | null = null;
+      try {
+        archived = await fetchArchivedDashboardMessageIds(key, id);
+      } catch {
+        archived = null; // indisponible : la garde ne pardonne rien
+      }
+      if (!archived) {
+        archivesAvailable = false;
+        break;
+      }
+      if (archived.has(id)) pardoned.push(id);
+    }
+    if (archivesAvailable) {
+      stillMissing = stillMissing.filter(id => !pardoned.includes(id));
+    }
+  }
+  if (stillMissing.length === 0) {
+    // La ligne dit ce qui est MESURÉ — sorti du journal actif, présent aux
+    // tombstones — et porte les ids (ms#2095, revue po-2023 remarques 1 et 2).
+    // La cause (condensation concurrente, ou id archivé avant l'écriture) n'est
+    // pas mesurée ici : la nommer ferait passer une divergence fichier↔store
+    // pour une course observée.
+    logger.info('[STORE-GUARD #2095] ids absents du journal actif mais présents aux tombstones — sortis du journal actif, pas perdus ; la garde ne s\'arme pas', {
+      key,
+      pardonedIds: pardoned,
+      pardonedCount: pardoned.length
+    });
+    return { pgChecked: true, storeKey: key };
+  }
   return {
     pgChecked: true,
     storeKey: '',
@@ -9520,6 +9580,34 @@ export interface DashboardResult {
    */
   pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
   /**
+   * #5148 — (read) the lanes' pinned blocks, alphabetical by lane. Present on
+   * `section:'pinned'` (served) and on `section:'all'` whenever blocks exist;
+   * absent otherwise, so a store with no pinned blocks keeps the historical
+   * payload shape.
+   */
+  pinned?: PinnedBlock[];
+  /** #5148 — (read) number of live pinned blocks served alongside `pinned`. */
+  pinnedCount?: number;
+  /**
+   * #5148 — (read) why the pinned view may be partial: `null` = PG answered for
+   * the whole key; any other value = no block list was served at all (a pinned
+   * read is never served partial). Absent when PG was not consulted for a
+   * reason the seat cannot fix (`no-url` on `section:'all'` — no PG half, the
+   * historical file-only shape stands) — `section:'pinned'` says it in
+   * `message` with `success:false`.
+   */
+  pinnedWindow?: Exclude<ArchivePgGap, null>;
+  /**
+   * #5148 — (update, section:'pinned') the write's structured outcome: reason,
+   * block and total bytes. Absent on the status update path.
+   */
+  pinnedUpdate?: {
+    reason: RooSyncPinnedWriteOutcome['reason'];
+    blockBytes?: number;
+    dashboardBytes?: number;
+    detail?: string;
+  };
+  /**
    * #5002 — (census) `true` when the rows were matched by tag OR by the
    * leading `[TAG]` token of the body. The escalation organ counts a census
    * only on this announcement: 97 of 215 repairs it reads carry the token
@@ -10062,10 +10150,51 @@ export function splitLargeMessage(
  */
 function buildMarkdownOutput(
   dashboard: Dashboard,
-  section: 'status' | 'intercom' | 'all',
-  filteredMessages?: IntercomMessage[]
+  section: 'status' | 'intercom' | 'all' | 'pinned',
+  filteredMessages?: IntercomMessage[],
+  pinnedView?: PinnedView | null
 ): string {
   const parts: string[] = [];
+
+  // #5148 — the pinned part comes FIRST (nothing is rewritten above it) and is
+  // rendered byte for byte: it is the lanes' declaration, not our summary.
+  if (section === 'pinned' || section === 'all') {
+    const blocks = pinnedView?.blocks ?? [];
+    // ms#2097 review (web2): on 'all' the outage rode only pinnedWindow, a JSON
+    // field the markdown response never carries — the blocks vanished in silence.
+    const gap = pinnedView?.gap ?? null;
+    if (section === 'all' && gap !== null && gap !== 'no-url') {
+      parts.push('## Pinned\n');
+      parts.push(
+        `⚠️ Vue épinglée NON SERVIE — PostgreSQL n'a pas répondu (${gap}). ` +
+        `Ce n'est pas « aucun bloc épinglé ».`,
+      );
+    } else if (section === 'pinned' || blocks.length > 0) {
+      parts.push('## Pinned\n');
+      if (blocks.length === 0) {
+        parts.push('*Aucun bloc épinglé.*');
+      } else {
+        for (const block of blocks) {
+          const age = block.stale
+            ? `⚠️ ${block.ageDays} j — périmé (> ${pinnedView!.caps.staleDays} j), à rafraîchir ou retirer`
+            : `${block.ageDays} j`;
+          parts.push(`### ${block.lane} — ${block.bytes} o, ${age}\n`);
+          // ms#2097 review (po-2027 B): a block line starting with a heading opened
+          // a FAKE section in the read output (the #4434 hole, reopened here).
+          // Escaped in the markdown response only; pinned[].content stays verbatim.
+          // R1 (web2 review): headings indented by up to 3 spaces (or closed by a tab)
+          // are headings too, and an unmatched code fence swallows every section
+          // rendered after it.
+          parts.push(block.content.replace(/^( {0,3})(#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/gm, '$1\\$2'));
+          parts.push('');
+        }
+        parts.push(
+          `*Total épinglé : ${pinnedView!.dashboardBytes}/${pinnedView!.caps.maxDashboardBytes} o ` +
+          `(bloc max ${pinnedView!.caps.maxBlockBytes} o)*`,
+        );
+      }
+    }
+  }
 
   if (section === 'status' || section === 'all') {
     parts.push('## Status\n');
@@ -10210,7 +10339,7 @@ async function handleRead(
   // handleUpdate's rejection. The old silent remap onto 'all' served the
   // FULL dashboard (~x10 context cost) and fired an unrequested auto-ACK,
   // with no signal that the requested section does not exist in the v3 store.
-  if (section !== 'status' && section !== 'intercom' && section !== 'all') {
+  if (section !== 'status' && section !== 'intercom' && section !== 'all' && section !== 'pinned') {
     return {
       success: false,
       action: 'read',
@@ -10218,13 +10347,36 @@ async function handleRead(
       type: args.type!,
       request: requestEcho,
       message:
-        `action=read ne sert que les sections v3 (section='status'|'intercom'|'all', défaut 'all'). ` +
+        `action=read ne sert que les sections v3 (section='status'|'intercom'|'all'|'pinned', défaut 'all'). ` +
         `La section '${section}' n'existe pas dans le store v3 : machine/global/decisions/metrics ` +
         `étaient des titres du DASHBOARD.md monolithique legacy, retiré. ` +
         `Utiliser type=global|machine|workspace pour choisir le dashboard, section pour choisir la partie servie.`
     };
   }
   const readSection = section;
+
+  // #5148 — the pinned part rides its own PG read (journal rows born archived).
+  // Requested explicitly, or alongside the full read when blocks exist. A view
+  // PG could not serve is never presented as "no blocks": section 'pinned'
+  // refuses partial, 'all' keeps the historical shape and names the outage.
+  const wantsPinned = readSection === 'pinned' || readSection === 'all';
+  const pinnedView = wantsPinned ? await fetchPinnedView(key, pinnedCaps(MAX_DASHBOARD_SIZE_BYTES)) : null;
+  if (readSection === 'pinned' && pinnedView && pinnedView.gap !== null) {
+    const why = pinnedView.gap === 'no-url'
+      ? `les blocs épinglés vivent uniquement dans PostgreSQL (#5148) et cet hôte n'a pas de moitié PG (UNIFIED_STORE_PG_URL absent)`
+      : `PostgreSQL n'a pas répondu (${pinnedView.gap})`;
+    return {
+      success: false,
+      action: 'read',
+      key,
+      type: args.type!,
+      request: requestEcho,
+      pinnedWindow: pinnedView.gap,
+      message:
+        `Vue épinglée NON SERVIE : ${why}. Une lecture pinned n'est jamais servie partielle — ` +
+        `ce n'est pas « aucun bloc épinglé ».`
+    };
+  }
 
   // #1956: Auto-ACK — when reading intercom, mark replies to our messages as
   // acknowledged. #3205 résiduel write-side : la marque s'applique sous le
@@ -10302,6 +10454,19 @@ async function handleRead(
     messageCount: dashboard.intercom.messages.length
   };
 
+  // #5148 — pinned blocks: always present on an explicit pinned read (possibly
+  // empty), present on an 'all' read only when some lane pinned something (a
+  // store with no blocks keeps the historical payload shape). A PG half that
+  // SHOULD serve but didn't is named on 'all' too — a file-only seat is not an
+  // outage (`no-url` stays silent there).
+  if (pinnedView && (readSection === 'pinned' || (pinnedView.gap === null && pinnedView.blocks.length > 0))) {
+    jsonResult.pinned = pinnedView.blocks;
+    jsonResult.pinnedCount = pinnedView.blocks.length;
+  }
+  if (pinnedView && pinnedView.gap !== null && pinnedView.gap !== 'no-url') {
+    jsonResult.pinnedWindow = pinnedView.gap;
+  }
+
   // #2306: Warn when reading only the status section — it may be stale
   if (readSection === 'status') {
     jsonResult.warning = 'Status section may be stale — use section: "all" or "intercom" for latest messages.';
@@ -10337,7 +10502,7 @@ async function handleRead(
 
   // #1832: markdown format (default) — return human-readable markdown instead of JSON envelope
   if (args.format !== 'json') {
-    jsonResult.markdownContent = buildMarkdownOutput(dashboard, readSection, data.intercom?.messages);
+    jsonResult.markdownContent = buildMarkdownOutput(dashboard, readSection, data.intercom?.messages, pinnedView);
   }
 
   // #3226(a): an effective read of the global dashboard advances the reader's
@@ -10572,10 +10737,40 @@ async function handleScrub(
     };
   }
 
+  // #5148 — pinned blocks live in the journal, not in the dashboard file:
+  // writeDashboardFile above never sees them, so they get their own pass.
+  // Each masked block is written back through the pinned writer (new trace
+  // row, caps re-checked); a block that loses bytes keeps its owner lane.
+  let pinnedMasked = 0;
+  const pinnedGap = await (async () => {
+    const caps = pinnedCaps(MAX_DASHBOARD_SIZE_BYTES);
+    const view = await fetchPinnedView(key, caps);
+    if (view.gap !== null) return view.gap;
+    for (const block of view.blocks) {
+      const out = maskSecretText(block.content);
+      if (out === block.content) continue;
+      const written = await writePinnedBlock({
+        dashboardKey: key,
+        machine: block.machine,
+        workspace: block.workspace,
+        content: out,
+        actorTag: `actor:${resolvedMachineId}:${resolvedWorkspace}`,
+        caps
+      });
+      if (written.ok) pinnedMasked++;
+      else logger.warn('[DASHBOARD-SCRUB] pinned block not rewritten', { key, lane: block.lane, reason: written.reason });
+    }
+    return null;
+  })();
+  if (pinnedGap && pinnedGap !== 'no-url') {
+    logger.warn('[DASHBOARD-SCRUB] pinned blocks not scrubbed: PG did not answer', { key, gap: pinnedGap });
+  }
+
   logger.warn('[DASHBOARD-SCRUB] retrait rétroactif exécuté (#3584)', {
     key,
     statusMasked,
-    messagesMasked
+    messagesMasked,
+    pinnedMasked
   });
 
   return {
@@ -10585,7 +10780,11 @@ async function handleScrub(
     type: args.type!,
     request: requestEcho,
     message: `Scrub #3584 '${key}' : ${messagesMasked} message(s) masqué(s)`
-      + `${statusMasked ? ' + section status' : ''} — fichier et miroir PG réécrits. `
+      + `${statusMasked ? ' + section status' : ''}`
+      + `${pinnedMasked > 0 ? ` + ${pinnedMasked} bloc(s) épinglé(s)` : ''} — fichier et miroir PG réécrits. `
+      + (pinnedGap && pinnedGap !== 'no-url'
+        ? `Blocs épinglés NON parcourus (PostgreSQL n'a pas répondu : ${pinnedGap}). `
+        : '')
       + `Archives et journal PG historiques : voir secret-withdrawal-procedure (repo parent).`
   };
 }
@@ -13175,6 +13374,16 @@ async function handleMerge(
         : '');
   }
 
+  // #5148 — pinned blocks are not part of the intercom union: they hang from
+  // the source KEY and stay in base under it once retired. Say so, or their
+  // lanes will believe their declaration followed the merge.
+  const sourcePinned = await fetchPinnedView(sourceKey, pinnedCaps(MAX_DASHBOARD_SIZE_BYTES));
+  const pinnedNote = sourcePinned.gap === null && sourcePinned.blocks.length > 0
+    ? ` Blocs épinglés (#5148) : ${sourcePinned.blocks.length} bloc(s) (${sourcePinned.blocks.map(b => b.lane).join(', ')}) ` +
+      `restent attachés à '${sourceKey}' (désormais retirée ; une écriture adressée à cette clé est redirigée vers '${key}' par la marque #3782) ` +
+      `et ne sont PAS transportés — chaque lane doit réécrire son bloc sur '${key}' pour qu'il apparaisse.`
+    : '';
+
   return {
     ...base,
     success: true,
@@ -13194,7 +13403,8 @@ async function handleMerge(
         : '') +
       ` Statut retenu : ${statusFromSource ? 'source' : 'cible'} ` +
       `(arbitré par ${statusBasis === 'stamp' ? "l'horodatage de condensation" : statusBasis === 'lastModified' ? 'lastModified' : 'aucune concurrence — vue unique'}). ` +
-      sourceDisposition
+      sourceDisposition +
+      pinnedNote
   };
 }
 
@@ -14098,6 +14308,9 @@ async function handleUpdate(
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   const section = args.section ?? 'status';
+  if (section === 'pinned') {
+    return handleUpdatePinned(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho);
+  }
   if (section !== 'status') {
     if (section === 'intercom') {
       throw new Error(
@@ -14205,5 +14418,152 @@ async function handleUpdate(
     request: requestEcho,
     sizes: buildSizes(dashboard),
     message: `Section 'status' mise à jour (${mode}) pour dashboard '${key}'`
+  };
+}
+
+/**
+ * #5148 — write (or remove) the caller lane's pinned block.
+ *
+ * A block always replaces as a whole (it is a declaration, not a log), so
+ * `mode` other than 'replace' is refused rather than silently interpreted.
+ * `content: ''` removes the block (a newer empty head row), leaving the trace.
+ * Caps are the writer's business (transaction + advisory lock); this handler
+ * only masks the content — a pinned block never traverses writeDashboardFile,
+ * the usual redaction choke point (#3584), so masking happens here.
+ */
+async function handleUpdatePinned(
+  key: string,
+  args: DashboardArgs,
+  createIfNotExists: boolean,
+  resolvedMachineId: string,
+  resolvedWorkspace: string,
+  requestEcho: DashboardRequestEcho
+): Promise<DashboardResult> {
+  const refuse = (message: string, extra?: Partial<DashboardResult>): DashboardResult => ({
+    success: false,
+    action: 'update',
+    key,
+    type: args.type!,
+    request: requestEcho,
+    ...extra,
+    message
+  });
+
+  const mode = args.mode ?? 'replace';
+  if (mode !== 'replace') {
+    return refuse(
+      `Un bloc épinglé se remplace EN ENTIER : mode='${mode}' est refusé (#5148). ` +
+      `Envoyer le contenu complet en mode='replace' (défaut), ou content='' pour retirer le bloc.`
+    );
+  }
+  // `content: ''` is the removal — undefined is a caller mistake, not a removal.
+  if (args.content === undefined) {
+    throw new Error('content est requis pour action=update (section="pinned") — une chaîne vide retire le bloc');
+  }
+
+  // #3459/#4293 — pinned state is PG-only: an absent G: mount does not block
+  // the write when PG can serve it (same relaxation as the read path).
+  const storeAccessible = isSharedPathAccessible();
+  if (storeAccessible || !getDashboardPgReader()) {
+    try {
+      assertSharedStoreAccessible();
+    } catch (err) {
+      return refuse((err as Error).message);
+    }
+  }
+
+  const author: Author = args.author ?? {
+    machineId: resolvedMachineId,
+    workspace: resolvedWorkspace
+  };
+  // The block belongs to the `author` lane (already gated by
+  // assertStampsMachine for a non-local machine — update is a stamping action).
+  const lane = `${author.machineId}:${author.workspace}`;
+  const caps = pinnedCaps(MAX_DASHBOARD_SIZE_BYTES);
+  const raw = args.content;
+  const content = maskSecretText(raw);
+  if (content !== raw) {
+    logger.warn('[DASHBOARD-REDACTION] secret masqué à la publication (#3584, pinned)', { key, lane });
+  }
+  const actorTag = author.machineId !== resolvedMachineId || author.workspace !== resolvedWorkspace
+    ? `actor:${resolvedMachineId}:${resolvedWorkspace}`
+    : undefined;
+
+  const write = () => writePinnedBlock({
+    dashboardKey: key,
+    machine: author.machineId,
+    workspace: author.workspace,
+    content,
+    actorTag,
+    caps
+  });
+
+  let outcome = await write();
+
+  // The block hangs from the key: create the empty dashboard through the
+  // normal path (row + PG sync + file), then retry the block once.
+  if (!outcome.ok && outcome.reason === 'dashboard-absent') {
+    if (!createIfNotExists) {
+      return refuse(`Dashboard '${key}' introuvable et createIfNotExists=false`);
+    }
+    const holder: CondenseLockInfo = {
+      machineId: author.machineId,
+      workspace: author.workspace,
+      pid: process.pid,
+      acquiredAt: new Date().toISOString()
+    };
+    await withAppendLock(key, holder, async () => {
+      const current = await readDashboardFile(key);
+      if (current) return;
+      await writeDashboardFile(key, createEmptyDashboard(args.type!, key, author));
+    });
+    outcome = await write();
+  }
+
+  const pinnedUpdate = {
+    reason: outcome.reason,
+    blockBytes: outcome.blockBytes,
+    dashboardBytes: outcome.dashboardBytes,
+    detail: outcome.detail
+  };
+
+  if (!outcome.ok) {
+    const detail = outcome.detail ?? '';
+    const message = outcome.reason === 'cap-block'
+      ? `Bloc REFUSÉ (#5148) : ${detail}. Raccourcir le bloc (ou relever ROOSYNC_PINNED_BLOCK_MAX_BYTES) puis réessayer — rien n'a été écrit.`
+      : outcome.reason === 'cap-dashboard'
+        ? `Bloc REFUSÉ (#5148) : ${detail}. Les blocs épinglés de '${key}' saturent le budget — retirer ou raccourcir celui d'une autre lane (ou relever ROOSYNC_PINNED_DASHBOARD_PCT) puis réessayer — rien n'a été écrit.`
+        : outcome.reason === 'retired-skip'
+          ? `Bloc REFUSÉ (#5148) : ${detail}. Un dashboard retiré par merge (#3782) n'accepte plus d'écriture — écrire sur la cible de la fusion.`
+          : outcome.reason === 'disabled'
+            ? `Bloc REFUSÉ (#5148) : les blocs épinglés vivent uniquement dans PostgreSQL et cet hôte n'a pas de moitié PG (UNIFIED_STORE_PG_URL absent, ou UNIFIED_STORE_DUAL_WRITE off). Aucune écriture.`
+            // ms#2097 review (po-2027, minor): the retry above skips the creation
+            // when the FILE exists, so a file without its PG row lands here twice.
+            : outcome.reason === 'dashboard-absent'
+              ? `Bloc NON écrit (#5148) : le fichier de '${key}' existe sur ce siège mais PostgreSQL n'en a pas la ligne (magasin restauré, partition). Remède : une écriture ordinaire du dashboard (update section:"status") republie la ligne depuis le fichier, puis réessayer le bloc — rien n'a été écrit.`
+              : `Bloc NON écrit (#5148) : ${outcome.reason}${detail ? ` — ${detail}` : ''}.`;
+    return refuse(message, { pinnedUpdate });
+  }
+
+  // #1791 (parité write) : auto-register heartbeat, fire-and-forget
+  recordRooSyncActivityAsync('dashboard-write', { key, type: args.type, action: 'update', section: 'pinned' });
+
+  const view = outcome.heads ? toPinnedView(outcome.heads, caps) : null;
+  const counts = view
+    ? `${view.blocks.length} bloc(s), ${view.dashboardBytes}/${caps.maxDashboardBytes} o`
+    : `${outcome.blockBytes ?? 0} o`;
+  const verb = outcome.reason === 'unchanged'
+    ? 'inchangé (aucune écriture)'
+    : content === '' ? 'retiré' : 'écrit';
+
+  return {
+    success: true,
+    action: 'update',
+    key,
+    type: args.type!,
+    request: requestEcho,
+    ...(view ? { pinned: view.blocks, pinnedCount: view.blocks.length } : {}),
+    pinnedUpdate,
+    message: `Bloc épinglé ${verb} pour '${lane}' sur '${key}' (${counts}).`
   };
 }

@@ -134,6 +134,24 @@ def test_a_missing_source_twin_rejects_a_port_grain():
     assert v["source_on_main"] is False and L.reject_reason(v) == "source-absent"
 
 
+def test_a_declared_source_without_the_python_suffix_is_read_from_the_body():
+    # blank_spec body of a C# grain whose source carries no suffix: deriving `-Python` from the
+    # target named a file that does not exist and dropped the leaf as source-absent.
+    src = "MyIA.AI.Notebooks/IT/IT-01-Entropie.ipynb"
+    cs = "MyIA.AI.Notebooks/IT/IT-01-Entropie-CSharp.ipynb"
+    body = f"- Source Python : `{src}` (28 cellules, 8 code)\n- Cible C# : `{cs}` (à créer)"
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=body)), tree={src}, lane="me:lane")
+    assert v["source"] == src and v["source_on_main"] is True and v["feedable"]
+    assert L.reject_reason(v) is None
+    v = L.leaf_verdict(1, gh=gh_factory(issue(body=body)), tree=set(), lane="me:lane")
+    assert L.reject_reason(v) == "source-absent"
+
+
+def test_a_body_without_a_source_line_falls_back_on_the_python_twin():
+    v = L.leaf_verdict(1, gh=gh_factory(issue()), tree={PY}, lane="me:lane")
+    assert v["source"] == PY and v["source_on_main"] is True
+
+
 def test_a_from_spec_grain_needs_no_source_twin():
     v = L.leaf_verdict(1, gh=gh_factory(issue()), tree=set(), lane="me:lane")
     assert L.reject_reason(v, {"from_spec": True}) is None

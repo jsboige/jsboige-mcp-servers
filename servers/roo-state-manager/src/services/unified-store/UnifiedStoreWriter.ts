@@ -31,6 +31,8 @@ import type {
   RooSyncMessageUpdate,
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
+  RooSyncPinnedBlockInput,
+  RooSyncPinnedWriteOutcome,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
@@ -163,6 +165,19 @@ export interface IUnifiedStoreWriter {
     messages: RooSyncDashboardMessageRow[],
     opts?: { backfill?: boolean; condensed?: boolean }
   ): Promise<UnifiedStoreWriteOutcome>;
+  /**
+   * #5148 — write (or remove) one lane's pinned block as a born-archived
+   * journal row, under a per-key advisory lock so the caps hold across seats.
+   *
+   * The transaction reads the lane's head, refuses on caps (`cap-block`,
+   * `cap-dashboard`) naming the numbers, treats identical bytes as
+   * `unchanged` (no row: a cycle re-posting its block must not grow the
+   * journal), and INSERTs with `archived_at = NOW()` — the block is never in
+   * the live set, so condensation can neither rewrite nor feed on it. Content
+   * arrives already masked (the tool layer owns redaction). Never throws for a
+   * business refusal: the outcome carries the reason.
+   */
+  writeRooSyncPinnedBlock(input: RooSyncPinnedBlockInput): Promise<RooSyncPinnedWriteOutcome>;
   /**
    * RooSync dashboards — targeted archival of explicit journal rows
    * (#3151-D gate, reconcile archival pass). Unlike the condensed stamp
@@ -325,6 +340,9 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
     _opts?: { backfill?: boolean; condensed?: boolean }
   ): Promise<UnifiedStoreWriteOutcome> {
     return { ok: false, reason: 'disabled' };
+  }
+  async writeRooSyncPinnedBlock(_input: RooSyncPinnedBlockInput): Promise<RooSyncPinnedWriteOutcome> {
+    return { ok: false, reason: 'disabled', detail: 'no PG half', heads: null };
   }
   async archiveRooSyncDashboardMessages(_key: string, _messageIds: string[]): Promise<number> { return 0; }
   async deleteRooSyncDashboard(_key: string): Promise<void> {}
