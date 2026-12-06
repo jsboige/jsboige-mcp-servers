@@ -58,6 +58,25 @@ def run(paths, blobs, **kw):
     return cand.select(paths, lambda p: blobs[p], limits, **kw)
 
 
+def fake_gh(*issues, calls=None):
+    """A `gh` stand-in: every search query answers `issues` (no network in the tests)."""
+    def gh(*args):
+        if calls is not None:
+            calls.append(args)
+        return {"items": list(issues), "total_count": len(issues)}
+    return gh
+
+
+def coverage(*issues):
+    return cand.Coverage.build(list(issues), cand.LANGS)
+
+
+def issue(number: int, title: str, body: str = "", state: str = "open",
+          created_at: str = "2025-01-01T00:00:00Z") -> dict:
+    return {"number": number, "state": state, "title": title, "body": body,
+            "created_at": created_at}
+
+
 # ---- eligibility is blank_spec's own rule, not a copy -----------------------------------------
 
 def test_a_python_source_without_a_csharp_twin_is_a_tier_a_candidate():
@@ -277,8 +296,8 @@ def test_a_non_ascii_path_is_listed_and_read_not_c_quoted(tmp_path):
 @needs_git
 def test_an_unknown_ref_or_repo_fails_closed_with_exit_1(tmp_path, capsys):
     repo = git_repo(tmp_path / "repo", {SRC: nb_json(code("x = 1"))})
-    assert cand.main(["--repo", str(repo), "--ref", "origin/does-not-exist"]) == 1
-    assert cand.main(["--repo", str(tmp_path / "absent"), "--ref", "HEAD"]) == 1
+    assert cand.main(["--repo", str(repo), "--ref", "origin/does-not-exist"], gh=fake_gh()) == 1
+    assert cand.main(["--repo", str(tmp_path / "absent"), "--ref", "HEAD"], gh=fake_gh()) == 1
     captured = capsys.readouterr()
     assert captured.out == ""                       # no report, never an empty selection
     assert captured.err.count("live read failed") == 2
@@ -294,13 +313,14 @@ def test_end_to_end_on_a_throwaway_repository(tmp_path):
     known = tmp_path / "known.txt"
     known.write_text("# fed on 04/12\n" + other + "\n", encoding="utf-8")
     assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--known", str(known),
-                      "--report", str(report), "--specs", str(specs), "--parent", "30321"]) == 2
+                      "--report", str(report), "--specs", str(specs), "--parent", "30321"],
+                     gh=fake_gh()) == 2
     data = json.loads(report.read_text(encoding="utf-8"))
     assert {"source": other, "reason": "known"} in data["excluded"]
     assert {"source": SRC, "reason": "target-exists"} in data["excluded"]
 
     assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--report", str(report),
-                      "--specs", str(specs), "--parent", "30321"]) == 0
+                      "--specs", str(specs), "--parent", "30321"], gh=fake_gh()) == 0
     data = json.loads(report.read_text(encoding="utf-8"))
     assert [e["source"] for e in data["entries"]] == [other]
     written = json.loads(specs.read_text(encoding="utf-8"))
@@ -308,4 +328,135 @@ def test_end_to_end_on_a_throwaway_repository(tmp_path):
     assert written["specs"] == [{"file": "Search-09-Other-Python.ipynb",
                                  "title": "Parité C# : Search-09-Other", "grain": "Search-09-Other",
                                  "parent": 30321, "source": other, "target": other_cs, "lang": "csharp"}]
-    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--specs", str(specs)]) == 2
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--specs", str(specs)],
+                     gh=fake_gh()) == 2
+
+
+# ---- the parity issue set: one bulk read, and the refusal it drives -------------------
+
+def test_an_open_issue_naming_the_target_refuses_the_candidate():
+    """The duplicate of 06/12 (#30875 against #30765): the target path is already named."""
+    open_issue = issue(30765, "Parité C# : Search-07-Demo",
+                       f"- Source Python : `{SRC}`\n- Cible C# : `{CS}` (à créer)")
+    r = run([SRC], {SRC: nb_json(code("x = 1"))}, coverage=coverage(open_issue))
+    assert r["entries"] == []
+    assert r["excluded"] == [{"source": SRC, "reason": "issue-exists #30765"}]
+    assert r["counts"]["issue-exists"] == 1          # the count key stays the stable code
+
+
+def test_a_closed_issue_naming_the_stem_in_its_body_refuses_the_candidate():
+    """A different title format (the other lane's), the stem named in the body: still a dupe."""
+    closed = issue(30877, "Couverture du carnet Search-07-Demo — portage C#",
+                   "Le jumeau C# de Search-07-Demo est déjà couvert par #30765.",
+                   state="closed")
+    r = run([SRC], {SRC: nb_json(code("x = 1"))}, coverage=coverage(closed))
+    assert r["entries"] == []
+    assert r["excluded"] == [{"source": SRC, "reason": "issue-exists #30877"}]
+
+
+def test_a_candidate_no_issue_names_is_kept():
+    elsewhere = issue(31000, "Parité Rust : Search-42-Autre", "Sans rapport.")
+    r = run([SRC], {SRC: nb_json(code("x = 1"))}, coverage=coverage(elsewhere))
+    assert [e["source"] for e in r["entries"]] == [SRC]
+    assert r["excluded"] == []
+
+
+def test_a_stem_several_notebooks_share_does_not_silence_them():
+    """56 notebooks of the tree are called « research »: such a stem names none of them."""
+    a = "MyIA.AI.Notebooks/Alpha/Research-Python.ipynb"
+    b = "MyIA.AI.Notebooks/Beta/Research-Python.ipynb"
+    named = issue(31100, "Parité C# : Research", "Le carnet Research (C#) est déjà couvert.")
+    r = run([a, b], {a: nb_json(code("x = 1")), b: nb_json(code("y = 1"))},
+            coverage=coverage(named))
+    assert [e["source"] for e in r["entries"]] == [a, b]
+
+
+def test_the_issue_set_is_read_once_not_once_per_candidate():
+    """The read is one page per query: it does not grow with the number of candidates."""
+    calls = []
+    gh = fake_gh(issue(31200, "Parité C# : Search-07-Demo", f"- Cible C# : `{CS}`"), calls=calls)
+    issues = cand.fetch_parity_issues(gh=gh, repo=cand.ISSUE_REPO, langs=cand.LANGS,
+                                      sleep=lambda s: None)
+    assert len(issues) == 1
+    one = len([c for c in calls if "search/issues" in c])
+    assert one == len(cand.parity_queries(cand.ISSUE_REPO, cand.LANGS))
+    # fifty issues instead of one: the same number of calls
+    calls2 = []
+    many = [issue(31300 + i, f"Parité C# : N{i}", "x") for i in range(50)]
+    cand.fetch_parity_issues(gh=fake_gh(*many, calls=calls2), repo=cand.ISSUE_REPO,
+                             langs=cand.LANGS, sleep=lambda s: None)
+    assert len([c for c in calls2 if "search/issues" in c]) == one
+
+
+def _fake_search(items: list[dict]):
+    """A search stand-in that honours the `created:` window the bisection adds."""
+    def gh(*args):
+        query = args[4]
+        since = query.split("created:>=")[1].split(" ")[0] if "created:>=" in query else None
+        until = query.split("created:<")[1].split(" ")[0] if "created:<" in query else None
+        picked = [it for it in items
+                  if (since is None or it["created_at"][:10] >= since)
+                  and (until is None or it["created_at"][:10] < until)]
+        page = int(args[-1].split("=")[1])
+        return {"items": picked[(page - 1) * 100:page * 100], "total_count": len(picked)}
+    return gh
+
+
+def test_a_query_above_the_search_cap_is_split_by_date():
+    """GitHub caps a result set at 1000 items and says nothing about the rest."""
+    items = [issue(40000 + i, f"Parité C# : N{i}", "x") for i in range(600)]
+    items += [issue(41000 + i, f"Parité C# : M{i}", "x", created_at="2026-01-01T00:00:00Z")
+              for i in range(600)]
+    got = cand.fetch_parity_issues(gh=_fake_search(items), repo=cand.ISSUE_REPO,
+                                   langs=cand.LANGS, sleep=lambda s: None)
+    assert len(got) == 1200                       # nothing lost to the cap
+
+
+def test_a_query_that_cannot_be_split_fails_closed():
+    def gh(*args):
+        return {"items": [issue(42000, "Parité C# : X", "x")], "total_count": 5000}
+    with pytest.raises(cand.IssueSetUnavailable):
+        cand.fetch_parity_issues(gh=gh, repo=cand.ISSUE_REPO, langs=cand.LANGS,
+                                 sleep=lambda s: None)
+
+
+def test_the_queries_cover_a_target_path_and_a_stem_but_never_a_title_format():
+    queries = cand.parity_queries("jsboige/CoursIA", cand.LANGS)
+    assert any('"CSharp.ipynb"' in q for q in queries)
+    assert any('"Rust.ipynb"' in q for q in queries)
+    assert any('"parité"' in q for q in queries)
+    assert all("is:issue" in q for q in queries)      # never a pull request
+
+
+@needs_git
+def test_the_issue_listing_failure_fails_closed(tmp_path, capsys):
+    """A rate limit must not pass for a check: no report, exit 1, the reason on stderr."""
+    repo = git_repo(tmp_path / "repo", {SRC: nb_json(code("x = 1"))})
+    report = tmp_path / "report.json"
+
+    def boom(*args):
+        raise cand.leaf.LiveDataUnavailable("gh api search/issues: API rate limit exceeded")
+
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--report", str(report)], gh=boom) == 1
+    captured = capsys.readouterr()
+    assert captured.err.count("live read failed") == 1
+    assert not report.exists()          # never a selection "as if the set had been checked"
+
+
+@needs_git
+def test_the_report_says_whether_the_issue_check_ran(tmp_path):
+    repo = git_repo(tmp_path / "repo", {SRC: nb_json(code("x = 1"))})
+    report = tmp_path / "report.json"
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--report", str(report)],
+                     gh=fake_gh(issue(31300, "Parité C# : Search-07-Demo",
+                                      f"- Cible C# : `{CS}`"))) == 2
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["issue_check"] == {"repo": cand.ISSUE_REPO, "ran": True, "issues": 1}
+    assert {"source": SRC, "reason": "issue-exists #31300"} in data["excluded"]
+
+    assert cand.main(["--repo", str(repo), "--ref", "HEAD", "--report", str(report),
+                      "--skip-issue-check"], gh=fake_gh()) == 0
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["issue_check"]["ran"] is False
+    assert data["issue_check"]["reason"] == "skipped"
+    assert [e["source"] for e in data["entries"]] == [SRC]
