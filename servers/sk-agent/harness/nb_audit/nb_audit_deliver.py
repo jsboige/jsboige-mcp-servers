@@ -115,7 +115,7 @@ def source_ref(issue) -> str:
 
 def header(sdir: str, issue, new: list[tuple[str, dict]], part: str, how: str) -> str:
     rows = "\n".join(
-        f"| `{rel.rsplit('/', 1)[-1]}` | `{r.get('sha256', '')[:12]}` | {r.get('verdict') or '-'} "
+        f"| `{rel}` | `{r.get('sha256', '')[:12]}` | {r.get('verdict') or '-'} "
         f"| {r.get('findings_valid', 0)}/{r.get('findings_total', 0)} "
         f"| {r.get('verifs_clean', 0)}/{r.get('verifs_total', 0)} |"
         for rel, r in new)
@@ -180,6 +180,9 @@ def build_messages(sdir: str, idx: dict, new: list[tuple[str, dict]], landing: P
     # a ledger source has no issue and is keyed by its landing dir instead
     key = issue if issue and issue != "?" else sdir
     files = [landing / sdir / "index.json"] + [landing / sdir / r["file"] for _, r in new]
+    # the block heading names the notebook by its repo-relative path, not by the dossier's
+    # file name: the consumer asked for the exact path it must open
+    labels = ["index.json"] + [rel for rel, _ in new]
     for f in files:
         hits = secret_hits(f.read_text(encoding="utf-8"))
         if hits:
@@ -194,7 +197,8 @@ def build_messages(sdir: str, idx: dict, new: list[tuple[str, dict]], landing: P
            "d'octets ; décode, puis compare le sha256. Un fichier découpé porte `chunk=c/C` : concatène les "
            "chunks dans l'ordre, messages compris, avant de décoder.")
     room = max_body - len(header(sdir, issue, new, "(99/99)", how)) - 2
-    parts = pack([(f.name, *encode(f.name, f.read_bytes(), use_gzip)) for f in files], room)
+    parts = pack([(label, *encode(f.name, f.read_bytes(), use_gzip))
+                  for label, f in zip(labels, files)], room)
     return [{"subject": f"[nb-preaudit] {ref} {sdir} : {len(new)} dossier(s) ({i + 1}/{len(parts)})",
              "body": header(sdir, issue, new, f"({i + 1}/{len(parts)})", how) + "\n" + p,
              "attachments": [], "messageId": f"nbpre-{key}-{batch}-{i + 1}of{len(parts)}"}
