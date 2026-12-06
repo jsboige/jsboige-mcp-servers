@@ -10132,9 +10132,10 @@ function buildMarkdownOutput(
           // ms#2097 review (po-2027 B): a block line starting with a heading opened
           // a FAKE section in the read output (the #4434 hole, reopened here).
           // Escaped in the markdown response only; pinned[].content stays verbatim.
-          // R1 (web2 review): headings indented by up to 3 spaces are headings too,
-          // and an unmatched code fence swallows every section rendered after it.
-          parts.push(block.content.replace(/^( {0,3})(#{1,6}(?: |$)|`{3,}|~{3,})/gm, '$1\\$2'));
+          // R1 (web2 review): headings indented by up to 3 spaces (or closed by a tab)
+          // are headings too, and an unmatched code fence swallows every section
+          // rendered after it.
+          parts.push(block.content.replace(/^( {0,3})(#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/gm, '$1\\$2'));
           parts.push('');
         }
         parts.push(

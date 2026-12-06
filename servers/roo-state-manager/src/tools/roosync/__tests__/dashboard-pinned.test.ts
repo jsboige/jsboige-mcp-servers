@@ -431,7 +431,7 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
 
   it('un titre indenté ou une clôture de code non appariée ne réécrit pas la structure (ms#2097 R1)', async () => {
     await createDashboard();
-    const content = '   ## Faux titre indenté\n```\ncode jamais refermé\n~~~\n';
+    const content = '   ## Faux titre indenté\n##\tTitre après tabulation\n```\ncode jamais refermé\n~~~\n';
     lanes.set('test-machine:test-workspace', {
       machine: 'test-machine',
       workspace: 'test-workspace',
@@ -442,6 +442,7 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     const r = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
     const md = String(r.markdownContent);
     expect(md).toContain('   \\## Faux titre indenté');
+    expect(md).toContain('\\##\tTitre après tabulation');
     expect(md).toContain('\\```\ncode jamais refermé\n\\~~~');
     // No fence opener survives from the block: ## Status after it stays a heading.
     expect(md.split('\n').filter(l => /^ {0,3}(`{3,}|~{3,})/.test(l))).toHaveLength(0);
