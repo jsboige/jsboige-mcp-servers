@@ -23,12 +23,21 @@ import * as os from 'os';
 
 // #3774 critère 2 — la relecture du store autoritaire est mockée : le test porte
 // sur le VERDICT rendu (pgChecked true/false, storeKey vide), pas sur PG.
+// ms#2095 — les tombstones aussi : le repli de la garde est une lecture PG de
+// plus, et c'est sa réponse (un ensemble, null, un rejet) qui est éprouvée.
 vi.mock('../../../services/unified-store/roosync-dashboard-store.js', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>;
-  return { ...actual, readDashboardFromPg: vi.fn() };
+  return {
+    ...actual,
+    readDashboardFromPg: vi.fn(),
+    fetchArchivedDashboardMessageIds: vi.fn()
+  };
 });
 
-import { readDashboardFromPg } from '../../../services/unified-store/roosync-dashboard-store.js';
+import {
+  readDashboardFromPg,
+  fetchArchivedDashboardMessageIds
+} from '../../../services/unified-store/roosync-dashboard-store.js';
 import {
   verifyDashboardWriteLanded,
   verifyWriteVisibleInStore,
@@ -36,6 +45,7 @@ import {
 } from '../dashboard.js';
 
 const mockedReadDashboardFromPg = vi.mocked(readDashboardFromPg);
+const mockedFetchArchivedDashboardMessageIds = vi.mocked(fetchArchivedDashboardMessageIds);
 
 describe('verifyDashboardWriteLanded (#3482 fork guard)', () => {
   let dir: string;
@@ -266,6 +276,9 @@ describe('verifyDashboardWriteLanded — atterrissage par ids (#3774 critère 1 
 describe('verifyWriteVisibleInStore (#3774 critère 2)', () => {
   beforeEach(() => {
     mockedReadDashboardFromPg.mockReset();
+    // Archives indisponibles : la garde d'avant ms#2095, qui ne pardonnait rien.
+    mockedFetchArchivedDashboardMessageIds.mockReset();
+    mockedFetchArchivedDashboardMessageIds.mockResolvedValue(null);
   });
 
   const fakeStore = (ids: string[]) =>
@@ -303,6 +316,73 @@ describe('verifyWriteVisibleInStore (#3774 critère 2)', () => {
     mockedReadDashboardFromPg.mockRejectedValue(new Error('PG down'));
     const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
     expect(r.pgChecked).toBe(false);
+  });
+
+  // ms#2095 — course #4527 : une condensation DÉTACHÉE archive un message entre
+  // l'écriture et la relecture. La garde canonique du merge (#4439) relit les
+  // tombstones à l'instant de la garde ; celle-ci fait de même. Chaque réponse
+  // possible des tombstones a son verdict : un ensemble qui connaît l'id, un
+  // ensemble qui ne le connaît pas, null, un rejet.
+  it('ms#2095 — id sorti du journal actif mais ARCHIVÉ : condensé, pas perdu — verdict positif', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds.mockResolvedValue(new Set(['m1']));
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
+    expect(r.pgChecked).toBe(true);
+    expect(r.storeKey).toBe('workspace-CoursIA');
+    expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledTimes(1);
+    expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledWith('workspace-CoursIA');
+  });
+
+  it('ms#2095 — absent du store ET des archives : la garde s arme toujours', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds.mockResolvedValue(new Set(['m-old']));
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
+    expect(r.pgChecked).toBe(true);
+    expect(r.storeKey).toBe('');
+    expect(r.detail).toMatch(/ne les verra pas/);
+  });
+
+  it('ms#2095 — pardon PARTIEL ne vaut pas nominal : un id vraiment absent alarme (every, pas some)', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds.mockResolvedValue(new Set(['m1']));
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1', 'm2']);
+    expect(r.pgChecked).toBe(true);
+    expect(r.storeKey).toBe('');
+  });
+
+  it('ms#2095 — tombstones indisponibles (null) : consultées, et la garde ne pardonne rien', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
+    expect(mockedFetchArchivedDashboardMessageIds).toHaveBeenCalledTimes(1);
+    expect(r.pgChecked).toBe(true);
+    expect(r.storeKey).toBe('');
+  });
+
+  it('ms#2095 — lecture des tombstones en erreur (throw) : pas de pardon, et l écriture n échoue pas', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds.mockRejectedValue(new Error('PG down'));
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
+    expect(r.pgChecked).toBe(true);
+    expect(r.storeKey).toBe('');
+  });
+
+  it('ms#2095 — chemin nominal : les tombstones ne sont PAS lues quand tous les ids sont présents', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0', 'm1']));
+    const r = await verifyWriteVisibleInStore('workspace-CoursIA', ['m1']);
+    expect(r.storeKey).toBe('workspace-CoursIA');
+    expect(mockedFetchArchivedDashboardMessageIds).not.toHaveBeenCalled();
+  });
+
+  it('ms#2095 — bout en bout : un message archivé pendant l écriture ne lève PAS « fork suspecté »', async () => {
+    mockedReadDashboardFromPg.mockResolvedValue(fakeStore(['m0']));
+    mockedFetchArchivedDashboardMessageIds.mockResolvedValue(new Set(['m1']));
+    const wv = mergeStoreVerification(
+      { forkSuspected: false, landedPath: 'x.md' },
+      await verifyWriteVisibleInStore('workspace-CoursIA', ['m1'])
+    );
+    expect(wv.forkSuspected).toBe(false);
+    expect(wv.signal).toBeUndefined();
+    expect(wv.pgChecked).toBe(true);
   });
 });
 

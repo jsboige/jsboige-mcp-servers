@@ -3778,7 +3778,8 @@ function logMirrorWriterDivergence(key: string): void {
  *   injoignable, aucun id à vérifier). **Limite assumée**, jamais un succès
  *   implicite : l'appelant peut la rendre visible.
  * - `pgChecked:true` + `storeKey === key` — les messages neufs sont lisibles
- *   sous la clé demandée dans le store.
+ *   sous la clé demandée dans le store — ou sortis du journal actif par une
+ *   condensation concurrente : archivés, pas perdus (ms#2095).
  * - `pgChecked:true` + `storeKey === ''` — le store répond mais **sans** nos
  *   messages : la flotte ne les lira pas, quoi que dise le fichier.
  */
@@ -3808,6 +3809,36 @@ export async function verifyWriteVisibleInStore(
   }
   const present = new Set(stored.intercom.messages.map(m => m.id));
   if (landedIds.every(id => present.has(id))) return { pgChecked: true, storeKey: key };
+  // Course #4527 (ms#2095) : une condensation DÉTACHÉE a pu archiver un de ces
+  // messages entre l'écriture et cette relecture — fraîchement tombstoné, il
+  // est condensé, pas perdu. Même repli que la garde canonique du merge
+  // (#4439) : les tombstones sont relus À L'INSTANT de la garde, et null (pas
+  // d'URL PG, échec, timeout) ne pardonne rien.
+  // Pas de filtre d'âge, comme au merge : un id archivé AVANT l'écriture est
+  // pardonné aussi. L'append à id explicite déjà archivé ne vient pas jusqu'ici
+  // (dédoublonné en amont, #3276/#3782) ; pour un writer qui réécrit un
+  // dashboard, l'id vérifié est celui du dernier message, déjà là — son
+  // archivage n'est pas un fork.
+  let stillMissing = landedIds.filter(id => !present.has(id));
+  const missingBeforeArchives = stillMissing.length;
+  if (stillMissing.length > 0) {
+    let archived: Set<string> | null = null;
+    try {
+      archived = await fetchArchivedDashboardMessageIds(key);
+    } catch {
+      archived = null; // indisponible : la garde ne pardonne rien
+    }
+    if (archived) {
+      stillMissing = stillMissing.filter(id => !archived!.has(id));
+    }
+  }
+  if (stillMissing.length === 0) {
+    logger.info('[STORE-GUARD #2095] ids sortis du journal actif mais présents aux archives — condensés par une condensation concurrente, la garde ne s\'arme pas', {
+      key,
+      pardonedIds: missingBeforeArchives
+    });
+    return { pgChecked: true, storeKey: key };
+  }
   return {
     pgChecked: true,
     storeKey: '',
