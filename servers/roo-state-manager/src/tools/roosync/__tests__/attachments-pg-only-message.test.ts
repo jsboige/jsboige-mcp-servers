@@ -29,7 +29,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import * as os from 'os';
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 
 const { mockGetUnifiedStoreReader, mockGetUnifiedStoreWriter, managerRef } = vi.hoisted(() => ({
   mockGetUnifiedStoreReader: vi.fn(),
@@ -66,8 +66,10 @@ import type {
   RooSyncMessageRow,
 } from '../../../services/unified-store/types.js';
 
-const storePath = path.join(os.tmpdir(), `rsm-5186-attachments-${process.pid}`);
-const outDir = path.join(os.tmpdir(), `rsm-5186-out-${process.pid}`);
+// ms#1539 temp-path guard: unique dirs come from mkdtempSync, fresh per test
+// (created in beforeEach, removed in afterEach).
+let storePath = '';
+let outDir = '';
 const MESSAGE_ID = 'msg-5186-pg-only';
 const ATTACHMENT_UUID = 'att-5186-pg-only';
 const FILENAME = 'rapport-5186.txt';
@@ -164,6 +166,8 @@ const textOf = (result: { content: Array<{ type: string; text: string }> }) => r
 beforeEach(() => {
   savedEnv = {};
   for (const key of WATCHED_ENV) savedEnv[key] = process.env[key];
+  storePath = mkdtempSync(path.join(os.tmpdir(), 'rsm-5186-attachments-')); // store PRÉSENT : le cœur du cas
+  outDir = mkdtempSync(path.join(os.tmpdir(), 'rsm-5186-out-'));
   process.env.ROOSYNC_SHARED_PATH = storePath;
   process.env.ROOSYNC_MACHINE_ID = 'myia-ai-01';
   process.env.ROOSYNC_WORKSPACE_ID = 'roo-extensions';
@@ -171,10 +175,6 @@ beforeEach(() => {
   // Siège PG-primaire : les messages ne sont plus écrits en fichiers.
   process.env.UNIFIED_STORE_CHANNEL_PG_PRIMARY = '1';
   process.env.UNIFIED_STORE_PG_URL = 'postgres://test@localhost:5432/test';
-  rmSync(storePath, { recursive: true, force: true });
-  rmSync(outDir, { recursive: true, force: true });
-  mkdirSync(storePath, { recursive: true }); // store PRÉSENT : le cœur du cas
-  mkdirSync(outDir, { recursive: true });
   managerRef.current = new MessageManager(storePath);
   // Défaut : lecteur nul — un chemin qui atteindrait la fabrique sans que le
   // test l'ait armé reste inerte (et « PG jamais consulté » le détecte).
