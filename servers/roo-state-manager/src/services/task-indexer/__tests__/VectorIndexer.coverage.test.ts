@@ -491,9 +491,10 @@ describe('VectorIndexer — coverage complement (#833 C3)', () => {
 			// file-backed behaviour runs with real timers in b2-incremental.test.ts.
 			beforeEach(() => {
 				vi.doMock('../IndexedHashLedger.js', () => ({
-					loadIndexedHashLedger: async () => ({ present: new Set<string>(), absent: new Set<string>() }),
+					loadIndexedHashLedger: async () => ({ present: new Set<string>(), absent: new Set<string>(), heads: new Set<string>() }),
 					appendIndexedHashes: async () => undefined,
 					appendAbsentHashes: async () => undefined,
+					appendIndexedHeads: async () => undefined,
 					clearIndexedHashLedgers: async () => undefined,
 				}));
 			});
