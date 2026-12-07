@@ -213,6 +213,29 @@ describe('#5106 failover banner — end to end through the cloud tier', { timeou
     expect(archive).not.toMatch(/\[claudish\] Failover model active/i);
   });
 
+  it('does not re-archive a banner the PREVIOUS status already carries (first condensation after deploy — criterion (a))', async () => {
+    // A standing status that carries the failover banner, as real statuses did
+    // before this fix shipped. The first condensation after deploy must NOT copy
+    // it into the archive's "Statut avant condensation" section: criterion (a) of
+    // #5106 is grep -l "Failover model active" over 48 h of archives = 0, and the
+    // first window would otherwise fail from the start (review ai-01 07/12).
+    await roosyncDashboard({ action: 'write', type: 'workspace', content: `# Init${BANNER}`, createIfNotExists: true });
+    // Sanity: the banner is genuinely on disk in the standing status before we condense.
+    const seeded = await readFile(path.join(tmpDir, 'dashboards', 'workspace-ws.md'), 'utf8');
+    expect(seeded).toMatch(/\[claudish\] Failover model active/i);
+
+    await driveUntilCondensed();
+
+    const archiveDir = path.join(tmpDir, 'dashboards', 'archive');
+    const archives = (await readdir(archiveDir)).filter(f => f.startsWith('workspace-ws-'));
+    expect(archives.length).toBeGreaterThanOrEqual(1);
+    // Every archived copy of the previous status is banner-free (success or fallback path).
+    for (const name of archives) {
+      const archive = await readFile(path.join(archiveDir, name), 'utf8');
+      expect(archive, name).not.toMatch(/\[claudish\] Failover model active/i);
+    }
+  });
+
   it('strips a preamble and a banner written afresh by the summary SIZE GUARD (its own LLM call)', async () => {
     // Review of the first cut: the summary size guard (`condenseTextIfTooLarge`) is a
     // SECOND LLM call on the summary leg, and its answer was only stripped of the

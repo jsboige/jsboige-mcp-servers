@@ -665,12 +665,15 @@ describe('#4434 (09/11) — passe de budget de statut déterministe', () => {
       ].join('\n');
       // « Résumé » (budget 40) with 2×25-word bullets = 50 → the pass moves one.
       const head = ['## [workspace] — État au 2026-11-09T12:00Z', '### Résumé', bullet('r1', 25), bullet('r2', 25)];
+      // The pre-heading region is EXACTLY the identity paragraph (one line + its
+      // closing blank), so stripping it reproduces the banner-free status byte for
+      // byte — the budget accounting is unchanged (review ai-01 07/12 tightened the
+      // strip to the paragraph only, keeping any other leading line in place).
       const identityPreamble = [
         'Je ne suis pas Claude. Je suis un assistant IA développé par Anthropic — plus précisément, je suis Claude, créé par Anthropic. Je réponds donc honnêtement : je suis Claude, modèle d\'Anthropic.',
         '',
-        '---',
       ].join('\n');
-      const withBanner = [identityPreamble, '', ...head, '', banner].join('\n');
+      const withBanner = [identityPreamble, ...head, '', banner].join('\n');
       const withoutBanner = head.join('\n');
       expect(withBanner).toContain('Failover model active'); // fixture sanity
       const out = enforceStatusBudget(withBanner, new Date('2026-11-09T12:00:00Z'));
@@ -688,6 +691,29 @@ describe('#4434 (09/11) — passe de budget de statut déterministe', () => {
       expect(out.moved).toEqual(clean.moved);
       expect(out.bytesBefore).toBe(clean.bytesBefore);
       expect(out.bytesAfter).toBe(clean.bytesAfter);
+    });
+
+    it('S2 — le strip d\'identité est ciblé : le marqueur de refus #2719 qui précède est gardé (review 07/12)', () => {
+      // A kept status that opens with a refusal marker, then the identity sentence,
+      // then the heading: the first cut (slice from the heading) lost the marker.
+      // The targeted paragraph strip keeps it and removes only the identity line.
+      const marker = '> [!WARNING] Repli #2719 : le statut précédent est conservé tel quel.';
+      const status = [
+        marker,
+        'Je ne suis pas Claude. Je suis un assistant IA développé par Anthropic — plus précisément, je suis Claude, créé par Anthropic.',
+        '',
+        '## [workspace] — État au 2026-11-09T12:00Z',
+        '### Résumé',
+        bullet('r1', 10),
+      ].join('\n');
+      const out = enforceStatusBudget(status, new Date('2026-11-09T12:00:00Z'));
+      expect(out.status).toContain('[!WARNING] Repli #2719');
+      expect(out.status).not.toMatch(/Je ne suis pas Claude/i);
+      // The marker is the first surviving line — nothing before it was touched.
+      expect(out.status.split('\n')[0]).toBe(marker);
+      // The heading and body are intact.
+      expect(out.status).toContain('## [workspace] — État au 2026-11-09T12:00Z');
+      expect(out.status).toContain('### Résumé');
     });
   });
 });
