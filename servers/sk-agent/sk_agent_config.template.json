@@ -156,13 +156,13 @@
       "context_window": 32768
     },
     {
-      "_comment": "=== Modèle du siège po-2026 : Mellum 2.1 12B A2.5B Thinking, AWQ-INT4 (jsboige/vllm#673, service depuis le 03/12) === Route hub, comme glm-*, frognano-4b et voltron-harness : même ${HUB_BASE_URL} et même clé client ZAI_API_KEY — jamais la clé du conteneur, qui est le transport hub->vLLM et ne quitte pas le siège. L'endpoint est customEndpoints/mellum, posé en SECONDAIRE le 06/12 09:45Z (aucun rôle, aucune marche de cascade) ; forme adressable <modèle>@<endpoint> (docs/settings-reference.md §7.5), PROUVÉE par un appel réel depuis po-2026 à 11:5xZ : 200 en 0,85 s, modèle servi po2026-mellum-awq, finish=stop. Aucune clé littérale ici. Mesures du siège (PR jsboige/vllm#713 et #733) : 139,5 tok/s mono-flux, 266-273 agrégés à N=4 et N=8 ; banc 91 items de po-2025 profil sense_fleet : 83,5/91 (84/83/85/82) et outils 11,5/15 — SOUS la barre de réouverture de po-2025 (>= 84,2 et outils >= 13/15), donc parité et non adoption : ne pas le router comme généraliste. Ce qu'il fait bien : code 29,5/30, qa 19,75/20, et le tour d'outil est corrigé sur le service (0 réponse vide sur 60 contre 39/60 avant, PR #713). Raisonnement ACTIF PAR DÉFAUT et coûteux : budget de sortie >= 4096 mesuré nécessaire (complétion max observée 3 907 tokens) ; au-delà de ~60K de contexte le raisonnement consomme tout le budget => passer par l'entrée no-thinking ou un override par appel. La bascule de qualité entre deux graines a été mesurée sur un 15/15 : une passe ne fait pas un verdict.",
+      "_comment": "=== Modèle du siège po-2026 : Mellum 2.1 12B A2.5B Thinking, AWQ-INT4 (jsboige/vllm#673, service depuis le 03/12) === Route hub, comme glm-*, frognano-4b et voltron-harness : même ${HUB_BASE_URL} et même clé client ZAI_API_KEY — jamais la clé du conteneur, qui est le transport hub->vLLM et ne quitte pas le siège. L'endpoint est customEndpoints/mellum, posé en SECONDAIRE le 06/12 09:45Z (aucun rôle, aucune marche de cascade) ; forme adressable <fournisseur>@<modèle>, mesurée au hub le 07/12 par po-2025:claudish : `mellum@po2026-mellum-awq` rend 200 en 2 657 ms, l'ordre inverse `po2026-mellum-awq@mellum` rend 400 en 18 ms avec le libellé trompeur « no API key for provider po2026-mellum-awq » (le fournisseur s'appelle `mellum`). La forme `<modèle>@<endpoint>` que citait docs/settings-reference.md §7.5 est fausse pour cet endpoint ; ne pas la reprendre. Aucune clé littérale ici. Mesures du siège (PR jsboige/vllm#713 et #733) : 139,5 tok/s mono-flux, 266-273 agrégés à N=4 et N=8 ; banc 91 items de po-2025 profil sense_fleet : 83,5/91 (84/83/85/82) et outils 11,5/15 — SOUS la barre de réouverture de po-2025 (>= 84,2 et outils >= 13/15), donc parité et non adoption : ne pas le router comme généraliste. Ce qu'il fait bien : code 29,5/30, qa 19,75/20, et le tour d'outil est corrigé sur le service (0 réponse vide sur 60 contre 39/60 avant, PR #713). Raisonnement ACTIF PAR DÉFAUT et coûteux : budget de sortie >= 4096 mesuré nécessaire (complétion max observée 3 907 tokens) ; au-delà de ~60K de contexte le raisonnement consomme tout le budget => passer par l'entrée no-thinking ou un override par appel. La bascule de qualité entre deux graines a été mesurée sur un 15/15 : une passe ne fait pas un verdict.",
       "id": "mellum-2.1-12b",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
       "api_key_env": "ZAI_API_KEY",
       "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
-      "model_id": "po2026-mellum-awq@mellum",
+      "model_id": "mellum@po2026-mellum-awq",
       "vision": false,
       "thinking": true,
       "max_tokens": 8192,
@@ -176,7 +176,7 @@
       "base_url": "${HUB_BASE_URL}",
       "api_key_env": "ZAI_API_KEY",
       "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
-      "model_id": "po2026-mellum-awq@mellum",
+      "model_id": "mellum@po2026-mellum-awq",
       "vision": false,
       "thinking": false,
       "extra_body": {

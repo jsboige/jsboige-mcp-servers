@@ -434,8 +434,9 @@ chaîne, ou une clause nommée `{"clause": "readme_defer", "prs": [29124], "path
 ## 9. Sélection des candidats — `nb_coder_candidates.py`
 
 L'étape **avant** la spec à blanc : quels carnets sources valent un grain. Lecture seule de l'arbre
-git (un seul `git cat-file --batch`), aucun appel GitHub, aucun token modèle — ~30 s sur l'arbre
-CoursIA. L'éligibilité est `check_refusals()` de `nb_coder_blank_spec.py` **appelé**, jamais recopié ;
+git (un seul `git cat-file --batch`) et **une** lecture en bloc des issues de parité du dépôt, aucun
+token modèle — ~30 s sur l'arbre CoursIA, plus le temps des appels de recherche. L'éligibilité est
+`check_refusals()` de `nb_coder_blank_spec.py` **appelé**, jamais recopié ;
 le sélecteur ajoute seulement le jugement de qualité : noyau non Python exclu (le suffixe ne dit pas
 la langue), carnet sans cellule de code ou trop gros exclu, palier `a`/`b`/`c` selon le code réseau
 (`!pip`, `%conda`, `urlopen`, `requests`…) et les familles sans équivalent BCL/std.
@@ -448,6 +449,20 @@ python -X utf8 nb_coder_blank_spec.py --repo <checkout CoursIA> --specs specs.js
 
 `--known` (un chemin source par ligne) rend un cycle idempotent ; `--exclude-network` exclut au
 lieu de pénaliser. Sorties : 0 rapport écrit ; 2 rien d'éligible ou `--specs` sans `--parent` ; 1
-lecture vivante impossible (ref ou dépôt introuvable) — jamais une sélection vide par accident.
-Le choix du lot parent et la création des issues restent des gestes de la lane. Tests :
-`test_nb_coder_candidates.py`.
+lecture vivante impossible (ref ou dépôt introuvable, **ou jeu d'issues illisible**) — jamais une
+sélection vide par accident. Le choix du lot parent et la création des issues restent des gestes de
+la lane. Tests : `test_nb_coder_candidates.py`.
+
+### Le jeu d'issues de parité (une lecture, jamais une par candidat)
+
+Deux lanes tirent dans le même vivier : le 06/12, 3 issues créées sur 6 étaient des doublons
+(CoursIA#30875 doublon de #30765). Le sélecteur lit donc **avant** d'émettre l'ensemble des issues
+qui peuvent nommer une cible — 3 requêtes de recherche paginées (`"CSharp.ipynb"`, `"Rust.ipynb"`,
+`"parité"` dans le corps), ouvertes **et** fermées, ~20 appels API — et refuse un candidat dont la
+cible est déjà nommée, comme les autres refus : raison `issue-exists #N` (le compte reste la clé
+stable `issue-exists`). L'appariement est sur le **chemin** de la cible ou sur son **stem** (le stem
+seul s'il distingue un carnet d'un autre : 56 carnets s'appellent `research`) — jamais sur un format
+de titre, les deux lanes n'écrivent pas le même. Si la lecture échoue (limite de débit), le
+sélecteur **échoue** (sortie 1, aucun rapport) : il n'émet jamais « comme si » le jeu avait été lu.
+`--skip-issue-check` désactive la lecture, et le rapport dit alors que le contrôle n'a pas eu lieu ;
+`--issues-repo` vise un autre dépôt.
