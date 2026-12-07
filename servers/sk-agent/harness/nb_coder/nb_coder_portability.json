@@ -1,0 +1,5 @@
+{
+  "_provenance": {"issue": "jsboige-mcp-servers #1927", "published": "2026-11-25", "correction": "urllib is stdlib", "read": "2026-12-07", "commit": "5b0c4b98dc"},
+  "RED": ["torch", "sklearn", "pandas", "requests", "anthropic", "openai", "tensorflow", "jax", "transformers", "httpx", "sympy", "nashpy", "networkx", "plotly", "seaborn", "statsmodels", "cvxpy", "pulp", "gurobipy", "z3", "ortools", "pysmt", "mpmath", "bokeh", "opentelemetry", "langchain", "crewai", "autogen", "openai_agents", "llama_index"],
+  "YELLOW": ["numpy", "scipy", "matplotlib", "PIL", "imageio", "soundfile", "librosa"]
+}
