@@ -281,3 +281,21 @@ def test_ledger_filter_returns_kept_superseded_and_failures(tmp_path):
 def test_series_message_ids_are_unchanged():
     assert deliver.source_ref(17239) == "#17239"
     assert deliver.source_ref(None) == deliver.source_ref("?") == "ledger"
+
+
+# --- the pass verdict (07/12): a plan with nothing published is a FAILURE ---------------
+# Measured 06-07/12: four consecutive passes picked the same three ICT C# notebooks, ran
+# 20-25 min each, published 0/3, and the state file still read `ok:true,
+# consecutive_failures:0` because the driver answers 0 for a notebook it failed to parse.
+# The producer was dead for 12 h with nothing saying so.
+
+@pytest.mark.parametrize("published,planned,rc,errors,want", [
+    (0, 3, 0, 0, 1),   # the measured case: a plan, nothing out, driver happy -> failure
+    (0, 0, 0, 0, 0),   # nothing to do is a legitimate idle, not a failure
+    (0, 0, 1, 0, 1),   # driver failed before planning anything
+    (1, 3, 0, 0, 0),   # partial yield is a pass: the wave advances
+    (2, 3, 1, 0, 0),   # published records beat a failing driver (unchanged behaviour)
+    (1, 3, 0, 1, 1),   # an unreadable series still makes the pass unclean
+])
+def test_publish_verdict(published, planned, rc, errors, want):
+    assert runner.publish_verdict(published, planned, rc, errors) == want

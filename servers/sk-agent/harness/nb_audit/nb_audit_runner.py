@@ -81,6 +81,23 @@ def log(msg: str) -> None:
     print(f"[{datetime.now(timezone.utc).strftime('%H:%M:%SZ')}] {msg}", flush=True)
 
 
+def publish_verdict(published: int, planned: int, driver_rc: int, errors: int) -> int:
+    """Exit code of a pass: a plan whose records all failed is a FAILURE, not an empty pass.
+
+    The state file (`nb_audit_hourly.ps1`) and every surveillance line read this code, so a
+    pass that picked notebooks and published none must not report `ok:true`: measured 06-07/12,
+    four consecutive passes ran 20-25 min each, published 0/3, and left `ok:true,
+    consecutive_failures:0` -- the producer was dead for 12 h with nothing saying so. The driver
+    records a per-notebook failure in `error` and exits 0, so the yield cannot be inferred from
+    `driver_rc` alone.
+    """
+    if errors:
+        return 1
+    if planned and not published:
+        return 1
+    return 0 if (published or driver_rc == 0) else 1
+
+
 def slug(rel: str) -> str:  # same rule as the driver, which names its records with it
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", rel)[-120:]
 
@@ -546,7 +563,7 @@ def main() -> int:
             (dest / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
             published += 1
         log(f"published {published}/{len(plan)} records under {landing}")
-        return 0 if (published or rc == 0) and not errors else 1
+        return publish_verdict(published, len(plan), rc, errors)
     finally:
         lock.unlink(missing_ok=True)
 
