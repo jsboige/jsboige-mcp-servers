@@ -980,6 +980,13 @@ export interface RooSyncIndexingArgs {
      */
     hash_path_prefix?: string;
 
+    /**
+     * #5197 — action=index_code_ws: when nothing resolves, create only the
+     * workspace's missing primary ws- collection. Default false. Dry run still
+     * defaults to true; existing corpora and foreign writers are refusals.
+     */
+    bootstrap?: boolean;
+
     /** ID de la tâche à indexer (requis pour action=index) */
     task_id?: string;
 
@@ -1715,7 +1722,7 @@ export async function handleRooSyncIndexing(
                             content_match: probe.content_match,
                             collection_variants: probe.variants,
                             supplement_collection: supplementCollection,
-                            next: '#4736 P2/P3 — the writer must target `resolved` with `resolved_vectors` mirrored exactly; never recreate the collection.',
+                            next: '#4736 P2/P3 — the writer targets `resolved` and mirrors `resolved_vectors` exactly; with no resolution, explicit index_code_ws bootstrap:true creates only `primary_hash` (#5197).',
                         }, null, 2)
                     }]
                 };
@@ -1780,6 +1787,7 @@ export async function handleRooSyncIndexing(
                     // INVERTED default — same contract as index_code_supplement.
                     dryRun: args.dry_run !== false,
                     takeover: args.takeover === true,
+                    bootstrap: args.bootstrap === true,
                     // Recorded in the sentinel; a later run under a different
                     // model or endpoint refuses instead of mixing embedding
                     // spaces into the shared collection.
@@ -1813,7 +1821,7 @@ export async function handleRooSyncIndexing(
                         text: JSON.stringify({
                             status: 'ws_writer_failed',
                             message: error instanceof Error ? error.message : String(error),
-                            hint: 'index_code_ws needs: a workspace whose ws- collection RESOLVES (it never bootstraps one — probe_code_index shows what resolves), a hash_path_prefix the stored segmentHashes verify under, no foreign writer (takeover only for ownership transfer), and the embedding model the collection was built with.',
+                            hint: 'index_code_ws needs: a workspace whose ws- collection RESOLVES (or explicit bootstrap: true for a missing PRIMARY collection, #5197), a hash_path_prefix, no existing corpus and no foreign writer. Dry run defaults to TRUE; a foreign writer on any sibling refuses bootstrap.',
                         }, null, 2)
                     }]
                 };

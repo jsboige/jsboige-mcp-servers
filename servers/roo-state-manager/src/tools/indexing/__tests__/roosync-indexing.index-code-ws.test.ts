@@ -114,6 +114,16 @@ describe('index_code_ws — HANDLER boundary (#4736 P3 review)', () => {
 			workspaceRoot: 'C:\\fake\\ws',
 			dryRun: true,
 			takeover: false,
+			bootstrap: false,
+		}));
+	});
+
+	test('bootstrap:true reaches the writer, still with the dry-run default', async () => {
+		const result: any = await runHandler({ action: 'index_code_ws', hash_path_prefix: PREFIX, bootstrap: true });
+		expect(result.isError).toBe(false);
+		expect(mockRunWsIndexWriter).toHaveBeenCalledWith(expect.objectContaining({
+			bootstrap: true,
+			dryRun: true,
 		}));
 	});
 

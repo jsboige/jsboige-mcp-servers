@@ -12,12 +12,13 @@
  *    lane identity, same key as the issue-claim registry). A second lane is
  *    refused; only an explicit `takeover` gets past, and the previous owner is
  *    recorded.
- *  - NEVER CREATE, NEVER RECONFIGURE. The writer only writes into the collection
- *    `codebase_search` actually resolves for the workspace (probe reuse — risk 1)
- *    and never calls createCollection: the served collection's config is
- *    read-only to it (risk 2). A workspace with no served collection is refused,
- *    not bootstrapped. The two payload indexes of #4938 are the one exception —
- *    additive metadata its own count cannot work without, never a config change.
+ *  - NEVER RECONFIGURE; CREATE ONLY ON EXPLICIT BOOTSTRAP. The writer writes into
+ *    the collection `codebase_search` resolves for the workspace (probe reuse —
+ *    risk 1) and never changes a served collection's config (risk 2). A workspace
+ *    with no served collection is refused unless `bootstrap: true` is set: #5197
+ *    then creates only its missing PRIMARY hash, after checking every existing
+ *    sibling variant for a foreign writer. The two payload indexes of #4938 remain
+ *    additive metadata, never a config change.
  *  - ID PARITY GATED ON EVIDENCE. Zoo's segmentHash embeds the ABSOLUTE writer
  *    path (`d:\dev\roo-extensions\docs\a.md`), not the relative one — so the
  *    prefix is a property of the corpus, and a run with the wrong prefix would
@@ -457,6 +458,8 @@ export interface WsIndexWriterDeps {
 	/** Default true: report what would happen, write nothing. */
 	dryRun?: boolean;
 	takeover?: boolean;
+	/** #5197 — create the missing primary collection; never recreates an existing one. */
+	bootstrap?: boolean;
 	/**
 	 * Write into this collection instead of the probed resolution. The tool
 	 * boundary does not set it; tests use it to pin a fake collection.
@@ -471,6 +474,8 @@ export interface WsIndexWriterDeps {
 	throttleMs?: number;
 	maxFiles?: number;
 	maxChunks?: number;
+	/** Test seam: the production probe is read-only and shared with the reader. */
+	probeCollections?: (client: QdrantLike, workspaceRoot: string) => Promise<import('./collection-naming.js').WorkspaceCollectionProbe>;
 	/** Test seam: override the workspace file listing (forward-slash relative paths). */
 	listFiles?: () => Promise<string[] | null>;
 	now?: () => string;
@@ -480,6 +485,10 @@ export interface WsIndexWriterDeps {
 export interface WsIndexWriterReport {
 	status: 'success' | 'partial' | 'failed' | 'dry_run';
 	collection: string;
+	/** #5197 — false on a dry run that plans to create the primary collection. */
+	collection_exists: boolean;
+	/** #5197 — true only when this run created the primary collection. */
+	created_collection: boolean;
 	resolved_by: 'explicit' | 'hash' | 'content-match';
 	writer: string;
 	dry_run: boolean;
@@ -719,6 +728,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// read from the same getCollection answer that yields the vector config (no
 	// extra request).
 	let payloadFields: Record<string, string> | null = null;
+	let needsCreate = false;
 	if (deps.collection) {
 		collection = deps.collection;
 		resolvedBy = 'explicit';
@@ -729,19 +739,90 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		vectorConfig = parseVectorsConfig(info);
 		payloadFields = readPayloadIndexFields(info);
 	} else {
-		const probe = await probeWorkspaceCollections(deps.client, deps.workspaceRoot);
+		const probe = await (deps.probeCollections ?? probeWorkspaceCollections)(deps.client, deps.workspaceRoot);
 		if (!probe.resolved) {
-			throw new Error(
-				`no served ws- collection resolves for ${deps.workspaceRoot} (probe: ${probe.existing.length} ` +
-				`variant(s) exist, content match: ${probe.content_match?.match ? probe.content_match.match.name : 'none'}). ` +
-				`The ws writer only writes into the collection codebase_search serves and NEVER bootstraps one ` +
-				`(#4736 risks 1-2).`
-			);
+			if (!deps.bootstrap) {
+				throw new Error(
+					`no served ws- collection resolves for ${deps.workspaceRoot} (probe: ${probe.existing.length} ` +
+					`variant(s) exist, content match: ${probe.content_match?.match ? probe.content_match.match.name : 'none'}). ` +
+					`The ws writer only writes into the collection codebase_search serves and NEVER bootstraps one ` +
+					`without bootstrap: true (#4736 risks 1-2, #5197).`
+				);
+			}
+			if (probe.content_match?.match || probe.existing.some((v) => (v.points_count ?? 0) > 0)) {
+				throw new Error(
+					`workspace ${deps.workspaceRoot} has an existing corpus: ${probe.content_match?.match?.name ?? 'a hash variant'} ` +
+					`carries points. Resolve it or repair its index; bootstrap refuses to create a twin (#5197).`
+				);
+			}
+			if (probe.variants.some((v) => v.error)) {
+				throw new Error(
+					`cannot prove the primary collection of ${deps.workspaceRoot} is absent: a variant probe ` +
+					`failed (${probe.variants.find((v) => v.error)?.error}). Nothing was created (#5197).`
+				);
+			}
+			if (probe.existing.some((v) => v.name === probe.primary)) {
+				throw new Error(
+					`primary collection ${probe.primary} already exists but is not served; bootstrap never ` +
+					`recreates an existing collection (#4736 risk 2, #5197).`
+				);
+			}
+			// One writer per PATH, not merely per collection: a foreign sentinel on
+			// any sibling spelling forbids creating a twin.
+			const siblingWriters: WsWriterRecord[] = [];
+			for (const variant of probe.existing) {
+				const sibling = await readWsWriterRecord(deps.client, variant.name);
+				if (sibling) siblingWriters.push(sibling);
+				if (sibling && sibling.writer !== deps.writer) {
+					throw new Error(
+						`workspace ${deps.workspaceRoot} already has writer ${sibling.writer} on sibling ` +
+						`${variant.name} (since ${sibling.since}). Bootstrap refuses a foreign writer on the path; ` +
+						`takeover cannot authorize collection creation (#5197). Nothing was created.`
+					);
+				}
+			}
+			const templates = new Map<string, { size: number; distance: string }>();
+			for (const variant of probe.existing) {
+				if (variant.vectors) templates.set(JSON.stringify(variant.vectors), variant.vectors);
+			}
+			if (templates.size > 1) {
+				throw new Error(
+					`cannot choose the vector config for ${probe.primary}: sibling variants disagree ` +
+					`(${[...templates.keys()].join(' vs ')}). Nothing was created (#5197).`
+				);
+			}
+			vectorConfig = templates.values().next().value ?? null;
+			if (!vectorConfig) {
+				const vectors = await deps.embed(['bootstrap collection dimension probe']);
+				if (vectors.length !== 1 || vectors[0].length === 0 || !vectors[0].every(Number.isFinite)) {
+					throw new Error('cannot determine the embedding dimension for bootstrap — nothing was created (#5197).');
+				}
+				vectorConfig = { size: vectors[0].length, distance: 'Cosine' };
+			}
+			collection = probe.primary;
+			resolvedBy = 'hash';
+			payloadFields = {};
+			needsCreate = true;
+			for (const sibling of siblingWriters) {
+				if (sibling.embeddingModelId != null && (
+					sibling.embeddingModelId !== deps.embeddingModelId
+					|| (sibling.embeddingEndpoint ?? null) !== (deps.embeddingEndpoint ?? null)
+					|| (sibling.embeddingModelDimensions != null && sibling.embeddingModelDimensions !== vectorConfig.size)
+				)) {
+					throw new Error(
+						`sibling ${sibling.collection} uses embedding ${sibling.embeddingModelId} ` +
+						`(${sibling.embeddingModelDimensions ?? '?'}d), while this run uses ${deps.embeddingModelId ?? '?'} ` +
+						`(${vectorConfig.size}d) at ${deps.embeddingEndpoint ?? '?'}. Refusing to create a collection ` +
+						`in a different embedding space (#5197).`
+					);
+				}
+			}
+		} else {
+			collection = probe.resolved;
+			resolvedBy = probe.resolved_by === 'content-match' ? 'content-match' : 'hash';
+			vectorConfig = probe.resolved_vectors;
+			payloadFields = probe.resolved_payload_fields;
 		}
-		collection = probe.resolved;
-		resolvedBy = probe.resolved_by === 'content-match' ? 'content-match' : 'hash';
-		vectorConfig = probe.resolved_vectors;
-		payloadFields = probe.resolved_payload_fields;
 	}
 	if (!vectorConfig) {
 		throw new Error(
@@ -756,22 +837,23 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// run proceeds, with the prefix recorded as unvalidated and a warning: the
 	// purge is id-agnostic (keyed on filePath), so a wrong-prefix generation
 	// remains fully purgeable by a later corrected run.
-	const prefixValidation = await validateHashPathPrefix(deps.client, collection, deps.hashPathPrefix);
-	if (prefixValidation.read_error) {
+	let prefixValidation: PrefixValidation = { verified: 0, sampled: 0 };
+	if (!needsCreate) prefixValidation = await validateHashPathPrefix(deps.client, collection, deps.hashPathPrefix);
+	if (!needsCreate && prefixValidation.read_error) {
 		throw new Error(
 			`cannot read ${collection} to validate the hash-path prefix (${prefixValidation.read_error}) — ` +
 			`a failed read is not an empty collection, and an unvalidated prefix would mint TWIN ids for ` +
 			`unchanged content (#4736 P3 review). Nothing was written.`
 		);
 	}
-	if (prefixValidation.sampled === 0) {
+	if (!needsCreate && prefixValidation.sampled === 0) {
 		warnings.push(
 			`hash-path prefix ${JSON.stringify(deps.hashPathPrefix)} could NOT be validated: ${collection} was ` +
 			`read and holds no verifiable content point yet (inconclusive, not refused). The stale purge is ` +
 			`id-agnostic (keyed on filePath), so a wrong-prefix generation stays purgeable by a later corrected run.`
 		);
 	}
-	if (prefixValidation.verified === 0 && prefixValidation.sampled > 0) {
+	if (!needsCreate && prefixValidation.verified === 0 && prefixValidation.sampled > 0) {
 		throw new Error(
 			`hash-path prefix validation failed on ${collection}: 0 of ${prefixValidation.sampled} sampled ` +
 			`point(s) recomputed to their stored segmentHash under prefix ${JSON.stringify(deps.hashPathPrefix)}. ` +
@@ -782,7 +864,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	}
 
 	// 3. Writer guard before any write decision.
-	const previous = await readWsWriterRecord(deps.client, collection);
+	const previous = needsCreate ? null : await readWsWriterRecord(deps.client, collection);
 	const foreignWriter = previous !== null && previous.writer !== deps.writer;
 	if (foreignWriter && !deps.takeover) {
 		throw new Error(
@@ -852,7 +934,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// run that wrote it landed (absent on entries from before #4938 → null,
 	// verified by count like any other).
 	const cacheHits = new Map<string, { fileHash: string; contentPoints: number | null }>();
-	if (typeof deps.client.retrieve === 'function') {
+	if (!needsCreate && typeof deps.client.retrieve === 'function') {
 		for (let i = 0; i < candidates.length; i += 500) {
 			const batch = candidates.slice(i, i + 500);
 			const res: any = await deps.client.retrieve(collection, {
@@ -977,7 +1059,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 
 	// 7. Deleted-file GC over the MANAGED set only (our cache points). Zoo-era
 	// orphans are out of scope — this writer never adopts files it did not index.
-	const cachePoints = await scrollCachePoints(deps.client, collection);
+	const cachePoints = needsCreate ? [] : await scrollCachePoints(deps.client, collection);
 	const removed: string[] = [];
 	for (const cp of cachePoints) {
 		if (!existsSync(join(deps.workspaceRoot, cp.filePath))) removed.push(cp.filePath);
@@ -986,6 +1068,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	const report: WsIndexWriterReport = {
 		status: dryRun ? 'dry_run' : 'success',
 		collection,
+		collection_exists: !needsCreate,
+		created_collection: false,
 		resolved_by: resolvedBy,
 		writer: deps.writer,
 		dry_run: dryRun,
@@ -1018,6 +1102,21 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	if (dryRun) {
 		report.elapsed_ms = Date.now() - startedAt;
 		return report;
+	}
+
+	if (needsCreate) {
+		if (toIndex.length === 0) {
+			throw new Error(
+				`bootstrap refuses to create ${collection} without an eligible file to index (#5197). ` +
+				`The workspace is not a semantic-search corpus yet; nothing was created.`
+			);
+		}
+		if (typeof deps.client.createCollection !== 'function') throw new Error('qdrant client has no createCollection');
+		await deps.client.createCollection(collection, {
+			vectors: { size: vectorConfig.size, distance: vectorConfig.distance },
+		});
+		report.collection_exists = true;
+		report.created_collection = true;
 	}
 
 	// 8. Claim the sentinel (zero vector of the collection's size).
