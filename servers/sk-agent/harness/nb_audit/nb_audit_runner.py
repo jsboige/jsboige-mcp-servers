@@ -65,6 +65,8 @@ def _sk_dir() -> Path:
 SK_PY = Path(os.environ.get("NB_AUDIT_SK_PY", str(_sk_dir() / "venv/Scripts/python.exe")))
 GH_REPO = "jsboige/CoursIA"
 NB_ROOT = "MyIA.AI.Notebooks/"
+PR_COLLISION_CACHE = "pr-collision-cache.json"
+GH_FILES_MAX = 3000  # GitHub's cap on the file list of one PR
 
 # a record holds notebook text, model answers and script outputs; none of these should ever
 # carry a credential, but the landing dir is shared, so the check is mechanical, not trusted
@@ -100,30 +102,119 @@ def gh_api(*path: str) -> str:
     return p.stdout
 
 
-def open_pr_notebooks(limit: int = 50) -> tuple[dict[str, list[int]], int]:
-    """Notebooks touched by recently-updated open PRs: {repo-relative path: [PR numbers]}.
+def open_pr_notebooks(work_dir: Path | None = None,
+                      stats: dict | None = None) -> tuple[dict[str, list[int]], int]:
+    """Notebooks touched by open PRs: {repo-relative path: [PR numbers]}, number of PRs.
 
     A pre-audit of a file an open PR is about to change is work thrown away: the merge
-    changes the sha and the sha-keyed record goes stale (never wrong -- just wasted).
-    The bots apply the same rule when they read. Wave 1 was ordered 08/10 against a
-    static 5-name list derived from PR #19868; that list was stale within hours (the PR
-    closed superseded, the fix landed via #19854 instead) -- derive per pass, never
-    hardcode. Only the `limit` most-recently-updated open PRs are scanned (a PR quiet
-    for weeks is not about to collide, and a later merge is absorbed by the sha check);
-    the caller logs the cap so the cut is never silent.
+    changes the sha and the sha-keyed record goes stale. The bots apply the same rule
+    when they read. Derive per pass, never hardcode: every open PR is listed and every
+    page of its file list is read, so a collision is never missed because a PR was
+    quiet or wide.
+
+    The file list of each PR is cached in the work dir, keyed by (PR number, head sha):
+    a PR whose head did not move is not refetched. The REST quota (5,000/h) is shared
+    fleet-wide and the runner fires hourly, so the cache is what makes the full scan
+    affordable -- a steady pass costs one list call per 100 PRs.
+
+    `stats`, when given, is filled with the counts of the pass: scanned, refreshed,
+    cached, evicted, truncated.
     """
-    prs = json.loads(gh_api(
-        f"repos/{GH_REPO}/pulls?state=open&sort=updated&direction=desc&per_page={limit}"))
+    prs = _open_prs()
+    cache_file = (Path(work_dir) / PR_COLLISION_CACHE) if work_dir else None
+    cache = _load_collision_cache(cache_file) if cache_file else {}
     touched: dict[str, list[int]] = {}
-    for pr in prs:
-        files = json.loads(gh_api(f"repos/{GH_REPO}/pulls/{pr['number']}/files?per_page=100"))
-        if len(files) == 100:
-            log(f"  PR #{pr['number']}: 100+ files, collision scan truncated at 100")
+    fresh: dict[str, dict] = {}
+    refreshed = cached = truncated = 0
+    for number, sha in prs:
+        entry = cache.get(str(number))
+        if entry and entry.get("sha") == sha and isinstance(entry.get("notebooks"), list):
+            notebooks = list(entry["notebooks"])
+            cached += 1
+        else:
+            notebooks, cut = _pr_notebooks(number)
+            refreshed += 1
+            if cut:
+                truncated += 1
+                log(f"  PR #{number}: {GH_FILES_MAX}+ files, collision scan truncated at the "
+                    f"GitHub cap -- notebooks past the cap are NOT skipped this pass")
+        fresh[str(number)] = {"sha": sha, "notebooks": notebooks}
+        for fn in notebooks:
+            touched.setdefault(fn, []).append(number)
+    evicted = len(set(cache) - set(fresh))
+    if cache_file:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps({"prs": fresh}, ensure_ascii=False, indent=1),
+                                  encoding="utf-8")
+        except OSError as exc:
+            log(f"  collision cache unwritable ({exc}) -- the next pass rescans every PR")
+    if stats is not None:
+        stats.update(scanned=len(prs), refreshed=refreshed, cached=cached, evicted=evicted,
+                     truncated=truncated)
+    return touched, len(prs)
+
+
+def _gh_json(url: str) -> list:
+    """A REST list payload. A malformed payload is a RuntimeError, so the caller fails
+    OPEN (no skipping) instead of taking the whole pass down."""
+    try:
+        data = json.loads(gh_api(url))
+    except ValueError as exc:
+        raise RuntimeError(f"gh api {url}: unparseable payload ({exc})") from exc
+    if not isinstance(data, list):
+        raise RuntimeError(f"gh api {url}: payload is not a list")
+    return data
+
+
+def _open_prs() -> list[tuple[int, str]]:
+    """Every open PR of the repo, paginated: [(number, head sha)].
+
+    A PR that appears on two pages (the list can move between two calls) is kept once:
+    it would otherwise list its notebooks twice.
+    """
+    seen: dict[int, str] = {}
+    page = 1
+    while True:
+        prs = _gh_json(f"repos/{GH_REPO}/pulls?state=open&per_page=100&page={page}")
+        for pr in prs:
+            try:
+                number = int(pr["number"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(f"pulls page {page}: unreadable PR ({exc})") from exc
+            seen.setdefault(number, ((pr.get("head") or {}).get("sha")) or "")
+        if len(prs) < 100:
+            return sorted(seen.items())
+        page += 1
+
+
+def _pr_notebooks(number: int) -> tuple[list[str], bool]:
+    """The notebooks a PR touches, every page of its file list; (paths, truncated)."""
+    notebooks: list[str] = []
+    seen = 0
+    page = 1
+    while True:
+        files = _gh_json(f"repos/{GH_REPO}/pulls/{number}/files?per_page=100&page={page}")
+        seen += len(files)
         for f in files:
             fn = f.get("filename") or ""
             if fn.startswith(NB_ROOT) and fn.endswith(".ipynb"):
-                touched.setdefault(fn, []).append(pr["number"])
-    return touched, len(prs)
+                notebooks.append(fn)
+        if len(files) < 100:
+            return notebooks, False
+        if seen >= GH_FILES_MAX:  # GitHub caps the files endpoint of one PR
+            return notebooks, True
+        page += 1
+
+
+def _load_collision_cache(path: Path) -> dict:
+    """The cached PR file lists, or {} when the cache is absent or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    prs = data.get("prs") if isinstance(data, dict) else None
+    return prs if isinstance(prs, dict) else {}
 
 
 def refresh_clone(repo: Path) -> str:
@@ -357,9 +448,11 @@ def main() -> int:
         # A failed scan fails OPEN (no skipping): a stale record is harmless, a stalled
         # workload is not -- same isolation philosophy as the per-series guard below.
         try:
-            pr_notebooks, n_prs = open_pr_notebooks()
+            scan: dict = {}
+            pr_notebooks, n_prs = open_pr_notebooks(work, scan)
             log(f"open-PR collision scan: {len(pr_notebooks)} notebook(s) touched by the "
-                f"{n_prs} most-recently-updated open PRs")
+                f"{n_prs} open PR(s) ({scan.get('refreshed', 0)} refreshed, "
+                f"{scan.get('cached', 0)} served from cache)")
         except RuntimeError as exc:
             pr_notebooks, n_prs = {}, 0
             log(f"open-PR collision scan unreadable ({str(exc)[:160]}) -- NOT skipping on "

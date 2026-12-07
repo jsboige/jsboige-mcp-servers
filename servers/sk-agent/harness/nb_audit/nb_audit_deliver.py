@@ -115,7 +115,7 @@ def source_ref(issue) -> str:
 
 def header(sdir: str, issue, new: list[tuple[str, dict]], part: str, how: str) -> str:
     rows = "\n".join(
-        f"| `{rel.rsplit('/', 1)[-1]}` | `{r.get('sha256', '')[:12]}` | {r.get('verdict') or '-'} "
+        f"| `{rel}` | `{r.get('sha256', '')[:12]}` | {r.get('verdict') or '-'} "
         f"| {r.get('findings_valid', 0)}/{r.get('findings_total', 0)} "
         f"| {r.get('verifs_clean', 0)}/{r.get('verifs_total', 0)} |"
         for rel, r in new)
