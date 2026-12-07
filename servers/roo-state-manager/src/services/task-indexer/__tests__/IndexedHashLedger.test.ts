@@ -17,6 +17,9 @@
  *      — measured on po-2028, 22/11: 40+ `ledgers cleared` lines in the test
  *      log of one full local run, from suites that set no
  *      INDEX_HASH_LEDGER_DIR.
+ *   5. v1.3 (#4992): `head <chunk_id>` lines load into `heads` only; a
+ *      pre-v1.3 file loads with an empty `heads`; `appendIndexedHeads` writes
+ *      one line per distinct id.
  */
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
 import * as os from 'os';
@@ -29,11 +32,13 @@ import {
 	loadIndexedHashLedger,
 	appendIndexedHashes,
 	appendAbsentHashes,
+	appendIndexedHeads,
 } from '../IndexedHashLedger.js';
 
 const A = 'a'.repeat(64);
 const B = 'b'.repeat(64);
 const C = 'c'.repeat(64);
+const HEAD = '7ec20f27-dfc6-5bfa-b1cb-552421a36e6b'; // a point id, not a hash
 const TASK = 't-4861-ledger-unit';
 
 let tmpDir: string;
@@ -86,6 +91,37 @@ describe('IndexedHashLedger — #4861 v1.2 (present + absent sets)', () => {
 		const ledger = await loadIndexedHashLedger('never-indexed-task');
 		expect(ledger.present.size).toBe(0);
 		expect(ledger.absent.size).toBe(0);
+		expect(ledger.heads.size).toBe(0);
+	});
+
+	// ── v1.3 (#4992): `head <chunk_id>` lines ──────────────────────────────
+	// A hash line says "SOME point of the task carries this content"; a head is
+	// present only under ITS OWN id, and that is the only thing a head line records.
+
+	test('v1.3: a `head <chunk_id>` line loads into `heads` — never into present or absent', async () => {
+		await fsp.writeFile(path.join(tmpDir, ledgerFileName(TASK)), `${A}\nhead ${HEAD}\nabsent ${B}\n`, 'utf8');
+		const ledger = await loadIndexedHashLedger(TASK);
+		expect([...ledger.heads]).toEqual([HEAD]);
+		expect([...ledger.present]).toEqual([A]);
+		expect([...ledger.absent]).toEqual([B]);
+	});
+
+	test('v1.3: a pre-v1.3 file (hash and absent lines only) loads with an EMPTY heads set — no migration', async () => {
+		await fsp.writeFile(path.join(tmpDir, ledgerFileName(TASK)), `${A}\nabsent ${B}\n`, 'utf8');
+		const ledger = await loadIndexedHashLedger(TASK);
+		expect(ledger.heads.size).toBe(0);
+		expect(ledger.present.size).toBe(1);
+	});
+
+	test('v1.3: appendIndexedHeads writes one `head <id>` line per distinct id of the call, none for an empty id', async () => {
+		await appendIndexedHeads(TASK, [HEAD, 'chunk-other', HEAD, '']);
+		const lines = (await fsp.readFile(path.join(tmpDir, ledgerFileName(TASK)), 'utf8')).split('\n').filter(Boolean);
+		expect(lines).toEqual([`head ${HEAD}`, 'head chunk-other']);
+		// The ids are not hashes: a head line must never land in `present`, where it
+		// would act as a (never-matching) hash.
+		const ledger = await loadIndexedHashLedger(TASK);
+		expect([...ledger.heads].sort()).toEqual([HEAD, 'chunk-other']);
+		expect(ledger.present.size).toBe(0);
 	});
 });
 
