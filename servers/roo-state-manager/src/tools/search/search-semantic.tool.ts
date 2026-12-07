@@ -676,6 +676,23 @@ const AGENT_REPORT_OPENINGS: ReadonlyArray<{ kind: AgentReportKind; pattern: Reg
     // (2026-11-28): the french-only anchor let it through and it took a
     // reserved slot.
     { kind: 'agent_report', pattern: /^Cycle complete\b/i },
+    // The FRENCH sibling of that opener, measured on the #2609 bench
+    // (2026-12-07 23:57Z, q4 wording `registry`, top-1 group): the passage was
+    // "Cycle bouclé. Récap : …" — `role: assistant`, `machine_output_kind`,
+    // `harness_turn_kind` and `agent_report_kind` all null — and the anchored
+    // family above only knew "Cycle complet". The PARTICIPLE is the anchor,
+    // never the bare word: "Cycle de vie du registre…" stays prose (negative
+    // witness in the unit suite). No `\b` after the group: the participial
+    // letters are accented and `é` is not a word character for JS `\b`, so the
+    // boundary could never hold (the same trap the closing brackets above
+    // document). The lookahead keeps "Cycle complètement…" out.
+    { kind: 'agent_report', pattern: /^(?:Cycle|Round|Tour)\s+(?:boucl[ée]|compl[ée]t[ée]|termin[ée]|achet[ée]|fini)(?![A-Za-zÀ-ÿ])/i },
+    // The no-op report opener, read on the same run (top-3 group):
+    // "Rien à recréer : le cron a survécu à la mise à jour…" — a lane answering
+    // "is it still armed?", which states no decision. The VERB is restricted to
+    // the gestures a lane performs (recreate, reinstall, restart, redo): a human
+    // "Rien à signaler…" stays prose (negative witness).
+    { kind: 'agent_report', pattern: /^Rien à (?:recr[ée]er|r[ée]installer|red[ée]marrer|refaire)\b/i },
     { kind: 'agent_report', pattern: /^Requ[êe]te\s*:/ },
 ];
 

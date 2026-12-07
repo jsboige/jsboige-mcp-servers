@@ -68,6 +68,38 @@ const CYCLE_COMPLETE_EN =
 	+ 'par construction : #1071 (po-2024, CI verte, CLEAN) est retenue post-tag par son propre auteur.';
 
 /**
+ * Two more measured openings, verbatim from the live #2609 query of 2026-12-07
+ * 23:57Z (q4 wording `registry`, `roosync_search` semantic, workspace `*`,
+ * exclude_tool_results). Both are `role: assistant` with every kind null, and
+ * both took a slot of the top 3 while the rubric counted them as prose:
+ *
+ *  - top-1: "Cycle bouclé. Récap : …" — the French participle the anchored
+ *    family did not know (it only carried "Cycle complet");
+ *  - top-3: "Rien à recréer : le cron a survécu…" — a no-op report.
+ *
+ * They are truncated at the opening: the anchor is the head, and the full turn
+ * is in the index.
+ */
+const CYCLE_BOUCLE =
+	'Cycle bouclé. Récap : Cron `0e4a387f` recréé (`23 */5 * * *`), liste vérifiée vide avant '
+	+ '(le reboot a bien tué l\'ancien job en mémoire) : aucun doublon.';
+const RIEN_A_RECREER =
+	'Rien à recréer : le cron a **survécu à la mise à jour** — la session a été reprise, pas tuée, '
+	+ 'et son cron session-only est toujours enregistré.';
+
+/**
+ * NEGATIVE WITNESSES for the two new anchors: the WORD the anchor keys on is
+ * present, the FORM is not. A human decision sentence may name the lifecycle of
+ * the registry, or say there is nothing to report.
+ */
+const HUMAN_CYCLE_LIFECYCLE =
+	'Cycle de vie du registre : la décision reste ouverte tant que le user n\'a pas répondu, et la '
+	+ 'cadence ne change pas.';
+const HUMAN_NOTHING_TO_REPORT =
+	'Rien à signaler sur l\'arbitrage #4992 : la question reste ouverte au registre jusqu\'à la '
+	+ 'réponse du user.';
+
+/**
  * The three passages that make a q4 wording green. They are ALSO
  * `role: assistant` — the measured reason the authorship rule was rejected.
  */
@@ -105,6 +137,19 @@ describe('#4992 the agent REPORT classifier: authorship AND form', () => {
 		expect(classifyAgentReport(VEILLE_BILAN, 'assistant')).toBe('agent_report');
 		expect(classifyAgentReport(QUERY_ECHO, 'assistant')).toBe('agent_report');
 		expect(classifyAgentReport(CYCLE_COMPLETE_EN, 'assistant')).toBe('agent_report');
+	});
+
+	test('the two openings measured on 2026-12-07 are classified too', () => {
+		expect(classifyAgentReport(CYCLE_BOUCLE, 'assistant')).toBe('agent_report');
+		expect(classifyAgentReport(RIEN_A_RECREER, 'assistant')).toBe('agent_report');
+		// The role gate still holds: the same forms in the user role stay prose.
+		expect(classifyAgentReport(CYCLE_BOUCLE, 'user')).toBeNull();
+		expect(classifyAgentReport(RIEN_A_RECREER, 'user')).toBeNull();
+	});
+
+	test('the two new anchors key on the form, not on the word', () => {
+		expect(classifyAgentReport(HUMAN_CYCLE_LIFECYCLE, 'assistant')).toBeNull();
+		expect(classifyAgentReport(HUMAN_NOTHING_TO_REPORT, 'assistant')).toBeNull();
 	});
 
 	test('the three measured keepers are NOT reports — the form separates them', () => {
