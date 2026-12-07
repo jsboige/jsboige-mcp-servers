@@ -56,3 +56,25 @@ def test_a_json_display_leaves_the_stream_unchanged():
     text = nbcd._outputs_text(cell)
     assert text.splitlines()[0] == "bonjour"
     assert json.dumps({"a": 1}, sort_keys=True, separators=(",", ":")) in text
+
+
+def test_named_limit_a_long_json_display_starves_the_stream_after_it():
+    """NAMED, not fixed (review P1 of #2082). The reviser's view cuts a cell's WHOLE text at
+    REVISION_OUT_CAP, outputs in notebook order: a JSON display of 1,466 characters or more
+    fills the window before a decisive stream that follows it (1,465 still shows it). The same
+    cut hides that stream after a long log stream, with no JSON at all -- the policy is older
+    than this PR. The reader keeps everything: a value past the window stays findable. A
+    change of the window policy flips the lines marked `limit`, on purpose."""
+    marker = "RESULTAT DECISIF: p-valeur = 0.0031"
+
+    def block(outputs: list) -> str:
+        return nbcd._revision_block(3, _cell(outputs), nbcd.REVISION_OUT_CAP)
+
+    assert marker in block([*_display({"blob": "x" * 1_400}), _stream(marker + "\n")])
+    hidden = block([*_display({"blob": "x" * 1_500}), _stream(marker + "\n")])   # limit
+    assert marker not in hidden and "sortie tronquée" in hidden
+    # the cut is the view's, not the reader's
+    late = nbcd._outputs_text(_cell(_display({"a": "x" * 3_000, "montant": 1250})))
+    assert len(late) > nbcd.REVISION_OUT_CAP and nbcd._value_in_output(late, "1250")
+    # older than JSON: a long log stream starves the decisive stream the same way
+    assert marker not in block([_stream("ligne de journal\n" * 400), _stream(marker + "\n")])   # limit
