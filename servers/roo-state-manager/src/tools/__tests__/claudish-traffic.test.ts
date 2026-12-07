@@ -770,8 +770,8 @@ describe('src en liste X-Forwarded-For (#5185)', () => {
     const XFF = '203.0.113.10, 198.51.100.20:56357';
     const T = '2026-12-07T00:58:00.000000000Z';
     const NOW_XFF = Date.parse('2026-12-07T01:00:00.000Z'); // 2 min after the request
-    const REQ_SRC = (src: string, mode = 'stream', machine: string | null = 'myia-po-fict', ts: string = T) =>
-        `${ts} [claudish] [Request] model=glm-5.2 handler=ComposedHandler src=${src} ${mode} msgs=11 max_tokens=128000${machine ? ` machine=${machine}` : ''} ua=${UA_CLI}`;
+    const REQ_SRC = (src: string, mode = 'stream', machine: string | null = 'myia-po-fict', ts: string = T, ua: string = UA_CLI) =>
+        `${ts} [claudish] [Request] model=glm-5.2 handler=ComposedHandler src=${src} ${mode} msgs=11 max_tokens=128000${machine ? ` machine=${machine}` : ''} ua=${ua}`;
 
     const OPTS = {
         bucketMinutes: 30,
@@ -814,6 +814,16 @@ describe('src en liste X-Forwarded-For (#5185)', () => {
         const parse = parseClaudishLogLines([REQ_SRC(XFF, 'sync')]);
         expect(parse.requests).toHaveLength(1);
         expect(parse.requests[0].mode).toBe('sync');
+    });
+
+    it('un ua qui cite une autre requête ne vole pas les jetons : la PREMIÈRE occurrence est la bonne', () => {
+        // Le ua vient du client. Un groupe glouton `(.+)` lirait jusqu'à la DERNIÈRE
+        // occurrence de ` stream msgs=… max_tokens=…` — celle de la citation — et
+        // rendrait machine=null, ua="x". Ce test épingle le groupe paresseux.
+        const uaQuoting = 'fict-agent/1.0 stream msgs=12 max_tokens=5 ua=x';
+        const parse = parseClaudishLogLines([REQ_SRC(XFF, 'stream', 'myia-po-fict', T, uaQuoting)]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0]).toMatchObject({ src: XFF, mode: 'stream', machine: 'myia-po-fict', ua: uaQuoting });
     });
 
     it('sans machine= la requête est lue et reste non attribuée', () => {

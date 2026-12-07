@@ -42,8 +42,10 @@
  *   - Request line (the ONLY machine-attributed line — x-claudish-machine header):
  *       [claudish] [Request] model=<m> handler=<Class> src=<ip> stream|sync
  *                  msgs=<n> max_tokens=<n>  [machine=<id>]  ua=<ua ≤80 chars>
- *     `src` is the producer's X-Forwarded-For string: one address on a LAN
- *     call, a comma-separated list (`a, b:port`) behind a forwarder (#5185).
+ *     `src` is what the producer's `resolveSourceIp` returns, verbatim: the
+ *     `x-forwarded-for` header, else `x-real-ip`, else the peer address, else
+ *     `direct`. A call that arrives through a forwarder therefore logs a
+ *     comma-separated LIST (`a, b:port`), not one address (#5185).
  *   - handler=NativeHandler is the ONLY Anthropic-billed path; ComposedHandler
  *     (and any other handler class) is remapped upstream, NOT billed.
  *   - reqN is a per-process counter reset at each lifecycle banner
@@ -75,13 +77,16 @@ const DEFAULT_SINCE = '2h';
 const DOCKER_TS_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z)/;
 // #5185 — reported 07/12 by myia-po-2025:claudish on the hub: 30 of 882
 // [Request] lines in 15 min never parsed, and a machine whose traffic took
-// that path read "NOMINAL (silent)" under a machine filter. `src` is the
-// producer's X-Forwarded-For string (request-logger.ts, resolveSourceIp): ONE
-// address on a LAN call, a comma-separated LIST (`a, b:port`) when the call
-// comes through a forwarder. `src=(\S+)` stopped at the comma, `(stream|sync)`
-// then met the second address, and the line was dropped without a trace.
-// Lazy group, anchored on the tokens that follow — the list cannot contain
-// ` stream msgs=<digits>`.
+// that path read "NOMINAL (silent)" under a machine filter. `src` is what the
+// producer's `resolveSourceIp` returns (request-logger.ts): the request's
+// `x-forwarded-for` header verbatim, else `x-real-ip`, else the peer address,
+// else `direct`. Behind a forwarder (the form reported on the hub) that is a
+// comma-separated LIST (`a, b:port`). `src=(\S+)` stopped at the space after
+// the comma, `(stream|sync)` then met the second address, and the line was
+// dropped without a trace.
+// Lazy group: it stops at the FIRST ` (stream|sync) msgs=<digits>
+// max_tokens=` of the line. A list a forwarder emits never carries that token;
+// `src` is a client-supplied header, so a forged one can — and then it wins.
 const REQUEST_RE =
     /\[Request\] model=(\S+) handler=(\S+) src=(.+?) (stream|sync) msgs=(\d+) max_tokens=(\S+)(?: machine=(\S+))? ua=(.*)$/;
 const BANNER_RE = /Server started on port \d+/;
