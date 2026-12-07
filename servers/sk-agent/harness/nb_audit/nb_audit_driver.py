@@ -477,12 +477,14 @@ async def main() -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--agent", default="notebook-auditor")
     ap.add_argument("--concurrency", type=int, default=2)
-    # --timeout is per STAGE (A: read and write the verifications; C: judge), i.e. 2-3 LLM turns.
-    # Measured 06-07/12 at 12-16 tok/s per stream: 425, 438, 567 and 1,037 s per turn, the last
-    # one at --max-tokens. sk-agent raises the ceiling to max(this, the model's request_timeout_s
-    # + 30 s): that budget bounds ONE turn, this one bounds the stage, so this one must exceed it.
-    # register_hourly.ps1 gives the task 2 stages + a margin: a pass killed there publishes nothing.
-    ap.add_argument("--timeout", type=int, default=2400, help="call_agent budget per stage (s)")
+    # --timeout is per STAGE (A: read and write the verifications; C: judge), i.e. 2-5 LLM turns.
+    # Measured 06-07/12 per stream: 12-16 tok/s warm, 6.8 tok/s under load, turns of 425 to
+    # 1,917 s (the last one 12,972 tokens). A full ICT-02 audit took 4,431 s = 74 min, its stage C
+    # alone about 3,457 s. sk-agent raises the ceiling to max(this, the model's request_timeout_s
+    # + 30 s): that budget bounds ONE turn (2,400 s), this one bounds the stage, so it must exceed
+    # it. register_hourly.ps1 gives the task 2 stages + a margin: a pass killed there publishes
+    # nothing, since the runner writes the landing index only after the driver returns.
+    ap.add_argument("--timeout", type=int, default=3600, help="call_agent budget per stage (s)")
     ap.add_argument("--max-tokens", type=int, default=16384,
                     help="per LLM turn; a turn that reaches it costs about 17 min at the measured rate")
     ap.add_argument("--max-figures", type=int, default=4,

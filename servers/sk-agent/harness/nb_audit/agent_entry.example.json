@@ -9,9 +9,9 @@
       "model_id": "swift-1.5-27b",
       "vision": true,
       "thinking": true,
-      "description": "Same served model as swift-1.5-27b, with a 1500 s client budget for notebook-auditor only (#3797 granted 600 s on 23/09; raised 07/12 by ai-01:vllm: measured 06-07/12 at 12-16 tok/s per stream, auditor turns of 5.2-7.9K tokens take 425-567 s, the slowest first turn 1,037 s, and two notebooks exceeded 600 s on 5 consecutive passes).",
+      "description": "Same served model as swift-1.5-27b, with a 2400 s client budget for notebook-auditor only (#3797 granted 600 s on 23/09; raised 07/12 by ai-01:vllm: measured 06-07/12, a 16,384-token turn costs 2,410 s at 6.8 tok/s under load and a full ICT-02 audit took 74 min in 6 turns; two notebooks had already exceeded 600 s on 5 consecutive passes).",
       "context_window": 262144,
-      "request_timeout_s": 1500
+      "request_timeout_s": 2400
     }
   ],
   "agents": [
