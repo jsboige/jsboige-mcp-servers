@@ -3,6 +3,7 @@
 # Authored here for jsboige-mcp-servers #1927; this tree is the source of truth.
 # reconcile.py (po-2028): original U0/U2 and twin enumeration reference.
 # vllm-reconcile_po2028_recompute.py: independent U2 reconciliation reference.
+# The vllm copy of sibling tests stays frozen at 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
 """Read-only enumeration of Python notebooks without C# twins.
 
@@ -50,7 +51,7 @@ def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
             continue
         metadata, raw_path = entry.split(b"\t", 1)
         mode, kind, oid = metadata.split()
-        if kind != b"blob":
+        if kind != b"blob" or mode == b"120000":
             continue
         path = raw_path.decode("utf-8")
         if path.endswith(".ipynb") or (path.startswith(REGISTRY) and

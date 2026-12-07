@@ -54,7 +54,7 @@ is either the `python:` field of a first-level fiche in `scripts/notebook_tools/
 or a sibling named `<stem>-CSharp.ipynb` (the `-Python` suffix is removed first). The
 registry reader accepts block-style mappings with simple quoted or plain values; flow-style
 mappings are ignored. `--no-registry-rule` disables the registry leg. `--ref <sha>` reads
-tracked blobs at that revision without checkout and checks the reference counts.
+tracked non-symlink blobs at that revision without checkout and checks the reference counts.
 
 Language mapping is case-insensitive: `python` → Python; `c#`, `csharp`, `.net-csharp` →
 C#; any language starting with `lean` → Lean; `rust` → Rust; all others → unknown.

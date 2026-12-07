@@ -1,5 +1,6 @@
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
 # Authored here for jsboige-mcp-servers #1927; this tree is the source of truth.
+# The vllm copy of sibling tests stays frozen at 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
 """Synthetic enumeration pins.
 
@@ -132,6 +133,20 @@ def test_local_symlink_skipped(tmp_path):
     except OSError:
         pytest.skip('symlink creation unavailable on this seat')
     assert set(spec.read_tree(tmp_path, None)) == {'original.ipynb'}
+
+
+def test_ref_symlink_skipped(tmp_path):
+    def git(*args, **kwargs):
+        return subprocess.check_output(['git', '-C', str(tmp_path), *args], stderr=subprocess.PIPE, **kwargs)
+    git('init')
+    git('config', 'user.email', 'test@example.invalid')
+    git('config', 'user.name', 'Test')
+    (tmp_path / 'a.ipynb').write_bytes(notebook('python'))
+    git('add', 'a.ipynb')
+    oid = git('hash-object', '-w', '--stdin', input=b'a.ipynb').decode().strip()
+    git('update-index', '--add', '--cacheinfo', f'120000,{oid},link.ipynb')
+    git('commit', '-m', 'fixture')
+    assert set(spec.read_tree(tmp_path, 'HEAD')) == {'a.ipynb'}
 
 
 def test_gitlink_skipped(tmp_path):
