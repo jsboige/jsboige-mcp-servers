@@ -67,6 +67,47 @@ def test_the_reset_is_read_from_the_free_endpoint(monkeypatch):
     assert d.github_core_reset() is None
 
 
+def test_the_two_copies_of_the_verdict_constant_agree():
+    """The driver and the scheduler each name this verdict, and the scheduler cannot
+    import the driver (it would pull `mcp`). One equality pin instead of a third copy
+    that drifts silently (review 05/12)."""
+    assert d.CLAIM_GUARD_TRANSIENT_VERDICT == S.CLAIM_GUARD_TRANSIENT_VERDICT
+    assert d.CLAIM_GUARD_TRANSIENT_VERDICT == "deferred-by-claim-guard-transient"
+
+
+def test_the_reset_is_read_from_the_bucket_the_refusal_names(monkeypatch):
+    seen = []
+
+    def fake_gh(args, token=None, timeout=60):
+        seen.append(args)
+        return 0, "1795237229"
+    monkeypatch.setattr(d, "gh", fake_gh)
+    assert d.github_reset("graphql") == 1795237229
+    assert seen == [["api", "rate_limit", "--jq", ".resources.graphql.reset"]]
+    assert d.github_rate_bucket('GraphQL a retourne des erreurs: [{"type":"RATE_LIMITED"}]') \
+        == "graphql"
+    assert d.github_rate_bucket(REAL) == "core"
+
+
+def test_a_verifier_killed_by_a_drained_bucket_defers_with_its_reset(monkeypatch):
+    """CoursIA#30328, 04/12: the verifier's issue fetch died on the shared REST bucket
+    after 35.4 M prompt tokens, `defer_refusal` had no member for it, and the stage
+    ended `verify-error` -- a verdict on the run for a wait on GitHub."""
+    monkeypatch.setattr(d, "github_reset", lambda bucket="core", token=None: 1795237229)
+    v = d.defer_refusal({"error": "RuntimeError: " + REAL})
+    assert v == "deferred-by-github-rate-limit:reset=1795237229"
+    assert v.startswith(S.DEFERRED_VERDICT_PREFIXES)
+    # a GraphQL-leg wall names the other bucket
+    seen = []
+    monkeypatch.setattr(d, "github_reset", lambda bucket="core", token=None:
+                        seen.append(bucket) or 1795237229)
+    assert d.defer_refusal({"error": 'GraphQL a retourne des erreurs: '
+                            '[{"type":"RATE_LIMITED"}]'}).endswith("reset=1795237229")
+    assert seen == ["graphql"]
+    # nothing else is caught by it
+    assert d.defer_refusal({"error": 'issue fetch failed rc=1: {"message": "Not Found"}'}) == ""
+
+
 # ---- scheduler ------------------------------------------------------------------------
 def _sched(tmp_path, verdict, clock):
     q = tmp_path / "queue.jsonl"

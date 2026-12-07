@@ -146,3 +146,54 @@ def test_a_refusal_recorded_before_the_class_reclassifies_from_its_verdict(tmp_p
     sched._maybe_promote(1, clock["t"])
     assert ramp["failed"] == 0 and ramp["admission_failed"] == 1
     assert "failures" not in (sched.state.get("last_promotion_block") or "")
+
+
+# --- 03/12: a GitHub outage on the claim guard is a WAIT, not an admission failure
+# The four grains burned that day (CoursIA#29799, #29803, #29808, #29805) were
+# counted as admission failures and their claims were [RELEASED] for a GitHub
+# outage. The deferral must cost the ramp nothing and must not release the claim.
+# One definition, no recopy (review 05/12): the scheduler's own constant, whose
+# equality with the driver's is pinned in test_nb_coder_rate_limit.py (loading the
+# driver here would pull `mcp` into a test that needs only the scheduler).
+TRANSIENT = S.CLAIM_GUARD_TRANSIENT_VERDICT
+
+
+def test_a_guard_outage_is_not_an_admission_failure():
+    assert S.failure_class(TRANSIENT) != "admission"
+    assert S.failure_class(TRANSIENT) != "content"
+    # it IS a deferral: the scheduler waits and re-launches
+    assert TRANSIENT.startswith(S.DEFERRED_VERDICT_PREFIXES)
+    assert any(p == TRANSIENT for p in S.DEFERRED_VERDICT_PREFIXES)
+
+
+def test_a_guard_outage_defers_the_grain_and_leaves_the_ramp_untouched(tmp_path):
+    clock = {"t": 1000.0}
+    sched = _sched(tmp_path, [item(1)], [(TRANSIENT, 1)], clock,
+                   ramp_min_done=1, ramp_green_s=0)
+    _drive(sched, clock, 2)
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred"
+    ramp = sched.state["ramp"]
+    assert ramp["deferred"] == 1
+    assert ramp["admission_failed"] == 0 and ramp["failed"] == 0
+    assert ramp["content_failed"] == 0 and ramp["done"] == 0
+    # and no claim was released for a grain that did nothing wrong
+    assert not _events(sched, "claim-released")
+
+
+def test_the_wrapped_revise_verdict_of_an_outage_is_a_deferral(tmp_path):
+    """The driver's --revise-from path wraps its inner verdict:
+    `refused-revise-no-reservation:<inner>` (measured 03/12 on the four grains).
+    The scheduler unwraps it before classifying, so an outage inside the wrap is
+    still a deferral."""
+    clock = {"t": 1000.0}
+    wrapped = f"{S.REVISE_REFUSAL_PREFIX}{TRANSIENT}"
+    sched = _sched(tmp_path, [item(1)], [(wrapped, 1)], clock,
+                   ramp_min_done=1, ramp_green_s=0)
+    _drive(sched, clock, 2)
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred"
+    assert g["last_verdict"] == TRANSIENT
+    ramp = sched.state["ramp"]
+    assert ramp["deferred"] == 1
+    assert ramp["admission_failed"] == 0 and ramp["failed"] == 0
