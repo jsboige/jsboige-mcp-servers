@@ -108,10 +108,14 @@ def test_template_counts_match_expected_baseline():
     2026-12-03): the voltron-harness model (the gated-contract harness of
     po-2028, reached through the fleet hub) and its four presets
     (voltron-extract, voltron-classify, voltron-numbers, voltron-diff).
+    11->13 models (13/13 enabled) / 48->49 agents (vllm#663, 2026-12-07): the
+    po-2026 seat model — mellum-2.1-12b (131 072 ctx, thinking on) and its
+    no-thinking twin on the same hub route (the context/latency arm, not a
+    quality arm) — plus the toolless `mellum-reader` producer preset.
     """
     cfg = load_config(str(TEMPLATE_PATH))
-    assert len(cfg.models) == 11, f"models: {len(cfg.models)}"
-    assert len(cfg.agents) == 48, f"agents: {len(cfg.agents)}"
+    assert len(cfg.models) == 13, f"models: {len(cfg.models)}"
+    assert len(cfg.agents) == 49, f"agents: {len(cfg.agents)}"
     assert len(cfg.mcps) == 6, f"mcps: {len(cfg.mcps)}"
     assert len(cfg.conversations) == 12, f"conversations: {len(cfg.conversations)}"
 
@@ -119,7 +123,7 @@ def test_template_counts_match_expected_baseline():
     assert inline_total == 18, f"inline agents: {inline_total}"
 
     enabled = sum(1 for m in cfg.models if m.enabled)
-    assert enabled == 11, f"enabled models: {enabled}"
+    assert enabled == 13, f"enabled models: {enabled}"
 
     mem_agents = sum(1 for a in cfg.agents if a.memory.enabled)
     assert mem_agents == 5, f"memory-enabled agents: {mem_agents}"
@@ -423,15 +427,15 @@ def test_deployment_doc_check_detects_drift():
     good = (
         "# Deployment\n\n"
         "| Metric | Count | Notes |\n|---|---|---|\n"
-        "| **Models** | 11 | notes |\n"
-        "| **Top-level agents** | 48 | notes |\n"
+        "| **Models** | 13 | notes |\n"
+        "| **Top-level agents** | 49 | notes |\n"
         "| **Inline agents** (conversation-scoped) | 18 | notes |\n"
         "| **Memory-enabled agents** | 5 | notes |\n"
         "| **MCP plugins** | 6 | notes |\n"
         "| **Conversations** | 12 | notes |\n"
     )
     bad = good.replace(
-        "| **Top-level agents** | 48 |", "| **Top-level agents** | 13 |"
+        "| **Top-level agents** | 49 |", "| **Top-level agents** | 13 |"
     )
     with tempfile.TemporaryDirectory() as td:
         inv = Path(td) / "AGENT_INVENTORY.md"
