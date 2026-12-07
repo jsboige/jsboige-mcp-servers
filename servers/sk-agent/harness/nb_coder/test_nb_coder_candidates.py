@@ -420,6 +420,29 @@ def test_a_query_that_cannot_be_split_fails_closed():
                                  sleep=lambda s: None)
 
 
+def test_incomplete_results_never_passes_as_a_complete_set():
+    """Coordinator review 07/12: GitHub sets incomplete_results when the search times out
+    server-side, and the page can then be short or empty while total_count still stands.
+    Returning it as complete lets a parity issue that WAS opened escape the check, which
+    is exactly the duplicate this selector exists to refuse."""
+    def gh(*args):
+        return {"items": [issue(43000, "Parité C# : X", "x")], "total_count": 400,
+                "incomplete_results": True}
+    with pytest.raises(cand.IssueSetUnavailable):
+        cand.fetch_parity_issues(gh=gh, repo=cand.ISSUE_REPO, langs=cand.LANGS,
+                                 sleep=lambda s: None)
+
+
+def test_an_empty_page_below_the_announced_total_fails_closed():
+    """A short page is the same lie as incomplete_results: total_count says there is more.
+    """
+    def gh(*args):
+        return {"items": [], "total_count": 250}
+    with pytest.raises(cand.IssueSetUnavailable):
+        cand.fetch_parity_issues(gh=gh, repo=cand.ISSUE_REPO, langs=cand.LANGS,
+                                 sleep=lambda s: None)
+
+
 def test_the_queries_cover_a_target_path_and_a_stem_but_never_a_title_format():
     queries = cand.parity_queries("jsboige/CoursIA", cand.LANGS)
     assert any('"CSharp.ipynb"' in q for q in queries)

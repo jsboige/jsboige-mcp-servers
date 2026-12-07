@@ -168,11 +168,21 @@ def _search_pages(gh, query: str, sleep) -> tuple[list[dict], int]:
                    "-f", "order=asc", "-f", "per_page=100", "-f", f"page={page}")
         except Exception as exc:                      # a live read failed: never a guess
             raise IssueSetUnavailable(f"{query}: {exc}") from None
-        items = d.get("items") or [] if isinstance(d, dict) else []
-        total = int(d.get("total_count") or 0) if isinstance(d, dict) else 0
+        if not isinstance(d, dict):
+            raise IssueSetUnavailable(f"{query}: payload is not an object")
+        items = d.get("items") or []
+        total = int(d.get("total_count") or 0)
+        wanted = min(total, SEARCH_CAP)
         out += items
-        if not items or len(out) >= min(total, SEARCH_CAP):
+        if d.get("incomplete_results"):
+            # GitHub timed out server-side: the page may be short or empty while total_count
+            # stands. Returning this set as complete is the one fail-open exit of the issue
+            # check, and an issue that was not returned is a duplicate grain.
+            raise IssueSetUnavailable(f"{query}: GitHub answered incomplete_results on page {page}")
+        if len(out) >= wanted:
             return out, total
+        if not items:
+            raise IssueSetUnavailable(f"{query}: page {page} came back empty at {len(out)}/{wanted}")
         page += 1
         sleep(SEARCH_PAUSE)
 
@@ -210,6 +220,13 @@ def fetch_parity_issues(*, gh, repo: str = ISSUE_REPO, langs: tuple[str, ...] = 
     ``nb_coder_reserve.search`` (the same shared bucket), with the 1000-item ceiling handled
     by ``_search_window``. A read that fails raises :class:`IssueSetUnavailable`: the caller
     must then refuse to emit, never to emit as if the set had been checked.
+
+    One shape escapes these queries, and it is outside the grain template: an issue
+    that names only the stem and the language in its TITLE, with neither the twin path
+    in the body nor `parité` in it. Every issue `nb_coder_blank_spec` writes carries
+    the twin path (`Cible C# : ...ipynb`) and a `Parité <lang> : <grain>` title
+    (measured on CoursIA#30874-#30879 and #30966-#30971), so that shape would be a
+    grain written by hand. A title query per language would close it if one appears.
     """
     issues: dict[int, dict] = {}
     for query in parity_queries(repo, langs):
