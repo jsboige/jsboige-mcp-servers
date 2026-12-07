@@ -60,8 +60,9 @@ def test_a_json_display_leaves_the_stream_unchanged():
 
 def test_named_limit_a_long_json_display_starves_the_stream_after_it():
     """NAMED, not fixed (review P1 of #2082). The reviser's view cuts a cell's WHOLE text at
-    REVISION_OUT_CAP, outputs in notebook order: a JSON display of 1,466 characters or more
-    fills the window before a decisive stream that follows it (1,465 still shows it). The same
+    REVISION_OUT_CAP, outputs in notebook order: a JSON display of 1,465 characters or more of
+    canonical JSON fills the window before a decisive stream that follows it (1,464 still shows
+    it; `{"blob": "x"*n}`: n = 1,453 shows, n = 1,454 hides). The same
     cut hides that stream after a long log stream, with no JSON at all -- the policy is older
     than this PR. The reader keeps everything: a value past the window stays findable. A
     change of the window policy flips the lines marked `limit`, on purpose."""
