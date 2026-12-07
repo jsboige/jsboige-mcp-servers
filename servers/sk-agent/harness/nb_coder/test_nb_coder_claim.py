@@ -1105,7 +1105,8 @@ def _guard_closure(guard: Path) -> tuple[str, ...]:
     import json
     import subprocess
     out = subprocess.run([sys.executable, "-B", "-c", _CLOSURE_PROBE, str(guard)],
-                         capture_output=True, text=True, timeout=120)
+                         capture_output=True, text=True, timeout=120,
+                         encoding="utf-8", errors="replace")
     line = next((l for l in out.stdout.splitlines()
                  if l.startswith(_CLOSURE_MARKER)), None)
     if line is None:
