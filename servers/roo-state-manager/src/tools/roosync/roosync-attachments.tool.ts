@@ -55,9 +55,10 @@ function storeAndPgUnavailableError(): Error {
  * `getMessage` cherche en O(1) (PG si gate + caller fourni, sinon inbox → sent
  * → archive → cache) et le message porte ses refs (`attachments[]`, maintenues
  * par `updateMessageAttachments`). Retourne :
- *   - `null` quand le message est introuvable — l'appelant retombe alors sur
- *     le scan complet `listAttachments(messageId)` (comportement historique,
- *     seul chemin pour un id inconnu) ;
+ *   - `null` quand le message est introuvable des deux moitiés (fichiers,
+ *     puis PG) — l'appelant retombe alors sur le scan complet
+ *     `listAttachments(messageId)` (comportement historique, seul chemin pour
+ *     un id inconnu) ;
  *   - `[]` quand le message existe mais n'a aucune pièce jointe — miss
  *     définitif, répondable sans toucher au store du tout.
  */
@@ -65,21 +66,24 @@ async function resolveMessageAttachmentRefs(
   messageId: string,
   storeAccessible: boolean,
 ): Promise<Array<{ uuid: string; filename: string; sizeBytes: number }> | null> {
-  // #4293 — store absent : getMessage reste borné aux fichiers (cette surface
-  // ne fournit pas de callerId), donc les refs sont lues directement dans PG.
-  // PG miss ou échec → null, l'appelant retombe sur le scan ; un résultat vide
-  // issu de ce repli sera converti en erreur explicite plus bas.
-  if (!storeAccessible) {
-    const reader = getAttachmentPgReader();
-    if (reader) {
-      const pgMessage = await getChannelMessageFromPg(reader, messageId);
-      if (pgMessage) return pgMessage.attachments ?? [];
-    }
-    return null;
+  // Moitié fichier d'abord : un message qui a encore son fichier y porte ses refs.
+  if (storeAccessible) {
+    const message = await getMessageManager().getMessage(messageId);
+    if (message) return message.attachments ?? [];
   }
-  const message = await getMessageManager().getMessage(messageId);
-  if (!message) return null;
-  return message.attachments ?? [];
+  // #4293 (store absent), #5186 (message PG-seul, store présent) : getMessage est
+  // appelé SANS callerId — cette surface n'en résout pas (`as` est refusé sur
+  // attachments_*, messages.ts) — donc il reste borné aux fichiers et ne consulte
+  // jamais PG ; sur un siège PG-primary un message n'a plus de fichier. Les refs
+  // sont alors lues directement dans PG.
+  // PG miss ou échec → null : l'appelant retombe sur le scan (store absent, un
+  // vide issu de ce repli devient une erreur explicite plus bas).
+  const reader = getAttachmentPgReader();
+  if (reader) {
+    const pgMessage = await getChannelMessageFromPg(reader, messageId);
+    if (pgMessage) return pgMessage.attachments ?? [];
+  }
+  return null;
 }
 
 // ============================================================
