@@ -29,6 +29,7 @@ of one harness was the mistake this cutover ends.
 | `nb_coder/INVOCATION.md` | **the single invocation doc** (#4832): steps, closed param sets, envelope, presets |
 | `nb_coder/nb_coder_invoke.py` | the ONE entry for every caller — spec/code/audit, JSON in, envelope JSON out (#4832) |
 | `nb_coder/nb_coder_driver.py` | stages 0-5 of issue → notebook → PR (claim, plan, build, gates, verify, harness PR) |
+| `nb_coder/nb_coder_spec.py` | read-only deterministic enumeration of Python notebooks without C# twins |
 | `nb_coder/nb_coder_scheduler.py` | capacity-aware batch scheduler above the driver (in-flight cap against the live engine gauge, ramp, STOP file) |
 | `nb_coder/nb_coder_seat.py` | the seat-wide slot semaphore (`--seat-dir` / `--seat-cap`): one slot file per grain in flight, shared by every scheduler of the seat; the slot follows the DRIVER's life (pid + create time), so a scheduler that exits leaves a running driver its slot; reclaimed when its holder is dead (28/11, ms#1992 review) |
 | `nb_coder/nb_coder_verify.py` | stage 4 — independent verifier (producer ≠ verifier) |
@@ -42,6 +43,32 @@ of one harness was the mistake this cutover ends.
 | `nb_audit/register_hourly.ps1` | registers the hourly task, **generates** the invisible VBS launcher outside the tree |
 | `nb_audit/auditor_system_prompt.md` | system prompt of the `notebook-auditor` agent |
 | `nb_audit/agent_entry.example.json` | sanitized example of the sk-agent config entries these tools need |
+
+## Notebook enumeration
+
+`nb_coder/nb_coder_spec.py enumerate --repo <checkout>` reads notebooks without modifying them.
+This file is the first of the three commands announced by ms#1927: `classify` and `draft` are
+later grains and do not exist yet. U0 is the whole repository; U2 restricts Python notebooks
+to directories containing a C# kernelspec notebook. Language comes exclusively from `metadata.kernelspec.language`. A twin
+is either the `python:` field of a first-level fiche in `scripts/notebook_tools/twin_pairs.d/`
+or a sibling named `<stem>-CSharp.ipynb` (the `-Python` suffix is removed first). The
+registry reader accepts block-style mappings with simple quoted or plain values; flow-style
+mappings are ignored. `--no-registry-rule` disables the registry leg. `--ref <sha>` reads
+tracked non-symlink blobs at that revision without checkout and checks the reference counts.
+
+Language mapping is case-insensitive: `python` → Python; `c#`, `csharp`, `.net-csharp` →
+C#; any language starting with `lean` → Lean; `rust` → Rust; all others → unknown.
+
+Historical invocation:
+`python -X utf8 -I servers/sk-agent/harness/nb_coder/nb_coder_spec.py enumerate --repo <checkout of jsboige/CoursIA> --ref 5b0c4b98dc`
+
+Expected U2 / U0 / U2 without registry: 462 / 1 106 / 471. Erratum: the issue published
+partition 1 497/493/72/72/29; measured under one consistent rule it is
+1 497/504/72/72/18 (Python/C#/Lean/Rust/unknown). 493 = 492 literal `C#` plus one
+`.net-csharp` notebook; 29 = 18 plus the eight `.net-csharp` and four `csharp` notebooks
+counted as unknown minus that one. The 73 C# directories are reproduced only by the family
+rule. A kernelspec describes the kernel, not necessarily the cell content: Python notebooks
+can contain Lean magics. Counts depend on the revision.
 
 ## Path resolution (no seat binding)
 
