@@ -61,9 +61,10 @@ vi.mock('../QdrantHealthMonitor.js', () => ({
 
 // This suite asserts preflight calls, not ledger persistence.
 vi.mock('../IndexedHashLedger.js', () => ({
-    loadIndexedHashLedger: async () => ({ present: new Set<string>(), absent: new Set<string>() }),
+    loadIndexedHashLedger: async () => ({ present: new Set<string>(), absent: new Set<string>(), heads: new Set<string>() }),
     appendIndexedHashes: async () => undefined,
     appendAbsentHashes: async () => undefined,
+    appendIndexedHeads: async () => undefined,
     clearIndexedHashLedgers: async () => undefined,
 }));
 

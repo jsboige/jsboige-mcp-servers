@@ -592,15 +592,20 @@ python -m pytest test_sk_agent.py test_config.py -v
 
 Vision is **not** served through the hub: it strips `image_url` parts before they reach z.ai (VERIFIED, roo-extensions#794) — vision routes local (`swift-1.5-27b`) until the claudish passthrough fix.
 
-### Mini tier — FrogNano-4B (1) — economy routing (#4107, volet C of #4085)
+### Mini tier — SenseNova-Loop-9B-AWQ, two profiles (`frognano-4b`) — economy routing (#4107, volet C of #4085)
 
-The mini tier is the cheapest budget in the fleet: it takes the reading and the mechanical recomputation with objective criteria, while judgement and decisions stay on the medium (doctrine #63). Served from po-2025 (direct `:5003`, hub route `frognano@frognano-4b`), alias `mini`, Apache 2.0, 32K context, tool-calling validated in a real multi-turn loop.
+The mini tier is the cheapest budget in the fleet: it takes the reading and the mechanical recomputation with objective criteria, while judgement and decisions stay on the medium (doctrine #63). Served from po-2025 through the **hub route** — its `/v1/models` lists the bare ids `frognano-4b`, `mini` and `sensenova-9b` (measured 2026-12-05, 39 ids). Since 2026-12-03 the engine behind those aliases is **SenseNova-Loop-9B-AWQ** (jsboige/vllm#667), not FrogNano-4B. Do **not** point `base_url` at po-2025's direct `:5003`: it would hand the hub transport key to every client and bypass the hub's capture and attribution.
 
 | ID | Model | Vision | Thinking | Context |
 |----|-------|--------|----------|---------|
-| `frognano-4b` | FrogNano-4B (alias `mini`) | ❌ | ❌ | 32K |
+| `frognano-4b` | SenseNova-Loop-9B-AWQ (aliases `mini`, `sensenova-9b`) | ❌ | ❌ | 64K |
+| `frognano-4b-thinking` | same engine — thinking arm, the four mini presets resolve to it | ❌ | ✅ | 64K |
 
-`thinking` is **off by correctness, not tuning**: measured, at `thinking: true` this 4B spends the whole output budget on reasoning and returns an empty answer. Re-enable it per call through `sampling_override` with a budget ≥ 4096 only. On the hub route the flag has no **measurable** effect (2026-10-07) — the budget is the lever that decides whether an answer exists; the flag stays declared because it is harmless and is what the `thinking: false` path sends. The `max_tokens: 4096` on the model entry is the output-budget **floor measured through the hub** on 2026-10-07 — not 1024 (0/3 runs yield content) and not 2048 (stochastic in both arms, 4 of 7 runs empty): the model reasons regardless of the flag, ~1200-2500 reasoning tokens per answer. It lives on the model because the runtime resolves budgets per-call/`agent_spec` > model > global sampling and does not read a preset's `execution.max_tokens`.
+One deployment, two profiles (the `swift-1.5-27b` pair pattern). The **no-thinking** entry stays the fast arm: it carries the #2002 cheap-task lane (`summarizer-local`, the pool readers, `mini-log-triager`), which buys latency, and its flag is declared via `extra_body` too so it holds on the conversation path. The **thinking** entry is what the four spec presets use, and it is the measured winner on quality tasks — po-2025:vllm, 2026-12-05 at T = 0, corpus `ed3016c3775f`: **ON 116/120 vs OFF 88/120** (29 won, 1 lost), and 83.5/91 vs 73.0/91 on the 91-item mini bench (p = 0.0029). The old blanket "thinking must stay false" rule was measured on the FrogNano-4B engine on 2026-10-07 (#4085 c.6022769664 — the 4B spent the whole budget on reasoning and returned an empty answer) and is not a property of the 9B; per-call opt-out stays available as `sampling_override` / `chat_template_kwargs {enable_thinking: false}`.
+
+`max_tokens: 4096` on both entries is the output-budget **floor**: 1024 never yields content and 2048 is stochastic (2026-10-07), and on the 2026-12-05 bench `ON@4096` was item-for-item identical to `ON@8192` (median reasoning ~178 tokens, 2 runaway items in both arms), so 8192 would only buy a longer worst case. It lives on the model because the runtime resolves budgets per-call/`agent_spec` > model > global sampling and does not read a preset's `execution.max_tokens`.
+
+**Observing that it thinks**: `call_agent` exposes **no `reasoning` field** — the payload carries `usage.completion_tokens`, and the hub returns `completion_tokens_details: null`. Use the differential instead: same agent, same prompt, an item that needs arithmetic → thinking OFF returns ~12 completion tokens and a wrong answer, ON returns ~90-450 and the right one (measured 2026-12-05 on `mini-summarizer`).
 
 Key: `ZAI_API_KEY` (`api_key_env`) — the **cluster hub client key**, the same env var as the `glm-*` entries; **never** the MINI key, which is the hub→vLLM transport credential and must not leave the hub. The template ships a placeholder only.
 
@@ -746,6 +751,14 @@ debugging plugin wiring, not for a per-agent inventory.
 - **Usage telemetry** (`usage.jsonl`) records tool, duration, agent, model and token usage (prompt/completion, summed over every completion of a call — `call_agent` only; `run_conversation`/group chat are not instrumented) — never content (ms#1387, ms#1612, ms#1790).
 
 ## Changelog
+
+### v2.6 (2026-12-05) — mini tier: engine identity, 64K context, twin budget (#4085, #4107)
+
+- **Engine identity corrected**: the served id `frognano-4b` is **SenseNova-Loop-9B-AWQ** since 2026-12-03 (jsboige/vllm#667), not FrogNano-4B; the hub publishes the bare ids `frognano-4b`, `mini`, `sensenova-9b` (measured 2026-12-05, 39 ids). The "thinking must stay false" rule was measured on the 4B and is scoped in the config to the fast arm + #2002 lane — the thinking arm is the existing `frognano-4b-thinking` entry, which the four mini presets already resolve to
+- **`context_window` 32768 → 65536** on both mini entries — what the engine reports; the hub side already declares 65 536
+- **`max_tokens` 8192 → 4096** on both mini entries; on the 2026-12-05 bench (thinking arm), `ON@4096` was item-for-item identical to `ON@8192` (median reasoning ~178 tokens, 2 runaway items in both arms), so 8192 only bought a longer worst case; 4096 stays the measured floor (2048 cut 1.6 % of items with empty content)
+- **No preset re-pointing in the template** — it already bound the four mini presets to the thinking twin; a seat whose live config still points them at the no-thinking entry measures the −28-item tier and must be resynced (that was the whole gap)
+- 11 models / 48 agents
 
 ### v2.5 (2026-11-15) — alias retirement + OWUI rename (#3401 item 3)
 

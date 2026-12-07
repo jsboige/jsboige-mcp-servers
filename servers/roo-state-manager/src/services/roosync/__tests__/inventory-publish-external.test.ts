@@ -12,8 +12,11 @@
  *   - edge whitespace is TRIMMED with the case fold (NanoClaw review of
  *     ms#1662): a padded machineId publishes the canonical row instead of
  *     failing both PG key and mirror filename;
- *   - PG down / unconfigured ⇒ the GDrive mirror is the fallback surface,
- *     and the outcome says so (the CLI exits on this verdict, not on logs);
+ *   - PG UNCONFIGURED ⇒ the GDrive mirror is the fallback surface, and the
+ *     outcome says so (the CLI exits on this verdict, not on logs);
+ *   - PG down under PG_PRIMARY ⇒ NO GDrive mirror (decision ai-01 04/12):
+ *     the verdict is { false, false } and the CLI exits 1; the kill-switch
+ *     `PG_PRIMARY=0` keeps the historical mirror fallback;
  *   - the kill-switch still restores the mirror after a PG success;
  *   - a DIRECT non-canonical saveToSharedState call surfaces
  *     `refused: 'machineId-non-canonical'` — pinned so the outcome contract
@@ -156,8 +159,23 @@ describe('#4131 grain G-INV — publishExternalInventory', () => {
     expect(outcome).toEqual({ pgSaved: true, mirrorSaved: false });
   });
 
-  it('PG en échec → miroir GDrive écrit, verdict mirrorSaved (le CLI exit 0 sur ce verdict)', async () => {
+  // #4131 Phase D — décision ai-01 (04/12 19:46Z, commentaire 7422365817) :
+  // sous PG_PRIMARY, un échec PG n'écrit PLUS le miroir G: (c'était un
+  // écrivain G: comme un autre). Le verdict est { false, false } → le CLI
+  // sort en 1 (« AUCUNE sauvegarde réussie ») : la tâche planifiée rejoue.
+  it('PG en échec sous PG_PRIMARY → AUCUN miroir GDrive, verdict { false, false } (le CLI exit 1)', async () => {
     delete process.env[INVENTORY_PG_PRIMARY_ENV];
+    mockStoreMeta.upsertStoreMetaValue.mockRejectedValue(new Error('pg down'));
+    const svc = InventoryService.getInstance();
+
+    const outcome = await svc.publishExternalInventory(inventoryFor('myia-a') as any);
+
+    expect(fsPromises.writeFile).not.toHaveBeenCalled();
+    expect(outcome).toEqual({ pgSaved: false, mirrorSaved: false });
+  });
+
+  it('PG en échec + kill-switch =0 → le repli miroir GDrive reste (historique)', async () => {
+    process.env[INVENTORY_PG_PRIMARY_ENV] = '0';
     mockStoreMeta.upsertStoreMetaValue.mockRejectedValue(new Error('pg down'));
     const svc = InventoryService.getInstance();
 

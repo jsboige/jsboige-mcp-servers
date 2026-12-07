@@ -33,7 +33,7 @@
     },
 
     {
-      "_comment": "=== Mini tier (#4107, volet C of #4085) — economy routing: delegate reading and mechanical recomputation with objective criteria to the mini, keep judgement and decisions on the medium (doctrine #63). FrogNano-4B is served from po-2025; the hub route is the fleet-stable one (same as the GLM entries) and its /v1/models lists the BARE id `frognano-4b` — measured 2026-10-07 against the hub's /v1/models endpoint (31 ids; the namespaced form frognano@frognano-4b is absent) — proven e2e #4085 c.6019492370. Do NOT point base_url at the direct vLLM endpoint on po-2025 (:5003): it would hand the hub transport key to every client and bypass the hub's capture and attribution. thinking MUST stay false: measured, at thinking:true this 4B burns the whole output budget on reasoning and returns empty (4096/4096 reasoning tokens, #4085 c.6022769664); re-enable per call via sampling_override with a budget >= 4096 only. On this hub route the flag has no measurable effect (measured 2026-10-07) — the budget is the lever that decides whether an answer exists; it stays declared because it is harmless and is what the thinking:false path sends. max_tokens 4096 is the OUTPUT-BUDGET FLOOR measured through the hub on 2026-10-07, NOT 1024 and NOT 2048: the model reasons regardless of the flag (~1200-2500 reasoning tokens per answer), so 1024 never yields content (0/3 runs) and 2048 is stochastic in both arms (4 of 7 runs empty overall). It lives HERE and not on the presets because the runtime resolves budgets per-call/agent_spec > model > global sampling (sk_agent.py:1918-1931) and does NOT read a preset's execution.max_tokens, so a per-preset floor would be dead config. The key is the CLUSTER HUB client key — api_key_env ZAI_API_KEY, the same env var as the glm-* entries — NEVER the MINI key, which is the hub->vLLM transport credential and must not leave the hub. No literal key in this repo.",
+      "_comment": "=== Mini tier (#4107, volet C of #4085) — economy routing: delegate reading and mechanical recomputation with objective criteria to the mini, keep judgement and decisions on the medium (doctrine #63). The engine behind the served id `frognano-4b` on po-2025 has been SenseNova-Loop-9B-AWQ since 2026-12-03 (jsboige/vllm#667); the FrogNano-4B that this entry was written for is no longer served under that id. The hub route is the fleet-stable one (same as the GLM entries) and its /v1/models lists the BARE ids `frognano-4b`, `mini` and `sensenova-9b` — measured 2026-12-05 against the hub's /v1/models endpoint (39 ids) — proven e2e #4085 c.6019492370. Do NOT point base_url at the direct vLLM endpoint on po-2025 (:5003): it would hand the hub transport key to every client and bypass the hub's capture and attribution. thinking stays false on THIS fast arm: the cheap-task lane (#2002) buys latency and the flag is its guard. The old blanket rule was measured on the FrogNano-4B engine (2026-10-07, a 4B that burned the whole output budget on reasoning and returned empty, #4085 c.6022769664) and does not carry over to the engine served today — the thinking arm is the `frognano-4b-thinking` entry (same route, same served id), measured by po-2025:vllm on 2026-12-05 at T=0: ON 116/120 vs OFF 88/120 (29 won, 1 lost) and 83.5/91 vs 73.0/91; the four mini presets resolve to it. max_tokens 4096 is the OUTPUT-BUDGET FLOOR, measured through the hub on 2026-10-07 (1024 never yields content, 2048 is stochastic in both arms) and confirmed on the 2026-12-05 bench: ON@4096 and ON@8192 are item-for-item identical (2 runaway items in both arms), so 8192 buys nothing measured and doubles the worst-case latency. It lives HERE and not on the presets because the runtime resolves budgets per-call/agent_spec > model > global sampling (sk_agent.py:1918-1931) and does NOT read a preset's execution.max_tokens, so a per-preset floor would be dead config. context_window 65536 is the window actually served (reported by po-2025:vllm 2026-12-05; the hub side declares the same value). The key is the CLUSTER HUB client key — api_key_env ZAI_API_KEY, the same env var as the glm-* entries — NEVER the MINI key, which is the hub->vLLM transport credential and must not leave the hub. No literal key in this repo.",
       "id": "frognano-4b",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
@@ -43,13 +43,13 @@
       "vision": false,
       "thinking": false,
       "extra_body": { "chat_template_kwargs": { "enable_thinking": false } },
-      "max_tokens": 8192,
-      "description": "FrogNano-4B (alias `mini`) — fleet mini tier, po-2025, Apache 2.0, 32K context served. RL-trained on corrective missions (Leaf 5-tool format); tool-calling qwen3_coder validated in a real multi-turn loop. Economy routing (#63): send it reading and mechanical recomputation against objective criteria, keep judgement on the medium. enable_thinking=false is declared both as a profile flag and via extra_body so it holds on the conversation path too (#2002).",
-      "context_window": 32768
+      "max_tokens": 4096,
+      "description": "Fleet mini tier, po-2025 (aliases `mini` and `sensenova-9b`) — the served engine is SenseNova-Loop-9B-AWQ since 2026-12-03, 65 536-token context. Economy routing (#63): send it reading and mechanical recomputation against objective criteria, keep judgement on the medium. This is the FAST arm: enable_thinking=false is declared both as a profile flag and via extra_body so it holds on the conversation path too (#2002). The thinking arm is `frognano-4b-thinking` — use that entry (or a per-call sampling_override) when reasoning is wanted.",
+      "context_window": 65536
     },
 
     {
-      "_comment": "=== Mini tier, thinking twin (#4085, 2026-12-03) — same hub route, same served id and same client key as frognano-4b; only the thinking flag differs (the swift-1.5-27b / swift-1.5-27b-no-thinking pattern). Since 2026-12-03 the engine behind the served id `frognano-4b` on po-2025 is SenseNova-Loop-9B-AWQ (jsboige/vllm#667, alias kept by po-2025:vllm). Measured by po-2025:vllm on its 91-item mini bench: thinking ON 83.5/91, thinking OFF 73.0/91, the previous FrogNano-4B 76.0/91; ON vs FrogNano +7.5 items, sign test +49/-23, p = 0.0029. At a 2048 cap 1.6% of items (6/364) are cut with empty content (finish_reason=length), hence max_tokens 8192 here. The four spec presets (mini-coder-fix, mini-repo-scan, mini-summarizer, mini-web-research) run on this entry; the cheap-task lane (#2002), the pool readers and mini-log-triager stay on the no-thinking frognano-4b entry. Per-call opt-out: sampling_override / chat_template_kwargs {enable_thinking: false}. ===",
+      "_comment": "=== Mini tier, thinking twin (#4085, 2026-12-03) — same hub route, same served id and same client key as frognano-4b. Kept as a distinct profile because the four spec presets (mini-coder-fix, mini-repo-scan, mini-summarizer, mini-web-research) name it; it differs from the base entry by the thinking flag only (the swift-1.5-27b pair pattern), the base staying the fast arm of the #2002 cheap-task lane — do not delete it without re-pointing those presets. Since 2026-12-03 the engine behind the served id `frognano-4b` on po-2025 is SenseNova-Loop-9B-AWQ (jsboige/vllm#667, alias kept by po-2025:vllm). Measured by po-2025:vllm on its 91-item mini bench: thinking ON 83.5/91, thinking OFF 73.0/91, the previous FrogNano-4B 76.0/91; ON vs FrogNano +7.5 items, sign test +49/-23, p = 0.0029; and on the 120-item bench of 2026-12-05, ON 116/120 vs OFF 88/120. max_tokens 4096: the 2048 cap cut 1.6% of items (6/364) with empty content (finish_reason=length), while ON@4096 is item-for-item identical to ON@8192. Per-call opt-out: sampling_override / chat_template_kwargs {enable_thinking: false}. ===",
       "id": "frognano-4b-thinking",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
@@ -59,9 +59,9 @@
       "vision": false,
       "thinking": true,
       "extra_body": { "chat_template_kwargs": { "enable_thinking": true } },
-      "max_tokens": 8192,
-      "description": "Mini tier, thinking mode — same served model as frognano-4b (engine SenseNova-Loop-9B-AWQ since 2026-12-03), enable_thinking=true declared as a profile flag and via extra_body. Measured +7.5 items over the previous mini (83.5/91 vs 76.0/91, p = 0.0029); median reasoning ~178 tokens, median latency ~5.4 s per item. Used by the four spec mini presets.",
-      "context_window": 32768
+      "max_tokens": 4096,
+      "description": "Mini tier, thinking mode — same served model as frognano-4b (engine SenseNova-Loop-9B-AWQ since 2026-12-03, 65 536-token context), enable_thinking=true declared as a profile flag and via extra_body. Measured +7.5 items over the previous mini (83.5/91 vs 76.0/91, p = 0.0029) and 116/120 vs 88/120 with thinking off; median reasoning ~178 tokens, median latency ~5.4 s per item. Used by the four spec mini presets.",
+      "context_window": 65536
     },
 
     {
@@ -140,6 +140,52 @@
       "vision": true,
       "thinking": true,
       "description": "OWUI Expert Vision (wrapper Swift via owui-swift-1.5-27b, vision+thinking).",
+      "context_window": 131072
+    },
+    {
+      "_comment": "=== Harnais voltron (po-2028) === Le service du siège expose les contrats contrôlés par un gate — extract/classify/numbers/diff. Route hub, comme les entrées glm-* et frognano-4b ci-dessus : même ${HUB_BASE_URL} et même clé client ZAI_API_KEY — jamais la clé entrante du service, qui ne quitte pas po-2028, et jamais l'endpoint direct du siège (il contournerait la capture et l'attribution du hub). PRÉCONDITION MESURÉE AU 03/12 : le hub ne liste pas encore voltron-harness. La demande est jsboige/claudish#1351 : le pass-through compose est FUSIONNÉ (PR #1377, 03/12 06:03Z), l'entrée customEndpoints + le recreate drainé restent côté po-2025:claudish. Tant qu'elle manque, ces presets sont déclarés et non résolvables ; sur po-2028 la voie de travail est le driver loopback du §6b de myia_vllm/docs/voltron-harness-adoption.md. L'id passé sur le fil est la forme adressable du hub, voltron-harness@voltron-harness (docs/settings-reference.md §7.5) ; l'id local reste court pour que les presets le référencent.",
+      "id": "voltron-harness",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "voltron-harness@voltron-harness",
+      "vision": false,
+      "thinking": false,
+      "description": "Harnais voltron (LFM3-1.7B + façade à gates, po-2028). UNE tâche JSON par appel ; le service exécute et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). Pas de chat libre. Mesuré sur le siège : 96,3 tok/s de décode (passage le plus rapide, 27/11, hôte dégagé) et 3 673 tok/s agrégés à N=64 (17/11).",
+      "context_window": 32768
+    },
+    {
+      "_comment": "=== Modèle du siège po-2026 : Mellum 2.1 12B A2.5B Thinking, AWQ-INT4 (jsboige/vllm#673, service depuis le 03/12) === Route hub, comme glm-*, frognano-4b et voltron-harness : même ${HUB_BASE_URL} et même clé client ZAI_API_KEY — jamais la clé du conteneur, qui est le transport hub->vLLM et ne quitte pas le siège. L'endpoint est customEndpoints/mellum, posé en SECONDAIRE le 06/12 09:45Z (aucun rôle, aucune marche de cascade) ; forme adressable <modèle>@<endpoint> (docs/settings-reference.md §7.5), PROUVÉE par un appel réel depuis po-2026 à 11:5xZ : 200 en 0,85 s, modèle servi po2026-mellum-awq, finish=stop. Aucune clé littérale ici. Mesures du siège (PR jsboige/vllm#713 et #733) : 139,5 tok/s mono-flux, 266-273 agrégés à N=4 et N=8 ; banc 91 items de po-2025 profil sense_fleet : 83,5/91 (84/83/85/82) et outils 11,5/15 — SOUS la barre de réouverture de po-2025 (>= 84,2 et outils >= 13/15), donc parité et non adoption : ne pas le router comme généraliste. Ce qu'il fait bien : code 29,5/30, qa 19,75/20, et le tour d'outil est corrigé sur le service (0 réponse vide sur 60 contre 39/60 avant, PR #713). Raisonnement ACTIF PAR DÉFAUT et coûteux : budget de sortie >= 4096 mesuré nécessaire (complétion max observée 3 907 tokens) ; au-delà de ~60K de contexte le raisonnement consomme tout le budget => passer par l'entrée no-thinking ou un override par appel. La bascule de qualité entre deux graines a été mesurée sur un 15/15 : une passe ne fait pas un verdict.",
+      "id": "mellum-2.1-12b",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "po2026-mellum-awq@mellum",
+      "vision": false,
+      "thinking": true,
+      "max_tokens": 8192,
+      "description": "Mellum 2.1 12B A2.5B Thinking, AWQ-INT4 — modèle du siège po-2026, 131 072 de contexte, raisonnement actif. Second lecteur indépendant et contexte long (139,5 tok/s mono-flux, 266-273 agrégés à N=4-8). Banc 91 items de po-2025 : 83,5/91, outils 11,5/15 => parité avec l'incumbent, pas adoption ; à réserver au contexte long, au code et au français, pas au rôle de généraliste. Tour d'outil corrigé sur le service (PR #713). Budget de sortie >= 4096 requis, OFF au-delà de ~60K de contexte.",
+      "context_window": 131072
+    },
+    {
+      "_comment": "=== Twin sans raisonnement du modèle po-2026 — même route, même id servi, même clé client ; ne diffère que par le drapeau (motif swift-1.5-27b / frognano-4b). Mesuré sur le siège : au-delà de ~60K de contexte le raisonnement consomme tout le budget et le contenu revient vide (101 711 tokens, max_tokens 2048 => contenu nul), et sur le banc 120 items de po-2025 le bras OFF rend 82/120 contre 120/120 avec — donc OFF est un choix de CONTEXTE et de latence, pas de qualité : c'est la seule raison de garder les deux entrées. Sur les tours d'outil le middleware du service force déjà enable_thinking=false (PR #713) ; cette entrée sert les appels libres en contexte long. ===",
+      "id": "mellum-2.1-12b-no-thinking",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "po2026-mellum-awq@mellum",
+      "vision": false,
+      "thinking": false,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "max_tokens": 8192,
+      "description": "Mellum 2.1 12B (po-2026) sans raisonnement — même moteur et même contexte (131 072) que mellum-2.1-12b. Bras de contexte long : le raisonnement vide le budget au-delà de ~60K (mesuré : contenu nul à 101 711 tokens). Coût du passage OFF : 82/120 contre 120/120 sur le banc 120 items de po-2025, donc ne l'utiliser que quand le contexte ou la latence l'imposent.",
       "context_window": 131072
     }
   ],
@@ -297,9 +343,18 @@
     {
       "_comment": "=== #2002 cheap-task lane: task-tuned no-thinking profiles on the same local model as analyst (thinking). Short outputs, no tools, no memory — offloading epic #2404 ===",
       "id": "summarizer-local",
-      "description": "Condenses logs, conversations, dumps and documents into short structured summaries — frognano-4b since #1748 casting (concise_summary measured: fastest of the park at 2.5 s median, 4.5/5 heuristic, no oracle gap on this task; swift-1.5-27b-no-thinking was 29.8 s). 32k context (frognano window 32,768): no caller-side chunking or swift fallback is implemented in sk-agent — the caller keeps inputs within the window. Cheap lane of #2002/#2404",
+      "description": "Condenses logs, conversations, dumps and documents into short structured summaries — frognano-4b since #1748 casting (concise_summary measured on the previous FrogNano-4B engine: fastest of the park at 2.5 s median, 4.5/5 heuristic, no oracle gap on this task; swift-1.5-27b-no-thinking was 29.8 s). The served engine has been SenseNova-Loop-9B-AWQ since 2026-12-03 (fast arm, thinking off — see the frognano-4b entry); the 2.5 s figure was measured on the previous FrogNano-4B engine and has not been re-measured on the 9B. 65k context (window 65,536): no caller-side chunking or swift fallback is implemented in sk-agent — the caller keeps inputs within the window. Cheap lane of #2002/#2404",
       "model": "frognano-4b",
       "system_prompt": "You are a summarizer. Condense the provided material into a short, faithful summary: key facts first, then decisions and open points. Never invent content, never drop a decision. Always respond in the same language as the user.",
+      "mcps": [],
+      "memory": { "enabled": false }
+    },
+    {
+      "_comment": "=== Harnais de siège po-2026 (mandat user 06/12 : mini-modèles en harnais, indépendance mesurée) — producteur des montages de synergie de jsboige/vllm#663 : il lit un lot et rend une réponse structurée, un vérificateur d'un autre modèle tranche. Contexte long = sa force (131 072) ; outils = sa faiblesse mesurée (11,5/15) => aucun MCP outil ici, la preuve mécanique reste côté appelant. Le montage se mesure au gain sur son meilleur membre seul, jamais à la famille du modèle. ===",
+      "id": "mellum-reader",
+      "description": "Second lecteur du siège po-2026 (Mellum 2.1 12B, 131 072 de contexte, raisonnement actif) — lit un lot de documents ou de fils et rend une réponse structurée selon les critères de l'appelant ; producteur d'un montage à vérificateur distinct (jsboige/vllm#663), pas un généraliste : 83,5/91 et outils 11,5/15 au banc de po-2025.",
+      "model": "mellum-2.1-12b",
+      "system_prompt": "You are a reader. Answer only from the provided material: quote the exact line or field that supports each claim, and say explicitly when the material does not contain the answer. Never invent a fact, a number or a path. Output exactly the structure the caller asks for, and nothing else. Always respond in the same language as the user.",
       "mcps": [],
       "memory": { "enabled": false }
     },
@@ -663,6 +718,46 @@
       "mcps": ["open_terminal"],
       "capabilities": ["shell", "repo_read"],
       "memory": { "enabled": false }
+    },
+    {
+      "id": "voltron-extract",
+      "model": "voltron-harness",
+      "description": "Extraction structurée verbatim par le harnais voltron (po-2028). Contrat : une tâche JSON par appel, livrable dans answer, refus expliqué dans detail.",
+      "system_prompt": "Extraction structurée verbatim par le harnais voltron (po-2028). Le message utilisateur est UN objet JSON de tâche : {\"type\": \"extract\", \"data\": \"<texte de 20 000 caractères maxi>\", \"fields\": [\"score\", \"duree_s\"], \"verbatim\": true}. Il passe tel quel : le service exécute UNE tâche par appel et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). answer est le livrable ; detail dit pourquoi ok=false. Pas de chat libre, pas de lot (un lot passe par POST /v1/jobs).",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "voltron-classify",
+      "model": "voltron-harness",
+      "description": "Classification avec preuve citée par le harnais voltron (po-2028) ; gate = classe de la taxonomie + ligne citée mot pour mot.",
+      "system_prompt": "Classification avec preuve citée par le harnais voltron (po-2028). Tâche : {\"type\": \"classify\", \"data\": \"<fenêtre de log>\", \"classes\": [\"oom\", \"engine-init\", \"benign-boot\"], \"class_definitions\": {\"oom\": \"mémoire épuisée\"}}. Gate : classe dans TA taxonomie + ligne_cle recopiée mot pour mot (8 caractères mini). Fournir class_definitions aide les cas courts (4/6 contre 3/6, mesuré) ; les cas ambigus restent à ton jugement. Une tâche par appel.",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "voltron-numbers",
+      "model": "voltron-harness",
+      "description": "Rapport chiffré fidèle par le harnais voltron (po-2028) ; gate = chaque nombre cité existe dans la source, le modèle ne calcule jamais.",
+      "system_prompt": "Rapport chiffré fidèle par le harnais voltron (po-2028). Tâche : {\"type\": \"numbers\", \"data\": \"<source>\", \"report_prompt\": \"Rapport d'une phrase citant mémoire GPU et température.\", \"numbers\": [\"455\", \"44\"]}. Gate : chaque nombre fourni est cité, aucun nombre absent de la source. Le modèle ne calcule jamais : pour compter, l'appelant compte. Une tâche par appel.",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
+    },
+    {
+      "id": "voltron-diff",
+      "model": "voltron-harness",
+      "description": "Rapport de divergence entre deux configs JSON par le harnais voltron (po-2028) ; le diff est calculé par l'outil, le modèle le rédige.",
+      "system_prompt": "Rapport de divergence entre deux configs JSON par le harnais voltron (po-2028). Tâche : {\"type\": \"diff\", \"a\": \"{...}\", \"b\": \"{...}\"}. Le diff de premier niveau est CALCULÉ par l'outil ; le modèle rédige le rapport (chaque clé divergente et ses deux valeurs). Gate : zéro clé inventée. Une tâche par appel.",
+      "mcps": [],
+      "memory": {
+        "enabled": false
+      }
     }
   ],
 

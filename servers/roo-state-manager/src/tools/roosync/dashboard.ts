@@ -54,7 +54,7 @@ import type OpenAI from 'openai';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
 // #3226(a): global read cursor — advances ONLY on an effective read of the
 // global dashboard so the [NOTIF] footer can report what the reader has missed.
-import { advanceGlobalSeenCursor } from '../../notifications/GlobalNotifState.js';
+import { advanceGlobalSeenCursor, advanceMachineSeenCursor, isEffectiveMachineRead } from '../../notifications/GlobalNotifState.js';
 // #3151 Phase C: PG persistence for dashboards (read PG-primary, dual-write)
 // #4131 G-B lot 2: + write-primary gate (PG first, GDrive bounded mirror)
 import {
@@ -80,7 +80,17 @@ import {
   readDashboardSharedLock,
   isDashboardPgPrimary,
 } from '../../services/unified-store/roosync-dashboard-store.js';
-import type { ArchivePgGap } from '../../services/unified-store/types.js';
+import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
+// #5148 — pinned per-lane blocks: condensation-blind by construction (journal
+// rows born archived), capped in the writer's transaction.
+import {
+  pinnedCaps,
+  fetchPinnedView,
+  writePinnedBlock,
+  toPinnedView,
+  type PinnedBlock,
+  type PinnedView,
+} from '../../services/unified-store/roosync-dashboard-pinned.js';
 import { isPgFlagOn, pgFlagState } from '@vibesync/core/services/unified-store/pg-flags';
 import {
   dashboardMirrorWriter,
@@ -3361,6 +3371,19 @@ export async function readGlobalIntercomMessages(): Promise<IntercomMessage[] | 
   return dashboard ? dashboard.intercom.messages : null;
 }
 
+/**
+ * #5139: snapshot of the reader's OWN machine dashboard intercom for the
+ * background notification check (same tick as the global one). The key is built
+ * by `buildDashboardKey` — the store's own normalisation — and only the
+ * CANONICAL key is read: `readDashboardFile` never falls back to a DriveFS
+ * alias twin (`machine-<id> (1)`, #4439), so an alias dashboard never notifies.
+ * Returns null when the dashboard does not exist yet — nothing to notify about.
+ */
+export async function readMachineIntercomMessages(machineId: string): Promise<IntercomMessage[] | null> {
+  const dashboard = await readDashboardFile(buildDashboardKey('machine', machineId, getLocalWorkspaceId()));
+  return dashboard ? dashboard.intercom.messages : null;
+}
+
 // #3205 résiduel : lectures transitoires du fichier partagé (course write→rename
 // entre machines + hydratation DriveFS) — mesuré 15→22/08 : échec puis succès au
 // 2e/3e appel à 1-3 s d'intervalle. Backoff calé sur cette fenêtre observée.
@@ -3765,7 +3788,8 @@ function logMirrorWriterDivergence(key: string): void {
  *   injoignable, aucun id à vérifier). **Limite assumée**, jamais un succès
  *   implicite : l'appelant peut la rendre visible.
  * - `pgChecked:true` + `storeKey === key` — les messages neufs sont lisibles
- *   sous la clé demandée dans le store.
+ *   sous la clé demandée dans le store — ou déjà aux tombstones : sortis du
+ *   journal actif, pas perdus (ms#2095).
  * - `pgChecked:true` + `storeKey === ''` — le store répond mais **sans** nos
  *   messages : la flotte ne les lira pas, quoi que dise le fichier.
  */
@@ -3795,6 +3819,55 @@ export async function verifyWriteVisibleInStore(
   }
   const present = new Set(stored.intercom.messages.map(m => m.id));
   if (landedIds.every(id => present.has(id))) return { pgChecked: true, storeKey: key };
+  // Course #4527 (ms#2095) : une condensation DÉTACHÉE a pu archiver un de ces
+  // messages entre l'écriture et cette relecture — fraîchement tombstoné, il
+  // est condensé, pas perdu. Même repli que la garde canonique du merge
+  // (#4439) : les tombstones sont relus À L'INSTANT de la garde, et null (pas
+  // d'URL PG, échec, timeout) ne pardonne rien.
+  // Pas de filtre d'âge, comme au merge : un id archivé AVANT l'écriture est
+  // pardonné aussi. L'append à id explicite déjà archivé ne vient pas jusqu'ici
+  // (dédoublonné en amont, #3276/#3782) ; pour un writer qui réécrit un
+  // dashboard, l'id vérifié est celui du dernier message, déjà là — son
+  // archivage n'est pas un fork.
+  // Lecture CIBLÉE des tombstones (ms#2095, revue po-2023 remarque 3) : la forme
+  // `messageId` fait un `LIMIT 1`, et `stillMissing` fait d'ordinaire un seul id
+  // — charger tous les ids archivés de la clé est un coût inutile. Une réponse
+  // null (pas d'URL PG, échec, timeout) retire le pardon à TOUS : les archives
+  // ne sont pas réputées disponibles tant qu'une lecture ne répond pas.
+  let stillMissing = landedIds.filter(id => !present.has(id));
+  const pardoned: string[] = [];
+  if (stillMissing.length > 0) {
+    let archivesAvailable = true;
+    for (const id of stillMissing) {
+      let archived: Set<string> | null = null;
+      try {
+        archived = await fetchArchivedDashboardMessageIds(key, id);
+      } catch {
+        archived = null; // indisponible : la garde ne pardonne rien
+      }
+      if (!archived) {
+        archivesAvailable = false;
+        break;
+      }
+      if (archived.has(id)) pardoned.push(id);
+    }
+    if (archivesAvailable) {
+      stillMissing = stillMissing.filter(id => !pardoned.includes(id));
+    }
+  }
+  if (stillMissing.length === 0) {
+    // La ligne dit ce qui est MESURÉ — sorti du journal actif, présent aux
+    // tombstones — et porte les ids (ms#2095, revue po-2023 remarques 1 et 2).
+    // La cause (condensation concurrente, ou id archivé avant l'écriture) n'est
+    // pas mesurée ici : la nommer ferait passer une divergence fichier↔store
+    // pour une course observée.
+    logger.info('[STORE-GUARD #2095] ids absents du journal actif mais présents aux tombstones — sortis du journal actif, pas perdus ; la garde ne s\'arme pas', {
+      key,
+      pardonedIds: pardoned,
+      pardonedCount: pardoned.length
+    });
+    return { pgChecked: true, storeKey: key };
+  }
   return {
     pgChecked: true,
     storeKey: '',
@@ -5264,6 +5337,18 @@ export interface LLMCallStats {
   primaryTokens?: LLMTokenUsage;
   /** Same accounting for the cloud tier's answered responses. */
   fallbackTokens?: LLMTokenUsage;
+  // #5106 (b): the model the hub ACTUALLY served this leg, read from its failover
+  // banner before the banner was stripped from the content. `fallbackModel` names
+  // the role that was requested (`claude-sonnet-5-5`); these say who answered.
+  // Absent = no banner: the nominal model served the call.
+  /** Served model, e.g. `GPT-6.1 Terra (po-2025)`. */
+  servedBy?: string;
+  /** Served model's provider/route id, e.g. `cx@gpt-6.1-terra`. */
+  servedByProvider?: string;
+  /** The nominal role that was requested, e.g. `sonnet`. */
+  servedByNominal?: string;
+  /** Why the hub substituted — its rank in the cascade and stated equivalence. */
+  fallbackReason?: string;
 }
 
 /**
@@ -8455,6 +8540,177 @@ export function isModelFailureStatus(
 }
 
 /**
+ * #5106 — the claudish hub appends a failover banner to the completion text when
+ * the model serving a request is not the nominal one (budget-substitution cascade).
+ * Persisted verbatim, that banner became STATUS content on every dashboard of the
+ * fleet (118 archived files measured 29/10–03/12, live ones at filing): a public
+ * status channel carrying the hub's plan names, cascade order and provider
+ * exhaustion, and ~5 lines re-inflating the status the deterministic budget pass
+ * (#4434) had just trimmed.
+ *
+ * This strips the banner from an LLM output BEFORE it is written and hands back
+ * the facts it carried as structured telemetry (#5106 (b)): which model actually
+ * served the call and why the hub substituted — the machine-readable form of the
+ * notice, next to `condensedBy` / `fallbackError`.
+ *
+ * Anchoring, measured over ~150 dashboard files: the banner ALWAYS opens on a
+ * line `**[claudish] Failover model active.**` and is the TAIL of the completion
+ * (English and French wordings both observed, with or without a served-model
+ * bullet). A lane CITING the phrase in prose never opens a line that way, so it
+ * is left alone.
+ */
+export interface HubFailoverNotice {
+  /** The nominal role the call asked for, e.g. `sonnet`. */
+  nominalRole?: string;
+  /** The model the hub actually served, e.g. `GPT-6.1 Terra (po-2025)`. */
+  servedBy?: string;
+  /** The served model's provider/route id, e.g. `cx@gpt-6.1-terra`. */
+  servedByProvider?: string;
+  /** Why the hub substituted, e.g. `the 1st fallback, roughly equivalent to the nominal model`. */
+  fallbackReason?: string;
+}
+
+const FAILOVER_BANNER_START = /^\s*\*{0,2}\s*\[claudish\]\s+Failover model active\b/i;
+// Served-model bullet, EN `is being served by` / FR `est servi par`, `servi par`.
+const FAILOVER_ROLE_BULLET = /`([^`]+)`\s+(?:is being served by|est servi par|servi par)\s+\*\*(.+?)\*\*\s*\(`([^`]+)`\)\s*(?:[—–]\s*(.+?))?\s*$/i;
+// Closing sentence: EN `cascade of budget substitutions` / FR `cascade de substitutions budgétaires`.
+const FAILOVER_BANNER_CLOSE = /cascade (?:of budget substitutions|de substitutions budg[ée]taires)/i;
+
+/**
+ * #5106 review — the banner block is BOUNDED. The strip used to take every blank or
+ * indented line that followed the opening line, with no cap: a legitimate indented
+ * block (a code/quote sample of the status) or a long run of lines after the banner
+ * was eaten with it.
+ *
+ * The cap is derived from the wordings measured in the fixtures
+ * (`dashboard.failover-banner.test.ts`): the longest block has 4 continuation lines
+ * after its opening line (EN full and the deep-cascade variant: blank, served-model
+ * bullet, blank, closing sentence). Six is that plus two rows: the French full
+ * wording already wraps its served-model bullet onto an indented row, and the same
+ * wording with a blank, its closing sentence and one more wrap row reaches 6. Past
+ * that, a run of blank or indented lines is not the hub's banner and is left in place.
+ */
+const FAILOVER_BANNER_MAX_CONTINUATION_LINES = 6;
+
+/**
+ * A line that belongs to the banner block: blank, served-model bullet, closing
+ * sentence, or a WRAP of the served-model bullet that precedes it. An indented row
+ * is part of the banner only as a continuation of a served-model bullet (the French
+ * full wording measured on the fleet); after the opening line or the closing
+ * sentence an indented block is real content and STOPS the banner (#5106 review).
+ */
+function isFailoverBannerContinuation(line: string, previousNonBlankLine: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed === '') return true;
+  if (/^\s+\S/.test(line)) return FAILOVER_ROLE_BULLET.test(previousNonBlankLine.trim());
+  return FAILOVER_ROLE_BULLET.test(trimmed) || FAILOVER_BANNER_CLOSE.test(trimmed);
+}
+
+function parseFailoverNotice(block: string[]): HubFailoverNotice {
+  for (const line of block) {
+    const m = line.trim().match(FAILOVER_ROLE_BULLET);
+    if (m) {
+      return {
+        nominalRole: m[1].trim(),
+        servedBy: m[2].trim(),
+        servedByProvider: m[3].trim(),
+        ...(m[4] ? { fallbackReason: m[4].trim().replace(/[.。]\s*$/, '') } : {}),
+      };
+    }
+  }
+  // The banner without a served-model bullet: a substitution happened, the hub
+  // did not say which model took it.
+  return { fallbackReason: 'failover-active (no served-model line)' };
+}
+
+/**
+ * #5106 — remove the hub's failover banner from an LLM output and return the facts
+ * it carried. Idempotent: a text without the banner is returned byte-identical.
+ */
+export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
+  const lines = text.split('\n');
+  const start = lines.findIndex(line => FAILOVER_BANNER_START.test(line));
+  if (start === -1) return { content: text, notice: null };
+  // The block runs from its opening line through every row that belongs to it and
+  // stops at the first real content row (`## heading`, `---`, an ordinary status
+  // bullet) or at the continuation cap (#5106 review). On the measured data the
+  // banner is the tail, so this reaches EOF.
+  let end = start;
+  let previousNonBlank = lines[start];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (end - start >= FAILOVER_BANNER_MAX_CONTINUATION_LINES) break;
+    if (!isFailoverBannerContinuation(lines[i], previousNonBlank)) break;
+    end = i;
+    if (lines[i].trim() !== '') previousNonBlank = lines[i];
+  }
+  const notice = parseFailoverNotice(lines.slice(start, end + 1));
+  const before = lines.slice(0, start);
+  const after = lines.slice(end + 1);
+  while (before.length > 0 && before[before.length - 1].trim() === '') before.pop();
+  while (after.length > 0 && after[0].trim() === '') after.shift();
+  return { content: [...before, ...after].join('\n'), notice };
+}
+
+/**
+ * #5106 (a), élargie par l'arbitrage coordinateur du 05/12 (fait neuf web1
+ * 03:52Z) — la passe ne persiste que le corps qu'elle a demandé. Le format
+ * imposé du résumé s'ouvre sur un titre (`## Résumé des N messages archivés`) ;
+ * un modèle qui répond à la consigne d'identité de son prompt écrit un PRÉAMBULE
+ * avant lui — mesuré deux fois (« Je ne suis pas Claude. Je suis un assistant IA
+ * développé par Anthropic… », et une variante DeepSeek) — et
+ * `validateSummaryCompleteness` le laisse passer : les quatre sections sont bien
+ * présentes en dessous. Tout ce qui précède le premier titre n'est pas le corps
+ * demandé et est jeté.
+ *
+ * Limité au RÉSUMÉ, volontairement. Un statut peut légitimement s'ouvrir sur une
+ * ligne qui n'est pas un titre — le marqueur `> [!WARNING]` de repli (#2719), un
+ * marqueur d'omission du plafond — et son garde de refus (#3962) lit la PREMIÈRE
+ * ligne : lui retirer son préambule masquerait un refus. Lui garde le seul
+ * retrait de la bannière (sa queue mesurée).
+ */
+export function stripLeadingPreamble(text: string): string {
+  const lines = text.split('\n');
+  const firstHeading = lines.findIndex(line => /^#{1,6}\s/.test(line));
+  return firstHeading > 0 ? lines.slice(firstHeading).join('\n') : text;
+}
+
+/**
+ * #5106 review — first line of the deterministic size floor's OWN output
+ * (`… N lignes omises`, or the #4872 cut marker `… réponse coupée par le budget du
+ * modèle`). It is instrumentation that says the cap was reached lossily, not a model
+ * preamble, and it must survive the summary's preamble strip: a strip after the
+ * guard would otherwise drop exactly the line that declares the document incomplete.
+ */
+const CONDENSE_FLOOR_MARKER_FIRST_LINE = /^…\s/;
+
+/** #5106 (b): report what the hub said it served, on the leg's own stats. */
+function stampServedBy(stats: LLMCallStats, notice: HubFailoverNotice): void {
+  if (notice.servedBy) stats.servedBy = notice.servedBy;
+  if (notice.servedByProvider) stats.servedByProvider = notice.servedByProvider;
+  if (notice.nominalRole) stats.servedByNominal = notice.nominalRole;
+  if (notice.fallbackReason) stats.fallbackReason = notice.fallbackReason;
+}
+
+/**
+ * #5166 : le nom du modèle qui a RÉPONDU, quand il est connu.
+ *
+ * `servedBy` (#5106 b) dit QUI a servi l'appel (le hub a substitué un modèle) ;
+ * `fallbackModel` est le RÔLE demandé au tier cloud. Priorité au premier : le
+ * second peut nommer un modèle qui n'a pas répondu. Sans ce nom, la clause
+ * « via cloud » attribue au cloud une sortie locale (constat vllm#651, 29/11 :
+ * 5 condensations mesurées, signature max_tokens=2560 ua=OpenAI/JS, fin en
+ * stop=max_tokens — un 4B local tronqué, publié comme une synthèse cloud).
+ *
+ * La clause reste lisible sans ce suffixe : il s'ajoute à la fin, la taille
+ * et le marqueur de provenance (« cloud-first #4434 », « via fallback cloud »)
+ * ne bougent pas.
+ */
+function servedModelSuffix(stats: { servedBy?: string; fallbackModel?: string }): string {
+  const model = stats.servedBy ?? stats.fallbackModel;
+  return model ? ` — servi par ${model}` : '';
+}
+
+/**
  * Condense les messages intercom : archive les anciens, conserve les récents.
  * Met à jour le statut avec les informations des messages archivés (#858 Phase 2).
  * Si le statut ou le résumé dépasse les limites de taille, auto-condense via LLM.
@@ -8600,6 +8856,14 @@ async function condenseIntercom(
   }
   let newStatus = statusCall.content;
   let llmSummary = summaryCall.content;
+  // #5106 — strip the hub's failover banner from every LLM output before it is
+  // written as STATUS/SUMMARY content, and keep what it said as structured
+  // telemetry. Both legs can carry their own banner (they are separate calls).
+  const statusFailover = newStatus !== null ? stripFailoverNotice(newStatus) : null;
+  const summaryFailover = llmSummary !== null ? stripFailoverNotice(llmSummary) : null;
+  if (statusFailover) { newStatus = statusFailover.content; if (statusFailover.notice) stampServedBy(statusCall.stats, statusFailover.notice); }
+  // The summary also sheds any preamble before its first heading (arbitration 05/12).
+  if (summaryFailover) { llmSummary = stripLeadingPreamble(summaryFailover.content); if (summaryFailover.notice) stampServedBy(summaryCall.stats, summaryFailover.notice); }
   const tParallelElapsed = Date.now() - tParallel;
   logger.info('LLM calls completed (parallel)', {
     elapsed: `${tParallelElapsed}ms`,
@@ -8745,7 +9009,12 @@ async function condenseIntercom(
   // Both operations succeeded — now auto-condense if outputs exceed size limits
   // #4872: each guard inherits ITS leg's cloud-first switch (#4434) — same lever
   // as the generating call above, so a flipped leg condenses cloud-first end to end.
-  newStatus = await condenseTextIfTooLarge(newStatus, MAX_STATUS_SIZE_BYTES, 'Status', passDeadlineMs, undefined, statusCloudFirstEnabled());
+  // #5106: the guard's own LLM call can bring a fresh banner back — strip its output too.
+  {
+    const guard = stripFailoverNotice(await condenseTextIfTooLarge(newStatus, MAX_STATUS_SIZE_BYTES, 'Status', passDeadlineMs, undefined, statusCloudFirstEnabled()));
+    newStatus = guard.content;
+    if (guard.notice && !statusCall.stats.servedBy) stampServedBy(statusCall.stats, guard.notice);
+  }
   // #4434 G7a-3: the summary leg's shrink pass carries the section contract — a
   // 5 Ko re-condensation must not silently amputate the « États transverses »
   // section the generating leg's guard just secured.
@@ -8760,7 +9029,18 @@ async function condenseIntercom(
     summaryPreScrub = scrubFabricatedGitHubStates(llmSummary, scrubSources);
     llmSummary = summaryPreScrub.scrubbed;
   }
-  llmSummary = await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled());
+  {
+    const guard = stripFailoverNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled()));
+    llmSummary = guard.content;
+    if (guard.notice && !summaryCall.stats.servedBy) stampServedBy(summaryCall.stats, guard.notice);
+    // #5106 review — the guard makes its OWN LLM call, and a model answering that
+    // prompt can write a fresh identity preamble before the summary's first heading,
+    // exactly as the generating leg did (the strip above ran on another text). The
+    // same rule applies: the summary keeps only the body that was asked for.
+    // Summary leg only — a status starts on its first line by contract (the #3962
+    // refusal guard reads it). The deterministic floor's marker is not a preamble.
+    if (!CONDENSE_FLOOR_MARKER_FIRST_LINE.test(llmSummary)) llmSummary = stripLeadingPreamble(llmSummary);
+  }
 
   // #3771: Post-LLM guardrail — the LLM has no GitHub API access and has been measured
   // fabricating terminal states (MERGÉ/CLOSED/« Merge validé ») for PR/issue numbers
@@ -8951,6 +9231,16 @@ async function condenseIntercom(
     ...(summaryCall.stats.cloudFirst === true ? { summaryCloudFirst: true } : {}),
     ...(summaryCall.stats.primaryTokens ? { summaryPrimaryTokens: summaryCall.stats.primaryTokens } : {}),
     ...(summaryCall.stats.fallbackTokens ? { summaryFallbackTokens: summaryCall.stats.fallbackTokens } : {}),
+    // #5106 (b): the model the hub ACTUALLY served each leg and why it
+    // substituted, parsed from its failover banner before the banner was stripped
+    // from the content — the machine-readable form of the notice, on disk like
+    // the legs' fallbackModel/fallbackError above.
+    ...(statusCall.stats.servedBy ? { statusServedBy: statusCall.stats.servedBy } : {}),
+    ...(statusCall.stats.servedByProvider ? { statusServedByProvider: statusCall.stats.servedByProvider } : {}),
+    ...(statusCall.stats.fallbackReason ? { statusFallbackReason: truncateError(statusCall.stats.fallbackReason) } : {}),
+    ...(summaryCall.stats.servedBy ? { summaryServedBy: summaryCall.stats.servedBy } : {}),
+    ...(summaryCall.stats.servedByProvider ? { summaryServedByProvider: summaryCall.stats.servedByProvider } : {}),
+    ...(summaryCall.stats.fallbackReason ? { summaryFallbackReason: truncateError(summaryCall.stats.fallbackReason) } : {}),
     // #4434 G7a-3: an accepted-but-guard-rejected summary says WHY it is partial —
     // the audit (G7c) reads archives, not logs; without this the stamp is a label
     // with no reason attached.
@@ -9058,20 +9348,28 @@ ${archiveMessages}
   // makes the pass `fallback-cloud` even when the summary came from the primary.
   // Qualify the status line with its own provenance so the two surfaces agree.
   const statusViaCloud = statusCall.stats.fallbackUsed === true;
-  const summaryClause = !llmSummary
+  const summaryClauseBase = !llmSummary
     ? `RÉSUMÉ ABSENT (échec LLM) — messages archivés SANS résumé : \`archive/${path.basename(archivePath)}\``
     : summaryViaCloud && summaryCall.stats.cloudFirst === true
       ? `résumé généré via cloud (cloud-first #4434, ${(summarySizeBytes / 1024).toFixed(1)}KB)`
       : summaryViaCloud
         ? `résumé généré via fallback cloud (${(summarySizeBytes / 1024).toFixed(1)}KB, modèle primaire en échec)`
         : `résumé LLM généré (${(summarySizeBytes / 1024).toFixed(1)}KB)`;
+  // #5166 : un résumé PUBLIÉ nomme le modèle qui l'a produit ; la branche
+  // « RÉSUMÉ ABSENT » n'en publie aucun et reste telle quelle.
+  const summaryClause = llmSummary ? summaryClauseBase + servedModelSuffix(summaryCall.stats) : summaryClauseBase;
   // #4205 honesty : même algebra que summaryClause — une passe skippée dit
   // « Statut conservé », pas « Statut mis à jour ».
-  const statusClause = !statusDecision.regenerate
+  const statusClauseBase = !statusDecision.regenerate
     ? `Statut conservé (skip #4205, ${statusDecision.reason})`
     : statusKeptOnLegFailure
       ? `Statut conservé (jambe statut en échec : ${statusCall.stats.finalOutcome} — résumé gardé, #4434)`
       : `Statut mis à jour${statusViaCloud ? (statusCall.stats.cloudFirst === true ? ' via cloud (cloud-first #4434)' : ' via fallback cloud') : ''} (${(statusSizeBytes / 1024).toFixed(1)}KB)`;
+  // #5166 : même règle — seul un statut ÉCRIT nomme son modèle ; un statut
+  // conservé (skip ou jambe en échec) n'a pas de modèle à revendiquer.
+  const statusClause = statusDecision.regenerate && !statusKeptOnLegFailure
+    ? statusClauseBase + servedModelSuffix(statusCall.stats)
+    : statusClauseBase;
   const totalElapsed = Date.now() - condensationStart;
   const condenseNotice: IntercomMessage = {
     id: generateMessageId('system', 'system'),
@@ -9308,6 +9606,34 @@ export interface DashboardResult {
    * journal; any other value is the reason no list was served at all.
    */
   pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
+  /**
+   * #5148 — (read) the lanes' pinned blocks, alphabetical by lane. Present on
+   * `section:'pinned'` (served) and on `section:'all'` whenever blocks exist;
+   * absent otherwise, so a store with no pinned blocks keeps the historical
+   * payload shape.
+   */
+  pinned?: PinnedBlock[];
+  /** #5148 — (read) number of live pinned blocks served alongside `pinned`. */
+  pinnedCount?: number;
+  /**
+   * #5148 — (read) why the pinned view may be partial: `null` = PG answered for
+   * the whole key; any other value = no block list was served at all (a pinned
+   * read is never served partial). Absent when PG was not consulted for a
+   * reason the seat cannot fix (`no-url` on `section:'all'` — no PG half, the
+   * historical file-only shape stands) — `section:'pinned'` says it in
+   * `message` with `success:false`.
+   */
+  pinnedWindow?: Exclude<ArchivePgGap, null>;
+  /**
+   * #5148 — (update, section:'pinned') the write's structured outcome: reason,
+   * block and total bytes. Absent on the status update path.
+   */
+  pinnedUpdate?: {
+    reason: RooSyncPinnedWriteOutcome['reason'];
+    blockBytes?: number;
+    dashboardBytes?: number;
+    detail?: string;
+  };
   /**
    * #5002 — (census) `true` when the rows were matched by tag OR by the
    * leading `[TAG]` token of the body. The escalation organ counts a census
@@ -9851,10 +10177,51 @@ export function splitLargeMessage(
  */
 function buildMarkdownOutput(
   dashboard: Dashboard,
-  section: 'status' | 'intercom' | 'all',
-  filteredMessages?: IntercomMessage[]
+  section: 'status' | 'intercom' | 'all' | 'pinned',
+  filteredMessages?: IntercomMessage[],
+  pinnedView?: PinnedView | null
 ): string {
   const parts: string[] = [];
+
+  // #5148 — the pinned part comes FIRST (nothing is rewritten above it) and is
+  // rendered byte for byte: it is the lanes' declaration, not our summary.
+  if (section === 'pinned' || section === 'all') {
+    const blocks = pinnedView?.blocks ?? [];
+    // ms#2097 review (web2): on 'all' the outage rode only pinnedWindow, a JSON
+    // field the markdown response never carries — the blocks vanished in silence.
+    const gap = pinnedView?.gap ?? null;
+    if (section === 'all' && gap !== null && gap !== 'no-url') {
+      parts.push('## Pinned\n');
+      parts.push(
+        `⚠️ Vue épinglée NON SERVIE — PostgreSQL n'a pas répondu (${gap}). ` +
+        `Ce n'est pas « aucun bloc épinglé ».`,
+      );
+    } else if (section === 'pinned' || blocks.length > 0) {
+      parts.push('## Pinned\n');
+      if (blocks.length === 0) {
+        parts.push('*Aucun bloc épinglé.*');
+      } else {
+        for (const block of blocks) {
+          const age = block.stale
+            ? `⚠️ ${block.ageDays} j — périmé (> ${pinnedView!.caps.staleDays} j), à rafraîchir ou retirer`
+            : `${block.ageDays} j`;
+          parts.push(`### ${block.lane} — ${block.bytes} o, ${age}\n`);
+          // ms#2097 review (po-2027 B): a block line starting with a heading opened
+          // a FAKE section in the read output (the #4434 hole, reopened here).
+          // Escaped in the markdown response only; pinned[].content stays verbatim.
+          // R1 (web2 review): headings indented by up to 3 spaces (or closed by a tab)
+          // are headings too, and an unmatched code fence swallows every section
+          // rendered after it.
+          parts.push(block.content.replace(/^( {0,3})(#{1,6}(?:[ \t]|$)|`{3,}|~{3,})/gm, '$1\\$2'));
+          parts.push('');
+        }
+        parts.push(
+          `*Total épinglé : ${pinnedView!.dashboardBytes}/${pinnedView!.caps.maxDashboardBytes} o ` +
+          `(bloc max ${pinnedView!.caps.maxBlockBytes} o)*`,
+        );
+      }
+    }
+  }
 
   if (section === 'status' || section === 'all') {
     parts.push('## Status\n');
@@ -9999,7 +10366,7 @@ async function handleRead(
   // handleUpdate's rejection. The old silent remap onto 'all' served the
   // FULL dashboard (~x10 context cost) and fired an unrequested auto-ACK,
   // with no signal that the requested section does not exist in the v3 store.
-  if (section !== 'status' && section !== 'intercom' && section !== 'all') {
+  if (section !== 'status' && section !== 'intercom' && section !== 'all' && section !== 'pinned') {
     return {
       success: false,
       action: 'read',
@@ -10007,13 +10374,36 @@ async function handleRead(
       type: args.type!,
       request: requestEcho,
       message:
-        `action=read ne sert que les sections v3 (section='status'|'intercom'|'all', défaut 'all'). ` +
+        `action=read ne sert que les sections v3 (section='status'|'intercom'|'all'|'pinned', défaut 'all'). ` +
         `La section '${section}' n'existe pas dans le store v3 : machine/global/decisions/metrics ` +
         `étaient des titres du DASHBOARD.md monolithique legacy, retiré. ` +
         `Utiliser type=global|machine|workspace pour choisir le dashboard, section pour choisir la partie servie.`
     };
   }
   const readSection = section;
+
+  // #5148 — the pinned part rides its own PG read (journal rows born archived).
+  // Requested explicitly, or alongside the full read when blocks exist. A view
+  // PG could not serve is never presented as "no blocks": section 'pinned'
+  // refuses partial, 'all' keeps the historical shape and names the outage.
+  const wantsPinned = readSection === 'pinned' || readSection === 'all';
+  const pinnedView = wantsPinned ? await fetchPinnedView(key, pinnedCaps(MAX_DASHBOARD_SIZE_BYTES)) : null;
+  if (readSection === 'pinned' && pinnedView && pinnedView.gap !== null) {
+    const why = pinnedView.gap === 'no-url'
+      ? `les blocs épinglés vivent uniquement dans PostgreSQL (#5148) et cet hôte n'a pas de moitié PG (UNIFIED_STORE_PG_URL absent)`
+      : `PostgreSQL n'a pas répondu (${pinnedView.gap})`;
+    return {
+      success: false,
+      action: 'read',
+      key,
+      type: args.type!,
+      request: requestEcho,
+      pinnedWindow: pinnedView.gap,
+      message:
+        `Vue épinglée NON SERVIE : ${why}. Une lecture pinned n'est jamais servie partielle — ` +
+        `ce n'est pas « aucun bloc épinglé ».`
+    };
+  }
 
   // #1956: Auto-ACK — when reading intercom, mark replies to our messages as
   // acknowledged. #3205 résiduel write-side : la marque s'applique sous le
@@ -10091,6 +10481,19 @@ async function handleRead(
     messageCount: dashboard.intercom.messages.length
   };
 
+  // #5148 — pinned blocks: always present on an explicit pinned read (possibly
+  // empty), present on an 'all' read only when some lane pinned something (a
+  // store with no blocks keeps the historical payload shape). A PG half that
+  // SHOULD serve but didn't is named on 'all' too — a file-only seat is not an
+  // outage (`no-url` stays silent there).
+  if (pinnedView && (readSection === 'pinned' || (pinnedView.gap === null && pinnedView.blocks.length > 0))) {
+    jsonResult.pinned = pinnedView.blocks;
+    jsonResult.pinnedCount = pinnedView.blocks.length;
+  }
+  if (pinnedView && pinnedView.gap !== null && pinnedView.gap !== 'no-url') {
+    jsonResult.pinnedWindow = pinnedView.gap;
+  }
+
   // #2306: Warn when reading only the status section — it may be stale
   if (readSection === 'status') {
     jsonResult.warning = 'Status section may be stale — use section: "all" or "intercom" for latest messages.';
@@ -10126,7 +10529,7 @@ async function handleRead(
 
   // #1832: markdown format (default) — return human-readable markdown instead of JSON envelope
   if (args.format !== 'json') {
-    jsonResult.markdownContent = buildMarkdownOutput(dashboard, readSection, data.intercom?.messages);
+    jsonResult.markdownContent = buildMarkdownOutput(dashboard, readSection, data.intercom?.messages, pinnedView);
   }
 
   // #3226(a): an effective read of the global dashboard advances the reader's
@@ -10150,6 +10553,32 @@ async function handleRead(
     }
   }
 
+  // #5139: an effective read of the reader's OWN machine dashboard advances the
+  // machine cursor — the machine twin of the rule above. Own machine only: the
+  // machineId argument is absent or names the local machine, so reading ANOTHER
+  // machine's dashboard never marks the reader's own mail as read. Section
+  // intercom|all only (status is a glance at the header, not the news).
+  // A local sub-ms write; never fails the read it belongs to.
+  if (
+    args.type === 'machine' &&
+    isEffectiveMachineRead(
+      { action: args.action, type: args.type, section: readSection, machineId: resolvedMachineId },
+      getLocalMachineId()
+    )
+  ) {
+    try {
+      const messages = dashboard.intercom.messages;
+      // Max timestamp, not the last element — same clock-skew rule as the
+      // global cursor; lastModified seeds the empty case.
+      const seenUpTo = messages.reduce(
+        (max, m) => (m.timestamp > max ? m.timestamp : max),
+        dashboard.lastModified
+      );
+      await advanceMachineSeenCursor(getLocalMachineId(), resolvedWorkspace, seenUpTo);
+    } catch (err) {
+      logger.warn('Machine read cursor advance failed (non-critical)', { key, error: String(err) });
+    }
+  }
   return jsonResult;
 }
 
@@ -10335,10 +10764,40 @@ async function handleScrub(
     };
   }
 
+  // #5148 — pinned blocks live in the journal, not in the dashboard file:
+  // writeDashboardFile above never sees them, so they get their own pass.
+  // Each masked block is written back through the pinned writer (new trace
+  // row, caps re-checked); a block that loses bytes keeps its owner lane.
+  let pinnedMasked = 0;
+  const pinnedGap = await (async () => {
+    const caps = pinnedCaps(MAX_DASHBOARD_SIZE_BYTES);
+    const view = await fetchPinnedView(key, caps);
+    if (view.gap !== null) return view.gap;
+    for (const block of view.blocks) {
+      const out = maskSecretText(block.content);
+      if (out === block.content) continue;
+      const written = await writePinnedBlock({
+        dashboardKey: key,
+        machine: block.machine,
+        workspace: block.workspace,
+        content: out,
+        actorTag: `actor:${resolvedMachineId}:${resolvedWorkspace}`,
+        caps
+      });
+      if (written.ok) pinnedMasked++;
+      else logger.warn('[DASHBOARD-SCRUB] pinned block not rewritten', { key, lane: block.lane, reason: written.reason });
+    }
+    return null;
+  })();
+  if (pinnedGap && pinnedGap !== 'no-url') {
+    logger.warn('[DASHBOARD-SCRUB] pinned blocks not scrubbed: PG did not answer', { key, gap: pinnedGap });
+  }
+
   logger.warn('[DASHBOARD-SCRUB] retrait rétroactif exécuté (#3584)', {
     key,
     statusMasked,
-    messagesMasked
+    messagesMasked,
+    pinnedMasked
   });
 
   return {
@@ -10348,7 +10807,11 @@ async function handleScrub(
     type: args.type!,
     request: requestEcho,
     message: `Scrub #3584 '${key}' : ${messagesMasked} message(s) masqué(s)`
-      + `${statusMasked ? ' + section status' : ''} — fichier et miroir PG réécrits. `
+      + `${statusMasked ? ' + section status' : ''}`
+      + `${pinnedMasked > 0 ? ` + ${pinnedMasked} bloc(s) épinglé(s)` : ''} — fichier et miroir PG réécrits. `
+      + (pinnedGap && pinnedGap !== 'no-url'
+        ? `Blocs épinglés NON parcourus (PostgreSQL n'a pas répondu : ${pinnedGap}). `
+        : '')
       + `Archives et journal PG historiques : voir secret-withdrawal-procedure (repo parent).`
   };
 }
@@ -12938,6 +13401,16 @@ async function handleMerge(
         : '');
   }
 
+  // #5148 — pinned blocks are not part of the intercom union: they hang from
+  // the source KEY and stay in base under it once retired. Say so, or their
+  // lanes will believe their declaration followed the merge.
+  const sourcePinned = await fetchPinnedView(sourceKey, pinnedCaps(MAX_DASHBOARD_SIZE_BYTES));
+  const pinnedNote = sourcePinned.gap === null && sourcePinned.blocks.length > 0
+    ? ` Blocs épinglés (#5148) : ${sourcePinned.blocks.length} bloc(s) (${sourcePinned.blocks.map(b => b.lane).join(', ')}) ` +
+      `restent attachés à '${sourceKey}' (désormais retirée ; une écriture adressée à cette clé est redirigée vers '${key}' par la marque #3782) ` +
+      `et ne sont PAS transportés — chaque lane doit réécrire son bloc sur '${key}' pour qu'il apparaisse.`
+    : '';
+
   return {
     ...base,
     success: true,
@@ -12957,7 +13430,8 @@ async function handleMerge(
         : '') +
       ` Statut retenu : ${statusFromSource ? 'source' : 'cible'} ` +
       `(arbitré par ${statusBasis === 'stamp' ? "l'horodatage de condensation" : statusBasis === 'lastModified' ? 'lastModified' : 'aucune concurrence — vue unique'}). ` +
-      sourceDisposition
+      sourceDisposition +
+      pinnedNote
   };
 }
 
@@ -13861,6 +14335,9 @@ async function handleUpdate(
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   const section = args.section ?? 'status';
+  if (section === 'pinned') {
+    return handleUpdatePinned(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho);
+  }
   if (section !== 'status') {
     if (section === 'intercom') {
       throw new Error(
@@ -13968,5 +14445,152 @@ async function handleUpdate(
     request: requestEcho,
     sizes: buildSizes(dashboard),
     message: `Section 'status' mise à jour (${mode}) pour dashboard '${key}'`
+  };
+}
+
+/**
+ * #5148 — write (or remove) the caller lane's pinned block.
+ *
+ * A block always replaces as a whole (it is a declaration, not a log), so
+ * `mode` other than 'replace' is refused rather than silently interpreted.
+ * `content: ''` removes the block (a newer empty head row), leaving the trace.
+ * Caps are the writer's business (transaction + advisory lock); this handler
+ * only masks the content — a pinned block never traverses writeDashboardFile,
+ * the usual redaction choke point (#3584), so masking happens here.
+ */
+async function handleUpdatePinned(
+  key: string,
+  args: DashboardArgs,
+  createIfNotExists: boolean,
+  resolvedMachineId: string,
+  resolvedWorkspace: string,
+  requestEcho: DashboardRequestEcho
+): Promise<DashboardResult> {
+  const refuse = (message: string, extra?: Partial<DashboardResult>): DashboardResult => ({
+    success: false,
+    action: 'update',
+    key,
+    type: args.type!,
+    request: requestEcho,
+    ...extra,
+    message
+  });
+
+  const mode = args.mode ?? 'replace';
+  if (mode !== 'replace') {
+    return refuse(
+      `Un bloc épinglé se remplace EN ENTIER : mode='${mode}' est refusé (#5148). ` +
+      `Envoyer le contenu complet en mode='replace' (défaut), ou content='' pour retirer le bloc.`
+    );
+  }
+  // `content: ''` is the removal — undefined is a caller mistake, not a removal.
+  if (args.content === undefined) {
+    throw new Error('content est requis pour action=update (section="pinned") — une chaîne vide retire le bloc');
+  }
+
+  // #3459/#4293 — pinned state is PG-only: an absent G: mount does not block
+  // the write when PG can serve it (same relaxation as the read path).
+  const storeAccessible = isSharedPathAccessible();
+  if (storeAccessible || !getDashboardPgReader()) {
+    try {
+      assertSharedStoreAccessible();
+    } catch (err) {
+      return refuse((err as Error).message);
+    }
+  }
+
+  const author: Author = args.author ?? {
+    machineId: resolvedMachineId,
+    workspace: resolvedWorkspace
+  };
+  // The block belongs to the `author` lane (already gated by
+  // assertStampsMachine for a non-local machine — update is a stamping action).
+  const lane = `${author.machineId}:${author.workspace}`;
+  const caps = pinnedCaps(MAX_DASHBOARD_SIZE_BYTES);
+  const raw = args.content;
+  const content = maskSecretText(raw);
+  if (content !== raw) {
+    logger.warn('[DASHBOARD-REDACTION] secret masqué à la publication (#3584, pinned)', { key, lane });
+  }
+  const actorTag = author.machineId !== resolvedMachineId || author.workspace !== resolvedWorkspace
+    ? `actor:${resolvedMachineId}:${resolvedWorkspace}`
+    : undefined;
+
+  const write = () => writePinnedBlock({
+    dashboardKey: key,
+    machine: author.machineId,
+    workspace: author.workspace,
+    content,
+    actorTag,
+    caps
+  });
+
+  let outcome = await write();
+
+  // The block hangs from the key: create the empty dashboard through the
+  // normal path (row + PG sync + file), then retry the block once.
+  if (!outcome.ok && outcome.reason === 'dashboard-absent') {
+    if (!createIfNotExists) {
+      return refuse(`Dashboard '${key}' introuvable et createIfNotExists=false`);
+    }
+    const holder: CondenseLockInfo = {
+      machineId: author.machineId,
+      workspace: author.workspace,
+      pid: process.pid,
+      acquiredAt: new Date().toISOString()
+    };
+    await withAppendLock(key, holder, async () => {
+      const current = await readDashboardFile(key);
+      if (current) return;
+      await writeDashboardFile(key, createEmptyDashboard(args.type!, key, author));
+    });
+    outcome = await write();
+  }
+
+  const pinnedUpdate = {
+    reason: outcome.reason,
+    blockBytes: outcome.blockBytes,
+    dashboardBytes: outcome.dashboardBytes,
+    detail: outcome.detail
+  };
+
+  if (!outcome.ok) {
+    const detail = outcome.detail ?? '';
+    const message = outcome.reason === 'cap-block'
+      ? `Bloc REFUSÉ (#5148) : ${detail}. Raccourcir le bloc (ou relever ROOSYNC_PINNED_BLOCK_MAX_BYTES) puis réessayer — rien n'a été écrit.`
+      : outcome.reason === 'cap-dashboard'
+        ? `Bloc REFUSÉ (#5148) : ${detail}. Les blocs épinglés de '${key}' saturent le budget — retirer ou raccourcir celui d'une autre lane (ou relever ROOSYNC_PINNED_DASHBOARD_PCT) puis réessayer — rien n'a été écrit.`
+        : outcome.reason === 'retired-skip'
+          ? `Bloc REFUSÉ (#5148) : ${detail}. Un dashboard retiré par merge (#3782) n'accepte plus d'écriture — écrire sur la cible de la fusion.`
+          : outcome.reason === 'disabled'
+            ? `Bloc REFUSÉ (#5148) : les blocs épinglés vivent uniquement dans PostgreSQL et cet hôte n'a pas de moitié PG (UNIFIED_STORE_PG_URL absent, ou UNIFIED_STORE_DUAL_WRITE off). Aucune écriture.`
+            // ms#2097 review (po-2027, minor): the retry above skips the creation
+            // when the FILE exists, so a file without its PG row lands here twice.
+            : outcome.reason === 'dashboard-absent'
+              ? `Bloc NON écrit (#5148) : le fichier de '${key}' existe sur ce siège mais PostgreSQL n'en a pas la ligne (magasin restauré, partition). Remède : une écriture ordinaire du dashboard (update section:"status") republie la ligne depuis le fichier, puis réessayer le bloc — rien n'a été écrit.`
+              : `Bloc NON écrit (#5148) : ${outcome.reason}${detail ? ` — ${detail}` : ''}.`;
+    return refuse(message, { pinnedUpdate });
+  }
+
+  // #1791 (parité write) : auto-register heartbeat, fire-and-forget
+  recordRooSyncActivityAsync('dashboard-write', { key, type: args.type, action: 'update', section: 'pinned' });
+
+  const view = outcome.heads ? toPinnedView(outcome.heads, caps) : null;
+  const counts = view
+    ? `${view.blocks.length} bloc(s), ${view.dashboardBytes}/${caps.maxDashboardBytes} o`
+    : `${outcome.blockBytes ?? 0} o`;
+  const verb = outcome.reason === 'unchanged'
+    ? 'inchangé (aucune écriture)'
+    : content === '' ? 'retiré' : 'écrit';
+
+  return {
+    success: true,
+    action: 'update',
+    key,
+    type: args.type!,
+    request: requestEcho,
+    ...(view ? { pinned: view.blocks, pinnedCount: view.blocks.length } : {}),
+    pinnedUpdate,
+    message: `Bloc épinglé ${verb} pour '${lane}' sur '${key}' (${counts}).`
   };
 }

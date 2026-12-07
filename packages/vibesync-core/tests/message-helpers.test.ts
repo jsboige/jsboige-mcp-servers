@@ -26,8 +26,8 @@ import {
   resolveMachineIdentity,
   resolveWorkspaceIdentity,
   getLocalIdentityDiagnostic
-} from '../message-helpers.js';
-import { StateManagerError } from '@vibesync/core/types/errors';
+} from '../src/utils/message-helpers.js';
+import { StateManagerError } from '../src/types/errors.js';
 
 describe('message-helpers', () => {
   describe('getLocalMachineId', () => {

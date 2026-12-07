@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -192,6 +194,77 @@ def cell_diffs(src_path: Path, built_path: Path) -> list[dict]:
     return diffs
 
 
+# Our fingerprints are sha1[:8]; the same shape appears in the notebook views, so a token that
+# a legitimate finding may cite is present in the prompt by construction.
+_FP_RE = re.compile(r"\b[0-9a-f]{8}\b")
+
+
+def citation_check(answer: dict, prompt: str) -> dict:
+    """A CITED fingerprint must exist in the prompt (vllm#447).
+
+    Measured 16/11 (po-2028:claudish, pair 26820, `notebook-coder-minimax`): the verifier
+    cited `b9ce2ddb` / `f6794a99` while the prompt it had received held `d2af8bec` /
+    `2a3c17cf`. The substantive finding was right — the cited EVIDENCE was invented.
+
+    An invented citation is worse than no citation: it is checkable, plausible, and it
+    decides a reader who does not redo the computation. The control is free (one `in` per
+    token) and independent of the model, which is the whole point.
+
+    The verdict is NOT changed: the model's judgement stays its own, and a fabricated
+    citation on a real divergence must not launder itself into a pass. The harness records
+    the doubt where an operator and the ledger can see it.
+
+    Nothing is skipped in silence (ms#2055 review, 02/12): a `findings` that is not a
+    list, a finding that is not an object or a `detail` that is not a string RAISES, and
+    the caller records `instrument-error`. Skipped, each of the three read `clean` — the
+    same record as "every cited fingerprint was found".
+    """
+    cited, unknown = [], []
+    findings = answer.get("findings", [])
+    if not isinstance(findings, list):
+        raise TypeError(f"findings is {type(findings).__name__}, not a list")
+    for i, f in enumerate(findings):
+        if not isinstance(f, dict):
+            raise TypeError(f"findings[{i}] is {type(f).__name__}, not an object")
+        detail = f.get("detail")
+        if not isinstance(detail, str):
+            raise TypeError(f"findings[{i}].detail is {type(detail).__name__}, not a string")
+        tokens = _FP_RE.findall(detail)
+        cited.extend(tokens)
+        bad = sorted({t for t in tokens if t not in prompt})
+        if bad:
+            f["fabricated_citations"] = bad
+            unknown.extend(bad)
+    return {"cited": len(cited), "unknown": sorted(set(unknown)),
+            "status": "suspected-fabrication" if unknown else "clean"}
+
+
+def recorded_citation_check(answer: dict, prompt: str) -> dict:
+    """`citation_check` as stage 4 records it — on a COPY of the answer.
+
+    `citation_check` marks the findings it is handed. The marked object is not the one
+    kept: the driver copies `findings` out of this trace (nb_coder_driver.py, stage4_verify)
+    and hands them back to both models at the next round, so a mark on the stored answer
+    would be a harness note inside a model-facing prompt. The doubt stays beside the
+    verdict (`marked` ties each invented token to its cell), and the models keep reading
+    the verifier's own words.
+
+    The guard never becomes the verdict: on an answer of a shape it cannot read, it says
+    so (`instrument-error`) — never `clean`, and never an exception that would replace a
+    verdict the model earned. The verdict is written by `main` from the stored answer,
+    which this function never touches.
+    """
+    try:
+        judged = copy.deepcopy(answer)
+        chk = citation_check(judged, prompt)
+        chk["marked"] = [{"cell": f.get("cell"), "fabricated_citations": f["fabricated_citations"]}
+                         for f in judged.get("findings") or []
+                         if isinstance(f, dict) and f.get("fabricated_citations")]
+        return chk
+    except Exception as exc:
+        return {"status": "instrument-error", "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
 def built_outputs_annex(nb_path: Path) -> dict:
     """Spec mode (20/11, IT08 CoursIA#27460): the DELIVERABLE's own displayed outputs.
 
@@ -233,7 +306,11 @@ SPEC_TASK = (
     "Tout le contenu du LIVRABLE est nouveau par construction : ne le rejette jamais pour "
     "cette seule raison.\n"
     "1. **Plan réalisé ?** La cellule i du LIVRABLE réalise-t-elle la cellule [SPEC] i "
-    "(même type, rôle décrit tenu) ? Une cellule [SPEC] non réalisée est un `major`.\n"
+    "(même type, rôle décrit tenu) ? Une cellule [SPEC] non réalisée est un `major`. "
+    "Le nombre de cellules et leur type sont IMPOSÉS par le plan (le gate "
+    "`verify_structure_create` les compare mécaniquement) : un constat qui exige une "
+    "cellule EN PLUS ou EN MOINS est inexécutable — dis QUELLE cellule existante doit "
+    "porter le contenu, jamais une cellule à créer.\n"
     "2. **Attendus affichés ?** Chaque valeur, statut ou propriété que l'issue déclare "
     "attendu est-il AFFICHÉ par une sortie réelle d'une cellule code du LIVRABLE, et "
     "exact ? Recalcule ce qui peut l'être à la main. Une valeur annoncée dans la prose sans "
@@ -387,14 +464,48 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         # 20/11 review loop: the deliverable was REVISED after a reject. Without its own
         # previous findings the verifier re-judges blind and can move the goalposts; with
         # them it checks each one was really fixed — the builder's answer stays a claim.
-        annex += ("## Tour précédent — tes constats et la réponse du producteur\n"
+        operator_round = prior.get("round") == "operator"
+        de = "de l'OPÉRATEUR de la lane" if operator_round else "du producteur"
+        qui = "l'OPÉRATEUR de la lane" if operator_round else "le producteur"
+        annex += (f"## Tour précédent — tes constats et la réponse {de}\n"
                   "Ce carnet a été RÉVISÉ après ton rejet précédent. Voici tes constats "
-                  "(`findings`) et ce que le producteur affirme en avoir fait (`addressed`) ou "
+                  f"(`findings`) et ce que {qui} affirme en avoir fait (`addressed`) ou "
                   "conteste (`contested`). Ce sont des AFFIRMATIONS : vérifie chacune sur le "
                   "LIVRABLE et ses sorties. Un constat réellement traité ne se répète pas ; un "
                   "constat contesté à tort se maintient, preuve à l'appui ; un défaut introduit "
                   "par la révision est un constat comme un autre.\n"
-                  f"{nbcd._cut(json.dumps(prior, ensure_ascii=False, indent=1), 12000, 'tour précédent')}\n\n")
+                  # 03/12 (#5098): the contest was arbitrated by nobody — the producer
+                  # contested the same major twice and each round cost a full re-execution
+                  # and a verify. The verifier now RULES on each contested claim, against
+                  # the conservation clauses of its own reference, and says the ruling out.
+                  "**Arbitrage des contestations** : chaque entrée de `contested` affirme "
+                  "qu'un constat est faux. Tranche chacune et dis-le dans `contests` : "
+                  "`upheld` (tu ACCUEILLES la contestation — le constat était un faux "
+                  "positif, ne le reproduis pas) ou `rejected` (tu la REFUSES — le constat "
+                  "tient). Avant d'accueillir une contestation, confronte-la aux clauses de "
+                  "CONSERVATION de ta référence (en mode SPEC : les clauses Objet et "
+                  "Acceptation ; en mode SOURCE : le carnet d'origine et les critères "
+                  "d'acceptation, ton point « contenu perdu ») : une contestation qui "
+                  "contredit une clause de conservation est refusée, et tu cites la clause "
+                  "dans `detail`. MAIS une clause de conservation ne peut jamais fonder un "
+                  "`rejected` quand le seul placement qu'elle laisse est physiquement "
+                  "impossible : le nombre de cellules et leur type sont imposés (en mode "
+                  "SOURCE par le gate `verify_structure_create`, en mode SPEC par le plan), "
+                  "donc « une nouvelle cellule finale » n'existe pas. Une contestation qui "
+                  "nomme cette impossibilité s'accueille, ou se refuse en nommant dans "
+                  "`detail` le placement EXÉCUTABLE qui satisfait la clause (le contenu en "
+                  "pied d'une cellule EXISTANTE, la dernière, sous sa navigation) — et tu "
+                  "exiges alors ce placement-là. Un constat contesté qui tient reste un "
+                  "constat : il ne disparaît pas parce que le producteur a plaidé.\n"
+                  # 04/12 (#5114 ask 2): the operator runs the grain and sees what the
+                  # builder does not (the harness, the gates); its word is not proof, but its
+                  # measured structural constraint outranks the verifier's reading.
+                  + ("Cette réponse vient de l'OPÉRATEUR, pas du producteur : `addressed` "
+                     "décrit sa retouche mécanique du carnet, et `contested` sa propre "
+                     "contestation d'un constat. Arbitre-la sur les faits mécaniques "
+                     "(structure, exécution), jamais sur l'autorité de son auteur.\n"
+                     if operator_round else "")
+                  + f"{nbcd._cut(json.dumps(prior, ensure_ascii=False, indent=1), 12000, 'tour précédent')}\n\n")
     return (
         "MODE VÉRIFICATION — tu es le vérificateur INDÉPENDENT d'un carnet produit par un autre "
         "agent. Tu n'as pas produit ce carnet et tu ne dois croire AUCUNE de ses affirmations : "
@@ -471,6 +582,17 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "`EPIC #`, `see #`, `part of #` et `lane` DANS LES CELLULES du carnet — leur retrait "
         "du corps est imposé par le harnais (la provenance vit en pied de la dernière cellule). "
         "Ne le compte jamais comme contenu perdu.\n"
+        "- Le **nombre et le type des cellules sont IMPOSÉS** : en création le gate "
+        "`verify_structure_create` exige le même compte et la même signature de types que la "
+        "SOURCE (hors création, le compte et les types que le plan a fixés) ; et une révision "
+        "ne réécrit qu'une cellule EXISTANTE. Un constat qui exige une cellule EN PLUS ou EN "
+        "MOINS est donc inexécutable : formule-le comme une EXIGENCE DE CONTENU — où, dans "
+        "la dernière cellule, se place l'attestation (en pied, sous sa navigation) — jamais "
+        "comme une cellule à créer. Forme approuvée CoursIA#29805 (PR #30292 : attestation "
+        "ajoutée sous la navigation de la dernière cellule, zéro constat) ; mesuré "
+        "CoursIA#30168, 04/12 : rejets « placer l'attestation dans une nouvelle cellule "
+        "finale distincte » — impossible par construction — et oscillation entre deux "
+        "cellules d'un tour à l'autre.\n"
         "- La **procédure de la chaîne** : claim, publication via l'App de lane, usage de MCP "
         "papermill, `model_used`, validations C.1/C.2/B.0, approbation du coordinateur. Ces "
         "étapes ne sont pas observables sur les deux vues ; le harnais (traces, gates, "
@@ -549,7 +671,10 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
         "exactement ces voisins.\n\n"
         "Rends UNIQUEMENT un bloc ```json :\n"
         '{"verdict":"approve|reject","findings":[{"cell":<index du LIVRABLE>,"severity":"major|minor",'
-        '"detail":"..."}],"checked":["..."]}\n'
+        '"detail":"..."}],"contests":[{"cell":<index>,"ruling":"upheld|rejected","detail":"..."}],'
+        '"checked":["..."]}\n'
+        '`contests` est FACULTATIF : il ne porte que les contestations que tu as arbitrées '
+        '(une par entrée de `contested` du tour précédent).\n'
         'Réponds "reject" si un contenu du LIVRABLE a été perdu ou inventé hors du geste demandé, '
         'ou si un critère d\'acceptation n\'est pas satisfait PAR LE LIVRABLE ; "approve" sinon. '
         'Base chaque constat sur les deux vues.'
@@ -712,6 +837,7 @@ def main() -> int:
                                         if args.mode != "spec" else None))
         rec["prompt_chars"] = len(prompt)
         env, dt = asyncio.run(call_verifier(args, prompt))
+        sent_prompt = prompt       # what the ANSWERING call received: a retry appends a note
         retry = verify_retry_reason(env, args.max_tokens)
         if retry:
             # 18/11 wave-1c: critic (GLM-5.3) returned 200-empty TWICE (308 s and
@@ -726,6 +852,7 @@ def main() -> int:
             env2, dt2 = asyncio.run(call_verifier(args, prompt + note))
             if (env2.get("response") or "").strip() or env2.get("error"):
                 env, dt = env2, round(dt + dt2, 1)
+                sent_prompt = prompt + note
         rec["elapsed_s"] = dt
         rec["model_used"] = env.get("model_used")
         rec |= nbcd.served_fields(env)     # what actually served the verifier, when known
@@ -740,6 +867,11 @@ def main() -> int:
         if call_error:
             rec["call_error"] = call_error[:600]
         ans = nbcd.parse_json_block(env.get("response") or "")
+        if isinstance(ans, dict):
+            # vllm#452 (vllm#447): a fingerprint the verifier CITES was in the prompt it
+            # received, or the evidence is invented. Recorded beside the verdict; the
+            # verdict and the stored answer are the model's own.
+            rec["citation_check"] = recorded_citation_check(ans, sent_prompt)
         rec["answer"] = ans
         if not ans or ans.get("verdict") not in ("approve", "reject"):
             rec["verdict"] = (f"error:call-failed: {call_error[:200]}"
@@ -757,13 +889,17 @@ def main() -> int:
         rec["verdict"] = f"error:{type(exc).__name__}: {exc}"
         rc = 2
     rec["finished"] = utcnow()
+    # 03/12 (#5098): the mint's own outcome -- rc and stderr tail -- travels with the trace,
+    # so a 401 here is readable next to the reason the mint died (defect, unreachable, hang).
+    rec["token_mint"] = nbcd.token_mint_record()
     trace = out_dir / f"verify-{args.issue}.json"
     trace.write_text(json.dumps(rec, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps({"verdict": rec.get("verdict"), "trace": str(trace),
                       "findings": (rec.get("answer") or {}).get("findings"),
                       "diff_cells": rec.get("diff_cells"),
                       "elapsed_s": rec.get("elapsed_s"),
-                      "model_used": rec.get("model_used")}, ensure_ascii=False, indent=1))
+                      "model_used": rec.get("model_used"),
+                      "citation_check": rec.get("citation_check")}, ensure_ascii=False, indent=1))
     return rc
 
 

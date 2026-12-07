@@ -4320,6 +4320,120 @@ describe('#4992 agent-written reports', () => {
 		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
 	});
 
+	// ============================================================
+	// #4992 (residual, po-2024 07/12) — a continuation inherits its
+	// parent's KIND, not only its machine-output verdict.
+	// ============================================================
+	// Measured live (2026-12-07, task d5be00ef message 692): part 3 of a
+	// compaction summary came back as the TOP passage with
+	// `tool_continuation_status: "not_tool_result"` and no kind at all. Provenance
+	// had resolved the parent as "not machine output" and stopped there.
+	const COMPACTION_PARENT =
+		'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.';
+	// A continuation reads as prose by every structural test: only the opening of
+	// its parent tells what it is.
+	const CONTINUATION =
+		'The coordinator cadence stays at three hours because this decision lowers the coordination load on every executor.';
+	const HUMAN_PARENT =
+		'La cadence reste à trois heures : la décision a été prise ce matin, après lecture des mesures de charge des exécuteurs.';
+
+	const runContinuation = async (parent: { content: string; role?: string }, excludeToolResults = false) => {
+		const role = parent.role ?? 'user';
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-3', original_chunk_id: 'split-original',
+					chunk_index: 3, total_chunks: 5, chunk_type: 'message_exchange', role,
+					content: CONTINUATION, host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role, content: parent.content } },
+		]);
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'cadence', exclude_tool_results: excludeToolResults },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+		return JSON.parse(getTextContent(result));
+	};
+
+	test('a continuation of a compaction summary inherits the harness kind — never certified human prose', async () => {
+		const parsed = await runContinuation({ content: COMPACTION_PARENT });
+		const chunk = parsed.results[0].chunks[0];
+		// The machine-output verdict is unchanged (the parent is not machine output)…
+		expect(chunk.tool_continuation_status).toBe('not_tool_result');
+		// …but the continuation now carries what its parent was recognised by.
+		expect(chunk.harness_turn_kind).toBe('compaction_summary');
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({
+			applied: 1,
+			by_kind: { compaction_summary: 1 },
+		});
+	});
+
+	test('the carried kind pays the same de-rank as a kind read on the opening', async () => {
+		const prose = await runContinuation({ content: HUMAN_PARENT });
+		const carried = await runContinuation({ content: COMPACTION_PARENT });
+		expect(carried.results[0].chunks[0].score).toBeCloseTo(prose.results[0].chunks[0].score * 0.85, 8);
+	});
+
+	test('NEGATIVE WITNESS: a continuation of a human message stays prose, un-malused', async () => {
+		const parsed = await runContinuation({ content: HUMAN_PARENT });
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.tool_continuation_status).toBe('not_tool_result');
+		expect(chunk.harness_turn_kind ?? null).toBeNull();
+		expect(chunk.agent_report_kind ?? null).toBeNull();
+		expect(parsed.current_machine.harness_turn_malus).toBeUndefined();
+		expect(parsed.current_machine.agent_report_malus).toBeUndefined();
+	});
+
+	test('a carried harness kind is de-ranked, never dropped by exclude_tool_results', async () => {
+		const parsed = await runContinuation({ content: COMPACTION_PARENT }, true);
+		expect(parsed.results).toHaveLength(1);
+		expect(parsed.results[0].chunks[0].harness_turn_kind).toBe('compaction_summary');
+	});
+
+	test('a continuation of an agent REPORT inherits the report kind — the parent role is read', async () => {
+		const parsed = await runContinuation({ content: ROUND_CLOS, role: 'assistant' });
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.agent_report_kind).toBe('agent_report');
+		expect(parsed.current_machine.agent_report_malus).toMatchObject({
+			applied: 1,
+			by_kind: { agent_report: 1 },
+		});
+	});
+
+	test('NEGATIVE WITNESS: a report opening under the HUMAN role carries nothing', async () => {
+		const parsed = await runContinuation({ content: DONE_POSTED, role: 'user' });
+		expect(parsed.results[0].chunks[0].agent_report_kind ?? null).toBeNull();
+		expect(parsed.results[0].chunks[0].tool_continuation_status).toBe('not_tool_result');
+	});
+
+	test('rollback switch SEMANTIC_HARNESS_TURN_MALUS=0 covers the carried kind too', async () => {
+		process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
+		try {
+			const prose = await runContinuation({ content: HUMAN_PARENT });
+			const carried = await runContinuation({ content: COMPACTION_PARENT });
+			expect(carried.results[0].chunks[0].harness_turn_kind ?? null).toBeNull();
+			expect(carried.results[0].chunks[0].score).toBeCloseTo(prose.results[0].chunks[0].score, 8);
+		} finally {
+			delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		}
+	});
+
+	test('rollback switch SEMANTIC_AGENT_REPORT_MALUS=0 covers the carried kind too', async () => {
+		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
+		try {
+			const parsed = await runContinuation({ content: ROUND_CLOS, role: 'assistant' });
+			expect(parsed.results[0].chunks[0].agent_report_kind ?? null).toBeNull();
+		} finally {
+			delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
+		}
+	});
+
 	test('a report is not a passage — it never takes a reserved slot', () => {
 		const mkChunk = (snippet: string, score: number, over: Record<string, unknown> = {}) => ({
 			score, relevance: 'good', snippet,

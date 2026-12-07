@@ -1247,6 +1247,41 @@ describe('VectorIndexer', () => {
 			expect(scroll).toHaveBeenCalledTimes(1);
 			expect([...found]).toEqual(['only']);
 		});
+
+		// #4992: the head of a split original is present only under ITS OWN id, so the
+		// B2 scroll also needs the `chunk_id` of each returned point — but only when
+		// the caller asks: the exported contract above is unchanged.
+		test('#4992: returns the chunk_ids only to a caller that passes `existingIds` (payload include stays legacy otherwise)', async () => {
+			vi.useRealTimers();
+			vi.resetModules();
+			const { collectExistingContentHashes } = await import('../VectorIndexer.js');
+
+			const page = { points: [{ id: 'p1', payload: { contentHash: 'h1', chunk_id: 'c-own', role: 'user' } }], next_page_offset: null };
+			const withIds = vi.fn(async () => page);
+			const hashes = new Set<string>();
+			const ids = new Set<string>();
+			await collectExistingContentHashes({ scroll: withIds }, ['h1'], hashes, 't-1', ids);
+			expect([...hashes]).toEqual(['h1']);
+			expect([...ids]).toEqual(['c-own']);
+			expect(withIds.mock.calls[0][1].with_payload).toEqual({ include: ['contentHash', 'chunk_id'] });
+
+			const legacy = vi.fn(async () => page);
+			await collectExistingContentHashes({ scroll: legacy }, ['h1'], new Set<string>());
+			expect(legacy.mock.calls[0][1].with_payload).toEqual({ include: ['contentHash'] });
+		});
+
+		test('#4992: a point whose payload carries no chunk_id contributes no id', async () => {
+			vi.useRealTimers();
+			vi.resetModules();
+			const { collectExistingContentHashes } = await import('../VectorIndexer.js');
+
+			const scroll = vi.fn(async () => ({ points: [{ payload: { contentHash: 'h1' } }], next_page_offset: null }));
+			const ids = new Set<string>();
+			const found = new Set<string>();
+			await collectExistingContentHashes({ scroll }, ['h1'], found, 't-1', ids);
+			expect([...found]).toEqual(['h1']);
+			expect(ids.size).toBe(0);
+		});
 	});
 
 	describe('#4352 TextEncodeInput — unpaired surrogates never reach the embeddings input', () => {

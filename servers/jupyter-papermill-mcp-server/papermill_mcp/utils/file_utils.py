@@ -121,7 +121,10 @@ class FileUtils:
             mode = 0o666 & ~umask
         fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            # newline="\n": in text mode a bare "w" translates every "\n" of
+            # nbformat.writes() into os.linesep, so on Windows each save of an
+            # LF notebook rewrites it as CRLF (reported by the EPITA lane, 04/12).
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
@@ -135,6 +138,59 @@ class FileUtils:
             raise
 
         return path
+
+    @staticmethod
+    def normalize_newlines(path: Union[str, Path]) -> bool:
+        """
+        Rewrite a text file with LF line endings, changing nothing else.
+
+        papermill writes the executed notebook itself, in text mode without
+        ``newline=`` (its ``LocalHandler.write``): on Windows every line of
+        that file comes back with a CR. Re-serializing it through
+        ``write_notebook`` would also reorder the JSON formatting papermill
+        chose; replacing the bytes changes the line endings and nothing else.
+
+        It has NO content guard: any file holding a 0x0D byte is rewritten,
+        a binary included (a PNG signature ``89 50 4E 47 0D 0A 1A 0A`` would
+        come back corrupted). That is safe only because the single caller
+        hands it the ``.ipynb`` papermill just wrote -- do not point it at an
+        arbitrary path without checking the suffix first.
+
+        Args:
+            path: File to rewrite
+
+        Returns:
+            True when the file was rewritten, False when it held no CR or does
+            not exist (papermill leaves no output when it fails early)
+        """
+        path = Path(path)
+        try:
+            data = path.read_bytes()
+            mode = path.stat().st_mode & 0o777
+        except FileNotFoundError:
+            return False
+        if b"\r" not in data:
+            return False
+        # CRLF and a lone CR both end a line in a text file; an escaped "\r"
+        # inside a JSON string is a backslash and an r, and is not a CR byte.
+        normalized = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        # Same atomic swap as write_notebook: sibling temp file, then rename.
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(normalized)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        return True
 
     @staticmethod
     def create_empty_notebook(kernel_name: str = "python3") -> NotebookNode:

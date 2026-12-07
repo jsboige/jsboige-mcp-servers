@@ -20,6 +20,7 @@ a normaliser. `test_signed_zero_is_deliberately_not_normalised` exists so nobody
 
 Skipped when `mcp` is not importable (the module imports the MCP client at load).
 """
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -498,6 +499,54 @@ def test_prompt_fences_out_pr_stage_repo_artifacts():
     assert "satisfait par le harnais" in p
 
 
+def test_prompt_tells_the_verifier_the_cell_count_is_imposed():
+    """roo-extensions #5114 (04/12), CoursIA#30168 (batch, Search-05d-TSP): in creation
+    mode the gate `verify_structure_create` imposes the SOURCE's cell count and type
+    signature, and a revision can only rewrite an EXISTING cell. The verifier nonetheless
+    rejected for « placer l'attestation dans une nouvelle cellule finale distincte » --
+    a cell that cannot exist -- and moved the demand between cells 11 and 13 from one
+    round to the next. A finding that needs a cell added or removed is unexecutable: the
+    prompt must say so where the non-reject reasons live, and name the executable form
+    (the attestation in the foot of the existing last cell -- approved on CoursIA#29805,
+    PR #30292, zero finding)."""
+    issue = {"title": "t", "body": "b"}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [])
+    scope = p[p.index("## Périmètre — ce qui ne justifie PAS un rejet"):]
+    scope = scope[:scope.index("Rends UNIQUEMENT")]
+    assert "nombre et le type des cellules sont IMPOSÉS" in scope
+    assert "`verify_structure_create`" in scope
+    assert "cellule EN PLUS ou EN MOINS" in scope and "inexécutable" in scope
+    assert "EXIGENCE DE CONTENU" in scope and "jamais comme une cellule à créer" in scope
+    assert "CoursIA#29805" in scope and "CoursIA#30168" in scope
+
+
+def test_the_spec_twin_prompt_says_its_plan_imposes_the_cells():
+    """Same rule for a creation from a spec: the plan fixes the cells, so a finding that
+    needs one more is unexecutable there too."""
+    p = v.verify_prompt({"title": "t", "body": "b"}, "SRC", "BUILT", {}, "", [], [], [],
+                        mode="spec")
+    assert "IMPOSÉS par le plan" in p and "cellule EN PLUS ou EN MOINS est inexécutable" in p
+
+
+def test_the_prompt_names_the_operator_as_the_author_of_an_operator_round():
+    """#5114 ask 2: on an operator resume the previous round's answer is the OPERATOR's,
+    not the builder's. Left unnamed, the verifier read the operator's `contested` as the
+    producer pleading again -- and its word carries a measured constraint the producer
+    does not have (the real gate refused the cell the verifier demanded)."""
+    issue = {"title": "t", "body": "b"}
+    prior = {"round": "operator", "findings": [], "addressed": [],
+             "contested": [{"cell": 11, "why": "le gate impose le nombre de cellules"}]}
+    p = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [], prior=prior)
+    assert "réponse de l'OPÉRATEUR de la lane" in p
+    assert "ce que l'OPÉRATEUR de la lane affirme" in p
+    assert "Cette réponse vient de l'OPÉRATEUR, pas du producteur" in p
+    assert "faits mécaniques" in p
+    # a builder round keeps its own author, and never the operator's sentence
+    b = v.verify_prompt(issue, "SRC", "BUILT", {}, "", [], [], [],
+                        prior=prior | {"round": 1})
+    assert "réponse du producteur" in b and "OPÉRATEUR" not in b
+
+
 def test_prompt_does_not_demand_a_solved_exercise_and_judges_parity_against_the_twin():
     """CoursIA#28208 (23/11): the verifier rejected EIGHT revision rounds on a single
     major -- « la bisection sur les verdicts mesurés ne localise pas le mur w=l à
@@ -896,3 +945,122 @@ def test_main_records_the_tolerance_cells_and_leads_with_them(monkeypatch, tmp_p
     assert t["views"]["tolerance_cells"] == [3] and t["views"]["cited"] == []
     livrable = prompts[0][prompts[0].index("## LIVRABLE"):]
     assert livrable.index("=== cellule 3 |") < livrable.index("=== cellule 0 |")
+
+
+# ------------------------------- a CITED fingerprint was in the prompt (vllm#452, vllm#447)
+
+
+def test_a_cited_fingerprint_absent_from_the_prompt_is_flagged():
+    """Measured 16/11: the verifier cited `b9ce2ddb`/`f6794a99` while the prompt held
+    `d2af8bec`/`2a3c17cf`. The finding was right, the evidence invented — and an invented
+    citation decides a reader who does not redo the computation."""
+    prompt = ("## Annexe\nSOURCE : [{\"cell\": 2, \"sha\": \"d2af8bec\"}]\n"
+              "LIVRABLE : [{\"cell\": 2, \"sha\": \"2a3c17cf\"}]\n")
+    ans = {"verdict": "reject", "findings": [
+        {"cell": 2, "detail": "empreinte source d2af8bec contre livrable 2a3c17cf"},
+        {"cell": 2, "detail": "empreinte source b9ce2ddb contre livrable f6794a99"},
+    ]}
+    chk = v.citation_check(ans, prompt)
+    assert chk["unknown"] == ["b9ce2ddb", "f6794a99"]
+    assert chk["status"] == "suspected-fabrication"
+    assert chk["cited"] == 4
+    assert "fabricated_citations" not in ans["findings"][0]      # the real citation is clean
+    assert ans["findings"][1]["fabricated_citations"] == ["b9ce2ddb", "f6794a99"]
+
+
+def test_the_citation_guard_does_not_change_the_verdict():
+    """A fabricated citation on a real divergence must not launder itself into a pass,
+    and a clean citation must not be promoted to a reject: the model's judgement stands,
+    the harness records the doubt beside it."""
+    prompt = "sha d2af8bec"
+    ans = {"verdict": "reject", "findings": [{"cell": 1, "detail": "sha 00000000"}]}
+    v.citation_check(ans, prompt)
+    assert ans["verdict"] == "reject"
+    assert v.citation_check({"verdict": "approve", "findings": []}, prompt)["status"] == "clean"
+
+
+def _reject(detail: str) -> dict:
+    """A well-formed reject envelope whose only finding says `detail`."""
+    body = json.dumps({"verdict": "reject",
+                       "findings": [{"cell": 0, "severity": "major", "detail": detail}]})
+    return {"response": f"```json\n{body}\n```"}
+
+
+# _run_main's SOURCE cell displays `a\n`: this is the digest its annex carries.
+_REAL = hashlib.sha1(b"a\n").hexdigest()[:8]
+_INVENTED = "b9ce2ddb"          # absent from every text _run_main builds a prompt from
+
+
+def test_main_records_the_doubt_beside_the_verdict_and_keeps_the_answer(monkeypatch, tmp_path,
+                                                                        capsys):
+    """The doubt is in the trace and in the printed summary; the verdict is the model's.
+    The STORED answer is the model's too: the driver copies `findings` out of this trace
+    and hands them back to both models at the next round, so a harness mark on a finding
+    would be read by them. `marked` keeps the tie an operator needs: which cell, which token."""
+    detail = f"source {_REAL} contre livrable {_INVENTED}"
+    rc, t = _run_main(monkeypatch, tmp_path, [_reject(detail)])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"] == {"cited": 2, "unknown": [_INVENTED],
+                                   "status": "suspected-fabrication",
+                                   "marked": [{"cell": 0, "fabricated_citations": [_INVENTED]}]}
+    assert t["answer"]["findings"] == [{"cell": 0, "severity": "major", "detail": detail}]
+    assert json.loads(capsys.readouterr().out)["citation_check"] == t["citation_check"]
+
+
+def test_a_clean_citation_is_recorded_clean(monkeypatch, tmp_path):
+    rc, t = _run_main(monkeypatch, tmp_path, [_reject(f"source {_REAL} contre livrable autre")])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"] == {"cited": 1, "unknown": [], "status": "clean", "marked": []}
+
+
+def test_the_guard_judges_against_the_prompt_the_retry_received(monkeypatch, tmp_path):
+    """The retry's prompt is the first one plus a note: a token that lives in the note was
+    received, so citing it is not an invention."""
+    monkeypatch.setattr(v, "TRUNCATED_NOTE", v.TRUNCATED_NOTE + " Référence : abcdef01.")
+    rc, t, prompts = _run_main_prompts(monkeypatch, tmp_path, [_CUT, _reject("voir abcdef01")])
+    assert rc == 1 and t["verdict"] == "reject" and t["verify_retry"] == "truncated"
+    assert len(prompts) == 2 and prompts[1].endswith(v.TRUNCATED_NOTE)
+    assert t["citation_check"] == {"cited": 1, "unknown": [], "status": "clean", "marked": []}
+
+
+def test_an_answer_the_guard_cannot_read_never_loses_its_verdict(monkeypatch, tmp_path):
+    """`findings` of a shape the guard cannot walk: the verdict is the one the model earned,
+    exactly as without the guard, and the record names the instrument -- never `clean`."""
+    bad = {"response": '```json\n{"verdict": "reject", "findings": 5}\n```'}
+    rc, t = _run_main(monkeypatch, tmp_path, [bad])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"]["status"] == "instrument-error"
+    assert "TypeError" in t["citation_check"]["error"]
+
+
+@pytest.mark.parametrize("findings, unreadable", [
+    (["sha b9ce2ddb"], "findings[0] is str, not an object"),
+    ("b9ce2ddb", "findings is str, not a list"),
+    ([{"cell": 3, "detail": ["b9ce2ddb"]}], "findings[0].detail is list, not a string"),
+])
+def test_a_finding_the_guard_cannot_read_is_never_clean(monkeypatch, tmp_path, findings,
+                                                        unreadable):
+    """ms#2055 review (02/12): three shapes the guard could not read and skipped with a
+    silent `continue`, so the record read `clean` — the same record as "every cited
+    fingerprint was found in the prompt". Each is now an instrument error that names the
+    place it stopped; the verdict and the stored answer stay the model's."""
+    body = json.dumps({"verdict": "reject", "findings": findings})
+    rc, t = _run_main(monkeypatch, tmp_path, [{"response": f"```json\n{body}\n```"}])
+    assert rc == 1 and t["verdict"] == "reject"
+    assert t["citation_check"]["status"] == "instrument-error"
+    assert t["citation_check"]["error"] == f"TypeError: {unreadable}"
+    assert t["answer"]["findings"] == findings
+
+
+def test_non_list_findings_are_unreadable():
+    """Falsy values are not an empty findings list and must not silently read clean."""
+    for other in (None, 0, "", False, {}, {"findings": 1}):
+        with pytest.raises(TypeError):
+            v.citation_check({"verdict": "approve", "findings": other}, "sha d2af8bec")
+
+
+def test_an_unparsable_answer_carries_no_citation_record(monkeypatch, tmp_path):
+    """No JSON object, nothing to read a citation from: no record, and the verdict is the
+    one the unparsable path always wrote."""
+    rc, t = _run_main(monkeypatch, tmp_path, [{"response": "no json here"}])
+    assert rc == 2 and t["verdict"] == "error:unparsable" and "citation_check" not in t

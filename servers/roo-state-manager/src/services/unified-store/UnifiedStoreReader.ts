@@ -32,6 +32,7 @@ import type {
   RooSyncDashboardRow,
   RooSyncDashboardMessageRow,
   DashboardTagCensusRow,
+  RooSyncPinnedHeadRow,
   DashboardRetirementMark,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
@@ -57,6 +58,28 @@ export interface RooSyncMailboxReadOptions {
    * every other caller keeps the full live set.
    */
   autoDestructOnly?: boolean;
+}
+
+/**
+ * #4731 lever 3 (b) — the window of a PAGED mailbox read.
+ *
+ * The page is applied in SQL (LIMIT/OFFSET), so the whole live mailbox no
+ * longer crosses the wire to render ten rows. `status` is the per-reader
+ * verdict filter ('unread' / 'read'), reproduced from `perReaderStatus` in
+ * SQL; `workspaceId` is the reader's workspace, whose half of
+ * `read_by_workspace` is compared verbatim.
+ */
+export interface RooSyncMailboxPageOptions {
+  /** The reader's workspace label, as given (undefined = workspace-less reader). */
+  workspaceId?: string;
+  /** The per-reader status filter. Omitted or 'all' = no status predicate. */
+  status?: 'unread' | 'read' | 'all';
+  /** Page size — the number of rows to return. */
+  limit: number;
+  /** Rows to skip — the page offset. */
+  offset: number;
+  /** Bounds the one unbounded column (`body`), as the mailbox read does. */
+  bodyChars?: number;
 }
 
 export interface UnifiedStoreReaderConfig {
@@ -210,6 +233,24 @@ export interface IUnifiedStoreReader {
     machineId: string,
     workspaceId?: string
   ): Promise<{ total: number; unread: number; read: number }>;
+  /**
+   * #4731 lever 3 (b) — ONE page of the inbox, the window applied in SQL.
+   *
+   * Selects the same rows `countRooSyncMailbox` counts (shared predicates) and
+   * returns only the requested window, so a ten-row page no longer drags the
+   * whole live mailbox across the wire.
+   *
+   * OPTIONAL on the interface: several test doubles are cast, not typed, and
+   * the caller falls back to the historic full-mailbox read when the method is
+   * absent — the same guard the count path uses.
+   *
+   * Precondition: `machineId` is a BARE machine id (the caller keeps a
+   * composite id and the broadcast word on the row-counting path).
+   */
+  getRooSyncMailboxPage?(
+    machineId: string,
+    opts: RooSyncMailboxPageOptions
+  ): Promise<RooSyncMessageRow[]>;
   /** Full-fidelity lookup of one channel message by id (any status). */
   getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null>;
   /**
@@ -299,6 +340,17 @@ export interface IUnifiedStoreReader {
    * the aggregate census counts; an unreachable store THROWS, like the census.
    */
   getRooSyncDashboardTagCensusRows(tags: string[], sinceIso: string | null, key: string | null): Promise<DashboardTagCensusRow[]>;
+
+  /**
+   * #5148 — the newest pinned trace row of EVERY lane on a key, one row per
+   * `(author_machine, author_workspace)`, ordered by lane. Pinned rows are
+   * born archived, so they only ever live on this archived predicate; the
+   * caller treats an empty `content` head as "the lane removed its block".
+   * Empty array = no lane pinned anything on that key; an unreachable store
+   * THROWS (the caller reads that as "pinned state not served", never as
+   * "nothing pinned").
+   */
+  getRooSyncPinnedHeads(key: string): Promise<RooSyncPinnedHeadRow[]>;
 
   // ─── RooSync attachment reads (#3151 §7.5.2) ─────────────────────
 
@@ -392,6 +444,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardMessagesByTags(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardTagCensusRows(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<DashboardTagCensusRow[]> { return []; }
+  async getRooSyncPinnedHeads(_key: string): Promise<RooSyncPinnedHeadRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }
   async scanRooSyncAttachments(_messageId?: string): Promise<RooSyncAttachmentMetadataRow[]> { return []; }

@@ -52,8 +52,8 @@ describe('probeChatKeyState — #4095 lever 2 served-fingerprint probe', () => {
 
     /** Imports both modules from ONE reset graph so the path override is the one openai.ts sees. */
     async function importModules() {
-        const openai = await import('../openai.js');
-        const refresh = await import('../chat-key-refresh.js');
+        const openai = await import('../src/services/openai.js');
+        const refresh = await import('../src/services/chat-key-refresh.js');
         return { openai, refresh };
     }
 

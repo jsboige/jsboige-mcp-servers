@@ -39,13 +39,25 @@
  * and an existing directory that does not hash back to its own name is
  * refused, never marked.
  *
+ * A refusal of that final rename is waited out, within bounds (ms#2096). On
+ * Windows a handle still open on a file of the freshly copied tree refuses the
+ * directory rename with EPERM, for as long as its holder keeps it — an
+ * antivirus or an indexer scanning the new files is the usual suspect. The
+ * staged tree is intact; a few short retries turn a one-off holder into a
+ * published build. A refusal that outlasts them still stops the publish — the
+ * previous vintage stays current — naming the code, the staging tree and the
+ * target, so another seat can read the cause.
+ *
  * Usage: invoked by the `build` npm script after `tsc`.
  * Env: `RSM_BUILD_RETENTION` — number of recent vintages to keep (default 3).
  *
- * @version 1.2.0 — ms#1910 review (staged publication, hash verified on the
- *   copy, existing same-id tree refused when incomplete); 1.1.0 — issue #4918
- *   (bundled workspace dependencies); 1.0.0 — #3713 (build addressed by
- *   content + hot-swap)
+ * @version 1.4.0 — issue #5165 (a pin whose pid was recycled is lifted, and the
+ *   lift is reported); 1.3.0 — ms#2096 (final rename waited out when another
+ *   process holds a handle inside the staged tree; bounded, refusal reported
+ *   with its code and paths); 1.2.0 — ms#1910 review (staged publication, hash
+ *   verified on the copy, existing same-id tree refused when incomplete);
+ *   1.1.0 — issue #4918 (bundled workspace dependencies); 1.0.0 — #3713 (build
+ *   addressed by content + hot-swap)
  */
 
 import * as fs from 'node:fs';
@@ -97,6 +109,43 @@ function discard(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
 }
 
+/**
+ * The refusals a publish waits out before giving up (ms#2096). Measured on
+ * Windows: a read handle still open on a file of the staged tree refuses the
+ * directory rename with EPERM, for as long as its holder keeps it. EBUSY and
+ * EACCES are the two the issue names with it — the same shape of refusal, a
+ * holder that lets go. Nothing is wrong with the tree, so the refusal is
+ * waited out. Bounded on purpose: a holder that never lets go must still stop
+ * the publish.
+ *
+ * The waits are the issue's own example, not a calibrated bound: 24 replays
+ * of the publish on a real-sized tree met no refusal on po-2024, and a holder
+ * was reported to last hours on po-2028 — beyond any wait made here. The log
+ * says at which attempt the rename goes through; widen these on that evidence.
+ */
+const RENAME_TRANSIENT_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_ATTEMPTS = 4;
+const RENAME_WAITS_MS = [100, 250, 500];
+
+/** Block this thread for `ms`. The publish is a synchronous script: a timer would only fire once it has exited. */
+function waitMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** The refusal a publish stops on: code, both paths and what was tried, readable from another seat without a rerun. */
+function renameRefused(err, stagingDir, vintageDir, attempts) {
+  const code = err && err.code ? String(err.code) : 'no errno code';
+  const refusal = new Error(
+    `[publish-build] the staged tree could not be renamed into place after ${attempts} attempt(s): ${code} — ${stagingDir} → ${vintageDir}. `
+      + 'On Windows a handle still open on a file of that tree refuses its rename — an antivirus or an indexer scanning the fresh copy is the usual suspect. '
+      + 'Nothing was published and the marker was not moved: the previous vintage stays current. '
+      + `Build again; if it fails the same way, find what holds ${stagingDir}.`,
+    { cause: err },
+  );
+  refusal.code = err && err.code;
+  return refusal;
+}
+
 if (fs.existsSync(vintageDir)) {
   const onDisk = vintageNameOnDisk(vintageDir);
   if (onDisk !== vintageId) refuse(`${vintageId}, already on disk,`, onDisk, vintageId, ` Remove ${vintageDir} and rebuild.`);
@@ -114,14 +163,36 @@ if (fs.existsSync(vintageDir)) {
     discard(stagingDir); // not what was hashed: discarded, never renamed
     refuse('the staged copy', onDisk, vintageId, ' Build again.');
   }
-  try {
-    fs.renameSync(stagingDir, vintageDir);
-  } catch (err) {
+  let concurrent = false;
+  let attempts = 0;
+  for (;;) {
+    attempts += 1;
+    try {
+      fs.renameSync(stagingDir, vintageDir);
+      break;
+    } catch (err) {
+      // Read first, retry second: a tree already under the final name is
+      // another publish of the same content, and waiting will not undo that.
+      if (fs.existsSync(vintageDir)) {
+        concurrent = true;
+        break;
+      }
+      if (!RENAME_TRANSIENT_CODES.has(err?.code) || attempts >= RENAME_ATTEMPTS) {
+        discard(stagingDir);
+        throw renameRefused(err, stagingDir, vintageDir, attempts);
+      }
+      const wait = RENAME_WAITS_MS[attempts - 1];
+      console.warn(`[publish-build] rename refused (${err.code}), attempt ${attempts}/${RENAME_ATTEMPTS} — ${stagingDir} → ${vintageDir}; trying again in ${wait} ms`);
+      waitMs(wait);
+    }
+  }
+  if (concurrent) {
     discard(stagingDir);
-    if (!fs.existsSync(vintageDir)) throw err; // a real failure — not a concurrent publish of the same content
     console.log(`[publish-build] ${vintageId} was published concurrently (same content) — reading that one back`);
     const winner = vintageNameOnDisk(vintageDir);
     if (winner !== vintageId) refuse(`${vintageId}, published concurrently,`, winner, vintageId, ` Remove ${vintageDir} and rebuild.`);
+  } else if (attempts > 1) {
+    console.log(`[publish-build] rename went through on attempt ${attempts}/${RENAME_ATTEMPTS}`);
   }
   console.log(`[publish-build] published ${vintageId}`);
   if (bundledFiles > 0) {
@@ -145,6 +216,7 @@ fs.writeFileSync(`${markerFile}.tmp`, `${vintageId}\n`, 'utf-8');
 fs.renameSync(`${markerFile}.tmp`, markerFile);
 console.log(`[publish-build] marker → ${vintageId}`);
 
-const { pruned, pinned } = pruneVintages(root, { currentName: vintageId, retention: RETENTION });
+const { pruned, pinned, reused } = pruneVintages(root, { currentName: vintageId, retention: RETENTION });
+for (const r of reused) console.log(`[publish-build] lift ${r} (pid recycled: its holder started after the pin was written, #5165)`);
 for (const p of pinned) console.log(`[publish-build] keep ${p} (live wrapper ref)`);
 for (const p of pruned) console.log(`[publish-build] pruned ${p}`);

@@ -16,3 +16,13 @@ export * from './services/unified-store/pg-flags.js';
 export * from './services/unified-store/pg-backfill-marker.js';
 export * from './services/unified-store/pg-read-gates.js';
 export * from './utils/shared-state-path.js';
+export * from './services/chat-key.js';
+export * from './services/host-env-snapshot.js';
+export * from './services/embedding-endpoints.js';
+export * from './utils/message-helpers.js';
+export * from './transport/caller-context.js';
+// `services/openai` and `services/chat-key-refresh` are deliberately NOT
+// re-exported here (#4886 S2 grain 7): importing them pulls the OpenAI SDK into
+// every barrel consumer, and the refresh module stats a `.env` at load. Both are
+// reachable through their subpath (`@vibesync/core/services/openai`), which is how
+// the seat adapters consume them.

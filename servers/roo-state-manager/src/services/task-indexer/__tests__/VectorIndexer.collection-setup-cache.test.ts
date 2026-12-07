@@ -171,9 +171,10 @@ describe('VectorIndexer — #4902 collection setup cache', () => {
         // fake-timer block of VectorIndexer.coverage.test.ts: stub the ledger for this
         // test only — this suite asserts collection setup, not ledger contents.
         vi.doMock('../IndexedHashLedger.js', () => ({
-            loadIndexedHashLedger: async () => ({ present: new Set<string>(), absent: new Set<string>() }),
+            loadIndexedHashLedger: async () => ({ present: new Set<string>(), absent: new Set<string>(), heads: new Set<string>() }),
             appendIndexedHashes: async () => undefined,
             appendAbsentHashes: async () => undefined,
+            appendIndexedHeads: async () => undefined,
             clearIndexedHashLedgers: async () => undefined,
         }));
         vi.useFakeTimers();

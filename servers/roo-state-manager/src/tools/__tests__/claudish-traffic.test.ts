@@ -753,3 +753,117 @@ describe('relay mode (#4769) — un sidecar en relais n ecrit AUCUNE ligne [Requ
         expect(text).not.toContain('GAP: traffic STOPPED');
     });
 });
+
+// ── `src` as an X-Forwarded-For list (#5185) ───────────────────────────────
+//
+// Reported 07/12 by myia-po-2025:claudish on the hub: a call that arrives
+// through a forwarder logs `src=<address>, <address>:<port>` — the producer
+// writes its X-Forwarded-For string verbatim (request-logger.ts,
+// resolveSourceIp), comma and space included. `src=(\S+)` stopped at the
+// comma, `(stream|sync)` met the second address: the line was NOT recognised
+// and left no trace — 30 of 882 [Request] lines in 15 min invisible, and the
+// machine filter of a machine whose traffic took that path answered
+// "NOMINAL (silent)".
+//
+// RFC 5737 documentation addresses only: no real address in these fixtures.
+describe('src en liste X-Forwarded-For (#5185)', () => {
+    const XFF = '203.0.113.10, 198.51.100.20:56357';
+    const T = '2026-12-07T00:58:00.000000000Z';
+    const NOW_XFF = Date.parse('2026-12-07T01:00:00.000Z'); // 2 min after the request
+    const REQ_SRC = (src: string, mode = 'stream', machine: string | null = 'myia-po-fict', ts: string = T, ua: string = UA_CLI) =>
+        `${ts} [claudish] [Request] model=glm-5.2 handler=ComposedHandler src=${src} ${mode} msgs=11 max_tokens=128000${machine ? ` machine=${machine}` : ''} ua=${ua}`;
+
+    const OPTS = {
+        bucketMinutes: 30,
+        since: '1h',
+        container: 'claudish-proxy',
+        command: 'docker logs --timestamps --since 1h claudish-proxy',
+        maxOutputLength: 20000,
+        now: NOW_XFF,
+    };
+
+    it('lit une requête arrivée par le WAN : src = la liste entière, le reste intact', () => {
+        const parse = parseClaudishLogLines([REQ_SRC(XFF)]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0]).toMatchObject({
+            src: XFF,
+            mode: 'stream',
+            machine: 'myia-po-fict',
+            model: 'glm-5.2',
+            handler: 'ComposedHandler',
+            ua: UA_CLI,
+            workload: 'interactive',
+        });
+    });
+
+    it('une adresse seule se lit exactement comme avant', () => {
+        const parse = parseClaudishLogLines([REQ_SRC('192.0.2.44', 'stream', 'myia-po-fict-2')]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0].src).toBe('192.0.2.44');
+        expect(parse.requests[0].machine).toBe('myia-po-fict-2');
+    });
+
+    it('trois adresses, la dernière avec port', () => {
+        const list = '203.0.113.10, 198.51.100.20, 192.0.2.30:443';
+        const parse = parseClaudishLogLines([REQ_SRC(list)]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0].src).toBe(list);
+    });
+
+    it('le jeton de mode reste le jeton de mode : sync derrière une liste', () => {
+        const parse = parseClaudishLogLines([REQ_SRC(XFF, 'sync')]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0].mode).toBe('sync');
+    });
+
+    it('un ua qui cite une autre requête ne vole pas les jetons : la PREMIÈRE occurrence est la bonne', () => {
+        // Le ua vient du client. Un groupe glouton `(.+)` lirait jusqu'à la DERNIÈRE
+        // occurrence de ` stream msgs=… max_tokens=…` — celle de la citation — et
+        // rendrait machine=null, ua="x". Ce test épingle le groupe paresseux.
+        const uaQuoting = 'fict-agent/1.0 stream msgs=12 max_tokens=5 ua=x';
+        const parse = parseClaudishLogLines([REQ_SRC(XFF, 'stream', 'myia-po-fict', T, uaQuoting)]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0]).toMatchObject({ src: XFF, mode: 'stream', machine: 'myia-po-fict', ua: uaQuoting });
+    });
+
+    it('sans machine= la requête est lue et reste non attribuée', () => {
+        const parse = parseClaudishLogLines([REQ_SRC(XFF, 'stream', null)]);
+        expect(parse.requests).toHaveLength(1);
+        expect(parse.requests[0].machine).toBeNull();
+    });
+
+    it('filtre machine : la machine d une requête WAN n est plus « NOMINAL (silent) »', () => {
+        const parse = parseClaudishLogLines([BANNER('2026-12-07T00:50:00.000000000Z'), REQ_SRC(XFF)]);
+        const report = renderTrafficReport(parse, { ...OPTS, machineFilter: 'myia-po-fict' });
+        expect(report).toContain('machine filter: myia-po-fict');
+        expect(report).toContain('Requests parsed: 1 (NativeHandler 0 = Anthropic-billed · 1 remapped/not-billed)');
+        expect(report).toContain('VERDICT: traffic ACTIVE');
+        expect(report).not.toContain('NOMINAL (silent)');
+        expect(report).toMatch(/myia-po-fict\s+1 req · native\s+0 · interactive\s+1 · cron\s+0/);
+    });
+
+    it('sans filtre, la ligne WAN et la ligne LAN se comptent toutes deux', () => {
+        const parse = parseClaudishLogLines([REQ_SRC(XFF), REQ_SRC('192.0.2.44', 'stream', 'myia-po-fict-2')]);
+        const report = renderTrafficReport(parse, OPTS);
+        expect(report).toContain('Requests parsed: 2');
+        expect(report).toMatch(/myia-po-fict\s+1 req · native\s+0 · interactive\s+1 · cron\s+0/);
+        expect(report).toMatch(/myia-po-fict-2\s+1 req · native\s+0 · interactive\s+1 · cron\s+0/);
+    });
+
+    it('handler : de bout en bout, la requête WAN entre dans le rapport', async () => {
+        // Le handler lit l'horloge réelle : la ligne doit être FRAÎCHE (2 min). Une
+        // ligne fixée dans le passé rendrait GAP — à juste titre — quelques heures plus tard.
+        const d = new Date(Date.now() - 2 * 60_000);
+        const fresh = `${d.toISOString().slice(0, 19)}.${String(d.getUTCMilliseconds()).padStart(3, '0')}000000Z`;
+        vi.mocked(execFile).mockReset();
+        vi.mocked(execFile).mockImplementation(((_file: string, _args: string[], _opts: any, cb: any) => {
+            cb(null, REQ_SRC(XFF, 'stream', 'myia-po-fict', fresh), '');
+            return {} as any;
+        }) as any);
+        const res = await claudishTraffic.handler({ bucket_minutes: 30, since: '1h', machine: 'myia-po-fict' });
+        const text = (res.content as any)[0].text as string;
+        expect(text).toContain('Requests parsed: 1');
+        expect(text).toContain('VERDICT: traffic ACTIVE');
+        expect(text).not.toContain('NOMINAL (silent)');
+    });
+});

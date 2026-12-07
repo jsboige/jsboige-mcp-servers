@@ -16,7 +16,7 @@ import {
   getPriorityIcon,
   getStatusIcon,
   perReaderStatus
-} from '../../../src/utils/message-helpers.js';
+} from '../src/utils/message-helpers.js';
 
 describe('message-helpers', () => {
   describe('getLocalMachineId', () => {

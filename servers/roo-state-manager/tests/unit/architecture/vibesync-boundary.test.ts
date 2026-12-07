@@ -26,7 +26,11 @@ const CORE_MODULE_GROUPS: Record<string, string> = {
   // S2 grain 4; the file left at src/utils/ is the seat adapter that registers
   // the #1628 `.env` fallback and re-exports the trunk).
   'shared-state-path': 'packages/vibesync-core/src/utils/shared-state-path.ts',
-  'message-helpers': 'src/utils/message-helpers.ts',
+  // Extracted to @vibesync/core (#4886 S2 grain 6, together with
+  // transport/caller-context, its transitive closure); the file left at
+  // src/utils/ is the seat adapter that re-exports the trunk.
+  'message-helpers': 'packages/vibesync-core/src/utils/message-helpers.ts',
+  'caller-context': 'packages/vibesync-core/src/transport/caller-context.ts',
   // Host capability and secret-publication helpers (extracted in #4886 S2 grain 1).
   'server-capabilities': 'packages/vibesync-core/src/utils/server-capabilities.ts',
   'secret-redaction': 'packages/vibesync-core/src/utils/secret-redaction.ts',
@@ -42,7 +46,14 @@ const CORE_MODULE_GROUPS: Record<string, string> = {
   'pg-backfill-marker': 'packages/vibesync-core/src/services/unified-store/pg-backfill-marker.ts',
   'pg-read-gates': 'packages/vibesync-core/src/services/unified-store/pg-read-gates.ts',
   // Chat and embedding clients share their provider and credential lifecycle (G5).
-  openai: 'src/services/openai.ts',
+  // Extracted to @vibesync/core (#4886 S2 grain 7, with its closure: chat-key,
+  // chat-key-refresh, embedding-endpoints, host-env-snapshot); the files left at
+  // src/services/ are the seat adapters that re-export the trunk.
+  openai: 'packages/vibesync-core/src/services/openai.ts',
+  'chat-key': 'packages/vibesync-core/src/services/chat-key.ts',
+  'chat-key-refresh': 'packages/vibesync-core/src/services/chat-key-refresh.ts',
+  'embedding-endpoints': 'packages/vibesync-core/src/services/embedding-endpoints.ts',
+  'host-env-snapshot': 'packages/vibesync-core/src/services/host-env-snapshot.ts',
 };
 const CORE_MODULES = new Set(Object.values(CORE_MODULE_GROUPS));
 
@@ -179,7 +190,13 @@ describe('#2190 step 1 — VibeSync / Vibe-Conversations module boundary', () =>
     expect(readFileSync(fixture, 'utf8')).toContain("import('../../../src/services/lazy-roosync.js')");
     expect(domainOf('src/services/lazy-roosync.ts')).toBe('V');
     expect(domainOf('src/services/task-indexer/VectorIndexer.ts')).toBe('C');
-    expect(domainOf('src/services/openai.ts')).toBe('core');
+    // Since grain 7 the classified module is the TRUNK one; the file left at
+    // src/services/ is a pure adapter whose only edges are bare package
+    // specifiers, so it cannot read as a V/C crossing at all.
+    expect(domainOf('packages/vibesync-core/src/services/openai.ts')).toBe('core');
+    expect(domainOf('src/services/openai.ts')).toBeNull();
+    expect(readFileSync(path.join(ROOT, 'src/services/openai.ts'), 'utf8'))
+      .toContain("export * from '@vibesync/core/services/openai'");
   });
 
   it('declares only core modules that exist, in the path space that owns them', () => {
