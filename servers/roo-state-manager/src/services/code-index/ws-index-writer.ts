@@ -755,6 +755,12 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 					`carries points. Resolve it or repair its index; bootstrap refuses to create a twin (#5197).`
 				);
 			}
+			if (probe.existing.some((v) => typeof v.points_count !== 'number')) {
+				throw new Error(
+					`cannot prove every sibling collection of ${deps.workspaceRoot} is empty: a points_count is ` +
+					`unavailable. An unknown count is not zero; bootstrap refuses to create a twin (#5197).`
+				);
+			}
 			if (probe.variants.some((v) => v.error)) {
 				throw new Error(
 					`cannot prove the primary collection of ${deps.workspaceRoot} is absent: a variant probe ` +

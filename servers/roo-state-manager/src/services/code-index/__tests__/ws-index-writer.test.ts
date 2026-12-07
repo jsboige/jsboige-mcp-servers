@@ -475,6 +475,24 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 		expect(fake.createCalls).toHaveLength(0);
 	});
 
+	test('BOOTSTRAP refuses a sibling whose point count is unknown — unknown is not empty', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const workspaceRoot = 'D:/5197-bootstrap/unknown-count';
+		const sibling = 'ws-' + createHash('sha256').update('d:\\5197-bootstrap\\unknown-count').digest('hex').slice(0, 16);
+		const fake = new FakeWsQdrant({ [sibling]: {} });
+		const deps = baseDeps({ client: fake, workspaceRoot, listFiles: ws.listFiles, bootstrap: true,
+			probeCollections: async () => {
+				const probe = unresolvedProbe(workspaceRoot, sibling);
+				probe.existing[0].points_count = null;
+				probe.variants[0].points_count = null;
+				return probe;
+			} });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/unknown count is not zero/);
+		expect(fake.createCalls).toHaveLength(0);
+		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
 	test('BOOTSTRAP without an eligible file creates no empty collection', async () => {
 		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
 		const fake = new FakeWsQdrant();
