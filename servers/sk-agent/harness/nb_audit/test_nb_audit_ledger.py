@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -90,13 +91,101 @@ def test_pick_caps_skips_and_counts_fresh(tmp_path):
     index = {rels[0]: {"sha256": runner.sha256(repo / rels[0])}}  # fresh record already published
     pr = {rels[1]: [42]}
     items = rels + [R + "A/Gone-CSharp.ipynb"]
-    picked, ahead, unresolved, waved, pr_skip = runner.pick(
+    picked, ahead, unresolved, waved, pr_skip, at_rest = runner.pick(
         items, rels, index, repo, pr, None, per_source=2, lookahead=6)
     assert [r for r, _ in picked] == [rels[2], rels[3]]
-    assert ahead == 1 and pr_skip == [(rels[1], [42])] and waved == 0
+    assert ahead == 1 and pr_skip == [(rels[1], [42])] and waved == 0 and at_rest == 0
     assert unresolved == []  # the cap stopped the walk before the missing notebook
     picked, ahead, *_ = runner.pick(items, rels, index, repo, {}, None, per_source=5, lookahead=2)
     assert ahead == 1 and len(picked) == 1  # lookahead counts fresh records ahead of the bot
+
+
+# --- a notebook that fails is stepped over, not retried forever (07/12) ------------------
+# Measured 06-07/12: two ICT C# twins sat at the head of the Hermes ledger and failed five
+# consecutive passes (0-1 of 3 published each), so the producer spent its whole budget on the
+# same two failures. The rest rests --fail-cooldown hours, then the walk offers it again.
+
+def attempt(repo: Path, rel: str, hours_ago: float = 0) -> dict:
+    """A failure entry as main writes it, for the file as it sits in the repo now."""
+    ts = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+    return {"ts": ts.isoformat(timespec="seconds"), "sha256": runner.sha256(repo / rel),
+            "reason": "parsed=False, call_agent timed out"}
+
+
+def test_a_resting_notebook_is_stepped_over_and_the_walk_goes_on(tmp_path):
+    rels = [R + f"A/N{i}-CSharp.ipynb" for i in range(3)]
+    repo = make_repo(tmp_path, rels)
+    picked, ahead, unresolved, waved, pr_skip, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed={rels[0]: attempt(repo, rels[0])}, cooldown_s=24 * 3600)
+    assert [r for r, _ in picked] == [rels[1], rels[2]]
+    assert at_rest == 1
+
+
+def test_a_rest_notebook_is_offered_again_once_the_cooldown_has_passed(tmp_path):
+    rels = [R + "A/N0-CSharp.ipynb"]
+    repo = make_repo(tmp_path, rels)
+    picked, *_, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed={rels[0]: attempt(repo, rels[0], hours_ago=25)}, cooldown_s=24 * 3600)
+    assert [r for r, _ in picked] == rels and at_rest == 0
+
+
+def test_a_corrective_push_ends_the_rest(tmp_path):
+    rels = [R + "A/N0-CSharp.ipynb"]
+    repo = make_repo(tmp_path, rels)
+    failed = {rels[0]: attempt(repo, rels[0])}
+    (repo / rels[0]).write_text(json.dumps({"cells": [], "rel": rels[0], "fixed": True}),
+                                encoding="utf-8")
+    picked, *_, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed=failed, cooldown_s=24 * 3600)
+    assert [r for r, _ in picked] == rels and at_rest == 0
+
+
+def test_a_zero_cooldown_keeps_the_old_behaviour(tmp_path):
+    rels = [R + "A/N0-CSharp.ipynb"]
+    repo = make_repo(tmp_path, rels)
+    picked, *_, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed={rels[0]: attempt(repo, rels[0])}, cooldown_s=0)
+    assert [r for r, _ in picked] == rels and at_rest == 0
+
+
+@pytest.mark.parametrize("entry", [{"ts": "not a date"}, {"ts": "2026-12-07T03:00:00+00:00"}, None])
+def test_an_unreadable_failure_entry_never_rests_a_notebook(tmp_path, entry):
+    rels = [R + "A/N0-CSharp.ipynb"]
+    repo = make_repo(tmp_path, rels)
+    picked, *_, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed={rels[0]: entry}, cooldown_s=24 * 3600)
+    assert [r for r, _ in picked] == rels and at_rest == 0
+
+
+def test_read_record_separates_publishable_from_resting(tmp_path):
+    digest = "a" * 64
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"parsed": True, "fingerprint": {"sha256": digest}}), encoding="utf-8")
+    rec, why = runner.read_record(good, digest)
+    assert why is None and rec["parsed"] is True
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"parsed": False, "error": "timeout"}), encoding="utf-8")
+    rec, why = runner.read_record(bad, digest)
+    assert rec is None and "timeout" in why
+
+    rec, why = runner.read_record(tmp_path / "absent.json", digest)
+    assert rec is None and why == "no record"
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    rec, why = runner.read_record(broken, digest)
+    assert rec is None and "unreadable record" in why
+
+    secret = tmp_path / "secret.json"
+    secret.write_text(json.dumps({"parsed": True, "api_key": "sk-" + "A" * 30}), encoding="utf-8")
+    rec, why = runner.read_record(secret, digest)
+    assert rec is None and "secret-like" in why
 
 
 def run_runner(monkeypatch, argv: list[str]) -> int:
@@ -138,6 +227,86 @@ def test_runner_rejects_missing_or_malformed_sources(monkeypatch, argv):
     with pytest.raises(SystemExit):
         run_runner(monkeypatch, argv)
 
+
+def two_twins(tmp_path: Path) -> tuple[Path, Path, str, str]:
+    """(repo, Hermes ledger, C# twin a, C# twin b): two twins to audit, their Python twins done."""
+    a, py_a = R + "A/X-CSharp.ipynb", R + "A/X-Python.ipynb"
+    b, py_b = R + "A/Y-CSharp.ipynb", R + "A/Y-Python.ipynb"
+    repo = make_repo(tmp_path, [a, py_a, b, py_b])
+    L = write_ledger(tmp_path, {py_a: {"status": "audité"}, py_b: {"status": "audité"},
+                                a: {"status": "non-audité"}, b: {"status": "non-audité"}})
+    return repo, L, a, b
+
+
+def offline_pass(monkeypatch, repo: Path, failing: set[str]) -> None:
+    """Run the runner without GitHub or the driver: the driver answers 0 and writes one record per
+    notebook, parsed unless it is in `failing`."""
+    real_run = subprocess.run
+
+    def fake_driver(cmd, cwd=None, **_):
+        if cmd[0] == "git":  # the module is shared: the runner's own git calls go through
+            return real_run(cmd, cwd=cwd, **_)
+        out = Path(cmd[cmd.index("--out-dir") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        for rel in cmd[cmd.index("--concurrency") + 2:]:
+            rec = {"notebook": rel, "fingerprint": {"sha256": runner.sha256(repo / rel)},
+                   "findings": [], "verifs": [], "started": "2026-12-07T03:00:00+00:00"}
+            if rel in failing:
+                rec.update(parsed=False, error="APITimeoutError('Request timed out.')")
+            else:
+                rec.update(parsed=True, verdict="RAS", error=None)
+            (out / f"{runner.slug(rel)}.json").write_text(json.dumps(rec), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def no_github(*a):  # the open-PR scan fails open; no series means no checklist call
+        raise RuntimeError("offline")
+    monkeypatch.setattr(runner.subprocess, "run", fake_driver)
+    monkeypatch.setattr(runner, "gh_api", no_github)
+    monkeypatch.setattr(runner, "refresh_clone", lambda r: runner.git(r, "rev-parse", "HEAD").strip())
+
+
+def ledger_argv(tmp_path: Path, repo: Path, L: Path) -> list[str]:
+    return ["--ledger", f"Hermes={L}", "--repo", str(repo),
+            "--landing", str(tmp_path / "landing"), "--work-dir", str(tmp_path / "work")]
+
+
+def landing_index(tmp_path: Path) -> dict:
+    return json.loads((tmp_path / "landing" / "ledger-Hermes" / "index.json")
+                      .read_text(encoding="utf-8"))
+
+
+def test_an_unpublished_attempt_rests_and_the_next_pass_steps_over_it(tmp_path, monkeypatch, capsys):
+    """A notebook the driver fails to parse is parked in the landing index, with the reason and
+    the audited file's sha256, and the next pass steps over it (the measured case: the same
+    failures every pass)."""
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing={a})
+    argv = ledger_argv(tmp_path, repo, L)
+    assert run_runner(monkeypatch, argv) == 0  # 1 of 2 published: a partial yield is a pass
+    out = capsys.readouterr().out
+    assert "published 1/2 records" in out and f"not published {a}: parsed=False" in out
+    idx = landing_index(tmp_path)
+    assert b in idx["records"] and a not in idx["records"]
+    assert "APITimeoutError" in idx["failed"][a]["reason"]
+    assert idx["failed"][a]["sha256"] == runner.sha256(repo / a)
+
+    assert run_runner(monkeypatch, argv + ["--dry-run"]) == 0  # next pass: a rests, b is fresh ahead
+    out = capsys.readouterr().out
+    assert "ledger Hermes: 2 to audit under its rule, 1 fresh ahead, 0 picked, 1 resting" in out
+    assert "nothing to do" in out
+
+    run_runner(monkeypatch, argv + ["--dry-run", "--fail-cooldown", "0"])
+    out = capsys.readouterr().out
+    assert "1 fresh ahead, 1 picked" in out and "resting" not in out  # 0 = retry every pass
+
+
+def test_a_source_without_failures_carries_no_empty_key(tmp_path, monkeypatch, capsys):
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing=set())
+    assert run_runner(monkeypatch, ledger_argv(tmp_path, repo, L)) == 0
+    assert "published 2/2 records" in capsys.readouterr().out
+    idx = landing_index(tmp_path)
+    assert set(idx["records"]) == {a, b} and "failed" not in idx
 
 def landing_with_ledger_records(tmp_path: Path, ledger: Path, rels: list[str]) -> Path:
     landing = tmp_path / "landing"

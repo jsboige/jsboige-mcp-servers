@@ -16,6 +16,11 @@
 # generated artifact OUTSIDE the tree instead of being committed (outputs never enter the
 # tree: a written file would dirty the checkout on every pass). It targets powershell.exe
 # 5.1, present on every seat, not pwsh 7. The scripts stay 5.1-compatible.
+# 2026-12-07: PT50M -> PT85M. The limit bounds the PASS and must exceed what the harness may
+# spend: nb_audit_driver.py gives each of its 2 stages --timeout 2400 s (raised from 1500 with the
+# audit model's request budget), so a pass can legitimately run 80 min. At 50 min the scheduler
+# stops the task tree mid-pass and the runner, which publishes after the driver returns, publishes
+# nothing: the finished records go with the failed ones. Re-register with -Apply between two passes.
 param([switch]$Apply, [switch]$Remove, [string]$Name = 'nbaudit-hourly', [string]$Start = '00:12')
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $wrapper = Join-Path $here 'nb_audit_hourly.ps1'
@@ -49,7 +54,7 @@ $xml = @"
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StartWhenAvailable>false</StartWhenAvailable>
-    <ExecutionTimeLimit>PT50M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT85M</ExecutionTimeLimit>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">
