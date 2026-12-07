@@ -565,6 +565,31 @@ def check_claim(repo: Path, n: int, lane: str, notebook: str,
 # 300 + thread and head legs) and stays ~3x the standalone measurement.
 CLAIM_GUARD_TIMEOUT_S = 600
 CLAIM_TIMEOUT_VERDICT = "deferred-by-claim-timeout"
+# 07/12: the guard exits 2 both when it DECIDES "not scoped" and when it could not MEASURE
+# at all -- a gh leg answered 502/5xx/429, or the IMPLICIT leg was requested and never ran.
+# The first is a verdict, the second is not. Measured that night: seven grains died on
+# `refused-claim-check-not-scoped` whose guard output carried
+# `gh api graphql failed ... HTTP 502` and `IMPLICIT_UNMEASURED`. A refusal that measured
+# nothing is retried with backoff, not consumed.
+CLAIM_UNMEASURED_VERDICT = "deferred-by-claim-unmeasured"
+_GUARD_UNMEASURED_MARKERS = (
+    "implicit_unmeasured", "http 429", "http 50", "502", "503", "504",
+    "rate limit", "timed out", "timeout", "could not resolve host",
+    "temporary failure", "gh exec failed", "gh auth", "not logged in",
+    "authentication required", "bad credentials",
+)
+
+
+def guard_could_not_measure(cc: dict) -> bool:
+    """True when an rc=2 guard run carries an environmental failure, not a verdict.
+
+    A real "not scoped" answer always wins over the markers: those words describe a
+    measurement that DID run.
+    """
+    text = f"{cc.get('out') or ''}\n{cc.get('warnings') or ''}".lower()
+    if "not_scoped" in text or "absent from every open diff" in text:
+        return False
+    return any(m in text for m in _GUARD_UNMEASURED_MARKERS)
 
 
 def _run_claim_guard(argv: list[str], repo: Path):
@@ -879,6 +904,8 @@ def claim_verdict(cc: dict) -> str | None:
     if rc == 3:
         return implicit_verdict(cc)
     if rc != 0:
+        if guard_could_not_measure(cc):
+            return f"{CLAIM_UNMEASURED_VERDICT}:check"
         return "refused-claim-check-not-scoped"
     return None
 

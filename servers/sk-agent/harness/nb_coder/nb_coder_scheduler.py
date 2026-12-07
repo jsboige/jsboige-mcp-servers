@@ -186,6 +186,7 @@ REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
+    "deferred-by-claim-unmeasured",
     "deferred-by-claim-implicit-occupation",
     "deferred-by-github-rate-limit",
     PROVIDER_RATE_LIMIT_VERDICT,

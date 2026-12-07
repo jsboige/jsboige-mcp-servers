@@ -27,6 +27,7 @@ pytest.importorskip("mcp")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nb_coder_driver as nbcd  # noqa: E402
+import nb_coder_scheduler as nbs  # noqa: E402
 
 
 def test_check_claim_scopes_to_the_notebook(monkeypatch, tmp_path):
@@ -58,6 +59,39 @@ def test_claim_verdict_is_fail_closed():
     # absent guard used to KeyError mid-run; now a crash-free refusal
     assert v({"ok": None, "error": "check_lane_claim.py absent"}) == "refused-claim-check-broken"
     assert v({"rc": 0}) is None
+
+
+_GH_502_LINE = (
+    "gh api graphql failed (exit 1): {\"data\":null,\"errors\":[{\"message\":"
+    "\"Something went wrong while executing your query\"}]}\n"
+    "IMPLICIT_UNMEASURED: la jambe IMPLICIT (#14300) a ete demandee mais n'a pas tourne")
+
+
+def test_rc2_that_measured_nothing_is_deferred_not_burned():
+    """07/12: an rc=2 carrying an environmental failure is not a verdict on the claim.
+
+    Seven grains of the night died on `refused-claim-check-not-scoped` while the guard's
+    own output said `HTTP 502` and `IMPLICIT_UNMEASURED` — nothing had been measured.
+    """
+    v = nbcd.claim_verdict
+    assert v({"rc": 2, "out": _GH_502_LINE}) == "deferred-by-claim-unmeasured:check"
+    assert v({"rc": 2, "out": "gh auth: Bad credentials"}) == \
+        "deferred-by-claim-unmeasured:check"
+    # the marker rides in stderr, which lands in `warnings` when stdout exists
+    assert v({"rc": 2, "out": "{}", "warnings": "HTTP 503"}) == \
+        "deferred-by-claim-unmeasured:check"
+    # a real "not scoped" verdict wins over any transient wording around it
+    assert v({"rc": 2, "out": "NOT_SCOPED: path absent ... HTTP 502 seen earlier"}) == \
+        "refused-claim-check-not-scoped"
+    assert v({"rc": 2, "out": "path absent from every open diff"}) == \
+        "refused-claim-check-not-scoped"
+    # no output at all: nothing proves a failed measurement, so it stays a refusal
+    assert v({"rc": 2}) == "refused-claim-check-not-scoped"
+
+
+def test_unmeasured_verdict_is_scheduled_as_a_deferral():
+    """The scheduler only retries the prefixes it knows; an unknown one is a reject."""
+    assert "deferred-by-claim-unmeasured" in nbs.DEFERRED_VERDICT_PREFIXES
 
 
 # The guard's wording (CoursIA scripts/check_lane_claim.py, consumer-side qualification).
