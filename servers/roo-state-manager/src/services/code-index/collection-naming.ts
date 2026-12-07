@@ -766,8 +766,6 @@ export interface WorkspaceCollectionProbe {
 	content_match: {
 		candidates_total: number;
 		candidates_scanned: number;
-		/** #4880/#5197: cold candidates a MISS could not rule out; > 0 means "absence unproven". */
-		unprobed_candidates: number;
 		match: {
 			name: string;
 			jaccard: number;
@@ -938,18 +936,15 @@ export async function probeWorkspaceCollections(
 					}
 				}
 				ranked.sort((a, b) => b.points - a.points);
-				const contentMatchStats = { unprobed_candidates: 0 };
 				const match = await findCollectionByContent(
 					client,
 					ranked.map(r => r.name),
 					getWorkspaceRootSignature(workspacePath),
-					workspacePath,
-					contentMatchStats
+					workspacePath
 				);
 				contentMatch = {
 					candidates_total: ranked.length,
 					candidates_scanned: Math.min(ranked.length, CONTENT_MATCH_MAX_CANDIDATES),
-					unprobed_candidates: contentMatchStats.unprobed_candidates,
 					match: match ? {
 						name: match.name,
 						jaccard: match.jaccard,

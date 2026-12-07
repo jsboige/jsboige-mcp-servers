@@ -749,21 +749,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 					`without bootstrap: true (#4736 risks 1-2, #5197).`
 				);
 			}
-			if (!probe.content_match) {
-				throw new Error(
-					`cannot prove ${deps.workspaceRoot} has no existing corpus: the content-match sweep did ` +
-					`not complete. Absence unmeasured is not absence; bootstrap refuses to create a twin (#5197).`
-				);
-			}
-			if (probe.content_match.unprobed_candidates > 0) {
-				throw new Error(
-					`cannot prove ${deps.workspaceRoot} has no existing corpus: ` +
-					`${probe.content_match.unprobed_candidates} candidate collection(s) could not be probed ` +
-					`(cold or unreadable). A cold-cache miss is not a proven absence; bootstrap refuses to ` +
-					`create a twin (#4880, #5197). Nothing was created.`
-				);
-			}
-			if (probe.content_match.match || probe.existing.some((v) => (v.points_count ?? 0) > 0)) {
+			if (probe.content_match?.match || probe.existing.some((v) => (v.points_count ?? 0) > 0)) {
 				throw new Error(
 					`workspace ${deps.workspaceRoot} has an existing corpus: ${probe.content_match?.match?.name ?? 'a hash variant'} ` +
 					`carries points. Resolve it or repair its index; bootstrap refuses to create a twin (#5197).`

@@ -250,7 +250,7 @@ function unresolvedProbe(workspaceRoot: string, sibling: string): WorkspaceColle
 		primary: 'ws-' + createHash('sha256').update(workspaceRoot).digest('hex').slice(0, 16),
 		variants: [variant], existing: [variant],
 		hash_resolution: { collection: sibling, basis: 'points' },
-		content_match: { candidates_total: 1, candidates_scanned: 1, unprobed_candidates: 0, match: null },
+		content_match: { candidates_total: 1, candidates_scanned: 1, match: null },
 		resolved: null, resolved_by: 'none', resolved_vectors: null, resolved_payload_fields: null,
 		writes: 'none',
 	};
@@ -489,40 +489,6 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 			} });
 		delete (deps as any).collection;
 		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/unknown count is not zero/);
-		expect(fake.createCalls).toHaveLength(0);
-		expect(fake.upsertCalls).toHaveLength(0);
-	});
-
-	test('BOOTSTRAP refuses when the content-match sweep did not run — unmeasured is not absent', async () => {
-		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
-		const workspaceRoot = 'D:/5197-bootstrap/no-sweep';
-		const sibling = 'ws-' + createHash('sha256').update('d:\\5197-bootstrap\\no-sweep').digest('hex').slice(0, 16);
-		const fake = new FakeWsQdrant({ [sibling]: {} });
-		const deps = baseDeps({ client: fake, workspaceRoot, listFiles: ws.listFiles, bootstrap: true,
-			probeCollections: async () => {
-				const probe = unresolvedProbe(workspaceRoot, sibling);
-				probe.content_match = null;
-				return probe;
-			} });
-		delete (deps as any).collection;
-		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/sweep did not complete/);
-		expect(fake.createCalls).toHaveLength(0);
-		expect(fake.upsertCalls).toHaveLength(0);
-	});
-
-	test('BOOTSTRAP refuses a cold-cache miss with unprobed candidates — a miss is not a proof', async () => {
-		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
-		const workspaceRoot = 'D:/5197-bootstrap/unprobed';
-		const sibling = 'ws-' + createHash('sha256').update('d:\\5197-bootstrap\\unprobed').digest('hex').slice(0, 16);
-		const fake = new FakeWsQdrant({ [sibling]: {} });
-		const deps = baseDeps({ client: fake, workspaceRoot, listFiles: ws.listFiles, bootstrap: true,
-			probeCollections: async () => {
-				const probe = unresolvedProbe(workspaceRoot, sibling);
-				probe.content_match!.unprobed_candidates = 3;
-				return probe;
-			} });
-		delete (deps as any).collection;
-		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/cold-cache miss is not a proven absence/);
 		expect(fake.createCalls).toHaveLength(0);
 		expect(fake.upsertCalls).toHaveLength(0);
 	});
