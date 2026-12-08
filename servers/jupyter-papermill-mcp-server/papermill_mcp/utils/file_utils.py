@@ -75,13 +75,25 @@ class FileUtils:
             raise ValueError(f"Invalid notebook format in {path}: {e}")
 
     @staticmethod
-    def write_notebook(notebook: NotebookNode, path: Union[str, Path]) -> Path:
+    def write_notebook(
+        notebook: NotebookNode,
+        path: Union[str, Path],
+        keep_cells_from: Optional[Union[str, Path]] = None,
+    ) -> Path:
         """
         Write a Jupyter notebook to file.
 
         Args:
             notebook: Notebook object to write
             path: Path where to save the notebook
+            keep_cells_from: Optional path of the on-disk document the edit
+                started from. Cells equal to that document's are re-emitted as
+                their RAW JSON objects instead of being re-serialized (#5194):
+                `nbformat.writes` runs `split_lines`, which rewrites an
+                untouched cell's `image/svg+xml` string output into a list of
+                lines -- a git diff on cells nobody edited. The cells the edit
+                changed keep the canonical serialization, and the result is
+                validated before the swap.
 
         Returns:
             Path object for the written file
@@ -109,6 +121,10 @@ class FileUtils:
         # 0-byte notebook. The temp file sits in the same directory so that
         # os.replace stays a same-volume rename.
         content = nbformat.writes(notebook)
+        if keep_cells_from is not None:
+            content = FileUtils._with_raw_untouched_cells(
+                content, Path(keep_cells_from)
+            )
         if not content.endswith("\n"):
             content += "\n"
         # mkstemp creates the file 0600; keep the mode open() would have given
@@ -138,6 +154,83 @@ class FileUtils:
             raise
 
         return path
+
+    @staticmethod
+    def _with_raw_untouched_cells(content: str, source_path: Path) -> str:
+        """Restore the on-disk JSON of the cells an edit did not change (#5194).
+
+        ``nbformat.writes`` applies ``split_lines`` to every cell, so an output
+        held as a single string (``image/svg+xml``, ``text/*``) is rewritten as
+        a list of lines even on a cell the edit never addressed. For each cell
+        whose canonical serialization round-trips to the SAME value as the
+        on-disk original -- i.e. the edit did not touch it -- the raw object
+        read from the file is substituted back. Cells the edit changed keep the
+        canonical form. The assembled document is validated; if the source file
+        cannot be read or the result does not validate, ``content`` is returned
+        unchanged (a whole-notebook write is still better than no write).
+        """
+        try:
+            raw_text = source_path.read_text(encoding="utf-8")
+            original = json.loads(raw_text)
+            edited = json.loads(content)
+        except (OSError, ValueError):
+            return content
+
+        original_cells = original.get("cells") or []
+        edited_cells = edited.get("cells") or []
+
+        # Match each edited cell to its on-disk original: by id (survives
+        # insert/remove), falling back to position for id-less notebooks.
+        by_id = {c.get("id"): c for c in original_cells if c.get("id")}
+        result_cells = []
+        for idx, cell in enumerate(edited_cells):
+            original_cell = None
+            cell_id = cell.get("id")
+            if cell_id and cell_id in by_id:
+                original_cell = by_id[cell_id]
+            elif idx < len(original_cells) and not original_cells[idx].get("id"):
+                original_cell = original_cells[idx]
+            if original_cell is None:
+                result_cells.append(cell)
+                continue
+            # If canonically serializing the ORIGINAL yields this edited cell,
+            # the edit left it untouched -> restore the raw on-disk object.
+            # Wrap each cell in a minimal notebook so nbformat.writes applies
+            # the same split_lines normalization to both sides: only real
+            # content changes then keep the new serialization.
+            try:
+                original_canonical = FileUtils._canonical_cell(original_cell)
+                if original_canonical == cell:
+                    result_cells.append(original_cell)
+                else:
+                    result_cells.append(cell)
+            except Exception:
+                result_cells.append(cell)
+
+        edited["cells"] = result_cells
+        try:
+            candidate = json.dumps(edited, indent=1, sort_keys=True, separators=(",", ": "), ensure_ascii=False)
+            nbformat.validate(nbformat.reads(candidate, as_version=4))
+        except Exception:
+            return content
+        return candidate
+
+    @staticmethod
+    def _canonical_cell(cell: Dict[str, Any]) -> Dict[str, Any]:
+        """Serialize one cell the way ``nbformat.writes`` would (#5194).
+
+        A cell is not a valid document on its own, so wrap it in a minimal
+        notebook, serialize, and read the cell back: ``split_lines`` and
+        ``strip_transient`` apply exactly as in a whole-notebook write.
+        """
+        wrapper = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [cell],
+        }
+        text = nbformat.writes(nbformat.from_dict(wrapper))
+        return json.loads(text)["cells"][0]
 
     @staticmethod
     def normalize_newlines(path: Union[str, Path]) -> bool:
