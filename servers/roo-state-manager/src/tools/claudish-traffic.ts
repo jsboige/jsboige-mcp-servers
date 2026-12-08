@@ -66,6 +66,10 @@
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { execFile } from 'child_process';
 import { sanitizeInt } from '@vibesync/core/utils/int-validator';
+// #5208 -- ONE source for name/description/inputSchema: the definition ListTools
+// serves (registry.ts returns allToolDefinitions). The object below spreads it;
+// the registry only ever calls `.handler`.
+import { claudishTrafficDefinition } from './tool-definitions.js';
 
 // #3391: docker logs maxBuffer. Node default is 1 MB; the hub emits 5-6k
 // lines/h (~14 MB for --since 12h). 128 MB keeps --since 12h+ safe.
@@ -607,22 +611,10 @@ async function discoverClaudishContainers(contextArgs: string[]): Promise<string
 
 // ── Tool ───────────────────────────────────────────────────────────────────
 
+// #5208 -- metadata comes from the served definition. A description written here
+// is one no client receives (the #4769 / #5201 corrections were).
 export const claudishTraffic = {
-    name: 'claudish_traffic',
-    description:
-        'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme de trafic TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, ligne déclarative "GAP: traffic STOPPED at <ts>" quand le trafic est arrêté — répond "ce trafic persiste-t-il ?" sans second appel ni grep (#3391, #3174). handler=NativeHandler = seul chemin facturé Anthropic (ComposedHandler = remappé, non facturé). reqN est remis à zéro à chaque bannière de démarrage process. [resp]/[ttft] ne portent pas machine= — les comptages sont request-based. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, PAS une panne — SAUF (a) corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux ; (b) sidecar en mode RELAIS (#4769) : il transmet au hub et n’écrit AUCUNE ligne [Request] (le routage se fait sur le hub) — l’outil le détecte (bascule `[Relay] … relay resumed` / `→ AUTONOMOUS`, et flux [ttft] sans [Request] ; le repli par requête `→ this request served LOCALLY` n’est PAS une bascule, #5201) et rend un verdict `RELAY:` avec le décompte des [ttft] par modèle DEMANDÉ (le modèle servi vit dans les logs du hub) ; un zéro [Request] n’y est PAS un silence. Ne throw jamais.',
-    inputSchema: {
-        type: 'object',
-        properties: {
-            bucket_minutes: { type: 'number', description: 'REQUIRED. Histogram bucket size in minutes, integer (e.g. 5, 30). Buckets are rendered up to the current time.' },
-            since: { type: 'string', description: 'docker logs --since window: "30m", "2h", "1h30m", or absolute ISO timestamp WITH timezone ("2026-10-01T12:00:00Z" — a datetime without Z/offset is rejected, it would be read in the server local time). Default "2h". Hub emits 5-6k lines/h.' },
-            container: { type: 'string', description: 'Container name. Default "claudish-proxy"; if the default is absent and exactly one other claudish* container runs here, it is auto-selected (with a visible note). An explicitly-passed name is never substituted — candidates are listed instead.' },
-            machine: { type: 'string', description: 'Filter to a single machine tag (x-claudish-machine header value).' },
-            docker_context: { type: 'string', description: 'EXPERIMENTAL (#3391, not yet fleet-validated): docker --context to query a remote hub from another machine. Empty string or null selects the local default context (no --context flag), like machine:""' },
-            max_output_length: { type: 'number', description: 'Hard bound on rendered output characters (default 20000; values below 500 are rejected).' },
-        },
-        required: ['bucket_minutes'],
-    },
+    ...claudishTrafficDefinition,
     async handler(args: {
         bucket_minutes?: number;
         since?: string;

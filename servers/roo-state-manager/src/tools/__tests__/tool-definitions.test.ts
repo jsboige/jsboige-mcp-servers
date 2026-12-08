@@ -62,6 +62,9 @@ import { MessagesArgsSchema } from '../roosync/messages.js';
 // #3985 drift-guard: idem pour roosync_storage_management (maintenanceAction handler-orphelin)
 import { StorageManagementArgsSchema } from '../roosync/storage-management.js';
 import { conversationBrowserTool } from '../conversation/conversation-browser.js';
+// #5208 — the handler-side object must reuse the SERVED definition: a second
+// description on the tool object is one tools/list never serves.
+import { claudishTraffic } from '../claudish-traffic.js';
 // #4352 (ms#1660 review): enum↔union parity — the served error_class enum must
 // track the IndexingErrorClass union; type-only import, no runtime edge.
 import type { IndexingErrorClass } from '../../types/indexing.js';
@@ -582,6 +585,27 @@ describe('tool-definitions.ts — Schema Validation', () => {
             // Pin the convention: a snake_case twin would look "documented" while
             // remaining dead (handler reads camelCase only).
             expect(props).not.toHaveProperty('wait_for_archives');
+        });
+    });
+
+    // #5208 — same class as #1038/#3254/#4352, on the DESCRIPTION: the #4769
+    // (relay mode) and #5201 (per-request fallback) corrections were written
+    // into the tool object's description, which tools/list never serves. The
+    // served definition said "zero requests = nominal silence" — on a relay
+    // seat that zero is the normal regime.
+    describe('#5208 drift-guard — claudish_traffic description served ≡ handler metadata', () => {
+        it('served definition carries the RELAY clause (switch = relay resumed / → AUTONOMOUS, never the per-request fallback)', () => {
+            const served = claudishTrafficDefinition.description;
+            expect(served).toContain('relay resumed');
+            expect(served).toContain('→ AUTONOMOUS');
+            expect(served).toMatch(/served LOCALLY[^]*?PAS une bascule/);
+            expect(served).toMatch(/zéro \[Request\] n.y est PAS un silence/);
+        });
+
+        it('handler metadata reuses the definition served by tools/list (one source)', () => {
+            expect(claudishTraffic.name).toBe(claudishTrafficDefinition.name);
+            expect(claudishTraffic.description).toBe(claudishTrafficDefinition.description);
+            expect(claudishTraffic.inputSchema).toBe(claudishTrafficDefinition.inputSchema);
         });
     });
 
