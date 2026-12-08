@@ -47,14 +47,14 @@ of one harness was the mistake this cutover ends.
 ## Notebook enumeration
 
 `nb_coder/nb_coder_spec.py enumerate --repo <checkout>` reads notebooks without modifying them.
-This file is the first of the three commands announced by ms#1927: `classify` and `draft` are
-later grains and do not exist yet. U0 is the whole repository; U2 restricts Python notebooks
+This entry point implements `enumerate` and `classify`; `draft` remains a later grain. U0 is the whole repository; U2 restricts Python notebooks
 to directories containing a C# kernelspec notebook. Language comes exclusively from `metadata.kernelspec.language`. A twin
 is either the `python:` field of a first-level fiche in `scripts/notebook_tools/twin_pairs.d/`
 or a sibling named `<stem>-CSharp.ipynb` (the `-Python` suffix is removed first). The
 registry reader accepts block-style mappings with simple quoted or plain values; flow-style
 mappings are ignored. `--no-registry-rule` disables the registry leg. `--ref <sha>` reads
 tracked non-symlink blobs at that revision without checkout and checks the reference counts.
+`cat-file --batch` requires a full clone for practical performance; partial clones may fetch blobs slowly.
 
 Language mapping is case-insensitive: `python` → Python; `c#`, `csharp`, `.net-csharp` →
 C#; any language starting with `lean` → Lean; `rust` → Rust; all others → unknown.
@@ -69,6 +69,22 @@ partition 1 497/493/72/72/29; measured under one consistent rule it is
 counted as unknown minus that one. The 73 C# directories are reproduced only by the family
 rule. A kernelspec describes the kernel, not necessarily the cell content: Python notebooks
 can contain Lean magics. Counts depend on the revision.
+
+## Notebook portability classification
+
+`python -X utf8 -I servers/sk-agent/harness/nb_coder/nb_coder_spec.py classify --repo <checkout> --ref 5b0c4b98dc --summary` classifies U2. `--u0` selects U0. Without `--ref`, it reads the working tree. The control checks counts only at the pinned commit.
+
+The documented rule reads import lines in code cells, including indented imports and each comma-separated module. It matches case-sensitively. Resolution is the running Python's stdlib, then local (top-level directory, any Python file stem, or parent of `__init__.py`), then the versioned lists. RED dominates YELLOW. Otherwise unknown imports yield UNKNOWN; no unknown imports yields GREEN. RED and YELLOW retain their named unknowns. The output includes `sys.version`.
+
+`published_class` reproduces the issue's historical raw-file reading with a local index without package parents. It does not see indented imports or modules after the first in `import a, b`. It may see markdown or output lines. Each record also carries `published_unknown_modules`, so the historical "40 UNKNOWN named" are recoverable from the output: in that reading UNKNOWN is a sub-count of GREEN (46 clean + 40 unknown-bearing = 86), not a fourth disjoint class, which is why the summary adds it back into GREEN. On commit `5b0c4b98dc`, Python 3.13.16, documented rule and complete index yield GREEN 44, YELLOW 113, RED 275, UNKNOWN 30. The historical reading and naive index yield GREEN 86, YELLOW 114, RED 262, including 40 unknown-bearing GREEN notebooks. These figures are tied to the commit, rule and index; main moves.
+
+The control resolves `--ref` to a full object id once, reads that id everywhere, prints it as `resolved`, and pins the counts only when it equals the pinned commit `5b0c4b98dcb1ece878bd0d060b56e64a4b11857a` — compared by equality, never by prefix, so a branch that points at exactly that commit passes and any other object id is reported `skipped`.
+
+The import grammar is the issue's `^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.,\s]+))`, with the from-branch's word boundary tightened (so `important` is not a `from`) and the list narrowed to `[ \t]` separators (a non-breaking space is not a separator). The captured list must yield at least one module name: `import ,` or `import os, "x"` is reported as an unparseable import list, never GREEN by silence.
+
+Cells are not executed. Conditional imports are not distinguished; commented-out lines are not matched. An import line the rule cannot read — another language inside a cell, such as Solidity `import "x.sol";`, or an unparseable import list — is named in `errors` and the command exits 1; the classes emitted in that case are **partial** (the offending line was classed without its import), and on a moving `main` that is a finding, not a crash. The kernelspec identifies the kernel, not the content. The lists are not proof of portability. Time per spec is not measured by this grain: it writes no spec; measure that effect when `draft` exists.
+
+The two scripts that produced the reference figures are kept under `nb_coder/provenance/`, verbatim below a header, as evidence: the harness never runs them.
 
 ## Path resolution (no seat binding)
 

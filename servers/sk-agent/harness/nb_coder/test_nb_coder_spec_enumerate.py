@@ -49,6 +49,7 @@ def tree(tmp_path_factory):
 def test_counts(tree):
     files = spec.read_tree(tree, None)
     actual = spec.enumerate_tree(files)
+    # This synthetic fixture pins the historical partition, not the corrected real-tree partition.
     assert actual["partition"] == {"python": 1497, "csharp": 493, "lean": 72, "rust": 72, "unknown": 29}
     assert len(actual["u2"]) == 462
     assert len(actual["u0"]) == 1106
@@ -89,6 +90,11 @@ def test_discriminating_cases():
     assert set(result["u0"]) == {"parent/alone.ipynb", "s/fake-CSharp.ipynb", "s/flow.ipynb", "s/block.ipynb", "s/nested.ipynb"}
     assert set(result["u2"]) == {"s/fake-CSharp.ipynb", "s/flow.ipynb", "s/block.ipynb", "s/nested.ipynb"}
     assert json.dumps(result).encode() == json.dumps(spec.enumerate_tree(dict(reversed(list(files.items()))))).encode()
+
+
+def test_language_whitespace():
+    files = {'s/cs.ipynb': notebook('C#'), 's/py.ipynb': notebook(' python ')}
+    assert spec.enumerate_tree(files)['u2'] == ['s/py.ipynb']
 
 
 def test_normalization():
