@@ -61,9 +61,50 @@ package. The RSM keeps a thin adapter at the old path
 (`src/config/server-config.ts`) that owns both and re-exports the trunk, so no
 import site and no `vi.mock` changed.
 
-The remaining trunk modules (`message-helpers`,
-`unified-store/*` stores, `openai`) stay in the RSM for later grains: their fan-in measured
-1000+ import sites, which is not reviewable as one change.
+Grain 6 added the messaging helpers — machine/workspace identity resolution,
+the `as` trust gate, the recipient predicates and the message formatting. Their
+closure travelled with them:
+
+| Module | Source before |
+|---|---|
+| `utils/message-helpers` | `servers/roo-state-manager/src/utils/message-helpers.ts` |
+| `transport/caller-context` | `servers/roo-state-manager/src/transport/caller-context.ts` |
+
+Grain 7 added the chat and embedding clients with their credential lifecycle.
+The one seat-specific fact stayed in the seat: `chat-key-refresh` resolves the
+`.env` of the server that imports it, so `src/services/chat-key-refresh.ts`
+registers its own package root through `setChatEnvRoot()` before re-exporting.
+
+| Module | Source before |
+|---|---|
+| `services/openai` | `servers/roo-state-manager/src/services/openai.ts` |
+| `services/chat-key` | `servers/roo-state-manager/src/services/chat-key.ts` |
+| `services/chat-key-refresh` | `servers/roo-state-manager/src/services/chat-key-refresh.ts` |
+| `services/embedding-endpoints` | `servers/roo-state-manager/src/services/embedding-endpoints.ts` |
+| `services/host-env-snapshot` | `servers/roo-state-manager/src/services/host-env-snapshot.ts` |
+
+`services/openai` and `services/chat-key-refresh` are reachable by subpath only:
+importing them from the barrel would pull the OpenAI SDK into every consumer,
+and the refresh module stats a `.env` at load.
+
+Grain 8 added the storage and indexing vocabulary. Every file left at the
+historical path is a pure `export *` adapter — `export type *` would have dropped
+the runtime values below — so no import site changed:
+
+| Module | Runtime values it carries |
+|---|---|
+| `types/conversation` (+ its closure `types/indexing`) | `RooStorageError` and its two subclasses |
+| `types/indexing` | `INDEX_VERSION_CURRENT`, the retry/backoff defaults, `getReindexChangedAfterMs`, `isStuckRetry` |
+| `services/unified-store/types` | `PINNED_TAG` |
+| `models/synthesis/SynthesisModels` | none (types only) |
+
+These four are subpath-only too. They are the storage, indexing and synthesis
+vocabulary — callers reach them by subpath, and the barrel stays the shared
+*utility* surface rather than a re-export of every contract the package holds.
+
+What remains in the RSM are the `unified-store/*` stores and the
+conversation/indexing services that read them: their fan-in measured 1000+
+import sites, which is not reviewable as one change.
 
 ## Consuming it
 

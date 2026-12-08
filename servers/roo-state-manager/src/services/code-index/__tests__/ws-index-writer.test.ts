@@ -9,7 +9,9 @@
  *  - PREFIX VALIDATION: a wrong absolute prefix refuses the run (twin-id gate);
  *  - SINGLE WRITER: a foreign sentinel refuses the write, only an explicit
  *    takeover gets past, and takeover does NOT cross a model change;
- *  - NEVER BOOTSTRAP: no served collection → refusal, createCollection never called;
+ *  - BOOTSTRAP (#5197): explicit opt-in creates the missing PRIMARY collection,
+ *    copies a unique sibling vector config or probes the embedder, refuses a
+ *    foreign writer, a probe error or an existing corpus; dry run writes nothing;
  *  - DRY RUN DEFAULT: a dry run writes nothing at all (no sentinel even);
  *  - WRITE FIRST, COLLECT BY ID (#4938): a modified file ends up owning exactly
  *    its new blocks — old orphaned ids gone, shared ids never deleted,
@@ -52,6 +54,7 @@ import {
 	toZooPointPayload,
 	zooPointId,
 } from '../zoo-parity.js';
+import type { WorkspaceCollectionProbe } from '../collection-naming.js';
 import type { QdrantLike } from '../supplement-index.js';
 
 const PREFIX = 'd:\\test\\ws';
@@ -237,6 +240,22 @@ function expectedBlocks(prefix: string, relPath: string, content: string) {
 	return parseZooMarkdownContent(joinZooWriterPath(prefix, toNativeRel(relPath)), content);
 }
 
+function unresolvedProbe(workspaceRoot: string, sibling: string): WorkspaceCollectionProbe {
+	const variant = {
+		name: sibling, exists: true, points_count: 0,
+		vectors: { size: 4, distance: 'Cosine' }, payload_fields: {},
+	};
+	return {
+		workspace: workspaceRoot,
+		primary: 'ws-' + createHash('sha256').update(workspaceRoot).digest('hex').slice(0, 16),
+		variants: [variant], existing: [variant],
+		hash_resolution: { collection: sibling, basis: 'points' },
+		content_match: { candidates_total: 1, candidates_scanned: 1, match: null },
+		resolved: null, resolved_by: 'none', resolved_vectors: null, resolved_payload_fields: null,
+		writes: 'none',
+	};
+}
+
 // ── Workspace fixture ─────────────────────────────────────────────────────────
 
 const tempDirs: string[] = [];
@@ -350,12 +369,136 @@ describe('validateHashPathPrefix (#4736 P3)', () => {
 // ── The writer run ────────────────────────────────────────────────────────────
 
 describe('runWsIndexWriter (#4736 P3)', () => {
-	test('refuses when no served collection resolves — and never bootstraps one', async () => {
+	test('refuses when no served collection resolves without bootstrap: true', async () => {
 		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
 		const fake = new FakeWsQdrant(); // ZERO collections
 		const deps = baseDeps({ client: fake, workspaceRoot: ws.root });
 		delete (deps as any).collection; // force the probe path
 		await expect(runWsIndexWriter(deps)).rejects.toThrow(/NEVER bootstraps/);
+		expect(fake.createCalls).toHaveLength(0);
+		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
+	test('BOOTSTRAP dry run plans the primary collection but writes nothing (#5197)', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant();
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true });
+		delete (deps as any).collection;
+		const report = await runWsIndexWriter(deps);
+		expect(report.status).toBe('dry_run');
+		expect(report.collection).toMatch(/^ws-[0-9a-f]{16}$/);
+		expect(report.collection_exists).toBe(false);
+		expect(report.created_collection).toBe(false);
+		expect(report.vector_config).toEqual({ size: 4, distance: 'Cosine' });
+		expect(fake.createCalls).toHaveLength(0);
+		expect(fake.upsertCalls).toHaveLength(0);
+		expect(fake.deleteCalls).toHaveLength(0);
+		expect((deps as any).embedLog).toHaveLength(1); // dimension probe only
+	});
+
+	test('BOOTSTRAP creates the primary collection and claims it without any sibling template', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const primary = 'ws-' + createHash('sha256').update(ws.root).digest('hex').slice(0, 16);
+		const fake = new FakeWsQdrant();
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true });
+		delete (deps as any).collection;
+		const report = await runWsIndexWriter({ ...deps, dryRun: false });
+		expect(report.collection).toBe(primary);
+		expect(report.created_collection).toBe(true);
+		expect(report.collection_exists).toBe(true);
+		expect(fake.createCalls).toEqual([{ collection: primary, body: { vectors: { size: 4, distance: 'Cosine' } } }]);
+		expect(report.points_written).toBeGreaterThan(0);
+		expect((await readWsWriterRecord(fake, primary))?.writer).toBe('web1:roo-extensions');
+		expect((deps as any).embedLog).toContainEqual(['bootstrap collection dimension probe']);
+	});
+
+	test('BOOTSTRAP mirrors a non-served EMPTY sibling vector config without a dimension probe', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const sibling = 'ws-' + createHash('sha256').update(ws.root.toLowerCase()).digest('hex').slice(0, 16);
+		const fake = new FakeWsQdrant({ [sibling]: { size: 4, distance: 'Cosine' } });
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true });
+		delete (deps as any).collection;
+		const report = await runWsIndexWriter({ ...deps, dryRun: false });
+		expect(report.vector_config).toEqual({ size: 4, distance: 'Cosine' });
+		expect(report.created_collection).toBe(true);
+		expect((deps as any).embedLog).not.toContainEqual(['bootstrap collection dimension probe']);
+	});
+
+	test('BOOTSTRAP refuses a foreign writer on an existing non-served sibling', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const workspaceRoot = 'D:/5197-bootstrap/writer';
+		const sibling = 'ws-' + createHash('sha256').update('d:\\5197-bootstrap\\writer').digest('hex').slice(0, 16);
+		const fake = new FakeWsQdrant({ [sibling]: {} });
+		fake.collections.get(sibling)!.points.set(WS_WRITER_SENTINEL_ID, {
+			vector: [0, 0, 0, 0],
+			payload: { writer: 'web2:roo-extensions', since: '2026-12-07T00:00:00Z', collection: sibling },
+		});
+		const deps = baseDeps({ client: fake, workspaceRoot, listFiles: ws.listFiles, bootstrap: true,
+			probeCollections: async () => unresolvedProbe(workspaceRoot, sibling) });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/foreign writer on the path/);
+		expect(fake.createCalls).toHaveLength(0);
+		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
+	test('BOOTSTRAP refuses an undecidable variant probe — an error is not absence', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant();
+		const realGet = fake.getCollection.bind(fake);
+		let probes = 0;
+		(fake as any).getCollection = async (name: string) => {
+			probes++;
+			if (probes === 2) throw new Error('Request Timeout');
+			return realGet(name);
+		};
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/cannot prove .* absent/);
+		expect(fake.createCalls).toHaveLength(0);
+	});
+
+	test('BOOTSTRAP refuses an existing non-empty corpus — no twin collection', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const workspaceRoot = 'D:/5197-bootstrap/corpus';
+		const sibling = 'ws-' + createHash('sha256').update('d:\\5197-bootstrap\\corpus').digest('hex').slice(0, 16);
+		const fake = new FakeWsQdrant({ [sibling]: {} });
+		seedZooPoints(fake, sibling, PREFIX, 'docs/a.md', DOC_V1);
+		const deps = baseDeps({ client: fake, workspaceRoot, listFiles: ws.listFiles, bootstrap: true,
+			probeCollections: async () => {
+				const probe = unresolvedProbe(workspaceRoot, sibling);
+				probe.existing[0].points_count = 2;
+				probe.variants[0].points_count = 2;
+				return probe;
+			} });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/existing corpus/);
+		expect(fake.createCalls).toHaveLength(0);
+	});
+
+	test('BOOTSTRAP refuses a sibling whose point count is unknown — unknown is not empty', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const workspaceRoot = 'D:/5197-bootstrap/unknown-count';
+		const sibling = 'ws-' + createHash('sha256').update('d:\\5197-bootstrap\\unknown-count').digest('hex').slice(0, 16);
+		const fake = new FakeWsQdrant({ [sibling]: {} });
+		const deps = baseDeps({ client: fake, workspaceRoot, listFiles: ws.listFiles, bootstrap: true,
+			probeCollections: async () => {
+				const probe = unresolvedProbe(workspaceRoot, sibling);
+				probe.existing[0].points_count = null;
+				probe.variants[0].points_count = null;
+				return probe;
+			} });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/unknown count is not zero/);
+		expect(fake.createCalls).toHaveLength(0);
+		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
+	test('BOOTSTRAP without an eligible file creates no empty collection', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant();
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: async () => [], bootstrap: true });
+		delete (deps as any).collection;
+		await expect(runWsIndexWriter({ ...deps, dryRun: false })).rejects.toThrow(/without an eligible file/);
 		expect(fake.createCalls).toHaveLength(0);
 		expect(fake.upsertCalls).toHaveLength(0);
 	});

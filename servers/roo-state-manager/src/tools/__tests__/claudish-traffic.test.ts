@@ -702,6 +702,46 @@ describe('relay mode (#4769) — un sidecar en relais n ecrit AUCUNE ligne [Requ
         expect(report).toContain('GAP: traffic STOPPED at 2026-11-16T00:05:00Z');
     });
 
+    // #5201 — `[Relay] forward failed (…) → this request served LOCALLY` is
+    // logged PER FAILING REQUEST (claudish relay.ts:505); the mode only changes
+    // when the consecutive-failure threshold logs `→ AUTONOMOUS` (relay.ts:488).
+    // Reading the fallback as a switch terminated the relay state, so a single
+    // transient transfer error turned a NOMINAL relay into GAP / silent.
+    const PER_REQUEST_FALLBACK = (ts: string) =>
+        `${ts} [Relay] forward failed (forward-connect: Error: socket closed) → this request served LOCALLY [1/2 before AUTONOMOUS]`;
+
+    it('une ligne de repli par requete n est PAS une bascule : le relais reste RELAY', () => {
+        const report = renderRelay([
+            ...RELAY_LINES,
+            PER_REQUEST_FALLBACK('2026-11-16T00:14:00.000000000Z'),
+        ]);
+        expect(report).toContain('RELAY: this sidecar forwards to the hub since 2026-11-16T00:06:00Z');
+        expect(report).not.toContain('GAP: traffic STOPPED');
+        expect(report).not.toContain('NOMINAL (silent)');
+    });
+
+    it('le repli par requete ne desactive pas l inference : [ttft] sans [Request] restent RELAY', () => {
+        const report = renderRelay([
+            PER_REQUEST_FALLBACK('2026-11-16T00:10:30.000000000Z'),
+            RELAY_TTFT('2026-11-16T00:11:00.000000000Z', 'fict-model-alpha'),
+            RELAY_TTFT('2026-11-16T00:12:00.000000000Z', 'fict-model-gamma'),
+        ]);
+        expect(report).toContain('RELAY:');
+        expect(report).toContain('INFERRED');
+        expect(report).not.toContain('NOMINAL (silent)');
+        expect(report).not.toContain('GAP: traffic STOPPED');
+    });
+
+    it('parseur : le repli n entre pas dans modeSwitches, `→ AUTONOMOUS` y entre', () => {
+        const fallback = parseClaudishLogLines([
+            PER_REQUEST_FALLBACK('2026-11-16T00:14:00.000000000Z'),
+        ]);
+        expect(fallback.modeSwitches).toHaveLength(0);
+        const down = parseClaudishLogLines([LOCAL_SWITCH('2026-11-16T00:15:00.000000000Z')]);
+        expect(down.modeSwitches).toHaveLength(1);
+        expect(down.modeSwitches[0].mode).toBe('local');
+    });
+
     it('infere le relais quand la fenetre ne contient AUCUNE ligne de bascule', () => {
         // --since 30m pendant que le relais dure depuis 6 h : aucune bascule dans
         // la fenetre, mais des [ttft] sans [Request]. L'ancien rendu : NOMINAL silent.

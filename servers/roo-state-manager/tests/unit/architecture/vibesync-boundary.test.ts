@@ -39,8 +39,14 @@ const CORE_MODULE_GROUPS: Record<string, string> = {
   errors: 'packages/vibesync-core/src/types/errors.ts',
   'diagnose-contracts': 'src/types/diagnose-contracts.ts',
   'diagnose-registry': 'src/services/diagnose-registry.ts',
-  // PostgreSQL primitives shared by both future servers.
-  'store-types': 'src/services/unified-store/types.ts',
+  // PostgreSQL row contracts shared by both future servers, with their closure
+  // (extracted in #4886 S2 grain 8; the files left at the historical paths —
+  // services/unified-store/types.ts, types/conversation.ts, types/indexing.ts,
+  // models/synthesis/SynthesisModels.ts — are the seat adapters).
+  'store-types': 'packages/vibesync-core/src/services/unified-store/types.ts',
+  'conversation-types': 'packages/vibesync-core/src/types/conversation.ts',
+  'indexing-types': 'packages/vibesync-core/src/types/indexing.ts',
+  'synthesis-models': 'packages/vibesync-core/src/models/synthesis/SynthesisModels.ts',
   // Extracted to @vibesync/core (#4886 S2 grain 3).
   'pg-flags': 'packages/vibesync-core/src/services/unified-store/pg-flags.ts',
   'pg-backfill-marker': 'packages/vibesync-core/src/services/unified-store/pg-backfill-marker.ts',
