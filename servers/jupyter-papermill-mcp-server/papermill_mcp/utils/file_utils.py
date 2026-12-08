@@ -6,6 +6,7 @@ Provides helper functions for notebook file manipulation.
 
 import difflib
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -14,6 +15,8 @@ from typing import Dict, List, Optional, Any, Tuple, Union
 import nbformat
 from nbformat import NotebookNode
 from nbformat.v4 import new_notebook, new_code_cell, new_markdown_cell, new_raw_cell
+
+logger = logging.getLogger(__name__)
 
 
 class FileUtils:
@@ -94,8 +97,12 @@ class FileUtils:
                 `nbformat.writes` runs `split_lines`, which rewrites an
                 untouched cell's `image/svg+xml` string output into a list of
                 lines -- a git diff on cells nobody edited -- and re-imposes its
-                own key order and indentation on the whole file. The spliced
-                result is validated before the swap.
+                own key order and indentation on the whole file. The promise
+                holds whether or not the file's cells carry an `id`: an id
+                nbformat would invent for a cell that has none is not written.
+                The spliced result is validated before the swap; when the
+                document cannot be spliced the canonical serialization is
+                written instead, and the decline is logged.
 
         Returns:
             Path object for the written file
@@ -176,16 +183,16 @@ class FileUtils:
         Returns None when the document cannot be spliced (no ``cells`` array, an
         unreadable source, an unexpected layout, an invalid result): the caller
         then writes the canonical serialization, which is correct but not
-        minimal.
+        minimal -- and the reason is logged.
         """
         try:
             raw_text = source_path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError):
-            return None
+            return FileUtils._decline_splice("the source could not be read as UTF-8 text")
 
         scan = FileUtils._scan_raw_notebook(raw_text)
         if scan is None:
-            return None
+            return FileUtils._decline_splice("no cells array could be located in the source")
 
         # The on-disk minor version can be older than the one the caller raised
         # the notebook to (a 4.4 file carrying cell ids): patch the number in
@@ -205,12 +212,12 @@ class FileUtils:
                 )
                 scan = FileUtils._scan_raw_notebook(raw_text)
                 if scan is None:
-                    return None
+                    return FileUtils._decline_splice("the re-scan after the minor-version patch failed")
 
         spans = scan["spans"]
         if not spans:
             # An empty notebook: there is no cell to preserve byte-for-byte.
-            return None
+            return FileUtils._decline_splice("the source holds no cell yet")
         array_start, array_end = scan["array"]
 
         # The whitespace the file uses in front of each cell inside the array
@@ -231,10 +238,22 @@ class FileUtils:
         try:
             original_cells = [json.loads(raw_text[start:end]) for start, end in spans]
             new_cells = [dict(cell) for cell in notebook.cells]
+            # An id the file does not carry identifies no cell of THIS file: it
+            # was invented on the way (nbformat gives one to any cell of a 4.5
+            # document that lacks it, a different one at every read), so it
+            # takes no part in the alignment.
+            file_ids = {
+                cell["id"] for cell in original_cells if isinstance(cell.get("id"), str)
+            }
             original_keys = [FileUtils._canonical_key(cell) for cell in original_cells]
-            new_keys = [FileUtils._canonical_key(cell) for cell in new_cells]
+            new_keys = [
+                FileUtils._canonical_key(cell)
+                if cell.get("id") in file_ids
+                else FileUtils._canonical_key(cell, drop_id=True)
+                for cell in new_cells
+            ]
         except Exception:
-            return None
+            return FileUtils._decline_splice("a cell could not be read back and keyed")
 
         # Align the edited cells with the on-disk ones. The alignment keys are
         # the canonical serialization of each cell, so an untouched cell is
@@ -242,12 +261,14 @@ class FileUtils:
         # moves every cell after it).
         parts: List[Tuple[str, str]] = []
         current_lead = leads[0]
+        copied = 0
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, original_keys, new_keys, autojunk=False).get_opcodes():
             if tag == "equal":
                 for offset in range(i2 - i1):
                     index = i1 + offset
                     parts.append((leads[index], raw_text[spans[index][0] : spans[index][1]]))
                     current_lead = leads[index]
+                copied += i2 - i1
             elif tag == "replace":
                 reused = set()
                 for offset in range(j2 - j1):
@@ -261,6 +282,7 @@ class FileUtils:
                         reused.add(match)
                         parts.append((leads[match], raw_text[spans[match][0] : spans[match][1]]))
                         current_lead = leads[match]
+                        copied += 1
                     else:
                         lead = leads[i1 + offset] if i1 + offset < i2 else current_lead
                         parts.append((lead, FileUtils._canonical_cell_text(new_cells[edited], lead)))
@@ -286,8 +308,31 @@ class FileUtils:
         try:
             nbformat.validate(nbformat.reads(content, as_version=4))
         except Exception:
-            return None
+            return FileUtils._decline_splice("the spliced document does not validate")
+        if copied == 0 and original_cells and new_cells:
+            # Every cell was re-serialized: the document is correct, but the
+            # minimality this splice exists for is NOT delivered (#5194).
+            logger.warning(
+                "keep_cells_from: no cell of %s matched, every cell was re-serialized",
+                source_path,
+            )
+        else:
+            logger.debug(
+                "keep_cells_from: %d of %d cells copied verbatim from %s",
+                copied,
+                len(original_cells),
+                source_path,
+            )
         return content
+
+    @staticmethod
+    def _decline_splice(reason: str) -> Optional[str]:
+        """Record why the splice gave up; the caller writes the canonical form."""
+        logger.info(
+            "keep_cells_from declined (%s): the canonical serialization of the whole notebook is written",
+            reason,
+        )
+        return None
 
     @staticmethod
     def _scan_raw_notebook(text: str) -> Optional[Dict[str, Any]]:
@@ -361,7 +406,7 @@ class FileUtils:
         return {"members": members, "array": (array_start, array_end), "spans": spans}
 
     @staticmethod
-    def _canonical_key(cell: Dict[str, Any]) -> str:
+    def _canonical_key(cell: Dict[str, Any], drop_id: bool = False) -> str:
         """A stable text key for a cell, whatever the file's own layout (#5194).
 
         Two cells are the same cell when nbformat's canonical serialization of
@@ -369,8 +414,16 @@ class FileUtils:
         both sides, so a cell read back from the file (its ``source`` joined
         into a string) compares to the on-disk one (its ``source`` a list of
         lines).
+
+        ``drop_id`` leaves the id out of the key. It is meant for a cell whose
+        id the file does not carry: that id is nbformat's own invention and
+        cannot identify anything here -- whereas a real id does, and keeps two
+        same-content cells apart.
         """
-        return json.dumps(FileUtils._canonical_cell(cell), sort_keys=True, ensure_ascii=False)
+        canonical = FileUtils._canonical_cell(cell)
+        if drop_id:
+            canonical.pop("id", None)
+        return json.dumps(canonical, sort_keys=True, ensure_ascii=False)
 
     @staticmethod
     def _canonical_cell_text(cell: Dict[str, Any], lead: str) -> str:
@@ -400,15 +453,29 @@ class FileUtils:
         A cell is not a valid document on its own, so wrap it in a minimal
         notebook, serialize, and read the cell back: ``split_lines`` and
         ``strip_transient`` apply exactly as in a whole-notebook write.
+
+        The wrapper declares 4.5, the first version whose cells may carry an
+        ``id``, and nbformat then gives one to any cell that lacks it -- a
+        different one at every call. A cell that had none comes back without
+        one: the invented id is not the cell's, and writing it into a 4.4
+        document would make the document invalid.
         """
+        wrapped = dict(cell)
+        had_id = "id" in wrapped
+        if not had_id:
+            # A placeholder rather than a missing id: nbformat warns about a
+            # missing id on every call otherwise. It is dropped below.
+            wrapped["id"] = "unidentified"
         wrapper = {
             "nbformat": 4,
             "nbformat_minor": 5,
             "metadata": {},
-            "cells": [cell],
+            "cells": [wrapped],
         }
-        text = nbformat.writes(nbformat.from_dict(wrapper))
-        return json.loads(text)["cells"][0]
+        canonical = json.loads(nbformat.writes(nbformat.from_dict(wrapper)))["cells"][0]
+        if not had_id:
+            canonical.pop("id", None)
+        return canonical
 
     @staticmethod
     def normalize_newlines(path: Union[str, Path]) -> bool:

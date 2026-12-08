@@ -21,6 +21,8 @@ edit one cell, and compare the others byte for byte. They are red on
 """
 
 import json
+import logging
+import re
 
 import pytest
 
@@ -129,8 +131,11 @@ def _cell_span(text, cell_id):
     for byte -- a parsed object would already have lost the layout that the
     comparison is about.
     """
-    index = text.index(f'"{cell_id}"')
-    start = text.rindex("{", 0, index)
+    # The cell's own "id" member, never the first occurrence of its value: a
+    # cell whose SOURCE quotes the id would be located first otherwise.
+    member = re.search(r'"id"\s*:\s*"' + re.escape(cell_id) + r'"', text)
+    assert member is not None, f"no cell carries the id {cell_id}"
+    start = text.rindex("{", 0, member.start())
     depth = 0
     for position in range(start, len(text)):
         if text[position] == "{":
@@ -145,6 +150,15 @@ def _cell_span(text, cell_id):
 def _raw_cell(text, cell_id):
     start, end = _cell_span(text, cell_id)
     return text[start:end]
+
+
+def _first_cell_span(text):
+    """The raw JSON span of the first cell, located without relying on an id."""
+    start = text.index("[", text.index('"cells"')) + 1
+    while text[start].isspace():
+        start += 1
+    _, end = json.JSONDecoder().raw_decode(text, start)
+    return start, end
 
 
 def _without_cell(text, cell_id):
@@ -244,6 +258,98 @@ async def test_update_cell_by_id_keeps_the_other_cells_untouched(tmp_path):
     assert after_cells[0] == before_cells[0]
     assert _raw_cell(after_text, "cell-plot") == _raw_cell(before_text, "cell-plot")
     assert _raw_cell(after_text, "cell-text") == _raw_cell(before_text, "cell-text")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("minor", [4, 5])
+async def test_update_cell_keeps_the_bytes_of_a_notebook_without_cell_ids(tmp_path, minor):
+    """The promise holds for a notebook whose cells carry no ``id``.
+
+    A cell id only exists from nbformat 4.5, and nbformat gives one to any
+    cell of a 4.5 document that lacks it -- a different one every time the
+    document goes through it. A 4.4 notebook, and a 4.5 one written without
+    ids, must align with themselves all the same; otherwise the splice
+    re-serializes every cell and #5194 is back, without a word.
+    """
+    path = tmp_path / "nb.ipynb"
+    without_ids = re.sub(r'^\s*"id": "[^"]+",\n', "", NON_CANONICAL_NOTEBOOK, flags=re.M)
+    assert without_ids.count('"id"') == 0, "the fixture still carries an id"
+    path.write_text(
+        without_ids.replace('"nbformat_minor": 5', f'"nbformat_minor": {minor}'),
+        encoding="utf-8",
+        newline="\n",
+    )
+    before_text = path.read_text(encoding="utf-8")
+    service = NotebookCRUDService(workspace_dir=str(tmp_path))
+
+    result = await service.update_cell("nb.ipynb", index=1, source="x = 2\n")
+
+    assert result["success"] is True
+    after_text = path.read_text(encoding="utf-8")
+    after_cells = json.loads(after_text)["cells"]
+    assert len(after_cells) == 2
+    assert _source(after_cells[1]) == "x = 2\n"
+    # The untouched cell keeps its own bytes: key order, 4-space indentation,
+    # and the SVG output still held as a single string.
+    start, end = _first_cell_span(after_text)
+    before_start, before_end = _first_cell_span(before_text)
+    assert after_text[start:end] == before_text[before_start:before_end]
+    assert '"image/svg+xml": "<svg xmlns=\\"http://www.w3.org/2000/svg\\"/>' in after_text
+    assert json.loads(after_text)["nbformat_minor"] == minor
+
+
+def test_alignment_key_of_a_cell_without_id_is_stable():
+    """The key must not depend on an id nbformat invents on the fly."""
+    cell = {
+        "cell_type": "code",
+        "source": "x = 1\n",
+        "metadata": {},
+        "execution_count": None,
+        "outputs": [],
+    }
+
+    key = FileUtils._canonical_key(cell)
+
+    assert key == FileUtils._canonical_key(cell)
+    assert "id" not in json.loads(key), "the key carries an id the cell never had"
+
+
+def test_alignment_key_still_tells_two_same_content_cells_apart_by_id():
+    """Dropping INVENTED ids must not drop the real ones: two cells with the
+    same content and different ids are two cells."""
+    cell = {
+        "cell_type": "code",
+        "source": "",
+        "metadata": {},
+        "execution_count": None,
+        "outputs": [],
+    }
+
+    assert FileUtils._canonical_key({"id": "cell-a", **cell}) != FileUtils._canonical_key(
+        {"id": "cell-b", **cell}
+    )
+
+
+def test_cell_span_locates_the_id_member_not_a_quoted_copy():
+    """The helper reads the cell's "id" member, not any occurrence of its value."""
+    text = '{"cells": [{"id": "cell-a", "source": "see \\"cell-b\\" below"}, {"id": "cell-b", "source": "x"}]}'
+
+    start, end = _cell_span(text, "cell-b")
+
+    assert text[start:end] == '{"id": "cell-b", "source": "x"}'
+
+
+def test_a_declined_splice_says_so_in_the_log(tmp_path, caplog):
+    """The canonical write is a correct outcome; a silent one is not."""
+    path = tmp_path / "nb.ipynb"
+    path.write_text('{"nbformat": 4, "nbformat_minor": 5, "metadata": {}}', encoding="utf-8")
+    notebook = FileUtils.add_cell(FileUtils.create_empty_notebook(), "code", "x = 1\n")
+
+    with caplog.at_level(logging.INFO, logger="papermill_mcp.utils.file_utils"):
+        FileUtils.write_notebook(notebook, path, keep_cells_from=path)
+
+    assert FileUtils.read_notebook(path).cells[0].source == "x = 1\n"
+    assert [record.getMessage() for record in caplog.records if "keep_cells_from" in record.getMessage()]
 
 
 def test_minimal_diff_write_does_not_apply_to_whole_notebook_writes(tmp_path):
