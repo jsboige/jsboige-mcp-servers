@@ -56,9 +56,12 @@
  *   - Relay-mode switches (measured verbatim, po-2028 claudish-proxy 16/11):
  *       `[Relay] upstream http://… healthy again → NOMINAL (relay resumed) — …`
  *       `[Relay] upstream http://… DOWN after 2 failure(s) (…) → AUTONOMOUS`
- *       `[Relay] forward failed (…) → this request served LOCALLY [2/2 before AUTONOMOUS]`
  *     Capital `[Relay]` = mode switch; lowercase `[claudish] [relay] upstream-nonok`
  *     is a traffic line and is NOT a switch.
+ *   - NOT a switch (#5201):
+ *       `[Relay] forward failed (…) → this request served LOCALLY [2/2 before AUTONOMOUS]`
+ *     is logged per failing request (relay.ts:505); the mode changes only when
+ *     the consecutive-failure threshold logs `→ AUTONOMOUS` (relay.ts:488).
  */
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { execFile } from 'child_process';
@@ -99,7 +102,14 @@ const RESP_RE = /\[resp\] (\S+) model=(\S+)/;
 // Relay-mode switches (#4769): capital `[Relay]` is a MODE line; the lowercase
 // `[claudish] [relay] upstream-nonok …` traffic line must not match.
 const RELAY_RESUMED_RE = /\[Relay\].*relay resumed/i;
-const RELAY_LOCAL_RE = /\[Relay\].*(?:→\s*AUTONOMOUS|served LOCALLY)/;
+// #5201 — only `→ AUTONOMOUS` is a MODE switch (relay.ts:488, after N
+// consecutive failures). `[Relay] forward failed (…) → this request served
+// LOCALLY` (relay.ts:505) is a PER-REQUEST fallback: the relay stays NOMINAL
+// until the failure threshold is reached. Reading it as a switch terminated the
+// relay state, so one transient transfer error turned a NOMINAL relay into
+// `GAP: traffic STOPPED` / `NOMINAL (silent)`. The trailing `[2/2 before
+// AUTONOMOUS]` of that line carries no arrow, so it cannot match here.
+const RELAY_LOCAL_RE = /\[Relay\].*→\s*AUTONOMOUS/;
 
 export interface ClaudishRequest {
     ts: number;
@@ -125,7 +135,7 @@ export interface ClaudishResponseLine {
 export interface ClaudishModeSwitch {
     ts: number;
     tsIso: string;
-    /** 'relay' = a `relay resumed` switch; 'local' = `→ AUTONOMOUS` / `served LOCALLY`. */
+    /** 'relay' = a `relay resumed` switch; 'local' = `→ AUTONOMOUS` — never the per-request `served LOCALLY` fallback (#5201). */
     mode: 'relay' | 'local';
     line: string;
 }
@@ -600,7 +610,7 @@ async function discoverClaudishContainers(contextArgs: string[]): Promise<string
 export const claudishTraffic = {
     name: 'claudish_traffic',
     description:
-        'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme de trafic TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, ligne déclarative "GAP: traffic STOPPED at <ts>" quand le trafic est arrêté — répond "ce trafic persiste-t-il ?" sans second appel ni grep (#3391, #3174). handler=NativeHandler = seul chemin facturé Anthropic (ComposedHandler = remappé, non facturé). reqN est remis à zéro à chaque bannière de démarrage process. [resp]/[ttft] ne portent pas machine= — les comptages sont request-based. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, PAS une panne — SAUF (a) corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux ; (b) sidecar en mode RELAIS (#4769) : il transmet au hub et n’écrit AUCUNE ligne [Request] (le routage se fait sur le hub) — l’outil le détecte (bascule `[Relay] … relay resumed` / `→ AUTONOMOUS|served LOCALLY`, et flux [ttft] sans [Request]) et rend un verdict `RELAY:` avec le décompte des [ttft] par modèle DEMANDÉ (le modèle servi vit dans les logs du hub) ; un zéro [Request] n’y est PAS un silence. Ne throw jamais.',
+        'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme de trafic TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, ligne déclarative "GAP: traffic STOPPED at <ts>" quand le trafic est arrêté — répond "ce trafic persiste-t-il ?" sans second appel ni grep (#3391, #3174). handler=NativeHandler = seul chemin facturé Anthropic (ComposedHandler = remappé, non facturé). reqN est remis à zéro à chaque bannière de démarrage process. [resp]/[ttft] ne portent pas machine= — les comptages sont request-based. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, PAS une panne — SAUF (a) corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux ; (b) sidecar en mode RELAIS (#4769) : il transmet au hub et n’écrit AUCUNE ligne [Request] (le routage se fait sur le hub) — l’outil le détecte (bascule `[Relay] … relay resumed` / `→ AUTONOMOUS`, et flux [ttft] sans [Request] ; le repli par requête `→ this request served LOCALLY` n’est PAS une bascule, #5201) et rend un verdict `RELAY:` avec le décompte des [ttft] par modèle DEMANDÉ (le modèle servi vit dans les logs du hub) ; un zéro [Request] n’y est PAS un silence. Ne throw jamais.',
     inputSchema: {
         type: 'object',
         properties: {
