@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Authored for jsboige-mcp-servers #1927; grain 3 (the draft door).
+# Authored for jsboige-mcp-servers #1927 on the harness base @
+# 7a09e1caec22441d9402ab25a222206c8905bfe1; grain 3 (the draft door).
 # -----------------------------------------------------------------------------
 """Replay the mutation recipes of the draft tests.
 

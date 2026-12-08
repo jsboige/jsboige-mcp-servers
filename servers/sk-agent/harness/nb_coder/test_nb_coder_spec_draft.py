@@ -1,5 +1,6 @@
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Authored for jsboige-mcp-servers #1927; synthetic draft pins.
+# Authored for jsboige-mcp-servers #1927 on the harness base @
+# 7a09e1caec22441d9402ab25a222206c8905bfe1; synthetic draft pins.
 # Mutation recipes: mutation_nb_coder_spec_draft.py, next to this file, replays them.
 # -----------------------------------------------------------------------------
 import datetime
