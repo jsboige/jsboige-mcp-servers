@@ -3,10 +3,17 @@
  * REAL store with TWO real connections.
  *
  * Why opt-in: it needs migration 009 (`roosync_dashboard_locks`) applied and a
- * reachable UNIFIED_STORE_PG_URL — neither is true in CI. Enable with:
+ * reachable store — neither is true in CI. Enable with:
  *
- *   ROOSYNC_E2E_PG=1 UNIFIED_STORE_PG_URL=postgres://… npx vitest run \
+ *   ROOSYNC_E2E_PG=1 ROOSYNC_E2E_PG_URL=postgres://… npx vitest run \
  *     src/services/unified-store/__tests__/dashboard-lock-store.e2e.test.ts
+ *
+ * Why a dedicated URL variable (#5168): UNIFIED_STORE_PG_URL is pinned to ''
+ * for every test (#4131 default-deny — vitest.config.ts `env` AND
+ * tests/setup/jest.setup.js), so the gate this file used to read could never
+ * open under the shipped configs: it answered "3 skipped", exit 0.
+ * ROOSYNC_E2E_PG_URL is never in a seat `.env`: only an explicit operator
+ * export reaches this file. Same gate as roosync-dashboard-pinned.e2e.test.ts.
  *
  * The unit-level contract (wrapper fail-open, 'held'/'unavailable' semantics)
  * lives in dashboard-lock-store.test.ts. What ONLY a real two-connection run
@@ -28,11 +35,11 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { Client } from 'pg';
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
 
-const E2E_ENABLED =
-  process.env.ROOSYNC_E2E_PG === '1' && !!process.env.UNIFIED_STORE_PG_URL;
+const E2E_URL = process.env.ROOSYNC_E2E_PG_URL ?? '';
+const E2E_ENABLED = process.env.ROOSYNC_E2E_PG === '1' && E2E_URL !== '';
 
 describe.skipIf(!E2E_ENABLED)('roosync_dashboard_locks e2e (#1240) — deux connexions PG réelles', () => {
-  const url = process.env.UNIFIED_STORE_PG_URL!;
+  const url = E2E_URL;
   // Deux writers = deux pools = deux connexions réellement distinctes.
   const writerA = new PgUnifiedStoreWriter({ connectionString: url });
   const writerB = new PgUnifiedStoreWriter({ connectionString: url });

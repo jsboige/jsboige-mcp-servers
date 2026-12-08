@@ -12,14 +12,21 @@
  * The control test pins the other half of the requirement: an unfiltered call
  * keeps EXACTLY the previous cap.
  *
- * Real network, no pg mock. OPT-IN: `tests/setup/jest.setup.js` deletes
- * `UNIFIED_STORE_PG_URL` for every test on purpose (so a unit test cannot reach
- * the production store by accident). This file therefore needs an explicit
- * pointer at a `.env` holding the URL:
+ * Real network, no pg mock. OPT-IN: #4131 (A) pins `UNIFIED_STORE_PG_URL` to
+ * the empty string for every test (`tests/setup/test-env-pins.js`), on purpose
+ * (so a unit test cannot reach the production store by accident). This file
+ * therefore needs the URL from a dedicated variable:
  *
- *   RSM_E2E_LIVE_STORE_ENV_FILE=<path to the server's .env> npx vitest run …
+ *   ROOSYNC_E2E_PG=1 ROOSYNC_E2E_PG_URL=postgres://… npx vitest run …
  *
- * Without the pointer the suite skips — CI stays green and no ambient
+ * #5168: the former opt-in (`RSM_E2E_LIVE_STORE_ENV_FILE`, a pointer at the
+ * server's `.env`) could never open. dotenv does not replace a key that is
+ * already present, even empty, so the gate read `''` and the suite answered
+ * "2 skipped", exit 0. `ROOSYNC_E2E_PG_URL` is never in a seat `.env`: only an
+ * explicit operator export reaches this file, and no `.env` is loaded into the
+ * test process.
+ *
+ * Without the opt-in the suite skips — CI stays green and no ambient
  * credentials are picked up. Read-only: SELECTs only, and the URL is never
  * printed.
  *
@@ -27,20 +34,16 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import dotenv from 'dotenv';
 import { PgUnifiedStoreReader } from '../PgUnifiedStoreReader.js';
 import { DEFAULT_PG_LIST_LIMIT } from '../conversation-list-store.js';
 import { resolveDateRangeBounds } from '../../../utils/date-filters.js';
 
-// Opt-in only: the global test setup deletes the URL precisely so tests do not
-// reach the store ambiently. Reading it back from the caller-supplied file keeps
-// that guard intact for every other file.
-const liveEnvFile = process.env.RSM_E2E_LIVE_STORE_ENV_FILE;
-if (liveEnvFile) {
-  dotenv.config({ path: liveEnvFile, quiet: true });
-}
-
-const PG_URL = liveEnvFile ? process.env.UNIFIED_STORE_PG_URL : undefined;
+// Opt-in only: the global test setup pins the store URL to '' precisely so
+// tests do not reach the store ambiently. The dedicated variable below is not
+// pinned and is never in a seat `.env` — only an explicit operator export opens
+// the gate. Same gate as roosync-dashboard-pinned.e2e.test.ts.
+const E2E_URL = process.env.ROOSYNC_E2E_PG_URL ?? '';
+const PG_URL = process.env.ROOSYNC_E2E_PG === '1' && E2E_URL !== '' ? E2E_URL : undefined;
 const storeSuite = PG_URL ? describe : describe.skip;
 
 const TEST_TIMEOUT_MS = 60_000;
