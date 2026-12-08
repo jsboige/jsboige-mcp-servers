@@ -344,8 +344,8 @@ class NotebookCRUDService:
                 # Add cell using FileUtils
                 notebook = FileUtils.add_cell(notebook, cell_type, source, metadata, index)
 
-                # Write back to file
-                FileUtils.write_notebook(notebook, path)
+                # Write back, reusing the raw JSON of the cells not touched (#5194)
+                FileUtils.write_notebook(notebook, path, keep_cells_from=path)
 
                 result = {
                     "path": str(path),
@@ -392,8 +392,8 @@ class NotebookCRUDService:
                 # Remove cell using FileUtils
                 notebook = FileUtils.remove_cell(notebook, index)
 
-                # Write back to file
-                FileUtils.write_notebook(notebook, path)
+                # Write back, reusing the raw JSON of the cells not touched (#5194)
+                FileUtils.write_notebook(notebook, path, keep_cells_from=path)
 
                 result = {
                     "path": str(path),
@@ -492,8 +492,8 @@ class NotebookCRUDService:
                         notebook, resolved_index, source, metadata
                     )
 
-                    # Write back to file
-                    FileUtils.write_notebook(notebook, path)
+                    # Write back, reusing the raw JSON of the cells not touched (#5194)
+                    FileUtils.write_notebook(notebook, path, keep_cells_from=path)
 
                     result = {
                         "path": str(path),

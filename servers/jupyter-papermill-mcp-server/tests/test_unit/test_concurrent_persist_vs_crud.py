@@ -104,7 +104,7 @@ def test_persist_vs_update_cell_lose_no_edits(
             first_read.set()
         return notebook
 
-    def sched_write(notebook, path):
+    def sched_write(notebook, path, keep_cells_from=None):
         is_first_write = writes["n"] == 0
         writes["n"] += 1
         if is_first_write:
@@ -117,7 +117,7 @@ def test_persist_vs_update_cell_lose_no_edits(
             # times out and A proceeds alone -- the two physical writes
             # never overlap.
             second_write_done.wait(timeout=3.0)
-        result = real_write(notebook, path)
+        result = real_write(notebook, path, keep_cells_from=keep_cells_from)
         if not is_first_write:
             second_write_done.set()
         return result

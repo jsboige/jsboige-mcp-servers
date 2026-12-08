@@ -73,7 +73,7 @@ def test_concurrent_update_and_add_lose_no_edits(
             first_read.set()
         return notebook
 
-    def sched_write(notebook, path):
+    def sched_write(notebook, path, keep_cells_from=None):
         is_first_write = writes["n"] == 0
         writes["n"] += 1
         if is_first_write:
@@ -84,7 +84,7 @@ def test_concurrent_update_and_add_lose_no_edits(
             # even read while A holds the lock, so the wait times out and A
             # proceeds alone -- and the two physical writes never overlap.
             second_write_done.wait(timeout=3.0)
-        result = real_write(notebook, path)
+        result = real_write(notebook, path, keep_cells_from=keep_cells_from)
         if not is_first_write:
             second_write_done.set()
         return result
