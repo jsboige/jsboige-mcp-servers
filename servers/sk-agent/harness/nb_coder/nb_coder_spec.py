@@ -570,6 +570,22 @@ def render_draft(repo: Path, resolved: str, entry: object):
     return body.encode('utf-8'), measure
 
 
+def git_operation(cmd) -> str:
+    """The operation a failed Git read names in the exit-2 diagnostic.
+
+    CheckedGitTree._git raises with the sub-command it built. A plain subprocess call carries
+    its argv, ['git', '-C', <repo>, *args]: its sub-command is the first argument that is not
+    an option, the rule _git applies to its own calls, so a failed commit date read reports
+    (show, git exit N) where it reported (read, git exit N). Any other shape is 'git'."""
+    if isinstance(cmd, str):
+        return cmd
+    argv = list(cmd) if isinstance(cmd, (list, tuple)) else []
+    if argv[:1] != ['git']:
+        argv = []
+    args = argv[3:] if argv[1:2] in (['-C'], ['-c']) else argv[1:]
+    return next((word for word in args if not word.startswith('-')), 'git')
+
+
 def run_draft(args, resolved: str) -> int:
     import hashlib
     if args.reference and resolved != DRAFT_REFERENCE['ref']:
@@ -602,7 +618,7 @@ def run_draft(args, resolved: str) -> int:
         print(f'draft: source {entry.get("source", "<entry>")} is nested too deeply for draft', file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as exc:
-        operation = exc.cmd if isinstance(exc.cmd, str) else 'read'
+        operation = git_operation(exc.cmd)
         print(f'draft: git read failed at {resolved} ({operation}, git exit {exc.returncode})', file=sys.stderr)
         return 2
     digest = hashlib.sha256(page).hexdigest()
@@ -664,6 +680,9 @@ def main(argv: list[str] | None = None) -> int:
     draft.add_argument('--out')
     draft.add_argument('--reference', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'draft' and args.reference and (args.entry is not None or args.out is not None):
+        print('draft: --reference cannot be combined with --entry or --out', file=sys.stderr)
+        return 1
     if args.command == 'draft' and not args.repo.is_dir():
         print('draft: --repo is not a directory', file=sys.stderr)
         return 1
