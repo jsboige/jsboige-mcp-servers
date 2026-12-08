@@ -116,6 +116,31 @@ describe('#5195 — the store write boundary masks secrets', () => {
     const row = convSpy.mock.calls[0][0] as ConversationRow;
     expect(row.title).not.toContain(FAKE_PASSWORD);
     expect(row.title).toContain('<redacted>');
+    // web2 review (08/12): the same title also lives in metadata.
+    expect(String(row.metadata!.title)).toContain('<redacted>');
+    expect(JSON.stringify(row)).not.toContain(FAKE_PASSWORD);
+  });
+
+  test('a value held by the environment is masked in every leaf of one write; a Date stays a Date', async () => {
+    const KNOWN = 'Known-Value-9f3e21aa';
+    vi.stubEnv('FIXTURE_API_KEY', KNOWN);
+    const createdAt = new Date('2026-12-08T16:00:00.000Z');
+    const taskId = 'claude-known-value-case';
+    await dualWriteConversationToStore(taskId, {
+      taskId,
+      metadata: { title: 'plain', source: 'claude-code', note: { nested: `key ${KNOWN}` }, createdAtDate: createdAt },
+      sequence: [
+        { role: 'assistant', content: `echo ${KNOWN}`, timestamp: '2026-12-08T16:00:00.000Z', isTruncated: false },
+        { type: 'tool', name: 'Bash', parameters: { command: `curl -H ${KNOWN}` }, status: 'success', timestamp: '2026-12-08T16:00:01.000Z' },
+      ],
+    } as never);
+    const row = convSpy.mock.calls[0][0] as ConversationRow;
+    const rows = msgSpy.mock.calls[0][0] as MessageRow[];
+    expect(JSON.stringify(row)).not.toContain(KNOWN);
+    expect(JSON.stringify(rows)).not.toContain(KNOWN);
+    expect(rows[0].content).toBe('echo <redacted:FIXTURE_API_KEY>');
+    expect(JSON.stringify(rows[0].tool_calls)).toContain('<redacted:FIXTURE_API_KEY>');
+    expect(row.metadata!.createdAtDate).toBe(createdAt);
   });
 
   test('text without a secret is stored unchanged', async () => {

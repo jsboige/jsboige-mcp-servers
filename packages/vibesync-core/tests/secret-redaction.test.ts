@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { FORM_LAYER_MARKER, maskSecretTextForPublication, redactSecrets } from '../src/utils/secret-redaction.js';
+import { FORM_LAYER_MARKER, createPublicationMasker, maskSecretTextForPublication, redactSecrets } from '../src/utils/secret-redaction.js';
 
 /** Un corps de `n` caractères pris dans l'alphabet de la famille, par répétition. */
 const body = (alphabet: string, n: number): string => alphabet.repeat(Math.ceil(n / alphabet.length)).slice(0, n);
@@ -77,5 +77,25 @@ describe('secret-redaction — couche forme, parité #1957 (deux formes gagnées
       expect(redactSecrets(text), text).toBe(text);
       expect(maskSecretTextForPublication(text), text).toBe(text);
     }
+  });
+});
+
+describe('createPublicationMasker — index construit une fois par passe (#5195)', () => {
+  const KNOWN = body('Kv9f3e21', 24);
+
+  it('même sortie que maskSecretTextForPublication, couche forme et couche valeur connue', () => {
+    const env = { FIXTURE_API_KEY: KNOWN };
+    const mask = createPublicationMasker(env);
+    const text = `token ${KNOWN} et ${ghPat()}`;
+    expect(mask(text)).toBe('token <redacted:FIXTURE_API_KEY> et <redacted-gh-pat>');
+    expect(mask('texte sans secret')).toBe('texte sans secret');
+  });
+
+  it("l'index est figé à la construction : une variable ajoutée après n'est pas lue", () => {
+    const env: Record<string, string> = {};
+    const mask = createPublicationMasker(env);
+    env.FIXTURE_API_KEY = KNOWN;
+    expect(mask(`token ${KNOWN}`)).toBe(`token ${KNOWN}`);
+    expect(createPublicationMasker(env)(`token ${KNOWN}`)).toBe('token <redacted:FIXTURE_API_KEY>');
   });
 });

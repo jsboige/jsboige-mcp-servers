@@ -79,6 +79,19 @@ export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|AP
  *             corps/sujet de DM).
  */
 export function maskSecretTextForPublication(text: string): string {
-    const afterForm = FORM_LAYER_MARKER.test(text) ? redactSecrets(text) : text;
-    return redactKnownSecretValues(afterForm);
+    return text ? createPublicationMasker()(text) : text;
+}
+
+/**
+ * Même composition que `maskSecretTextForPublication`, index des valeurs connues
+ * construit UNE fois (#5195) : une passe qui masque des milliers de feuilles
+ * (écriture d'une conversation au store) payait ~0,5 ms de reconstruction
+ * d'index par feuille. Appeler une fois par passe, réutiliser.
+ */
+export function createPublicationMasker(
+    env: NodeJS.ProcessEnv = process.env
+): (text: string) => string {
+    const knownValues = createKnownValueMasker(env);
+    return (text: string): string =>
+        knownValues(FORM_LAYER_MARKER.test(text) ? redactSecrets(text) : text);
 }
