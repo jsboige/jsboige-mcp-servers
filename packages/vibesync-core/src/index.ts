@@ -26,3 +26,9 @@ export * from './transport/caller-context.js';
 // every barrel consumer, and the refresh module stats a `.env` at load. Both are
 // reachable through their subpath (`@vibesync/core/services/openai`), which is how
 // the seat adapters consume them.
+//
+// `types/conversation`, `types/indexing`, `services/unified-store/types` and
+// `models/synthesis/SynthesisModels` are also subpath-only (#4886 S2 grain 8).
+// They carry the storage, indexing and synthesis vocabulary rather than shared
+// utilities; the seat adapters import them by subpath, so adding them here would
+// only widen every barrel consumer's type surface.
