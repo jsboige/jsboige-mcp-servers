@@ -2103,7 +2103,8 @@ def test_revision_prompt_carries_twin_reference_and_values_rule():
 
 
 # -------------------------------------------------- figures in the views (CoursIA#28338)
-# The reviser read its own draft through `_outputs_text`, which renders text mimes only: a
+# The reviser read its own draft through `_outputs_text`, which rendered text mimes only (it
+# reads the JSON values too since #2082; a figure is still not text): a
 # cell whose whole output is a figure read as « (aucune sortie) » — a FALSE statement made to
 # the model — and the twin's figure read as « (aucune sortie enregistrée) ». Neither the
 # reviser nor the builder had ever seen the figure they were asked to reproduce.
