@@ -6966,14 +6966,31 @@ def _svg_text_offenders(cells: list) -> list[int]:
     return out
 
 
+def _json_payload_text(payload) -> str:
+    """Canonical text of a JSON display: a value has no stable byte order, so its key order
+    must not be read as a change."""
+    try:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(payload)
+
+
 def _outputs_text(cell: dict) -> str:
-    """What a cell DISPLAYS: streams, the text stubs of its rich data, and error tracebacks."""
+    """What a cell DISPLAYS: streams, the text stubs of its rich data, its JSON values, and
+    error tracebacks."""
     parts: list[str] = []
     for o in cell.get("outputs") or []:
         parts.append(_text(o.get("text")))
         data = o.get("data") or {}
         for mime in ("text/plain", "text/html", "text/markdown"):
             parts.append(_text(data.get(mime)))
+        # A JSON display is a VALUE, not a picture: none of the mimes above renders it, so a
+        # cell showing only JSON contributed an empty string on both sides and every value
+        # change stayed invisible (vllm#671, reproduced on the archive copy and ported here:
+        # `assert 'da39a3ee' != 'da39a3ee'` on the base). The text is canonical -- two dicts
+        # of equal content in a different key order are NOT a change.
+        if isinstance(data, dict) and "application/json" in data:
+            parts.append(_json_payload_text(data["application/json"]))
         parts.append(_text(o.get("traceback")))
         parts.append(str(o.get("evalue") or ""))
     return "\n".join(p for p in parts if p)
@@ -6988,8 +7005,9 @@ def _outputs_text(cell: dict) -> str:
 # the reviser nor the critic ever saw the figure: the critic could only report it
 # unverifiable and the reviser had nothing to show. A view that claims to show what a cell
 # displays DECLARES its non-text payloads: their absence is otherwise a false statement made
-# to the model. `_outputs_text` itself is NOT touched — the error digests and the delta
-# gates (machine-path, svg-display) compare its text.
+# to the model. `_outputs_text` reads the JSON values it already declared as text-rendered
+# (see `_json_payload_text`); the error digests and the delta gates (machine-path,
+# svg-display) compare its text, so their text moves accordingly -- no consumer pins it.
 NON_TEXT_ELEMENTS_MAX = 12       # SVG element kinds listed
 NON_TEXT_LABEL_MAX = 10          # SVG labels quoted
 NON_TEXT_LABEL_CHARS = 40        # per label

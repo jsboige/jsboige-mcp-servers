@@ -286,15 +286,19 @@ export const readVscodeLogsDefinition = {
 // ============================================================
 // claudish_traffic (#3391)
 // ============================================================
+// #5208 -- the ONLY source of the name/description/inputSchema of this tool:
+// ListTools serves it (allToolDefinitions) and the tool object spreads it
+// (claudish-traffic.ts). The description that lived on the tool object was
+// never served, so the #4769 / #5201 corrections reached no client.
 export const claudishTrafficDefinition = {
     name: 'claudish_traffic',
-    description: 'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, "GAP: traffic STOPPED at <ts>" déclaratif — répond "ce trafic persiste-t-il ?" sans second appel ni grep. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, pas une panne — SAUF corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux. Ne throw jamais.',
+    description: 'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme de trafic TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, ligne déclarative "GAP: traffic STOPPED at <ts>" quand le trafic est arrêté — répond "ce trafic persiste-t-il ?" sans second appel ni grep (#3391, #3174). handler=NativeHandler = seul chemin facturé Anthropic (ComposedHandler = remappé, non facturé). reqN est remis à zéro à chaque bannière de démarrage process. [resp]/[ttft] ne portent pas machine= — les comptages sont request-based. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, PAS une panne — SAUF (a) corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux ; (b) sidecar en mode RELAIS (#4769) : il transmet au hub et n’écrit AUCUNE ligne [Request] (le routage se fait sur le hub) — l’outil le détecte (bascule `[Relay] … relay resumed` / `→ AUTONOMOUS`, et flux [ttft] sans [Request] ; le repli par requête `→ this request served LOCALLY` n’est PAS une bascule, #5201) et rend un verdict `RELAY:` avec le décompte des [ttft] par modèle DEMANDÉ (le modèle servi vit dans les logs du hub) ; un zéro [Request] n’y est PAS un silence. Ne throw jamais.',
     inputSchema: {
         type: 'object',
         properties: {
-            bucket_minutes: { type: 'number', minimum: 1, maximum: 1440, description: 'REQUIRED. Histogram bucket size in minutes (1-1440). #4002: bounded at the schema AND validated at runtime (defence in depth).' },
-            since: { type: 'string', description: 'docker logs --since window. Default "2h". Absolute datetimes must carry a timezone (Z or ±HH:MM offset) — TZ-naive values are rejected (#4006).', default: '2h' },
-            container: { type: 'string', description: 'Container name. Default "claudish-proxy".', default: 'claudish-proxy' },
+            bucket_minutes: { type: 'number', minimum: 1, maximum: 1440, description: 'REQUIRED. Histogram bucket size in minutes, integer (1-1440; e.g. 5, 30). Buckets are rendered up to the current time. #4002: bounded at the schema AND validated at runtime (defence in depth).' },
+            since: { type: 'string', description: 'docker logs --since window: "30m", "2h", "1h30m", or absolute ISO timestamp WITH timezone ("2026-10-01T12:00:00Z" — Z or ±HH:MM offset; a TZ-naive value is rejected, #4006: it would be read in the server local time). Default "2h". Hub emits 5-6k lines/h.', default: '2h' },
+            container: { type: 'string', description: 'Container name. Default "claudish-proxy"; if the default is absent and exactly one other claudish* container runs here, it is auto-selected (with a visible note). An explicitly-passed name is never substituted — candidates are listed instead.', default: 'claudish-proxy' },
             machine: { type: 'string', description: 'Filter to a single machine tag (x-claudish-machine).' },
             docker_context: { type: 'string', description: 'EXPERIMENTAL: docker --context to query a remote hub. Empty/null = local default context (#1169).' },
             max_output_length: { type: 'number', minimum: 500, maximum: 1000000, description: 'Hard bound on rendered output chars (default 20000; values below 500 are rejected). #4002: bounded.', default: 20000 }
