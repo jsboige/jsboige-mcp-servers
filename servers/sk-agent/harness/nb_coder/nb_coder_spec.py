@@ -7,7 +7,12 @@
 # their fingerprints; they are frozen evidence, never imported or executed.
 # The vllm copy of sibling tests stays frozen at 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
-"""Read-only enumeration of Python notebooks without C# twins.
+"""Enumerate, classify and draft notebook parity specifications.
+
+Draft: C# only, a Python source without a twin at the commit, and a required
+objet. Dated PR census clauses require an explicit date. Bytes are a function
+of commit and entry unless local refs/replace/ change Git's view; --reference checks a pinned page.
+The draft mutation recipes are replayed by mutation_nb_coder_spec_draft.py (next to this file).
 
 Erratum: the issue published 1497/493/72/72/29; one consistent language
 rule measures 1497/504/72/72/18. 493 is 492 literal C# plus one
@@ -42,6 +47,7 @@ This mutates the production default registry_rule=True, not the CLI flag.
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
 import json
 import re
 import subprocess
@@ -102,23 +108,19 @@ def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
     return result
 
 
-def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
-    notebooks = {p: b for p, b in files.items() if p.endswith(".ipynb")}
-    partition = {k: 0 for k in ("python", "csharp", "lean", "rust", "unknown")}
-    languages = {}
-    for path, data in notebooks.items():
-        try:
-            lang = json.loads(data).get("metadata", {}).get("kernelspec", {}).get("language", "")
-            lang = lang.strip().lower() if isinstance(lang, str) else ""
-        except (ValueError, AttributeError, TypeError):
-            lang = ""
-        # The C# family and Lean variants share buckets, case-insensitively.
-        lang = ("lean" if lang.startswith("lean") else
-                {"python": "python", "c#": "csharp", "csharp": "csharp",
-                 ".net-csharp": "csharp", "rust": "rust"}.get(lang, "unknown"))
-        languages[path] = lang
-        partition[lang] += 1
-    registry = set()
+def notebook_language(nb):
+    try:
+        lang = nb.get('metadata', {}).get('kernelspec', {}).get('language', '')
+        lang = lang.strip().lower() if isinstance(lang, str) else ''
+    except (AttributeError, TypeError):
+        lang = ''
+    return ('lean' if lang.startswith('lean') else
+            {'python': 'python', 'c#': 'csharp', 'csharp': 'csharp',
+             '.net-csharp': 'csharp', 'rust': 'rust'}.get(lang, 'unknown'))
+
+
+def registry_pairs(files):
+    registry = {}
     for path, data in files.items():
         if not path.startswith(REGISTRY) or "/" in path[len(REGISTRY):] or not path.endswith((".yaml", ".yml")):
             continue
@@ -126,7 +128,7 @@ def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
         # flow mappings are ignored. Indented block scalars cannot supply fields.
         in_item = False
         block_indent = None
-        for line in data.decode("utf-8").splitlines():
+        for line in (data.decode('utf-8') if isinstance(data, bytes) else data).splitlines():
             indent = len(line) - len(line.lstrip(" "))
             if block_indent is not None:
                 if not line.strip() or indent > block_indent:
@@ -144,7 +146,22 @@ def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
                 value = field.group(1).strip()
                 match = re.fullmatch(r'''(?:"([^"\n]*)"|'([^'\n]*)'|([^#\s][^#]*?))\s*(?:\s+#.*)?''', value)
                 if match:
-                    registry.add(next(part for part in match.groups() if part is not None).strip())
+                    registry[next(part for part in match.groups() if part is not None).strip()] = path
+    return registry
+
+
+def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
+    notebooks = {p: b for p, b in files.items() if p.endswith('.ipynb')}
+    partition = {k: 0 for k in ('python', 'csharp', 'lean', 'rust', 'unknown')}
+    languages = {}
+    for path, data in notebooks.items():
+        try:
+            lang = notebook_language(json.loads(data))
+        except (ValueError, AttributeError, TypeError):
+            lang = 'unknown'
+        languages[path] = lang
+        partition[lang] += 1
+    registry = set(registry_pairs(files))
     cs_dirs = {str(PurePosixPath(p).parent) for p, lang in languages.items() if lang == "csharp"}
     def name_twin(path: str) -> bool:
         stem = path[:-len(".ipynb")]
@@ -162,6 +179,19 @@ def enumerate_tree(files: dict[str, bytes], registry_rule: bool = True) -> dict:
 # The control compares the FULLY-RESOLVED commit by equality, never by prefix: a
 # branch that points at this exact commit passes, any other object id is skipped.
 CLASSIFY_REF = '5b0c4b98dcb1ece878bd0d060b56e64a4b11857a'
+DRAFT_REFERENCE = {
+    'ref': CLASSIFY_REF,
+    'entry': {
+        'title': 'Parité C# : référence draft (ms#1927)',
+        'grain': 'parite-csharp/reference -- lane nb_coder',
+        'parent': '1927',
+        'source': 'MyIA.AI.Notebooks/GameTheory/Dynamics/Dynamics-02-Jeux-Repetes-Lean-Python.ipynb',
+        'target': 'MyIA.AI.Notebooks/GameTheory/Dynamics/Dynamics-02-Jeux-Repetes-Lean-CSharp.ipynb',
+        'objet': "Cette entrée est la référence du contrôle d'intégration draft (jsboige-mcp-servers #1927), jamais publiée et non un grain.",
+        'notes': [],
+    },
+    'page_sha256': 'f8e3ce65127eea8db2193348947fb1e9dc2abc1271a450de7614d68ddf09c4b0',
+}
 CLASSIFY_EXPECTED = {'GREEN': 44, 'YELLOW': 113, 'RED': 275, 'UNKNOWN': 30}
 # Published pre-fail-closed GREEN count is 86; 40 of those become UNKNOWN.
 PUBLISHED_EXPECTED = {'GREEN': 86, 'YELLOW': 114, 'RED': 262, 'UNKNOWN': 40}
@@ -276,6 +306,345 @@ def classify_notebooks(files: dict[str, bytes], paths: list[str], local: set[str
     return records, errors
 
 
+@lru_cache(maxsize=1)
+def draft_composer():
+    """Load the shared composer only for the draft door."""
+    import importlib.util
+    name = 'nb_coder_blank_spec'
+    module_spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / (name + '.py'))
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[name] = module
+    module_spec.loader.exec_module(module)
+    return module
+
+
+def _has_surrogate(value) -> bool:
+    """True when a nested string carries a surrogate, without recursing into hostile JSON depth."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if any(0xD800 <= ord(c) <= 0xDFFF for c in item):
+                return True
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
+
+
+def validate_draft(entry):
+    from datetime import datetime
+    bs = draft_composer()
+    if not isinstance(entry, dict):
+        raise bs.SpecError('an entry is a JSON object')
+    def check_strings(value, key):
+        pending = [(value, key)]
+        while pending:
+            item, item_key = pending.pop()
+            if isinstance(item, str):
+                if any(0xD800 <= ord(c) <= 0xDFFF for c in item):
+                    raise bs.SpecError(f'entry has a string with a surrogate code point (key {ascii(item_key)})')
+            elif isinstance(item, dict):
+                for k, v in item.items():
+                    pending.append((k, k))
+                    pending.append((v, k))
+            elif isinstance(item, list):
+                pending.extend((v, item_key) for v in item)
+    check_strings(entry, 'entry')
+    allowed = {'file', 'title', 'grain', 'parent', 'source', 'target', 'objet', 'lang', 'notes', 'readme', 'deps_clause', 'force_solved', 'force_exo', 'force_pre', 'date'}
+    unknown = sorted(set(entry) - allowed)
+    if unknown:
+        raise bs.SpecError(f'unknown key {unknown[0]}')
+    for key in ('title', 'grain', 'parent', 'source', 'target', 'objet'):
+        if not isinstance(entry.get(key), str) or not entry[key].strip():
+            raise bs.SpecError(f'{key} must be a non-empty string')
+    for key in ('file', 'readme', 'deps_clause'):
+        if key in entry and (not isinstance(entry[key], str) or (key == 'file' and not entry[key].strip())):
+            raise bs.SpecError(f'{key} must be a string' + (' and non-empty' if key == 'file' else ''))
+    for key in ('source', 'target'):
+        path = entry[key]
+        # A drive prefix (C:/x), a colon anywhere (ntfs alternate stream), a backslash, a control
+        # character or an empty, `.` or `..` segment would all leave the repository or lie about it:
+        # the path is used as a literal Git pathspec. A leading slash is an empty first segment.
+        if ('\\' in path or ':' in path or
+                any(ord(c) < 32 or ord(c) == 127 for c in path) or
+                any(part in ('', '.', '..') for part in path.split('/')) or
+                (key == 'source' and not path.endswith('.ipynb'))):
+            shown = ascii(path)
+            if len(shown) > 80:
+                shown = shown[:80] + '...'
+            raise bs.SpecError(f'{key} must be a canonical repository path: got {shown}')
+    lang = entry.get('lang', 'csharp')
+    if lang != 'csharp':
+        shown = repr(lang)
+        if len(shown) > 40:
+            shown = shown[:40] + '...'
+        raise bs.SpecError(f'lang must be csharp, got {shown} -- Rust is outside this grain (ms#1927)')
+    if not isinstance(entry.get('notes', []), list):
+        raise bs.SpecError('notes must be a list')
+    for key in ('force_solved', 'force_exo', 'force_pre'):
+        if key in entry and (not isinstance(entry[key], list) or any(type(x) is not int for x in entry[key])):
+            raise bs.SpecError(f'{key} must be a list of integers')
+    if 'date' in entry:
+        date = entry['date']
+        try:
+            if not isinstance(date, str) or not re.fullmatch(r'\d{2}/\d{2}', date):
+                raise ValueError()
+            datetime.strptime(date + '/2000', '%d/%m/%Y')
+        except ValueError:
+            raise bs.SpecError('date must be a valid DD/MM date') from None
+    if any(isinstance(n, dict) and n.get('clause') == 'readme_defer' for n in entry.get('notes', [])) and 'date' not in entry:
+        raise bs.SpecError("date is required for readme_defer: use the date of the lane's PR census")
+    result = dict(entry)
+    result.setdefault('file', PurePosixPath(entry['source']).name)
+    return result
+
+
+def render_draft(repo: Path, resolved: str, entry: object):
+    """Measure and compose a single entry at the resolved commit."""
+    from datetime import datetime, timezone
+    bs = draft_composer()
+    entry = validate_draft(entry)
+    class CheckedGitTree(bs.GitTree):
+        def _git(self, *args):
+            result = super()._git(*args)
+            if result.returncode:
+                # Name the sub-command, never a leading option (--literal-pathspecs) and never the arguments.
+                operation = next((a for a in args if not a.startswith('-')), 'git')
+                raise subprocess.CalledProcessError(result.returncode, operation)
+            return result
+        def exists(self, path):
+            result = self._git('--literal-pathspecs', 'ls-tree', '-z', self.ref, '--', path)
+            return any(item and item.split(b'\t', 1)[1].decode('utf-8') == path
+                       for item in result.stdout.split(b'\0'))
+        def iter_blobs(self, paths):
+            # The shared reader yields None for a non-UTF-8 blob and the caller names that refusal; any
+            # transport failure of the batch itself is a git read failure (exit 2), never an empty registry.
+            if not paths:
+                return
+            proc = None
+            try:
+                # stderr is captured, never inherited: a raw Git line would bypass the exit-2 diagnostic.
+                proc = subprocess.Popen(['git', '-C', self.repo, 'cat-file', '--batch'],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for path, oid in paths:
+                    # Query the immutable OID: a registry filename may contain LF, which cannot be sent
+                    # inside an LF-delimited `ref:path` request. The path remains only for attribution.
+                    proc.stdin.write(oid + b'\n')
+                    proc.stdin.flush()
+                    header = proc.stdout.readline().decode('utf-8', 'replace').rstrip('\n')
+                    parts = header.split()
+                    if len(parts) != 3:              # `<spec> missing` / `ambiguous` is a read failure
+                        raise subprocess.CalledProcessError(1, 'registry fiche batch')
+                    _, kind, size = parts
+                    data = proc.stdout.read(int(size))
+                    if len(data) != int(size):       # a truncated frame is a read failure, never a short fiche
+                        raise subprocess.CalledProcessError(1, 'registry fiche batch')
+                    if proc.stdout.read(1) != b'\n':  # the newline that follows the content, exactly
+                        raise subprocess.CalledProcessError(1, 'registry fiche batch')
+                    if kind != 'blob':
+                        raise subprocess.CalledProcessError(1, 'registry fiche batch')
+                    try:
+                        yield path, data.decode('utf-8')
+                    except UnicodeDecodeError:
+                        yield path, None
+                try:
+                    proc.stdin.close()               # end of the request list: Git now answers EOF
+                except OSError as exc:               # Git died before reading every request
+                    raise subprocess.CalledProcessError(exc.errno or 1, 'registry fiche batch') from None
+                if proc.stdout.read(1):              # a well-formed batch answers nothing more
+                    raise subprocess.CalledProcessError(1, 'registry fiche batch')
+                proc.stderr.read()                   # drained, never relayed
+                if proc.wait():                      # a batch that answered every frame still reports its own failure
+                    raise subprocess.CalledProcessError(proc.returncode, 'registry fiche batch')
+            except OSError as exc:
+                raise subprocess.CalledProcessError(exc.errno or 1, 'registry fiche batch') from None
+            finally:
+                if proc is not None:
+                    proc.kill()                      # a dead or waiting Git is not waited for any further
+                    for stream in (proc.stdin, proc.stderr):
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                    proc.wait()
+    tree = CheckedGitTree(str(repo), resolved)
+    # A failed listing is a git read failure (CheckedGitTree raises), never an empty registry. The
+    # listing keeps mode, type and name, as enumerate does: a fiche is a non-symlink blob named *.yaml or *.yml.
+    if not tree.exists(REGISTRY.rstrip('/')):
+        names = []                                  # no registry directory at the commit: an empty registry
+    else:
+        listing = tree._git('ls-tree', '-z', resolved + ':' + REGISTRY.rstrip('/'))
+        names = []
+        for item in listing.stdout.split(b'\0'):
+            if not item:
+                continue
+            metadata, raw_path = item.split(b'\t', 1)
+            mode, kind, oid = metadata.split()
+            path = raw_path.decode('utf-8')
+            if kind == b'blob' and mode != b'120000' and path.endswith(('.yaml', '.yml')):
+                names.append((REGISTRY + path, oid))
+    registry_files = {}
+    for path, text in tree.iter_blobs(names):
+        if text is None:
+            raise ValueError(f'cannot read registry fiche {ascii(path)}')
+        registry_files[path] = text
+    import posixpath
+    pairs = {}
+    for key, fiche in registry_pairs(registry_files).items():
+        normal = posixpath.normpath(key)
+        if not key.startswith('/') and normal != '..' and not normal.startswith('../'):
+            pairs[normal] = fiche
+    source = entry['source']
+    if source in pairs:
+        raise bs.SpecError(f'source {source} already has a C# twin on {resolved}: (registry fiche {ascii(pairs[source])}) -- not a grain')
+    def object_type(path):
+        result = tree._git('--literal-pathspecs', 'ls-tree', '-z', resolved, '--', path)
+        for item in result.stdout.split(b'\0'):
+            if not item:
+                continue
+            metadata, name = item.split(b'\t', 1)
+            if name.decode('utf-8') != path:
+                continue
+            mode, kind, _ = metadata.split()
+            return 'symlink' if mode == b'120000' else {'blob': 'file', 'tree': 'directory', 'commit': 'submodule'}.get(kind.decode(), 'unknown')
+        return None
+    target_kind = object_type(entry['target'])
+    if target_kind:
+        raise bs.SpecError(f"target {entry['target']} is already on {resolved} ({target_kind}) -- not a grain")
+    # An unoccupied target can still be uncreatable: a file, a symlink or a submodule on its path
+    # blocks every entry below it. Name the blocking ancestor and its type, before any notebook read.
+    parts = entry['target'].split('/')
+    for depth in range(1, len(parts)):
+        ancestor = '/'.join(parts[:depth])
+        ancestor_kind = object_type(ancestor)
+        if ancestor_kind is None:
+            break                      # nothing exists at or below this prefix: the rest is creatable
+        if ancestor_kind != 'directory':
+            raise bs.SpecError(f"target {entry['target']} is under {ancestor}, a {ancestor_kind} on {resolved} -- not a grain")
+    twin = bs.twin_of(source, 'csharp')
+    if object_type(twin) == 'file':
+        raise bs.SpecError(f'source {source} already has a C# twin on {resolved}: {twin} (sibling name) -- not a grain')
+    source_kind = object_type(source)
+    if source_kind is None:
+        raise bs.SpecError(f'source {source} is not on {resolved}')
+    if source_kind != 'file':
+        raise bs.SpecError(f'source {source} is a {source_kind} on {resolved}, not a file')
+    _, raw = tree.blob(source)
+    try:
+        nb = json.loads(raw)
+    except ValueError:
+        raise bs.SpecError(f'source {source} is not notebook JSON on {resolved}') from None
+    if not isinstance(nb, dict) or not isinstance(nb.get('cells'), list) or any(not isinstance(c, dict) for c in nb['cells']):
+        raise bs.SpecError(f'source {source} must have a list of cell objects')
+    for i, cell in enumerate(nb['cells']):
+        value = cell.get('source', '')
+        if not isinstance(value, str) and not (isinstance(value, list) and all(isinstance(s, str) for s in value)):
+            raise bs.SpecError(f'source {source} has a malformed cell {i} (source must be text or a list of strings)')
+        outputs = cell.get('outputs', [])
+        if not isinstance(outputs, list) or not all(isinstance(o, dict) for o in outputs):
+            raise bs.SpecError(f'source {source} has a malformed cell {i} (outputs must be a list of objects)')
+        # A surrogate code point survives json.loads and fails only when the page is encoded:
+        # refuse it here, as a malformed notebook, naming the cell.
+        if _has_surrogate(value) or _has_surrogate(outputs) or _has_surrogate(cell.get('metadata')):
+            raise bs.SpecError(f'source {source} has a malformed cell {i} (a string carries a surrogate code point)')
+    if notebook_language(nb) != 'python':
+        try:
+            language = nb.get('metadata', {}).get('kernelspec', {}).get('language')
+        except AttributeError:
+            language = None
+        raise bs.SpecError(f'source {source} is not a Python notebook on {resolved} (kernelspec language {language!r}) -- not a grain')
+    timestamp = subprocess.check_output(['git', '-C', str(repo), 'show', '-s', '--format=%ct', resolved],
+                                        stderr=subprocess.PIPE)
+    today = entry.get('date') or datetime.fromtimestamp(int(timestamp), timezone.utc).strftime('%d/%m')
+    try:
+        measure = bs.measure(tree, entry)
+        ctx = bs.Context(bs.LANGS['csharp'], resolved, resolved[:10], today)
+        body = bs.render_body(entry, measure, ctx).replace('\r\n', '\n').replace('\r', '\n')
+    except (AttributeError, TypeError, KeyError, IndexError) as exc:
+        import traceback
+        function = traceback.extract_tb(exc.__traceback__)[-1].name
+        raise bs.SpecError(f'source {source} has a notebook shape the composer cannot read ({type(exc).__name__} in {function})') from None
+    return body.encode('utf-8'), measure
+
+
+def run_draft(args, resolved: str) -> int:
+    import hashlib
+    if args.reference and resolved != DRAFT_REFERENCE['ref']:
+        print(json.dumps({'reference_check': {'skipped': f"control requires {DRAFT_REFERENCE['ref']}; resolved {resolved}"}}))
+        return 0
+    if args.reference:
+        entry = DRAFT_REFERENCE['entry']
+    else:
+        if args.entry is None:
+            print('draft: --entry is required unless --reference is set', file=sys.stderr)
+            return 1
+        try:
+            entry = json.loads(Path(args.entry).read_text(encoding='utf-8'))
+        except RecursionError:
+            # The depth branch must refuse here: falling through would reach the composer with no entry.
+            print(f'draft: entry {args.entry}: JSON is nested too deeply', file=sys.stderr)
+            return 1
+        except (OSError, UnicodeError, ValueError) as exc:
+            cause = exc.strerror if isinstance(exc, OSError) and exc.strerror else type(exc).__name__
+            print(f'draft: entry {args.entry}: {cause}', file=sys.stderr)
+            return 1
+    bs = draft_composer()
+    try:
+        page, measure = render_draft(args.repo, resolved, entry)
+    except bs.SpecError as exc:
+        print(f'draft: {exc}', file=sys.stderr)
+        return 1
+    except RecursionError:
+        # Even when Python's parser accepts a very deep notebook, the shared composer must not expose a traceback.
+        print(f'draft: source {entry.get("source", "<entry>")} is nested too deeply for draft', file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as exc:
+        operation = exc.cmd if isinstance(exc.cmd, str) else 'read'
+        print(f'draft: git read failed at {resolved} ({operation}, git exit {exc.returncode})', file=sys.stderr)
+        return 2
+    digest = hashlib.sha256(page).hexdigest()
+    if args.reference:
+        expected = DRAFT_REFERENCE['page_sha256']
+        ok = digest == expected
+        print(json.dumps({'reference_check': {'status': 'ok' if ok else 'mismatch', 'actual': digest, 'expected': expected}}))
+        return int(not ok)
+    cells = measure.nb.get('cells', [])
+    receipt = (f'draft ref={resolved} source_blob={measure.sha} cells={len(cells)} '
+               f'code_cells={len(bs.code_cells(measure.nb))} bytes={len(page)} sha256={digest} '
+               f'out={args.out if args.out else "-"}')
+    if args.out:
+        import os
+        import tempfile
+        out = Path(args.out)
+        temp = None
+        try:
+            # Write beside the target, then os.replace: a failure mid-write leaves an existing file intact.
+            handle, temp = tempfile.mkstemp(prefix=out.name + '.', suffix='.tmp', dir=str(out.parent))
+            with os.fdopen(handle, 'wb') as f:
+                f.write(page)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, out)
+            temp = None
+        except OSError as exc:
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+            # An unwritable --out is an input refusal, named like the entry ones (exit 1, nothing on stdout).
+            print(f'draft: --out {args.out}: {exc.strerror or type(exc).__name__}', file=sys.stderr)
+            return 1
+        print(receipt)
+    else:
+        sys.stdout.buffer.write(page)
+        print(receipt, file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -288,7 +657,18 @@ def main(argv: list[str] | None = None) -> int:
     classifier.add_argument('--ref')
     classifier.add_argument('--u0', action='store_true')
     classifier.add_argument('--summary', action='store_true')
+    draft = sub.add_parser('draft')
+    draft.add_argument('--repo', required=True, type=Path)
+    draft.add_argument('--ref')
+    draft.add_argument('--entry')
+    draft.add_argument('--out')
+    draft.add_argument('--reference', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'draft' and not args.repo.is_dir():
+        print('draft: --repo is not a directory', file=sys.stderr)
+        return 1
+    if args.command == 'draft' and not args.ref:
+        args.ref = DRAFT_REFERENCE['ref'] if args.reference else 'HEAD'
     try:
         # Resolve --ref ONCE to a full object id before reading anything, then read
         # that object id everywhere. A branch that moves between the resolution and
@@ -296,10 +676,19 @@ def main(argv: list[str] | None = None) -> int:
         # and the pinned comparison below is by equality on that resolved id.
         resolved = None
         if args.ref:
-            resolved = subprocess.check_output(
-                ['git', '-C', str(args.repo), 'rev-parse', '--verify', args.ref + '^{commit}']
-            ).decode('ascii').strip()
+            try:
+                resolved = subprocess.check_output(
+                    ['git', '-C', str(args.repo), 'rev-parse', '--verify', args.ref + '^{commit}'],
+                    stderr=subprocess.PIPE if args.command == 'draft' else None
+                ).decode('ascii').strip()
+            except subprocess.CalledProcessError:
+                if args.command != 'draft':
+                    raise
+                print(f'draft: cannot resolve ref {args.ref!r}', file=sys.stderr)
+                return 1
         ref = resolved if resolved else args.ref
+        if args.command == 'draft':
+            return run_draft(args, resolved)
         files = read_tree(args.repo, ref)
         if args.command == 'classify':
             paths = enumerate_tree(files)['u0' if args.u0 else 'u2']

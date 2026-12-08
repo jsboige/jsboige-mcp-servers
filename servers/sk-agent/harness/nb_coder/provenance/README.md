@@ -38,3 +38,5 @@ module itself on 2026-12-07 (Python 3.13.16), for both readings it carries.
   reached this seat when grain 2 was written, so they are not deposited here: the pieces
   actually held are the two above, and the fail-closed figures they published are
   reproduced by `classify` itself at the pinned commit.
+
+Grain 3 (2026-12-08): the historical `extract.py`, `make_specs.py` and `orphans.py` remain undeposited. They are absent on both po-2028 and ai-01:vllm; vllm could not locate or reconstruct them. The piece received as `review2-extract.py` (SHA-256 prefix `7d8f8768e7b4`) extracts benchmark review folders (FrogNano/SenseNova), not notebooks, and is therefore not deposited. `draft` follows the issue's written method; fidelity to those absent scripts remains an open arbitration, recorded at https://github.com/jsboige/jsboige-mcp-servers/issues/1927#issuecomment-7509650624.
