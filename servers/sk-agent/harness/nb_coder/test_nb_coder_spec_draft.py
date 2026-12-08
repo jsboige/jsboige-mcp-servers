@@ -804,3 +804,74 @@ def test_reference_control(repo, capsys, monkeypatch):
     assert spec.main(args) == 1 and 'mismatch' in capsys.readouterr().out
     repo[4]('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'next')
     assert spec.main(args + ['--ref', 'HEAD']) == 0 and 'skipped' in capsys.readouterr().out
+
+
+def test_registry_non_utf8_is_exit_2_with_named_message(repo, capsys):
+    """Pins the reviewed behaviour: a registry fiche that is not UTF-8 is a registry-batch failure.
+    The outer handler of main names the fiche by its relative path and returns 2, never a traceback."""
+    path = spec.REGISTRY + 'invalid.yaml'
+    (repo[0] / path).write_bytes(b'\xff')
+    repo[4]('add', '.')
+    repo[4]('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'invalid registry')
+    assert call(repo) == 2
+    result = capsys.readouterr()
+    assert path in result.err and 'cannot read registry fiche' in result.err
+    assert 'Traceback' not in result.err and str(repo[0]) not in result.err and not result.out
+
+
+def test_target_may_differ_from_conventional_twin(repo, capsys, tmp_path):
+    """The registry holds pairs whose C# notebook sits in another directory under another name
+    (the Infer.NET twins of the PyMC notebooks): the door checks that the target is free and
+    never compares its name to the source's."""
+    source = 'Probas/DecPyMC/DecPyMC-01-Utility-Foundations.ipynb'
+    target = 'Probas/DecInfer/DecInfer-01-Utility-Foundations.ipynb'
+    assert spec.draft_composer().twin_of(source, 'csharp') != target
+    commit_file(repo, source, json.dumps(NB))
+    repo[1].write_text(json.dumps({**ENTRY, 'source': source, 'target': target}), encoding='utf-8')
+    out = tmp_path / 'out'
+    assert call(repo, '--out', str(out)) == 0
+    result = capsys.readouterr()
+    assert 'draft ref=' in result.out and out.exists() and not result.err
+
+
+@pytest.mark.parametrize('option', ['--entry', '--out'])
+def test_reference_rejects_ignored_options(repo, capsys, option):
+    """--reference takes its entry from the pin and writes to stdout: an --entry or --out that would
+    be silently ignored is a refusal, aligned on the refused combinations of merge_ready --pr."""
+    assert spec.main(['draft', '--repo', str(repo[0]), '--reference', option, 'unused']) == 1
+    result = capsys.readouterr()
+    assert '--reference cannot be combined' in result.err and option in result.err and not result.out
+
+
+def test_commit_date_read_failure_names_its_sub_command(repo, capsys, tmp_path, monkeypatch):
+    """The commit date read is a plain subprocess call, so its argv reaches the exit-2 diagnostic as
+    a list. The diagnostic names its sub-command by the rule CheckedGitTree._git applies to its own
+    calls, never a generic 'read'."""
+    real = subprocess.check_output
+
+    def failing(cmd, *args, **kwargs):
+        if cmd[:4] == ['git', '-C', str(repo[0]), 'show']:
+            raise subprocess.CalledProcessError(7, cmd)
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'check_output', failing)
+    out = tmp_path / 'out'
+    assert call(repo, '--out', str(out)) == 2
+    result = capsys.readouterr()
+    assert result.err == f'draft: git read failed at {repo[2]} (show, git exit 7)\n'
+    assert not result.out and not out.exists()
+
+
+@pytest.mark.parametrize('cmd,operation', [
+    pytest.param(['git', '-C', 'r', 'show', '-s', '--format=%ct', 'abc'], 'show', id='timestamp'),
+    pytest.param(['git', '-C', 'r', '--literal-pathspecs', 'ls-tree', '-z', 'abc', '--', 's/a-Python.ipynb'],
+                 'ls-tree', id='leading-option'),
+    pytest.param(['git', '-c', 'user.name=x', 'show', '-s'], 'show', id='config'),
+    pytest.param('registry fiche batch', 'registry fiche batch', id='named'),
+    pytest.param(['git'], 'git', id='no-argument'),
+    pytest.param(['C:/Git/cmd/git.exe', '-C', 'r', 'show', '-s'], 'git', id='executable-by-path'),
+    pytest.param(None, 'git', id='not-a-command'),
+    pytest.param(7, 'git', id='not-a-sequence'),
+])
+def test_git_operation_is_a_sub_command_never_an_option_or_a_path(cmd, operation):
+    assert spec.git_operation(cmd) == operation

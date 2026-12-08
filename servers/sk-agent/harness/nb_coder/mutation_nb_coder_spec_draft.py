@@ -143,6 +143,48 @@ RECIPES = [
      'test_deep_entry_is_a_named_refusal'),
     ('M56', SPEC, "if ancestor_kind != 'directory':", "if ancestor_kind != 'directory' and False:",
      'test_target_under_a_non_directory_is_a_named_refusal'),
+    # The follow-up of review 6244417807: each new line carries the test that fails without it.
+    # M57 keeps the door from ignoring an --entry again: only the single-option case tells `or` from `and`.
+    ('M57', SPEC, "if args.command == 'draft' and args.reference and (args.entry is not None or args.out is not None):",
+     "if args.command == 'draft' and args.reference and (args.entry is not None and args.out is not None):",
+     'test_reference_rejects_ignored_options[--entry]'),
+    ('M58', SPEC, "        print('draft: --reference cannot be combined with --entry or --out', file=sys.stderr)\n"
+     "        return 1",
+     "        print('draft: --reference cannot be combined with --entry or --out', file=sys.stderr)\n"
+     "        return 0", 'test_reference_rejects_ignored_options[--out]'),
+    ('M59', SPEC, "'draft: --reference cannot be combined with --entry or --out'", "'draft: refused'",
+     'test_reference_rejects_ignored_options[--entry]'),
+    # M60 is the change the review refused: a fiche that cannot be read is a batch failure (2), not a refusal (1).
+    ('M60', SPEC, "            raise ValueError(f'cannot read registry fiche {ascii(path)}')",
+     "            raise bs.SpecError(f'cannot read registry fiche {ascii(path)}')",
+     'test_registry_non_utf8_is_exit_2_with_named_message'),
+    ('M61', SPEC, "        operation = git_operation(exc.cmd)", "        operation = 'read'",
+     'test_commit_date_read_failure_names_its_sub_command'),
+    ('M62', SPEC, "    args = argv[3:] if argv[1:2] in (['-C'], ['-c']) else argv[1:]", "    args = argv[1:]",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[timestamp]'),
+    ('M63', SPEC, "argv[1:2] in (['-C'], ['-c'])", "argv[1:2] in (['-C'],)",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[config]'),
+    ('M64', SPEC, "argv[1:2] in (['-C'], ['-c'])", "argv[1:2] in (['-c'],)",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[timestamp]'),
+    ('M65', SPEC, "    if argv[:1] != ['git']:\n        argv = []", "    if False:\n        argv = []",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[executable-by-path]'),
+    ('M66', SPEC, "    argv = list(cmd) if isinstance(cmd, (list, tuple)) else []",
+     "    argv = list(cmd) if isinstance(cmd, (object,)) else []",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[not-a-sequence]'),
+    ('M67', SPEC, "    if isinstance(cmd, str):\n        return cmd", "    if isinstance(cmd, str):\n        return 'git'",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[named]'),
+    ('M68', SPEC, "    return next((word for word in args if not word.startswith('-')), 'git')",
+     "    return next((word for word in args if word.startswith('-')), 'git')",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[timestamp]'),
+    ('M69', SPEC, "    return next((word for word in args if not word.startswith('-')), 'git')",
+     "    return next((word for word in args if not word.startswith('-')), 'read')",
+     'test_git_operation_is_a_sub_command_never_an_option_or_a_path[no-argument]'),
+    # M70 is the check the review left open and the registry rules out: comparing the target's name
+    # to the source's would refuse 29 of the 557 registered pairs (README, draft section).
+    ('M70', SPEC, "    source_kind = object_type(source)\n",
+     "    if entry['target'] != twin:\n        raise bs.SpecError('target must match the conventional twin')\n"
+     "    source_kind = object_type(source)\n",
+     'test_target_may_differ_from_conventional_twin'),
 ]
 
 
