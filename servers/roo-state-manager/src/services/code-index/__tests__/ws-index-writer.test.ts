@@ -54,7 +54,7 @@ import {
 	toZooPointPayload,
 	zooPointId,
 } from '../zoo-parity.js';
-import type { WorkspaceCollectionProbe } from '../collection-naming.js';
+import { getWorkspaceCollectionName, type WorkspaceCollectionProbe } from '../collection-naming.js';
 import type { QdrantLike } from '../supplement-index.js';
 
 const PREFIX = 'd:\\test\\ws';
@@ -260,8 +260,18 @@ function unresolvedProbe(workspaceRoot: string, sibling: string): WorkspaceColle
 
 const tempDirs: string[] = [];
 
+/**
+ * #5210 — carries an uppercase ON PURPOSE. The primary collection is hashed from
+ * the RAW root (`getWorkspaceCollectionName`, no case change) while
+ * `nonServedSibling` hashes its lowercase spelling: a root with no uppercase has no
+ * sibling — its "sibling" IS the primary. With the former lowercase prefix, the
+ * Linux root `/tmp/ws-writer-<6 random chars>` was uppercase-free in ≈4 %
+ * ((36/62)^6) of the draws, and the sibling test failed at random there.
+ */
+const WORKSPACE_PREFIX = 'ws-Writer-';
+
 function makeWorkspace(files: Record<string, string>): { root: string; listFiles: () => Promise<string[]> } {
-	const root = mkdtempSync(join(tmpdir(), 'ws-writer-'));
+	const root = mkdtempSync(join(tmpdir(), WORKSPACE_PREFIX));
 	tempDirs.push(root);
 	const paths: string[] = [];
 	for (const [rel, content] of Object.entries(files)) {
@@ -271,6 +281,21 @@ function makeWorkspace(files: Record<string, string>): { root: string; listFiles
 	}
 	paths.sort();
 	return { root, listFiles: () => Promise.resolve([...paths]) };
+}
+
+/**
+ * #5210 — the non-served sibling of a workspace root: the collection of its
+ * LOWERCASE spelling, a ladder variant the reader probes but does not serve when
+ * empty. The precondition of a sibling test is that it differs from the primary;
+ * an all-lowercase root is refused here. Run anyway, bootstrap meets its own
+ * primary as "an existing non-served sibling" and refuses to recreate it.
+ */
+function nonServedSibling(root: string): string {
+	const sibling = 'ws-' + createHash('sha256').update(root.toLowerCase()).digest('hex').slice(0, 16);
+	if (sibling === getWorkspaceCollectionName(root)) {
+		throw new Error(`fixture root has no lowercase sibling spelling (no uppercase in it): ${root} (#5210)`);
+	}
+	return sibling;
 }
 
 /** Markdown that yields several blocks: headers split sections, each ≥ MIN chars. */
@@ -366,6 +391,25 @@ describe('validateHashPathPrefix (#4736 P3)', () => {
 	});
 });
 
+// ── The sibling precondition (#5210) ──────────────────────────────────────────
+
+describe('nonServedSibling (#5210)', () => {
+	test('refuses an all-lowercase root: it has no sibling spelling — its sibling IS the primary', () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		// The Linux draw that made the sibling test flaky, forced on any OS: the real
+		// root with every uppercase removed.
+		const lowercaseRoot = ws.root.toLowerCase();
+		expect(() => nonServedSibling(lowercaseRoot)).toThrow(/no lowercase sibling spelling .*#5210/);
+	});
+
+	test('accepts the Linux root whatever the mkdtemp draw: the prefix alone carries the uppercase', () => {
+		// `/tmp/` carries no uppercase and the draw `ab12cd` neither: the prefix is
+		// the only uppercase left — the shape that failed ≈4 % of the Linux runs.
+		const drawRoot = join('/tmp', WORKSPACE_PREFIX + 'ab12cd');
+		expect(nonServedSibling(drawRoot)).not.toBe(getWorkspaceCollectionName(drawRoot));
+	});
+});
+
 // ── The writer run ────────────────────────────────────────────────────────────
 
 describe('runWsIndexWriter (#4736 P3)', () => {
@@ -414,7 +458,7 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 
 	test('BOOTSTRAP mirrors a non-served EMPTY sibling vector config without a dimension probe', async () => {
 		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
-		const sibling = 'ws-' + createHash('sha256').update(ws.root.toLowerCase()).digest('hex').slice(0, 16);
+		const sibling = nonServedSibling(ws.root);
 		const fake = new FakeWsQdrant({ [sibling]: { size: 4, distance: 'Cosine' } });
 		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, bootstrap: true });
 		delete (deps as any).collection;
