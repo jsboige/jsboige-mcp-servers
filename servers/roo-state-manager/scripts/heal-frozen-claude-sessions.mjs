@@ -1,0 +1,204 @@
+#!/usr/bin/env node
+/**
+ * #5266 — heal the Claude sessions whose end stopped being written to the
+ * unified Postgres store.
+ *
+ * WHY: past the windowing threshold (#4352 g9) a Claude skeleton holds the head
+ * and the tail of the transcript, and its rows were numbered from 0 — so every
+ * row collided with a `seq` the store already held and the end of the session
+ * froze at the moment it crossed the threshold, while the header kept moving.
+ * The writer no longer drops those rows, but the sessions frozen BEFORE the fix
+ * stay frozen until their missing end is written once: that is this script.
+ *
+ * It runs ON THE SEAT THAT HOLDS THE TRANSCRIPTS (one run per machine). For
+ * every Claude session of `~/.claude/projects` it asks the store where the
+ * session's rows end, keeps the ones whose header is at least --min-lag-hours
+ * ahead of their last row, and writes what follows the last stored row in the
+ * transcript — in file order, numbered past the stored top. Nothing stored is
+ * ever rewritten.
+ *
+ * DRY-RUN BY DEFAULT: it plans and prints counts, it writes nothing.
+ *
+ * Usage (from servers/roo-state-manager/, after `npm run build`):
+ *   node scripts/heal-frozen-claude-sessions.mjs                      # dry-run, every session
+ *   node scripts/heal-frozen-claude-sessions.mjs --apply              # live
+ *   node scripts/heal-frozen-claude-sessions.mjs --apply --limit 20   # the 20 most frozen first
+ *   node scripts/heal-frozen-claude-sessions.mjs --task claude-<project>--<sessionUuid>
+ *   node scripts/heal-frozen-claude-sessions.mjs --min-lag-hours 1 --max-rows 50000
+ *
+ * Bounded on purpose: --limit sessions per run, --max-rows rows per session.
+ * Re-running continues from the new stored top.
+ *
+ * The .env at servers/roo-state-manager/.env is auto-loaded (UNIFIED_STORE_*).
+ * Prints counts and task ids only — never a message's content.
+ */
+
+import { resolveBuildDir } from './lib/resolve-build-dir.mjs';
+import { readFileSync } from 'fs';
+import { fileURLToPath, pathToFileURL } from 'url';
+import path from 'path';
+
+// --- .env loader (identical to backfill-unified-store-claude.mjs; only KEY=VALUE) ---
+function loadEnv(file) {
+  let content;
+  try {
+    content = readFileSync(file, 'utf-8');
+  } catch {
+    return false;
+  }
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    if (!(key in process.env)) process.env[key] = value;
+  }
+  return true;
+}
+
+// --- arg parsing ---
+const args = process.argv.slice(2);
+const HELP = args.includes('--help') || args.includes('-h');
+const APPLY = args.includes('--apply');
+const readOpt = (flag) => {
+  const i = args.indexOf(flag);
+  return i !== -1 ? args[i + 1] : undefined;
+};
+const intOpt = (flag) => {
+  const raw = readOpt(flag);
+  const value = Number.parseInt(raw ?? '', 10);
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+};
+const LIMIT = intOpt('--limit');
+const MAX_ROWS = intOpt('--max-rows');
+const MIN_LAG = Number.parseFloat(readOpt('--min-lag-hours') ?? '');
+const MIN_LAG_HOURS = Number.isFinite(MIN_LAG) && MIN_LAG >= 0 ? MIN_LAG : undefined;
+const TASK = readOpt('--task');
+
+if (HELP) {
+  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--help]
+
+                DRY-RUN by default: plans and prints counts, writes nothing.
+  --apply            Write the planned rows into the unified store.
+  --limit N          At most N sessions this run (the most frozen first).
+  --max-rows N       At most N rows per session (default 100000).
+  --min-lag-hours H  Only sessions whose header is at least H hours ahead of
+                     their last stored row (default 24).
+  --task ID          One session only (claude-<project>--<sessionUuid>).
+  --help             Show this help.
+
+Runs on the seat that holds the transcripts. Requires a fresh build ("npm run build").
+Loads .env automatically. Re-running continues from the new stored top.`);
+  process.exit(0);
+}
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const RSM_ROOT = path.resolve(__dirname, '..'); // servers/roo-state-manager/
+const envLoaded = loadEnv(path.join(RSM_ROOT, '.env'));
+
+// Dynamic imports against the compiled build (vintage-aware via resolveBuildDir).
+const buildUrl = (rel) => pathToFileURL(path.join(resolveBuildDir(RSM_ROOT), rel)).href;
+const [{ ClaudeStorageDetector }, { healFrozenSessions }, { getUnifiedStoreWriter }] = await Promise.all([
+  import(buildUrl('utils/claude-storage-detector.js')),
+  import(buildUrl('services/unified-store/heal-frozen-ends.js')),
+  import(buildUrl('services/unified-store/writer-factory.js')),
+]);
+
+const writer = getUnifiedStoreWriter();
+const writerKind = writer.constructor?.name ?? 'unknown';
+const liveWriter = writerKind !== 'NullUnifiedStoreWriter';
+
+console.log('=== Unified Store — heal of the frozen Claude session ends (#5266) ===');
+console.log(`Mode: ${APPLY ? (liveWriter ? 'LIVE (--apply)' : 'NO-OP (the env gate is off: UNIFIED_STORE_DUAL_WRITE / UNIFIED_STORE_PG_URL)') : 'DRY RUN (nothing is written)'}`);
+console.log(`.env: ${envLoaded ? 'loaded' : 'not found'} (${path.join(RSM_ROOT, '.env')})`);
+console.log(`Writer: ${writerKind}`);
+if (LIMIT !== undefined) console.log(`Limit: ${LIMIT} sessions`);
+if (MAX_ROWS !== undefined) console.log(`Max rows per session: ${MAX_ROWS}`);
+console.log(`Min lag: ${MIN_LAG_HOURS ?? 24} h`);
+if (TASK) console.log(`Task: ${TASK}`);
+console.log('');
+
+if (!liveWriter) {
+  console.error('The store cannot be measured on this seat (no PG half): nothing was done.');
+  process.exit(2);
+}
+if (APPLY) {
+  console.log('⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
+}
+
+// This seat's Claude sessions: the live scan's per-session taskId and its transcript.
+const { readdir } = await import('fs/promises');
+const locations = await ClaudeStorageDetector.detectStorageLocations();
+const transcripts = new Map(); // taskId → transcript path
+const seenProjects = new Set();
+for (const location of locations) {
+  if (seenProjects.has(location.projectPath)) continue;
+  seenProjects.add(location.projectPath);
+  let files;
+  try {
+    files = (await readdir(location.projectPath)).filter((f) => f.endsWith('.jsonl'));
+  } catch {
+    continue; // unreadable project dir
+  }
+  const projectBasename = path.basename(location.projectPath);
+  for (const file of files) {
+    const sessionUuid = file.replace('.jsonl', '');
+    transcripts.set(`claude-${projectBasename}--${sessionUuid}`, path.join(location.projectPath, file));
+  }
+}
+
+let taskIds = [...transcripts.keys()];
+if (TASK) {
+  if (!transcripts.has(TASK)) {
+    console.error(`Task ${TASK} has no transcript on this seat. Nothing was done.`);
+    process.exit(2);
+  }
+  taskIds = [TASK];
+}
+console.log(`Claude sessions on this seat: ${taskIds.length}`);
+console.log('');
+
+const { reports, totals } = await healFrozenSessions({
+  writer,
+  taskIds,
+  resolveTranscript: (taskId) => transcripts.get(taskId) ?? null,
+  apply: APPLY,
+  minLagHours: MIN_LAG_HOURS,
+  limit: LIMIT,
+  maxRowsPerSession: MAX_ROWS,
+});
+
+console.log('=== Result ===');
+console.log(`  sessions measured:  ${totals.scanned}`);
+console.log(`  sessions processed: ${totals.processed}`);
+for (const [status, count] of Object.entries(totals.byStatus)) {
+  if (count > 0) console.log(`    ${status.padEnd(17)} ${count}`);
+}
+console.log(`  rows planned:       ${totals.rowsPlanned}`);
+if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
+if (reports.length) {
+  console.log('');
+  console.log('  per session (task id, status, rows before → after, displaced rows):');
+  for (const report of reports) {
+    const after = report.rowsAfter !== undefined ? ` → ${report.rowsAfter}` : '';
+    const error = report.error ? ` — ${report.error}` : '';
+    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${error}`);
+  }
+}
+console.log('');
+if (!APPLY) {
+  console.log('DRY RUN complete — 0 rows written. Re-run with --apply to write the planned rows.');
+} else {
+  console.log(`${APPLY ? 'LIVE' : ''} heal complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.`);
+}
+
+// Exit non-zero when a LIVE run hit an error so a caller (operator, cron) notices.
+process.exit(APPLY && totals.byStatus.error > 0 ? 1 : 0);

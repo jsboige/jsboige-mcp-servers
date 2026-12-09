@@ -32,6 +32,14 @@ export interface MessageSkeleton {
   content: string;
   timestamp: string;
   isTruncated: boolean;
+  /**
+   * #5266: position of the source entry in its append-only transcript, when the
+   * skeleton is built from one. Timestamps are NOT monotone there (a compaction
+   * appends entries that carry an older timestamp), so this is the order the
+   * store rows must keep: a windowed skeleton numbered by timestamp position
+   * re-used seq values the store already held and its end stopped being written.
+   */
+  fileOrder?: number;
 }
 
 /**

@@ -74,6 +74,22 @@ export interface IUnifiedStoreWriter {
   /** Batched message upsert. */
   upsertMessages(rows: MessageRow[]): Promise<void>;
   /**
+   * #5266 — what the store holds of these tasks: the message range (rows, max
+   * seq, first/last ts) and the header's last_ts.
+   *
+   * Reader semantics: it THROWS on failure. A caller that is about to decide
+   * "this session is frozen, let me heal it" must be able to tell "the store
+   * says the range ends here" from "the store did not answer" — the second
+   * means no healing, never "nothing to heal".
+   */
+  readMessageRanges(taskIds: string[]): Promise<UnifiedStoreMessageRange[]>;
+  /**
+   * #5266 — the LAST rows of a task by seq (ascending), at most `limit`. This is
+   * the anchor the heal matches in a transcript: the last row the store holds.
+   * Reader semantics: throws on failure.
+   */
+  readMessageTail(taskId: string, limit: number): Promise<MessageRow[]>;
+  /**
    * RooSync channel (#3151 Phase A) — INSERT ON CONFLICT (id) DO NOTHING.
    * Idempotent by message id; a retry never duplicates or overwrites.
    */
@@ -276,6 +292,22 @@ export interface IUnifiedStoreWriter {
 }
 
 /**
+ * #5266 — the store's message range for one task, with the header's last_ts.
+ *
+ * `rows` / `max_seq` describe the MESSAGE rows; `header_last_ts` is the
+ * conversation header, which keeps moving when the rows stop (the frozen end).
+ */
+export interface UnifiedStoreMessageRange {
+  task_id: string;
+  rows: number;
+  max_seq: number;
+  first_msg_ts: string | null;
+  last_msg_ts: string | null;
+  header_last_ts: string | null;
+  header_msg_count: number | null;
+}
+
+/**
  * Discriminated outcome of a checked write (rework #1134, review ask 2).
  *
  * - `written` — the transaction committed.
@@ -320,6 +352,8 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async upsertConversation(_bundle: ConversationBundle): Promise<void> {}
   async upsertConversationOnly(_row: ConversationRow): Promise<void> {}
   async upsertMessages(_rows: MessageRow[]): Promise<void> {}
+  async readMessageRanges(_taskIds: string[]): Promise<UnifiedStoreMessageRange[]> { return []; }
+  async readMessageTail(_taskId: string, _limit: number): Promise<MessageRow[]> { return []; }
   async insertRooSyncMessage(_row: RooSyncMessageRow): Promise<void> {}
   async insertRooSyncMessageChecked(_row: RooSyncMessageRow): Promise<UnifiedStoreWriteOutcome> {
     return { ok: false, reason: 'disabled' };
