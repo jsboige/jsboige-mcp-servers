@@ -341,6 +341,40 @@ async def test_execute_notebook_async_with_parameters(
 
 
 @pytest.mark.asyncio
+async def test_execute_notebook_async_passes_kernel_name(
+    consolidated_executor, notebook_service
+):
+    """#5261 : le kernel demandé doit atteindre le service de jobs asynchrones.
+
+    Patche le provider réellement utilisé par `_execute_async` (le singleton
+    `get_async_job_service`), pas l'attribut de l'instance `NotebookService` :
+    les deux ne sont pas le même objet (les tests voisins supposent l'inverse
+    et échouent pour cette raison, indépendamment de ce correctif).
+    """
+    fake_service = MagicMock()
+    fake_service.start_notebook_async.return_value = {
+        "success": True,
+        "job_id": "async-kernel-1",
+        "timeout_seconds": 60,
+    }
+
+    with patch(
+        "papermill_mcp.services.notebook_service_consolidated.get_async_job_service",
+        return_value=fake_service,
+    ), patch("pathlib.Path.exists", return_value=True), patch.object(
+        consolidated_executor, "_estimate_duration", return_value=1.0
+    ):
+        result = await consolidated_executor.execute_notebook(
+            input_path="test.ipynb", mode="async", kernel_name="rust-wsl-sc21"
+        )
+
+    assert result["status"] == "submitted"
+    assert result["kernel_name"] == "rust-wsl-sc21"
+    call_args = fake_service.start_notebook_async.call_args
+    assert call_args[1]["kernel_name"] == "rust-wsl-sc21"
+
+
+@pytest.mark.asyncio
 async def test_execute_notebook_async_returns_job_id(
     consolidated_executor, notebook_service
 ):
