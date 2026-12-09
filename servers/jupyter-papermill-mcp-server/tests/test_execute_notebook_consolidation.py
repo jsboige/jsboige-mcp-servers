@@ -38,13 +38,17 @@ def make_execution_result(
 
 
 @pytest.fixture
-def mock_config():
+def mock_config(tmp_path):
     """Mock configuration for tests."""
     config = Mock(spec=MCPConfig)
 
     # Configure nested configuration objects
     config.papermill = Mock()
-    config.papermill.output_dir = "/test/workspace"
+    # PapermillExecutor.__init__ creates output_dir (mkdir, parents=True). The
+    # literal "/test/workspace" this file carried is creatable on a Windows
+    # drive but a PermissionError on the Linux runner: 25 tests in ERROR at
+    # setup the first time CI collected this file (run 48413809595).
+    config.papermill.output_dir = str(tmp_path / "workspace")
     config.papermill.timeout = 120
     config.papermill.kernel_name = "python3"
 
