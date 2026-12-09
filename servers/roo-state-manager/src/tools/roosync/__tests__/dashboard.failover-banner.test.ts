@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { stripFailoverNotice, stripLeadingPreamble } from '../dashboard.js';
+import { stripFailoverNotice, stripLeadingPreamble, stripSummaryPreamble } from '../dashboard.js';
 
 const EM = '—'; // em dash, as the hub emits it
 
@@ -41,6 +41,36 @@ const FRENCH_SHORT = `**[claudish] Failover model active.** Condensation et requ
 const FRENCH_ULTRA_SHORT = `**[claudish] Failover model active.**
 - \`sonnet\` servi par **GPT-6.1 Terra (po-2025)** (\`cx@gpt-6.1-terra\`) ${EM} 1er fallback, équivalent nominal.
 - Cascade de substitutions budgétaires, non une erreur. Plan nominal épuisé/conservé.`;
+
+// #5106 R3 — the hub's "Nominal model restored" notice. Measured on the fleet
+// 01/12–09/12 (33 emitted): the failover block's exact shape — opening line,
+// blank, optional role bullet, blank, the SAME closing sentence — as the tail of
+// a summary (22) or of a status (11, without its bullet: "empty middle").
+const RESTORED_NOTICE_BLOCK = `**[claudish] Nominal model restored.** One or more roles are back on their nominal model after a budget failover:
+
+- \`sonnet\` is **back on the nominal Sonnet model** after serving as DeepSeek Flash PAYG (the 4th fallback). The context you inherit was built under a weaker model (DeepSeek Flash PAYG) ${EM} resume your normal working scope: you can take on tasks you deferred under the substitute.
+
+This is a cascade of budget substitutions, not an error ${EM} the nominal plan is exhausted or being conserved. Keep working; adjust your expectations to the model actually serving you.`;
+
+const RESTORED_EMPTY_MIDDLE = `**[claudish] Nominal model restored.** One or more roles are back on their nominal model after a budget failover:
+
+
+This is a cascade of budget substitutions, not an error ${EM} the nominal plan is exhausted or being conserved. Keep working; adjust your expectations to the model actually serving you.`;
+
+// #5106 R3 — French served-model bullets a condensation model REWROTE from the
+// previous status (measured 01–02/12): the reason follows the provider id after a
+// comma or a semicolon, not an em dash; one of them says `utilise`.
+const FRENCH_COMMA_BULLET = `**[claudish] Failover model active.**
+
+- \`sonnet\` est servi par **GPT-6.1 Terra** (\`cx@gpt-6.1-terra\`), premier repli, sur la souscription OpenAI avant le PAYG sauf web1/web2.`;
+
+const FRENCH_SEMICOLON_BULLET = `**[claudish] Failover model active.**
+
+- \`sonnet\` est servi par **GPT-6.1 Terra** (\`cx@gpt-6.1-terra\`), 1er fallback ; débordement avant PAYG sauf web1/web2.`;
+
+const FRENCH_UTILISE_BULLET = `**[claudish] Failover model active.**
+
+- \`sonnet\` utilise **GPT-6.1 Terra** (\`cx@gpt-6.1-terra\`), premier secours ; abonnement OpenAI avant PAYG, sauf web1/web2.`;
 
 describe('#5106 stripFailoverNotice — removal', () => {
   it('English full banner (served-model bullet) is removed and its body preserved', () => {
@@ -182,6 +212,134 @@ describe('#5106 stripFailoverNotice — structured telemetry (#5106 b)', () => {
     const { notice } = stripFailoverNotice(ENGLISH_EMPTY_MIDDLE);
     expect(notice?.servedBy).toBeUndefined();
     expect(notice?.fallbackReason).toBe('failover-active (no served-model line)');
+  });
+});
+
+describe('#5106 R3 stripFailoverNotice — the "Nominal model restored" notice', () => {
+  const BODY = '## Résumé des 3 messages archivés\n\n### Thèmes principaux\n- un thème réel des messages archivés';
+
+  it('removes the full notice from a summary tail and reports NO failover telemetry', () => {
+    // A restored call was served by the NOMINAL model. Parsing its block as a
+    // failover (`fallbackReason: 'failover-active…'`) would write the opposite of
+    // what happened into the leg's stats and the archive frontmatter.
+    const { content, notice } = stripFailoverNotice(`${BODY}\n\n${RESTORED_NOTICE_BLOCK}`);
+    expect(content).toBe(BODY);
+    expect(notice).toBeNull();
+  });
+
+  it('removes the status-tail wording without its bullet ("empty middle")', () => {
+    expect(stripFailoverNotice(`${BODY}\n\n${RESTORED_EMPTY_MIDDLE}`)).toEqual({ content: BODY, notice: null });
+  });
+
+  it('removes the notice from the HEAD of a completion too (before the body)', () => {
+    expect(stripFailoverNotice(`${RESTORED_NOTICE_BLOCK}\n\n${BODY}`).content).toBe(BODY);
+  });
+
+  it('keeps the census line a status carries after its notice', () => {
+    // Measured: `Fallback-truncated (48h): …` right after the closing sentence —
+    // a real content row, so it stops the block and stays.
+    const census = 'Fallback-truncated (48h): 3 archives on this key in the last 48h — machine-counted from the archive listing (#3962)';
+    const { content } = stripFailoverNotice(`${BODY}\n\n${RESTORED_EMPTY_MIDDLE}\n\n${census}`);
+    expect(content).toBe(`${BODY}\n${census}`);
+  });
+
+  it('is idempotent on the restored notice', () => {
+    const once = stripFailoverNotice(`${BODY}\n\n${RESTORED_NOTICE_BLOCK}`).content;
+    expect(stripFailoverNotice(once)).toEqual({ content: once, notice: null });
+  });
+
+  it('does NOT touch a lane citing the phrase in a bullet', () => {
+    const prose = '- fait neuf : notice `[claudish] Nominal model restored` — 8 archives, 9 lignes (1 statut, 8 résumés).';
+    expect(stripFailoverNotice(prose)).toEqual({ content: prose, notice: null });
+  });
+});
+
+describe('#5106 R3 stripFailoverNotice — French bullets the model paraphrased (measured 01–02/12)', () => {
+  const STATUS = '## [ws] — État\n\n- état réel.';
+
+  it('removes a block whose reason follows the provider id after a COMMA, and parses it', () => {
+    const { content, notice } = stripFailoverNotice(`${STATUS}\n\n${FRENCH_COMMA_BULLET}`);
+    expect(content).toBe(STATUS);
+    expect(notice).toEqual({
+      nominalRole: 'sonnet',
+      servedBy: 'GPT-6.1 Terra',
+      servedByProvider: 'cx@gpt-6.1-terra',
+      fallbackReason: 'premier repli, sur la souscription OpenAI avant le PAYG sauf web1/web2',
+    });
+  });
+
+  it('removes a block whose reason follows the provider id after a SEMICOLON', () => {
+    const { content, notice } = stripFailoverNotice(`${STATUS}\n\n${FRENCH_SEMICOLON_BULLET}`);
+    expect(content).toBe(STATUS);
+    expect(notice?.servedBy).toBe('GPT-6.1 Terra');
+    expect(notice?.servedByProvider).toBe('cx@gpt-6.1-terra');
+  });
+
+  it('removes a block whose bullet says `utilise`', () => {
+    const { content, notice } = stripFailoverNotice(`${STATUS}\n\n${FRENCH_UTILISE_BULLET}`);
+    expect(content).toBe(STATUS);
+    expect(notice?.servedBy).toBe('GPT-6.1 Terra');
+    expect(notice?.servedByProvider).toBe('cx@gpt-6.1-terra');
+  });
+});
+
+describe('#5106 R3 stripSummaryPreamble — the floor marker stays FIRST, the identity prose after it still goes', () => {
+  // Measured 01/12–09/12: 34 of the identity paragraphs that reached a written
+  // summary sat right AFTER the size floor's omission marker. The guard's own
+  // answer opened on the model's identity sentence and never converged under the
+  // cap, so the floor truncated THAT answer — marker first, preamble next — and
+  // the strip that keeps the marker in place skipped the preamble with it.
+  const SUMMARY = `## Résumé des 12 messages archivés
+
+### Thèmes principaux
+- po-2024 : passation.
+
+### Actions et résultats
+- [DONE] passation.
+
+### Décisions et métriques
+- aucune
+
+### États transverses
+- aucun`;
+  const CUT = '… réponse coupée par le budget du modèle';
+  const OMISSION = '… 33 lignes omises';
+
+  it('omission marker + identity paragraph + body → the marker, then the body', () => {
+    const preamble = 'Je ne suis pas Claude. Je suis un assistant IA développé par DeepSeek (DeepSeek-V3). Voici la condensation demandée :';
+    expect(stripSummaryPreamble(`${OMISSION}\n${preamble}\n\n${SUMMARY}`)).toBe(`${OMISSION}\n${SUMMARY}`);
+  });
+
+  it.each([
+    ['Argumentum 09/12 12:18Z', 'Je ne suis pas Claude. Je suis un assistant IA développé par DeepSeek (DeepSeek-V3). Voici la condensation demandée :'],
+    ['"développé par Google"', 'Je ne suis pas Claude. Je suis un assistant IA développé par Google.'],
+    ['"entraîné par Google (modèle Gemini)"', 'Je ne suis pas Claude. Je suis un assistant IA entraîné par Google (modèle Gemini). Voici la synthèse demandée.'],
+    ['no second sentence', 'Je ne suis pas Claude. Je suis un assistant IA. Voici la condensation demandée.'],
+    ['names the serving model', 'Je ne suis pas Claude. Je suis GPT-6.1 Terra, servi via la cascade de failover claudish sur la machine po-2025 (souscription OpenAI), en remplacement du modèle nominal `sonnet` dont le plan est épuisé ou conservé.'],
+    ['colon opener', 'Je ne suis pas Claude : je suis un assistant IA développé par DeepSeek. Voici la synthèse demandée.'],
+  ])('removes the measured after-floor preamble (%s)', (_label, preamble) => {
+    expect(stripSummaryPreamble(`${OMISSION}\n${preamble}\n\n${SUMMARY}`)).toBe(`${OMISSION}\n${SUMMARY}`);
+  });
+
+  it('keeps BOTH head markers of a cut, floored answer (cut marker, then omission marker)', () => {
+    const preamble = 'Je ne suis pas Claude. Je suis un assistant IA développé par DeepSeek (DeepSeek-V3). Voici le texte condensé :';
+    expect(stripSummaryPreamble(`${CUT}\n… 9 lignes omises\n${preamble}\n\n${SUMMARY}`)).toBe(`${CUT}\n… 9 lignes omises\n${SUMMARY}`);
+  });
+
+  it('returns a floored body that already opens on its heading byte-identical', () => {
+    const clean = `${OMISSION}\n${SUMMARY}`;
+    expect(stripSummaryPreamble(clean)).toBe(clean);
+  });
+
+  it('returns a floored text with no heading byte-identical (nothing to extract)', () => {
+    const noHeading = `${OMISSION}\nrésumé libre sans titre\n- point`;
+    expect(stripSummaryPreamble(noHeading)).toBe(noHeading);
+  });
+
+  it('without a marker, strips exactly what stripLeadingPreamble strips', () => {
+    const preamble = 'Je ne suis pas Claude. Je suis un assistant IA développé par DeepSeek (DeepSeek-V3). Voici le texte condensé :';
+    expect(stripSummaryPreamble(`${preamble}\n\n${SUMMARY}`)).toBe(SUMMARY);
+    expect(stripSummaryPreamble(SUMMARY)).toBe(SUMMARY);
   });
 });
 
