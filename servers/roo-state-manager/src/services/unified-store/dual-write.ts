@@ -26,9 +26,38 @@
  * that await it read `result.ok`.
  */
 
+import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
 import type { MessageSkeleton } from '../../types/conversation.js';
 import type { ConversationRow, Harness, MessageRow, StoredConversation } from './types.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
+
+/**
+ * #5195: the unified store is a shared surface. Every lane reads it back (browse,
+ * search, summarize) and from there into a model context, so a secret that once
+ * showed in a tool output must not cross this boundary in clear. 48 rows in 44
+ * conversations carried the store's own connection credentials (measured by web1,
+ * 07/12). Same masker as every other publication boundary (dashboards, DMs):
+ * `KEY=…` forms, `scheme://user:password@` userinfo, and the literal values held
+ * by this process's environment. Applied to every string leaf, so the
+ * `tool_calls` parameters (commands) are covered as well as the text.
+ * `mask` is built once per conversation write: rebuilding the known-value index
+ * per leaf cost ~0.5 ms each (web2 review, 08/12). Only plain objects and arrays
+ * are walked — a Date or class instance passes through unchanged.
+ */
+type TextMasker = (text: string) => string;
+
+function maskForStore<T>(value: T, mask: TextMasker): T {
+  if (typeof value === 'string') return mask(value) as T;
+  if (Array.isArray(value)) return value.map((leaf) => maskForStore(leaf, mask)) as T;
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return value;
+    const out: Record<string, unknown> = {};
+    for (const [key, leaf] of Object.entries(value)) out[key] = maskForStore(leaf, mask);
+    return out as T;
+  }
+  return value;
+}
 
 /**
  * #2957 défaut 1: structural type guard distinguishing MessageSkeleton from
@@ -60,14 +89,15 @@ function isMessageSkeleton(
  */
 function mapSequenceToMessageRows(
   taskId: string,
-  sequence: StoredConversation['sequence']
+  sequence: StoredConversation['sequence'],
+  mask: TextMasker
 ): MessageRow[] {
   const rows: MessageRow[] = [];
   let seq = 0;
   for (const item of sequence) {
     if (!isMessageSkeleton(item)) {
       const last = rows[rows.length - 1];
-      if (last) (last.tool_calls ??= []).push({ ...item });
+      if (last) (last.tool_calls ??= []).push(maskForStore({ ...item }, mask));
       continue;
     }
     rows.push({
@@ -75,7 +105,7 @@ function mapSequenceToMessageRows(
       message_id: null,
       seq,
       role: item.role,
-      content: item.content,
+      content: maskForStore(item.content, mask),
       tool_calls: null,
       ts: item.timestamp,
     });
@@ -103,6 +133,7 @@ export async function dualWriteConversationToStore(
 ): Promise<DualWriteResult> {
   try {
     const writer = getUnifiedStoreWriter();
+    const mask = createPublicationMasker();
 
     // Map skeleton.metadata.source → Harness
     const source = skeleton.metadata?.source;
@@ -129,11 +160,15 @@ export async function dualWriteConversationToStore(
       harness,
       workspace: skeleton.metadata?.workspace ?? null,
       parent_task_id: skeleton.parentTaskId ?? skeleton.metadata?.parentTaskId ?? null,
-      title: skeleton.metadata?.title ?? null,
+      // #5195: a title is cut from the first message, which can be a pasted command.
+      title: maskForStore(skeleton.metadata?.title ?? null, mask),
       first_ts: skeleton.metadata?.createdAt ?? null,
       last_ts: skeleton.metadata?.lastActivity ?? null,
       msg_count: skeleton.metadata?.messageCount ?? 0,
-      metadata: skeleton.metadata ? { ...skeleton.metadata } as Record<string, unknown> : null,
+      // #5195: metadata carries the same title (web2 review, 08/12) — mask the whole object.
+      metadata: skeleton.metadata
+        ? maskForStore({ ...skeleton.metadata } as Record<string, unknown>, mask)
+        : null,
     };
 
     await writer.upsertConversationOnly(conversationRow);
@@ -151,7 +186,7 @@ export async function dualWriteConversationToStore(
     // callers never emit a spurious empty upsert. Env-gate is inherited:
     // NullUnifiedStoreWriter.upsertMessages is a no-op when the flag is off.
     const sequence = skeleton.sequence ?? [];
-    const messageRows = mapSequenceToMessageRows(taskId, sequence);
+    const messageRows = mapSequenceToMessageRows(taskId, sequence, mask);
     if (messageRows.length > 0) {
       await writer.upsertMessages(messageRows);
     }
