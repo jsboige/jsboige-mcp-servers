@@ -103,10 +103,15 @@ describe('createPublicationMasker — index construit une fois par passe (#5195)
 /**
  * #5231 — la branche URI du pré-filtre payait un coût quadratique en longueur de
  * plage continue : sur 64 000 caractères hexadécimaux, chaque position de départ
- * relisait la fin de la plage avant d'échouer (3 164 ms mesurés, base32 : 5 931 ms).
- * Le lookbehind `(?<![a-z0-9+.-])` ne garde que le début d'une plage — même
- * ensemble de matchs, coût linéaire. Ces tests sont l'oracle de cette égalité et
- * le garde-fou du coût.
+ * relisait la fin de la plage avant d'échouer (~2 400 ms mesurés, base32 : ~4 800 ms).
+ * Un seul départ par plage (son origine : lookbehind) ferme ce coût ; le lookahead
+ * `(?=[a-z0-9+.-]*[a-z])` garde la condition « la plage contient une lettre ».
+ * Ces tests sont l'oracle de l'égalité de verdict et le garde-fou du coût.
+ *
+ * Témoin de la première version (revue po-2028, 09/12) : un lookbehind SEUL
+ * fermait l'unique départ viable d'une plage à tête non-lettre (`+`, `-`, `.`,
+ * chiffre) — la ligne de diff `+https://user:pass@host` n'était plus masquée.
+ * Le corpus et le fuzz ci-dessous contiennent cette classe.
  */
 describe('FORM_LAYER_MARKER — branche URI : verdict inchangé, coût linéaire (#5231)', () => {
   /** Le motif d'AVANT la borne : référence pour vérifier que le verdict n'a pas bougé. */
@@ -119,6 +124,11 @@ describe('FORM_LAYER_MARKER — branche URI : verdict inchangé, coût linéaire
       ['ftp+ssh-1.2://a:b@h', 'ftp+ssh-1.2://<redacted>@h'],
       ['a://b:c@h', 'a://<redacted>@h'],
       ['a://:b@h', 'a://<redacted>@h'], // user vide, mot de passe présent : credentials quand même
+      // Plage à tête non-lettre — la forme d'une ligne de diff (revue po-2028).
+      ['+https://user:pass@host', '+https://<redacted>@host'],
+      ['+http://u:p@h', '+http://<redacted>@h'],
+      ['-ftp://user:s3cret@host', '-ftp://<redacted>@host'],
+      ['.https://user:pass@host', '.https://<redacted>@host'],
     ];
     for (const [uri, masked] of cases) {
       expect(FORM_LAYER_MARKER.test(uri), uri).toBe(true);
@@ -138,23 +148,93 @@ describe('FORM_LAYER_MARKER — branche URI : verdict inchangé, coût linéaire
       'a://b:c@', 'a://b:c@h', 'A://B:C@D', '.'.repeat(1000), '-'.repeat(1000), 'a'.repeat(1000),
       'a'.repeat(1000) + '://u:p@h', 'x'.repeat(5000) + '://u:p@h',
       'àé://u:p@h', 'a b://u:p@h', "a'b://u:p@h", 'a_b://u:p@h', 'a/b://u:p@h',
+      // Plage à tête non-lettre (chiffre compris) et schéma long.
+      '+https://user:pass@host', '+http://u:p@h', '-ftp://user:s3cret@host', '.https://user:pass@host',
+      '1http://u:p@h', 'x=1http://u:p@h', 'line\n+ftp://u:p@h', '/** +http:// */',
+      '+' + 'a'.repeat(100) + '://u:p@h', 'a' + '0'.repeat(40) + '://u:p@h', 'k=-' + '9'.repeat(60) + '://u:p@h',
     ];
     for (const text of corpus) {
       expect(FORM_LAYER_MARKER.test(text), JSON.stringify(text.slice(0, 40))).toBe(MARKER_BEFORE_5231.test(text));
     }
   });
 
+  /** Générateur déterministe (LCG, graine fixe) : le même tirage à chaque exécution. */
+  const lcg = (seed: number): (() => number) => {
+    let state = seed >>> 0;
+    return () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0);
+  };
+
+  it('le verdict est identique au motif sans borne sur un fuzz À GRAMMAIRE : tête de plage, corps, reste', () => {
+    // Un fuzz aléatoire sur un alphabet ne fabrique presque jamais
+    // `[+-.][lettre]://u:p@h` : on construit donc la forme — tête avant la plage,
+    // plage de `[a-z0-9+.-]` à tête contrôlée, reste après le `://`.
+    const next = lcg(20261209);
+    const pick = <T>(items: T[]): T => items[next() % items.length];
+    const upto = (n: number): number => next() % (n + 1);
+    const C = 'abcdefghijklmnopqrstuvwxyz0123456789+-.';
+    const NOISE = C + ' :/@_=\n\t"\'()[]*<>|,;!?&#%~^';
+    const HEAD_CLASSES = ['', 'abcdefghijklmnopqrstuvwxyz', '0123456789', '+-.'];
+    const HEADS = ['', '+', '-', '.', '++', '-+', '=>', 'x', '1', '12', '9a', ' ', '\n', '(', '[', '*', '//',
+      '"', "'", '@', ':', 'a.', '1.2', 'key=', 'k=+', 'k=-', 'v.', '/** +', '"/** +', '"+"', ' - ', '\t+', '/+', '>+'];
+    const TAILS = ['://u:p@h', '://user:pass@host', '://:p@h', '://u:@h', '://host/path', '://u:p', '://u:p@h/x?y=1',
+      '://u:p@', '://u p@h', '://u:p@@h', '://@h', ':///p@h', '://U:P@H', ':/u:p@h', '://u:p@h.', '://u:p@h-'];
+    const noise = (n: number): string => {
+      let out = '';
+      for (let i = 0; i < n; i++) out += NOISE[next() % NOISE.length];
+      return out;
+    };
+    const run = (headClass: string, len: number): string => {
+      let out = headClass ? headClass[next() % headClass.length] : '';
+      while (out.length < len) {
+        const ch = C[next() % C.length];
+        out += next() % 3 === 0 ? ch.toUpperCase() : ch;
+      }
+      return out;
+    };
+    let compared = 0;
+    for (let i = 0; i < 30000; i++) {
+      const head = pick(HEAD_CLASSES);
+      let text: string;
+      switch (i % 5) {
+        case 0: text = pick(HEADS) + run(head, 1 + upto(14)) + pick(TAILS); break;
+        case 1: text = noise(upto(6)) + run(head, 1 + upto(10)) + pick(TAILS) + noise(upto(6)); break;
+        case 2: text = run(head, 1 + upto(90)) + pick(TAILS); break;
+        case 3: text = noise(upto(12)) + run(head, 1 + upto(8)) + '://host/x'; break;
+        default: text = noise(1 + upto(40));
+      }
+      compared++;
+      expect(FORM_LAYER_MARKER.test(text), JSON.stringify(text)).toBe(MARKER_BEFORE_5231.test(text));
+    }
+    expect(compared).toBe(30000);
+  });
+
+  it('une répétition BORNÉE du schéma ne convient pas : elle perd un verdict', () => {
+    // Variante examinée puis écartée : `[a-z][a-z0-9+.-]{0,32}://`. Dès 33
+    // caractères de plage sans lettre après la première, elle ne voit plus
+    // l'URI — l'ancien motif la voit.
+    const BOUNDED = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|[a-z][a-z0-9+.-]{0,32}:\/\/[^\s/@:]*:[^\s/@]+@/i;
+    const longScheme = 'a' + '0'.repeat(40) + '://u:p@h';
+    expect(MARKER_BEFORE_5231.test(longScheme)).toBe(true);
+    expect(BOUNDED.test(longScheme)).toBe(false);
+    expect(FORM_LAYER_MARKER.test(longScheme)).toBe(true);
+  });
+
   it('un texte fait de plages continues ne coûte plus le carré de sa longueur', () => {
     const hexRun = body('abcdef0123456789', 64000);
     const base32Run = body('abcdefghijklmnopqrstuvwxyz234567', 64000);
-    for (const text of [hexRun, base32Run]) {
+    // Plages sans lettre (le lookahead les parcourt une fois), plages courtes
+    // répétées, et jeton nu dans un `key=value` : le cas réel de #5231.
+    const texts = [
+      hexRun, base32Run, body('0123456789', 64000), '.'.repeat(64000) + '://u:p@h', 'ab.'.repeat(21845), 'k=' + hexRun,
+    ];
+    for (const text of texts) {
       FORM_LAYER_MARKER.test(text); // préchauffage
       const start = performance.now();
-      expect(FORM_LAYER_MARKER.test(text)).toBe(false);
+      expect(FORM_LAYER_MARKER.test(text), `${text.length} car.`).toBe(false);
       const elapsedMs = performance.now() - start;
-      // Sans la borne : ~3 200 ms (hex) et ~5 900 ms (base32). Marge large pour un
-      // runner chargé ; le défaut mesuré est de l'ordre du millième.
-      expect(elapsedMs, `${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
+      // Sans le départ unique : ~2 400 ms (hex), ~4 800 ms (base32). Marge large
+      // pour un runner chargé ; le défaut mesuré est de l'ordre du millième.
+      expect(elapsedMs, `${text.length} car. : ${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
     }
   });
 });
