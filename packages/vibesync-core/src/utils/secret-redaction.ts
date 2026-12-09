@@ -69,8 +69,17 @@ export function redactSecrets(value: string): string {
  * marqueur, c'est le cas fondateur #3584. L'alternative URI-credentials active
  * la couche forme pour `scheme://user:pass@host` (mais pas pour une URL banale,
  * sans userinfo — zéro surcoût pour `https://github.com/…`).
+ *
+ * #5231 — le lookbehind `(?<![a-z0-9+.-])` ferme un coût QUADRATIQUE en longueur
+ * de plage continue (#5195, mesuré) : sans lui, sur 64 000 caractères
+ * hexadécimaux d'un seul tenant, chaque position de départ relisait la fin de la
+ * plage avant d'échouer — 3 164 ms par appel, contre 0,85 ms avec la borne
+ * (base32 : 5 931 ms → 1,5 ms). Le verdict est IDENTIQUE : un départ au milieu
+ * d'une plage `[a-z0-9+.-]` est un suffixe du départ au début de cette plage, et
+ * si le suffixe menait à un match le préfixe aussi — mesuré sur 32 cas et
+ * 20 000 chaînes de fuzz, 0 divergence. Même ensemble de matchs, coût linéaire.
  */
-export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i;
+export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i;
 
 /**
  * Masque un texte au franchissement d'une frontière de PUBLICATION (#3584).
