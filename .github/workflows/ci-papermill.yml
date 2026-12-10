@@ -56,4 +56,10 @@ jobs:
         # test_issue_4481_fixes.py carries the D1/D2/C1 guards (#4481): without it
         # here the freeze and the output-wiping regression were protected only
         # locally -- it was collected by no CI selection before or after merge.
-        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py
+        # test_execute_notebook_consolidation.py carries the execute_notebook
+        # dispatcher guards (sync/async, parameters, timeout, report modes, and
+        # the kernel_name pass-through pinned by ms#2134). It was collected by no
+        # selection either (roo-extensions #5268): 11 of its tests mocked
+        # surfaces removed by #209, so every local run was red on that file and
+        # the real signal -- the ms#2134 guard -- never reached CI.
+        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py
