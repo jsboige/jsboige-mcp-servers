@@ -993,6 +993,7 @@ CLAIM_REPO_SLUG = "jsboige/CoursIA"
 CLAIM_MARK_RE = re.compile(r"(?m)^[ \t>*_]*\[(CLAIMED|RELEASED|DELIVERED)\] lane (\S+)")
 CLAIM_READ_TIMEOUT_S = 120
 CLAIM_RELEASE_TIMEOUT_S = 240
+GATE_PROBE_TIMEOUT_S = 30
 
 
 def last_claim_marker(bodies: list[str]) -> tuple[str, str] | None:
@@ -1449,9 +1450,17 @@ class Scheduler:
             # as unknown so the hold reason names the real cause (finding 2).
             return {"verdict": "unknown", "running": 0, "waiting": 0,
                     "error": f"gate probe not found: {gate_path}"}
-        p = subprocess.run([sys.executable, str(gate_path)],
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=30)
+        try:
+            p = subprocess.run([sys.executable, str(gate_path)],
+                               capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=GATE_PROBE_TIMEOUT_S)
+        except (subprocess.SubprocessError, OSError) as exc:
+            # A hung probe (the host path is slow, WSL sleeps) is a FAILED READ, like
+            # pull_request_state: letting it escape tick() killed the scheduler with
+            # its grains in flight (09/12 18:24:59Z, 45 min). Read it as unknown so
+            # the hold reason names the real cause and the grain is kept.
+            return {"verdict": "unknown", "running": 0, "waiting": 0,
+                    "error": f"gate probe failed: {type(exc).__name__}: {exc}"[:300]}
         line = (p.stdout or "").strip().splitlines()[-1] if p.stdout.strip() else ""
         try:
             out = json.loads(line)
