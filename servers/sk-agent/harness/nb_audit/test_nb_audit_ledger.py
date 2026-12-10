@@ -11,6 +11,7 @@ marked "non-audité", a C#/Rust/Lean twin, whose "-Python.ipynb" sibling is "aud
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import unicodedata
@@ -269,8 +270,12 @@ def offline_pass(monkeypatch, repo: Path, failing: set[str], missing: set[str] =
 
 
 def ledger_argv(tmp_path: Path, repo: Path, L: Path) -> list[str]:
+    # --pass-state is ALWAYS pinned into tmp_path: the runner's default is the LIVE
+    # %LOCALAPPDATA%\nbaudit\last-pass.json, and a test that writes there pollutes the seat's
+    # own producer state (measured 10/12: a test run stamped the live file).
     return ["--ledger", f"Hermes={L}", "--repo", str(repo),
-            "--landing", str(tmp_path / "landing"), "--work-dir", str(tmp_path / "work")]
+            "--landing", str(tmp_path / "landing"), "--work-dir", str(tmp_path / "work"),
+            "--pass-state", str(tmp_path / "last-pass.json")]
 
 
 def landing_index(tmp_path: Path) -> dict:
@@ -563,7 +568,7 @@ def test_the_pass_state_is_written_with_the_counts(tmp_path, monkeypatch):
     repo, L, a, b = two_twins(tmp_path)
     offline_pass(monkeypatch, repo, failing={a})
     state = tmp_path / "last-pass.json"
-    argv = ledger_argv(tmp_path, repo, L) + ["--pass-state", str(state)]
+    argv = ledger_argv(tmp_path, repo, L)
     assert run_runner(monkeypatch, argv) == 0
     data = json.loads(state.read_text(encoding="utf-8"))
     assert data["planned"] == 2 and data["published"] == 1
@@ -572,11 +577,25 @@ def test_the_pass_state_is_written_with_the_counts(tmp_path, monkeypatch):
     assert data["ts"].endswith("+00:00")
 
 
+def test_the_suite_never_writes_the_live_pass_state(tmp_path, monkeypatch):
+    """The runner's default pass-state path is the LIVE %LOCALAPPDATA% one. A test that does
+    not pin it stamps the seat's own producer state (measured 10/12: a test run wrote the
+    live last-pass.json at 01:00:15Z, read as a real pass). Every argv in this suite pins it."""
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing=set())
+    argv = ledger_argv(tmp_path, repo, L)
+    assert "--pass-state" in argv
+    assert argv[argv.index("--pass-state") + 1].startswith(str(tmp_path))
+    run_runner(monkeypatch, argv)
+    live = Path(os.environ.get("LOCALAPPDATA", "")) / "nbaudit" / "last-pass.json"
+    assert str(live) not in argv  # never the live path
+
+
 def test_the_pass_state_of_an_empty_plan_records_the_famine(tmp_path, monkeypatch):
     repo, L, a, b = two_twins(tmp_path)
     offline_pass(monkeypatch, repo, failing={a, b})
     state = tmp_path / "last-pass.json"
-    argv = ledger_argv(tmp_path, repo, L) + ["--pass-state", str(state)]
+    argv = ledger_argv(tmp_path, repo, L)
     assert run_runner(monkeypatch, argv) == 1
     data = json.loads(state.read_text(encoding="utf-8"))
     assert data["planned"] == 2 and data["published"] == 0 and data["rc"] == 1
