@@ -282,6 +282,111 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     warn.mockRestore();
   });
 
+  test('two rows matching the stored top are AMBIGUOUS — the batch is HELD, not guessed', async () => {
+    const writer = createWriter();
+    await writer.init();
+    // 58 % of the transcript rows carry an empty content: two rows of the batch
+    // claim the identity of the stored top. Taking the last one would silently
+    // drop the rows between the two — and the store has no UPDATE/DELETE to
+    // repair that. The batch is held; the heal writes at absolute positions.
+    const topTs = '2026-06-01T10:02:00Z';
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 2,
+        n: 3,
+        top: { role: 'user', content: '', ts: topTs },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, '', topTs),
+      ]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // No row at the stored mark (seq 2): the batch straddles the stored range
+    // and goes through the anchored path.
+    await writer.upsertMessages([
+      row(0, '', topTs),
+      row(1, '', topTs),
+      row(3, 'would-be-appended', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertCalls()).toHaveLength(0);
+    expect(writer.getMetrics().messageAppendsHeld).toBe(1);
+    expect(writer.getMetrics().messageAppendsAmbiguous).toBe(1);
+    expect(writer.getMetrics().messageAppendsAnchored).toBe(0);
+    warn.mockRestore();
+  });
+
+  test('two rows matching the stored top by role and ts alone are AMBIGUOUS too — HELD', async () => {
+    const writer = createWriter();
+    await writer.init();
+    // The stored top is 'stored-top' @10:02. No row of the batch carries that
+    // content, but two carry its role and instant with different contents — a
+    // row written before the content was cut differently. Two candidates is
+    // still two candidates: the batch is held.
+    const topTs = '2026-06-01T10:02:00Z';
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 2,
+        n: 3,
+        top: { role: 'user', content: 'stored-top', ts: topTs },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, 'stored-top', topTs),
+      ]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await writer.upsertMessages([
+      row(0, 'cut-1', topTs),
+      row(1, 'cut-2', topTs),
+      row(3, 'would-be-appended', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertCalls()).toHaveLength(0);
+    expect(writer.getMetrics().messageAppendsHeld).toBe(1);
+    expect(writer.getMetrics().messageAppendsAmbiguous).toBe(1);
+    expect(writer.getMetrics().messageAppendsAnchored).toBe(0);
+    warn.mockRestore();
+  });
+
+  test('a UNIQUE weak match (role and ts, content cut differently) still anchors', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 2,
+        n: 3,
+        top: { role: 'user', content: 'stored-top', ts: '2026-06-01T10:02:00Z' },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, 'stored-top', '2026-06-01T10:02:00Z'),
+      ]
+    );
+
+    // Only one row carries the stored top's role and instant: the anchor is
+    // unique, the ambiguity rule does not hold the batch.
+    await writer.upsertMessages([
+      row(0, 'before', '2026-06-01T10:00:00Z'),
+      row(1, 'cut-top', '2026-06-01T10:02:00Z'),
+      row(3, 'after-3', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['after-3']);
+    expect(insertedSeqs()).toEqual([3]);
+    expect(writer.getMetrics().messageAppendsAnchored).toBe(1);
+    expect(writer.getMetrics().messageAppendsHeld).toBe(0);
+  });
+
   test('the stored top is the boundary — a row before it is not written', async () => {
     const writer = createWriter();
     await writer.init();

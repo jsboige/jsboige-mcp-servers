@@ -32,6 +32,8 @@ export type HealStatus =
   | 'no-transcript'
   | 'no-anchor'
   | 'already-complete'
+  /** #5266: apply mode ran but the store did not gain the planned rows. */
+  | 'write-failed'
   | 'error';
 
 export interface HealSessionReport {
@@ -42,6 +44,11 @@ export interface HealSessionReport {
   rowsBefore: number;
   /** 0 when nothing was planned; in dry-run, the number of rows the run would write. */
   rowsPlanned: number;
+  /**
+   * The rows the store holds after the run. In apply mode it is measured after
+   * the writes and is the witness the status is decided from; a dry-run that
+   * planned rows leaves it undefined.
+   */
   rowsAfter?: number;
   /**
    * Stored rows that sit past the anchor's position in the transcript — a window
@@ -189,16 +196,41 @@ export async function healFrozenSession(
     await flush();
     if (!anchored) return { ...report, status: 'no-anchor' };
     if (planned === 0) return { ...report, status: 'already-complete', rowsAfter: range.rows };
-    report.status = incomplete || !stream.complete ? 'partial' : 'healed';
 
     // Rows the store holds past the anchor's own position were written out of
     // place (a window block, before the fix).
     report.displacedRows = Math.max(0, range.rows - seenBeforeAnchor);
     report.rowsPlanned = planned;
-    if (apply) {
-      const after = await readRange(writer, taskId);
-      report.rowsAfter = after?.rows ?? range.rows;
+
+    if (!apply) {
+      // Dry-run: the status describes the PLAN. Nothing was written, so there is
+      // nothing to measure.
+      report.status = incomplete || !stream.complete ? 'partial' : 'healed';
+      return report;
     }
+
+    // Apply: `upsertMessages` is best-effort — `withRetry` swallows the failure
+    // and resolves. The status is therefore decided from the store itself: the
+    // rows it holds AFTER the writes are the witness. A plan that did not reach
+    // the store is a failed write, not a heal.
+    //
+    // The honest comparison is the one the store answers: how many of the
+    // planned rows are there now. The heal writes at absolute positions past
+    // the stored top, so a healthy run lands exactly `planned` rows.
+    const after = await readRange(writer, taskId);
+    const rowsAfter = after?.rows ?? range.rows;
+    report.rowsAfter = rowsAfter;
+    const landed = rowsAfter - range.rows;
+    if (landed < planned) {
+      // The store did not take the plan: the write failed (whole or in part).
+      // The end of the session is still frozen — or frozen a bit further.
+      report.status = 'write-failed';
+      report.error = landed <= 0
+        ? `the store holds ${rowsAfter} rows, unchanged from the ${range.rows} it held — none of the ${planned} planned rows reached it`
+        : `the store holds ${rowsAfter} rows — only ${landed} of the ${planned} planned rows reached it`;
+      return report;
+    }
+    report.status = incomplete || !stream.complete ? 'partial' : 'healed';
     return report;
   } catch (err) {
     report.error = err instanceof Error ? err.message : String(err);
@@ -216,7 +248,7 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     processed: 0,
     byStatus: {
       healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0,
-      'no-anchor': 0, 'already-complete': 0, error: 0,
+      'no-anchor': 0, 'already-complete': 0, 'write-failed': 0, error: 0,
     },
     rowsPlanned: 0,
     rowsWritten: 0,
@@ -260,7 +292,10 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     totals.processed++;
     totals.byStatus[report.status]++;
     totals.rowsPlanned += report.rowsPlanned;
-    totals.rowsWritten += report.status === 'healed' || report.status === 'partial'
+    // What the store actually gained — measured, not assumed. A run that wrote
+    // only part of its plan (`write-failed`) did write something, and saying 0
+    // would hide it.
+    totals.rowsWritten += report.status === 'healed' || report.status === 'partial' || report.status === 'write-failed'
       ? (report.rowsAfter ?? report.rowsBefore) - report.rowsBefore
       : 0;
     options.onReport?.(report);

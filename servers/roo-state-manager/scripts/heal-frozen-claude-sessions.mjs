@@ -200,5 +200,8 @@ if (!APPLY) {
   console.log(`${APPLY ? 'LIVE' : ''} heal complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.`);
 }
 
-// Exit non-zero when a LIVE run hit an error so a caller (operator, cron) notices.
-process.exit(APPLY && totals.byStatus.error > 0 ? 1 : 0);
+// Exit non-zero when a LIVE run failed so a caller (operator, cron) notices:
+// an error, or a write that did not reach the store (#5266 — the status is
+// decided from what the store holds after the writes, not from the plan).
+const failedWrites = totals.byStatus['write-failed'] ?? 0;
+process.exit(APPLY && (totals.byStatus.error > 0 || failedWrites > 0) ? 1 : 0);

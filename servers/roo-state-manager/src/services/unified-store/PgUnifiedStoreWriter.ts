@@ -100,6 +100,12 @@ interface WriterMetrics {
   messageAppendsAnchored: number;
   /** #5266: batches held back — newer rows, but the batch continues nothing the store holds. */
   messageAppendsHeld: number;
+  /**
+   * #5266: batches held back because the stored top matched MORE THAN ONE row of
+   * the batch — a subset of `messageAppendsHeld`. The anchor was ambiguous, and
+   * a wrong anchor is permanent (the store has no UPDATE/DELETE on `messages`).
+   */
+  messageAppendsAmbiguous: number;
   lastError?: string;
   lastErrorTs?: string;
 }
@@ -146,6 +152,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       nulSanitized: 0,
       messageAppendsAnchored: 0,
       messageAppendsHeld: 0,
+      messageAppendsAmbiguous: 0,
     };
     this.maxRetries = config.maxRetries ?? 2;
     this.baseDelayMs = config.baseDelayMs ?? 500;
@@ -1453,14 +1460,21 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * #5266: rows of `batch` that continue a row the store holds.
    *
    * The store's rows near the top are read (bounded lookback), and the batch is
-   * walked BACKWARD to its last row that the store also holds — same ts, role and
-   * content. That row is the anchor: everything after it in the batch is new and
-   * is re-sequenced from the stored top.
+   * searched for the row that IS the stored top — same ts, role and content.
+   * That row is the anchor: everything after it in the batch is new and is
+   * re-sequenced from the stored top.
    *
    * When no anchor is found the batch shares nothing with the store: nothing is
    * appended. Appending blindly would close the hole that the heal
    * (scripts/heal-frozen-claude-sessions.mjs) has to fill; holding keeps it
    * fillable, and the hold is counted and warned about.
+   *
+   * The anchor must also be UNIQUE. 58 % of the transcript rows carry an empty
+   * content, so several rows of a batch can match the stored top at once (1 402
+   * strong-identity duplicates measured over 1.12 M rows), and the store has no
+   * UPDATE/DELETE on `messages`: a wrong anchor is permanent. An ambiguous match
+   * is held like no match at all — a held batch stays healable, because the heal
+   * writes at absolute positions and does not depend on this anchor.
    */
   private async appendAnchoredRows(
     client: pg.PoolClient,
@@ -1477,21 +1491,58 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     // row of the store. Only if it is absent from the batch (a store whose top
     // the window no longer covers) does the search widen to any row the store
     // holds.
+    //
+    // A match is only an anchor when it is UNIQUE. Several rows of the batch can
+    // carry the identity of the stored top (58 % of the transcript rows have an
+    // empty content): taking the last one of them would skip the rows between,
+    // and taking the first would write rows the store already holds. The store
+    // has no UPDATE/DELETE on `messages`, so a wrong anchor is permanent — an
+    // ambiguous match is HELD instead, like no match at all.
     let anchor = -1;
+    let ambiguous = false;
     if (state.top) {
-      anchor = PgUnifiedStoreWriter.lastIndexWhere(batch, row =>
+      const strong = PgUnifiedStoreWriter.indexesWhere(batch, row =>
         PgUnifiedStoreWriter.sameMessage(row, state.top!));
-      if (anchor < 0) {
-        anchor = PgUnifiedStoreWriter.lastIndexWhere(batch, row =>
+      if (strong.length === 1) {
+        anchor = strong[0];
+      } else if (strong.length > 1) {
+        // The strong identity is ambiguous: the weak one would not be more
+        // precise, and falling through to it would pick a different boundary.
+        ambiguous = true;
+      } else {
+        // The stored top is absent from the batch: the weaker identity (role and
+        // ts alone) is tried — but it must be unique too.
+        const weak = PgUnifiedStoreWriter.indexesWhere(batch, row =>
           PgUnifiedStoreWriter.sameRoleAt(row, state.top!));
+        if (weak.length === 1) {
+          anchor = weak[0];
+        } else if (weak.length > 1) {
+          ambiguous = true;
+        }
       }
     }
-    if (anchor < 0) {
+    if (!ambiguous && anchor < 0) {
+      // The third step widens the search to any row the store holds. It keeps
+      // its historical "last match" semantics on purpose: its predicate differs
+      // in kind — it asks, per row, whether the store holds it, so several
+      // matches are the NORMAL case (every batch overlapping the stored tail
+      // has many). The ambiguity of the two steps above is a contradiction
+      // this step does not have: several rows claiming to be ONE stored row.
+      // It stays what it was — a boundary heuristic.
       anchor = PgUnifiedStoreWriter.lastIndexWhere(batch, alreadyStored);
     }
-    if (anchor < 0) {
+    if (ambiguous || anchor < 0) {
+      // Same path as no anchor at all: the batch is held, nothing is appended,
+      // and the hole stays healable. The ambiguous case carries its own
+      // counter and its own reason, so it can be told apart from a batch that
+      // simply shares nothing with the store.
       this.metrics.messageAppendsHeld++;
-      this.warnAppendHold(taskId, state);
+      if (ambiguous) {
+        this.metrics.messageAppendsAmbiguous++;
+        this.warnAppendHold(taskId, state, 'the batch matches the stored top more than once — the anchor is ambiguous');
+      } else {
+        this.warnAppendHold(taskId, state);
+      }
       return [];
     }
 
@@ -1510,6 +1561,18 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       if (predicate(rows[i])) return i;
     }
     return -1;
+  }
+
+  /**
+   * #5266: the indexes of EVERY row matching `predicate` — the count is what
+   * tells a unique anchor from an ambiguous one.
+   */
+  private static indexesWhere(rows: MessageRow[], predicate: (row: MessageRow) => boolean): number[] {
+    const found: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (predicate(rows[i])) found.push(i);
+    }
+    return found;
   }
 
   /** #5266: the stored rows just below the top of a task — the anchor candidates. */
@@ -1543,14 +1606,17 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   /** #5266: one warning per task per hour — the refresh worker runs every 2 min. */
-  private warnAppendHold(taskId: string, state: StoredRange): void {
+  private warnAppendHold(taskId: string, state: StoredRange, reason?: string): void {
     const now = Date.now();
     const last = this.appendHoldWarnedAt.get(taskId) ?? 0;
     if (now - last < 3_600_000) return;
     this.appendHoldWarnedAt.set(taskId, now);
+    const why = reason
+      ? reason
+      : 'the batch is newer than the stored rows but shares no message with them';
     console.warn(
-      `[PgUnifiedStoreWriter] #5266 — ${taskId}: the batch is newer than the stored rows ` +
-      `(stored max seq ${state.maxSeq}, max ts ${state.maxTs ?? 'null'}) but shares no message with them — ` +
+      `[PgUnifiedStoreWriter] #5266 — ${taskId}: ${why} ` +
+      `(stored max seq ${state.maxSeq}, max ts ${state.maxTs ?? 'null'}) — ` +
       `nothing appended; the gap needs a heal (scripts/heal-frozen-claude-sessions.mjs).`
     );
   }

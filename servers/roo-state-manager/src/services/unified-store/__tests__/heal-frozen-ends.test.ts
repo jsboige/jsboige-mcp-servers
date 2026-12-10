@@ -63,6 +63,18 @@ class FakeWriter extends NullUnifiedStoreWriter {
     }
 }
 
+/**
+ * A writer whose `upsertMessages` RESOLVES without writing — what the real
+ * writer does when `withRetry` swallows a failure: the caller sees a resolved
+ * promise and no row was written.
+ */
+class SilentWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        // Nothing lands in the store.
+    }
+}
+
 describe('heal-frozen-ends — #5266', () => {
     let tempDir: string;
     let filePath: string;
@@ -218,6 +230,40 @@ describe('heal-frozen-ends — #5266', () => {
     expect(report.status).toBe('error');
     expect(report.error).toContain('connection refused');
   });
+
+  test('a write that lands nothing is NOT "healed" — the store is the witness', async () => {
+    await transcript(20);
+    const writer = new SilentWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    // The write resolves (as `withRetry` does when it swallows a failure) but
+    // no row reached the store: the session is still frozen.
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('write-failed');
+    expect(report.status).not.toBe('healed');
+    expect(writer.rows).toHaveLength(10);
+    expect(report.rowsBefore).toBe(10);
+    expect(report.rowsAfter).toBe(10);
+    expect(report.rowsPlanned).toBe(10);
+    expect(report.error).toContain('none of the 10 planned rows reached it');
+  });
+
+  test('a dry-run keeps describing the PLAN — the status does not depend on a write', async () => {
+    await transcript(20);
+    const writer = new SilentWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    // Dry-run: nothing is written, and the status still describes the plan.
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(10);
+    expect(report.rowsAfter).toBeUndefined();
+    expect(writer.writes).toHaveLength(0);
+  });
 });
 
 describe('healFrozenSessions — #5266 the frozen ones only', () => {
@@ -238,10 +284,14 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
 
   test('only the sessions frozen for long enough are processed, the most frozen first', async () => {
     const writer = new FakeWriter();
+    // What the store holds, per task. The heal reads the range again AFTER the
+    // writes to decide its status (#5266), so the count has to follow what was
+    // written — a constant count would make every write look like a failure.
+    const rowsPerTask = new Map<string, number>([['a', 10], ['b', 10], ['c', 10]]);
     const range = (taskId: string, lagHours: number): UnifiedStoreMessageRange => ({
       task_id: taskId,
-      rows: 10,
-      max_seq: 9,
+      rows: rowsPerTask.get(taskId) ?? 10,
+      max_seq: (rowsPerTask.get(taskId) ?? 10) - 1,
       first_msg_ts: ts(0),
       last_msg_ts: ts(9),
       header_last_ts: new Date(BASE_MS + 9 * 60_000 + lagHours * HOURS).toISOString(),
@@ -251,6 +301,10 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
       taskIds.map(id => range(id, id === 'a' ? 72 : id === 'b' ? 30 : id === 'c' ? 2 : 48)));
     // Every task is stored as its first 10 rows.
     vi.spyOn(writer, 'readMessageTail').mockImplementation(async () => Array.from({ length: 10 }, (_, i) => storedRow(i, i)));
+    vi.spyOn(writer, 'upsertMessages').mockImplementation(async (rows: MessageRow[]) => {
+      const taskId = rows[0]?.task_id ?? '';
+      rowsPerTask.set(taskId, (rowsPerTask.get(taskId) ?? 0) + rows.length);
+    });
     const order: string[] = [];
 
     const { reports, totals } = await healFrozenSessions({
