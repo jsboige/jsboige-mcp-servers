@@ -4,6 +4,7 @@
 # nb_audit_driver.py, register_hourly.ps1 or agent_entry.example.json, the suite still
 # passed. These three numbers are a CHAIN -- each one bounds the next -- so a change to
 # any of them silently breaks the others. The chain is asserted here.
+# The vllm copy of the sibling scripts stays frozen at 7a09e1caec22441d9402ab25a222206c8905bfe1
 # -----------------------------------------------------------------------------
 """The producer's budget chain: the task limit > the driver's stages > the turn budget.
 
