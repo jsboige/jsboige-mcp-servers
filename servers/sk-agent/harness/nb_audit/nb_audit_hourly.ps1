@@ -68,6 +68,11 @@ function Stamp($m) { Add-Content $log ('=== {0:yyyy-MM-ddTHH:mm:ss}Z {1}' -f (Ge
 # one line, machine-readable, written on every pass including the failing ones, with a failure
 # counter that makes a multi-day silence impossible to miss.
 $stateFile = Join-Path (Split-Path -Parent $logDir) 'last-result.json'
+# The runner's own counts for this pass (planned, published, at_rest, fresh_ahead): written by
+# nb_audit_runner.py --pass-state. They make a PARTIAL yield readable without the log (measured
+# 06-07/12: 0/3 published for 12 h while `ok:true`), so the watcher can pick its own threshold
+# instead of the harness guessing it. A missing file (older runner) leaves them at 0.
+$passStateFile = Join-Path (Split-Path -Parent $logDir) 'last-pass.json'
 function Write-State($runnerRc, $deliverRc) {
     # deliver_rc != 0 means a real send failed (nb_audit_deliver.py returns 1 only when some
     # message did not go out; "nothing to deliver" is 0), so both codes count as a failure.
@@ -78,12 +83,24 @@ function Write-State($runnerRc, $deliverRc) {
     }
     $fails = 0
     if (-not $ok) { $fails = $prev + 1 }
+    $planned = 0; $published = 0; $atRest = 0; $freshAhead = 0
+    if (Test-Path $passStateFile) {
+        try {
+            $ps = Get-Content $passStateFile -Raw | ConvertFrom-Json
+            $planned = [int]$ps.planned; $published = [int]$ps.published
+            $atRest = [int]$ps.at_rest; $freshAhead = [int]$ps.fresh_ahead
+        } catch { }
+    }
     $state = [ordered]@{
         ts                   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         runner_rc            = $runnerRc
         deliver_rc           = $deliverRc
         ok                   = $ok
         consecutive_failures = $fails
+        planned              = $planned
+        published            = $published
+        at_rest              = $atRest
+        fresh_ahead          = $freshAhead
         series               = @($Series)
         per_series           = $PerSeries
         subpath              = @($Subpath)
@@ -105,6 +122,12 @@ try {
     $runnerArgs += @('--repo', $Repo)
     foreach ($sp in $Subpath) { $runnerArgs += @('--subpath', $sp) }
     foreach ($lg in $Ledger) { $runnerArgs += @('--ledger', $lg) }
+    # stale counts must never survive a runner that dies before writing its own: dropped here,
+    # rewritten by the runner at each of its exits (dry-run writes nothing). The path travels by
+    # ENV, not by flag: an OLD runner in a mixed tree must still run (it would refuse an unknown
+    # argument and publish nothing).
+    Remove-Item $passStateFile -Force -ErrorAction SilentlyContinue
+    $env:NB_AUDIT_PASS_STATE = $passStateFile
     & $py @runnerArgs *>> $log
     $rcRunner = $LASTEXITCODE
     Stamp "runner rc=$rcRunner; deliver"

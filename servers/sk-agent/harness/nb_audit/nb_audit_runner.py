@@ -99,6 +99,41 @@ def publish_verdict(published: int, planned: int, driver_rc: int, errors: int) -
     return 0 if (published or driver_rc == 0) else 1
 
 
+def idle_verdict(errors: int, at_rest: int, ahead: int) -> int:
+    """Exit code of a pass whose plan came out EMPTY -- three empty plans, three verdicts.
+
+    - nothing left to do at all (no candidate, nothing resting): 0. This is the legitimate idle
+      the hourly script header documents (the `--lookahead` idle, 0 selected).
+    - the plan is empty because every candidate rests after an unpublished attempt: 1. This is a
+      FAMINE, and the rest would last a day. Measured 09/12: pass 1 published 0/2 and returned 1;
+      passes 2 and 3 then logged "0 picked, 2 resting" and "nothing to do" and returned 0, which
+      reset `consecutive_failures` and turned a multi-hour outage into a green idle. The resting
+      logic was cancelling the verdict fix above.
+    - an unreadable source: 1 (as before).
+
+    `ahead` counts the notebooks that already carry a fresh published record: the bot is reading
+    those, so an empty plan with fresh records ahead is the documented idle, not a famine.
+    """
+    if errors:
+        return 1
+    if at_rest and not ahead:
+        return 1
+    return 0
+
+
+def write_pass_state(path: str, planned: int, published: int, at_rest: int, ahead: int,
+                     errors: int, rc: int) -> None:
+    """The pass's counts, machine-readable: the hourly wrapper copies them into last-result.json,
+    so a partial yield (published < planned) is readable without the log and the watcher picks its
+    own threshold. An empty path writes nothing."""
+    if path:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "planned": planned,
+            "published": published, "at_rest": at_rest, "fresh_ahead": ahead, "errors": errors,
+            "rc": rc}), encoding="utf-8")
+
+
 def slug(rel: str) -> str:  # same rule as the driver, which names its records with it
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", rel)[-120:]
 
@@ -364,20 +399,53 @@ def ledger_todo(path: Path) -> list[str]:
     return sorted(todo)
 
 
-def resting(fail: dict | None, digest: str, cooldown_s: int) -> bool:
-    """True while a notebook's last unpublished attempt (see main) is younger than the cooldown
-    and the file has not changed since: a corrective push ends the rest."""
+# a failure whose cause is the link, not the notebook: the model or the MCP client did not answer
+# (measured 07/12: `APITimeoutError('Request timed out.')` at 1,620-1,622 s, client-side).
+TRANSIENT_MARKS = ("APITimeoutError", "McpError", "TimeoutError", "timed out", "Connection")
+
+
+def rest_hours(reason: str, cooldown_h: int, transport_h: int) -> int:
+    """How long a notebook rests after this attempt: 0 = retried at the next pass.
+
+    Only an ATTEMPT rests. `no record` means the driver never reached the notebook (it crashed or
+    the scheduler killed it mid-batch): before this rule it was parked a full day, when the pre-PR
+    behaviour retried it at the next pass. A transport failure is transient -- the source of the two
+    07/12 timeouts -- so it rests `transport_h`, not a day; a content failure rests the full
+    cooldown. `--fail-cooldown 0` still means "retry every pass" for both classes.
+    """
+    if reason == "no record" or cooldown_h <= 0:
+        return 0
+    if any(m in reason for m in TRANSIENT_MARKS):
+        return max(0, min(transport_h, cooldown_h))
+    return cooldown_h
+
+
+def resting(fail: dict | None, digest: str, fail_cooldown_h: int, transport_cooldown_h: int) -> bool:
+    """True while a notebook's last unpublished attempt (see main) is younger than its rest and
+    the file has not changed since: a corrective push ends the rest.
+
+    The rest is RECOMPUTED at each pass from the recorded reason, so the pass's options make
+    the law: `--fail-cooldown 0` retries every pass -- even for an entry written before -- and a
+    link failure rests `--transport-cooldown` hours, not a day. An entry that froze its rest
+    when it was written could not be shortened by the operator afterwards (measured 09/12:
+    `--fail-cooldown 0` left the notebook resting for 24 h).
+    """
     try:
-        return (fail["sha256"] == digest
-                and cooldown_s > time.time() - datetime.fromisoformat(fail["ts"]).timestamp())
-    except (TypeError, KeyError, ValueError):  # never attempted, or an unreadable entry
+        if fail_cooldown_h <= 0:
+            return False
+        hours = rest_hours(fail.get("reason") or "", fail_cooldown_h, transport_cooldown_h)
+        rest_s = hours * 3600
+        return (rest_s > 0 and fail["sha256"] == digest
+                and rest_s > time.time() - datetime.fromisoformat(fail["ts"]).timestamp())
+    except (AttributeError, TypeError, KeyError, ValueError):  # never attempted, unreadable entry
         return False
 
 
 def pick(items: list[str], catalogue: list[str], index: dict, repo: Path,
          pr_notebooks: dict[str, list[int]], prefixes: list[str] | None,
          per_source: int, lookahead: int, failed: dict | None = None,
-         cooldown_s: int = 0) -> tuple[list[tuple[str, str]], int, list[str], int, list, int]:
+         fail_cooldown_h: int = 0, transport_cooldown_h: int = 0
+         ) -> tuple[list[tuple[str, str]], int, list[str], int, list, int]:
     """Walk one source's todo list; return (picked [(rel, sha256)], fresh ahead, unresolved,
     outside-subpath count, open-PR skips, notebooks resting). Shared by the checklist and the
     ledger sources. A resting notebook is stepped over, not counted: the walk goes on to the
@@ -402,7 +470,7 @@ def pick(items: list[str], catalogue: list[str], index: dict, repo: Path,
         if index.get(rel, {}).get("sha256") == digest:
             ahead += 1  # fresh record already published for this exact file
             continue
-        if resting((failed or {}).get(rel), digest, cooldown_s):
+        if resting((failed or {}).get(rel), digest, fail_cooldown_h, transport_cooldown_h):
             at_rest += 1
             continue
         picked.append((rel, digest))
@@ -461,6 +529,16 @@ def main() -> int:
     ap.add_argument("--fail-cooldown", type=int, default=24, metavar="HOURS",
                     help="a notebook whose last attempt was not published is left alone this many "
                          "hours (0 = retried every pass)")
+    ap.add_argument("--transport-cooldown", type=int, default=2, metavar="HOURS",
+                    help="same, for an attempt that died on the link (model or MCP timeout): "
+                         "transient, so a short rest, not a day (0 = retried every pass)")
+    ap.add_argument("--pass-state",
+                    default=os.environ.get("NB_AUDIT_PASS_STATE")
+                    or str(Path(os.environ.get("LOCALAPPDATA", "/tmp")) / "nbaudit" / "last-pass.json"),
+                    help="where this pass writes its counts (planned, published, at_rest, fresh "
+                         "ahead) for the hourly wrapper to copy into last-result.json ('' = nowhere). "
+                         "The hourly wrapper sets NB_AUDIT_PASS_STATE rather than passing the flag, "
+                         "so an OLD runner in a mixed tree still runs (it writes no counts).")
     ap.add_argument("--repo", default=os.environ.get("NB_AUDIT_REPO", ""),
                     help="CoursIA checkout (required, or NB_AUDIT_REPO): an input of the run, "
                          "not a harness binding (F2, vllm#438)")
@@ -474,8 +552,8 @@ def main() -> int:
                  "run, not a harness binding (F2, vllm#438)")
     if not args.series and not args.ledger:
         ap.error("give at least one source: --series and/or --ledger")
-    if args.fail_cooldown < 0:
-        ap.error("--fail-cooldown is a number of hours, 0 or more")
+    if args.fail_cooldown < 0 or args.transport_cooldown < 0:
+        ap.error("--fail-cooldown and --transport-cooldown are numbers of hours, 0 or more")
     ledgers = []
     for spec in args.ledger:
         owner, sep, lpath = spec.partition("=")
@@ -503,6 +581,8 @@ def main() -> int:
         # aborting the whole pass: the other series are still worth reading. But the pass is then NOT
         # clean and must not report success, hence `errors` in the returns below.
         errors = 0
+        # summed over the sources, for the empty-plan verdict and the pass state (see idle_verdict)
+        at_rest_total = ahead_total = 0
         # per-series wave scoping: keep only items resolving under one of the prefixes
         sub = {int(k): [p.strip() for p in v.split(",") if p.strip()]
                for k, v in (s.split(":", 1) for s in args.subpath)}
@@ -530,8 +610,11 @@ def main() -> int:
             idx = load_index(landing / sdir)
             picked, ahead, unresolved, waved, pr_skip, at_rest = pick(
                 unchecked, catalogue, idx["records"], repo, pr_notebooks, sub.get(n),
-                args.per_series, args.lookahead, idx.get("failed"), args.fail_cooldown * 3600)
+                args.per_series, args.lookahead, idx.get("failed"),
+                args.fail_cooldown, args.transport_cooldown)
             plan += [(n, sdir, owner, rel, digest, None) for rel, digest in picked]
+            at_rest_total += at_rest
+            ahead_total += ahead
             log(f"#{n} {owner}: {len(unchecked)} to audit ({n_commented} audited in comments), "
                 f"{ahead} fresh ahead, {len(picked)} picked"
                 + (f", {waved} outside subpath" if waved else "")
@@ -552,8 +635,10 @@ def main() -> int:
             idx = load_index(landing / sdir)
             picked, ahead, unresolved, _, pr_skip, at_rest = pick(
                 todo, catalogue, idx["records"], repo, pr_notebooks, None, args.per_series,
-                args.lookahead, idx.get("failed"), args.fail_cooldown * 3600)
+                args.lookahead, idx.get("failed"), args.fail_cooldown, args.transport_cooldown)
             plan += [(None, sdir, owner, rel, digest, lpath) for rel, digest in picked]
+            at_rest_total += at_rest
+            ahead_total += ahead
             log(f"ledger {owner}: {len(todo)} to audit under its rule, "
                 f"{ahead} fresh ahead, {len(picked)} picked"
                 + (f", {len(unresolved)} not in the clone {unresolved[:3]}" if unresolved else "")
@@ -561,9 +646,16 @@ def main() -> int:
                    f"{[(r.rsplit('/', 1)[-1], p) for r, p in pr_skip[:3]]}" if pr_skip else "")
                 + (f", {at_rest} resting after an unpublished attempt" if at_rest else ""))
         if not plan:
-            log("nothing to do" if not errors
-                else f"nothing to do, but {errors} source(s) were unreadable")
-            return 1 if errors else 0
+            rc = idle_verdict(errors, at_rest_total, ahead_total)
+            if rc and not errors:
+                log(f"nothing to publish: every to-do notebook rests after an unpublished attempt "
+                    f"({at_rest_total}) and no fresh record is ahead -- a famine, not an idle")
+            else:
+                log("nothing to do" if not errors
+                    else f"nothing to do, but {errors} source(s) were unreadable")
+            if not args.dry_run:
+                write_pass_state(args.pass_state, 0, 0, at_rest_total, ahead_total, errors, rc)
+            return rc
         for n, sdir, owner, rel, digest, _ in plan:
             log(f"  plan {f'#{n}' if n else 'ledger'} {owner} {rel} sha256:{digest[:12]}")
         if args.dry_run:
@@ -588,8 +680,13 @@ def main() -> int:
             dest = landing / sdir
             dest.mkdir(parents=True, exist_ok=True)
             idx = load_index(dest)
-            if why:  # the notebook rests --fail-cooldown hours, then the walk offers it again
-                idx.setdefault("failed", {})[rel] = {"ts": now, "sha256": digest, "reason": why}
+            if why:  # only an ATTEMPT rests; `no record` = the driver never reached this notebook
+                idx.setdefault("failed", {})[rel] = {
+                    "ts": now, "sha256": digest, "reason": why,
+                    # informational: the rest is recomputed at each pass from `reason` and the
+                    # pass's options (see resting), so this field may go stale -- the reason
+                    # is the truth.
+                    "hours": rest_hours(why, args.fail_cooldown, args.transport_cooldown)}
             else:
                 shutil.copyfile(src, dest / src.name)
                 idx.get("failed", {}).pop(rel, None)
@@ -607,7 +704,10 @@ def main() -> int:
             (dest / "index.json").write_text(json.dumps(idx, ensure_ascii=False, indent=1), encoding="utf-8")
             published += rec is not None
         log(f"published {published}/{len(plan)} records under {landing}")
-        return publish_verdict(published, len(plan), rc, errors)
+        verdict = publish_verdict(published, len(plan), rc, errors)
+        write_pass_state(args.pass_state, len(plan), published, at_rest_total, ahead_total,
+                         errors, verdict)
+        return verdict
     finally:
         lock.unlink(missing_ok=True)
 

@@ -117,7 +117,7 @@ def test_a_resting_notebook_is_stepped_over_and_the_walk_goes_on(tmp_path):
     repo = make_repo(tmp_path, rels)
     picked, ahead, unresolved, waved, pr_skip, at_rest = runner.pick(
         rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
-        failed={rels[0]: attempt(repo, rels[0])}, cooldown_s=24 * 3600)
+        failed={rels[0]: attempt(repo, rels[0])}, fail_cooldown_h=24, transport_cooldown_h=24)
     assert [r for r, _ in picked] == [rels[1], rels[2]]
     assert at_rest == 1
 
@@ -127,7 +127,7 @@ def test_a_rest_notebook_is_offered_again_once_the_cooldown_has_passed(tmp_path)
     repo = make_repo(tmp_path, rels)
     picked, *_, at_rest = runner.pick(
         rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
-        failed={rels[0]: attempt(repo, rels[0], hours_ago=25)}, cooldown_s=24 * 3600)
+        failed={rels[0]: attempt(repo, rels[0], hours_ago=25)}, fail_cooldown_h=24, transport_cooldown_h=24)
     assert [r for r, _ in picked] == rels and at_rest == 0
 
 
@@ -139,7 +139,7 @@ def test_a_corrective_push_ends_the_rest(tmp_path):
                                 encoding="utf-8")
     picked, *_, at_rest = runner.pick(
         rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
-        failed=failed, cooldown_s=24 * 3600)
+        failed=failed, fail_cooldown_h=24, transport_cooldown_h=24)
     assert [r for r, _ in picked] == rels and at_rest == 0
 
 
@@ -148,7 +148,7 @@ def test_a_zero_cooldown_keeps_the_old_behaviour(tmp_path):
     repo = make_repo(tmp_path, rels)
     picked, *_, at_rest = runner.pick(
         rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
-        failed={rels[0]: attempt(repo, rels[0])}, cooldown_s=0)
+        failed={rels[0]: attempt(repo, rels[0])}, fail_cooldown_h=0, transport_cooldown_h=0)
     assert [r for r, _ in picked] == rels and at_rest == 0
 
 
@@ -158,7 +158,7 @@ def test_an_unreadable_failure_entry_never_rests_a_notebook(tmp_path, entry):
     repo = make_repo(tmp_path, rels)
     picked, *_, at_rest = runner.pick(
         rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
-        failed={rels[0]: entry}, cooldown_s=24 * 3600)
+        failed={rels[0]: entry}, fail_cooldown_h=24, transport_cooldown_h=24)
     assert [r for r, _ in picked] == rels and at_rest == 0
 
 
@@ -238,9 +238,10 @@ def two_twins(tmp_path: Path) -> tuple[Path, Path, str, str]:
     return repo, L, a, b
 
 
-def offline_pass(monkeypatch, repo: Path, failing: set[str]) -> None:
+def offline_pass(monkeypatch, repo: Path, failing: set[str], missing: set[str] = frozenset()) -> None:
     """Run the runner without GitHub or the driver: the driver answers 0 and writes one record per
-    notebook, parsed unless it is in `failing`."""
+    notebook, parsed unless it is in `failing`. A notebook in `missing` gets NO record at all --
+    the driver died before reaching it (`reason: "no record"`)."""
     real_run = subprocess.run
 
     def fake_driver(cmd, cwd=None, **_):
@@ -249,6 +250,8 @@ def offline_pass(monkeypatch, repo: Path, failing: set[str]) -> None:
         out = Path(cmd[cmd.index("--out-dir") + 1])
         out.mkdir(parents=True, exist_ok=True)
         for rel in cmd[cmd.index("--concurrency") + 2:]:
+            if rel in missing:
+                continue
             rec = {"notebook": rel, "fingerprint": {"sha256": runner.sha256(repo / rel)},
                    "findings": [], "verifs": [], "started": "2026-12-07T03:00:00+00:00"}
             if rel in failing:
@@ -468,3 +471,122 @@ def test_series_message_ids_are_unchanged():
 ])
 def test_publish_verdict(published, planned, rc, errors, want):
     assert runner.publish_verdict(published, planned, rc, errors) == want
+
+
+# --- ms#2112 review (09/12): the resting logic was cancelling the verdict fix -------------
+# The coordinator measured two blocking defects on the 09/12 review:
+#   (1) a green idle right after a red pass -- pass 1 published 0/2 and returned 1, passes 2 and 3
+#       then logged "0 picked, 2 resting" / "nothing to do" and returned 0, which reset
+#       `consecutive_failures` and turned a multi-hour outage into a green idle;
+#   (2) a notebook the driver NEVER reached (`reason: "no record"`) was parked for a full day,
+#       when the pre-PR behaviour retried it at the next pass.
+
+@pytest.mark.parametrize("errors,at_rest,ahead,want", [
+    (0, 0, 0, 0),    # nothing left at all: the legitimate idle
+    (0, 0, 6, 0),    # fresh records ahead of the bot: the documented `--lookahead` idle
+    (0, 2, 0, 1),    # every candidate rests and none is fresh ahead: a FAMINE -> failure
+    (0, 2, 6, 0),    # records ahead: the bot is reading, an empty plan is the documented idle
+    (1, 0, 0, 1),    # an unreadable source: a failure (as before)
+    (1, 2, 6, 1),    # an unreadable source stays a failure even with records ahead
+])
+def test_idle_verdict(errors, at_rest, ahead, want):
+    assert runner.idle_verdict(errors, at_rest, ahead) == want
+
+
+def test_a_famine_after_a_red_pass_stays_red(tmp_path, monkeypatch, capsys):
+    """The measured sequence: pass 1 publishes nothing (rc=1), the next passes must NOT go green.
+
+    Both notebooks fail with a transport error, so they rest; with no fresh record ahead, the
+    following passes are a famine (rc=1), not an idle (rc=0)."""
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing={a, b})
+    argv = ledger_argv(tmp_path, repo, L)
+    assert run_runner(monkeypatch, argv) == 1          # pass 1: a plan, nothing published
+    out = capsys.readouterr().out
+    assert "published 0/2 records" in out
+    for _ in range(2):                                 # passes 2 and 3: famine, never green
+        assert run_runner(monkeypatch, argv + ["--dry-run"]) == 1
+        out = capsys.readouterr().out
+        assert "2 resting" in out and "a famine, not an idle" in out
+
+
+def test_a_transport_failure_rests_two_hours_not_a_day(tmp_path, monkeypatch, capsys):
+    """A link failure is transient: it rests --transport-cooldown hours, not --fail-cooldown."""
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing={a})
+    assert run_runner(monkeypatch, ledger_argv(tmp_path, repo, L)) == 0
+    idx = landing_index(tmp_path)
+    assert idx["failed"][a]["hours"] == 2               # the transport class, not 24
+    assert "APITimeoutError" in idx["failed"][a]["reason"]
+    assert b not in idx.get("failed", {})                # b was published: nothing to rest
+
+
+def test_a_never_reached_notebook_is_retried_at_the_next_pass(tmp_path, monkeypatch, capsys):
+    """`no record` = the driver never reached the notebook: it must NOT rest a day.
+
+    The review's scenario: the driver dies with rc=1 and one notebook gets no record. Pass 1 is a
+    partial yield (1 of 2 published) and returns 0; before the fix, pass 2 logged "1 resting"
+    then "nothing to do" and parked that notebook for 24 h. Before the PR it was retried at the
+    next pass, and it must be again."""
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing=set(), missing={b})
+    assert run_runner(monkeypatch, ledger_argv(tmp_path, repo, L)) == 0  # 1 of 2 published
+    idx = landing_index(tmp_path)
+    assert idx["failed"][b]["reason"] == "no record"
+    assert idx["failed"][b]["hours"] == 0                # retried at the next pass
+
+    # next pass: b is offered again (it never got a verdict).
+    assert run_runner(monkeypatch, ledger_argv(tmp_path, repo, L) + ["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "1 fresh ahead, 1 picked" in out and "resting" not in out
+    assert f"plan ledger Hermes {b}" in out
+
+
+@pytest.mark.parametrize("reason,cooldown,transport,want", [
+    ("no record", 24, 2, 0),                          # never attempted: retried at once
+    ("parsed=False, APITimeoutError('Request timed out.')", 24, 2, 2),   # the link died
+    ("parsed=False, call_agent timed out", 24, 2, 2),  # the measured 07/12 reason
+    ("parsed=False, McpError: connection closed", 24, 2, 2),
+    ("withheld, secret-like pattern [...]", 24, 2, 24),  # a content failure: the full rest
+    ("unreadable record (Expecting value)", 24, 2, 24),
+    ("sha256 changed during the audit", 24, 2, 24),
+    ("no record", 24, 0, 0),                          # --transport-cooldown 0 = retry always
+    ("parsed=False, APITimeoutError", 24, 8, 8),       # the transport rest is capped by it
+    ("parsed=False, APITimeoutError", 0, 2, 0),        # --fail-cooldown 0 = retry every pass
+])
+def test_rest_hours(reason, cooldown, transport, want):
+    assert runner.rest_hours(reason, cooldown, transport) == want
+
+
+def test_the_pass_state_is_written_with_the_counts(tmp_path, monkeypatch):
+    """The counts must survive outside the log: the wrapper copies them into last-result.json."""
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing={a})
+    state = tmp_path / "last-pass.json"
+    argv = ledger_argv(tmp_path, repo, L) + ["--pass-state", str(state)]
+    assert run_runner(monkeypatch, argv) == 0
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert data["planned"] == 2 and data["published"] == 1
+    assert data["errors"] == 0 and data["rc"] == 0
+    assert data["at_rest"] == 0 and data["fresh_ahead"] == 0
+    assert data["ts"].endswith("+00:00")
+
+
+def test_the_pass_state_of_an_empty_plan_records_the_famine(tmp_path, monkeypatch):
+    repo, L, a, b = two_twins(tmp_path)
+    offline_pass(monkeypatch, repo, failing={a, b})
+    state = tmp_path / "last-pass.json"
+    argv = ledger_argv(tmp_path, repo, L) + ["--pass-state", str(state)]
+    assert run_runner(monkeypatch, argv) == 1
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert data["planned"] == 2 and data["published"] == 0 and data["rc"] == 1
+
+    # the next pass finds nothing to do: every candidate rests, no fresh record ahead -> famine.
+    # A dry run writes nothing (the wrapper drops the file before each real pass), so the state
+    # of the empty plan is read on a real pass.
+    assert run_runner(monkeypatch, argv + ["--dry-run"]) == 1
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert data["planned"] == 2 and data["published"] == 0 and data["rc"] == 1  # untouched
+    assert run_runner(monkeypatch, argv) == 1
+    data = json.loads(state.read_text(encoding="utf-8"))
+    assert data["planned"] == 0 and data["at_rest"] == 2 and data["rc"] == 1
