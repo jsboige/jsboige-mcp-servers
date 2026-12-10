@@ -124,15 +124,15 @@ describe('heal-frozen-claude-sessions.mjs — exit code of the run (#5266)', () 
     expect(run.status, run.stderr).toBe(0);
   });
 
-  // ─── review 6276077899: the same zero rows, two verdicts, two exit codes ───
+  // ─── review 6276077899: `error` and `no-anchor` are two exit codes in LIVE mode too ───
 
-  test('a LIVE run whose transcript could not be read exits 1 — `error` is a heal that did not happen', () => {
+  test('a LIVE run that reports `error` exits 1 — a heal that did not happen is a failure', () => {
     const run = runCli(['--apply'], { error: 1, healed: 2 });
     expect(run.stdout).toContain('error');
     expect(run.status, run.stderr).toBe(1);
   });
 
-  test('a LIVE run whose transcript was read whole and holds no anchor exits 0 — `no-anchor` is a finding', () => {
+  test('a LIVE run that reports `no-anchor` exits 0 — a finding, not a failure', () => {
     const run = runCli(['--apply'], { 'no-anchor': 1, healed: 2 });
     expect(run.stdout).toContain('no-anchor');
     expect(run.status, run.stderr).toBe(0);
