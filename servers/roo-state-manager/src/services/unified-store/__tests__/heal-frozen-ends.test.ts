@@ -479,6 +479,102 @@ describe('heal-frozen-ends — #5266', () => {
     // Pass 1 is all there was: nothing was written on an unproven anchor.
     expect(spy).toHaveBeenCalledTimes(1);
   });
+
+  // ─── review 6276077899: a read that failed before the first row is no conclusion ───
+
+  test('zero rows from a FAILED read is an error; zero rows from a transcript read WHOLE is "no-anchor"', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const frozen = (): FakeWriter => {
+      const writer = new FakeWriter();
+      writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+      writer.headerLastTs = ts(19);
+      return writer;
+    };
+    const wholeWriter = frozen();
+    const failedWriter = frozen();
+
+    // The transcript was read to its end and carries no message: the anchor is
+    // proven absent. A finding, not a failure.
+    await fs.writeFile(filePath, '', 'utf-8');
+    const readWhole = await healFrozenSession('claude-proj--session', filePath, wholeWriter, { apply: true });
+    // The path was listed and the file cannot be read (gone, locked, refused):
+    // the stream fails before its first row. The anchor is neither absent nor
+    // present — and zero rows used to pass for "absent", which exits 0.
+    const unreadable = await healFrozenSession('claude-proj--session', path.join(tempDir, 'gone.jsonl'), failedWriter, { apply: true });
+
+    expect(readWhole.status).toBe('no-anchor');
+    expect(readWhole.error).toBeUndefined();
+    expect(unreadable.status).toBe('error');
+    expect(unreadable.error).toContain('could not be read to its end');
+    expect(unreadable.rowsPlanned).toBe(0);
+    expect(wholeWriter.writes).toHaveLength(0);
+    expect(failedWriter.writes).toHaveLength(0);
+  });
+
+  test('no stored row and a transcript that cannot be read is an error — not "already-complete"', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const writer = new FakeWriter();
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', path.join(tempDir, 'gone.jsonl'), writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('could not be read to its end');
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  test('a second walk that fails before a row to write is found is an error — not "already-complete"', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+    // The anchor is proven unique over the whole file; by the second walk the
+    // file cannot be read any more, before its first chunk reaches the heal.
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    let walk = 0;
+    const spy = vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks');
+    spy.mockImplementation(async (file, options, onChunk) => {
+      walk++;
+      if (walk === 1) return read.call(ClaudeStorageDetector, file, options, onChunk);
+      return { entries: 0, invalid: 0, complete: false };
+    });
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('could not be read to its end');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  test('two exact copies stay ambiguous on a read that fails later — the exception the error rule keeps', async () => {
+    // 300 rows are stored and the transcript repeats the stored top's exact
+    // identity early (line 10). The read dies right after the chunk that holds
+    // the second copy (line 299): THAT much is proven — the anchor is not
+    // unique, whatever the unread part holds.
+    const lines = Array.from({ length: 320 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-299' }, timestamp: ts(299), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 300 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(319);
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    let chunks = 0;
+    vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks').mockImplementation(async (file, options, onChunk) =>
+      read.call(ClaudeStorageDetector, file, { ...options, chunkEntries: 50 }, async (sequence) => {
+        await onChunk(sequence);
+        chunks++;
+        return chunks < 6;
+      }));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('carried by 2 rows');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(300);
+  });
 });
 
 describe('healFrozenSessions — #5266 the frozen ones only', () => {
@@ -560,5 +656,41 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     expect(reports).toHaveLength(2);
     expect(totals.byStatus.error).toBe(2);
     expect(totals.processed).toBe(0);
+  });
+
+  test('a transcript that cannot be read counts as `error` for the run — the count the CLI exits on', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const writer = new FakeWriter();
+    for (const taskId of ['whole', 'failed']) {
+      writer.rows.push(...Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: taskId })));
+    }
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.map((taskId): UnifiedStoreMessageRange => ({
+        task_id: taskId,
+        rows: 10,
+        max_seq: 9,
+        first_msg_ts: ts(0),
+        last_msg_ts: ts(9),
+        header_last_ts: new Date(BASE_MS + 9 * 60_000 + 48 * HOURS).toISOString(),
+        header_msg_count: 40,
+      })));
+    vi.spyOn(writer, 'readMessageTail').mockImplementation(async (taskId: string) =>
+      writer.rows.filter(row => row.task_id === taskId).slice(-256));
+    const readWhole = path.join(tempDir, 'read-whole.jsonl');
+    await fs.writeFile(readWhole, '', 'utf-8');
+
+    const { totals } = await healFrozenSessions({
+      writer,
+      taskIds: ['whole', 'failed'],
+      resolveTranscript: (taskId) => (taskId === 'whole' ? readWhole : path.join(tempDir, 'gone.jsonl')),
+      apply: true,
+    });
+
+    // Same zero rows, two verdicts: the transcript read whole is a finding, the
+    // one that could not be read is an error.
+    expect(totals.byStatus['no-anchor']).toBe(1);
+    expect(totals.byStatus.error).toBe(1);
+    expect(totals.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
   });
 });

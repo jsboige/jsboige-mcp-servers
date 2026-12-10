@@ -268,8 +268,9 @@ export async function healFrozenSession(
       // Two exact copies are ambiguous whatever the rest of the file holds —
       // that much a partial read proves. Nothing else: on less than the WHOLE
       // file the anchor is neither "absent" nor "unique", and nothing is
-      // written on a guess.
-      if (!scan.complete && scan.rows > 0 && scan.exactMatches <= 1) {
+      // written on a guess. A read that fails before its first row is no
+      // exception: zero rows make the anchor look ABSENT, and `no-anchor` exits 0.
+      if (!scan.complete && scan.exactMatches <= 1) {
         throw new Error('the transcript could not be read to its end — the anchor cannot be proven absent or unique, nothing was written');
       }
       const resolved = resolveAnchor(scan);
@@ -328,6 +329,12 @@ export async function healFrozenSession(
     });
 
     await flush();
+    // Same rule: on a file that was not read to its end, "already complete" is
+    // a guess — the missing end may sit in the part that was never read. A run
+    // stopped by `maxRows` is not a failed read.
+    if (planned === 0 && !stream.complete && !incomplete) {
+      throw new Error('the transcript could not be read to its end — no row to write was found in the part that was read, whether the end is missing is unknown, nothing was written');
+    }
     if (planned === 0 || firstPlanned === null || lastPlanned === null) {
       return { ...report, status: 'already-complete', rowsAfter: range.rows };
     }
