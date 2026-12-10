@@ -34,7 +34,7 @@ import type {
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
-import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 
 /** Terminal failure states the shared retry engine produces (#5148 generic). */
 type RetryFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
@@ -448,6 +448,60 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * #5266 — the rows of a task inside a closed seq range, as a bounded
+   * summary: the count and the two boundary rows.
+   *
+   * The heal writes at absolute positions and reads back what it planned to
+   * write: the row count of the whole task cannot tell the heal's rows from
+   * another writer's, and the two boundaries are enough to tell the heal's
+   * rows from rows that merely occupy the same seqs.
+   */
+  async readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange> {
+    if (toSeq < fromSeq) return { rows: 0, first: null, last: null };
+    if (!this.pool) await this.init(); // #2816: self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query(
+        `SELECT COUNT(*)::int AS rows,
+                MIN(seq) AS first_seq,
+                MAX(seq) AS last_seq
+           FROM messages
+          WHERE task_id = $1 AND seq >= $2 AND seq <= $3`,
+        [taskId, fromSeq, toSeq]
+      );
+      const summary = (rows ?? [])[0] as Record<string, unknown> | undefined;
+      if (!summary) return { rows: 0, first: null, last: null };
+      const count = Number(summary.rows);
+      if (!Number.isFinite(count) || count === 0) return { rows: 0, first: null, last: null };
+      const [first, last] = await Promise.all([
+        this.readMessageSeqRow(client, taskId, Number(summary.first_seq)),
+        this.readMessageSeqRow(client, taskId, Number(summary.last_seq)),
+      ]);
+      return { rows: count, first, last };
+    } finally {
+      client.release();
+    }
+  }
+
+  /** #5266 — one row of a task by seq (null when it is absent). */
+  private async readMessageSeqRow(
+    client: pg.PoolClient,
+    taskId: string,
+    seq: number
+  ): Promise<MessageRow | null> {
+    const { rows } = await client.query(
+      `SELECT task_id, message_id, seq, role, content, tool_calls, ts
+         FROM messages
+        WHERE task_id = $1 AND seq = $2
+        LIMIT 1`,
+      [taskId, seq]
+    );
+    const row = (rows ?? [])[0] as Record<string, unknown> | undefined;
+    return row ? PgUnifiedStoreWriter.toMessageRow(row) : null;
   }
 
   // ─── RooSync Channel Operations (#3151 Phase A) ────────────────

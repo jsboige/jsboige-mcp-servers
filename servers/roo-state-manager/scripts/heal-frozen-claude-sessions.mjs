@@ -31,6 +31,10 @@
  *
  * The .env at servers/roo-state-manager/.env is auto-loaded (UNIFIED_STORE_*).
  * Prints counts and task ids only — never a message's content.
+ *
+ * Exit code: 0 when the run did what it was asked; 1 when it could not measure
+ * the store (`error`, in either mode) or, LIVE only, when a requested heal did
+ * not happen (`write-failed`, `ambiguous-anchor`); 2 when nothing was run.
  */
 
 import { resolveBuildDir } from './lib/resolve-build-dir.mjs';
@@ -179,8 +183,13 @@ const { reports, totals } = await healFrozenSessions({
 console.log('=== Result ===');
 console.log(`  sessions measured:  ${totals.scanned}`);
 console.log(`  sessions processed: ${totals.processed}`);
+const failedWrites = totals.byStatus['write-failed'] ?? 0;
+const ambiguousAnchors = totals.byStatus['ambiguous-anchor'] ?? 0;
 for (const [status, count] of Object.entries(totals.byStatus)) {
   if (count > 0) console.log(`    ${status.padEnd(17)} ${count}`);
+}
+if (ambiguousAnchors > 0) {
+  console.log('    (ambiguous-anchor: the stored top is matched more than once in the transcript — the boundary is unknown, nothing was written past it)');
 }
 console.log(`  rows planned:       ${totals.rowsPlanned}`);
 if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
@@ -200,8 +209,11 @@ if (!APPLY) {
   console.log(`${APPLY ? 'LIVE' : ''} heal complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.`);
 }
 
-// Exit non-zero when a LIVE run failed so a caller (operator, cron) notices:
-// an error, or a write that did not reach the store (#5266 — the status is
-// decided from what the store holds after the writes, not from the plan).
-const failedWrites = totals.byStatus['write-failed'] ?? 0;
-process.exit(APPLY && (totals.byStatus.error > 0 || failedWrites > 0) ? 1 : 0);
+// Exit non-zero when the run failed, so a caller (operator, cron) notices:
+//   - `error` in EITHER mode — a run that could not measure the store says
+//     nothing about what an --apply would write, and "nothing to heal" is the
+//     wrong reading of it (#5266 review: a dry-run used to exit 0 here);
+//   - LIVE only, a requested heal that did not happen — a write that did not
+//     reach the store, or an anchor too ambiguous to write past. A dry-run
+//     writes nothing on purpose: it reports those in the counts and exits 0.
+process.exit(totals.byStatus.error > 0 || (APPLY && (failedWrites > 0 || ambiguousAnchors > 0)) ? 1 : 0);

@@ -15,8 +15,9 @@ import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { NullUnifiedStoreWriter, type UnifiedStoreMessageRange } from '../UnifiedStoreWriter.js';
+import { NullUnifiedStoreWriter, type UnifiedStoreMessageRange, type UnifiedStoreSeqRange } from '../UnifiedStoreWriter.js';
 import { healFrozenSession, healFrozenSessions } from '../heal-frozen-ends.js';
+import { ClaudeStorageDetector } from '../../../utils/claude-storage-detector.js';
 import type { MessageRow } from '../types.js';
 
 const BASE_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
@@ -57,6 +58,14 @@ class FakeWriter extends NullUnifiedStoreWriter {
         return this.rows.slice(-limit);
     }
 
+    /** What the store holds of a task inside a seq range (#5266 review): the heal reads its plan back here. */
+    override async readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange> {
+        const rows = this.rows
+            .filter(row => row.task_id === taskId && row.seq >= fromSeq && row.seq <= toSeq)
+            .sort((a, b) => a.seq - b.seq);
+        return { rows: rows.length, first: rows[0] ?? null, last: rows[rows.length - 1] ?? null };
+    }
+
     override async upsertMessages(rows: MessageRow[]): Promise<void> {
         this.writes.push(rows);
         this.rows.push(...rows);
@@ -72,6 +81,42 @@ class SilentWriter extends FakeWriter {
     override async upsertMessages(rows: MessageRow[]): Promise<void> {
         this.writes.push(rows);
         // Nothing lands in the store.
+    }
+}
+
+/**
+ * The heal's write lands nothing, and ANOTHER writer appends as many rows of
+ * its own to the same task between the two reads (a refresh of the same
+ * session). The task's row count grows by the plan's size — by none of the
+ * plan's rows.
+ */
+class RacingWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row => ({ ...row, seq: 10_000 + row.seq, content: `another writer's row ${row.seq}` })));
+    }
+}
+
+/**
+ * Another writer took the planned seqs FIRST with rows of its own: the heal's
+ * INSERT then conflicts (`ON CONFLICT (task_id, seq) DO NOTHING`) and lands
+ * nothing, while the planned seq range is full.
+ */
+class SquattingWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row => ({ ...row, content: `written by someone else at seq ${row.seq}` })));
+    }
+}
+
+/**
+ * The real writer's #3342 boundary: a NUL byte becomes U+FFFD on the way in.
+ */
+class SanitizingWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row =>
+            row.content?.includes('\x00') ? { ...row, content: row.content.replace(/\x00/g, '\uFFFD') } : row));
     }
 }
 
@@ -264,6 +309,176 @@ describe('heal-frozen-ends — #5266', () => {
     expect(report.rowsAfter).toBeUndefined();
     expect(writer.writes).toHaveLength(0);
   });
+
+  // ─── review 6272330245 (H1): the anchor must be UNIQUE over the whole transcript ───
+
+  test('an anchor the transcript carries TWICE is ambiguous — nothing is written', async () => {
+    // 300 rows are stored. The transcript repeats the stored top's exact
+    // identity early (line 10). Anchoring on that copy numbers the rows that
+    // follow it from 300: the rows the store already holds — those older than
+    // its 256-row tail — would be written AGAIN, at new seqs, and the store has
+    // no delete.
+    const lines = Array.from({ length: 320 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-299' }, timestamp: ts(299), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 300 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(319);
+
+    // Small chunks, so the two copies sit in different ones: the count is made
+    // over the whole stream, not inside one chunk.
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 50 });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('carried by 2 rows');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(300);
+  });
+
+  test('a stored top that TWO rows match on ts and role alone is ambiguous too', async () => {
+    // The stored top was cut differently than the transcript holds it (no
+    // exact match), and two rows share its ts and role: the weaker identity
+    // cannot tell which of them is the boundary.
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.rows[9] = { ...storedRow(9, 9), content: 'msg-9…(cut differently)' };
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('2 rows');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+  });
+
+  test('a UNIQUE exact match is the anchor even when another row shares its ts and role', async () => {
+    // The row at line 3 shares the stored top's ts and role, not its content;
+    // the top itself (msg-9) is in the transcript exactly once. Chunks of 4
+    // put the weaker candidate in an earlier chunk than the exact one.
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 4 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(10);
+    // The boundary is the exact row: nothing the store holds sits past it.
+    expect(report.displacedRows).toBe(0);
+    expect(writer.rows.slice(10).map(r => [r.seq, r.content])).toEqual(
+      Array.from({ length: 10 }, (_, k) => [10 + k, `msg-${10 + k}`])
+    );
+  });
+
+  test('a dry-run reports an ambiguous anchor as well — nothing is written either way', async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.rows[9] = { ...storedRow(9, 9), content: 'msg-9…(cut differently)' };
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  // ─── review 6272330245 (F3): the PLANNED rows are the witness, not the task's growth ───
+
+  test('rows another writer appended do not pass for the plan', async () => {
+    await transcript(20);
+    const writer = new RacingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    // The task grew by the plan's size — and by none of the plan's rows.
+    expect(report.rowsAfter).toBe(20);
+    expect(report.status).toBe('write-failed');
+    expect(report.status).not.toBe('healed');
+    expect(report.rowsLanded).toBe(0);
+    expect(report.error).toContain('none of the 10 planned rows reached it');
+  });
+
+  test('rows that merely SIT at the planned seqs are not the plan', async () => {
+    await transcript(20);
+    const writer = new SquattingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    // The planned seq range is full, and none of its rows is a planned one.
+    expect(report.status).toBe('write-failed');
+    expect(report.rowsLanded).toBe(0);
+    expect(report.error).toContain('not the planned rows');
+  });
+
+  test('a NUL the store replaced with U+FFFD (#3342) is still the planned row', async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'msg-10\u0000tail' }, timestamp: ts(10), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new SanitizingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(writer.rows[10].content).toBe('msg-10\uFFFDtail');
+    expect(report.status).toBe('healed');
+    expect(report.rowsLanded).toBe(10);
+  });
+
+  test('a plan that cannot be read back is an error — never "healed" on its own say-so', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+    vi.spyOn(writer, 'readMessageSeqRange').mockRejectedValue(new Error('connection refused'));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('connection refused');
+    expect(report.rowsLanded).toBeUndefined();
+  });
+
+  test('a transcript that cannot be read to its end proves nothing — the anchor seen once is not written on', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+    // The read delivers one chunk — the stored top is in it, once — and dies.
+    // A second copy may sit in the part that was never read.
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    const spy = vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks');
+    spy.mockImplementation(async (filePath, options, onChunk) =>
+      read.call(ClaudeStorageDetector, filePath, { ...options, chunkEntries: 10 }, async (sequence) => {
+        await onChunk(sequence);
+        return false;
+      }));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('could not be read to its end');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+    // Pass 1 is all there was: nothing was written on an unproven anchor.
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('healFrozenSessions — #5266 the frozen ones only', () => {
@@ -284,27 +499,30 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
 
   test('only the sessions frozen for long enough are processed, the most frozen first', async () => {
     const writer = new FakeWriter();
-    // What the store holds, per task. The heal reads the range again AFTER the
-    // writes to decide its status (#5266), so the count has to follow what was
-    // written — a constant count would make every write look like a failure.
-    const rowsPerTask = new Map<string, number>([['a', 10], ['b', 10], ['c', 10]]);
-    const range = (taskId: string, lagHours: number): UnifiedStoreMessageRange => ({
-      task_id: taskId,
-      rows: rowsPerTask.get(taskId) ?? 10,
-      max_seq: (rowsPerTask.get(taskId) ?? 10) - 1,
-      first_msg_ts: ts(0),
-      last_msg_ts: ts(9),
-      header_last_ts: new Date(BASE_MS + 9 * 60_000 + lagHours * HOURS).toISOString(),
-      header_msg_count: 40,
-    });
+    // What the store holds, per task: the first 10 rows of each. The heal
+    // reads BACK the rows it planned, in their seq range (#5266 review), so the
+    // store has to hold the rows it is given — the fake's own `upsertMessages`
+    // does, and its own `readMessageSeqRange` answers that read.
+    for (const taskId of ['a', 'b', 'c']) {
+      writer.rows.push(...Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: taskId })));
+    }
+    const lagHoursOf = new Map<string, number>([['a', 72], ['b', 30], ['c', 2]]);
     vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
-      taskIds.map(id => range(id, id === 'a' ? 72 : id === 'b' ? 30 : id === 'c' ? 2 : 48)));
+      taskIds.map((taskId): UnifiedStoreMessageRange => {
+        const rows = writer.rows.filter(row => row.task_id === taskId);
+        return {
+          task_id: taskId,
+          rows: rows.length,
+          max_seq: rows.length ? Math.max(...rows.map(row => row.seq)) : 0,
+          first_msg_ts: ts(0),
+          last_msg_ts: ts(9),
+          header_last_ts: new Date(BASE_MS + 9 * 60_000 + (lagHoursOf.get(taskId) ?? 48) * HOURS).toISOString(),
+          header_msg_count: 40,
+        };
+      }));
     // Every task is stored as its first 10 rows.
-    vi.spyOn(writer, 'readMessageTail').mockImplementation(async () => Array.from({ length: 10 }, (_, i) => storedRow(i, i)));
-    vi.spyOn(writer, 'upsertMessages').mockImplementation(async (rows: MessageRow[]) => {
-      const taskId = rows[0]?.task_id ?? '';
-      rowsPerTask.set(taskId, (rowsPerTask.get(taskId) ?? 0) + rows.length);
-    });
+    vi.spyOn(writer, 'readMessageTail').mockImplementation(async (taskId: string) =>
+      writer.rows.filter(row => row.task_id === taskId).slice(-256));
     const order: string[] = [];
 
     const { reports, totals } = await healFrozenSessions({
@@ -323,6 +541,8 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     expect(totals.byStatus.healed).toBe(2);
     expect(totals.byStatus['not-frozen']).toBe(0);
     expect(totals.rowsPlanned).toBe(60);
+    // What the store took of the plan — measured in the planned seq ranges.
+    expect(totals.rowsWritten).toBe(60);
   });
 
   test('limit bounds the run; a store that does not answer is reported as errors', async () => {
