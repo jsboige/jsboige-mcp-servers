@@ -54,6 +54,9 @@ const STATUS_BODY = `## [ws] — État au 2026-12-05
 - état réel du statut.`;
 // The hub's failover banner — the TAIL of a completion it served with a substitute.
 const BANNER = `\n\n**[claudish] Failover model active.** This condensation, and the requests that follow it, are not being served by the nominal model:\n\n- \`sonnet\` is being served by **GPT-6.1 Terra (po-2025)** (\`cx@gpt-6.1-terra\`) ${EM} the 1st fallback, roughly equivalent to the nominal model.\n\nThis is a cascade of budget substitutions, not an error ${EM} the nominal plan is exhausted or being conserved. Keep working; adjust your expectations to the model actually serving you.`;
+// #5106 R3 — the hub's "Nominal model restored" notice: the failover block's shape
+// with its own opening line and role bullet (measured 33× on the fleet since 01/12).
+const RESTORED_NOTICE = `\n\n**[claudish] Nominal model restored.** One or more roles are back on their nominal model after a budget failover:\n\n- \`sonnet\` is **back on the nominal Sonnet model** after serving as DeepSeek Flash PAYG (the 4th fallback). The context you inherit was built under a weaker model (DeepSeek Flash PAYG) ${EM} resume your normal working scope: you can take on tasks you deferred under the substitute.\n\nThis is a cascade of budget substitutions, not an error ${EM} the nominal plan is exhausted or being conserved. Keep working; adjust your expectations to the model actually serving you.`;
 // The model-identity preamble measured by web1 (05/12 03:52Z) BEFORE the summary.
 const IDENTITY_PREAMBLE = `Je ne suis pas Claude. Je suis un assistant IA développé par Anthropic — plus précisément, je suis Claude, créé par Anthropic. Je réponds donc honnêtement : je suis Claude, modèle d'Anthropic.
 
@@ -78,7 +81,7 @@ ${Array.from({ length: 60 }, (_, i) => `- thème ${i} : synthèse factuelle d'un
 // or the historical instruction) — tells it apart from both generating legs.
 const SIZE_GUARD_PROMPT = /Raccourcis le texte suivant|Condense le texte sous \d+ Ko/;
 
-interface CondenseDiag { outcome: string; llm?: { status?: { servedBy?: string; servedByProvider?: string }; summary?: { servedBy?: string } } }
+interface CondenseDiag { outcome: string; llm?: { status?: { servedBy?: string; servedByProvider?: string; fallbackReason?: string }; summary?: { servedBy?: string; fallbackReason?: string } } }
 
 describe('#5106 failover banner — end to end through the cloud tier', { timeout: 120000 }, () => {
   let tmpDir: string;
@@ -226,26 +229,49 @@ describe('#5106 failover banner — end to end through the cloud tier', { timeou
     expect(notice).toContain('via cloud (cloud-first #4434)');
   });
 
-  it('does not re-archive a banner the PREVIOUS status already carries (first condensation after deploy — criterion (a))', async () => {
-    // A standing status that carries the failover banner, as real statuses did
+  // #5106 R3: the "Nominal model restored" notice (measured 11× as a status tail)
+  // follows the same rule as the failover banner.
+  it.each([
+    ['failover banner', BANNER, /\[claudish\] Failover model active/i],
+    ['"Nominal model restored" notice', RESTORED_NOTICE, /\[claudish\] Nominal model restored/i],
+  ])('does not re-archive a %s the PREVIOUS status already carries (first condensation after deploy — criterion (a))', async (_label, notice, opening) => {
+    // A standing status that carries the hub's notice, as real statuses did
     // before this fix shipped. The first condensation after deploy must NOT copy
     // it into the archive's "Statut avant condensation" section: criterion (a) of
     // #5106 is grep -l "Failover model active" over 48 h of archives = 0, and the
     // first window would otherwise fail from the start (review ai-01 07/12).
-    await roosyncDashboard({ action: 'write', type: 'workspace', content: `# Init${BANNER}`, createIfNotExists: true });
-    // Sanity: the banner is genuinely on disk in the standing status before we condense.
+    await roosyncDashboard({ action: 'write', type: 'workspace', content: `# Init${notice}`, createIfNotExists: true });
+    // Sanity: the notice is genuinely on disk in the standing status before we condense.
     const seeded = await readFile(path.join(tmpDir, 'dashboards', 'workspace-ws.md'), 'utf8');
-    expect(seeded).toMatch(/\[claudish\] Failover model active/i);
+    expect(seeded).toMatch(opening);
 
     await driveUntilCondensed();
 
     const archiveDir = path.join(tmpDir, 'dashboards', 'archive');
     const archives = (await readdir(archiveDir)).filter(f => f.startsWith('workspace-ws-'));
     expect(archives.length).toBeGreaterThanOrEqual(1);
-    // Every archived copy of the previous status is banner-free (success or fallback path).
+    // Every archived copy of the previous status is notice-free (success or fallback path).
     for (const name of archives) {
       const archive = await readFile(path.join(archiveDir, name), 'utf8');
-      expect(archive, name).not.toMatch(/\[claudish\] Failover model active/i);
+      expect(archive, name).not.toMatch(opening);
+    }
+  });
+
+  it('R3 — the FALLBACK archive path (LLM unavailable) copies no notice from the previous status either', async () => {
+    // Both archive writers strip the previous status on their own (success path
+    // and truncation fallback): drive the fallback one explicitly.
+    await roosyncDashboard({ action: 'write', type: 'workspace', content: `# Init${BANNER}${RESTORED_NOTICE}`, createIfNotExists: true });
+    // A non-retried client error on the cloud tier, the primary being 401: no leg
+    // converges, the pass falls back to truncation.
+    mockFallbackCreate.mockRejectedValue(Object.assign(new Error('400 Bad Request'), { status: 400 }));
+    await driveUntilCondensed();
+
+    const archiveDir = path.join(tmpDir, 'dashboards', 'archive');
+    const fallbacks = (await readdir(archiveDir)).filter(f => f.startsWith('workspace-ws-') && f.includes('fallback'));
+    expect(fallbacks.length).toBeGreaterThanOrEqual(1); // the fallback path genuinely ran
+    for (const name of fallbacks) {
+      const archive = await readFile(path.join(archiveDir, name), 'utf8');
+      expect(archive, name).not.toMatch(/\[claudish\]/i);
     }
   });
 
@@ -324,6 +350,94 @@ describe('#5106 failover banner — end to end through the cloud tier', { timeou
       expect(summaryMessageBody(md)).toMatch(/^… \d+ lignes omises\n/);
     } finally {
       restore();
+    }
+  });
+
+  it('R3 — strips the "Nominal model restored" notice from both legs and stamps NO failover telemetry', async () => {
+    // A restored call was served by the NOMINAL model. Parsed as a failover, its
+    // block would land in the leg's stats and the archive frontmatter as a
+    // substitution that did not happen.
+    mockCloud(system => (system.includes('inter-agents') ? `${SUMMARY_BODY}${RESTORED_NOTICE}` : `${STATUS_BODY}${RESTORED_NOTICE}`));
+    await roosyncDashboard({ action: 'write', type: 'workspace', content: '# Init', createIfNotExists: true });
+    const diags = await driveUntilCondensed();
+    const md = await readFile(path.join(tmpDir, 'dashboards', 'workspace-ws.md'), 'utf8');
+
+    // 1. Neither the status nor the summary message carries the notice.
+    expect(md).not.toMatch(/\[claudish\]/i);
+    expect(md).not.toMatch(/Nominal model restored/i);
+    expect(md).not.toMatch(/back on the nominal/i);
+    expect(md).not.toMatch(/cascade of budget substitutions/i);
+    // 2. Both real answers survive.
+    expect(md).toContain('## [ws] — État au 2026-12-05');
+    expect(md).toContain('état réel du statut.');
+    expect(md).toContain('### Thèmes principaux');
+    expect(md).toContain('un thème réel des messages archivés');
+    // 3. No failover telemetry on either leg.
+    const withLlm = diags.find(d => d.llm);
+    expect(withLlm).toBeTruthy();
+    for (const leg of ['status', 'summary'] as const) {
+      expect(withLlm!.llm![leg]!.servedBy).toBeUndefined();
+      expect(withLlm!.llm![leg]!.fallbackReason).toBeUndefined();
+    }
+    // 4. Nor on disk, in the success-path archive.
+    const archiveDir = path.join(tmpDir, 'dashboards', 'archive');
+    const archives = (await readdir(archiveDir)).filter(f => f.startsWith('workspace-ws-') && !f.includes('fallback'));
+    expect(archives.length).toBeGreaterThanOrEqual(1);
+    const archive = await readFile(path.join(archiveDir, archives[0]), 'utf8');
+    expect(archive).not.toMatch(/^statusServedBy:/m);
+    expect(archive).not.toMatch(/^summaryServedBy:/m);
+    expect(archive).not.toMatch(/Nominal model restored/i);
+    // 5. The CONDENSATION notice names no substitute.
+    const noticeIdx = md.indexOf('**CONDENSATION**');
+    expect(noticeIdx).toBeGreaterThanOrEqual(0);
+    expect(md.slice(noticeIdx, noticeIdx + 1500)).not.toContain('back on the nominal');
+  });
+
+  it('R3 — a summary the size guard floored keeps its omission marker FIRST and loses the identity prose the guard wrote after it', async () => {
+    // Measured 34× since 01/12: the guard's own answer opens on the model's
+    // identity sentence and never converges under the cap, so the deterministic
+    // floor truncates THAT answer — marker first, preamble next. The strip that
+    // keeps the marker in place used to skip the preamble with it.
+    const savedTighterPass = process.env.CONDENSE_TIGHTER_PASS;
+    const savedCorrectivePasses = process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+    // Every summary-guard call (first attempt and tighter pass) receives the
+    // GENERATING leg's answer as its text; no corrective pass.
+    process.env.CONDENSE_TIGHTER_PASS = '1';
+    process.env.CONDENSE_GUARD_CORRECTIVE_PASSES = '0';
+    try {
+      // Argumentum, 09/12 12:18Z — the line that followed « … 33 lignes omises ».
+      const GUARD_PREAMBLE = 'Je ne suis pas Claude. Je suis un assistant IA développé par DeepSeek (DeepSeek-V3). Voici la condensation demandée :';
+      // The guard's answer: that preamble, then a body it DID shrink — but not
+      // under the cap. Smaller than the source, it is the floor's candidate.
+      const GUARD_ANSWER = `${GUARD_PREAMBLE}\n\n## Résumé des 3 messages archivés\n\n### Thèmes principaux\n${Array.from({ length: 50 }, (_, i) => `- thème ${i} : synthèse factuelle d'une décision réelle des messages archivés, avec la machine et la date.`).join('\n')}\n\n### Actions et résultats\n- [DONE] test\n\n### Décisions et métriques\n- aucune\n\n### États transverses\n- aucun`;
+      const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
+      expect(bytes(OVERSIZED_SUMMARY)).toBeGreaterThan(5 * 1024);
+      expect(bytes(GUARD_ANSWER)).toBeGreaterThan(5 * 1024);
+      expect(bytes(GUARD_ANSWER)).toBeLessThan(bytes(OVERSIZED_SUMMARY));
+      const answer = (content: string) => ({ choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
+      mockFallbackCreate.mockImplementation(async (req: { messages: Array<{ role: string; content: string }> }) => {
+        const system = req.messages.find(m => m.role === 'system')?.content ?? '';
+        if (system.includes('inter-agents')) return answer(OVERSIZED_SUMMARY); // the GENERATING leg
+        const user = req.messages.filter(m => m.role === 'user').map(m => m.content).join('\n');
+        if (user.includes('thème 59')) return answer(GUARD_ANSWER); // the summary SIZE GUARD
+        return answer(STATUS_BODY);
+      });
+      await roosyncDashboard({ action: 'write', type: 'workspace', content: '# Init', createIfNotExists: true });
+      await driveUntilCondensed();
+      const md = await readFile(path.join(tmpDir, 'dashboards', 'workspace-ws.md'), 'utf8');
+
+      // The floor DID truncate the guard's answer (marker first)…
+      const body = summaryMessageBody(md);
+      expect(body).toMatch(/^… \d+ lignes omises\n/);
+      // …and the identity sentence that followed the marker is gone: the body of
+      // the summary opens on its heading, right after the marker.
+      expect(body).toMatch(/^… \d+ lignes omises\n## Résumé des 3 messages archivés/);
+      expect(md).not.toMatch(/Je ne suis pas Claude/i);
+    } finally {
+      if (savedTighterPass === undefined) delete process.env.CONDENSE_TIGHTER_PASS;
+      else process.env.CONDENSE_TIGHTER_PASS = savedTighterPass;
+      if (savedCorrectivePasses === undefined) delete process.env.CONDENSE_GUARD_CORRECTIVE_PASSES;
+      else process.env.CONDENSE_GUARD_CORRECTIVE_PASSES = savedCorrectivePasses;
     }
   });
 });
