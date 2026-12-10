@@ -4,6 +4,8 @@
  * Rafraîchit le dashboard MCP en exécutant le script generate-mcp-dashboard.ps1
  *
  * @module tools/roosync/refresh-dashboard
+ * @version 1.2.0 (#5257 : le rapport sort de GDrive — défaut <dépôt>/outputs,
+ *   local et gitignoré ; ROOSYNC_SHARED_PATH ne sert plus qu'à LIRE les inventaires)
  * @version 1.1.0 (#4149 : argv sans shell — baseline/outputDir ne sont plus
  *   interpolés dans une commande pwsh -c ; repli powershell.exe siège sans pwsh)
  */
@@ -50,7 +52,7 @@ export const RefreshDashboardArgsSchema = z.object({
   baseline: z.string().optional()
     .describe('Machine à utiliser comme baseline (défaut: myia-ai-01)'),
   outputDir: z.string().optional()
-    .describe('Répertoire de sortie pour le dashboard (défaut: $ROOSYNC_SHARED_PATH/dashboards)')
+    .describe('Répertoire de sortie pour le dashboard (défaut: <dépôt>/outputs, local — #5257)')
 });
 
 export type RefreshDashboardArgs = z.infer<typeof RefreshDashboardArgsSchema>;
@@ -88,19 +90,25 @@ export type RefreshDashboardResult = z.infer<typeof RefreshDashboardResultSchema
 export async function roosyncRefreshDashboard(args: RefreshDashboardArgs): Promise<RefreshDashboardResult> {
   try {
     const baseline = args.baseline || 'myia-ai-01';
-    // CORRECTION Bug #368: Utiliser ROOSYNC_SHARED_PATH depuis .env, JAMAIS de chemin local dans le dépôt
+    // #5257 : le rapport MCP est un artefact DÉRIVÉ, local. Son défaut ne tombe
+    // plus dans $ROOSYNC_SHARED_PATH/dashboards : cet écrivain réécrivait un
+    // fichier GDrive hors PG, hors miroir d'export et sans tampon
+    // `mirrorExportAt`, ce qui invalidait durablement le critère de gel de la
+    // famille `dashboards` (#4131). Défaut = <dépôt>/outputs, couvert par
+    // .gitignore. ROOSYNC_SHARED_PATH reste requis, mais comme ENTRÉE seule :
+    // le script y lit les inventaires comparés (Bug #368 inchangé en lecture).
     const sharedPath = process.env.ROOSYNC_SHARED_PATH;
     if (!sharedPath) {
-      throw new Error('ROOSYNC_SHARED_PATH non configuré dans .env - impossible de générer le dashboard');
+      throw new Error('ROOSYNC_SHARED_PATH non configuré dans .env - impossible de lire les inventaires');
     }
-    const outputDir = args.outputDir || `${sharedPath}/dashboards`;
+    const repoRoot = findRooExtensionsRoot();
+    const outputDir = args.outputDir || path.join(repoRoot, 'outputs');
 
     console.log('[REFRESH DASHBOARD] Début du rafraîchissement...');
     console.log('[REFRESH DASHBOARD] Baseline:', baseline);
     console.log('[REFRESH DASHBOARD] OutputDir:', outputDir);
 
     // Construire le chemin du script avec racine absolue
-    const repoRoot = findRooExtensionsRoot();
     const scriptPath = path.join(repoRoot, 'scripts', 'roosync', 'generate-mcp-dashboard.ps1');
 
     console.log('[REFRESH DASHBOARD] Repo root:', repoRoot);
