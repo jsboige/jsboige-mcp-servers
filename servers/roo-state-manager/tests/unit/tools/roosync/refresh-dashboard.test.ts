@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { dirname, join } from 'path';
 import {
     roosyncRefreshDashboard,
 } from '../../../../src/tools/roosync/refresh-dashboard.js';
@@ -89,13 +90,24 @@ describe('roosync_refresh_dashboard', () => {
         expect(argv[argv.indexOf('-OutputDir') + 1]).toBe('/custom/dir');
     });
 
-    it('uses default outputDir from ROOSYNC_SHARED_PATH', async () => {
+    it('uses <repo>/outputs as the default outputDir (#5257) -- never the shared path', async () => {
         mockScriptSuccess(`Fichier: /tmp/shared/dashboards/mcp-dashboard-2026-05-04_12-00-00.md`);
         mockReadFile.mockResolvedValue(DASHBOARD_MD);
 
         await roosyncRefreshDashboard({});
-        const argv = argvOfCall(0);
-        expect(argv[argv.indexOf('-OutputDir') + 1]).toBe('/tmp/shared/dashboards');
+        const [scriptPath, argv, options] = mockExecuteScript.mock.calls[0] as [
+            string, string[], { env: Record<string, string | undefined> }
+        ];
+        const outputDir = argv[argv.indexOf('-OutputDir') + 1];
+        // Défaut = `<dépôt>/outputs`, `<dépôt>` étant la racine qui porte le script
+        // (refresh-dashboard.ts : path.join(repoRoot, 'outputs')).
+        expect(outputDir).toBe(join(dirname(dirname(dirname(scriptPath))), 'outputs'));
+        // #5257 : le chemin partagé est une ENTRÉE (les inventaires comparés), plus
+        // une sortie — `${sharedPath}/dashboards` est l'écrivain qui devait disparaître.
+        expect(outputDir).not.toContain('/tmp/shared');
+        expect(outputDir).not.toContain('dashboards');
+        // Il reste transmis au script, qui y lit les inventaires.
+        expect(options.env.ROOSYNC_SHARED_PATH).toBe('/tmp/shared');
     });
 
     it('throws when ROOSYNC_SHARED_PATH missing', async () => {

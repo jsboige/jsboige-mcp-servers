@@ -3,7 +3,8 @@
  *
  * Couvre les paramètres de l'outil :
  * - baseline: Machine à utiliser comme baseline (défaut: myia-ai-01)
- * - outputDir: Répertoire de sortie (défaut: $ROOSYNC_SHARED_PATH/dashboards)
+ * - outputDir: Répertoire de sortie (défaut: <dépôt>/outputs, local — #5257 ; avant :
+ *   $ROOSYNC_SHARED_PATH/dashboards)
  *
  * Framework: Vitest
  * Type: Intégration (DashboardService réel, opérations filesystem réelles)
@@ -39,7 +40,7 @@
 
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, rmSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { dirname, isAbsolute, join, relative } from 'path';
 
 /**
  * État partagé avec le mock (hoisted : les fabriques `vi.mock` s'exécutent avant
@@ -90,6 +91,13 @@ vi.mock('../../../services/PowerShellExecutor.js', () => ({
         if (!outputDir) {
           throw new Error(`-OutputDir introuvable dans l'argv : ${argv.join(' ')}`);
         }
+        // #5257 : la bordée n'écrit JAMAIS hors de l'arbre de test. Sans `outputDir`,
+        // l'outil vise le vrai défaut de production (`<dépôt>/outputs`) — y écrire la
+        // fixture écraserait le rapport MCP réel d'un siège de développement. Un appel
+        // qui en arrive là échoue ici, bruyamment.
+        if (!insideTestTree(outputDir)) {
+          throw new Error(`bordée mockée : refuse d'écrire hors de l'arbre de test (${outputDir})`);
+        }
 
         // fs réel (non mocké dans ce fichier) — import dynamique ESM, pas require
         const { mkdirSync: mk, writeFileSync: wf } = await import('fs');
@@ -118,6 +126,19 @@ const testSharedStatePath = join(__dirname, '../../../__test-data__/shared-state
 vi.mock('../../../utils/server-helpers.js', () => ({
   getSharedStatePath: () => testSharedStatePath
 }));
+
+/** `dir` est-il strictement sous l'arbre de test ? */
+function insideTestTree(dir: string): boolean {
+  const rel = relative(testSharedStatePath, dir);
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+/**
+ * #5257 : sortie épinglée sous l'arbre de test, pour tout appel qui laisse la
+ * bordée écrire. Le défaut de l'outil (`<dépôt>/outputs`) est épinglé à part,
+ * par un appel `noMarker` qui ne dépose rien sur disque.
+ */
+const pinnedOutput = () => ({ outputDir: join(testSharedStatePath, 'dashboards') });
 
 // Import après les mocks
 import { roosyncRefreshDashboard } from '../refresh-dashboard.js';
@@ -175,7 +196,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
 
   describe('baseline parameter', () => {
     test('should use default baseline (myia-ai-01) when not specified', async () => {
-      const result = await roosyncRefreshDashboard({});
+      const result = await roosyncRefreshDashboard({ ...pinnedOutput() });
 
       expect(result.success).toBe(true);
       expect(result.baseline).toBe('myia-ai-01');
@@ -185,7 +206,8 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
 
     test('should accept custom baseline machine', async () => {
       const result = await roosyncRefreshDashboard({
-        baseline: 'myia-po-2023'
+        baseline: 'myia-po-2023',
+        ...pinnedOutput()
       });
 
       expect(result.success).toBe(true);
@@ -197,7 +219,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
       const machines = ['myia-ai-01', 'myia-po-2023', 'myia-po-2024', 'myia-po-2025', 'myia-po-2026', 'myia-web1'];
 
       for (const machine of machines) {
-        const result = await roosyncRefreshDashboard({ baseline: machine });
+        const result = await roosyncRefreshDashboard({ baseline: machine, ...pinnedOutput() });
 
         expect(result.success).toBe(true);
         expect(result.baseline).toBe(machine);
@@ -205,7 +227,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
     });
 
     test('should build the argv against the detected repo root (#4149)', async () => {
-      await roosyncRefreshDashboard({ baseline: 'myia-po-2025' });
+      await roosyncRefreshDashboard({ baseline: 'myia-po-2025', ...pinnedOutput() });
 
       // Un appel executeScript par refresh, pas deux (anti double-exécution)
       expect(shell.calls).toHaveLength(1);
@@ -229,17 +251,28 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
   // ============================================================
 
   describe('outputDir parameter', () => {
-    test('should use default outputDir when not specified', async () => {
-      const result = await roosyncRefreshDashboard({});
+    test('should use <repo>/outputs as the default outputDir (#5257) -- never the shared path', async () => {
+      // `noMarker` : la bordée répond sans rien écrire sur disque. Le défaut vise le
+      // VRAI `<dépôt>/outputs` et ce test ne doit pas y déposer la fixture — sans
+      // ce drapeau, la bordée refuserait (hors de l'arbre de test) et l'outil
+      // lèverait une autre erreur que celle attendue ci-dessous.
+      shell.noMarker = true;
 
-      expect(result.success).toBe(true);
-      // Le défaut écrit sous $ROOSYNC_SHARED_PATH/dashboards (refresh-dashboard.ts)
-      expect(result.dashboardPath).toContain(join(testSharedStatePath, 'dashboards'));
-      // Défaut construit par interpolation `${sharedPath}/dashboards` =>
-      // séparateur `/`, quelle que soit la plateforme — assertion volontairement
-      // littérale, c'est la forme réellement envoyée au script.
-      const { argv } = shell.calls[0];
-      expect(argv[argv.indexOf('-OutputDir') + 1]).toBe(`${testSharedStatePath}/dashboards`);
+      await expect(roosyncRefreshDashboard({})).rejects.toThrow(/Impossible de déterminer le chemin/);
+
+      // Un seul appel, observable : l'argv porte le défaut.
+      expect(shell.calls).toHaveLength(1);
+      const { scriptPath, argv, options } = shell.calls[0];
+      const outputDir = argv[argv.indexOf('-OutputDir') + 1];
+      // Défaut = `<dépôt>/outputs`, `<dépôt>` étant la racine qui porte le script
+      // (refresh-dashboard.ts : path.join(repoRoot, 'outputs')).
+      expect(outputDir).toBe(join(dirname(dirname(dirname(scriptPath))), 'outputs'));
+      // #5257 : le chemin partagé est une ENTRÉE (les inventaires comparés), plus
+      // une sortie — `${sharedPath}/dashboards` est l'écrivain qui devait disparaître.
+      expect(outputDir).not.toContain(testSharedStatePath);
+      expect(outputDir).not.toContain('dashboards');
+      // ... et il reste transmis au script, qui y lit les inventaires.
+      expect(options.env).toMatchObject({ ROOSYNC_SHARED_PATH: testSharedStatePath });
     });
 
     test('should accept custom outputDir', async () => {
@@ -282,7 +315,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
   describe('injection boundary (#4149)', () => {
     test("une apostrophe dans baseline atteint le script comme valeur brute, non exécutée", async () => {
       const payload = "x'; $env:PWNED_4149='oui'; '";
-      const result = await roosyncRefreshDashboard({ baseline: payload });
+      const result = await roosyncRefreshDashboard({ baseline: payload, ...pinnedOutput() });
 
       expect(result.success).toBe(true);
       const { argv } = shell.calls[0];
@@ -316,7 +349,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
 
   describe('response format', () => {
     test('should return valid result object', async () => {
-      const result = await roosyncRefreshDashboard({});
+      const result = await roosyncRefreshDashboard({ ...pinnedOutput() });
 
       // Contrat RefreshDashboardResultSchema (refresh-dashboard.ts)
       expect(result.success).toBe(true);
@@ -336,7 +369,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
     });
 
     test('should include dashboard path in response', async () => {
-      const result = await roosyncRefreshDashboard({});
+      const result = await roosyncRefreshDashboard({ ...pinnedOutput() });
 
       expect(result.success).toBe(true);
       expect(result.dashboardPath).toMatch(/mcp-dashboard\.md$/);
@@ -366,7 +399,7 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
       // Supprimer le répertoire pour simuler l'absence
       rmSync(testSharedStatePath, { recursive: true, force: true });
 
-      const result = await roosyncRefreshDashboard({});
+      const result = await roosyncRefreshDashboard({ ...pinnedOutput() });
 
       // L'outil ne retourne jamais success:false — il throw.
       // Retour effectif = succès complet du contrat.
@@ -376,7 +409,8 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
 
     test('should handle invalid machine ID gracefully', async () => {
       const result = await roosyncRefreshDashboard({
-        baseline: 'non-existent-machine'
+        baseline: 'non-existent-machine',
+        ...pinnedOutput()
       });
 
       // baseline inconnue: le script s'exécute quand même et l'outil
@@ -414,13 +448,14 @@ describe('roosync_refresh_dashboard (integration)', { testTimeout: 30000 }, () =
   describe('integration scenarios', () => {
     test('should handle multiple consecutive refresh operations', async () => {
       // First refresh
-      const result1 = await roosyncRefreshDashboard({});
+      const result1 = await roosyncRefreshDashboard({ ...pinnedOutput() });
       expect(result1.success).toBe(true);
       expect(result1.baseline).toBe('myia-ai-01');
 
       // Second refresh (should not conflict)
       const result2 = await roosyncRefreshDashboard({
-        baseline: 'myia-po-2024'
+        baseline: 'myia-po-2024',
+        ...pinnedOutput()
       });
       expect(result2.success).toBe(true);
       expect(result2.baseline).toBe('myia-po-2024');
