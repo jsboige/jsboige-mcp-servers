@@ -548,6 +548,52 @@ describe('heal-frozen-ends — #5266', () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
+  test('a read that fails AFTER rows were planned is `partial` and names its cause — the `maxRows` bound is `partial` and says nothing', async () => {
+    await transcript(20);
+    // Pass 1 reads the whole file. Pass 2 delivers three chunks of five lines
+    // — the anchor (line 9) and the five rows past it — and dies.
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    let walk = 0;
+    const spy = vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks');
+    spy.mockImplementation(async (file, options, onChunk) => {
+      walk++;
+      if (walk % 2 === 1) return read.call(ClaudeStorageDetector, file, options, onChunk);
+      let chunks = 0;
+      return read.call(ClaudeStorageDetector, file, { ...options, chunkEntries: 5 }, async (sequence) => {
+        await onChunk(sequence);
+        chunks++;
+        return chunks < 3;
+      });
+    });
+    const frozen = (): FakeWriter => {
+      const writer = new FakeWriter();
+      writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+      writer.headerLastTs = ts(19);
+      return writer;
+    };
+
+    const planned = frozen();
+    const dryRun = await healFrozenSession('claude-proj--session', filePath, planned);
+    expect(dryRun.status).toBe('partial');
+    expect(dryRun.error).toContain('could not be read to its end');
+    expect(dryRun.rowsPlanned).toBe(5);
+    expect(planned.writes).toHaveLength(0);
+
+    const written = frozen();
+    const live = await healFrozenSession('claude-proj--session', filePath, written, { apply: true });
+    expect(live.status).toBe('partial');
+    expect(live.error).toContain('could not be read to its end');
+    expect(written.rows).toHaveLength(15);
+
+    // The bound stops the same walk on purpose: same status, nothing to
+    // investigate, and the cause stays unsaid.
+    spy.mockRestore();
+    const bounded = frozen();
+    const stopped = await healFrozenSession('claude-proj--session', filePath, bounded, { apply: true, maxRowsPerSession: 4 });
+    expect(stopped.status).toBe('partial');
+    expect(stopped.error).toBeUndefined();
+  });
+
   test('two exact copies stay ambiguous on a read that fails later — the exception the error rule keeps', async () => {
     // 300 rows are stored and the transcript repeats the stored top's exact
     // identity early (line 10). The read dies right after the chunk that holds

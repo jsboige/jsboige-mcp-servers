@@ -222,6 +222,14 @@ async function readRange(writer: IUnifiedStoreWriter, taskId: string) {
   return range;
 }
 
+/**
+ * #5266 — `partial` alone does not say whether the run stopped at the
+ * `maxRows` bound (a re-run continues) or because the transcript could not be
+ * read to its end (the file is the problem). Only the second one carries this.
+ */
+const READ_FAILED_AFTER_PLAN =
+  'the transcript could not be read to its end — the rows past the failure were not planned';
+
 /** Heal one session. Never throws: the outcome is the report. */
 export async function healFrozenSession(
   taskId: string,
@@ -329,10 +337,11 @@ export async function healFrozenSession(
     });
 
     await flush();
-    // Same rule: on a file that was not read to its end, "already complete" is
-    // a guess — the missing end may sit in the part that was never read. A run
-    // stopped by `maxRows` is not a failed read.
-    if (planned === 0 && !stream.complete && !incomplete) {
+    // A run stopped by `maxRows` is a bound, not a failed read.
+    const readFailed = !stream.complete && !incomplete;
+    // On a file that was not read to its end, "already complete" is a guess —
+    // the missing end may sit in the part that was never read.
+    if (planned === 0 && readFailed) {
       throw new Error('the transcript could not be read to its end — no row to write was found in the part that was read, whether the end is missing is unknown, nothing was written');
     }
     if (planned === 0 || firstPlanned === null || lastPlanned === null) {
@@ -343,6 +352,7 @@ export async function healFrozenSession(
     // place (a window block, before the fix).
     report.displacedRows = Math.max(0, range.rows - seenBeforeAnchor);
     report.rowsPlanned = planned;
+    if (readFailed) report.error = READ_FAILED_AFTER_PLAN;
 
     if (!apply) {
       // Dry-run: the status describes the PLAN. Nothing was written, so there is
