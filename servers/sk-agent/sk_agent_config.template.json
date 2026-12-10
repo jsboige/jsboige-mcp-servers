@@ -154,6 +154,39 @@
       "thinking": false,
       "description": "Harnais voltron (LFM3-1.7B + façade à gates, po-2028). UNE tâche JSON par appel ; le service exécute et rend un JSON déjà contrôlé par le gate (ok, stage, answer, detail). Pas de chat libre. Mesuré sur le siège : 96,3 tok/s de décode (passage le plus rapide, 27/11, hôte dégagé) et 3 673 tok/s agrégés à N=64 (17/11).",
       "context_window": 32768
+    },
+    {
+      "_comment": "=== Modèle du siège po-2026 : Mellum 2.1 12B A2.5B Thinking, AWQ-INT4 (jsboige/vllm#673, service depuis le 03/12) === Route hub, comme glm-*, frognano-4b et voltron-harness : même ${HUB_BASE_URL} et même clé client ZAI_API_KEY — jamais la clé du conteneur, qui est le transport hub->vLLM et ne quitte pas le siège. L'endpoint est customEndpoints/mellum, posé en SECONDAIRE le 06/12 09:45Z (aucun rôle, aucune marche de cascade) ; forme adressable <fournisseur>@<modèle>, mesurée au hub le 07/12 par po-2025:claudish : `mellum@po2026-mellum-awq` rend 200 en 2 657 ms, l'ordre inverse `po2026-mellum-awq@mellum` rend 400 en 18 ms avec le libellé trompeur « no API key for provider po2026-mellum-awq » (le fournisseur s'appelle `mellum`). La forme `<modèle>@<endpoint>` que citait docs/settings-reference.md §7.5 est fausse pour cet endpoint ; ne pas la reprendre. Aucune clé littérale ici. Mesures du siège (PR jsboige/vllm#713 et #733) : 139,5 tok/s mono-flux, 266-273 agrégés à N=4 et N=8 ; banc 91 items de po-2025 profil sense_fleet : 83,5/91 (84/83/85/82) et outils 11,5/15 — SOUS la barre de réouverture de po-2025 (>= 84,2 et outils >= 13/15), donc parité et non adoption : ne pas le router comme généraliste. Ce qu'il fait bien : code 29,5/30, qa 19,75/20, et le tour d'outil est corrigé sur le service (0 réponse vide sur 60 contre 39/60 avant, PR #713). Raisonnement ACTIF PAR DÉFAUT et coûteux : budget de sortie >= 4096 mesuré nécessaire (complétion max observée 3 907 tokens) ; au-delà de ~60K de contexte le raisonnement consomme tout le budget => passer par l'entrée no-thinking ou un override par appel. La bascule de qualité entre deux graines a été mesurée sur un 15/15 : une passe ne fait pas un verdict.",
+      "id": "mellum-2.1-12b",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "mellum@po2026-mellum-awq",
+      "vision": false,
+      "thinking": true,
+      "max_tokens": 8192,
+      "description": "Mellum 2.1 12B A2.5B Thinking, AWQ-INT4 — modèle du siège po-2026, 131 072 de contexte, raisonnement actif. Second lecteur indépendant et contexte long (139,5 tok/s mono-flux, 266-273 agrégés à N=4-8). Banc 91 items de po-2025 : 83,5/91, outils 11,5/15 => parité avec l'incumbent, pas adoption ; à réserver au contexte long, au code et au français, pas au rôle de généraliste. Tour d'outil corrigé sur le service (PR #713). Budget de sortie >= 4096 requis, OFF au-delà de ~60K de contexte.",
+      "context_window": 131072
+    },
+    {
+      "_comment": "=== Twin sans raisonnement du modèle po-2026 — même route, même id servi, même clé client ; ne diffère que par le drapeau (motif swift-1.5-27b / frognano-4b). Mesuré sur le siège : au-delà de ~60K de contexte le raisonnement consomme tout le budget et le contenu revient vide (101 711 tokens, max_tokens 2048 => contenu nul), et sur le banc 120 items de po-2025 le bras OFF rend 82/120 contre 120/120 avec — donc OFF est un choix de CONTEXTE et de latence, pas de qualité : c'est la seule raison de garder les deux entrées. Sur les tours d'outil le middleware du service force déjà enable_thinking=false (PR #713) ; cette entrée sert les appels libres en contexte long. ===",
+      "id": "mellum-2.1-12b-no-thinking",
+      "enabled": true,
+      "base_url": "${HUB_BASE_URL}",
+      "api_key_env": "ZAI_API_KEY",
+      "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+      "model_id": "mellum@po2026-mellum-awq",
+      "vision": false,
+      "thinking": false,
+      "extra_body": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      },
+      "max_tokens": 8192,
+      "description": "Mellum 2.1 12B (po-2026) sans raisonnement — même moteur et même contexte (131 072) que mellum-2.1-12b. Bras de contexte long : le raisonnement vide le budget au-delà de ~60K (mesuré : contenu nul à 101 711 tokens). Coût du passage OFF : 82/120 contre 120/120 sur le banc 120 items de po-2025, donc ne l'utiliser que quand le contexte ou la latence l'imposent.",
+      "context_window": 131072
     }
   ],
 
@@ -313,6 +346,15 @@
       "description": "Condenses logs, conversations, dumps and documents into short structured summaries — frognano-4b since #1748 casting (concise_summary measured on the previous FrogNano-4B engine: fastest of the park at 2.5 s median, 4.5/5 heuristic, no oracle gap on this task; swift-1.5-27b-no-thinking was 29.8 s). The served engine has been SenseNova-Loop-9B-AWQ since 2026-12-03 (fast arm, thinking off — see the frognano-4b entry); the 2.5 s figure was measured on the previous FrogNano-4B engine and has not been re-measured on the 9B. 65k context (window 65,536): no caller-side chunking or swift fallback is implemented in sk-agent — the caller keeps inputs within the window. Cheap lane of #2002/#2404",
       "model": "frognano-4b",
       "system_prompt": "You are a summarizer. Condense the provided material into a short, faithful summary: key facts first, then decisions and open points. Never invent content, never drop a decision. Always respond in the same language as the user.",
+      "mcps": [],
+      "memory": { "enabled": false }
+    },
+    {
+      "_comment": "=== Harnais de siège po-2026 (mandat user 06/12 : mini-modèles en harnais, indépendance mesurée) — producteur des montages de synergie de jsboige/vllm#663 : il lit un lot et rend une réponse structurée, un vérificateur d'un autre modèle tranche. Contexte long = sa force (131 072) ; outils = sa faiblesse mesurée (11,5/15) => aucun MCP outil ici, la preuve mécanique reste côté appelant. Le montage se mesure au gain sur son meilleur membre seul, jamais à la famille du modèle. ===",
+      "id": "mellum-reader",
+      "description": "Second lecteur du siège po-2026 (Mellum 2.1 12B, 131 072 de contexte, raisonnement actif) — lit un lot de documents ou de fils et rend une réponse structurée selon les critères de l'appelant ; producteur d'un montage à vérificateur distinct (jsboige/vllm#663), pas un généraliste : 83,5/91 et outils 11,5/15 au banc de po-2025.",
+      "model": "mellum-2.1-12b",
+      "system_prompt": "You are a reader. Answer only from the provided material: quote the exact line or field that supports each claim, and say explicitly when the material does not contain the answer. Never invent a fact, a number or a path. Output exactly the structure the caller asks for, and nothing else. Always respond in the same language as the user.",
       "mcps": [],
       "memory": { "enabled": false }
     },

@@ -9,7 +9,16 @@ import { extractChunksFromTask, extractChunksFromClaudeSession, splitChunk, Chun
 import { networkMetrics } from './QdrantHealthMonitor.js';
 import { GenericError, GenericErrorCode } from '@vibesync/core/types/errors';
 import { getDefaultLogger } from '@vibesync/core/utils/logger';
-import { loadIndexedHashLedger, appendIndexedHashes, appendAbsentHashes, clearIndexedHashLedgers } from './IndexedHashLedger.js';
+import { loadIndexedHashLedger, appendIndexedHashes, appendAbsentHashes, appendIndexedHeads, clearIndexedHashLedgers } from './IndexedHashLedger.js';
+
+/**
+ * #4992: is this the HEAD of a split original — part 1 of a message that was cut
+ * into several points? It is the point the search's provenance pass retrieves BY
+ * ID to classify parts 2..n, so it must exist under its own id.
+ */
+function isSplitHead(chunk: { original_chunk_id?: string; chunk_index?: number } | undefined): boolean {
+    return !!chunk?.original_chunk_id && chunk.chunk_index === 1;
+}
 
 type PointStruct = Schemas['PointStruct'];
 
@@ -902,6 +911,14 @@ export async function collectExistingContentHashes(
      * global filter (the exported regression contract).
      */
     taskId?: string,
+    /**
+     * #4992: also collect the `chunk_id` of every returned point. A contentHash
+     * says that SOME point of the task carries the content; the head of a split
+     * original is only present when the point carries ITS OWN id. Optional: a
+     * caller that passes none keeps the legacy payload include (the exported
+     * regression contract).
+     */
+    existingIds?: Set<string>,
 ): Promise<void> {
     const filter: any = {
         should: batch.map(hash => ({
@@ -921,12 +938,14 @@ export async function collectExistingContentHashes(
             // The first request carries no offset, as before.
             ...(offset === undefined ? {} : { offset }),
             with_vector: false,
-            with_payload: { include: ['contentHash'] },
+            with_payload: { include: existingIds ? ['contentHash', 'chunk_id'] : ['contentHash'] },
         });
 
         for (const point of page.points) {
             const hash = (point.payload as any)?.contentHash as string | undefined;
             if (hash) existingHashes.add(hash);
+            const chunkId = (point.payload as any)?.chunk_id;
+            if (chunkId && existingIds) existingIds.add(String(chunkId));
         }
 
         offset = page.next_page_offset ?? undefined;
@@ -972,10 +991,11 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
                 .filter((h): h is string => !!h))];
 
             const existingHashes = new Set<string>();
+            const existingIds = new Set<string>();
             for (let i = 0; i < uniqueHashes.length; i += BATCH_SIZE) {
                 const batch = uniqueHashes.slice(i, i + BATCH_SIZE);
                 try {
-                    await collectExistingContentHashes(qdrant, batch, existingHashes, taskId === '' ? undefined : taskId);
+                    await collectExistingContentHashes(qdrant, batch, existingHashes, taskId === '' ? undefined : taskId, existingIds);
                 } catch (scrollError: any) {
                     invalidateCollectionSetupOnNotFound(scrollError);
                     console.warn(`[#1985] Dedup scroll failed for batch ${i}: ${scrollError?.message || scrollError}`);
@@ -983,8 +1003,15 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
             }
 
             for (const p of group) {
-                const hash = (p.payload as any)?.contentHash as string | undefined;
-                if (hash && existingHashes.has(hash)) dropped++;
+                const payload = (p.payload as any) ?? {};
+                const hash = payload.contentHash as string | undefined;
+                // #4992: the head of a split original is dropped only when the
+                // point carries ITS OWN id. Its contentHash also matches a twin —
+                // the same leading part under another original's id — and dropping
+                // on the hash left parts 2..n indexed without their part 1.
+                if (isSplitHead(payload) && !existingIds.has(String(p.id))) {
+                    kept.push(p);
+                } else if (hash && existingHashes.has(hash)) dropped++;
                 else kept.push(p);
             }
         }
@@ -1165,8 +1192,10 @@ async function preflightDedupByContentHash(
     newScan: number;
     /** v1.2: unique hashes this pass's answered batches found absent. */
     absent: number;
+    /** #4992: split heads whose hash was listed/seen present but that no point carries under their OWN id — indexed this pass. */
+    headRescued: number;
 }> {
-    const b2Stats = { scrollFailed: false, ledgerHits: 0, scrollBatches: 0, scanned: 0, rescanned: 0, absent: 0 };
+    const b2Stats = { scrollFailed: false, ledgerHits: 0, scrollBatches: 0, scanned: 0, rescanned: 0, absent: 0, headRescued: 0 };
     const b2Counters = () => ({ ...b2Stats, newScan: b2Stats.scanned - b2Stats.rescanned });
     if (subChunks.length === 0) return { subChunks, ...b2Counters() };
 
@@ -1197,22 +1226,43 @@ async function preflightDedupByContentHash(
             // The subtraction is fail-SAFE: a ledger entry wrongly skipped is
             // re-checked by the post-embed dedup (#1985), never a lost chunk.
             const ledger = await loadIndexedHashLedger(taskId);
+            // #4992: the split heads whose OWN id is not yet known present. A head is
+            // skipped only when a point carries that id — its contentHash proves
+            // nothing, because consecutive compaction summaries of one session share
+            // byte-identical leading parts: a hash hit may be a TWIN (the same part
+            // under another original's id), and skipping on it left parts 2..n
+            // indexed without their part 1. Measured 07/12 on the #4992 session:
+            // 18 split originals without a part 1 (100 missing parts); 11.5 % of the
+            // split originals of a 5,000-point sample. So a head the ledger does not
+            // list under its own id is SCANNED even when its hash is listed present:
+            // once per legacy session, then its `head` line spares the scan for good
+            // (a ledger written before v1.3 carries none).
+            const ledgerHeads = ledger.heads;
+            const headsToScan = new Set<string>();
+            const headHashes = new Set<string>();
+            for (const sc of entries) {
+                if (isSplitHead(sc.chunk) && !ledgerHeads.has(sc.chunk.chunk_id)) {
+                    headsToScan.add(sc.chunk.chunk_id);
+                    headHashes.add(sc.contentHash);
+                }
+            }
             // v1.2: a TRUE ledger hit is a sub-chunk whose hash the ledger lists as
             // present. Until v1.1 the counter was `entries − unique-after-ledger`,
             // i.e. the true hits PLUS every duplicate sub-chunk of the session
             // (measured on po-2028, 23/11: an EMPTY ledger printed `ledgerHits=1451`).
-            b2Stats.ledgerHits += entries.filter(sc => ledger.present.has(sc.contentHash)).length;
+            b2Stats.ledgerHits += entries.filter(sc => ledger.present.has(sc.contentHash) && !headsToScan.has(sc.chunk.chunk_id)).length;
             // v1.2: per-pass re-scan accounting. A hash a PREVIOUS pass already found
             // absent is a RE-SCAN; one never scanned before is a new scan. Both are
             // scrolled — an absent line is a measurement, never a skip decision.
             const toScan: string[] = [];
             let taskRescanned = 0;
             for (const h of new Set(entries.map(sc => sc.contentHash))) {
-                if (ledger.present.has(h)) continue;
+                if (ledger.present.has(h) && !headHashes.has(h)) continue;
                 if (ledger.absent.has(h)) taskRescanned++;
                 toScan.push(h);
             }
             const existingHashes = new Set<string>();
+            const existingIds = new Set<string>(); // #4992: chunk_ids the answered batches returned
             const absentNow: string[] = []; // hashes this pass's ANSWERED batches found absent
             try {
                 for (let i = 0; i < toScan.length; i += BATCH_SIZE) {
@@ -1221,7 +1271,7 @@ async function preflightDedupByContentHash(
                     // same checkpoint contract as the embedding windows.
                     throwIfIndexingAborted(options, taskId ?? '');
                     try {
-                        await collectExistingContentHashes(qdrant, batch, existingHashes, taskId);
+                        await collectExistingContentHashes(qdrant, batch, existingHashes, taskId, existingIds);
                         b2Stats.scrollBatches++;
                         options?.onProgress?.(); // #4352 g5: an answered contentHash scroll IS progress
                         // The batch answered completely: what it did not return is absent.
@@ -1240,6 +1290,15 @@ async function preflightDedupByContentHash(
                     }
                 }
                 for (const sc of entries) {
+                    if (headsToScan.has(sc.chunk.chunk_id)) {
+                        // #4992: a head is skipped only when the scroll returned THIS id.
+                        if (existingIds.has(sc.chunk.chunk_id)) skipped++;
+                        else {
+                            kept.push(sc);
+                            if (ledger.present.has(sc.contentHash) || existingHashes.has(sc.contentHash)) b2Stats.headRescued++;
+                        }
+                        continue;
+                    }
                     if (ledger.present.has(sc.contentHash) || existingHashes.has(sc.contentHash)) skipped++;
                     else kept.push(sc);
                 }
@@ -1260,6 +1319,9 @@ async function preflightDedupByContentHash(
                 // Absent, and ONCE each: only the hashes the ledger did not list as
                 // absent yet (a re-scan that finds them absent again adds no line).
                 await appendAbsentHashes(taskId, absentNow.filter(h => !ledger.absent.has(h)));
+                // #4992 v1.3: learn the heads the answered batches returned under their
+                // own id — the next pass skips their hash without a scan.
+                await appendIndexedHeads(taskId, [...headsToScan].filter(id => existingIds.has(id)));
             }
             b2Stats.scanned += toScan.length;
             b2Stats.rescanned += taskRescanned;
@@ -1743,7 +1805,7 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
             // v1.2: scanned / rescanned / newScan / absent make the convergence
             // MEASURABLE pass by pass — `rescanned` is the re-scan counter of a
             // pass (hashes a previous pass already found absent).
-            loopLog(`⏱️ [#4352-loop] ${taskId}: phase B2 (contentHash preflight) done +${Date.now() - startedAt}ms (${subChunksToEmbed.length} left, ledgerHits=${b2LedgerHits}, scrollBatches=${b2ScrollBatches}, scanned=${b2Result.scanned}, rescanned=${b2Result.rescanned}, newScan=${b2Result.newScan}, absent=${b2Result.absent})`);
+            loopLog(`⏱️ [#4352-loop] ${taskId}: phase B2 (contentHash preflight) done +${Date.now() - startedAt}ms (${subChunksToEmbed.length} left, ledgerHits=${b2LedgerHits}, scrollBatches=${b2ScrollBatches}, scanned=${b2Result.scanned}, rescanned=${b2Result.rescanned}, newScan=${b2Result.newScan}, absent=${b2Result.absent}, headsRescued=${b2Result.headRescued})`);
         }
         // #4352 grain code (GO ai-01 20261111-1205): the embedding loop's input,
         // recorded after BOTH pre-flight dedups so `pending == 0` means "nothing
@@ -1925,6 +1987,8 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
                 // re-scrolled on the retry.
                 {
                     const byTaskWritten = new Map<string, string[]>();
+                    // #4992 v1.3: the heads written under their own id, per owner too
+                    const headsWritten = new Map<string, string[]>();
                     for (const p of pointsToIndex) {
                         const owner = String((p.payload as any)?.task_id ?? taskId);
                         const h = (p.payload as any)?.contentHash;
@@ -1932,9 +1996,15 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
                         const list = byTaskWritten.get(owner);
                         if (list) list.push(h);
                         else byTaskWritten.set(owner, [h]);
+                        if (isSplitHead(p.payload as any)) {
+                            const ids = headsWritten.get(owner);
+                            if (ids) ids.push(String(p.id));
+                            else headsWritten.set(owner, [String(p.id)]);
+                        }
                     }
                     for (const [owner, hashes] of byTaskWritten) {
                         await appendIndexedHashes(owner, hashes);
+                        await appendIndexedHeads(owner, headsWritten.get(owner) ?? []);
                     }
                 }
                 // #4531 follow-up 1: keep the LIVE counter current, not only the

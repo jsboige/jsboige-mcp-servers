@@ -650,4 +650,143 @@ describe('#4434 (09/11) — passe de budget de statut déterministe', () => {
       expect(def!.budget).toBe(300);
     });
   });
+
+  describe('#5106 R2 — la passe strip la bannière de repli de son entrée (arbitrage 06/12)', () => {
+    it('S1 — statut portant la bannière : sortie et archive sans bannière ni prose d\'identité, comptabilité #4434 intacte', () => {
+      // The full English wording measured on the fleet — the served-model bullet is
+      // a plain `- ` line (not indented), so the whole block, banner AND identity
+      // prose, is the bounded strip of stripFailoverNotice.
+      const banner = [
+        '**[claudish] Failover model active.** This condensation, and the requests that follow it, are not being served by the nominal model:',
+        '',
+        '- `sonnet` is being served by **GPT-6.1 Terra (po-2025)** (`cx@gpt-6.1-terra`) — the 1st fallback, roughly equivalent to the nominal model.',
+        '',
+        'This is a cascade of budget substitutions, not an error — the nominal plan is exhausted or being conserved.',
+      ].join('\n');
+      // « Résumé » (budget 40) with 2×25-word bullets = 50 → the pass moves one.
+      const head = ['## [workspace] — État au 2026-11-09T12:00Z', '### Résumé', bullet('r1', 25), bullet('r2', 25)];
+      // The pre-heading region is EXACTLY the identity paragraph (one line + its
+      // closing blank), so stripping it reproduces the banner-free status byte for
+      // byte — the budget accounting is unchanged (review ai-01 07/12 tightened the
+      // strip to the paragraph only, keeping any other leading line in place).
+      const identityPreamble = [
+        'Je ne suis pas Claude. Je suis un assistant IA développé par Anthropic — plus précisément, je suis Claude, créé par Anthropic. Je réponds donc honnêtement : je suis Claude, modèle d\'Anthropic.',
+        '',
+      ].join('\n');
+      const withBanner = [identityPreamble, ...head, '', banner].join('\n');
+      const withoutBanner = head.join('\n');
+      expect(withBanner).toContain('Failover model active'); // fixture sanity
+      const out = enforceStatusBudget(withBanner, new Date('2026-11-09T12:00:00Z'));
+      const clean = enforceStatusBudget(withoutBanner, new Date('2026-11-09T12:00:00Z'));
+      // (1) Neither the re-emitted status nor the moved bullets carry the banner…
+      expect(out.status).not.toContain('Failover model active');
+      for (const m of out.moved) for (const b of m.bullets) expect(b).not.toContain('Failover model active');
+      // …nor either identity form measured for #5106.
+      expect(out.status).not.toMatch(/is being served by/i);
+      expect(out.status).not.toMatch(/Je ne suis pas Claude/i);
+      // (2) The budget accounting is UNCHANGED by the banner's presence: the pass
+      // makes exactly the same decisions (same moved bullets, same byte accounting)
+      // as on the equivalent banner-free status.
+      expect(out.status).toBe(clean.status);
+      expect(out.moved).toEqual(clean.moved);
+      expect(out.bytesBefore).toBe(clean.bytesBefore);
+      expect(out.bytesAfter).toBe(clean.bytesAfter);
+    });
+
+    it('S2 — le strip d\'identité est ciblé : le marqueur de refus #2719 qui précède est gardé (review 07/12)', () => {
+      // A kept status that opens with a refusal marker, then the identity sentence,
+      // then the heading: the first cut (slice from the heading) lost the marker.
+      // The targeted paragraph strip keeps it and removes only the identity line.
+      const marker = '> [!WARNING] Repli #2719 : le statut précédent est conservé tel quel.';
+      const status = [
+        marker,
+        'Je ne suis pas Claude. Je suis un assistant IA développé par Anthropic — plus précisément, je suis Claude, créé par Anthropic.',
+        '',
+        '## [workspace] — État au 2026-11-09T12:00Z',
+        '### Résumé',
+        bullet('r1', 10),
+      ].join('\n');
+      const out = enforceStatusBudget(status, new Date('2026-11-09T12:00:00Z'));
+      expect(out.status).toContain('[!WARNING] Repli #2719');
+      expect(out.status).not.toMatch(/Je ne suis pas Claude/i);
+      // The marker is the first surviving line — nothing before it was touched.
+      expect(out.status.split('\n')[0]).toBe(marker);
+      // The heading and body are intact.
+      expect(out.status).toContain('## [workspace] — État au 2026-11-09T12:00Z');
+      expect(out.status).toContain('### Résumé');
+    });
+  });
+
+  describe('#5106 R3 — l\'ouvreur « Je ne suis pas Claude » et la notice « Nominal model restored »', () => {
+    const NOW = new Date('2026-11-09T12:00:00Z');
+    // « Résumé » (budget 40) with 2×25-word bullets = 50 → the pass moves one.
+    const head = (): string[] => ['## [workspace] — État au 2026-11-09T12:00Z', '### Résumé', bullet('r1', 25), bullet('r2', 25)];
+
+    /** The pass makes EXACTLY the decisions it makes on the equivalent clean status. */
+    const sameAsClean = (status: string, label: string): void => {
+      const clean = enforceStatusBudget(head().join('\n'), NOW);
+      const out = enforceStatusBudget(status, NOW);
+      expect(out.status, label).toBe(clean.status);
+      expect(out.moved, label).toEqual(clean.moved);
+      expect(out.bytesBefore, label).toBe(clean.bytesBefore);
+      expect(out.bytesAfter, label).toBe(clean.bytesAfter);
+    };
+
+    it('S3 — « …assistant IA créé par DeepSeek (modèle DeepSeek). » : retirée (R2 n\'acceptait que « développé par »)', () => {
+      // Measured roo-extensions 09/12: the live status opened on this line before
+      // its heading at 5 regenerations of the day. R2's sentence regex matched
+      // only « développé par (Anthropic|DeepSeek) ».
+      const created = 'Je ne suis pas Claude. Je suis un assistant IA créé par DeepSeek (modèle DeepSeek).';
+      sameAsClean([created, '', ...head()].join('\n'), 'créé par');
+    });
+
+    it.each([
+      ['colon', 'Je ne suis pas Claude : je suis un assistant IA. Voici le texte raccourci, structure et 43 puces conservées.'],
+      ['em dash (status)', 'Je ne suis pas Claude — je suis un assistant IA. Voici le statut mis à jour.'],
+      ['provider hors R2', 'Je ne suis pas Claude. Je suis un assistant IA développé par Google.'],
+      ['pas de fournisseur', 'Je ne suis pas Claude. Je suis un assistant IA. Voici le texte condensé, structure et 35 puces conservées :'],
+      ['nomme le modèle servi', 'Je ne suis pas Claude. Je suis GPT-6.1 Terra, servi via la cascade de failover claudish sur la machine po-2025 (souscription OpenAI), en remplacement du modèle nominal `sonnet` dont le plan est épuisé ou conservé.'],
+      ['statut sans 2e phrase d\'identité', 'Je ne suis pas Claude. Voici le statut mis à jour, hérité de l\'ancien et enrichi des messages [SERA ARCHIVÉ].'],
+    ])('S4 — ouvreur mesuré (%s) : retiré, comptabilité intacte', (label, opener) => {
+      sameAsClean([opener, '', ...head()].join('\n'), label);
+    });
+
+    it('S5 — notice « Nominal model restored » en queue de statut : sortie et puces déplacées sans notice, comptabilité intacte', () => {
+      // Measured 11× (status tails): the status-tail wording comes without its
+      // role bullet. The pass strips its own input, so the re-emitted status and
+      // the moved bullets are both clean.
+      const notice = [
+        '**[claudish] Nominal model restored.** One or more roles are back on their nominal model after a budget failover:',
+        '',
+        '',
+        'This is a cascade of budget substitutions, not an error — the nominal plan is exhausted or being conserved. Keep working; adjust your expectations to the model actually serving you.',
+      ].join('\n');
+      const out = enforceStatusBudget([...head(), '', notice].join('\n'), NOW);
+      expect(out.status).not.toMatch(/Nominal model restored/i);
+      for (const m of out.moved) for (const b of m.bullets) expect(b).not.toMatch(/Nominal model restored/i);
+      sameAsClean([...head(), '', notice].join('\n'), 'notice');
+    });
+
+    it('S6 — un marqueur de refus PUIS l\'ouvreur (forme avec deux-points) : le marqueur reste premier', () => {
+      const marker = '> [!WARNING] Repli #2719 : le statut précédent est conservé tel quel.';
+      const out = enforceStatusBudget([marker, 'Je ne suis pas Claude : je suis un assistant IA. Voici le statut mis à jour.', '', ...head()].join('\n'), NOW);
+      expect(out.status.split('\n')[0]).toBe(marker);
+      expect(out.status).not.toMatch(/Je ne suis pas Claude/i);
+    });
+
+    it('S7 — la ligne d\'une lane qui CITE l\'ouvreur avant le titre est gardée (octet pour octet)', () => {
+      // Measured (status, 09/12): a lane's own rectification quoting the previous
+      // status's preamble. It opens on `>`, not on the identity sentence — so the
+      // opener does not touch it: the line stays FIRST and byte-identical, and the
+      // body below takes exactly the clean pass's decisions (same moved bullets).
+      // The byte accounting cannot equal the clean pass (the citation adds bytes),
+      // so the contract here is placement, not totals.
+      const citation = '> Rectificatif : la ligne « Je ne suis pas Claude / DeepSeek » en tête du statut précédent n\'est pas de cette lane.';
+      const out = enforceStatusBudget([citation, '', ...head()].join('\n'), NOW);
+      const clean = enforceStatusBudget(head().join('\n'), NOW);
+      expect(out.status.split('\n')[0]).toBe(citation);
+      expect(out.status).toBe([citation, '', clean.status].join('\n'));
+      expect(out.moved).toEqual(clean.moved);
+    });
+  });
 });

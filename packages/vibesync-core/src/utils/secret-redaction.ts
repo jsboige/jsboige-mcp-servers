@@ -69,8 +69,24 @@ export function redactSecrets(value: string): string {
  * marqueur, c'est le cas fondateur #3584. L'alternative URI-credentials active
  * la couche forme pour `scheme://user:pass@host` (mais pas pour une URL banale,
  * sans userinfo — zéro surcoût pour `https://github.com/…`).
+ *
+ * #5231 — la branche URI ne garde qu'UN départ par plage continue de
+ * `[a-z0-9+.-]` (son origine : lookbehind), ce qui ferme un coût QUADRATIQUE
+ * en longueur de plage (#5195, mesuré) : sans lui, sur 64 000 caractères
+ * hexadécimaux d'un seul tenant, chaque position de départ relisait la fin de
+ * la plage avant d'échouer — ~2 400 ms par appel, contre ~1,2 ms ici (base32 :
+ * ~4 800 ms → ~1,4 ms). Le verdict est EXACTEMENT celui d'avant :
+ * (1) un départ au milieu d'une plage mène au même reste de motif que le
+ * départ à l'origine de cette plage, donc un seul départ suffit ;
+ * (2) le lookahead `(?=[a-z0-9+.-]*[a-z])` reporte la condition d'origine
+ * « la plage contient une lettre ». Sans lui, un lookbehind seul fermait
+ * l'unique départ viable d'une plage dont la tête est `+`, `-`, `.` ou un
+ * chiffre — la ligne de diff `+https://user:pass@host` cessait de matcher et
+ * le mot de passe sortait en clair (mesuré par la revue de po-2028).
+ * Mesuré : 400 000 chaînes à grammaire + corpus ciblé, 0 divergence ;
+ * l'ancien motif est l'oracle des tests.
  */
-export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|[a-z][a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i;
+export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|(?<![a-z0-9+.-])(?=[a-z0-9+.-]*[a-z])[a-z0-9+.-]*:\/\/[^\s/@:]*:[^\s/@]+@/i;
 
 /**
  * Masque un texte au franchissement d'une frontière de PUBLICATION (#3584).
@@ -79,6 +95,19 @@ export const FORM_LAYER_MARKER = /sk-|gh[opsur]_|github_pat_|xox|Bearer|Basic|AP
  *             corps/sujet de DM).
  */
 export function maskSecretTextForPublication(text: string): string {
-    const afterForm = FORM_LAYER_MARKER.test(text) ? redactSecrets(text) : text;
-    return redactKnownSecretValues(afterForm);
+    return text ? createPublicationMasker()(text) : text;
+}
+
+/**
+ * Même composition que `maskSecretTextForPublication`, index des valeurs connues
+ * construit UNE fois (#5195) : une passe qui masque des milliers de feuilles
+ * (écriture d'une conversation au store) payait ~0,5 ms de reconstruction
+ * d'index par feuille. Appeler une fois par passe, réutiliser.
+ */
+export function createPublicationMasker(
+    env: NodeJS.ProcessEnv = process.env
+): (text: string) => string {
+    const knownValues = createKnownValueMasker(env);
+    return (text: string): string =>
+        knownValues(FORM_LAYER_MARKER.test(text) ? redactSecrets(text) : text);
 }

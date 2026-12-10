@@ -139,6 +139,30 @@ describe('registry.ts - Tool Registration', () => {
             expect(toolNames).toContain('export_data');
         });
 
+        // #5208 — the description #4769 and #5201 corrected lived on the tool
+        // object, which this handler never serves (it returns
+        // allToolDefinitions; CallTool only reads `.handler`). A client reading
+        // the schema was told a zero [Request] is nominal silence, while on a
+        // relay seat that zero is the normal regime.
+        it('serves the RELAY clause in the claudish_traffic description (#4769, #5201, #5208)', async () => {
+            const mockServer = {
+                setRequestHandler: vi.fn()
+            } as any;
+
+            registerListToolsHandler(mockServer);
+
+            const handler = mockServer.setRequestHandler.mock.calls[0][1];
+            const result = await handler();
+            const served = result.tools.find((t: any) => t.name === 'claudish_traffic').description;
+
+            expect(served).toContain('relay resumed');
+            expect(served).toContain('→ AUTONOMOUS');
+            // A zero [Request] on a relay seat is NOT silence.
+            expect(served).toMatch(/zéro \[Request\] n.y est PAS un silence/);
+            // The per-request fallback is documented as NOT a mode switch (#5201).
+            expect(served).toMatch(/served LOCALLY[^]*?PAS une bascule/);
+        });
+
         // [REMOVED #291] export_config test removed — tool removed from allToolDefinitions (ListTools)
         // Backward compat redirect preserved in registry.ts for CallTool
 

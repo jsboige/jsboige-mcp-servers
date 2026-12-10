@@ -24,7 +24,7 @@ import type {
     ContextBuildingOptions,
     ContextBuildingResult,
     ExportOptions,
-} from '../SynthesisModels.js';
+} from '../src/models/synthesis/SynthesisModels.js';
 
 describe('SynthesisModels.ts', () => {
 

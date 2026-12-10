@@ -29,6 +29,7 @@ of one harness was the mistake this cutover ends.
 | `nb_coder/INVOCATION.md` | **the single invocation doc** (#4832): steps, closed param sets, envelope, presets |
 | `nb_coder/nb_coder_invoke.py` | the ONE entry for every caller — spec/code/audit, JSON in, envelope JSON out (#4832) |
 | `nb_coder/nb_coder_driver.py` | stages 0-5 of issue → notebook → PR (claim, plan, build, gates, verify, harness PR) |
+| `nb_coder/nb_coder_spec.py` | deterministic notebook `enumerate`, `classify`, and single-pair `draft` |
 | `nb_coder/nb_coder_scheduler.py` | capacity-aware batch scheduler above the driver (in-flight cap against the live engine gauge, ramp, STOP file) |
 | `nb_coder/nb_coder_seat.py` | the seat-wide slot semaphore (`--seat-dir` / `--seat-cap`): one slot file per grain in flight, shared by every scheduler of the seat; the slot follows the DRIVER's life (pid + create time), so a scheduler that exits leaves a running driver its slot; reclaimed when its holder is dead (28/11, ms#1992 review) |
 | `nb_coder/nb_coder_verify.py` | stage 4 — independent verifier (producer ≠ verifier) |
@@ -42,6 +43,74 @@ of one harness was the mistake this cutover ends.
 | `nb_audit/register_hourly.ps1` | registers the hourly task, **generates** the invisible VBS launcher outside the tree |
 | `nb_audit/auditor_system_prompt.md` | system prompt of the `notebook-auditor` agent |
 | `nb_audit/agent_entry.example.json` | sanitized example of the sk-agent config entries these tools need |
+
+## Notebook enumeration
+
+`nb_coder/nb_coder_spec.py enumerate --repo <checkout>` reads notebooks without modifying them.
+This entry point also implements `classify` and `draft`. U0 is the whole repository; U2 restricts Python notebooks
+to directories containing a C# kernelspec notebook. Language comes exclusively from `metadata.kernelspec.language`. A twin
+is either the `python:` field of a first-level fiche in `scripts/notebook_tools/twin_pairs.d/`
+or a sibling named `<stem>-CSharp.ipynb` (the `-Python` suffix is removed first). The
+registry reader accepts block-style mappings with simple quoted or plain values; flow-style
+mappings are ignored. `--no-registry-rule` disables the registry leg. `--ref <sha>` reads
+tracked non-symlink blobs at that revision without checkout and checks the reference counts.
+`cat-file --batch` requires a full clone for practical performance; partial clones may fetch blobs slowly.
+
+Language mapping is case-insensitive: `python` → Python; `c#`, `csharp`, `.net-csharp` →
+C#; any language starting with `lean` → Lean; `rust` → Rust; all others → unknown.
+
+Historical invocation:
+`python -X utf8 -I servers/sk-agent/harness/nb_coder/nb_coder_spec.py enumerate --repo <checkout of jsboige/CoursIA> --ref 5b0c4b98dc`
+
+Expected U2 / U0 / U2 without registry: 462 / 1 106 / 471. Erratum: the issue published
+partition 1 497/493/72/72/29; measured under one consistent rule it is
+1 497/504/72/72/18 (Python/C#/Lean/Rust/unknown). 493 = 492 literal `C#` plus one
+`.net-csharp` notebook; 29 = 18 plus the eight `.net-csharp` and four `csharp` notebooks
+counted as unknown minus that one. The 73 C# directories are reproduced only by the family
+rule. A kernelspec describes the kernel, not necessarily the cell content: Python notebooks
+can contain Lean magics. Counts depend on the revision.
+
+## Notebook portability classification
+
+`python -X utf8 -I servers/sk-agent/harness/nb_coder/nb_coder_spec.py classify --repo <checkout> --ref 5b0c4b98dc --summary` classifies U2. `--u0` selects U0. Without `--ref`, it reads the working tree. The control checks counts only at the pinned commit.
+
+The documented rule reads import lines in code cells, including indented imports and each comma-separated module. It matches case-sensitively. Resolution is the running Python's stdlib, then local (top-level directory, any Python file stem, or parent of `__init__.py`), then the versioned lists. RED dominates YELLOW. Otherwise unknown imports yield UNKNOWN; no unknown imports yields GREEN. RED and YELLOW retain their named unknowns. The output includes `sys.version`.
+
+`published_class` reproduces the issue's historical raw-file reading with a local index without package parents. It does not see indented imports or modules after the first in `import a, b`. It may see markdown or output lines. Each record also carries `published_unknown_modules`, so the historical "40 UNKNOWN named" are recoverable from the output: in that reading UNKNOWN is a sub-count of GREEN (46 clean + 40 unknown-bearing = 86), not a fourth disjoint class, which is why the summary adds it back into GREEN. On commit `5b0c4b98dc`, Python 3.13.16, documented rule and complete index yield GREEN 44, YELLOW 113, RED 275, UNKNOWN 30. The historical reading and naive index yield GREEN 86, YELLOW 114, RED 262, including 40 unknown-bearing GREEN notebooks. These figures are tied to the commit, rule and index; main moves.
+
+The control resolves `--ref` to a full object id once, reads that id everywhere, prints it as `resolved`, and pins the counts only when it equals the pinned commit `5b0c4b98dcb1ece878bd0d060b56e64a4b11857a` — compared by equality, never by prefix, so a branch that points at exactly that commit passes and any other object id is reported `skipped`.
+
+The import grammar is the issue's `^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.,\s]+))`, with the from-branch's word boundary tightened (so `important` is not a `from`) and the list narrowed to `[ \t]` separators (a non-breaking space is not a separator). The captured list must yield at least one module name: `import ,` or `import os, "x"` is reported as an unparseable import list, never GREEN by silence.
+
+Cells are not executed. Conditional imports are not distinguished; commented-out lines are not matched. An import line the rule cannot read — another language inside a cell, such as Solidity `import "x.sol";`, or an unparseable import list — is named in `errors` and the command exits 1; the classes emitted in that case are **partial** (the offending line was classed without its import), and on a moving `main` that is a finding, not a crash. The kernelspec identifies the kernel, not the content. The lists are not proof of portability. The time per spec must be measured under the issue's criterion; the `draft` command does not measure it.
+
+The two scripts that produced the reference figures are kept under `nb_coder/provenance/`, verbatim below a header, as evidence: the harness never runs them.
+
+## Notebook spec draft (`draft`)
+
+`python -X utf8 -I servers/sk-agent/harness/nb_coder/nb_coder_spec.py draft --repo <checkout> [--ref <commit>] --entry <entry.json> [--out <file>]` writes one UTF-8/LF page. Without `--out`, stdout carries the page and stderr the receipt; with it, the file is overwritten and stdout carries the receipt. The parent must exist: an unwritable `--out` is a named refusal (exit 1) and nothing reaches stdout. The receipt includes the path as typed, resolved commit, blob, counts, bytes and SHA-256. Normal mode defaults to `HEAD`.
+
+The entry requires nonblank strings `title`, `grain`, `parent`, `source`, `target`, `objet`. Optional keys are `file`, `lang`, `notes`, `readme`, `deps_clause`, `force_solved`, `force_exo`, `force_pre`, and `date`; any other key is refused by name. See the generator docstring for notes and clauses. For example:
+
+```json
+{"title":"Parity", "grain":"parite-csharp/example", "parent":"1927", "source":"s/a-Python.ipynb", "target":"s/a-CSharp.ipynb", "objet":"Porter le carnet."}
+```
+
+As in `enumerate`, the source kernelspec must be Python and there must be no C# twin. The sibling is a twin only as a non-symlink file; a registry fiche is a non-symlink `*.yaml` or `*.yml` blob directly under the registry directory, and registry keys are normalized before comparison. Source and target must be canonical relative POSIX paths: a backslash, a colon (so a drive prefix too), a control character or an empty, `.` or `..` segment is refused at the door, before any Git read. An occupied target of any Git type is refused and its type named; so is an unoccupied target under an ancestor that is not a directory (a file, a symlink, a submodule), naming the blocker — the walk stops at the first absent prefix, so a genuinely new directory is accepted; the source must be a file. The target need not be the conventional sibling `<source stem>-CSharp.ipynb`: the registry holds pairs whose C# notebook sits in another directory under another name, so the door checks that the target is free and never compares its name to the source's. Cell `source` must be text or a list of strings and `outputs` a list of objects. Other cell fields, including `metadata`, keep their notebook-defined shape: they are traversed iteratively only to refuse a string carrying a surrogate code point, naming the cell; excessive parser or composer nesting is also a named refusal. The ref is resolved before entry validation, but validation precedes tree reads. Rust is outside this grain; the composer's Rust twin check treats any object at that path as present. Nonblank `objet` is this door's rule. The single-pair and batch doors share one composer and inventory.
+
+The table has one row per code cell, not per total cell (the issue uses both denominators). Only the first nonempty line appears: surrounding whitespace is stripped, interior whitespace retained; `|` becomes reversible `\|`; a single-backtick span widens to two when needed. Consecutive double backticks are not safely protected. Later-line indentation and a divergent cell body are not visible in the table.
+
+The indicative archetypes are `exemple résolu`, `exercice`, `préambule`, `calcul`, in that precedence: `force_solved`, then `force_exo` or exercise regex in the first five nonempty lines, then `force_pre` or first-line import, otherwise calcul. Overrides name cell indexes. Unlike the issue's three first-line values and 110-character truncation, the generator has four values and no truncation; a rule change belongs in the generator.
+
+`date` is the lane's measurement date for dated clauses; without it the UTC committer date attests the tree, not a PR census. `readme_defer` requires `date`. Cite the resolved commit, not a moving `main`.
+
+`draft --repo <checkout> --reference [--ref <commit>]` defaults to the pinned commit, refuses `--entry` and `--out` by name (exit 1) rather than ignore them, and emits one JSON line. The pin is computed by the code it pins; a second seat must run the control and report `actual` on ms#1927; that consumer reading is not yet obtained.
+
+Exit 0 means a page or reference `ok`/`skipped`; 1 means an input refusal (entry, source, malformed notebook, `--out` path) or reference `mismatch`; 2 means a git read failure, and its line names the Git operation (the sub-command, or `registry fiche batch`). That includes the registry batch: a fiche missing from the object store, a truncated or non-blob frame, a fiche that is not valid UTF-8, or a batch that reports its own failure. A failed listing is never read as an empty registry; an absent registry directory is one. Exit 1 never prints a traceback; exit 2 never prints a command line, the checkout path or a raw Git line. `--out` is written atomically: the page lands in a temporary file beside the target and is `os.replace`d into place, so a failure mid-write leaves an existing target intact.
+
+The tests carry mutation recipes, replayed by `python -X utf8 -I servers/sk-agent/harness/nb_coder/mutation_nb_coder_spec_draft.py <nb_coder dir> <scratch dir>` with a scratch directory outside the checkout. The script mutates a copy and names a recipe killed only when its selected test fails with a coherent pytest exit status and no setup error. A contradictory, unexecuted or errored test is not a kill or a survival. **Both verdicts are read from pytest's JUnit XML report, never from its human summary**: the selected test is a `<testcase>` element named after the test or its `test[param]` ids, so a `<failure>` or `<error>` child is a kill and its absence is a survival. A summary lies in both directions — `1 passed` can belong to another test, and pytest exits 0 when a test is skipped, collected only, deselected, or replaced by a plugin-supplied test. A non-strict `xfail` that *passes* (`XPASS`) is written as an ordinary passing testcase with no child of its own, so the report cannot tell it from a pass. The campaign therefore refuses a corpus that mentions `xfail` at all (`misuse`, exit 2) rather than measure one it cannot read; the copy's `pytest.ini` also sets `xfail_strict = true`, and a log guard (run on colour-stripped output, with `PY_COLORS`/`NO_COLOR`/`TERM` forced plain) can only move a verdict down to `errored`, never up. The limit is stated, not hidden: a corpus that hides its own marker from a literal scan (say `getattr(pytest.mark, "x" + "fail")`) is out of scope, like a hostile plugin — the harness refuses the honest corpora instead of guessing at an adversarial one. `PYTEST_ADDOPTS`, `PYTEST_PLUGINS` and `PYTEST_DEBUG` are dropped from the child environment so the campaign measures the copy, not the caller's options. The classifier replays its own cases before any recipe runs; a case that disagrees is a `misuse` exit, never a verdict.
+
+Acceptance bullets measure code text with regexes for imports, random draws and literal seeds, and libraries without BCL/std equivalents. Figures in executed cells are measured from `image/*` outputs, regex only for unexecuted cells. The notebook is never executed; archetypes and equivalents are indicative, and the lane's editorial block is not checked. `draft` posts nothing. Local Git `refs/replace/` can change the tree seen under the same commit SHA for all three commands.
 
 ## Path resolution (no seat binding)
 

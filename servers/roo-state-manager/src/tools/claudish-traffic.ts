@@ -42,6 +42,10 @@
  *   - Request line (the ONLY machine-attributed line — x-claudish-machine header):
  *       [claudish] [Request] model=<m> handler=<Class> src=<ip> stream|sync
  *                  msgs=<n> max_tokens=<n>  [machine=<id>]  ua=<ua ≤80 chars>
+ *     `src` is what the producer's `resolveSourceIp` returns, verbatim: the
+ *     `x-forwarded-for` header, else `x-real-ip`, else the peer address, else
+ *     `direct`. A call that arrives through a forwarder therefore logs a
+ *     comma-separated LIST (`a, b:port`), not one address (#5185).
  *   - handler=NativeHandler is the ONLY Anthropic-billed path; ComposedHandler
  *     (and any other handler class) is remapped upstream, NOT billed.
  *   - reqN is a per-process counter reset at each lifecycle banner
@@ -52,13 +56,20 @@
  *   - Relay-mode switches (measured verbatim, po-2028 claudish-proxy 16/11):
  *       `[Relay] upstream http://… healthy again → NOMINAL (relay resumed) — …`
  *       `[Relay] upstream http://… DOWN after 2 failure(s) (…) → AUTONOMOUS`
- *       `[Relay] forward failed (…) → this request served LOCALLY [2/2 before AUTONOMOUS]`
  *     Capital `[Relay]` = mode switch; lowercase `[claudish] [relay] upstream-nonok`
  *     is a traffic line and is NOT a switch.
+ *   - NOT a switch (#5201):
+ *       `[Relay] forward failed (…) → this request served LOCALLY [2/2 before AUTONOMOUS]`
+ *     is logged per failing request (relay.ts:505); the mode changes only when
+ *     the consecutive-failure threshold logs `→ AUTONOMOUS` (relay.ts:488).
  */
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { execFile } from 'child_process';
 import { sanitizeInt } from '@vibesync/core/utils/int-validator';
+// #5208 -- ONE source for name/description/inputSchema: the definition ListTools
+// serves (registry.ts returns allToolDefinitions). The object below spreads it;
+// the registry only ever calls `.handler`.
+import { claudishTrafficDefinition } from './tool-definitions.js';
 
 // #3391: docker logs maxBuffer. Node default is 1 MB; the hub emits 5-6k
 // lines/h (~14 MB for --since 12h). 128 MB keeps --since 12h+ safe.
@@ -71,8 +82,20 @@ const DEFAULT_SINCE = '2h';
 // ── Parsing ────────────────────────────────────────────────────────────────
 
 const DOCKER_TS_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z)/;
+// #5185 — reported 07/12 by myia-po-2025:claudish on the hub: 30 of 882
+// [Request] lines in 15 min never parsed, and a machine whose traffic took
+// that path read "NOMINAL (silent)" under a machine filter. `src` is what the
+// producer's `resolveSourceIp` returns (request-logger.ts): the request's
+// `x-forwarded-for` header verbatim, else `x-real-ip`, else the peer address,
+// else `direct`. Behind a forwarder (the form reported on the hub) that is a
+// comma-separated LIST (`a, b:port`). `src=(\S+)` stopped at the space after
+// the comma, `(stream|sync)` then met the second address, and the line was
+// dropped without a trace.
+// Lazy group: it stops at the FIRST ` (stream|sync) msgs=<digits>
+// max_tokens=` of the line. A list a forwarder emits never carries that token;
+// `src` is a client-supplied header, so a forged one can — and then it wins.
 const REQUEST_RE =
-    /\[Request\] model=(\S+) handler=(\S+) src=(\S+) (stream|sync) msgs=(\d+) max_tokens=(\S+)(?: machine=(\S+))? ua=(.*)$/;
+    /\[Request\] model=(\S+) handler=(\S+) src=(.+?) (stream|sync) msgs=(\d+) max_tokens=(\S+)(?: machine=(\S+))? ua=(.*)$/;
 const BANNER_RE = /Server started on port \d+/;
 const UA_WORKLOAD_RE = /workload\/([a-zA-Z0-9_-]+)/;
 // Response lines (#4769) — measured shape (po-2028, 16/11):
@@ -83,7 +106,14 @@ const RESP_RE = /\[resp\] (\S+) model=(\S+)/;
 // Relay-mode switches (#4769): capital `[Relay]` is a MODE line; the lowercase
 // `[claudish] [relay] upstream-nonok …` traffic line must not match.
 const RELAY_RESUMED_RE = /\[Relay\].*relay resumed/i;
-const RELAY_LOCAL_RE = /\[Relay\].*(?:→\s*AUTONOMOUS|served LOCALLY)/;
+// #5201 — only `→ AUTONOMOUS` is a MODE switch (relay.ts:488, after N
+// consecutive failures). `[Relay] forward failed (…) → this request served
+// LOCALLY` (relay.ts:505) is a PER-REQUEST fallback: the relay stays NOMINAL
+// until the failure threshold is reached. Reading it as a switch terminated the
+// relay state, so one transient transfer error turned a NOMINAL relay into
+// `GAP: traffic STOPPED` / `NOMINAL (silent)`. The trailing `[2/2 before
+// AUTONOMOUS]` of that line carries no arrow, so it cannot match here.
+const RELAY_LOCAL_RE = /\[Relay\].*→\s*AUTONOMOUS/;
 
 export interface ClaudishRequest {
     ts: number;
@@ -109,7 +139,7 @@ export interface ClaudishResponseLine {
 export interface ClaudishModeSwitch {
     ts: number;
     tsIso: string;
-    /** 'relay' = a `relay resumed` switch; 'local' = `→ AUTONOMOUS` / `served LOCALLY`. */
+    /** 'relay' = a `relay resumed` switch; 'local' = `→ AUTONOMOUS` — never the per-request `served LOCALLY` fallback (#5201). */
     mode: 'relay' | 'local';
     line: string;
 }
@@ -581,22 +611,10 @@ async function discoverClaudishContainers(contextArgs: string[]): Promise<string
 
 // ── Tool ───────────────────────────────────────────────────────────────────
 
+// #5208 -- metadata comes from the served definition. A description written here
+// is one no client receives (the #4769 / #5201 corrections were).
 export const claudishTraffic = {
-    name: 'claudish_traffic',
-    description:
-        'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme de trafic TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, ligne déclarative "GAP: traffic STOPPED at <ts>" quand le trafic est arrêté — répond "ce trafic persiste-t-il ?" sans second appel ni grep (#3391, #3174). handler=NativeHandler = seul chemin facturé Anthropic (ComposedHandler = remappé, non facturé). reqN est remis à zéro à chaque bannière de démarrage process. [resp]/[ttft] ne portent pas machine= — les comptages sont request-based. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, PAS une panne — SAUF (a) corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux ; (b) sidecar en mode RELAIS (#4769) : il transmet au hub et n’écrit AUCUNE ligne [Request] (le routage se fait sur le hub) — l’outil le détecte (bascule `[Relay] … relay resumed` / `→ AUTONOMOUS|served LOCALLY`, et flux [ttft] sans [Request]) et rend un verdict `RELAY:` avec le décompte des [ttft] par modèle DEMANDÉ (le modèle servi vit dans les logs du hub) ; un zéro [Request] n’y est PAS un silence. Ne throw jamais.',
-    inputSchema: {
-        type: 'object',
-        properties: {
-            bucket_minutes: { type: 'number', description: 'REQUIRED. Histogram bucket size in minutes, integer (e.g. 5, 30). Buckets are rendered up to the current time.' },
-            since: { type: 'string', description: 'docker logs --since window: "30m", "2h", "1h30m", or absolute ISO timestamp WITH timezone ("2026-10-01T12:00:00Z" — a datetime without Z/offset is rejected, it would be read in the server local time). Default "2h". Hub emits 5-6k lines/h.' },
-            container: { type: 'string', description: 'Container name. Default "claudish-proxy"; if the default is absent and exactly one other claudish* container runs here, it is auto-selected (with a visible note). An explicitly-passed name is never substituted — candidates are listed instead.' },
-            machine: { type: 'string', description: 'Filter to a single machine tag (x-claudish-machine header value).' },
-            docker_context: { type: 'string', description: 'EXPERIMENTAL (#3391, not yet fleet-validated): docker --context to query a remote hub from another machine. Empty string or null selects the local default context (no --context flag), like machine:""' },
-            max_output_length: { type: 'number', description: 'Hard bound on rendered output characters (default 20000; values below 500 are rejected).' },
-        },
-        required: ['bucket_minutes'],
-    },
+    ...claudishTrafficDefinition,
     async handler(args: {
         bucket_minutes?: number;
         since?: string;

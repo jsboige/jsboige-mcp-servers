@@ -172,23 +172,41 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
     return p.returncode, (p.stdout or p.stderr).strip()
 
 
-# GitHub's two refusals for a drained bucket: "API rate limit exceeded for user ID …" (core)
-# and "You have exceeded a secondary rate limit" (abuse). Neither says anything about the
-# grain, so a run that dies on one is deferred, not failed (21/11, CoursIA#27134 2.3c).
-_GH_RATE_LIMIT_RE = re.compile(r"API rate limit exceeded|secondary rate limit", re.I)
+# GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
+# "You have exceeded a secondary rate limit" (abuse), and the GraphQL leg's own
+# `[{"type": "RATE_LIMITED"}]` — a SEPARATE bucket, and the one the claim guard drains
+# first (it reads the open-PR legs through GraphQL). None says anything about the grain,
+# so a run that dies on one is deferred, not failed (21/11, CoursIA#27134 2.3c;
+# 04/12, CoursIA#30328: a verifier's issue fetch, 35.4 M prompt tokens in).
+_GH_RATE_LIMIT_RE = re.compile(
+    r"API rate limit exceeded|secondary rate limit"
+    r'|"type"\s*:\s*"RATE_LIMITED"', re.I)
 
 
 def github_rate_limited(text: str) -> bool:
     return bool(_GH_RATE_LIMIT_RE.search(text or ""))
 
 
-def github_core_reset(token: str | None = None) -> int | None:
-    """Epoch at which the core bucket refills. /rate_limit does not count against it."""
+def github_rate_bucket(text: str) -> str:
+    """The bucket a drained-bucket refusal names: GraphQL's when its own wording says so,
+    the core one otherwise (`issue fetch failed rc=1: {"message": "API rate limit
+    exceeded…"}` is the REST bucket; `gh api graphql` and `RATE_LIMITED` are GraphQL's).
+    Reading the wrong bucket's reset walks the grain into a wall that is still up."""
+    return "graphql" if "graphql" in (text or "").lower() else "core"
+
+
+def github_reset(bucket: str = "core", token: str | None = None) -> int | None:
+    """Epoch at which that bucket refills. /rate_limit does not count against either."""
     try:
-        rc, out = gh(["api", "rate_limit", "--jq", ".resources.core.reset"], token, timeout=20)
+        rc, out = gh(["api", "rate_limit", "--jq", f".resources.{bucket}.reset"],
+                     token, timeout=20)
         return int(out) if rc == 0 else None
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
+
+
+def github_core_reset(token: str | None = None) -> int | None:
+    return github_reset("core", token)
 
 
 def rate_limit_verdict(reset: int | None) -> str:
@@ -595,6 +613,27 @@ CLAIM_NOT_QUALIFIED_VERDICT = "refused-claim-not-qualified"
 _QUALIFICATION_RE = re.compile(r"\[QUALIFICATION\]\s+([A-Z][A-Z_]*)\s*:")
 # GitHub's PR payload previews at most 100 files: a list that long may hide ours.
 _PR_FILES_PREVIEW_CAP = 100
+# 03/12 (CoursIA#29799, #29803, #29808, #29805): `gh api graphql` answered HTTP 502
+# for a few minutes and the guard, which could not read the open-PR legs, answered its
+# fail-closed rc=2 -- which says "absence de mesure", not BLOCKED (its own words,
+# #28869). The driver read that as a scope problem and burned four grains, two of
+# them [RELEASED] (a three-day RELACHEE) for a GitHub outage. The buckets were intact
+# an hour later (core 4789/5000, graphql 4172/5000). These are the guard's own
+# wordings for a failure on GitHub's side (`_gh_graphql`, `gh repo view`):
+CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
+_CLAIM_GUARD_TRANSIENT_RE = re.compile(
+    r"HTTP 50[234]"                        # gh: HTTP 502 / 503 / 504
+    r"|gh api graphql failed"              # the GraphQL leg's transport died
+    r"|delai de l'appel GraphQL depasse"   # ... or its bounded call expired (#21436)
+    r"|gh api graphql returned non-JSON"   # a proxy/HTML page in place of the payload
+    r"|dial tcp|no such host"              # GitHub unreachable from this seat (DNS/TCP)
+    r"|timed out|timeout",                 # a transport that expired (gh's, the guard's)
+    re.I)
+# A dead credential names itself otherwise and is NOT an outage: the token is rebound
+# at every launch (refresh_gh_token), so a revoked one is an operator problem, and a
+# deferral loop would hide it (23/11: a dead token read as a claim collision).
+_CLAIM_GUARD_CREDENTIAL_RE = re.compile(
+    r"HTTP 401|Bad credentials|not logged in|authentication required", re.I)
 
 
 def _guard_report(stdout: str) -> dict | None:
@@ -609,16 +648,26 @@ def _guard_report(stdout: str) -> dict | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _bounded_stream(text: str | None) -> str:
+    """Head AND tail of one guard stream, bounded.
+
+    The verdict lines are at the END of a stream ([QUALIFICATION] is the guard's
+    last word on rc=1; IMPLICIT_UNMEASURED on rc=2), but the CAUSE of an unmeasured
+    leg is at its BEGINNING: the WARN that names it. Measured 03/12 on the real
+    guard under a GraphQL 502: 1 776 chars of stderr, `gh: HTTP 502` at offsets 96
+    and 422, and the tail-only slice the harness kept (600 chars) cut BOTH off."""
+    text = (text or "").strip()
+    return text if len(text) <= 2000 else text[:1200] + "\n[...]\n" + text[-800:]
+
+
 def _guard_result(p, notebook: str) -> dict:
     """rc + a bounded copy of the guard's output that keeps its VERDICT.
 
     The verdict lines follow the JSON summary: the old `[:2000]` kept the head of the
     JSON and cut the verdict off, so a refusal recorded no reason (#27133, rc=3)."""
-    text = (p.stdout or p.stderr or "").strip()
-    out = text if len(text) <= 2000 else text[:1200] + "\n[...]\n" + text[-800:]
-    res: dict = {"rc": p.returncode, "out": out}
+    res: dict = {"rc": p.returncode, "out": _bounded_stream(p.stdout or p.stderr)}
     if p.stdout and p.stderr:
-        res["warnings"] = p.stderr.strip()[-600:]
+        res["warnings"] = _bounded_stream(p.stderr)
     doc = _guard_report(p.stdout) or {}
     mine = (doc.get("active_claims") or {}).get(doc.get("my_lane") or "")
     if isinstance(mine, dict):
@@ -850,6 +899,36 @@ def qualification_code(cc: dict) -> str | None:
     return None
 
 
+def claim_guard_transient(cc: dict) -> bool:
+    """True when the guard's output names a failure on GITHUB's side.
+
+    The guard stays fail-closed by design and is not touched: an rc=2 that names no
+    GitHub failure (an old script without --paths, a typo'd scope, a malformed
+    GH_REPO, a dead credential) keeps the hard refusal. Only an outage is a wait."""
+    text = "\n".join(str(cc.get(k) or "") for k in ("out", "warnings"))
+    if not text.strip() or _CLAIM_GUARD_CREDENTIAL_RE.search(text):
+        return False
+    return bool(_CLAIM_GUARD_TRANSIENT_RE.search(text))
+
+
+def claim_guard_deferral(cc: dict) -> str | None:
+    """The WAIT a guard call's output names, or None when it names no GitHub failure.
+
+    Two waits, told apart because they answer differently: a DRAINED BUCKET carries a
+    reset to wait for (`deferred-by-github-rate-limit:reset=…`, the scheduler's
+    reset-aware wait), an outage has none (the ordinary backoff) -- and the two
+    buckets are read separately, since GraphQL's refills on its own clock. Both say
+    nothing about the grain, which is why neither may be minted as a refusal."""
+    text = "\n".join(str(cc.get(k) or "") for k in ("out", "warnings"))
+    if not text.strip() or _CLAIM_GUARD_CREDENTIAL_RE.search(text):
+        return None
+    if github_rate_limited(text):
+        return rate_limit_verdict(github_reset(github_rate_bucket(text)))
+    if claim_guard_transient(cc):
+        return CLAIM_GUARD_TRANSIENT_VERDICT
+    return None
+
+
 def claim_verdict(cc: dict) -> str | None:
     """Fail-closed reading of a SCOPED claim check (#466).
 
@@ -858,7 +937,9 @@ def claim_verdict(cc: dict) -> str | None:
              Otherwise a live claim conflicts on THIS notebook's path: refuse.
     rc=2  -> the scoped check still cannot decide (old script without --paths, path
              absent from every open diff): refuse rather than run unprotected -- the
-             pre-#466 driver treated this as pass-through.
+             pre-#466 driver treated this as pass-through. When the output names a
+             GitHub outage OR a drained bucket, that is no verdict on the claim:
+             deferred (the bucket with its reset), not refused.
     rc=3  -> IMPLICIT: an open PR of another lane references the issue. Refused if it
              may touch this notebook, deferred if its files are disjoint (#27133).
     no rc -> the guard itself is absent/broken: refuse crash-free (it used to KeyError).
@@ -879,7 +960,7 @@ def claim_verdict(cc: dict) -> str | None:
     if rc == 3:
         return implicit_verdict(cc)
     if rc != 0:
-        return "refused-claim-check-not-scoped"
+        return claim_guard_deferral(cc) or "refused-claim-check-not-scoped"
     return None
 
 
@@ -916,7 +997,10 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
     A guard that timed out is deferred, never admitted: after a post timeout the
     comment state is UNKNOWN (same residue as refused-claim-post-failed), and the
     retry's first act is the scoped pre-check -- the re-read of the thread that
-    residue requires. The guard resumes our own claim instead of colliding with it."""
+    residue requires. The guard resumes our own claim instead of colliding with it.
+
+    A GitHub outage on the post or the re-read is deferred for the same reason: no
+    model call was made, and the next launch starts with that same re-read."""
     if post.get("timed_out"):
         return f"{CLAIM_TIMEOUT_VERDICT}:post"
     if post.get("rc") == 3:
@@ -924,6 +1008,11 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
         # (#26751): nothing landed, so this is not the UNKNOWN residue of a failed post.
         return implicit_verdict(post)
     if post.get("rc") != 0:
+        # rc=2, the guard's "not measured": it posts only after a clear check, so
+        # nothing landed -- or its write was not confirmed, the residue a timeout
+        # leaves too. An outage or a drained bucket is a wait; any other rc=2 fails.
+        if post.get("rc") == 2 and (wait := claim_guard_deferral(post)):
+            return wait
         return "refused-claim-post-failed"
     if verify.get("timed_out"):
         return f"{CLAIM_TIMEOUT_VERDICT}:verify"
@@ -932,8 +1021,11 @@ def claim_reservation_verdict(post: dict, verify: dict) -> str | None:
         # lane on the issue reads as IMPLICIT. Residue: one claim comment, no admission.
         v = implicit_verdict(verify)
         return v if v.startswith(CLAIM_IMPLICIT_VERDICT) else "refused-claim-not-verified"
-    if claim_verdict(verify) is not None:
-        return "refused-claim-not-verified"
+    v = claim_verdict(verify)
+    if v is not None:
+        # The re-read met an outage or a drained bucket: ONE claim comment of ours,
+        # no admission. The wait is carried as-is so the scheduler can honour its reset.
+        return v if v.startswith("deferred-by-") else "refused-claim-not-verified"
     return None
 
 
@@ -6206,11 +6298,28 @@ def empty_cut_refusal(env: dict) -> str:
     return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
 
 
+def github_rate_refusal(env: dict) -> str:
+    """A GitHub bucket drained under a STAGE's own gh call: a wait, with its reset.
+
+    Measured 04/12 (CoursIA#30328): the verifier's `issue fetch failed rc=1:
+    {"message": "API rate limit exceeded for user ID 3159389…"}` arrived after
+    35.4 M prompt tokens; this helper had no member for that class, so the stage
+    ended `verify-error` -- a verdict on the run for a wait on GitHub -- and the
+    spend was lost. The bucket is read from the wording: GraphQL refills on its own
+    clock, and waiting on the wrong one walks the grain back into a wall still up."""
+    err = (env.get("error") or "").strip()
+    if not github_rate_limited(err):
+        return ""
+    return rate_limit_verdict(github_reset(github_rate_bucket(err)))
+
+
 def defer_refusal(env: dict) -> str:
-    """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, cut
-    transport, empty cut. The verdict sites call this single helper so a new deferrable class
-    is wired everywhere at once, not into six of the seven places a verdict is minted."""
+    """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, a
+    drained GitHub bucket, cut transport, empty cut. The verdict sites call this single
+    helper so a new deferrable class is wired everywhere at once, not into six of the
+    seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
+            or github_rate_refusal(env)
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
@@ -6857,14 +6966,31 @@ def _svg_text_offenders(cells: list) -> list[int]:
     return out
 
 
+def _json_payload_text(payload) -> str:
+    """Canonical text of a JSON display: a value has no stable byte order, so its key order
+    must not be read as a change."""
+    try:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(payload)
+
+
 def _outputs_text(cell: dict) -> str:
-    """What a cell DISPLAYS: streams, the text stubs of its rich data, and error tracebacks."""
+    """What a cell DISPLAYS: streams, the text stubs of its rich data, its JSON values, and
+    error tracebacks."""
     parts: list[str] = []
     for o in cell.get("outputs") or []:
         parts.append(_text(o.get("text")))
         data = o.get("data") or {}
         for mime in ("text/plain", "text/html", "text/markdown"):
             parts.append(_text(data.get(mime)))
+        # A JSON display is a VALUE, not a picture: none of the mimes above renders it, so a
+        # cell showing only JSON contributed an empty string on both sides and every value
+        # change stayed invisible (vllm#671, reproduced on the archive copy and ported here:
+        # `assert 'da39a3ee' != 'da39a3ee'` on the base). The text is canonical -- two dicts
+        # of equal content in a different key order are NOT a change.
+        if isinstance(data, dict) and "application/json" in data:
+            parts.append(_json_payload_text(data["application/json"]))
         parts.append(_text(o.get("traceback")))
         parts.append(str(o.get("evalue") or ""))
     return "\n".join(p for p in parts if p)
@@ -6879,8 +7005,9 @@ def _outputs_text(cell: dict) -> str:
 # the reviser nor the critic ever saw the figure: the critic could only report it
 # unverifiable and the reviser had nothing to show. A view that claims to show what a cell
 # displays DECLARES its non-text payloads: their absence is otherwise a false statement made
-# to the model. `_outputs_text` itself is NOT touched — the error digests and the delta
-# gates (machine-path, svg-display) compare its text.
+# to the model. `_outputs_text` reads the JSON values it already declared as text-rendered
+# (see `_json_payload_text`); the error digests and the delta gates (machine-path,
+# svg-display) compare its text, so their text moves accordingly -- no consumer pins it.
 NON_TEXT_ELEMENTS_MAX = 12       # SVG element kinds listed
 NON_TEXT_LABEL_MAX = 10          # SVG labels quoted
 NON_TEXT_LABEL_CHARS = 40        # per label

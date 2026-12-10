@@ -19,12 +19,23 @@ import { getDefaultLogger } from '@vibesync/core/utils/logger';
  * subtracts them before scrolling.
  *
  * Storage: ndjson, one file per task_id under `INDEX_HASH_LEDGER_DIR` (default
- * `~/.roo-state-manager/index-hash-ledgers`). Two line kinds:
+ * `~/.roo-state-manager/index-hash-ledgers`). Three line kinds:
  *   `<contentHash>`         PRESENT — confirmed in Qdrant for this task_id
  *   `absent <contentHash>`  a B2 pass scrolled it and it was NOT present (v1.2)
+ *   `head <chunk_id>`       a SPLIT HEAD confirmed present under ITS OWN point id (v1.3)
  * Append-only, deduplicated on read; a hash carrying both lines is PRESENT.
  * Single logical writer per seat (the leader drain); concurrent appends are
  * harmless (lines are atomic at this size, the loader builds a Set).
+ *
+ * v1.3 — why the head lines exist (#4992). A contentHash line says "SOME point
+ * of this task carries this content". For the head of a split original (part
+ * 1) that is not enough: two messages of one session can share a byte-identical
+ * leading part (consecutive compaction summaries do), and the later head is
+ * then skipped by the hash rule and never written under its own id — while
+ * parts 2..n are. The search's provenance pass retrieves part 1 BY ID, so every
+ * continuation of that message stayed `unknown` for good (measured 07/12:
+ * 11.5 % of the split originals of a 5,000-point uniform sample had no part 1).
+ * A head is present only under ITS OWN id, and that is what this line records.
  *
  * v1.2 — why the absent set exists. The B2 done line measures convergence per
  * pass: `rescanned` counts the hashes a PREVIOUS pass already found absent,
@@ -75,23 +86,34 @@ function ledgerFilePath(taskId: string): string {
 /** Line prefix of a hash a past B2 pass found ABSENT (v1.2). */
 const ABSENT_PREFIX = 'absent ';
 
+/** Line prefix of a split HEAD confirmed present under its own point id (v1.3). */
+const HEAD_PREFIX = 'head ';
+
 /** What the ledger of one task_id knows about contentHashes (v1.2). */
 export interface IndexedHashLedger {
     /** Confirmed PRESENT in Qdrant for this task_id. */
     present: Set<string>;
     /** A previous B2 pass scrolled this hash and it was NOT present. */
     absent: Set<string>;
+    /**
+     * v1.3 (#4992): point ids of split HEADS (part 1 of a split original)
+     * confirmed present under their OWN id. A hash line cannot answer that:
+     * the same content may sit in the task under another original's id.
+     */
+    heads: Set<string>;
 }
 
 /**
  * Load the present and absent contentHash sets recorded for `taskId`.
  * A pre-v1.2 file (bare hashes only) loads as all-present. A hash carrying
- * both lines is present — its absent line is stale. Any read problem (missing
+ * both lines is present — its absent line is stale. A pre-v1.3 file has no
+ * head line and loads with an empty `heads` set. Any read problem (missing
  * file included) yields EMPTY sets — never throws.
  */
 export async function loadIndexedHashLedger(taskId: string): Promise<IndexedHashLedger> {
     const present = new Set<string>();
     const absent = new Set<string>();
+    const heads = new Set<string>();
     try {
         const lines = (await fs.readFile(ledgerFilePath(taskId), 'utf8')).split('\n');
         // Two passes so a fully-indexed session never materialises both sets at
@@ -99,7 +121,10 @@ export async function loadIndexedHashLedger(taskId: string): Promise<IndexedHash
         // the absent lines that are still absent.
         for (const line of lines) {
             const h = line.trim();
-            if (h && !h.startsWith(ABSENT_PREFIX)) present.add(h);
+            if (h.startsWith(HEAD_PREFIX)) {
+                const id = h.slice(HEAD_PREFIX.length).trim();
+                if (id) heads.add(id);
+            } else if (h && !h.startsWith(ABSENT_PREFIX)) present.add(h);
         }
         for (const line of lines) {
             const h = line.trim();
@@ -116,7 +141,7 @@ export async function loadIndexedHashLedger(taskId: string): Promise<IndexedHash
             getDefaultLogger().warn(`[#4861] ledger unreadable for task ${taskId}: ${err?.message || err} — falling back to full scroll`);
         }
     }
-    return { present, absent };
+    return { present, absent, heads };
 }
 
 /** Append one line per entry — never throws (see `appendIndexedHashes`). */
@@ -146,6 +171,16 @@ export async function appendIndexedHashes(taskId: string, hashes: string[]): Pro
  */
 export async function appendAbsentHashes(taskId: string, hashes: string[]): Promise<void> {
     await appendLedgerLines(taskId, [...new Set(hashes.filter(Boolean))].map((h) => `${ABSENT_PREFIX}${h}`));
+}
+
+/**
+ * v1.3 (#4992): record the point ids of split HEADS confirmed present under
+ * their own id for `taskId` — written by a successful upsert, or returned by
+ * the B2 scroll under that very id. Same never-throws contract: a failed append
+ * only means the next pass re-scans those heads' hashes.
+ */
+export async function appendIndexedHeads(taskId: string, chunkIds: string[]): Promise<void> {
+    await appendLedgerLines(taskId, [...new Set(chunkIds.filter(Boolean))].map((id) => `${HEAD_PREFIX}${id}`));
 }
 
 /**

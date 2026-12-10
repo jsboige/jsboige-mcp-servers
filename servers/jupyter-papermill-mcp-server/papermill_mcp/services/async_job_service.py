@@ -51,6 +51,7 @@ class ExecutionJob:
     stdout_buffer: List[str] = field(default_factory=list)
     stderr_buffer: List[str] = field(default_factory=list)
     timeout_seconds: Optional[int] = None
+    kernel_name: Optional[str] = None
 
     @property
     def duration_seconds(self) -> Optional[float]:
@@ -120,6 +121,7 @@ class AsyncJobService:
         working_dir_override: Optional[str] = None,
         env_overrides: Optional[Dict[str, str]] = None,
         timeout_seconds: Optional[int] = None,
+        kernel_name: Optional[str] = None,
         wait_seconds: float = 0,
     ) -> Dict[str, Any]:
         """
@@ -132,6 +134,7 @@ class AsyncJobService:
             working_dir_override: Répertoire de travail personnalisé
             env_overrides: Variables d'environnement supplémentaires
             timeout_seconds: Timeout personnalisé (auto-calculé si None)
+            kernel_name: Kernel papermill demandé (None = kernelspec du notebook)
             wait_seconds: Attendre la confirmation de démarrage (0 = immédiat)
 
         Returns:
@@ -169,6 +172,7 @@ class AsyncJobService:
                 output_path=str(Path(output_path).resolve()),
                 parameters=parameters or {},
                 timeout_seconds=timeout_seconds,
+                kernel_name=kernel_name,
             )
 
             self.jobs[job_id] = job
@@ -240,6 +244,11 @@ class AsyncJobService:
                 else job.output_path,
                 "--progress-bar",
             ]
+
+            # Kernel demandé (#5261) : sans --kernel, papermill suit le
+            # kernelspec du notebook et le paramètre de l'appelant est ignoré.
+            if job.kernel_name:
+                cmd.extend(["--kernel", job.kernel_name])
 
             # Ajouter les paramètres si spécifiés
             for key, value in job.parameters.items():
