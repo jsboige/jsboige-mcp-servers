@@ -737,14 +737,38 @@ async function handleHealthAction(
       ? ` — STALE (age ${ageSec}s; refreshes on next read)`
       : ` — fresh (age ${ageSec}s)`;
 
+  // #5278 — the writer's message-append counters. A batch held for long was
+  // visible only through a console.warn limited to one line per task per hour.
+  // The writer is a per-process singleton (one MCP server per session): the
+  // counts cover THIS process, since it started — never a machine total. Read
+  // without creating the writer.
+  const { readMessageAppendCounters } = await import('../../services/unified-store/writer-factory.js');
+  const appends = readMessageAppendCounters();
+  const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+  const appendsSummary = appends
+    ? `anchored ${appends.anchored}, held ${appends.held} (ambiguous ${appends.ambiguous}), ` +
+      `pre-anchor skips ${appends.preAnchorSkipped} (absent ${appends.preAnchorAbsent}; per append, not distinct rows)`
+    : 'not counted (no PG writer in this process)';
+
   return {
     success: true,
     action: 'health',
     timestamp,
-    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary}`,
+    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | Message appends (this process, since ${processStartedAt}): ${appendsSummary}`,
     data: {
       measuredSource: 'memory-skeleton-cache',
       pgConversationTier: pgTier,
+      // scope is part of the reading: another session's process counts its own.
+      messageAppends: {
+        scope: 'process',
+        since: processStartedAt,
+        status: appends ? 'counted' : 'no-pg-writer',
+        anchored: appends?.anchored ?? null,
+        held: appends?.held ?? null,
+        ambiguous: appends?.ambiguous ?? null,
+        preAnchorSkipped: appends?.preAnchorSkipped ?? null,
+        preAnchorAbsent: appends?.preAnchorAbsent ?? null,
+      },
       tiers: {
         tier1_roo: { enabled: true, count: stats.tier1_roo },
         tier2_claude: { enabled: stats.config.enableClaudeTier, count: stats.tier2_claude },

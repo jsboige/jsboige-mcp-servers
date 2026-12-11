@@ -26,8 +26,17 @@ vi.mock('../../../services/unified-store/conversation-list-store.js', () => ({
   getPgConversationTierStatus: vi.fn(),
 }));
 
+// #5278: health reads the writer's message-append counters through this
+// function. Mocked so the unit tests never depend on a live writer; the default
+// ("no PG writer in this process") is re-armed before each test below.
+vi.mock('../../../services/unified-store/writer-factory.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../services/unified-store/writer-factory.js')>()),
+  readMessageAppendCounters: vi.fn(),
+}));
+
 import { reloadConfig } from '../../../services/config-reload.js';
 import { getPgConversationTierStatus } from '../../../services/unified-store/conversation-list-store.js';
+import { readMessageAppendCounters } from '../../../services/unified-store/writer-factory.js';
 
 // Mock du module os
 vi.mock('os', async (importOriginal) => {
@@ -70,6 +79,7 @@ describe('roosync_diagnose', () => {
     // #4701 — `restoreAllMocks` in afterEach wipes the implementation of the
     // module-mock factory's vi.fn, so the default is re-armed before each test.
     vi.mocked(getPgConversationTierStatus).mockResolvedValue({ status: 'disabled', conversations: null });
+    vi.mocked(readMessageAppendCounters).mockReturnValue(null);
   });
 
   afterEach(() => {
@@ -571,6 +581,65 @@ describe('roosync_diagnose', () => {
       expect(result.message).toContain('failed — connect ECONNREFUSED');
       expect(result.data.pgConversationTier).toEqual({
         status: 'failed', conversations: null, error: 'connect ECONNREFUSED',
+      });
+    });
+    // #5278 — a batch held for long was visible only through a console.warn
+    // limited to one line per task per hour: health carries the writer's
+    // counters, and names their scope — each session's process counts its own.
+    it('#5278: reports the message-append counters of THIS process', async () => {
+      const mockStats = {
+        tier1_roo: 0, tier2_claude: 0, tier3_archives: 0, total: 0,
+        config: { enableClaudeTier: false, enableArchiveTier: false },
+        cacheAgeMs: 1000, stale: false,
+        tier3_snapshot: { seeded: false, savedAt: null, ageMs: null, entries: 0 },
+      };
+      vi.spyOn(SkeletonCacheService, 'getInstance').mockReturnValue({
+        getCacheTierStats: vi.fn(() => Promise.resolve(mockStats)),
+      } as any);
+      vi.mocked(readMessageAppendCounters).mockReturnValueOnce({
+        anchored: 7, held: 3, ambiguous: 1, preAnchorSkipped: 2, preAnchorAbsent: 1,
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.message).toContain('Message appends (this process, since ');
+      expect(result.message).toContain('): anchored 7, held 3 (ambiguous 1), pre-anchor skips 2 (absent 1; per append, not distinct rows)');
+      expect(result.data.messageAppends).toEqual({
+        scope: 'process',
+        since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        status: 'counted',
+        anchored: 7,
+        held: 3,
+        ambiguous: 1,
+        preAnchorSkipped: 2,
+        preAnchorAbsent: 1,
+      });
+    });
+
+    it('#5278: says "not counted" when this process holds no PG writer — never a bare 0', async () => {
+      const mockStats = {
+        tier1_roo: 0, tier2_claude: 0, tier3_archives: 0, total: 0,
+        config: { enableClaudeTier: false, enableArchiveTier: false },
+        cacheAgeMs: 1000, stale: false,
+        tier3_snapshot: { seeded: false, savedAt: null, ageMs: null, entries: 0 },
+      };
+      vi.spyOn(SkeletonCacheService, 'getInstance').mockReturnValue({
+        getCacheTierStats: vi.fn(() => Promise.resolve(mockStats)),
+      } as any);
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      // A process that counts nothing is not a process that held nothing.
+      expect(result.message).toContain('): not counted (no PG writer in this process)');
+      expect(result.data.messageAppends).toEqual({
+        scope: 'process',
+        since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        status: 'no-pg-writer',
+        anchored: null,
+        held: null,
+        ambiguous: null,
+        preAnchorSkipped: null,
+        preAnchorAbsent: null,
       });
     });
   });

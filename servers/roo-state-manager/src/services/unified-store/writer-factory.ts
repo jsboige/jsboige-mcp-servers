@@ -63,6 +63,51 @@ export function resetWriterInstance(): void {
   instance = null;
 }
 
+/** #5278 — what `readMessageAppendCounters` reports. */
+export interface MessageAppendCounters {
+  /** Batches appended past the stored top, on an anchor. */
+  anchored: number;
+  /** Batches held back: nothing appended, the hole stays healable. */
+  held: number;
+  /** Held batches whose anchor was ambiguous — a subset of `held`. */
+  ambiguous: number;
+  /**
+   * #5278: rows before an anchor that an append left unwritten, counted per
+   * append (a SIGHTING): a hole resent by later appends is counted again, so
+   * this is not a number of distinct rows.
+   */
+  preAnchorSkipped: number;
+  /**
+   * #5278: of those, the rows no stored row of the task carries the role of at
+   * the same instant. A LOWER bound on the absent rows: a missing twin of a
+   * stored sibling is counted with the drifted ones.
+   */
+  preAnchorAbsent: number;
+}
+
+/**
+ * #5278 — the message-append counters of the live writer. A batch held for
+ * long was visible only through a console.warn limited to one line per task
+ * per hour; this is what the diagnostic surface reads.
+ *
+ * READS the singleton without creating it: a health probe must not bring a
+ * writer into existence. null when this process holds no PG writer — none was
+ * created yet (the first write creates it), or dual-write is disabled. The
+ * writer is a per-process singleton (one MCP server per session), so the
+ * counts cover THIS process only, since it started — never a machine total.
+ */
+export function readMessageAppendCounters(): MessageAppendCounters | null {
+  if (!(instance instanceof PgUnifiedStoreWriter)) return null;
+  const metrics = instance.getMetrics();
+  return {
+    anchored: metrics.messageAppendsAnchored,
+    held: metrics.messageAppendsHeld,
+    ambiguous: metrics.messageAppendsAmbiguous,
+    preAnchorSkipped: metrics.messageAppendsPreAnchorSkipped,
+    preAnchorAbsent: metrics.messageAppendsPreAnchorAbsent,
+  };
+}
+
 /**
  * Mask credentials in connection string for logging.
  * postgres://user:secret@host/db → postgres://user:***@host/db

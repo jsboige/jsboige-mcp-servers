@@ -17,6 +17,7 @@ import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   getUnifiedStoreWriter,
   resetWriterInstance,
+  readMessageAppendCounters,
 } from '../writer-factory.js';
 import { NullUnifiedStoreWriter } from '../UnifiedStoreWriter.js';
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
@@ -289,5 +290,41 @@ describe('writer-factory — env-var edge cases (#4131 default-on)', () => {
     // anyone editing its .env by hand.
     vi.stubEnv('UNIFIED_STORE_PG_URL', 'postgres://u:p@host/db');
     expect(getUnifiedStoreWriter()).toBeInstanceOf(PgUnifiedStoreWriter);
+  });
+});
+
+describe('writer-factory — readMessageAppendCounters (#5278)', () => {
+  beforeEach(() => {
+    resetWriterInstance();
+    vi.unstubAllEnvs();
+    clearUnifiedStoreEnv();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetWriterInstance();
+  });
+
+  test('reads the singleton WITHOUT creating it', () => {
+    expect(readMessageAppendCounters()).toBeNull();
+    // Nothing was created by the read: the first get still emits the single
+    // construction log of the factory.
+    getUnifiedStoreWriter();
+    expect(console.error).toHaveBeenCalledTimes(1);
+  });
+
+  test('is null for the Null writer (dual-write disabled)', () => {
+    getUnifiedStoreWriter();
+    expect(readMessageAppendCounters()).toBeNull();
+  });
+
+  test('reports the counters of the live PG writer', () => {
+    vi.stubEnv('UNIFIED_STORE_PG_URL', 'postgres://u:p@host/db');
+    getUnifiedStoreWriter();
+    expect(readMessageAppendCounters()).toEqual({
+      anchored: 0, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0,
+    });
   });
 });

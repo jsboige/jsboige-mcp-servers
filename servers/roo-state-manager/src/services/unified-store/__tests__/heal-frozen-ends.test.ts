@@ -325,6 +325,81 @@ describe('heal-frozen-ends — #5266', () => {
     expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'same'], [4, 'msg-4']]);
   });
 
+  /**
+   * Review of 1869b868 (po-2026) — the role is part of a row's identity. A user
+   * row and an assistant row share an instant and a content past the anchor;
+   * the store holds the user one (ranked by its instant under the top). The
+   * assistant row comes first in the file: its stored "copy" is not one.
+   */
+  test('a stored copy of another role does not stand for a row', async () => {
+    const same = (role: 'user' | 'assistant', uuid: string) => JSON.stringify({
+      type: role, message: { role, content: 'same' }, timestamp: ts(1), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), line(1), line(2), same('assistant', 'u-a'), same('user', 'u-u'), line(4)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = [
+      storedRow(0, 0),
+      { task_id: 'claude-proj--session', message_id: null, seq: 1, role: 'user', content: 'same', tool_calls: null, ts: ts(1) },
+      storedRow(2, 1),
+      storedRow(3, 2),
+    ];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(writer.rows.slice(4).map(r => [r.seq, r.role, r.content])).toEqual([[4, 'assistant', 'same'], [5, 'user', 'msg-4']]);
+  });
+
+  /**
+   * Review of 1869b868 (po-2026) — the rows up to the anchor are counted over
+   * the whole stream. Chunks of 2 put the pre-anchor copy in the first chunk
+   * and the anchor with the identical row past it in the second: a count
+   * restarted per chunk would let the stored copy stand for that row too.
+   */
+  test('the copies before the anchor are counted across chunks', async () => {
+    const same = (uuid: string) => JSON.stringify({
+      type: 'assistant', message: { role: 'assistant', content: 'same' }, timestamp: ts(1), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), same('u-same-1'), line(2), same('u-same-2'), line(4)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = [
+      storedRow(0, 0),
+      { task_id: 'claude-proj--session', message_id: null, seq: 1, role: 'assistant', content: 'same', tool_calls: null, ts: ts(1) },
+      storedRow(2, 2),
+    ];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 2 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'same'], [4, 'msg-4']]);
+  });
+
+  /**
+   * Review of 1869b868 (po-2026) — the stored copies are looked up among the
+   * rows stored BEFORE the run. Two identical rows past the anchor, both
+   * missing, in different chunks: the run writes the first one before it
+   * reaches the second, and its own write is no proof that the second is held.
+   */
+  test("the run's own writes do not stand for a later identical row", async () => {
+    const dup = (uuid: string) => JSON.stringify({
+      type: 'assistant', message: { role: 'assistant', content: 'dup' }, timestamp: ts(3), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), line(1), line(2), dup('u-dup-1'), dup('u-dup-2'), line(5)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 3 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 1 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(3);
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'dup'], [4, 'dup'], [5, 'msg-5']]);
+  });
+
   test('a row carrying NUL is recognized as its stored copy (U+FFFD) and not planned again', async () => {
     const lines = Array.from({ length: 5 }, (_, i) => line(i));
     lines[2] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'x\x00y' }, timestamp: ts(2), uuid: 'u-2' });

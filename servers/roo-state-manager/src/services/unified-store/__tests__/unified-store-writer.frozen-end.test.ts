@@ -16,6 +16,7 @@
 
 import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
+import { getUnifiedStoreWriter, resetWriterInstance, readMessageAppendCounters } from '../writer-factory.js';
 import type { MessageRow } from '../types.js';
 
 const mockQuery = vi.fn();
@@ -95,9 +96,9 @@ function mockStored(
     }
     // The stored rows at given instants, at or below a seq — anywhere in the task.
     if (typeof sql === 'string' && sql.includes('ts = ANY($2::timestamptz[])')) {
-      const instants = new Set((params?.[1] as string[]).map(stamp => Date.parse(stamp)));
+      const stamps = new Set((params?.[1] as string[]).map(stamp => Date.parse(stamp)));
       const maxSeq = params?.[2] as number;
-      const rows = all.filter(r => instants.has(Date.parse(r.ts)) && r.seq <= maxSeq);
+      const rows = all.filter(r => stamps.has(Date.parse(r.ts)) && r.seq <= maxSeq);
       return Promise.resolve({ rows, rowCount: rows.length });
     }
     return Promise.resolve({ rows: [], rowCount: 0 });
@@ -169,7 +170,13 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
         n: storeMaxSeq + 1,
         top: storedTop,
       }],
-      [{ ...row(storeMaxSeq, storedTop.content, storedTop.ts) }]
+      // The lookback is what the store really answers: its last 64 rows. The
+      // window's positions carry the conversation's entries (GROWN + p), so the
+      // stored seq s is the window's position s - GROWN.
+      Array.from({ length: 64 }, (_, i) => {
+        const seq = storeMaxSeq - 63 + i;
+        return row(seq, `entry-${seq}`, '2026-06-01T10:00:00Z');
+      })
     );
 
     const windowRows: MessageRow[] = [];
@@ -291,6 +298,9 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     // Nothing appended: writing blindly would close the gap the heal fills.
     expect(insertCalls()).toHaveLength(0);
     expect(writer.getMetrics().messageAppendsHeld).toBe(1);
+    // A batch that shares nothing with the store is held, but nothing in it
+    // competes for the anchor: it is not ambiguous.
+    expect(writer.getMetrics().messageAppendsAmbiguous).toBe(0);
     expect(writer.getMetrics().messageAppendsAnchored).toBe(0);
     warn.mockRestore();
   });
@@ -398,6 +408,153 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     expect(insertedSeqs()).toEqual([3]);
     expect(writer.getMetrics().messageAppendsAnchored).toBe(1);
     expect(writer.getMetrics().messageAppendsHeld).toBe(0);
+  });
+
+  // ─── #5278: the stored top is the only admissible anchor ──────────────
+
+  /** The store holds 'dup' BELOW its top; the batch does not carry the top. */
+  function mockStoreWithDupBelowTop(): string {
+    const dupTs = '2026-06-01T10:01:00Z';
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 2,
+        n: 3,
+        top: { role: 'user', content: 'stored-top', ts: '2026-06-01T10:02:00Z' },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        // 58 % of the transcript rows carry an empty content: 'dup' is one.
+        row(1, '', dupTs),
+        row(2, 'stored-top', '2026-06-01T10:02:00Z'),
+      ]
+    );
+    return dupTs;
+  }
+
+  /**
+   * The form that lost a row without a trace: the batch carries 'dup' twice,
+   * around a row that was never stored, and does not carry the stored top. The
+   * anchor search used to widen to "any row the store holds" and take the LAST
+   * match: 'after' was appended, 'NEW' — before the anchor — was skipped for
+   * good, and the append counted as a success. The store has no UPDATE/DELETE
+   * and the heal writes only after the stored top: nothing would ever write
+   * 'NEW'.
+   */
+  test('#5278: [dup, NEW, dup, after] is HELD and counted ambiguous — NEW is not dropped in silence', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const dupTs = mockStoreWithDupBelowTop();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The row at the stored mark (seq 2) is the second 'dup', not the top: the
+    // batch goes through the anchored path.
+    await writer.upsertMessages([
+      row(0, '', dupTs),
+      row(1, 'NEW', '2026-06-01T10:03:00Z'),
+      row(2, '', dupTs),
+      row(3, 'after', '2026-06-01T10:04:00Z'),
+    ]);
+
+    expect(insertCalls()).toHaveLength(0);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 1,
+      messageAppendsAmbiguous: 1,
+      messageAppendsAnchored: 0,
+    });
+    // The hold is warned about, and the warning names its cause.
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('stored top');
+    warn.mockRestore();
+  });
+
+  /**
+   * The same defect with ONE match — the form a uniqueness rule on the widened
+   * search would let through. 'dup' is stored below the top: it is not the
+   * boundary. Anchoring on it skipped 'N1' and 'N2', and wrote 'N4' on the seq
+   * the heal needs for 'N1' — the hole was then closed for good.
+   */
+  test('#5278: ONE batch row matching a stored row below the top is not an anchor either — HELD', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const dupTs = mockStoreWithDupBelowTop();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await writer.upsertMessages([
+      row(0, 'N1', '2026-06-01T10:03:00Z'),
+      row(1, 'N2', '2026-06-01T10:03:30Z'),
+      row(2, '', dupTs),
+      row(3, 'N4', '2026-06-01T10:04:00Z'),
+    ]);
+
+    expect(insertCalls()).toHaveLength(0);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 1,
+      messageAppendsAmbiguous: 1,
+      messageAppendsAnchored: 0,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('stored top');
+    warn.mockRestore();
+  });
+
+  test('#5278: a hold is not a verdict — the next batch that carries the stored top is appended', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const dupTs = mockStoreWithDupBelowTop();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The top is absent from the batch: nothing is appended.
+    await writer.upsertMessages([
+      row(0, '', dupTs),
+      row(1, 'NEW', '2026-06-01T10:03:00Z'),
+      row(3, 'after', '2026-06-01T10:04:00Z'),
+    ]);
+    expect(insertCalls()).toHaveLength(0);
+
+    // The next batch carries the stored top: it anchors the append, and what
+    // follows it is written — 'NEW' first, since it follows the top here.
+    await writer.upsertMessages([
+      row(0, 'stored-top', '2026-06-01T10:02:00Z'),
+      row(1, 'NEW', '2026-06-01T10:03:00Z'),
+      row(2, 'after', '2026-06-01T10:04:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['NEW', 'after']);
+    expect(insertedSeqs()).toEqual([3, 4]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsHeld: 1,
+      messageAppendsAmbiguous: 1,
+      messageAppendsAnchored: 1,
+    });
+    warn.mockRestore();
+  });
+
+  test('#5278: a held batch is readable from the process writer — the surface roosync_diagnose reports', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubEnv('UNIFIED_STORE_DUAL_WRITE', '1');
+    vi.stubEnv('UNIFIED_STORE_PG_URL', 'postgres://test:test@localhost:5432/unified_store');
+    resetWriterInstance();
+    try {
+      mockStoreWithDupBelowTop();
+      const writer = getUnifiedStoreWriter() as PgUnifiedStoreWriter;
+      await writer.upsertMessages([
+        row(0, '', '2026-06-01T10:01:00Z'),
+        row(1, 'NEW', '2026-06-01T10:03:00Z'),
+        row(2, '', '2026-06-01T10:01:00Z'),
+        row(3, 'after', '2026-06-01T10:04:00Z'),
+      ]);
+
+      expect(readMessageAppendCounters()).toEqual({
+        anchored: 0, held: 1, ambiguous: 1, preAnchorSkipped: 0, preAnchorAbsent: 0,
+      });
+    } finally {
+      resetWriterInstance();
+      vi.unstubAllEnvs();
+      error.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   test('the stored top is the boundary — a row before it is not written', async () => {
@@ -579,6 +736,44 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
   });
 
   /**
+   * Review of 1869b868 (po-2026) — the role is part of a row's identity. An
+   * assistant 'late' and a user 'late' share an instant past the anchor; the
+   * store holds the user one. The assistant row comes first in the batch: the
+   * user copy does not stand for it.
+   */
+  test('a stored copy of another role does not stand for a row', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const at = (minute: number, second = 0) =>
+      new Date(Date.UTC(2026, 5, 1, 10, minute, second)).toISOString();
+    const transcript = [
+      ...Array.from({ length: 100 }, (_, i) => row(i, `r${i}`, at(i))),
+      row(100, 'late', at(10, 30), 'assistant'),
+      row(101, 'late', at(10, 30), 'user'),
+      row(102, 'r100', at(100)),
+    ];
+    // The store, ranked by timestamp: r0..r10, the USER 'late', r11..r99 — seq 0..100.
+    const storedOrder = [
+      ...transcript.slice(0, 11),
+      transcript[101],
+      ...transcript.slice(11, 100),
+    ];
+    const stored = storedOrder.map((r, seq) => ({ ...r, seq }));
+    const top = stored[stored.length - 1];
+    mockStored(
+      [{ task_id: 'task-1', max_seq: 100, n: 101, top: { role: top.role, content: top.content, ts: top.ts } }],
+      stored.slice(-64),
+      stored
+    );
+
+    await writer.upsertMessages(transcript);
+
+    expect(insertedContents()).toEqual(['late', 'r100']);
+    expect((insertCalls()[0][1] as unknown[])[3]).toEqual(['assistant', 'user']);
+    expect(insertedSeqs()).toEqual([101, 102]);
+  });
+
+  /**
    * Review 6293006311 — `sanitizeText` stores NUL as U+FFFD (#3342). A batch row
    * carrying NUL must be recognized as the row the store holds; compared raw,
    * it was not, and was written again.
@@ -668,5 +863,281 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     ]);
 
     expect(insertedSeqs()).toEqual([0, 1]);
+  });
+
+  // ─── #5278 (reliquat): the rows placed BEFORE the anchor ─────────────
+
+  /**
+   * The form the coordinator added to #5278: the store holds s0..top, the batch
+   * places a row it never received BEFORE the top. The anchor is correct and
+   * unique, the append writes what follows it — and the prefix row used to be
+   * lost in silence. That hole is permanent: the header catches up, so the heal
+   * no longer selects the session, and the heal itself writes only past the
+   * stored top.
+   */
+  test('#5278: a row before a CORRECT anchor is counted and warned — not skipped in silence', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 3,
+        n: 4,
+        top: { role: 'user', content: 'stored-top', ts: '2026-06-01T10:02:00Z' },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, 'stored-2', '2026-06-01T10:01:30Z'),
+        row(3, 'stored-top', '2026-06-01T10:02:00Z'),
+      ]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await writer.upsertMessages([
+      row(0, 'NEVER-STORED', '2026-06-01T10:00:30Z'),
+      row(1, 'stored-top', '2026-06-01T10:02:00Z'),
+      row(2, 'new-A', '2026-06-01T10:03:00Z'),
+      row(3, 'new-B', '2026-06-01T10:04:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['new-A', 'new-B']);
+    expect(insertedSeqs()).toEqual([4, 5]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 1,
+      // No stored row carries the user role at 10:00:30: really absent.
+      messageAppendsPreAnchorAbsent: 1,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    const line = String(warn.mock.calls[0][0]);
+    expect(line).toContain('1 row(s)');
+    expect(line).toContain('1 absent');
+    warn.mockRestore();
+  });
+
+  /**
+   * The benign cause, on the anchored path: a prefix row the store holds under
+   * another serialization (same role, same instant) is a drift — ignoring it is
+   * correct, and it is counted apart from the rows that are really absent.
+   */
+  test('#5278: a DRIFTED prefix row is counted drifted, not absent', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 3,
+        n: 4,
+        top: { role: 'user', content: 'stored-top', ts: '2026-06-01T10:02:00Z' },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, 'stored-2', '2026-06-01T10:01:30Z'),
+        row(3, 'stored-top', '2026-06-01T10:02:00Z'),
+      ]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // A window shifted by one: the row at the mark is not the top, so the
+    // anchored path runs. 'cut-differently' carries 'stored-1''s role and
+    // instant with another content.
+    await writer.upsertMessages([
+      row(0, 'cut-differently', '2026-06-01T10:01:00Z'),
+      row(1, 'stored-2', '2026-06-01T10:01:30Z'),
+      row(2, 'stored-top', '2026-06-01T10:02:00Z'),
+      row(3, 'new', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(insertedSeqs()).toEqual([4]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 1,
+      // Same role and instant as a stored row: drift, not absence.
+      messageAppendsPreAnchorAbsent: 0,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('1 drifted');
+    warn.mockRestore();
+  });
+
+  /**
+   * Review 6293006311 (Hermes, 11/12) — a prefix row the store holds AS IT
+   * STANDS, but deeper than the lookback: the window omits the rows in
+   * between, so the batch row's position says nothing about the stored
+   * position. The store was asked about the role and the instant alone, which
+   * cannot tell an identical row from one stored under another serialization:
+   * the row was counted as a skipped prefix — a false finding — while nothing
+   * was lost or reserialized (the reviewer's replay read it as "drifted").
+   * The store is asked WITH its content now, and an identical row is not a
+   * finding at all.
+   */
+  test('#5278: a prefix row the store holds AS IT STANDS, deeper than the lookback, is not a finding', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const storedRow = (seq: number): MessageRow =>
+      row(seq, `m${seq}`, new Date(Date.parse('2026-06-01T00:00:00Z') + seq * 60_000).toISOString());
+    const all = Array.from({ length: 70 }, (_, i) => storedRow(i));
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 69,
+        n: 70,
+        top: { role: 'user', content: 'm69', ts: storedRow(69).ts },
+      }],
+      all.slice(-64),
+      all
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // A window that skips the rows in between: m0 sits just before the top in
+    // the batch, and the store holds it at seq 0 — far outside the lookback.
+    await writer.upsertMessages([
+      row(0, 'm0', storedRow(0).ts),
+      row(1, 'm69', storedRow(69).ts),
+      row(2, 'new', new Date(Date.parse('2026-06-01T00:00:00Z') + 70 * 60_000).toISOString()),
+    ]);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      // The store holds m0 as it stands: nothing was skipped, nothing is drifted.
+      messageAppendsPreAnchorSkipped: 0,
+      messageAppendsPreAnchorAbsent: 0,
+    });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  /**
+   * The reach bound: only the 63 rows nearest the anchor are examined, so the
+   * head of a normal batch is never reported as a skipped prefix. The lookup
+   * answers from the tail here, so the 5 batch rows before the window would
+   * count as holes if they were examined.
+   */
+  test('#5278: rows beyond the lookback are not counted — a full transcript is not a finding', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const storedRow = (seq: number): MessageRow =>
+      row(seq, `m${seq}`, new Date(Date.parse('2026-06-01T00:00:00Z') + seq * 60_000).toISOString());
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 69,
+        n: 70,
+        top: { role: 'user', content: 'm69', ts: storedRow(69).ts },
+      }],
+      Array.from({ length: 64 }, (_, i) => storedRow(6 + i))
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // A window that starts one row after the conversation's first entry: its
+    // positions are not the conversation's seqs, so the anchored path runs.
+    const batch = Array.from({ length: 71 }, (_, i) => row(i, `m${i + 1}`, storedRow(i + 1).ts));
+    await writer.upsertMessages(batch);
+
+    expect(insertedContents()).toEqual(['m70', 'm71']);
+    expect(insertedSeqs()).toEqual([70, 71]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 0,
+      messageAppendsPreAnchorAbsent: 0,
+    });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  /**
+   * Review 6304240697 (po-2026), case P6: the "held instant" carries the ROLE.
+   * A stored USER row at the instant of an absent ASSISTANT row does not make
+   * that row "drifted" — no stored row carries the assistant role there. With
+   * the role dropped from the key, this row was reported drifted and the
+   * absent count lost it; no other test saw that.
+   */
+  test('#5278: a stored row of ANOTHER role at the same instant does not make a prefix row drifted', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 3,
+        n: 4,
+        top: { role: 'user', content: 'stored-top', ts: '2026-06-01T10:02:00Z' },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, 'stored-2', '2026-06-01T10:01:30Z'),
+        row(3, 'stored-top', '2026-06-01T10:02:00Z'),
+      ]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The same shifted window as the drift case, but the prefix row is an
+    // ASSISTANT row at 'stored-1''s instant — the store holds a USER row there.
+    await writer.upsertMessages([
+      row(0, 'assistant-never-stored', '2026-06-01T10:01:00Z', 'assistant'),
+      row(1, 'stored-2', '2026-06-01T10:01:30Z'),
+      row(2, 'stored-top', '2026-06-01T10:02:00Z'),
+      row(3, 'new', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(insertedSeqs()).toEqual([4]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 1,
+      messageAppendsPreAnchorAbsent: 1,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('1 absent');
+    warn.mockRestore();
+  });
+
+  /**
+   * Review 6304240697 (po-2026), case P7: a twin of the hole sits in the batch
+   * BEFORE the reach, and the store holds one copy — the twin's own. That copy
+   * stands for the twin, not for the hole near the anchor: the hole is
+   * counted. Without the `earlier` term the twin's copy was spent on the hole
+   * and it went unreported; no other test saw that.
+   */
+  test('#5278: a twin beyond the reach keeps its stored copy — the hole near the anchor is counted', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const storedRow = (seq: number): MessageRow =>
+      row(seq, `m${seq}`, new Date(Date.parse('2026-06-01T00:00:00Z') + seq * 60_000).toISOString());
+    const all = Array.from({ length: 70 }, (_, i) => storedRow(i));
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 69,
+        n: 70,
+        top: { role: 'user', content: 'm69', ts: storedRow(69).ts },
+      }],
+      all.slice(-64),
+      all
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // m0 (index 0) is beyond the 63-row reach of the anchor (index 70); its
+    // twin (index 69, same role, instant and content) sits just before the
+    // anchor and was never stored — the store holds ONE copy, at seq 0.
+    const batch = [
+      ...Array.from({ length: 69 }, (_, i) => storedRow(i)),
+      row(0, 'm0', storedRow(0).ts),
+      storedRow(69),
+      row(0, 'new', new Date(Date.parse('2026-06-01T00:00:00Z') + 70 * 60_000).toISOString()),
+    ].map((r, i) => ({ ...r, seq: i }));
+    await writer.upsertMessages(batch);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(insertedSeqs()).toEqual([70]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 1,
+    });
+    warn.mockRestore();
   });
 });
