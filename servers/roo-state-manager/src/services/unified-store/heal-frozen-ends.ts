@@ -36,8 +36,16 @@ import { ClaudeStorageDetector } from '../../utils/claude-storage-detector.js';
 export type HealStatus =
   | 'healed'
   | 'partial'
+  /**
+   * The store's lag for this task is under the floor (`minLagHours`), or is an
+   * epoch artefact (more than 3 650 days — a timestamp read in the wrong unit).
+   * Reported only for the tasks a run was asked for by name (`explainSkipped`).
+   */
   | 'not-frozen'
+  /** This seat holds no transcript for the task. */
   | 'no-transcript'
+  /** #5266: the store holds no header for the task — nothing to anchor on. */
+  | 'not-in-store'
   | 'no-anchor'
   | 'already-complete'
   /**
@@ -76,6 +84,17 @@ export interface HealSessionReport {
    * backfilled.
    */
   displacedRows: number;
+  /**
+   * Lines of the transcript the reader set aside (`streamSessionChunks().invalid`):
+   * lines that do not parse AND entries without a timestamp. Reported, but they
+   * do not make the run `partial`: the second kind are session metadata
+   * (`last-prompt`, `atis-latch`, `mode`, `session-owner`…), never a message —
+   * measured on ai-01 (11/12): 1 425 764 such lines in 1 227 of 1 611
+   * transcripts, against 27 lines that do not parse, in 6. A line that does not
+   * parse is not a row the store could hold either. Undefined when pass 2 did
+   * not run.
+   */
+  skippedLines?: number;
   error?: string;
 }
 
@@ -94,6 +113,14 @@ export interface HealOptions {
   maxRowsPerSession?: number;
   /** Rows per INSERT. Default 500. */
   chunkRows?: number;
+  /**
+   * Report the requested tasks the run leaves out, with the reason —
+   * `not-in-store` (the store holds no header for it) or `not-frozen` (lag
+   * under the floor, or an epoch artefact). Off by default: on a whole seat it
+   * would list every live session. The CLI turns it on for `--task`, so a run
+   * asked for ONE session never ends in silence.
+   */
+  explainSkipped?: boolean;
   onReport?: (report: HealSessionReport) => void;
 }
 
@@ -103,14 +130,40 @@ export interface HealTotals {
   byStatus: Record<HealStatus, number>;
   rowsPlanned: number;
   rowsWritten: number;
+  /**
+   * Sessions left out because their lag is an epoch artefact (> 3 650 days):
+   * sorted by lag, one of them would otherwise come FIRST and take the place of
+   * a real frozen session under `--limit 1`.
+   */
+  epochArtifacts: number;
 }
+
+/**
+ * #5266 — a lag of decades is not a frozen end: it is a timestamp read in the
+ * wrong unit. The same bound as the read-only probe
+ * (`scripts/pg/probe-frozen-session-ends.mjs`, `EPOCH_ARTIFACT_S`), so the heal
+ * and the probe count the same sessions.
+ */
+const EPOCH_ARTIFACT_HOURS = 3650 * 24;
 
 function sameTsRole(a: MessageRow, b: MessageRow): boolean {
   return a.role === b.role && Date.parse(a.ts) === Date.parse(b.ts);
 }
 
+/**
+ * #5266 — the store replaces the NUL bytes PostgreSQL rejects with U+FFFD
+ * (`sanitizeText`, #3342), so a stored content can differ from the transcript's
+ * by exactly that substitution. Every comparison normalizes both sides: a row
+ * carrying NUL that is not recognized as stored would be written a second time.
+ */
+const NUL_RE = /\x00/g;
+
+function normalizeStoredText(text: string | null | undefined): string {
+  return (text ?? '').replace(NUL_RE, '\uFFFD');
+}
+
 function sameMessage(a: MessageRow, b: MessageRow): boolean {
-  return sameTsRole(a, b) && (a.content ?? '') === (b.content ?? '');
+  return sameTsRole(a, b) && normalizeStoredText(a.content) === normalizeStoredText(b.content);
 }
 
 /**
@@ -158,26 +211,11 @@ function resolveAnchor(scan: AnchorScan): { index: number; ambiguous: boolean } 
 }
 
 /**
- * #5266 — the store replaces the NUL bytes PostgreSQL rejects with U+FFFD
- * (`sanitizeText`, #3342), so a stored content can differ from the planned one
- * by exactly that substitution. The comparison normalizes both sides.
- */
-const NUL_RE = /\x00/g;
-
-function normalizeStoredText(text: string | null | undefined): string {
-  return (text ?? '').replace(NUL_RE, '\uFFFD');
-}
-
-/**
  * Is the stored row the planned row? Role, instant and content — the identity
- * of a message. The content is normalized on both sides (see above).
+ * of a message, the content normalized on both sides (`normalizeStoredText`).
  */
 function sameStoredRow(stored: MessageRow, planned: MessageRow): boolean {
-  return (
-    stored.role === planned.role &&
-    Date.parse(stored.ts) === Date.parse(planned.ts) &&
-    normalizeStoredText(stored.content) === normalizeStoredText(planned.content)
-  );
+  return sameMessage(stored, planned);
 }
 
 /**
@@ -251,7 +289,7 @@ export async function healFrozenSession(
   };
   try {
     const range = await readRange(writer, taskId);
-    if (!range) return { ...report, status: 'no-transcript' };
+    if (!range) return { ...report, status: 'not-in-store', error: 'the store holds no header for this task' };
     report.rowsBefore = range.rows;
     const headerMs = range.header_last_ts ? Date.parse(range.header_last_ts) : NaN;
     const lastMs = range.last_msg_ts ? Date.parse(range.last_msg_ts) : NaN;
@@ -316,16 +354,23 @@ export async function healFrozenSession(
       // The rows up to and including the anchor are not candidates.
       const from = Math.max(0, anchorIndex + 1 - position);
       position += rows.length;
+      // A row the store already holds is not written again. A store written
+      // before the fix numbers its rows by timestamp — which is not monotone —
+      // so such a row can sit ANY distance below the stored top, past the reach
+      // of the tail: the rows the tail does not recognize are looked up in the
+      // whole task by their instant, among the rows stored BEFORE this run
+      // (`range.max_seq`), never among the ones the run itself wrote.
+      const unknown = rows.slice(from).filter(row => !alreadyStored(row));
+      const deep = unknown.length === 0 || range.rows === 0
+        ? []
+        : await writer.readMessagesAt(taskId, unknown.map(row => row.ts), range.max_seq);
       for (let at = from; at < rows.length; at++) {
         const row = rows[at];
         if (planned >= maxRows) {
           incomplete = true;
           return false;
         }
-        // A row the store already holds is not written again: the store's last
-        // rows are the anchor's, and a store written before the fix numbers its
-        // rows by timestamp — which is not monotone.
-        if (alreadyStored(row)) continue;
+        if (alreadyStored(row) || deep.some(stored => sameMessage(stored, row))) continue;
         planned++;
         const plannedRow = { ...row, seq: nextSeq++ };
         if (firstPlanned === null) firstPlanned = plannedRow;
@@ -337,6 +382,7 @@ export async function healFrozenSession(
     });
 
     await flush();
+    report.skippedLines = stream.invalid;
     // A run stopped by `maxRows` is a bound, not a failed read.
     const readFailed = !stream.complete && !incomplete;
     // On a file that was not read to its end, "already complete" is a guess —
@@ -414,11 +460,21 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     scanned: 0,
     processed: 0,
     byStatus: {
-      healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0,
+      healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0, 'not-in-store': 0,
       'no-anchor': 0, 'already-complete': 0, 'ambiguous-anchor': 0, 'write-failed': 0, error: 0,
     },
     rowsPlanned: 0,
     rowsWritten: 0,
+    epochArtifacts: 0,
+  };
+
+  // A task the run leaves out, reported with its reason (`explainSkipped`).
+  const skip = (taskId: string, status: 'not-frozen' | 'not-in-store', lagHours: number, error: string): void => {
+    if (!options.explainSkipped) return;
+    const report: HealSessionReport = { taskId, status, lagHours, rowsBefore: 0, rowsPlanned: 0, displacedRows: 0, error };
+    reports.push(report);
+    totals.byStatus[status]++;
+    options.onReport?.(report);
   };
 
   // Measure every candidate in bounded round trips, then keep the frozen ones.
@@ -439,14 +495,28 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
       }
       continue;
     }
+    const answered = new Set<string>();
     for (const range of ranges) {
       totals.scanned++;
-      if (range.header_last_ts && range.last_msg_ts) {
-        const lag = (Date.parse(range.header_last_ts) - Date.parse(range.last_msg_ts)) / 3_600_000;
-        if (lag >= minLagHours) measured.push({ taskId: range.task_id, lagHours: lag });
+      answered.add(range.task_id);
+      const lag = range.header_last_ts && range.last_msg_ts
+        ? (Date.parse(range.header_last_ts) - Date.parse(range.last_msg_ts)) / 3_600_000
+        : NaN;
+      if (!Number.isFinite(lag)) {
+        skip(range.task_id, 'not-frozen', 0, 'the store holds no message or no header timestamp for this task — no lag to measure');
+      } else if (lag > EPOCH_ARTIFACT_HOURS) {
+        totals.epochArtifacts++;
+        skip(range.task_id, 'not-frozen', lag, `a lag of ${Math.round(lag / 24)} days is an epoch artefact (a timestamp read in the wrong unit), not a frozen end`);
+      } else if (lag >= minLagHours) {
+        measured.push({ taskId: range.task_id, lagHours: lag });
+      } else {
+        skip(range.task_id, 'not-frozen', Math.max(0, lag), `${Math.max(0, lag).toFixed(1)} h behind its header, under the ${minLagHours} h floor`);
       }
     }
     totals.scanned += Math.max(0, slice.length - ranges.length);
+    for (const taskId of slice) {
+      if (!answered.has(taskId)) skip(taskId, 'not-in-store', 0, 'the store holds no header for this task');
+    }
   }
   measured.sort((a, b) => b.lagHours - a.lagHours);
 

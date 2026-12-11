@@ -451,6 +451,23 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   /**
+   * #5266 — the stored rows of a task at these instants, at or below `maxSeq`,
+   * whatever their distance from the top: what tells the heal that a transcript
+   * row past the anchor is already stored deeper than its tail reaches.
+   */
+  async readMessagesAt(taskId: string, stamps: string[], maxSeq: number): Promise<MessageRow[]> {
+    if (stamps.length === 0) return [];
+    if (!this.pool) await this.init(); // #2816: self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      return await this.readStoredAt(client, taskId, stamps, maxSeq);
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
    * #5266 — the rows of a task inside a closed seq range, as a bounded
    * summary: the count and the two boundary rows.
    *
@@ -1493,9 +1510,19 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   ): boolean {
     return (
       a.role === b.role &&
-      (a.content ?? '') === (b.content ?? '') &&
+      PgUnifiedStoreWriter.storedText(a.content) === PgUnifiedStoreWriter.storedText(b.content) &&
       Date.parse(a.ts) === Date.parse(b.ts)
     );
+  }
+
+  /**
+   * #5266: a content as the store holds it. `sanitizeText` (#3342) writes NUL as
+   * U+FFFD, so a batch row carrying NUL differs from its own stored copy by that
+   * substitution alone — compared raw, it would not be recognized, and would be
+   * written again.
+   */
+  private static storedText(content: string | null): string {
+    return (content ?? '').replace(/\x00/g, PgUnifiedStoreWriter.NUL_REPLACEMENT);
   }
 
   /**
@@ -1602,8 +1629,16 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
 
     // A row the store already holds is not written again — a store written
     // before the fix numbers its rows by timestamp, and a timestamp that is not
-    // monotone puts one of them after the anchor.
-    const fresh = batch.slice(anchor + 1).filter(row => !alreadyStored(row));
+    // monotone puts one of them after the anchor. Such a row can sit ANY
+    // distance below the stored top (a compaction entry carries an old
+    // timestamp), not only inside the lookback: the rows the lookback does not
+    // recognize are looked up in the whole task, by their instant. The store
+    // has no UPDATE/DELETE on `messages`, so a row written twice stays twice.
+    const after = batch.slice(anchor + 1).filter(row => !alreadyStored(row));
+    const deep = after.length === 0
+      ? []
+      : await this.readStoredAt(client, taskId, after.map(row => row.ts), state.maxSeq);
+    const fresh = after.filter(row => !deep.some(stored => PgUnifiedStoreWriter.sameMessage(stored, row)));
     if (fresh.length === 0) return [];
     this.metrics.messageAppendsAnchored++;
     return fresh.map((row, i) => ({ ...row, seq: state.maxSeq + 1 + i }));
@@ -1642,6 +1677,34 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         WHERE task_id = $1 AND seq >= $2 AND seq <= $3
         ORDER BY seq ASC`,
       [taskId, from, maxSeq]
+    );
+    return (rows ?? []).map((r: Record<string, unknown>) => PgUnifiedStoreWriter.toMessageRow(r));
+  }
+
+  /**
+   * #5266: the stored rows of a task at these instants, at or below `maxSeq` —
+   * whatever their distance from the top. Only the rows the store held BEFORE
+   * the caller's writes count (`maxSeq`): a row a heal wrote a moment ago is
+   * the heal's own, not a proof that the transcript row was already stored.
+   * Unparseable instants are left out: such a row matches no stored row.
+   */
+  private async readStoredAt(
+    client: pg.PoolClient,
+    taskId: string,
+    stamps: string[],
+    maxSeq: number
+  ): Promise<MessageRow[]> {
+    const instants = [...new Set(stamps
+      .map(stamp => Date.parse(stamp))
+      .filter(ms => Number.isFinite(ms))
+      .map(ms => new Date(ms).toISOString()))];
+    if (instants.length === 0) return [];
+    const { rows } = await client.query(
+      `SELECT task_id, message_id, seq, role, content, tool_calls, ts
+         FROM messages
+        WHERE task_id = $1 AND ts = ANY($2::timestamptz[]) AND seq <= $3
+        ORDER BY seq ASC`,
+      [taskId, instants, maxSeq]
     );
     return (rows ?? []).map((r: Record<string, unknown>) => PgUnifiedStoreWriter.toMessageRow(r));
   }

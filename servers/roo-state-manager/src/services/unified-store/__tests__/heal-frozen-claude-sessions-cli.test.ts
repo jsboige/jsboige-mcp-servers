@@ -35,7 +35,7 @@ const STUBS: Record<string, string> = {
   // The run's totals are the test's, through the env: what is under test is
   // what the script DOES with them.
   'services/unified-store/heal-frozen-ends.js': `
-    const ZERO = { healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0, 'no-anchor': 0,
+    const ZERO = { healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0, 'not-in-store': 0, 'no-anchor': 0,
                    'already-complete': 0, 'ambiguous-anchor': 0, 'write-failed': 0, error: 0 };
     export async function healFrozenSessions() {
       const byStatus = { ...ZERO, ...JSON.parse(process.env.HEAL_CLI_BY_STATUS ?? '{}') };

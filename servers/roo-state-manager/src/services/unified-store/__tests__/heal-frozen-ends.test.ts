@@ -58,6 +58,13 @@ class FakeWriter extends NullUnifiedStoreWriter {
         return this.rows.slice(-limit);
     }
 
+    /** The stored rows of a task at these instants, at or below `maxSeq` — anywhere in the task. */
+    override async readMessagesAt(taskId: string, stamps: string[], maxSeq: number): Promise<MessageRow[]> {
+        const instants = new Set(stamps.map(stamp => Date.parse(stamp)));
+        return this.rows.filter(row =>
+            row.task_id === taskId && row.seq <= maxSeq && instants.has(Date.parse(row.ts)));
+    }
+
     /** What the store holds of a task inside a seq range (#5266 review): the heal reads its plan back here. */
     override async readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange> {
         const rows = this.rows
@@ -204,6 +211,92 @@ describe('heal-frozen-ends — #5266', () => {
 
     expect(report.status).toBe('healed');
     expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'msg-3'], [4, 'msg-4']]);
+  });
+
+  /**
+   * Review 6293006311 — the heal's tail is 256 rows. A store written before the
+   * fix ranks its rows by timestamp: a compaction entry with an OLD timestamp
+   * sits deep under the top (seq 11 of 301), past the tail, while in the file
+   * it comes AFTER the stored top. It must not be planned a second time.
+   */
+  test('a late row stored deeper than the tail is not written a second time', async () => {
+    const late = JSON.stringify({
+      type: 'user', message: { role: 'user', content: 'late' },
+      timestamp: new Date(BASE_MS + 10 * 60_000 + 30_000).toISOString(), uuid: 'u-late',
+    });
+    // File order: msg-0..msg-299, 'late' (timestamp between msg-10 and msg-11), msg-300..msg-309.
+    const lines = [
+      ...Array.from({ length: 300 }, (_, i) => line(i)),
+      late,
+      ...Array.from({ length: 10 }, (_, k) => line(300 + k)),
+    ];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    // The store, ranked by timestamp: msg-0..msg-10, 'late', msg-11..msg-299 — seq 0..300.
+    const lateRow: MessageRow = {
+      task_id: 'claude-proj--session', message_id: null, seq: 11, role: 'user', content: 'late',
+      tool_calls: null, ts: new Date(BASE_MS + 10 * 60_000 + 30_000).toISOString(),
+    };
+    writer.rows = [
+      ...Array.from({ length: 11 }, (_, i) => storedRow(i, i)),
+      lateRow,
+      ...Array.from({ length: 289 }, (_, k) => storedRow(12 + k, 11 + k)),
+    ];
+    writer.headerLastTs = ts(309);
+    expect(writer.rows.slice(-256).some(r => r.content === 'late')).toBe(false);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(10);
+    expect(writer.rows.filter(r => r.content === 'late')).toHaveLength(1);
+    expect(writer.rows.slice(301).map(r => [r.seq, r.content])).toEqual(
+      Array.from({ length: 10 }, (_, k) => [301 + k, `msg-${300 + k}`])
+    );
+  });
+
+  test('a row carrying NUL is recognized as its stored copy (U+FFFD) and not planned again', async () => {
+    const lines = Array.from({ length: 5 }, (_, i) => line(i));
+    lines[2] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'x\x00y' }, timestamp: ts(2), uuid: 'u-2' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    // The stored copy of line 2 carries U+FFFD where the transcript has NUL
+    // (#3342), and sits under the stored top 'msg-1'.
+    writer.rows = [storedRow(0, 0), { ...storedRow(1, 2), content: 'x\uFFFDy' }, storedRow(2, 1)];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+  });
+
+  test('the lines the reader sets aside are reported and do not make the run partial', async () => {
+    const lines = Array.from({ length: 6 }, (_, i) => line(i));
+    // Session metadata without a timestamp (the kind measured by the million on
+    // ai-01), and one line that does not parse.
+    lines.splice(3, 0, JSON.stringify({ type: 'last-prompt', lastPrompt: 'x' }), '{"type": "user", "message": ');
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 3 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.skippedLines).toBe(2);
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(3);
+  });
+
+  test('a task the store holds no header for is `not-in-store`, not `no-transcript`', async () => {
+    await transcript(3);
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockResolvedValue([]);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('not-in-store');
+    expect(writer.writes).toHaveLength(0);
   });
 
   test('the anchor is matched on ts and role alone when the stored content was cut differently', async () => {
@@ -738,5 +831,75 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     expect(totals.byStatus.error).toBe(1);
     expect(totals.rowsPlanned).toBe(0);
     expect(writer.writes).toHaveLength(0);
+  });
+  /**
+   * Review 6293006311 — an epoch artefact (a timestamp read in the wrong unit,
+   * decades of "lag") sorted FIRST and took the place of the real frozen
+   * session under `--limit 1`. The probe leaves those out; so does the heal.
+   */
+  test('an epoch artefact is left out and counted — `--limit 1` takes the real frozen session', async () => {
+    const writer = new FakeWriter();
+    for (const taskId of ['artefact', 'frozen']) {
+      writer.rows.push(...Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: taskId })));
+    }
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.map((taskId): UnifiedStoreMessageRange => {
+        const rows = writer.rows.filter(row => row.task_id === taskId);
+        return {
+          task_id: taskId,
+          rows: rows.length,
+          max_seq: rows.length ? Math.max(...rows.map(row => row.seq)) : 0,
+          first_msg_ts: ts(0),
+          last_msg_ts: ts(9),
+          header_last_ts: new Date(BASE_MS + 9 * 60_000 + (taskId === 'artefact' ? 20_000 * 24 : 48) * HOURS).toISOString(),
+          header_msg_count: 20,
+        };
+      }));
+    vi.spyOn(writer, 'readMessageTail').mockImplementation(async (taskId: string) =>
+      writer.rows.filter(row => row.task_id === taskId).slice(-256));
+    vi.spyOn(writer, 'readMessagesAt').mockResolvedValue([]);
+
+    const { reports, totals } = await healFrozenSessions({
+      writer,
+      taskIds: ['artefact', 'frozen'],
+      resolveTranscript: () => filePath,
+      limit: 1,
+    });
+
+    expect(reports.map(r => r.taskId)).toEqual(['frozen']);
+    expect(totals.epochArtifacts).toBe(1);
+    expect(totals.processed).toBe(1);
+  });
+
+  test('a task asked for by name never ends in silence: `not-frozen` and `not-in-store` carry their reason', async () => {
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: 'recent' }));
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.filter(taskId => taskId === 'recent').map((taskId): UnifiedStoreMessageRange => ({
+        task_id: taskId,
+        rows: 10,
+        max_seq: 9,
+        first_msg_ts: ts(0),
+        last_msg_ts: ts(9),
+        header_last_ts: new Date(BASE_MS + 9 * 60_000 + 2 * HOURS).toISOString(),
+        header_msg_count: 10,
+      })));
+
+    const explained = await healFrozenSessions({
+      writer,
+      taskIds: ['recent', 'unknown'],
+      resolveTranscript: () => null,
+      explainSkipped: true,
+    });
+
+    expect(explained.reports.map(r => [r.taskId, r.status])).toEqual([['recent', 'not-frozen'], ['unknown', 'not-in-store']]);
+    expect(explained.reports[0].error).toContain('under the 24 h floor');
+    expect(explained.totals.byStatus['not-frozen']).toBe(1);
+    expect(explained.totals.byStatus['not-in-store']).toBe(1);
+    expect(explained.totals.processed).toBe(0);
+
+    // Without the option (a whole seat), the run stays quiet about them.
+    const quiet = await healFrozenSessions({ writer, taskIds: ['recent', 'unknown'], resolveTranscript: () => null });
+    expect(quiet.reports).toHaveLength(0);
   });
 });

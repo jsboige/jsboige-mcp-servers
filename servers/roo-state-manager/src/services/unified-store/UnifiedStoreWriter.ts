@@ -90,6 +90,14 @@ export interface IUnifiedStoreWriter {
    */
   readMessageTail(taskId: string, limit: number): Promise<MessageRow[]>;
   /**
+   * #5266 — the stored rows of a task at these instants (ISO timestamps), at or
+   * below `maxSeq`, whatever their distance from the top. A store written before
+   * the fix numbers its rows by timestamp, so a row the transcript carries past
+   * the anchor can be stored far below the tail; this is how the heal tells it
+   * apart from a row the store never received. Reader semantics: throws on failure.
+   */
+  readMessagesAt(taskId: string, stamps: string[], maxSeq: number): Promise<MessageRow[]>;
+  /**
    * #5266 — what the store holds of a task inside a closed seq range: how many
    * rows, and the first and the last of them. The heal reads back the range it
    * planned to write and compares those boundaries to its plan: the row count
@@ -376,6 +384,7 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async upsertMessages(_rows: MessageRow[]): Promise<void> {}
   async readMessageRanges(_taskIds: string[]): Promise<UnifiedStoreMessageRange[]> { return []; }
   async readMessageTail(_taskId: string, _limit: number): Promise<MessageRow[]> { return []; }
+  async readMessagesAt(_taskId: string, _stamps: string[], _maxSeq: number): Promise<MessageRow[]> { return []; }
   async readMessageSeqRange(_taskId: string, _fromSeq: number, _toSeq: number): Promise<UnifiedStoreSeqRange> {
     return { rows: 0, first: null, last: null };
   }

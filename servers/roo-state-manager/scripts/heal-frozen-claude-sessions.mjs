@@ -178,6 +178,9 @@ const { reports, totals } = await healFrozenSessions({
   minLagHours: MIN_LAG_HOURS,
   limit: LIMIT,
   maxRowsPerSession: MAX_ROWS,
+  // One session asked for by name never ends in silence: when the run leaves it
+  // out, the report says why (not in the store, not frozen, epoch artefact).
+  explainSkipped: Boolean(TASK),
 });
 
 console.log('=== Result ===');
@@ -191,6 +194,9 @@ for (const [status, count] of Object.entries(totals.byStatus)) {
 if (ambiguousAnchors > 0) {
   console.log('    (ambiguous-anchor: the stored top is matched more than once in the transcript — the boundary is unknown, nothing was written past it)');
 }
+if (totals.epochArtifacts > 0) {
+  console.log(`  epoch artefacts:    ${totals.epochArtifacts} (lag over 3 650 days — a timestamp read in the wrong unit, left out)`);
+}
 console.log(`  rows planned:       ${totals.rowsPlanned}`);
 if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
 if (reports.length) {
@@ -199,7 +205,8 @@ if (reports.length) {
   for (const report of reports) {
     const after = report.rowsAfter !== undefined ? ` → ${report.rowsAfter}` : '';
     const error = report.error ? ` — ${report.error}` : '';
-    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${error}`);
+    const skipped = report.skippedLines !== undefined ? `  skippedLines=${report.skippedLines}` : '';
+    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${skipped}${error}`);
   }
 }
 console.log('');

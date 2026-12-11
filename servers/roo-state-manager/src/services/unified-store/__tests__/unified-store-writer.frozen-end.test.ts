@@ -66,7 +66,13 @@ function mockStored(
     n: number;
     top?: { role: string; content: string | null; ts: string } | null;
   }>,
-  tail: MessageRow[] = []
+  tail: MessageRow[] = [],
+  /**
+   * Every stored row — what the lookup by instant reads (#5266 review
+   * 6293006311). Defaults to the tail: a test that does not need a store deeper
+   * than its lookback is unchanged.
+   */
+  all: MessageRow[] = tail
 ) {
   mockQuery.mockImplementation((sql: string, params?: unknown[]) => {
     if (typeof sql === 'string' && sql.includes('MAX(seq)')) {
@@ -86,6 +92,13 @@ function mockStored(
     // The stored tail (the anchor candidates).
     if (typeof sql === 'string' && sql.includes('seq >= $2 AND seq <= $3')) {
       return Promise.resolve({ rows: tail, rowCount: tail.length });
+    }
+    // The stored rows at given instants, at or below a seq — anywhere in the task.
+    if (typeof sql === 'string' && sql.includes('ts = ANY($2::timestamptz[])')) {
+      const instants = new Set((params?.[1] as string[]).map(stamp => Date.parse(stamp)));
+      const maxSeq = params?.[2] as number;
+      const rows = all.filter(r => instants.has(Date.parse(r.ts)) && r.seq <= maxSeq);
+      return Promise.resolve({ rows, rowCount: rows.length });
     }
     return Promise.resolve({ rows: [], rowCount: 0 });
   });
@@ -448,6 +461,83 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     ]);
 
     // 'm3' is already stored (seq 1) → only 'm4' is written, past the top.
+    expect(insertedContents()).toEqual(['m4']);
+    expect(insertedSeqs()).toEqual([3]);
+  });
+
+  /**
+   * Review 6293006311 — the live path rewrote a late row stored deeper than its
+   * lookback. A store written before the fix ranks its rows by timestamp: a
+   * compaction entry with an OLD timestamp ('late', 10:10:30) sits at seq 11,
+   * 89 seqs under the top. In file order it comes AFTER the stored top, so it
+   * falls after the anchor, and the 64-row lookback did not reach it: it was
+   * written again at maxSeq + 1 — permanently, the store has no UPDATE/DELETE.
+   */
+  test('a late row stored deeper than the lookback is NOT written a second time', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const at = (minute: number, second = 0) =>
+      new Date(Date.UTC(2026, 5, 1, 10, minute, second)).toISOString();
+    // File order: r0..r99, then 'late' (timestamp 10:10:30), then the new 'r100'.
+    const transcript = [
+      ...Array.from({ length: 100 }, (_, i) => row(i, `r${i}`, at(i))),
+      row(100, 'late', at(10, 30)),
+      row(101, 'r100', at(100)),
+    ];
+    // The store, ranked by timestamp: r0..r10, 'late', r11..r99 — seq 0..100.
+    const storedOrder = [
+      ...transcript.slice(0, 11),
+      transcript[100],
+      ...transcript.slice(11, 100),
+    ];
+    const stored = storedOrder.map((r, seq) => ({ ...r, seq }));
+    const top = stored[stored.length - 1];
+    const lookback = stored.slice(-64);
+    expect(lookback.some(r => r.content === 'late')).toBe(false);
+    mockStored(
+      [{ task_id: 'task-1', max_seq: 100, n: 101, top: { role: top.role, content: top.content, ts: top.ts } }],
+      lookback,
+      stored
+    );
+
+    // The batch is numbered by file position: at seq 100 it carries 'late', not
+    // the stored top — the anchored path.
+    await writer.upsertMessages(transcript);
+
+    expect(insertedContents()).toEqual(['r100']);
+    expect(insertedSeqs()).toEqual([101]);
+    expect(writer.getMetrics().messageAppendsAnchored).toBe(1);
+  });
+
+  /**
+   * Review 6293006311 — `sanitizeText` stores NUL as U+FFFD (#3342). A batch row
+   * carrying NUL must be recognized as the row the store holds; compared raw,
+   * it was not, and was written again.
+   */
+  test('a row carrying NUL is recognized as its stored copy (U+FFFD) and not written twice', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 2,
+        n: 3,
+        top: { role: 'user', content: 'm2', ts: '2026-06-01T10:01:00Z' },
+      }],
+      [
+        row(0, 'm1', '2026-06-01T10:00:00Z'),
+        row(1, 'm3\uFFFD', '2026-06-01T10:02:00Z'),
+        row(2, 'm2', '2026-06-01T10:01:00Z'),
+      ]
+    );
+
+    await writer.upsertMessages([
+      row(0, 'm1', '2026-06-01T10:00:00Z'),
+      row(1, 'm2', '2026-06-01T10:01:00Z'),
+      row(2, 'm3\x00', '2026-06-01T10:02:00Z'),
+      row(3, 'm4', '2026-06-01T10:03:00Z'),
+    ]);
+
     expect(insertedContents()).toEqual(['m4']);
     expect(insertedSeqs()).toEqual([3]);
   });
