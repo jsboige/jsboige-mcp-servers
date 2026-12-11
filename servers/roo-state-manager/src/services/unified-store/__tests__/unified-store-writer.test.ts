@@ -366,6 +366,51 @@ describe('PgUnifiedStoreWriter', () => {
       const toolCallsParam = unnestCall![1][5];
       expect(toolCallsParam[0]).toBeNull();
     });
+
+    /**
+     * #5294 — `jsonb` rejects the `\u0000` escape JSON.stringify writes for NUL,
+     * and the INSERT is one statement for the whole batch: one NUL in one row's
+     * tool_calls failed every row of the batch. The string values get the same
+     * NUL → U+FFFD substitution as the text columns (#3342).
+     */
+    test('a NUL inside tool_calls never reaches the jsonb bind — the batch is sent whole', async () => {
+      const writer = createWriter();
+      await writer.init();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      await writer.upsertMessages([
+        createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', output: 'before\x00after', nested: { lines: ['a\x00'] } }] }),
+        createMessageRow({ seq: 1, tool_calls: [{ name: 'read_file', arguments: { path: '/ok.ts' } }] }),
+      ]);
+
+      const unnestCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('UNNEST')
+      );
+      const toolCallsParam = unnestCall![1][5] as (string | null)[];
+      expect(toolCallsParam).toHaveLength(2);
+      expect(toolCallsParam[0]).not.toContain('\\u0000');
+      expect(JSON.parse(toolCallsParam[0]!)).toEqual([{ name: 'bash', output: 'before�after', nested: { lines: ['a�'] } }]);
+      expect(toolCallsParam[1]).toContain('read_file');
+      expect(writer.getMetrics().nulSanitized).toBe(2);
+      warn.mockRestore();
+    });
+
+    test('a literal backslash-u-0000 text in tool_calls is kept as written', async () => {
+      const writer = createWriter();
+      await writer.init();
+
+      // Six characters, no NUL: what a tool output that PRINTS the escape carries.
+      await writer.upsertMessages([
+        createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', output: 'see \\u0000 here' }] }),
+      ]);
+
+      const unnestCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('UNNEST')
+      );
+      const toolCallsParam = unnestCall![1][5] as (string | null)[];
+      expect(JSON.parse(toolCallsParam[0]!)).toEqual([{ name: 'bash', output: 'see \\u0000 here' }]);
+      expect(writer.getMetrics().nulSanitized).toBe(0);
+    });
   });
 
   // ─── Retry + Circuit Breaker ────────────────────────────────────

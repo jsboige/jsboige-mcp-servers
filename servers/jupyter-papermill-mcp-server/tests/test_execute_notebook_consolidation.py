@@ -16,6 +16,7 @@ from papermill_mcp.services.notebook_service_consolidated import (
     ExecuteNotebookConsolidated,
 )
 from papermill_mcp.config import MCPConfig
+from papermill_mcp.core.papermill_executor import ExecutionMetrics, ExecutionResult
 
 
 # ============================================================================
@@ -23,14 +24,31 @@ from papermill_mcp.config import MCPConfig
 # ============================================================================
 
 
+def make_execution_result(
+    success: bool, errors=None, output_path: str = "/output.ipynb"
+) -> ExecutionResult:
+    """Build the real ExecutionResult PapermillExecutor.execute_notebook returns."""
+    return ExecutionResult(
+        success=success,
+        input_path="/resolved/test.ipynb",
+        output_path=output_path,
+        metrics=ExecutionMetrics(),
+        errors=errors or [],
+    )
+
+
 @pytest.fixture
-def mock_config():
+def mock_config(tmp_path):
     """Mock configuration for tests."""
     config = Mock(spec=MCPConfig)
 
     # Configure nested configuration objects
     config.papermill = Mock()
-    config.papermill.output_dir = "/test/workspace"
+    # PapermillExecutor.__init__ creates output_dir (mkdir, parents=True). The
+    # literal "/test/workspace" this file carried is creatable on a Windows
+    # drive but a PermissionError on the Linux runner: 25 tests in ERROR at
+    # setup the first time CI collected this file (run 48413809595).
+    config.papermill.output_dir = str(tmp_path / "workspace")
     config.papermill.timeout = 120
     config.papermill.kernel_name = "python3"
 
@@ -60,19 +78,41 @@ def notebook_service(mock_config):
 
     service.resolve_path = Mock(side_effect=resolve_side_effect)
 
-    # Mock internal methods
-    service.execute_notebook_solution_a = AsyncMock()
-    service.parameterize_notebook = AsyncMock()
-    service.start_notebook_async = AsyncMock()
-    service._calculate_optimal_timeout = Mock(return_value=120)
+    # The surface `_execute_sync` really calls: the PapermillExecutor the service
+    # owns (#209, 8ccd64854). Success by default; a failure test overrides
+    # `execute_notebook.return_value`.
+    service.papermill_executor.execute_notebook = AsyncMock(
+        return_value=make_execution_result(True)
+    )
 
     return service
 
 
 @pytest.fixture
-def consolidated_executor(notebook_service):
-    """Create ExecuteNotebookConsolidated instance."""
-    return ExecuteNotebookConsolidated(notebook_service)
+def fake_job_service():
+    """Stand-in for the `get_async_job_service()` singleton.
+
+    `_execute_async` and `_estimate_duration` read that singleton, not the
+    NotebookService instance (#209, 8ccd64854).
+    """
+    fake = MagicMock()
+    fake.start_notebook_async.return_value = {
+        "success": True,
+        "job_id": "test-job-123",
+        "timeout_seconds": 120,
+    }
+    fake._calculate_optimal_timeout.return_value = 300
+    return fake
+
+
+@pytest.fixture
+def consolidated_executor(notebook_service, fake_job_service):
+    """Create ExecuteNotebookConsolidated instance, singleton job service replaced."""
+    with patch(
+        "papermill_mcp.services.notebook_service_consolidated.get_async_job_service",
+        return_value=fake_job_service,
+    ):
+        yield ExecuteNotebookConsolidated(notebook_service)
 
 
 # ============================================================================
@@ -162,8 +202,8 @@ async def test_validate_invalid_report_mode(consolidated_executor):
 @pytest.mark.asyncio
 async def test_execute_notebook_sync_basic(consolidated_executor, notebook_service):
     """Test exécution synchrone basique."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -191,11 +231,8 @@ async def test_execute_notebook_sync_with_parameters(
     """Test exécution synchrone avec paramètres."""
     test_params = {"param1": "value1", "param2": 42}
 
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
-    )
-    notebook_service.parameterize_notebook = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -211,7 +248,9 @@ async def test_execute_notebook_sync_with_parameters(
 
     assert result["status"] == "success"
     assert result["parameters_injected"] == test_params
-    notebook_service.parameterize_notebook.assert_called_once()
+    # Les paramètres vont à l'exécuteur, qui les injecte nativement (#209)
+    call_args = notebook_service.papermill_executor.execute_notebook.call_args
+    assert call_args[1]["parameters"] == test_params
 
 
 @pytest.mark.asyncio
@@ -221,8 +260,8 @@ async def test_execute_notebook_sync_custom_output_path(
     """Test exécution synchrone avec output_path personnalisé."""
     custom_output = "/custom/output.ipynb"
 
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": custom_output}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True, output_path=custom_output)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -244,12 +283,8 @@ async def test_execute_notebook_sync_with_error(
     consolidated_executor, notebook_service
 ):
     """Test exécution synchrone avec erreur."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={
-            "success": False,
-            "execution_mode": "failed",
-            "error": "Execution failed",
-        }
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(False, errors=["Execution failed"])
     )
 
     with patch("pathlib.Path.exists", return_value=True):
@@ -257,8 +292,10 @@ async def test_execute_notebook_sync_with_error(
             input_path="test.ipynb", mode="sync"
         )
 
-    # Peut retourner status "failed" ou message d'erreur
-    assert result.get("status") in ["failed", "unknown"] or "message" in result
+    # L'échec remonte en status "error" ; le message vient de ExecutionResult.errors
+    assert result["status"] == "error"
+    assert result["error"]["type"] == "ExecutionError"
+    assert result["error"]["message"] == "Execution failed"
 
 
 @pytest.mark.asyncio
@@ -266,8 +303,8 @@ async def test_execute_notebook_sync_with_timeout(
     consolidated_executor, notebook_service
 ):
     """Test exécution synchrone avec timeout personnalisé."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -281,9 +318,10 @@ async def test_execute_notebook_sync_with_timeout(
             input_path="test.ipynb", mode="sync", timeout=300
         )
 
-    # Vérifier que execute_notebook_solution_a a été appelé avec timeout correct
-    call_args = notebook_service.execute_notebook_solution_a.call_args
-    assert call_args[1]["timeout"] == 600  # 2x le sync timeout
+    # Le timeout atteint l'exécuteur inchangé (le doublement appartenait à
+    # execute_notebook_solution_a, retiré par #209)
+    call_args = notebook_service.papermill_executor.execute_notebook.call_args
+    assert call_args[1]["timeout"] == 300
 
 
 # ============================================================================
@@ -292,11 +330,13 @@ async def test_execute_notebook_sync_with_timeout(
 
 
 @pytest.mark.asyncio
-async def test_execute_notebook_async_basic(consolidated_executor, notebook_service):
+async def test_execute_notebook_async_basic(consolidated_executor, fake_job_service):
     """Test exécution asynchrone basique."""
-    notebook_service.start_notebook_async = AsyncMock(
-        return_value={"success": True, "job_id": "test-job-123", "timeout_seconds": 120}
-    )
+    fake_job_service.start_notebook_async.return_value = {
+        "success": True,
+        "job_id": "test-job-123",
+        "timeout_seconds": 120,
+    }
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
         consolidated_executor, "_estimate_duration", return_value=2.0
@@ -313,18 +353,16 @@ async def test_execute_notebook_async_basic(consolidated_executor, notebook_serv
 
 @pytest.mark.asyncio
 async def test_execute_notebook_async_with_parameters(
-    consolidated_executor, notebook_service
+    consolidated_executor, fake_job_service
 ):
     """Test exécution asynchrone avec paramètres."""
     test_params = {"async_param": "value"}
 
-    notebook_service.start_notebook_async = AsyncMock(
-        return_value={
-            "success": True,
-            "job_id": "async-job-456",
-            "timeout_seconds": 180,
-        }
-    )
+    fake_job_service.start_notebook_async.return_value = {
+        "success": True,
+        "job_id": "async-job-456",
+        "timeout_seconds": 180,
+    }
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
         consolidated_executor, "_estimate_duration", return_value=3.0
@@ -336,18 +374,54 @@ async def test_execute_notebook_async_with_parameters(
     assert result["status"] == "submitted"
     assert result["parameters_injected"] == test_params
     # Vérifier que start_notebook_async a reçu les paramètres
-    call_args = notebook_service.start_notebook_async.call_args
+    call_args = fake_job_service.start_notebook_async.call_args
     assert call_args[1]["parameters"] == test_params
 
 
 @pytest.mark.asyncio
-async def test_execute_notebook_async_returns_job_id(
+async def test_execute_notebook_async_passes_kernel_name(
     consolidated_executor, notebook_service
 ):
+    """#5261 : le kernel demandé doit atteindre le service de jobs asynchrones.
+
+    Patche le provider réellement utilisé par `_execute_async` (le singleton
+    `get_async_job_service`), pas l'attribut de l'instance `NotebookService` :
+    les deux ne sont pas le même objet (les tests voisins supposent l'inverse
+    et échouent pour cette raison, indépendamment de ce correctif).
+    """
+    fake_service = MagicMock()
+    fake_service.start_notebook_async.return_value = {
+        "success": True,
+        "job_id": "async-kernel-1",
+        "timeout_seconds": 60,
+    }
+
+    with patch(
+        "papermill_mcp.services.notebook_service_consolidated.get_async_job_service",
+        return_value=fake_service,
+    ), patch("pathlib.Path.exists", return_value=True), patch.object(
+        consolidated_executor, "_estimate_duration", return_value=1.0
+    ):
+        result = await consolidated_executor.execute_notebook(
+            input_path="test.ipynb", mode="async", kernel_name="rust-wsl-sc21"
+        )
+
+    assert result["status"] == "submitted"
+    assert result["kernel_name"] == "rust-wsl-sc21"
+    call_args = fake_service.start_notebook_async.call_args
+    assert call_args[1]["kernel_name"] == "rust-wsl-sc21"
+
+
+@pytest.mark.asyncio
+async def test_execute_notebook_async_returns_job_id(
+    consolidated_executor, fake_job_service
+):
     """Test que mode async retourne toujours un job_id."""
-    notebook_service.start_notebook_async = AsyncMock(
-        return_value={"success": True, "job_id": "job-789", "timeout_seconds": 240}
-    )
+    fake_job_service.start_notebook_async.return_value = {
+        "success": True,
+        "job_id": "job-789",
+        "timeout_seconds": 240,
+    }
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
         consolidated_executor, "_estimate_duration", return_value=4.0
@@ -370,8 +444,8 @@ async def test_execute_notebook_report_mode_minimal(
     consolidated_executor, notebook_service
 ):
     """Test mode sync avec report_mode='minimal'."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -395,8 +469,8 @@ async def test_execute_notebook_report_mode_summary(
     consolidated_executor, notebook_service
 ):
     """Test mode sync avec report_mode='summary' (défaut)."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -425,8 +499,8 @@ async def test_execute_notebook_report_mode_full(
     consolidated_executor, notebook_service
 ):
     """Test mode sync avec report_mode='full'."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -460,8 +534,8 @@ async def test_execute_notebook_auto_output_path(
     consolidated_executor, notebook_service
 ):
     """Test auto-génération de output_path avec timestamp."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/auto/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True, output_path="/auto/output.ipynb")
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -546,12 +620,8 @@ async def test_execute_notebook_kernel_not_found(
     consolidated_executor, notebook_service
 ):
     """Test avec kernel inexistant."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={
-            "success": False,
-            "execution_mode": "error",
-            "error": "Kernel not found",
-        }
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(False, errors=["Kernel not found"])
     )
 
     with patch("pathlib.Path.exists", return_value=True):
@@ -560,14 +630,18 @@ async def test_execute_notebook_kernel_not_found(
         )
 
     # Le résultat doit propager le statut d'erreur
-    assert result.get("status") == "error" or "error" in result
+    assert result["status"] == "error"
+    assert result["error"]["message"] == "Kernel not found"
+    # Le kernel demandé atteint l'exécuteur (côté sync, ms#2134 côté async)
+    call_args = notebook_service.papermill_executor.execute_notebook.call_args
+    assert call_args[1]["kernel"] == "nonexistent_kernel"
 
 
 @pytest.mark.asyncio
 async def test_execute_notebook_no_parameters(consolidated_executor, notebook_service):
     """Test exécution sans paramètres (parameters=None)."""
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -598,11 +672,8 @@ async def test_execute_notebook_parameters_types(
         "dict": {"nested": "value"},
     }
 
-    notebook_service.execute_notebook_solution_a = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
-    )
-    notebook_service.parameterize_notebook = AsyncMock(
-        return_value={"success": True, "output_path": "/output.ipynb"}
+    notebook_service.papermill_executor.execute_notebook.return_value = (
+        make_execution_result(True)
     )
 
     with patch("pathlib.Path.exists", return_value=True), patch.object(
@@ -624,9 +695,9 @@ async def test_execute_notebook_parameters_types(
 # ============================================================================
 
 
-def test_estimate_duration(consolidated_executor, notebook_service):
+def test_estimate_duration(consolidated_executor, fake_job_service):
     """Test estimation de durée basée sur timeout optimal."""
-    notebook_service._calculate_optimal_timeout = Mock(return_value=300)  # 5 minutes
+    fake_job_service._calculate_optimal_timeout.return_value = 300  # 5 minutes
 
     with patch("pathlib.Path") as mock_path:
         mock_path_instance = Mock()
@@ -635,6 +706,9 @@ def test_estimate_duration(consolidated_executor, notebook_service):
         duration = consolidated_executor._estimate_duration(mock_path_instance)
 
     assert duration == 5.0  # 300s / 60 = 5 minutes
+    fake_job_service._calculate_optimal_timeout.assert_called_once_with(
+        mock_path_instance
+    )
 
 
 # ============================================================================

@@ -359,6 +359,7 @@ class ExecuteNotebookConsolidated:
                 input_path=input_path,
                 output_path=output_path,
                 parameters=parameters,
+                kernel_name=kernel_name,
                 timeout_seconds=timeout,
                 wait_seconds=2,
             )

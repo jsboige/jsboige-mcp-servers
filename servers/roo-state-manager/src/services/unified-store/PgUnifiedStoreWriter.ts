@@ -1328,8 +1328,15 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    *
    * The transformation is lossy and documented: persisted content may differ
    * from source input by NUL → U+FFFD substitutions, and only by that.
-   * JSON-bound values (tool_calls, metadata) need no sanitization:
-   * JSON.stringify escapes \u0000, so stringified JSON never carries a raw NUL.
+   *
+   * JSON-bound values are NOT safe by construction (#5294): JSON.stringify
+   * writes NUL as the escape \u0000, and PostgreSQL `jsonb` rejects that escape
+   * ("unsupported Unicode escape sequence") — one NUL in one row fails the
+   * whole batched INSERT. `messages.tool_calls` (transcript tool inputs and
+   * results) therefore goes through `jsonbSafe`, which applies the same
+   * substitution to every string VALUE before serialization. Object keys are
+   * not rewritten (a JSON replacer cannot), and the other jsonb binds (dashboard
+   * status, RooSync tags, payloads) have not been observed carrying NUL.
    */
   private static readonly NUL_RE = /\x00/g;
   private static readonly NUL_REPLACEMENT = '\uFFFD';
@@ -1345,6 +1352,17 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     }
     this.metrics.nulSanitized++;
     return value.replace(PgUnifiedStoreWriter.NUL_RE, PgUnifiedStoreWriter.NUL_REPLACEMENT) as T;
+  }
+
+  /**
+   * #5294: a value serialized for a `jsonb` bind, with NUL replaced in every
+   * string value (see the block above). A replacer, not a substitution on the
+   * serialized text: the text form of a literal backslash-u-0000 string is
+   * `\\u0000`, and rewriting the text would alter it.
+   */
+  private jsonbSafe(value: unknown): string {
+    return JSON.stringify(value, (_key, item: unknown) =>
+      typeof item === 'string' ? this.sanitizeText(item) : item);
   }
 
   /**
@@ -1903,7 +1921,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
 
     for (const row of rows) {
       // #3342: raw text params pass through sanitizeText (NUL → U+FFFD);
-      // toolCalls below is JSON.stringify'd, which escapes \u0000 already.
+      // #5294: toolCalls below goes through jsonbSafe — jsonb rejects \u0000.
       taskIds.push(this.sanitizeText(row.task_id));
       messageIds.push(this.sanitizeText(row.message_id ?? null));
       seqs.push(row.seq);
@@ -1914,7 +1932,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       // which breaks if strings contain commas, braces, quotes. Validate + stringify safely.
       if (row.tool_calls) {
         try {
-          const json = JSON.stringify(row.tool_calls);
+          const json = this.jsonbSafe(row.tool_calls);
           // Verify round-trip to catch non-serializable values
           JSON.parse(json);
           toolCalls.push(json);

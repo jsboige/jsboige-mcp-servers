@@ -935,6 +935,18 @@ export function extractAnthropicText(message: AnthropicMessageResponse | null | 
     .join('');
 }
 
+/**
+ * #5297: the hub attributes a request by its `X-Claudish-Machine` header; without
+ * it, every cloud condensation lands in the hub's unattributed bucket (measured
+ * 11/12: the only PAYG requests of the fleet, `ua=OpenAI/JS`, no machine). Built
+ * per request, never as a `defaultHeaders` of the singleton: on the HTTP transport
+ * the machine comes from the request (#4149 F2), and a header frozen at build time
+ * would bill every caller to the first one.
+ */
+function claudishAttributionHeaders(): Record<string, string> {
+  return { 'X-Claudish-Machine': getLocalMachineId() };
+}
+
 async function cloudCondenseOnce(
   systemPrompt: string,
   userPrompt: string,
@@ -992,7 +1004,7 @@ async function cloudCondenseOnce(
           temperature: opts.temperature,
           thinking: { type: 'disabled' },
         },
-        headers: { 'anthropic-version': '2023-06-01' },
+        headers: { 'anthropic-version': '2023-06-01', ...claudishAttributionHeaders() },
         timeout: attemptTimeoutMs,
       });
       content = extractAnthropicText(message);
@@ -1034,7 +1046,7 @@ async function cloudCondenseOnce(
         // #2719 borne: per-request timeout override — prompt-proportional and
         // deadline-clamped (computeFallbackAttemptTimeoutMs), so the singleton's
         // constructor default never gates this call.
-        { timeout: attemptTimeoutMs },
+        { timeout: attemptTimeoutMs, headers: claudishAttributionHeaders() },
       );
       content = response.choices[0]?.message?.content;
       finishReason = response.choices[0]?.finish_reason;
@@ -8595,22 +8607,42 @@ export interface HubFailoverNotice {
   fallbackReason?: string;
 }
 
-const FAILOVER_BANNER_START = /^\s*\*{0,2}\s*\[claudish\]\s+Failover model active\b/i;
-// Served-model bullet, EN `is being served by` / FR `est servi par`, `servi par`.
-const FAILOVER_ROLE_BULLET = /`([^`]+)`\s+(?:is being served by|est servi par|servi par)\s+\*\*(.+?)\*\*\s*\(`([^`]+)`\)\s*(?:[—–]\s*(.+?))?\s*$/i;
+// #5106 R3 — the hub's "Nominal model restored" notice (measured 33× on the fleet
+// 01/12–09/12: 22 summary tails, 11 status tails). Same block shape as the failover
+// banner — opening line, blank, optional role bullet, blank, the SAME closing
+// sentence — written after a call the hub served with the NOMINAL model. Since R3
+// `HUB_NOTICE_START` below is the single anchor for both notices; the EN opening
+// wording `Failover model active` (R2) is preserved verbatim in its alternation.
+const RESTORED_NOTICE_START = /^\s*\*{0,2}\s*\[claudish\]\s+Nominal model restored\b/i;
+const HUB_NOTICE_START = /^\s*\*{0,2}\s*\[claudish\]\s+(?:Failover model active|Nominal model restored)\b/i;
+// Served-model bullet, EN `is being served by` / FR `est servi par`, `servi par`,
+// `utilise`; the reason may follow the provider id after an em dash, a comma or a
+// semicolon (measured FR paraphrases, 01–02/12: « (`cx@gpt-6.1-terra`), premier
+// repli, … », « … 1er fallback ; débordement … »).
+const FAILOVER_ROLE_BULLET = /`([^`]+)`\s+(?:is being served by|est servi par|servi par|utilise)\s+\*\*(.+?)\*\*\s*\(`([^`]+)`\)\s*(?:[—–,:;]\s*(.+?))?\s*$/i;
+// #5106 R3 — restored-notice role bullet: « `sonnet` is **back on the nominal Sonnet
+// model** after serving as DeepSeek Flash PAYG (the 4th fallback). … ». It opens the
+// block's continuation; it is never parsed as telemetry (the call was nominal).
+const RESTORED_ROLE_BULLET = /`([^`]+)`\s+is\s+\*\*back on the nominal\b/i;
 // Closing sentence: EN `cascade of budget substitutions` / FR `cascade de substitutions budgétaires`.
 const FAILOVER_BANNER_CLOSE = /cascade (?:of budget substitutions|de substitutions budg[ée]taires)/i;
-// #5106 R2: measured model-identity prose that can precede a valid status body.
-// Keep this narrow: arbitrary status preambles (notably #2719 refusal markers)
-// are meaningful and must not be removed.
-const MODEL_IDENTITY_PREAMBLE_START = /^\s*Je ne suis pas Claude\.\s+Je suis un assistant IA développ[ée] par (?:Anthropic|DeepSeek)\b/i;
+// #5106 R2 (élargi R3) — measured model-identity prose that can precede a valid
+// status or summary body. Anchored on the line OPENING, as every emitted wording is
+// (98 hits since 01/12): R2's sentence regex (« développé par (Anthropic|DeepSeek) »)
+// let 8 wordings of 10 through — « créé par », « développé par Google », « entraîné
+// par Google (modèle Gemini) », no provider, « Je suis GPT-6.1 Terra… », the colon
+// and em-dash openers. A lane CITING the phrase opens its line otherwise (a bullet,
+// a `>` quote) and is left alone; arbitrary preambles (notably #2719 refusal
+// markers) are not matched by this opener and must not be removed.
+const MODEL_IDENTITY_PREAMBLE_START = /^\s*Je ne suis pas Claude\b/i;
 
 /**
  * #5106 R2 (review ai-01 07/12) — remove only the model-identity paragraph(s) from
- * a status's leading lines. Each paragraph is the matching line through the blank
- * line that closes it (a following heading stops it early). Every other leading
- * line — refusal/omission markers, separators, arbitrary prose — is kept. Idempotent
- * and content-agnostic beyond the measured identity sentence.
+ * a status's leading lines. Each paragraph is the matching line — the measured
+ * opener, any wording after it (#5106 R3) — through the blank line that closes it (a
+ * following heading stops it early). Every other leading line — refusal/omission
+ * markers, separators, arbitrary prose — is kept. Idempotent and content-agnostic
+ * beyond the measured identity opener.
  */
 function stripModelIdentityParagraphs(lines: string[]): string[] {
   const kept: string[] = [];
@@ -8654,7 +8686,7 @@ function isFailoverBannerContinuation(line: string, previousNonBlankLine: string
   const trimmed = line.trim();
   if (trimmed === '') return true;
   if (/^\s+\S/.test(line)) return FAILOVER_ROLE_BULLET.test(previousNonBlankLine.trim());
-  return FAILOVER_ROLE_BULLET.test(trimmed) || FAILOVER_BANNER_CLOSE.test(trimmed);
+  return FAILOVER_ROLE_BULLET.test(trimmed) || RESTORED_ROLE_BULLET.test(trimmed) || FAILOVER_BANNER_CLOSE.test(trimmed);
 }
 
 function parseFailoverNotice(block: string[]): HubFailoverNotice {
@@ -8675,31 +8707,46 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
 }
 
 /**
- * #5106 — remove the hub's failover banner from an LLM output and return the facts
- * it carried. Idempotent: a text without the banner is returned byte-identical.
+ * #5106 — remove the hub's failover banner — and, since R3, its "Nominal model
+ * restored" notice — from an LLM output and return the facts a failover banner
+ * carried. Idempotent: a text without either notice is returned byte-identical.
+ * A restored notice yields no telemetry on purpose: the call was served by the
+ * nominal model, so stamping `servedBy`/`fallbackReason` would report a
+ * substitution that did not happen (stats, archive frontmatter, CONDENSATION line).
+ * A status can carry MORE THAN ONE notice (a banner a previous regeneration kept,
+ * plus a restored notice after a later call — measured back-to-back, 09/12): every
+ * block is stripped, and the FIRST failover banner's facts are the telemetry.
  */
 export function stripFailoverNotice(text: string): { content: string; notice: HubFailoverNotice | null } {
-  const lines = text.split('\n');
-  const start = lines.findIndex(line => FAILOVER_BANNER_START.test(line));
-  if (start === -1) return { content: text, notice: null };
-  // The block runs from its opening line through every row that belongs to it and
-  // stops at the first real content row (`## heading`, `---`, an ordinary status
-  // bullet) or at the continuation cap (#5106 review). On the measured data the
-  // banner is the tail, so this reaches EOF.
-  let end = start;
-  let previousNonBlank = lines[start];
-  for (let i = start + 1; i < lines.length; i++) {
-    if (end - start >= FAILOVER_BANNER_MAX_CONTINUATION_LINES) break;
-    if (!isFailoverBannerContinuation(lines[i], previousNonBlank)) break;
-    end = i;
-    if (lines[i].trim() !== '') previousNonBlank = lines[i];
+  let content = text;
+  let notice: HubFailoverNotice | null = null;
+  // Each round removes at least the opening line it matched, so the loop ends;
+  // the cap is a backstop for pathological inputs.
+  for (let round = 0; round < 4; round++) {
+    const lines = content.split('\n');
+    const start = lines.findIndex(line => HUB_NOTICE_START.test(line));
+    if (start === -1) return { content, notice };
+    const restored = RESTORED_NOTICE_START.test(lines[start]);
+    // The block runs from its opening line through every row that belongs to it and
+    // stops at the first real content row (`## heading`, `---`, an ordinary status
+    // bullet) or at the continuation cap (#5106 review). On the measured data the
+    // notice is the tail, so this reaches EOF.
+    let end = start;
+    let previousNonBlank = lines[start];
+    for (let i = start + 1; i < lines.length; i++) {
+      if (end - start >= FAILOVER_BANNER_MAX_CONTINUATION_LINES) break;
+      if (!isFailoverBannerContinuation(lines[i], previousNonBlank)) break;
+      end = i;
+      if (lines[i].trim() !== '') previousNonBlank = lines[i];
+    }
+    if (!notice && !restored) notice = parseFailoverNotice(lines.slice(start, end + 1));
+    const before = lines.slice(0, start);
+    const after = lines.slice(end + 1);
+    while (before.length > 0 && before[before.length - 1].trim() === '') before.pop();
+    while (after.length > 0 && after[0].trim() === '') after.shift();
+    content = [...before, ...after].join('\n');
   }
-  const notice = parseFailoverNotice(lines.slice(start, end + 1));
-  const before = lines.slice(0, start);
-  const after = lines.slice(end + 1);
-  while (before.length > 0 && before[before.length - 1].trim() === '') before.pop();
-  while (after.length > 0 && after[0].trim() === '') after.shift();
-  return { content: [...before, ...after].join('\n'), notice };
+  return { content, notice };
 }
 
 /**
@@ -8726,13 +8773,34 @@ export function stripLeadingPreamble(text: string): string {
 }
 
 /**
- * #5106 review — first line of the deterministic size floor's OWN output
- * (`… N lignes omises`, or the #4872 cut marker `… réponse coupée par le budget du
- * modèle`). It is instrumentation that says the cap was reached lossily, not a model
- * preamble, and it must survive the summary's preamble strip: a strip after the
- * guard would otherwise drop exactly the line that declares the document incomplete.
+ * #5106 R3 — the summary's preamble strip, marker-aware.
+ *
+ * The deterministic size floor's OWN markers (`… N lignes omises`, and the #4872
+ * cut marker `… réponse coupée par le budget du modèle` above it) are written
+ * FIRST on purpose: they are instrumentation that says the cap was reached
+ * lossily, not a model preamble, and the reader must see the hole before the
+ * document. Measured 01/12–09/12: 34 written summaries carried the model-identity
+ * paragraph right AFTER that marker — the guard's own answer opened on the
+ * identity prose and never converged under the cap, the floor truncated THAT
+ * answer, and the old first-line guard skipped the preamble strip with it. Keep
+ * the marker line(s) here, then apply the same rule as `stripLeadingPreamble` on
+ * the rest: only the body from the first heading is kept.
+ *
+ * Still limited to the RÉSUMÉ, for the same reason as `stripLeadingPreamble`: the
+ * status's refusal guard (#3962) reads the FIRST line and must keep seeing it.
+ * A floored text with no heading after its markers is returned unchanged —
+ * nothing to extract, and the omission count stays true.
  */
-const CONDENSE_FLOOR_MARKER_FIRST_LINE = /^…\s/;
+export function stripSummaryPreamble(text: string): string {
+  const lines = text.split('\n');
+  let start = 0;
+  let head = '';
+  if (lines[0] === CONDENSE_CUT_MARKER) { head = `${lines[0]}\n`; start = 1; }
+  if (OMISSION_MARKER_LINE_RE.test(lines[start] ?? '')) { head += `${lines[start]}\n`; start += 1; }
+  const rest = lines.slice(start).join('\n');
+  if (rest === '') return text;
+  return head + stripLeadingPreamble(rest);
+}
 
 /** #5106 (b): report what the hub said it served, on the leg's own stats. */
 function stampServedBy(stats: LLMCallStats, notice: HubFailoverNotice): void {
@@ -9088,9 +9156,12 @@ async function condenseIntercom(
     // prompt can write a fresh identity preamble before the summary's first heading,
     // exactly as the generating leg did (the strip above ran on another text). The
     // same rule applies: the summary keeps only the body that was asked for.
+    // #5106 R3 — marker-aware: when the deterministic floor already ran, its
+    // omission/cut marker stays FIRST and only the text after it is stripped (34
+    // measured summaries carried the identity paragraph right after that marker).
     // Summary leg only — a status starts on its first line by contract (the #3962
-    // refusal guard reads it). The deterministic floor's marker is not a preamble.
-    if (!CONDENSE_FLOOR_MARKER_FIRST_LINE.test(llmSummary)) llmSummary = stripLeadingPreamble(llmSummary);
+    // refusal guard reads it).
+    llmSummary = stripSummaryPreamble(llmSummary);
   }
 
   // #3771: Post-LLM guardrail — the LLM has no GitHub API access and has been measured

@@ -128,6 +128,67 @@ class TestAsyncJobService:
         assert job.status == JobStatus.FAILED
         assert job.return_code == 1
 
+    def test_execute_job_passes_kernel_flag(self, isolated_execution_manager, temp_dir):
+        """#5261 : le kernel demandé atteint la commande papermill (--kernel)."""
+        manager, mock_process, mock_popen = isolated_execution_manager
+        mock_process.wait.return_value = 0
+
+        job = ExecutionJob(
+            job_id="test_job",
+            input_path=str(temp_dir / "in.ipynb"),
+            output_path=str(temp_dir / "out.ipynb"),
+            timeout_seconds=10,
+            kernel_name="rust-wsl-sc21",
+        )
+        Path(job.output_path).touch()
+
+        manager._execute_job(job, None, None)
+
+        cmd = mock_popen.call_args[0][0]
+        assert "--kernel" in cmd
+        assert cmd[cmd.index("--kernel") + 1] == "rust-wsl-sc21"
+
+    def test_execute_job_omits_kernel_flag_by_default(
+        self, isolated_execution_manager, temp_dir
+    ):
+        """Sans kernel demandé, la commande reste celle d'avant (#5261)."""
+        manager, mock_process, mock_popen = isolated_execution_manager
+        mock_process.wait.return_value = 0
+
+        job = ExecutionJob(
+            job_id="test_job",
+            input_path=str(temp_dir / "in.ipynb"),
+            output_path=str(temp_dir / "out.ipynb"),
+            timeout_seconds=10,
+        )
+        Path(job.output_path).touch()
+
+        manager._execute_job(job, None, None)
+
+        assert "--kernel" not in mock_popen.call_args[0][0]
+
+    def test_start_notebook_async_keeps_kernel_name(
+        self, isolated_execution_manager, temp_dir
+    ):
+        """#5261 : start_notebook_async porte le kernel demandé sur le job."""
+        manager, mock_process, mock_popen = isolated_execution_manager
+        mock_process.wait.return_value = 0
+
+        input_path = temp_dir / "in.ipynb"
+        input_path.touch()
+        output_path = temp_dir / "out.ipynb"
+        output_path.touch()
+
+        result = manager.start_notebook_async(
+            input_path=str(input_path),
+            output_path=str(output_path),
+            kernel_name="rust-wsl-sc21",
+            wait_seconds=0.1,
+        )
+
+        assert result["success"] is True
+        assert manager.jobs[result["job_id"]].kernel_name == "rust-wsl-sc21"
+
     def test_execute_job_timeout(self, isolated_execution_manager, temp_dir):
         manager, mock_process, mock_popen = isolated_execution_manager
 
