@@ -736,6 +736,44 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
   });
 
   /**
+   * Review of 1869b868 (po-2026) — the role is part of a row's identity. An
+   * assistant 'late' and a user 'late' share an instant past the anchor; the
+   * store holds the user one. The assistant row comes first in the batch: the
+   * user copy does not stand for it.
+   */
+  test('a stored copy of another role does not stand for a row', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const at = (minute: number, second = 0) =>
+      new Date(Date.UTC(2026, 5, 1, 10, minute, second)).toISOString();
+    const transcript = [
+      ...Array.from({ length: 100 }, (_, i) => row(i, `r${i}`, at(i))),
+      row(100, 'late', at(10, 30), 'assistant'),
+      row(101, 'late', at(10, 30), 'user'),
+      row(102, 'r100', at(100)),
+    ];
+    // The store, ranked by timestamp: r0..r10, the USER 'late', r11..r99 — seq 0..100.
+    const storedOrder = [
+      ...transcript.slice(0, 11),
+      transcript[101],
+      ...transcript.slice(11, 100),
+    ];
+    const stored = storedOrder.map((r, seq) => ({ ...r, seq }));
+    const top = stored[stored.length - 1];
+    mockStored(
+      [{ task_id: 'task-1', max_seq: 100, n: 101, top: { role: top.role, content: top.content, ts: top.ts } }],
+      stored.slice(-64),
+      stored
+    );
+
+    await writer.upsertMessages(transcript);
+
+    expect(insertedContents()).toEqual(['late', 'r100']);
+    expect((insertCalls()[0][1] as unknown[])[3]).toEqual(['assistant', 'user']);
+    expect(insertedSeqs()).toEqual([101, 102]);
+  });
+
+  /**
    * Review 6293006311 — `sanitizeText` stores NUL as U+FFFD (#3342). A batch row
    * carrying NUL must be recognized as the row the store holds; compared raw,
    * it was not, and was written again.

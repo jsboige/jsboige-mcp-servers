@@ -1687,10 +1687,12 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     // instant and often empty content), so a stored copy stands for ONE row.
     // The batch rows up to the anchor are held by the store; only the stored
     // copies beyond their count can stand for a row past the anchor. A copy the
-    // store holds from BEFORE the batch's first row cannot be told apart from a
-    // displaced one and still counts as one — the behaviour of the existence
-    // test this replaces, for that case only. The heal reads the whole
-    // transcript and has no such blind spot.
+    // store holds for a transcript row OUTSIDE `batch[0..anchor]` — before the
+    // batch's first row, or in the gap a window leaves between its head and its
+    // tail (independent review of 1869b868, po-2026) — cannot be told apart
+    // from a displaced one and still counts as one: the behaviour of the
+    // existence test this replaces, for those cases only. The heal reads the
+    // whole transcript and has no such blind spot.
     const after = batch.slice(anchor + 1);
     const stored = after.length === 0
       ? []
