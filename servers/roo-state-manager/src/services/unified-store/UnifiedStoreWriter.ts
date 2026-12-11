@@ -106,6 +106,20 @@ export interface IUnifiedStoreWriter {
    */
   readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange>;
   /**
+   * #5303 — the INNER holes of a task's message rows: closed ranges of seqs
+   * that no row holds, strictly between two stored rows, ordered by seq.
+   *
+   * A hole at the top is not one: it is the missing end the heal of #5266
+   * writes. What this reader reports is a hole the end heal cannot reach — its
+   * anchor (the stored top) is already past it, so a normal run of the writer
+   * keeps numbering above the hole forever.
+   *
+   * Reader semantics: throws on failure. A caller about to write into a hole
+   * must be able to tell "the store says there is a hole here" from "the store
+   * did not answer" — the second means no filling, never "no hole".
+   */
+  readMessageSeqGaps(taskId: string): Promise<MessageSeqGap[]>;
+  /**
    * RooSync channel (#3151 Phase A) — INSERT ON CONFLICT (id) DO NOTHING.
    * Idempotent by message id; a retry never duplicates or overwrites.
    */
@@ -338,6 +352,15 @@ export interface UnifiedStoreSeqRange {
 }
 
 /**
+ * #5303 — one inner hole of a task's message rows: every seq in `from..to`
+ * (inclusive) is missing, and the seqs `from-1` and `to+1` are stored.
+ */
+export interface MessageSeqGap {
+  from: number;
+  to: number;
+}
+
+/**
  * Discriminated outcome of a checked write (rework #1134, review ask 2).
  *
  * - `written` — the transaction committed.
@@ -388,6 +411,7 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async readMessageSeqRange(_taskId: string, _fromSeq: number, _toSeq: number): Promise<UnifiedStoreSeqRange> {
     return { rows: 0, first: null, last: null };
   }
+  async readMessageSeqGaps(_taskId: string): Promise<MessageSeqGap[]> { return []; }
   async insertRooSyncMessage(_row: RooSyncMessageRow): Promise<void> {}
   async insertRooSyncMessageChecked(_row: RooSyncMessageRow): Promise<UnifiedStoreWriteOutcome> {
     return { ok: false, reason: 'disabled' };

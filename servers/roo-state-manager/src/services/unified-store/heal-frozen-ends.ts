@@ -26,11 +26,22 @@
  *
  * Bounded on purpose: `limit` sessions per run, `maxRowsPerSession` rows per
  * session. Re-running continues from the new stored top.
+ *
+ * #5303 — a third outcome the end heal cannot repair: the writer once rejected
+ * a batch for a lone UTF-16 surrogate (#5303/ms#2148), later batches landed,
+ * and the task now holds INNER holes — exactly the batch's 500 seqs missing
+ * between two stored rows. Re-running the end heal cannot reach them: its
+ * anchor is the stored top, past the holes. `fillSeqGaps` reads the holes
+ * (`readMessageSeqGaps`) and fills one only when the transcript PROVES the span:
+ * the stored rows just below and just above the hole must sit exactly `N+1`
+ * rows apart, uniquely, in the whole transcript. Zero or several such spans
+ * write nothing — the store has no delete and no update, so a wrong row would
+ * stay at a wrong seq forever.
  */
 
 import { createHash } from 'crypto';
 import type { MessageRow } from './types.js';
-import type { IUnifiedStoreWriter } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, MessageSeqGap } from './UnifiedStoreWriter.js';
 import { mapConversationSliceToRows } from './dual-write.js';
 import { ClaudeStorageDetector } from '../../utils/claude-storage-detector.js';
 
@@ -571,4 +582,290 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     options.onReport?.(report);
   }
   return { reports, totals };
+}
+
+// ─── #5303 — filling an INNER hole between two stored rows ─────────
+
+export interface FillGapsOptions {
+  writer: IUnifiedStoreWriter;
+  /** taskId's transcript on this seat; null when the seat holds none. */
+  transcriptPath: string | null;
+  /** false (default): plan and report, write nothing. */
+  apply?: boolean;
+  /** Max rows one hole may span; a larger hole is refused. Default 100 000. */
+  maxRows?: number;
+  /** Rows per INSERT. Default 500. */
+  chunkRows?: number;
+}
+
+export type FillGapsStatus =
+  /** Every requested hole is fillable (dry-run), or was filled (apply). */
+  | 'filled'
+  /** The task has no inner hole — nothing to do. */
+  | 'no-gaps'
+  /** The store holds no header for the task. */
+  | 'not-in-store'
+  /** This seat holds no transcript for the task. */
+  | 'no-transcript'
+  /** At least one hole was not filled — its entry carries the reason. */
+  | 'partial'
+  | 'error';
+
+export type FillGapOutcome =
+  /** Dry-run: the hole's span is proven and the N rows are the plan. */
+  | 'planned'
+  /** Apply: the N rows sit at the hole's seqs after the write, read back. */
+  | 'filled'
+  /** The stored neighbours do not sit N+1 rows apart in the transcript. */
+  | 'gap-unaligned'
+  /** The stored neighbours sit N+1 rows apart in MORE THAN ONE place. */
+  | 'ambiguous-gap'
+  /** The hole spans more rows than `maxRows`; nothing is read into memory. */
+  | 'gap-too-large'
+  /** Apply: the store does not hold the planned rows at the hole's seqs. */
+  | 'write-failed'
+  /** The transcript was not read to its end — the span count is not proven. */
+  | 'unproven';
+
+export interface FillGapEntry {
+  from: number;
+  to: number;
+  status: FillGapOutcome;
+  /** The rows the plan holds — 0 unless the span was proven. */
+  rowsPlanned: number;
+  /** Apply only: the planned rows the store holds in the hole after the write. */
+  rowsLanded?: number;
+  error?: string;
+}
+
+export interface FillGapsReport {
+  taskId: string;
+  status: FillGapsStatus;
+  /** One entry per hole `readMessageSeqGaps` reported, in seq order. */
+  gaps: FillGapEntry[];
+  rowsPlanned: number;
+  /** Apply only: the planned rows the store holds in the holes after the run. */
+  rowsLanded: number;
+  /** Lines of the transcript the reader set aside (`streamSessionChunks().invalid`). */
+  skippedLines?: number;
+  error?: string;
+}
+
+/**
+ * One hole under proof: the stored rows on both sides, how many places of the
+ * transcript carry them `n+1` rows apart, and the N rows between the first such
+ * place — dropped if a second one appears, since the boundary is then unknown.
+ */
+interface GapCandidate {
+  gap: MessageSeqGap;
+  n: number;
+  left: MessageRow;
+  right: MessageRow;
+  entry: FillGapEntry;
+  alignments: number;
+  plan: MessageRow[] | null;
+}
+
+/**
+ * #5303 — the last `capacity` rows of the transcript by absolute position. The
+ * alignment check looks `n+1` rows back from the current one; a ring keeps that
+ * reach at O(1) per row and a fixed size, where `Array.shift` would move the
+ * whole buffer once per row (millions of rows in a long session).
+ */
+class RowRing {
+  private readonly slots: (MessageRow | null)[];
+
+  constructor(capacity: number) {
+    this.slots = new Array<MessageRow | null>(Math.max(1, capacity)).fill(null);
+  }
+
+  push(position: number, row: MessageRow): void {
+    this.slots[position % this.slots.length] = row;
+  }
+
+  at(position: number): MessageRow | null {
+    if (position < 0) return null;
+    return this.slots[position % this.slots.length];
+  }
+
+  /** The rows at positions `from..to` inclusive, in order — a copy. */
+  range(from: number, to: number): MessageRow[] {
+    const rows: MessageRow[] = [];
+    for (let position = from; position <= to; position++) {
+      const row = this.at(position);
+      if (row !== null) rows.push(row);
+    }
+    return rows;
+  }
+}
+
+/**
+ * #5303 — fill the INNER holes of one task's message rows.
+ *
+ * A hole `from..to` holds `N` seqs between the stored rows `L` (seq `from-1`)
+ * and `R` (seq `to+1`). The fill walks the transcript ONCE and counts the
+ * places holding an `L`-identical row followed by exactly `N` rows and then an
+ * `R`-identical row. One place is the proof: those N rows are the plan, written
+ * in file order at `from..to`. Zero places (`gap-unaligned`) or several
+ * (`ambiguous-gap`) write nothing — the store has no UPDATE and no DELETE, so a
+ * wrong row stays at a wrong seq forever, and a run cannot take it back.
+ *
+ * A hole whose span holds N+1 transcript rows is exactly the `gap-unaligned`
+ * case: the original plan skipped a row inside it, so the arithmetic no longer
+ * closes. That refusal is the safety, not a bug.
+ *
+ * The transcript must be read to its END before anything is written: the count
+ * of places is what the decision rests on, and a partial read proves nothing
+ * about the part it never saw. Bounded by `maxRows` per hole; `apply` false by
+ * default. Never throws: the outcome is the report.
+ */
+export async function fillSeqGaps(
+  taskId: string,
+  options: FillGapsOptions
+): Promise<FillGapsReport> {
+  const apply = options.apply === true;
+  const maxRows = options.maxRows ?? 100_000;
+  const chunkRows = Math.max(1, options.chunkRows ?? 500);
+
+  const report: FillGapsReport = { taskId, status: 'error', gaps: [], rowsPlanned: 0, rowsLanded: 0 };
+  try {
+    const range = await readRange(options.writer, taskId);
+    if (!range) return { ...report, status: 'not-in-store', error: 'the store holds no header for this task' };
+    if (!options.transcriptPath) return { ...report, status: 'no-transcript' };
+
+    const gaps = await options.writer.readMessageSeqGaps(taskId);
+    if (gaps.length === 0) return { ...report, status: 'no-gaps' };
+
+    // The two neighbours of a hole are what the alignment is anchored on. One
+    // bounded read per side, per hole: the reader answers with the row alone.
+    const candidates: GapCandidate[] = [];
+    for (const gap of gaps) {
+      const n = gap.to - gap.from + 1;
+      const entry: FillGapEntry = { from: gap.from, to: gap.to, status: 'gap-unaligned', rowsPlanned: 0 };
+      report.gaps.push(entry);
+      if (n > maxRows) {
+        // The bound is checked before any row is held in memory.
+        entry.status = 'gap-too-large';
+        entry.error = `the hole holds ${n} rows, over the ${maxRows} bound — nothing was written`;
+        continue;
+      }
+      const left = (await options.writer.readMessageSeqRange(taskId, gap.from - 1, gap.from - 1)).first;
+      const right = (await options.writer.readMessageSeqRange(taskId, gap.to + 1, gap.to + 1)).first;
+      if (left === null || right === null) {
+        throw new Error(
+          `the store holds no row at seq ${left === null ? gap.from - 1 : gap.to + 1} beside the hole ${gap.from}..${gap.to} — the hole list is not a snapshot of this task, nothing was written`
+        );
+      }
+      candidates.push({ gap, n, left, right, entry, alignments: 0, plan: null });
+    }
+
+    if (candidates.length > 0) {
+      // ONE walk for all holes: their proofs share the same transcript, and a
+      // walk costs the whole session. The ring reaches n+1 rows back at most.
+      const ring = new RowRing(Math.max(...candidates.map(candidate => candidate.n)) + 2);
+      let position = 0;
+      const stream = await ClaudeStorageDetector.streamSessionChunks(
+        options.transcriptPath,
+        { chunkEntries: chunkRows },
+        (sequence) => {
+          for (const row of mapConversationSliceToRows(taskId, sequence, 0)) {
+            ring.push(position, row);
+            for (const candidate of candidates) {
+              // An alignment is the stored pair N+1 rows apart: `L` at
+              // p-(N+1), `R` at p, and exactly N rows strictly between.
+              const leftAt = position - (candidate.n + 1);
+              if (leftAt < 0) continue;
+              const leftRow = ring.at(leftAt);
+              if (leftRow === null || !sameMessage(leftRow, candidate.left)) continue;
+              if (!sameMessage(row, candidate.right)) continue;
+              candidate.alignments++;
+              // The plan exists only while the alignment is the ONLY one — the
+              // N rows between are still in the ring at this position.
+              candidate.plan = candidate.alignments === 1
+                ? ring.range(position - candidate.n, position - 1)
+                : null;
+            }
+            position++;
+          }
+          return true;
+        }
+      );
+      report.skippedLines = stream.invalid;
+
+      if (!stream.complete) {
+        // The unread part may hold another copy of the pair: nothing is written
+        // on a count the run did not finish.
+        for (const candidate of candidates) {
+          candidate.entry.status = 'unproven';
+          candidate.entry.error = 'the transcript could not be read to its end — the span count is not proven, nothing was written';
+        }
+        report.error = 'the transcript could not be read to its end — the span count is not proven, nothing was written';
+        return { ...report, status: 'error' };
+      }
+
+      for (const candidate of candidates) {
+        const { gap, n, entry } = candidate;
+        if (candidate.alignments === 0) {
+          entry.status = 'gap-unaligned';
+          entry.error = `no place of the transcript holds the rows stored at seq ${gap.from - 1} and seq ${gap.to + 1} exactly ${n} rows apart — the hole cannot be placed, nothing was written`;
+          continue;
+        }
+        if (candidate.alignments > 1 || candidate.plan === null) {
+          entry.status = 'ambiguous-gap';
+          entry.error = `the rows stored at seq ${gap.from - 1} and seq ${gap.to + 1} sit ${n} rows apart in ${candidate.alignments} places of the transcript — the span is not unique, nothing was written`;
+          continue;
+        }
+
+        // Exactly one alignment: the N rows between are the plan, at the hole's
+        // own seqs, in file order.
+        const plan = candidate.plan.map((row, offset) => ({ ...row, seq: gap.from + offset }));
+        entry.rowsPlanned = plan.length;
+        report.rowsPlanned += plan.length;
+        if (!apply) {
+          entry.status = 'planned';
+          continue;
+        }
+
+        for (let at = 0; at < plan.length; at += chunkRows) {
+          await options.writer.upsertMessages(plan.slice(at, at + chunkRows));
+        }
+        // `upsertMessages` is best-effort (withRetry resolves); the store is the
+        // witness. The hole's own range answers exactly: the planned rows are
+        // there or they are not, and the boundaries tell them from rows that
+        // merely occupy the same seqs.
+        const landed = await options.writer.readMessageSeqRange(taskId, gap.from, gap.to);
+        const headIsPlanned = landed.first !== null && sameStoredRow(landed.first, plan[0]);
+        const tailIsPlanned = landed.last !== null && sameStoredRow(landed.last, plan[n - 1]);
+        // A range that opens on another writer's row is not the plan's.
+        entry.rowsLanded = headIsPlanned ? landed.rows : 0;
+        report.rowsLanded += entry.rowsLanded;
+        if (landed.rows !== n || !headIsPlanned || !tailIsPlanned) {
+          entry.status = 'write-failed';
+          entry.error = landed.rows === 0
+            ? `none of the ${n} planned rows reached the store at seqs ${gap.from}..${gap.to}`
+            : !headIsPlanned
+              ? `${landed.rows} rows sit at seqs ${gap.from}..${gap.to} but they are not the planned rows — the plan did not reach the store`
+              : landed.rows < n
+                ? `only ${landed.rows} of the ${n} planned rows reached the store at seqs ${gap.from}..${gap.to}`
+                : `the planned seqs ${gap.from}..${gap.to} are full but their last row is not the planned one — the plan did not reach the store whole`;
+          continue;
+        }
+        entry.status = 'filled';
+      }
+    }
+
+    // The status describes the run's outcome over EVERY hole; in a dry-run it
+    // describes the plan, as `healFrozenSession` does.
+    const wanted = apply ? 'filled' : 'planned';
+    return { ...report, status: report.gaps.every(entry => entry.status === wanted) ? 'filled' : 'partial' };
+  } catch (err) {
+    // A throw means nothing was concluded about any hole; the default entry
+    // statuses would read as verdicts, so the list is dropped.
+    report.gaps = [];
+    report.rowsPlanned = 0;
+    report.rowsLanded = 0;
+    report.status = 'error';
+    report.error = err instanceof Error ? err.message : String(err);
+    return report;
+  }
 }
