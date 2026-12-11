@@ -611,6 +611,39 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     expect(insertedSeqs()).toEqual([3]);
   });
 
+  /**
+   * #5303 — the UTF-8 encoding of the `text` bind stores a lone UTF-16
+   * surrogate as U+FFFD. A batch row carrying one must be recognized as the row
+   * the store holds, like a row carrying NUL.
+   */
+  test('a row carrying a lone surrogate is recognized as its stored copy (U+FFFD) and not written twice', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 2,
+        n: 3,
+        top: { role: 'user', content: 'm2', ts: '2026-06-01T10:01:00Z' },
+      }],
+      [
+        row(0, 'm1', '2026-06-01T10:00:00Z'),
+        row(1, 'm3\uFFFD', '2026-06-01T10:02:00Z'),
+        row(2, 'm2', '2026-06-01T10:01:00Z'),
+      ]
+    );
+
+    await writer.upsertMessages([
+      row(0, 'm1', '2026-06-01T10:00:00Z'),
+      row(1, 'm2', '2026-06-01T10:01:00Z'),
+      row(2, 'm3\uD83D', '2026-06-01T10:02:00Z'),
+      row(3, 'm4', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['m4']);
+    expect(insertedSeqs()).toEqual([3]);
+  });
+
   test('a NON-contiguous stored range keeps today behaviour (everything is sent)', async () => {
     const writer = createWriter();
     await writer.init();
