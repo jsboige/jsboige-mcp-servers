@@ -169,6 +169,14 @@ interface ToolUsageCacheEntry {
     size: number;
     source: 'roo' | 'claude';
     perDay: Record<string, DayBucket>;
+    /**
+     * #5292: this version of the file could not be parsed at all (invalid
+     * JSON). Its content is absent from the stats by construction — the entry
+     * is a NEGATIVE one: it says "known hole", not "no data". `mtimeMs`/`size`
+     * still describe the version the failure was measured on, so any later
+     * write invalidates it and the file is parsed again.
+     */
+    unparsable?: boolean;
 }
 
 interface ToolUsageCacheFile {
@@ -320,7 +328,9 @@ async function parseRooFileAggregates(apiPath: string): Promise<FileAggregates> 
         const data = JSON.parse(content);
         messages = Array.isArray(data) ? data : (data?.messages || []);
     } catch {
-        throw new Error(`invalid Roo JSON: ${apiPath}`);
+        // #5292: the bytes themselves are invalid — a permanent property of
+        // this version of the file (the cache keeps a negative entry for it).
+        throw new ToolUsageFileUnparsable(`invalid Roo JSON: ${apiPath}`);
     }
     return scanRooMessages(messages);
 }
@@ -424,6 +434,14 @@ function scanRooMessages(messages: any[]): FileAggregates {
 
 /** #5108: a scan that exhausts its synchronous budget abandons the current file. */
 class ToolUsageBudgetExceeded extends Error {}
+
+/**
+ * #5292: the content of this version of the file cannot be parsed at all
+ * (invalid JSON). Unlike a budget cut (transient) or an I/O error (the file
+ * may become readable), this failure is a property of the bytes: retrying it
+ * on every call re-reads a file that will not parse.
+ */
+class ToolUsageFileUnparsable extends Error {}
 
 /** #753: parse a Claude Code *.jsonl session into per-file aggregates. Throws on unreadable stream. */
 async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = Infinity): Promise<FileAggregates> {
@@ -716,6 +734,9 @@ interface ToolUsageScanOutcome {
     filesPending: number;
     /** Of those, the ones with no cached aggregates at all (a coverage hole). */
     filesMissing: number;
+    /** #5292: files whose content could not be parsed at all (invalid JSON):
+     *  known holes, counted apart — their data is absent by construction. */
+    filesUnreadable: number;
     /** `fresh`: full coverage, just computed · `stale`: full coverage, lagging
      *  entries · `partial`: coverage holes · `computing`: nothing served yet. */
     state: 'fresh' | 'stale' | 'partial' | 'computing';
@@ -801,10 +822,23 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
             cacheDirty = true;
             absorbEntry(fileAgg);
         } catch (error) {
-            if (error instanceof ToolUsageBudgetExceeded && cached) {
-                absorbEntry({ perDay: cached.perDay });
+            if (error instanceof ToolUsageBudgetExceeded) {
+                if (cached) absorbEntry({ perDay: cached.perDay });
+                // budget cut → transient: nothing cached, the background pass retries
+            } else if (error instanceof ToolUsageFileUnparsable) {
+                // #5292: cache a NEGATIVE entry. The hole becomes a known hole
+                // instead of a permanent one: the scan can reach `complete`, so
+                // `state` stops describing a gap that will never close, and the
+                // file is not re-read on every call. `mtimeMs`/`size` are the
+                // version the failure was measured on — any later write
+                // invalidates the entry (the cache-hit check) and the file is
+                // parsed again.
+                usageCache.files[file.path] = {
+                    mtimeMs: file.mtimeMs, size: file.size, source: file.source, perDay: {}, unparsable: true,
+                };
+                cacheDirty = true;
             }
-            // unreadable/invalid/budget → cache miss, nothing cached (fail-open)
+            // unreadable (I/O) → cache miss, nothing cached (fail-open)
         }
     }
 
@@ -820,10 +854,16 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
 
     let filesPending = 0;
     let filesMissing = 0;
+    // #5292: files whose content is absent by construction (invalid JSON).
+    // They are neither pending nor missing: the scan KNOWS them, and their
+    // data will not come back on its own. They are counted apart so the
+    // answer stays honest about the hole.
+    let filesUnreadable = 0;
     for (const file of files) {
         const entry = usageCache.files[file.path];
         if (!entry) { filesPending++; filesMissing++; continue; }
-        if (entry.mtimeMs !== file.mtimeMs || entry.size !== file.size) filesPending++;
+        if (entry.mtimeMs !== file.mtimeMs || entry.size !== file.size) { filesPending++; continue; }
+        if (entry.unparsable) filesUnreadable++;
     }
 
     const complete = filesPending === 0;
@@ -851,7 +891,7 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
         rescan = rescanRunning ? 'in_progress' : startToolUsageRefresh();
     }
 
-    return { mergedPerDay, filesScanned, cacheHits, cacheMisses, filesPending, filesMissing, state, asOf, rescan };
+    return { mergedPerDay, filesScanned, cacheHits, cacheMisses, filesPending, filesMissing, filesUnreadable, state, asOf, rescan };
 }
 
 /** #753: reduce merged per-day buckets back into the global tool_usage_stats aggregates. */
@@ -3050,6 +3090,11 @@ export async function handleRooSyncIndexing(
                             as_of: scan.asOf,
                             files_pending: scan.filesPending,
                             files_missing: scan.filesMissing,
+                            // #5292: files known to be unreadable as a whole
+                            // (invalid JSON). Their content is absent from the
+                            // totals by construction — `state` stays `fresh`,
+                            // this count says why.
+                            files_unreadable: scan.filesUnreadable,
                             rescan: scan.rescan,
                             total_tool_calls: totalCalls,
                             unique_tools: Object.keys(toolCounts).length,
@@ -3075,7 +3120,13 @@ export async function handleRooSyncIndexing(
                             summary: `${totalCalls} tool calls across ${Object.keys(toolCounts).length} tools, ${sortedWeeks.length} weeks (${startDate.toISOString().slice(0, 10)} → ${endDate.toISOString().slice(0, 10)}). Errors: ${Object.values(errorCounts).reduce((s, c) => s + c, 0)}, Retries: ${Object.values(retryCounts).reduce((s, c) => s + c, 0)}, Downstream actions: ${Object.values(downstreamActionCounts).reduce((s, c) => s + c, 0)}, Unknown server tools: ${unknownServerToolsTotal}` +
                                 (scan.state === 'fresh'
                                     ? ''
-                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan}]`),
+                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan}]`) +
+                                // #5292: `fresh` describes what CAN be read; a file
+                                // whose content is absent by construction still
+                                // undercounts the totals, and the text says so.
+                                (scan.filesUnreadable > 0
+                                    ? ` [${scan.filesUnreadable} file(s) unreadable as a whole: their content is absent from the totals]`
+                                    : ''),
                         }, null, 2)
                     }]
                 };
