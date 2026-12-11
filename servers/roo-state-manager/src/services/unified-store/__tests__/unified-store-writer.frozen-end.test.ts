@@ -73,9 +73,7 @@ function mockStored(
    * 6293006311). Defaults to the tail: a test that does not need a store deeper
    * than its lookback is unchanged.
    */
-  all: MessageRow[] = tail,
-  /** #5278: what the store holds at the instants a skipped pre-anchor row carries. */
-  instants: Array<{ role: string; ts: string }> = []
+  all: MessageRow[] = tail
 ) {
   mockQuery.mockImplementation((sql: string, params?: unknown[]) => {
     if (typeof sql === 'string' && sql.includes('MAX(seq)')) {
@@ -97,15 +95,11 @@ function mockStored(
       return Promise.resolve({ rows: tail, rowCount: tail.length });
     }
     // The stored rows at given instants, at or below a seq — anywhere in the task.
-    if (typeof sql === 'string' && sql.includes('ts = ANY($2::timestamptz[]) AND seq <= $3')) {
+    if (typeof sql === 'string' && sql.includes('ts = ANY($2::timestamptz[])')) {
       const stamps = new Set((params?.[1] as string[]).map(stamp => Date.parse(stamp)));
       const maxSeq = params?.[2] as number;
       const rows = all.filter(r => stamps.has(Date.parse(r.ts)) && r.seq <= maxSeq);
       return Promise.resolve({ rows, rowCount: rows.length });
-    }
-    // #5278: the whole-task instant lookup of the pre-anchor classification.
-    if (typeof sql === 'string' && sql.includes('ts = ANY')) {
-      return Promise.resolve({ rows: instants, rowCount: instants.length });
     }
     return Promise.resolve({ rows: [], rowCount: 0 });
   });
@@ -825,12 +819,6 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
         row(1, 'stored-1', '2026-06-01T10:01:00Z'),
         row(2, 'stored-2', '2026-06-01T10:01:30Z'),
         row(3, 'stored-top', '2026-06-01T10:02:00Z'),
-      ],
-      [
-        { role: 'user', ts: '2026-06-01T10:00:00Z' },
-        { role: 'user', ts: '2026-06-01T10:01:00Z' },
-        { role: 'user', ts: '2026-06-01T10:01:30Z' },
-        { role: 'user', ts: '2026-06-01T10:02:00Z' },
       ]
     );
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -905,10 +893,58 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
   });
 
   /**
-   * The reach bound: the lookback cannot decide the rows further back, so the
-   * head of a normal batch must not be reported as a skipped prefix. Here the
-   * store holds 0..69 and the lookback answers its last 64 rows; the 63 rows
-   * before the anchor are all in that lookback.
+   * Review 6293006311 (Hermes, 11/12) — a prefix row the store holds AS IT
+   * STANDS, but deeper than the lookback: the window omits the rows in
+   * between, so the batch row's position says nothing about the stored
+   * position. The store was asked about the role and the instant alone, which
+   * cannot tell an identical row from one stored under another serialization:
+   * the row was counted as a skipped prefix — a false finding — while nothing
+   * was lost or reserialized (the reviewer's replay read it as "drifted").
+   * The store is asked WITH its content now, and an identical row is not a
+   * finding at all.
+   */
+  test('#5278: a prefix row the store holds AS IT STANDS, deeper than the lookback, is not a finding', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const storedRow = (seq: number): MessageRow =>
+      row(seq, `m${seq}`, new Date(Date.parse('2026-06-01T00:00:00Z') + seq * 60_000).toISOString());
+    const all = Array.from({ length: 70 }, (_, i) => storedRow(i));
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 69,
+        n: 70,
+        top: { role: 'user', content: 'm69', ts: storedRow(69).ts },
+      }],
+      all.slice(-64),
+      all
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // A window that skips the rows in between: m0 sits just before the top in
+    // the batch, and the store holds it at seq 0 — far outside the lookback.
+    await writer.upsertMessages([
+      row(0, 'm0', storedRow(0).ts),
+      row(1, 'm69', storedRow(69).ts),
+      row(2, 'new', new Date(Date.parse('2026-06-01T00:00:00Z') + 70 * 60_000).toISOString()),
+    ]);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      // The store holds m0 as it stands: nothing was skipped, nothing is drifted.
+      messageAppendsPreAnchorSkipped: 0,
+      messageAppendsPreAnchorAbsent: 0,
+    });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  /**
+   * The reach bound: only the 63 rows nearest the anchor are examined, so the
+   * head of a normal batch is never reported as a skipped prefix. The lookup
+   * answers from the tail here, so the 5 batch rows before the window would
+   * count as holes if they were examined.
    */
   test('#5278: rows beyond the lookback are not counted — a full transcript is not a finding', async () => {
     const writer = createWriter();

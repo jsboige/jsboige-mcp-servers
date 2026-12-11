@@ -1592,8 +1592,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * written either — they sit behind the stored top. A row of that prefix the
    * store does not hold is counted and warned about (`recordPreAnchorSkips`),
    * so the hole an anchored append makes permanent is at least visible. Only
-   * the rows near the anchor are counted: the lookback cannot decide the ones
-   * further back, and a full transcript is not a finding.
+   * the rows near the anchor are counted: the further back ones are the head
+   * of a conversation, and a full transcript is not a finding.
    */
   private async appendAnchoredRows(
     client: pg.PoolClient,
@@ -1688,7 +1688,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       return false;
     });
     if (fresh.length === 0) return [];
-    await this.recordPreAnchorSkips(client, taskId, batch, anchor, lookback);
+    await this.recordPreAnchorSkips(client, taskId, batch, anchor, state);
     this.metrics.messageAppendsAnchored++;
     return fresh.map((row, i) => ({ ...row, seq: state.maxSeq + 1 + i }));
   }
@@ -1706,6 +1706,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return counts;
+  }
+
+  /** #5278: the weaker identity as a map key — same role, same instant. */
+  private static roleAtKey(row: { role: string; ts: string }): string {
+    return `${row.role}\u0000${Date.parse(row.ts)}`;
   }
 
   /**
@@ -1804,59 +1809,66 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * serialization (same role, same instant) is a drift, and ignoring it is
    * correct; a row the store holds under no serialization is really absent.
    *
-   * Only the rows near the anchor are looked at: `alreadyStored` reads a
-   * bounded lookback, so anything further back is unknown, not new — the head
-   * of a full transcript must not be reported as a skipped prefix.
+   * The store is asked about the WHOLE task, and the CONTENT comes with the
+   * answer: a row the tail does not reach can still be stored — a window
+   * omits the rows in between — and a stored twin read on its role and its
+   * instant alone cannot be told from a row stored under another
+   * serialization (#5278 review). A row the store holds as it stands is not a
+   * hole at all, and is not counted as one.
+   *
+   * Only the rows near the anchor are looked at: they are the ones an
+   * anchored append leaves behind, and the head of a full transcript must not
+   * be reported as a skipped prefix.
    */
   private async recordPreAnchorSkips(
     client: pg.PoolClient,
     taskId: string,
     batch: MessageRow[],
     anchor: number,
-    lookback: MessageRow[]
+    state: StoredRange
   ): Promise<void> {
     const reach = PgUnifiedStoreWriter.ANCHOR_LOOKBACK_ROWS - 1;
     const decidable = batch.slice(Math.max(0, anchor - reach), anchor);
-    const skipped = decidable.filter(
-      row => !lookback.some(stored => PgUnifiedStoreWriter.sameMessage(stored, row))
+    if (decidable.length === 0) return;
+    const stored = await this.readStoredAt(
+      client,
+      taskId,
+      decidable.map(row => row.ts),
+      state.maxSeq
     );
+    // Copies are counted, not looked up (#5266): one stored copy stands for
+    // one row, and the batch may carry the same row several times.
+    const storedCopies = PgUnifiedStoreWriter.countCopies(stored);
+    const heldInstants = new Set<string>();
+    for (const row of stored) {
+      heldInstants.add(PgUnifiedStoreWriter.roleAtKey(row));
+    }
+    // The rows before the window hold the copies of their own: what is left
+    // for the rows near the anchor is what the store holds beyond them.
+    const prefixCopies = PgUnifiedStoreWriter.countCopies(batch.slice(0, anchor + 1));
+    const windowCopies = PgUnifiedStoreWriter.countCopies(decidable);
+    const available = new Map<string, number>();
+    for (const [key, count] of windowCopies) {
+      const earlier = (prefixCopies.get(key) ?? 0) - count;
+      available.set(key, (storedCopies.get(key) ?? 0) - earlier);
+    }
+    const matched = new Map<string, number>();
+    const skipped = decidable.filter(row => {
+      const key = PgUnifiedStoreWriter.messageKey(row);
+      const spare = (available.get(key) ?? 0) - (matched.get(key) ?? 0);
+      if (spare <= 0) return true;
+      matched.set(key, (matched.get(key) ?? 0) + 1);
+      return false;
+    });
     if (skipped.length === 0) return;
-    // The lookback already answers the drift question for the rows it covers;
-    // only the others need the whole task.
-    const undecided = skipped.filter(
-      row => !lookback.some(stored => PgUnifiedStoreWriter.sameRoleAt(stored, row))
-    );
-    const absent = undecided.length === 0
-      ? 0
-      : await this.countAbsentAmong(client, taskId, undecided);
+    // A row the store holds under no serialization is really absent: no stored
+    // row of the task carries its role at the same instant.
+    const absent = skipped.filter(
+      row => !heldInstants.has(PgUnifiedStoreWriter.roleAtKey(row))
+    ).length;
     this.metrics.messageAppendsPreAnchorSkipped += skipped.length;
     this.metrics.messageAppendsPreAnchorAbsent += absent;
     this.warnPreAnchorSkipped(taskId, skipped.length, absent);
-  }
-
-  /**
-   * #5278: of `rows`, how many the store holds under no serialization — no
-   * stored row of the task carries their role at the same instant. Asked of the
-   * whole task, not the lookback: the rows reaching this point are the ones the
-   * lookback did not recognise, and a store written before the fix numbers its
-   * rows by timestamp, so a stored twin can sit anywhere. One query for the
-   * batch.
-   */
-  private async countAbsentAmong(
-    client: pg.PoolClient,
-    taskId: string,
-    rows: MessageRow[]
-  ): Promise<number> {
-    const instants = [...new Set(rows.map(row => row.ts))];
-    const { rows: found } = await client.query(
-      `SELECT role, ts FROM messages WHERE task_id = $1 AND ts = ANY($2::timestamptz[])`,
-      [taskId, instants]
-    );
-    const held = new Set(
-      (found ?? []).map((r: Record<string, unknown>) =>
-        `${String(r.role)}|${r.ts instanceof Date ? r.ts.getTime() : Date.parse(String(r.ts))}`)
-    );
-    return rows.filter(row => !held.has(`${row.role}|${Date.parse(row.ts)}`)).length;
   }
 
   /** #5278: one warning per task per hour, like the hold warning. */
