@@ -705,8 +705,8 @@ export interface FillGapsReport {
 
 /**
  * #5303 (review of ms#2150) — stored rows checked on each side of a hole beyond
- * its two neighbours. A false single place needs `CONTEXT_ROWS + 1` consecutive
- * twins on one side; two is the review's floor.
+ * its two neighbours. The proof of the place is that each neighbour occurs once
+ * in the transcript; this check adds that the surroundings agree.
  */
 const CONTEXT_ROWS = 2;
 
@@ -726,6 +726,9 @@ interface GapCandidate {
   /** Stored rows after `right`, nearest first (seq to+2, to+3, ...). */
   rightContext: MessageRow[];
   entry: FillGapEntry;
+  /** Transcript rows identical to `left` / to `right`; the proof needs exactly one each. */
+  leftCopies: number;
+  rightCopies: number;
   /** Places where `left` and `right` sit n+1 rows apart, context aside. */
   pairs: number;
   /** Position of `right` for the single pair, until its context is read. */
@@ -790,21 +793,26 @@ class RowRing {
  * #5303 — fill the INNER holes of one task's message rows.
  *
  * A hole `from..to` holds `N` seqs between the stored rows `L` (seq `from-1`)
- * and `R` (seq `to+1`). The fill walks the transcript ONCE and counts the
- * places holding an `L`-identical row followed by exactly `N` rows and then an
- * `R`-identical row. Zero places (`gap-unaligned`) or several (`ambiguous-gap`)
- * write nothing — the store has no UPDATE and no DELETE, so a wrong row stays at
- * a wrong seq forever, and a run cannot take it back.
+ * and `R` (seq `to+1`). The fill walks the transcript ONCE. The store has no
+ * UPDATE and no DELETE, so a wrong row stays at a wrong seq forever, and a run
+ * cannot take it back: anything short of a proof writes nothing.
  *
- * One place is NOT enough on its own (review of ms#2150): when the original plan
- * skipped `k` rows inside the span, the true `L`..`R` distance is N+1+k, and a
- * twin of `L` sitting `k` rows after it (or a twin of `R` `k` rows before it)
- * makes a single false place. So the single place must also carry the stored
- * rows AROUND the pair: up to `CONTEXT_ROWS` stored rows before `L` and after
- * `R` must equal the transcript rows at the same distance from that place. A
- * place whose surroundings differ is `gap-unaligned`. A hole whose neighbour has
- * no stored row beyond it (store edge, or another hole right there) cannot be
- * checked that way: `context-unproven`, nothing written.
+ * The proof is that `L` and `R` each occur EXACTLY ONCE in the transcript and
+ * sit `N+1` rows apart. Then the N rows between are the hole's rows: a single
+ * `L` and a single `R` admit one pair only, at their true distance, and when the
+ * original plan skipped `k >= 1` rows inside the span that distance is N+1+k, so
+ * there is no pair at all. A neighbour absent from the transcript is
+ * `gap-unaligned`; a neighbour that repeats is `ambiguous-gap` (review of
+ * ms#2150: with twins at the same instant, one place — even one whose
+ * surroundings match — can be a false one).
+ *
+ * The rows AROUND the pair are checked as well: up to `CONTEXT_ROWS` stored rows
+ * before `L` and after `R` must equal the transcript rows at the same distance
+ * from that place, or the hole is `gap-unaligned`. A hole whose neighbour has no
+ * stored row beyond it (store edge, or another hole right there) cannot be
+ * checked that way: `context-unproven`, nothing written. This refuses a true
+ * place whose surroundings the original plan shifted; it is the conservative
+ * side.
  *
  * The transcript must be read to its END before anything is written: the count
  * of places is what the decision rests on, and a partial read proves nothing
@@ -858,7 +866,10 @@ export async function fillSeqGaps(
         entry.error = `the store holds no row at seq ${side} beside the neighbours of the hole ${gap.from}..${gap.to} (store edge or another hole) — the place cannot be checked beyond the two neighbours, nothing was written`;
         continue;
       }
-      candidates.push({ gap, n, left, right, leftContext, rightContext, entry, pairs: 0, pendingAt: null, plan: null });
+      candidates.push({
+        gap, n, left, right, leftContext, rightContext, entry,
+        leftCopies: 0, rightCopies: 0, pairs: 0, pendingAt: null, plan: null,
+      });
     }
 
     if (candidates.length > 0) {
@@ -875,6 +886,8 @@ export async function fillSeqGaps(
           for (const row of mapConversationSliceToRows(taskId, sequence, 0)) {
             ring.push(position, row);
             for (const candidate of candidates) {
+              if (sameMessage(row, candidate.left)) candidate.leftCopies++;
+              if (sameMessage(row, candidate.right)) candidate.rightCopies++;
               // A pair is the stored neighbours N+1 rows apart: `L` at
               // p-(N+1), `R` at p, and exactly N rows strictly between.
               const leftAt = position - (candidate.n + 1);
@@ -921,19 +934,33 @@ export async function fillSeqGaps(
 
       for (const candidate of candidates) {
         const { gap, n, entry } = candidate;
+        // Each neighbour must be ONE row of the transcript. With exactly one of
+        // each there is at most one pair, so no further uniqueness test exists.
+        const counted = [
+          { seq: gap.from - 1, copies: candidate.leftCopies },
+          { seq: gap.to + 1, copies: candidate.rightCopies },
+        ];
+        const absent = counted.find(side => side.copies === 0);
+        if (absent) {
+          entry.status = 'gap-unaligned';
+          entry.error = `the row stored at seq ${absent.seq} is not in the transcript — the hole cannot be placed, nothing was written`;
+          continue;
+        }
+        const repeated = counted.find(side => side.copies > 1);
+        if (repeated) {
+          entry.status = 'ambiguous-gap';
+          entry.error = `the row stored at seq ${repeated.seq} occurs ${repeated.copies} times in the transcript — a single place cannot be proven, nothing was written`;
+          continue;
+        }
         if (candidate.pairs === 0) {
           entry.status = 'gap-unaligned';
           entry.error = `no place of the transcript holds the rows stored at seq ${gap.from - 1} and seq ${gap.to + 1} exactly ${n} rows apart — the hole cannot be placed, nothing was written`;
           continue;
         }
-        if (candidate.pairs > 1) {
-          entry.status = 'ambiguous-gap';
-          entry.error = `the rows stored at seq ${gap.from - 1} and seq ${gap.to + 1} sit ${n} rows apart in ${candidate.pairs} places of the transcript — the span is not unique, nothing was written`;
-          continue;
-        }
         if (candidate.plan === null) {
           // The one place is contradicted by its surroundings (or the
-          // transcript ended before them): a twin of a neighbour, not the span.
+          // transcript ended before them): the store's numbering next to the
+          // neighbours does not follow the transcript there.
           const before = gap.from - 1 - candidate.leftContext.length;
           const after = gap.to + 1 + candidate.rightContext.length;
           entry.status = 'gap-unaligned';
