@@ -202,6 +202,8 @@ describe('#3962 piste 4 — cloud tier through claudish roles', { timeout: 12000
       expect(options.body.max_tokens).toBeGreaterThan(0);
       expect(options.body.thinking).toEqual({ type: 'disabled' });
       expect(options.headers['anthropic-version']).toBe('2023-06-01');
+      // #5297: the hub attributes the request to this machine.
+      expect(options.headers['X-Claudish-Machine']).toBe('test-machine');
       expect(options.timeout).toBeGreaterThanOrEqual(30000);
     }
 
@@ -228,6 +230,11 @@ describe('#3962 piste 4 — cloud tier through claudish roles', { timeout: 12000
     expect(mockFallbackPost).not.toHaveBeenCalled();
     expect(mockFallbackCreate).toHaveBeenCalled();
     expect(mockFallbackCreate.mock.calls[0][0].messages[1].content.startsWith('/no_think')).toBe(true);
+    // #5297: every cloud call carries the machine header, next to its own timeout.
+    for (const [, options] of mockFallbackCreate.mock.calls) {
+      expect(options.headers['X-Claudish-Machine']).toBe('test-machine');
+      expect(options.timeout).toBeGreaterThanOrEqual(30000);
+    }
   });
 
   it('(c4) three rescued passes open the breaker; the fourth skips the primary', async () => {

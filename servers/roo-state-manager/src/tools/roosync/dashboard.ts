@@ -935,6 +935,18 @@ export function extractAnthropicText(message: AnthropicMessageResponse | null | 
     .join('');
 }
 
+/**
+ * #5297: the hub attributes a request by its `X-Claudish-Machine` header; without
+ * it, every cloud condensation lands in the hub's unattributed bucket (measured
+ * 11/12: the only PAYG requests of the fleet, `ua=OpenAI/JS`, no machine). Built
+ * per request, never as a `defaultHeaders` of the singleton: on the HTTP transport
+ * the machine comes from the request (#4149 F2), and a header frozen at build time
+ * would bill every caller to the first one.
+ */
+function claudishAttributionHeaders(): Record<string, string> {
+  return { 'X-Claudish-Machine': getLocalMachineId() };
+}
+
 async function cloudCondenseOnce(
   systemPrompt: string,
   userPrompt: string,
@@ -992,7 +1004,7 @@ async function cloudCondenseOnce(
           temperature: opts.temperature,
           thinking: { type: 'disabled' },
         },
-        headers: { 'anthropic-version': '2023-06-01' },
+        headers: { 'anthropic-version': '2023-06-01', ...claudishAttributionHeaders() },
         timeout: attemptTimeoutMs,
       });
       content = extractAnthropicText(message);
@@ -1034,7 +1046,7 @@ async function cloudCondenseOnce(
         // #2719 borne: per-request timeout override — prompt-proportional and
         // deadline-clamped (computeFallbackAttemptTimeoutMs), so the singleton's
         // constructor default never gates this call.
-        { timeout: attemptTimeoutMs },
+        { timeout: attemptTimeoutMs, headers: claudishAttributionHeaders() },
       );
       content = response.choices[0]?.message?.content;
       finishReason = response.choices[0]?.finish_reason;
