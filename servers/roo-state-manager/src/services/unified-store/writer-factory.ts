@@ -71,9 +71,17 @@ export interface MessageAppendCounters {
   held: number;
   /** Held batches whose anchor was ambiguous — a subset of `held`. */
   ambiguous: number;
-  /** #5278: rows before an anchor that the append left unwritten. */
+  /**
+   * #5278: rows before an anchor that an append left unwritten, counted per
+   * append (a SIGHTING): a hole resent by later appends is counted again, so
+   * this is not a number of distinct rows.
+   */
   preAnchorSkipped: number;
-  /** #5278: of those, the rows the store holds under no serialization — absent. */
+  /**
+   * #5278: of those, the rows no stored row of the task carries the role of at
+   * the same instant. A LOWER bound on the absent rows: a missing twin of a
+   * stored sibling is counted with the drifted ones.
+   */
   preAnchorAbsent: number;
 }
 
