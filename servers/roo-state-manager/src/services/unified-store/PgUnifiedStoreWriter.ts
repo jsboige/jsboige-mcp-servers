@@ -1394,7 +1394,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       row.first_ts ?? null,
       row.last_ts ?? null,
       row.msg_count,
-      row.metadata ? JSON.stringify(row.metadata) : null,
+      // #5303: metadata carries the title cut by substring(0, 80) — a lone surrogate
+      // there failed the header upsert (jsonb), freezing last_ts/msg_count silently.
+      row.metadata ? this.jsonbSafe(row.metadata) : null,
     ];
     await client.query(sql, params);
   }

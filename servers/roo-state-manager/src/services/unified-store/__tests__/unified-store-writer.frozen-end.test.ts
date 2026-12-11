@@ -628,7 +628,7 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
       }],
       [
         row(0, 'm1', '2026-06-01T10:00:00Z'),
-        row(1, 'm3�', '2026-06-01T10:02:00Z'),
+        row(1, 'm3\uFFFD', '2026-06-01T10:02:00Z'),
         row(2, 'm2', '2026-06-01T10:01:00Z'),
       ]
     );

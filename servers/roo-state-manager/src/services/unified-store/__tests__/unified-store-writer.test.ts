@@ -423,7 +423,7 @@ describe('PgUnifiedStoreWriter', () => {
       await writer.init();
 
       await writer.upsertMessages([
-        createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', output: 'cut \uD83D', nested: { lines: ['\uDE00 tail', 'pair 😀 ok'] } }] }),
+        createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', output: 'cut \uD83D', nested: { lines: ['\uDE00 tail', 'pair \uD83D\uDE00 ok'] } }] }),
         createMessageRow({ seq: 1, tool_calls: [{ name: 'read_file', arguments: { path: '/ok.ts' } }] }),
       ]);
 
@@ -434,9 +434,34 @@ describe('PgUnifiedStoreWriter', () => {
       expect(toolCallsParam).toHaveLength(2);
       expect(toolCallsParam[0]).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
       expect(JSON.parse(toolCallsParam[0]!)).toEqual([
-        { name: 'bash', output: 'cut �', nested: { lines: ['� tail', 'pair 😀 ok'] } },
+        { name: 'bash', output: 'cut \uFFFD', nested: { lines: ['\uFFFD tail', 'pair \uD83D\uDE00 ok'] } },
       ]);
       expect(toolCallsParam[1]).toContain('read_file');
+    });
+
+    /**
+     * #5303 — the conversation header's metadata (jsonb) carries the title that
+     * claude-storage-detector cuts with substring(0, 80): a cut through a pair left
+     * a lone surrogate, the header upsert failed as a data error, and last_ts /
+     * msg_count froze while the messages still landed.
+     */
+    test('a lone UTF-16 surrogate in the header metadata never reaches the jsonb bind', async () => {
+      const writer = createWriter();
+      await writer.init();
+
+      await writer.upsertConversationOnly(createConversationRow({
+        metadata: { title: 'x'.repeat(79) + '\uD83D', nested: ['\uDE00 tail', 'pair \uD83D\uDE00 ok'] },
+      }));
+
+      const insertCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('INSERT INTO conversations')
+      );
+      const metadataParam = insertCall![1][9] as string;
+      expect(metadataParam).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
+      expect(JSON.parse(metadataParam)).toEqual({
+        title: 'x'.repeat(79) + '\uFFFD',
+        nested: ['\uFFFD tail', 'pair \uD83D\uDE00 ok'],
+      });
     });
   });
 
