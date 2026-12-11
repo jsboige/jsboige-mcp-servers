@@ -603,7 +603,7 @@ describe('roosync_diagnose', () => {
       const result = await roosyncDiagnose({ action: 'health' });
 
       expect(result.message).toContain('Message appends (this process, since ');
-      expect(result.message).toContain('): anchored 7, held 3 (ambiguous 1), pre-anchor skipped 2 (absent 1)');
+      expect(result.message).toContain('): anchored 7, held 3 (ambiguous 1), pre-anchor skips 2 (absent 1; per append, not distinct rows)');
       expect(result.data.messageAppends).toEqual({
         scope: 'process',
         since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),

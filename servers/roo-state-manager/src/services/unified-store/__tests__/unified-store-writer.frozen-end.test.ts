@@ -1048,4 +1048,96 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
   });
+
+  /**
+   * Review 6304240697 (po-2026), case P6: the "held instant" carries the ROLE.
+   * A stored USER row at the instant of an absent ASSISTANT row does not make
+   * that row "drifted" — no stored row carries the assistant role there. With
+   * the role dropped from the key, this row was reported drifted and the
+   * absent count lost it; no other test saw that.
+   */
+  test('#5278: a stored row of ANOTHER role at the same instant does not make a prefix row drifted', async () => {
+    const writer = createWriter();
+    await writer.init();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 3,
+        n: 4,
+        top: { role: 'user', content: 'stored-top', ts: '2026-06-01T10:02:00Z' },
+      }],
+      [
+        row(0, 'stored-0', '2026-06-01T10:00:00Z'),
+        row(1, 'stored-1', '2026-06-01T10:01:00Z'),
+        row(2, 'stored-2', '2026-06-01T10:01:30Z'),
+        row(3, 'stored-top', '2026-06-01T10:02:00Z'),
+      ]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The same shifted window as the drift case, but the prefix row is an
+    // ASSISTANT row at 'stored-1''s instant — the store holds a USER row there.
+    await writer.upsertMessages([
+      row(0, 'assistant-never-stored', '2026-06-01T10:01:00Z', 'assistant'),
+      row(1, 'stored-2', '2026-06-01T10:01:30Z'),
+      row(2, 'stored-top', '2026-06-01T10:02:00Z'),
+      row(3, 'new', '2026-06-01T10:03:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(insertedSeqs()).toEqual([4]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 1,
+      messageAppendsPreAnchorAbsent: 1,
+    });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('1 absent');
+    warn.mockRestore();
+  });
+
+  /**
+   * Review 6304240697 (po-2026), case P7: a twin of the hole sits in the batch
+   * BEFORE the reach, and the store holds one copy — the twin's own. That copy
+   * stands for the twin, not for the hole near the anchor: the hole is
+   * counted. Without the `earlier` term the twin's copy was spent on the hole
+   * and it went unreported; no other test saw that.
+   */
+  test('#5278: a twin beyond the reach keeps its stored copy — the hole near the anchor is counted', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const storedRow = (seq: number): MessageRow =>
+      row(seq, `m${seq}`, new Date(Date.parse('2026-06-01T00:00:00Z') + seq * 60_000).toISOString());
+    const all = Array.from({ length: 70 }, (_, i) => storedRow(i));
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 69,
+        n: 70,
+        top: { role: 'user', content: 'm69', ts: storedRow(69).ts },
+      }],
+      all.slice(-64),
+      all
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // m0 (index 0) is beyond the 63-row reach of the anchor (index 70); its
+    // twin (index 69, same role, instant and content) sits just before the
+    // anchor and was never stored — the store holds ONE copy, at seq 0.
+    const batch = [
+      ...Array.from({ length: 69 }, (_, i) => storedRow(i)),
+      row(0, 'm0', storedRow(0).ts),
+      storedRow(69),
+      row(0, 'new', new Date(Date.parse('2026-06-01T00:00:00Z') + 70 * 60_000).toISOString()),
+    ].map((r, i) => ({ ...r, seq: i }));
+    await writer.upsertMessages(batch);
+
+    expect(insertedContents()).toEqual(['new']);
+    expect(insertedSeqs()).toEqual([70]);
+    expect(writer.getMetrics()).toMatchObject({
+      messageAppendsAnchored: 1,
+      messageAppendsPreAnchorSkipped: 1,
+    });
+    warn.mockRestore();
+  });
 });

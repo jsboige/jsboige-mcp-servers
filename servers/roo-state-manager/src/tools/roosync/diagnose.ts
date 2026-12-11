@@ -747,7 +747,7 @@ async function handleHealthAction(
   const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
   const appendsSummary = appends
     ? `anchored ${appends.anchored}, held ${appends.held} (ambiguous ${appends.ambiguous}), ` +
-      `pre-anchor skipped ${appends.preAnchorSkipped} (absent ${appends.preAnchorAbsent})`
+      `pre-anchor skips ${appends.preAnchorSkipped} (absent ${appends.preAnchorAbsent}; per append, not distinct rows)`
     : 'not counted (no PG writer in this process)';
 
   return {

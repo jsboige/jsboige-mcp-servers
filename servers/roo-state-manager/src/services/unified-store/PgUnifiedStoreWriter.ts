@@ -114,12 +114,17 @@ interface WriterMetrics {
    * precedes it. Counted on appends that write (a session that does not grow is
    * not re-counted at every refresh), and only over the rows near the anchor
    * the lookback can decide: a full transcript is not a finding.
+   *
+   * The unit is a SIGHTING, not a distinct row (review 6304240697, remark 1):
+   * every later append that sends the same hole counts it again, until newer
+   * rows push it out of the reach. Not a population of missing rows.
    */
   messageAppendsPreAnchorSkipped: number;
   /**
-   * #5278: of the skipped rows, those the store holds under NO serialization —
-   * no stored row carries their role at the same instant. The others are a
-   * serialization drift of a stored row, and ignoring them is correct.
+   * #5278: of the skipped rows, those no stored row of the task carries the
+   * role of at the same instant. A LOWER bound on the absent rows (review
+   * 6304240697, remark 2): the others are either a drift of a stored row or a
+   * missing twin of a stored sibling, and this count does not tell them apart.
    */
   messageAppendsPreAnchorAbsent: number;
   lastError?: string;
@@ -1841,9 +1846,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * store does not hold is a hole an anchored append makes permanent: the
    * header catches up, so the heal no longer selects the session, and the heal
    * itself writes only past the stored top. The rows are counted and warned
-   * about, separated by cause: a row the store holds under another
-   * serialization (same role, same instant) is a drift, and ignoring it is
-   * correct; a row the store holds under no serialization is really absent.
+   * about, in two buckets: a row whose role and instant no stored row carries
+   * is really absent; the others are counted "drifted" — a drift of a stored
+   * row, or a missing twin of a stored sibling (review 6304240697, remark 2:
+   * the bucket is wider than its label, and the absent count a lower bound).
    *
    * The store is asked about the WHOLE task, and the CONTENT comes with the
    * answer: a row the tail does not reach can still be stored — a window
@@ -1916,7 +1922,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     console.warn(
       `[PgUnifiedStoreWriter] #5278 — ${taskId}: the anchored append left ${skipped} row(s) ` +
       `placed before the anchor unwritten — ${absent} absent from the store, ` +
-      `${skipped - absent} drifted (same role and instant stored under another serialization); ` +
+      `${skipped - absent} drifted (a stored row carries the same role and instant); ` +
       `the transcript keeps them, the store will not write them again.`
     );
   }
