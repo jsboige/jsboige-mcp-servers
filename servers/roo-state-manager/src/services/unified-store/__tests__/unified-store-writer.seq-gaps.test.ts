@@ -73,6 +73,10 @@ describe('PgUnifiedStoreWriter.readMessageSeqGaps — #5303 the inner holes', ()
     // A single indexed pass: the next stored seq decides whether a hole exists.
     expect(sql).toContain('LEAD(seq)');
     expect(sql).toContain('next_seq > seq + 1');
+    // The hole is CLOSED on both sides: the seqs strictly between the two
+    // stored rows (review of ms#2150 — off-by-one bounds survived before).
+    expect(sql).toContain('seq + 1 AS gap_from');
+    expect(sql).toContain('next_seq - 1 AS gap_to');
     expect(sql).toContain('task_id = $1');
     expect(params).toEqual(['task-1']);
     expect(mockConnect).toHaveBeenCalledTimes(1);

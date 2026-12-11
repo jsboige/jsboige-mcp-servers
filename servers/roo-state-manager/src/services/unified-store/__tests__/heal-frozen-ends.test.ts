@@ -1247,6 +1247,19 @@ class PartialLandingWriter extends FakeWriter {
     }
 }
 
+/**
+ * Review of ms#2150: the hole fills to its full count, but ONE boundary seq
+ * holds another writer's row. Only the boundary check tells it from the plan.
+ */
+class BoundarySquatWriter extends FakeWriter {
+    constructor(private readonly squatSeq: number) { super(); }
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row =>
+            row.seq === this.squatSeq ? { ...row, content: `written by someone else at seq ${row.seq}` } : row));
+    }
+}
+
 describe('fillSeqGaps — #5303 the INNER holes between two stored rows', () => {
     let tempDir: string;
     let filePath: string;
@@ -1535,5 +1548,121 @@ describe('fillSeqGaps — #5303 the INNER holes between two stored rows', () => 
         expect(report.error).toContain('connection refused');
         expect(report.gaps).toEqual([]);
         expect(writer.writes).toHaveLength(0);
+    });
+
+    // ── Review of ms#2150: a single place is not a proof on its own ──
+    // The original plan skipped one row inside the span: the store's rows
+    // after the hole are one transcript row late (k = 1), so the true L..R
+    // distance is N+2 and NO true span exists. A twin of a neighbour then
+    // makes ONE false place; only the rows around the pair expose it.
+
+    test('a twin of L right after it is not the span: the stored rows before L refuse it', async () => {
+        // Transcript: msg-0 msg-1 msg-2 [twin of msg-2] msg-3 msg-4 msg-5 msg-6.
+        // Store: 0..2, then msg-5 at seq 5 and msg-6 at seq 6 — hole 3..4.
+        // The pair (twin of msg-2, msg-5) sits 3 rows apart once: before this
+        // review it wrote [msg-3, msg-4] at seq 3..4, where the twin belongs.
+        await writeLines([
+            line(0), line(1), line(2),
+            customLine('user', 'msg-2', 2, 'u-2-twin'),
+            line(3), line(4), line(5), line(6),
+        ]);
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(0, 0), storedRow(1, 1), storedRow(2, 2), storedRow(5, 5), storedRow(6, 6)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 3, to: 4, status: 'gap-unaligned', rowsPlanned: 0 }),
+        ]);
+        expect(report.gaps[0].error).toContain('in one place of the transcript, but the stored rows around them');
+        expect(writer.writes).toHaveLength(0);
+        expect(writer.rows).toHaveLength(5);
+    });
+
+    test('a twin of R right before it is not the span: the stored rows after R refuse it', async () => {
+        // Transcript: msg-0 msg-1 msg-2 msg-3 [skipped] [twin of msg-5] msg-5 msg-6.
+        // The pair (msg-2, twin of msg-5) sits 3 rows apart once: before this
+        // review it wrote [msg-3, skipped] at seq 3..4, where the twin belongs.
+        await writeLines([
+            line(0), line(1), line(2), line(3),
+            customLine('user', 'skipped', 4, 'u-skipped'),
+            customLine('assistant', 'msg-5', 5, 'u-5-twin'),
+            line(5), line(6),
+        ]);
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(0, 0), storedRow(1, 1), storedRow(2, 2), storedRow(5, 5), storedRow(6, 6)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 3, to: 4, status: 'gap-unaligned', rowsPlanned: 0 }),
+        ]);
+        expect(report.gaps[0].error).toContain('do not match the rows around that place');
+        expect(writer.writes).toHaveLength(0);
+        expect(writer.rows).toHaveLength(5);
+    });
+
+    test('a neighbour with no stored row beyond it (another hole right there) is context-unproven', async () => {
+        // Holes 3..4 and 6..7 share the neighbour msg-5: past it on each side
+        // there is only the other hole, so neither place can be checked.
+        await writeLines(Array.from({ length: 10 }, (_, i) => line(i)));
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(0, 0), storedRow(1, 1), storedRow(2, 2), storedRow(5, 5), storedRow(8, 8), storedRow(9, 9)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 3, to: 4, status: 'context-unproven', rowsPlanned: 0 }),
+            expect.objectContaining({ from: 6, to: 7, status: 'context-unproven', rowsPlanned: 0 }),
+        ]);
+        expect(report.gaps[0].error).toContain('no row at seq 6');
+        expect(report.gaps[1].error).toContain('no row at seq 4');
+        expect(writer.writes).toHaveLength(0);
+    });
+
+    test('a hole whose left neighbour is seq 0 is context-unproven: the store edge leaves nothing to check', async () => {
+        await writeLines(Array.from({ length: 6 }, (_, i) => line(i)));
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(0, 0), storedRow(3, 3), storedRow(4, 4), storedRow(5, 5)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 1, to: 2, status: 'context-unproven', rowsPlanned: 0 }),
+        ]);
+        expect(report.gaps[0].error).toContain('no row at seq -1');
+        expect(writer.writes).toHaveLength(0);
+    });
+
+    test('a full hole whose FIRST seq holds another writer\'s row is write-failed: the head check proves it', async () => {
+        await writeLines(Array.from({ length: 8 }, (_, i) => line(i)));
+        const writer = new BoundarySquatWriter(3);
+        writer.rows = [storedRow(0, 0), storedRow(1, 1), storedRow(2, 2), storedRow(6, 6), storedRow(7, 7)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 3, to: 5, status: 'write-failed', rowsPlanned: 3, rowsLanded: 0 }),
+        ]);
+        expect(report.gaps[0].error).toContain('they are not the planned rows');
+    });
+
+    test('a full hole whose LAST seq holds another writer\'s row is write-failed: the tail check proves it', async () => {
+        await writeLines(Array.from({ length: 8 }, (_, i) => line(i)));
+        const writer = new BoundarySquatWriter(5);
+        writer.rows = [storedRow(0, 0), storedRow(1, 1), storedRow(2, 2), storedRow(6, 6), storedRow(7, 7)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 3, to: 5, status: 'write-failed', rowsPlanned: 3, rowsLanded: 3 }),
+        ]);
+        expect(report.gaps[0].error).toContain('their last row is not the planned one');
     });
 });

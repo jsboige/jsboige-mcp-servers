@@ -52,7 +52,7 @@
  * the store (`error`, in either mode) or, LIVE only, when a requested heal did
  * not happen (`write-failed`, `ambiguous-anchor`; in --fill-gaps mode a hole
  * not filled — `write-failed`, `ambiguous-gap`, `gap-unaligned`,
- * `gap-too-large`); 2 when nothing was run (including --fill-gaps without the
+ * `context-unproven`, `gap-too-large`); 2 when nothing was run (including --fill-gaps without the
  * --task it requires).
  */
 
@@ -168,7 +168,9 @@ if (!liveWriter) {
   process.exit(2);
 }
 if (APPLY) {
-  console.log('⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
+  console.log(FILL_GAPS
+    ? '⚠️  LIVE mode — the proven inner holes of this session WILL be written into the unified store.'
+    : '⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
 }
 
 // This seat's Claude sessions: the live scan's per-session taskId and its transcript.
