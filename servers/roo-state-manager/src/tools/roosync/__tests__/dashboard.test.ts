@@ -704,6 +704,19 @@ describe('roosync_dashboard', () => {
     expect(d).toContain('refuses a passed messageId');
   });
 
+  // === Test 23g (#5257, review ms#2144) : le défaut de sortie de refresh est
+  // annoncé dans le schéma SERVI, pas seulement dans l'outil autonome ===
+  // ms#2144 a mis à jour RefreshDashboardArgsSchema (l'outil autonome) et laissé
+  // cette description sur l'ancien défaut ; or c'est le schéma servi que
+  // l'agent lit. Un agent qui la croit peut passer un outputDir sous le chemin
+  // partagé et recréer l'écrivain GDrive que la PR supprime.
+  it('served inputSchema announces the <repo>/outputs default for refresh outputDir (no shared-path default)', async () => {
+    const { dashboardToolMetadata } = await import('../dashboard-schemas.js');
+    const d = (dashboardToolMetadata.inputSchema as any).properties.outputDir.description;
+    expect(d).toContain('<repo>/outputs');
+    expect(d).not.toContain('$ROOSYNC_SHARED_PATH/dashboards');
+  });
+
   // === Test 24: read_archive sans archiveFile liste les archives ===
   // Archive created via auto-condensation (triggered by append crossing the
   // size threshold) instead of the removed manual `condense` action.

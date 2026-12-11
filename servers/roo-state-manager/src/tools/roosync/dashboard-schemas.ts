@@ -271,7 +271,7 @@ export const DashboardArgsSchema = z.object({
   baseline: z.string().optional()
     .describe('(refresh) Baseline machine (default: myia-ai-01)'),
   outputDir: z.string().optional()
-    .describe('(refresh) Output directory (default: $ROOSYNC_SHARED_PATH/dashboards)'),
+    .describe('(refresh) Output directory (default: <repo>/outputs, local and gitignored - #5257). Do not pass a directory under $ROOSYNC_SHARED_PATH: the report left GDrive on purpose.'),
 
   // Pour update (#1935 Cluster B, réécrit v3 #3549)
   mode: z.enum(['replace', 'append', 'prepend']).optional()
