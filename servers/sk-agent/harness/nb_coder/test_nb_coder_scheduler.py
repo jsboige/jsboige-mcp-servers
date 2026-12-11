@@ -115,6 +115,25 @@ def test_yellow_red_unknown_hold_new_launches(tmp_path):
     assert spawn.calls == []
 
 
+def test_hung_gate_probe_reads_unknown_instead_of_killing_the_scheduler(tmp_path, monkeypatch):
+    """A probe slower than its budget is a failed READ, not a crash (#2137).
+
+    mes. 09/12 18:24:59Z: subprocess.TimeoutExpired escaped tick()/run() and the
+    scheduler exited 1, orphaning its grains for 45 min while the engine served.
+    """
+    probe = tmp_path / "slow_gate.py"
+    probe.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
+    monkeypatch.setattr(S, "GATE_PROBE_TIMEOUT_S", 0.2)
+    sched = make_sched(tmp_path / "w", [item(1)])
+    sched.args.gate = str(probe)
+    out = sched._probe_gate()
+    assert out["verdict"] == "unknown"
+    assert "TimeoutExpired" in out["error"] or "timed out" in out["error"]
+    # a missing interpreter path is the same class of failed read
+    sched.args.gate = str(tmp_path / "absent.py")
+    assert sched._probe_gate()["verdict"] == "unknown"
+
+
 def test_yellow_never_touches_in_flight(tmp_path):
     gate = {"verdict": "green", "running": 0}
     spawn = SpawnRecorder(done_after=99)
