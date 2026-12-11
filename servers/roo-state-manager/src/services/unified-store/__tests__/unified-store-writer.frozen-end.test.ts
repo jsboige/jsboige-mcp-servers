@@ -510,6 +510,75 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
   });
 
   /**
+   * Review of e75ac25a (po-2026) — the live path tested EXISTENCE too: one
+   * stored copy hid every identical row past the anchor. Two distinct 'late'
+   * entries follow the anchor, the store holds one: the other is written.
+   */
+  test('a stored copy stands for ONE row: the second identical late row is written', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const at = (minute: number, second = 0) =>
+      new Date(Date.UTC(2026, 5, 1, 10, minute, second)).toISOString();
+    const transcript = [
+      ...Array.from({ length: 100 }, (_, i) => row(i, `r${i}`, at(i))),
+      row(100, 'late', at(10, 30)),
+      row(101, 'late', at(10, 30)),
+      row(102, 'r100', at(100)),
+    ];
+    // The store, ranked by timestamp: r0..r10, ONE 'late', r11..r99 — seq 0..100.
+    const storedOrder = [
+      ...transcript.slice(0, 11),
+      transcript[100],
+      ...transcript.slice(11, 100),
+    ];
+    const stored = storedOrder.map((r, seq) => ({ ...r, seq }));
+    const top = stored[stored.length - 1];
+    mockStored(
+      [{ task_id: 'task-1', max_seq: 100, n: 101, top: { role: top.role, content: top.content, ts: top.ts } }],
+      stored.slice(-64),
+      stored
+    );
+
+    await writer.upsertMessages(transcript);
+
+    expect(insertedContents()).toEqual(['late', 'r100']);
+    expect(insertedSeqs()).toEqual([101, 102]);
+  });
+
+  /**
+   * A stored copy that already stands for a batch row BEFORE the anchor does not
+   * also stand for an identical row after it (same role, instant, empty
+   * content — the shape of a multi-block assistant turn).
+   */
+  test('a stored copy accounted for before the anchor does not hide an identical row after it', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const blank = (seq: number) => row(seq, '', '2026-06-01T10:01:00Z', 'assistant');
+    mockStored(
+      [{ task_id: 'task-1', max_seq: 3, n: 4, top: { role: 'user', content: 'c', ts: '2026-06-01T10:03:00Z' } }],
+      [
+        row(0, 'a', '2026-06-01T10:00:00Z'),
+        blank(1),
+        row(2, 'b', '2026-06-01T10:02:00Z'),
+        row(3, 'c', '2026-06-01T10:03:00Z'),
+      ]
+    );
+
+    // A window renumbered from 0: at the stored top's seq (3) it carries the
+    // blank row, not 'c' — the anchored path.
+    await writer.upsertMessages([
+      blank(0),
+      row(1, 'b', '2026-06-01T10:02:00Z'),
+      row(2, 'c', '2026-06-01T10:03:00Z'),
+      blank(3),
+      row(4, 'd', '2026-06-01T10:04:00Z'),
+    ]);
+
+    expect(insertedContents()).toEqual(['', 'd']);
+    expect(insertedSeqs()).toEqual([4, 5]);
+  });
+
+  /**
    * Review 6293006311 — `sanitizeText` stores NUL as U+FFFD (#3342). A batch row
    * carrying NUL must be recognized as the row the store holds; compared raw,
    * it was not, and was written again.

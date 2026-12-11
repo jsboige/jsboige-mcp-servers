@@ -255,6 +255,74 @@ describe('heal-frozen-ends — #5266', () => {
     );
   });
 
+  /**
+   * Review of e75ac25a (po-2026) — identical rows are legitimate: the deep
+   * lookup tested EXISTENCE, so one stored copy hid every row that looks like
+   * it. Two distinct 'late' entries (same role, instant and content) follow the
+   * anchor; the store holds one of them, deep under the tail. One copy is
+   * missing, and it is planned: 11 rows, two 'late' in the store.
+   */
+  test('a stored copy stands for ONE row: the second identical late row is planned', async () => {
+    const lateAt = new Date(BASE_MS + 10 * 60_000 + 30_000).toISOString();
+    const lateLine = (uuid: string) => JSON.stringify({
+      type: 'user', message: { role: 'user', content: 'late' }, timestamp: lateAt, uuid,
+    });
+    const lines = [
+      ...Array.from({ length: 300 }, (_, i) => line(i)),
+      lateLine('u-late-1'),
+      lateLine('u-late-2'),
+      ...Array.from({ length: 10 }, (_, k) => line(300 + k)),
+    ];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    const lateRow: MessageRow = {
+      task_id: 'claude-proj--session', message_id: null, seq: 11, role: 'user', content: 'late',
+      tool_calls: null, ts: lateAt,
+    };
+    writer.rows = [
+      ...Array.from({ length: 11 }, (_, i) => storedRow(i, i)),
+      lateRow,
+      ...Array.from({ length: 289 }, (_, k) => storedRow(12 + k, 11 + k)),
+    ];
+    writer.headerLastTs = ts(309);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(11);
+    expect(writer.rows.filter(r => r.content === 'late')).toHaveLength(2);
+    expect(writer.rows.slice(301).map(r => [r.seq, r.content])).toEqual([
+      [301, 'late'],
+      ...Array.from({ length: 10 }, (_, k) => [302 + k, `msg-${300 + k}`]),
+    ]);
+  });
+
+  /**
+   * The other side of the same count: a stored copy that already stands for a
+   * row BEFORE the anchor does not also stand for an identical row after it.
+   * The store holds one 'same' (seq 1), the transcript two — one on each side
+   * of the anchor 'msg-2'. The one past the anchor is missing.
+   */
+  test('a stored copy accounted for before the anchor does not hide an identical row after it', async () => {
+    const same = (uuid: string) => JSON.stringify({
+      type: 'assistant', message: { role: 'assistant', content: 'same' }, timestamp: ts(1), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), same('u-same-1'), line(2), same('u-same-2'), line(4)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = [
+      storedRow(0, 0),
+      { task_id: 'claude-proj--session', message_id: null, seq: 1, role: 'assistant', content: 'same', tool_calls: null, ts: ts(1) },
+      storedRow(2, 2),
+    ];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'same'], [4, 'msg-4']]);
+  });
+
   test('a row carrying NUL is recognized as its stored copy (U+FFFD) and not planned again', async () => {
     const lines = Array.from({ length: 5 }, (_, i) => line(i));
     lines[2] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'x\x00y' }, timestamp: ts(2), uuid: 'u-2' });

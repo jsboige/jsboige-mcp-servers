@@ -209,13 +209,6 @@ if (reports.length) {
     console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${skipped}${error}`);
   }
 }
-console.log('');
-if (!APPLY) {
-  console.log('DRY RUN complete — 0 rows written. Re-run with --apply to write the planned rows.');
-} else {
-  console.log(`${APPLY ? 'LIVE' : ''} heal complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.`);
-}
-
 // Exit non-zero when the run failed, so a caller (operator, cron) notices:
 //   - `error` in EITHER mode — a run that could not measure the store says
 //     nothing about what an --apply would write, and "nothing to heal" is the
@@ -223,4 +216,17 @@ if (!APPLY) {
 //   - LIVE only, a requested heal that did not happen — a write that did not
 //     reach the store, or an anchor too ambiguous to write past. A dry-run
 //     writes nothing on purpose: it reports those in the counts and exits 0.
-process.exit(totals.byStatus.error > 0 || (APPLY && (failedWrites > 0 || ambiguousAnchors > 0)) ? 1 : 0);
+const failed = totals.byStatus.error > 0 || (APPLY && (failedWrites > 0 || ambiguousAnchors > 0));
+
+// The last line agrees with the exit code (review of e75ac25a: a LIVE run that
+// exited 1 still printed "heal complete").
+console.log('');
+if (failed) {
+  console.log(`${APPLY ? 'LIVE' : 'DRY RUN'} heal FAILED for part of the run (exit 1) — see the per-session lines above.`);
+} else if (!APPLY) {
+  console.log('DRY RUN complete — 0 rows written. Re-run with --apply to write the planned rows.');
+} else {
+  console.log('LIVE heal complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.');
+}
+
+process.exit(failed ? 1 : 0);

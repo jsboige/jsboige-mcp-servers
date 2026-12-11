@@ -28,6 +28,7 @@
  * session. Re-running continues from the new stored top.
  */
 
+import { createHash } from 'crypto';
 import type { MessageRow } from './types.js';
 import type { IUnifiedStoreWriter } from './UnifiedStoreWriter.js';
 import { mapConversationSliceToRows } from './dual-write.js';
@@ -167,6 +168,22 @@ function sameMessage(a: MessageRow, b: MessageRow): boolean {
 }
 
 /**
+ * #5266 — `sameMessage` as a map key, for COUNTING copies: role, instant and
+ * normalized content. Hashed: the heal counts every row up to the anchor of a
+ * long session, and keeps the counts, not the contents.
+ */
+function messageKey(row: MessageRow): string {
+  return createHash('sha1')
+    .update(`${row.role}\u0000${Date.parse(row.ts)}\u0000`)
+    .update(normalizeStoredText(row.content))
+    .digest('base64');
+}
+
+function countUp(counts: Map<string, number>, key: string): void {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+}
+
+/**
  * What the transcript holds of the anchor — counts and positions, never the
  * rows themselves (a whole long session does not fit in memory).
  */
@@ -302,8 +319,6 @@ export async function healFrozenSession(
     // transcript is the missing end.
     const tail = range.rows > 0 ? await writer.readMessageTail(taskId, 256) : [];
     const anchor: MessageRow | null = tail.length > 0 ? tail[tail.length - 1] : null;
-    const alreadyStored = (row: MessageRow): boolean =>
-      tail.some(stored => sameMessage(stored, row));
     const startSeq = range.max_seq + (range.rows > 0 ? 1 : 0);
 
     // Pass 1: the anchor's position, proven UNIQUE over the whole transcript
@@ -342,6 +357,15 @@ export async function healFrozenSession(
     // are assigned inside the stream callback, which the checker does not follow.
     let firstPlanned = null as MessageRow | null;
     let lastPlanned = null as MessageRow | null;
+    // Copies are COUNTED, not looked up (review of e75ac25a): a message has no
+    // stable identity here, and identical rows are legitimate — one assistant
+    // turn yields several rows with the same role, instant and (often empty)
+    // content. A stored copy therefore stands for ONE transcript row. The rows
+    // up to the anchor are the ones the store holds by construction; only the
+    // stored copies beyond their count can stand for a row past the anchor.
+    // Testing existence instead skipped every copy as soon as one was stored.
+    const copiesUpToAnchor = new Map<string, number>();
+    const copiesMatched = new Map<string, number>();
 
     const flush = async (): Promise<void> => {
       if (buffer.length === 0) return;
@@ -354,23 +378,31 @@ export async function healFrozenSession(
       // The rows up to and including the anchor are not candidates.
       const from = Math.max(0, anchorIndex + 1 - position);
       position += rows.length;
+      for (let at = 0; at < Math.min(from, rows.length); at++) countUp(copiesUpToAnchor, messageKey(rows[at]));
       // A row the store already holds is not written again. A store written
       // before the fix numbers its rows by timestamp — which is not monotone —
       // so such a row can sit ANY distance below the stored top, past the reach
-      // of the tail: the rows the tail does not recognize are looked up in the
-      // whole task by their instant, among the rows stored BEFORE this run
-      // (`range.max_seq`), never among the ones the run itself wrote.
-      const unknown = rows.slice(from).filter(row => !alreadyStored(row));
-      const deep = unknown.length === 0 || range.rows === 0
-        ? []
-        : await writer.readMessagesAt(taskId, unknown.map(row => row.ts), range.max_seq);
+      // of the tail: the stored copies are counted in the whole task by their
+      // instant, among the rows stored BEFORE this run (`range.max_seq`), never
+      // among the ones the run itself wrote.
+      const candidates = rows.slice(from);
+      const storedCopies = new Map<string, number>();
+      if (candidates.length > 0 && range.rows > 0) {
+        const stored = await writer.readMessagesAt(taskId, candidates.map(row => row.ts), range.max_seq);
+        for (const row of stored) countUp(storedCopies, messageKey(row));
+      }
       for (let at = from; at < rows.length; at++) {
         const row = rows[at];
         if (planned >= maxRows) {
           incomplete = true;
           return false;
         }
-        if (alreadyStored(row) || deep.some(stored => sameMessage(stored, row))) continue;
+        const key = messageKey(row);
+        const spare = (storedCopies.get(key) ?? 0) - (copiesUpToAnchor.get(key) ?? 0) - (copiesMatched.get(key) ?? 0);
+        if (spare > 0) {
+          countUp(copiesMatched, key);
+          continue;
+        }
         planned++;
         const plannedRow = { ...row, seq: nextSeq++ };
         if (firstPlanned === null) firstPlanned = plannedRow;

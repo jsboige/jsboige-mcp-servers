@@ -1631,17 +1631,51 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     // before the fix numbers its rows by timestamp, and a timestamp that is not
     // monotone puts one of them after the anchor. Such a row can sit ANY
     // distance below the stored top (a compaction entry carries an old
-    // timestamp), not only inside the lookback: the rows the lookback does not
-    // recognize are looked up in the whole task, by their instant. The store
-    // has no UPDATE/DELETE on `messages`, so a row written twice stays twice.
-    const after = batch.slice(anchor + 1).filter(row => !alreadyStored(row));
-    const deep = after.length === 0
+    // timestamp), not only inside the lookback: the stored copies are counted
+    // in the whole task, by their instant. The store has no UPDATE/DELETE on
+    // `messages`, so a row written twice stays twice.
+    //
+    // Copies are COUNTED, not looked up (review of e75ac25a): identical rows are
+    // legitimate (one assistant turn yields several rows with the same role,
+    // instant and often empty content), so a stored copy stands for ONE row.
+    // The batch rows up to the anchor are held by the store; only the stored
+    // copies beyond their count can stand for a row past the anchor. A copy the
+    // store holds from BEFORE the batch's first row cannot be told apart from a
+    // displaced one and still counts as one — the behaviour of the existence
+    // test this replaces, for that case only. The heal reads the whole
+    // transcript and has no such blind spot.
+    const after = batch.slice(anchor + 1);
+    const stored = after.length === 0
       ? []
       : await this.readStoredAt(client, taskId, after.map(row => row.ts), state.maxSeq);
-    const fresh = after.filter(row => !deep.some(stored => PgUnifiedStoreWriter.sameMessage(stored, row)));
+    const storedCopies = PgUnifiedStoreWriter.countCopies(stored);
+    const copiesUpToAnchor = PgUnifiedStoreWriter.countCopies(batch.slice(0, anchor + 1));
+    const copiesMatched = new Map<string, number>();
+    const fresh = after.filter(row => {
+      const key = PgUnifiedStoreWriter.messageKey(row);
+      const spare = (storedCopies.get(key) ?? 0) - (copiesUpToAnchor.get(key) ?? 0) - (copiesMatched.get(key) ?? 0);
+      if (spare <= 0) return true;
+      copiesMatched.set(key, (copiesMatched.get(key) ?? 0) + 1);
+      return false;
+    });
     if (fresh.length === 0) return [];
     this.metrics.messageAppendsAnchored++;
     return fresh.map((row, i) => ({ ...row, seq: state.maxSeq + 1 + i }));
+  }
+
+  /** #5266: `sameMessage` as a map key, for counting copies of a message. */
+  private static messageKey(row: { role: string; content: string | null; ts: string }): string {
+    return `${row.role}\u0000${Date.parse(row.ts)}\u0000${PgUnifiedStoreWriter.storedText(row.content)}`;
+  }
+
+  /** #5266: how many copies of each message `rows` holds. */
+  private static countCopies(rows: MessageRow[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const key = PgUnifiedStoreWriter.messageKey(row);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
   }
 
   /** The index of the LAST row matching `predicate` (-1 when none does). */
