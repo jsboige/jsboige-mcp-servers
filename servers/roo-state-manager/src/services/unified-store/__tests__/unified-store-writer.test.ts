@@ -411,6 +411,33 @@ describe('PgUnifiedStoreWriter', () => {
       expect(JSON.parse(toolCallsParam[0]!)).toEqual([{ name: 'bash', output: 'see \\u0000 here' }]);
       expect(writer.getMetrics().nulSanitized).toBe(0);
     });
+
+    /**
+     * #5303 — JSON.stringify writes a lone UTF-16 surrogate as the escape
+     * `\udXXX`; `jsonb` rejects it ("Unicode low surrogate must follow a high
+     * surrogate") and the whole batch with it. Measured on the heal of ai-01:
+     * 8 batches of 500 rows refused. A complete pair is kept.
+     */
+    test('a lone UTF-16 surrogate inside tool_calls never reaches the jsonb bind — the batch is sent whole', async () => {
+      const writer = createWriter();
+      await writer.init();
+
+      await writer.upsertMessages([
+        createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', output: 'cut \uD83D', nested: { lines: ['\uDE00 tail', 'pair 😀 ok'] } }] }),
+        createMessageRow({ seq: 1, tool_calls: [{ name: 'read_file', arguments: { path: '/ok.ts' } }] }),
+      ]);
+
+      const unnestCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('UNNEST')
+      );
+      const toolCallsParam = unnestCall![1][5] as (string | null)[];
+      expect(toolCallsParam).toHaveLength(2);
+      expect(toolCallsParam[0]).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
+      expect(JSON.parse(toolCallsParam[0]!)).toEqual([
+        { name: 'bash', output: 'cut �', nested: { lines: ['� tail', 'pair 😀 ok'] } },
+      ]);
+      expect(toolCallsParam[1]).toContain('read_file');
+    });
   });
 
   // ─── Retry + Circuit Breaker ────────────────────────────────────
