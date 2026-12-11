@@ -1340,6 +1340,15 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    */
   private static readonly NUL_RE = /\x00/g;
   private static readonly NUL_REPLACEMENT = '\uFFFD';
+  /**
+   * #5303: a UTF-16 surrogate without its partner (an emoji cut in half by a
+   * truncation). JSON.stringify writes it as the escape `\udXXX`, which
+   * JSON.parse reads back without complaint and PostgreSQL `jsonb` rejects
+   * ("Unicode low surrogate must follow a high surrogate") \u2014 failing the whole
+   * batched INSERT, like NUL. A `text` bind does not have this problem: the
+   * driver encodes the string as UTF-8, which already turns it into U+FFFD.
+   */
+  private static readonly LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
   private sanitizeText<T extends string | null | undefined>(value: T): T {
     if (value === null || value === undefined) return value;
@@ -1362,7 +1371,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    */
   private jsonbSafe(value: unknown): string {
     return JSON.stringify(value, (_key, item: unknown) =>
-      typeof item === 'string' ? this.sanitizeText(item) : item);
+      typeof item === 'string'
+        ? this.sanitizeText(item).replace(PgUnifiedStoreWriter.LONE_SURROGATE_RE, PgUnifiedStoreWriter.NUL_REPLACEMENT)
+        : item);
   }
 
   /**
@@ -1403,7 +1414,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       row.first_ts ?? null,
       row.last_ts ?? null,
       row.msg_count,
-      row.metadata ? JSON.stringify(row.metadata) : null,
+      // #5303: metadata carries the title cut by substring(0, 80) — a lone surrogate
+      // there failed the header upsert (jsonb), freezing last_ts/msg_count silently.
+      row.metadata ? this.jsonbSafe(row.metadata) : null,
     ];
     await client.query(sql, params);
   }
@@ -1557,10 +1570,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * #5266: a content as the store holds it. `sanitizeText` (#3342) writes NUL as
    * U+FFFD, so a batch row carrying NUL differs from its own stored copy by that
    * substitution alone — compared raw, it would not be recognized, and would be
-   * written again.
+   * written again. #5303: the UTF-8 encoding of the bind writes a lone
+   * surrogate as U+FFFD too.
    */
   private static storedText(content: string | null): string {
-    return (content ?? '').replace(/\x00/g, PgUnifiedStoreWriter.NUL_REPLACEMENT);
+    return (content ?? '')
+      .replace(/\x00/g, PgUnifiedStoreWriter.NUL_REPLACEMENT)
+      .replace(PgUnifiedStoreWriter.LONE_SURROGATE_RE, PgUnifiedStoreWriter.NUL_REPLACEMENT);
   }
 
   /**

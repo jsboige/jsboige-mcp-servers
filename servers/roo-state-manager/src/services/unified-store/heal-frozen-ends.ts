@@ -158,9 +158,11 @@ function sameTsRole(a: MessageRow, b: MessageRow): boolean {
  * carrying NUL that is not recognized as stored would be written a second time.
  */
 const NUL_RE = /\x00/g;
+/** #5303: a UTF-16 surrogate without its partner \u2014 stored as U+FFFD (UTF-8 encoding of the bind). */
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 function normalizeStoredText(text: string | null | undefined): string {
-  return (text ?? '').replace(NUL_RE, '\uFFFD');
+  return (text ?? '').replace(NUL_RE, '\uFFFD').replace(LONE_SURROGATE_RE, '\uFFFD');
 }
 
 function sameMessage(a: MessageRow, b: MessageRow): boolean {

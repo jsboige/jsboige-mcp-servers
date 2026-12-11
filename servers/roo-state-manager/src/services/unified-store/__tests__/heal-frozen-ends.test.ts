@@ -117,13 +117,15 @@ class SquattingWriter extends FakeWriter {
 }
 
 /**
- * The real writer's #3342 boundary: a NUL byte becomes U+FFFD on the way in.
+ * The real writer's boundary: a NUL byte becomes U+FFFD on the way in (#3342),
+ * and the UTF-8 encoding of the bind writes a lone UTF-16 surrogate as U+FFFD
+ * too (#5303).
  */
 class SanitizingWriter extends FakeWriter {
     override async upsertMessages(rows: MessageRow[]): Promise<void> {
         this.writes.push(rows);
         this.rows.push(...rows.map(row =>
-            row.content?.includes('\x00') ? { ...row, content: row.content.replace(/\x00/g, '\uFFFD') } : row));
+            row.content ? { ...row, content: Buffer.from(row.content, 'utf8').toString('utf8').replace(/\x00/g, '\uFFFD') } : row));
     }
 }
 
@@ -665,6 +667,21 @@ describe('heal-frozen-ends — #5266', () => {
   test('a NUL the store replaced with U+FFFD (#3342) is still the planned row', async () => {
     const lines = Array.from({ length: 20 }, (_, i) => line(i));
     lines[10] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'msg-10\u0000tail' }, timestamp: ts(10), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new SanitizingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(writer.rows[10].content).toBe('msg-10\uFFFDtail');
+    expect(report.status).toBe('healed');
+    expect(report.rowsLanded).toBe(10);
+  });
+
+  test('a lone surrogate the store wrote as U+FFFD (#5303) is still the planned row', async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'msg-10\uD83Dtail' }, timestamp: ts(10), uuid: 'u-10' });
     await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
     const writer = new SanitizingWriter();
     writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
