@@ -40,6 +40,11 @@
  * (per hole in --fill-gaps mode).
  * Re-running continues from the new stored top.
  *
+ * The store is asked 200 sessions at a time. A slice that meets the pool's
+ * statement timeout is cut in two until the store answers (#5302): a slow
+ * session no longer costs its 199 neighbours their measure, and no bound has
+ * to be raised for this script. The run says how many slices it cut.
+ *
  * The .env at servers/roo-state-manager/.env is auto-loaded (UNIFIED_STORE_*).
  * Prints counts and task ids only — never a message's content.
  *
@@ -256,6 +261,9 @@ console.log(`  sessions measured:  ${totals.scanned}`);
 console.log(`  sessions processed: ${totals.processed}`);
 const failedWrites = totals.byStatus['write-failed'] ?? 0;
 const ambiguousAnchors = totals.byStatus['ambiguous-anchor'] ?? 0;
+// #5302: measure slices a statement timeout cut in two. Said when it happened:
+// the cuts are what let the run measure every session under the seat's bound.
+const slicesSplit = totals.slicesSplit ?? 0;
 for (const [status, count] of Object.entries(totals.byStatus)) {
   if (count > 0) console.log(`    ${status.padEnd(17)} ${count}`);
 }
@@ -264,6 +272,9 @@ if (ambiguousAnchors > 0) {
 }
 if (totals.epochArtifacts > 0) {
   console.log(`  epoch artefacts:    ${totals.epochArtifacts} (lag over 3 650 days — a timestamp read in the wrong unit, left out)`);
+}
+if (slicesSplit > 0) {
+  console.log(`  slices cut:         ${slicesSplit} (measure slices over the statement timeout, cut in two until the store answered)`);
 }
 console.log(`  rows planned:       ${totals.rowsPlanned}`);
 if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);

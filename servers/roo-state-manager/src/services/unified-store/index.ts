@@ -27,7 +27,8 @@ export type { IUnifiedStoreWriter, UnifiedStoreWriterConfig, UnifiedStoreWriteOu
 
 export { PgUnifiedStoreWriter } from './PgUnifiedStoreWriter.js';
 
-export { getUnifiedStoreWriter, resetWriterInstance } from './writer-factory.js';
+export { getUnifiedStoreWriter, resetWriterInstance, readMessageAppendCounters } from './writer-factory.js';
+export type { MessageAppendCounters } from './writer-factory.js';
 
 export { NullUnifiedStoreReader } from './UnifiedStoreReader.js';
 export type { IUnifiedStoreReader, UnifiedStoreReaderConfig } from './UnifiedStoreReader.js';

@@ -338,6 +338,81 @@ describe('heal-frozen-ends — #5266', () => {
     expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'same'], [4, 'msg-4']]);
   });
 
+  /**
+   * Review of 1869b868 (po-2026) — the role is part of a row's identity. A user
+   * row and an assistant row share an instant and a content past the anchor;
+   * the store holds the user one (ranked by its instant under the top). The
+   * assistant row comes first in the file: its stored "copy" is not one.
+   */
+  test('a stored copy of another role does not stand for a row', async () => {
+    const same = (role: 'user' | 'assistant', uuid: string) => JSON.stringify({
+      type: role, message: { role, content: 'same' }, timestamp: ts(1), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), line(1), line(2), same('assistant', 'u-a'), same('user', 'u-u'), line(4)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = [
+      storedRow(0, 0),
+      { task_id: 'claude-proj--session', message_id: null, seq: 1, role: 'user', content: 'same', tool_calls: null, ts: ts(1) },
+      storedRow(2, 1),
+      storedRow(3, 2),
+    ];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(writer.rows.slice(4).map(r => [r.seq, r.role, r.content])).toEqual([[4, 'assistant', 'same'], [5, 'user', 'msg-4']]);
+  });
+
+  /**
+   * Review of 1869b868 (po-2026) — the rows up to the anchor are counted over
+   * the whole stream. Chunks of 2 put the pre-anchor copy in the first chunk
+   * and the anchor with the identical row past it in the second: a count
+   * restarted per chunk would let the stored copy stand for that row too.
+   */
+  test('the copies before the anchor are counted across chunks', async () => {
+    const same = (uuid: string) => JSON.stringify({
+      type: 'assistant', message: { role: 'assistant', content: 'same' }, timestamp: ts(1), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), same('u-same-1'), line(2), same('u-same-2'), line(4)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = [
+      storedRow(0, 0),
+      { task_id: 'claude-proj--session', message_id: null, seq: 1, role: 'assistant', content: 'same', tool_calls: null, ts: ts(1) },
+      storedRow(2, 2),
+    ];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 2 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'same'], [4, 'msg-4']]);
+  });
+
+  /**
+   * Review of 1869b868 (po-2026) — the stored copies are looked up among the
+   * rows stored BEFORE the run. Two identical rows past the anchor, both
+   * missing, in different chunks: the run writes the first one before it
+   * reaches the second, and its own write is no proof that the second is held.
+   */
+  test("the run's own writes do not stand for a later identical row", async () => {
+    const dup = (uuid: string) => JSON.stringify({
+      type: 'assistant', message: { role: 'assistant', content: 'dup' }, timestamp: ts(3), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), line(1), line(2), dup('u-dup-1'), dup('u-dup-2'), line(5)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 3 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 1 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(3);
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'dup'], [4, 'dup'], [5, 'msg-5']]);
+  });
+
   test('a row carrying NUL is recognized as its stored copy (U+FFFD) and not planned again', async () => {
     const lines = Array.from({ length: 5 }, (_, i) => line(i));
     lines[2] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'x\x00y' }, timestamp: ts(2), uuid: 'u-2' });
@@ -999,6 +1074,164 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     // Without the option (a whole seat), the run stays quiet about them.
     const quiet = await healFrozenSessions({ writer, taskIds: ['recent', 'unknown'], resolveTranscript: () => null });
     expect(quiet.reports).toHaveLength(0);
+  });
+
+  // ─── #5302: a measure slice a statement timeout cuts in two ───
+
+  /** The real writer's statement timeout, as `pg` raises it: SQLSTATE 57014. */
+  const statementTimeout = () =>
+    Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+
+  /** Ten stored rows, the header `lagHours` behind the last one. */
+  const rangeOf = (taskId: string, lagHours = 2): UnifiedStoreMessageRange => ({
+    task_id: taskId,
+    rows: 10,
+    max_seq: 9,
+    first_msg_ts: ts(0),
+    last_msg_ts: ts(9),
+    header_last_ts: new Date(BASE_MS + 9 * 60_000 + lagHours * HOURS).toISOString(),
+    header_msg_count: 40,
+  });
+
+  /**
+   * A store whose measure query costs the sum of the sessions asked for — it
+   * aggregates every stored row of each of them — and times out past `bound`.
+   */
+  function costlyStore(
+    costOf: (taskId: string) => number,
+    bound: number,
+    lagHoursOf: (taskId: string) => number = () => 2
+  ) {
+    const writer = new FakeWriter();
+    const calls: string[][] = [];
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      calls.push(taskIds);
+      if (taskIds.reduce((sum, taskId) => sum + costOf(taskId), 0) > bound) throw statementTimeout();
+      return taskIds.map((taskId) => rangeOf(taskId, lagHoursOf(taskId)));
+    });
+    return { writer, calls };
+  }
+
+  test('a slice that times out is cut in two until every session is measured', async () => {
+    // 450 sessions: three slices of the heal's 200, the last one short. A
+    // long session costs as much as the whole bound: alone the store answers
+    // it, with one neighbour it does not — like the slices of ai-01 (11/12),
+    // where 400 sessions were reported `error` for 19 frozen ends among them.
+    const taskIds = Array.from({ length: 450 }, (_, i) => `s${i}`);
+    const long = new Set(['s10', 's150', 's260', 's399', 's449']);
+    const lagHoursOf = (taskId: string) => Number(taskId.slice(1)) % 48;
+    const { writer, calls } = costlyStore(taskId => (long.has(taskId) ? 60 : 1), 60, lagHoursOf);
+
+    const { reports, totals } = await healFrozenSessions({
+      writer, taskIds, resolveTranscript: () => null, explainSkipped: true,
+    });
+
+    // One report per session, and none of them `error`.
+    expect(reports).toHaveLength(450);
+    expect(new Set(reports.map(r => r.taskId)).size).toBe(450);
+    expect(totals.byStatus.error).toBe(0);
+    expect(totals.scanned).toBe(450);
+    expect(totals.slicesSplit).toBeGreaterThan(0);
+    // The measure is each session's own: the lags the store answered, the
+    // frozen ones kept and the most frozen first — the long ones included.
+    const frozenLags = taskIds.map(lagHoursOf).filter(lag => lag >= 24).sort((a, b) => b - a);
+    const kept = reports.filter(r => r.status === 'no-transcript');
+    expect(kept.map(r => lagHoursOf(r.taskId))).toEqual(frozenLags);
+    expect(totals.byStatus['not-frozen']).toBe(450 - frozenLags.length);
+    expect(totals.processed).toBe(frozenLags.length);
+    // A long session was asked for alone — and answered.
+    expect(calls.filter(ids => ids.length === 1 && long.has(ids[0]))).toHaveLength(long.size);
+  });
+
+  test('a session that times out even alone is `error` — it alone, in a bounded number of round trips', async () => {
+    const taskIds = Array.from({ length: 205 }, (_, i) => `s${i}`);
+    const dead = new Set(['s7', 's203']);
+    const { writer, calls } = costlyStore(taskId => (dead.has(taskId) ? 1000 : 1), 60);
+
+    const { reports, totals } = await healFrozenSessions({ writer, taskIds, resolveTranscript: () => null, explainSkipped: true });
+
+    const failed = reports.filter(r => r.status === 'error');
+    expect(failed.map(r => r.taskId).sort()).toEqual(['s203', 's7']);
+    expect(failed.every(r => r.error?.includes('statement timeout'))).toBe(true);
+    expect(totals.byStatus.error).toBe(2);
+    expect(totals.byStatus['not-frozen']).toBe(203);
+    expect(totals.scanned).toBe(205);
+    expect(reports).toHaveLength(205);
+    // A slice of N is at most 2N - 1 round trips, cuts included (200, then 5).
+    expect(calls.length).toBeLessThanOrEqual(399 + 9);
+  });
+
+  test('a half the store stops answering mid-cut is `error` as it is — its sister half is still measured', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      if (taskIds.length > 2) throw statementTimeout();
+      if (taskIds.includes('a0')) throw new Error('connection refused');
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    const { reports } = await healFrozenSessions({
+      writer, taskIds: ['a0', 'a1', 'b0', 'b1'], resolveTranscript: () => null, explainSkipped: true,
+    });
+
+    expect(reports.map(r => [r.taskId, r.status])).toEqual([['a0', 'error'], ['a1', 'error'], ['b0', 'not-frozen'], ['b1', 'not-frozen']]);
+  });
+
+  test.each([
+    ['the store is down', () => new Error('connection refused')],
+    ['the pool gave up connecting', () => new Error('timeout exceeded when trying to connect')],
+    ['the connection timed out', () => new Error('Connection terminated due to connection timeout')],
+  ])('a store that does not answer (%s) is not cut: one round trip per slice, every session `error`', async (_case, failure) => {
+    // A timeout that is not the slice's doing: a smaller slice would only
+    // wait as long, 450 times.
+    const taskIds = Array.from({ length: 450 }, (_, i) => `s${i}`);
+    const writer = new FakeWriter();
+    const read = vi.spyOn(writer, 'readMessageRanges').mockRejectedValue(failure());
+
+    const { reports, totals } = await healFrozenSessions({ writer, taskIds, resolveTranscript: () => null });
+
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(totals.byStatus.error).toBe(450);
+    expect(totals.slicesSplit).toBe(0);
+    expect(totals.scanned).toBe(450);
+    expect(reports).toHaveLength(450);
+    expect(reports.every(r => r.status === 'error')).toBe(true);
+  });
+
+  test('a statement timeout is read on its message as well — a code lost on the way still cuts', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      if (taskIds.length > 1) throw new Error('canceling statement due to statement timeout');
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    const { reports, totals } = await healFrozenSessions({
+      writer, taskIds: ['a', 'b', 'c'], resolveTranscript: () => null, explainSkipped: true,
+    });
+
+    // [a, b, c] → [a] and [b, c] → [b] and [c]: two cuts, three answers.
+    expect(totals.slicesSplit).toBe(2);
+    expect(totals.byStatus.error).toBe(0);
+    expect(reports.map(r => [r.taskId, r.status])).toEqual([['a', 'not-frozen'], ['b', 'not-frozen'], ['c', 'not-frozen']]);
+  });
+
+  test('the halves are measured one after the other — never two queries at once on a store at its bound', async () => {
+    const writer = new FakeWriter();
+    const order: string[] = [];
+    let inFlight = 0;
+    let mostInFlight = 0;
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      order.push(taskIds.join(','));
+      mostInFlight = Math.max(mostInFlight, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight--;
+      if (taskIds.length > 1) throw statementTimeout();
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    await healFrozenSessions({ writer, taskIds: ['a', 'b', 'c', 'd'], resolveTranscript: () => null });
+
+    expect(mostInFlight).toBe(1);
+    expect(order).toEqual(['a,b,c,d', 'a,b', 'a', 'b', 'c,d', 'c', 'd']);
   });
 });
 

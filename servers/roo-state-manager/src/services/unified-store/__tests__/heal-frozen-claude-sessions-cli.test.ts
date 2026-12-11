@@ -43,7 +43,8 @@ const STUBS: Record<string, string> = {
     export async function healFrozenSessions() {
       const byStatus = { ...ZERO, ...JSON.parse(process.env.HEAL_CLI_BY_STATUS ?? '{}') };
       const processed = Object.values(byStatus).reduce((sum, count) => sum + count, 0);
-      return { reports: [], totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0 } };
+      return { reports: [], totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0,
+        slicesSplit: Number(process.env.HEAL_CLI_SLICES_SPLIT ?? 0) } };
     }
     export async function fillSeqGaps(taskId) {
       const report = JSON.parse(process.env.HEAL_CLI_FILL_REPORT ?? '{"status":"no-gaps","gaps":[]}');
@@ -55,7 +56,12 @@ const STUBS: Record<string, string> = {
 let root: string;
 
 /** Run the real script; `byStatus` is what its heal reports for the run. */
-function runCli(args: string[], byStatus: Record<string, number>, extraEnv: Record<string, string> = {}) {
+function runCli(
+  args: string[],
+  byStatus: Record<string, number>,
+  slicesSplit = 0,
+  extraEnv: Record<string, string> = {},
+) {
   // A scrubbed env: nothing inherited can reach a real store.
   const result = spawnSync(
     process.execPath,
@@ -65,6 +71,7 @@ function runCli(args: string[], byStatus: Record<string, number>, extraEnv: Reco
         PATH: process.env.PATH,
         SystemRoot: process.env.SystemRoot,
         HEAL_CLI_BY_STATUS: JSON.stringify(byStatus),
+        HEAL_CLI_SLICES_SPLIT: String(slicesSplit),
         ...extraEnv,
       },
       encoding: 'utf-8',
@@ -145,6 +152,21 @@ describe('heal-frozen-claude-sessions.mjs — exit code of the run (#5266)', () 
     expect(run.stdout).toContain('no-anchor');
     expect(run.status, run.stderr).toBe(0);
   });
+
+  // ─── #5302: the measure slices a statement timeout cut in two ───
+
+  test('a run says how many measure slices a statement timeout cut — and exits 0: every session was measured', () => {
+    const run = runCli([], { healed: 5 }, 3);
+    expect(run.stdout).toContain('slices cut:');
+    expect(run.stdout).toContain('3 (measure slices over the statement timeout');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a run that measured every slice whole says nothing about cuts', () => {
+    const run = runCli([], { healed: 5 }, 0);
+    expect(run.stdout).not.toContain('slices cut');
+    expect(run.status, run.stderr).toBe(0);
+  });
 });
 
 describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
@@ -208,6 +230,7 @@ describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
     const run = runCli(
       ['--fill-gaps', '--task', TASK],
       {},
+      0,
       { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
     );
 
@@ -230,6 +253,7 @@ describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
     const run = runCli(
       ['--fill-gaps', '--task', TASK, '--apply'],
       {},
+      0,
       { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
     );
 
@@ -247,6 +271,7 @@ describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
     const run = runCli(
       ['--fill-gaps', '--task', TASK, '--apply'],
       {},
+      0,
       { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
     );
 
@@ -259,6 +284,7 @@ describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
     const run = runCli(
       ['--fill-gaps', '--task', TASK],
       {},
+      0,
       { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
     );
 

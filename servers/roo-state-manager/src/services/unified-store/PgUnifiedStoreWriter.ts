@@ -101,11 +101,32 @@ interface WriterMetrics {
   /** #5266: batches held back — newer rows, but the batch continues nothing the store holds. */
   messageAppendsHeld: number;
   /**
-   * #5266: batches held back because the stored top matched MORE THAN ONE row of
-   * the batch — a subset of `messageAppendsHeld`. The anchor was ambiguous, and
-   * a wrong anchor is permanent (the store has no UPDATE/DELETE on `messages`).
+   * #5266: batches held back because the stored top could not be located
+   * UNIQUELY in the batch — a subset of `messageAppendsHeld`. The anchor was
+   * ambiguous, and a wrong anchor is permanent (the store has no UPDATE/DELETE
+   * on `messages`). Two causes: the top matched more than one row (#5266), or
+   * the batch carries rows the store holds without the top (#5278).
    */
   messageAppendsAmbiguous: number;
+  /**
+   * #5278: rows the batch places BEFORE the anchor that the store does not
+   * hold — an anchored append writes what follows the anchor and never what
+   * precedes it. Counted on appends that write (a session that does not grow is
+   * not re-counted at every refresh), and only over the rows near the anchor
+   * the lookback can decide: a full transcript is not a finding.
+   *
+   * The unit is a SIGHTING, not a distinct row (review 6304240697, remark 1):
+   * every later append that sends the same hole counts it again, until newer
+   * rows push it out of the reach. Not a population of missing rows.
+   */
+  messageAppendsPreAnchorSkipped: number;
+  /**
+   * #5278: of the skipped rows, those no stored row of the task carries the
+   * role of at the same instant. A LOWER bound on the absent rows (review
+   * 6304240697, remark 2): the others are either a drift of a stored row or a
+   * missing twin of a stored sibling, and this count does not tell them apart.
+   */
+  messageAppendsPreAnchorAbsent: number;
   lastError?: string;
   lastErrorTs?: string;
 }
@@ -135,6 +156,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private nulWarned = false;
   /** #5266: last time a held batch was warned about, per task — one line per task per hour. */
   private readonly appendHoldWarnedAt = new Map<string, number>();
+  /** #5278: last time a pre-anchor skip was warned about, per task — same budget. */
+  private readonly preAnchorWarnedAt = new Map<string, number>();
 
   // Retry config
   private readonly maxRetries: number;
@@ -153,6 +176,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       messageAppendsAnchored: 0,
       messageAppendsHeld: 0,
       messageAppendsAmbiguous: 0,
+      messageAppendsPreAnchorSkipped: 0,
+      messageAppendsPreAnchorAbsent: 0,
     };
     this.maxRetries = config.maxRetries ?? 2;
     this.baseDelayMs = config.baseDelayMs ?? 500;
@@ -1615,8 +1640,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * That row is the anchor: everything after it in the batch is new and is
    * re-sequenced from the stored top.
    *
-   * When no anchor is found the batch shares nothing with the store: nothing is
-   * appended. Appending blindly would close the hole that the heal
+   * When the top is not found the batch is HELD: nothing is appended. Appending
+   * blindly would close the hole that the heal
    * (scripts/heal-frozen-claude-sessions.mjs) has to fill; holding keeps it
    * fillable, and the hold is counted and warned about.
    *
@@ -1626,6 +1651,24 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * UPDATE/DELETE on `messages`: a wrong anchor is permanent. An ambiguous match
    * is held like no match at all — a held batch stays healable, because the heal
    * writes at absolute positions and does not depend on this anchor.
+   *
+   * #5278: the stored TOP is the only admissible anchor — a row the store holds
+   * BELOW it is not one. The identity of a message is not unique (same
+   * measurement), so a batch row that matches a lower stored row may be a
+   * different message carrying the same role, content and ts. In
+   * `[dup, NEW, dup, after]`, anchoring on the last `dup` skipped `NEW` for
+   * good — before the anchor, never after it — and counted the append as a
+   * success. A uniqueness rule does not repair that: with a single `dup` the
+   * rows before it are the ones skipped. A batch that carries stored rows
+   * without the top cannot place the boundary: it is held, and counted as
+   * ambiguous so it can be told from a batch that shares nothing.
+   *
+   * #5278 (reliquat): the rows the batch places BEFORE the anchor are not
+   * written either — they sit behind the stored top. A row of that prefix the
+   * store does not hold is counted and warned about (`recordPreAnchorSkips`),
+   * so the hole an anchored append makes permanent is at least visible. Only
+   * the rows near the anchor are counted: the further back ones are the head
+   * of a conversation, and a full transcript is not a finding.
    */
   private async appendAnchoredRows(
     client: pg.PoolClient,
@@ -1638,10 +1681,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       lookback.some(stored => PgUnifiedStoreWriter.sameMessage(stored, row));
 
     // The anchor is the boundary between what the store holds and what it does
-    // not. The stored TOP is that boundary, so it is looked for first — the last
-    // row of the store. Only if it is absent from the batch (a store whose top
-    // the window no longer covers) does the search widen to any row the store
-    // holds.
+    // not. The stored TOP is that boundary, so it is looked for — the last row
+    // of the store, on its exact identity first.
     //
     // A match is only an anchor when it is UNIQUE. Several rows of the batch can
     // carry the identity of the stored top (58 % of the transcript rows have an
@@ -1672,25 +1713,18 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         }
       }
     }
-    if (!ambiguous && anchor < 0) {
-      // The third step widens the search to any row the store holds. It keeps
-      // its historical "last match" semantics on purpose: its predicate differs
-      // in kind — it asks, per row, whether the store holds it, so several
-      // matches are the NORMAL case (every batch overlapping the stored tail
-      // has many). The ambiguity of the two steps above is a contradiction
-      // this step does not have: several rows claiming to be ONE stored row.
-      // It stays what it was — a boundary heuristic.
-      anchor = PgUnifiedStoreWriter.lastIndexWhere(batch, alreadyStored);
-    }
     if (ambiguous || anchor < 0) {
-      // Same path as no anchor at all: the batch is held, nothing is appended,
-      // and the hole stays healable. The ambiguous case carries its own
-      // counter and its own reason, so it can be told apart from a batch that
-      // simply shares nothing with the store.
+      // Nothing appended, and the hole stays healable. Each cause carries its
+      // own reason: a batch that shares nothing with the store (the window moved
+      // past the stored end) is not the same finding as a batch whose boundary
+      // cannot be placed — and both are counted, so a long hold is visible.
       this.metrics.messageAppendsHeld++;
       if (ambiguous) {
         this.metrics.messageAppendsAmbiguous++;
         this.warnAppendHold(taskId, state, 'the batch matches the stored top more than once — the anchor is ambiguous');
+      } else if (batch.some(alreadyStored)) {
+        this.metrics.messageAppendsAmbiguous++;
+        this.warnAppendHold(taskId, state, 'the batch carries rows the store holds, but the stored top cannot be located in it — the boundary cannot be placed');
       } else {
         this.warnAppendHold(taskId, state);
       }
@@ -1710,10 +1744,12 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     // instant and often empty content), so a stored copy stands for ONE row.
     // The batch rows up to the anchor are held by the store; only the stored
     // copies beyond their count can stand for a row past the anchor. A copy the
-    // store holds from BEFORE the batch's first row cannot be told apart from a
-    // displaced one and still counts as one — the behaviour of the existence
-    // test this replaces, for that case only. The heal reads the whole
-    // transcript and has no such blind spot.
+    // store holds for a transcript row OUTSIDE `batch[0..anchor]` — before the
+    // batch's first row, or in the gap a window leaves between its head and its
+    // tail (independent review of 1869b868, po-2026) — cannot be told apart
+    // from a displaced one and still counts as one: the behaviour of the
+    // existence test this replaces, for those cases only. The heal reads the
+    // whole transcript and has no such blind spot.
     const after = batch.slice(anchor + 1);
     const stored = after.length === 0
       ? []
@@ -1729,6 +1765,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       return false;
     });
     if (fresh.length === 0) return [];
+    await this.recordPreAnchorSkips(client, taskId, batch, anchor, state);
     this.metrics.messageAppendsAnchored++;
     return fresh.map((row, i) => ({ ...row, seq: state.maxSeq + 1 + i }));
   }
@@ -1748,12 +1785,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     return counts;
   }
 
-  /** The index of the LAST row matching `predicate` (-1 when none does). */
-  private static lastIndexWhere(rows: MessageRow[], predicate: (row: MessageRow) => boolean): number {
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (predicate(rows[i])) return i;
-    }
-    return -1;
+  /** #5278: the weaker identity as a map key — same role, same instant. */
+  private static roleAtKey(row: { role: string; ts: string }): string {
+    return `${row.role}\u0000${Date.parse(row.ts)}`;
   }
 
   /**
@@ -1839,6 +1873,93 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       `[PgUnifiedStoreWriter] #5266 — ${taskId}: ${why} ` +
       `(stored max seq ${state.maxSeq}, max ts ${state.maxTs ?? 'null'}) — ` +
       `nothing appended; the gap needs a heal (scripts/heal-frozen-claude-sessions.mjs).`
+    );
+  }
+
+  /**
+   * #5278 (reliquat): the rows the batch places before the anchor are never
+   * written — the anchor is where writing starts. A row of that prefix the
+   * store does not hold is a hole an anchored append makes permanent: the
+   * header catches up, so the heal no longer selects the session, and the heal
+   * itself writes only past the stored top. The rows are counted and warned
+   * about, in two buckets: a row whose role and instant no stored row carries
+   * is really absent; the others are counted "drifted" — a drift of a stored
+   * row, or a missing twin of a stored sibling (review 6304240697, remark 2:
+   * the bucket is wider than its label, and the absent count a lower bound).
+   *
+   * The store is asked about the WHOLE task, and the CONTENT comes with the
+   * answer: a row the tail does not reach can still be stored — a window
+   * omits the rows in between — and a stored twin read on its role and its
+   * instant alone cannot be told from a row stored under another
+   * serialization (#5278 review). A row the store holds as it stands is not a
+   * hole at all, and is not counted as one.
+   *
+   * Only the rows near the anchor are looked at: they are the ones an
+   * anchored append leaves behind, and the head of a full transcript must not
+   * be reported as a skipped prefix.
+   */
+  private async recordPreAnchorSkips(
+    client: pg.PoolClient,
+    taskId: string,
+    batch: MessageRow[],
+    anchor: number,
+    state: StoredRange
+  ): Promise<void> {
+    const reach = PgUnifiedStoreWriter.ANCHOR_LOOKBACK_ROWS - 1;
+    const decidable = batch.slice(Math.max(0, anchor - reach), anchor);
+    if (decidable.length === 0) return;
+    const stored = await this.readStoredAt(
+      client,
+      taskId,
+      decidable.map(row => row.ts),
+      state.maxSeq
+    );
+    // Copies are counted, not looked up (#5266): one stored copy stands for
+    // one row, and the batch may carry the same row several times.
+    const storedCopies = PgUnifiedStoreWriter.countCopies(stored);
+    const heldInstants = new Set<string>();
+    for (const row of stored) {
+      heldInstants.add(PgUnifiedStoreWriter.roleAtKey(row));
+    }
+    // The rows before the window hold the copies of their own: what is left
+    // for the rows near the anchor is what the store holds beyond them.
+    const prefixCopies = PgUnifiedStoreWriter.countCopies(batch.slice(0, anchor + 1));
+    const windowCopies = PgUnifiedStoreWriter.countCopies(decidable);
+    const available = new Map<string, number>();
+    for (const [key, count] of windowCopies) {
+      const earlier = (prefixCopies.get(key) ?? 0) - count;
+      available.set(key, (storedCopies.get(key) ?? 0) - earlier);
+    }
+    const matched = new Map<string, number>();
+    const skipped = decidable.filter(row => {
+      const key = PgUnifiedStoreWriter.messageKey(row);
+      const spare = (available.get(key) ?? 0) - (matched.get(key) ?? 0);
+      if (spare <= 0) return true;
+      matched.set(key, (matched.get(key) ?? 0) + 1);
+      return false;
+    });
+    if (skipped.length === 0) return;
+    // A row the store holds under no serialization is really absent: no stored
+    // row of the task carries its role at the same instant.
+    const absent = skipped.filter(
+      row => !heldInstants.has(PgUnifiedStoreWriter.roleAtKey(row))
+    ).length;
+    this.metrics.messageAppendsPreAnchorSkipped += skipped.length;
+    this.metrics.messageAppendsPreAnchorAbsent += absent;
+    this.warnPreAnchorSkipped(taskId, skipped.length, absent);
+  }
+
+  /** #5278: one warning per task per hour, like the hold warning. */
+  private warnPreAnchorSkipped(taskId: string, skipped: number, absent: number): void {
+    const now = Date.now();
+    const last = this.preAnchorWarnedAt.get(taskId) ?? 0;
+    if (now - last < 3_600_000) return;
+    this.preAnchorWarnedAt.set(taskId, now);
+    console.warn(
+      `[PgUnifiedStoreWriter] #5278 — ${taskId}: the anchored append left ${skipped} row(s) ` +
+      `placed before the anchor unwritten — ${absent} absent from the store, ` +
+      `${skipped - absent} drifted (a stored row carries the same role and instant); ` +
+      `the transcript keeps them, the store will not write them again.`
     );
   }
 
