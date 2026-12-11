@@ -30,7 +30,7 @@
 
 import { createHash } from 'crypto';
 import type { MessageRow } from './types.js';
-import type { IUnifiedStoreWriter } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, UnifiedStoreMessageRange } from './UnifiedStoreWriter.js';
 import { mapConversationSliceToRows } from './dual-write.js';
 import { ClaudeStorageDetector } from '../../utils/claude-storage-detector.js';
 
@@ -137,6 +137,11 @@ export interface HealTotals {
    * a real frozen session under `--limit 1`.
    */
   epochArtifacts: number;
+  /**
+   * #5302: measure slices a statement timeout cut in two. 0 when the store
+   * answered every slice whole — or did not answer at all.
+   */
+  slicesSplit: number;
 }
 
 /**
@@ -146,6 +151,17 @@ export interface HealTotals {
  * and the probe count the same sessions.
  */
 const EPOCH_ARTIFACT_HOURS = 3650 * 24;
+
+/**
+ * #5302 — PG's own `statement_timeout` (SQLSTATE 57014): the error a measure
+ * slice too heavy for the bound raises. Narrow on purpose: the pool's
+ * connection timeout is a timeout too, and there the store is not answering —
+ * a smaller slice would only wait as long, more times.
+ */
+function isStatementTimeout(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === '57014'
+    || /canceling statement due to statement timeout/i.test(String(err));
+}
 
 function sameTsRole(a: MessageRow, b: MessageRow): boolean {
   return a.role === b.role && Date.parse(a.ts) === Date.parse(b.ts);
@@ -500,6 +516,7 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     rowsPlanned: 0,
     rowsWritten: 0,
     epochArtifacts: 0,
+    slicesSplit: 0,
   };
 
   // A task the run leaves out, reported with its reason (`explainSkipped`).
@@ -514,20 +531,47 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
   // Measure every candidate in bounded round trips, then keep the frozen ones.
   const measured: Array<{ taskId: string; lagHours: number }> = [];
   const unique = [...new Set(options.taskIds)];
-  for (let i = 0; i < unique.length; i += 200) {
-    const slice = unique.slice(i, i + 200);
-    let ranges;
+
+  const reportUnmeasured = (slice: string[], err: unknown): void => {
+    totals.scanned += slice.length;
+    for (const taskId of slice) {
+      const report: HealSessionReport = { taskId, status: 'error', lagHours: 0, rowsBefore: 0, rowsPlanned: 0, displacedRows: 0, error: err instanceof Error ? err.message : String(err) };
+      reports.push(report);
+      totals.byStatus.error++;
+      options.onReport?.(report);
+    }
+  };
+
+  /**
+   * #5302 — measure one slice.
+   *
+   * The query behind `readMessageRanges` aggregates every stored row of every
+   * session asked for, under the pool's `statement_timeout`. A few long
+   * sessions carry a slice of 200 past the bound: measured on ai-01 (11/12)
+   * with the seat's 15 s, two slices over the bound, 400 sessions reported
+   * `error`, 19 frozen ends among them.
+   *
+   * So a statement timeout cuts the slice in two, and each half is measured
+   * again — down to a single session, which is `error` alone if it still times
+   * out. The halves run one after the other, never together: the store is at
+   * its bound already. Any other failure is not the slice's doing (the store
+   * did not answer): every session of the slice is reported `error`, in that
+   * one round trip.
+   */
+  const measureSlice = async (slice: string[]): Promise<void> => {
+    let ranges: UnifiedStoreMessageRange[];
     try {
       ranges = await options.writer.readMessageRanges(slice);
     } catch (err) {
-      totals.scanned += slice.length;
-      for (const taskId of slice) {
-        const report: HealSessionReport = { taskId, status: 'error', lagHours: 0, rowsBefore: 0, rowsPlanned: 0, displacedRows: 0, error: err instanceof Error ? err.message : String(err) };
-        reports.push(report);
-        totals.byStatus.error++;
-        options.onReport?.(report);
+      if (slice.length > 1 && isStatementTimeout(err)) {
+        totals.slicesSplit++;
+        const half = Math.floor(slice.length / 2);
+        await measureSlice(slice.slice(0, half));
+        await measureSlice(slice.slice(half));
+        return;
       }
-      continue;
+      reportUnmeasured(slice, err);
+      return;
     }
     const answered = new Set<string>();
     for (const range of ranges) {
@@ -551,6 +595,9 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     for (const taskId of slice) {
       if (!answered.has(taskId)) skip(taskId, 'not-in-store', 0, 'the store holds no header for this task');
     }
+  };
+  for (let i = 0; i < unique.length; i += 200) {
+    await measureSlice(unique.slice(i, i + 200));
   }
   measured.sort((a, b) => b.lagHours - a.lagHours);
 

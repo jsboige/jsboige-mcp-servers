@@ -1062,4 +1062,162 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     const quiet = await healFrozenSessions({ writer, taskIds: ['recent', 'unknown'], resolveTranscript: () => null });
     expect(quiet.reports).toHaveLength(0);
   });
+
+  // ─── #5302: a measure slice a statement timeout cuts in two ───
+
+  /** The real writer's statement timeout, as `pg` raises it: SQLSTATE 57014. */
+  const statementTimeout = () =>
+    Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+
+  /** Ten stored rows, the header `lagHours` behind the last one. */
+  const rangeOf = (taskId: string, lagHours = 2): UnifiedStoreMessageRange => ({
+    task_id: taskId,
+    rows: 10,
+    max_seq: 9,
+    first_msg_ts: ts(0),
+    last_msg_ts: ts(9),
+    header_last_ts: new Date(BASE_MS + 9 * 60_000 + lagHours * HOURS).toISOString(),
+    header_msg_count: 40,
+  });
+
+  /**
+   * A store whose measure query costs the sum of the sessions asked for — it
+   * aggregates every stored row of each of them — and times out past `bound`.
+   */
+  function costlyStore(
+    costOf: (taskId: string) => number,
+    bound: number,
+    lagHoursOf: (taskId: string) => number = () => 2
+  ) {
+    const writer = new FakeWriter();
+    const calls: string[][] = [];
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      calls.push(taskIds);
+      if (taskIds.reduce((sum, taskId) => sum + costOf(taskId), 0) > bound) throw statementTimeout();
+      return taskIds.map((taskId) => rangeOf(taskId, lagHoursOf(taskId)));
+    });
+    return { writer, calls };
+  }
+
+  test('a slice that times out is cut in two until every session is measured', async () => {
+    // 450 sessions: three slices of the heal's 200, the last one short. A
+    // long session costs as much as the whole bound: alone the store answers
+    // it, with one neighbour it does not — like the slices of ai-01 (11/12),
+    // where 400 sessions were reported `error` for 19 frozen ends among them.
+    const taskIds = Array.from({ length: 450 }, (_, i) => `s${i}`);
+    const long = new Set(['s10', 's150', 's260', 's399', 's449']);
+    const lagHoursOf = (taskId: string) => Number(taskId.slice(1)) % 48;
+    const { writer, calls } = costlyStore(taskId => (long.has(taskId) ? 60 : 1), 60, lagHoursOf);
+
+    const { reports, totals } = await healFrozenSessions({
+      writer, taskIds, resolveTranscript: () => null, explainSkipped: true,
+    });
+
+    // One report per session, and none of them `error`.
+    expect(reports).toHaveLength(450);
+    expect(new Set(reports.map(r => r.taskId)).size).toBe(450);
+    expect(totals.byStatus.error).toBe(0);
+    expect(totals.scanned).toBe(450);
+    expect(totals.slicesSplit).toBeGreaterThan(0);
+    // The measure is each session's own: the lags the store answered, the
+    // frozen ones kept and the most frozen first — the long ones included.
+    const frozenLags = taskIds.map(lagHoursOf).filter(lag => lag >= 24).sort((a, b) => b - a);
+    const kept = reports.filter(r => r.status === 'no-transcript');
+    expect(kept.map(r => lagHoursOf(r.taskId))).toEqual(frozenLags);
+    expect(totals.byStatus['not-frozen']).toBe(450 - frozenLags.length);
+    expect(totals.processed).toBe(frozenLags.length);
+    // A long session was asked for alone — and answered.
+    expect(calls.filter(ids => ids.length === 1 && long.has(ids[0]))).toHaveLength(long.size);
+  });
+
+  test('a session that times out even alone is `error` — it alone, in a bounded number of round trips', async () => {
+    const taskIds = Array.from({ length: 205 }, (_, i) => `s${i}`);
+    const dead = new Set(['s7', 's203']);
+    const { writer, calls } = costlyStore(taskId => (dead.has(taskId) ? 1000 : 1), 60);
+
+    const { reports, totals } = await healFrozenSessions({ writer, taskIds, resolveTranscript: () => null, explainSkipped: true });
+
+    const failed = reports.filter(r => r.status === 'error');
+    expect(failed.map(r => r.taskId).sort()).toEqual(['s203', 's7']);
+    expect(failed.every(r => r.error?.includes('statement timeout'))).toBe(true);
+    expect(totals.byStatus.error).toBe(2);
+    expect(totals.byStatus['not-frozen']).toBe(203);
+    expect(totals.scanned).toBe(205);
+    expect(reports).toHaveLength(205);
+    // A slice of N is at most 2N - 1 round trips, cuts included (200, then 5).
+    expect(calls.length).toBeLessThanOrEqual(399 + 9);
+  });
+
+  test('a half the store stops answering mid-cut is `error` as it is — its sister half is still measured', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      if (taskIds.length > 2) throw statementTimeout();
+      if (taskIds.includes('a0')) throw new Error('connection refused');
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    const { reports } = await healFrozenSessions({
+      writer, taskIds: ['a0', 'a1', 'b0', 'b1'], resolveTranscript: () => null, explainSkipped: true,
+    });
+
+    expect(reports.map(r => [r.taskId, r.status])).toEqual([['a0', 'error'], ['a1', 'error'], ['b0', 'not-frozen'], ['b1', 'not-frozen']]);
+  });
+
+  test.each([
+    ['the store is down', () => new Error('connection refused')],
+    ['the pool gave up connecting', () => new Error('timeout exceeded when trying to connect')],
+    ['the connection timed out', () => new Error('Connection terminated due to connection timeout')],
+  ])('a store that does not answer (%s) is not cut: one round trip per slice, every session `error`', async (_case, failure) => {
+    // A timeout that is not the slice's doing: a smaller slice would only
+    // wait as long, 450 times.
+    const taskIds = Array.from({ length: 450 }, (_, i) => `s${i}`);
+    const writer = new FakeWriter();
+    const read = vi.spyOn(writer, 'readMessageRanges').mockRejectedValue(failure());
+
+    const { reports, totals } = await healFrozenSessions({ writer, taskIds, resolveTranscript: () => null });
+
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(totals.byStatus.error).toBe(450);
+    expect(totals.slicesSplit).toBe(0);
+    expect(totals.scanned).toBe(450);
+    expect(reports).toHaveLength(450);
+    expect(reports.every(r => r.status === 'error')).toBe(true);
+  });
+
+  test('a statement timeout is read on its message as well — a code lost on the way still cuts', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      if (taskIds.length > 1) throw new Error('canceling statement due to statement timeout');
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    const { reports, totals } = await healFrozenSessions({
+      writer, taskIds: ['a', 'b', 'c'], resolveTranscript: () => null, explainSkipped: true,
+    });
+
+    // [a, b, c] → [a] and [b, c] → [b] and [c]: two cuts, three answers.
+    expect(totals.slicesSplit).toBe(2);
+    expect(totals.byStatus.error).toBe(0);
+    expect(reports.map(r => [r.taskId, r.status])).toEqual([['a', 'not-frozen'], ['b', 'not-frozen'], ['c', 'not-frozen']]);
+  });
+
+  test('the halves are measured one after the other — never two queries at once on a store at its bound', async () => {
+    const writer = new FakeWriter();
+    const order: string[] = [];
+    let inFlight = 0;
+    let mostInFlight = 0;
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      order.push(taskIds.join(','));
+      mostInFlight = Math.max(mostInFlight, ++inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight--;
+      if (taskIds.length > 1) throw statementTimeout();
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    await healFrozenSessions({ writer, taskIds: ['a', 'b', 'c', 'd'], resolveTranscript: () => null });
+
+    expect(mostInFlight).toBe(1);
+    expect(order).toEqual(['a,b,c,d', 'a,b', 'a', 'b', 'c,d', 'c', 'd']);
+  });
 });
