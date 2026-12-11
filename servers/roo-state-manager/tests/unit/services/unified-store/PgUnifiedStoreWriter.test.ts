@@ -332,7 +332,7 @@ describe('PgUnifiedStoreWriter', () => {
       expect((msgQuery![1][4] as (string | null)[])[0]).toBe('Hello');
     });
 
-    it('JSON-bound tool_calls need no sanitization: JSON.stringify escapes NUL (\\u0000)', async () => {
+    it('jsonb-bound tool_calls are sanitized too: jsonb rejects the \\u0000 escape (#5294)', async () => {
       await writer.init();
       const nulToolMessage: MessageRow = {
         task_id: 't-nul-json',
@@ -347,11 +347,12 @@ describe('PgUnifiedStoreWriter', () => {
 
       const msgQuery = mockQuery.mock.calls.find(c => typeof c[0] === 'string' && c[0].includes('INSERT INTO messages'));
       const toolCalls = msgQuery![1][5] as (string | null)[];
-      // Stringified JSON escapes \u0000 → the jsonb param carries no raw NUL
-      expect(toolCalls[0]).toBe(JSON.stringify([{ name: 'bash', args: { output: 'a\x00b' } }]));
+      // #5294: JSON.stringify writes NUL as the escape \u0000, which jsonb rejects
+      // (SQLSTATE 22P05) — the bind must carry neither a raw NUL nor that escape.
+      expect(toolCalls[0]).toBe(JSON.stringify([{ name: 'bash', args: { output: 'a\uFFFDb' } }]));
       expect(toolCalls[0]).not.toContain('\x00');
-      // content was null → no sanitization counter from this path
-      expect(writer.getMetrics().nulSanitized).toBe(0);
+      expect(toolCalls[0]).not.toContain('\\u0000');
+      expect(writer.getMetrics().nulSanitized).toBe(1);
     });
   });
 
