@@ -27,7 +27,7 @@
  */
 
 import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
-import type { MessageSkeleton } from '../../types/conversation.js';
+import type { ActionMetadata, MessageSkeleton } from '../../types/conversation.js';
 import type { ConversationRow, Harness, MessageRow, StoredConversation } from './types.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
 
@@ -86,32 +86,58 @@ function isMessageSkeleton(
  * `messages.tool_calls` stayed empty on every row (~8.2 M, measured 2026-10-06),
  * so the reader's `tool_calls @> [{name}]` filter never matched. An action with no
  * preceding message has no row to live on and is skipped.
+ *
+ * #5266: when every message carries a `fileOrder`, the rows follow the FILE order
+ * instead of the sequence order. A Claude Code transcript is append-only, so the
+ * file order is the only one that stays put: the sequence is sorted by timestamp,
+ * which a compaction breaks (late entries), and a windowed skeleton is that order
+ * with its middle removed — numbering it from 0 re-issued seq values the store
+ * already held. `seqOffset` starts the numbering past the stored rows (heal path).
  */
 function mapSequenceToMessageRows(
   taskId: string,
   sequence: StoredConversation['sequence'],
-  mask: TextMasker
+  mask: TextMasker,
+  seqOffset = 0
 ): MessageRow[] {
-  const rows: MessageRow[] = [];
-  let seq = 0;
+  // A message and the actions that follow it move together.
+  const units: Array<{ message: MessageSkeleton; actions: ActionMetadata[] }> = [];
   for (const item of sequence) {
-    if (!isMessageSkeleton(item)) {
-      const last = rows[rows.length - 1];
-      if (last) (last.tool_calls ??= []).push(maskForStore({ ...item }, mask));
-      continue;
+    if (isMessageSkeleton(item)) {
+      units.push({ message: item, actions: [] });
+    } else {
+      const last = units[units.length - 1];
+      if (last) last.actions.push(item);
     }
-    rows.push({
-      task_id: taskId,
-      message_id: null,
-      seq,
-      role: item.role,
-      content: maskForStore(item.content, mask),
-      tool_calls: null,
-      ts: item.timestamp,
-    });
-    seq++;
   }
-  return rows;
+  if (units.every(unit => typeof unit.message.fileOrder === 'number')) {
+    units.sort((a, b) => a.message.fileOrder! - b.message.fileOrder!);
+  }
+
+  return units.map((unit, seq) => ({
+    task_id: taskId,
+    message_id: null,
+    seq: seqOffset + seq,
+    role: unit.message.role,
+    content: maskForStore(unit.message.content, mask),
+    tool_calls: unit.actions.length > 0
+      ? unit.actions.map(action => maskForStore({ ...action }, mask))
+      : null,
+    ts: unit.message.timestamp,
+  }));
+}
+
+/**
+ * #5266: rows of one slice of a conversation, numbered from `seqOffset`. The heal
+ * of a frozen session reads its transcript in chunks (a whole long session does
+ * not fit a skeleton) and writes each chunk past the rows the store already holds.
+ */
+export function mapConversationSliceToRows(
+  taskId: string,
+  sequence: StoredConversation['sequence'],
+  seqOffset: number
+): MessageRow[] {
+  return mapSequenceToMessageRows(taskId, sequence, createPublicationMasker(), seqOffset);
 }
 
 /** Outcome of a dual-write. The function never rejects — it reports failure via `ok: false`. */

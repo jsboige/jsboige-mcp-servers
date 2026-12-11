@@ -74,6 +74,38 @@ export interface IUnifiedStoreWriter {
   /** Batched message upsert. */
   upsertMessages(rows: MessageRow[]): Promise<void>;
   /**
+   * #5266 — what the store holds of these tasks: the message range (rows, max
+   * seq, first/last ts) and the header's last_ts.
+   *
+   * Reader semantics: it THROWS on failure. A caller that is about to decide
+   * "this session is frozen, let me heal it" must be able to tell "the store
+   * says the range ends here" from "the store did not answer" — the second
+   * means no healing, never "nothing to heal".
+   */
+  readMessageRanges(taskIds: string[]): Promise<UnifiedStoreMessageRange[]>;
+  /**
+   * #5266 — the LAST rows of a task by seq (ascending), at most `limit`. This is
+   * the anchor the heal matches in a transcript: the last row the store holds.
+   * Reader semantics: throws on failure.
+   */
+  readMessageTail(taskId: string, limit: number): Promise<MessageRow[]>;
+  /**
+   * #5266 — the stored rows of a task at these instants (ISO timestamps), at or
+   * below `maxSeq`, whatever their distance from the top. A store written before
+   * the fix numbers its rows by timestamp, so a row the transcript carries past
+   * the anchor can be stored far below the tail; this is how the heal tells it
+   * apart from a row the store never received. Reader semantics: throws on failure.
+   */
+  readMessagesAt(taskId: string, stamps: string[], maxSeq: number): Promise<MessageRow[]>;
+  /**
+   * #5266 — what the store holds of a task inside a closed seq range: how many
+   * rows, and the first and the last of them. The heal reads back the range it
+   * planned to write and compares those boundaries to its plan: the row count
+   * of the whole task cannot tell the heal's rows from another writer's.
+   * Reader semantics: throws on failure.
+   */
+  readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange>;
+  /**
    * RooSync channel (#3151 Phase A) — INSERT ON CONFLICT (id) DO NOTHING.
    * Idempotent by message id; a retry never duplicates or overwrites.
    */
@@ -276,6 +308,36 @@ export interface IUnifiedStoreWriter {
 }
 
 /**
+ * #5266 — the store's message range for one task, with the header's last_ts.
+ *
+ * `rows` / `max_seq` describe the MESSAGE rows; `header_last_ts` is the
+ * conversation header, which keeps moving when the rows stop (the frozen end).
+ */
+export interface UnifiedStoreMessageRange {
+  task_id: string;
+  rows: number;
+  max_seq: number;
+  first_msg_ts: string | null;
+  last_msg_ts: string | null;
+  header_last_ts: string | null;
+  header_msg_count: number | null;
+}
+
+/**
+ * #5266 — a task's rows inside a seq range, as a bounded summary: the count
+ * and the two boundary rows. Never the rows themselves: a planned end can be
+ * 100 000 rows, and the heal only needs to know whether they are there.
+ */
+export interface UnifiedStoreSeqRange {
+  /** Rows of the task whose seq is in the range. */
+  rows: number;
+  /** The lowest-seq row of the range; null when the range is empty. */
+  first: MessageRow | null;
+  /** The highest-seq row of the range; null when the range is empty. */
+  last: MessageRow | null;
+}
+
+/**
  * Discriminated outcome of a checked write (rework #1134, review ask 2).
  *
  * - `written` — the transaction committed.
@@ -320,6 +382,12 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async upsertConversation(_bundle: ConversationBundle): Promise<void> {}
   async upsertConversationOnly(_row: ConversationRow): Promise<void> {}
   async upsertMessages(_rows: MessageRow[]): Promise<void> {}
+  async readMessageRanges(_taskIds: string[]): Promise<UnifiedStoreMessageRange[]> { return []; }
+  async readMessageTail(_taskId: string, _limit: number): Promise<MessageRow[]> { return []; }
+  async readMessagesAt(_taskId: string, _stamps: string[], _maxSeq: number): Promise<MessageRow[]> { return []; }
+  async readMessageSeqRange(_taskId: string, _fromSeq: number, _toSeq: number): Promise<UnifiedStoreSeqRange> {
+    return { rows: 0, first: null, last: null };
+  }
   async insertRooSyncMessage(_row: RooSyncMessageRow): Promise<void> {}
   async insertRooSyncMessageChecked(_row: RooSyncMessageRow): Promise<UnifiedStoreWriteOutcome> {
     return { ok: false, reason: 'disabled' };

@@ -1,0 +1,140 @@
+/**
+ * #5266 — scripts/heal-frozen-claude-sessions.mjs decides its exit code from
+ * what the run actually did (review 6272330245, H2 and the H1 exit rule).
+ *
+ * A dry-run against a store that does not answer reports `error` for every
+ * session, and used to exit 0: "nothing to heal" is the wrong reading of a run
+ * that could not measure. An `--apply` that met an anchor too ambiguous to
+ * write past healed nothing, and used to exit 0 as well.
+ *
+ * These tests run the REAL script (copied, byte for byte, into a temp RSM root
+ * — the pattern of send-roosync-message-cli.test.ts) against a stub build whose
+ * heal returns the totals each case needs. The exit code is the process's own.
+ */
+
+import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPTS = path.resolve(HERE, '../../../../scripts');
+
+const STUBS: Record<string, string> = {
+  'utils/claude-storage-detector.js': `
+    export const ClaudeStorageDetector = {
+      async detectStorageLocations() { return []; },
+    };
+  `,
+  'services/unified-store/writer-factory.js': `
+    class LiveWriter { async close() {} }
+    export function getUnifiedStoreWriter() { return new LiveWriter(); }
+  `,
+  // The run's totals are the test's, through the env: what is under test is
+  // what the script DOES with them.
+  'services/unified-store/heal-frozen-ends.js': `
+    const ZERO = { healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0, 'not-in-store': 0, 'no-anchor': 0,
+                   'already-complete': 0, 'ambiguous-anchor': 0, 'write-failed': 0, error: 0 };
+    export async function healFrozenSessions() {
+      const byStatus = { ...ZERO, ...JSON.parse(process.env.HEAL_CLI_BY_STATUS ?? '{}') };
+      const processed = Object.values(byStatus).reduce((sum, count) => sum + count, 0);
+      return { reports: [], totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0 } };
+    }
+  `,
+};
+
+let root: string;
+
+/** Run the real script; `byStatus` is what its heal reports for the run. */
+function runCli(args: string[], byStatus: Record<string, number>) {
+  // A scrubbed env: nothing inherited can reach a real store.
+  const result = spawnSync(
+    process.execPath,
+    [path.join(root, 'scripts', 'heal-frozen-claude-sessions.mjs'), ...args],
+    {
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        HEAL_CLI_BY_STATUS: JSON.stringify(byStatus),
+      },
+      encoding: 'utf-8',
+      timeout: 30_000,
+    }
+  );
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+}
+
+describe('heal-frozen-claude-sessions.mjs — exit code of the run (#5266)', () => {
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), 'rsm-heal-cli-test-'));
+    mkdirSync(path.join(root, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(
+      path.join(SCRIPTS, 'heal-frozen-claude-sessions.mjs'),
+      path.join(root, 'scripts', 'heal-frozen-claude-sessions.mjs')
+    );
+    copyFileSync(
+      path.join(SCRIPTS, 'lib', 'resolve-build-dir.mjs'),
+      path.join(root, 'scripts', 'lib', 'resolve-build-dir.mjs')
+    );
+    writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
+    for (const [rel, source] of Object.entries(STUBS)) {
+      const file = path.join(root, 'build', rel);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, source);
+    }
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('a dry-run that could not measure the store exits 1, not 0', () => {
+    const run = runCli([], { error: 3 });
+    expect(run.stdout).toContain('DRY RUN');
+    expect(run.stdout).toContain('error');
+    expect(run.status, run.stderr).toBe(1);
+  });
+
+  test('a dry-run that measured fine exits 0', () => {
+    const run = runCli([], { healed: 5, 'no-anchor': 1 });
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a dry-run shows the ambiguous anchors in its summary and still exits 0 — it wrote nothing on purpose', () => {
+    const run = runCli([], { 'ambiguous-anchor': 2, healed: 1 });
+    expect(run.stdout).toContain('ambiguous-anchor');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a LIVE run exits 1 when a write did not reach the store', () => {
+    const run = runCli(['--apply'], { 'write-failed': 1, healed: 2 });
+    expect(run.status, run.stderr).toBe(1);
+  });
+
+  test('a LIVE run exits 1 when an anchor was too ambiguous to write past — the heal was asked for and did not happen', () => {
+    const run = runCli(['--apply'], { 'ambiguous-anchor': 1, healed: 2 });
+    expect(run.stdout).toContain('ambiguous-anchor');
+    expect(run.status, run.stderr).toBe(1);
+  });
+
+  test('a LIVE run that healed what it was asked exits 0', () => {
+    const run = runCli(['--apply'], { healed: 4 });
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  // ─── review 6276077899: `error` and `no-anchor` are two exit codes in LIVE mode too ───
+
+  test('a LIVE run that reports `error` exits 1 — a heal that did not happen is a failure', () => {
+    const run = runCli(['--apply'], { error: 1, healed: 2 });
+    expect(run.stdout).toContain('error');
+    expect(run.status, run.stderr).toBe(1);
+  });
+
+  test('a LIVE run that reports `no-anchor` exits 0 — a finding, not a failure', () => {
+    const run = runCli(['--apply'], { 'no-anchor': 1, healed: 2 });
+    expect(run.stdout).toContain('no-anchor');
+    expect(run.status, run.stderr).toBe(0);
+  });
+});

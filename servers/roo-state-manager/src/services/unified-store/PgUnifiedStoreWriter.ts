@@ -34,7 +34,7 @@ import type {
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
-import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 
 /** Terminal failure states the shared retry engine produces (#5148 generic). */
 type RetryFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
@@ -96,8 +96,31 @@ interface WriterMetrics {
   breakerOpens: number;
   /** #3342: count of string values that had NUL bytes replaced with U+FFFD. */
   nulSanitized: number;
+  /** #5266: batches a windowed/misaligned skeleton continued past the stored top by identity. */
+  messageAppendsAnchored: number;
+  /** #5266: batches held back — newer rows, but the batch continues nothing the store holds. */
+  messageAppendsHeld: number;
+  /**
+   * #5266: batches held back because the stored top matched MORE THAN ONE row of
+   * the batch — a subset of `messageAppendsHeld`. The anchor was ambiguous, and
+   * a wrong anchor is permanent (the store has no UPDATE/DELETE on `messages`).
+   */
+  messageAppendsAmbiguous: number;
   lastError?: string;
   lastErrorTs?: string;
+}
+
+// ─── Stored range (#5266) ─────────────────────────────────────────
+
+/**
+ * What the store holds of one task: how far it goes, whether that range is
+ * contiguous, and the row at its top (the alignment probe).
+ */
+interface StoredRange {
+  maxSeq: number;
+  contiguous: boolean;
+  maxTs: string | null;
+  top: { role: string; content: string | null; ts: string } | null;
 }
 
 // ─── PgUnifiedStoreWriter ──────────────────────────────────────────
@@ -110,6 +133,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private initialized = false;
   /** #3342: warn about NUL sanitization once per writer instance (not per cycle). */
   private nulWarned = false;
+  /** #5266: last time a held batch was warned about, per task — one line per task per hour. */
+  private readonly appendHoldWarnedAt = new Map<string, number>();
 
   // Retry config
   private readonly maxRetries: number;
@@ -125,6 +150,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       upsertsRetried: 0,
       breakerOpens: 0,
       nulSanitized: 0,
+      messageAppendsAnchored: 0,
+      messageAppendsHeld: 0,
+      messageAppendsAmbiguous: 0,
     };
     this.maxRetries = config.maxRetries ?? 2;
     this.baseDelayMs = config.baseDelayMs ?? 500;
@@ -298,6 +326,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     });
   }
 
+  /**
+   * #5266: how many stored rows below the top of a task are read to find the
+   * anchor. A windowed skeleton holds the last 32 MiB of the transcript, so the
+   * anchor is a few rows below the top — 64 rows is a wide margin for the
+   * boundary (the head of the window meets the stored top).
+   */
+  private static readonly ANCHOR_LOOKBACK_ROWS = 64;
+
   // ─── Upsert Operations ────────────────────────────────────────
 
   async upsertConversation(bundle: ConversationBundle): Promise<void> {
@@ -347,6 +383,142 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         client.release();
       }
     });
+  }
+
+  /**
+   * #5266 — the store's message range for these tasks, with the header's
+   * last_ts (the frozen-end signature).
+   *
+   * Reader semantics: throws on failure, like `listRooSyncMessageIds` — the
+   * heal must be able to tell "the store says where the range ends" from "the
+   * store did not answer".
+   */
+  async readMessageRanges(taskIds: string[]): Promise<UnifiedStoreMessageRange[]> {
+    if (taskIds.length === 0) return [];
+    if (!this.pool) await this.init(); // #2816: no path calls init() explicitly — self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query(
+        `SELECT c.task_id,
+                COUNT(m.seq)::int AS rows,
+                COALESCE(MAX(m.seq), 0)::int AS max_seq,
+                MIN(m.ts) AS first_msg_ts,
+                MAX(m.ts) AS last_msg_ts,
+                c.last_ts AS header_last_ts,
+                c.msg_count AS header_msg_count
+           FROM conversations c
+           LEFT JOIN messages m ON m.task_id = c.task_id
+          WHERE c.task_id = ANY($1::text[])
+          GROUP BY c.task_id, c.last_ts, c.msg_count`,
+        [taskIds]
+      );
+      return (rows ?? []).map((r: Record<string, unknown>) => ({
+        task_id: String(r.task_id),
+        rows: Number(r.rows),
+        max_seq: Number(r.max_seq),
+        first_msg_ts: r.first_msg_ts ? new Date(r.first_msg_ts as string).toISOString() : null,
+        last_msg_ts: r.last_msg_ts ? new Date(r.last_msg_ts as string).toISOString() : null,
+        header_last_ts: r.header_last_ts ? new Date(r.header_last_ts as string).toISOString() : null,
+        header_msg_count: r.header_msg_count === null || r.header_msg_count === undefined
+          ? null
+          : Number(r.header_msg_count),
+      }));
+    } finally {
+      client.release();
+    }
+  }
+
+  /** #5266 — the last `limit` rows of a task by seq, ascending: the heal's anchor. */
+  async readMessageTail(taskId: string, limit: number): Promise<MessageRow[]> {
+    if (limit <= 0) return [];
+    if (!this.pool) await this.init(); // #2816: self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query(
+        `SELECT task_id, message_id, seq, role, content, tool_calls, ts
+           FROM messages
+          WHERE task_id = $1
+          ORDER BY seq DESC
+          LIMIT $2`,
+        [taskId, limit]
+      );
+      return (rows ?? []).map((r: Record<string, unknown>) => PgUnifiedStoreWriter.toMessageRow(r)).reverse();
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * #5266 — the stored rows of a task at these instants, at or below `maxSeq`,
+   * whatever their distance from the top: what tells the heal that a transcript
+   * row past the anchor is already stored deeper than its tail reaches.
+   */
+  async readMessagesAt(taskId: string, stamps: string[], maxSeq: number): Promise<MessageRow[]> {
+    if (stamps.length === 0) return [];
+    if (!this.pool) await this.init(); // #2816: self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      return await this.readStoredAt(client, taskId, stamps, maxSeq);
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * #5266 — the rows of a task inside a closed seq range, as a bounded
+   * summary: the count and the two boundary rows.
+   *
+   * The heal writes at absolute positions and reads back what it planned to
+   * write: the row count of the whole task cannot tell the heal's rows from
+   * another writer's, and the two boundaries are enough to tell the heal's
+   * rows from rows that merely occupy the same seqs.
+   */
+  async readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange> {
+    if (toSeq < fromSeq) return { rows: 0, first: null, last: null };
+    if (!this.pool) await this.init(); // #2816: self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query(
+        `SELECT COUNT(*)::int AS rows,
+                MIN(seq) AS first_seq,
+                MAX(seq) AS last_seq
+           FROM messages
+          WHERE task_id = $1 AND seq >= $2 AND seq <= $3`,
+        [taskId, fromSeq, toSeq]
+      );
+      const summary = (rows ?? [])[0] as Record<string, unknown> | undefined;
+      if (!summary) return { rows: 0, first: null, last: null };
+      const count = Number(summary.rows);
+      if (!Number.isFinite(count) || count === 0) return { rows: 0, first: null, last: null };
+      const [first, last] = await Promise.all([
+        this.readMessageSeqRow(client, taskId, Number(summary.first_seq)),
+        this.readMessageSeqRow(client, taskId, Number(summary.last_seq)),
+      ]);
+      return { rows: count, first, last };
+    } finally {
+      client.release();
+    }
+  }
+
+  /** #5266 — one row of a task by seq (null when it is absent). */
+  private async readMessageSeqRow(
+    client: pg.PoolClient,
+    taskId: string,
+    seq: number
+  ): Promise<MessageRow | null> {
+    const { rows } = await client.query(
+      `SELECT task_id, message_id, seq, role, content, tool_calls, ts
+         FROM messages
+        WHERE task_id = $1 AND seq = $2
+        LIMIT 1`,
+      [taskId, seq]
+    );
+    const row = (rows ?? [])[0] as Record<string, unknown> | undefined;
+    return row ? PgUnifiedStoreWriter.toMessageRow(row) : null;
   }
 
   // ─── RooSync Channel Operations (#3151 Phase A) ────────────────
@@ -1240,6 +1412,24 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    *
    * Behaviour-preserving by construction: the rows removed here are exactly the rows
    * `DO NOTHING` would have discarded.
+   *
+   * #5266 — the frozen end. A windowed skeleton (#4352 g9) holds the head and the
+   * last window of a transcript: its first row is NOT the conversation's first row,
+   * so numbering it from 0 re-issued seq values the store already held and every
+   * row was discarded server-side. The conversation header kept moving, so the
+   * store's end of that session froze at the moment it crossed the threshold
+   * (measured 09/12 with scripts/pg/probe-frozen-session-ends.mjs --harness
+   * claude --active-hours 168, before the fix: 253 Claude sessions more than an
+   * hour behind their header, 161 more than a day; among the sessions active in
+   * the week, 136 and 74).
+   *
+   * The suffix rule below replaces the position filter for that case. When the
+   * batch carries rows the store does not hold AND continues one the store DOES
+   * hold (same ts, role and content — the identity of a message), the batch is
+   * the same conversation further on: everything after that anchor is new and is
+   * appended past the stored top. The anchor is what makes it safe: without one,
+   * the batch shares nothing with the store and nothing is appended — appending
+   * blindly would close the hole the heal has to fill.
    */
   private async selectNewMessageRows(
     client: pg.PoolClient,
@@ -1247,28 +1437,357 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   ): Promise<MessageRow[]> {
     const taskIds = [...new Set(rows.map(r => r.task_id))];
     const result = await client.query(
-      `SELECT task_id, MAX(seq) AS max_seq, COUNT(*) AS n
-         FROM messages
-        WHERE task_id = ANY($1::text[])
-        GROUP BY task_id`,
+      `SELECT t.task_id, t.max_seq, t.n, t.max_ts,
+              m.role AS top_role, m.content AS top_content, m.ts AS top_ts
+         FROM (
+           SELECT task_id, MAX(seq) AS max_seq, COUNT(*) AS n, MAX(ts) AS max_ts
+             FROM messages
+            WHERE task_id = ANY($1::text[])
+            GROUP BY task_id
+         ) t
+         LEFT JOIN LATERAL (
+           SELECT role, content, ts FROM messages WHERE task_id = t.task_id AND seq = t.max_seq
+         ) m ON true`,
       [taskIds]
     );
 
-    const highWater = new Map<string, number>();
+    const stored = new Map<string, StoredRange>();
     for (const row of result?.rows ?? []) {
       const maxSeq = Number(row.max_seq);
       const count = Number(row.n);
       // Contiguity check: a stored range 0..maxSeq holds exactly maxSeq+1 rows.
-      if (Number.isFinite(maxSeq) && Number.isFinite(count) && count === maxSeq + 1) {
-        highWater.set(row.task_id, maxSeq);
+      const contiguous = Number.isFinite(maxSeq) && Number.isFinite(count) && count === maxSeq + 1;
+      stored.set(row.task_id, {
+        maxSeq,
+        contiguous,
+        maxTs: row.max_ts ? new Date(row.max_ts).toISOString() : null,
+        top: row.top_role === undefined || row.top_role === null ? null : {
+          role: String(row.top_role),
+          content: (row.top_content as string | null) ?? null,
+          ts: row.top_ts instanceof Date ? row.top_ts.toISOString() : String(row.top_ts),
+        },
+      });
+    }
+    if (stored.size === 0) return rows;
+
+    const byTask = new Map<string, MessageRow[]>();
+    for (const r of rows) {
+      const list = byTask.get(r.task_id);
+      if (list) list.push(r);
+      else byTask.set(r.task_id, [r]);
+    }
+
+    const kept: MessageRow[] = [];
+    for (const [taskId, taskRows] of byTask) {
+      const state = stored.get(taskId);
+      // A task the store does not hold, or one whose stored range has holes
+      // (partial backfill, legacy rows): today's send-everything behaviour — the
+      // high-water assumption does not hold there, and skipping a row that is
+      // genuinely absent would lose it.
+      if (!state || !state.contiguous) {
+        kept.push(...taskRows);
+        continue;
+      }
+      const mark = state.maxSeq;
+      taskRows.sort((a, b) => a.seq - b.seq);
+
+      const batchAtMark = taskRows.find(r => r.seq === mark);
+      if (!batchAtMark) {
+        // The batch does not reach the stored top. Either it starts past it — a
+        // slice written at absolute positions (the heal path) — or its positions
+        // overlap the stored range without including the top: a window shorter
+        // than the stored range, which the anchored rule can still continue.
+        if (taskRows[0].seq > mark) {
+          kept.push(...taskRows);
+        } else {
+          kept.push(...await this.appendAnchoredRows(client, taskId, taskRows, state));
+        }
+        continue;
+      }
+      // Is the batch numbered like the stored range? The row AT the stored top
+      // must be that top. When it is not, the batch is a window (#5266): its
+      // positions are the window's, not the conversation's.
+      if (!state.top || PgUnifiedStoreWriter.sameMessage(batchAtMark, state.top)) {
+        kept.push(...taskRows.filter(r => r.seq > mark));
+        continue;
+      }
+      kept.push(...await this.appendAnchoredRows(client, taskId, taskRows, state));
+    }
+    return kept;
+  }
+
+  /**
+   * #5266: identity of a message row — what a batch and the store are matched on.
+   * The ts alone is not enough (a compaction appends entries carrying an older
+   * timestamp) and the seq alone is not enough either (a windowed skeleton
+   * renumbers from 0).
+   */
+  private static sameMessage(
+    a: { role: string; content: string | null; ts: string },
+    b: { role: string; content: string | null; ts: string }
+  ): boolean {
+    return (
+      a.role === b.role &&
+      PgUnifiedStoreWriter.storedText(a.content) === PgUnifiedStoreWriter.storedText(b.content) &&
+      Date.parse(a.ts) === Date.parse(b.ts)
+    );
+  }
+
+  /**
+   * #5266: a content as the store holds it. `sanitizeText` (#3342) writes NUL as
+   * U+FFFD, so a batch row carrying NUL differs from its own stored copy by that
+   * substitution alone — compared raw, it would not be recognized, and would be
+   * written again.
+   */
+  private static storedText(content: string | null): string {
+    return (content ?? '').replace(/\x00/g, PgUnifiedStoreWriter.NUL_REPLACEMENT);
+  }
+
+  /**
+   * #5266: the weaker identity — same role, same instant. A row written before
+   * the fix may have been cut or masked differently than the batch carries it
+   * now, and the instant is what still ties them together.
+   */
+  private static sameRoleAt(
+    a: { role: string; content: string | null; ts: string },
+    b: { role: string; content: string | null; ts: string }
+  ): boolean {
+    return a.role === b.role && Date.parse(a.ts) === Date.parse(b.ts);
+  }
+
+  /**
+   * #5266: rows of `batch` that continue a row the store holds.
+   *
+   * The store's rows near the top are read (bounded lookback), and the batch is
+   * searched for the row that IS the stored top — same ts, role and content.
+   * That row is the anchor: everything after it in the batch is new and is
+   * re-sequenced from the stored top.
+   *
+   * When no anchor is found the batch shares nothing with the store: nothing is
+   * appended. Appending blindly would close the hole that the heal
+   * (scripts/heal-frozen-claude-sessions.mjs) has to fill; holding keeps it
+   * fillable, and the hold is counted and warned about.
+   *
+   * The anchor must also be UNIQUE. 58 % of the transcript rows carry an empty
+   * content, so several rows of a batch can match the stored top at once (1 402
+   * strong-identity duplicates measured over 1.12 M rows), and the store has no
+   * UPDATE/DELETE on `messages`: a wrong anchor is permanent. An ambiguous match
+   * is held like no match at all — a held batch stays healable, because the heal
+   * writes at absolute positions and does not depend on this anchor.
+   */
+  private async appendAnchoredRows(
+    client: pg.PoolClient,
+    taskId: string,
+    batch: MessageRow[],
+    state: StoredRange
+  ): Promise<MessageRow[]> {
+    const lookback = await this.readStoredTail(client, taskId, state.maxSeq);
+    const alreadyStored = (row: MessageRow): boolean =>
+      lookback.some(stored => PgUnifiedStoreWriter.sameMessage(stored, row));
+
+    // The anchor is the boundary between what the store holds and what it does
+    // not. The stored TOP is that boundary, so it is looked for first — the last
+    // row of the store. Only if it is absent from the batch (a store whose top
+    // the window no longer covers) does the search widen to any row the store
+    // holds.
+    //
+    // A match is only an anchor when it is UNIQUE. Several rows of the batch can
+    // carry the identity of the stored top (58 % of the transcript rows have an
+    // empty content): taking the last one of them would skip the rows between,
+    // and taking the first would write rows the store already holds. The store
+    // has no UPDATE/DELETE on `messages`, so a wrong anchor is permanent — an
+    // ambiguous match is HELD instead, like no match at all.
+    let anchor = -1;
+    let ambiguous = false;
+    if (state.top) {
+      const strong = PgUnifiedStoreWriter.indexesWhere(batch, row =>
+        PgUnifiedStoreWriter.sameMessage(row, state.top!));
+      if (strong.length === 1) {
+        anchor = strong[0];
+      } else if (strong.length > 1) {
+        // The strong identity is ambiguous: the weak one would not be more
+        // precise, and falling through to it would pick a different boundary.
+        ambiguous = true;
+      } else {
+        // The stored top is absent from the batch: the weaker identity (role and
+        // ts alone) is tried — but it must be unique too.
+        const weak = PgUnifiedStoreWriter.indexesWhere(batch, row =>
+          PgUnifiedStoreWriter.sameRoleAt(row, state.top!));
+        if (weak.length === 1) {
+          anchor = weak[0];
+        } else if (weak.length > 1) {
+          ambiguous = true;
+        }
       }
     }
-    if (highWater.size === 0) return rows;
+    if (!ambiguous && anchor < 0) {
+      // The third step widens the search to any row the store holds. It keeps
+      // its historical "last match" semantics on purpose: its predicate differs
+      // in kind — it asks, per row, whether the store holds it, so several
+      // matches are the NORMAL case (every batch overlapping the stored tail
+      // has many). The ambiguity of the two steps above is a contradiction
+      // this step does not have: several rows claiming to be ONE stored row.
+      // It stays what it was — a boundary heuristic.
+      anchor = PgUnifiedStoreWriter.lastIndexWhere(batch, alreadyStored);
+    }
+    if (ambiguous || anchor < 0) {
+      // Same path as no anchor at all: the batch is held, nothing is appended,
+      // and the hole stays healable. The ambiguous case carries its own
+      // counter and its own reason, so it can be told apart from a batch that
+      // simply shares nothing with the store.
+      this.metrics.messageAppendsHeld++;
+      if (ambiguous) {
+        this.metrics.messageAppendsAmbiguous++;
+        this.warnAppendHold(taskId, state, 'the batch matches the stored top more than once — the anchor is ambiguous');
+      } else {
+        this.warnAppendHold(taskId, state);
+      }
+      return [];
+    }
 
-    return rows.filter(r => {
-      const mark = highWater.get(r.task_id);
-      return mark === undefined || r.seq > mark;
+    // A row the store already holds is not written again — a store written
+    // before the fix numbers its rows by timestamp, and a timestamp that is not
+    // monotone puts one of them after the anchor. Such a row can sit ANY
+    // distance below the stored top (a compaction entry carries an old
+    // timestamp), not only inside the lookback: the stored copies are counted
+    // in the whole task, by their instant. The store has no UPDATE/DELETE on
+    // `messages`, so a row written twice stays twice.
+    //
+    // Copies are COUNTED, not looked up (review of e75ac25a): identical rows are
+    // legitimate (one assistant turn yields several rows with the same role,
+    // instant and often empty content), so a stored copy stands for ONE row.
+    // The batch rows up to the anchor are held by the store; only the stored
+    // copies beyond their count can stand for a row past the anchor. A copy the
+    // store holds from BEFORE the batch's first row cannot be told apart from a
+    // displaced one and still counts as one — the behaviour of the existence
+    // test this replaces, for that case only. The heal reads the whole
+    // transcript and has no such blind spot.
+    const after = batch.slice(anchor + 1);
+    const stored = after.length === 0
+      ? []
+      : await this.readStoredAt(client, taskId, after.map(row => row.ts), state.maxSeq);
+    const storedCopies = PgUnifiedStoreWriter.countCopies(stored);
+    const copiesUpToAnchor = PgUnifiedStoreWriter.countCopies(batch.slice(0, anchor + 1));
+    const copiesMatched = new Map<string, number>();
+    const fresh = after.filter(row => {
+      const key = PgUnifiedStoreWriter.messageKey(row);
+      const spare = (storedCopies.get(key) ?? 0) - (copiesUpToAnchor.get(key) ?? 0) - (copiesMatched.get(key) ?? 0);
+      if (spare <= 0) return true;
+      copiesMatched.set(key, (copiesMatched.get(key) ?? 0) + 1);
+      return false;
     });
+    if (fresh.length === 0) return [];
+    this.metrics.messageAppendsAnchored++;
+    return fresh.map((row, i) => ({ ...row, seq: state.maxSeq + 1 + i }));
+  }
+
+  /** #5266: `sameMessage` as a map key, for counting copies of a message. */
+  private static messageKey(row: { role: string; content: string | null; ts: string }): string {
+    return `${row.role}\u0000${Date.parse(row.ts)}\u0000${PgUnifiedStoreWriter.storedText(row.content)}`;
+  }
+
+  /** #5266: how many copies of each message `rows` holds. */
+  private static countCopies(rows: MessageRow[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      const key = PgUnifiedStoreWriter.messageKey(row);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  /** The index of the LAST row matching `predicate` (-1 when none does). */
+  private static lastIndexWhere(rows: MessageRow[], predicate: (row: MessageRow) => boolean): number {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (predicate(rows[i])) return i;
+    }
+    return -1;
+  }
+
+  /**
+   * #5266: the indexes of EVERY row matching `predicate` — the count is what
+   * tells a unique anchor from an ambiguous one.
+   */
+  private static indexesWhere(rows: MessageRow[], predicate: (row: MessageRow) => boolean): number[] {
+    const found: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (predicate(rows[i])) found.push(i);
+    }
+    return found;
+  }
+
+  /** #5266: the stored rows just below the top of a task — the anchor candidates. */
+  private async readStoredTail(
+    client: pg.PoolClient,
+    taskId: string,
+    maxSeq: number
+  ): Promise<MessageRow[]> {
+    const from = Math.max(0, maxSeq - PgUnifiedStoreWriter.ANCHOR_LOOKBACK_ROWS + 1);
+    const { rows } = await client.query(
+      `SELECT task_id, message_id, seq, role, content, tool_calls, ts
+         FROM messages
+        WHERE task_id = $1 AND seq >= $2 AND seq <= $3
+        ORDER BY seq ASC`,
+      [taskId, from, maxSeq]
+    );
+    return (rows ?? []).map((r: Record<string, unknown>) => PgUnifiedStoreWriter.toMessageRow(r));
+  }
+
+  /**
+   * #5266: the stored rows of a task at these instants, at or below `maxSeq` —
+   * whatever their distance from the top. Only the rows the store held BEFORE
+   * the caller's writes count (`maxSeq`): a row a heal wrote a moment ago is
+   * the heal's own, not a proof that the transcript row was already stored.
+   * Unparseable instants are left out: such a row matches no stored row.
+   */
+  private async readStoredAt(
+    client: pg.PoolClient,
+    taskId: string,
+    stamps: string[],
+    maxSeq: number
+  ): Promise<MessageRow[]> {
+    const instants = [...new Set(stamps
+      .map(stamp => Date.parse(stamp))
+      .filter(ms => Number.isFinite(ms))
+      .map(ms => new Date(ms).toISOString()))];
+    if (instants.length === 0) return [];
+    const { rows } = await client.query(
+      `SELECT task_id, message_id, seq, role, content, tool_calls, ts
+         FROM messages
+        WHERE task_id = $1 AND ts = ANY($2::timestamptz[]) AND seq <= $3
+        ORDER BY seq ASC`,
+      [taskId, instants, maxSeq]
+    );
+    return (rows ?? []).map((r: Record<string, unknown>) => PgUnifiedStoreWriter.toMessageRow(r));
+  }
+
+  /** #5266: a stored row as a MessageRow (the driver returns timestamptz as Date). */
+  private static toMessageRow(r: Record<string, unknown>): MessageRow {
+    return {
+      task_id: String(r.task_id),
+      message_id: (r.message_id as string | null) ?? null,
+      seq: Number(r.seq),
+      role: String(r.role) as MessageRow['role'],
+      content: (r.content as string | null) ?? null,
+      tool_calls: (r.tool_calls as MessageRow['tool_calls']) ?? null,
+      ts: r.ts instanceof Date ? r.ts.toISOString() : String(r.ts),
+    };
+  }
+
+  /** #5266: one warning per task per hour — the refresh worker runs every 2 min. */
+  private warnAppendHold(taskId: string, state: StoredRange, reason?: string): void {
+    const now = Date.now();
+    const last = this.appendHoldWarnedAt.get(taskId) ?? 0;
+    if (now - last < 3_600_000) return;
+    this.appendHoldWarnedAt.set(taskId, now);
+    const why = reason
+      ? reason
+      : 'the batch is newer than the stored rows but shares no message with them';
+    console.warn(
+      `[PgUnifiedStoreWriter] #5266 — ${taskId}: ${why} ` +
+      `(stored max seq ${state.maxSeq}, max ts ${state.maxTs ?? 'null'}) — ` +
+      `nothing appended; the gap needs a heal (scripts/heal-frozen-claude-sessions.mjs).`
+    );
   }
 
   private async upsertMessagesRows(client: pg.PoolClient, allRows: MessageRow[]): Promise<void> {

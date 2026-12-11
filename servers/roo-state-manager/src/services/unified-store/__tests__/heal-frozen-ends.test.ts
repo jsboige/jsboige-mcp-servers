@@ -1,0 +1,973 @@
+/**
+ * #5266 — the heal of a frozen session.
+ *
+ * The store holds the first rows of a session and its header kept moving: the
+ * end was never written. The heal finds the last row the store holds in the
+ * transcript and writes what follows it, in file order, past the stored top.
+ * Dry-run by default; bounded by `maxRowsPerSession`.
+ *
+ * Real transcript in a temp dir, in-memory writer.
+ *
+ * @module services/unified-store/__tests__/heal-frozen-ends.test
+ */
+
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import * as os from 'os';
+import { NullUnifiedStoreWriter, type UnifiedStoreMessageRange, type UnifiedStoreSeqRange } from '../UnifiedStoreWriter.js';
+import { healFrozenSession, healFrozenSessions } from '../heal-frozen-ends.js';
+import { ClaudeStorageDetector } from '../../../utils/claude-storage-detector.js';
+import type { MessageRow } from '../types.js';
+
+const BASE_MS = Date.UTC(2026, 0, 1, 0, 0, 0);
+const ts = (i: number) => new Date(BASE_MS + i * 60_000).toISOString();
+const HOURS = 3_600_000;
+
+function line(i: number): string {
+    const role = i % 2 === 0 ? 'user' : 'assistant';
+    return JSON.stringify({ type: role, message: { role, content: `msg-${i}` }, timestamp: ts(i), uuid: `u-${i}` });
+}
+
+function storedRow(seq: number, i: number): MessageRow {
+    const role = i % 2 === 0 ? 'user' : 'assistant';
+    return { task_id: 'claude-proj--session', message_id: null, seq, role, content: `msg-${i}`, tool_calls: null, ts: ts(i) };
+}
+
+/** The writer the heal needs: an in-memory `messages` table with one header. */
+class FakeWriter extends NullUnifiedStoreWriter {
+    rows: MessageRow[] = [];
+    headerLastTs: string | null = null;
+    writes: MessageRow[][] = [];
+
+    override async readMessageRanges(taskIds: string[]): Promise<UnifiedStoreMessageRange[]> {
+        const seqs = this.rows.map(r => r.seq);
+        const stamps = this.rows.map(r => r.ts).sort();
+        return taskIds.map(task_id => ({
+            task_id,
+            rows: this.rows.length,
+            max_seq: seqs.length ? Math.max(...seqs) : 0,
+            first_msg_ts: stamps[0] ?? null,
+            last_msg_ts: stamps[stamps.length - 1] ?? null,
+            header_last_ts: this.headerLastTs,
+            header_msg_count: null,
+        }));
+    }
+
+    override async readMessageTail(_taskId: string, limit: number): Promise<MessageRow[]> {
+        return this.rows.slice(-limit);
+    }
+
+    /** The stored rows of a task at these instants, at or below `maxSeq` — anywhere in the task. */
+    override async readMessagesAt(taskId: string, stamps: string[], maxSeq: number): Promise<MessageRow[]> {
+        const instants = new Set(stamps.map(stamp => Date.parse(stamp)));
+        return this.rows.filter(row =>
+            row.task_id === taskId && row.seq <= maxSeq && instants.has(Date.parse(row.ts)));
+    }
+
+    /** What the store holds of a task inside a seq range (#5266 review): the heal reads its plan back here. */
+    override async readMessageSeqRange(taskId: string, fromSeq: number, toSeq: number): Promise<UnifiedStoreSeqRange> {
+        const rows = this.rows
+            .filter(row => row.task_id === taskId && row.seq >= fromSeq && row.seq <= toSeq)
+            .sort((a, b) => a.seq - b.seq);
+        return { rows: rows.length, first: rows[0] ?? null, last: rows[rows.length - 1] ?? null };
+    }
+
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows);
+    }
+}
+
+/**
+ * A writer whose `upsertMessages` RESOLVES without writing — what the real
+ * writer does when `withRetry` swallows a failure: the caller sees a resolved
+ * promise and no row was written.
+ */
+class SilentWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        // Nothing lands in the store.
+    }
+}
+
+/**
+ * The heal's write lands nothing, and ANOTHER writer appends as many rows of
+ * its own to the same task between the two reads (a refresh of the same
+ * session). The task's row count grows by the plan's size — by none of the
+ * plan's rows.
+ */
+class RacingWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row => ({ ...row, seq: 10_000 + row.seq, content: `another writer's row ${row.seq}` })));
+    }
+}
+
+/**
+ * Another writer took the planned seqs FIRST with rows of its own: the heal's
+ * INSERT then conflicts (`ON CONFLICT (task_id, seq) DO NOTHING`) and lands
+ * nothing, while the planned seq range is full.
+ */
+class SquattingWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row => ({ ...row, content: `written by someone else at seq ${row.seq}` })));
+    }
+}
+
+/**
+ * The real writer's #3342 boundary: a NUL byte becomes U+FFFD on the way in.
+ */
+class SanitizingWriter extends FakeWriter {
+    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+        this.writes.push(rows);
+        this.rows.push(...rows.map(row =>
+            row.content?.includes('\x00') ? { ...row, content: row.content.replace(/\x00/g, '\uFFFD') } : row));
+    }
+}
+
+describe('heal-frozen-ends — #5266', () => {
+    let tempDir: string;
+    let filePath: string;
+
+    beforeEach(async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'heal-5266-'));
+        filePath = path.join(tempDir, 'session.jsonl');
+    });
+
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    });
+
+    async function transcript(count: number): Promise<string> {
+        await fs.writeFile(filePath, Array.from({ length: count }, (_, i) => line(i)).join('\n') + '\n', 'utf-8');
+        return filePath;
+    }
+
+  test('writes the end the store never received, past the stored top', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsBefore).toBe(10);
+    expect(report.rowsAfter).toBe(20);
+    expect(report.rowsPlanned).toBe(10);
+    expect(report.displacedRows).toBe(0);
+    expect(report.lagHours).toBeGreaterThan(0);
+    // The rows are numbered from the stored top and keep the file order.
+    expect(writer.rows.slice(10).map(r => [r.seq, r.content])).toEqual(
+      Array.from({ length: 10 }, (_, k) => [10 + k, `msg-${10 + k}`])
+    );
+  });
+
+  test('dry-run is the default: it plans and writes nothing', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+    expect(report.rowsPlanned).toBe(10);
+    expect(report.status).toBe('healed');
+    expect(report.rowsAfter).toBeUndefined();
+  });
+
+  test('bounded: no more than maxRowsPerSession rows are written, and the run says so', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, maxRowsPerSession: 4 });
+
+    expect(report.status).toBe('partial');
+    expect(writer.rows).toHaveLength(14);
+    expect(report.rowsPlanned).toBe(4);
+    // Re-running continues from the new top.
+    const again = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+    expect(again.status).toBe('healed');
+    expect(writer.rows).toHaveLength(20);
+  });
+
+  test('a row the store already holds is not written a second time', async () => {
+    // A store written before the fix numbers its rows by timestamp: 'msg-2'
+    // (seq 1) sits after the stored top 'msg-1' (seq 2) in the file order.
+    await transcript(5);
+    const writer = new FakeWriter();
+    writer.rows = [storedRow(0, 0), storedRow(1, 2), storedRow(2, 1)];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'msg-3'], [4, 'msg-4']]);
+  });
+
+  /**
+   * Review 6293006311 — the heal's tail is 256 rows. A store written before the
+   * fix ranks its rows by timestamp: a compaction entry with an OLD timestamp
+   * sits deep under the top (seq 11 of 301), past the tail, while in the file
+   * it comes AFTER the stored top. It must not be planned a second time.
+   */
+  test('a late row stored deeper than the tail is not written a second time', async () => {
+    const late = JSON.stringify({
+      type: 'user', message: { role: 'user', content: 'late' },
+      timestamp: new Date(BASE_MS + 10 * 60_000 + 30_000).toISOString(), uuid: 'u-late',
+    });
+    // File order: msg-0..msg-299, 'late' (timestamp between msg-10 and msg-11), msg-300..msg-309.
+    const lines = [
+      ...Array.from({ length: 300 }, (_, i) => line(i)),
+      late,
+      ...Array.from({ length: 10 }, (_, k) => line(300 + k)),
+    ];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    // The store, ranked by timestamp: msg-0..msg-10, 'late', msg-11..msg-299 — seq 0..300.
+    const lateRow: MessageRow = {
+      task_id: 'claude-proj--session', message_id: null, seq: 11, role: 'user', content: 'late',
+      tool_calls: null, ts: new Date(BASE_MS + 10 * 60_000 + 30_000).toISOString(),
+    };
+    writer.rows = [
+      ...Array.from({ length: 11 }, (_, i) => storedRow(i, i)),
+      lateRow,
+      ...Array.from({ length: 289 }, (_, k) => storedRow(12 + k, 11 + k)),
+    ];
+    writer.headerLastTs = ts(309);
+    expect(writer.rows.slice(-256).some(r => r.content === 'late')).toBe(false);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(10);
+    expect(writer.rows.filter(r => r.content === 'late')).toHaveLength(1);
+    expect(writer.rows.slice(301).map(r => [r.seq, r.content])).toEqual(
+      Array.from({ length: 10 }, (_, k) => [301 + k, `msg-${300 + k}`])
+    );
+  });
+
+  /**
+   * Review of e75ac25a (po-2026) — identical rows are legitimate: the deep
+   * lookup tested EXISTENCE, so one stored copy hid every row that looks like
+   * it. Two distinct 'late' entries (same role, instant and content) follow the
+   * anchor; the store holds one of them, deep under the tail. One copy is
+   * missing, and it is planned: 11 rows, two 'late' in the store.
+   */
+  test('a stored copy stands for ONE row: the second identical late row is planned', async () => {
+    const lateAt = new Date(BASE_MS + 10 * 60_000 + 30_000).toISOString();
+    const lateLine = (uuid: string) => JSON.stringify({
+      type: 'user', message: { role: 'user', content: 'late' }, timestamp: lateAt, uuid,
+    });
+    const lines = [
+      ...Array.from({ length: 300 }, (_, i) => line(i)),
+      lateLine('u-late-1'),
+      lateLine('u-late-2'),
+      ...Array.from({ length: 10 }, (_, k) => line(300 + k)),
+    ];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    const lateRow: MessageRow = {
+      task_id: 'claude-proj--session', message_id: null, seq: 11, role: 'user', content: 'late',
+      tool_calls: null, ts: lateAt,
+    };
+    writer.rows = [
+      ...Array.from({ length: 11 }, (_, i) => storedRow(i, i)),
+      lateRow,
+      ...Array.from({ length: 289 }, (_, k) => storedRow(12 + k, 11 + k)),
+    ];
+    writer.headerLastTs = ts(309);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(11);
+    expect(writer.rows.filter(r => r.content === 'late')).toHaveLength(2);
+    expect(writer.rows.slice(301).map(r => [r.seq, r.content])).toEqual([
+      [301, 'late'],
+      ...Array.from({ length: 10 }, (_, k) => [302 + k, `msg-${300 + k}`]),
+    ]);
+  });
+
+  /**
+   * The other side of the same count: a stored copy that already stands for a
+   * row BEFORE the anchor does not also stand for an identical row after it.
+   * The store holds one 'same' (seq 1), the transcript two — one on each side
+   * of the anchor 'msg-2'. The one past the anchor is missing.
+   */
+  test('a stored copy accounted for before the anchor does not hide an identical row after it', async () => {
+    const same = (uuid: string) => JSON.stringify({
+      type: 'assistant', message: { role: 'assistant', content: 'same' }, timestamp: ts(1), uuid,
+    });
+    await fs.writeFile(filePath, [line(0), same('u-same-1'), line(2), same('u-same-2'), line(4)].join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = [
+      storedRow(0, 0),
+      { task_id: 'claude-proj--session', message_id: null, seq: 1, role: 'assistant', content: 'same', tool_calls: null, ts: ts(1) },
+      storedRow(2, 2),
+    ];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(writer.rows.slice(3).map(r => [r.seq, r.content])).toEqual([[3, 'same'], [4, 'msg-4']]);
+  });
+
+  test('a row carrying NUL is recognized as its stored copy (U+FFFD) and not planned again', async () => {
+    const lines = Array.from({ length: 5 }, (_, i) => line(i));
+    lines[2] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'x\x00y' }, timestamp: ts(2), uuid: 'u-2' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    // The stored copy of line 2 carries U+FFFD where the transcript has NUL
+    // (#3342), and sits under the stored top 'msg-1'.
+    writer.rows = [storedRow(0, 0), { ...storedRow(1, 2), content: 'x\uFFFDy' }, storedRow(2, 1)];
+    writer.headerLastTs = ts(4);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+  });
+
+  test('the lines the reader sets aside are reported and do not make the run partial', async () => {
+    const lines = Array.from({ length: 6 }, (_, i) => line(i));
+    // Session metadata without a timestamp (the kind measured by the million on
+    // ai-01), and one line that does not parse.
+    lines.splice(3, 0, JSON.stringify({ type: 'last-prompt', lastPrompt: 'x' }), '{"type": "user", "message": ');
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 3 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.skippedLines).toBe(2);
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(3);
+  });
+
+  test('a task the store holds no header for is `not-in-store`, not `no-transcript`', async () => {
+    await transcript(3);
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockResolvedValue([]);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('not-in-store');
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  test('the anchor is matched on ts and role alone when the stored content was cut differently', async () => {
+    await transcript(12);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 6 }, (_, i) => storedRow(i, i));
+    writer.rows[5] = { ...storedRow(5, 5), content: 'msg-5…(cut differently)' };
+    writer.headerLastTs = ts(11);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(writer.rows.slice(6).map(r => r.content)).toEqual(['msg-6', 'msg-7', 'msg-8', 'msg-9', 'msg-10', 'msg-11']);
+  });
+
+  test('a session whose end the store already holds is reported, not rewritten', async () => {
+    await transcript(10);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(11);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('already-complete');
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  test('a stored top the transcript does not hold is reported — nothing is written blind', async () => {
+    await transcript(10);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.rows[9] = storedRow(9, 999);
+    writer.headerLastTs = ts(11);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('no-anchor');
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  test('a session without a stored row is written from the transcript, from seq 0', async () => {
+    await transcript(6);
+    const writer = new FakeWriter();
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(writer.rows.map(r => r.seq)).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  test('no transcript on this seat: reported, nothing written', async () => {
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 3 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = new Date(BASE_MS + 48 * HOURS).toISOString();
+
+    const report = await healFrozenSession('claude-proj--session', null, writer, { apply: true });
+
+    expect(report.status).toBe('no-transcript');
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  test('a store that does not answer is an error, never "nothing to heal"', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockRejectedValue(new Error('connection refused'));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('connection refused');
+  });
+
+  test('a write that lands nothing is NOT "healed" — the store is the witness', async () => {
+    await transcript(20);
+    const writer = new SilentWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    // The write resolves (as `withRetry` does when it swallows a failure) but
+    // no row reached the store: the session is still frozen.
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('write-failed');
+    expect(report.status).not.toBe('healed');
+    expect(writer.rows).toHaveLength(10);
+    expect(report.rowsBefore).toBe(10);
+    expect(report.rowsAfter).toBe(10);
+    expect(report.rowsPlanned).toBe(10);
+    expect(report.error).toContain('none of the 10 planned rows reached it');
+  });
+
+  test('a dry-run keeps describing the PLAN — the status does not depend on a write', async () => {
+    await transcript(20);
+    const writer = new SilentWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    // Dry-run: nothing is written, and the status still describes the plan.
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(10);
+    expect(report.rowsAfter).toBeUndefined();
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  // ─── review 6272330245 (H1): the anchor must be UNIQUE over the whole transcript ───
+
+  test('an anchor the transcript carries TWICE is ambiguous — nothing is written', async () => {
+    // 300 rows are stored. The transcript repeats the stored top's exact
+    // identity early (line 10). Anchoring on that copy numbers the rows that
+    // follow it from 300: the rows the store already holds — those older than
+    // its 256-row tail — would be written AGAIN, at new seqs, and the store has
+    // no delete.
+    const lines = Array.from({ length: 320 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-299' }, timestamp: ts(299), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 300 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(319);
+
+    // Small chunks, so the two copies sit in different ones: the count is made
+    // over the whole stream, not inside one chunk.
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 50 });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('carried by 2 rows');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(300);
+  });
+
+  test('a stored top that TWO rows match on ts and role alone is ambiguous too', async () => {
+    // The stored top was cut differently than the transcript holds it (no
+    // exact match), and two rows share its ts and role: the weaker identity
+    // cannot tell which of them is the boundary.
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.rows[9] = { ...storedRow(9, 9), content: 'msg-9…(cut differently)' };
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('2 rows');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+  });
+
+  test('a UNIQUE exact match is the anchor even when another row shares its ts and role', async () => {
+    // The row at line 3 shares the stored top's ts and role, not its content;
+    // the top itself (msg-9) is in the transcript exactly once. Chunks of 4
+    // put the weaker candidate in an earlier chunk than the exact one.
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 4 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(10);
+    // The boundary is the exact row: nothing the store holds sits past it.
+    expect(report.displacedRows).toBe(0);
+    expect(writer.rows.slice(10).map(r => [r.seq, r.content])).toEqual(
+      Array.from({ length: 10 }, (_, k) => [10 + k, `msg-${10 + k}`])
+    );
+  });
+
+  test('a dry-run reports an ambiguous anchor as well — nothing is written either way', async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.rows[9] = { ...storedRow(9, 9), content: 'msg-9…(cut differently)' };
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer);
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  // ─── review 6272330245 (F3): the PLANNED rows are the witness, not the task's growth ───
+
+  test('rows another writer appended do not pass for the plan', async () => {
+    await transcript(20);
+    const writer = new RacingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    // The task grew by the plan's size — and by none of the plan's rows.
+    expect(report.rowsAfter).toBe(20);
+    expect(report.status).toBe('write-failed');
+    expect(report.status).not.toBe('healed');
+    expect(report.rowsLanded).toBe(0);
+    expect(report.error).toContain('none of the 10 planned rows reached it');
+  });
+
+  test('rows that merely SIT at the planned seqs are not the plan', async () => {
+    await transcript(20);
+    const writer = new SquattingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    // The planned seq range is full, and none of its rows is a planned one.
+    expect(report.status).toBe('write-failed');
+    expect(report.rowsLanded).toBe(0);
+    expect(report.error).toContain('not the planned rows');
+  });
+
+  test('a NUL the store replaced with U+FFFD (#3342) is still the planned row', async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'user', message: { role: 'user', content: 'msg-10\u0000tail' }, timestamp: ts(10), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new SanitizingWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(writer.rows[10].content).toBe('msg-10\uFFFDtail');
+    expect(report.status).toBe('healed');
+    expect(report.rowsLanded).toBe(10);
+  });
+
+  test('a plan that cannot be read back is an error — never "healed" on its own say-so', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+    vi.spyOn(writer, 'readMessageSeqRange').mockRejectedValue(new Error('connection refused'));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('connection refused');
+    expect(report.rowsLanded).toBeUndefined();
+  });
+
+  test('a transcript that cannot be read to its end proves nothing — the anchor seen once is not written on', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+    // The read delivers one chunk — the stored top is in it, once — and dies.
+    // A second copy may sit in the part that was never read.
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    const spy = vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks');
+    spy.mockImplementation(async (filePath, options, onChunk) =>
+      read.call(ClaudeStorageDetector, filePath, { ...options, chunkEntries: 10 }, async (sequence) => {
+        await onChunk(sequence);
+        return false;
+      }));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('could not be read to its end');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+    // Pass 1 is all there was: nothing was written on an unproven anchor.
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  // ─── review 6276077899: a read that failed before the first row is no conclusion ───
+
+  test('zero rows from a FAILED read is an error; zero rows from a transcript read WHOLE is "no-anchor"', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const frozen = (): FakeWriter => {
+      const writer = new FakeWriter();
+      writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+      writer.headerLastTs = ts(19);
+      return writer;
+    };
+    const wholeWriter = frozen();
+    const failedWriter = frozen();
+
+    // The transcript was read to its end and carries no message: the anchor is
+    // proven absent. A finding, not a failure.
+    await fs.writeFile(filePath, '', 'utf-8');
+    const readWhole = await healFrozenSession('claude-proj--session', filePath, wholeWriter, { apply: true });
+    // The path was listed and the file cannot be read (gone, locked, refused):
+    // the stream fails before its first row. The anchor is neither absent nor
+    // present — and zero rows used to pass for "absent", which exits 0.
+    const unreadable = await healFrozenSession('claude-proj--session', path.join(tempDir, 'gone.jsonl'), failedWriter, { apply: true });
+
+    expect(readWhole.status).toBe('no-anchor');
+    expect(readWhole.error).toBeUndefined();
+    expect(unreadable.status).toBe('error');
+    expect(unreadable.error).toContain('could not be read to its end');
+    expect(unreadable.rowsPlanned).toBe(0);
+    expect(wholeWriter.writes).toHaveLength(0);
+    expect(failedWriter.writes).toHaveLength(0);
+  });
+
+  test('no stored row and a transcript that cannot be read is an error — not "already-complete"', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const writer = new FakeWriter();
+    writer.headerLastTs = ts(5);
+
+    const report = await healFrozenSession('claude-proj--session', path.join(tempDir, 'gone.jsonl'), writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('could not be read to its end');
+    expect(writer.writes).toHaveLength(0);
+  });
+
+  test('a second walk that fails before a row to write is found is an error — not "already-complete"', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(19);
+    // The anchor is proven unique over the whole file; by the second walk the
+    // file cannot be read any more, before its first chunk reaches the heal.
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    let walk = 0;
+    const spy = vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks');
+    spy.mockImplementation(async (file, options, onChunk) => {
+      walk++;
+      if (walk === 1) return read.call(ClaudeStorageDetector, file, options, onChunk);
+      return { entries: 0, invalid: 0, complete: false };
+    });
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('error');
+    expect(report.error).toContain('could not be read to its end');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(10);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  test('a read that fails AFTER rows were planned is `partial` and names its cause — the `maxRows` bound is `partial` and says nothing', async () => {
+    await transcript(20);
+    // Pass 1 reads the whole file. Pass 2 delivers three chunks of five lines
+    // — the anchor (line 9) and the five rows past it — and dies.
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    let walk = 0;
+    const spy = vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks');
+    spy.mockImplementation(async (file, options, onChunk) => {
+      walk++;
+      if (walk % 2 === 1) return read.call(ClaudeStorageDetector, file, options, onChunk);
+      let chunks = 0;
+      return read.call(ClaudeStorageDetector, file, { ...options, chunkEntries: 5 }, async (sequence) => {
+        await onChunk(sequence);
+        chunks++;
+        return chunks < 3;
+      });
+    });
+    const frozen = (): FakeWriter => {
+      const writer = new FakeWriter();
+      writer.rows = Array.from({ length: 10 }, (_, i) => storedRow(i, i));
+      writer.headerLastTs = ts(19);
+      return writer;
+    };
+
+    const planned = frozen();
+    const dryRun = await healFrozenSession('claude-proj--session', filePath, planned);
+    expect(dryRun.status).toBe('partial');
+    expect(dryRun.error).toContain('could not be read to its end');
+    expect(dryRun.rowsPlanned).toBe(5);
+    expect(planned.writes).toHaveLength(0);
+
+    const written = frozen();
+    const live = await healFrozenSession('claude-proj--session', filePath, written, { apply: true });
+    expect(live.status).toBe('partial');
+    expect(live.error).toContain('could not be read to its end');
+    expect(written.rows).toHaveLength(15);
+
+    // The bound stops the same walk on purpose: same status, nothing to
+    // investigate, and the cause stays unsaid.
+    spy.mockRestore();
+    const bounded = frozen();
+    const stopped = await healFrozenSession('claude-proj--session', filePath, bounded, { apply: true, maxRowsPerSession: 4 });
+    expect(stopped.status).toBe('partial');
+    expect(stopped.error).toBeUndefined();
+  });
+
+  test('two exact copies stay ambiguous on a read that fails later — the exception the error rule keeps', async () => {
+    // 300 rows are stored and the transcript repeats the stored top's exact
+    // identity early (line 10). The read dies right after the chunk that holds
+    // the second copy (line 299): THAT much is proven — the anchor is not
+    // unique, whatever the unread part holds.
+    const lines = Array.from({ length: 320 }, (_, i) => line(i));
+    lines[10] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-299' }, timestamp: ts(299), uuid: 'u-10' });
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 300 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(319);
+    const read = ClaudeStorageDetector.streamSessionChunks;
+    let chunks = 0;
+    vi.spyOn(ClaudeStorageDetector, 'streamSessionChunks').mockImplementation(async (file, options, onChunk) =>
+      read.call(ClaudeStorageDetector, file, { ...options, chunkEntries: 50 }, async (sequence) => {
+        await onChunk(sequence);
+        chunks++;
+        return chunks < 6;
+      }));
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('carried by 2 rows');
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(300);
+  });
+});
+
+describe('healFrozenSessions — #5266 the frozen ones only', () => {
+    let tempDir: string;
+    let filePath: string;
+
+    beforeEach(async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'heal-5266-'));
+        filePath = path.join(tempDir, 'session.jsonl');
+        await fs.writeFile(filePath, Array.from({ length: 40 }, (_, i) => line(i)).join('\n') + '\n', 'utf-8');
+    });
+
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    });
+
+  test('only the sessions frozen for long enough are processed, the most frozen first', async () => {
+    const writer = new FakeWriter();
+    // What the store holds, per task: the first 10 rows of each. The heal
+    // reads BACK the rows it planned, in their seq range (#5266 review), so the
+    // store has to hold the rows it is given — the fake's own `upsertMessages`
+    // does, and its own `readMessageSeqRange` answers that read.
+    for (const taskId of ['a', 'b', 'c']) {
+      writer.rows.push(...Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: taskId })));
+    }
+    const lagHoursOf = new Map<string, number>([['a', 72], ['b', 30], ['c', 2]]);
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.map((taskId): UnifiedStoreMessageRange => {
+        const rows = writer.rows.filter(row => row.task_id === taskId);
+        return {
+          task_id: taskId,
+          rows: rows.length,
+          max_seq: rows.length ? Math.max(...rows.map(row => row.seq)) : 0,
+          first_msg_ts: ts(0),
+          last_msg_ts: ts(9),
+          header_last_ts: new Date(BASE_MS + 9 * 60_000 + (lagHoursOf.get(taskId) ?? 48) * HOURS).toISOString(),
+          header_msg_count: 40,
+        };
+      }));
+    // Every task is stored as its first 10 rows.
+    vi.spyOn(writer, 'readMessageTail').mockImplementation(async (taskId: string) =>
+      writer.rows.filter(row => row.task_id === taskId).slice(-256));
+    const order: string[] = [];
+
+    const { reports, totals } = await healFrozenSessions({
+      writer,
+      taskIds: ['c', 'b', 'a'],
+      resolveTranscript: (taskId) => { order.push(taskId); return filePath; },
+      apply: true,
+    });
+
+    // 'c' is 2 h behind: under the 24 h floor, not frozen.
+    expect(order).toEqual(['a', 'b']);
+    expect(reports.map(r => r.taskId)).toEqual(['a', 'b']);
+    expect(reports.every(r => r.status === 'healed')).toBe(true);
+    expect(totals.scanned).toBe(3);
+    expect(totals.processed).toBe(2);
+    expect(totals.byStatus.healed).toBe(2);
+    expect(totals.byStatus['not-frozen']).toBe(0);
+    expect(totals.rowsPlanned).toBe(60);
+    // What the store took of the plan — measured in the planned seq ranges.
+    expect(totals.rowsWritten).toBe(60);
+  });
+
+  test('limit bounds the run; a store that does not answer is reported as errors', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockRejectedValue(new Error('connection refused'));
+
+    const { totals, reports } = await healFrozenSessions({
+      writer,
+      taskIds: ['a', 'b'],
+      resolveTranscript: () => null,
+      apply: true,
+      limit: 5,
+    });
+
+    expect(reports).toHaveLength(2);
+    expect(totals.byStatus.error).toBe(2);
+    expect(totals.processed).toBe(0);
+  });
+
+  test('a transcript that cannot be read counts as `error` for the run — the count the CLI exits on', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const writer = new FakeWriter();
+    for (const taskId of ['whole', 'failed']) {
+      writer.rows.push(...Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: taskId })));
+    }
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.map((taskId): UnifiedStoreMessageRange => ({
+        task_id: taskId,
+        rows: 10,
+        max_seq: 9,
+        first_msg_ts: ts(0),
+        last_msg_ts: ts(9),
+        header_last_ts: new Date(BASE_MS + 9 * 60_000 + 48 * HOURS).toISOString(),
+        header_msg_count: 40,
+      })));
+    vi.spyOn(writer, 'readMessageTail').mockImplementation(async (taskId: string) =>
+      writer.rows.filter(row => row.task_id === taskId).slice(-256));
+    const readWhole = path.join(tempDir, 'read-whole.jsonl');
+    await fs.writeFile(readWhole, '', 'utf-8');
+
+    const { totals } = await healFrozenSessions({
+      writer,
+      taskIds: ['whole', 'failed'],
+      resolveTranscript: (taskId) => (taskId === 'whole' ? readWhole : path.join(tempDir, 'gone.jsonl')),
+      apply: true,
+    });
+
+    // Same zero rows, two verdicts: the transcript read whole is a finding, the
+    // one that could not be read is an error.
+    expect(totals.byStatus['no-anchor']).toBe(1);
+    expect(totals.byStatus.error).toBe(1);
+    expect(totals.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+  });
+  /**
+   * Review 6293006311 — an epoch artefact (a timestamp read in the wrong unit,
+   * decades of "lag") sorted FIRST and took the place of the real frozen
+   * session under `--limit 1`. The probe leaves those out; so does the heal.
+   */
+  test('an epoch artefact is left out and counted — `--limit 1` takes the real frozen session', async () => {
+    const writer = new FakeWriter();
+    for (const taskId of ['artefact', 'frozen']) {
+      writer.rows.push(...Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: taskId })));
+    }
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.map((taskId): UnifiedStoreMessageRange => {
+        const rows = writer.rows.filter(row => row.task_id === taskId);
+        return {
+          task_id: taskId,
+          rows: rows.length,
+          max_seq: rows.length ? Math.max(...rows.map(row => row.seq)) : 0,
+          first_msg_ts: ts(0),
+          last_msg_ts: ts(9),
+          header_last_ts: new Date(BASE_MS + 9 * 60_000 + (taskId === 'artefact' ? 20_000 * 24 : 48) * HOURS).toISOString(),
+          header_msg_count: 20,
+        };
+      }));
+    vi.spyOn(writer, 'readMessageTail').mockImplementation(async (taskId: string) =>
+      writer.rows.filter(row => row.task_id === taskId).slice(-256));
+    vi.spyOn(writer, 'readMessagesAt').mockResolvedValue([]);
+
+    const { reports, totals } = await healFrozenSessions({
+      writer,
+      taskIds: ['artefact', 'frozen'],
+      resolveTranscript: () => filePath,
+      limit: 1,
+    });
+
+    expect(reports.map(r => r.taskId)).toEqual(['frozen']);
+    expect(totals.epochArtifacts).toBe(1);
+    expect(totals.processed).toBe(1);
+  });
+
+  test('a task asked for by name never ends in silence: `not-frozen` and `not-in-store` carry their reason', async () => {
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 10 }, (_, i) => ({ ...storedRow(i, i), task_id: 'recent' }));
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) =>
+      taskIds.filter(taskId => taskId === 'recent').map((taskId): UnifiedStoreMessageRange => ({
+        task_id: taskId,
+        rows: 10,
+        max_seq: 9,
+        first_msg_ts: ts(0),
+        last_msg_ts: ts(9),
+        header_last_ts: new Date(BASE_MS + 9 * 60_000 + 2 * HOURS).toISOString(),
+        header_msg_count: 10,
+      })));
+
+    const explained = await healFrozenSessions({
+      writer,
+      taskIds: ['recent', 'unknown'],
+      resolveTranscript: () => null,
+      explainSkipped: true,
+    });
+
+    expect(explained.reports.map(r => [r.taskId, r.status])).toEqual([['recent', 'not-frozen'], ['unknown', 'not-in-store']]);
+    expect(explained.reports[0].error).toContain('under the 24 h floor');
+    expect(explained.totals.byStatus['not-frozen']).toBe(1);
+    expect(explained.totals.byStatus['not-in-store']).toBe(1);
+    expect(explained.totals.processed).toBe(0);
+
+    // Without the option (a whole seat), the run stays quiet about them.
+    const quiet = await healFrozenSessions({ writer, taskIds: ['recent', 'unknown'], resolveTranscript: () => null });
+    expect(quiet.reports).toHaveLength(0);
+  });
+});

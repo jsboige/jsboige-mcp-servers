@@ -16,6 +16,7 @@ import type { MessageSkeleton, ActionMetadata } from '../types/conversation.js';
 import type { StoredConversation } from '../services/unified-store/types.js';
 import {
     ClaudeStorageLocation,
+    ClaudeEntryType,
     ClaudeJsonlEntry,
     ClaudeDetectionResult,
     ClaudeParsingOptions,
@@ -40,6 +41,11 @@ export class ClaudeStorageDetector {
     // The window also bounds what one refresh tick (every 2 min, per changed live
     // session) reads. Env CLAUDE_SKELETON_TAIL_WINDOW_BYTES overrides the window size.
     private static readonly DEFAULT_SKELETON_TAIL_WINDOW_BYTES = 32 * 1024 * 1024;
+    // #5266: entry types that become an action attached to the message before them —
+    // a streamed chunk must never be cut between such an action and its message.
+    private static readonly CONTINUES_PREVIOUS_ENTRY: ReadonlySet<ClaudeEntryType> = new Set([
+        'command_result', 'read_result', 'tool_result',
+    ]);
     // Nom du répertoire de stockage Claude Code
     private static readonly CLAUDE_PROJECTS_DIR = 'projects';
     private static readonly CLAUDE_CONFIG_DIR = '.claude';
@@ -373,9 +379,10 @@ export class ClaudeStorageDetector {
         start: number,
         end: number | undefined,
         dropFirstLine: boolean,
-        onEntry: (entry: ClaudeJsonlEntry) => boolean
-    ): Promise<{ skipped: number }> {
+        onEntry: (entry: ClaudeJsonlEntry) => boolean | Promise<boolean>
+    ): Promise<{ skipped: number; failed: boolean }> {
         let skipped = 0;
+        let failed = false;
         let pendingInvalid = false;
         let lineCount = 0;
 
@@ -395,7 +402,7 @@ export class ClaudeStorageDetector {
 
                 const entry = await this.parseJsonlLine(line);
                 if (entry) {
-                    if (!onEntry(entry)) break;
+                    if (!(await onEntry(entry))) break;
                 } else if (line.trim()) {
                     pendingInvalid = true;
                 }
@@ -403,13 +410,60 @@ export class ClaudeStorageDetector {
             // A bounded pass may cut its last line: a parse failure there is the cut, not bad data.
             if (pendingInvalid && end === undefined) skipped++;
         } catch (error) {
+            failed = true;
             console.error(`[ClaudeStorageDetector] Error streaming JSONL file ${filePath}:`, error);
         } finally {
             rl.close();
             fileStream.destroy();
         }
 
-        return { skipped };
+        return { skipped, failed };
+    }
+
+    /**
+     * #5266: stream ONE transcript end to end — in file order, no head/tail
+     * windowing — and hand bounded chunks of its sequence to `onChunk`.
+     *
+     * `parseJsonlFile` keeps only the head and the last window of a large file, so
+     * a windowed skeleton cannot say what the store missed between two windows.
+     * Catching a frozen session up needs the whole file, which must not be held
+     * at once: hence chunks of about `chunkEntries` entries, never cut between a
+     * message and an action that continues it. `onChunk` returns false to stop.
+     * `complete` is false when the read failed midway or was stopped.
+     */
+    public static async streamSessionChunks(
+        filePath: string,
+        options: ClaudeParsingOptions & { chunkEntries?: number } = {},
+        onChunk: (sequence: (MessageSkeleton | ActionMetadata)[]) => boolean | void | Promise<boolean | void>
+    ): Promise<{ entries: number; invalid: number; complete: boolean }> {
+        const chunkEntries = Math.max(1, options.chunkEntries ?? 2000);
+        const parseOptions = {
+            includeToolResults: options.includeToolResults ?? true,
+            maxContentLength: options.maxContentLength ?? 400,
+        };
+        let buffer: ClaudeJsonlEntry[] = [];
+        let entries = 0;
+        let stopped = false;
+        const flush = async (): Promise<boolean> => {
+            if (buffer.length === 0) return true;
+            const sequence = await this.buildSequenceFromEntries(buffer, parseOptions);
+            buffer = [];
+            if ((await onChunk(sequence)) === false) {
+                stopped = true;
+                return false;
+            }
+            return true;
+        };
+        const { skipped, failed } = await this.streamJsonlEntries(filePath, 0, undefined, false, async (entry) => {
+            if (buffer.length >= chunkEntries && !this.CONTINUES_PREVIOUS_ENTRY.has(entry.type)) {
+                if (!(await flush())) return false;
+            }
+            buffer.push(entry);
+            entries++;
+            return true;
+        });
+        if (!stopped) await flush();
+        return { entries, invalid: skipped, complete: !failed && !stopped };
     }
 
     /**
@@ -421,7 +475,11 @@ export class ClaudeStorageDetector {
     ): Promise<(MessageSkeleton | ActionMetadata)[]> {
         const sequence: (MessageSkeleton | ActionMetadata)[] = [];
 
-        for (const entry of entries) {
+        // #5266: `entries` is in file order (head, then the tail window). The sort
+        // below is by timestamp, which is not monotone in a transcript; fileOrder
+        // lets the store keep the file order without touching the sorted sequence
+        // every other consumer reads.
+        for (const [fileOrder, entry] of entries.entries()) {
             // #3174: ai-title = titre seulement, pas d'entrée de séquence
             if (entry.type === 'ai-title') {
                 continue;
@@ -440,6 +498,7 @@ export class ClaudeStorageDetector {
                         content,
                         timestamp,
                         isTruncated,
+                        fileOrder,
                     });
 
                     // #253: Extract tool_use blocks from assistant message content
