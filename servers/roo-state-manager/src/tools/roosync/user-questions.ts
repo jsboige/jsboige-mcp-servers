@@ -52,13 +52,22 @@ export const TIMEOUT_ENV_VAR = 'ROOSYNC_USER_QUESTIONS_TIMEOUT_MS';
 /**
  * Délai borné, par défaut.
  *
- * Mesuré sur myia-po-2024 le 12/12 à 16:02Z : 15,6 s pour la vue complète
- * (store PG + journal de 7 j, 62 lanes, 78 137 octets), dont 2,9 s de lecture
- * du journal. Le défaut vaut près de 8× cette mesure : l'issue #5295 rapporte
- * « quelques minutes » pour le même organe sur le siège du coordinateur
- * (RAPPORTÉ, non mesuré ici). Au-delà, l'action rend l'état dégradé `timeout`.
+ * Fixé sur trois mesures du même collecteur sur myia-po-2024 le 12/12, en
+ * moins de 70 minutes : 15,6 s (16:02Z), 158,8 s (17:12Z, siège calme),
+ * 267,7 s (17:03Z, suite CI concurrente) — même vue, exit 0 chacune, sans
+ * repli sur le miroir. Une seule mesure rapide ne fonde donc pas une borne
+ * serrée : un défaut de 120 s coupait un collecteur sain sur un siège calme
+ * (mesuré par cette action elle-même).
+ *
+ * Le temps se partage entre la lecture du store (un `list` puis un `read`
+ * séquentiel par dashboard, 10 s chacun) et celle du journal (7 j, ~10 pages,
+ * budget propre du collecteur : 600 s). Le défaut vaut ce budget : il laisse
+ * au collecteur le temps de se dégrader lui-même (journal non servi) avant
+ * d'être coupé, couvre 2,2× la mesure la plus lente, et reste sous le délai
+ * que le canon `hc-claude-settings-2.0.0` donne au client MCP (900 s) — pour
+ * que la cause nommée arrive avant l'abandon du client.
  */
-export const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_TIMEOUT_MS = 600_000;
 
 /** Niveaux remontés depuis la racine du paquet serveur pour trouver le checkout. */
 const MAX_ASCENT = 8;
@@ -295,7 +304,7 @@ function toRunFailure(error: ExecFailure, python: string, timeoutMs: number): Co
     return {
       ok: false,
       kind: 'timeout',
-      message: `le collecteur n'a pas rendu sa vue en ${timeoutMs} ms`,
+      message: `le collecteur n'a pas rendu sa vue en ${timeoutMs} ms (pour l'allonger : ${TIMEOUT_ENV_VAR})`,
     };
   }
   if (typeof error.code === 'number') {

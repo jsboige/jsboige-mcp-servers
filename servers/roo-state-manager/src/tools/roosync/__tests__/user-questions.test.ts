@@ -137,6 +137,17 @@ describe('resolveTimeoutMs', () => {
     expect(resolveTimeoutMs({})).toBe(DEFAULT_TIMEOUT_MS);
   });
 
+  it('un défaut qui couvre le plus lent mesuré et reste sous le délai du client MCP', () => {
+    // Mesures du collecteur sur po-2024 le 12/12 : 15,6 s / 158,8 s / 267,7 s.
+    // Un défaut de 120 s coupait un collecteur sain sur un siège calme.
+    const slowestMeasuredMs = 267_700;
+    expect(DEFAULT_TIMEOUT_MS).toBeGreaterThan(slowestMeasuredMs * 2);
+    // Canon hc-claude-settings-2.0.0 : MCP_TOOL_TIMEOUT = 900000 ms. La cause
+    // nommée doit arriver avant l'abandon du client.
+    const clientToolTimeoutMs = 900_000;
+    expect(DEFAULT_TIMEOUT_MS).toBeLessThan(clientToolTimeoutMs);
+  });
+
   it('respecte la variable', () => {
     expect(resolveTimeoutMs({ [TIMEOUT_ENV_VAR]: '45000' })).toBe(45000);
   });
