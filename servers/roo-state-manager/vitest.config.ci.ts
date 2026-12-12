@@ -9,21 +9,24 @@
  *
  * Usage: npx vitest run --config vitest.config.ci.ts
  *
- * IMPORTANT: When adding a new test exclusion here, also open a tracking
- * issue, add the entry's row (issue + return condition) to the "Registre des
+ * IMPORTANT: When adding a new exclusion here, also open a tracking issue,
+ * add the entry's row (issue + return condition) to the "Registre des
  * justifications" of docs/CI-EXCLUSIONS-CENSUS.md, and re-run
  * scripts/count-ci-exclusions.mjs to refresh the census counts below. An
  * exclusion without its row turns CI red (ci-exclusion-justification.test.ts).
+ * Every entry needs its row — a test file, a glob or a directory alike; only
+ * the hygiene entries (node_modules, build, dist, backups) are exempt.
  *
  * Only list entries that exclude something: a file outside `include` needs no
  * entry (lifting an exclusion alone never collects it — see the include note
  * below), and the unit config's excludes are already in force here.
  *
- * Exclusion census: 8 test-file entries + 0 tests-directory globs
+ * Exclusion census: 8 test-file entries + 0 glob-and-directory entries
  * (canonical measure, script-extracted — per-entry reasons and effective
  * delta vs local run: docs/CI-EXCLUSIONS-CENSUS.md).
  *
- * Last audit: 2026-10-20 (#2639) — W1: e2e error-handling + workflow entrent en CI
+ * Last audit: 2026-12-12 (#5343) — each of the 17 declared entries measured:
+ * 9 no-op removed, 8 justified (one registry row each) — roo-extensions#5343
  * (drift-guard: tests/unit/ci-exclusion-drift-guard.test.ts)
  */
 import { defineConfig, mergeConfig } from 'vitest/config';

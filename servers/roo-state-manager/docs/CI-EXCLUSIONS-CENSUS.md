@@ -1,10 +1,10 @@
 # Recensement des exclusions CI — `vitest.config.ci.ts`
 
-**Dernier audit :** 2026-10-20 (#2639 W1 — e2e error-handling + workflow entrent en CI)
+**Dernier audit :** 2026-12-12 (roo-extensions#5343 — les 17 entrées déclarées auditées une à une : 9 no-op retirées, 8 justifiées)
 **Dernière mesure :** 2026-12-12 (roo-extensions#5343 — registre des justifications, 9 entrées no-op retirées)
 **Mesure canonique :** `node scripts/count-ci-exclusions.mjs` (script, jamais à la main)
 **Drift-guard :** `tests/unit/ci-exclusion-drift-guard.test.ts` — échoue si le header du config dérive ou si une entrée ghost apparaît
-**Garde de justification :** `tests/unit/ci-exclusion-justification.test.ts` — échoue si une exclusion déclarée n'a pas sa ligne au [registre des justifications](#registre-des-justifications) (issue de traqueur + condition de retour), si un numéro d'issue n'est pas qualifié par son dépôt, ou si une ligne est périmée
+**Garde de justification :** `tests/unit/ci-exclusion-justification.test.ts` — échoue si une exclusion déclarée (fichier, glob **ou** dossier) n'a pas sa ligne au [registre des justifications](#registre-des-justifications) (issue de traqueur + condition de retour), si un numéro d'issue n'est pas qualifié par son dépôt, ou si une ligne est périmée
 
 ---
 
@@ -13,9 +13,9 @@
 | Mesure | Valeur (date de la mesure) | Méthode |
 |---|---|---|
 | **Entrées fichiers de test déclarées** | **8** (2026-12-12) — 12 avant | parse du tableau `exclude` du config |
-| **Globs répertoires de tests déclarés** | **0** (2026-12-12) — 5 avant | idem |
+| **Entrées glob/dossier déclarées** (toute racine : `tests/`, `src/`) | **0** (2026-12-12) — 5 avant | idem |
 | **Entrées justifiées** (ligne au registre : issue + condition de retour) | **8 / 8** (2026-12-12) — 0 / 17 avant | `node scripts/count-ci-exclusions.mjs --json`, champ `justification` |
-| **Entrées qui excluent quelque chose** (le reste est no-op) | **7 sur 8** — 165 tests (2026-12-12) | entrée levée une à une, `vitest list --config vitest.config.ci.ts` avant/après |
+| **Entrées qui excluent quelque chose** (le reste est no-op) | **7 sur 8** — 165 tests (2026-12-12) | entrées levées une à une (2 LIVE) et par lot (6 POWERSHELL), `vitest list --config vitest.config.ci.ts` avant/après |
 | Entrées structurelles (node_modules/build/dist/backups) | 9 (2026-12-12) | idem — hygiène, pas des exclusions de tests |
 | Fichiers effectivement non collectés en CI (vs run local) | **7** (2026-10-20) | `node scripts/count-ci-exclusions.mjs --collect` (diff `vitest list` unit vs CI) |
 | Delta brut tests (`unit − ci`, lecture W1 ci-dessous) | **140** (2026-10-20) | idem — `vitest list` : unit=811, ci=806 |
@@ -34,17 +34,18 @@ tête** : cf. historique 14e ci-dessous.
 mesure est désormais **bidirectionnelle** : `unit − ci` mêle les 165 tests des 7 fichiers exclus
 (— côté CI) et les **25 tests e2e** (17 error-handling + 8 workflow) collectés **seulement** côté
 CI depuis l'include nominal W1 (+ côté CI). 165 − 25 = 140 ✓. Les 7 fichiers du delta effectif
-sont inchangés ; le compte *déclaré* seul (12 + 5) est gardé par le drift-guard.
+sont inchangés ; le compte *déclaré* seul (8 + 0) est gardé par le drift-guard.
 
 ## Registre des justifications
 
 **Lu par un test** (`tests/unit/ci-exclusion-justification.test.ts`, roo-extensions#5343) : chaque entrée déclarée
-du tableau `exclude` — fichier de test ou glob de `tests/` — a **exactement une ligne**, et chaque ligne porte une
-**issue de traqueur qualifiée par son dépôt** (`jsboige/roo-extensions#N` ou `jsboige/jsboige-mcp-servers#N` : un
-numéro nu désigne deux objets différents selon le dépôt) et une **condition de retour** — ce qui doit être vrai pour
-que l'exclusion disparaisse. Une exclusion ajoutée sans ligne, un numéro nu, une condition vide ou « statu quo »,
-une ligne périmée : la CI est rouge. Les entrées structurelles n'ont pas de ligne (hygiène, pas des exclusions de
-tests).
+du tableau `exclude` — **fichier de test, glob ou dossier, sous `tests/` comme sous `src/`** — a **exactement une
+ligne**, et chaque ligne porte une **issue de traqueur qualifiée par son dépôt** (`jsboige/roo-extensions#N` ou
+`jsboige/jsboige-mcp-servers#N` : un numéro nu désigne deux objets différents selon le dépôt) et une **condition de
+retour** — ce qui doit être vrai pour que l'exclusion disparaisse. Une exclusion ajoutée sans ligne, un numéro nu,
+une condition vide ou « statu quo », une ligne périmée : la CI est rouge. Seules les entrées **structurelles**
+(hygiène : `node_modules`, `build`, `dist`, `backups`) sont exemptes de ligne — une exclusion de dossier ou de glob
+qui retire des fichiers collectés en est donc **une entrée déclarée comme une autre**, pas une entrée d'hygiène.
 
 L'issue citée doit rester **ouverte** tant que l'entrée existe, et se fermer quand la condition de retour est
 remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
@@ -65,6 +66,26 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 numéro d'issue, tous fermés à cette date et aucun qualifié par son dépôt. Neuf entrées étaient des **no-op**
 (hors `include` : lever l'exclusion ne collecte rien — `vitest list` identique sans elles) et ont été retirées.
 `dashboard-llm-live` collecte 0 test sans son opt-in mais reste dans `include`, d'où sa ligne.
+
+### Limites mesurées de la garde (2026-12-12)
+
+1. **Le tableau `exclude` du seul `vitest.config.ci.ts` est couvert.** Les `exclude` du `vitest.config.unit.ts` sont
+   fusionnés par `mergeConfig` et sont donc **en vigueur en CI**, sans ligne au registre : mesuré, **3 entrées** du
+   config unit (`**/_archives/**`, `tests/unit/services/roosync/FileLockManager.simple.test.ts`,
+   `tests/unit/services/roosync/PresenceManager.integration.test.ts`) retirent **10 fichiers** que l'`include` seul
+   collecterait (`vitest list` : include-only = 1032 fichiers, CI = 1014 ; les 18 fichiers perdus se répartissent en
+   8 avec ligne — les entrées déclarées du config CI — et 10 sans ligne : 8 fichiers d'archives
+   (`src/services/__tests__/_archives/`, `tests/unit/services/_archives/`) + les 2 fichiers `#307`). Reste à faire :
+   lire aussi le tableau `exclude` du config unit et justifier ces 3 entrées (roo-extensions#5343, étape suivante).
+2. **La garde contrôle la FORME d'une ligne, pas la vérité de son fond.** Elle vérifie qu'une issue qualifiée est
+   citée et qu'une condition de retour est écrite (ni placeholder, ni renvoi sans échéance, ni remplissage) ; elle ne
+   lit ni GitHub, ni ne juge la condition elle-même.
+3. **Le parseur échoue fermé** sur une construction qu'il ne sait pas lire : un élément spread (`...`) dans le
+   tableau `exclude` lève une erreur au lieu d'être ignoré en silence.
+4. **Formes refusées** (fail closed, à réécrire plutôt qu'à contourner) : un numéro d'issue non qualifié par son
+   dépôt (`#5349`), un numéro nul (`roo-extensions#0`), le dépôt d'un autre owner (`someone-else/roo-extensions#1`),
+   une sous-table `###` dans la section du registre, une ligne qui n'a pas exactement 3 cellules. Un `|` échappé
+   (`\|`) dans une cellule est accepté.
 
 ## Historique de la dérive (avant #3322)
 
@@ -221,7 +242,7 @@ de #2639.
 
 ---
 
-## Les 12 entrées fichiers de test
+## Les 8 entrées fichiers de test
 
 ### POWERSHELL — 6 entrées, toutes effectives (159 tests)
 
@@ -350,11 +371,11 @@ Un e2e réparé entre en CI par `include`, jamais en levant une exclusion.
 Les 2 fichiers réparés du lot 2 (`roosync-error-handling`, 17 tests ; `roosync-workflow`, 8 tests)
 ne sont **plus exclus** et tournent désormais en CI (include nominal du config CI — voir historique W1).
 
-**Total déclaré : 6+0+1+0+0+0+1+0+0 = 8 fichiers (+0 glob) · qui excluent quelque chose : 7 fichiers / 165 tests (mesuré le 2026-12-12)**
+**Total déclaré : 6+0+1+0+0+0+1+0+0 = 8 fichiers (+0 glob/dossier) · qui excluent quelque chose : 7 fichiers / 165 tests (mesuré le 2026-12-12)**
 
 ---
 
-## Les globs répertoires de tests — 0 (retirés le 2026-12-12, roo-extensions#5343)
+## Les globs et répertoires — 0 (retirés le 2026-12-12, roo-extensions#5343)
 
 Les 5 globs d'archives, d'eval-harness et d'e2e listés jusqu'au 2026-12-12 étaient **tous hors `include`** — ils
 n'excluaient rien (mesure : `vitest list` identique sans eux) et sont retirés du tableau `exclude`. Les 2 globs
@@ -368,10 +389,12 @@ d'archives étaient de plus déjà couverts par le glob `**/_archives/**` du con
 | `tests/e2e/scenarios/**` | scénarios e2e (statu quo W1, ex-blanket) | 2026-10-20 (roo-extensions#2639 W1) |
 | `tests/e2e/manual-test-storage/**` | stockage manuel e2e (statu quo W1, ex-blanket) | 2026-10-20 (roo-extensions#2639 W1) |
 
-Un glob de `tests/` qui revient au tableau `exclude` doit être déclaré dans l'en-tête du config (« + N
-tests-directory globs ») et avoir sa ligne au registre des justifications.
+Un glob ou un répertoire qui revient au tableau `exclude` — **quelle que soit sa racine** (`tests/`, `src/`, un
+dossier nommé) — doit être déclaré dans l'en-tête du config (« + N glob-and-directory entries ») **et** avoir sa
+ligne au registre des justifications : seule l'hygiène (`node_modules`, `build`, `dist`, `backups`) en est exemptée.
+Une exclusion de dossier qui retire des fichiers collectés est une entrée déclarée, pas une entrée d'hygiène.
 
-## Entrées structurelles (9) — hors périmètre tests
+## Entrées structurelles (9) — hygiène, hors périmètre tests
 
 `node_modules`, `build`, `dist`, `**/node_modules/**`, `**/build/**`, `**/dist/**`, `**/backups/**`,
 `**/vitest-migration/backups/**`, `vitest-migration/backups/**`

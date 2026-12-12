@@ -9,11 +9,17 @@
  * measure: it parses the `exclude` array of vitest.config.ci.ts and
  * classifies every active entry.
  *
- * Canonical units (#3322 decision):
+ * Canonical units (#3322 decision, extended roo-extensions#5343):
  *   - "test-file entries"    : explicit exclusion entries matching *.test.* / *.spec.*
- *   - "tests-directory globs": globs rooted under tests/ (archives, eval-harness, e2e)
+ *   - "glob-and-directory entries": every other entry that is not hygiene — a glob or
+ *                              a directory, under tests/ as well as under src/
  *   - "structural entries"   : build-artifact/dir hygiene globs (node_modules, build,
  *                              dist, backups) — NOT test exclusions
+ *
+ * Only the hygiene allowlist (HYGIENE_SEGMENT_RE) is exempt: a glob or a
+ * directory entry that drops collected files needs its registry row like a
+ * test file does (roo-extensions#5343 — a directory exclusion used to pass
+ * through the gate unseen).
  *
  * Usage (from servers/roo-state-manager):
  *   node scripts/count-ci-exclusions.mjs           # human report; exit 1 on header drift, ghost
@@ -53,16 +59,35 @@ function resolveDependency(...segments) {
 }
 
 const TEST_FILE_RE = /\.(test|spec)\.[cm]?[jt]sx?$/;
-const HEADER_RE = /(\d+)\s+test-file entr(?:y|ies)\s*\+\s*(\d+)\s+tests-directory globs/;
+const HEADER_RE = /(\d+)\s+test-file entr(?:y|ies)\s*\+\s*(\d+)\s+glob-and-directory entr(?:y|ies)/;
 const AUDIT_RE = /Last audit:\s*(\d{4}-\d{2}-\d{2})\s*\(#(\d+)\)/;
 /** Level-2 section of the census read by the justification guard. */
 const REGISTRY_HEADING_RE = /^## Registre des justifications[^\n]*$/m;
 const NEXT_SECTION_RE = /^## /m;
-/** A bare `#N` names different objects in the two repos: a row must say which repo. */
-const QUALIFIED_ISSUE_RE = /\b(roo-extensions|mcp-servers)#\d+\b/g;
+/**
+ * A bare `#N` names different objects in the two repos: a row must say which
+ * repo. The owner is optional (`roo-extensions#N`), the number is positive,
+ * and another owner's fork (`someone-else/roo-extensions#1`) does not count —
+ * hence the lookbehind, which refuses a reference glued to a word or to a
+ * path separator.
+ */
+const QUALIFIED_ISSUE_RE =
+  /(?<![\w./-])(?:jsboige\/)?(?:roo-extensions|jsboige-mcp-servers|mcp-servers)#([1-9]\d*)\b/g;
 const BARE_ISSUE_RE = /#\d+/;
-const PLACEHOLDER_RE = /^(?:-+|—+|n\/?a|non|oui|statu\s*quo|idem|todo|tbd|\.{3}|…)\.?$/i;
+/**
+ * Hygiene = dependencies and build artefacts, whatever their shape
+ * (`node_modules`, `build`, `dist`, `backups`, optionally wrapped in a
+ * `**` glob). Every segment must name one of them: anything else in the
+ * exclude array is a test exclusion (a file, a glob or a directory) and
+ * needs its registry row.
+ */
+const HYGIENE_SEGMENT_RE = /^(?:node_modules|dist|build(?:-[\w*-]+)?|backups|coverage|vitest-migration|\.[\w*-]+)$/;
+/** A condition that opens on a placeholder states nothing ("non", "statu quo"…). */
+const PLACEHOLDER_RE = /^(?:(?:-+|—+|\.{3}|…)$|n\/?a\b|non\b|oui\b|statu\s*quo\b|idem\b|todo\b|tbd\b)/i;
+/** A condition that defers without naming a trigger ("un jour", "plus tard"…). */
+const VAGUE_RE = /\b(?:un jour|peut[- ]être|plus tard|à réauditer|réauditer|ultérieurement|éventuellement|à voir|someday|eventually|later)\b/i;
 const MIN_CONDITION_LENGTH = 20;
+const MIN_CONDITION_WORDS = 4;
 
 /**
  * Extract the body of the `exclude: [...]` array with balanced brackets,
@@ -111,6 +136,7 @@ export function parseExcludeSrc(src) {
   const active = [];
   let quote = null;
   let current = '';
+  let other = '';
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
     if (quote) {
@@ -133,11 +159,38 @@ export function parseExcludeSrc(src) {
       if (nl === -1) break;
       i = nl;
     }
-    // any other non-string, non-comment content (commas, whitespace, spread
-    // operators) is ignored — spread would silently widen the census, which
-    // the balanced-bracket scan surfaces for manual review instead.
+    // any other non-string, non-comment content (commas, whitespace) is ignored.
+    other += ch;
+  }
+  if (other.includes('...')) {
+    throw new Error(
+      'spread element (...) in the exclude array of vitest.config.ci.ts — the census cannot see what it adds; list the entries explicitly'
+    );
   }
   return active;
+}
+
+/**
+ * Hygiene = dependencies and build artefacts, whatever their shape
+ * (`node_modules`, `build`, `dist`, `backups`, optionally wrapped in a
+ * `**` glob). Everything else in the exclude array — a test file, a glob or a
+ * directory, under `tests/` as well as under `src/` — is a test exclusion and
+ * needs its row.
+ */
+export function isHygieneEntry(entry) {
+  const core = entry
+    .replace(/^\.\//, '')
+    .replace(/^\*\*\//, '')
+    .replace(/\/\*\*$/, '');
+  return core !== '' && core.split('/').every((segment) => HYGIENE_SEGMENT_RE.test(segment));
+}
+
+/** Classify the active entries of an exclude array. */
+export function classifyEntries(active) {
+  const testFileEntries = active.filter((e) => TEST_FILE_RE.test(e));
+  const structuralEntries = active.filter((e) => !TEST_FILE_RE.test(e) && isHygieneEntry(e));
+  const dirGlobEntries = active.filter((e) => !TEST_FILE_RE.test(e) && !isHygieneEntry(e));
+  return { testFileEntries, dirGlobEntries, structuralEntries };
 }
 
 /**
@@ -147,13 +200,7 @@ export function parseCiExclusions(configPath = CONFIG) {
   const src = fs.readFileSync(configPath, 'utf8');
   const active = parseExcludeSrc(src);
 
-  const testFileEntries = active.filter((e) => TEST_FILE_RE.test(e));
-  const dirGlobEntries = active.filter(
-    (e) => !TEST_FILE_RE.test(e) && e.startsWith('tests/') && e.endsWith('/**')
-  );
-  const structuralEntries = active.filter(
-    (e) => !TEST_FILE_RE.test(e) && !dirGlobEntries.includes(e)
-  );
+  const { testFileEntries, dirGlobEntries, structuralEntries } = classifyEntries(active);
   const ghostEntries = testFileEntries.filter((e) => !fs.existsSync(path.join(ROOT, e)));
 
   const headerCounts = parseHeaderCounts(src);
@@ -182,8 +229,11 @@ export function parseHeaderCounts(src = fs.readFileSync(CONFIG, 'utf8')) {
  * in backticks. Anything else in the section's tables is a malformed row.
  */
 export function parseJustificationRegistry(censusSrc = fs.readFileSync(CENSUS, 'utf8')) {
-  const heading = censusSrc.match(REGISTRY_HEADING_RE);
-  if (!heading) return { found: false, rows: [], malformedRows: [] };
+  const headings = [...censusSrc.matchAll(new RegExp(REGISTRY_HEADING_RE.source, 'gm'))];
+  if (headings.length === 0) {
+    return { found: false, rows: [], malformedRows: [], duplicateHeadings: [] };
+  }
+  const heading = headings[0];
   const from = heading.index + heading[0].length;
   const rest = censusSrc.slice(from);
   const nextSection = rest.search(NEXT_SECTION_RE);
@@ -195,7 +245,13 @@ export function parseJustificationRegistry(censusSrc = fs.readFileSync(CENSUS, '
   section.split('\n').forEach((text, offset) => {
     const line = text.trim();
     if (!line.startsWith('|')) return;
-    const cells = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+    // A pipe inside a cell is escaped in markdown (`\|`); split on the
+    // unescaped ones only, then unescape.
+    const cells = line
+      .replace(/^\|/, '')
+      .replace(/\|$/, '')
+      .split(/(?<!\\)\|/)
+      .map((cell) => cell.trim().replace(/\\\|/g, '|'));
     if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return; // header separator
     const entry = cells[0]?.match(/^`([^`]+)`$/)?.[1];
     if (!entry && /^entr[ée]e$/i.test(cells[0] ?? '')) return; // column headers
@@ -203,7 +259,11 @@ export function parseJustificationRegistry(censusSrc = fs.readFileSync(CENSUS, '
     if (!entry || cells.length !== 3) malformedRows.push(where);
     else rows.push({ entry, issueCell: cells[1], condition: cells[2], line: where.line });
   });
-  return { found: true, rows, malformedRows };
+  // A second registry heading would silently hide its rows from the guard.
+  const duplicateHeadings = headings
+    .slice(1)
+    .map((other) => censusSrc.slice(0, other.index).split('\n').length);
+  return { found: true, rows, malformedRows, duplicateHeadings };
 }
 
 /** At least one repo-qualified reference, and no bare `#N` left beside it. */
@@ -212,9 +272,22 @@ const hasTrackingIssue = (cell) => {
   return refs.length > 0 && !BARE_ISSUE_RE.test(cell.replace(QUALIFIED_ISSUE_RE, ''));
 };
 
-/** A stated condition, not a placeholder: "non", "statu quo", "idem", a dash… */
-const hasReturnCondition = (cell) =>
-  !PLACEHOLDER_RE.test(cell.trim()) && cell.trim().length >= MIN_CONDITION_LENGTH;
+/**
+ * A stated condition: not a placeholder, not a deferral without a trigger,
+ * long enough and wordy enough to state something. A cell of 20 filler
+ * characters states nothing; "statu quo (W1), à réauditer plus tard" defers
+ * without naming what would end the exclusion.
+ */
+const hasReturnCondition = (cell) => {
+  const text = cell.trim();
+  const words = text.split(/\s+/).filter(Boolean);
+  return (
+    !PLACEHOLDER_RE.test(text) &&
+    !VAGUE_RE.test(text) &&
+    text.length >= MIN_CONDITION_LENGTH &&
+    words.length >= MIN_CONDITION_WORDS
+  );
+};
 
 /**
  * Cross the exclude array with the registry: which declared exclusions are
@@ -242,6 +315,7 @@ export function auditJustifications(
     rows.map(({ entry, issueCell, condition, line }) => ({ entry, issueCell, condition, line }));
   return {
     registryFound: registry.found,
+    duplicateRegistryHeading: registry.duplicateHeadings ?? [],
     declared,
     justified,
     missingRow,
@@ -298,6 +372,7 @@ function report({ json = false, collect = false } = {}) {
     noIssue: justification.noIssue.map(({ entry, issueCell }) => ({ entry, issueCell })),
     noCondition: justification.noCondition.map(({ entry, condition }) => ({ entry, condition })),
     malformedRow: justification.malformedRow.map(({ line }) => line),
+    duplicateRegistryHeading: justification.duplicateRegistryHeading,
   };
   const unjustified =
     !justification.registryFound || Object.values(problems).some((list) => list.length > 0);
@@ -328,8 +403,8 @@ function report({ json = false, collect = false } = {}) {
   } else {
     console.log(`CI exclusion census — vitest.config.ci.ts`);
     console.log(`  test-file entries      : ${declared.testFiles}`);
-    console.log(`  tests-directory globs  : ${declared.dirGlobs}`);
-    console.log(`  structural entries     : ${c.structuralEntries.length} (not test exclusions)`);
+    console.log(`  glob-and-directory ent. : ${declared.dirGlobs}`);
+    console.log(`  structural entries     : ${c.structuralEntries.length} (hygiene, not test exclusions)`);
     console.log(`  header declares        : ${c.headerCounts ? `${c.headerCounts.testFiles} + ${c.headerCounts.dirGlobs}` : 'NOT FOUND'}`);
     console.log(`  header drift           : ${drift ? 'YES — update the header' : 'none'}`);
     console.log(`  ghost entries          : ${c.ghostEntries.length}${c.ghostEntries.length ? ' ' + JSON.stringify(c.ghostEntries) : ''}`);
@@ -352,6 +427,9 @@ function report({ json = false, collect = false } = {}) {
     console.error('\nFAIL: fix the header counts, remove ghost entries, and/or give every declared exclusion');
     console.error('a row in the "Registre des justifications" of docs/CI-EXCLUSIONS-CENSUS.md');
     console.error('(tracking issue + return condition — tests/unit/ci-exclusion-justification.test.ts).');
+    console.error('A glob or a directory entry needs a row like a test file: only the hygiene');
+    console.error('allowlist (node_modules, build, dist, backups…) is exempt — see');
+    console.error('HYGIENE_SEGMENT_RE in scripts/count-ci-exclusions.mjs.');
   }
   process.exit(failed ? 1 : 0);
 }
