@@ -8,9 +8,12 @@
  *
  * The fixture records, per question: the probe line that expresses its death
  * condition, the verdict the CORPUS carried on 09/12, and the verdict the
- * probe produces on the GitHub state MEASURED on 12/12 (via gh). A difference
- * between the two is not a probe defect: the corpus is a frozen snapshot and
- * the world moved since 09/12. Those lines document the drift.
+ * probe produces on the GitHub state MEASURED on 12/12 (via the API). A
+ * difference between the two is NOT taken at face value: every drifting line
+ * carries the DATE of the change that happened after the corpus snapshot
+ * (read back from the GitHub API), and the tests require that date to be
+ * later than the snapshot — a drift without a dated change would be an
+ * invented one (review of 12/12, finding 1).
  */
 
 import { describe, test, expect } from 'vitest';
@@ -25,21 +28,41 @@ import {
   type IssueRead,
 } from '../user-question-death-probe.js';
 
+type SampleRole = 'death-condition' | 'second-probe' | 'weak-death-condition';
+
+interface Sample {
+  qid: string;
+  lane: string;
+  title: string;
+  probe: string;
+  role: SampleRole;
+  corpus_verdict: string;
+  expected: 'VIVANTE' | 'CADUQUE';
+  changed_on?: string;
+  weak_because?: string;
+}
+
 const here = dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(
   readFileSync(join(here, 'fixtures', 'question-death-probe-parity.json'), 'utf-8'),
 ) as {
   corpus: Record<string, { bytes: number; sha256: string }>;
-  corpus_shape: { question_dossiers: number; dossiers_with_verified_state: number };
-  samples: Array<{
-    qid: string;
-    lane: string;
-    title: string;
-    probe: string;
-    corpus_verdict: string;
-    expected: 'VIVANTE' | 'CADUQUE';
-  }>;
+  corpus_frozen_on: string;
+  samples: Sample[];
 };
+
+const keyOf = (sample: Sample): string => `${sample.qid} | ${sample.probe}`;
+
+/** VIVANTE | CADUQUE | AUTRE from the corpus verdict line (AUTRE = already answered / other wording). */
+function corpusStateOf(sample: Sample): 'VIVANTE' | 'CADUQUE' | 'AUTRE' {
+  if (sample.corpus_verdict.startsWith('CADUQUE')) return 'CADUQUE';
+  if (sample.corpus_verdict.startsWith('VIVANTE')) return 'VIVANTE';
+  return 'AUTRE';
+}
+
+const drifted = fixture.samples.filter(
+  (sample) => corpusStateOf(sample) !== 'AUTRE' && corpusStateOf(sample) !== sample.expected,
+);
 
 /**
  * The GitHub state measured on 12/12/2026 via `gh api`, for the objects the
@@ -48,7 +71,6 @@ const fixture = JSON.parse(
  */
 const PULL_REQUESTS: Record<string, PullRequestRead> = {
   'jsboige/CoursIA#27857': { state: 'merged' },
-  'jsboige/CoursIA#30662': { state: 'merged' },
   'jsboige/CoursIA#31225': { state: 'merged' },
   'jsboige/CoursIA#31280': { state: 'merged' },
   'jsboige/CoursIA#31290': { state: 'merged' },
@@ -57,7 +79,6 @@ const PULL_REQUESTS: Record<string, PullRequestRead> = {
 
 const ISSUES: Record<string, IssueRead> = {
   'jsboige/CoursIA#13962': { closed: false, labels: ['enhancement', 'lean'] },
-  'jsboige/CoursIA#19571': { closed: false, labels: ['EPIC'] },
   'jsboige/CoursIA#29600': { closed: false, labels: ['candidate-delivered'] },
   'ArgumentumGames/Argumentum#134': { closed: false, labels: [] },
   'ArgumentumGames/Argumentum#2471': { closed: false, labels: [] },
@@ -68,14 +89,13 @@ const FILES: Record<string, boolean> = {
 };
 
 /**
- * The two registry entry ids the corpus cites. Measured on 12/12: both
- * questions are still listed open in the live register view, so neither
- * entry has been answered — `replied: false`. The ids are DASHBOARD entry
- * ids, not RooSync message ids (both return "message introuvable" in the
- * RooSync store): an entry reader must read the dashboard journal.
+ * The registry entry id the corpus cites. Measured on 12/12: the question is
+ * still listed open in the live register view, so the entry has not been
+ * answered — `replied: false`. The id is a DASHBOARD entry id, not a RooSync
+ * message id (both return "message introuvable" in the RooSync store): an
+ * entry reader must read the dashboard journal.
  */
 const ENTRIES: Record<string, { replied: boolean }> = {
-  'ask-user-po2024-maintenance-20261209-1945': { replied: false },
   'po2023-askuser-open-20261209-c': { replied: false },
 };
 
@@ -96,6 +116,29 @@ describe('parity with the published question corpus (#5295)', () => {
       bytes: 1212595,
       sha256: '57cd11c3998beb1bed4a836c351d9cf102768e6c82668549c4b7ec3dcc621fc5',
     });
+  });
+
+  test('the sample is stated exactly: 11 probes over 9 questions (review, finding 6)', () => {
+    expect(fixture.samples).toHaveLength(11);
+    const questions = new Set(fixture.samples.map((sample) => `${sample.lane} | ${sample.qid}`));
+    expect(questions.size).toBe(9);
+    const qids = new Set(fixture.samples.map((sample) => sample.qid));
+    expect(qids.size).toBe(9);
+    const secondProbes = fixture.samples.filter((sample) => sample.role === 'second-probe');
+    expect(secondProbes.map(keyOf)).toEqual([
+      'Q-31225 | file:jsboige/CoursIA:AGENTS.md exists',
+      'Q-29600 | label:jsboige/CoursIA#29600 candidate-delivered',
+    ]);
+    const weak = fixture.samples.filter(
+      (sample) => sample.role === 'weak-death-condition' || sample.weak_because !== undefined,
+    );
+    expect(weak.map(keyOf)).toEqual([
+      'Q-29600 | pr:jsboige/CoursIA#31290 merged',
+      'Q-29600 | label:jsboige/CoursIA#29600 candidate-delivered',
+    ]);
+    for (const sample of weak) {
+      expect(sample.weak_because, keyOf(sample)).toBeTruthy();
+    }
   });
 
   test('every sampled question parses to a probe', () => {
@@ -128,21 +171,31 @@ describe('parity with the published question corpus (#5295)', () => {
     expect(evaluation.state).toBe('INDÉTERMINÉE');
   });
 
-  test('the corpus verdicts and the measured verdicts are both recorded (drift is visible)', () => {
-    const drifted = fixture.samples.filter((sample) => {
-      const corpusState = sample.corpus_verdict.startsWith('CADUQUE')
-        ? 'CADUQUE'
-        : sample.corpus_verdict.startsWith('VIVANTE')
-          ? 'VIVANTE'
-          : 'AUTRE';
-      return corpusState !== 'AUTRE' && corpusState !== sample.expected;
-    });
-    // The corpus is a 09/12 snapshot; the measured state is 12/12. The
-    // drifted lines are the ones where the world moved in between — they are
-    // kept in the fixture on purpose, not silently reconciled.
-    expect(drifted.length).toBeGreaterThan(0);
+  test('the drifting lines are the exact four, no more (review, finding 5)', () => {
+    expect(drifted.map(keyOf)).toEqual([
+      'Q-29600 | pr:jsboige/CoursIA#31290 merged',
+      'Q-31225 | pr:jsboige/CoursIA#31225 merged',
+      'Q-31225 | file:jsboige/CoursIA:AGENTS.md exists',
+      'Q-29600 | label:jsboige/CoursIA#29600 candidate-delivered',
+    ]);
+  });
+
+  test('every drifting line carries a change dated AFTER the corpus snapshot', () => {
+    const frozen = Date.parse(fixture.corpus_frozen_on);
+    expect(Number.isFinite(frozen)).toBe(true);
     for (const sample of drifted) {
-      expect(sample.corpus_verdict).not.toBe(sample.expected);
+      expect(sample.changed_on, keyOf(sample)).toBeDefined();
+      const changed = Date.parse(sample.changed_on as string);
+      expect(Number.isFinite(changed), keyOf(sample)).toBe(true);
+      expect(changed, keyOf(sample)).toBeGreaterThan(frozen);
+    }
+  });
+
+  test('a line that does not drift carries no change date', () => {
+    const notDrifted = fixture.samples.filter((sample) => !drifted.includes(sample));
+    expect(notDrifted.length).toBeGreaterThan(0);
+    for (const sample of notDrifted) {
+      expect(sample.changed_on, keyOf(sample)).toBeUndefined();
     }
   });
 });

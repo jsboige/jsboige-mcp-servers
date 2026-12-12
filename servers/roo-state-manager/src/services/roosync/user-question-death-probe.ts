@@ -59,6 +59,12 @@ export type ProbeParseResult =
 /** What a source can report about a pull request. */
 export interface PullRequestRead {
   state: 'open' | 'closed' | 'merged';
+  /**
+   * Optional. A native GitHub read reports a merged PR as `state: 'closed'`;
+   * `merged` then says whether it was merged. Without it a `'closed'` read
+   * cannot decide a `merged` probe — and yields INDÉTERMINÉE, never VIVANTE.
+   */
+  merged?: boolean;
 }
 
 /** What a source can report about an issue (label probes read it too). */
@@ -91,7 +97,9 @@ export interface MessageRead {
  * Injected read side of the probes. Every reader is optional: an absent
  * reader (the GitHub case today) or an `undefined` return (unreadable
  * object) yields INDÉTERMINÉE, never VIVANTE. A reader that throws also
- * yields INDÉTERMINÉE.
+ * yields INDÉTERMINÉE. So does a return of the wrong shape: every read is
+ * validated before any verdict rests on it — a missing or unknown field is
+ * never read as "the condition is not met".
  */
 export interface ProbeSource {
   pullRequest?(repo: string, number: number): Promise<PullRequestRead | undefined>;
@@ -101,8 +109,43 @@ export interface ProbeSource {
   entry?(entryId: string): Promise<MessageRead | undefined>;
 }
 
+/**
+ * Why an evaluation holds its state — a discriminator a caller branches on.
+ * `reason` is a sentence for humans; nobody parses it.
+ *
+ * | state        | cause                                                       |
+ * |--------------|-------------------------------------------------------------|
+ * | CADUQUE      | condition-met                                               |
+ * | VIVANTE      | condition-not-met                                           |
+ * | INDÉTERMINÉE | probe-absent · probe-malformed · reader-absent ·          |
+ * |              | source-unreadable · read-malformed · read-ambiguous ·      |
+ * |              | source-error · probe-not-exposed                            |
+ */
+export type ProbeCause =
+  /** The question carries no probe line. */
+  | 'probe-absent'
+  /** The probe line does not fit the grammar. */
+  | 'probe-malformed'
+  /** The source has no reader for this probe kind. */
+  | 'reader-absent'
+  /** The reader returned nothing for the object. */
+  | 'source-unreadable'
+  /** The reader returned something whose shape does not hold. */
+  | 'read-malformed'
+  /** The read is well-formed but cannot decide this probe. */
+  | 'read-ambiguous'
+  /** The reader threw. */
+  | 'source-error'
+  /** The view the caller holds does not carry the probe line. */
+  | 'probe-not-exposed'
+  /** The death condition is TRUE. */
+  | 'condition-met'
+  /** The death condition is FALSE. */
+  | 'condition-not-met';
+
 export interface ProbeEvaluation {
   state: ProbeVerdict;
+  cause: ProbeCause;
   reason: string;
 }
 
@@ -183,16 +226,24 @@ export function parseDeathProbe(questionText: string): ProbeParseResult {
   return { status: 'absent' };
 }
 
-function indeterminate(reason: string): ProbeEvaluation {
-  return { state: 'INDÉTERMINÉE', reason };
+function indeterminate(reason: string, cause: ProbeCause): ProbeEvaluation {
+  return { state: 'INDÉTERMINÉE', cause, reason };
 }
 
 function alive(reason: string): ProbeEvaluation {
-  return { state: 'VIVANTE', reason };
+  return { state: 'VIVANTE', cause: 'condition-not-met', reason };
 }
 
 function dead(reason: string): ProbeEvaluation {
-  return { state: 'CADUQUE', reason };
+  return { state: 'CADUQUE', cause: 'condition-met', reason };
+}
+
+/**
+ * INDÉTERMINÉE for a question whose probe line the caller could not read:
+ * the view it holds does not carry the probe line.
+ */
+export function probeNotExposed(reason: string): ProbeEvaluation {
+  return indeterminate(reason, 'probe-not-exposed');
 }
 
 function errorMessage(error: unknown): string {
@@ -204,53 +255,117 @@ function labelMatches(labels: string[], wanted: string): boolean {
   return labels.some((label) => label.toLowerCase() === needle);
 }
 
+// --- Shape validation: no verdict rests on a field that is missing or unknown.
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isIssueRead(read: unknown): read is IssueRead {
+  return isRecord(read)
+    && typeof read.closed === 'boolean'
+    && Array.isArray(read.labels)
+    && read.labels.every((label) => typeof label === 'string');
+}
+
+function isFileRead(read: unknown): read is FileRead {
+  return isRecord(read) && typeof read.exists === 'boolean';
+}
+
+function isMessageRead(read: unknown): read is MessageRead {
+  return isRecord(read) && typeof read.replied === 'boolean';
+}
+
+/** What the read carried instead of the expected shape (for the reason). */
+function carried(read: unknown): string {
+  if (!isRecord(read)) return `type ${typeof read}`;
+  const fields = Object.keys(read).sort();
+  return fields.length === 0 ? 'objet vide' : `champs ${fields.join(', ')}`;
+}
+
+function malformedRead(what: string, read: unknown): ProbeEvaluation {
+  return indeterminate(`lecture mal formée : ${what} (${carried(read)})`, 'read-malformed');
+}
+
+const PR_STATES: ReadonlyArray<string> = ['open', 'closed', 'merged'];
+
+type PullRequestStatus = { state: 'open' | 'closed' | 'merged'; merged: boolean };
+
+/**
+ * Normalize a PR read. `'malformed'` when its shape does not hold;
+ * `'ambiguous'` when a `'closed'` PR comes without `merged` — a native
+ * GitHub read reports a merged PR as closed, so closed alone says nothing.
+ */
+function pullRequestStatus(read: unknown): PullRequestStatus | 'malformed' | 'ambiguous' {
+  if (!isRecord(read) || typeof read.state !== 'string' || !PR_STATES.includes(read.state)) {
+    return 'malformed';
+  }
+  if (read.merged !== undefined && typeof read.merged !== 'boolean') return 'malformed';
+  if (read.state === 'merged') return { state: 'merged', merged: true };
+  if (read.state === 'open') return { state: 'open', merged: false };
+  if (typeof read.merged === 'boolean') {
+    return read.merged ? { state: 'merged', merged: true } : { state: 'closed', merged: false };
+  }
+  return 'ambiguous';
+}
+
 /**
  * Evaluate a parsed probe against an injected source. Never throws: a
- * missing reader, an undefined read, or a throwing reader all yield
- * INDÉTERMINÉE.
+ * missing reader, an undefined read, a read of the wrong shape, or a
+ * throwing reader all yield INDÉTERMINÉE.
  */
 export async function evaluateDeathProbe(
   parsed: ProbeParseResult,
   source: ProbeSource | undefined,
 ): Promise<ProbeEvaluation> {
   if (parsed.status === 'absent') {
-    return indeterminate('sonde absente : aucune ligne de sonde dans la question');
+    return indeterminate('sonde absente : aucune ligne de sonde dans la question', 'probe-absent');
   }
   if (parsed.status === 'malformed') {
-    return indeterminate(`sonde illisible : « ${parsed.fragment} » (${parsed.reason})`);
+    return indeterminate(`sonde illisible : « ${parsed.fragment} » (${parsed.reason})`, 'probe-malformed');
   }
   const probe = parsed.probe;
   try {
     switch (probe.kind) {
       case 'pr': {
         const reader = source?.pullRequest;
-        if (!reader) return indeterminate(`source absente : aucun lecteur pr (sonde ${probe.raw})`);
+        if (!reader) return indeterminate(`source absente : aucun lecteur pr (sonde ${probe.raw})`, 'reader-absent');
         const read = await reader(probe.repo, probe.number);
-        if (!read) return indeterminate(`source muette : PR ${probe.repo}#${probe.number} illisible`);
+        if (!read) return indeterminate(`source muette : PR ${probe.repo}#${probe.number} illisible`, 'source-unreadable');
+        const status = pullRequestStatus(read);
+        if (status === 'malformed') return malformedRead(`PR ${probe.repo}#${probe.number}`, read);
         if (probe.death === 'merged') {
-          return read.state === 'merged'
+          if (status === 'ambiguous') {
+            return indeterminate(
+              `lecture ambiguë : PR ${probe.repo}#${probe.number} closed, sans dire si elle est merged (sonde merged)`,
+              'read-ambiguous',
+            );
+          }
+          return status.merged
             ? dead(`PR ${probe.repo}#${probe.number} merged`)
-            : alive(`PR ${probe.repo}#${probe.number} ${read.state}, sonde merged`);
+            : alive(`PR ${probe.repo}#${probe.number} ${status.state}, sonde merged`);
         }
-        // 'closed': a merged PR is also closed.
-        return read.state === 'open'
-          ? alive(`PR ${probe.repo}#${probe.number} open`)
-          : dead(`PR ${probe.repo}#${probe.number} ${read.state}`);
+        // 'closed': a merged PR is also closed — an ambiguous read decides it too.
+        if (status === 'ambiguous') return dead(`PR ${probe.repo}#${probe.number} closed`);
+        if (status.state !== 'open') return dead(`PR ${probe.repo}#${probe.number} ${status.state}`);
+        return alive(`PR ${probe.repo}#${probe.number} open`);
       }
       case 'issue': {
         const reader = source?.issue;
-        if (!reader) return indeterminate(`source absente : aucun lecteur issue (sonde ${probe.raw})`);
+        if (!reader) return indeterminate(`source absente : aucun lecteur issue (sonde ${probe.raw})`, 'reader-absent');
         const read = await reader(probe.repo, probe.number);
-        if (!read) return indeterminate(`source muette : issue ${probe.repo}#${probe.number} illisible`);
+        if (!read) return indeterminate(`source muette : issue ${probe.repo}#${probe.number} illisible`, 'source-unreadable');
+        if (!isIssueRead(read)) return malformedRead(`issue ${probe.repo}#${probe.number}`, read);
         return read.closed
           ? dead(`issue ${probe.repo}#${probe.number} closed`)
           : alive(`issue ${probe.repo}#${probe.number} open`);
       }
       case 'file': {
         const reader = source?.file;
-        if (!reader) return indeterminate(`source absente : aucun lecteur file (sonde ${probe.raw})`);
+        if (!reader) return indeterminate(`source absente : aucun lecteur file (sonde ${probe.raw})`, 'reader-absent');
         const read = await reader(probe.repo, probe.path);
-        if (!read) return indeterminate(`source muette : fichier ${probe.repo}:${probe.path} illisible`);
+        if (!read) return indeterminate(`source muette : fichier ${probe.repo}:${probe.path} illisible`, 'source-unreadable');
+        if (!isFileRead(read)) return malformedRead(`fichier ${probe.repo}:${probe.path}`, read);
         const matches = read.exists === (probe.death === 'exists');
         return matches
           ? dead(`fichier ${probe.repo}:${probe.path} ${probe.death}`)
@@ -258,24 +373,26 @@ export async function evaluateDeathProbe(
       }
       case 'msg': {
         const reader = source?.entry;
-        if (!reader) return indeterminate(`source absente : aucun lecteur msg (sonde ${probe.raw})`);
+        if (!reader) return indeterminate(`source absente : aucun lecteur msg (sonde ${probe.raw})`, 'reader-absent');
         const read = await reader(probe.messageId);
-        if (!read) return indeterminate(`source muette : entrée ${probe.messageId} illisible`);
+        if (!read) return indeterminate(`source muette : entrée ${probe.messageId} illisible`, 'source-unreadable');
+        if (!isMessageRead(read)) return malformedRead(`entrée ${probe.messageId}`, read);
         return read.replied
           ? dead(`entrée ${probe.messageId} replied`)
           : alive(`entrée ${probe.messageId} sans réponse`);
       }
       case 'label': {
         const reader = source?.issue;
-        if (!reader) return indeterminate(`source absente : aucun lecteur label (sonde ${probe.raw})`);
+        if (!reader) return indeterminate(`source absente : aucun lecteur label (sonde ${probe.raw})`, 'reader-absent');
         const read = await reader(probe.repo, probe.number);
-        if (!read) return indeterminate(`source muette : issue ${probe.repo}#${probe.number} illisible`);
+        if (!read) return indeterminate(`source muette : issue ${probe.repo}#${probe.number} illisible`, 'source-unreadable');
+        if (!isIssueRead(read)) return malformedRead(`issue ${probe.repo}#${probe.number}`, read);
         return labelMatches(read.labels, probe.label)
           ? dead(`issue ${probe.repo}#${probe.number} porte le label « ${probe.label} »`)
           : alive(`issue ${probe.repo}#${probe.number} sans le label « ${probe.label} »`);
       }
     }
   } catch (error) {
-    return indeterminate(`source en erreur : ${errorMessage(error)}`);
+    return indeterminate(`source en erreur : ${errorMessage(error)}`, 'source-error');
   }
 }

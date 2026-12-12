@@ -8,6 +8,8 @@ import { describe, test, expect } from 'vitest';
 import {
   parseDeathProbe,
   evaluateDeathProbe,
+  probeNotExposed,
+  type ProbeEvaluation,
   type ProbeParseResult,
   type ProbeSource,
 } from '../user-question-death-probe.js';
@@ -220,5 +222,137 @@ describe('parseDeathProbe + evaluateDeathProbe — contract details', () => {
     const source: ProbeSource = { entry: async () => ({ replied: true }) };
     const evaluation = await verdict(question, source);
     expect(evaluation.state).toBe('CADUQUE');
+  });
+});
+
+describe('evaluateDeathProbe — every read is validated before a verdict rests on it', () => {
+  // A reader that returns an object of the wrong shape (typed `never` on
+  // purpose: the type system must not be what protects the verdict).
+  const empty: ProbeSource = {
+    pullRequest: async () => ({} as never),
+    issue: async () => ({} as never),
+    file: async () => ({} as never),
+    entry: async () => ({} as never),
+  };
+
+  test('an empty read is INDÉTERMINÉE on the five forms — never VIVANTE', async () => {
+    const lines = [
+      'pr:jsboige/roo-extensions#5334 merged',
+      'issue:jsboige/roo-extensions#5295 closed',
+      'file:jsboige/roo-extensions:docs/a.md exists',
+      'msg:abc-123 replied',
+      'label:jsboige/roo-extensions#5104 claude-only',
+    ];
+    for (const line of lines) {
+      const evaluation = await verdict(line, empty);
+      expect(evaluation.state, line).toBe('INDÉTERMINÉE');
+      expect(evaluation.cause, line).toBe('read-malformed');
+      expect(evaluation.reason, line).toContain('lecture mal formée');
+    }
+  });
+
+  test('a PR read with an unknown state or a non-boolean merged flag is malformed', async () => {
+    const draft: ProbeSource = { pullRequest: async () => ({ state: 'draft' } as never) };
+    expect((await verdict('pr:jsboige/roo-extensions#5334 closed', draft)).cause).toBe('read-malformed');
+    const textual: ProbeSource = { pullRequest: async () => ({ state: 'closed', merged: 'yes' } as never) };
+    expect((await verdict('pr:jsboige/roo-extensions#5334 merged', textual)).cause).toBe('read-malformed');
+  });
+
+  test('a native GitHub read (a merged PR reported closed) never reads as VIVANTE on a merged probe', async () => {
+    const native: ProbeSource = { pullRequest: async () => ({ state: 'closed' }) };
+    const ambiguous = await verdict('pr:jsboige/roo-extensions#5334 merged', native);
+    expect(ambiguous.state).toBe('INDÉTERMINÉE');
+    expect(ambiguous.cause).toBe('read-ambiguous');
+    // … but it decides a `closed` probe: merged or not, the PR is closed.
+    expect((await verdict('pr:jsboige/roo-extensions#5334 closed', native)).state).toBe('CADUQUE');
+  });
+
+  test('the merged flag decides a closed read both ways', async () => {
+    const merged: ProbeSource = { pullRequest: async () => ({ state: 'closed', merged: true }) };
+    expect((await verdict('pr:jsboige/roo-extensions#5334 merged', merged)).state).toBe('CADUQUE');
+    const unmerged: ProbeSource = { pullRequest: async () => ({ state: 'closed', merged: false }) };
+    const evaluation = await verdict('pr:jsboige/roo-extensions#5334 merged', unmerged);
+    expect(evaluation.state).toBe('VIVANTE');
+    expect(evaluation.reason).toContain('closed');
+  });
+
+  test('an issue read without a string[] labels field is malformed, on both issue forms', async () => {
+    const noLabels: ProbeSource = { issue: async () => ({ closed: false } as never) };
+    expect((await verdict('issue:jsboige/roo-extensions#5295 closed', noLabels)).cause).toBe('read-malformed');
+    expect((await verdict('label:jsboige/roo-extensions#5104 claude-only', noLabels)).cause).toBe('read-malformed');
+    const mixed: ProbeSource = { issue: async () => ({ closed: false, labels: ['bug', 7] } as never) };
+    expect((await verdict('label:jsboige/roo-extensions#5104 claude-only', mixed)).cause).toBe('read-malformed');
+  });
+
+  test('a truthy read that is not an object is malformed', async () => {
+    const textual: ProbeSource = { file: async () => ('exists' as never) };
+    expect((await verdict('file:jsboige/roo-extensions:docs/a.md exists', textual)).cause).toBe('read-malformed');
+  });
+});
+
+describe('ProbeEvaluation.cause — a discriminator, not a sentence to parse', () => {
+  test('each INDÉTERMINÉE path names its cause', async () => {
+    expect((await verdict('aucune sonde', noSource)).cause).toBe('probe-absent');
+    expect((await verdict('pr:jsboige/roo-extensions#abc merged', noSource)).cause).toBe('probe-malformed');
+    expect((await verdict('pr:jsboige/roo-extensions#5334 merged', noSource)).cause).toBe('reader-absent');
+    const silent: ProbeSource = { issue: async () => undefined };
+    expect((await verdict('issue:jsboige/roo-extensions#5295 closed', silent)).cause).toBe('source-unreadable');
+    const throwing: ProbeSource = {
+      entry: async () => {
+        throw new Error('boom');
+      },
+    };
+    expect((await verdict('msg:abc replied', throwing)).cause).toBe('source-error');
+  });
+
+  test('a decided verdict names whether the condition is met', async () => {
+    const closed: ProbeSource = { issue: async () => ({ closed: true, labels: [] }) };
+    expect(await verdict('issue:jsboige/roo-extensions#5295 closed', closed)).toMatchObject({
+      state: 'CADUQUE',
+      cause: 'condition-met',
+    });
+    const open: ProbeSource = { issue: async () => ({ closed: false, labels: [] }) };
+    expect(await verdict('issue:jsboige/roo-extensions#5295 closed', open)).toMatchObject({
+      state: 'VIVANTE',
+      cause: 'condition-not-met',
+    });
+  });
+
+  test('state and cause always agree, across every path', async () => {
+    const closedIssue: ProbeSource = { issue: async () => ({ closed: true, labels: [] }) };
+    const throwing: ProbeSource = {
+      file: async () => {
+        throw new Error('boom');
+      },
+    };
+    const evaluations: ProbeEvaluation[] = await Promise.all([
+      verdict('aucune sonde', noSource),
+      verdict('pr:x#1 merged', noSource),
+      verdict('pr:jsboige/roo-extensions#1 merged', noSource),
+      verdict('issue:jsboige/roo-extensions#1 closed', { issue: async () => undefined }),
+      verdict('msg:abc replied', { entry: async () => ({} as never) }),
+      verdict('pr:jsboige/roo-extensions#1 merged', { pullRequest: async () => ({ state: 'closed' }) }),
+      verdict('file:jsboige/roo-extensions:a absent', throwing),
+      verdict('issue:jsboige/roo-extensions#1 closed', closedIssue),
+      verdict('file:jsboige/roo-extensions:a absent', { file: async () => ({ exists: true }) }),
+      probeNotExposed('non exposée'),
+    ]);
+    const decided = ['condition-met', 'condition-not-met'];
+    for (const evaluation of evaluations) {
+      if (evaluation.state === 'CADUQUE') expect(evaluation.cause).toBe('condition-met');
+      else if (evaluation.state === 'VIVANTE') expect(evaluation.cause).toBe('condition-not-met');
+      else {
+        expect(evaluation.state).toBe('INDÉTERMINÉE');
+        expect(decided).not.toContain(evaluation.cause);
+      }
+    }
+  });
+
+  test('probeNotExposed: a view that does not carry the probe line yields INDÉTERMINÉE', () => {
+    expect(probeNotExposed('la vue ne porte pas la ligne de sonde')).toEqual({
+      state: 'INDÉTERMINÉE',
+      cause: 'probe-not-exposed',
+      reason: 'la vue ne porte pas la ligne de sonde',
+    });
   });
 });
