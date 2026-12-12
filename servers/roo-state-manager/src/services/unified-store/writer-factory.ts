@@ -83,6 +83,14 @@ export interface MessageAppendCounters {
    * stored sibling is counted with the drifted ones.
    */
   preAnchorAbsent: number;
+  /**
+   * #5322: rows a batch placed inside an inner hole of a non-contiguous task
+   * that were NOT written — the batch touched the hole without the anchors
+   * that prove where its rows sit. A SIGHTING (per batch), not a number of
+   * distinct rows. Optional: a leader published before #5322 carries no such
+   * field, and a reader that does not know it must not fail on it.
+   */
+  holeHeld?: number;
 }
 
 /**
@@ -107,6 +115,7 @@ export function readMessageAppendCounters(): MessageAppendCounters | null {
     ambiguous: metrics.messageAppendsAmbiguous,
     preAnchorSkipped: metrics.messageAppendsPreAnchorSkipped,
     preAnchorAbsent: metrics.messageAppendsPreAnchorAbsent,
+    holeHeld: metrics.messageAppendsHoleHeld,
   };
 }
 

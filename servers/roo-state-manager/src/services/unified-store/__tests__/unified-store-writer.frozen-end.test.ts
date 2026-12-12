@@ -73,7 +73,13 @@ function mockStored(
    * 6293006311). Defaults to the tail: a test that does not need a store deeper
    * than its lookback is unchanged.
    */
-  all: MessageRow[] = tail
+  all: MessageRow[] = tail,
+  /**
+   * #5322: the INNER holes of the stored range — the closed ranges no row
+   * holds, strictly between two stored rows. None by default: a range without a
+   * hole is the common case.
+   */
+  holes: Array<{ from: number; to: number }> = []
 ) {
   mockQuery.mockImplementation((sql: string, params?: unknown[]) => {
     if (typeof sql === 'string' && sql.includes('MAX(seq)')) {
@@ -100,6 +106,17 @@ function mockStored(
       const maxSeq = params?.[2] as number;
       const rows = all.filter(r => stamps.has(Date.parse(r.ts)) && r.seq <= maxSeq);
       return Promise.resolve({ rows, rowCount: rows.length });
+    }
+    // #5322: the inner holes of a task (the LEAD query).
+    if (typeof sql === 'string' && sql.includes('LEAD(seq)')) {
+      const rows = holes.map(h => ({ gap_from: h.from, gap_to: h.to }));
+      return Promise.resolve({ rows, rowCount: rows.length });
+    }
+    // #5322: one stored row by its seq — the neighbours that frame a hole.
+    if (typeof sql === 'string' && sql.includes('seq = $2')) {
+      const seq = params?.[1] as number;
+      const found = all.find(r => r.seq === seq);
+      return Promise.resolve({ rows: found ? [found] : [], rowCount: found ? 1 : 0 });
     }
     return Promise.resolve({ rows: [], rowCount: 0 });
   });
@@ -547,7 +564,7 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
       ]);
 
       expect(readMessageAppendCounters()).toEqual({
-        anchored: 0, held: 1, ambiguous: 1, preAnchorSkipped: 0, preAnchorAbsent: 0,
+        anchored: 0, held: 1, ambiguous: 1, preAnchorSkipped: 0, preAnchorAbsent: 0, holeHeld: 0,
       });
     } finally {
       resetWriterInstance();
@@ -839,7 +856,7 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     expect(insertedSeqs()).toEqual([3]);
   });
 
-  test('a NON-contiguous stored range keeps today behaviour (everything is sent)', async () => {
+  test('a NON-contiguous stored range with NO inner hole keeps today behaviour (everything is sent)', async () => {
     const writer = createWriter();
     await writer.init();
     mockStored([{ task_id: 'task-1', max_seq: 5, n: 3 }]);
@@ -1138,6 +1155,214 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
       messageAppendsAnchored: 1,
       messageAppendsPreAnchorSkipped: 1,
     });
+    warn.mockRestore();
+  });
+
+  // ─── #5322: a windowed batch inside an INNER hole ─────────────────────
+
+  /**
+   * The stored range of a task with one hole: seq 0..9 and 20..29. The hole is
+   * 10..19, and the two stored rows that frame it are seq 9 and seq 20.
+   */
+  function holeRange() {
+    const at = (seq: number) =>
+      new Date(Date.parse('2026-06-01T00:00:00Z') + seq * 60_000).toISOString();
+    const storedRow = (seq: number): MessageRow => row(seq, `s${seq}`, at(seq));
+    const all = [
+      ...Array.from({ length: 10 }, (_, i) => storedRow(i)),
+      ...Array.from({ length: 10 }, (_, i) => storedRow(i + 20)),
+    ];
+    return { at, storedRow, all };
+  }
+
+  test('#5322: a windowed batch writes NOTHING inside an inner hole', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { at, storedRow, all } = holeRange();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: 20,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      all,
+      all,
+      [{ from: 10, to: 19 }]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // A windowed skeleton (#4352 g9) is numbered from 0: its positions are its
+    // own, not the conversation's — the rows it carries at 10..19 are NOT the
+    // conversation's rows 10..19.
+    await writer.upsertMessages(
+      Array.from({ length: 30 }, (_, i) => row(i, `w${i}`, at(i + 100)))
+    );
+
+    // Nothing lands inside the hole: the store has no UPDATE/DELETE, so a
+    // wrong row written there stays for good.
+    expect(insertedSeqs()).toEqual([
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+    ]);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(10);
+    expect(warn).toHaveBeenCalled();
+    expect(String(warn.mock.calls[0][0])).toContain('#5322');
+    warn.mockRestore();
+  });
+
+  test('#5322: a batch at absolute positions, anchored on both sides, DOES fill the hole', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { storedRow, all } = holeRange();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: 20,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      all,
+      all,
+      [{ from: 10, to: 19 }]
+    );
+
+    // The conversation's own transcript: the rows it places around the hole
+    // ARE the stored rows, and the hole carries its true rows 10..19.
+    await writer.upsertMessages(Array.from({ length: 30 }, (_, i) => storedRow(i)));
+
+    expect(insertedSeqs()).toEqual(Array.from({ length: 30 }, (_, i) => i));
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(0);
+  });
+
+  test('#5322: a batch that fills ONE hole — the heal — is written as it is', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { storedRow, all } = holeRange();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: 20,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      all,
+      all,
+      [{ from: 10, to: 19 }]
+    );
+
+    // The heal fills a hole chunk by chunk: its batch carries the hole's rows
+    // and nothing else — no neighbour, no stored position.
+    await writer.upsertMessages(Array.from({ length: 10 }, (_, i) => storedRow(10 + i)));
+
+    expect(insertedSeqs()).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(0);
+  });
+
+  test('#5322: rows above the stored top of a non-contiguous task are unchanged', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { storedRow, all } = holeRange();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: 20,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      all,
+      all,
+      [{ from: 10, to: 19 }]
+    );
+
+    // Past the top, the range misses its end (the heal of #5266), not an
+    // inner hole: unchanged.
+    await writer.upsertMessages([storedRow(30), storedRow(31), storedRow(32)]);
+
+    expect(insertedSeqs()).toEqual([30, 31, 32]);
+  });
+
+  test('#5322: a fill chunk is written even when its hole was split by another writer', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { storedRow, all } = holeRange();
+    // A row another writer stored inside the hole since the heal planned it.
+    const strayed = storedRow(15);
+    const withStrayed = [...all, strayed];
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: withStrayed.length,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      withStrayed,
+      withStrayed,
+      [{ from: 10, to: 14 }, { from: 16, to: 19 }]
+    );
+
+    // The heal planned the chunk for ONE hole (10..19); a row landed at 15
+    // since. The chunk now falls inside two holes — and is still a fill.
+    await writer.upsertMessages(Array.from({ length: 10 }, (_, i) => storedRow(10 + i)));
+
+    expect(insertedSeqs()).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(0);
+  });
+
+  test('#5322: anchored on the LEFT side only is not anchored — the hole rows are held', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { at, storedRow, all } = holeRange();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: 20,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      all,
+      all,
+      [{ from: 10, to: 19 }]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The row at 9 IS the stored row; the row at 20 is not.
+    await writer.upsertMessages([
+      storedRow(9),
+      ...Array.from({ length: 10 }, (_, i) => row(10 + i, `x${10 + i}`, at(300 + i))),
+      row(20, 'wrong', at(420)),
+    ]);
+
+    expect(insertedSeqs()).toEqual([9, 20]);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(10);
+    warn.mockRestore();
+  });
+
+  test('#5322: anchored on the RIGHT side only is not anchored either', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { at, storedRow, all } = holeRange();
+    mockStored(
+      [{
+        task_id: 'task-1',
+        max_seq: 29,
+        n: 20,
+        top: { role: 'user', content: 's29', ts: storedRow(29).ts },
+      }],
+      all,
+      all,
+      [{ from: 10, to: 19 }]
+    );
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // The row at 20 IS the stored row; the row at 9 is not.
+    await writer.upsertMessages([
+      row(9, 'wrong', at(419)),
+      ...Array.from({ length: 10 }, (_, i) => row(10 + i, `x${10 + i}`, at(300 + i))),
+      storedRow(20),
+    ]);
+
+    expect(insertedSeqs()).toEqual([9, 20]);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(10);
     warn.mockRestore();
   });
 });
