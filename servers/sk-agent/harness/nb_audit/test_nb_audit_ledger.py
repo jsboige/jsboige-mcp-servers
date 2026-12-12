@@ -153,6 +153,29 @@ def test_a_zero_cooldown_keeps_the_old_behaviour(tmp_path):
     assert [r for r, _ in picked] == rels and at_rest == 0
 
 
+# --- ms#2112 review (12/12): the transport rest is pinned by no test with DISTINCT
+# cooldowns -- every test above passes 24/24 or 0/0, so a resting() that handed
+# fail_cooldown_h where transport_cooldown_h belongs would stay green.
+def test_a_transport_failure_rests_transport_cooldown_not_fail_cooldown(tmp_path):
+    """3 h old, 24/2: a transport reason rests only 2 h (offered again), a content
+    reason still rests 24 h. The two arguments of resting() are NOT interchangeable."""
+    rels = [R + f"A/N{i}-CSharp.ipynb" for i in range(2)]
+    repo = make_repo(tmp_path, rels)
+    transport = attempt(repo, rels[0], hours_ago=3)          # "call_agent timed out"
+    content = attempt(repo, rels[1], hours_ago=3)
+    content["reason"] = "parsed=False, verdict=bad"           # not a transport mark
+    failed = {rels[0]: transport, rels[1]: content}
+    picked, *_, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed=failed, fail_cooldown_h=24, transport_cooldown_h=2)
+    assert [r for r, _ in picked] == [rels[0]] and at_rest == 1   # N0 re-offered, N1 resting
+    # same entry, swamped cooldowns: both rest -- the reading holds from the other side
+    picked, *_, at_rest = runner.pick(
+        rels, rels, {}, repo, {}, None, per_source=3, lookahead=6,
+        failed=failed, fail_cooldown_h=24, transport_cooldown_h=24)
+    assert picked == [] and at_rest == 2
+
+
 @pytest.mark.parametrize("entry", [{"ts": "not a date"}, {"ts": "2026-12-07T03:00:00+00:00"}, None])
 def test_an_unreadable_failure_entry_never_rests_a_notebook(tmp_path, entry):
     rels = [R + "A/N0-CSharp.ipynb"]

@@ -46,6 +46,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "nb_audit_driver.py"
 
+# How long a runner.lock may look alive. The lock is written once, at the start of the pass, and
+# never refreshed, so its age is the age of the PASS. The pass is bounded by the task limit
+# (register_hourly.ps1: PT4H since 07/12) -- the scheduler kills the tree at the limit -- so a
+# lock older than the limit plus a grace is definitely orphaned, while a lock younger than the
+# limit may still belong to a live pass. The old 3 h was below the limit: between 3 h and 4 h a
+# live pass read as abandoned and a manual launch could double-run it (the scheduler itself
+# cannot: MultipleInstancesPolicy=IgnoreNew). Pinned by test_nb_audit_budgets.py.
+STALE_LOCK_S = 4 * 3600 + 900
+
 
 def _sk_dir() -> Path:
     """Where the sk-agent checkout lives (roo-extensions #4781: no seat binding in the tree).
@@ -477,6 +486,29 @@ def pick(items: list[str], catalogue: list[str], index: dict, repo: Path,
     return picked, ahead, unresolved, waved, pr_skip, at_rest
 
 
+def one_wave(plan: list, concurrency: int) -> list:
+    """At most `concurrency` notebooks, taken round-robin across the sources.
+
+    The driver runs the whole plan under ONE semaphore of `concurrency`, so a pass lasts
+    ceil(len(plan) / concurrency) waves of 2 stages x --timeout. The hourly task kills its tree
+    at the limit (PT4H) and the runner publishes only after the driver returns: a pass that
+    overruns publishes NOTHING. One wave keeps the worst case at 2 x --timeout, half the limit.
+    Round-robin, because the plan is walked source by source: a plain cut would starve every
+    series at the tail of the list.
+    """
+    if len(plan) <= concurrency:
+        return plan
+    pools: dict[str, list] = {}
+    for entry in plan:
+        pools.setdefault(entry[1], []).append(entry)   # [1] = source dir
+    kept = []
+    while len(kept) < concurrency and any(pools.values()):
+        for entries in pools.values():
+            if entries and len(kept) < concurrency:
+                kept.append(entries.pop(0))
+    return kept
+
+
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -564,7 +596,7 @@ def main() -> int:
     landing, work = Path(args.landing), Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
     lock = work / "runner.lock"
-    if lock.exists() and time.time() - lock.stat().st_mtime < 3 * 3600:
+    if lock.exists() and time.time() - lock.stat().st_mtime < STALE_LOCK_S:
         log(f"another run holds {lock} (age {int(time.time() - lock.stat().st_mtime)} s); exit")
         return 0
     lock.write_text(str(os.getpid()), encoding="utf-8")
@@ -645,6 +677,10 @@ def main() -> int:
                 + (f", {len(pr_skip)} open-PR skip "
                    f"{[(r.rsplit('/', 1)[-1], p) for r, p in pr_skip[:3]]}" if pr_skip else "")
                 + (f", {at_rest} resting after an unpublished attempt" if at_rest else ""))
+        if len(plan) > args.concurrency:
+            log(f"plan of {len(plan)} capped at --concurrency ({args.concurrency}): one wave "
+                f"per pass, round-robin across sources (see one_wave)")
+            plan = one_wave(plan, args.concurrency)
         if not plan:
             rc = idle_verdict(errors, at_rest_total, ahead_total)
             if rc and not errors:

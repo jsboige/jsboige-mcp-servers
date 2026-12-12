@@ -18,9 +18,13 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import nb_audit_runner as runner  # noqa: E402
 
 DRIVER_TIMEOUT = 3600      # nb_audit_driver.py --timeout, per stage
 DRIVER_MAX_TOKENS = 16384  # nb_audit_driver.py --max-tokens, per LLM turn
@@ -88,3 +92,80 @@ def test_a_stage_outlasts_the_turn_it_bounds():
 
 def test_the_task_limit_in_the_tree_is_the_one_the_chain_assumes():
     assert task_execution_limit() == TASK_LIMIT
+
+
+# --- ms#2112 review (11-12/12) ---------------------------------------------------------
+# (b) the wave count is pinned by no test, and the stale-lock threshold was 3 h while the
+# task limit is PT4H. Both are chains the same way as the budgets above: a change to one
+# file must break the other's test.
+
+def task_limit_seconds() -> int:
+    """PT4H as seconds (the only form the registration writes)."""
+    assert task_execution_limit().startswith("PT")
+    h = int(re.search(r"PT(\d+)H", task_execution_limit()).group(1))
+    return h * 3600
+
+
+def test_the_stale_lock_outlasts_the_task_limit():
+    """A live pass may run up to the task limit before the scheduler kills its tree, and
+    runner.lock is written once at the start and never refreshed: a lock younger than the
+    limit may still be a LIVE pass, so treating it as stale at 3 h (the old value, below
+    the PT4H bump of 07/12) let a manual launch double-run a pass aged 3-4 h."""
+    assert runner.STALE_LOCK_S > task_limit_seconds()
+
+
+def test_the_pass_is_one_wave_of_the_driver():
+    """main() truncates the plan to --concurrency (one_wave), so the worst case is
+    2 x --timeout, half the task limit -- a pass that overruns is killed and publishes
+    NOTHING (the landing index is written only after the driver returns)."""
+    assert runner.one_wave([("a", "s1", 0), ("b", "s1", 1)], 6) == [
+        ("a", "s1", 0), ("b", "s1", 1)]
+    plan = [(i, f"s{i % 5}", i) for i in range(15)]          # 5 sources, 3 picks each
+    kept = runner.one_wave(plan, 6)
+    assert len(kept) == 6
+    assert len({s for _, s, _ in kept}) == 5                  # every source is fed
+    assert 2 * DRIVER_TIMEOUT < task_limit_seconds()          # ONE wave fits, with margin
+
+
+def test_the_runner_caps_its_own_plan_to_one_wave(tmp_path, monkeypatch, capsys):
+    """The cap must hold in the RUNNER, not only in one_wave: the driver is launched with
+    the plan, and a plan of 15 notebooks under a semaphore of 6 is three waves of 2 stages
+    x --timeout = 21 600 s, above the PT4H limit the scheduler enforces -- a pass killed at
+    the limit publishes NOTHING (the landing index is written only after the driver returns).
+    Driven through main(), the way the hourly task drives it."""
+    import sys
+
+    nb = HERE / "nb_audit_runner.py"
+    sys.path.insert(0, str(HERE))
+    import nb_audit_runner as r
+
+    rels = [f"MyIA.AI.Notebooks/A/N{i}-CSharp.ipynb" for i in range(15)]
+    repo = tmp_path / "repo"
+    for rel in rels:
+        f = repo / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('{"cells": []}', encoding="utf-8")
+        # rule (b): the twin is kept only when its -Python sibling is already audited
+        sib = repo / (rel[: -len("-CSharp.ipynb")] + "-Python.ipynb")
+        sib.write_text('{"cells": []}', encoding="utf-8")
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-qm", "init"], check=True)
+    ledger = tmp_path / "ledger.json"
+    entries = {rel: {"status": "non-audité"} for rel in rels}
+    for rel in rels:
+        entries[rel[: -len("-CSharp.ipynb")] + "-Python.ipynb"] = {"status": "audité"}
+    ledger.write_text(json.dumps(entries, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(r, "gh_api", lambda *a: "[]")
+    monkeypatch.setattr(sys, "argv", ["nb_audit_runner.py", "--ledger", f"Hermes={ledger}",
+                                      "--repo", str(repo), "--landing", str(tmp_path / "landing"),
+                                      "--work-dir", str(tmp_path / "work"),
+                                      "--per-series", "15", "--lookahead", "15",
+                                      "--concurrency", "6", "--dry-run"])
+    assert r.main() == 0
+    out = capsys.readouterr().out
+    assert "capped at --concurrency (6)" in out
+    assert "DRY-RUN: 6 notebooks would be audited" in out
