@@ -35,9 +35,25 @@ import type {
   HarmonizationConfirmationRow,
 } from './types.js';
 import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import { createLogger } from '@vibesync/core/utils/logger';
+import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
 
 /** Terminal failure states the shared retry engine produces (#5148 generic). */
 type RetryFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
+
+/**
+ * Lazy logger — same reason as store-meta.ts: `createLogger` touches the
+ * filesystem in its constructor, and this module is imported transitively by
+ * tests and tools that mock `fs` with a partial double.
+ *
+ * #5330: the source is the console prefix, so a grep for `[PgUnifiedStoreWriter]`
+ * finds the durable journal line exactly where it already looked on stderr.
+ */
+let cachedLogger: ReturnType<typeof createLogger> | null = null;
+function getLogger(): ReturnType<typeof createLogger> {
+  if (!cachedLogger) cachedLogger = createLogger('PgUnifiedStoreWriter');
+  return cachedLogger;
+}
 
 // ─── Circuit Breaker ───────────────────────────────────────────────
 
@@ -200,7 +216,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       // #4731: same recycling as the reader — a stranded idle socket must not
       // surface as a dead-client stall on the first dual-write of a cycle.
       idleTimeoutMillis: this.config.idleTimeoutMillis ?? 30000,
+      // #5330: tell the server who opens these connections —
+      // `roo-state-manager:writer:<seat>[:<vintage>]` — so its error log can
+      // name the seat of a refused batch (the reader's pool does the same).
       // SSL is configured via the connection string (sslmode=require)
+      application_name: pgApplicationName('writer'),
     });
 
     // Idle-client errors (network drop, server restart, PG outage) are emitted
@@ -379,7 +399,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       } finally {
         client.release();
       }
-    });
+    }, 1 + bundle.messages.length); // #5330: the header row + its messages
   }
 
   async upsertConversationOnly(row: ConversationRow): Promise<void> {
@@ -407,7 +427,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       } finally {
         client.release();
       }
-    });
+    }, rows.length);
   }
 
   /**
@@ -846,7 +866,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     opts?: { backfill?: boolean; condensed?: boolean }
   ): Promise<void> {
     await this.withRetry('syncRooSyncDashboard', () =>
-      this.syncRooSyncDashboardTx(row, messages, opts));
+      this.syncRooSyncDashboardTx(row, messages, opts), messages.length);
   }
 
   /**
@@ -861,7 +881,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     opts?: { backfill?: boolean; condensed?: boolean }
   ): Promise<UnifiedStoreWriteOutcome> {
     return this.withRetryResult('syncRooSyncDashboard', () =>
-      this.syncRooSyncDashboardTx(row, messages, opts));
+      this.syncRooSyncDashboardTx(row, messages, opts), messages.length);
   }
 
   private async syncRooSyncDashboardTx(
@@ -1316,7 +1336,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         [key, messageIds]
       );
       archived = result.rowCount ?? 0;
-    });
+    }, messageIds.length);
     return archived;
   }
 
@@ -1996,9 +2016,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    */
   private async withRetry(
     label: string,
-    fn: () => Promise<UnifiedStoreWriteOutcome | void>
+    fn: () => Promise<UnifiedStoreWriteOutcome | void>,
+    rows: number | null = null
   ): Promise<void> {
-    await this.withRetryResult(label, fn);
+    await this.withRetryResult(label, fn, rows);
   }
 
   /**
@@ -2012,10 +2033,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * completed successfully (e.g. `retired-skip` from the dashboard sync) is
    * returned as-is, still counting as a success for the breaker/metrics. A
    * void return keeps the historical 'written'.
+   *
+   * #5330: `rows` is how many rows the caller handed over (null when the call
+   * is not a batch) — carried to the durable failure line, nothing else.
    */
   private async withRetryResult(
     label: string,
-    fn: () => Promise<UnifiedStoreWriteOutcome | void>
+    fn: () => Promise<UnifiedStoreWriteOutcome | void>,
+    rows: number | null = null
   ): Promise<UnifiedStoreWriteOutcome> {
     return this.withRetryGeneric<UnifiedStoreWriteOutcome>(
       label,
@@ -2025,6 +2050,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         detail: string
       ) => UnifiedStoreWriteOutcome,
       () => ({ ok: true, reason: 'written' }),
+      rows,
     );
   }
 
@@ -2038,6 +2064,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     fn: () => Promise<T | void>,
     toFailure: (reason: RetryFailureReason, detail: string) => T,
     toWritten: () => T,
+    rows: number | null = null,
   ): Promise<T> {
     this.metrics.upsertsTotal++;
 
@@ -2070,6 +2097,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
           console.error(
             `[PgUnifiedStoreWriter] ${label} failed (deterministic data error, not retried): ${lastError.message}`
           );
+          this.traceRefusedBatch('deterministic', label, lastError, rows);
           return toFailure('deterministic', lastError.message);
         }
 
@@ -2098,7 +2126,51 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     console.error(
       `[PgUnifiedStoreWriter] ${label} failed after ${this.maxRetries + 1} attempts: ${lastError?.message}. Circuit breaker: ${this.breaker.getState()}`
     );
+    this.traceRefusedBatch('exhausted', label, lastError ?? new Error('unknown error'), rows);
     return toFailure('exhausted', lastError?.message ?? 'unknown error');
+  }
+
+  /**
+   * #5330 — the one durable trace of a batch PostgreSQL refused.
+   *
+   * Before this, a terminal failure printed to stderr only — which no seat
+   * keeps — and moved counters that only tests read: no lane could later say
+   * « c'est moi » or « ce n'est pas moi ». The line goes to the journal Logger
+   * (a file per seat per day) and names the seat, the role and the label on the
+   * SAME line as the marker, so a one-line grep finds it and it can be matched
+   * with the server's own error line — which carries the same
+   * `application_name` — at the same minute.
+   *
+   * Both terminal states PG answered for are traced: `deterministic` (SQLSTATE
+   * class 22, sent once) and `exhausted` (sent `maxRetries + 1` times). A
+   * breaker-skip is not: nothing reached the server.
+   *
+   * `rows` is what the caller handed over, null when the call is not a batch.
+   * It is NOT how many rows the server took before refusing — a refused
+   * transaction is rolled back whole.
+   *
+   * Never throws: this runs on the failure path, and a trace must not turn a
+   * returned outcome into a rejected call.
+   */
+  private traceRefusedBatch(
+    reason: Exclude<RetryFailureReason, 'breaker-skip'>,
+    label: string,
+    error: Error,
+    rows: number | null,
+  ): void {
+    const sqlstate = (error as Error & { code?: unknown }).code;
+    const line =
+      `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
+      `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} — ${error.message}`;
+    try {
+      getLogger().error(line, {
+        sqlstate: typeof sqlstate === 'string' ? sqlstate : null,
+        ts: new Date().toISOString(),
+      });
+    } catch {
+      // A trace that cannot be written must not replace the outcome.
+      console.error(`${line} (journal Logger unavailable)`);
+    }
   }
 
   // ─── Observability ────────────────────────────────────────────

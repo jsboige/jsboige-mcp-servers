@@ -47,6 +47,7 @@ import {
   type MailboxSqlPlaceholders,
 } from './roosync-mailbox-predicates.js';
 import { canonicalMachineId, normalizeWorkspaceId, parseMachineWorkspace } from '../../utils/message-helpers.js';
+import { pgApplicationName } from './pg-application-name.js';
 
 /**
  * Normalise a `pg` timestamp to ISO 8601 (strings in, strings out).
@@ -139,6 +140,10 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
       // get dropped mid-path and handed back out dead. Recycle proactively; the
       // replacement connect is bounded by connectionTimeoutMillis above.
       idleTimeoutMillis: this.config.idleTimeoutMillis ?? 30000,
+      // #5330: tell the server who opens these connections —
+      // `roo-state-manager:reader:<seat>[:<vintage>]` — so its error log can
+      // name the seat of a refused statement (the writer's pool does the same).
+      application_name: pgApplicationName('reader'),
     });
 
     // Idle-client errors are emitted on the POOL with no awaited query to

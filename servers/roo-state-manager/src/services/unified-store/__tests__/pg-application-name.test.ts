@@ -1,0 +1,212 @@
+/**
+ * `application_name` of the unified-store pools (roo-extensions#5330).
+ *
+ * Neither pool told the server who it was, so a refused batch left a
+ * server-side error line no lane could claim. These tests pin what the server
+ * now reads on every unified-store connection — the role, then the seat,
+ * inside the 63 bytes PostgreSQL keeps — on both pools, on a recycled pool and
+ * through both factories.
+ *
+ * @module services/unified-store/__tests__/pg-application-name.test
+ */
+
+import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
+import { hostname } from 'os';
+import { join } from 'path';
+
+const mockPool = {
+  on: vi.fn(),
+  connect: vi.fn(),
+  query: vi.fn(),
+  end: vi.fn(),
+};
+
+vi.mock('pg', () => ({
+  default: { Pool: vi.fn(() => mockPool) },
+}));
+
+import pg from 'pg';
+import { PgUnifiedStoreReader } from '../PgUnifiedStoreReader.js';
+import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
+import { getUnifiedStoreReader, resetReaderInstance } from '../reader-factory.js';
+import { getUnifiedStoreWriter, resetWriterInstance } from '../writer-factory.js';
+import {
+  PG_APPLICATION_NAME_MAX_BYTES,
+  pgApplicationName,
+  resolveSeatId,
+  resolveServedVintage,
+} from '../pg-application-name.js';
+
+const PoolMock = vi.mocked(pg.Pool);
+
+const PG_URL = 'postgres://test:test@localhost:5432/unified_store';
+const WRITER_PREFIX = 'roo-state-manager:writer:';
+const READER_PREFIX = 'roo-state-manager:reader:';
+const VINTAGE = 'build-d7c9e1a3bbfe84c3';
+
+const machineIdBefore = process.env.ROOSYNC_MACHINE_ID;
+
+function setSeat(id: string | undefined): void {
+  if (id === undefined) delete process.env.ROOSYNC_MACHINE_ID;
+  else process.env.ROOSYNC_MACHINE_ID = id;
+}
+
+describe('pgApplicationName()', () => {
+  test('role first, then the seat — the two pools of one seat never share a name', () => {
+    expect(pgApplicationName('writer', 'myia-po-2026', null)).toBe('roo-state-manager:writer:myia-po-2026');
+    expect(pgApplicationName('reader', 'myia-po-2026', null)).toBe('roo-state-manager:reader:myia-po-2026');
+  });
+
+  test('the build vintage rides along, whole, when it fits', () => {
+    const name = pgApplicationName('writer', 'myia-po-2026', VINTAGE);
+    expect(name).toBe('roo-state-manager:writer:myia-po-2026:build-d7c9e1a3bbfe84c3');
+    expect(Buffer.byteLength(name, 'utf8'), name).toBe(60); // 25 + 12 + 1 + 22
+  });
+
+  test('a seat that leaves no room drops the vintage — never a part of it', () => {
+    const seat = 's'.repeat(38); // 25 bytes of prefix + 38 = the whole budget
+    const name = pgApplicationName('writer', seat, VINTAGE);
+    expect(name).toBe(`${WRITER_PREFIX}${seat}`);
+    expect(Buffer.byteLength(name, 'utf8'), name).toBe(PG_APPLICATION_NAME_MAX_BYTES);
+  });
+
+  test('a seat longer than the budget is cut between two characters; the role never is', () => {
+    const name = pgApplicationName('reader', 'é'.repeat(40), null);
+    expect(name).toBe(`${READER_PREFIX}${'é'.repeat(19)}`); // 25 + 19 × 2 bytes
+    expect(Buffer.byteLength(name, 'utf8'), name).toBe(PG_APPLICATION_NAME_MAX_BYTES);
+    expect(Buffer.from(name, 'utf8').toString('utf8'), name).toBe(name); // no character cut in half
+  });
+
+  test('whatever the seat and the vintage, the name fits what the server keeps and keeps its role', () => {
+    const seats = ['', 'a', 'x'.repeat(37), 'x'.repeat(38), 'x'.repeat(39), 'x'.repeat(50), 'y'.repeat(200), 'seaté'.repeat(20), '座席'.repeat(30)];
+    for (const seat of seats) {
+      for (const vintage of [null, VINTAGE]) {
+        const name = pgApplicationName('writer', seat, vintage);
+        expect(name.startsWith(WRITER_PREFIX), name).toBe(true);
+        expect(Buffer.byteLength(name, 'utf8'), name).toBeLessThanOrEqual(PG_APPLICATION_NAME_MAX_BYTES);
+        expect(Buffer.from(name, 'utf8').toString('utf8'), name).toBe(name);
+        // A seat the budget covers is never shortened, vintage or not.
+        if (Buffer.byteLength(WRITER_PREFIX + seat, 'utf8') <= PG_APPLICATION_NAME_MAX_BYTES) {
+          expect(name === `${WRITER_PREFIX}${seat}` || name === `${WRITER_PREFIX}${seat}:${vintage}`, name).toBe(true);
+        }
+      }
+    }
+  });
+});
+
+describe('resolveSeatId()', () => {
+  test('the seat is ROOSYNC_MACHINE_ID, lowercased as the config validates it', () => {
+    expect(resolveSeatId('MyIA-Web1', 'irrelevant-host')).toBe('myia-web1');
+    expect(resolveSeatId('  myia-po-2026  ', 'irrelevant-host')).toBe('myia-po-2026');
+  });
+
+  test('without it, the hostname — lowercased too', () => {
+    setSeat(undefined); // the suite pins ROOSYNC_MACHINE_ID: absent has to be made
+    expect(resolveSeatId()).toBe(hostname().toLowerCase());
+    // A blank value counts as absent as well.
+    expect(resolveSeatId('   ', 'MYIA-PO-2026')).toBe('myia-po-2026');
+    expect(resolveSeatId('', 'MYIA-PO-2026')).toBe('myia-po-2026');
+  });
+
+  test('given nothing, it reads the live environment', () => {
+    setSeat('Seat-From-Env');
+    expect(resolveSeatId()).toBe('seat-from-env');
+    setSeat(undefined);
+    expect(resolveSeatId()).toBe(hostname().toLowerCase());
+  });
+});
+
+describe('resolveServedVintage()', () => {
+  test('the vintaged directory the process was launched from', () => {
+    const entry = join('srv', 'roo-state-manager', VINTAGE, 'index.js');
+    expect(resolveServedVintage(entry)).toBe(VINTAGE);
+  });
+
+  test('anything else is not a vintage: the sources, a plain build dir, a test runner', () => {
+    expect(resolveServedVintage(join('repo', 'servers', 'roo-state-manager', 'src', 'index.ts'))).toBeNull();
+    expect(resolveServedVintage(join('repo', 'servers', 'roo-state-manager', 'build', 'index.js'))).toBeNull();
+    expect(resolveServedVintage(join('repo', 'node_modules', 'vitest', 'dist', 'cli.js'))).toBeNull();
+    // Resolved first: a path that only seems to leave the vintaged dir.
+    expect(resolveServedVintage(join('repo', VINTAGE, '..', 'src', 'index.ts'))).toBeNull();
+  });
+
+  test('no entry point, no vintage', () => {
+    expect(resolveServedVintage('')).toBeNull();
+    expect(resolveServedVintage(null)).toBeNull();
+  });
+});
+
+describe('both pools declare it (#5330)', () => {
+  beforeEach(() => {
+    PoolMock.mockClear();
+    mockPool.on.mockReturnValue(undefined);
+    mockPool.connect.mockResolvedValue({ query: vi.fn().mockResolvedValue({ rows: [] }), release: vi.fn() });
+    mockPool.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    mockPool.end.mockResolvedValue(undefined);
+    setSeat('seat-a');
+    resetReaderInstance();
+    resetWriterInstance();
+  });
+
+  afterEach(() => {
+    delete process.env.UNIFIED_STORE_DUAL_WRITE;
+    delete process.env.UNIFIED_STORE_PG_URL;
+  });
+
+  test('the reader pool opens as roo-state-manager:reader:<seat>', async () => {
+    const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+    await reader.init();
+
+    // Exact: the test runner's own entry directory is not taken for a build vintage.
+    expect(PoolMock.mock.calls[0][0]?.application_name).toBe('roo-state-manager:reader:seat-a');
+  });
+
+  test('the replacement pool a recycle builds carries the same name', async () => {
+    const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+    await reader.init();
+    expect(reader.recyclePool()).toBe(true);
+
+    expect(PoolMock).toHaveBeenCalledTimes(2);
+    expect(PoolMock.mock.calls[1][0]?.application_name).toBe('roo-state-manager:reader:seat-a');
+  });
+
+  test('the writer pool opens as roo-state-manager:writer:<seat>', async () => {
+    const writer = new PgUnifiedStoreWriter({ connectionString: PG_URL });
+    await writer.init();
+
+    expect(PoolMock.mock.calls[0][0]?.application_name).toBe('roo-state-manager:writer:seat-a');
+  });
+
+  test('both factories build pools with the same names', async () => {
+    process.env.UNIFIED_STORE_DUAL_WRITE = '1';
+    process.env.UNIFIED_STORE_PG_URL = PG_URL;
+
+    await getUnifiedStoreWriter().init();
+    await getUnifiedStoreReader().init();
+
+    expect(PoolMock).toHaveBeenCalledTimes(2);
+    expect(PoolMock.mock.calls[0][0]?.application_name).toBe('roo-state-manager:writer:seat-a');
+    expect(PoolMock.mock.calls[1][0]?.application_name).toBe('roo-state-manager:reader:seat-a');
+  });
+
+  test('a seat with no ROOSYNC_MACHINE_ID is named by its hostname', async () => {
+    setSeat(undefined);
+    const reader = new PgUnifiedStoreReader({ connectionString: PG_URL });
+    await reader.init();
+
+    expect(PoolMock.mock.calls[0][0]?.application_name).toBe(`roo-state-manager:reader:${hostname().toLowerCase()}`);
+  });
+
+  test('a seat that changed its identity between two pools is read again, not cached', async () => {
+    await new PgUnifiedStoreReader({ connectionString: PG_URL }).init();
+    setSeat('seat-b');
+    await new PgUnifiedStoreWriter({ connectionString: PG_URL }).init();
+
+    expect(PoolMock.mock.calls[0][0]?.application_name).toBe('roo-state-manager:reader:seat-a');
+    expect(PoolMock.mock.calls[1][0]?.application_name).toBe('roo-state-manager:writer:seat-b');
+  });
+});
+
+afterEach(() => {
+  setSeat(machineIdBefore);
+});
