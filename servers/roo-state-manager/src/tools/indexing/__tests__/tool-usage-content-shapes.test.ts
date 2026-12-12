@@ -279,6 +279,23 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             expect([byName.Bash.downstream_actions, byName.Read.downstream_actions, byName.Edit.downstream_actions]).toEqual([1, 1, 1]);
         });
 
+        test('a dated downstream action lands on its tool_use day, not on the untimed day', async () => {
+            await writeRooHistory(rooBase, [
+                // An untimed Bash call keeps Bash in a window no dated message falls in.
+                rooMessage('assistant', undefined, [{ type: 'tool_use', id: 'r1', name: 'Bash', input: {} }]),
+                rooMessage('assistant', at(0), [{ type: 'tool_use', id: 'r2', name: 'Bash', input: {} }]),
+                // The downstream action of the dated call only.
+                rooMessage('assistant', at(1), [{ type: 'text', text: 'done' }]),
+            ]);
+
+            const res = JSON.parse((await call(window)).content[0].text);
+
+            expectScanComplete(res);
+            expect(res.tools.map((t: any) => [t.tool_name, t.calls, t.downstream_actions])).toEqual([['Bash', 2, 1]]);
+            const farAway = JSON.parse((await call(farAwayWindow)).content[0].text);
+            expect(farAway.tools.map((t: any) => [t.tool_name, t.calls, t.downstream_actions])).toEqual([['Bash', 1, 0]]);
+        });
+
         test.each([
             ['a null message before and after a tool_use message', [
                 null,
@@ -411,6 +428,23 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             expectScanComplete(res);
             const byName = Object.fromEntries(res.tools.map((t: any) => [t.tool_name, t]));
             expect([byName.Bash.downstream_actions, byName.Read.downstream_actions, byName.Edit.downstream_actions]).toEqual([1, 1, 1]);
+        });
+
+        test('a dated downstream action lands on the previous line day, not on the untimed day', async () => {
+            await writeSession(projDir, [
+                // An untimed Bash call keeps Bash in a window no dated line falls in.
+                claudeLine('assistant', undefined, [{ type: 'tool_use', id: 'c1', name: 'Bash', input: {} }]),
+                claudeLine('assistant', at(0), [{ type: 'tool_use', id: 'c2', name: 'Bash', input: {} }]),
+                // The downstream action of the dated call only.
+                claudeLine('assistant', at(1), [{ type: 'text', text: 'done' }]),
+            ]);
+
+            const res = JSON.parse((await call(window)).content[0].text);
+
+            expectScanComplete(res);
+            expect(res.tools.map((t: any) => [t.tool_name, t.calls, t.downstream_actions])).toEqual([['Bash', 2, 1]]);
+            const farAway = JSON.parse((await call(farAwayWindow)).content[0].text);
+            expect(farAway.tools.map((t: any) => [t.tool_name, t.calls, t.downstream_actions])).toEqual([['Bash', 1, 0]]);
         });
 
         test.each([
