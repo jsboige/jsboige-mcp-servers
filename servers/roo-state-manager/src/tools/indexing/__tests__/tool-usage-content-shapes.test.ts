@@ -69,6 +69,12 @@ const farAwayWindow = { action: 'tool_usage_stats', start_date: '2020-01-01', en
 /** A valid tool_use block, next to whatever shape a case puts in the file. */
 const VALID_BLOCK = { type: 'tool_use', id: 'ok', name: 'Read', input: {} };
 
+/**
+ * A JSON value `Date` cannot convert to a primitive: `new Date` throws a
+ * TypeError on it, so no guard on the resulting date can ever see it.
+ */
+const UNCONVERTIBLE = { toString: 5 };
+
 /** A Roo message; `ts` is omitted when undefined, so two fixtures differ only by it. */
 function rooMessage(role: string, ts: string | object | undefined, content: any[]): any {
     return ts === undefined ? { role, content } : { role, ts, content };
@@ -174,6 +180,8 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
 
         test.each([
             ['unreadable', 'garbage'],
+            ['an object Date cannot convert', UNCONVERTIBLE],
+            ['an array holding an object Date cannot convert', [UNCONVERTIBLE]],
             ['absent', undefined],
         ])('a message whose timestamp is %s costs the message its day, not the file its counts', async (_label, ts) => {
             await writeRooHistory(rooBase, [
@@ -195,6 +203,29 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             expectScanComplete(second);
             expect(second.cache_hits).toBe(1);
             expect(second.cache_misses).toBe(0);
+        });
+
+        test('a timestamp Date cannot convert is filed as untimed wherever a timestamp is read', async () => {
+            await writeRooHistory(rooBase, [
+                // The message's own day.
+                rooMessage('assistant', UNCONVERTIBLE, [{ type: 'tool_use', id: 'r1', name: 'Bash', input: {} }]),
+                // The tool_use's own timestamp, read again for the downstream action.
+                rooMessage('assistant', at(1), [{ type: 'text', text: 'done' }]),
+                // The result line's own day, where its error lands.
+                rooMessage('user', UNCONVERTIBLE, [
+                    { type: 'tool_result', tool_use_id: 'r1', is_error: true, content: 'boom' },
+                ]),
+                rooMessage('assistant', at(2), [VALID_BLOCK]),
+            ]);
+
+            const res = JSON.parse((await call(window)).content[0].text);
+
+            expectScanComplete(res);
+            expect(toolCalls(res)).toEqual([['Bash', 1], ['Read', 1]]);
+            // Filed on the untimed day, Bash's three counters survive a window no message falls in.
+            const farAway = JSON.parse((await call(farAwayWindow)).content[0].text);
+            expect(farAway.tools.map((t: any) => [t.tool_name, t.calls, t.downstream_actions, t.errors])).toEqual([['Bash', 1, 1, 1]]);
+            expect(farAway.errors_total).toBe(1);
         });
 
         test('a null content block is ignored: the rest of its message is still counted', async () => {
@@ -257,6 +288,8 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
     describe('Claude Code session (*.jsonl)', () => {
         test.each([
             ['unreadable', 'garbage'],
+            ['an object Date cannot convert', UNCONVERTIBLE],
+            ['an array holding an object Date cannot convert', [UNCONVERTIBLE]],
             ['absent', undefined],
         ])('a line whose timestamp is %s costs the message its day, not the file its counts', async (_label, ts) => {
             await writeSession(projDir, [
@@ -278,6 +311,34 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             expectScanComplete(second);
             expect(second.cache_hits).toBe(1);
             expect(second.cache_misses).toBe(0);
+        });
+
+        test('a timestamp Date cannot convert is filed as untimed wherever a timestamp is read', async () => {
+            await writeSession(projDir, [
+                // The line's own day.
+                claudeLine('assistant', UNCONVERTIBLE, [{ type: 'tool_use', id: 'c1', name: 'Bash', input: {} }]),
+                // The previous assistant line's timestamp, read again for the downstream action.
+                claudeLine('assistant', at(1), [{ type: 'text', text: 'done' }]),
+                // The user line's own day, read from the message here: where its error lands.
+                {
+                    type: 'user',
+                    message: {
+                        role: 'user',
+                        timestamp: UNCONVERTIBLE,
+                        content: [{ type: 'tool_result', tool_use_id: 'c1', is_error: true, content: 'boom' }],
+                    },
+                },
+                claudeLine('assistant', at(2), [VALID_BLOCK]),
+            ]);
+
+            const res = JSON.parse((await call(window)).content[0].text);
+
+            expectScanComplete(res);
+            expect(toolCalls(res)).toEqual([['Bash', 1], ['Read', 1]]);
+            // Filed on the untimed day, Bash's three counters survive a window no message falls in.
+            const farAway = JSON.parse((await call(farAwayWindow)).content[0].text);
+            expect(farAway.tools.map((t: any) => [t.tool_name, t.calls, t.downstream_actions, t.errors])).toEqual([['Bash', 1, 1, 1]]);
+            expect(farAway.errors_total).toBe(1);
         });
 
         test('a null block is ignored: the rest of its line is still counted', async () => {
@@ -319,6 +380,9 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
                 ]),
             ]],
             ['a timestamp that is not a string', [claudeLine('assistant', {}, [VALID_BLOCK])]],
+            ['a timestamp Date cannot convert, read from the message', [
+                { type: 'assistant', message: { role: 'assistant', timestamp: UNCONVERTIBLE, content: [VALID_BLOCK] } },
+            ]],
             ['tool_result blocks of arbitrary shape', [
                 claudeLine('assistant', at(0), [VALID_BLOCK]),
                 claudeLine('user', at(1), RESULT_BLOCKS),
