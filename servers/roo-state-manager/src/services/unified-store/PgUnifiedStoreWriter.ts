@@ -2166,11 +2166,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * Never throws — this runs on the failure path, and a trace must not turn a
    * returned outcome into a rejected call. The line is built under a guard, and
    * so is the fallback that says the journal could not be written (it carries
-   * the label, the seat, the role, the reason, the row count and the vintage,
-   * not the server's message); only `console.error` itself is not guarded.
-   * With the real Logger, a line that cannot be written is lost without a
-   * sound (the Logger swallows its write errors); the stderr line printed by
-   * the caller still goes out.
+   * the label, the role, the reason and the row count — the seat and the
+   * vintage too, when they can be read — never the server's message); only
+   * `console.error` itself is not guarded. A journal FILE that cannot be
+   * written is another matter: the real Logger swallows that error itself, so
+   * no fallback line is printed — it says so on stderr (`[Logger] Failed to
+   * write to log file`) unless its log directory contains `test` or
+   * `fixtures`; the stderr line printed by the caller still goes out.
    */
   private traceRefusedBatch(
     reason: Exclude<RetryFailureReason, 'breaker-skip'>,

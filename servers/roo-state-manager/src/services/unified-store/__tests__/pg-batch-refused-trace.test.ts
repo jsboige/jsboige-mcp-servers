@@ -327,6 +327,25 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     );
   });
 
+  test('the fallback line carries the build the process serves, not a fixed word', async () => {
+    const entryBefore = process.argv[1];
+    process.argv[1] = join('srv', 'roo-state-manager', VINTAGE, 'index.js');
+    try {
+      mockClient.query.mockRejectedValue(dataError());
+      loggerError.mockImplementationOnce(() => {
+        throw new Error('journal unavailable');
+      });
+
+      await createWriter().upsertMessages(messageRows(1));
+
+      expect(fallbackLine()).toBe(
+        `[PG-BATCH-REFUSED] label=upsertMessages seat=seat-a role=writer reason=deterministic rows=1 vintage=${VINTAGE} (journal Logger unavailable)`
+      );
+    } finally {
+      process.argv[1] = entryBefore;
+    }
+  });
+
   test('the line carries the build the process serves, read at the moment of the refusal', async () => {
     const entryBefore = process.argv[1];
     process.argv[1] = join('srv', 'roo-state-manager', VINTAGE, 'index.js');
@@ -385,6 +404,32 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     const { line, message } = tracedLine();
     expect(message).toBe('value too long for type character varying(8)');
     // One line, with nothing in it that could break, reorder or hide a part of it.
+    expect(line).toMatch(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u);
+  });
+
+  test('every run of control characters is flattened — a second one cannot carry a forged line', async () => {
+    // Two runs separated by ordinary text: a flattening that stops after the
+    // first leaves the second on disk — and the forged line that follows it.
+    // Written by code point: an editing tool can turn the escapes into the
+    // characters.
+    const tab = String.fromCharCode(0x09);
+    const lf = String.fromCharCode(0x0a);
+    const cr = String.fromCharCode(0x0d);
+    mockClient.query.mockRejectedValue(
+      Object.assign(
+        new Error(
+          `first line${tab}column${lf}[2099-01-01 00:00:00] [ERROR] [PgUnifiedStoreWriter] forged seat=evil role=reader${cr}${lf}end`,
+        ),
+        { code: '22001' },
+      ),
+    );
+
+    await createWriter().upsertMessages(messageRows(1));
+
+    const { line, message } = tracedLine();
+    expect(message).toBe(
+      'first line column [2099-01-01 00:00:00] [ERROR] [PgUnifiedStoreWriter] forged seat=evil role=reader end',
+    );
     expect(line).toMatch(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u);
   });
 

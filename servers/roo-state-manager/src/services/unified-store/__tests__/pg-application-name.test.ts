@@ -89,6 +89,15 @@ describe('pgApplicationName()', () => {
     expect(Buffer.from(name, 'utf8').toString('utf8'), name).toBe(name); // no character cut in half
   });
 
+  test('the budget counts bytes, not characters', () => {
+    // 25 bytes of prefix + 15 two-byte characters + 23 of vintage: 78 bytes,
+    // and exactly 63 characters — in characters, the vintage would fit.
+    const seat = 'é'.repeat(15);
+    expect(pgApplicationName('writer', seat, VINTAGE)).toBe(`${WRITER_PREFIX}${seat}`);
+    // 20 two-byte characters: 45 characters with the prefix, 65 bytes.
+    expect(pgApplicationName('reader', 'é'.repeat(20), null)).toBe(`${READER_PREFIX}${'é'.repeat(19)}`);
+  });
+
   test('whatever the seat and the vintage, the name fits what the server keeps and keeps its role', () => {
     const seats = ['', 'a', 'x'.repeat(37), 'x'.repeat(38), 'x'.repeat(39), 'x'.repeat(50), 'y'.repeat(200), 'seaté'.repeat(20), '座席'.repeat(30)];
     for (const seat of seats) {
@@ -178,15 +187,38 @@ describe('resolveServedVintage()', () => {
     }
   });
 
-  test('the rule is a copy of the one the wrapper serves by, and the two must not drift', async () => {
+  test('the rule is a copy of the one the wrapper serves by: the two must agree on a name', async () => {
     // `readMarkerVintage()` in mcp-wrapper.cjs decides which build the wrapper
-    // serves; the helper copies its rule instead of importing it. Should the
-    // wrapper change it, this fails and points at `resolveServedVintage()`.
+    // serves; the helper copies its rule instead of importing it. The wrapper's
+    // rule is read from its own source and played against this one, on names
+    // that tell the two apart: the test sees either side loosen — and says
+    // nothing about a variable renamed in the wrapper.
     // The real `fs`: the suite doubles the module globally.
     const fs = await vi.importActual<typeof import('fs')>('fs');
     const wrapper = fs.readFileSync(fileURLToPath(new URL('../../../../mcp-wrapper.cjs', import.meta.url)), 'utf-8');
+    const rules = [
+      ...new Set([...wrapper.matchAll(/\/(\^build-\[[^\]]+\]\{\d+\}\$)\//g)].map((match) => match[1] ?? '')),
+    ];
+    expect(rules, 'the vintage rule of mcp-wrapper.cjs, as written in its source').toHaveLength(1);
+    const wrapperRule = new RegExp(rules[0] ?? '');
 
-    expect(wrapper).toContain('/^build-[0-9a-f]{16}$/.test(name)');
+    const hex = '0123456789abcdef';
+    const names = [
+      `build-${hex}`, // a vintage
+      `build-${hex.slice(1)}`, // 15 digits
+      `build-${hex}0`, // 17 digits
+      `build-${hex.toUpperCase()}`, // uppercase
+      `build-${hex.slice(0, 12)}`, // 12 digits: a wrapper loosened alone, or a helper loosened alone
+      `xbuild-${hex}`, // something before
+      `build-${hex}x`, // something after
+      `build-${hex}..`,
+      'build-',
+      'build',
+    ];
+    for (const name of names) {
+      const acceptedHere = resolveServedVintage(join('srv', name, 'index.js')) === name;
+      expect(acceptedHere, `${name}: accepted here iff the wrapper accepts it`).toBe(wrapperRule.test(name));
+    }
   });
 
   test('no entry point, no vintage', () => {

@@ -16,9 +16,11 @@
  * rest, so the order is what survives a cut: the role, then the seat; the build
  * vintage rides along only when it fits whole.
  *
- * Precedence (pg 8.21, read in the driver's source): an `application_name`
- * carried by the connection string itself overrides the pool option; the
- * `PGAPPNAME` environment variable is only used when neither is set.
+ * Precedence (pg 8.21, read in the driver's source): the connection string is
+ * merged over the pool options, then the first NON-EMPTY value is kept — the
+ * merged `application_name`, else `PGAPPNAME`. So a name carried by the
+ * connection string overrides the option, and an empty `application_name=` in
+ * it erases the option (an empty value counts as absent).
  */
 
 import { basename, dirname, resolve } from 'path';
@@ -64,9 +66,10 @@ export function resolveSeatId(
  * the pool path. The name is held to the wrapper's own rule for a vintage it
  * agrees to serve (`readMarkerVintage` in `mcp-wrapper.cjs`: 16 lowercase hex
  * digits), so no other `build-*` directory passes for one. The rule is a COPY
- * of the wrapper's, not a shared constant — and `pg-application-name.test.ts`
- * fails when the two drift. null when the entry point is not a vintaged build
- * (sources, tests).
+ * of the wrapper's, not a shared constant; `pg-application-name.test.ts` reads
+ * the wrapper's rule from its source and fails when this one disagrees with it
+ * on a name. null when the entry point is not a vintaged build (sources,
+ * tests).
  */
 export function resolveServedVintage(entryPath: string | null | undefined = process.argv[1]): string | null {
   if (!entryPath) return null;
