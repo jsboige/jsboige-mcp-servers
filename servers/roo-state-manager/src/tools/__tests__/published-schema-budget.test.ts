@@ -1,0 +1,202 @@
+/**
+ * Published-schema budget ratchet — roo-extensions#5341 (EPIC #5338, volet A, étape 1).
+ *
+ * WHAT IS MEASURED — what a client really receives from `tools/list`.
+ * `registerListToolsHandler` (../registry.ts) registers ListToolsRequestSchema and
+ * returns `allToolDefinitions` verbatim; this file imports that very array from
+ * ../tool-definitions.js — never a copy of the list. There is one source, so a
+ * tool added to the served list fails the coverage test below until its ceiling
+ * is frozen here, and a tool removed from the list leaves an orphan entry that
+ * fails too.
+ *
+ * STEP 1 CONTRACT — no tool contract changes. FROZEN is a RATCHET, not a target:
+ * every number equals the value measured at the commit below, so nothing grows
+ * while the #5341 compaction lots shrink it. Lower a ceiling only in the same PR
+ * that shrinks the schema; adding a tool means adding its line in the same PR
+ * that publishes it, so the review sees the schema it puts on the wire.
+ *
+ * SERIALIZATION — one function for both the measurement and the freeze:
+ *     JSON.stringify(definition.inputSchema)          // compact, insertion order
+ * `description` is `definition.description.length`; `properties` is
+ * `Object.keys(definition.inputSchema.properties ?? {}).length`. The published
+ * total is the sum over tools of `description.length + JSON.stringify(inputSchema).length`
+ * — the definition under which EPIC #5338 measured 57 099 chars at build e771d2ac.
+ *
+ * PROVENANCE OF THE FROZEN VALUES — repo jsboige/jsboige-mcp-servers
+ * (submodule mcps/internal), commit 88f2325274013e9cc9c48dec442394425d31c721
+ * (origin/main), measured 2026-12-12 from a clean worktree at that commit.
+ */
+import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { allToolDefinitions } from '../tool-definitions.js';
+
+/** Per-tool ceilings. Keys are the exact tool names served by ListTools. */
+interface FrozenCeilings {
+    /** `definition.description.length`, in characters. */
+    description: number;
+    /** `JSON.stringify(definition.inputSchema).length`, in characters. */
+    inputSchema: number;
+    /** Number of top-level `inputSchema.properties` entries. */
+    properties: number;
+}
+
+/**
+ * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header).
+ * Alphabetical, to keep review diffs trivial.
+ */
+const FROZEN: Record<string, FrozenCeilings> = {
+    claudish_traffic: { description: 1301, inputSchema: 1421, properties: 6 },
+    codebase_search: { description: 434, inputSchema: 668, properties: 5 },
+    conversation_browser: { description: 642, inputSchema: 5379, properties: 57 },
+    export_data: { description: 645, inputSchema: 1669, properties: 21 },
+    read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
+    roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
+    roosync_claudish_cascade: { description: 1911, inputSchema: 1552, properties: 10 },
+    roosync_compare_config: { description: 834, inputSchema: 852, properties: 6 },
+    roosync_config: { description: 690, inputSchema: 1999, properties: 14 },
+    roosync_dashboard: { description: 1709, inputSchema: 7049, properties: 25 },
+    roosync_diagnose: { description: 831, inputSchema: 1461, properties: 16 },
+    roosync_harmonization: { description: 551, inputSchema: 2081, properties: 13 },
+    roosync_indexing: { description: 287, inputSchema: 9546, properties: 40 },
+    roosync_inventory: { description: 354, inputSchema: 1152, properties: 10 },
+    roosync_mcp_management: { description: 177, inputSchema: 877, properties: 9 },
+    roosync_messages: { description: 271, inputSchema: 4481, properties: 33 },
+    roosync_search: { description: 173, inputSchema: 1371, properties: 15 },
+    roosync_storage_management: { description: 208, inputSchema: 1057, properties: 9 },
+};
+
+/** Sum of (description.length + serialized inputSchema length) over all tools, frozen at the same commit. */
+const FROZEN_TOTAL = 55_972;
+
+/** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
+const TARGET_PUBLISHED_TOTAL = 20_000;
+const TARGET_DESCRIPTION_PER_TOOL = 400;
+
+interface ServedTool {
+    name: string;
+    description: string;
+    inputSchema: unknown;
+}
+
+interface Measurement extends FrozenCeilings {
+    name: string;
+}
+
+const serializeInputSchema = (schema: unknown): string => JSON.stringify(schema);
+
+const measure = (tool: ServedTool): Measurement => {
+    const schema = tool.inputSchema as { properties?: Record<string, unknown> } | null | undefined;
+    return {
+        name: tool.name,
+        description: tool.description.length,
+        inputSchema: serializeInputSchema(tool.inputSchema).length,
+        properties: Object.keys(schema?.properties ?? {}).length,
+    };
+};
+
+const measurements: Measurement[] = allToolDefinitions.map(measure);
+const totalDescription = measurements.reduce((sum, m) => sum + m.description, 0);
+const totalInputSchema = measurements.reduce((sum, m) => sum + m.inputSchema, 0);
+const totalProperties = measurements.reduce((sum, m) => sum + m.properties, 0);
+const total = totalDescription + totalInputSchema;
+
+/**
+ * jest.setup.js replaces console.log with a no-op vi.fn() for every suite, so
+ * the report is written straight to the worker's stdout — the CI log is where
+ * a reviewer reads this table (step-1 deliverable, #5341 point 5).
+ */
+const report = (text: string): void => {
+    process.stdout.write(`${text}\n`);
+};
+
+describe('published schema budget — ratchet (roo-extensions#5341, volet A étape 1)', () => {
+    it('freezes every published tool (a new tool joins FROZEN in the same PR)', () => {
+        const missing = measurements
+            .filter((m) => !(m.name in FROZEN))
+            .map((m) => `${m.name}: { description: ${m.description}, inputSchema: ${m.inputSchema}, properties: ${m.properties} }`);
+        expect(
+            missing,
+            'A tool served by tools/list has no frozen ceiling. Add its line to FROZEN in this same PR so the review sees the schema it publishes.'
+        ).toEqual([]);
+    });
+
+    it('keeps no frozen entry for a tool that is no longer published', () => {
+        const published = new Set(measurements.map((m) => m.name));
+        expect(Object.keys(FROZEN).filter((name) => !published.has(name))).toEqual([]);
+    });
+
+    it('no tool exceeds its frozen ceilings', () => {
+        const violations: string[] = [];
+        for (const m of measurements) {
+            const frozen = FROZEN[m.name];
+            if (!frozen) continue; // reported by the coverage test above
+            if (m.description > frozen.description) {
+                violations.push(`${m.name}: description ${m.description} > frozen ${frozen.description}`);
+            }
+            if (m.inputSchema > frozen.inputSchema) {
+                violations.push(`${m.name}: inputSchema ${m.inputSchema} > frozen ${frozen.inputSchema}`);
+            }
+            if (m.properties > frozen.properties) {
+                violations.push(`${m.name}: properties ${m.properties} > frozen ${frozen.properties}`);
+            }
+        }
+        expect(
+            violations,
+            'Nothing may grow while #5341 compacts. A deliberate growth means updating its FROZEN ceilings in the same PR.'
+        ).toEqual([]);
+    });
+
+    it('the published total does not exceed the frozen total', () => {
+        expect(
+            total,
+            `published total ${total} chars > frozen ${FROZEN_TOTAL} — lower FROZEN_TOTAL only by shrinking the schema`
+        ).toBeLessThanOrEqual(FROZEN_TOTAL);
+    });
+
+    it('reports distance to the proposed campaign targets (report only, not a step-1 criterion)', () => {
+        const rows = [...measurements].sort(
+            (a, b) => b.description + b.inputSchema - (a.description + a.inputSchema) || a.name.localeCompare(b.name)
+        );
+        const nameWidth = Math.max(...rows.map((r) => r.name.length), 'TOTAL'.length);
+        const line = (name: string, description: string | number, inputSchema: string | number, properties: string | number, over: string) =>
+            `${name.padEnd(nameWidth)}  ${String(description).padStart(11)}  ${String(inputSchema).padStart(11)}  ${String(properties).padStart(5)}  ${over}`;
+        const overTarget = (description: number) =>
+            description > TARGET_DESCRIPTION_PER_TOOL ? `+${description - TARGET_DESCRIPTION_PER_TOOL}` : '0';
+        const aboveTarget = measurements.filter((m) => m.description > TARGET_DESCRIPTION_PER_TOOL).length;
+
+        report(
+            [
+                '',
+                `[#5341 schema budget] ${measurements.length} published tools, largest first — targets are #5338 proposals, reported not enforced here`,
+                line('tool', 'description', 'inputSchema', 'props', 'over 400-char target'),
+                ...rows.map((r) => line(r.name, r.description, r.inputSchema, r.properties, overTarget(r.description))),
+                line('TOTAL', totalDescription, totalInputSchema, totalProperties, `published total ${total} chars`),
+                '',
+                `published total: ${total} chars (descriptions ${totalDescription} + inputSchema ${totalInputSchema}) — target ${TARGET_PUBLISHED_TOTAL}, ${total > TARGET_PUBLISHED_TOTAL ? `over by ${total - TARGET_PUBLISHED_TOTAL}` : 'within target'}`,
+                `tools above the 400-char description target: ${aboveTarget}/${measurements.length}`,
+                '',
+                'FROZEN block (paste into the const above, alphabetical):',
+                ...rows
+                    .slice()
+                    .sort((a, b) => a.name.localeCompare(b.name))
+                    .map((r) => `    ${r.name}: { description: ${r.description}, inputSchema: ${r.inputSchema}, properties: ${r.properties} },`),
+                `FROZEN_TOTAL = ${total};`,
+                '',
+            ].join('\n')
+        );
+
+        expect(measurements.length).toBeGreaterThan(0);
+    });
+});
+
+describe('drift guard — tools/list serves allToolDefinitions from this same source', () => {
+    it('registry.ts registers ListToolsRequestSchema with allToolDefinitions unfiltered', () => {
+        // Same Windows drive-letter normalization as tool-definitions.test.ts:
+        // vitest may resolve import.meta.url with a lowercase drive letter.
+        const sourcePath = new URL('../registry.ts', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+        const source = readFileSync(sourcePath, 'utf-8');
+        expect(source).toContain("import { allToolDefinitions } from './tool-definitions.js';");
+        expect(source).toContain('server.setRequestHandler(ListToolsRequestSchema');
+        expect(source).toContain('tools: allToolDefinitions');
+    });
+});
