@@ -10,11 +10,11 @@
  * not a null, and `fmtDay` throws on it) and a `null` content block
  * (`TypeError`).
  *
- * Both scans are now total over parsed JSON, save for a tool_use named after
- * an Object.prototype member, a separate and older defect (roo-extensions
- * #5333): an unreadable timestamp costs the message its day (NO_TS_DAY, as an
- * untimed message), and a null message, line or block, or a tool_use without a
- * string name, is ignored.
+ * Both scans are now total over parsed JSON: an unreadable timestamp costs the
+ * message its day (NO_TS_DAY, as an untimed message), and a null message, line
+ * or block, or a tool_use without a string name, is ignored. A tool_use named
+ * after an Object.prototype member is counted since roo-extensions #5333
+ * (`tool-usage-prototype-named-tools.test.ts`).
  *
  * A file that parsed before keeps every counter: only a null block, which made
  * the scan throw, behaves differently. A block that is 0, false or an empty

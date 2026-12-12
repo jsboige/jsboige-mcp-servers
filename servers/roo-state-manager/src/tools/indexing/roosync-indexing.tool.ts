@@ -130,6 +130,14 @@ export function normalizeToolName(rawName: string): string {
 const NO_TS_DAY = '__untimed__';
 // 5: errorRuleCounts / retryRuleDayCounts / errorRuleRetriedCounts / unclassifiedTexts in every day bucket.
 const TOOL_USAGE_CACHE_VERSION = 5;
+/**
+ * #5333: the revision of the aggregation itself, mixed into the cache's
+ * normalizer version. Bump when an unchanged file must be counted differently:
+ * the per-file cache never re-reads a closed file. 1: counter maps without a
+ * prototype. The code before it carries no revision; it answered a tool named
+ * after an Object.prototype member with a string for a count, or not at all.
+ */
+const TOOL_USAGE_AGGREGATES_REVISION = 1;
 
 /** Distinct unclassified texts kept per file/day/tool; further ones fold into one overflow key. */
 const UNCLASSIFIED_TEXT_CAP = 40;
@@ -191,10 +199,26 @@ interface ToolUsageCacheFile {
     last_scan_at?: string | null;
 }
 
+/**
+ * #5333: a counter map with no prototype. Its keys are data — a tool name, a
+ * raw name — and "__proto__", "constructor" or "toString" are valid ones. On
+ * an object literal, `map["constructor"]` reads the inherited `Object` (so
+ * `|| 0` adds 1 to a function), `map["toString"]` reads
+ * `Object.prototype.toString` itself, and `map["__proto__"] = 1` sets the
+ * prototype instead of a count. A map read back from the cache is an ordinary
+ * object again; there it is only ever iterated by its own keys.
+ *
+ * A map whose keys the code itself writes (a rule id, a day, a week) keeps an
+ * ordinary object: nothing there can collide with Object.prototype.
+ */
+function newCounterMap<T = number>(): Record<string, T> {
+    return Object.create(null);
+}
+
 function emptyDayBucket(): DayBucket {
     return {
-        toolCounts: {}, rawVariants: {}, sourceCounts: {}, downstreamActionCounts: {}, errorCounts: {}, retryCounts: {},
-        errorRuleCounts: {}, retryRuleDayCounts: {}, errorRuleRetriedCounts: {}, unclassifiedTexts: {},
+        toolCounts: newCounterMap(), rawVariants: newCounterMap(), sourceCounts: {}, downstreamActionCounts: newCounterMap(), errorCounts: newCounterMap(), retryCounts: newCounterMap(),
+        errorRuleCounts: newCounterMap(), retryRuleDayCounts: newCounterMap(), errorRuleRetriedCounts: newCounterMap(), unclassifiedTexts: newCounterMap(),
     };
 }
 
@@ -264,9 +288,7 @@ function recordToolError(bucket: DayBucket, toolName: string, block: any): strin
     const { class: cls, rule } = classifyToolErrorText(text);
     bumpNested(bucket.errorRuleCounts, toolName, rule);
     if (cls === 'unclassified') {
-        // A null-prototype map: its keys are free content, and "constructor"
-        // or "__proto__" are valid texts.
-        const texts = bucket.unclassifiedTexts[toolName] || (bucket.unclassifiedTexts[toolName] = Object.create(null));
+        const texts = bucket.unclassifiedTexts[toolName] || (bucket.unclassifiedTexts[toolName] = newCounterMap());
         // Masked here, not only at render: the key is cut, and a cut can drop
         // the end of a credential before a masker ever sees its shape.
         const key = text ? maskToolErrorText(text).slice(0, ERROR_TEXT_MAX_CHARS) : '(no text)';
@@ -300,13 +322,16 @@ function markErrorRetried(
  * #4985: or if the error classification changes — table, reader code, or the
  * numbers that bound the texts (their values, not their names) — counts
  * already classified by the previous code must not be served as the new one's.
+ * #5333: or if the aggregation changes (`TOOL_USAGE_AGGREGATES_REVISION`).
+ * Exported with that revision as an argument, `null` for none: the code before
+ * the fix computed its version that way, and a test stamps a cache with it.
  */
-function getToolUsageNormalizerVersion(): string {
-    return createHash('sha1')
+export function getToolUsageNormalizerVersion(aggregatesRevision: number | null = TOOL_USAGE_AGGREGATES_REVISION): string {
+    const hash = createHash('sha1')
         .update(`${normalizeToolName.toString()}\u0000tool-error-rules:${getToolErrorRulesVersion()}`)
-        .update(`\u0000text-bounds:${UNCLASSIFIED_TEXT_CAP}:${ERROR_TEXT_MAX_CHARS}:${ERROR_TEXT_SCAN_CHARS}`)
-        .digest('hex')
-        .slice(0, 12);
+        .update(`\u0000text-bounds:${UNCLASSIFIED_TEXT_CAP}:${ERROR_TEXT_MAX_CHARS}:${ERROR_TEXT_SCAN_CHARS}`);
+    if (aggregatesRevision !== null) hash.update(`\u0000aggregates-revision:${aggregatesRevision}`);
+    return hash.digest('hex').slice(0, 12);
 }
 
 /** Merge one file's cached/parsed aggregates into the running accumulation. */
@@ -328,7 +353,7 @@ function mergeFileAggregates(
         addNestedCounters(t.errorRuleRetriedCounts, bucket.errorRuleRetriedCounts);
         addNestedCounters(t.unclassifiedTexts, bucket.unclassifiedTexts);
         for (const [tool, rawMap] of Object.entries(bucket.rawVariants)) {
-            const rt = t.rawVariants[tool] || (t.rawVariants[tool] = {});
+            const rt = t.rawVariants[tool] || (t.rawVariants[tool] = newCounterMap());
             addCounters(rt, rawMap);
         }
     }
@@ -360,15 +385,15 @@ function scanRooMessages(messages: any[]): FileAggregates {
     const agg = emptyFileAggregates();
     const localIdMap = new Map<string, string>();
     let lastToolName = '';
-    const lastCallErrored: Record<string, boolean> = {};
+    const lastCallErrored: Record<string, boolean> = newCounterMap();
     // #4985: rule and day of the last error of each tool — the retry that
     // follows it inherits both, so the retry rate is known per class and can
     // be read against the window. The error's id tells a retry of the same
     // error from a retry of a new one.
-    const lastErrorRule: Record<string, string> = {};
-    const lastErrorDay: Record<string, string> = {};
-    const lastErrorKey: Record<string, string> = {};
-    const retriedErrorKey: Record<string, string> = {};
+    const lastErrorRule: Record<string, string> = newCounterMap();
+    const lastErrorDay: Record<string, string> = newCounterMap();
+    const lastErrorKey: Record<string, string> = newCounterMap();
+    const retriedErrorKey: Record<string, string> = newCounterMap();
     const retryState = { retriedErrorKey, lastErrorKey, lastErrorDay };
     // #2307: one error per call — a tool_result line re-emitted for an already
     // counted tool_use_id must not inflate the error count again.
@@ -390,7 +415,7 @@ function scanRooMessages(messages: any[]): FileAggregates {
                     const toolName = normalizeToolName(block.name);
                     const bucket = agg.perDay[dayKey] || (agg.perDay[dayKey] = emptyDayBucket());
                     bucket.toolCounts[toolName] = (bucket.toolCounts[toolName] || 0) + 1;
-                    const rawBucket = bucket.rawVariants[toolName] || (bucket.rawVariants[toolName] = {});
+                    const rawBucket = bucket.rawVariants[toolName] || (bucket.rawVariants[toolName] = newCounterMap());
                     rawBucket[block.name] = (rawBucket[block.name] || 0) + 1;
                     bucket.sourceCounts['roo'] = (bucket.sourceCounts['roo'] || 0) + 1;
 
@@ -472,14 +497,14 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
     const agg = emptyFileAggregates();
     const localIdMap = new Map<string, string>();
     let lastToolName = '';
-    const lastCallErrored: Record<string, boolean> = {};
+    const lastCallErrored: Record<string, boolean> = newCounterMap();
     // #2307: one error per call (duplicate tool_result lines counted once).
     const countedErrorIds = new Set<string>();
     // #4985: rule, day and id of the last error of each tool, inherited by the retry that follows.
-    const lastErrorRule: Record<string, string> = {};
-    const lastErrorDay: Record<string, string> = {};
-    const lastErrorKey: Record<string, string> = {};
-    const retryState = { retriedErrorKey: {} as Record<string, string>, lastErrorKey, lastErrorDay };
+    const lastErrorRule: Record<string, string> = newCounterMap();
+    const lastErrorDay: Record<string, string> = newCounterMap();
+    const lastErrorKey: Record<string, string> = newCounterMap();
+    const retryState = { retriedErrorKey: newCounterMap<string>(), lastErrorKey, lastErrorDay };
     let prevAssistantToolUses: string[] = [];
     let prevAssistantTsRaw: unknown = null;
 
@@ -526,7 +551,7 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
                         const toolName = normalizeToolName(block.name);
                         const bucket = agg.perDay[dayKey] || (agg.perDay[dayKey] = emptyDayBucket());
                         bucket.toolCounts[toolName] = (bucket.toolCounts[toolName] || 0) + 1;
-                        const rawBucket = bucket.rawVariants[toolName] || (bucket.rawVariants[toolName] = {});
+                        const rawBucket = bucket.rawVariants[toolName] || (bucket.rawVariants[toolName] = newCounterMap());
                         rawBucket[block.name] = (rawBucket[block.name] || 0) + 1;
                         bucket.sourceCounts['claude-code'] = (bucket.sourceCounts['claude-code'] || 0) + 1;
 
@@ -946,17 +971,17 @@ function aggregateToolUsage(
     unclassifiedTexts: Record<string, Record<string, number>>;
     totalCalls: number;
 } {
-    const toolCounts: Record<string, number> = {};
+    const toolCounts: Record<string, number> = newCounterMap();
     const weeklyBuckets: Record<string, Record<string, number>> = {};
-    const rawVariants: Record<string, Record<string, number>> = {};
+    const rawVariants: Record<string, Record<string, number>> = newCounterMap();
     const sourceCounts: Record<string, number> = {};
-    const downstreamActionCounts: Record<string, number> = {};
-    const errorCounts: Record<string, number> = {};
-    const retryCounts: Record<string, number> = {};
-    const errorRuleCounts: Record<string, Record<string, number>> = {};
-    const retryRuleCounts: Record<string, Record<string, number>> = {};
-    const errorRuleRetriedCounts: Record<string, Record<string, number>> = {};
-    const unclassifiedTexts: Record<string, Record<string, number>> = {};
+    const downstreamActionCounts: Record<string, number> = newCounterMap();
+    const errorCounts: Record<string, number> = newCounterMap();
+    const retryCounts: Record<string, number> = newCounterMap();
+    const errorRuleCounts: Record<string, Record<string, number>> = newCounterMap();
+    const retryRuleCounts: Record<string, Record<string, number>> = newCounterMap();
+    const errorRuleRetriedCounts: Record<string, Record<string, number>> = newCounterMap();
+    const unclassifiedTexts: Record<string, Record<string, number>> = newCounterMap();
     const startDay = fmtDay(startDate);
     const endDay = fmtDay(endDate);
     let totalCalls = 0;
@@ -994,13 +1019,13 @@ function aggregateToolUsage(
         addNestedCounters(errorRuleRetriedCounts, bucket.errorRuleRetriedCounts);
         addNestedCounters(unclassifiedTexts, bucket.unclassifiedTexts);
         for (const [tool, rawMap] of Object.entries(bucket.rawVariants)) {
-            const rt = rawVariants[tool] || (rawVariants[tool] = {});
+            const rt = rawVariants[tool] || (rawVariants[tool] = newCounterMap());
             addCounters(rt, rawMap);
         }
         totalCalls += Object.values(bucket.toolCounts).reduce((s, c) => s + c, 0);
         if (day !== NO_TS_DAY) {
             const weekKey = getISOWeek(`${day}T00:00:00Z`);
-            if (!weeklyBuckets[weekKey]) weeklyBuckets[weekKey] = {};
+            if (!weeklyBuckets[weekKey]) weeklyBuckets[weekKey] = newCounterMap();
             addCounters(weeklyBuckets[weekKey], bucket.toolCounts);
         }
     }
