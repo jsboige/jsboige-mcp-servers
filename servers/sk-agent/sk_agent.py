@@ -4690,7 +4690,8 @@ async def review_pr(
         agent: Override agent ID. Uses tier default if empty.
         conversation: Override conversation ID. Uses tier default if empty.
         options: JSON string with overrides (model, max_rounds).
-        timeout: Max seconds to wait. Default: 120.
+        timeout: Max seconds to wait, for every tier (0 = no limit). Default:
+            120, replaced by 60/180/300 by tier when left at 120.
 
     Returns:
         JSON string with: response, agent_used, model_used, tier, duration_seconds.
@@ -4771,11 +4772,24 @@ async def review_pr(
     # chat never ran. Tier 1 stays mono-agent by design.
     if tier >= 2:
         runner = await _get_conversation_runner()
-        result = await runner.run(
-            prompt=prompt,
-            conversation_id=conv_id,
-            options=opts,
-        )
+        # roo-extensions#5325: the conversation runs under the same bound as
+        # tier 1 and run_conversation (0 = no limit). Without it the group chat
+        # ran unbounded (754 s and 816 s measured against 180 s and 300 s).
+        # The timeout error goes through the error branch below.
+        try:
+            result = await asyncio.wait_for(
+                runner.run(
+                    prompt=prompt,
+                    conversation_id=conv_id,
+                    options=opts,
+                ),
+                timeout=effective_timeout or None,
+            )
+        except asyncio.TimeoutError:
+            result = {
+                "error": f"review_pr tier {tier} conversation timed out after {effective_timeout}s",
+                "timeout": effective_timeout,
+            }
     else:
         result = await manager.call_agent(
             prompt=prompt,
