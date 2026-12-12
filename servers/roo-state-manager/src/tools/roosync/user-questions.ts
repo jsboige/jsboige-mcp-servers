@@ -15,8 +15,11 @@
  *      absent, collecteur introuvable, délai dépassé, exit ≠ 0 ou sortie
  *      illisible rendent un état DÉGRADÉ qui nomme la cause, sans vue ;
  *   2. la sortie dit d'où vient la vue (store PG ou miroir G:), telle que le
- *      collecteur la rapporte — un repli ou un journal non servi ne se lit
- *      jamais comme une vue complète ;
+ *      collecteur la rapporte — un repli, un journal non servi ou un bloc
+ *      épinglé non servi ne se lisent jamais comme une vue complète ; une
+ *      sortie qui ne dit rien de sa provenance ne se lit pas « store PG » non
+ *      plus : la source est alors `null` et la vue est dégradée avec une cause
+ *      nommée ;
  *   3. le délai est borné.
  *
  * Limitation mesurée (12/12, fixture rejouée par le collecteur, sans réseau) :
@@ -28,11 +31,11 @@
  * @module tools/roosync/user-questions
  */
 
-import { execFile } from 'child_process';
+import { spawn } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
+import { createPublicationMasker, maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
 import { probeNotExposed, type ProbeCause, type ProbeVerdict } from '../../services/roosync/user-question-death-probe.js';
 
 // ---------------------------------------------------------------------------
@@ -69,11 +72,26 @@ export const TIMEOUT_ENV_VAR = 'ROOSYNC_USER_QUESTIONS_TIMEOUT_MS';
  */
 export const DEFAULT_TIMEOUT_MS = 600_000;
 
+/**
+ * Plafond du délai — celui que le canon `hc-claude-settings-2.0.0` donne au
+ * client MCP (900 s). Au-delà, la cause nommée n'arriverait jamais : le client
+ * aurait déjà abandonné l'appel. Toute valeur hors de `[1, MAX_TIMEOUT_MS]`
+ * retombe donc sur le défaut, qui reste sous ce plafond.
+ */
+export const MAX_TIMEOUT_MS = 900_000;
+
 /** Niveaux remontés depuis la racine du paquet serveur pour trouver le checkout. */
 const MAX_ASCENT = 8;
 
 /** Sortie du collecteur tolérée (mesuré : 78 Ko ; large marge). */
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Grâce laissée au collecteur entre SIGTERM et SIGKILL. Un collecteur qui
+ * ignore SIGTERM doit quand même finir : sans cette grâce, l'appel resterait
+ * ouvert sur un enfant vivant.
+ */
+export const KILL_GRACE_MS = 5_000;
 
 /** Longueur gardée du début d'une sortie qui a causé un état dégradé. */
 const HEAD_CHARS = 600;
@@ -85,9 +103,15 @@ const HEAD_CHARS = 600;
 export type UserQuestionsDegradedCause =
   | 'python-missing'
   | 'collector-missing'
+  /** Le chemin désigné existe mais n'est pas le script (c'est un dossier). */
+  | 'collector-not-a-file'
   | 'timeout'
+  /** Le collecteur a été tué par un signal — ce n'est pas un délai dépassé. */
+  | 'collector-killed'
   | 'exit-not-zero'
   | 'invalid-json'
+  /** La sortie a dépassé la borne tolérée. */
+  | 'output-too-large'
   | 'spawn-error';
 
 /** État dégradé : aucune vue n'est servie, la cause est nommée. */
@@ -146,7 +170,11 @@ export interface UserQuestionsLane {
 }
 
 export interface UserQuestionsProvenance {
-  source: 'store PG' | 'miroir G:';
+  /**
+   * `null` : la sortie ne dit pas d'où vient la vue. Une vue sans provenance
+   * ne se lit jamais « store PG » — c'est une vue dégradée, cause nommée.
+   */
+  source: 'store PG' | 'miroir G:' | null;
   /** Le collecteur a servi une vue moins complète que celle du store. */
   degraded: boolean;
   /** Libellé du collecteur quand il a lui-même déclaré un repli. */
@@ -160,7 +188,26 @@ export interface UserQuestionsProvenance {
     pages: number | null;
     unserved: string[];
   };
-  lane_sources: { live: number; journal: number };
+  /**
+   * Bloc épinglé du `global` — exposé par le collecteur depuis roo-extensions
+   * #5353. ABSENT tant que le collecteur ne l'expose pas : la forme de la
+   * provenance ne change pas, et rien n'est dégradé sur simple absence.
+   */
+  pinned?: {
+    served: boolean;
+    reason: string | null;
+    count: number;
+    declarations: number;
+    lanes: number;
+    /** Blocs illisibles : une lecture partielle est dite, jamais comptée en silence. */
+    unread: string[];
+  };
+  lane_sources: {
+    live: number;
+    journal: number;
+    /** N'existe que si le collecteur expose le bloc épinglé. */
+    pinned?: number;
+  };
 }
 
 export interface UserQuestionsView {
@@ -205,6 +252,21 @@ export interface CollectorResolution {
   scriptPath: string | null;
   lookedFor: string;
   source: 'env' | 'derived';
+  /** Le chemin existe mais n'est pas un fichier (c'est un dossier). */
+  notAFile: boolean;
+}
+
+/**
+ * Un chemin existe ET est un fichier. Un dossier n'est pas le script : python
+ * l'exécuterait et rendrait exit 1, « exception d'import ou de transport » —
+ * une cause qui ne dit rien du vrai problème.
+ */
+function defaultIsFile(candidate: string): boolean {
+  try {
+    return fsSync.existsSync(candidate) && fsSync.statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -212,25 +274,36 @@ export interface CollectorResolution {
  * l'emplacement du serveur — `mcps/internal` est dans le checkout
  * roo-extensions, on remonte depuis la racine du paquet jusqu'au répertoire
  * qui porte `scripts/diagnostic/collect_open_user_questions.py`.
+ *
+ * L'existence ne suffit pas : un dossier qui porte le nom du script est
+ * refusé ici (`notAFile`), pour que la cause nommée dise « dossier » et non
+ * « exception d'import côté organe ».
  */
 export function resolveCollector(
   env: NodeJS.ProcessEnv,
   packageRoot: string,
   exists: (candidate: string) => boolean = fsSync.existsSync,
+  isFile: (candidate: string) => boolean = defaultIsFile,
 ): CollectorResolution {
   const override = (env[COLLECTOR_ENV_VAR] ?? '').trim();
   if (override) {
-    return { scriptPath: exists(override) ? override : null, lookedFor: override, source: 'env' };
+    if (!exists(override)) return { scriptPath: null, lookedFor: override, source: 'env', notAFile: false };
+    if (!isFile(override)) return { scriptPath: null, lookedFor: override, source: 'env', notAFile: true };
+    return { scriptPath: override, lookedFor: override, source: 'env', notAFile: false };
   }
   let dir = packageRoot;
+  let notAFile = false;
   for (let level = 0; level < MAX_ASCENT; level += 1) {
     const candidate = path.join(dir, COLLECTOR_RELATIVE_PATH);
-    if (exists(candidate)) return { scriptPath: candidate, lookedFor: candidate, source: 'derived' };
+    if (exists(candidate)) {
+      if (isFile(candidate)) return { scriptPath: candidate, lookedFor: candidate, source: 'derived', notAFile: false };
+      notAFile = true;
+    }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return { scriptPath: null, lookedFor: path.join(packageRoot, COLLECTOR_RELATIVE_PATH), source: 'derived' };
+  return { scriptPath: null, lookedFor: path.join(packageRoot, COLLECTOR_RELATIVE_PATH), source: 'derived', notAFile };
 }
 
 export interface PythonResolution {
@@ -247,10 +320,20 @@ export function resolvePython(env: NodeJS.ProcessEnv): PythonResolution {
     : { candidates: ['python3', 'python'], source: 'default' };
 }
 
-/** Valeur fausse, vide ou hors limite : le défaut. */
+/**
+ * Valeur fausse, vide ou hors limite : le défaut.
+ *
+ * Parsing ENTIER STRICT : uniquement des chiffres (`600000abc`, `1e6`, `1.5`,
+ * `-5` sont tous refusés — `parseInt` en aurait gardé un préfixe trompeur),
+ * et une borne haute `MAX_TIMEOUT_MS` (900 s, plafond du client MCP). Toute
+ * valeur hors de `[1, MAX_TIMEOUT_MS]` retombe sur `DEFAULT_TIMEOUT_MS`.
+ */
 export function resolveTimeoutMs(env: NodeJS.ProcessEnv): number {
-  const parsed = Number.parseInt((env[TIMEOUT_ENV_VAR] ?? '').trim(), 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_TIMEOUT_MS;
+  const raw = (env[TIMEOUT_ENV_VAR] ?? '').trim();
+  if (!/^\d+$/.test(raw)) return DEFAULT_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMEOUT_MS) return DEFAULT_TIMEOUT_MS;
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -261,9 +344,19 @@ export interface CollectorRunOptions {
   python: string;
   scriptPath: string;
   timeoutMs: number;
+  /** Injection du `spawn` — les tests n'écrivent rien sur disque. */
+  spawn?: SpawnFn;
+  /** Grâce laissée au collecteur entre SIGTERM et SIGKILL. */
+  killGraceMs?: number;
 }
 
-export type CollectorRunFailureKind = 'python-missing' | 'timeout' | 'exit-not-zero' | 'spawn-error';
+export type CollectorRunFailureKind =
+  | 'python-missing'
+  | 'timeout'
+  | 'collector-killed'
+  | 'exit-not-zero'
+  | 'output-too-large'
+  | 'spawn-error';
 
 export type CollectorRunResult =
   | { ok: true; stdout: string }
@@ -271,12 +364,32 @@ export type CollectorRunResult =
 
 export type CollectorRunner = (options: CollectorRunOptions) => Promise<CollectorRunResult>;
 
+/**
+ * Enfant d'un `spawn` — le strict nécessaire pour piloter le collecteur, et
+ * pour le rejouer en test (enfant factice : aucun processus, aucune écriture).
+ */
+export interface CollectorChild {
+  stdout: NodeJS.ReadableStream | null;
+  stderr: NodeJS.ReadableStream | null;
+  on(event: string, listener: (...args: any[]) => void): unknown;
+  kill(signal?: NodeJS.Signals | number): boolean;
+  removeAllListeners?(event?: string): unknown;
+}
+
+export type SpawnFn = (
+  command: string,
+  args: string[],
+  options: { cwd: string; windowsHide: boolean },
+) => CollectorChild;
+
 interface ExecFailure extends Error {
   code?: number | string;
   killed?: boolean;
   signal?: NodeJS.Signals | null;
   stdout?: string;
   stderr?: string;
+  /** Le collecteur a ignoré SIGTERM : il a fallu SIGKILL. */
+  ignoredSigterm?: boolean;
 }
 
 /** Début d'une sortie, secrets masqués ; `undefined` si elle est vide. */
@@ -293,6 +406,14 @@ function collectorExitMeaning(exitCode: number): string {
   return 'motif inconnu de cette action';
 }
 
+/**
+ * Un échec d'exécution, avec sa cause nommée.
+ *
+ * Un délai dépassé est un cas particulier : c'est NOUS qui avons tué
+ * l'enfant (`killed === true`). Un collecteur tué par un autre signal n'est
+ * pas un dépassement de délai — le dire, sinon la cause nommée ment sur la
+ * cause réelle.
+ */
 function toRunFailure(error: ExecFailure, python: string, timeoutMs: number): CollectorRunResult {
   const outputHead = headMasked(error.stderr) ?? headMasked(error.stdout);
   if (error.code === 'ENOENT') {
@@ -302,11 +423,20 @@ function toRunFailure(error: ExecFailure, python: string, timeoutMs: number): Co
       message: `l'interpréteur « ${python} » n'est pas sur le PATH de ce siège (définir ${PYTHON_ENV_VAR})`,
     };
   }
-  if (error.killed === true || error.signal != null) {
+  if (error.killed === true) {
     return {
       ok: false,
       kind: 'timeout',
-      message: `le collecteur n'a pas rendu sa vue en ${timeoutMs} ms (pour l'allonger : ${TIMEOUT_ENV_VAR})`,
+      message: error.ignoredSigterm === true
+        ? `le collecteur n'a pas rendu sa vue en ${timeoutMs} ms et a ignoré SIGTERM : il a été tué de force (SIGKILL) (pour l'allonger : ${TIMEOUT_ENV_VAR})`
+        : `le collecteur n'a pas rendu sa vue en ${timeoutMs} ms (pour l'allonger : ${TIMEOUT_ENV_VAR})`,
+    };
+  }
+  if (error.signal != null) {
+    return {
+      ok: false,
+      kind: 'collector-killed',
+      message: `le collecteur a été tué par ${error.signal} — ce n'est pas un dépassement de délai`,
     };
   }
   if (typeof error.code === 'number') {
@@ -326,41 +456,148 @@ function toRunFailure(error: ExecFailure, python: string, timeoutMs: number): Co
   };
 }
 
-function execFileText(
-  command: string,
-  args: string[],
-  options: { timeout: number; maxBuffer: number; cwd: string },
-): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, { ...options, encoding: 'utf8', windowsHide: true }, (error, stdout, stderr) => {
-      if (error) {
-        reject(Object.assign(error, { stdout, stderr }));
-        return;
-      }
-      resolve({ stdout, stderr });
-    });
-  });
-}
+const defaultSpawn: SpawnFn = (command, args, options) =>
+  spawn(command, args, { cwd: options.cwd, windowsHide: options.windowsHide }) as unknown as CollectorChild;
 
 /**
  * Lanceur réel — asynchrone : un `spawnSync` bloquerait tout le serveur
  * (tous les hôtes MCP) pendant la durée du collecteur.
+ *
+ * `spawn` et non `execFile` : l'option `timeout` d'`execFile` envoie SIGTERM
+ * et abandonne — un collecteur qui l'ignore resterait vivant et la promesse
+ * ne se résoudrait jamais. Ici le délai est une promesse tenue : SIGTERM à
+ * l'échéance, SIGKILL après la grâce, et l'appel se résout dans TOUS les cas
+ * (succès, erreur, délai). Aucun enfant ne survit à l'appel, et les
+ * écouteurs sont retirés dans tous les cas — rien ne traîne derrière.
  */
-export const execFileCollectorRunner: CollectorRunner = async ({ python, scriptPath, timeoutMs }) => {
+export const spawnCollectorRunner: CollectorRunner = async (options) => {
+  const { python, scriptPath, timeoutMs } = options;
+  const spawnFn = options.spawn ?? defaultSpawn;
+  const graceMs = options.killGraceMs ?? KILL_GRACE_MS;
   // Répertoire de travail = la racine qui porte `scripts/` (même lancement
   // que depuis un shell du checkout) ; le dossier du script sinon.
   const repoRoot = path.resolve(scriptPath, '..', '..', '..');
   const cwd = fsSync.existsSync(repoRoot) ? repoRoot : path.dirname(scriptPath);
-  try {
-    const { stdout } = await execFileText(python, [scriptPath, '--json'], {
-      timeout: timeoutMs,
-      maxBuffer: MAX_OUTPUT_BYTES,
-      cwd,
-    });
-    return { ok: true, stdout };
-  } catch (error) {
-    return toRunFailure(error as ExecFailure, python, timeoutMs);
-  }
+
+  return new Promise<CollectorRunResult>((resolve) => {
+    let child: CollectorChild;
+    try {
+      child = spawnFn(python, [scriptPath, '--json'], { cwd, windowsHide: true });
+    } catch (error) {
+      resolve(toRunFailure(error as ExecFailure, python, timeoutMs));
+      return;
+    }
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    // La borne couvre les DEUX flux : `execFile` bornait `stdout` et `stderr`
+    // ensemble (`maxBuffer`) ; un `stderr` sans borne ferait grandir l'hôte.
+    let streamBytes = 0;
+    let settled = false;
+    let timedOut = false;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let graceTimer: NodeJS.Timeout | undefined;
+
+    const finish = (result: CollectorRunResult): void => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      child.stdout?.removeAllListeners?.('data');
+      child.stderr?.removeAllListeners?.('data');
+      child.removeAllListeners?.('close');
+      child.removeAllListeners?.('error');
+      resolve(result);
+    };
+
+    const exceedsBound = (chunk: Buffer): boolean => {
+      streamBytes += chunk.length;
+      if (streamBytes <= MAX_OUTPUT_BYTES) return false;
+      // Une sortie plus grosse que la borne n'est pas un échec de lancement :
+      // c'est une sortie trop grosse, et elle se dit.
+      child.kill('SIGKILL');
+      finish({
+        ok: false,
+        kind: 'output-too-large',
+        message: `la sortie du collecteur a dépassé la borne de ${MAX_OUTPUT_BYTES} octets (16 Mio)`,
+      });
+      return true;
+    };
+
+    const onStdout = (chunk: Buffer): void => {
+      if (exceedsBound(chunk)) return;
+      stdoutChunks.push(chunk);
+    };
+
+    const onStderr = (chunk: Buffer): void => {
+      if (exceedsBound(chunk)) return;
+      stderrChunks.push(chunk);
+    };
+
+    const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (timedOut) {
+        finish(toRunFailure(
+          Object.assign(new Error('delai depasse'), { killed: true, stdout, stderr }),
+          python,
+          timeoutMs,
+        ));
+        return;
+      }
+      if (signal != null) {
+        finish(toRunFailure(
+          Object.assign(new Error(`signal ${signal}`), { signal, stdout, stderr }),
+          python,
+          timeoutMs,
+        ));
+        return;
+      }
+      if (code === null) {
+        finish({
+          ok: false,
+          kind: 'spawn-error',
+          message: "le collecteur s'est terminé sans code de sortie",
+          outputHead: headMasked(stderr) ?? headMasked(stdout),
+        });
+        return;
+      }
+      if (code !== 0) {
+        finish(toRunFailure(
+          Object.assign(new Error(`exit ${code}`), { code, stdout, stderr }),
+          python,
+          timeoutMs,
+        ));
+        return;
+      }
+      finish({ ok: true, stdout });
+    };
+
+    const onError = (error: ExecFailure): void => {
+      finish(toRunFailure(error, python, timeoutMs));
+    };
+
+    child.stdout?.on('data', onStdout);
+    child.stderr?.on('data', onStderr);
+    child.on('close', onClose);
+    child.on('error', onError);
+
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGTERM');
+      graceTimer = setTimeout(() => {
+        // Le collecteur a ignoré SIGTERM : on le tue de force, et l'appel se
+        // résout malgré tout — un enfant vivant ne doit pas pouvoir garder
+        // l'appel ouvert.
+        child.kill('SIGKILL');
+        finish(toRunFailure(
+          Object.assign(new Error('delai depasse'), { killed: true, ignoredSigterm: true }),
+          python,
+          timeoutMs,
+        ));
+      }, graceMs);
+    }, timeoutMs);
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -398,45 +635,75 @@ function locatorOf(dashboard: string, lane: string, ts: string): string {
   return `${dashboard} · ${lane} · ${ts}`;
 }
 
+/** Une entrée de la sortie du collecteur : un objet, ou rien de lisible. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /**
  * Reformate la sortie `--json` du collecteur en vue servie par l'action.
  * Ne lit rien, ne calcule rien d'autre que des comptes et la provenance.
+ *
+ * Une entrée illisible (`null`, une chaîne, un nombre) ne fait pas tomber la
+ * vue entière : elle est IGNORÉE, et COMPTÉE — un compte qui ne ment pas en
+ * silence. Les questions illisibles sont annoncées dans `warnings`.
+ *
+ * Les extraits et les avertissements passent par le masqueur de publication :
+ * un jeton glissé dans un extrait ne doit pas être servi tel quel.
  */
 export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQuestionsView {
   const data = (raw ?? {}) as Record<string, unknown>;
-  const lanesRaw = (Array.isArray(data.lanes) ? data.lanes : []) as Record<string, unknown>[];
-  const offGlobalRaw = (Array.isArray(data.off_global) ? data.off_global : []) as Record<string, unknown>[];
+  const lanesRaw = Array.isArray(data.lanes) ? data.lanes : [];
+  const offGlobalRaw = Array.isArray(data.off_global) ? data.off_global : [];
 
-  const lanes: UserQuestionsLane[] = [...lanesRaw]
-    .sort((a, b) => (asString(a.lane) < asString(b.lane) ? -1 : asString(a.lane) > asString(b.lane) ? 1 : 0))
-    .map((lane) => {
-      const laneId = asString(lane.lane);
-      const ts = asString(lane.entry_ts);
-      const questionsRaw = (Array.isArray(lane.questions) ? lane.questions : []) as Record<string, unknown>[];
-      return {
-        lane: laneId,
-        entry: {
-          dashboard: 'global',
-          ts,
-          age_days: asNumber(lane.entry_age_days),
-          source: lane.source == null ? null : asString(lane.source),
-        },
-        locator: locatorOf('global', laneId, ts),
-        status: lane.status == null ? null : asString(lane.status),
-        open: asCount(lane.question_count_open),
-        closed: asCount(lane.question_count_closed),
-        unparsed_format: lane.unparsed_format === true,
-        questions: questionsRaw.map((question) => ({
-          qid: asString(question.qid),
-          age_days: asNumber(question.age_days),
-          state: asString(question.state),
-          excerpt: asString(question.excerpt),
-          probe: collectorQuestionProbeState(),
-        })),
-      };
+  const mask = createPublicationMasker();
+
+  const laneRecords = lanesRaw.filter(isRecord);
+  const invalidLanes = lanesRaw.length - laneRecords.length;
+  const offGlobalRecords = offGlobalRaw.filter(isRecord);
+  const invalidOffGlobal = offGlobalRaw.length - offGlobalRecords.length;
+
+  const lanes: UserQuestionsLane[] = [];
+  let invalidQuestions = 0;
+  for (const lane of [...laneRecords].sort((a, b) => (asString(a.lane) < asString(b.lane) ? -1 : asString(a.lane) > asString(b.lane) ? 1 : 0))) {
+    const laneId = asString(lane.lane);
+    const ts = asString(lane.entry_ts);
+    const questionsRaw = Array.isArray(lane.questions) ? lane.questions : [];
+    const questionRecords = questionsRaw.filter(isRecord);
+    invalidQuestions += questionsRaw.length - questionRecords.length;
+    lanes.push({
+      lane: laneId,
+      entry: {
+        dashboard: 'global',
+        ts,
+        age_days: asNumber(lane.entry_age_days),
+        source: lane.source == null ? null : asString(lane.source),
+      },
+      locator: locatorOf('global', laneId, ts),
+      status: lane.status == null ? null : asString(lane.status),
+      open: asCount(lane.question_count_open),
+      closed: asCount(lane.question_count_closed),
+      unparsed_format: lane.unparsed_format === true,
+      questions: questionRecords.map((question) => ({
+        qid: asString(question.qid),
+        age_days: asNumber(question.age_days),
+        state: asString(question.state),
+        excerpt: mask(asString(question.excerpt)),
+        probe: collectorQuestionProbeState(),
+      })),
     });
+  }
 
-  const label = typeof data.degraded_source === 'string' && data.degraded_source.trim() ? data.degraded_source : null;
+  // --- Provenance : ce que la sortie DIT de sa source ------------------------
+  // La sortie ne porte `degraded_source` que si le collecteur a lui-même
+  // déclaré un repli (miroir G:). Son absence ne prouve PAS « store PG » :
+  // sans bloc `journal` non plus, la sortie ne dit rien d'où vient la vue —
+  // et une vue sans provenance ne se lit jamais comme une vue complète.
+  const degradedSourceRaw = data.degraded_source;
+  const hasDegradedSource = Object.prototype.hasOwnProperty.call(data, 'degraded_source');
+  const degradedSourceLabel = typeof degradedSourceRaw === 'string' && degradedSourceRaw.trim()
+    ? degradedSourceRaw.trim()
+    : null;
   const journalRaw = (data.journal ?? null) as Record<string, unknown> | null;
   const read = journalRaw !== null;
   const served = read && journalRaw.served === true;
@@ -445,21 +712,63 @@ export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQu
     ? asString(journalRaw.reason) || asString(journalRaw.instrument_error) || 'sans motif'
     : null;
 
+  let source: 'store PG' | 'miroir G:' | null;
+  let label: string | null;
+  if (degradedSourceLabel !== null) {
+    source = 'miroir G:';
+    label = degradedSourceLabel;
+  } else if (hasDegradedSource && typeof degradedSourceRaw !== 'string') {
+    source = null;
+    label = 'provenance illisible : la sortie porte une clé `degraded_source` qui n\'est pas un libellé';
+  } else if (read) {
+    // Le bloc `journal` a été lu : c'est la preuve que le store a répondu.
+    source = 'store PG';
+    label = null;
+  } else {
+    source = null;
+    label = 'provenance absente : la sortie ne dit pas d\'où vient la vue';
+  }
+
+  // --- Bloc épinglé (collecteur de roo-extensions #5353) ---------------------
+  // La clé peut être ABSENTE (avant #5353) : rien ne change, rien n'est
+  // dégradé. Quand elle est présente, un bloc non servi OU illisible rend la
+  // lecture PARTIELLE : la vue est dégradée avec une cause nommée, et les
+  // blocs illisibles sont rendus dans la vue (jamais comptés en silence).
+  const pinnedPresent = Object.prototype.hasOwnProperty.call(data, 'pinned');
+  const pinnedRecord = isRecord(data.pinned) ? data.pinned : null;
+  const pinned: UserQuestionsProvenance['pinned'] = pinnedPresent
+    ? {
+      served: pinnedRecord !== null && pinnedRecord.served === true,
+      reason: pinnedRecord === null
+        ? 'bloc épinglé illisible'
+        : (asString(pinnedRecord.reason) || null),
+      count: pinnedRecord === null ? 0 : asCount(pinnedRecord.count),
+      declarations: pinnedRecord === null ? 0 : asCount(pinnedRecord.declarations),
+      lanes: pinnedRecord === null ? 0 : asCount(pinnedRecord.lanes),
+      unread: pinnedRecord !== null && Array.isArray(pinnedRecord.unread)
+        ? pinnedRecord.unread.map(asString)
+        : [],
+    }
+    : undefined;
+  const pinnedDegraded = pinned !== undefined && (!pinned.served || pinned.unread.length > 0);
+
   const questions = lanes.flatMap((lane) => lane.questions);
   const indeterminee = questions.filter((q) => q.probe.verdict === 'INDÉTERMINÉE').length;
-  const offGlobal = offGlobalRaw.map((entry) => ({
+  const offGlobal = offGlobalRecords.map((entry) => ({
     lane: asString(entry.lane),
     dashboard: asString(entry.dashboard),
     ts: asString(entry.ts),
     age_days: asNumber(entry.age_days),
-    excerpt: asString(entry.excerpt),
+    excerpt: mask(asString(entry.excerpt)),
   }));
+
+  const collectorWarnings = (Array.isArray(data.warnings) ? data.warnings : []).map((warning) => mask(asString(warning)));
 
   return {
     generated_at: asString(data.generated_at),
     provenance: {
-      source: label !== null ? 'miroir G:' : 'store PG',
-      degraded: label !== null || (read && !served),
+      source,
+      degraded: label !== null || (read && !served) || pinnedDegraded || source === null,
       label,
       journal: {
         read,
@@ -470,9 +779,15 @@ export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQu
         pages: paged ? asNumber(paged.global) : null,
         unserved: read && Array.isArray(journalRaw.unserved) ? journalRaw.unserved.map(asString) : [],
       },
+      ...(pinned !== undefined ? { pinned } : {}),
       lane_sources: {
         live: lanes.filter((lane) => lane.entry.source === 'live').length,
         journal: lanes.filter((lane) => lane.entry.source === 'journal').length,
+        // Le bucket `pinned` n'existe que si le collecteur expose le bloc
+        // épinglé : tant que la clé est absente, la forme ne change pas.
+        ...(pinned !== undefined
+          ? { pinned: lanes.filter((lane) => lane.entry.source === 'pinned').length }
+          : {}),
       },
     },
     totals: {
@@ -484,12 +799,18 @@ export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQu
       caduque: questions.filter((q) => q.probe.verdict === 'CADUQUE').length,
       indeterminee,
       off_global: offGlobal.length,
-      unparsed_lanes: lanes.filter((lane) => lane.unparsed_format).length,
+      // Une lane illisible compte comme une lane au format non parsé : elle
+      // n'est pas dans la vue, elle doit se voir dans les comptes.
+      unparsed_lanes: lanes.filter((lane) => lane.unparsed_format).length + invalidLanes,
       superseded_entries: asCount(data.superseded_entries),
     },
     lanes,
     off_global: offGlobal,
-    warnings: (Array.isArray(data.warnings) ? data.warnings : []).map(asString),
+    warnings: [
+      ...collectorWarnings,
+      ...(invalidQuestions > 0 ? [`${invalidQuestions} question(s) illisible(s) ignorée(s)`] : []),
+      ...(invalidOffGlobal > 0 ? [`${invalidOffGlobal} question(s) hors global illisible(s) ignorée(s)`] : []),
+    ],
     elapsed_ms: elapsedMs,
   };
 }
@@ -497,17 +818,30 @@ export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQu
 /** La provenance et les comptes, en une phrase simple. */
 export function summarizeUserQuestionsView(view: UserQuestionsView): string {
   const provenance = view.provenance;
-  const defect = provenance.label
-    ?? (provenance.journal.read && !provenance.journal.served
-      ? `journal du global non servi (${provenance.journal.reason}) — vue vivante seule`
-      : null);
-  const head = defect
-    ? `VUE DÉGRADÉE — ${defect} : ne pas la lire comme une vue complète. `
+  const defects: string[] = [];
+  if (provenance.label !== null) defects.push(provenance.label);
+  if (provenance.journal.read && !provenance.journal.served) {
+    defects.push(`journal du global non servi (${provenance.journal.reason}) — vue vivante seule`);
+  }
+  if (provenance.pinned !== undefined) {
+    if (!provenance.pinned.served) {
+      defects.push(`bloc épinglé non servi (${provenance.pinned.reason ?? 'sans motif'}) — registre hors global incomplet`);
+    }
+    if (provenance.pinned.unread.length > 0) {
+      defects.push(`${provenance.pinned.unread.length} bloc(s) épinglé(s) illisible(s) — lecture partielle`);
+    }
+  }
+  const head = defects.length > 0
+    ? `VUE DÉGRADÉE — ${defects.join(' ; ')} : ne pas la lire comme une vue complète. `
     : '';
+  // Une vue sans provenance ne s'écrit pas « vue lue depuis le store PG ».
+  const origin = provenance.source === null
+    ? 'provenance inconnue (la sortie ne dit pas d\'où vient la vue)'
+    : `vue lue depuis le ${provenance.source}`;
   return head
     + `${view.totals.open} question(s) ouverte(s) sur ${view.totals.lanes} lane(s) `
     + `(${view.totals.caduque} CADUQUE, ${view.totals.indeterminee} INDÉTERMINÉE, ${view.totals.vivante} VIVANTE)`
-    + ` — vue lue depuis le ${provenance.source}`
+    + ` — ${origin}`
     + `, ${view.totals.unparsed_lanes} lane(s) au format non parsé`
     + `, ${view.totals.off_global} question(s) hors global`
     + ` — ${view.elapsed_ms} ms.`;
@@ -527,6 +861,8 @@ export async function collectUserQuestions(
     packageRoot?: string;
     /** Injection de l'existence des fichiers — les tests n'écrivent rien sur disque. */
     exists?: (candidate: string) => boolean;
+    /** Injection du test « est-ce un fichier » — même raison que `exists`. */
+    isFile?: (candidate: string) => boolean;
     runner?: CollectorRunner;
     now?: () => number;
   } = {},
@@ -540,8 +876,9 @@ export async function collectUserQuestions(
     env,
     options.packageRoot ?? resolveServerPackageRoot(import.meta.url),
     options.exists ?? fsSync.existsSync,
+    options.isFile ?? defaultIsFile,
   );
-  const runner = options.runner ?? execFileCollectorRunner;
+  const runner = options.runner ?? spawnCollectorRunner;
 
   const degraded = (
     cause: UserQuestionsDegradedCause,
@@ -566,6 +903,17 @@ export async function collectUserQuestions(
   });
 
   if (collector.scriptPath === null) {
+    if (collector.notAFile) {
+      // Un dossier n'est pas le script : l'exécuter rendrait exit 1 et la
+      // cause « exception d'import ou de transport » — qui ne dit rien du vrai
+      // problème.
+      return degraded(
+        'collector-not-a-file',
+        collector.source === 'env'
+          ? `le chemin de surcharge (${COLLECTOR_ENV_VAR}) désigne un dossier, pas le script (« ${collector.lookedFor} »)`
+          : `le chemin du collecteur désigne un dossier, pas le script (« ${collector.lookedFor} »)`,
+      );
+    }
     return degraded(
       'collector-missing',
       `le collecteur est introuvable sur ce siège (« ${collector.lookedFor} »)`
