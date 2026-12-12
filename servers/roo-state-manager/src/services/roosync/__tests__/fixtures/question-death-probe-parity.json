@@ -1,0 +1,140 @@
+{
+  "_note": [
+    "Échantillon de parité du corpus de questions user publié par myia-ai-01 (roo-extensions#5295).",
+    "Source : fresh-assembly.md (09/12/2026 au soir), sha256 57cd11c3998beb1bed4a836c351d9cf102768e6c82668549c4b7ec3dcc621fc5.",
+    "Sélection : les questions dont la condition de mort s'écrit dans l'une des cinq formes de sonde.",
+    "corpus_verdict : le verdict écrit dans le dossier du corpus au 09/12.",
+    "expected : le verdict que la sonde produit sur l'état GitHub du 12/12/2026 (mesuré via gh).",
+    "Un écart corpus_verdict ≠ expected n'est pas un défaut de la sonde : le corpus a été figé le 09/12,",
+    "l'état a bougé depuis. Ces lignes documentent l'écart, elles ne le corrigent pas."
+  ],
+  "corpus": {
+    "questions-2026-12-09.json": {
+      "bytes": 78216,
+      "sha256": "78000c19f7afa8d16613e84c1a26c3b797612ab94ef5f023ecf81c0519aaa70a"
+    },
+    "fresh-assembly.md": {
+      "bytes": 1212595,
+      "sha256": "57cd11c3998beb1bed4a836c351d9cf102768e6c82668549c4b7ec3dcc621fc5"
+    }
+  },
+  "corpus_shape": {
+    "question_dossiers": 72,
+    "dossiers_with_verified_state": 61,
+    "corpus_verdicts": { "VIVANTE": 53, "CADUQUE PROBABLE": 5, "CLOSE PAR LA LANE": 3 }
+  },
+  "samples": [
+    {
+      "qid": "Q-2026-12-07-2",
+      "lane": "myia-po-2023:Argumentum",
+      "title": "La passe v2.0.0 attend 15 Go de mémoire libres sur po-2023 : comment ouvre-t-on la fenêtre ?",
+      "probe": "issue:ArgumentumGames/Argumentum#134 closed",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-30662",
+      "lane": "ai-01:CoursIA-2",
+      "title": "Déposer au gisement Kalai 1992, Matousek-Sharir-Welzl 1992 et Gartner 2002",
+      "probe": "issue:jsboige/CoursIA#19571 closed",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-30662",
+      "lane": "myia-ai-01:CoursIA-2",
+      "title": "Trois références citées sans copie accessible dans `Complexity-07d`",
+      "probe": "pr:jsboige/CoursIA#30662 merged",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-29600",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Amincissement du harnais (#29600) : réviser la cible, ou charger cinq règles à la demande ?",
+      "probe": "pr:jsboige/CoursIA#31290 merged",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-31225",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Publier le fichier `AGENTS.md` de la PR #31225 ?",
+      "probe": "pr:jsboige/CoursIA#31225 merged",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-31225",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Publier le fichier `AGENTS.md` de la PR #31225 ? — critère de fichier",
+      "probe": "file:jsboige/CoursIA:AGENTS.md exists",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-C7",
+      "lane": "ai-01:CoursIA",
+      "title": "Ménage Mathlib (#13962) : 17 checkouts, environ 110 Go",
+      "probe": "issue:jsboige/CoursIA#13962 closed",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-SUBMOD",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Fréquence d'avancement des sous-modules",
+      "probe": "pr:jsboige/CoursIA#31280 merged",
+      "corpus_verdict": "DÉJÀ RÉPONDUE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-SWNAV",
+      "lane": "myia-po-2024:CoursIA-2",
+      "title": "Six poches orphelines de SemanticWeb : liens « jumeau » ou « ensuite »",
+      "probe": "pr:jsboige/CoursIA#27857 merged",
+      "corpus_verdict": "CADUQUE PROBABLE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-epf-8",
+      "lane": "myia-po-2025:2026-MSMIN5IN43-Search-Symbolic-Min2",
+      "title": "Fermer la PR Min2 #12, doublon du groupe D4 ?",
+      "probe": "pr:jsboigeEPF/2026-MSMIN5IN43-Search-Symbolic-Min2#12 closed",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-illu-art8",
+      "lane": "po-2024:Argumentum",
+      "title": "Article 8 du site Argumentum : quelle illustration retenir ?",
+      "probe": "issue:ArgumentumGames/Argumentum#2471 closed",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-29600",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Amincissement du harnais (#29600) — critère de label",
+      "probe": "label:jsboige/CoursIA#29600 candidate-delivered",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-illu-art8",
+      "lane": "po-2024:Argumentum",
+      "title": "Article 8 du site Argumentum — entrée de registre",
+      "probe": "msg:ask-user-po2024-maintenance-20261209-1945 replied",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-20261204-1",
+      "lane": "po-2023:claudish",
+      "title": "Miroir `wslrelay` et fenêtre VM WSL : point en pause explicite",
+      "probe": "msg:po2023-askuser-open-20261209-c replied",
+      "corpus_verdict": "VIVANTE (pause explicite, rien à décider)",
+      "expected": "VIVANTE"
+    }
+  ]
+}

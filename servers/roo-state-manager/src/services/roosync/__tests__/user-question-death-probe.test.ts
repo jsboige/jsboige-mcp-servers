@@ -143,9 +143,9 @@ describe('evaluateDeathProbe — one probe per type, alive and dead', () => {
   });
 
   test('msg: replied — VIVANTE without reply, CADUQUE with one', async () => {
-    const noReply: ProbeSource = { message: async () => ({ replied: false }) };
+    const noReply: ProbeSource = { entry: async () => ({ replied: false }) };
     expect((await verdict('msg:po2024-4131-p4-result replied', noReply)).state).toBe('VIVANTE');
-    const replied: ProbeSource = { message: async () => ({ replied: true }) };
+    const replied: ProbeSource = { entry: async () => ({ replied: true }) };
     expect((await verdict('msg:po2024-4131-p4-result replied', replied)).state).toBe('CADUQUE');
   });
 
@@ -217,7 +217,7 @@ describe('parseDeathProbe + evaluateDeathProbe — contract details', () => {
       '- (a) chemin servi par le dépôt',
       '- msg:po2024-ask-5295-20261212 replied',
     ].join('\n');
-    const source: ProbeSource = { message: async () => ({ replied: true }) };
+    const source: ProbeSource = { entry: async () => ({ replied: true }) };
     const evaluation = await verdict(question, source);
     expect(evaluation.state).toBe('CADUQUE');
   });

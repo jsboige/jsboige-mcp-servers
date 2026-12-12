@@ -72,7 +72,17 @@ export interface FileRead {
   exists: boolean;
 }
 
-/** What a source can report about an intercom/RooSync message. */
+/**
+ * What a source can report about an intercom entry.
+ *
+ * `replied` is true when a reply to that entry exists — for a dashboard
+ * entry, a reply is a later intercom message of the same lane carrying the
+ * entry's id (or a `REPLY`/`[REPLY]` marker naming it). The RSM's `msg:`
+ * probe therefore reads the DASHBOARD JOURNAL, not the RooSync message
+ * store: the ids the question corpus cites (`ask-user-<lane>-<stamp>`) are
+ * dashboard entry ids, not RooSync message ids — measured on 12/12, both
+ * corpus ids return "message introuvable" in the RooSync store.
+ */
 export interface MessageRead {
   replied: boolean;
 }
@@ -87,7 +97,8 @@ export interface ProbeSource {
   pullRequest?(repo: string, number: number): Promise<PullRequestRead | undefined>;
   issue?(repo: string, number: number): Promise<IssueRead | undefined>;
   file?(repo: string, path: string): Promise<FileRead | undefined>;
-  message?(messageId: string): Promise<MessageRead | undefined>;
+  /** Reads the dashboard journal, not the RooSync message store (see MessageRead). */
+  entry?(entryId: string): Promise<MessageRead | undefined>;
 }
 
 export interface ProbeEvaluation {
@@ -246,13 +257,13 @@ export async function evaluateDeathProbe(
           : alive(`fichier ${probe.repo}:${probe.path} ${read.exists ? 'exists' : 'absent'}, sonde ${probe.death}`);
       }
       case 'msg': {
-        const reader = source?.message;
+        const reader = source?.entry;
         if (!reader) return indeterminate(`source absente : aucun lecteur msg (sonde ${probe.raw})`);
         const read = await reader(probe.messageId);
-        if (!read) return indeterminate(`source muette : message ${probe.messageId} illisible`);
+        if (!read) return indeterminate(`source muette : entrée ${probe.messageId} illisible`);
         return read.replied
-          ? dead(`message ${probe.messageId} replied`)
-          : alive(`message ${probe.messageId} sans réponse`);
+          ? dead(`entrée ${probe.messageId} replied`)
+          : alive(`entrée ${probe.messageId} sans réponse`);
       }
       case 'label': {
         const reader = source?.issue;
