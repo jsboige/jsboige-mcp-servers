@@ -36,8 +36,7 @@ const { mockDetectStorageLocations } = vi.hoisted(() => ({
     mockDetectStorageLocations: vi.fn(),
 }));
 
-const realHomedir = os.homedir;
-let fakeHomedir: string;
+let fakeHomedir: string | undefined;
 let baseDir: string;
 let rooBase: string;
 
@@ -64,7 +63,12 @@ vi.mock('os', async (importOriginal) => {
     const actual = await importOriginal<typeof os>();
     return {
         ...actual,
-        homedir: () => fakeHomedir ?? realHomedir(),
+        // The fallback must be the REAL homedir, taken from the actual module.
+        // `vi.mock` is hoisted above module-level code, so a `const realHomedir
+        // = os.homedir` at module scope captures the mock itself — a
+        // self-referential fallback that recurses forever once fakeHomedir is
+        // undefined.
+        homedir: () => fakeHomedir ?? actual.homedir(),
     };
 });
 
@@ -175,7 +179,6 @@ afterEach(async () => {
     delete process.env.ROOSYNC_TOOL_USAGE_CACHE_DIR;
     delete process.env.ROOSYNC_TOOL_USAGE_BUDGET_MS;
     await fs.rm(baseDir, { recursive: true, force: true });
-    fakeHomedir = realHomedir();
     expect(ownPropertyKeysOfBuiltIns(), 'the scan wrote a property on a built-in object').toEqual(BUILT_INS_BEFORE);
 });
 
