@@ -20,7 +20,11 @@
  * `description` is `definition.description.length`; `properties` is
  * `Object.keys(definition.inputSchema.properties ?? {}).length`. The published
  * total is the sum over tools of `description.length + JSON.stringify(inputSchema).length`
- * — the definition under which EPIC #5338 measured 57 099 chars at build e771d2ac.
+ * — 55 972 at the frozen commit. It is NOT the EPIC #5338 headline figure: the
+ * tracker's 57 099 at build e771d2ac is the sum of `JSON.stringify(tool)` over
+ * the WHOLE definitions, which adds the tool names, the envelope keys and JSON
+ * escapes (measured 1 127 chars for these 18 tools). Both sums were re-measured
+ * on the same compiled build (sha e771d2ac) and reproduce their figure exactly.
  *
  * PROVENANCE OF THE FROZEN VALUES — repo jsboige/jsboige-mcp-servers
  * (submodule mcps/internal), commit 88f2325274013e9cc9c48dec442394425d31c721
