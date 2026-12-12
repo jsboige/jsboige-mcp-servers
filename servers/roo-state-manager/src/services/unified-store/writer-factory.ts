@@ -95,6 +95,8 @@ export interface MessageAppendCounters {
  * created yet (the first write creates it), or dual-write is disabled. The
  * writer is a per-process singleton (one MCP server per session), so the
  * counts cover THIS process only, since it started — never a machine total.
+ * #5324: the appends are carried by the Worker A leader, which publishes these
+ * at each tick (worker-a-status.ts) — that is what `health` reports.
  */
 export function readMessageAppendCounters(): MessageAppendCounters | null {
   if (!(instance instanceof PgUnifiedStoreWriter)) return null;

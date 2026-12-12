@@ -78,6 +78,14 @@ vi.mock('../../../../src/services/skeleton-cache.service.js', () => ({
     },
 }));
 
+// #5324 — `health` also reads the Worker A leader's published counters. This file
+// pins the cache tiers only, and its `os` mock has no tmpdir for that lookup: the
+// reader answers a follower that found no published status.
+vi.mock('../../../../src/services/worker-a-status.js', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../../../src/services/worker-a-status.js')>()),
+    readWorkerAStatus: vi.fn(async () => ({ lockPid: 424242, thisProcessIsLeader: false, published: null })),
+}));
+
 describe('roosync_diagnose tool', () => {
     beforeEach(() => {
         vi.clearAllMocks();

@@ -34,9 +34,20 @@ vi.mock('../../../services/unified-store/writer-factory.js', async (importOrigin
   readMessageAppendCounters: vi.fn(),
 }));
 
+// #5324: health reads the Worker A lock and the leader's published counters through
+// this function. Mocked so the unit tests never touch the lock or the status file of
+// a REAL RSM process on this machine; the default ("a follower, no leader status")
+// is re-armed before each test below.
+vi.mock('../../../services/worker-a-status.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../services/worker-a-status.js')>()),
+  readWorkerAStatus: vi.fn(),
+}));
+
 import { reloadConfig } from '../../../services/config-reload.js';
 import { getPgConversationTierStatus } from '../../../services/unified-store/conversation-list-store.js';
 import { readMessageAppendCounters } from '../../../services/unified-store/writer-factory.js';
+import { readWorkerAStatus } from '../../../services/worker-a-status.js';
+import type { WorkerAReading, WorkerALeaderStatus } from '../../../services/worker-a-status.js';
 
 // Mock du module os
 vi.mock('os', async (importOriginal) => {
@@ -80,6 +91,7 @@ describe('roosync_diagnose', () => {
     // module-mock factory's vi.fn, so the default is re-armed before each test.
     vi.mocked(getPgConversationTierStatus).mockResolvedValue({ status: 'disabled', conversations: null });
     vi.mocked(readMessageAppendCounters).mockReturnValue(null);
+    vi.mocked(readWorkerAStatus).mockResolvedValue({ lockPid: 424242, thisProcessIsLeader: false, published: null });
   });
 
   afterEach(() => {
@@ -583,63 +595,223 @@ describe('roosync_diagnose', () => {
         status: 'failed', conversations: null, error: 'connect ECONNREFUSED',
       });
     });
-    // #5278 — a batch held for long was visible only through a console.warn
-    // limited to one line per task per hour: health carries the writer's
-    // counters, and names their scope — each session's process counts its own.
-    it('#5278: reports the message-append counters of THIS process', async () => {
-      const mockStats = {
-        tier1_roo: 0, tier2_claude: 0, tier3_archives: 0, total: 0,
-        config: { enableClaudeTier: false, enableArchiveTier: false },
-        cacheAgeMs: 1000, stale: false,
-        tier3_snapshot: { seeded: false, savedAt: null, ageMs: null, entries: 0 },
+    // #5278/#5324 — a batch held for long was visible only through a console.warn
+    // limited to one line per task per hour. health carries the writer's counters;
+    // they are the machine's Worker A LEADER's (the refresh that appends runs
+    // there alone) — a follower reports what the leader published, and says so.
+    const LEADER_PID = 137160;
+    const SINCE = '2026-12-11T21:43:52.000Z';
+    const LEADER_COUNTS = { anchored: 7, held: 3, ambiguous: 1, preAnchorSkipped: 2, preAnchorAbsent: 1 };
+    const ZERO_COUNTS = { anchored: 0, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0 };
+    const COUNTS_LINE = 'anchored 7, held 3 (ambiguous 1), pre-anchor skips 2 (absent 1; per append, not distinct rows)';
+
+    function leaderStatus(over: Partial<WorkerALeaderStatus> = {}): WorkerALeaderStatus {
+      return {
+        pid: LEADER_PID,
+        since: SINCE,
+        updatedAt: Date.now() - 12_000,
+        ageMs: 12_000,
+        stale: false,
+        staleAfterMs: 600_000,
+        fromCurrentLeader: true,
+        counters: LEADER_COUNTS,
+        ...over,
       };
+    }
+
+    function stubHealthCache(): void {
       vi.spyOn(SkeletonCacheService, 'getInstance').mockReturnValue({
-        getCacheTierStats: vi.fn(() => Promise.resolve(mockStats)),
+        getCacheTierStats: vi.fn(() => Promise.resolve({
+          tier1_roo: 0, tier2_claude: 0, tier3_archives: 0, total: 0,
+          config: { enableClaudeTier: false, enableArchiveTier: false },
+          cacheAgeMs: 1000, stale: false,
+          tier3_snapshot: { seeded: false, savedAt: null, ageMs: null, entries: 0 },
+        })),
       } as any);
-      vi.mocked(readMessageAppendCounters).mockReturnValueOnce({
-        anchored: 7, held: 3, ambiguous: 1, preAnchorSkipped: 2, preAnchorAbsent: 1,
+    }
+
+    it("#5324: a follower reports the LEADER's published counters — its own zeros never stand for the machine", async () => {
+      stubHealthCache();
+      // The constat of 11/12 22:33Z: the answering process counts nothing while
+      // the leader of the machine appends rows.
+      vi.mocked(readMessageAppendCounters).mockReturnValue(ZERO_COUNTS);
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID, thisProcessIsLeader: false, published: leaderStatus(),
       });
 
       const result = await roosyncDiagnose({ action: 'health' });
 
-      expect(result.message).toContain('Message appends (this process, since ');
-      expect(result.message).toContain('): anchored 7, held 3 (ambiguous 1), pre-anchor skips 2 (absent 1; per append, not distinct rows)');
       expect(result.data.messageAppends).toEqual({
-        scope: 'process',
-        since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        scope: 'machine-leader',
+        role: 'follower',
+        pid: process.pid,
+        leaderPid: LEADER_PID,
+        source: 'leader-status',
         status: 'counted',
-        anchored: 7,
-        held: 3,
-        ambiguous: 1,
-        preAnchorSkipped: 2,
-        preAnchorAbsent: 1,
+        since: SINCE,
+        publishedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        stale: false,
+        currentLeader: true,
+        ...LEADER_COUNTS,
+        thisProcess: { status: 'counted', ...ZERO_COUNTS },
       });
+      expect(result.message).toContain('Worker A leader of this machine, PID 137160, since 2026-12-11T21:43:52.000Z, published 12s ago');
+      expect(result.message).toContain('is a follower');
+      expect(result.message).toContain(`): ${COUNTS_LINE}`);
     });
 
-    it('#5278: says "not counted" when this process holds no PG writer — never a bare 0', async () => {
-      const mockStats = {
-        tier1_roo: 0, tier2_claude: 0, tier3_archives: 0, total: 0,
-        config: { enableClaudeTier: false, enableArchiveTier: false },
-        cacheAgeMs: 1000, stale: false,
-        tier3_snapshot: { seeded: false, savedAt: null, ageMs: null, entries: 0 },
-      };
-      vi.spyOn(SkeletonCacheService, 'getInstance').mockReturnValue({
-        getCacheTierStats: vi.fn(() => Promise.resolve(mockStats)),
-      } as any);
+    it('#5324: the lookup is keyed by the machineId the Worker A lock uses', async () => {
+      stubHealthCache();
+
+      await roosyncDiagnose({ action: 'health' });
+
+      expect(readWorkerAStatus).toHaveBeenCalledWith((process.env.ROOSYNC_MACHINE_ID || 'local').toLowerCase());
+    });
+
+    it('#5324: a follower with no leader status says NOT COUNTED and names the leader — never a counted 0', async () => {
+      stubHealthCache();
+      vi.mocked(readMessageAppendCounters).mockReturnValue(ZERO_COUNTS);
+      vi.mocked(readWorkerAStatus).mockResolvedValue({ lockPid: LEADER_PID, thisProcessIsLeader: false, published: null });
 
       const result = await roosyncDiagnose({ action: 'health' });
 
-      // A process that counts nothing is not a process that held nothing.
-      expect(result.message).toContain('): not counted (no PG writer in this process)');
       expect(result.data.messageAppends).toEqual({
-        scope: 'process',
-        since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
-        status: 'no-pg-writer',
+        scope: 'machine-leader',
+        role: 'follower',
+        pid: process.pid,
+        leaderPid: LEADER_PID,
+        source: 'none',
+        status: 'no-leader-status',
+        since: null,
+        publishedAt: null,
+        stale: null,
+        currentLeader: null,
         anchored: null,
         held: null,
         ambiguous: null,
         preAnchorSkipped: null,
         preAnchorAbsent: null,
+        thisProcess: { status: 'counted', ...ZERO_COUNTS },
+      });
+      expect(result.message).toContain(`Message appends: NOT COUNTED — this process (PID ${process.pid}) is a Worker A follower`);
+      expect(result.message).toContain("machine's leader (PID 137160), which published no counters");
+    });
+
+    it('#5324: no readable Worker A lock and no status — the message says so', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({ lockPid: null, thisProcessIsLeader: false, published: null });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({ role: 'follower', leaderPid: null, status: 'no-leader-status' });
+      expect(result.message).toContain('no readable Worker A lock on this machine');
+    });
+
+    it('#5278/#5324: the leader process reports its own live counters', async () => {
+      stubHealthCache();
+      vi.mocked(readMessageAppendCounters).mockReturnValue(LEADER_COUNTS);
+      // What another process published must not win over the leader's live counts.
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: process.pid, thisProcessIsLeader: true, published: leaderStatus({ pid: 999, counters: ZERO_COUNTS }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toEqual({
+        scope: 'machine-leader',
+        role: 'leader',
+        pid: process.pid,
+        leaderPid: process.pid,
+        source: 'this-process',
+        status: 'counted',
+        since: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        publishedAt: null,
+        stale: null,
+        currentLeader: true,
+        ...LEADER_COUNTS,
+        thisProcess: null,
+      });
+      expect(result.message).toContain(`this process is the Worker A leader of this machine, PID ${process.pid}, since `);
+      expect(result.message).toContain(`): ${COUNTS_LINE}`);
+    });
+
+    it('#5278/#5324: the leader holding no PG writer says "not counted" — never a bare 0', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({ lockPid: process.pid, thisProcessIsLeader: true, published: null });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      // A process that counts nothing is not a process that held nothing.
+      expect(result.data.messageAppends).toMatchObject({
+        role: 'leader', source: 'this-process', status: 'no-pg-writer',
+        anchored: null, held: null, ambiguous: null, preAnchorSkipped: null, preAnchorAbsent: null,
+        thisProcess: null,
+      });
+      expect(result.message).toContain('): not counted (no PG writer in this process)');
+    });
+
+    it('#5324: a leader that published no PG writer reads "not counted" on a follower too', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID, thisProcessIsLeader: false, published: leaderStatus({ counters: null }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({ status: 'no-pg-writer', anchored: null, held: null });
+      expect(result.message).toContain('not counted (no PG writer in the leader process)');
+    });
+
+    it('#5324: a stale status, or one from a previous leader, is flagged — never served as current', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: 999,
+        thisProcessIsLeader: false,
+        published: leaderStatus({ stale: true, fromCurrentLeader: false, ageMs: 15 * 60_000, updatedAt: Date.now() - 15 * 60_000 }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({ status: 'counted', stale: true, currentLeader: false, leaderPid: LEADER_PID, anchored: 7 });
+      expect(result.message).toContain('published 15 min ago');
+      expect(result.message).toContain('STALE: no leader tick completed within the 10-min lock window');
+      expect(result.message).toContain('from the PREVIOUS leader: the lock is now held by PID 999');
+    });
+
+    it('#5324: an unreadable lock leaves currentLeader null and says it cannot tell', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: null, thisProcessIsLeader: false, published: leaderStatus({ fromCurrentLeader: null }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({ currentLeader: null, status: 'counted' });
+      expect(result.message).toContain('Worker A lock unreadable: cannot tell whether this leader is current');
+    });
+
+    it("#5324: a follower's own appends stay apart from the leader's counts", async () => {
+      stubHealthCache();
+      vi.mocked(readMessageAppendCounters).mockReturnValue({ anchored: 1, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0 });
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID, thisProcessIsLeader: false, published: leaderStatus(),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({
+        ...LEADER_COUNTS,
+        thisProcess: { status: 'counted', anchored: 1, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0 },
+      });
+    });
+
+    it('#5324: a follower holding no PG writer reports its own status as no-pg-writer', async () => {
+      stubHealthCache();
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends.thisProcess).toEqual({
+        status: 'no-pg-writer', anchored: null, held: null, ambiguous: null, preAnchorSkipped: null, preAnchorAbsent: null,
       });
     });
   });

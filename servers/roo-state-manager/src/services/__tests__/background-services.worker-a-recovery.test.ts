@@ -18,6 +18,9 @@
  *
  * The Worker A lock algorithm itself is NOT mocked: the real election runs
  * against the mocked fs, so the steal exercised here is the production path.
+ *
+ * #5324 (second block): the same harness pins who publishes the leader's
+ * message-append counters — the leader at each tick, never a follower.
  */
 import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 import { spawn } from 'child_process';
@@ -65,6 +68,13 @@ vi.mock('../unified-store/dual-write.js', () => ({
     dualWriteConversationToStore: vi.fn().mockResolvedValue({ ok: true }),
 }));
 
+// #5324: the tick's status publish reads the leader's counters through this
+// function. Mocked so the published payload can be asserted without a PG writer.
+vi.mock('../unified-store/writer-factory.js', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../unified-store/writer-factory.js')>()),
+    readMessageAppendCounters: vi.fn(),
+}));
+
 vi.mock('../skeleton-cache.service.js', () => ({
     SkeletonCacheService: {
         configure: vi.fn(),
@@ -76,12 +86,14 @@ vi.mock('../skeleton-cache.service.js', () => ({
 }));
 
 import { promises as fs } from 'fs';
+import * as path from 'path';
 import {
     initializeBackgroundServices,
     SKELETON_REFRESH_INTERVAL_MS,
 } from '../background-services.js';
 import { RooStorageDetector } from '../../utils/roo-storage-detector.js';
 import { ClaudeStorageDetector } from '../../utils/claude-storage-detector.js';
+import { readMessageAppendCounters } from '../unified-store/writer-factory.js';
 import type { StoredConversation } from '../unified-store/types.js';
 import type { ServerState } from '../state-manager.service.js';
 const mockFs = fs as unknown as Record<'readdir' | 'readFile' | 'writeFile' | 'stat', ReturnType<typeof vi.fn>>;
@@ -190,6 +202,7 @@ beforeEach(() => {
     mockClaude.detectStorageLocations.mockResolvedValue([]);
     mockFs.readdir.mockResolvedValue([] as any);
     mockFs.stat.mockResolvedValue({ mtime: new Date('2026-03-01T00:00:00Z') } as any);
+    vi.mocked(readMessageAppendCounters).mockReturnValue(null);
     wireWorkerALockFs();
     workerALockMode = 'contested';
     workerALockContent = { pid: liveForeignPid, timestamp: Date.now() }; // a provably-live foreign pid (a dead pid's fresh lock is stolen since #4352)
@@ -312,5 +325,90 @@ describe('#2427 — Worker A mid-run leadership recovery', () => {
         // RED on current code: the boot persist is one-arg — the Claude cursor
         // field is absent from the payload.
         expect(typeof payload.lastClaudeRefreshAt).toBe('number');
+    });
+});
+
+/** Status-file writes observed through the mocked fs (tmp write, pre-rename). */
+function statusWrites(): { path: string; data: any }[] {
+    return (mockFs.writeFile.mock.calls as any[][])
+        .map((c) => ({ path: String(c[0]), data: String(c[1]) }))
+        .filter((w) => w.path.includes('worker-a-status'))
+        .map((w) => ({ path: w.path, data: JSON.parse(w.data) }));
+}
+
+describe('#5324 — the leader publishes its message-append counters, a follower never does', () => {
+    it("a follower's tick publishes nothing — the leader's file is never overwritten with a follower's counts", async () => {
+        const state = makeState();
+        await boot(state);
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+
+        expect(state.isWorkerALeader).toBe(false);
+        expect(statusWrites()).toEqual([]);
+    });
+
+    it("the leader's tick publishes its pid and counters next to the lock, once per tick — never at boot", async () => {
+        workerALockMode = 'acquire';
+        const counters = { anchored: 5, held: 2, ambiguous: 0, preAnchorSkipped: 1, preAnchorAbsent: 1 };
+        vi.mocked(readMessageAppendCounters).mockReturnValue(counters);
+        const state = makeState();
+        await boot(state);
+        expect(state.isWorkerALeader).toBe(true);
+        expect(statusWrites()).toEqual([]);
+
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+
+        const writes = statusWrites();
+        expect(writes).toHaveLength(2);
+        expect(writes[0].path).toContain('worker-a-status-test-machine-2427');
+        expect(writes[1].data).toMatchObject({ pid: process.pid, counters });
+        expect(typeof writes[1].data.since).toBe('string');
+        expect(typeof writes[1].data.updatedAt).toBe('number');
+        // Same directory as the lock the leader holds.
+        const lockWrite = (mockFs.writeFile.mock.calls as any[][]).map((c) => String(c[0])).find((p) => p.includes('worker-a-leader'));
+        expect(lockWrite).toBeDefined();
+        expect(path.dirname(writes[0].path)).toBe(path.dirname(lockWrite!));
+    });
+
+    it('a follower that steals the lock publishes from its first leading tick', async () => {
+        const state = makeState();
+        await boot(state);
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+        expect(statusWrites()).toEqual([]);
+
+        workerALockContent = { pid: liveForeignPid, timestamp: Date.now() - STALE_MS };
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+
+        expect(state.isWorkerALeader).toBe(true);
+        expect(statusWrites()).toHaveLength(1);
+        expect(statusWrites()[0].data.pid).toBe(process.pid);
+    });
+
+    it('a leader that steps down stops publishing', async () => {
+        workerALockMode = 'acquire';
+        const state = makeState();
+        await boot(state);
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+        expect(statusWrites()).toHaveLength(1);
+
+        workerALockMode = 'contested';
+        workerALockContent = { pid: liveForeignPid, timestamp: Date.now() };
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+
+        expect(state.isWorkerALeader).toBe(false);
+        expect(statusWrites()).toHaveLength(1);
+    });
+
+    it('a tick that throws still publishes — the publish does not ride on the happy path', async () => {
+        workerALockMode = 'acquire';
+        mockRoo.detectStorageLocations.mockRejectedValue(new Error('EIO'));
+        const state = makeState();
+        await boot(state);
+
+        await vi.advanceTimersByTimeAsync(SKELETON_REFRESH_INTERVAL_MS);
+
+        expect(mockRoo.detectStorageLocations).toHaveBeenCalled();
+        expect(statusWrites()).toHaveLength(1);
+        expect(statusWrites()[0].data.pid).toBe(process.pid);
     });
 });
