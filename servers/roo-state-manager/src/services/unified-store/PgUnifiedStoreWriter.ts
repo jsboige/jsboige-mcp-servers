@@ -144,13 +144,15 @@ interface WriterMetrics {
    */
   messageAppendsPreAnchorAbsent: number;
   /**
-   * #5322: rows a batch places where a non-contiguous task cannot vouch for,
-   * that are NOT written: inside an INNER hole of the stored range, or above
-   * the stored top without the run from it. No batch carries the proof of
-   * where those rows sit, and the store has no UPDATE or DELETE to undo a
-   * wrong one. A SIGHTING, like `messageAppendsPreAnchorSkipped`: a hole
-   * resent by later batches is counted again, so this is not a number of
-   * distinct rows.
+   * #5322: rows a batch places where the store cannot vouch for them, that
+   * are NOT written. THREE reasons are counted under this one counter:
+   * inside an INNER hole of the stored range, BELOW the lowest seq the store
+   * holds, and ABOVE the stored top without the run from it. No batch carries
+   * the proof of where those rows sit, and the store has no UPDATE or DELETE
+   * to undo a wrong one. A SIGHTING, like `messageAppendsPreAnchorSkipped`: a
+   * hole resent by later batches is counted again, so this is not a number of
+   * distinct rows — and the counter does not say which of the three reasons it
+   * carries (the warning does).
    */
   messageAppendsHoleHeld: number;
   lastError?: string;
@@ -1560,6 +1562,12 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * `messages`: the wrong row is written for good, and the hole is closed for
    * the heal too (a seq that holds a row is no longer a hole).
    *
+   * The rule applies to the tasks the store ALREADY HOLDS. A task it holds no
+   * row of has no range to compare the batch to: its batch is written as it is
+   * (today's behaviour), and the dense run does not apply to it. A batch that
+   * lands such a task can leave a HEAD missing (the stored range then starts
+   * above 0) — no hole is opened, but nothing fills that head either.
+   *
    * The dense run is what makes the rule race-free. A batch that skipped a seq
    * above the top would OPEN a new hole around whatever another batch wrote
    * there between its own read and its own write — the read of the holes and
@@ -1582,7 +1590,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * window. The proof lives with the caller that can make it: the heal of an
    * inner hole (ms#2150) aligns each of its rows once and only once against
    * the transcript before it sends them, and declares the fill as proven. The
-   * deviation from the wording of the issue is arbitrated by the coordinator.
+   * deviation from the wording of the issue is submitted for arbitration
+   * (pending) and stays in force until the coordinator answers.
    *
    * Behaviour-preserving by construction: the rows removed here are exactly the
    * rows `DO NOTHING` would have discarded — except the rows #5322 holds
@@ -1638,8 +1647,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         maxSeq,
         // #5322: the lowest seq the store holds. Below it, a row is one the
         // store does not hold — the range does not start at 0. When the
-        // aggregate does not answer it, the range is assumed to start at 0:
-        // holding less is the safe side.
+        // aggregate does not answer it, the range is assumed to start at 0: the
+        // below-minimum hold is then OFF and those rows are written as they were
+        // before #5322. Unreachable today: MIN(seq) is never NULL for a group
+        // that exists.
         minSeq: Number.isFinite(Number(row.min_seq)) ? Number(row.min_seq) : 0,
         contiguous,
         maxTs: row.max_ts ? new Date(row.max_ts).toISOString() : null,
@@ -1662,7 +1673,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     const kept: MessageRow[] = [];
     for (const [taskId, taskRows] of byTask) {
       const state = stored.get(taskId);
-      // A task the store does not hold: today's send-everything behaviour.
+      // A task the store does not hold: today's send-everything behaviour. The
+      // dense run does not apply there — there is no range to compare to.
       if (!state) {
         kept.push(...taskRows);
         continue;
@@ -1734,8 +1746,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
           `${above.length - run.length} row(s) of the batch sit above the stored top and are NOT ` +
             `written — the batch does not carry every seq from the top up to them (${missing} is the ` +
             `first it lacks), and writing them would open a new inner hole around rows another batch ` +
-            `may be writing there. The rows up to seq ${missing - 1} are written; the rest wait for ` +
-            `the heal of frozen ends (scripts/heal-frozen-claude-sessions.mjs).`
+            `may be writing there. ` +
+            (run.length > 0
+              ? `The rows up to seq ${missing - 1} are written; the rest wait for the heal of ` +
+                `frozen ends (scripts/heal-frozen-claude-sessions.mjs).`
+              : `No row of the batch is written: the batch does not carry the seq ${mark + 1} the ` +
+                `run starts from. The rows wait for the heal of frozen ends ` +
+                `(scripts/heal-frozen-claude-sessions.mjs).`)
         );
       }
 
@@ -1775,7 +1792,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
             `${belowMin.length} row(s) of the batch sit below the lowest seq the store holds for ` +
               `this task (${state.minSeq}) and are NOT written — the store cannot tell where the ` +
               `batch's rows sit there, and a row written there could end up inside a hole another ` +
-              `batch opens later. They wait for the heal of inner holes.`
+              `batch opens later. No heal covers a missing head today: --fill-gaps only sees the ` +
+              `gaps BETWEEN two stored rows (roo-extensions#5355).`
           );
         }
       }

@@ -948,6 +948,13 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
 
     expect(insertedSeqs()).toEqual([]);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(2);
+    // The warning tells the truth about the fate of those rows: no heal covers
+    // a missing head today (roo-extensions#5355). It must not send the operator
+    // to a heal that will not come.
+    const text = String(warn.mock.calls[0][0]);
+    expect(text).toContain('below the lowest seq the store holds');
+    expect(text).toContain('No heal covers a missing head');
+    expect(text).not.toContain('They wait for the heal of inner holes');
     warn.mockRestore();
   });
 
@@ -1640,13 +1647,17 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
     const writer = createWriter();
     await writer.init();
     const { storedRow } = mockHoleRange();
-    quietWarn();
+    const warn = quietWarn();
 
     // The stored top is 29: the run starts at 30, which the batch does not carry.
     await writer.upsertMessages([storedRow(31), storedRow(32)]);
 
     expect(insertCalls()).toHaveLength(0);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(2);
+    // Nothing of the batch landed: the warning must not say that rows were.
+    const text = String(warn.mock.calls[0][0]);
+    expect(text).toContain('No row of the batch is written');
+    expect(text).not.toContain('are written');
   });
 
   /**
@@ -1671,9 +1682,12 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
     await writer.upsertMessages(Array.from({ length: 19 }, (_, i) => row(81 + i, `a${81 + i}`, at(1000 + i))));
     expect(insertedSeqs(0)).toEqual(seqs([81, 99]));
 
-    // B: one row past the top, without the run from it — held, so no hole can
-    // open around the rows A wrote.
-    await writer.upsertMessages([row(84, 'b84', at(2000))]);
+    // B: one row past the run A wrote, without the run from it — held, so no
+    // hole can open around the rows A wrote. The seq is PAST A's run (81..99)
+    // on purpose: a seq inside it would collide with a row A wrote, and a
+    // store with DO NOTHING would discard it — no hole would appear, and the
+    // test would not tell the old rule from the new one.
+    await writer.upsertMessages([row(105, 'b105', at(2000))]);
     expect(insertCalls()).toHaveLength(1);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(1);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -1707,13 +1721,15 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
     const { storedRow } = holeRange();
     const whole = Array.from({ length: 30 }, (_, i) => storedRow(i));
     mockStored([storedOf('task-1', whole)], whole, whole, [{ from: 10, to: 19 }]);
-    quietWarn();
+    const warn = quietWarn();
 
     await writer.upsertMessages([row(30, 'w30', '2026-06-01T10:00:00Z'), row(32, 'w32', '2026-06-01T12:00:00Z')]);
 
     // The run from the top is 30; 31 is not carried, so 32 is not written:
     // writing it would OPEN a hole around the row another batch wrote at 30.
     expect(insertedSeqs()).toEqual([30]);
+    // The run landed: the warning says up to where.
+    expect(String(warn.mock.calls[0][0])).toContain('The rows up to seq 30 are written');
     expect(holeQueries()).toEqual([]);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(1);
   });

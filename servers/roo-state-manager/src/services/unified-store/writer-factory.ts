@@ -84,11 +84,14 @@ export interface MessageAppendCounters {
    */
   preAnchorAbsent: number;
   /**
-   * #5322: rows a batch placed inside an inner hole of a non-contiguous task
-   * that were NOT written — no batch carries the proof of where those rows
-   * sit. A SIGHTING (per batch), not a number of distinct rows. Optional: a
-   * leader published before #5322 carries no such field, and a reader that
-   * does not know it must not fail on it.
+   * #5322: rows a batch placed where the store cannot vouch for them and that
+   * were NOT written — inside an inner hole of a non-contiguous task, BELOW
+   * the lowest seq the store holds, or ABOVE the stored top without the run
+   * from it: no batch carries the proof of where those rows sit. A SIGHTING
+   * (per batch), not a number of distinct rows, and it does not say which of
+   * the three reasons it carries. Optional: a leader published before #5322
+   * carries no such field, and a reader that does not know it must not fail on
+   * it.
    */
   holeHeld?: number;
 }
