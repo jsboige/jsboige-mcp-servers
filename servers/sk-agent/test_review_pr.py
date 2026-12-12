@@ -543,3 +543,46 @@ class TestTierRouting:
         out = self._run(2, runner, manager)
         assert "error" in out
         assert "empty model response" in out["error"]
+
+    @staticmethod
+    def _slow_runner(delay_s: float):
+        async def slow_run(**kwargs):
+            await asyncio.sleep(delay_s)
+            return {"response": "late review", "agents_used": [],
+                    "conversation_type": "group_chat", "steps": []}
+        runner = MagicMock()
+        runner.run = slow_run
+        return runner
+
+    def _run_with_timeout(self, tier, runner, timeout):
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        with patch("sk_agent._get_manager", AsyncMock(return_value=manager)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)):
+            out = asyncio.run(
+                review_pr(repo="x", pr_number=7, tier=tier, timeout=timeout)
+            )
+        return json.loads(out)
+
+    @pytest.mark.parametrize("tier", [2, 3])
+    def test_runner_slower_than_timeout_returns_timeout_error(self, tier):
+        """roo-extensions#5325: tiers >= 2 ran the conversation unbounded
+        (754 s and 816 s measured against 180 s and 300 s)."""
+        out = self._run_with_timeout(tier, self._slow_runner(5), timeout=1)
+        assert "error" in out
+        assert "timed out after 1s" in out["error"]
+        assert "response" not in out
+        assert out["tier"] == tier
+        assert out["timeout_used"] == 1
+        assert out["duration_seconds"] < 4
+
+    def test_runner_within_timeout_is_served(self):
+        out = self._run_with_timeout(2, self._slow_runner(0.05), timeout=5)
+        assert out["response"] == "late review"
+        assert "error" not in out
+
+    def test_zero_timeout_does_not_bound_the_runner(self):
+        """0 = no limit, as for run_conversation."""
+        out = self._run_with_timeout(2, self._slow_runner(0.2), timeout=0)
+        assert out["response"] == "late review"
+        assert "error" not in out
