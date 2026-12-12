@@ -126,6 +126,9 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
             typeof data.pid === 'number'
             && typeof data.since === 'string'
             && Number.isFinite(data.updatedAt)
+            // A finite instant past Date's range (±8.64e15 ms) makes the health
+            // probe's toISOString() throw: it reads as corrupt, not as published.
+            && Math.abs(data.updatedAt) <= 8.64e15
             && (data.counters === null || isCounters(data.counters))
         ) {
             const ageMs = Date.now() - data.updatedAt;

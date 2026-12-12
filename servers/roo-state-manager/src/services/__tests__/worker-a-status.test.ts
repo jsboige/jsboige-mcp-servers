@@ -166,6 +166,13 @@ describe('#5324 — writeWorkerAStatus / readWorkerAStatus', () => {
         const statusPath = await getWorkerAStatusPath(id);
         await fs.writeFile(statusPath, '{"pid":1234,"since":"2026-12-11T21:43:52.000Z","updatedAt":1e999,"counters":{"anchored":7,"held":3,"ambiguous":1,"preAnchorSkipped":2,"preAnchorAbsent":1}}', 'utf-8');
         expect((await readWorkerAStatus(id)).published).toBeNull();
+
+        // updatedAt finite but past Date's range: new Date(9e15).toISOString()
+        // throws, and the health probe formats publishedAt with it.
+        await writeStatusRaw(id, { pid: 1234, since: '2026-12-11T21:43:52.000Z', updatedAt: 9e15, counters: COUNTS });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
+        await writeStatusRaw(id, { pid: 1234, since: '2026-12-11T21:43:52.000Z', updatedAt: -9e15, counters: COUNTS });
+        expect((await readWorkerAStatus(id)).published).toBeNull();
     });
 
     it('computes stale = ageMs > WORKER_A_LOCK_STALE_MS', async () => {
