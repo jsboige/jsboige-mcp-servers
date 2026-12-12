@@ -24,6 +24,8 @@ import { isMeteredConnection } from './metered-connection.js';
 // N-process acceptance test can spawn contenders that run the PRODUCTION
 // primitive instead of a copy of it.
 import { tryAcquireWorkerALeaderLock, ensureWorkerALeadershipForTick } from './worker-a-lock.js';
+// #5324: the leader publishes its message-append counters for the other processes of the machine.
+import { writeWorkerAStatus } from './worker-a-status.js';
 // #4352: PID liveness probe shared by both leader elections (node builtins only).
 import { isProcessAlive } from './pid-liveness.js';
 import { markLeaderLockAttempted } from './lock-participation.js';
@@ -897,6 +899,14 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
             }
         } catch (error) {
             console.error('[Skeleton-Worker] Error during refresh:', error);
+        } finally {
+            // #5324: only the leader's appends make the machine's population, so only
+            // the leader publishes — guarded by the flag because a follower and a
+            // stepped-down leader return above and must never overwrite the leader's
+            // counts with their own.
+            if (state.isWorkerALeader) {
+                await writeWorkerAStatus(state.machineId);
+            }
         }
     }, SKELETON_REFRESH_INTERVAL_MS);
 
