@@ -10,7 +10,8 @@
  */
 
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
-import { join } from 'path';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
 
 // ─────────────────── hoisted mocks (évite les problèmes de hoisting) ───────────────────
 
@@ -56,6 +57,14 @@ function setupScriptReject(message: string) {
 function argvOfCall(i = 0): string[] {
   return mockExecuteScript.mock.calls[i][1] as string[];
 }
+
+/**
+ * Défaut `outputDir` du SUT (#5257) : `<dépôt>/outputs`. `findRooExtensionsRoot()`
+ * s'arrête à la première réussite de `accessSync` — mockée : réussite immédiate —
+ * donc la « racine » détectée est le dossier du SUT, soit le parent de ce test.
+ * Préfixe pris sur `import.meta.url` du test : même normalisation que le SUT.
+ */
+const DEFAULT_OUTPUT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'outputs');
 
 // ─────────────────── tests ───────────────────
 
@@ -124,14 +133,19 @@ Some other content
     expect(scriptPath).toContain(join('scripts', 'roosync', 'generate-mcp-dashboard.ps1'));
   });
 
-  test('utilise outputDir par défaut basé sur ROOSYNC_SHARED_PATH', async () => {
+  test('utilise outputDir par défaut <dépôt>/outputs, local — jamais sous ROOSYNC_SHARED_PATH (#5257)', async () => {
     const dashboardPath = '/mock/shared/path/dashboards/mcp-dashboard-2026-02-22_11-00-00.md';
     setupScriptSuccess(`Fichier: ${dashboardPath}`);
     mockReadFile.mockResolvedValue('');
 
     await roosyncRefreshDashboard({});
 
-    expect(argvOfCall(0)).toEqual(['-Baseline', 'myia-ai-01', '-OutputDir', '/mock/shared/path/dashboards']);
+    const argv = argvOfCall(0);
+    expect(argv).toEqual(['-Baseline', 'myia-ai-01', '-OutputDir', DEFAULT_OUTPUT_DIR]);
+    // Le défaut ne dérive PLUS du chemin partagé (GDrive) : l'écrivain de #5257
+    // est exactement `${sharedPath}/dashboards` — il ne doit pas revenir.
+    expect(argv[3]).not.toContain('/mock/shared/path');
+    expect(argv[3]).not.toContain('dashboards');
   });
 
   test('timestamp utilise toISOString si pas de match de pattern dans le chemin', async () => {
@@ -164,7 +178,7 @@ Some other content
     await roosyncRefreshDashboard({ baseline: payload });
 
     const argv = argvOfCall(0);
-    expect(argv).toEqual(['-Baseline', payload, '-OutputDir', '/mock/shared/path/dashboards']);
+    expect(argv).toEqual(['-Baseline', payload, '-OutputDir', DEFAULT_OUTPUT_DIR]);
     // L'argv ne peut pas se scinder : exactement 4 éléments, aucun échappement.
     expect(argv.filter((a) => a.includes('Baseline'))).toHaveLength(1);
   });
@@ -195,7 +209,7 @@ Some other content
     // Le repli porte explicitement powershell.exe (#2368)
     expect(mockCtorConfigs[1]).toMatchObject({ powershellPath: 'powershell.exe' });
     // Même argv rejoué à l'identique
-    expect(argvOfCall(1)).toEqual(['-Baseline', 'myia-ai-01', '-OutputDir', '/mock/shared/path/dashboards']);
+    expect(argvOfCall(1)).toEqual(['-Baseline', 'myia-ai-01', '-OutputDir', DEFAULT_OUTPUT_DIR]);
   });
 
   test("#4149 : «Script not found» n'est PAS un ENOENT de spawn — pas de repli, échec direct", async () => {
