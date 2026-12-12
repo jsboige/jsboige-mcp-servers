@@ -456,6 +456,64 @@ class TestReviewPrRealFunction:
         assert parsed["response"] == "LGTM"
         assert "error" not in parsed
 
+    # --- roo-extensions#5335: usage and model forwarded from call_agent ---
+
+    def test_call_agent_empty_error_keeps_usage_and_model(self):
+        """The measured case: a reasoning model spends the whole completion
+        cap before any visible output. call_agent's empty-response error
+        carries usage; review_pr must not drop it."""
+        mgr = self._manager_returning({
+            "error": "empty model response — agent.invoke produced no output",
+            "agent_used": "fast-reviewer",
+            "model_used": "glm-5.3-flash",
+            "usage": {"prompt_tokens": 21000, "completion_tokens": 4096},
+        })
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)):
+            out = asyncio.run(review_pr(repo="x", pr_number=7, tier=1))
+        parsed = json.loads(out)
+        assert "empty model response" in parsed["error"]
+        assert parsed["usage"] == {"prompt_tokens": 21000, "completion_tokens": 4096}
+        assert parsed["model_used"] == "glm-5.3-flash"
+
+    def test_empty_body_without_error_keeps_usage(self):
+        mgr = self._manager_returning({
+            "response": "", "model_used": "glm-5",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4096},
+        })
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)):
+            out = asyncio.run(review_pr(repo="x", pr_number=7, tier=1))
+        parsed = json.loads(out)
+        assert "empty model response" in parsed["error"]
+        assert parsed["usage"]["completion_tokens"] == 4096
+        assert parsed["model_used"] == "glm-5"
+
+    def test_success_payload_carries_usage(self):
+        mgr = self._manager_returning({
+            "response": "LGTM", "model_used": "glm-5",
+            "usage": {"prompt_tokens": 50, "completion_tokens": 7},
+        })
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)):
+            out = asyncio.run(review_pr(repo="x", pr_number=7, tier=1))
+        parsed = json.loads(out)
+        assert parsed["response"] == "LGTM"
+        assert parsed["usage"] == {"prompt_tokens": 50, "completion_tokens": 7}
+
+    def test_usage_absent_in_absent_out(self):
+        """No usage reported = no usage field (never a zero-filled one, which
+        would read as a measured free call)."""
+        mgr = self._manager_returning(
+            {"error": "call_agent timed out after 60s", "timeout": 60}
+        )
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)):
+            out = asyncio.run(review_pr(repo="x", pr_number=7, tier=1))
+        parsed = json.loads(out)
+        assert "usage" not in parsed
+        assert "model_used" not in parsed
+        ok = self._manager_returning({"response": "LGTM", "model_used": "glm-5"})
+        with patch("sk_agent._get_manager", AsyncMock(return_value=ok)):
+            parsed_ok = json.loads(asyncio.run(review_pr(repo="x", pr_number=7, tier=1)))
+        assert "usage" not in parsed_ok
+
 
 class TestTierRouting:
     """#1587 tier routing: tiers >= 2 must run the ConversationRunner preset.

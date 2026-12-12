@@ -15,9 +15,10 @@
       "model_id": "glm-5.3",
       "vision": false,
       "thinking": true,
-      "description": "GLM-5.3 reasoning via the fleet hub — quality roles. Supersedes glm-5.1/glm-5 (user mandate 22/09: glm-5.1 obsolete). request_timeout_s 1200 (measured po-2028 18/11, nb_coder verify #27104): GLM-5.3 thinking on the ~97K-char verify prompt exceeds 10 min; the undeclared 300 s client budget killed the call at exactly 600 s (APITimeoutError after the openai retry). The coupled call_agent wait_for ceiling follows the declared budget (#3797).",
+      "description": "GLM-5.3 reasoning via the fleet hub — quality roles. Supersedes glm-5.1/glm-5 (user mandate 22/09: glm-5.1 obsolete). request_timeout_s 1200 (measured po-2028 18/11, nb_coder verify #27104): GLM-5.3 thinking on the ~97K-char verify prompt exceeds 10 min; the undeclared 300 s client budget killed the call at exactly 600 s (APITimeoutError after the openai retry). The coupled call_agent wait_for ceiling follows the declared budget (#3797). max_tokens 16000 (roo-extensions#5335): reasoning spends the global 4096-token completion cap before any visible output on a large review (the integration-reviewer of review_pr tier 2 runs on this model); 16000 is the value measured on swift-1.5-27b, the other reasoning review model (4096 -> empty response with completion_tokens 4096; 16000 -> full review of a 1 355-line diff in 7 090 tokens). Not yet measured on glm-5.3 itself: review_pr now returns usage, so the next large review says whether the cap is reached.",
       "context_window": 200000,
-      "request_timeout_s": 1200
+      "request_timeout_s": 1200,
+      "max_tokens": 16000
     },
     {
       "id": "glm-5.3-flash",
@@ -65,7 +66,7 @@
     },
 
     {
-      "_comment": "=== vLLM local models (direct endpoint, fleet-hosted on ai-01 — measured N=16 ≈ 760-870 tok/s aggregate, <3% util on 22/09; purged: omnicoder-9b, GPU 2 freed 30/04) === Per-model budget overrides (#3797, ALL optional, absent = current behaviour): \"request_timeout_s\": 600 (OpenAI client budget, default 300; declaring it ALSO raises the coupled call_agent wait_for ceiling to max(caller timeout, request_timeout_s + 30) — use case: notebook-auditor under parallel load bumps into 300 s), \"max_tokens\": 8000 (default output budget; precedence per-call/agent_spec > model > global sampling; use case: a thinking model burning the global 4096 on reasoning before answering), \"extra_body\": {\"chat_template_kwargs\": {\"thinking_budget\": 2048}} (generic vLLM passthrough; model keys override sampling-derived top_k/min_p/repetition_penalty; chat_template_kwargs deep-merged with the enable_thinking injection). Deployment of real values is a separate, per-model decision — none activated here. Timeout chain doc: README 'Timeout chain'.",
+      "_comment": "=== vLLM local models (direct endpoint, fleet-hosted on ai-01 — measured N=16 ≈ 760-870 tok/s aggregate, <3% util on 22/09; purged: omnicoder-9b, GPU 2 freed 30/04) === Per-model budget overrides (#3797, ALL optional, absent = current behaviour): \"request_timeout_s\": 600 (OpenAI client budget, default 300; declaring it ALSO raises the coupled call_agent wait_for ceiling to max(caller timeout, request_timeout_s + 30) — use case: notebook-auditor under parallel load bumps into 300 s), \"max_tokens\": 8000 (default output budget; precedence per-call/agent_spec > model > global sampling; use case: a thinking model burning the global 4096 on reasoning before answering), \"extra_body\": {\"chat_template_kwargs\": {\"thinking_budget\": 2048}} (generic vLLM passthrough; model keys override sampling-derived top_k/min_p/repetition_penalty; chat_template_kwargs deep-merged with the enable_thinking injection). Deployment of real values is a separate, per-model decision — activated for this entry and glm-5.3 only (max_tokens 16000, roo-extensions#5335: measured 12/12 on this model, 4096 -> empty response with completion_tokens 4096 on a 55 439-char diff, 16000 -> full reviews in 5 603 and 7 090 tokens). Timeout chain doc: README 'Timeout chain'.",
       "id": "swift-1.5-27b",
       "enabled": true,
       "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
@@ -75,7 +76,8 @@
       "vision": true,
       "thinking": true,
       "description": "Swift-1.5-27B (Qwen3.8 base, AWQ W4A16) — fleet vLLM medium (ai-01), 262K ctx, vision+thinking. Canonical id since 11/10 (fleet audit #3411, option A): the served engine name, so list_agents states what actually runs. Supersedes a pre-rename alias id (template alias retired 2026-11-15, #3401) — the succeeds field lets a not-yet-synced seat inherit its local pre-rename entry's key and endpoint. Fleet default since 22/09 (user mandate).",
-      "context_window": 262144
+      "context_window": 262144,
+      "max_tokens": 16000
     },
     {
       "id": "swift-1.5-27b-no-thinking",

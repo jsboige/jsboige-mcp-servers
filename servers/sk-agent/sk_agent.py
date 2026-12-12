@@ -4799,6 +4799,17 @@ async def review_pr(
 
     elapsed = round(time.time() - start, 1)
 
+    # roo-extensions#5335: call_agent attaches the model and the summed token
+    # usage to its result, its empty-response error included. Forwarding them
+    # lets an empty review say whether the completion cap was spent
+    # (completion_tokens == the model's max_tokens). Absent in, absent out.
+    forwarded = {}
+    if isinstance(result, dict):
+        if result.get("model_used"):
+            forwarded["model_used"] = result["model_used"]
+        if isinstance(result.get("usage"), dict):
+            forwarded["usage"] = result["usage"]
+
     # Propagate errors (timeout, agent resolution, etc.) instead of silently
     # returning empty response. Fixes #1587 — review_pr returned response=""
     # when call_agent timed out because the error dict lacked "response" key.
@@ -4811,6 +4822,7 @@ async def review_pr(
             # #3797: call_agent reports the ceiling it actually applied,
             # which the model coupling may have raised above the tier value.
             "timeout_used": result.get("timeout", effective_timeout),
+            **forwarded,
         }, indent=2, ensure_ascii=False)
 
     response_text = result.get("response", "") if isinstance(result, dict) else str(result)
@@ -4822,6 +4834,7 @@ async def review_pr(
             "tier": tier,
             "duration_seconds": elapsed,
             "timeout_used": effective_timeout,
+            **forwarded,
         }, indent=2, ensure_ascii=False)
 
     payload = {
@@ -4831,6 +4844,8 @@ async def review_pr(
         "tier": tier,
         "duration_seconds": elapsed,
     }
+    if "usage" in forwarded:
+        payload["usage"] = forwarded["usage"]
     if tier >= 2 and isinstance(result, dict):
         payload["conversation_used"] = conv_id
         payload["conversation_type"] = result.get("conversation_type", "")
