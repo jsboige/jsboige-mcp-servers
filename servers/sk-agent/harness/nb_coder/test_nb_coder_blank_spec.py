@@ -92,7 +92,23 @@ def test_force_solved_beats_the_exercise_regex():
 
 def test_a_pipe_in_the_first_line_is_escaped_in_the_table():
     row = bs.inventory(notebook(code("print(a | b)")), bs.LANGS["csharp"])[0]
-    assert bs.render_row(row) == "| 0 | `print(a \\| b)` | calcul | mêmes entrées, mêmes calculs, assertions exécutables |"
+    assert bs.render_row(row) == "| 0 | `print(a \\| b)` | calcul | mêmes entrées, mêmes calculs, sorties affichées |"
+
+
+def test_the_spec_forbids_parity_scaffolding_in_the_notebook():
+    """CoursIA#31679: parity lives in the attestation; the notebook keeps at most one sentence.
+
+    The instruction used to demand an EXECUTABLE assertion per displayed value — the measured
+    cause of ten merged C# twins carrying references to Python cell numbers and control throws.
+    """
+    body = bs.render_body(SPEC, measure(), ctx())
+    assert "assertion EXÉCUTABLE" not in body
+    assert "assertions exécutables" not in body
+    assert "assertions comprises" not in body
+    assert "HORS du carnet" in body
+    assert "twin_pairs.d" in body
+    assert "au plus UNE phrase" in body
+    assert "numéro de cellule de la source" in body
 
 
 def test_import_roots_are_sorted_and_deduplicated():

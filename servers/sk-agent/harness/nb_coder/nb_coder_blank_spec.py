@@ -172,13 +172,13 @@ def inventory(nb: dict, lang: Lang, force_solved=(), force_exo=(), force_pre=())
         lines = [ln for ln in cell_source(c).splitlines() if ln.strip()]
         first = lines[0] if lines else ""
         if i in force_solved:
-            arch, eq = "exemple résolu", "porté entièrement, assertions comprises (PAS un stub)"
+            arch, eq = "exemple résolu", "porté entièrement (PAS un stub)"
         elif i in force_exo or EXO.search("\n".join(lines[:5])):
             arch, eq = "exercice", "stub compilable // TODO etudiant"
         elif i in force_pre or IMPORT_FIRST.match(first):
             arch, eq = "préambule", lang.preamble
         else:
-            arch, eq = "calcul", "mêmes entrées, mêmes calculs, assertions exécutables"
+            arch, eq = "calcul", "mêmes entrées, mêmes calculs, sorties affichées"
         rows.append({"index": i, "first": first.strip(), "archetype": arch, "equivalent": eq})
     return rows
 
@@ -453,12 +453,18 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     ncode = len(rows)
     readme = spec.get("readme", "ligne du README de série mise à jour")
     bullets = [
-        "Rejouer les MÊMES entrées que la source et retrouver les MÊMES valeurs : chaque valeur que la source "
-        "affiche est retrouvée par le jumeau et portée par une assertion EXÉCUTABLE qui lève si la valeur diffère "
-        "de l'attendu.",
+        "Rejouer les MÊMES entrées que la source et retrouver les MÊMES valeurs : chaque quantité que la source "
+        "affiche est CALCULÉE et AFFICHÉE par la cellule du jumeau (sortie réelle), jamais comparée en dur à une "
+        "valeur du jumeau Python. Aucun échafaudage de vérification de parité dans le carnet (CoursIA#31679) : "
+        "pas d'assertion contre une sortie du jumeau, pas de renvoi à un numéro de cellule de la source (il "
+        "devient faux dès qu'une cellule y est insérée), pas de `throw` de contrôle qui empêcherait l'apprenant "
+        "de changer un paramètre. La parité vit HORS du carnet — attestation `scripts/notebook_tools/"
+        "twin_pairs.d/` et garde `twin-parity-changed` ; le carnet garde au plus UNE phrase de conclusion sur "
+        "la fidélité au jumeau.",
         *measured,
         f"Les données et références que le jumeau Python AFFICHE et que le carnet {lang.label} reprend telles "
-        "quelles restent des données CITÉES, marquées comme telles : jamais les présenter comme recalculées ici.",
+        "quelles restent des données CITÉES, marquées comme telles : jamais les présenter comme recalculées ici, "
+        "et jamais désignées par un numéro de cellule de la source.",
         "Les exercices de la source deviennent des stubs compilables et exécutables sans erreur volontaire, "
         "`// TODO etudiant`, sans solution et sans indice AJOUTÉ : les consignes et les indices écrits dans la "
         "source sont conservés.",

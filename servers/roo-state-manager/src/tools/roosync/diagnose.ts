@@ -18,6 +18,8 @@ import { getServerCapabilities } from '@vibesync/core/utils/server-capabilities'
 import { getLocalIdentityDiagnostic } from '../../utils/message-helpers.js';
 
 import { getDiagnoseVibeSyncPort } from '../../services/diagnose-registry.js';
+import type { MessageAppendCounters } from '../../services/unified-store/writer-factory.js';
+import type { WorkerAReading } from '../../services/worker-a-status.js';
 
 // V-side adapters remain lazy (#1910), behind the core diagnostic contract.
 
@@ -682,6 +684,119 @@ async function handleTestAction(
   };
 }
 
+function appendCountersFields(counters: MessageAppendCounters | null) {
+    return {
+        anchored: counters?.anchored ?? null,
+        held: counters?.held ?? null,
+        ambiguous: counters?.ambiguous ?? null,
+        preAnchorSkipped: counters?.preAnchorSkipped ?? null,
+        preAnchorAbsent: counters?.preAnchorAbsent ?? null,
+    };
+}
+
+function formatAppendCounters(counters: MessageAppendCounters): string {
+    return `anchored ${counters.anchored}, held ${counters.held} (ambiguous ${counters.ambiguous}), ` +
+        `pre-anchor skips ${counters.preAnchorSkipped} (absent ${counters.preAnchorAbsent}; per append, not distinct rows)`;
+}
+
+function formatAge(ageMs: number): string {
+    return ageMs < 120_000
+        ? `${Math.max(0, Math.round(ageMs / 1000))}s`
+        : `${Math.round(ageMs / 60_000)} min`;
+}
+
+/**
+ * #5324 — the message-append counters `health` reports are the machine's Worker A
+ * LEADER's: the refresh that appends runs on the leader alone, so a follower's own
+ * counters read `counted` with zeros while the leader appends (ai-01, 11/12 22:33Z).
+ * The leader answers live; any other process reads what the leader published.
+ */
+function messageAppendsForHealth(
+    workerA: WorkerAReading,
+    own: MessageAppendCounters | null,
+    processStartedAt: string,
+): { block: Record<string, unknown>; summary: string } {
+    if (workerA.thisProcessIsLeader) {
+        return {
+            block: {
+                scope: 'machine-leader',
+                role: 'leader',
+                pid: process.pid,
+                leaderPid: process.pid,
+                source: 'this-process',
+                status: own ? 'counted' : 'no-pg-writer',
+                since: processStartedAt,
+                publishedAt: null,
+                stale: null,
+                currentLeader: true,
+                ...appendCountersFields(own),
+                thisProcess: null,
+            },
+            summary: `Message appends (this process is the Worker A leader of this machine, PID ${process.pid}, since ${processStartedAt}): ` +
+                (own ? formatAppendCounters(own) : 'not counted (no PG writer in this process)'),
+        };
+    }
+
+    // A follower's own counts are the lazy-load appends it made itself: kept
+    // apart, never mixed into the leader's.
+    const thisProcess = { status: own ? 'counted' : 'no-pg-writer', ...appendCountersFields(own) };
+    const published = workerA.published;
+
+    if (!published) {
+        const leader = workerA.lockPid !== null
+            ? `(PID ${workerA.lockPid}), which published no counters (leader on a build without #5324, indexing disabled, or no tick completed yet)`
+            : '— no readable Worker A lock on this machine — and no leader published counters';
+        return {
+            block: {
+                scope: 'machine-leader',
+                role: 'follower',
+                pid: process.pid,
+                leaderPid: workerA.lockPid,
+                source: 'none',
+                status: 'no-leader-status',
+                since: null,
+                publishedAt: null,
+                stale: null,
+                currentLeader: null,
+                ...appendCountersFields(null),
+                thisProcess,
+            },
+            summary: `Message appends: NOT COUNTED — this process (PID ${process.pid}) is a Worker A follower; the counts belong to the machine's leader ${leader}`,
+        };
+    }
+
+    const caveats: string[] = [];
+    if (published.stale) {
+        caveats.push(`STALE: no leader tick completed within the ${published.staleAfterMs / 60_000}-min lock window`);
+    }
+    if (published.fromCurrentLeader === false) {
+        caveats.push(`from the PREVIOUS leader: the lock is now held by PID ${workerA.lockPid}, which has not completed a tick yet`);
+    } else if (published.fromCurrentLeader === null) {
+        caveats.push('Worker A lock unreadable: cannot tell whether this leader is current');
+    }
+
+    return {
+        block: {
+            scope: 'machine-leader',
+            role: 'follower',
+            pid: process.pid,
+            leaderPid: published.pid,
+            source: 'leader-status',
+            status: published.counters ? 'counted' : 'no-pg-writer',
+            since: published.since,
+            publishedAt: new Date(published.updatedAt).toISOString(),
+            stale: published.stale,
+            currentLeader: published.fromCurrentLeader,
+            ...appendCountersFields(published.counters),
+            thisProcess,
+        },
+        summary: `Message appends (Worker A leader of this machine, PID ${published.pid}, since ${published.since}, published ${formatAge(published.ageMs)} ago` +
+            (caveats.length ? ` — ${caveats.join('; ')}` : '') +
+            `; this process, PID ${process.pid}, is a follower: these are the leader's counts, not its own): ` +
+            (published.counters ? formatAppendCounters(published.counters) : 'not counted (no PG writer in the leader process)'),
+    };
+}
+
 /**
  * #1747 sub-issue B: Health-check du cache skeleton 3-tier.
  * Retourne le nombre de skeletons par tier et la configuration active.
@@ -737,38 +852,23 @@ async function handleHealthAction(
       ? ` — STALE (age ${ageSec}s; refreshes on next read)`
       : ` — fresh (age ${ageSec}s)`;
 
-  // #5278 — the writer's message-append counters. A batch held for long was
-  // visible only through a console.warn limited to one line per task per hour.
-  // The writer is a per-process singleton (one MCP server per session): the
-  // counts cover THIS process, since it started — never a machine total. Read
-  // without creating the writer.
+  // #5278/#5324 — a batch held for long was visible only through a console.warn
+  // limited to one line per task per hour. The counts are the machine's Worker A
+  // leader's (see messageAppendsForHealth), read without creating any writer.
   const { readMessageAppendCounters } = await import('../../services/unified-store/writer-factory.js');
-  const appends = readMessageAppendCounters();
-  const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
-  const appendsSummary = appends
-    ? `anchored ${appends.anchored}, held ${appends.held} (ambiguous ${appends.ambiguous}), ` +
-      `pre-anchor skips ${appends.preAnchorSkipped} (absent ${appends.preAnchorAbsent}; per append, not distinct rows)`
-    : 'not counted (no PG writer in this process)';
+  const { readWorkerAStatus, resolveWorkerAMachineId, processStartedAtIso } = await import('../../services/worker-a-status.js');
+  const workerA = await readWorkerAStatus(resolveWorkerAMachineId());
+  const appends = messageAppendsForHealth(workerA, readMessageAppendCounters(), processStartedAtIso());
 
   return {
     success: true,
     action: 'health',
     timestamp,
-    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | Message appends (this process, since ${processStartedAt}): ${appendsSummary}`,
+    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | ${appends.summary}`,
     data: {
       measuredSource: 'memory-skeleton-cache',
       pgConversationTier: pgTier,
-      // scope is part of the reading: another session's process counts its own.
-      messageAppends: {
-        scope: 'process',
-        since: processStartedAt,
-        status: appends ? 'counted' : 'no-pg-writer',
-        anchored: appends?.anchored ?? null,
-        held: appends?.held ?? null,
-        ambiguous: appends?.ambiguous ?? null,
-        preAnchorSkipped: appends?.preAnchorSkipped ?? null,
-        preAnchorAbsent: appends?.preAnchorAbsent ?? null,
-      },
+      messageAppends: appends.block,
       tiers: {
         tier1_roo: { enabled: true, count: stats.tier1_roo },
         tier2_claude: { enabled: stats.config.enableClaudeTier, count: stats.tier2_claude },

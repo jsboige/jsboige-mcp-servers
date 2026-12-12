@@ -19,14 +19,25 @@
  *
  * DRY-RUN BY DEFAULT: it plans and prints counts, it writes nothing.
  *
+ * --fill-gaps (#5303) is a second mode, for ONE session: the store holds the
+ * session's rows but with INNER holes (a rejected batch: 500 seqs missing
+ * between two stored rows), which the end heal cannot reach — its anchor is the
+ * stored top, past the holes. For each hole the script proves the span against
+ * the transcript: the stored rows just below and just above must sit exactly N
+ * rows apart, uniquely, over the WHOLE transcript; then those N rows are
+ * written at the hole's seqs. Zero or several such spans write nothing — the
+ * store has no delete and no update, so a wrong row would stay forever.
+ *
  * Usage (from servers/roo-state-manager/, after `npm run build`):
  *   node scripts/heal-frozen-claude-sessions.mjs                      # dry-run, every session
  *   node scripts/heal-frozen-claude-sessions.mjs --apply              # live
  *   node scripts/heal-frozen-claude-sessions.mjs --apply --limit 20   # the 20 most frozen first
  *   node scripts/heal-frozen-claude-sessions.mjs --task claude-<project>--<sessionUuid>
  *   node scripts/heal-frozen-claude-sessions.mjs --min-lag-hours 1 --max-rows 50000
+ *   node scripts/heal-frozen-claude-sessions.mjs --fill-gaps --task claude-<project>--<sessionUuid>
  *
- * Bounded on purpose: --limit sessions per run, --max-rows rows per session.
+ * Bounded on purpose: --limit sessions per run, --max-rows rows per session
+ * (per hole in --fill-gaps mode).
  * Re-running continues from the new stored top.
  *
  * The store is asked 200 sessions at a time. A slice that meets the pool's
@@ -39,7 +50,10 @@
  *
  * Exit code: 0 when the run did what it was asked; 1 when it could not measure
  * the store (`error`, in either mode) or, LIVE only, when a requested heal did
- * not happen (`write-failed`, `ambiguous-anchor`); 2 when nothing was run.
+ * not happen (`write-failed`, `ambiguous-anchor`; in --fill-gaps mode a hole
+ * not filled — `write-failed`, `ambiguous-gap`, `gap-unaligned`,
+ * `context-unproven`, `gap-too-large`); 2 when nothing was run (including --fill-gaps without the
+ * --task it requires).
  */
 
 import { resolveBuildDir } from './lib/resolve-build-dir.mjs';
@@ -91,22 +105,36 @@ const MAX_ROWS = intOpt('--max-rows');
 const MIN_LAG = Number.parseFloat(readOpt('--min-lag-hours') ?? '');
 const MIN_LAG_HOURS = Number.isFinite(MIN_LAG) && MIN_LAG >= 0 ? MIN_LAG : undefined;
 const TASK = readOpt('--task');
+// #5303 — the second mode: fill the INNER holes of one session's rows.
+const FILL_GAPS = args.includes('--fill-gaps');
 
 if (HELP) {
-  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--help]
+  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--fill-gaps] [--help]
 
                 DRY-RUN by default: plans and prints counts, writes nothing.
   --apply            Write the planned rows into the unified store.
   --limit N          At most N sessions this run (the most frozen first).
-  --max-rows N       At most N rows per session (default 100000).
+  --max-rows N       At most N rows per session (default 100000); in
+                     --fill-gaps mode, per hole.
   --min-lag-hours H  Only sessions whose header is at least H hours ahead of
                      their last stored row (default 24).
   --task ID          One session only (claude-<project>--<sessionUuid>).
+  --fill-gaps        Fill the INNER holes of the store's rows for --task: the
+                     seqs a rejected batch left missing between two stored rows
+                     (the end heal cannot reach them). REQUIRES --task. Each
+                     hole is filled only when the transcript proves the span
+                     exactly N rows, uniquely, over the whole file.
   --help             Show this help.
 
 Runs on the seat that holds the transcripts. Requires a fresh build ("npm run build").
 Loads .env automatically. Re-running continues from the new stored top.`);
   process.exit(0);
+}
+
+// --fill-gaps is a one-session proof: without --task there is no span to prove.
+if (FILL_GAPS && !TASK) {
+  console.error('--fill-gaps fills the holes of ONE session: --task is required (claude-<project>--<sessionUuid>). Nothing was done.');
+  process.exit(2);
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -115,7 +143,7 @@ const envLoaded = loadEnv(path.join(RSM_ROOT, '.env'));
 
 // Dynamic imports against the compiled build (vintage-aware via resolveBuildDir).
 const buildUrl = (rel) => pathToFileURL(path.join(resolveBuildDir(RSM_ROOT), rel)).href;
-const [{ ClaudeStorageDetector }, { healFrozenSessions }, { getUnifiedStoreWriter }] = await Promise.all([
+const [{ ClaudeStorageDetector }, { healFrozenSessions, fillSeqGaps }, { getUnifiedStoreWriter }] = await Promise.all([
   import(buildUrl('utils/claude-storage-detector.js')),
   import(buildUrl('services/unified-store/heal-frozen-ends.js')),
   import(buildUrl('services/unified-store/writer-factory.js')),
@@ -140,7 +168,9 @@ if (!liveWriter) {
   process.exit(2);
 }
 if (APPLY) {
-  console.log('⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
+  console.log(FILL_GAPS
+    ? '⚠️  LIVE mode — the proven inner holes of this session WILL be written into the unified store.'
+    : '⚠️  LIVE mode — the missing end of the frozen sessions WILL be written into the unified store.');
 }
 
 // This seat's Claude sessions: the live scan's per-session taskId and its transcript.
@@ -174,6 +204,46 @@ if (TASK) {
 }
 console.log(`Claude sessions on this seat: ${taskIds.length}`);
 console.log('');
+
+if (FILL_GAPS) {
+  // #5303 — one session's inner holes, proven against its own transcript.
+  const report = await fillSeqGaps(TASK, {
+    writer,
+    transcriptPath: transcripts.get(TASK) ?? null,
+    apply: APPLY,
+    maxRows: MAX_ROWS,
+  });
+  console.log('=== Result ===');
+  console.log(`  task:               ${report.taskId}`);
+  console.log(`  status:             ${report.status}`);
+  console.log(`  holes:              ${report.gaps.length}`);
+  console.log(`  rows planned:       ${report.rowsPlanned}`);
+  if (APPLY) console.log(`  rows written:       ${report.rowsLanded}`);
+  if (report.skippedLines !== undefined) console.log(`  skipped lines:      ${report.skippedLines}`);
+  if (report.error) console.log(`  error:              ${report.error}`);
+  if (report.gaps.length) {
+    console.log('');
+    console.log('  per hole (seqs, status, rows planned, rows landed):');
+    for (const gap of report.gaps) {
+      const landed = gap.rowsLanded !== undefined ? ` landed=${gap.rowsLanded}` : '';
+      const error = gap.error ? ` — ${gap.error}` : '';
+      console.log(`    ${gap.from}..${gap.to}  ${gap.status}  planned=${gap.rowsPlanned}${landed}${error}`);
+    }
+  }
+  // The same exit style as the end heal: `error` fails in EITHER mode; LIVE
+  // only, a requested fill that did not happen (`partial`) fails too. A dry-run
+  // writes nothing on purpose: it reports those in the holes and exits 0.
+  const failed = report.status === 'error' || (APPLY && report.status === 'partial');
+  console.log('');
+  if (failed) {
+    console.log(`${APPLY ? 'LIVE' : 'DRY RUN'} fill-gaps FAILED for part of the run (exit 1) — see the per-hole lines above.`);
+  } else if (!APPLY) {
+    console.log('DRY RUN complete — 0 rows written. Re-run with --apply to write the planned rows.');
+  } else {
+    console.log('LIVE fill-gaps complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.');
+  }
+  process.exit(failed ? 1 : 0);
+}
 
 const { reports, totals } = await healFrozenSessions({
   writer,

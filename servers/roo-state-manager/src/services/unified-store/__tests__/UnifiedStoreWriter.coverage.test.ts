@@ -125,6 +125,11 @@ describe('NullUnifiedStoreWriter — silent no-op contract', () => {
     expect(await w.ping()).toBe(false);
   });
 
+  test('#5303: readMessageSeqGaps() answers with no hole', async () => {
+    const w = new NullUnifiedStoreWriter();
+    await expect(w.readMessageSeqGaps('task-1')).resolves.toEqual([]);
+  });
+
   test('multiple Null instances are independent', async () => {
     const a = new NullUnifiedStoreWriter();
     const b = new NullUnifiedStoreWriter();

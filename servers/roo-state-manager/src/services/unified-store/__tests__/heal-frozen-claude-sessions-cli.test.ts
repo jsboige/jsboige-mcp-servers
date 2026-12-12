@@ -25,7 +25,10 @@ const SCRIPTS = path.resolve(HERE, '../../../../scripts');
 const STUBS: Record<string, string> = {
   'utils/claude-storage-detector.js': `
     export const ClaudeStorageDetector = {
-      async detectStorageLocations() { return []; },
+      async detectStorageLocations() {
+        const dir = process.env.HEAL_CLI_PROJECT_DIR;
+        return dir ? [{ projectPath: dir }] : [];
+      },
     };
   `,
   'services/unified-store/writer-factory.js': `
@@ -43,13 +46,22 @@ const STUBS: Record<string, string> = {
       return { reports: [], totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0,
         slicesSplit: Number(process.env.HEAL_CLI_SLICES_SPLIT ?? 0) } };
     }
+    export async function fillSeqGaps(taskId) {
+      const report = JSON.parse(process.env.HEAL_CLI_FILL_REPORT ?? '{"status":"no-gaps","gaps":[]}');
+      return { taskId, rowsPlanned: 0, rowsLanded: 0, ...report };
+    }
   `,
 };
 
 let root: string;
 
 /** Run the real script; `byStatus` is what its heal reports for the run. */
-function runCli(args: string[], byStatus: Record<string, number>, slicesSplit = 0) {
+function runCli(
+  args: string[],
+  byStatus: Record<string, number>,
+  slicesSplit = 0,
+  extraEnv: Record<string, string> = {},
+) {
   // A scrubbed env: nothing inherited can reach a real store.
   const result = spawnSync(
     process.execPath,
@@ -60,6 +72,7 @@ function runCli(args: string[], byStatus: Record<string, number>, slicesSplit = 
         SystemRoot: process.env.SystemRoot,
         HEAL_CLI_BY_STATUS: JSON.stringify(byStatus),
         HEAL_CLI_SLICES_SPLIT: String(slicesSplit),
+        ...extraEnv,
       },
       encoding: 'utf-8',
       timeout: 30_000,
@@ -153,5 +166,130 @@ describe('heal-frozen-claude-sessions.mjs — exit code of the run (#5266)', () 
     const run = runCli([], { healed: 5 }, 0);
     expect(run.stdout).not.toContain('slices cut');
     expect(run.status, run.stderr).toBe(0);
+  });
+});
+
+describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
+  const TASK = 'claude-proj--abc';
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), 'rsm-heal-cli-test-'));
+    mkdirSync(path.join(root, 'scripts', 'lib'), { recursive: true });
+    copyFileSync(
+      path.join(SCRIPTS, 'heal-frozen-claude-sessions.mjs'),
+      path.join(root, 'scripts', 'heal-frozen-claude-sessions.mjs')
+    );
+    copyFileSync(
+      path.join(SCRIPTS, 'lib', 'resolve-build-dir.mjs'),
+      path.join(root, 'scripts', 'lib', 'resolve-build-dir.mjs')
+    );
+    writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
+    for (const [rel, source] of Object.entries(STUBS)) {
+      const file = path.join(root, 'build', rel);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, source);
+    }
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** This seat holds a transcript for `claude-proj--abc`. */
+  function seatWithTranscript(): Record<string, string> {
+    const project = path.join(root, 'projects', 'proj');
+    mkdirSync(project, { recursive: true });
+    writeFileSync(path.join(project, 'abc.jsonl'), '{}\n');
+    return { HEAL_CLI_PROJECT_DIR: project };
+  }
+
+  test('--fill-gaps without --task is refused with a clear message, before anything runs', () => {
+    const run = runCli(['--fill-gaps'], {});
+
+    expect(run.stderr).toContain('--task is required');
+    expect(run.status, run.stderr).toBe(2);
+    // The store was not even reached: the refusal is arg parsing.
+    expect(run.stdout).not.toContain('Writer:');
+  });
+
+  test('the help lists --fill-gaps and its --task requirement', () => {
+    const run = runCli(['--help'], {});
+
+    expect(run.stdout).toContain('--fill-gaps');
+    expect(run.stdout).toContain('REQUIRES --task');
+    expect(run.status).toBe(0);
+  });
+
+  test('a dry-run prints one line per hole and the totals, and exits 0', () => {
+    const report = {
+      status: 'filled',
+      gaps: [{ from: 3, to: 4, status: 'planned', rowsPlanned: 2 }],
+      rowsPlanned: 2,
+      rowsLanded: 0,
+    };
+    const run = runCli(
+      ['--fill-gaps', '--task', TASK],
+      {},
+      0,
+      { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
+    );
+
+    expect(run.stdout).toContain('3..4');
+    expect(run.stdout).toContain('planned=2');
+    expect(run.stdout).toContain('DRY RUN complete');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a LIVE run exits 1 when a hole was not filled — the fill was asked for and did not happen', () => {
+    const report = {
+      status: 'partial',
+      gaps: [
+        { from: 3, to: 4, status: 'filled', rowsPlanned: 2, rowsLanded: 2 },
+        { from: 7, to: 8, status: 'ambiguous-gap', rowsPlanned: 0 },
+      ],
+      rowsPlanned: 2,
+      rowsLanded: 2,
+    };
+    const run = runCli(
+      ['--fill-gaps', '--task', TASK, '--apply'],
+      {},
+      0,
+      { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
+    );
+
+    expect(run.stdout).toContain('ambiguous-gap');
+    expect(run.status, run.stderr).toBe(1);
+  });
+
+  test('a LIVE run whose holes are all filled exits 0', () => {
+    const report = {
+      status: 'filled',
+      gaps: [{ from: 3, to: 4, status: 'filled', rowsPlanned: 2, rowsLanded: 2 }],
+      rowsPlanned: 2,
+      rowsLanded: 2,
+    };
+    const run = runCli(
+      ['--fill-gaps', '--task', TASK, '--apply'],
+      {},
+      0,
+      { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
+    );
+
+    expect(run.stdout).toContain('LIVE fill-gaps complete');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a fill run that could not measure the store exits 1 in dry-run too', () => {
+    const report = { status: 'error', gaps: [], rowsPlanned: 0, rowsLanded: 0, error: 'connection refused' };
+    const run = runCli(
+      ['--fill-gaps', '--task', TASK],
+      {},
+      0,
+      { ...seatWithTranscript(), HEAL_CLI_FILL_REPORT: JSON.stringify(report) }
+    );
+
+    expect(run.stdout).toContain('connection refused');
+    expect(run.stdout).toContain('fill-gaps FAILED');
+    expect(run.status, run.stderr).toBe(1);
   });
 });

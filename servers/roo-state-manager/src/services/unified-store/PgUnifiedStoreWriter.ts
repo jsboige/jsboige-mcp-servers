@@ -34,7 +34,7 @@ import type {
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
-import type { IUnifiedStoreWriter, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
 
@@ -544,6 +544,42 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         this.readMessageSeqRow(client, taskId, Number(summary.last_seq)),
       ]);
       return { rows: count, first, last };
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * #5303 — the INNER holes of a task's message rows, ordered by seq: closed
+   * ranges no row holds, strictly between two stored rows.
+   *
+   * A hole is `seq + 1 .. next_seq - 1` wherever the next stored seq is more
+   * than one away; the top's missing end is not a hole (there is no next stored
+   * row after it), it belongs to the heal of #5266. `LEAD` resolves both
+   * neighbours in one indexed pass over the task's PK prefix.
+   *
+   * Reader semantics: throws on failure, like `readMessageSeqRange` — the
+   * filler must be able to tell "the store says this hole exists" from "the
+   * store did not answer".
+   */
+  async readMessageSeqGaps(taskId: string): Promise<MessageSeqGap[]> {
+    if (!this.pool) await this.init(); // #2816: self-init on first use
+    if (!this.pool) throw new Error('Pool not initialized');
+    const client = await this.pool.connect();
+    try {
+      const { rows } = await client.query(
+        `SELECT seq + 1 AS gap_from, next_seq - 1 AS gap_to
+           FROM (SELECT seq, LEAD(seq) OVER (ORDER BY seq) AS next_seq
+                   FROM messages
+                  WHERE task_id = $1) s
+          WHERE next_seq > seq + 1
+          ORDER BY seq`,
+        [taskId]
+      );
+      return (rows ?? []).map((r: Record<string, unknown>) => ({
+        from: Number(r.gap_from),
+        to: Number(r.gap_to),
+      }));
     } finally {
       client.release();
     }
