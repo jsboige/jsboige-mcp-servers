@@ -1,11 +1,12 @@
 /**
  * The refused-batch line reaches the journal FILE (roo-extensions#5330).
  *
- * The suite doubles `fs` with a mock whose appendFileSync writes nowhere, so a
- * Logger that "works" elsewhere proves nothing about durability. Here `fs` is
- * the real module and the line is read back from the seat's journal — the file
- * the issue's second acceptance criterion names: « le journal Logger du siège
- * en cause porte la ligne d'échec correspondante, à la même minute ».
+ * The suite doubles `fs` globally with a mock whose appendFileSync writes
+ * nowhere — but that mock does not reach the Logger: `@vibesync/core` resolves
+ * to the built package, outside the mock. Here `fs` is spelled out: the line is
+ * read back from the seat's journal — the file the issue's second acceptance
+ * criterion names: « le journal Logger du siège en cause porte la ligne
+ * d'échec correspondante, à la même minute ».
  *
  * @module services/unified-store/__tests__/pg-batch-refused-trace.journal.test
  */
@@ -15,9 +16,12 @@ import { readdirSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 
+// The real module, to write and to read — except `unlinkSync`: the Logger runs
+// a retention sweep when it is built (7 days by default), and a test must not
+// delete anything on the machine that runs it.
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, default: actual };
+  return { ...actual, default: actual, unlinkSync: vi.fn() };
 });
 
 const mockQuery = vi.fn();

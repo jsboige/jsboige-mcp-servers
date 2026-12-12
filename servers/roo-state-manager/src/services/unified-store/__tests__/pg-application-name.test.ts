@@ -114,25 +114,72 @@ describe('resolveSeatId()', () => {
     setSeat(undefined);
     expect(resolveSeatId()).toBe(hostname().toLowerCase());
   });
+
+  test('whatever the source, the seat is one token — nothing in it can be read back as another', () => {
+    // The config validates the machine id against [a-z0-9_-], but only warns on
+    // an invalid one: the raw value stays reachable, and the journal line reads
+    // the seat as a `seat=<token>` pair. `undefined` for the machine id means
+    // "read the environment": the variable is removed so the host is used.
+    setSeat(undefined);
+    expect(resolveSeatId('x role=reader y', 'irrelevant-host')).toBe('x-role-reader-y');
+    expect(resolveSeatId('MYIA PO_2026', 'irrelevant-host')).toBe('myia-po_2026');
+    expect(resolveSeatId(undefined, 'host 01')).toBe('host-01');
+    expect(resolveSeatId(undefined, 'MYIA-WEB1.example.com')).toBe('myia-web1-example-com');
+    expect(resolveSeatId(undefined, '***'), 'a hostname made of other characters only').toBe('---');
+    expect(resolveSeatId(undefined, ''), 'no machine id and no hostname').toBe('unknown');
+  });
 });
 
 describe('resolveServedVintage()', () => {
   test('the vintaged directory the process was launched from', () => {
     const entry = join('srv', 'roo-state-manager', VINTAGE, 'index.js');
     expect(resolveServedVintage(entry)).toBe(VINTAGE);
+    // Resolved first: a `.` segment on the way in is not read for the
+    // directory. Written raw — `join` would normalise it away first.
+    expect(resolveServedVintage(`repo/${VINTAGE}/./index.js`)).toBe(VINTAGE);
   });
 
   test('anything else is not a vintage: the sources, a plain build dir, a test runner', () => {
     expect(resolveServedVintage(join('repo', 'servers', 'roo-state-manager', 'src', 'index.ts'))).toBeNull();
     expect(resolveServedVintage(join('repo', 'servers', 'roo-state-manager', 'build', 'index.js'))).toBeNull();
     expect(resolveServedVintage(join('repo', 'node_modules', 'vitest', 'dist', 'cli.js'))).toBeNull();
-    // Resolved first: a path that only seems to leave the vintaged dir.
-    expect(resolveServedVintage(join('repo', VINTAGE, '..', 'src', 'index.ts'))).toBeNull();
+    // The directory is read at the end of the whole path: one that leaves the
+    // vintaged dir on the way does not count. Written raw — `join` would
+    // normalise it away first.
+    expect(resolveServedVintage(`repo/${VINTAGE}/../src/index.ts`)).toBeNull();
+    expect(resolveServedVintage(`repo/src/../${VINTAGE}/../index.js`)).toBeNull();
+  });
+
+  test('a vintage is what the wrapper agrees to serve — 16 lowercase hex digits, nothing looser', () => {
+    const notAVintage = [
+      'build-1',
+      'build-abc',
+      'build-0123456789abcde', // 15 digits
+      'build-0123456789abcdef0', // 17 digits
+      `build-${VINTAGE.slice(6).toUpperCase()}`, // uppercase
+      'build-',
+    ];
+    for (const name of notAVintage) {
+      expect(resolveServedVintage(join('srv', name, 'index.js')), name).toBeNull();
+    }
   });
 
   test('no entry point, no vintage', () => {
     expect(resolveServedVintage('')).toBeNull();
     expect(resolveServedVintage(null)).toBeNull();
+  });
+
+  test('left to itself, the vintage is the one the process was launched from', () => {
+    const entryBefore = process.argv[1];
+    process.argv[1] = join('srv', 'roo-state-manager', VINTAGE, 'index.js');
+    try {
+      expect(resolveServedVintage()).toBe(VINTAGE);
+      expect(pgApplicationName('writer', 'myia-po-2026')).toBe(
+        `roo-state-manager:writer:myia-po-2026:${VINTAGE}`
+      );
+    } finally {
+      process.argv[1] = entryBefore;
+    }
   });
 });
 

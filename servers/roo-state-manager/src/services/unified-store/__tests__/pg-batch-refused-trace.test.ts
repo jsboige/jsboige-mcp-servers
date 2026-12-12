@@ -37,9 +37,17 @@ vi.mock('@vibesync/core/utils/logger', () => ({
 }));
 
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
-import type { ConversationBundle, ConversationRow, MessageRow } from '../types.js';
+import type {
+  ConversationBundle,
+  ConversationRow,
+  MessageRow,
+  RooSyncDashboardMessageRow,
+  RooSyncDashboardRow,
+} from '../types.js';
+import { join } from 'path';
 
 const PG_URL = 'postgres://test:test@localhost:5432/unified_store';
+const VINTAGE = 'build-d7c9e1a3bbfe84c3';
 const machineIdBefore = process.env.ROOSYNC_MACHINE_ID;
 
 function setSeat(id: string): void {
@@ -93,12 +101,33 @@ function bundle(messages: number): ConversationBundle {
   return { conversation: conversationRow(), messages: messageRows(messages) };
 }
 
-/** The one line written, with its parts as `key=value` tokens. */
-function tracedLine(): { line: string; context: Record<string, unknown>; tokens: Record<string, string> } {
+/** A dashboard row and its journal rows — the mock client refuses the first query, so the shape stays minimal. */
+function dashboardRow(): RooSyncDashboardRow {
+  return { key: 'workspace-seat-a' } as unknown as RooSyncDashboardRow;
+}
+
+function dashboardMessages(count: number): RooSyncDashboardMessageRow[] {
+  return Array.from({ length: count }, (_, seq) => ({ message_id: `m-${seq}` }) as unknown as RooSyncDashboardMessageRow);
+}
+
+/**
+ * The one line written, read the way the writer documents it: the `key=value`
+ * tokens sit before the first ` — `, the first occurrence of a key wins, and
+ * everything after that separator is the server's message.
+ */
+function tracedLine(): {
+  line: string;
+  message: string;
+  context: Record<string, unknown>;
+  tokens: Record<string, string>;
+} {
   const [line, context] = loggerError.mock.calls[0] as [string, Record<string, unknown>];
+  const separator = line.indexOf(' — ');
   const tokens: Record<string, string> = {};
-  for (const match of line.matchAll(/(\w+)=(\S+)/g)) tokens[match[1]] = match[2];
-  return { line, context, tokens };
+  for (const match of line.slice(0, separator).matchAll(/(\w+)=(\S+)/g)) {
+    if (!(match[1] in tokens)) tokens[match[1]] = match[2];
+  }
+  return { line, message: line.slice(separator + ' — '.length), context, tokens };
 }
 
 describe('a refused batch leaves one durable line (#5330)', () => {
@@ -154,13 +183,38 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     expect(tracedLine().tokens).toMatchObject({ label: 'upsertConversation', rows: '6' });
   });
 
-  test('a call that is not a batch says so — it never invents a count', async () => {
+  test('a call that hands over no row list says so — it never invents a count', async () => {
     mockClient.query.mockRejectedValue(dataError());
     const writer = createWriter();
 
     await writer.upsertConversationOnly(conversationRow());
 
     expect(tracedLine().tokens).toMatchObject({ label: 'upsertConversationOnly', rows: 'n/a' });
+  });
+
+  test('a dashboard sync counts the dashboard row and its messages, in both variants', async () => {
+    mockClient.query.mockRejectedValue(dataError());
+    const writer = createWriter();
+
+    await writer.syncRooSyncDashboard(dashboardRow(), dashboardMessages(4));
+    expect(await writer.syncRooSyncDashboardChecked(dashboardRow(), dashboardMessages(4))).toMatchObject({
+      ok: false,
+      reason: 'deterministic',
+    });
+
+    expect(loggerError).toHaveBeenCalledTimes(2);
+    expect(tracedLine().tokens).toMatchObject({ label: 'syncRooSyncDashboard', rows: '5' });
+    expect(loggerError.mock.calls[1][0]).toContain(' label=syncRooSyncDashboard ');
+    expect(loggerError.mock.calls[1][0]).toContain(' rows=5 ');
+  });
+
+  test('a dashboard archival counts the message ids it was given', async () => {
+    mockPool.query.mockRejectedValue(dataError()); // the archival runs on the pool, not on a client
+    const writer = createWriter();
+
+    expect(await writer.archiveRooSyncDashboardMessages('workspace-seat-a', ['m-0', 'm-1', 'm-2'])).toBe(0);
+
+    expect(tracedLine().tokens).toMatchObject({ label: 'archiveRooSyncDashboardMessages', rows: '3' });
   });
 
   test('the seat on the line is the live one, not the one the writer was built under', async () => {
@@ -229,6 +283,67 @@ describe('a refused batch leaves one durable line (#5330)', () => {
 
     expect(writer.getMetrics().upsertsFailed, 'the failure is still counted').toBe(1);
     expect(vi.mocked(console.error)).toHaveBeenCalledWith(expect.stringContaining('(journal Logger unavailable)'));
+  });
+
+  test('the line carries the build the process serves, read at the moment of the refusal', async () => {
+    const entryBefore = process.argv[1];
+    process.argv[1] = join('srv', 'roo-state-manager', VINTAGE, 'index.js');
+    try {
+      mockClient.query.mockRejectedValue(dataError());
+      await createWriter().upsertMessages(messageRows(1));
+
+      expect(tracedLine().tokens.vintage).toBe(VINTAGE);
+    } finally {
+      process.argv[1] = entryBefore;
+    }
+  });
+
+  test('a seat whose machine id carries spaces is still one token on the line', async () => {
+    setSeat('x role=reader y');
+    mockClient.query.mockRejectedValue(dataError());
+
+    await createWriter().upsertMessages(messageRows(1));
+
+    const { line, tokens } = tracedLine();
+    expect(tokens).toMatchObject({ seat: 'x-role-reader-y', role: 'writer' });
+    expect(line).not.toContain(' role=reader');
+  });
+
+  test('a message that quotes tokens, or breaks the line, forges nothing', async () => {
+    // Class-22 messages quote the offending literal, and a literal comes from
+    // the data: a refusal line that can be forged is no attribution.
+    mockClient.query.mockRejectedValue(
+      Object.assign(
+        new Error('invalid input syntax for type interval: " seat=evil role=reader "\n[PG-BATCH-REFUSED] label=other seat=evil'),
+        { code: '22007' },
+      ),
+    );
+
+    await createWriter().upsertMessages(messageRows(2));
+
+    const { line, message, tokens } = tracedLine();
+    expect(tokens).toMatchObject({ label: 'upsertMessages', seat: 'seat-a', role: 'writer', rows: '2' });
+    expect(line).not.toMatch(/[\r\n]/); // one journal line, not a second one
+    expect(message).toContain(' seat=evil role=reader '); // the quote stays, after the separator
+  });
+
+  test('the journal Logger is built on the first refusal only — never at load, never for a write that succeeds', async () => {
+    vi.resetModules(); // a fresh writer: its module-level logger starts unbuilt
+    const freshLogger = await import('@vibesync/core/utils/logger');
+    const createLoggerFresh = vi.mocked(freshLogger.createLogger);
+    const { PgUnifiedStoreWriter: FreshWriter } = await import('../PgUnifiedStoreWriter.js');
+    const writer = new FreshWriter({ connectionString: PG_URL, baseDelayMs: 0 });
+
+    expect(createLoggerFresh, 'importing the writer builds no logger').not.toHaveBeenCalled();
+
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    await writer.upsertConversationOnly(conversationRow());
+    expect(createLoggerFresh, 'a write that succeeds builds no logger').not.toHaveBeenCalled();
+
+    mockClient.query.mockRejectedValue(dataError());
+    await writer.upsertConversationOnly(conversationRow());
+    await writer.upsertConversationOnly(conversationRow());
+    expect(createLoggerFresh, 'one logger per process, however many refusals').toHaveBeenCalledTimes(1);
   });
 });
 

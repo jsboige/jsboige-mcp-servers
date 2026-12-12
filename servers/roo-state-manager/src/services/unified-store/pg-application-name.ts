@@ -30,18 +30,28 @@ export const PG_APPLICATION_NAME_MAX_BYTES = 63;
 export type PgPoolRole = 'writer' | 'reader';
 
 /**
- * The seat a connection speaks for: `ROOSYNC_MACHINE_ID`, lowercased as the
- * config validates it, else the hostname. Same order of resolution as the
- * server's own identity (state, ROOSYNC_MACHINE_ID, hostname). A blank value
- * counts as absent; an `undefined` one means "read the environment" (the
- * default parameter), as at every production call site.
+ * The seat a connection speaks for: `ROOSYNC_MACHINE_ID`, else the hostname —
+ * the last two steps of the server's own identity chain
+ * (`resolveMachineIdentity`, vibesync-core), and never its first one: a pool
+ * belongs to the process that opened it, and a reader pool can be recycled in
+ * the middle of a request made by ANOTHER seat. A blank value counts as absent;
+ * an `undefined` one means "read the environment" (the default parameter), as
+ * at every production call site.
+ *
+ * Whatever the source, the seat comes out as ONE lowercase token: any character
+ * outside `[a-z0-9_-]` becomes `-` (an empty value reads `unknown`). The config
+ * validates the machine id against exactly that alphabet, but
+ * `tryLoadRooSyncConfig()` only warns on an invalid one and the service then
+ * reads the raw value — so an odd value is reachable, and the journal line
+ * reads the seat back as a token.
  */
 export function resolveSeatId(
   machineId: string | undefined = process.env.ROOSYNC_MACHINE_ID,
   host: string = hostname(),
 ): string {
   const id = machineId?.trim();
-  return (id ? id : host).toLowerCase();
+  const seat = (id ? id : host).toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+  return seat || 'unknown';
 }
 
 /**
@@ -49,14 +59,16 @@ export function resolveSeatId(
  * (`node …/build-<hex>/index.js`, #3713). Same derivation as
  * `getServedBuildId()` (tools/search) and `condenseGuardProvenance()`
  * (tools/roosync), deliberately not imported — neither module graph belongs on
- * the pool path. null when the entry point is not a vintaged build (sources,
- * tests).
+ * the pool path. The name is held to the wrapper's own rule for a vintage it
+ * agrees to serve (`readMarkerVintage` in `mcp-wrapper.cjs`: 16 lowercase hex
+ * digits), so no other `build-*` directory passes for one. null when the entry
+ * point is not a vintaged build (sources, tests).
  */
 export function resolveServedVintage(entryPath: string | null | undefined = process.argv[1]): string | null {
   if (!entryPath) return null;
   try {
     const servedFrom = basename(dirname(resolve(entryPath)));
-    return /^build-[0-9a-f]+$/.test(servedFrom) ? servedFrom : null;
+    return /^build-[0-9a-f]{16}$/.test(servedFrom) ? servedFrom : null;
   } catch {
     return null;
   }

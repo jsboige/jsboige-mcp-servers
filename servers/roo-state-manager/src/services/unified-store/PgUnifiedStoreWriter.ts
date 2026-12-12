@@ -865,8 +865,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     messages: RooSyncDashboardMessageRow[],
     opts?: { backfill?: boolean; condensed?: boolean }
   ): Promise<void> {
+    // #5330: the dashboard row + its messages, counted like a conversation bundle
     await this.withRetry('syncRooSyncDashboard', () =>
-      this.syncRooSyncDashboardTx(row, messages, opts), messages.length);
+      this.syncRooSyncDashboardTx(row, messages, opts), 1 + messages.length);
   }
 
   /**
@@ -881,7 +882,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     opts?: { backfill?: boolean; condensed?: boolean }
   ): Promise<UnifiedStoreWriteOutcome> {
     return this.withRetryResult('syncRooSyncDashboard', () =>
-      this.syncRooSyncDashboardTx(row, messages, opts), messages.length);
+      this.syncRooSyncDashboardTx(row, messages, opts), 1 + messages.length);
   }
 
   private async syncRooSyncDashboardTx(
@@ -2034,8 +2035,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * returned as-is, still counting as a success for the breaker/metrics. A
    * void return keeps the historical 'written'.
    *
-   * #5330: `rows` is how many rows the caller handed over (null when the call
-   * is not a batch) — carried to the durable failure line, nothing else.
+   * #5330: `rows` is how many rows the caller handed over (null when it hands
+   * over no row list) — carried to the durable failure line, nothing else.
    */
   private async withRetryResult(
     label: string,
@@ -2136,21 +2137,31 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * Before this, a terminal failure printed to stderr only — which no seat
    * keeps — and moved counters that only tests read: no lane could later say
    * « c'est moi » or « ce n'est pas moi ». The line goes to the journal Logger
-   * (a file per seat per day) and names the seat, the role and the label on the
-   * SAME line as the marker, so a one-line grep finds it and it can be matched
-   * with the server's own error line — which carries the same
+   * (the seat's journal file of the day) and names the seat, the role and the
+   * label on the SAME line as the marker, so a one-line grep finds it and it
+   * can be matched with the server's own error line — which carries the same
    * `application_name` — at the same minute.
    *
    * Both terminal states PG answered for are traced: `deterministic` (SQLSTATE
    * class 22, sent once) and `exhausted` (sent `maxRetries + 1` times). A
    * breaker-skip is not: nothing reached the server.
    *
-   * `rows` is what the caller handed over, null when the call is not a batch.
-   * It is NOT how many rows the server took before refusing — a refused
-   * transaction is rolled back whole.
+   * `rows` is what the caller handed over — null when it hands over no row
+   * list (a single row, a purge whose rows the server selects itself). It is
+   * NOT how many rows the server took before refusing: a refused transaction is
+   * rolled back whole.
+   *
+   * How to read the line: the `key=value` tokens sit before the first ` — `,
+   * and the FIRST occurrence of a key is the one to trust; everything after
+   * that separator is the server's message, kept for a human. The seat is one
+   * token (`resolveSeatId`) and the control characters of the message are
+   * flattened, so neither a literal the message quotes nor a seat with a space
+   * can forge a token or a second line.
    *
    * Never throws: this runs on the failure path, and a trace must not turn a
-   * returned outcome into a rejected call.
+   * returned outcome into a rejected call. With the real Logger, a line that
+   * cannot be written is lost without a sound (the Logger swallows its write
+   * errors); the stderr line printed by the caller still goes out.
    */
   private traceRefusedBatch(
     reason: Exclude<RetryFailureReason, 'breaker-skip'>,
@@ -2158,18 +2169,21 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     error: Error,
     rows: number | null,
   ): void {
-    const sqlstate = (error as Error & { code?: unknown }).code;
-    const line =
-      `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
-      `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} — ${error.message}`;
     try {
+      const sqlstate = (error as Error & { code?: unknown }).code;
+      const message = error.message.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ');
+      const line =
+        `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
+        `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} — ${message}`;
       getLogger().error(line, {
         sqlstate: typeof sqlstate === 'string' ? sqlstate : null,
         ts: new Date().toISOString(),
       });
     } catch {
       // A trace that cannot be written must not replace the outcome.
-      console.error(`${line} (journal Logger unavailable)`);
+      console.error(
+        `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} (journal Logger unavailable)`
+      );
     }
   }
 
