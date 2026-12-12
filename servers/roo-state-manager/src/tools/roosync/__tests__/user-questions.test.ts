@@ -209,6 +209,7 @@ describe('formatUserQuestionsView', () => {
     const view = formatUserQuestionsView(JSON.parse(collectorJson()), 120);
     const question = view.lanes[1].questions[0];
     expect(question.probe.verdict).toBe('INDÉTERMINÉE');
+    expect(question.probe.cause).toBe('probe-not-exposed');
     expect(question.probe.reason).toContain('collecteur');
     expect(view.totals.caduque).toBe(0);
     expect(view.totals.vivante).toBe(0);

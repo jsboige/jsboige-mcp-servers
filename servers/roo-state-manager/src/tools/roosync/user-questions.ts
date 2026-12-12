@@ -33,7 +33,7 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
-import type { ProbeVerdict } from '../../services/roosync/user-question-death-probe.js';
+import { probeNotExposed, type ProbeCause, type ProbeVerdict } from '../../services/roosync/user-question-death-probe.js';
 
 // ---------------------------------------------------------------------------
 // Réglages
@@ -113,6 +113,8 @@ export interface UserQuestionsDegraded {
 
 export interface UserQuestionProbeState {
   verdict: ProbeVerdict;
+  /** Discriminant structuré de l'état de sonde : un appelant branch sur lui, jamais sur la phrase `reason`. */
+  cause: ProbeCause;
   reason: string;
 }
 
@@ -371,11 +373,13 @@ const PROBE_NOT_READABLE_REASON =
 /**
  * État de sonde d'une question telle que la sortie du collecteur la sert.
  *
- * Toujours `INDÉTERMINÉE` : une question dont la sonde n'est pas lisible
- * n'est jamais présentée comme vivante.
+ * Toujours `INDÉTERMINÉE`, de cause `probe-not-exposed` : la vue que cette
+ * action tient ne porte pas la ligne de sonde. Une question dont la sonde
+ * n'est pas lisible n'est jamais présentée comme vivante.
  */
 export function collectorQuestionProbeState(): UserQuestionProbeState {
-  return { verdict: 'INDÉTERMINÉE', reason: PROBE_NOT_READABLE_REASON };
+  const evaluation = probeNotExposed(PROBE_NOT_READABLE_REASON);
+  return { verdict: evaluation.state, cause: evaluation.cause, reason: evaluation.reason };
 }
 
 function asString(value: unknown): string {
