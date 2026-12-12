@@ -56,4 +56,21 @@ describe('pg driver precedence for application_name (#5330)', () => {
       else process.env.PGAPPNAME = previous;
     }
   });
+
+  it('an empty application_name in the connection string erases the pool option', () => {
+    // An empty value is a value: the seat is then named by PGAPPNAME alone —
+    // or not named at all. Pinned with PGAPPNAME unset, whatever the machine.
+    const previous = process.env.PGAPPNAME;
+    delete process.env.PGAPPNAME;
+    try {
+      expect(
+        startupName({
+          connectionString: `${URL_WITHOUT_NAME}&application_name=`,
+          application_name: pgApplicationName('reader', 'seat-a', null),
+        }),
+      ).toBeUndefined();
+    } finally {
+      if (previous !== undefined) process.env.PGAPPNAME = previous;
+    }
+  });
 });

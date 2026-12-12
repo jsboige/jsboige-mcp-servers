@@ -13,6 +13,7 @@
 import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { hostname } from 'os';
 import { join } from 'path';
+import { fileURLToPath } from 'url';
 
 const mockPool = {
   on: vi.fn(),
@@ -162,6 +163,17 @@ describe('resolveServedVintage()', () => {
     for (const name of notAVintage) {
       expect(resolveServedVintage(join('srv', name, 'index.js')), name).toBeNull();
     }
+  });
+
+  test('the rule is a copy of the one the wrapper serves by, and the two must not drift', async () => {
+    // `readMarkerVintage()` in mcp-wrapper.cjs decides which build the wrapper
+    // serves; the helper copies its rule instead of importing it. Should the
+    // wrapper change it, this fails and points at `resolveServedVintage()`.
+    // The real `fs`: the suite doubles the module globally.
+    const fs = await vi.importActual<typeof import('fs')>('fs');
+    const wrapper = fs.readFileSync(fileURLToPath(new URL('../../../../mcp-wrapper.cjs', import.meta.url)), 'utf-8');
+
+    expect(wrapper).toContain('/^build-[0-9a-f]{16}$/.test(name)');
   });
 
   test('no entry point, no vintage', () => {

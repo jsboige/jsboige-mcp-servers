@@ -2137,10 +2137,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * Before this, a terminal failure printed to stderr only — which no seat
    * keeps — and moved counters that only tests read: no lane could later say
    * « c'est moi » or « ce n'est pas moi ». The line goes to the journal Logger
-   * (the seat's journal file of the day) and names the seat, the role and the
-   * label on the SAME line as the marker, so a one-line grep finds it and it
-   * can be matched with the server's own error line — which carries the same
-   * `application_name` — at the same minute.
+   * (the journal file the Logger opened when it was built — on the first
+   * refusal of the process) and names the seat, the role and the label on the
+   * SAME line as the marker, so a one-line grep finds it and it can be matched
+   * with the server's own error line — which carries the same
+   * `application_name` — at the same minute. The Logger stamps that line to
+   * the second (UTC) and writes the context (`sqlstate`, `ts` to the
+   * millisecond) on the lines that follow it.
    *
    * Both terminal states PG answered for are traced: `deterministic` (SQLSTATE
    * class 22, sent once) and `exhausted` (sent `maxRetries + 1` times). A
@@ -2154,14 +2157,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * How to read the line: the `key=value` tokens sit before the first ` — `,
    * and the FIRST occurrence of a key is the one to trust; everything after
    * that separator is the server's message, kept for a human. The seat is one
-   * token (`resolveSeatId`) and the control characters of the message are
-   * flattened, so neither a literal the message quotes nor a seat with a space
-   * can forge a token or a second line.
+   * token (`resolveSeatId`), printed whole — only the pool name is cut to what
+   * the server keeps, so a seat longer than 38 characters is not spelled the
+   * same there and here. The control, format and line-separator characters of
+   * the message are flattened, so neither a literal the message quotes nor a
+   * seat with a space can forge a token, a second line or the display order.
    *
-   * Never throws: this runs on the failure path, and a trace must not turn a
-   * returned outcome into a rejected call. With the real Logger, a line that
-   * cannot be written is lost without a sound (the Logger swallows its write
-   * errors); the stderr line printed by the caller still goes out.
+   * Never throws — this runs on the failure path, and a trace must not turn a
+   * returned outcome into a rejected call. The line is built under a guard, and
+   * so is the fallback that says the journal could not be written (it carries
+   * the label, the seat, the role, the reason, the row count and the vintage,
+   * not the server's message); only `console.error` itself is not guarded.
+   * With the real Logger, a line that cannot be written is lost without a
+   * sound (the Logger swallows its write errors); the stderr line printed by
+   * the caller still goes out.
    */
   private traceRefusedBatch(
     reason: Exclude<RetryFailureReason, 'breaker-skip'>,
@@ -2171,7 +2180,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   ): void {
     try {
       const sqlstate = (error as Error & { code?: unknown }).code;
-      const message = error.message.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ');
+      const message = error.message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ');
       const line =
         `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
         `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} — ${message}`;
@@ -2180,10 +2189,19 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         ts: new Date().toISOString(),
       });
     } catch {
-      // A trace that cannot be written must not replace the outcome.
-      console.error(
-        `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} (journal Logger unavailable)`
-      );
+      // A trace that cannot be written must not replace the outcome — and the
+      // line that says so is read under a guard of its own: the seat, or the
+      // server's message, may be exactly what could not be read.
+      let fallback =
+        `[PG-BATCH-REFUSED] label=${label} role=writer reason=${reason} rows=${rows ?? 'n/a'} (journal Logger unavailable)`;
+      try {
+        fallback =
+          `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
+          `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} (journal Logger unavailable)`;
+      } catch {
+        // no seat can be read: the line goes out without it
+      }
+      console.error(fallback);
     }
   }
 

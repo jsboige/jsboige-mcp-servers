@@ -31,7 +31,7 @@ export type PgPoolRole = 'writer' | 'reader';
 
 /**
  * The seat a connection speaks for: `ROOSYNC_MACHINE_ID`, else the hostname —
- * the last two steps of the server's own identity chain
+ * the same two sources as the server's own identity chain
  * (`resolveMachineIdentity`, vibesync-core), and never its first one: a pool
  * belongs to the process that opened it, and a reader pool can be recycled in
  * the middle of a request made by ANOTHER seat. A blank value counts as absent;
@@ -43,7 +43,9 @@ export type PgPoolRole = 'writer' | 'reader';
  * validates the machine id against exactly that alphabet, but
  * `tryLoadRooSyncConfig()` only warns on an invalid one and the service then
  * reads the raw value — so an odd value is reachable, and the journal line
- * reads the seat back as a token.
+ * reads the seat back as a token. The reduction is lossy: two ids that differ
+ * only by such a character read the same. `_` is kept — the alphabet allows
+ * it — whereas the server's chain turns the `_` of a hostname into `-`.
  */
 export function resolveSeatId(
   machineId: string | undefined = process.env.ROOSYNC_MACHINE_ID,
@@ -61,8 +63,10 @@ export function resolveSeatId(
  * (tools/roosync), deliberately not imported — neither module graph belongs on
  * the pool path. The name is held to the wrapper's own rule for a vintage it
  * agrees to serve (`readMarkerVintage` in `mcp-wrapper.cjs`: 16 lowercase hex
- * digits), so no other `build-*` directory passes for one. null when the entry
- * point is not a vintaged build (sources, tests).
+ * digits), so no other `build-*` directory passes for one. The rule is a COPY
+ * of the wrapper's, not a shared constant — and `pg-application-name.test.ts`
+ * fails when the two drift. null when the entry point is not a vintaged build
+ * (sources, tests).
  */
 export function resolveServedVintage(entryPath: string | null | undefined = process.argv[1]): string | null {
   if (!entryPath) return null;

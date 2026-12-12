@@ -45,6 +45,7 @@ import type {
   RooSyncDashboardRow,
 } from '../types.js';
 import { join } from 'path';
+import { hostname } from 'os';
 
 const PG_URL = 'postgres://test:test@localhost:5432/unified_store';
 const VINTAGE = 'build-d7c9e1a3bbfe84c3';
@@ -123,11 +124,21 @@ function tracedLine(): {
 } {
   const [line, context] = loggerError.mock.calls[0] as [string, Record<string, unknown>];
   const separator = line.indexOf(' — ');
+  if (separator < 0) throw new Error(`the refused-batch line carries no " — " separator: ${line}`);
   const tokens: Record<string, string> = {};
   for (const match of line.slice(0, separator).matchAll(/(\w+)=(\S+)/g)) {
     if (!(match[1] in tokens)) tokens[match[1]] = match[2];
   }
   return { line, message: line.slice(separator + ' — '.length), context, tokens };
+}
+
+/** The stderr line printed when the journal Logger could not be written. */
+function fallbackLine(): string {
+  const call = vi
+    .mocked(console.error)
+    .mock.calls.find((entry) => String(entry[0]).includes('(journal Logger unavailable)'));
+  expect(call, 'the fallback line was printed').toBeDefined();
+  return String(call?.[0]);
 }
 
 describe('a refused batch leaves one durable line (#5330)', () => {
@@ -148,6 +159,7 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     expect(loggerError).toHaveBeenCalledTimes(1);
     const { line, context, tokens } = tracedLine();
     expect(line).toContain('[PG-BATCH-REFUSED]');
+    expect(line.split(' — '), 'the separator the read rule names, exactly once').toHaveLength(2);
     expect(tokens, line).toMatchObject({
       label: 'upsertMessages',
       seat: 'seat-a',
@@ -282,7 +294,37 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     await expect(writer.upsertConversationOnly(conversationRow())).resolves.toBeUndefined();
 
     expect(writer.getMetrics().upsertsFailed, 'the failure is still counted').toBe(1);
-    expect(vi.mocked(console.error)).toHaveBeenCalledWith(expect.stringContaining('(journal Logger unavailable)'));
+    expect(fallbackLine()).toContain(
+      '[PG-BATCH-REFUSED] label=upsertConversationOnly seat=seat-a role=writer reason=deterministic rows=n/a vintage=unknown (journal Logger unavailable)'
+    );
+    // The server's message stays with the caller's own stderr line: reading it
+    // may be what failed.
+    expect(fallbackLine()).not.toContain('invalid byte sequence');
+  });
+
+  test('a seat that cannot be read does not replace the outcome either: the fallback is guarded too', async () => {
+    const writer = createWriter();
+    await writer.init(); // the pool is named while the seat can still be read
+    delete process.env.ROOSYNC_MACHINE_ID; // no id: the seat falls back to the hostname…
+    const readHostname = vi.mocked(hostname);
+    const hostnameBefore = readHostname.getMockImplementation();
+    readHostname.mockImplementation(() => {
+      throw new Error('hostname unreadable'); // …which cannot be read either
+    });
+    mockClient.query.mockRejectedValue(dataError());
+
+    try {
+      await expect(writer.upsertMessages(messageRows(2))).resolves.toBeUndefined();
+    } finally {
+      if (hostnameBefore) readHostname.mockImplementation(hostnameBefore);
+      else readHostname.mockReset();
+    }
+
+    expect(writer.getMetrics().upsertsFailed, 'the failure is still counted').toBe(1);
+    expect(loggerError, 'nothing reached the journal').not.toHaveBeenCalled();
+    expect(fallbackLine()).toBe(
+      '[PG-BATCH-REFUSED] label=upsertMessages role=writer reason=deterministic rows=2 (journal Logger unavailable)'
+    );
   });
 
   test('the line carries the build the process serves, read at the moment of the refusal', async () => {
@@ -325,6 +367,25 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     expect(tokens).toMatchObject({ label: 'upsertMessages', seat: 'seat-a', role: 'writer', rows: '2' });
     expect(line).not.toMatch(/[\r\n]/); // one journal line, not a second one
     expect(message).toContain(' seat=evil role=reader '); // the quote stays, after the separator
+  });
+
+  test('every control, format and line-separator character of the message is flattened — not only CR and LF', async () => {
+    // TAB, NUL, ESC, NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR, RIGHT-TO-LEFT
+    // OVERRIDE, ZERO WIDTH SPACE — written by code point: an editing tool can
+    // turn the escapes themselves into the characters.
+    const exotic = [0x09, 0x00, 0x1b, 0x85, 0x2028, 0x2029, 0x202e, 0x200b].map((cp) =>
+      String.fromCharCode(cp),
+    );
+    mockClient.query.mockRejectedValue(
+      Object.assign(new Error(`value too long${exotic.join('')}for type character varying(8)`), { code: '22001' }),
+    );
+
+    await createWriter().upsertMessages(messageRows(1));
+
+    const { line, message } = tracedLine();
+    expect(message).toBe('value too long for type character varying(8)');
+    // One line, with nothing in it that could break, reorder or hide a part of it.
+    expect(line).toMatch(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u);
   });
 
   test('the journal Logger is built on the first refusal only — never at load, never for a write that succeeds', async () => {
