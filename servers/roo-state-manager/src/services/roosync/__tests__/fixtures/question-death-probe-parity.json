@@ -1,0 +1,130 @@
+{
+  "_note": [
+    "Échantillon de parité du corpus de questions user publié par myia-ai-01 (roo-extensions#5295).",
+    "Source : fresh-assembly.md (v3, registre relu le 09/12 vers 20:40Z), sha256 57cd11c3998beb1bed4a836c351d9cf102768e6c82668549c4b7ec3dcc621fc5.",
+    "Sélection : les questions dont le dossier du corpus donne une condition de mort qui s'écrit dans l'une des cinq formes de sonde. Une sonde qui n'exprime pas la condition de mort de sa question n'entre pas dans l'échantillon (revue du 12/12, constats 1 et 2 : deux lignes retirées pour cela ; une troisième découverte en corrigeant, Q-30662/issue #19571, l'EPIC AIMA-Gateway sans lien avec la question).",
+    "corpus_verdict : le verdict écrit dans le dossier du corpus le 09/12.",
+    "expected : le verdict que la sonde produit sur l'état mesuré le 12/12/2026 via l'API GitHub.",
+    "Un écart corpus_verdict ≠ expected est un changement DATÉ après le gel du corpus : la ligne porte changed_on, lu via l'API GitHub le 12/12, et le test exige changed_on > corpus_frozen_on. Une ligne en écart sans changement daté serait une dérive inventée : elle ne reste pas.",
+    "role : death-condition = la condition de mort que le dossier énonce ; second-probe = un autre critère daté d'une question déjà sondée ; weak-death-condition = un critère daté qui ne mesure pas la réponse du user.",
+    "La forme du corpus (nombre de dossiers, répartition des verdicts) n'est pas assertée : aucun décompte n'en est reproductible (constat 4 de la revue)."
+  ],
+  "corpus": {
+    "questions-2026-12-09.json": {
+      "bytes": 78216,
+      "sha256": "78000c19f7afa8d16613e84c1a26c3b797612ab94ef5f023ecf81c0519aaa70a"
+    },
+    "fresh-assembly.md": {
+      "bytes": 1212595,
+      "sha256": "57cd11c3998beb1bed4a836c351d9cf102768e6c82668549c4b7ec3dcc621fc5"
+    }
+  },
+  "corpus_frozen_on": "2026-12-09T20:40:00Z",
+  "samples": [
+    {
+      "qid": "Q-2026-12-07-2",
+      "lane": "myia-po-2023:Argumentum",
+      "title": "La passe v2.0.0 attend 15 Go de mémoire libres sur po-2023 : comment ouvre-t-on la fenêtre ?",
+      "probe": "issue:ArgumentumGames/Argumentum#134 closed",
+      "role": "death-condition",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-29600",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Amincissement du harnais (#29600) : réviser la cible, ou charger cinq règles à la demande ?",
+      "probe": "pr:jsboige/CoursIA#31290 merged",
+      "role": "weak-death-condition",
+      "weak_because": "la PR #31290 est une tranche d'amincissement, pas la réponse a/b/c du user (revue, constat 7)",
+      "changed_on": "2026-12-10T02:40:27Z",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-31225",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Publier le fichier `AGENTS.md` de la PR #31225 ?",
+      "probe": "pr:jsboige/CoursIA#31225 merged",
+      "role": "death-condition",
+      "changed_on": "2026-12-10T05:25:40Z",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-31225",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Publier le fichier `AGENTS.md` de la PR #31225 ? — critère de fichier",
+      "probe": "file:jsboige/CoursIA:AGENTS.md exists",
+      "role": "second-probe",
+      "changed_on": "2026-12-10T05:25:39Z",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-C7",
+      "lane": "ai-01:CoursIA",
+      "title": "Ménage Mathlib (#13962) : 17 checkouts, environ 110 Go",
+      "probe": "issue:jsboige/CoursIA#13962 closed",
+      "role": "death-condition",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-SUBMOD",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Fréquence d'avancement des sous-modules",
+      "probe": "pr:jsboige/CoursIA#31280 merged",
+      "role": "death-condition",
+      "corpus_verdict": "DÉJÀ RÉPONDUE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-SWNAV",
+      "lane": "myia-po-2024:CoursIA-2",
+      "title": "Six poches orphelines de SemanticWeb : liens « jumeau » ou « ensuite »",
+      "probe": "pr:jsboige/CoursIA#27857 merged",
+      "role": "death-condition",
+      "corpus_verdict": "CADUQUE PROBABLE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-epf-8",
+      "lane": "myia-po-2025:2026-MSMIN5IN43-Search-Symbolic-Min2",
+      "title": "Fermer la PR Min2 #12, doublon du groupe D4 ?",
+      "probe": "pr:jsboigeEPF/2026-MSMIN5IN43-Search-Symbolic-Min2#12 closed",
+      "role": "death-condition",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-illu-art8",
+      "lane": "po-2024:Argumentum",
+      "title": "Article 8 du site Argumentum : quelle illustration retenir ? (décision inscrite dans le corps de #2471)",
+      "probe": "issue:ArgumentumGames/Argumentum#2471 closed",
+      "role": "death-condition",
+      "corpus_verdict": "VIVANTE",
+      "expected": "VIVANTE"
+    },
+    {
+      "qid": "Q-29600",
+      "lane": "myia-ai-01:CoursIA",
+      "title": "Amincissement du harnais (#29600) — critère de label",
+      "probe": "label:jsboige/CoursIA#29600 candidate-delivered",
+      "role": "second-probe",
+      "weak_because": "candidate-delivered signifie « livré, décision en attente » et se retire quand un critère échoue (revue, constat 7)",
+      "changed_on": "2026-12-12T11:32:33Z",
+      "corpus_verdict": "VIVANTE",
+      "expected": "CADUQUE"
+    },
+    {
+      "qid": "Q-20261204-1",
+      "lane": "po-2023:claudish",
+      "title": "Miroir `wslrelay` et fenêtre VM WSL : point en pause explicite",
+      "probe": "msg:po2023-askuser-open-20261209-c replied",
+      "role": "death-condition",
+      "corpus_verdict": "VIVANTE (pause explicite, rien à décider)",
+      "expected": "VIVANTE"
+    }
+  ]
+}
