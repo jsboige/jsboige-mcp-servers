@@ -375,7 +375,7 @@ function scanRooMessages(messages: any[]): FileAggregates {
             for (const block of msg.content) {
                 // #5328: a null block is ignored, not fatal — the message's
                 // other blocks are still counted.
-                if (!block) continue;
+                if (block == null) continue;
                 if (block.type === 'tool_use' && typeof block.name === 'string' && block.name) {
                     const toolName = normalizeToolName(block.name);
                     const bucket = agg.perDay[dayKey] || (agg.perDay[dayKey] = emptyDayBucket());
@@ -401,7 +401,7 @@ function scanRooMessages(messages: any[]): FileAggregates {
             }
         } else if (msg.role === 'user') {
             for (const block of msg.content) {
-                if (!block) continue;
+                if (block == null) continue;
                 if (block.type === 'tool_result') {
                     const toolUseId = block.tool_use_id;
                     const isError = block.is_error === true;
@@ -433,7 +433,8 @@ function scanRooMessages(messages: any[]): FileAggregates {
         for (let j = rec.msgIdx + 1; j < messages.length; j++) {
             const nextMsg = messages[j];
             if (nextMsg?.role !== 'assistant' || !Array.isArray(nextMsg.content)) continue;
-            const hasNonToolContent = nextMsg.content.some((b: any) => b && b.type !== 'tool_use');
+            // Only a null block is absent: 0, false or '' is content (a downstream action).
+            const hasNonToolContent = nextMsg.content.some((b: any) => b != null && b.type !== 'tool_use');
             if (hasNonToolContent) {
                 const key = dayKeyOf(messages[rec.msgIdx]?.ts);
                 const bucket = agg.perDay[key] || (agg.perDay[key] = emptyDayBucket());
@@ -488,7 +489,8 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
             if (message.role === 'assistant' && Array.isArray(message.content)) {
                 const tsRaw = entry.timestamp || message.timestamp;
                 const dayKey = dayKeyOf(tsRaw);
-                const hasNonToolContent = message.content.some((b: any) => b && b.type !== 'tool_use');
+                // Only a null block is absent: 0, false or '' is content (a downstream action).
+                const hasNonToolContent = message.content.some((b: any) => b != null && b.type !== 'tool_use');
 
                 // #2336 D2: attribute downstream action to the previous message's tool_uses.
                 if (hasNonToolContent && prevAssistantToolUses.length > 0) {
@@ -501,7 +503,7 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
 
                 const currentToolUses: string[] = [];
                 for (const block of message.content) {
-                    if (!block) continue;
+                    if (block == null) continue;
                     if (block.type === 'tool_use' && typeof block.name === 'string' && block.name) {
                         const toolName = normalizeToolName(block.name);
                         const bucket = agg.perDay[dayKey] || (agg.perDay[dayKey] = emptyDayBucket());
@@ -538,7 +540,7 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
                 // numerator matches the windowed denominator.
                 const userDayKey = dayKeyOf(entry.timestamp || message.timestamp);
                 for (const block of message.content) {
-                    if (!block) continue;
+                    if (block == null) continue;
                     if (block.type === 'tool_result') {
                         const toolUseId = block.tool_use_id || block.toolResult?.tool_use_id;
                         const isError = block.is_error === true || block.toolResult?.is_error === true;

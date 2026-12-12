@@ -10,9 +10,15 @@
  * not a null, and `fmtDay` throws on it) and a `null` content block
  * (`TypeError`).
  *
- * Both scans are now total over parsed JSON: an unreadable timestamp costs the
- * message its day (NO_TS_DAY, as an untimed message), and a null message, line
- * or block — or a tool_use without a string name — is ignored.
+ * Both scans are now total over parsed JSON, save for a tool_use named after
+ * an Object.prototype member, a separate and older defect (roo-extensions
+ * #5333): an unreadable timestamp costs the message its day (NO_TS_DAY, as an
+ * untimed message), and a null message, line or block, or a tool_use without a
+ * string name, is ignored.
+ *
+ * A file that parsed before keeps every counter: only a null block, which made
+ * the scan throw, behaves differently. A block that is 0, false or an empty
+ * string is still content.
  *
  * @module tools/indexing/__tests__/tool-usage-content-shapes
  */
@@ -76,12 +82,12 @@ const VALID_BLOCK = { type: 'tool_use', id: 'ok', name: 'Read', input: {} };
 const UNCONVERTIBLE = { toString: 5 };
 
 /** A Roo message; `ts` is omitted when undefined, so two fixtures differ only by it. */
-function rooMessage(role: string, ts: string | object | undefined, content: any[]): any {
+function rooMessage(role: string, ts: unknown, content: any[]): any {
     return ts === undefined ? { role, content } : { role, ts, content };
 }
 
 /** A Claude Code transcript line; `timestamp` is omitted when undefined. */
-function claudeLine(role: string, ts: string | object | undefined, content: any[]): any {
+function claudeLine(role: string, ts: unknown, content: any[]): any {
     const message = { role, content };
     return ts === undefined ? { type: role, message } : { type: role, timestamp: ts, message };
 }
@@ -182,6 +188,10 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             ['unreadable', 'garbage'],
             ['an object Date cannot convert', UNCONVERTIBLE],
             ['an array holding an object Date cannot convert', [UNCONVERTIBLE]],
+            ['null', null],
+            ['the number 0', 0],
+            ['false', false],
+            ['an empty string', ''],
             ['absent', undefined],
         ])('a message whose timestamp is %s costs the message its day, not the file its counts', async (_label, ts) => {
             await writeRooHistory(rooBase, [
@@ -252,6 +262,23 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             expect(res.errors_total).toBe(1);
         });
 
+        test('a block that is 0, false or an empty string is content, not a null block: it counts as a downstream action', async () => {
+            await writeRooHistory(rooBase, [
+                rooMessage('assistant', at(0), [{ type: 'tool_use', id: 'r1', name: 'Bash', input: {} }]),
+                rooMessage('assistant', at(1), [0]),
+                rooMessage('assistant', at(2), [{ type: 'tool_use', id: 'r2', name: 'Read', input: {} }]),
+                rooMessage('assistant', at(3), [false]),
+                rooMessage('assistant', at(4), [{ type: 'tool_use', id: 'r3', name: 'Edit', input: {} }]),
+                rooMessage('assistant', at(5), ['']),
+            ]);
+
+            const res = JSON.parse((await call(window)).content[0].text);
+
+            expectScanComplete(res);
+            const byName = Object.fromEntries(res.tools.map((t: any) => [t.tool_name, t]));
+            expect([byName.Bash.downstream_actions, byName.Read.downstream_actions, byName.Edit.downstream_actions]).toEqual([1, 1, 1]);
+        });
+
         test.each([
             ['a null message before and after a tool_use message', [
                 null,
@@ -290,6 +317,10 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             ['unreadable', 'garbage'],
             ['an object Date cannot convert', UNCONVERTIBLE],
             ['an array holding an object Date cannot convert', [UNCONVERTIBLE]],
+            ['null', null],
+            ['the number 0', 0],
+            ['false', false],
+            ['an empty string', ''],
             ['absent', undefined],
         ])('a line whose timestamp is %s costs the message its day, not the file its counts', async (_label, ts) => {
             await writeSession(projDir, [
@@ -363,6 +394,23 @@ describe('tool_usage_stats — a parseable file is not lost over its content (#5
             expect(byName.Read.downstream_actions).toBe(1);
             expect(byName.Read.errors).toBe(1);
             expect(res.errors_total).toBe(1);
+        });
+
+        test('a block that is 0, false or an empty string is content, not a null block: it counts as a downstream action', async () => {
+            await writeSession(projDir, [
+                claudeLine('assistant', at(0), [{ type: 'tool_use', id: 'c1', name: 'Bash', input: {} }]),
+                claudeLine('assistant', at(1), [0]),
+                claudeLine('assistant', at(2), [{ type: 'tool_use', id: 'c2', name: 'Read', input: {} }]),
+                claudeLine('assistant', at(3), [false]),
+                claudeLine('assistant', at(4), [{ type: 'tool_use', id: 'c3', name: 'Edit', input: {} }]),
+                claudeLine('assistant', at(5), ['']),
+            ]);
+
+            const res = JSON.parse((await call(window)).content[0].text);
+
+            expectScanComplete(res);
+            const byName = Object.fromEntries(res.tools.map((t: any) => [t.tool_name, t]));
+            expect([byName.Bash.downstream_actions, byName.Read.downstream_actions, byName.Edit.downstream_actions]).toEqual([1, 1, 1]);
         });
 
         test.each([
