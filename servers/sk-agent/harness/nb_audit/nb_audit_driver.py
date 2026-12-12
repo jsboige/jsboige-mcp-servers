@@ -477,9 +477,16 @@ async def main() -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--agent", default="notebook-auditor")
     ap.add_argument("--concurrency", type=int, default=2)
-    ap.add_argument("--timeout", type=int, default=1500, help="call_agent budget per notebook (s)")
+    # --timeout is per STAGE (A: read and write the verifications; C: judge), i.e. 2-5 LLM turns.
+    # Measured 06-07/12 per stream: 12-16 tok/s warm, 6.8 tok/s under load, turns of 425 to
+    # 1,917 s (the last one 12,972 tokens). A full ICT-02 audit took 4,431 s = 74 min, its stage C
+    # alone about 3,457 s. sk-agent raises the ceiling to max(this, the model's request_timeout_s
+    # + 30 s): that budget bounds ONE turn (2,400 s), this one bounds the stage, so it must exceed
+    # it. register_hourly.ps1 gives the task 2 stages + a margin: a pass killed there publishes
+    # nothing, since the runner writes the landing index only after the driver returns.
+    ap.add_argument("--timeout", type=int, default=3600, help="call_agent budget per stage (s)")
     ap.add_argument("--max-tokens", type=int, default=16384,
-                    help="per LLM turn; sk-agent's model client times out at 300 s per turn")
+                    help="per LLM turn; a turn that reaches it costs about 17 min at the measured rate")
     ap.add_argument("--max-figures", type=int, default=4,
                     help="committed figures attached to stage A (prod: --limit-mm-per-prompt image=4)")
     ap.add_argument("--verif-python", default=str(VERIF_PY_DEFAULT) if VERIF_PY_DEFAULT.is_file() else ORGAN_PY,
