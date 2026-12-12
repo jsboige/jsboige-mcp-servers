@@ -64,6 +64,17 @@ describe('pgApplicationName()', () => {
     expect(Buffer.byteLength(name, 'utf8'), name).toBe(60); // 25 + 12 + 1 + 22
   });
 
+  test('a vintage that fits to the last byte is kept: 15 bytes of seat, no more', () => {
+    // 25 bytes of prefix + 15 of seat + 23 of vintage = the whole budget.
+    const seat = 'x'.repeat(15);
+    const whole = `${WRITER_PREFIX}${seat}:${VINTAGE}`;
+    expect(pgApplicationName('writer', seat, VINTAGE)).toBe(whole);
+    expect(Buffer.byteLength(whole, 'utf8')).toBe(PG_APPLICATION_NAME_MAX_BYTES);
+    // One byte more of seat: the vintage goes, the seat stays whole.
+    const longer = 'x'.repeat(16);
+    expect(pgApplicationName('writer', longer, VINTAGE)).toBe(`${WRITER_PREFIX}${longer}`);
+  });
+
   test('a seat that leaves no room drops the vintage — never a part of it', () => {
     const seat = 's'.repeat(38); // 25 bytes of prefix + 38 = the whole budget
     const name = pgApplicationName('writer', seat, VINTAGE);
@@ -159,6 +170,8 @@ describe('resolveServedVintage()', () => {
       'build-0123456789abcdef0', // 17 digits
       `build-${VINTAGE.slice(6).toUpperCase()}`, // uppercase
       'build-',
+      `build-${VINTAGE.slice(6)}..`, // a vintage, then something else
+      `build-${VINTAGE.slice(6)}.old`,
     ];
     for (const name of notAVintage) {
       expect(resolveServedVintage(join('srv', name, 'index.js')), name).toBeNull();
