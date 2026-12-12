@@ -62,6 +62,25 @@ export interface UnifiedStoreWriterConfig {
   baseDelayMs?: number;
 }
 
+/**
+ * #5322 — what the CALLER knows about the rows it sends and the writer cannot
+ * know: whether they sit at their absolute seqs.
+ */
+export interface UpsertMessagesOptions {
+  /**
+   * true ONLY from the heal of an inner hole (ms#2150), which has proven ONE
+   * place of its rows against the stored rows around the hole. The writer
+   * then writes them as they are, inside an inner hole too.
+   *
+   * Without it, on a task whose stored range is not contiguous, a row that
+   * falls inside an INNER hole is NOT written. The writer cannot verify a
+   * position there: a batch numbered from 0 can repeat the identity (role,
+   * instant, content) of a stored row without holding its place, and the
+   * store has no UPDATE or DELETE to undo the row it would take.
+   */
+  provenGapFill?: boolean;
+}
+
 export interface IUnifiedStoreWriter {
   /** Lifecycle: connect pool. Idempotent. */
   init(): Promise<void>;
@@ -72,7 +91,7 @@ export interface IUnifiedStoreWriter {
   /** Conversation-only upsert (msg_count refresh, no message rows). */
   upsertConversationOnly(row: ConversationRow): Promise<void>;
   /** Batched message upsert. */
-  upsertMessages(rows: MessageRow[]): Promise<void>;
+  upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void>;
   /**
    * #5266 — what the store holds of these tasks: the message range (rows, max
    * seq, first/last ts) and the header's last_ts.

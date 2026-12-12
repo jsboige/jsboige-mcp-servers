@@ -34,7 +34,7 @@ import type {
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
-import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome, UpsertMessagesOptions } from './UnifiedStoreWriter.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
 
@@ -145,10 +145,10 @@ interface WriterMetrics {
   messageAppendsPreAnchorAbsent: number;
   /**
    * #5322: rows a batch places inside an INNER hole of a non-contiguous task
-   * that are NOT written — the batch touches the hole without the anchors that
-   * prove where its rows sit. A SIGHTING, like `messageAppendsPreAnchorSkipped`:
-   * a hole resent by later batches is counted again, so this is not a number of
-   * distinct rows.
+   * that are NOT written — no batch carries the proof of where those rows sit,
+   * and the store has no UPDATE or DELETE to undo a wrong one. A SIGHTING,
+   * like `messageAppendsPreAnchorSkipped`: a hole resent by later batches is
+   * counted again, so this is not a number of distinct rows.
    */
   messageAppendsHoleHeld: number;
   lastError?: string;
@@ -182,8 +182,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private readonly appendHoldWarnedAt = new Map<string, number>();
   /** #5278: last time a pre-anchor skip was warned about, per task — same budget. */
   private readonly preAnchorWarnedAt = new Map<string, number>();
-  /** #5322: last time a held row inside a hole was warned about, per task — same budget. */
+  /**
+   * #5322: last time a row held inside a hole was warned about, per task —
+   * same budget. Bounded (`HOLE_HOLD_WARN_MAX_TASKS`): one entry per task the
+   * store has holes on, for the life of the writer.
+   */
   private readonly holeHoldWarnedAt = new Map<string, number>();
+  private static readonly HOLE_HOLD_WARN_MAX_TASKS = 4096;
 
   // Retry config
   private readonly maxRetries: number;
@@ -426,15 +431,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     });
   }
 
-  async upsertMessages(rows: MessageRow[]): Promise<void> {
+  async upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void> {
     if (rows.length === 0) return;
+
+    // #5322: the caller's declaration is the only thing that lets a row land
+    // inside an inner hole. Read once, here: a retry below repeats the same
+    // decision.
+    const provenGapFill = options?.provenGapFill === true;
 
     await this.withRetry('upsertMessages', async () => {
       if (!this.pool) await this.init(); // #2816: no path calls init() explicitly — self-init on first use
       if (!this.pool) throw new Error('Pool not initialized');
       const client = await this.pool.connect();
       try {
-        await this.upsertMessagesRows(client, rows);
+        await this.upsertMessagesRows(client, rows, provenGapFill);
       } finally {
         client.release();
       }
@@ -585,10 +595,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   /**
-   * #5322: the inner holes of a task, read on a GIVEN client — the transaction
-   * the rows are filtered in. `readMessageSeqGaps` opens its own client; the
-   * writer needs the holes of the rows it is deciding about, in the same
-   * transaction that decides.
+   * #5322: the inner holes of a task, read on a GIVEN client — the connection
+   * the rows are filtered on. `readMessageSeqGaps` opens its own client; the
+   * writer needs the holes of the rows it is deciding about, read just before
+   * the insert. Note that `upsertMessages` runs in autocommit: this read and
+   * the insert are two statements, not one transaction. A row the store takes
+   * in between only SHRINKS a hole, so a seq read as "in a hole" stays wrong
+   * to write — the decision errs toward not writing.
    */
   private async readInnerHoles(client: pg.PoolClient, taskId: string): Promise<MessageSeqGap[]> {
     const { rows } = await client.query(
@@ -1524,10 +1537,12 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * contiguously from 0 by `mapSequenceToMessageRows`. If a range has holes (partial
    * backfill, legacy rows), the assumption does not hold and that task keeps the current
    * send-everything behaviour: the guard degrades to today's semantics rather than
-   * skipping a row that is genuinely absent.
+   * skipping a row that is genuinely absent. One exception since #5322: the rows a
+   * batch places inside an inner hole are not written (see `filterRowsInInnerHoles`).
    *
    * Behaviour-preserving by construction: the rows removed here are exactly the rows
-   * `DO NOTHING` would have discarded.
+   * `DO NOTHING` would have discarded — except the rows #5322 holds inside an
+   * inner hole, which `DO NOTHING` would have WRITTEN: that is the point.
    *
    * #5266 — the frozen end. A windowed skeleton (#4352 g9) holds the head and the
    * last window of a transcript: its first row is NOT the conversation's first row,
@@ -1549,7 +1564,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    */
   private async selectNewMessageRows(
     client: pg.PoolClient,
-    rows: MessageRow[]
+    rows: MessageRow[],
+    provenGapFill: boolean
   ): Promise<MessageRow[]> {
     const taskIds = [...new Set(rows.map(r => r.task_id))];
     const result = await client.query(
@@ -1608,9 +1624,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         // there, a batch renumbered from 0 (a windowed skeleton, #4352 g9)
         // writes its own positions over the conversation's, and the store has
         // no UPDATE/DELETE — the wrong row stays for good. Those rows are
-        // written only when the batch is anchored on the two stored rows that
-        // frame the hole.
-        kept.push(...await this.filterRowsInInnerHoles(client, taskId, taskRows, state));
+        // written only for a fill the caller declares as proven.
+        kept.push(...await this.filterRowsInInnerHoles(client, taskId, taskRows, state, provenGapFill));
         continue;
       }
       const mark = state.maxSeq;
@@ -1653,29 +1668,31 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * seq that holds a row is no longer a hole — the conversation's own row
    * never reaches the store.
    *
-   * The rule: a batch writes inside a hole only when it is ANCHORED on the two
-   * stored rows that frame the hole — the row it places at `from - 1` IS the
-   * stored row at `from - 1`, and the row it places at `to + 1` IS the stored
-   * row at `to + 1` (the identity of #5266: same role, same instant, same
-   * content). A batch at absolute positions passes (a full transcript); a
-   * renumbered window fails on at least one side.
+   * The rule: such a row is written ONLY for a fill the caller declares as
+   * proven (`provenGapFill`). No test of the batch tells a true position from
+   * a repeated identity: the anchor of #5266 (same role, instant and content)
+   * holds for a stored row repeated at another place too, and a window
+   * carries exactly the head and the tail that make the repeat likely at both
+   * edges of a hole — the rows that would show the repeat are the ones a
+   * window does not carry. So the proof lives with the caller that can make
+   * it: the heal of an inner hole (ms#2150) aligns each of its rows once and
+   * only once against the transcript before it sends them.
    *
-   * A FILL is kept as it is: a batch that carries no row before its first
-   * hole and none after its last one claims no position outside the holes it
-   * falls into — not a neighbour, not seq 0. That is the heal's own write
-   * (the holes of #5303), which fills a hole chunk by chunk; a row the store
-   * took meanwhile does not change its shape. No batch numbered from 0 can
-   * have it: seq 0 is never inside an inner hole.
-   *
-   * The rows the store already holds are left alone: this filter only decides
-   * about the rows that fall inside a hole.
+   * Everything a batch carries outside the holes — above the stored top, at
+   * stored seqs — is written as usual: `DO NOTHING` keeps the stored rows.
    */
   private async filterRowsInInnerHoles(
     client: pg.PoolClient,
     taskId: string,
     taskRows: MessageRow[],
-    state: StoredRange
+    state: StoredRange,
+    provenGapFill: boolean
   ): Promise<MessageRow[]> {
+    // A declared fill is written as it is. The proof lives with the caller
+    // (the heal); the writer cannot redo it, and must not second-guess it:
+    // a row the store took in the hole meanwhile is left alone by DO NOTHING.
+    if (provenGapFill) return taskRows;
+
     const mark = state.maxSeq;
     // Only the rows at or below the stored top are concerned: above it, the
     // range misses its end (the heal of #5266), not an inner hole.
@@ -1684,68 +1701,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     const holes = await this.readInnerHoles(client, taskId);
     if (holes.length === 0) return taskRows;
 
-    // The rows of the batch that fall inside a hole, grouped by hole — and
-    // where the batch starts and ends.
-    const inside = new Map<number, MessageRow[]>();
-    let lowest = Number.POSITIVE_INFINITY;
-    let highest = Number.NEGATIVE_INFINITY;
-    for (const row of taskRows) {
-      if (row.seq < lowest) lowest = row.seq;
-      if (row.seq > highest) highest = row.seq;
-      const index = PgUnifiedStoreWriter.holeIndexAt(holes, row.seq);
-      if (index < 0) continue;
-      const list = inside.get(index);
-      if (list) list.push(row);
-      else inside.set(index, [row]);
-    }
-    if (inside.size === 0) return taskRows;
+    const inside = (row: MessageRow): boolean => PgUnifiedStoreWriter.holeIndexAt(holes, row.seq) >= 0;
+    const held = taskRows.filter(inside);
+    if (held.length === 0) return taskRows;
 
-    // A fill: no row before the first hole it falls into, none after the last.
-    const first = Math.min(...inside.keys());
-    const last = Math.max(...inside.keys());
-    if (lowest >= holes[first].from && highest <= holes[last].to) return taskRows;
-
-    // The rows of the batch, by position (the first row of a position wins).
-    const bySeq = new Map<number, MessageRow>();
-    for (const row of taskRows) {
-      if (!bySeq.has(row.seq)) bySeq.set(row.seq, row);
-    }
-
-    const heldSeqs = new Set<number>();
-    let heldRows = 0;
-    let heldHoles = 0;
-    for (const [index, holeRows] of inside) {
-      if (await this.isAnchoredOnBothSides(client, taskId, holes[index], bySeq)) continue;
-      heldHoles++;
-      for (const row of holeRows) heldSeqs.add(row.seq);
-      heldRows += holeRows.length;
-    }
-    if (heldRows === 0) return taskRows;
-
-    this.metrics.messageAppendsHoleHeld += heldRows;
-    this.warnHoleHold(taskId, state, heldRows, heldHoles);
-    return taskRows.filter(r => !heldSeqs.has(r.seq));
-  }
-
-  /**
-   * #5322: is the batch anchored on the two stored rows that frame a hole? The
-   * row it places at `from - 1` must BE the stored row at `from - 1`, and the
-   * row it places at `to + 1` must BE the stored row at `to + 1`.
-   */
-  private async isAnchoredOnBothSides(
-    client: pg.PoolClient,
-    taskId: string,
-    hole: MessageSeqGap,
-    bySeq: Map<number, MessageRow>
-  ): Promise<boolean> {
-    const left = bySeq.get(hole.from - 1);
-    const right = bySeq.get(hole.to + 1);
-    if (!left || !right) return false;
-    const storedLeft = await this.readMessageSeqRow(client, taskId, hole.from - 1);
-    if (!storedLeft || !PgUnifiedStoreWriter.sameMessage(left, storedLeft)) return false;
-    const storedRight = await this.readMessageSeqRow(client, taskId, hole.to + 1);
-    if (!storedRight || !PgUnifiedStoreWriter.sameMessage(right, storedRight)) return false;
-    return true;
+    this.metrics.messageAppendsHoleHeld += held.length;
+    const touched = new Set(held.map(row => PgUnifiedStoreWriter.holeIndexAt(holes, row.seq)));
+    this.warnHoleHold(taskId, state, held.length, touched.size);
+    return taskRows.filter(row => !inside(row));
   }
 
   /** #5322: the index of the hole a seq falls into (-1 when it falls into none). */
@@ -1767,13 +1730,16 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     const now = Date.now();
     const last = this.holeHoldWarnedAt.get(taskId) ?? 0;
     if (now - last < 3_600_000) return;
+    if (this.holeHoldWarnedAt.size >= PgUnifiedStoreWriter.HOLE_HOLD_WARN_MAX_TASKS) {
+      this.holeHoldWarnedAt.clear();
+    }
     this.holeHoldWarnedAt.set(taskId, now);
     console.warn(
       `[PgUnifiedStoreWriter] #5322 — ${taskId}: ${rows} row(s) of the batch fall inside ` +
-      `${holes} inner hole(s) of the stored range and are NOT written — the batch is not ` +
-      `anchored on the stored rows that frame the hole (stored max seq ${state.maxSeq}, ` +
-      `max ts ${state.maxTs ?? 'null'}) — the hole stays healable ` +
-      `(scripts/heal-frozen-claude-sessions.mjs).`
+      `${holes} inner hole(s) of the stored range and are NOT written — the batch carries no ` +
+      `proof of where its rows sit (stored max seq ${state.maxSeq}, max ts ${state.maxTs ?? 'null'}). ` +
+      `They wait for the heal of inner holes, which decides from the transcript ` +
+      `(scripts/heal-frozen-claude-sessions.mjs --fill-gaps).`
     );
   }
 
@@ -2150,11 +2116,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     );
   }
 
-  private async upsertMessagesRows(client: pg.PoolClient, allRows: MessageRow[]): Promise<void> {
+  private async upsertMessagesRows(client: pg.PoolClient, allRows: MessageRow[], provenGapFill = false): Promise<void> {
     // #2427 client-side: skip what the store already holds. An empty result means the whole
     // batch was redundant -- the common case for a conversation re-scanned by the 2-min
     // refresh worker, and the reason nothing is sent at all in that case.
-    const rows = await this.selectNewMessageRows(client, allRows);
+    const rows = await this.selectNewMessageRows(client, allRows, provenGapFill);
     if (rows.length === 0) return;
 
     // Batch insert using UNNEST for efficiency (up to 100x faster than individual INSERTs)

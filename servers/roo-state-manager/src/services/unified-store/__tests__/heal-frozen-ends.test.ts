@@ -15,7 +15,7 @@ import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { NullUnifiedStoreWriter, type MessageSeqGap, type UnifiedStoreMessageRange, type UnifiedStoreSeqRange } from '../UnifiedStoreWriter.js';
+import { NullUnifiedStoreWriter, type MessageSeqGap, type UnifiedStoreMessageRange, type UnifiedStoreSeqRange, type UpsertMessagesOptions } from '../UnifiedStoreWriter.js';
 import { fillSeqGaps, healFrozenSession, healFrozenSessions } from '../heal-frozen-ends.js';
 import { ClaudeStorageDetector } from '../../../utils/claude-storage-detector.js';
 import type { MessageRow } from '../types.js';
@@ -39,6 +39,8 @@ class FakeWriter extends NullUnifiedStoreWriter {
     rows: MessageRow[] = [];
     headerLastTs: string | null = null;
     writes: MessageRow[][] = [];
+    /** #5322: what each write DECLARED — `provenGapFill` only for an inner-hole fill. */
+    declared: Array<UpsertMessagesOptions | undefined> = [];
 
     override async readMessageRanges(taskIds: string[]): Promise<UnifiedStoreMessageRange[]> {
         const seqs = this.rows.map(r => r.seq);
@@ -86,8 +88,9 @@ class FakeWriter extends NullUnifiedStoreWriter {
         return gaps;
     }
 
-    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+    override async upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void> {
         this.writes.push(rows);
+        this.declared.push(options);
         this.rows.push(...rows);
     }
 }
@@ -951,6 +954,10 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     expect(totals.rowsPlanned).toBe(60);
     // What the store took of the plan — measured in the planned seq ranges.
     expect(totals.rowsWritten).toBe(60);
+    // #5322: the append past the stored top declares nothing — a declared fill
+    // is the inner-hole fill only.
+    expect(writer.declared.every(options => options === undefined)).toBe(true);
+    expect(writer.declared.length).toBeGreaterThan(0);
   });
 
   test('limit bounds the run; a store that does not answer is reported as errors', async () => {
@@ -1303,6 +1310,9 @@ describe('fillSeqGaps — #5303 the INNER holes between two stored rows', () => 
         expect(report.rowsLanded).toBe(2);
         expect(writer.writes).toHaveLength(1);
         expect(writer.writes[0].map(row => [row.seq, row.content])).toEqual([[3, 'msg-3'], [4, 'msg-4']]);
+        // #5322: the fill reaches the writer DECLARED — the one way a row is
+        // written inside an inner hole.
+        expect(writer.declared).toEqual([{ provenGapFill: true }]);
         // Read back at the hole's own seqs: the plan is there, and in order.
         expect(writer.rows.filter(row => row.seq >= 3 && row.seq <= 4).map(row => [row.seq, row.content]))
             .toEqual([[3, 'msg-3'], [4, 'msg-4']]);
