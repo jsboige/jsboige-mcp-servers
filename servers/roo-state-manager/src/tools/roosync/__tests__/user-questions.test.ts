@@ -1,0 +1,326 @@
+/**
+ * Tests de l'action `user_questions` (#5295, tranche 2).
+ *
+ * Ce qui est vérifié ici, c'est la DISCIPLINE de l'action, pas le collecteur :
+ *   - un échec nomme sa cause (jamais une liste vide qui se lit « zéro
+ *     question ») ;
+ *   - la provenance servie est celle que le collecteur rapporte (store PG ou
+ *     miroir G:), et une vue moins complète ne se lit jamais « complète » ;
+ *   - le délai est borné, le chemin du collecteur est déduit de l'emplacement
+ *     du serveur et surchargeable par variable d'environnement.
+ *
+ * Le collecteur n'est jamais lancé : le lanceur est injecté.
+ */
+
+import { describe, it, expect } from 'vitest';
+import * as path from 'path';
+import {
+  COLLECTOR_ENV_VAR,
+  DEFAULT_TIMEOUT_MS,
+  PYTHON_ENV_VAR,
+  TIMEOUT_ENV_VAR,
+  collectUserQuestions,
+  formatUserQuestionsView,
+  resolveCollector,
+  resolvePython,
+  resolveTimeoutMs,
+  summarizeUserQuestionsView,
+  type CollectorRunner,
+} from '../user-questions.js';
+import { DashboardArgsSchema } from '../dashboard-schemas.js';
+
+const PKG_ROOT = path.join('D:', 'checkout', 'mcps', 'internal', 'servers', 'roo-state-manager');
+const REPO_ROOT = path.join('D:', 'checkout');
+
+/** Une sortie `--json` du collecteur, réduite à sa matière. */
+function collectorJson(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    generated_at: '2026-12-12T16:02:33.527274+00:00',
+    lanes: [
+      {
+        lane: 'myia-po-2024|roo-extensions',
+        entry_ts: '2026-12-12T10:00:00+00:00',
+        entry_age_days: 0,
+        source: 'live',
+        excerpt: '[ASK-USER] myia-po-2024:roo-extensions — registre',
+        questions: [
+          { qid: 'Q-A2', age_days: 4, excerpt: 'Question A2', state: 'open' },
+          { qid: 'Q-A1', age_days: 0, excerpt: 'Question A1', state: 'open' },
+        ],
+        question_count_open: 2,
+        question_count_closed: 0,
+        unparsed_format: false,
+        status: 'open',
+        closure: null,
+        announced_open: 2,
+        declaration_notes: [],
+      },
+      {
+        lane: 'myia-po-2023|claudish',
+        entry_ts: '2026-12-11T09:00:00+00:00',
+        entry_age_days: 1,
+        source: 'journal',
+        excerpt: '[ASK-USER] myia-po-2023:claudish — 1 question ouverte',
+        questions: [{ qid: 'Q-B1', age_days: 3, excerpt: 'Question B1', state: 'closed' }],
+        question_count_open: 0,
+        question_count_closed: 1,
+        unparsed_format: false,
+        status: 'open',
+        closure: null,
+        announced_open: 1,
+        declaration_notes: [],
+      },
+    ],
+    superseded_entries: 0,
+    off_global: [
+      { lane: 'myia-po-2025|vllm', dashboard: 'machine-myia-po-2025.md', ts: '2026-12-10T08:00:00+00:00', age_days: 2, excerpt: '[ASK-USER] …' },
+    ],
+    unparsed_lanes: [],
+    declaration_note_lanes: [],
+    warnings: ['myia-po-2024|CoursIA : 6 question(s) lue(s) pour 3 annoncee(s)'],
+    journal: {
+      key: 'global', days: 7, since: '2026-12-05T16:02:33.527+00:00', time_budget: 600,
+      served: true, elapsed_s: 2.903, count: 1022, unserved: [], paged: { global: 10 }, lanes_restored: 59,
+    },
+    ...overrides,
+  });
+}
+
+// === Résolution du chemin, de python et du délai ===
+
+describe('resolveCollector', () => {
+  it('suit la variable d\'environnement quand elle est posée', () => {
+    const override = path.join('D:', 'autre', 'collect_open_user_questions.py');
+    const resolution = resolveCollector({ [COLLECTOR_ENV_VAR]: override }, PKG_ROOT, () => true);
+    expect(resolution.source).toBe('env');
+    expect(resolution.scriptPath).toBe(override);
+  });
+
+  it('déduit le chemin depuis l\'emplacement du serveur quand rien n\'est posé', () => {
+    const expected = path.join(REPO_ROOT, 'scripts', 'diagnostic', 'collect_open_user_questions.py');
+    const resolution = resolveCollector({}, PKG_ROOT, (candidate) => candidate === expected);
+    expect(resolution.source).toBe('derived');
+    expect(resolution.scriptPath).toBe(expected);
+  });
+
+  it('rend un chemin introuvable quand le collecteur n\'est pas là', () => {
+    const resolution = resolveCollector({}, PKG_ROOT, () => false);
+    expect(resolution.scriptPath).toBeNull();
+    expect(resolution.lookedFor).toContain('collect_open_user_questions.py');
+  });
+
+  it('respecte une surcharge qui pointe dans le vide', () => {
+    const override = path.join('D:', 'absent', 'collect_open_user_questions.py');
+    const resolution = resolveCollector({ [COLLECTOR_ENV_VAR]: override }, PKG_ROOT, () => false);
+    expect(resolution.source).toBe('env');
+    expect(resolution.scriptPath).toBeNull();
+    expect(resolution.lookedFor).toBe(override);
+  });
+});
+
+describe('resolvePython', () => {
+  it('respecte la variable d\'environnement', () => {
+    const resolution = resolvePython({ [PYTHON_ENV_VAR]: 'C:\\Python313\\python.exe' });
+    expect(resolution.source).toBe('env');
+    expect(resolution.candidates).toEqual(['C:\\Python313\\python.exe']);
+  });
+
+  it('propose des candidats par défaut', () => {
+    const resolution = resolvePython({});
+    expect(resolution.source).toBe('default');
+    expect(resolution.candidates.length).toBeGreaterThan(0);
+  });
+});
+
+describe('resolveTimeoutMs', () => {
+  it('vaut le défaut sans variable', () => {
+    expect(resolveTimeoutMs({})).toBe(DEFAULT_TIMEOUT_MS);
+  });
+
+  it('respecte la variable', () => {
+    expect(resolveTimeoutMs({ [TIMEOUT_ENV_VAR]: '45000' })).toBe(45000);
+  });
+
+  it('retombe sur le défaut quand la valeur est illisible', () => {
+    expect(resolveTimeoutMs({ [TIMEOUT_ENV_VAR]: 'bientot' })).toBe(DEFAULT_TIMEOUT_MS);
+    expect(resolveTimeoutMs({ [TIMEOUT_ENV_VAR]: '-5' })).toBe(DEFAULT_TIMEOUT_MS);
+  });
+});
+
+// === Reformatage ===
+
+describe('formatUserQuestionsView', () => {
+  it('range les lanes par nom et compte les questions', () => {
+    const view = formatUserQuestionsView(JSON.parse(collectorJson()), 120);
+    expect(view.lanes.map((lane) => lane.lane)).toEqual([
+      'myia-po-2023|claudish',
+      'myia-po-2024|roo-extensions',
+    ]);
+    expect(view.totals.lanes).toBe(2);
+    expect(view.totals.questions_listed).toBe(3);
+    expect(view.totals.open).toBe(2);
+    expect(view.totals.closed).toBe(1);
+    expect(view.totals.off_global).toBe(1);
+  });
+
+  it('dit d\'où vient la vue quand le store PG a répondu', () => {
+    const view = formatUserQuestionsView(JSON.parse(collectorJson()), 120);
+    expect(view.provenance.source).toBe('store PG');
+    expect(view.provenance.degraded).toBe(false);
+    expect(view.provenance.journal.served).toBe(true);
+    expect(view.provenance.journal.count).toBe(1022);
+    expect(view.provenance.lane_sources).toEqual({ live: 1, journal: 1 });
+  });
+
+  it('nomme le repli miroir et ne le présente pas comme une vue complète', () => {
+    const raw = JSON.parse(collectorJson());
+    raw.degraded_source = 'miroir G: (repli — store PG illisible)';
+    raw.journal = null;
+    const view = formatUserQuestionsView(raw, 120);
+    expect(view.provenance.source).toBe('miroir G:');
+    expect(view.provenance.degraded).toBe(true);
+    expect(view.provenance.label).toContain('miroir G:');
+    expect(view.provenance.journal.read).toBe(false);
+    expect(summarizeUserQuestionsView(view)).toContain('VUE DÉGRADÉE');
+  });
+
+  it('signale un journal non servi', () => {
+    const raw = JSON.parse(collectorJson());
+    raw.journal = { read: true, served: false, reason: 'pg-unavailable', count: 0, elapsed_s: 0.1, unserved: ['global'] };
+    const view = formatUserQuestionsView(raw, 120);
+    expect(view.provenance.degraded).toBe(true);
+    expect(view.provenance.journal.reason).toBe('pg-unavailable');
+    expect(view.provenance.journal.unserved).toEqual(['global']);
+    expect(summarizeUserQuestionsView(view)).toContain('VUE DÉGRADÉE');
+  });
+
+  it('rend INDÉTERMINÉE pour une question dont la sonde n\'est pas lisible', () => {
+    const view = formatUserQuestionsView(JSON.parse(collectorJson()), 120);
+    const question = view.lanes[1].questions[0];
+    expect(question.probe.verdict).toBe('INDÉTERMINÉE');
+    expect(question.probe.reason).toContain('collecteur');
+    expect(view.totals.caduque).toBe(0);
+    expect(view.totals.vivante).toBe(0);
+    expect(view.totals.indeterminee).toBe(3);
+  });
+
+  it('garde le lien vers l\'entrée de chaque lane', () => {
+    const view = formatUserQuestionsView(JSON.parse(collectorJson()), 120);
+    expect(view.lanes[0].entry.dashboard).toBe('global');
+    expect(view.lanes[0].entry.ts).toBe('2026-12-11T09:00:00+00:00');
+    expect(view.lanes[0].locator).toContain('myia-po-2023|claudish');
+  });
+});
+
+// === Exécution : un échec nomme sa cause ===
+
+describe('collectUserQuestions', () => {
+  const env = { [COLLECTOR_ENV_VAR]: path.join('D:', 'checkout', 'scripts', 'diagnostic', 'collect_open_user_questions.py') };
+  const exists = () => true;
+
+  it('sert la vue quand le collecteur répond', async () => {
+    const runner: CollectorRunner = async () => ({ ok: true, stdout: collectorJson() });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(outcome.kind).toBe('served');
+  });
+
+  it('nomme la cause quand le collecteur est introuvable — et ne lance rien', async () => {
+    let called = false;
+    const runner: CollectorRunner = async () => {
+      called = true;
+      return { ok: true, stdout: collectorJson() };
+    };
+    const absent = path.join('D:', 'absent', 'collect.py');
+    const outcome = await collectUserQuestions({
+      env: { [COLLECTOR_ENV_VAR]: absent },
+      packageRoot: PKG_ROOT,
+      exists: (candidate) => candidate !== absent,
+      runner,
+    });
+    expect(called).toBe(false);
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('collector-missing');
+      expect(outcome.degraded.detail).toContain(COLLECTOR_ENV_VAR);
+    }
+  });
+
+  it('essaie le candidat python suivant quand le premier est absent', async () => {
+    const seen: string[] = [];
+    const runner: CollectorRunner = async ({ python }) => {
+      seen.push(python);
+      if (python === 'python') return { ok: false, kind: 'python-missing', message: 'absent' };
+      return { ok: true, stdout: collectorJson() };
+    };
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(seen.length).toBeGreaterThan(1);
+    expect(outcome.kind).toBe('served');
+  });
+
+  it('nomme python-missing quand aucun interpréteur ne démarre', async () => {
+    const runner: CollectorRunner = async () => ({ ok: false, kind: 'python-missing', message: 'absent' });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('python-missing');
+      expect(outcome.degraded.invocation.timeoutMs).toBe(DEFAULT_TIMEOUT_MS);
+    }
+  });
+
+  it('nomme le dépassement de délai', async () => {
+    const runner: CollectorRunner = async () => ({ ok: false, kind: 'timeout', message: 'délai dépassé' });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('timeout');
+    }
+  });
+
+  it('nomme un exit non nul et garde son code', async () => {
+    const runner: CollectorRunner = async () => ({
+      ok: false, kind: 'exit-not-zero', exitCode: 2, message: 'exit 2', outputHead: 'instrument defaillant',
+    });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('exit-not-zero');
+      expect(outcome.degraded.exitCode).toBe(2);
+      expect(outcome.degraded.outputHead).toBe('instrument defaillant');
+    }
+  });
+
+  it('nomme une sortie illisible au lieu de servir une liste vide', async () => {
+    const runner: CollectorRunner = async () => ({ ok: true, stdout: 'pas du json' });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('invalid-json');
+    }
+  });
+
+  it('refuse une sortie JSON sans liste de lanes', async () => {
+    const runner: CollectorRunner = async () => ({ ok: true, stdout: JSON.stringify({ generated_at: 'x' }) });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, runner });
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('invalid-json');
+    }
+  });
+});
+
+// === Schéma de l'outil ===
+
+describe('DashboardArgsSchema — user_questions', () => {
+  it('accepte l\'action sans type', () => {
+    const result = DashboardArgsSchema.safeParse({ action: 'user_questions' });
+    expect(result.success).toBe(true);
+  });
+
+  it('expose l\'action dans la valeur parsee', () => {
+    const result = DashboardArgsSchema.safeParse({ action: 'user_questions' });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect((result.data as any).action).toBe('user_questions');
+    }
+  });
+});
