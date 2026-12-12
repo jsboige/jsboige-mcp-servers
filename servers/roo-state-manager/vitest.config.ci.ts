@@ -9,11 +9,17 @@
  *
  * Usage: npx vitest run --config vitest.config.ci.ts
  *
- * IMPORTANT: When adding new test exclusions here, also create a tracking
- * issue to fix the underlying test so it can run in CI, and re-run
- * scripts/count-ci-exclusions.mjs to refresh the census counts below.
+ * IMPORTANT: When adding a new test exclusion here, also open a tracking
+ * issue, add the entry's row (issue + return condition) to the "Registre des
+ * justifications" of docs/CI-EXCLUSIONS-CENSUS.md, and re-run
+ * scripts/count-ci-exclusions.mjs to refresh the census counts below. An
+ * exclusion without its row turns CI red (ci-exclusion-justification.test.ts).
  *
- * Exclusion census: 12 test-file entries + 5 tests-directory globs
+ * Only list entries that exclude something: a file outside `include` needs no
+ * entry (lifting an exclusion alone never collects it — see the include note
+ * below), and the unit config's excludes are already in force here.
+ *
+ * Exclusion census: 8 test-file entries + 0 tests-directory globs
  * (canonical measure, script-extracted — per-entry reasons and effective
  * delta vs local run: docs/CI-EXCLUSIONS-CENSUS.md).
  *
@@ -55,8 +61,9 @@ export default mergeConfig(unitConfig, defineConfig({
       // Archived (low-value/thin): new-modules-integration, phase3-comprehensive,
       //   concurrency, BaselineService unit (superseded by src/services/__tests__ version).
       // Ghost entry removed: heartbeat.integration.test.ts (file deleted).
-      'tests/integration/_archives/**',
-      'tests/performance/_archives/**',
+      // roo-extensions#5343 (2026-12-12) : les 2 globs d'archives sont retirés — hors
+      // `include`, et déjà couverts par le glob `**/_archives/**` du config unit.
+      // Mesure : `vitest list` sous cette config, identique sans eux.
       // #2639 (13e passe) : l'entrée BaselineService.ci-excluded est un doublon du
       // glob `**/_archives/**` du config unit (merge concatène) — retirée.
 
@@ -237,22 +244,15 @@ export default mergeConfig(unitConfig, defineConfig({
       // le parseur du recensement (count-ci-exclusions.mjs) s'arrête au premier
       // crochet fermant rencontré.
 
-      // ===== EVAL HARNESS (live services — excluded from CI) =====
-      'tests/eval-harness/**',
-
-      // ===== E2E =====
-      // #2639 W1 : les 2 fichiers réparés au lot 2 (ms#1458 — error-handling,
-      // workflow) ENTRENT en CI via l'include nominal ci-dessus. Le reste de
-      // tests/e2e/ reste exclu, nommément (les rangs 1-2 sont retirés par
-      // ms#1464 ; les autres rangs suivent à leur tour de #2639). NB : pas de
-      // crochet fermant dans les commentaires de ce tableau — le parseur du
-      // recensement s'arrête au premier rencontré.
-      'tests/e2e/roosync-compare-validate-apply.test.ts',
-      'tests/e2e/roosync-conflict-management.test.ts',
-      'tests/e2e/roosync-conflict-resolution.test.ts',
-      'tests/e2e/synthesis.e2e.test.ts',
-      'tests/e2e/scenarios/**',
-      'tests/e2e/manual-test-storage/**',
+      // ===== EVAL HARNESS et E2E : plus aucune entrée =====
+      // roo-extensions#5343 (2026-12-12) : 4 fichiers e2e et 5 globs de tests/
+      // (eval-harness, scenarios, manual-test-storage, 2 d'archives) sont
+      // retirés — hors `include`, ils n'excluaient rien. Mesure : `vitest list`
+      // sous cette config, identique sans eux. Un fichier hors `include` entre
+      // en CI par `include`, jamais en levant une exclusion (historique des
+      // entrées nominales de #2639 W1 : le censier). NB : pas de crochet fermant
+      // dans les commentaires de ce tableau — le parseur du recensement
+      // s'arrête au premier rencontré.
     ],
   },
 }));

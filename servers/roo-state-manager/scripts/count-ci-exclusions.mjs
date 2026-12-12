@@ -16,13 +16,17 @@
  *                              dist, backups) — NOT test exclusions
  *
  * Usage (from servers/roo-state-manager):
- *   node scripts/count-ci-exclusions.mjs           # human report; exit 1 on header drift or ghost entry
+ *   node scripts/count-ci-exclusions.mjs           # human report; exit 1 on header drift, ghost
+ *                                                   # entry or unjustified exclusion
  *   node scripts/count-ci-exclusions.mjs --json    # machine-readable (same exit codes)
  *   node scripts/count-ci-exclusions.mjs --collect # + effective measure (vitest list diff;
  *                                                   # slow, requires node_modules installed)
  *
- * Drift-guard twin: tests/unit/ci-exclusion-drift-guard.test.ts — FAILS in CI
- * when the header counts no longer match this script's parse.
+ * CI twins (both parse with this script):
+ *   - tests/unit/ci-exclusion-drift-guard.test.ts — FAILS when the header counts
+ *     no longer match the exclude array;
+ *   - tests/unit/ci-exclusion-justification.test.ts — FAILS when a declared
+ *     exclusion has no registry row (tracking issue + return condition).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,6 +37,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const WORKSPACE_ROOT = path.resolve(ROOT, '..', '..');
 const CONFIG = path.join(ROOT, 'vitest.config.ci.ts');
+const CENSUS = path.join(ROOT, 'docs', 'CI-EXCLUSIONS-CENSUS.md');
 
 /**
  * Resolve a dependency path next to the package first, then at the workspace
@@ -50,6 +55,14 @@ function resolveDependency(...segments) {
 const TEST_FILE_RE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 const HEADER_RE = /(\d+)\s+test-file entr(?:y|ies)\s*\+\s*(\d+)\s+tests-directory globs/;
 const AUDIT_RE = /Last audit:\s*(\d{4}-\d{2}-\d{2})\s*\(#(\d+)\)/;
+/** Level-2 section of the census read by the justification guard. */
+const REGISTRY_HEADING_RE = /^## Registre des justifications[^\n]*$/m;
+const NEXT_SECTION_RE = /^## /m;
+/** A bare `#N` names different objects in the two repos: a row must say which repo. */
+const QUALIFIED_ISSUE_RE = /\b(roo-extensions|mcp-servers)#\d+\b/g;
+const BARE_ISSUE_RE = /#\d+/;
+const PLACEHOLDER_RE = /^(?:-+|—+|n\/?a|non|oui|statu\s*quo|idem|todo|tbd|\.{3}|…)\.?$/i;
+const MIN_CONDITION_LENGTH = 20;
 
 /**
  * Extract the body of the `exclude: [...]` array with balanced brackets,
@@ -161,6 +174,85 @@ export function parseHeaderCounts(src = fs.readFileSync(CONFIG, 'utf8')) {
   return { testFiles: Number(m[1]), dirGlobs: Number(m[2]) };
 }
 
+/**
+ * Parse the justification registry of docs/CI-EXCLUSIONS-CENSUS.md: the table
+ * under "## Registre des justifications", one row per declared exclusion —
+ * `entry` | tracking issue | return condition. Layout-independent like the
+ * exclude parser (any column width); the first cell must be the entry alone,
+ * in backticks. Anything else in the section's tables is a malformed row.
+ */
+export function parseJustificationRegistry(censusSrc = fs.readFileSync(CENSUS, 'utf8')) {
+  const heading = censusSrc.match(REGISTRY_HEADING_RE);
+  if (!heading) return { found: false, rows: [], malformedRows: [] };
+  const from = heading.index + heading[0].length;
+  const rest = censusSrc.slice(from);
+  const nextSection = rest.search(NEXT_SECTION_RE);
+  const section = nextSection === -1 ? rest : rest.slice(0, nextSection);
+  const firstLine = censusSrc.slice(0, from).split('\n').length;
+
+  const rows = [];
+  const malformedRows = [];
+  section.split('\n').forEach((text, offset) => {
+    const line = text.trim();
+    if (!line.startsWith('|')) return;
+    const cells = line.replace(/^\|/, '').replace(/\|$/, '').split('|').map((cell) => cell.trim());
+    if (cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return; // header separator
+    const entry = cells[0]?.match(/^`([^`]+)`$/)?.[1];
+    if (!entry && /^entr[ée]e$/i.test(cells[0] ?? '')) return; // column headers
+    const where = { line: firstLine + offset, text: line };
+    if (!entry || cells.length !== 3) malformedRows.push(where);
+    else rows.push({ entry, issueCell: cells[1], condition: cells[2], line: where.line });
+  });
+  return { found: true, rows, malformedRows };
+}
+
+/** At least one repo-qualified reference, and no bare `#N` left beside it. */
+const hasTrackingIssue = (cell) => {
+  const refs = cell.match(QUALIFIED_ISSUE_RE) ?? [];
+  return refs.length > 0 && !BARE_ISSUE_RE.test(cell.replace(QUALIFIED_ISSUE_RE, ''));
+};
+
+/** A stated condition, not a placeholder: "non", "statu quo", "idem", a dash… */
+const hasReturnCondition = (cell) =>
+  !PLACEHOLDER_RE.test(cell.trim()) && cell.trim().length >= MIN_CONDITION_LENGTH;
+
+/**
+ * Cross the exclude array with the registry: which declared exclusions are
+ * justified, and what is wrong with the others. Structural entries are not
+ * test exclusions and need no row, as in the canonical count.
+ */
+export function auditJustifications(
+  exclusions = parseCiExclusions(),
+  registry = parseJustificationRegistry()
+) {
+  const declared = [...exclusions.testFileEntries, ...exclusions.dirGlobEntries];
+  const justified = [];
+  const missingRow = [];
+  const duplicateRow = [];
+  for (const entry of declared) {
+    const rows = registry.rows.filter((row) => row.entry === entry);
+    if (rows.length === 0) missingRow.push(entry);
+    else if (rows.length > 1) duplicateRow.push({ entry, lines: rows.map((row) => row.line) });
+    else if (hasTrackingIssue(rows[0].issueCell) && hasReturnCondition(rows[0].condition)) {
+      justified.push(entry);
+    }
+  }
+  const declaredRows = registry.rows.filter((row) => declared.includes(row.entry));
+  const problem = (rows) =>
+    rows.map(({ entry, issueCell, condition, line }) => ({ entry, issueCell, condition, line }));
+  return {
+    registryFound: registry.found,
+    declared,
+    justified,
+    missingRow,
+    staleRow: problem(registry.rows.filter((row) => !declared.includes(row.entry))),
+    duplicateRow,
+    noIssue: problem(declaredRows.filter((row) => !hasTrackingIssue(row.issueCell))),
+    noCondition: problem(declaredRows.filter((row) => !hasReturnCondition(row.condition))),
+    malformedRow: registry.malformedRows,
+  };
+}
+
 /** Effective measure: files/tests collected by unit config but not by CI. */
 function collectEffective() {
   const vitestBin = resolveDependency('vitest', 'vitest.mjs');
@@ -198,6 +290,17 @@ function report({ json = false, collect = false } = {}) {
     c.headerCounts.dirGlobs !== declared.dirGlobs;
   const audit = fs.readFileSync(CONFIG, 'utf8').match(AUDIT_RE);
   const effective = collect ? collectEffective() : null;
+  const justification = auditJustifications();
+  const problems = {
+    missingRow: justification.missingRow,
+    staleRow: justification.staleRow.map(({ entry }) => entry),
+    duplicateRow: justification.duplicateRow,
+    noIssue: justification.noIssue.map(({ entry, issueCell }) => ({ entry, issueCell })),
+    noCondition: justification.noCondition.map(({ entry, condition }) => ({ entry, condition })),
+    malformedRow: justification.malformedRow.map(({ line }) => line),
+  };
+  const unjustified =
+    !justification.registryFound || Object.values(problems).some((list) => list.length > 0);
 
   if (json) {
     console.log(
@@ -210,6 +313,12 @@ function report({ json = false, collect = false } = {}) {
           headerDrift: drift,
           ghostEntries: c.ghostEntries,
           lastAudit: audit ? { date: audit[1], issue: `#${audit[2]}` } : null,
+          justification: {
+            registryFound: justification.registryFound,
+            declared: justification.declared.length,
+            justified: justification.justified.length,
+            problems,
+          },
           effective,
         },
         null,
@@ -224,6 +333,13 @@ function report({ json = false, collect = false } = {}) {
     console.log(`  header declares        : ${c.headerCounts ? `${c.headerCounts.testFiles} + ${c.headerCounts.dirGlobs}` : 'NOT FOUND'}`);
     console.log(`  header drift           : ${drift ? 'YES — update the header' : 'none'}`);
     console.log(`  ghost entries          : ${c.ghostEntries.length}${c.ghostEntries.length ? ' ' + JSON.stringify(c.ghostEntries) : ''}`);
+    console.log(`  justified entries      : ${justification.justified.length}/${justification.declared.length} (registry row: tracking issue + return condition)`);
+    if (!justification.registryFound) {
+      console.log(`    registry missing      : no "## Registre des justifications" section in docs/CI-EXCLUSIONS-CENSUS.md`);
+    }
+    for (const [name, list] of Object.entries(problems)) {
+      if (list.length) console.log(`    ${name.padEnd(21)} : ${JSON.stringify(list)}`);
+    }
     if (audit) console.log(`  last audit             : ${audit[1]} (#${audit[2]})`);
     if (effective) {
       console.log(`  effective (vitest list diff, unit vs CI):`);
@@ -231,9 +347,11 @@ function report({ json = false, collect = false } = {}) {
       console.log(`    skipped in CI       : ${effective.deltaFiles.length} files / ${effective.skippedTests} tests`);
     }
   }
-  const failed = drift || c.ghostEntries.length > 0;
+  const failed = drift || c.ghostEntries.length > 0 || unjustified;
   if (failed && !json) {
-    console.error('\nFAIL: fix the header counts and/or remove ghost entries (see docs/CI-EXCLUSIONS-CENSUS.md).');
+    console.error('\nFAIL: fix the header counts, remove ghost entries, and/or give every declared exclusion');
+    console.error('a row in the "Registre des justifications" of docs/CI-EXCLUSIONS-CENSUS.md');
+    console.error('(tracking issue + return condition — tests/unit/ci-exclusion-justification.test.ts).');
   }
   process.exit(failed ? 1 : 0);
 }

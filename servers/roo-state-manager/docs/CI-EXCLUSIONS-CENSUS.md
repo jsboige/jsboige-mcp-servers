@@ -1,20 +1,24 @@
 # Recensement des exclusions CI — `vitest.config.ci.ts`
 
 **Dernier audit :** 2026-10-20 (#2639 W1 — e2e error-handling + workflow entrent en CI)
+**Dernière mesure :** 2026-12-12 (roo-extensions#5343 — registre des justifications, 9 entrées no-op retirées)
 **Mesure canonique :** `node scripts/count-ci-exclusions.mjs` (script, jamais à la main)
 **Drift-guard :** `tests/unit/ci-exclusion-drift-guard.test.ts` — échoue si le header du config dérive ou si une entrée ghost apparaît
+**Garde de justification :** `tests/unit/ci-exclusion-justification.test.ts` — échoue si une exclusion déclarée n'a pas sa ligne au [registre des justifications](#registre-des-justifications) (issue de traqueur + condition de retour), si un numéro d'issue n'est pas qualifié par son dépôt, ou si une ligne est périmée
 
 ---
 
 ## Mesures canoniques
 
-| Mesure | Valeur (2026-10-20, W1) | Méthode |
+| Mesure | Valeur (date de la mesure) | Méthode |
 |---|---|---|
-| **Entrées fichiers de test déclarées** | **12** | parse du tableau `exclude` du config |
-| **Globs répertoires de tests déclarés** | **5** | idem |
-| Entrées structurelles (node_modules/build/dist/backups) | 9 | idem — hygiène, pas des exclusions de tests |
-| Fichiers effectivement non collectés en CI (vs run local) | **7** | `node scripts/count-ci-exclusions.mjs --collect` (diff `vitest list` unit vs CI) |
-| Delta brut tests (`unit − ci`, lecture W1 ci-dessous) | **140** | idem — `vitest list` : unit=811, ci=806 |
+| **Entrées fichiers de test déclarées** | **8** (2026-12-12) — 12 avant | parse du tableau `exclude` du config |
+| **Globs répertoires de tests déclarés** | **0** (2026-12-12) — 5 avant | idem |
+| **Entrées justifiées** (ligne au registre : issue + condition de retour) | **8 / 8** (2026-12-12) — 0 / 17 avant | `node scripts/count-ci-exclusions.mjs --json`, champ `justification` |
+| **Entrées qui excluent quelque chose** (le reste est no-op) | **7 sur 8** — 165 tests (2026-12-12) | entrée levée une à une, `vitest list --config vitest.config.ci.ts` avant/après |
+| Entrées structurelles (node_modules/build/dist/backups) | 9 (2026-12-12) | idem — hygiène, pas des exclusions de tests |
+| Fichiers effectivement non collectés en CI (vs run local) | **7** (2026-10-20) | `node scripts/count-ci-exclusions.mjs --collect` (diff `vitest list` unit vs CI) |
+| Delta brut tests (`unit − ci`, lecture W1 ci-dessous) | **140** (2026-10-20) | idem — `vitest list` : unit=811, ci=806 |
 
 **Pourquoi deux nombres.** Le compte *déclaré* ne change que quand on édite le config — c'est lui que le
 drift-guard verrouille et que les docs citent. Le compte *effectif* (7 fichiers / 165 tests) dépend
@@ -31,6 +35,36 @@ mesure est désormais **bidirectionnelle** : `unit − ci` mêle les 165 tests d
 (— côté CI) et les **25 tests e2e** (17 error-handling + 8 workflow) collectés **seulement** côté
 CI depuis l'include nominal W1 (+ côté CI). 165 − 25 = 140 ✓. Les 7 fichiers du delta effectif
 sont inchangés ; le compte *déclaré* seul (12 + 5) est gardé par le drift-guard.
+
+## Registre des justifications
+
+**Lu par un test** (`tests/unit/ci-exclusion-justification.test.ts`, roo-extensions#5343) : chaque entrée déclarée
+du tableau `exclude` — fichier de test ou glob de `tests/` — a **exactement une ligne**, et chaque ligne porte une
+**issue de traqueur qualifiée par son dépôt** (`jsboige/roo-extensions#N` ou `jsboige/jsboige-mcp-servers#N` : un
+numéro nu désigne deux objets différents selon le dépôt) et une **condition de retour** — ce qui doit être vrai pour
+que l'exclusion disparaisse. Une exclusion ajoutée sans ligne, un numéro nu, une condition vide ou « statu quo »,
+une ligne périmée : la CI est rouge. Les entrées structurelles n'ont pas de ligne (hygiène, pas des exclusions de
+tests).
+
+L'issue citée doit rester **ouverte** tant que l'entrée existe, et se fermer quand la condition de retour est
+remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
+(`gh issue view N --repo jsboige/roo-extensions --json state`).
+
+| Entrée | Issue de traqueur | Condition de retour |
+|---|---|---|
+| `src/services/__tests__/PowerShellExecutor.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `tests/unit/services/PowerShellExecutor.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `tests/unit/services/powershell-executor.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `tests/unit/services/InventoryCollector.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `tests/unit/services/InventoryCollectorWrapper.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `src/tools/roosync/__tests__/inventory.integration.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté l'exécute avec `LLM_LIVE_INTEGRATION=1` et l'entrée devient inutile, ou le fichier est retiré avec preuve de préservation ; sinon la décision datée du traqueur remplace cette condition. |
+| `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté exécute ses 6 tests contre Qdrant et le service d'embeddings, et l'entrée devient inutile ; sinon la décision datée du traqueur remplace cette condition. |
+
+**Mesure du 2026-12-12, avant ce registre :** 17 entrées déclarées, 17 sans condition de retour ; 9 portaient un
+numéro d'issue, tous fermés à cette date et aucun qualifié par son dépôt. Neuf entrées étaient des **no-op**
+(hors `include` : lever l'exclusion ne collecte rien — `vitest list` identique sans elles) et ont été retirées.
+`dashboard-llm-live` collecte 0 test sans son opt-in mais reste dans `include`, d'où sa ligne.
 
 ## Historique de la dérive (avant #3322)
 
@@ -193,9 +227,11 @@ de #2639.
 
 CI tourne sur `ubuntu-22.04` ; ces tests requièrent Windows PowerShell / APPDATA.
 
-**Aucune garde automatisée** ne couvre cette famille : le drift-guard verrouille seulement le header
-du config (pas l'exécution de ces tests sous Windows), et aucun test dédié ne ré-audite ces exclusions —
-le contrôle est manuel (#4194 point 3, arbitrage ai-01 du 15/10).
+**Aucune automatisation n'exécute ces tests** : CI du sous-module et job vitest du parent tournent sous Ubuntu
+seulement (mesuré le 2026-12-12 : lever les 6 entrées ajoute 159 tests). Depuis le 2026-12-12
+(roo-extensions#5343), chaque entrée a sa ligne au [registre des justifications](#registre-des-justifications) et
+un traqueur ouvert (roo-extensions#5348) ; le contrôle d'exécution reste manuel (roo-extensions#4194 point 3,
+arbitrage ai-01 du 15/10).
 
 | Entrée | Tests | Datée |
 |---|---|---|
@@ -239,6 +275,10 @@ voir historique.)*
 | Entrée | Tests | Raison mesurée |
 |---|---|---|
 | `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | 0 (no-op) | Opt-in via `LLM_LIVE_INTEGRATION=1` (repro 502 #1578) — 0 test collecté sans la variable ; exclusion déclarative, **sans effet** sur le delta. |
+
+**Traqueur depuis le 2026-12-12 :** roo-extensions#5349 (nightly documenté ou décision datée). Le « #1578 » de la
+raison n'est pas qualifié par son dépôt et n'a pas été résolu à cette date : ni roo-extensions#1578 (nettoyage d'un
+worktree orphelin) ni mcp-servers#1578 (transport HTTP du démon) ne portent cette repro.
 
 **Correction de diagnostic (11e réactivation).** `refresh-dashboard.integration.test.ts` figurait
 ici comme « **plateforme dure** … seule entrée dont le label "platform-dependent" était exact ».
@@ -288,6 +328,9 @@ conditionnel (12e).)*
 |---|---|---|
 | `src/tools/search/__tests__/search-live.integration.test.ts` | 6 | requiert Qdrant + service d'embeddings vivants |
 
+**Traqueur depuis le 2026-12-12 :** roo-extensions#5349 (nightly documenté ou décision datée). Mesure du même jour :
+0 test collecté avec l'entrée, 6 en la levant.
+
 ### STRESS — 0 entrée (réactivée, #2639 14e — grain 4)
 
 *(`stress-large-inbox.test.ts` réactivé le 2026-10-05 : seuils de timing **proportionnels au
@@ -295,36 +338,38 @@ matériel** — micro-benchmark de calibration I/O de la même forme de charge (
 facteur clampé [1, 5] — plus fixture `mkdtemp` hors arbre et cleanup best-effort. 10/10 verts
 mesurés sous config CI en local ; la CI submodule (ubuntu) exerce le facteur > 1.)*
 
-### E2E — 4 entrées fichiers + 2 globs (W1, #2639)
+### E2E — 0 entrée (retirées le 2026-12-12, roo-extensions#5343)
 
-| Entrée | Tests | Raison |
-|---|---|---|
-| `tests/e2e/roosync-compare-validate-apply.test.ts` | (statu quo) | couvert par l'exclusion blanket `tests/e2e/**` avant W1, nommé après — réactivation = rangs suivants #2639 |
-| `tests/e2e/roosync-conflict-management.test.ts` | (statu quo) | idem |
-| `tests/e2e/roosync-conflict-resolution.test.ts` | (statu quo) | idem |
-| `tests/e2e/synthesis.e2e.test.ts` | (statu quo) | idem |
-| `tests/e2e/scenarios/**` (glob) | — | idem |
-| `tests/e2e/manual-test-storage/**` (glob) | — | idem |
+Jusqu'au 2026-12-12, 4 fichiers et 2 globs de `tests/e2e/` figuraient au tableau `exclude` (« statu quo » W1) :
+`roosync-compare-validate-apply`, `roosync-conflict-management`, `roosync-conflict-resolution`, `synthesis.e2e`,
+`tests/e2e/scenarios/**`, `tests/e2e/manual-test-storage/**`. **Ils n'excluaient rien** : hors `include` (unitaire
++ 2 fichiers nominaux), un fichier n'est jamais collecté, exclusion ou pas. Mesure : `vitest list --config
+vitest.config.ci.ts` sur `tests/e2e`, identique avec les 6 entrées neutralisées (25 tests, les 2 fichiers réparés).
+Un e2e réparé entre en CI par `include`, jamais en levant une exclusion.
 
 Les 2 fichiers réparés du lot 2 (`roosync-error-handling`, 17 tests ; `roosync-workflow`, 8 tests)
 ne sont **plus exclus** et tournent désormais en CI (include nominal du config CI — voir historique W1).
 
-**Total déclaré : 6+0+1+0+0+0+1+4 = 12 fichiers (+5 globs) · effectif : cf. tableau de mesures (rafraîchi à la W1)**
+**Total déclaré : 6+0+1+0+0+0+1+0+0 = 8 fichiers (+0 glob) · qui excluent quelque chose : 7 fichiers / 165 tests (mesuré le 2026-12-12)**
 
 ---
 
-## Les 5 globs répertoires de tests
+## Les globs répertoires de tests — 0 (retirés le 2026-12-12, roo-extensions#5343)
 
-| Glob | Contenu au 2026-10-20 | Datée |
+Les 5 globs d'archives, d'eval-harness et d'e2e listés jusqu'au 2026-12-12 étaient **tous hors `include`** — ils
+n'excluaient rien (mesure : `vitest list` identique sans eux) et sont retirés du tableau `exclude`. Les 2 globs
+d'archives étaient de plus déjà couverts par le glob `**/_archives/**` du config unit. Historique, pour mémoire :
+
+| Ancien glob | Contenu au 2026-10-20 | Date d'origine |
 |---|---|---|
-| `tests/integration/_archives/**` | 2 fichiers archivés | 2026-05-14 (#1143) |
-| `tests/performance/_archives/**` | 1 fichier archivé (concurrency) | 2026-05-14 (#1143) |
-| `tests/eval-harness/**` | harnais d'éval (services vivants) | non |
-| `tests/e2e/scenarios/**` | scénarios e2e (statu quo W1, ex-blanket) | 2026-10-20 (#2639 W1) |
-| `tests/e2e/manual-test-storage/**` | stockage manuel e2e (statu quo W1, ex-blanket) | 2026-10-20 (#2639 W1) |
+| `tests/integration/_archives/**` | 2 fichiers archivés | 2026-05-14 (roo-extensions#1143) |
+| `tests/performance/_archives/**` | 1 fichier archivé (concurrency) | 2026-05-14 (roo-extensions#1143) |
+| `tests/eval-harness/**` | harnais d'éval (services vivants) | non datée |
+| `tests/e2e/scenarios/**` | scénarios e2e (statu quo W1, ex-blanket) | 2026-10-20 (roo-extensions#2639 W1) |
+| `tests/e2e/manual-test-storage/**` | stockage manuel e2e (statu quo W1, ex-blanket) | 2026-10-20 (roo-extensions#2639 W1) |
 
-*(Le glob blanket `tests/e2e/**` est retiré par W1 — remplacé par les entrées nominales ci-dessus ;
-`tests/e2e/` n'est plus couvert par aucun glob, seuls les fichiers listés le restent.)*
+Un glob de `tests/` qui revient au tableau `exclude` doit être déclaré dans l'en-tête du config (« + N
+tests-directory globs ») et avoir sa ligne au registre des justifications.
 
 ## Entrées structurelles (9) — hors périmètre tests
 
@@ -346,10 +391,10 @@ n'est jamais lu par vitest : clés top-level inconnues ignorées, nettoyable dan
 Exclusions **sans raison datée** — à re-auditer avant d'en ajouter de nouvelles :
 
 1. **POWERSHELL (6)** — plateforme légitime (CI = ubuntu), mais rien n'empêcherait un job matrix
-   Windows de les exécuter. Candidat « job dédié », pas réactivation simple.
+   Windows de les exécuter. Candidat « job dédié », pas réactivation simple — traqueur : roo-extensions#5348.
 2. **État-dépendant / opt-in (1)** — `dashboard-llm-live` est un no-op (opt-in
    `LLM_LIVE_INTEGRATION=1`) : exclusion déclarative sans effet sur le delta, ni à réactiver ni à
-   retirer sans décision d'hygiène (cf. § Hygiène).
+   retirer sans décision d'hygiène (cf. § Hygiène) — traqueur : roo-extensions#5349.
    (`decision.integration`, `config.integration`, `baseline.test`, `compare-config.integration`,
    `refresh-dashboard.integration` puis `skepticism-protocol` ont été réactivées le 2026-10-05 —
    7e-12e réactivations #2639. `refresh-dashboard` était classé « plateforme dure » :
@@ -379,11 +424,13 @@ c'est la reconduction qui avait laissé 3 exclusions périmées sous un label «
 Après toute modification du tableau `exclude` :
 
 ```bash
-node scripts/count-ci-exclusions.mjs          # vérifier le nouveau compte + ghosts
+node scripts/count-ci-exclusions.mjs          # vérifier le nouveau compte + ghosts + justifications
 # mettre à jour les 4 surfaces du même chiffre :
 #   1. header de vitest.config.ci.ts
 #   2. servers/roo-state-manager/README.md (table des configs)
 #   3. README.md racine du submodule (2 emplacements : section CI + « Avant de committer »)
 #   4. ce census
-npx vitest run tests/unit/ci-exclusion-drift-guard.test.ts --config vitest.config.ci.ts
+# ajouter ou retirer la ligne de l'entrée au « Registre des justifications » ci-dessus
+#   (issue de traqueur qualifiée par son dépôt + condition de retour) — sans ligne, la CI est rouge
+npx vitest run tests/unit/ci-exclusion-drift-guard.test.ts tests/unit/ci-exclusion-justification.test.ts --config vitest.config.ci.ts
 ```
