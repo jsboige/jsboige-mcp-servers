@@ -165,6 +165,8 @@ interface WriterMetrics {
  */
 interface StoredRange {
   maxSeq: number;
+  /** #5322: the lowest seq the store holds for the task. */
+  minSeq: number;
   contiguous: boolean;
   maxTs: string | null;
   top: { role: string; content: string | null; ts: string } | null;
@@ -607,8 +609,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * seq read as "in a hole" stays wrong to write. The other way round does
    * NOT hold: a row written above the stored top without every seq from the
    * top up to it opens a NEW hole around whatever another batch wrote there
-   * in between. That is why the rows above the top are held too, in
-   * `filterRowsInInnerHoles`.
+   * in between. That is why the rows above the top are held too: the dense run from the
+   * stored top (see `selectNewMessageRows`).
    */
   private async readInnerHoles(client: pg.PoolClient, taskId: string): Promise<MessageSeqGap[]> {
     const { rows } = await client.query(
@@ -1544,15 +1546,48 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * contiguously from 0 by `mapSequenceToMessageRows`. If a range has holes (partial
    * backfill, legacy rows), the assumption does not hold and that task keeps the current
    * send-everything behaviour: the guard degrades to today's semantics rather than
-   * skipping a row that is genuinely absent. One exception since #5322: the rows a
-   * batch places inside an inner hole are not written, and neither are the rows it
-   * places above the stored top without the run from it (see
-   * `filterRowsInInnerHoles`).
+   * skipping a row that is genuinely absent. From #5322 on, the rule is ONE rule
+   * for both shapes. A batch writes:
    *
-   * Behaviour-preserving by construction: the rows removed here are exactly the rows
-   * `DO NOTHING` would have discarded — except the rows #5322 holds inside an
-   * inner hole or past the top, which `DO NOTHING` would have WRITTEN: that is
-   * the point.
+   *   - the rows the store already holds (DO NOTHING discards them);
+   *   - ONE dense run above the stored top, from `top + 1`;
+   *   - the rows of a fill the caller declares as proven (`provenGapFill`).
+   *
+   * Every other row the store does not hold is HELD. A windowed skeleton
+   * (#4352 g9) numbers its rows from 0: on a task whose stored range has
+   * holes, those positions fall inside the holes, where the store takes them
+   * for the conversation's own rows — and the store has no UPDATE/DELETE on
+   * `messages`: the wrong row is written for good, and the hole is closed for
+   * the heal too (a seq that holds a row is no longer a hole).
+   *
+   * The dense run is what makes the rule race-free. A batch that skipped a seq
+   * above the top would OPEN a new hole around whatever another batch wrote
+   * there between its own read and its own write — the read of the holes and
+   * the write of the rows are two statements, in autocommit. With one dense
+   * run, no writer opens a hole: the set of holes can only SHRINK (a row
+   * written in between takes a free seq inside one), so the decision taken at
+   * the read is still true at the write, and a row that lands in a hole in the
+   * meantime is discarded by DO NOTHING. That is why the rule is applied to
+   * BOTH shapes: a contiguous task gets its first hole from a batch that
+   * skips a seq above the top, and until that is closed the hole it opens can
+   * swallow the row another batch wrote there a moment earlier.
+   *
+   * The issue asks for the rows of a hole to be written when the batch is
+   * "anchored on the stored rows around it" (the identity rule of #5266). That
+   * is NOT a proof, and the rule above does not implement it: a batch can
+   * carry the stored row that frames a hole — same role, instant and content —
+   * and carry something else between them. The rows that would show the
+   * repeat are exactly the ones a windowed skeleton does not carry, so the
+   * writer, which sees the batch only, cannot tell a true transcript from a
+   * window. The proof lives with the caller that can make it: the heal of an
+   * inner hole (ms#2150) aligns each of its rows once and only once against
+   * the transcript before it sends them, and declares the fill as proven. The
+   * deviation from the wording of the issue is arbitrated by the coordinator.
+   *
+   * Behaviour-preserving by construction: the rows removed here are exactly the
+   * rows `DO NOTHING` would have discarded — except the rows #5322 holds
+   * inside an inner hole, below the stored minimum or past the dense run,
+   * which `DO NOTHING` would have WRITTEN: that is the point.
    *
    * #5266 — the frozen end. A windowed skeleton (#4352 g9) holds the head and the
    * last window of a transcript: its first row is NOT the conversation's first row,
@@ -1579,10 +1614,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   ): Promise<MessageRow[]> {
     const taskIds = [...new Set(rows.map(r => r.task_id))];
     const result = await client.query(
-      `SELECT t.task_id, t.max_seq, t.n, t.max_ts,
+      `SELECT t.task_id, t.max_seq, t.min_seq, t.n, t.max_ts,
               m.role AS top_role, m.content AS top_content, m.ts AS top_ts
          FROM (
-           SELECT task_id, MAX(seq) AS max_seq, COUNT(*) AS n, MAX(ts) AS max_ts
+           SELECT task_id, MAX(seq) AS max_seq, MIN(seq) AS min_seq, COUNT(*) AS n, MAX(ts) AS max_ts
              FROM messages
             WHERE task_id = ANY($1::text[])
             GROUP BY task_id
@@ -1601,6 +1636,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       const contiguous = Number.isFinite(maxSeq) && Number.isFinite(count) && count === maxSeq + 1;
       stored.set(row.task_id, {
         maxSeq,
+        // #5322: the lowest seq the store holds. Below it, a row is one the
+        // store does not hold — the range does not start at 0. When the
+        // aggregate does not answer it, the range is assumed to start at 0:
+        // holding less is the safe side.
+        minSeq: Number.isFinite(Number(row.min_seq)) ? Number(row.min_seq) : 0,
         contiguous,
         maxTs: row.max_ts ? new Date(row.max_ts).toISOString() : null,
         top: row.top_role === undefined || row.top_role === null ? null : {
@@ -1627,148 +1667,127 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         kept.push(...taskRows);
         continue;
       }
-      if (!state.contiguous) {
-        // #5322: the stored range has holes (partial backfill, legacy rows).
-        // The high-water assumption does not hold there, so the rows are sent
-        // as they are — EXCEPT the rows a batch places inside an INNER hole:
-        // there, a batch renumbered from 0 (a windowed skeleton, #4352 g9)
-        // writes its own positions over the conversation's, and the store has
-        // no UPDATE/DELETE — the wrong row stays for good. Those rows are
-        // written only for a fill the caller declares as proven.
-        kept.push(...await this.filterRowsInInnerHoles(client, taskId, taskRows, state, provenGapFill));
-        continue;
-      }
       const mark = state.maxSeq;
       taskRows.sort((a, b) => a.seq - b.seq);
 
-      const batchAtMark = taskRows.find(r => r.seq === mark);
-      if (!batchAtMark) {
-        // The batch does not reach the stored top. Either it starts past it — a
-        // slice written at absolute positions (the heal path) — or its positions
-        // overlap the stored range without including the top: a window shorter
-        // than the stored range, which the anchored rule can still continue.
-        if (taskRows[0].seq > mark) {
-          kept.push(...taskRows);
+      // A declared fill is written as it is: the proof lives with the caller
+      // (the heal of an inner hole), which aligned each row against the
+      // transcript. The writer cannot redo that proof and must not
+      // second-guess it.
+      if (provenGapFill) {
+        kept.push(...taskRows);
+        continue;
+      }
+
+      // The rows the batch places ABOVE the stored top.
+      let above: MessageRow[] = [];
+      // The rows the batch places AT OR BELOW the stored top.
+      let atOrBelow: MessageRow[] = [];
+
+      if (state.contiguous) {
+        const batchAtMark = taskRows.find(r => r.seq === mark);
+        if (!batchAtMark) {
+          // The batch does not reach the stored top. Either it starts past it
+          // — a slice written at absolute positions (the heal path) — or its
+          // positions overlap the stored range without including the top: a
+          // window shorter than the stored range, which the anchored rule can
+          // still continue.
+          if (taskRows[0].seq > mark) {
+            above = taskRows;
+          } else {
+            above = await this.appendAnchoredRows(client, taskId, taskRows, state);
+          }
+        } else if (!state.top || PgUnifiedStoreWriter.sameMessage(batchAtMark, state.top)) {
+          // Is the batch numbered like the stored range? The row AT the stored
+          // top must be that top. When it is, the rows it carries above the
+          // top are the conversation's own.
+          above = taskRows.filter(r => r.seq > mark);
         } else {
-          kept.push(...await this.appendAnchoredRows(client, taskId, taskRows, state));
+          // It is not: the batch is a window (#5266), its positions are the
+          // window's, not the conversation's.
+          above = await this.appendAnchoredRows(client, taskId, taskRows, state);
         }
-        continue;
+      } else {
+        // #5322: the stored range has holes (partial backfill, legacy rows).
+        // The high-water assumption does not hold there, so the rows at or
+        // below the top are held unless the store vouches for them.
+        above = taskRows.filter(r => r.seq > mark);
+        atOrBelow = taskRows.filter(r => r.seq <= mark);
       }
-      // Is the batch numbered like the stored range? The row AT the stored top
-      // must be that top. When it is not, the batch is a window (#5266): its
-      // positions are the window's, not the conversation's.
-      if (!state.top || PgUnifiedStoreWriter.sameMessage(batchAtMark, state.top)) {
-        kept.push(...taskRows.filter(r => r.seq > mark));
-        continue;
-      }
-      kept.push(...await this.appendAnchoredRows(client, taskId, taskRows, state));
-    }
-    return kept;
-  }
 
-  /**
-   * #5322 — the rows of a batch that a NON-contiguous task cannot vouch for.
-   *
-   * A windowed skeleton (#4352 g9) numbers its rows from 0: on a task whose
-   * stored range has holes, those positions fall INSIDE the holes, where the
-   * store takes them for the conversation's own rows — and the store has no
-   * UPDATE/DELETE on `messages`: the wrong row is written for good. The hole
-   * is closed for the heal too: it fills the holes the store reports, and a
-   * seq that holds a row is no longer a hole — the conversation's own row
-   * never reaches the store.
-   *
-   * The rule: such a row is written ONLY for a fill the caller declares as
-   * proven (`provenGapFill`). No test of the batch tells a true position from
-   * a repeated identity: the anchor of #5266 (same role, instant and content)
-   * holds for a stored row repeated at another place too, and a window
-   * carries exactly the head and the tail that make the repeat likely at both
-   * edges of a hole — the rows that would show the repeat are the ones a
-   * window does not carry. So the proof lives with the caller that can make
-   * it: the heal of an inner hole (ms#2150) aligns each of its rows once and
-   * only once against the transcript before it sends them.
-   *
-   * The second hold closes the race the first one cannot see. The holes are
-   * read in one statement and the rows are written in the next, in
-   * autocommit: a row written in between is invisible to the decision. Such
-   * a row can only SHRINK a hole — it takes a free seq inside one — UNLESS
-   * it lands above the stored top without every seq from the top up to it:
-   * that opens a NEW hole around whatever another batch wrote there a moment
-   * earlier, between its own read and its own write. No producer numbers a
-   * batch like that today (`mapSequenceToMessageRows` numbers from the index,
-   * so a batch is dense from its offset), but a guarantee that rests on the
-   * numbering of the callers is theirs to break. The writer keeps it itself:
-   * above the top of a non-contiguous task, a batch writes ONE run from the
-   * top and stops at the first seq it does not carry. Tops only grow — there
-   * is no UPDATE or DELETE on `messages` — so two runs written from the same
-   * top, or from tops that follow each other, never leave a seq out between
-   * them: no interleaving of two batches opens a hole above the top.
-   *
-   * On a CONTIGUOUS task nothing changes: a task gets its FIRST hole from a
-   * batch that skips a seq above the top, which is outside #5322 — the issue
-   * is about a batch meeting a hole that is already there.
-   *
-   * Everything a batch carries at stored seqs is written as usual: `DO
-   * NOTHING` keeps the stored rows.
-   */
-  private async filterRowsInInnerHoles(
-    client: pg.PoolClient,
-    taskId: string,
-    taskRows: MessageRow[],
-    state: StoredRange,
-    provenGapFill: boolean
-  ): Promise<MessageRow[]> {
-    // A declared fill is written as it is. The proof lives with the caller
-    // (the heal); the writer cannot redo it, and must not second-guess it:
-    // a row the store took in the hole meanwhile is left alone by DO NOTHING.
-    if (provenGapFill) return taskRows;
+      const held = new Set<MessageRow>();
 
-    const mark = state.maxSeq;
-    const kept = new Set<MessageRow>(taskRows);
-
-    // 1. At or below the stored top: held where the row falls inside an
-    //    inner hole of the stored range.
-    const atOrBelow = taskRows.filter(row => row.seq <= mark);
-    if (atOrBelow.length > 0) {
-      const holes = await this.readInnerHoles(client, taskId);
-      const inside = (row: MessageRow): boolean => PgUnifiedStoreWriter.holeIndexAt(holes, row.seq) >= 0;
-      const held = atOrBelow.filter(inside);
-      if (held.length > 0) {
-        for (const row of held) kept.delete(row);
-        this.metrics.messageAppendsHoleHeld += held.length;
-        const touched = new Set(held.map(row => PgUnifiedStoreWriter.holeIndexAt(holes, row.seq)));
+      // 1. Above the stored top: ONE dense run from the top, and nothing past
+      //    the first seq the batch does not carry. A batch that skips a seq
+      //    above the top would OPEN a new hole around a row another batch
+      //    wrote there between its own read and its own write.
+      const run = PgUnifiedStoreWriter.runFromTop(above, mark);
+      if (run.length < above.length) {
+        const inRun = new Set(run);
+        for (const row of above) if (!inRun.has(row)) held.add(row);
+        this.metrics.messageAppendsHoleHeld += above.length - run.length;
+        const missing = PgUnifiedStoreWriter.firstMissingAboveTop(above, mark);
         this.warnHoleHold(
           taskId,
           state,
-          'hole',
-          `${held.length} row(s) of the batch fall inside ${touched.size} inner hole(s) of the ` +
-            `stored range and are NOT written — the batch carries no proof of where its rows sit. ` +
-            `They wait for the heal of inner holes, which decides from the transcript ` +
-            `(scripts/heal-frozen-claude-sessions.mjs --fill-gaps).`
+          'above-top',
+          `${above.length - run.length} row(s) of the batch sit above the stored top and are NOT ` +
+            `written — the batch does not carry every seq from the top up to them (${missing} is the ` +
+            `first it lacks), and writing them would open a new inner hole around rows another batch ` +
+            `may be writing there. The rows up to seq ${missing - 1} are written; the rest wait for ` +
+            `the heal of frozen ends (scripts/heal-frozen-claude-sessions.mjs).`
         );
       }
-    }
 
-    // 2. Above the stored top: one run from the top, and nothing past the
-    //    first seq the batch does not carry.
-    const above = taskRows.filter(row => row.seq > mark);
-    const run = PgUnifiedStoreWriter.runFromTop(above, mark);
-    if (run.length < above.length) {
-      const inRun = new Set(run);
-      for (const row of above) if (!inRun.has(row)) kept.delete(row);
-      this.metrics.messageAppendsHoleHeld += above.length - run.length;
-      this.warnHoleHold(
-        taskId,
-        state,
-        'above-top',
-        `${above.length - run.length} row(s) of the batch sit above the stored top and are NOT ` +
-          `written — the batch does not carry every seq from the top up to them (${mark + 1 + run.length} ` +
-          `is the first it lacks), and writing them would open a new inner hole around rows another ` +
-          `batch may be writing there. The end of that task stays where it is until the heal of frozen ` +
-          `ends runs on it (scripts/heal-frozen-claude-sessions.mjs).`
-      );
-    }
+      // 2. At or below the stored top of a NON-contiguous task: a row the
+      //    store does not hold is held, unless the batch is anchored on the
+      //    stored rows that border the hole it falls into.
+      if (atOrBelow.length > 0) {
+        const holes = await this.readInnerHoles(client, taskId);
+        const inHole: MessageRow[] = [];
+        const belowMin: MessageRow[] = [];
+        for (const row of atOrBelow) {
+          const idx = PgUnifiedStoreWriter.holeIndexAt(holes, row.seq);
+          if (idx >= 0) inHole.push(row);
+          else if (row.seq < state.minSeq) belowMin.push(row);
+        }
+        if (inHole.length > 0) {
+          for (const row of inHole) held.add(row);
+          this.metrics.messageAppendsHoleHeld += inHole.length;
+          const touched = new Set(inHole.map(row => PgUnifiedStoreWriter.holeIndexAt(holes, row.seq)));
+          this.warnHoleHold(
+            taskId,
+            state,
+            'hole',
+            `${inHole.length} row(s) of the batch fall inside ${touched.size} inner hole(s) of the ` +
+              `stored range and are NOT written — the batch carries no proof of where its rows sit. ` +
+              `They wait for the heal of inner holes, which decides from the transcript ` +
+              `(scripts/heal-frozen-claude-sessions.mjs --fill-gaps).`
+          );
+        }
+        if (belowMin.length > 0) {
+          for (const row of belowMin) held.add(row);
+          this.metrics.messageAppendsHoleHeld += belowMin.length;
+          this.warnHoleHold(
+            taskId,
+            state,
+            'below-min',
+            `${belowMin.length} row(s) of the batch sit below the lowest seq the store holds for ` +
+              `this task (${state.minSeq}) and are NOT written — the store cannot tell where the ` +
+              `batch's rows sit there, and a row written there could end up inside a hole another ` +
+              `batch opens later. They wait for the heal of inner holes.`
+          );
+        }
+      }
 
-    return taskRows.filter(row => kept.has(row));
+      // The decision is `above` (the anchored result carries its own
+      // numbering) plus the rows at or below the top that the store does not
+      // hold in a hole. Pushing the batch minus the holds would throw the
+      // anchored re-numbering away and write the window's own positions.
+      for (const row of above) if (!held.has(row)) kept.push(row);
+      for (const row of atOrBelow) if (!held.has(row)) kept.push(row);
+    }
+    return kept;
   }
 
   /**
@@ -1778,10 +1797,16 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    */
   private static runFromTop(rows: MessageRow[], mark: number): MessageRow[] {
     if (rows.length === 0) return rows;
+    const next = PgUnifiedStoreWriter.firstMissingAboveTop(rows, mark);
+    return rows.filter(row => row.seq < next);
+  }
+
+  /** #5322: the first seq above the stored top the batch does not carry. */
+  private static firstMissingAboveTop(rows: MessageRow[], mark: number): number {
     const carried = new Set(rows.map(row => row.seq));
     let next = mark + 1;
     while (carried.has(next)) next += 1;
-    return rows.filter(row => row.seq < next);
+    return next;
   }
 
   /** #5322: the index of the hole a seq falls into (-1 when it falls into none). */

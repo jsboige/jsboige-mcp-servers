@@ -85,6 +85,11 @@ function mockStored(
     task_id: string;
     max_seq: number;
     n: number;
+    /**
+     * #5322: the lowest seq the store holds. Defaults to what the range and
+     * its holes imply: `max_seq + 1 - n - (the seqs of the holes)`.
+     */
+    min_seq?: number;
     top?: { role: string; content: string | null; ts: string } | null;
   }>,
   tail: MessageRow[] = [],
@@ -107,7 +112,7 @@ function mockStored(
       // #5322: answered for the tasks the query BINDS, as the database does.
       expectSql(
         sql,
-        'SELECT task_id, MAX(seq) AS max_seq, COUNT(*) AS n, MAX(ts) AS max_ts',
+        'SELECT task_id, MAX(seq) AS max_seq, MIN(seq) AS min_seq, COUNT(*) AS n, MAX(ts) AS max_ts',
         'WHERE task_id = ANY($1::text[])',
         'GROUP BY task_id',
         'seq = t.max_seq'
@@ -118,6 +123,14 @@ function mockStored(
         rows: answered.map(s => ({
           task_id: s.task_id,
           max_seq: String(s.max_seq),
+          // #5322: the lowest seq the store holds — the range and its holes
+          // decide it: the rows held are those of [min..max] minus the holes.
+          min_seq: String(
+            s.min_seq ??
+              s.max_seq + 1 - s.n - holes
+                .filter(h => h.task_id === undefined || h.task_id === s.task_id)
+                .reduce((acc, h) => acc + (h.to - h.from + 1), 0)
+          ),
           n: String(s.n),
           max_ts: s.top?.ts ?? null,
           top_role: s.top?.role ?? null,
@@ -916,17 +929,26 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
     expect(insertedSeqs()).toEqual([3]);
   });
 
-  test('a NON-contiguous stored range with NO inner hole keeps today behaviour (everything is sent)', async () => {
+  /**
+   * #5322 — a range that does not start at 0. The three rows the store holds
+   * are 3, 4 and 5: the rows at 0 and 1 are ones it does NOT hold, and a batch
+   * renumbered from 0 would write its own rows there — where a later batch
+   * that fills the range below could leave them inside a hole. They are held.
+   */
+  test('a NON-contiguous stored range with NO inner hole holds the rows below the lowest seq it holds', async () => {
     const writer = createWriter();
     await writer.init();
     mockStored([{ task_id: 'task-1', max_seq: 5, n: 3 }]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     await writer.upsertMessages([
       row(0, 'a', '2026-06-01T10:00:00Z'),
       row(1, 'b', '2026-06-01T10:01:00Z'),
     ]);
 
-    expect(insertedSeqs()).toEqual([0, 1]);
+    expect(insertedSeqs()).toEqual([]);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(2);
+    warn.mockRestore();
   });
 
   test('a task absent from the store is untouched by the filter', async () => {
@@ -1679,17 +1701,39 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
    * of a task comes from a batch that skips a seq above the top — outside
    * #5322, which is about a batch meeting a hole that is already there.
    */
-  test('on a contiguous task a batch that skips a seq above the top is unchanged', async () => {
+  test('on a contiguous task too, a batch that skips a seq above the top writes only the run from it', async () => {
     const writer = createWriter();
     await writer.init();
     const { storedRow } = holeRange();
     const whole = Array.from({ length: 30 }, (_, i) => storedRow(i));
     mockStored([storedOf('task-1', whole)], whole, whole, [{ from: 10, to: 19 }]);
+    quietWarn();
 
     await writer.upsertMessages([row(30, 'w30', '2026-06-01T10:00:00Z'), row(32, 'w32', '2026-06-01T12:00:00Z')]);
 
-    expect(insertedSeqs()).toEqual([30, 32]);
+    // The run from the top is 30; 31 is not carried, so 32 is not written:
+    // writing it would OPEN a hole around the row another batch wrote at 30.
+    expect(insertedSeqs()).toEqual([30]);
     expect(holeQueries()).toEqual([]);
-    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(0);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(1);
+  });
+
+  /**
+   * The same on a CONTIGUOUS task: a batch that starts past the top writes
+   * NOTHING, so the hole it would have opened around the rows another batch
+   * wrote there a moment earlier never appears.
+   */
+  test('on a contiguous task a batch that starts past the stored top writes nothing', async () => {
+    const writer = createWriter();
+    await writer.init();
+    const { storedRow } = holeRange();
+    const whole = Array.from({ length: 30 }, (_, i) => storedRow(i));
+    mockStored([storedOf('task-1', whole)], whole, whole, []);
+    quietWarn();
+
+    await writer.upsertMessages([row(84, 'w84', '2026-06-01T10:00:00Z')]);
+
+    expect(insertCalls()).toHaveLength(0);
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(1);
   });
 });
