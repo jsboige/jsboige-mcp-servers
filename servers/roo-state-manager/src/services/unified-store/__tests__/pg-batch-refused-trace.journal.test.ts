@@ -75,7 +75,7 @@ function journalLinesToday(): string[] {
   const prefix = `roosync-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}`;
   const lines: string[] = [];
   for (const segment of readdirSync(journalDir()).filter((name) => name.startsWith(prefix) && name.endsWith('.log'))) {
-    lines.push(...readFileSync(join(journalDir(), segment), 'utf8').split('\n'));
+    for (const line of readFileSync(join(journalDir(), segment), 'utf8').split('\n')) lines.push(line);
   }
   return lines;
 }
