@@ -158,7 +158,7 @@ export interface UserQuestionsLane {
     dashboard: string;
     ts: string;
     age_days: number | null;
-    /** `live` | `journal` — d'où le collecteur a lu l'entrée. */
+    /** `live` | `journal` | `pinned` — d'où le collecteur a lu l'entrée. */
     source: string | null;
   };
   locator: string;
