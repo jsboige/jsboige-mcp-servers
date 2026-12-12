@@ -1663,9 +1663,10 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
   /**
    * The two batches of the interleaving, in the order that would open the
    * hole: the first writes the run from the top, the second would have opened
-   * a hole around it. The second is held, so the hole never appears.
+   * a hole ABOVE it — a row past the run, without the seqs up to it. The
+   * second is held, so the hole never appears.
    */
-  test('no batch opens a hole around a row another batch wrote above the top', async () => {
+  test('a row past the run another batch wrote is held: no hole opens above that run', async () => {
     const writer = createWriter();
     await writer.init();
     const at = (seq: number) =>
@@ -1683,10 +1684,12 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
     expect(insertedSeqs(0)).toEqual(seqs([81, 99]));
 
     // B: one row past the run A wrote, without the run from it — held, so no
-    // hole can open around the rows A wrote. The seq is PAST A's run (81..99)
-    // on purpose: a seq inside it would collide with a row A wrote, and a
-    // store with DO NOTHING would discard it — no hole would appear, and the
-    // test would not tell the old rule from the new one.
+    // hole can open above A's run (100..104 would be missing under 105). The
+    // seq is PAST A's run (81..99) on purpose: a seq inside it would collide
+    // with a row A wrote, and a real store would discard it (DO NOTHING) — no
+    // hole would appear there. This mock has no DO NOTHING and keeps its top
+    // at 80, so it tells the two rules apart at either seq; a real store,
+    // only at this one.
     await writer.upsertMessages([row(105, 'b105', at(2000))]);
     expect(insertCalls()).toHaveLength(1);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(1);

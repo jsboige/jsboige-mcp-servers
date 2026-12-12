@@ -189,10 +189,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   /** #5278: last time a pre-anchor skip was warned about, per task — same budget. */
   private readonly preAnchorWarnedAt = new Map<string, number>();
   /**
-   * #5322: last time a row was held, per task AND per reason — the two
-   * reasons are told apart, so a task that holds rows for both of them says
-   * so. Same budget. Bounded (`HOLE_HOLD_WARN_MAX_TASKS`): one entry per task
-   * and reason the store holds rows on, for the life of the writer.
+   * #5322: last time a row was held, per task AND per reason — the three
+   * reasons are told apart, so a task that holds rows for more than one of
+   * them says so. Same budget. Bounded (`HOLE_HOLD_WARN_MAX_TASKS`): one entry
+   * per task and reason the store holds rows on, for the life of the writer.
    */
   private readonly holeHoldWarnedAt = new Map<string, number>();
   private static readonly HOLE_HOLD_WARN_MAX_TASKS = 4096;
@@ -1566,7 +1566,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * row of has no range to compare the batch to: its batch is written as it is
    * (today's behaviour), and the dense run does not apply to it. A batch that
    * lands such a task can leave a HEAD missing (the stored range then starts
-   * above 0) — no hole is opened, but nothing fills that head either.
+   * above 0), and if that batch is not dense it leaves INNER holes too — the
+   * rule has no range to compare it to. Inner holes are the heal's; nothing
+   * fills a head today.
    *
    * The dense run is what makes the rule race-free. A batch that skipped a seq
    * above the top would OPEN a new hole around whatever another batch wrote
@@ -1757,8 +1759,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       }
 
       // 2. At or below the stored top of a NON-contiguous task: a row the
-      //    store does not hold is held, unless the batch is anchored on the
-      //    stored rows that border the hole it falls into.
+      //    store does not hold is held — inside an inner hole, or below the
+      //    lowest seq the store holds. The batch itself proves nothing here:
+      //    only a fill the caller declares proven is written there.
       if (atOrBelow.length > 0) {
         const holes = await this.readInnerHoles(client, taskId);
         const inHole: MessageRow[] = [];
@@ -1843,7 +1846,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
 
   /**
    * #5322: one warning per task AND per reason per hour — the refresh worker
-   * runs every 2 min, and the two reasons are told apart.
+   * runs every 2 min, and the three reasons are told apart.
    */
   private warnHoleHold(taskId: string, state: StoredRange, reason: string, detail: string): void {
     const now = Date.now();
