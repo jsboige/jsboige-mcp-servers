@@ -199,6 +199,18 @@ function fmtDay(ts: Date): string {
     return ts.toISOString().slice(0, 10);
 }
 
+/**
+ * #5328: day key of a parsed timestamp; NO_TS_DAY when it is absent OR
+ * unreadable. A non-empty value `Date` cannot read is an Invalid Date, not
+ * null, and `fmtDay` throws on it — the throw reached the scan's `catch`,
+ * which reads any error as transient I/O: nothing was cached, the file was
+ * re-read at every call, and the scan never completed. An unreadable
+ * timestamp now costs the message its day, not the file its counts.
+ */
+function dayKeyOf(ts: Date | null): string {
+    return ts && !Number.isNaN(ts.getTime()) ? fmtDay(ts) : NO_TS_DAY;
+}
+
 function addCounters(dst: Record<string, number>, src: Record<string, number>): void {
     for (const [k, v] of Object.entries(src)) {
         // hasOwn: a key can be free content (an error text), and "constructor"
@@ -347,13 +359,16 @@ function scanRooMessages(messages: any[]): FileAggregates {
 
     for (let i = 0; i < messages.length; i++) {
         const msg = messages[i];
-        if (!Array.isArray(msg.content)) continue;
+        if (!Array.isArray(msg?.content)) continue;
         const ts = msg.ts ? new Date(msg.ts) : null;
-        const dayKey = ts ? fmtDay(ts) : NO_TS_DAY;
+        const dayKey = dayKeyOf(ts);
 
         if (msg.role === 'assistant') {
             for (const block of msg.content) {
-                if (block.type === 'tool_use' && block.name) {
+                // #5328: a null block is ignored, not fatal — the message's
+                // other blocks are still counted.
+                if (!block) continue;
+                if (block.type === 'tool_use' && typeof block.name === 'string' && block.name) {
                     const toolName = normalizeToolName(block.name);
                     const bucket = agg.perDay[dayKey] || (agg.perDay[dayKey] = emptyDayBucket());
                     bucket.toolCounts[toolName] = (bucket.toolCounts[toolName] || 0) + 1;
@@ -378,6 +393,7 @@ function scanRooMessages(messages: any[]): FileAggregates {
             }
         } else if (msg.role === 'user') {
             for (const block of msg.content) {
+                if (!block) continue;
                 if (block.type === 'tool_result') {
                     const toolUseId = block.tool_use_id;
                     const isError = block.is_error === true;
@@ -408,11 +424,11 @@ function scanRooMessages(messages: any[]): FileAggregates {
     for (const rec of toolUseRecords) {
         for (let j = rec.msgIdx + 1; j < messages.length; j++) {
             const nextMsg = messages[j];
-            if (nextMsg.role !== 'assistant' || !Array.isArray(nextMsg.content)) continue;
-            const hasNonToolContent = nextMsg.content.some((b: any) => b.type !== 'tool_use');
+            if (nextMsg?.role !== 'assistant' || !Array.isArray(nextMsg.content)) continue;
+            const hasNonToolContent = nextMsg.content.some((b: any) => b && b.type !== 'tool_use');
             if (hasNonToolContent) {
                 const toolUseTs = messages[rec.msgIdx]?.ts ? new Date(messages[rec.msgIdx].ts) : null;
-                const key = toolUseTs ? fmtDay(toolUseTs) : NO_TS_DAY;
+                const key = dayKeyOf(toolUseTs);
                 const bucket = agg.perDay[key] || (agg.perDay[key] = emptyDayBucket());
                 bucket.downstreamActionCounts[rec.toolName] = (bucket.downstreamActionCounts[rec.toolName] || 0) + 1;
             }
@@ -458,17 +474,19 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
             if (!trimmed) continue;
             let entry: any;
             try { entry = JSON.parse(trimmed); } catch { continue; }
-            const message = entry.message || entry;
+            // #5328: a line that is literally `null` would throw on `entry.message`;
+            // like a missing timestamp it is ignored, not an I/O failure of the file.
+            const message = entry?.message || entry || {};
 
             if (message.role === 'assistant' && Array.isArray(message.content)) {
                 const tsRaw = entry.timestamp || message.timestamp;
                 const ts = tsRaw ? new Date(tsRaw) : null;
-                const dayKey = ts ? fmtDay(ts) : NO_TS_DAY;
-                const hasNonToolContent = message.content.some((b: any) => b.type !== 'tool_use');
+                const dayKey = dayKeyOf(ts);
+                const hasNonToolContent = message.content.some((b: any) => b && b.type !== 'tool_use');
 
                 // #2336 D2: attribute downstream action to the previous message's tool_uses.
                 if (hasNonToolContent && prevAssistantToolUses.length > 0) {
-                    const prevDay = prevAssistantTs ? fmtDay(prevAssistantTs) : NO_TS_DAY;
+                    const prevDay = dayKeyOf(prevAssistantTs);
                     const bucket = agg.perDay[prevDay] || (agg.perDay[prevDay] = emptyDayBucket());
                     for (const prevTool of prevAssistantToolUses) {
                         bucket.downstreamActionCounts[prevTool] = (bucket.downstreamActionCounts[prevTool] || 0) + 1;
@@ -477,7 +495,8 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
 
                 const currentToolUses: string[] = [];
                 for (const block of message.content) {
-                    if (block.type === 'tool_use' && block.name) {
+                    if (!block) continue;
+                    if (block.type === 'tool_use' && typeof block.name === 'string' && block.name) {
                         const toolName = normalizeToolName(block.name);
                         const bucket = agg.perDay[dayKey] || (agg.perDay[dayKey] = emptyDayBucket());
                         bucket.toolCounts[toolName] = (bucket.toolCounts[toolName] || 0) + 1;
@@ -513,8 +532,9 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
                 // numerator matches the windowed denominator.
                 const userTsRaw = entry.timestamp || message.timestamp;
                 const userTs = userTsRaw ? new Date(userTsRaw) : null;
-                const userDayKey = userTs ? fmtDay(userTs) : NO_TS_DAY;
+                const userDayKey = dayKeyOf(userTs);
                 for (const block of message.content) {
+                    if (!block) continue;
                     if (block.type === 'tool_result') {
                         const toolUseId = block.tool_use_id || block.toolResult?.tool_use_id;
                         const isError = block.is_error === true || block.toolResult?.is_error === true;
