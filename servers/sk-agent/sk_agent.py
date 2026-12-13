@@ -255,11 +255,13 @@ async def _fetch_review_diff(repo: str, pr_number: int) -> dict[str, Any]:
         return _diff_fetch_error(cause)
     if not raw.strip():
         return _diff_fetch_error("`gh pr diff` returned an empty diff")
-    # Injected verbatim, with one exception: the closing marker is
-    # neutralised, so a diff carrying it cannot close its own data block
-    # early. diff_chars is the size before any cut: above the bound the
-    # result still says how large the PR's diff is.
-    diff = raw.replace("</pr_diff>", "</pr_diff_>")
+    # Injected verbatim, with one exception: BOTH markers are neutralised,
+    # so a diff carrying either one cannot open a second data block or close
+    # its own early (Hermes review 13/12: the asymmetric single-marker rewrite
+    # let a lone `<pr_diff>` line forge a second opening). diff_chars is the
+    # size before any cut: above the bound the result still says how large
+    # the PR's diff is.
+    diff = raw.replace("<pr_diff>", "<pr_diff_>").replace("</pr_diff>", "</pr_diff_>")
     total = len(diff)
     truncated = total > TIER1_DIFF_MAX_CHARS
     if truncated:
