@@ -220,7 +220,8 @@ def test_a_pass_that_dies_releases_its_lock_at_once(tmp_path):
          "import nb_audit_runner as r; h = r.take_lock(Path(sys.argv[2])); "
          "print('held' if h else None, flush=True); sys.stdin.readline()",
          str(HERE), str(lock)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace")
     try:
         assert child.stdout.readline().strip() == "held"
         assert runner.take_lock(lock) is None       # a live pass of ANOTHER process
