@@ -171,6 +171,7 @@ class ExecuteNotebookConsolidated:
                     parameters=parameters,
                     kernel_name=kernel_name,
                     timeout=timeout,
+                    log_output=log_output,
                     start_time=start_time,
                 )
             else:
@@ -345,6 +346,7 @@ class ExecuteNotebookConsolidated:
         parameters: Optional[Dict[str, Any]],
         kernel_name: Optional[str],
         timeout: Optional[int],
+        log_output: bool,
         start_time: float,
     ) -> Dict[str, Any]:
         """
@@ -362,6 +364,10 @@ class ExecuteNotebookConsolidated:
                 kernel_name=kernel_name,
                 timeout_seconds=timeout,
                 wait_seconds=2,
+                # #5364 : l'option de logs atteignait le chemin synchrone
+                # seulement ; en async, papermill ne relayait aucune sortie
+                # de cellule.
+                log_output=log_output,
             )
 
             if not result.get("success"):

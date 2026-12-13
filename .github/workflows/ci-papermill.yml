@@ -62,4 +62,9 @@ jobs:
         # selection either (roo-extensions #5268): 11 of its tests mocked
         # surfaces removed by #209, so every local run was red on that file and
         # the real signal -- the ms#2134 guard -- never reached CI.
-        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py
+        # test_issue_5364_async_job_honesty.py carries the async-job guards
+        # (roo-extensions #5364): empty logs explained, honest progress,
+        # arrival-ordered logs, input == output preserved on interruption,
+        # --log-output pass-through. The Windows process-tree guard it holds
+        # is skipped here (ubuntu) and runs on the Windows seats.
+        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py tests/test_issue_5364_async_job_honesty.py

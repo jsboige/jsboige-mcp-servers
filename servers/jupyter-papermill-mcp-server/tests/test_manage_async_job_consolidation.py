@@ -144,9 +144,11 @@ async def test_manage_async_job_status_basic(execution_manager, sample_job_runni
     assert result["parameters"] == {"param1": "value1"}
     assert "logs" not in result
 
-    # Vérifier le progress
+    # Vérifier le progress — honnête (#5364) : RUNNING sans preuve dans les
+    # journaux = inconnue (avant : 50 % inventé)
     assert "progress" in result
-    assert result["progress"]["percent"] == 50.0  # RUNNING = 50%
+    assert result["progress"]["percent"] is None
+    assert result["progress"]["known"] is False
 
 
 @pytest.mark.asyncio
@@ -545,11 +547,11 @@ async def test_manage_async_job_progress_calculation(execution_manager):
     )
     assert result_pending["progress"]["percent"] == 0.0
 
-    # Test RUNNING = 50%
+    # Test RUNNING = inconnu (#5364 : plus de 50 % inventé sans preuve)
     result_running = await execution_manager.manage_async_job_consolidated(
         action="status", job_id="job-running"
     )
-    assert result_running["progress"]["percent"] == 50.0
+    assert result_running["progress"]["percent"] is None
 
     # Test SUCCEEDED = 100%
     result_succeeded = await execution_manager.manage_async_job_consolidated(
