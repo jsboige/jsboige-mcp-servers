@@ -187,10 +187,17 @@ async function execute(
     try {
         await appendJournal(entry, deps.journalPath);
     } catch (error) {
-        if (!(error instanceof JournalError)) {
-            throw error;
-        }
-        err(`rsm: ${error.message} (exit 3 — the result above is NOT journaled)\n`);
+        // Review pt 3: every error of the journal step stays inside the exit-code
+        // contract. A stray error used to be rethrown — runCli rejected, and the
+        // process left through an unhandled rejection (exit 1) with a printed
+        // result the journal cannot vouch for.
+        const journalError = error instanceof JournalError ? error : undefined;
+        const message = journalError?.message
+            ?? `journal not written: unexpected error: ${error instanceof Error ? error.message : String(error)}`;
+        const outcome = journalError?.lineWritten === true
+            ? 'journaled, but its mode was NOT asserted'
+            : 'NOT journaled';
+        err(`rsm: ${message} (exit 3 — the result above is ${outcome})\n`);
         exit = EXIT_JOURNAL;
     }
     return exit;

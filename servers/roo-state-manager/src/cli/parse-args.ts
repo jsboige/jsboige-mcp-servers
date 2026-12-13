@@ -114,7 +114,7 @@ type CommandKind = 'list' | 'view';
 
 type ParsedFlags = Record<string, string | number | boolean>;
 
-type FlagsResult = { ok: true; args: ParsedFlags } | { ok: false; message: string };
+type FlagsResult = { ok: true; args: ParsedFlags; help?: boolean } | { ok: false; message: string };
 
 function usageError(message: string): { ok: false; message: string } {
     return { ok: false, message };
@@ -132,7 +132,12 @@ function parseFlags(kind: CommandKind, tokens: readonly string[]): FlagsResult {
 
     for (let i = 0; i < tokens.length; i += 1) {
         const token = tokens[i];
-        if (token === '--help' || token === '-h') continue;
+        // Help is positional: every token before it has been validated in
+        // order, so an invalid flag or value can no longer be masked by a
+        // later --help. What follows the request is not parsed.
+        if (token === '--help' || token === '-h') {
+            return { ok: true, args, help: true };
+        }
         if (!token.startsWith('--')) {
             return usageError(`unexpected argument "${token}" for "${command}" — flags start with "--".`);
         }
@@ -172,8 +177,12 @@ function parseFlags(kind: CommandKind, tokens: readonly string[]): FlagsResult {
         if (spec.kind === 'boolean') {
             args[field] = raw === undefined ? true : raw === 'true';
         } else if (spec.kind === 'number') {
-            const value = Number(raw);
-            if (raw === undefined || raw.trim() === '' || !Number.isInteger(value) || value < 0) {
+            // Digits only, decided before Number() gets a say: `Number('0x10')`
+            // is 16 and `Number('1e2')` is 100 — neither was written as an
+            // integer. A digit string too long for a double lands on Infinity,
+            // which isInteger rejects.
+            const value = /^[0-9]+$/.test(raw ?? '') ? Number(raw) : Number.NaN;
+            if (!Number.isInteger(value) || value < 0) {
                 return usageError(`--${name} expects a non-negative integer, got "${raw ?? ''}".`);
             }
             args[field] = value;
@@ -200,7 +209,9 @@ function parseFlags(kind: CommandKind, tokens: readonly string[]): FlagsResult {
 export function parseArgs(argv: readonly string[]): ParseResult {
     const tokens = [...argv];
 
-    if (tokens.length === 0 || tokens.includes('--help') || tokens.includes('-h')) {
+    // No argument, or a help request in the leading position. A --help later in
+    // the line is handled by parseFlags, once every token before it passed.
+    if (tokens.length === 0 || tokens[0] === '--help' || tokens[0] === '-h') {
         const topic = tokens[1] === 'list' || tokens[1] === 'view' ? tokens[1] : undefined;
         return { ok: true, kind: 'help', topic };
     }
@@ -217,6 +228,10 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     if (action === undefined) {
         return usageError('conversation-browser requires an action: list or view.');
     }
+    // `conversation-browser --help`: the help request sits where the action goes.
+    if (action === '--help' || action === '-h') {
+        return { ok: true, kind: 'help', topic: undefined };
+    }
     if (action !== 'list' && action !== 'view') {
         return usageError(NOT_EXPOSED_ACTIONS[action] ?? `unknown action "${action}" for conversation-browser: list or view.`);
     }
@@ -224,6 +239,9 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     const flags = parseFlags(action, rest);
     if (!flags.ok) {
         return flags;
+    }
+    if (flags.help === true) {
+        return { ok: true, kind: 'help', topic: action };
     }
     if (action === 'view' && typeof flags.args.task_id !== 'string') {
         return usageError('conversation-browser view requires --task-id <id>.');

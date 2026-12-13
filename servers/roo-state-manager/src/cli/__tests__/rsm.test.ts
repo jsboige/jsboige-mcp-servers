@@ -17,6 +17,7 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { JournalError, appendJournal } from '../journal.js';
 import {
     EXIT_JOURNAL,
     EXIT_OK,
@@ -37,6 +38,13 @@ vi.mock('../../tools/task/disk-scanner.js', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../tools/task/disk-scanner.js')>()),
     evictGoneLocalTasks: evictSpy
 }));
+
+// The real journal step, wrapped: a test can make it fail the way this file
+// system would not on its own (a stray error, a mode that cannot be asserted).
+vi.mock('../journal.js', async (importOriginal) => {
+    const original = await importOriginal<typeof import('../journal.js')>();
+    return { ...original, appendJournal: vi.fn(original.appendJournal) };
+});
 
 const noGhosts = () => ({ evicted: [], skippedRemote: 0, failOpenRoo: false, failOpenClaude: false });
 
@@ -329,6 +337,51 @@ describe('rsm runCli', () => {
             expect(s.stderr[0]).toContain(unwritable);
             expect(s.stderr[0]).toContain('exit 3');
             expect(s.stderr[0]).toContain('NOT journaled');
+        });
+
+        it('a stray error from the journal step stays in the contract: exit 3, said on stderr (review pt 3)', async () => {
+            const s = sinks();
+            // Anything but a JournalError: runCli used to rethrow it — a rejection
+            // instead of an exit code, after the result was already printed.
+            vi.mocked(appendJournal).mockRejectedValueOnce(new Error('EIO: i/o error, write'));
+
+            const exit = await runCli(['conversation-browser', 'list'], {
+                ...s.deps,
+                journalPath,
+                version: 'test',
+                bootstrap: async () => ({ cache: cacheOf(1) }),
+                run: async () => toolText('LIST TEXT')
+            });
+
+            expect(exit).toBe(EXIT_JOURNAL);
+            expect(s.stdout).toEqual(['LIST TEXT\n']);
+            expect(s.stderr).toHaveLength(1);
+            expect(s.stderr[0]).toContain('journal not written: unexpected error: EIO: i/o error, write');
+            expect(s.stderr[0]).toContain('exit 3');
+            expect(s.stderr[0]).toContain('NOT journaled');
+        });
+
+        it('the line was written but its mode could not be asserted: exit 3, and stderr does not claim "not journaled"', async () => {
+            const s = sinks();
+            vi.mocked(appendJournal).mockRejectedValueOnce(
+                new JournalError(`journal written but its mode was not asserted (0600): ${journalPath}: EPERM`, journalPath, {
+                    lineWritten: true
+                })
+            );
+
+            const exit = await runCli(['conversation-browser', 'list'], {
+                ...s.deps,
+                journalPath,
+                version: 'test',
+                bootstrap: async () => ({ cache: cacheOf(1) }),
+                run: async () => toolText('LIST TEXT')
+            });
+
+            expect(exit).toBe(EXIT_JOURNAL);
+            expect(s.stdout).toEqual(['LIST TEXT\n']);
+            expect(s.stderr).toHaveLength(1);
+            expect(s.stderr[0]).toContain('exit 3 — the result above is journaled, but its mode was NOT asserted');
+            expect(s.stderr[0]).not.toContain('NOT journaled');
         });
     });
 
