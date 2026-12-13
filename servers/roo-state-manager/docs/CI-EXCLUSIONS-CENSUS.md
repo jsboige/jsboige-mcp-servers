@@ -60,15 +60,14 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 | `tests/unit/services/InventoryCollector.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `tests/unit/services/InventoryCollectorWrapper.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `src/tools/roosync/__tests__/inventory.integration.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
-| `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté l'exécute avec `LLM_LIVE_INTEGRATION=1` et l'entrée devient inutile, ou le fichier est retiré avec preuve de préservation ; sinon la décision datée du traqueur remplace cette condition. |
-| `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté exécute ses 6 tests contre Qdrant et le service d'embeddings, et l'entrée devient inutile ; sinon la décision datée du traqueur remplace cette condition. |
+| `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services l'exécute avec `LLM_LIVE_INTEGRATION=1` (roo-extensions#5274), ou le fichier est retiré avec preuve de préservation. |
+| `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services exécute ses 6 tests contre Qdrant et le service d'embeddings (roo-extensions#5274). |
 
 **Décision datée du 2026-12-13 (roo-extensions#5349, option b) — `dashboard-llm-live` et `search-live` :**
-opt-in manuel uniquement. Aucun workflow ni script de tâche planifiée des deux dépôts ne les exécute (grep du même jour) ;
-les commandes et les variables requises sont au README du serveur (« Live integration tests »). Les deux lignes ci-dessus
-restent en vigueur ; leur condition de retour se lit désormais ainsi : un nightly sur un siège qui héberge les services
-(roo-extensions#5274, même remède, même siège) les exécute et les entrées deviennent inutiles, ou le fichier est retiré avec
-preuve de préservation.
+opt-in manuel uniquement ; les deux lignes ci-dessus portent la décision. Aucun workflow ni script de tâche planifiée des
+deux dépôts ne les exécute (grep du même jour) ; les commandes et les variables requises sont au README du serveur
+(« Live integration tests »). Le nightly qui les automatiserait reste porté par roo-extensions#5274 (même remède,
+même siège) : tant qu'il n'existe pas, les deux entrées restent.
 
 **Mesure du 2026-12-12, avant ce registre :** 17 entrées déclarées, 17 sans condition de retour ; 9 portaient un
 numéro d'issue, tous fermés à cette date et aucun qualifié par son dépôt. Neuf entrées étaient des **no-op**
