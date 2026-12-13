@@ -62,6 +62,13 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 | `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté l'exécute avec `LLM_LIVE_INTEGRATION=1` et l'entrée devient inutile, ou le fichier est retiré avec preuve de préservation ; sinon la décision datée du traqueur remplace cette condition. |
 | `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté exécute ses 6 tests contre Qdrant et le service d'embeddings, et l'entrée devient inutile ; sinon la décision datée du traqueur remplace cette condition. |
 
+**Décision datée du 2026-12-13 (roo-extensions#5349, option b) — `dashboard-llm-live` et `search-live` :**
+opt-in manuel uniquement. Aucun workflow ni script de tâche planifiée des deux dépôts ne les exécute (grep du même jour) ;
+les commandes et les variables requises sont au README du serveur (« Live integration tests »). Les deux lignes ci-dessus
+restent en vigueur ; leur condition de retour se lit désormais ainsi : un nightly sur un siège qui héberge les services
+(roo-extensions#5274, même remède, même siège) les exécute et les entrées deviennent inutiles, ou le fichier est retiré avec
+preuve de préservation.
+
 **Mesure du 2026-12-12, avant ce registre :** 17 entrées déclarées, 17 sans condition de retour ; 9 portaient un
 numéro d'issue, tous fermés à cette date et aucun qualifié par son dépôt. Neuf entrées étaient des **no-op**
 (hors `include` : lever l'exclusion ne collecte rien — `vitest list` identique sans elles) et ont été retirées.
@@ -301,6 +308,10 @@ voir historique.)*
 raison n'est pas qualifié par son dépôt et n'a pas été résolu à cette date : ni roo-extensions#1578 (nettoyage d'un
 worktree orphelin) ni mcp-servers#1578 (transport HTTP du démon) ne portent cette repro.
 
+**Décision du 2026-12-13 :** opt-in manuel uniquement (option b) — la commande est au README du serveur, la condition de
+retour au registre des justifications. Le fichier n'a pas été exécuté à cette date : il dépense des jetons réels, et la
+décision ne dépend pas de son verdict.
+
 **Correction de diagnostic (11e réactivation).** `refresh-dashboard.integration.test.ts` figurait
 ici comme « **plateforme dure** … seule entrée dont le label "platform-dependent" était exact ».
 **C'est faux, et mesuré faux** : `pwsh` n'est pas en cause — il s'exécute (Windows local *et*
@@ -351,6 +362,9 @@ conditionnel (12e).)*
 
 **Traqueur depuis le 2026-12-12 :** roo-extensions#5349 (nightly documenté ou décision datée). Mesure du même jour :
 0 test collecté avec l'entrée, 6 en la levant.
+
+**Décision du 2026-12-13 :** opt-in manuel uniquement (option b), commande au README du serveur. Mesure du même jour depuis
+myia-po-2027, hors config CI, contre Qdrant et le service d'embeddings réels : 6 tests collectés, 6 verts, 11,8 s.
 
 ### STRESS — 0 entrée (réactivée, #2639 14e — grain 4)
 
