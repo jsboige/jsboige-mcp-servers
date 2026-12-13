@@ -27,7 +27,7 @@ describe('CI exclusion drift-guard (#3322)', () => {
   const census = parseCiExclusions();
 
   it('header census counts match the actual exclude entries', () => {
-    expect(census.headerCounts, 'header "N test-file entries + N tests-directory globs" is stale — re-run scripts/count-ci-exclusions.mjs and update the header')
+    expect(census.headerCounts, 'header "N test-file entries + N glob-and-directory entries" is stale — re-run scripts/count-ci-exclusions.mjs and update the header')
       .toEqual({ testFiles: census.testFileEntries.length, dirGlobs: census.dirGlobEntries.length });
   });
 

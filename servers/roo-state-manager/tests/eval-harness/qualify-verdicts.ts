@@ -14,7 +14,7 @@
  *   npm run eval:qualify -- --allow-inconclusive
  *
  * The live eval suite itself never runs in CI (tests/eval-harness/** is
- * excluded from vitest.config.ci.ts): THIS command is the consumer that turns
+ * outside the `include` of vitest.config.ci.ts): THIS command is the consumer that turns
  * the textual verdicts into a distinct process state.
  */
 
