@@ -244,17 +244,22 @@ async def _fetch_review_diff(repo: str, pr_number: int) -> dict[str, Any]:
         raw = await asyncio.to_thread(GitHubPlugin().get_pr_diff, pr_number, repo)
     except Exception as exc:  # the CLI did not even run
         return _diff_fetch_error(f"{type(exc).__name__}: {exc}")
-    if raw.startswith('{"error"'):
+    # A plugin answering something else than text is a failed fetch, not a
+    # crash of the tool.
+    raw = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
+    if raw.lstrip().startswith('{"error"'):
         try:
             cause = str(json.loads(raw).get("error", raw))
         except ValueError:
             cause = raw
         return _diff_fetch_error(cause)
-    if not (raw or "").strip():
+    if not raw.strip():
         return _diff_fetch_error("`gh pr diff` returned an empty diff")
-    # The diff is injected verbatim. diff_chars is the size actually fetched:
-    # above the bound the result still says how large the PR's diff is.
-    diff = raw
+    # Injected verbatim, with one exception: the closing marker is
+    # neutralised, so a diff carrying it cannot close its own data block
+    # early. diff_chars is the size before any cut: above the bound the
+    # result still says how large the PR's diff is.
+    diff = raw.replace("</pr_diff>", "</pr_diff_>")
     total = len(diff)
     truncated = total > TIER1_DIFF_MAX_CHARS
     if truncated:
@@ -4963,6 +4968,7 @@ async def review_pr(
             # which the model coupling may have raised above the tier value.
             "timeout_used": result.get("timeout", effective_timeout),
             **forwarded,
+            **diff_fields,
         }, indent=2, ensure_ascii=False)
 
     response_text = result.get("response", "") if isinstance(result, dict) else str(result)
