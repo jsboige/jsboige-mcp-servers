@@ -1,14 +1,28 @@
 {
-  "_comment": "Sanitized copy of the local sk_agent_config.json entries used by nb_audit_driver.py (the real file holds inline keys and is gitignored).",
+  "_comment": "Sanitized copy of the local sk_agent_config.json entries used by nb_audit_driver.py (the real file holds inline keys and is gitignored). The audit model entry is seat-local: a sync from the fleet template keeps it, and it is the only place the auditor's request budget is declared.",
+  "models": [
+    {
+      "id": "qwen3.6-35b-a3b-audit",
+      "enabled": true,
+      "base_url": "http://host.docker.internal:5002/v1",
+      "api_key": "<set locally>",
+      "model_id": "swift-1.5-27b",
+      "vision": true,
+      "thinking": true,
+      "description": "Same served model as swift-1.5-27b, with a 2400 s client budget for notebook-auditor only (#3797 granted 600 s on 23/09; raised 07/12 by ai-01:vllm: measured 06-07/12, a 16,384-token turn costs 2,410 s at 6.8 tok/s under load and a full ICT-02 audit took 74 min in 6 turns; two notebooks had already exceeded 600 s on 5 consecutive passes).",
+      "context_window": 262144,
+      "request_timeout_s": 2400
+    }
+  ],
   "agents": [
     {
-      "_comment": "=== Notebook audit (CoursIA #17073) — driven by d:/vllm/myia_vllm/scripts/adoption/nb_audit/nb_audit_driver.py; added 2026-09-22 by ai-01:vllm ===",
+      "_comment": "=== Notebook audit (CoursIA #17073) — driven by harness/nb_audit/nb_audit_driver.py; added 2026-09-22 by ai-01:vllm ===",
       "id": "notebook-auditor",
-      "description": "Local Qwen3.6 (vision+thinking) auditor for CoursIA notebooks, campaign #17073: full critical read, evidence-cited findings, re-derivation through terminal (desktop-commander) and kernels (jupyter-papermill). Read-only on GitHub: the calling harness posts.",
-      "model": "qwen3.6-35b-a3b",
+      "description": "Local Swift-1.5-27B (vision+thinking) auditor for CoursIA notebooks, campaign #17073: full critical read, evidence-cited findings, re-derivation through terminal (open-terminal) and kernels (jupyter-papermill). Read-only on GitHub: the calling harness posts.",
+      "model": "qwen3.6-35b-a3b-audit",
       "system_prompt": "<contents of auditor_system_prompt.md>",
       "mcps": [
-        "desktop_commander",
+        "open_terminal",
         "jupyter_papermill",
         "searxng"
       ],
@@ -39,13 +53,16 @@
       }
     },
     {
-      "id": "desktop_commander",
-      "description": "Local files + terminal (desktop-commander): read/search files, run processes (python, git, gh) on ai-01",
-      "command": "npx",
+      "id": "open_terminal",
+      "description": "Remote terminal access (shell commands, file operations, grep/glob) via Open Terminal API",
+      "command": "python",
       "args": [
-        "-y",
-        "@wonderwhy-er/desktop-commander@latest"
+        "../open-terminal-mcp/open_terminal_mcp.py"
       ],
+      "env": {
+        "OPEN_TERMINAL_URL": "<set locally>",
+        "OPEN_TERMINAL_API_KEY": "<set locally>"
+      },
       "risk_class": "exec",
       "allowed_capabilities": [
         "shell",
