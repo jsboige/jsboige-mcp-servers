@@ -416,6 +416,118 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     expect(finalStatus).not.toContain(LLM_STATUS);
   });
 
+  // ─── #5359 — un lock-held se qualifie, et ne reste jamais silencieux ────────
+  //
+  // Le 12/12 (roo-extensions#5359), `workspace-roo-extensions` est resté à 126 %
+  // du plafond dur derrière un verrou de 728 s sans que la réponse dise si son
+  // détenteur vivait, ni si le verrou avait dépassé la borne à laquelle il doit
+  // être repris.
+
+  it("#5359 lock-held d'un détenteur ÉTRANGER au-delà de la borne de reprise → condensationStallLockPastBound + le verdict de vie", async () => {
+    const { key, status } = await populateBelowThreshold();
+
+    mocks.acquireDashboardSharedLock.mockImplementation(
+      async (_lockKey: string, _holder: string, _ttl: number, opts?: { holderLiveness?: string }) => {
+        if (opts) opts.holderLiveness = 'alive';
+        return 'held';
+      }
+    );
+    const acquiredAt = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    mocks.readDashboardSharedLock.mockResolvedValue({
+      holder: { machineId: 'myia-web2', workspace: 'roo-extensions', pid: 15972, acquiredAt },
+      acquiredAt,
+      ageMs: 24 * 3600 * 1000,
+    });
+
+    const res = await roosyncDashboard({
+      action: 'append',
+      type: 'workspace',
+      content: crossingContent(status, 'PAST-BOUND-5359'),
+      tags: ['INFO'],
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.condensationStalled).toBe('lock-held');
+    expect(res.condensationStallLockPastBound).toBe(true);
+    expect(res.condensationStallLockHolderLiveness).toBe('alive');
+    expect(res.condensationStallLockOwnPass).toBeUndefined();
+    expect(res.condensationLockReclaimed).toBeUndefined();
+    expect(res.message).toContain('au-delà de la borne de reprise');
+  });
+
+  it("#5359 lock-held SOUS la borne → un stall ordinaire : pas de PastBound, le verdict quand même", async () => {
+    const { key, status } = await populateBelowThreshold();
+
+    mocks.acquireDashboardSharedLock.mockImplementation(
+      async (_lockKey: string, _holder: string, _ttl: number, opts?: { holderLiveness?: string }) => {
+        if (opts) opts.holderLiveness = 'unknown';
+        return 'held';
+      }
+    );
+    const acquiredAt = new Date(Date.now() - 60_000).toISOString();
+    mocks.readDashboardSharedLock.mockResolvedValue({
+      holder: { machineId: 'myia-web2', workspace: 'roo-extensions', pid: 15972, acquiredAt },
+      acquiredAt,
+      ageMs: 60_000,
+    });
+
+    const res = await roosyncDashboard({
+      action: 'append',
+      type: 'workspace',
+      content: crossingContent(status, 'WITHIN-BOUND-5359'),
+      tags: ['INFO'],
+    });
+
+    expect(res.condensationStalled).toBe('lock-held');
+    expect(res.condensationStallLockPastBound).toBeUndefined();
+    expect(res.condensationStallLockHolderLiveness).toBe('unknown');
+    expect(res.message).not.toContain('au-delà de la borne de reprise');
+  });
+
+  it("#5359 lock-held mais PG sans row lisible → PastBound absent (on ne dit pas ce qu'on n'a pas mesuré)", async () => {
+    const { key, status } = await populateBelowThreshold();
+
+    mocks.acquireDashboardSharedLock.mockResolvedValue('held');
+    // Le layer fichier a dit lock-held ; PG, lui, ne rend aucune row.
+    mocks.readDashboardSharedLock.mockResolvedValue(null);
+
+    const res = await roosyncDashboard({
+      action: 'append',
+      type: 'workspace',
+      content: crossingContent(status, 'NO-ROW-5359'),
+      tags: ['INFO'],
+    });
+
+    expect(res.condensationStalled).toBe('lock-held');
+    expect(res.condensationStallLockPastBound).toBeUndefined();
+    expect(res.condensationStallLockHolderLiveness).toBeUndefined();
+  });
+
+  it("#5359 la row d'un détenteur MORT est reprise : la passe part, et la réponse le dit (condensationLockReclaimed)", async () => {
+    const { key, status } = await populateBelowThreshold();
+
+    mocks.acquireDashboardSharedLock.mockImplementation(
+      async (_lockKey: string, _holder: string, _ttl: number, opts?: { holderLiveness?: string }) => {
+        if (opts) opts.holderLiveness = 'gone';
+        return 'acquired';
+      }
+    );
+
+    const res = await roosyncDashboard({
+      action: 'append',
+      type: 'workspace',
+      content: crossingContent(status, 'RECLAIM-5359'),
+      tags: ['INFO'],
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.condensationStalled).toBeUndefined();
+    expect(res.condensationDeferred).toBe(true);
+    expect(res.condensationLockReclaimed).toBe(true);
+
+    await awaitDetachedCondense(key);
+  });
+
   it('deux franchissements ne lancent pas deux passes en parallèle', async () => {
     const { key, status } = await populateBelowThreshold();
 
