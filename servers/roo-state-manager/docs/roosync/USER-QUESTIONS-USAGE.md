@@ -148,7 +148,11 @@ invocation{…}, elapsedMs, exitCode?, outputHead? }`, **aucune vue**, et `messa
 
 Les extraits (questions, hors global), les avertissements et les états de sonde
 (phrase et ligne `raw`) passent par le **masqueur de publication** : un jeton
-glissé dans un extrait ou dans une ligne de sonde ne sort pas.
+glissé dans un extrait ou dans une ligne de sonde ne sort pas. La phrase et la
+ligne de sonde sont aussi **bornées** : 400 caractères, puis le suffixe
+`…[tronqué]` — une ligne hors norme ne grossit pas la vue (revue indépendante du
+13/12 : 2 000 000 de caractères étaient servis deux fois, dans `raw` et dans la
+phrase).
 
 Mesuré sur `myia-po-2024` le 13/12 : la sortie `--json` du collecteur pèse 76 Ko
 sans les textes de questions, 225 Ko avec ; la vue servie, 67 Ko — le texte de
@@ -167,8 +171,12 @@ construction.
 **Où se lit la sonde.** Le collecteur rend, pour chaque question du `global`, son
 texte dans `question_text` : la ligne de la question et celles qui la suivent,
 jusqu'à la question suivante — bornées par le parseur de déclarations
-lui-même, sans balise nouvelle à écrire. Une rangée de tableau ne porte que sa
-ligne ; une sonde ne s'écrit donc pas sous une question posée en tableau. Une
+lui-même, sans balise nouvelle à écrire. Une question posée en tableau ne lit
+**aucune** sonde : l'action ne donne à la grammaire que sa rangée. Le collecteur
+range pourtant sous la dernière rangée d'un tableau les lignes qui le suivent,
+et une rangée porte une question par issue — une sonde écrite dessous, ou dans
+une cellule, ne dit pas laquelle elle vise (revue indépendante du 13/12 : sans
+cette règle, toutes les questions d'une rangée lisaient la même sonde). Une
 sonde en exemple, dans un clauseau de code, n'est pas dans le texte. Des marques
 markdown devant la sonde (une puce `-` ou `*`, une citation `>`, chacune suivie
 d'une espace) sont tolérées, autant qu'écrites : une sonde imbriquée sous sa
@@ -185,11 +193,11 @@ en mémoire.
 | `probe.cause` | Quand | `probe.raw` |
 |---|---|---|
 | `probe-not-exposed` | le collecteur ne rend pas `question_text` (version antérieure à roo-extensions #5295) | absent |
-| `probe-absent` | la question ne porte pas de ligne de sonde | absent |
+| `probe-absent` | la question ne porte pas de ligne de sonde — ou elle est posée en tableau | absent |
 | `probe-malformed` | la ligne de sonde ne respecte pas la grammaire | absent |
-| `reader-absent` | la sonde se lit, mais aucun lecteur de source n'est branché | la ligne, telle qu'écrite |
-| `source-unreadable` · `read-malformed` · `read-ambiguous` · `source-error` | source injectée : lecteur muet, mal formé, ambigu, ou qui lève | la ligne |
-| `condition-met` (`CADUQUE`) · `condition-not-met` (`VIVANTE`) | source injectée : la condition de mort est vraie / fausse | la ligne |
+| `reader-absent` | la sonde se lit, mais aucun lecteur de source n'est branché | la ligne de sonde, sans ses marques de liste ou de citation |
+| `source-unreadable` · `read-malformed` · `read-ambiguous` · `source-error` | source injectée : lecteur muet, mal formé, ambigu, ou qui lève | idem |
+| `condition-met` (`CADUQUE`) · `condition-not-met` (`VIVANTE`) | source injectée : la condition de mort est vraie / fausse | idem |
 
 **Aucun lecteur n'est branché en production** (le RSM n'a pas d'accès GitHub
 interne, mesuré le 12/12) : une question qui porte une sonde est
@@ -212,10 +220,31 @@ encore de sonde, et aucun texte réel n'en imite une.
 - **Un lecteur injecté qui ne rend jamais la main retient l'appel** : une source
   branchée en production devra borner ses lectures (aucune ne l'est
   aujourd'hui).
-- **Pas de surface HTTP** : `user_questions` n'est **pas** dans
-  `READ_ONLY_ACTIONS.roosync_dashboard` (`src/transport/http-transport.ts`) — un
-  appelant distant authentifié ne peut pas déclencher le collecteur.
-  Non-changement délibéré : l'ajout est la décision du propriétaire du RSM.
+- **HTTP : l'action est classée comme une écriture, pas comme une lecture** —
+  `user_questions` n'est **pas** dans `READ_ONLY_ACTIONS.roosync_dashboard`
+  (`src/transport/http-transport.ts`, lu dans le code le 13/12, non joué sur un
+  démon). Un appel sans identité reçoit `403 identity_required`. Un appel **avec
+  une identité de confiance** (`ROOSYNC_TRUSTED_CALLER_IDS`) est dispatché, et
+  déclenche le collecteur. Cette page disait l'inverse (reliquat 1 de la revue
+  de ms#2160). La classer en lecture est la décision du propriétaire du RSM :
+  non changée ici.
+- **Ce qu'une sonde dit de sa question dépend du découpage du collecteur**
+  (reproduit le 13/12 sur trois `global` synthétiques, canal hors ligne —
+  aucune question réelle ne porte de sonde) :
+  - les lignes écrites **après la dernière question** d'une entrée font partie
+    de son texte, même sous une rubrique étrangère (« Pour info ») — une sonde
+    écrite là se lira comme la sienne ;
+  - une question d'abord posée en puce avec sa sonde, puis reprise en rangée de
+    tableau, ne garde que sa rangée : la sonde de la puce est perdue, sans
+    signal ;
+  - une sonde écrite **entre la ligne de déclaration de l'entrée et sa première
+    question** n'appartient à aucune question.
+
+  **Condition avant de brancher un lecteur** : trancher ces trois cas dans le
+  collecteur, sinon un lecteur peut servir `CADUQUE` sur la sonde d'une autre
+  question.
+- **Les préfixes de sonde ne se lisent qu'en minuscules** : `PR:…` ne se lit
+  pas comme une sonde mal formée, mais comme `probe-absent`.
 - **Pas de regroupement des appels simultanés** : un appel = un collecteur
   (effet non mesuré).
 - **L'enfant hérite de l'environnement du serveur** : le collecteur résout
@@ -229,7 +258,7 @@ encore de sonde, et aucun texte réel n'en imite une.
   12/12 (commentaire `7654538963`, message RooSync
   `ai01-decision-5295-t2-20261212T1540Z`).
 - `src/tools/roosync/user-questions.ts` — l'implémentation et ses types.
-- `src/tools/roosync/__tests__/user-questions.test.ts` — 62 tests ; le collecteur
+- `src/tools/roosync/__tests__/user-questions.test.ts` — 66 tests ; le collecteur
   n'y est **jamais** lancé, le lanceur est injecté. Sa sortie réelle sur un
   dashboard synthétique y est rejouée :
   `__tests__/fixtures/user-questions-question-text.json`.

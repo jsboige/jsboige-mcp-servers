@@ -663,6 +663,74 @@ describe('sondes typées — raccord avec la sortie réelle du collecteur', () =
   });
 });
 
+// === Revue indépendante du 13/12 : ce que la vue ne doit pas servir ===
+
+describe('sondes typées — revue indépendante du 13/12', () => {
+  it('une question posée en tableau ne lit aucune sonde, même écrite dessous', async () => {
+    // Le collecteur range sous la dernière rangée d'un tableau les lignes
+    // qui le suivent, et une rangée porte une question par issue : une sonde
+    // écrite là ne dit pas laquelle elle vise.
+    const row = '| **A** (3 j) | panel humain — #20222, #10355 | 0 j |';
+    const read: Array<[string, number]> = [];
+    const raw = JSON.parse(probeJson(PROBE_LINE));
+    raw.lanes[0].questions = [
+      collectorQuestion('Q-T1', '| **Q-T1** (2 j) | oui/non | réponse |'),
+      collectorQuestion('#20222', `${row}\n- pr:owner/repo#55 merged`),
+      collectorQuestion('#10355', `${row}\n- pr:owner/repo#55 merged`),
+    ];
+    raw.lanes[0].question_count_open = 3;
+    const view = await collectWith(JSON.stringify(raw), {
+      pullRequest: async (repo, number) => {
+        read.push([repo, number]);
+        return { state: 'merged' };
+      },
+    });
+    const probes = probesOf(view);
+    expect(probes['Q-T1']?.cause).toBe('probe-absent');
+    expect(probes['#20222']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    expect(probes['#10355']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    // La sonde du dessous n'a été soumise à aucun lecteur.
+    expect(read).toEqual([]);
+    expect(view.totals).toMatchObject({ questions_listed: 4, caduque: 0, vivante: 0, indeterminee: 4 });
+  });
+
+  it('une sonde dans une cellule ne se lit pas ; une puce suivie d\'un tableau garde la sienne', () => {
+    const inCell = collectorQuestionProbeState(collectorQuestion('Q7', '| **Q7** (2 j) | oui/non | pr:owner/repo#77 merged |'));
+    expect(inCell).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    // La règle regarde la PREMIÈRE ligne : une question en puce, dont le
+    // texte contient ensuite un tableau, lit toujours sa sonde.
+    const bullet = collectorQuestionProbeState(collectorQuestion('Q8', `- **Q8** (1 j) — oui ou non ?\n${PROBE_LINE}\n|suite|---|`));
+    expect(bullet).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: PROBE_LINE });
+  });
+
+  it('la phrase de résumé ne présente pas les verdicts comme un partage des ouvertes', async () => {
+    // Une question close est listée, et sa sonde est dite vraie : elle compte
+    // dans les verdicts, pas dans les ouvertes.
+    const raw = JSON.parse(probeJson(PROBE_LINE));
+    raw.lanes[1].questions = [
+      { ...collectorQuestion('Q-C1', `**Q-C1** — close le 10/12\n${PROBE_LINE}`), state: 'closed' },
+    ];
+    const view = await collectWith(JSON.stringify(raw), { pullRequest: async () => ({ state: 'merged' }) });
+    expect(view.totals).toMatchObject({ questions_listed: 4, open: 3, closed: 1, caduque: 2, indeterminee: 2, vivante: 0 });
+    const sentence = summarizeUserQuestionsView(view);
+    expect(sentence).toContain('4 question(s) listée(s) — 3 ouverte(s), 1 close(s) — sur 2 lane(s)');
+    expect(sentence).toContain('(2 CADUQUE, 2 INDÉTERMINÉE, 0 VIVANTE)');
+    expect(sentence).not.toContain('question(s) ouverte(s) sur');
+  });
+
+  it('un champ de sonde hors norme est borné : la vue ne grossit pas', () => {
+    const line = 'label:owner/repo#12 ' + 'x'.repeat(2_000_000);
+    const view = formatUserQuestionsView(JSON.parse(probeJson(line)), 120);
+    const probe = probesOf(view)['Q-S2'];
+    expect(probe?.cause).toBe('reader-absent');
+    expect(probe?.raw?.startsWith('label:owner/repo#12 xxxx')).toBe(true);
+    expect(probe?.raw?.length).toBeLessThan(500);
+    expect(probe?.raw?.endsWith('…[tronqué]')).toBe(true);
+    expect(probe?.reason.length).toBeLessThan(600);
+    expect(JSON.stringify(view).length).toBeLessThan(10_000);
+  });
+});
+
 // === Le délai est borné, et vraiment ===
 
 describe('resolveTimeoutMs — borne stricte', () => {

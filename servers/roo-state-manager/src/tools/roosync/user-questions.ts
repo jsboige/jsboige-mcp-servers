@@ -631,6 +631,22 @@ const PROBE_NOT_READABLE_REASON =
   'sonde non lisible : la sortie --json du collecteur ne porte pas le texte de la question'
   + ' (collecteur sans `question_text`, antérieur à roo-extensions #5295)';
 
+/**
+ * Borne d'un champ de sonde servi (`probe.reason`, `probe.raw`). Une ligne de
+ * sonde hors norme ne grossit pas la vue : revue indépendante du 13/12, une
+ * ligne de 2 000 000 de caractères servait une vue de 4 Mo — la ligne deux
+ * fois, dans `raw` et dans la phrase.
+ */
+const PROBE_FIELD_MAX_CHARS = 400;
+const PROBE_FIELD_ELLIPSIS = ' …[tronqué]';
+
+/** Le champ tel quel, ou coupé et marqué quand il dépasse la borne. */
+function servedProbeField(value: string): string {
+  return value.length <= PROBE_FIELD_MAX_CHARS
+    ? value
+    : value.slice(0, PROBE_FIELD_MAX_CHARS) + PROBE_FIELD_ELLIPSIS;
+}
+
 function probeState(evaluation: ProbeEvaluation, raw?: string): UserQuestionProbeState {
   const state: UserQuestionProbeState = {
     verdict: evaluation.state,
@@ -645,12 +661,27 @@ function rawOf(parsed: ProbeParseResult): string | undefined {
 }
 
 /**
+ * Le texte que la grammaire lit pour une question du collecteur. Pour une
+ * question posée en tableau (sa première ligne est une rangée) : la rangée
+ * seule. Le collecteur range sous la dernière rangée d'un tableau toutes
+ * les lignes qui la suivent, et une rangée porte une question par issue :
+ * une sonde écrite dessous ne dit pas laquelle elle vise. Sans cette borne,
+ * toutes les questions d'une rangée lisaient la même sonde (revue
+ * indépendante du 13/12).
+ */
+function textReadForProbe(questionText: string): string {
+  const lineEnd = questionText.indexOf('\n');
+  const firstLine = lineEnd === -1 ? questionText : questionText.slice(0, lineEnd);
+  return firstLine.trimStart().startsWith('|') ? firstLine : questionText;
+}
+
+/**
  * La sonde d'une question du collecteur, ou `undefined` quand le collecteur
  * ne rend pas son texte (`question_text`) : la vue n'a alors rien à lire.
  */
 function parseCollectorProbe(question: Record<string, unknown>): ProbeParseResult | undefined {
   const text = question.question_text;
-  return typeof text === 'string' ? parseDeathProbe(text) : undefined;
+  return typeof text === 'string' ? parseDeathProbe(textReadForProbe(text)) : undefined;
 }
 
 /**
@@ -659,7 +690,8 @@ function parseCollectorProbe(question: Record<string, unknown>): ProbeParseResul
  * branche pas (aucun accès GitHub interne, mesuré 12/12) :
  *
  * - `probe-not-exposed` : le collecteur ne rend pas `question_text` ;
- * - `probe-absent` : la question ne porte pas de ligne de sonde ;
+ * - `probe-absent` : la question ne porte pas de ligne de sonde — ou elle est
+ *   posée en tableau, où une sonde n'en vise aucune en particulier ;
  * - `probe-malformed` : sa ligne de sonde ne respecte pas la grammaire ;
  * - `reader-absent` : la sonde se lit (la vue en rend la ligne, `raw`), mais
  *   rien ici ne peut lire sa source.
@@ -768,13 +800,15 @@ export function formatUserQuestionsView(
   const offGlobalRaw = Array.isArray(data.off_global) ? data.off_global : [];
 
   const mask = createPublicationMasker();
+  // Masqué d'abord, borné ensuite : un jeton coupé avant d'être masqué ne
+  // serait plus reconnu par le masqueur.
   const probeOf = (question: Record<string, unknown>): UserQuestionProbeState => {
     const state = probeStates?.get(question) ?? collectorQuestionProbeState(question);
     return {
       verdict: state.verdict,
       cause: state.cause,
-      reason: mask(state.reason),
-      ...(state.raw === undefined ? {} : { raw: mask(state.raw) }),
+      reason: servedProbeField(mask(state.reason)),
+      ...(state.raw === undefined ? {} : { raw: servedProbeField(mask(state.raw)) }),
     };
   };
 
@@ -958,8 +992,13 @@ export function summarizeUserQuestionsView(view: UserQuestionsView): string {
   const origin = provenance.source === null
     ? 'provenance inconnue (la sortie ne dit pas d\'où vient la vue)'
     : `vue lue depuis le ${provenance.source}`;
+  // Les comptes de verdict portent sur les questions LISTÉES, ouvertes et
+  // closes ; `open` et `closed` sont les comptes du collecteur. La phrase
+  // dit les trois : « N ouvertes (X CADUQUE…) » se lisait comme un partage
+  // des ouvertes — faux dès qu'une question close est listée (revue du 13/12).
   return head
-    + `${view.totals.open} question(s) ouverte(s) sur ${view.totals.lanes} lane(s) `
+    + `${view.totals.questions_listed} question(s) listée(s) — ${view.totals.open} ouverte(s), ${view.totals.closed} close(s) — `
+    + `sur ${view.totals.lanes} lane(s) `
     + `(${view.totals.caduque} CADUQUE, ${view.totals.indeterminee} INDÉTERMINÉE, ${view.totals.vivante} VIVANTE)`
     + ` — ${origin}`
     + `, ${view.totals.unparsed_lanes} lane(s) au format non parsé`
