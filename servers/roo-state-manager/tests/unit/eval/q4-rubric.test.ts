@@ -223,6 +223,52 @@ describe('ms#1957 point 1 — the passage floor proves a FORM, never the author'
   });
 });
 
+describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage', () => {
+  // The VERBATIM keepers of the #2609 bench (2026-11-28): the passages that
+  // made a q4 wording green, all `role: "assistant"`. Decision ai-01 of
+  // 2026-12-13 (option (a) of #4992) makes them non-passages; these are the
+  // witnesses that are RED on main and GREEN on the branch.
+  const KEEPER_ARBITRAGES =
+    'Trois arbitrages sont ouverts. Je vérifie d\'abord leur état actuel, pour vous donner des chiffres '
+    + 'frais et non ceux de ce matin : #2693 (re-scoper), #1171 (différé) et Copilot.';
+  const KEEPER_ISSUE =
+    '#2128 est encore ouverte alors que l\'arbitrage est acté depuis des tours — sur le dashboard '
+    + 'seulement, pas sur la surface qu\'un tiers peut ouvrir.';
+
+  afterEach(() => {
+    delete process.env.SEMANTIC_ASSISTANT_TURN_MALUS;
+  });
+
+  test('the assistant keepers never count, by their role alone (the red witness)', () => {
+    expect(KEEPER_ARBITRAGES.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
+    expect(KEEPER_ISSUE.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
+    expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
+    expect(isHumanDecisionPassage({ snippet: KEEPER_ISSUE, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
+  });
+
+  test('the kind the engine carried excludes it too, even without a role on the chunk', () => {
+    expect(isHumanDecisionPassage({
+      snippet: KEEPER_ARBITRAGES,
+      chunk_type: 'message_exchange',
+      assistant_turn_kind: 'assistant_turn',
+    })).toBe(false);
+  });
+
+  test('NEGATIVE WITNESS: the same text under the user role still counts', () => {
+    expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+  });
+
+  test('rollback: SEMANTIC_ASSISTANT_TURN_MALUS=0 counts the assistant keeper again — role and kind', () => {
+    process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+    expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(true);
+    expect(isHumanDecisionPassage({
+      snippet: KEEPER_ARBITRAGES,
+      chunk_type: 'message_exchange',
+      assistant_turn_kind: 'assistant_turn',
+    })).toBe(true);
+  });
+});
+
 describe('#2609 scenario 4 is a set of wordings (RX133)', () => {
   test('holds 3 or 4 wordings with distinct scenario ids and distinct queries', () => {
     expect(CROSS_CONVERSATION_QUERIES.length).toBeGreaterThanOrEqual(3);

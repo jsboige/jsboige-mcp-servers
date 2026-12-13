@@ -18,7 +18,7 @@
  * request classifier.
  */
 
-import { classifyMachineOutput, effectiveAgentReportKindOf, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
+import { classifyMachineOutput, effectiveAgentReportKindOf, effectiveAssistantTurnKindOf, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
 
 /** Epic #2609 rubric (a): a passage is at least this long; a shorter chunk is a fragment or a bare request. */
 export const PASSAGE_FLOOR_CHARS = 100;
@@ -45,6 +45,13 @@ export interface RubricChunk {
    * harness turn is not.
    */
   agent_report_kind?: string | null;
+  /**
+   * #4992 (a) (decision ai-01, 2026-12-13): the assistant-authorship class the
+   * engine recognised, carried on the chunk. Authorship is the fourth proof
+   * class: an assistant turn is agent-authored prose and cannot satisfy a rule
+   * that asks for a HUMAN decision passage, whatever its form.
+   */
+  assistant_turn_kind?: string | null;
   role?: string | null;
   tool_continuation_status?: string;
 }
@@ -62,10 +69,18 @@ export interface RubricGroup {
  * structural provenance for a user message (measured 2026-11-30: no injected /
  * synthetic / author field on a chunk or in the task-indexer), and the harness
  * writes into the `user` role, so `role: "user"` says nothing about who wrote
- * the line. The four tests below establish a form. The harness turns excluded
- * here are the ones whose OPENING is known from their writer; a harness turn
- * that does not open with one of those envelopes is an ACCEPTED false positive,
- * to be named here with its writer when one is measured.
+ * the line. The tests below establish a form. The harness turns excluded here
+ * are the ones whose OPENING is known from their writer; a harness turn that
+ * does not open with one of those envelopes is an ACCEPTED false positive, to
+ * be named here with its writer when one is measured.
+ *
+ * #4992 (a) (decision ai-01, 2026-12-13): the CONVERSE direction is now used —
+ * `role: "assistant"` IS agent-authored text, and an assistant turn is not a
+ * human passage, whatever its form. The engine carries `assistant_turn_kind`
+ * on every assistant-authored prose chunk (never dropped, just de-ranked); the
+ * carried kind is preferred and the role is the fallback. The switch
+ * `SEMANTIC_ASSISTANT_TURN_MALUS=0` disables the whole class, carried kind
+ * included, so the rollback cannot be half-applied.
  *
  * #4939: the harness writes into the `user` role — a compaction summary, a resume
  * instruction, a scheduler prompt — and those turns carry the coordination
@@ -84,6 +99,11 @@ export function isHumanDecisionPassage(chunk: RubricChunk | undefined): boolean 
     // two classes above — the carried kind is preferred, the snippet is the
     // fallback.
     && effectiveAgentReportKindOf(chunk?.agent_report_kind, snippet, chunk?.role) === null
+    // #4992 (a): an assistant turn is agent-authored prose, not a human
+    // decision passage — whatever its form. The carried kind is preferred (the
+    // engine already judged the chunk); the role is the fallback for a chunk
+    // the engine did not label. One switch covers both (see the docblock).
+    && effectiveAssistantTurnKindOf(chunk?.assistant_turn_kind, chunk?.role) === null
     && chunk?.tool_continuation_status !== 'unknown'
     && DECISION_VOCABULARY.test(snippet);
 }
