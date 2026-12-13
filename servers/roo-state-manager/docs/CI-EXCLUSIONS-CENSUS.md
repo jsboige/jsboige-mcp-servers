@@ -260,6 +260,14 @@ registre et le job sont liés par la garde `Windows job guard` de
 (roo-extensions#4194 point 3, arbitrage ai-01 du 14/10) est doublé d'un contrôle automatisé, pas retiré :
 l'arbitrage du 14/10 écartait une passe locale périodique, pas un job de CI.
 
+**Premier tir sur `windows-latest`** (run
+[49135720340](https://github.com/jsboige/jsboige-mcp-servers/actions/runs/49135720340), job `151148889477`,
+2026-12-13, image « Microsoft Windows Server 2025 ») : job vert en 88 s — checkout 10 s, Node 8 s, `npm ci`
+38 s, build core 3 s, build roo-state-manager 19 s, tests 5 s (vitest : 6 fichiers, `Duration 2.82s`). Les 6
+fichiers passent avec 29 / 21 / 65 / 28 / 3 / 13 tests, soit les 159 du tableau ci-dessous (la ligne de total
+`Tests` n'a pas été capturée dans le journal du job ; le compte est la somme des 6 fichiers). Le job Linux du
+même run dure 436 s : la jambe Windows tourne en parallèle et n'ajoute 0 s à la durée du workflow.
+
 | Entrée | Tests | Datée |
 |---|---|---|
 | `src/services/__tests__/PowerShellExecutor.test.ts` | 29 | non |
