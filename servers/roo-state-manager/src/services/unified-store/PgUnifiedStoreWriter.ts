@@ -1488,6 +1488,17 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         client.release(true);
         return null;
       }
+      // The session idles, checked out, for minutes. A backend that dies
+      // (termination, restart, network) is reported as an 'error' event on the
+      // client: unlistened, it is an uncaught exception that takes the whole
+      // process down (measured on a real store). Its lock died with it, which
+      // is exactly what the next probe must read — nothing to recover here.
+      client.on('error', (err: Error) => {
+        getLogger().debug('lock beacon session lost — its lock died with it (#5359)', {
+          lockKey,
+          error: err?.message ?? String(err),
+        });
+      });
       // A host that vanishes (power loss, VM crash) leaves its backend — and
       // with it the advisory lock — alive until the kernel's own keepalive,
       // hours by default. Short keepalives on THIS session make PG drop it

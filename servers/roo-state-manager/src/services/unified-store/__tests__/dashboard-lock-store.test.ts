@@ -11,6 +11,7 @@
  *     ownership-checked (holder equality) — never DELETE WHERE lock_key only.
  */
 import { describe, test, expect, beforeAll, beforeEach, vi } from 'vitest';
+import { EventEmitter } from 'node:events';
 
 const mockTryAcquire = vi.fn().mockResolvedValue('unavailable');
 const mockRelease = vi.fn().mockResolvedValue(undefined);
@@ -386,10 +387,11 @@ describe('#5359 PgUnifiedStoreWriter — balise de vie (verrou advisory de sessi
     await writer.close().catch(() => {});
   });
 
-  /** Une session PG simulée : sa requête est le mock partagé, son `release` est espionné. */
+  /** Une session PG simulée : un EventEmitter (elle doit écouter `error`), sa requête est le mock partagé, son `release` est espionné. */
   function session() {
     const release = vi.fn();
-    return { client: { query: mockQuery, release }, release };
+    const client = Object.assign(new EventEmitter(), { query: mockQuery, release });
+    return { client, release };
   }
 
   test("arm : un pool DÉDIÉ, pg_try_advisory_lock sur la classe 'RSLB', session gardée", async () => {
@@ -410,6 +412,20 @@ describe('#5359 PgUnifiedStoreWriter — balise de vie (verrou advisory de sessi
     const poolOptions = mockPoolCtor.mock.calls.at(-1)?.[0] as { application_name?: string; max?: number };
     expect(poolOptions.application_name).toContain('roo-state-manager:lock-beacon:');
     expect(poolOptions.max).toBe(3);
+  });
+
+  // Après le test du pool dédié : le premier `arm` du describe construit le
+  // pool balise, et ce test-là relit les options passées au constructeur.
+  test("arm : la session écoute 'error' — un backend qui meurt ne doit pas abattre le process", async () => {
+    const s = session();
+    mockConnect.mockResolvedValue(s.client);
+    mockQuery.mockResolvedValueOnce({ rows: [{ ok: true }] });
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    expect(await writer.armRooSyncDashboardLockBeacon('condense:dying', HOLDER)).toBe(true);
+
+    // Mesuré sur un vrai store : le backend terminé remonte en 'error' sur le
+    // client idle ; sans auditeur c'est une exception non interceptée.
+    expect(() => s.client.emit('error', new Error('terminating connection due to administrator command'))).not.toThrow();
   });
 
   test("arm : le verrou advisory est à un autre → false, et la session est DÉTRUITE (jamais rendue au pool)", async () => {

@@ -33,7 +33,7 @@
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { Client } from 'pg';
-import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
+import { PgUnifiedStoreWriter, ROOSYNC_LOCK_BEACON_CLASSID } from '../PgUnifiedStoreWriter.js';
 
 const E2E_URL = process.env.ROOSYNC_E2E_PG_URL ?? '';
 const E2E_ENABLED = process.env.ROOSYNC_E2E_PG === '1' && E2E_URL !== '';
@@ -114,5 +114,109 @@ describe.skipIf(!E2E_ENABLED)('roosync_dashboard_locks e2e (#1240) — deux conn
     // B relâche SON lock : row parti.
     await writerB.releaseRooSyncDashboardLock(KEY, holderB);
     expect(await currentHolder()).toBeNull();
+  });
+});
+
+/**
+ * #5359 — OPT-IN, même porte que ci-dessus : la balise de vie sur le VRAI
+ * store, avec un PORTEUR MORT SIMULÉ.
+ *
+ * La suite unitaire masque la session PG, donc seul ce passage prouve la
+ * propriété sur laquelle repose la balise : un verrou advisory de SESSION meurt
+ * avec sa session. Le porteur mort est simulé comme PG le voit mourir — le
+ * backend qui porte la session balise du détenteur est terminé
+ * (`pg_terminate_backend`), visé par le verrou advisory qu'il tient, jamais par
+ * `application_name` : un store partagé porte les balises d'autres sièges.
+ */
+describe.skipIf(!E2E_ENABLED)('roosync_dashboard_locks e2e (#5359) — balise de vie, porteur mort simulé', () => {
+  const url = E2E_URL;
+  const KEY = `e2e-lock-beacon-${process.pid}-${Date.now()}`;
+  const TTL_MS = 60_000;
+  const holderA = JSON.stringify({ machineId: 'e2e-a', workspace: 'e2e', pid: 111, acquiredAt: '2026-12-12T19:07:30.000Z' });
+  const holderB = JSON.stringify({ machineId: 'e2e-b', workspace: 'e2e', pid: 222, acquiredAt: new Date().toISOString() });
+  const writerA = new PgUnifiedStoreWriter({ connectionString: url });
+  const writerB = new PgUnifiedStoreWriter({ connectionString: url });
+  const raw = new Client({ connectionString: url });
+
+  beforeAll(async () => {
+    await raw.connect();
+  });
+
+  afterAll(async () => {
+    await raw.query('DELETE FROM roosync_dashboard_locks WHERE lock_key = $1', [KEY]).catch(() => {});
+    await raw.end();
+    await writerA.close().catch(() => {});
+    await writerB.close().catch(() => {});
+  });
+
+  /**
+   * Le backend qui tient la balise de CETTE acquisition (clé advisory unique à ce test).
+   * `objsubid = 2` est la forme à DEUX clés int4 de pg_locks (mesuré sur PG 16 :
+   * la forme bigint vaut 1) — jamais `= 1`, qui ne voit aucune balise.
+   */
+  async function beaconBackendPid(holderJson: string): Promise<number | null> {
+    const res = await raw.query(
+      `SELECT l.pid FROM pg_locks l
+        WHERE l.locktype = 'advisory' AND l.objsubid = 2
+          AND l.classid = $1 AND l.objid = hashtext($2 || '|' || $3)::int
+          AND l.granted AND l.pid <> pg_backend_pid()`,
+      [ROOSYNC_LOCK_BEACON_CLASSID, KEY, (JSON.parse(holderJson) as { acquiredAt: string }).acquiredAt]
+    );
+    return (res.rows[0]?.pid as number | undefined) ?? null;
+  }
+
+  /** Attend que le backend tué ait effectivement lâché son verrou (borné). */
+  async function waitBeaconReleased(holderJson: string): Promise<void> {
+    for (let i = 0; i < 50; i++) {
+      if ((await beaconBackendPid(holderJson)) === null) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    throw new Error('[e2e] la balise du porteur tué est toujours tenue après 5 s');
+  }
+
+  test('1. détenteur VIVANT : une session PG tient sa balise, la sonde le dit, sa row est respectée', async () => {
+    expect(await writerA.tryAcquireRooSyncDashboardLock(KEY, holderA, TTL_MS)).toBe('acquired');
+    expect(await writerA.armRooSyncDashboardLockBeacon(KEY, holderA)).toBe(true);
+    expect(await writerA.declareRooSyncDashboardLockBeacon(KEY, holderA)).toBe(true);
+
+    expect(await beaconBackendPid(holderA)).not.toBeNull();
+    expect(await writerB.probeRooSyncDashboardLockHolder(KEY, holderA)).toBe('alive');
+    expect(await writerB.tryAcquireRooSyncDashboardLock(KEY, holderB, TTL_MS)).toBe('held');
+  });
+
+  test('2. porteur MORT simulé : le backend de la balise est tué → la balise meurt avec lui → la row est reprise', async () => {
+    const pid = await beaconBackendPid(holderA);
+    expect(pid).not.toBeNull();
+    await raw.query('SELECT pg_terminate_backend($1)', [pid]);
+    await waitBeaconReleased(holderA);
+
+    // Personne ne tient plus la balise : le détenteur est mort.
+    expect(await writerB.probeRooSyncDashboardLockHolder(KEY, holderA)).toBe('gone');
+
+    // Sa row est toujours là et dit toujours `beacon` : le TTL ne l'a pas
+    // reprise, c'est le compare-and-set sur la row sondée qui le fait.
+    const row = await writerB.readRooSyncDashboardLock(KEY);
+    expect((row?.holder as { beacon?: true }).beacon).toBe(true);
+    expect(await writerB.tryAcquireRooSyncDashboardLock(KEY, holderB, TTL_MS)).toBe('held');
+    expect(await writerB.reclaimRooSyncDashboardLock(KEY, holderB, JSON.stringify(row?.holder))).toBe(true);
+
+    const after = await writerB.readRooSyncDashboardLock(KEY);
+    expect((after?.holder as { machineId?: string }).machineId).toBe('e2e-b');
+  });
+
+  test("3. le repreneur tient sa propre balise ; l'ancien détenteur relâche sans toucher à la row reprise", async () => {
+    expect(await writerB.armRooSyncDashboardLockBeacon(KEY, holderB)).toBe(true);
+    expect(await writerB.declareRooSyncDashboardLockBeacon(KEY, holderB)).toBe(true);
+    expect(await writerA.probeRooSyncDashboardLockHolder(KEY, holderB)).toBe('alive');
+
+    // L'ancien détenteur « revient » et relâche : la row n'est plus la sienne.
+    await writerA.releaseRooSyncDashboardLockBeacon(KEY, holderA);
+    await writerA.releaseRooSyncDashboardLock(KEY, holderA, { beaconTwin: true });
+    expect(await writerB.readRooSyncDashboardLock(KEY)).not.toBeNull();
+
+    // Le repreneur relâche dans les deux formes du holder : la row part.
+    await writerB.releaseRooSyncDashboardLockBeacon(KEY, holderB);
+    await writerB.releaseRooSyncDashboardLock(KEY, holderB, { beaconTwin: true });
+    expect(await writerB.readRooSyncDashboardLock(KEY)).toBeNull();
   });
 });
