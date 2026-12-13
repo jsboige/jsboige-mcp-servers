@@ -2,7 +2,7 @@
  * Unit pin of the snippet boundary classifier (Epic #2609 rubric (a), #4105).
  *
  * CI-included on purpose: the eval-harness suites that consume the classifier
- * never run in CI (vitest.config.ci.ts excludes tests/eval-harness/**), and
+ * never run in CI (vitest.config.ci.ts does not include tests/eval-harness/), and
  * the green CI was therefore not evidence for it — the prose anti-vacuity
  * bypass (ai-01 review finding 1 on ms#1404) is exactly what this gate now
  * catches.

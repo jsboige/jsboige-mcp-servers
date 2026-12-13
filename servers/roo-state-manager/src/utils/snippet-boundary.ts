@@ -3,7 +3,7 @@
  * #4105). Pure functions, no engine dependency — pinned by the unit tests in
  * src/utils/__tests__/snippet-boundary.test.ts (CI-included), because the
  * eval-harness suites themselves never run in CI (vitest.config.ci.ts
- * excludes tests/eval-harness/**): a green CI alone was not evidence for
+ * does not include tests/eval-harness/): a green CI alone was not evidence for
  * this classifier (ai-01 review on ms#1404, 2026-10-08).
  *
  * Design (ai-01 review findings 1+2 on ms#1404):

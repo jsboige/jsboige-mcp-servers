@@ -4,8 +4,8 @@
  *
  * Before this module, every INCONCLUSIVE branch of the live eval suite
  * asserted a tautology and returned: the vitest run stayed green without ever
- * measuring the gate. And tests/eval-harness/** is excluded from CI
- * (vitest.config.ci.ts), so nothing turned a textual verdict into a distinct
+ * measuring the gate. And tests/eval-harness/** is not collected by CI
+ * (outside the `include` of vitest.config.ci.ts), so nothing turned a textual verdict into a distinct
  * process state — a gate that does not measure is a false gate.
  *
  * The verdict is now written as a STRUCTURED artifact (one JSON file per
