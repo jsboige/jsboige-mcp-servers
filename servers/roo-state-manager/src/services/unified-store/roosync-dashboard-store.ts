@@ -37,7 +37,7 @@ import type {
   DashboardRetirementMark,
 } from './types.js';
 import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
-import type { RooSyncLockAcquireStatus, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import type { RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { getUnifiedStoreReader } from './reader-factory.js';
 import { PgUnifiedStoreReader } from './PgUnifiedStoreReader.js';
 import { isPgConnectionTimeout, withColdPoolResume } from './pg-cold-pool-resume.js';
@@ -1025,7 +1025,7 @@ const LOCK_OP_TIMEOUT_MS = 3000;
  * and missing writer methods ALL degrade to 'unavailable' — the caller then
  * uses its machine-local lock and #2328 remains the correctness backstop.
  */
-export async function acquireDashboardSharedLock(
+async function acquireLockRow(
   lockKey: string,
   holderJson: string,
   ttlMs: number
@@ -1047,14 +1047,151 @@ export async function acquireDashboardSharedLock(
   }
 }
 
-/** #3782 — best-effort release of the PG lock row (TTL steal recovers an unreleased row). */
-export async function releaseDashboardSharedLock(lockKey: string, holderJson: string): Promise<void> {
+/**
+ * #3782 locks-off-Drive — acquire the PG consultative lock, with the #5359
+ * liveness beacon when `opts` asks for one:
+ *   - acquired → the beacon of this acquisition is armed and the row says so
+ *     (best-effort: without one the row keeps the TTL as its only reclaim);
+ *   - held → a row whose holder declared a beacon is probed, and a holder
+ *     whose PG session is gone is displaced now ('acquired').
+ * `opts.holderLiveness` then carries PG's verdict on the holder that kept us
+ * out, or that we displaced.
+ */
+export async function acquireDashboardSharedLock(
+  lockKey: string,
+  holderJson: string,
+  ttlMs: number,
+  opts?: RooSyncLockBeaconOptions
+): Promise<RooSyncLockAcquireStatus> {
+  const status = await acquireLockRow(lockKey, holderJson, ttlMs);
+  if (!opts?.beacon) return status;
+  if (status === 'held') {
+    opts.holderLiveness = await reclaimFromDeadHolder(lockKey, holderJson);
+    if (opts.holderLiveness !== 'gone') return status;
+    await armBeaconAndDeclare(lockKey, holderJson);
+    return 'acquired';
+  }
+  if (status === 'acquired') await armBeaconAndDeclare(lockKey, holderJson);
+  return status;
+}
+
+// ─── #5359 — liveness beacon of a lock row; reclaim from a DEAD holder ───────
+//
+// A lock row says WHO holds it and SINCE WHEN, never whether that holder is
+// still alive. Measured 12/12 (roo-extensions#5359): the holder was gone and
+// its row kept every writer out until the TTL steal — `workspace-Maintenance`
+// sat at 112–121 % of the hard cap for ~3 h 30.
+//
+// The beacon closes the gap with what PG already guarantees: a SESSION-level
+// advisory lock dies with its session. The holder keeps one dedicated session
+// for the whole hold, and only then does its row say so (`beacon: true`). A
+// writer that finds such a row held probes that advisory lock: free ⇒ nobody
+// is alive behind the row ⇒ it is taken back now, not at the TTL. A row whose
+// holder never declared a beacon (an older seat, an arm that failed) is never
+// probed: the TTL stays its only reclaim, so a rollout cannot turn a live
+// pass into a stealable row.
+
+/** #5359 — what a lock acquisition asks of the liveness beacon (the condense lock asks for one). */
+export interface RooSyncLockBeaconOptions {
+  beacon: true;
+  /** Out — PG's verdict on the holder that kept us out, or that we displaced. */
+  holderLiveness?: RooSyncLockHolderLiveness;
+}
+
+export type { RooSyncLockHolderLiveness };
+
+/** One lock op's budget as a race: answers `fallback` when `op` exceeds it. */
+function withLockOpTimeout<T>(op: Promise<T>, fallback: T): Promise<T> {
+  return Promise.race([
+    op,
+    new Promise<T>((resolve) => {
+      setTimeout(() => resolve(fallback), LOCK_OP_TIMEOUT_MS);
+    }),
+  ]);
+}
+
+/** #5359 — does the row's holder hold a beacon (and so may be probed)? */
+function declaresLockBeacon(holder: unknown): boolean {
+  return !!holder && typeof holder === 'object' && (holder as { beacon?: unknown }).beacon === true;
+}
+
+/**
+ * #5359 — hold the liveness beacon of a lock row this process just took, and
+ * make the row say so. Never throws: the row is ours, and a beacon that cannot
+ * be armed only means the TTL stays its sole reclaim.
+ */
+async function armBeaconAndDeclare(lockKey: string, holderJson: string): Promise<void> {
+  try {
+    const writer = getUnifiedStoreWriter();
+    const armed = await withLockOpTimeout(
+      writer.armRooSyncDashboardLockBeacon(lockKey, holderJson),
+      false
+    );
+    if (!armed) return;
+    await withLockOpTimeout(writer.declareRooSyncDashboardLockBeacon(lockKey, holderJson), false);
+  } catch {
+    // Ours without a beacon: TTL-bound, exactly as before #5359.
+  }
+}
+
+/**
+ * #5359 — the row is held: when its holder declared a beacon, ask PG whether
+ * that holder is alive. 'gone' ⇒ the row is taken back (compare-and-set on the
+ * very row that was probed). undefined ⇒ no opinion: the row stays held.
+ */
+async function reclaimFromDeadHolder(
+  lockKey: string,
+  holderJson: string
+): Promise<RooSyncLockHolderLiveness | undefined> {
+  try {
+    const writer = getUnifiedStoreWriter();
+    const row = await withLockOpTimeout(writer.readRooSyncDashboardLock(lockKey), null);
+    if (!row || !declaresLockBeacon(row.holder)) return undefined;
+    const expectedHolderJson = JSON.stringify(row.holder);
+    const liveness = await withLockOpTimeout(
+      writer.probeRooSyncDashboardLockHolder(lockKey, expectedHolderJson),
+      'unknown' as RooSyncLockHolderLiveness
+    );
+    if (liveness !== 'gone') return liveness;
+    const reclaimed = await withLockOpTimeout(
+      writer.reclaimRooSyncDashboardLock(lockKey, holderJson, expectedHolderJson),
+      false
+    );
+    return reclaimed ? 'gone' : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * #3782 — best-effort release of the PG lock row (TTL steal recovers an
+ * unreleased row). #5359 — `beacon` also drops this acquisition's liveness
+ * beacon and matches the row's beacon-declared form.
+ */
+export async function releaseDashboardSharedLock(
+  lockKey: string,
+  holderJson: string,
+  opts?: { beacon?: true }
+): Promise<void> {
+  if (opts?.beacon) {
+    try {
+      await withLockOpTimeout(
+        getUnifiedStoreWriter().releaseRooSyncDashboardLockBeacon(lockKey, holderJson),
+        undefined
+      );
+    } catch {
+      // Best-effort: the session ends with the process, which releases the lock.
+    }
+  }
   try {
     const timeout = new Promise<null>((resolve) => {
       setTimeout(() => resolve(null), LOCK_OP_TIMEOUT_MS);
     });
+    const writer = getUnifiedStoreWriter();
     await Promise.race([
-      getUnifiedStoreWriter().releaseRooSyncDashboardLock(lockKey, holderJson),
+      opts?.beacon
+        ? writer.releaseRooSyncDashboardLock(lockKey, holderJson, { beaconTwin: true })
+        : writer.releaseRooSyncDashboardLock(lockKey, holderJson),
       timeout,
     ]);
   } catch {
@@ -1068,10 +1205,12 @@ export async function releaseDashboardSharedLock(lockKey: string, holderJson: st
  * condensationStalled='lock-held'. null on no-PG/error/timeout: the caller
  * falls back to the machine-local lock file, and the stall stays visible
  * without the age qualifier.
+ *
+ * #5359 — `ageMs` is the age on the PG clock (no cross-machine skew).
  */
 export async function readDashboardSharedLock(
   lockKey: string
-): Promise<{ holder: unknown; acquiredAt: string } | null> {
+): Promise<{ holder: unknown; acquiredAt: string; ageMs?: number } | null> {
   try {
     const timeout = new Promise<null>((resolve) => {
       setTimeout(() => resolve(null), LOCK_OP_TIMEOUT_MS);

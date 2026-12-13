@@ -60,6 +60,12 @@ export interface UnifiedStoreWriterConfig {
   maxRetries?: number;
   /** Base backoff delay (ms) between retries; actual delay = baseDelayMs × 2^attempt. Default 500. */
   baseDelayMs?: number;
+  /**
+   * #5359 — max concurrent lock LIVENESS BEACONS (one session-level advisory
+   * lock per held dashboard lock). Default 3: a beacon session is held for
+   * minutes, so it cannot come from the writer pool without starving it.
+   */
+  lockBeaconPoolMax?: number;
 }
 
 export interface IUnifiedStoreWriter {
@@ -261,14 +267,71 @@ export interface IUnifiedStoreWriter {
     holderJson: string,
     ttlMs: number
   ): Promise<RooSyncLockAcquireStatus>;
-  /** #3782 — release the lock row, only if still owned by this exact holder. */
-  releaseRooSyncDashboardLock(lockKey: string, holderJson: string): Promise<void>;
+  /**
+   * #3782 — release the lock row, only if still owned by this exact holder.
+   * #5359 — `beaconTwin` also matches the row's beacon-declared form
+   * (`holder || '{"beacon":true}'`): a condense holder does not know whether
+   * its beacon was armed, so it releases both forms.
+   */
+  releaseRooSyncDashboardLock(
+    lockKey: string,
+    holderJson: string,
+    opts?: { beaconTwin?: true }
+  ): Promise<void>;
   /**
    * Stall diagnostics (web2 05/10) — read-only peek at the lock row: holder
    * payload + server-clock acquired_at, for the lock AGE surfaced at
-   * condensationStalled='lock-held'. null = no row / no PG half.
+   * condensationStalled='lock-held'. `ageMs` is the age measured on the PG
+   * clock (no cross-machine skew). null = no row / no PG half.
    */
-  readRooSyncDashboardLock(lockKey: string): Promise<{ holder: unknown; acquiredAt: string } | null>;
+  readRooSyncDashboardLock(
+    lockKey: string
+  ): Promise<{ holder: unknown; acquiredAt: string; ageMs?: number } | null>;
+  /**
+   * #5359 — arm the LIVENESS BEACON of one lock acquisition: a dedicated PG
+   * session takes a session-level advisory lock for it and keeps it until
+   * release. PG drops a session-level lock the moment its session ends, so a
+   * holder that dies mid-pass leaves NO orphan — its row would otherwise only
+   * be reclaimable at the TTL (measured 12/12: a dashboard stayed above the
+   * hard cap for ~3 h 30 behind a lock whose holder was gone).
+   *
+   * false = no beacon armed (no PG half / unreachable / the advisory lock is
+   * someone else's): the row is still ours, the TTL bound stays the only
+   * reclaim.
+   */
+  armRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<boolean>;
+  /**
+   * #5359 — make the row SAY that its holder holds a beacon: sets `beacon`
+   * on the very row still owned by `holderJson` (compare-and-set; false when
+   * the row is no longer ours). Only then may another writer probe this row
+   * for a dead holder — a row is never advertised as beacon-backed before the
+   * beacon exists.
+   */
+  declareRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<boolean>;
+  /**
+   * #5359 — drop the beacon of the acquisition described by `holderJson`
+   * (no-op when this process never armed it).
+   */
+  releaseRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<void>;
+  /**
+   * #5359 — is a live PG session holding the beacon of the row's holder?
+   * 'gone' = the probe took the advisory lock (nobody holds it — the holder
+   * died), 'alive' = someone does, 'unknown' = PG gave no opinion (the TTL
+   * bound stays the only reclaim).
+   */
+  probeRooSyncDashboardLockHolder(
+    lockKey: string,
+    holderJson: string
+  ): Promise<RooSyncLockHolderLiveness>;
+  /**
+   * #5359 — take the lock row from a holder proven gone: only the very row
+   * that was probed (`expectedHolderJson`).
+   */
+  reclaimRooSyncDashboardLock(
+    lockKey: string,
+    holderJson: string,
+    expectedHolderJson: string
+  ): Promise<boolean>;
   /** Health probe (SELECT 1). */
   ping(): Promise<boolean>;
 
@@ -396,6 +459,18 @@ export type UnifiedStoreWriteOutcome =
 export type RooSyncLockAcquireStatus = 'acquired' | 'held' | 'unavailable';
 
 /**
+ * #5359 — liveness of the holder of a lock row, as seen by the beacon probe.
+ *
+ * - `alive` — a live PG session holds the row's beacon: a pass is really in
+ *   flight and the row must be respected.
+ * - `gone` — nobody holds the beacon: the holder's session ended (its host
+ *   died mid-pass), so the row can be reclaimed.
+ * - `unknown` — PG gave no opinion (unreachable, error, or a holder that never
+ *   declared the beacon protocol): the TTL bound stays the only reclaim.
+ */
+export type RooSyncLockHolderLiveness = 'alive' | 'gone' | 'unknown';
+
+/**
  * Null object — used when the env var UNIFIED_STORE_DUAL_WRITE is unset/false.
  * All methods resolve to no-op so the hook call site is safe at all times.
  */
@@ -475,9 +550,39 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
 
   async readRooSyncDashboardLock(
     _lockKey: string
-  ): Promise<{ holder: unknown; acquiredAt: string } | null> {
+  ): Promise<{ holder: unknown; acquiredAt: string; ageMs?: number } | null> {
     return null;
   }
+
+  /** #5359 — no PG half: no beacon to arm, nothing to declare. */
+  async armRooSyncDashboardLockBeacon(_lockKey: string, _holderJson: string): Promise<boolean> {
+    return false;
+  }
+
+  async declareRooSyncDashboardLockBeacon(_lockKey: string, _holderJson: string): Promise<boolean> {
+    return false;
+  }
+
+  /** #5359 — no PG half: nothing to drop. */
+  async releaseRooSyncDashboardLockBeacon(_lockKey: string, _holderJson: string): Promise<void> {}
+
+  /** #5359 — no PG half: no opinion. */
+  async probeRooSyncDashboardLockHolder(
+    _lockKey: string,
+    _holderJson: string
+  ): Promise<RooSyncLockHolderLiveness> {
+    return 'unknown';
+  }
+
+  /** #5359 — no PG half: nothing to reclaim. */
+  async reclaimRooSyncDashboardLock(
+    _lockKey: string,
+    _holderJson: string,
+    _expectedHolderJson: string
+  ): Promise<boolean> {
+    return false;
+  }
+
   async ping(): Promise<boolean> { return false; }
   async setStoreMeta(_key: string, _value: string): Promise<void> {}
 }

@@ -29,7 +29,7 @@ import { hostname } from 'os';
 /** What PostgreSQL keeps of an `application_name`: NAMEDATALEN (64) minus the terminator, in UTF-8 bytes. */
 export const PG_APPLICATION_NAME_MAX_BYTES = 63;
 
-export type PgPoolRole = 'writer' | 'reader';
+export type PgPoolRole = 'writer' | 'reader' | 'lock-beacon';
 
 /**
  * The seat a connection speaks for: `ROOSYNC_MACHINE_ID`, else the hostname —

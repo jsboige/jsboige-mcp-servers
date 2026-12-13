@@ -34,7 +34,7 @@ import type {
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
-import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
 
@@ -53,6 +53,49 @@ let cachedLogger: ReturnType<typeof createLogger> | null = null;
 function getLogger(): ReturnType<typeof createLogger> {
   if (!cachedLogger) cachedLogger = createLogger('PgUnifiedStoreWriter');
   return cachedLogger;
+}
+
+// ─── #5359 — lock liveness beacon (session-level advisory lock) ──────────────
+
+/**
+ * #5359 — classid of the liveness beacon in PG's TWO-int4 advisory-lock key
+ * space (classid, objid). The two-int4 space does NOT overlap the
+ * single-bigint one the pinned-block writer uses
+ * (`pg_advisory_xact_lock(hashtext(...))`), so a beacon can never collide
+ * with a pinned-block lock.
+ */
+export const ROOSYNC_LOCK_BEACON_CLASSID = 0x52534c42; // 'RSLB'
+
+/**
+ * #5359 — the advisory key of ONE ACQUISITION: the lock key mixed with the
+ * holder's own `acquiredAt`. Two successive acquisitions of the same
+ * dashboard therefore never share a beacon — a holder that lingers past its
+ * TTL cannot block its successor's beacon.
+ */
+const ROOSYNC_LOCK_BEACON_TRY_SQL =
+  `SELECT pg_try_advisory_lock($1::int, hashtext($2 || '|' || $3)::int) AS ok`;
+const ROOSYNC_LOCK_BEACON_UNLOCK_SQL =
+  `SELECT pg_advisory_unlock($1::int, hashtext($2 || '|' || $3)::int) AS unlocked`;
+/**
+ * #5359 — TCP keepalives of a beacon session (idle 15 s, probe every 5 s,
+ * 3 probes). Best-effort: a server that refuses the setting keeps its default.
+ */
+const ROOSYNC_LOCK_BEACON_KEEPALIVE_SQL =
+  `SET tcp_keepalives_idle = 15; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3`;
+
+/** #5359 — the `acquiredAt` of a holder payload (the beacon key's second half). */
+function holderAcquiredAt(holderJson: string): string {
+  try {
+    const parsed = JSON.parse(holderJson) as { acquiredAt?: unknown };
+    return typeof parsed?.acquiredAt === 'string' ? parsed.acquiredAt : '';
+  } catch {
+    return '';
+  }
+}
+
+/** #5359 — process-side key of one acquisition's beacon. */
+function beaconKeyOf(lockKey: string, holderJson: string): string {
+  return `${lockKey}|${holderAcquiredAt(holderJson)}`;
 }
 
 // ─── Circuit Breaker ───────────────────────────────────────────────
@@ -164,6 +207,19 @@ interface StoredRange {
 
 export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private pool: pg.Pool | null = null;
+  /**
+   * #5359 — dedicated pool for the lock LIVENESS BEACONS. A beacon is a
+   * session-level advisory lock, so its session must stay checked out for the
+   * whole hold (minutes): it cannot come from the 5-connection writer pool
+   * without starving every other query of this host.
+   */
+  private beaconPool: pg.Pool | null = null;
+  /**
+   * #5359 — beacons this process holds (or is still arming), keyed by
+   * acquisition. A promise, not a client: a release that lands while the arm
+   * is still connecting must wait for it, or it would leak the session.
+   */
+  private readonly lockBeacons = new Map<string, Promise<pg.PoolClient | null>>();
   private readonly config: UnifiedStoreWriterConfig;
   private breaker: CircuitBreaker;
   private metrics: WriterMetrics;
@@ -247,6 +303,17 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   async close(): Promise<void> {
+    // #5359 — the beacons die with the writer: ending a beacon session is
+    // exactly what makes PG drop its advisory lock.
+    for (const beaconKey of [...this.lockBeacons.keys()]) {
+      const arming = this.lockBeacons.get(beaconKey);
+      this.lockBeacons.delete(beaconKey);
+      (await arming?.catch(() => null))?.release(true);
+    }
+    if (this.beaconPool) {
+      await this.beaconPool.end().catch(() => {});
+      this.beaconPool = null;
+    }
     if (this.pool) {
       await this.pool.end();
       this.pool = null;
@@ -1320,11 +1387,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   /** #3782 — release only if still owned by this exact holder payload. */
-  async releaseRooSyncDashboardLock(lockKey: string, holderJson: string): Promise<void> {
+  async releaseRooSyncDashboardLock(
+    lockKey: string,
+    holderJson: string,
+    opts?: { beaconTwin?: true }
+  ): Promise<void> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    // #5359 — the beacon-declared twin: the same holder plus `beacon` (the
+    // form the row carries once its beacon is armed).
+    const ownerMatch = opts?.beaconTwin
+      ? `(holder = $2::jsonb OR holder = ($2::jsonb || '{"beacon":true}'::jsonb))`
+      : 'holder = $2::jsonb';
     await this.pool.query(
-      `DELETE FROM roosync_dashboard_locks WHERE lock_key = $1 AND holder = $2::jsonb`,
+      `DELETE FROM roosync_dashboard_locks WHERE lock_key = $1 AND ${ownerMatch}`,
       [lockKey, holderJson]
     );
   }
@@ -1334,21 +1410,228 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * payload + server-clock acquired_at, for the lock AGE surfaced at
    * condensationStalled='lock-held'. Single-shot, no retry loop (same policy
    * as the acquire): a failed read just omits the age, the stall stays visible.
+   *
+   * #5359 — `ageMs` is measured ON the PG clock (NOW() - acquired_at): the
+   * local clock of the reader may sit minutes away, and a lock age read
+   * across clocks is exactly what made the 12/12 stall unreadable.
    */
   async readRooSyncDashboardLock(
     lockKey: string
-  ): Promise<{ holder: unknown; acquiredAt: string } | null> {
+  ): Promise<{ holder: unknown; acquiredAt: string; ageMs?: number } | null> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
     const res = await this.pool.query(
-      `SELECT holder, acquired_at FROM roosync_dashboard_locks WHERE lock_key = $1`,
+      `SELECT holder, acquired_at,
+              (EXTRACT(EPOCH FROM (NOW() - acquired_at)) * 1000)::double precision AS age_ms
+         FROM roosync_dashboard_locks
+        WHERE lock_key = $1`,
       [lockKey]
     );
-    const row = res.rows?.[0] as { holder?: unknown; acquired_at?: Date | string } | undefined;
+    const row = res.rows?.[0] as
+      | { holder?: unknown; acquired_at?: Date | string; age_ms?: number | string }
+      | undefined;
     if (!row || row.acquired_at == null) return null;
     const acquiredAt =
       row.acquired_at instanceof Date ? row.acquired_at.toISOString() : String(row.acquired_at);
-    return { holder: row.holder, acquiredAt };
+    const ageMs = Number(row.age_ms);
+    return { holder: row.holder, acquiredAt, ...(Number.isFinite(ageMs) ? { ageMs } : {}) };
+  }
+
+  // ─── #5359 — liveness beacon of a held lock row ────────────────────────────
+  //
+  // Measured 12/12 (roo-extensions#5359): a condense lock HELD by a holder
+  // that died with its host kept every writer out until the TTL steal, and
+  // `workspace-Maintenance` stayed at 112–121 % of the hard cap for ~3 h 30
+  // (its `lastCondensedAt` frozen since 17:30:29Z). The row itself cannot
+  // say whether its holder is alive: it carries a payload and a timestamp.
+  //
+  // The beacon closes that gap with the primitive PG already offers: a
+  // SESSION-level advisory lock, released by the server the moment its
+  // session ends — a process that dies takes its advisory lock with it. The
+  // holder keeps one session checked out for the whole hold; a writer that
+  // finds the row held probes the advisory lock: taken ⇒ nobody is alive
+  // ⇒ the row is reclaimable NOW instead of at the TTL.
+
+  /**
+   * #5359 — arm the beacon of one acquisition: a dedicated session takes the
+   * session-level advisory lock and STAYS checked out until release.
+   */
+  async armRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<boolean> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return false;
+    const beaconKey = beaconKeyOf(lockKey, holderJson);
+    const existing = this.lockBeacons.get(beaconKey);
+    if (existing) return (await existing) !== null;
+    const arming = this.armBeacon(beaconKey, lockKey, holderJson);
+    this.lockBeacons.set(beaconKey, arming);
+    return (await arming) !== null;
+  }
+
+  /** #5359 — open the beacon session and take the advisory lock. */
+  private async armBeacon(
+    beaconKey: string,
+    lockKey: string,
+    holderJson: string
+  ): Promise<pg.PoolClient | null> {
+    let client: pg.PoolClient | null = null;
+    try {
+      const pool = this.getBeaconPool();
+      client = await pool.connect();
+      const res = await client.query(ROOSYNC_LOCK_BEACON_TRY_SQL, [
+        ROOSYNC_LOCK_BEACON_CLASSID,
+        lockKey,
+        holderAcquiredAt(holderJson),
+      ]);
+      if (res.rows?.[0]?.ok !== true) {
+        // Someone else already holds this acquisition's advisory lock: this
+        // process is NOT the holder — no beacon, no false liveness.
+        client.release(true);
+        return null;
+      }
+      // A host that vanishes (power loss, VM crash) leaves its backend — and
+      // with it the advisory lock — alive until the kernel's own keepalive,
+      // hours by default. Short keepalives on THIS session make PG drop it
+      // within ~30 s of the peer going silent: a dead host then reads as gone.
+      await client.query(ROOSYNC_LOCK_BEACON_KEEPALIVE_SQL).catch(() => {});
+      return client;
+    } catch (err) {
+      if (client) client.release(true);
+      getLogger().debug('lock beacon arm failed — the TTL bound stays the only reclaim (#5359)', {
+        lockKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * #5359 — drop the beacon of the acquisition described by `holderJson`.
+   * Waits for an arm still in flight (a release that overtakes its own arm
+   * must not leak the session), then unlocks and destroys the session:
+   * destroying it guarantees PG drops the advisory lock, even when the unlock
+   * could not be sent.
+   */
+  async releaseRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<void> {
+    const beaconKey = beaconKeyOf(lockKey, holderJson);
+    const arming = this.lockBeacons.get(beaconKey);
+    if (!arming) return;
+    this.lockBeacons.delete(beaconKey);
+    const client = await arming.catch(() => null);
+    if (!client) return;
+    try {
+      await client.query(ROOSYNC_LOCK_BEACON_UNLOCK_SQL, [
+        ROOSYNC_LOCK_BEACON_CLASSID,
+        lockKey,
+        holderAcquiredAt(holderJson),
+      ]);
+    } catch {
+      // The session is gone: PG already dropped the lock with it.
+    }
+    client.release(true);
+  }
+
+  /** #5359 — set `beacon` on the row this holder still owns (compare-and-set). */
+  async declareRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<boolean> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return false;
+    const res = await this.pool.query(
+      `UPDATE roosync_dashboard_locks
+         SET holder = holder || '{"beacon":true}'::jsonb
+       WHERE lock_key = $1 AND holder = $2::jsonb`,
+      [lockKey, holderJson]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * #5359 — is a live session holding the beacon of the row's holder?
+   * 'gone' = the probe TOOK the advisory lock (nobody held it — the holder's
+   * session ended), 'alive' = someone holds it, 'unknown' = no opinion.
+   */
+  async probeRooSyncDashboardLockHolder(
+    lockKey: string,
+    holderJson: string
+  ): Promise<RooSyncLockHolderLiveness> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return 'unknown';
+    let client: pg.PoolClient | null = null;
+    try {
+      client = await this.pool.connect();
+      const res = await client.query(ROOSYNC_LOCK_BEACON_TRY_SQL, [
+        ROOSYNC_LOCK_BEACON_CLASSID,
+        lockKey,
+        holderAcquiredAt(holderJson),
+      ]);
+      if (res.rows?.[0]?.ok !== true) {
+        client.release();
+        return 'alive';
+      }
+      // The probe took it: the holder is gone. Give the lock straight back —
+      // the probe session must not become the new holder.
+      try {
+        const unlock = await client.query(ROOSYNC_LOCK_BEACON_UNLOCK_SQL, [
+          ROOSYNC_LOCK_BEACON_CLASSID,
+          lockKey,
+          holderAcquiredAt(holderJson),
+        ]);
+        // Back to the pool only once this session provably holds no advisory
+        // lock any more.
+        client.release(unlock.rows?.[0]?.unlocked === true ? undefined : true);
+      } catch {
+        client.release(true);
+      }
+      return 'gone';
+    } catch (err) {
+      if (client) client.release(true);
+      getLogger().debug('lock beacon probe failed — no opinion (#5359)', {
+        lockKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return 'unknown';
+    }
+  }
+
+  /**
+   * #5359 — take the row from a holder proven gone: compare-and-set on the
+   * very row that was probed (`expectedHolderJson`).
+   */
+  async reclaimRooSyncDashboardLock(
+    lockKey: string,
+    holderJson: string,
+    expectedHolderJson: string
+  ): Promise<boolean> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return false;
+    const res = await this.pool.query(
+      `UPDATE roosync_dashboard_locks
+         SET holder = $2::jsonb, acquired_at = NOW()
+       WHERE lock_key = $1
+         AND holder = $3::jsonb`,
+      [lockKey, holderJson, expectedHolderJson]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  /** #5359 — the beacon pool: small, dedicated, and never the writer pool's. */
+  private getBeaconPool(): pg.Pool {
+    if (this.beaconPool) return this.beaconPool;
+    this.beaconPool = new pg.Pool({
+      connectionString: this.config.connectionString,
+      // A beacon session is held for MINUTES: the pool must be able to carry
+      // the concurrent holds of one host (one per dashboard in flight).
+      max: this.config.lockBeaconPoolMax ?? 3,
+      // A beacon is not worth a long wait: past this budget the arm gives up
+      // and the TTL bound stays the only reclaim.
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: this.config.idleTimeoutMillis ?? 30000,
+      // #5359 — the beacon sessions are the ones an operator must SEE in
+      // pg_stat_activity: a lock row without its session is a dead holder.
+      application_name: pgApplicationName('lock-beacon'),
+    });
+    this.beaconPool.on('error', err => {
+      console.warn('[PgUnifiedStoreWriter] Idle beacon pool client error — pool stays usable', err?.message ?? err);
+    });
+    return this.beaconPool;
   }
 
   /**
