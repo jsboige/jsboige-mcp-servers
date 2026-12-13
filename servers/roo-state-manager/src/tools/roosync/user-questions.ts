@@ -22,11 +22,16 @@
  *      nommée ;
  *   3. le délai est borné.
  *
- * Limitation mesurée (12/12, fixture rejouée par le collecteur, sans réseau) :
- * sa sortie `--json` ne porte AUCUNE ligne de sonde — l'extrait d'une question
- * est tronqué à 90 caractères, et la ligne `sonde : …` placée sous la question
- * n'est pas reprise. L'action ne peut donc pas lire une sonde ici : chaque
- * question est rendue `INDÉTERMINÉE`, jamais `VIVANTE`.
+ * Les sondes de mort (tranche « sondes typées ») se lisent dans
+ * `question_text` — le texte de chaque question, tel que le collecteur le rend
+ * depuis roo-extensions #5295. Un parseur par grammaire : celle des ENTRÉES
+ * reste au collecteur, celle des SONDES au module
+ * `user-question-death-probe`. Un collecteur qui ne rend pas `question_text`
+ * donne `probe-not-exposed`, comme avant. Le RSM ne branche aucun lecteur de
+ * source (aucun accès GitHub interne, mesuré 12/12) : une sonde qui se lit est
+ * donc `INDÉTERMINÉE` de cause `reader-absent`, et une question n'est jamais
+ * présentée `VIVANTE` — seule une source injectée (`probeSource`), qui n'a
+ * aujourd'hui que les tests pour appelant, peut la décider.
  *
  * @module tools/roosync/user-questions
  */
@@ -36,7 +41,17 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 import { createPublicationMasker, maskSecretTextForPublication } from '@vibesync/core/utils/secret-redaction';
-import { probeNotExposed, type ProbeCause, type ProbeVerdict } from '../../services/roosync/user-question-death-probe.js';
+import {
+  evaluateDeathProbe,
+  parseDeathProbe,
+  peekDeathProbe,
+  probeNotExposed,
+  type ProbeCause,
+  type ProbeEvaluation,
+  type ProbeParseResult,
+  type ProbeSource,
+  type ProbeVerdict,
+} from '../../services/roosync/user-question-death-probe.js';
 
 // ---------------------------------------------------------------------------
 // Réglages
@@ -83,7 +98,10 @@ export const MAX_TIMEOUT_MS = 900_000;
 /** Niveaux remontés depuis la racine du paquet serveur pour trouver le checkout. */
 const MAX_ASCENT = 8;
 
-/** Sortie du collecteur tolérée (mesuré : 78 Ko ; large marge). */
+/**
+ * Sortie du collecteur tolérée (mesuré sur myia-po-2024 le 13/12 : 76 Ko sans
+ * les textes de questions, 225 Ko avec ; large marge).
+ */
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 /**
@@ -140,6 +158,11 @@ export interface UserQuestionProbeState {
   /** Discriminant structuré de l'état de sonde : un appelant branch sur lui, jamais sur la phrase `reason`. */
   cause: ProbeCause;
   reason: string;
+  /**
+   * La ligne de sonde telle qu'écrite — présente dès que la question en porte
+   * une qui se lit : un appelant sans lecteur sait ainsi quoi vérifier lui-même.
+   */
+  raw?: string;
 }
 
 export interface UserQuestionItem {
@@ -605,18 +628,86 @@ export const spawnCollectorRunner: CollectorRunner = async (options) => {
 // ---------------------------------------------------------------------------
 
 const PROBE_NOT_READABLE_REASON =
-  'sonde non lisible : la sortie --json du collecteur ne porte pas la ligne de sonde';
+  'sonde non lisible : la sortie --json du collecteur ne porte pas le texte de la question'
+  + ' (collecteur sans `question_text`, antérieur à roo-extensions #5295)';
+
+function probeState(evaluation: ProbeEvaluation, raw?: string): UserQuestionProbeState {
+  const state: UserQuestionProbeState = {
+    verdict: evaluation.state,
+    cause: evaluation.cause,
+    reason: evaluation.reason,
+  };
+  return raw === undefined ? state : { ...state, raw };
+}
+
+function rawOf(parsed: ProbeParseResult): string | undefined {
+  return parsed.status === 'parsed' ? parsed.probe.raw : undefined;
+}
 
 /**
- * État de sonde d'une question telle que la sortie du collecteur la sert.
- *
- * Toujours `INDÉTERMINÉE`, de cause `probe-not-exposed` : la vue que cette
- * action tient ne porte pas la ligne de sonde. Une question dont la sonde
- * n'est pas lisible n'est jamais présentée comme vivante.
+ * La sonde d'une question du collecteur, ou `undefined` quand le collecteur
+ * ne rend pas son texte (`question_text`) : la vue n'a alors rien à lire.
  */
-export function collectorQuestionProbeState(): UserQuestionProbeState {
-  const evaluation = probeNotExposed(PROBE_NOT_READABLE_REASON);
-  return { verdict: evaluation.state, cause: evaluation.cause, reason: evaluation.reason };
+function parseCollectorProbe(question: Record<string, unknown>): ProbeParseResult | undefined {
+  const text = question.question_text;
+  return typeof text === 'string' ? parseDeathProbe(text) : undefined;
+}
+
+/**
+ * État de sonde d'une question telle que la sortie du collecteur la sert,
+ * décidé sans aucun lecteur de source — l'état final tant que le RSM n'en
+ * branche pas (aucun accès GitHub interne, mesuré 12/12) :
+ *
+ * - `probe-not-exposed` : le collecteur ne rend pas `question_text` ;
+ * - `probe-absent` : la question ne porte pas de ligne de sonde ;
+ * - `probe-malformed` : sa ligne de sonde ne respecte pas la grammaire ;
+ * - `reader-absent` : la sonde se lit (la vue en rend la ligne, `raw`), mais
+ *   rien ici ne peut lire sa source.
+ *
+ * Dans les quatre cas la question est `INDÉTERMINÉE` : une sonde illisible
+ * n'est jamais présentée comme vivante.
+ */
+export function collectorQuestionProbeState(question: Record<string, unknown>): UserQuestionProbeState {
+  const parsed = parseCollectorProbe(question);
+  if (parsed === undefined) return probeState(probeNotExposed(PROBE_NOT_READABLE_REASON));
+  return probeState(peekDeathProbe(parsed), rawOf(parsed));
+}
+
+/**
+ * États de sonde évalués contre une source, rangés par enregistrement de
+ * question du collecteur : `formatUserQuestionsView` retrouve chacun sans
+ * seconde lecture de la sortie.
+ */
+export type QuestionProbeStates = Map<object, UserQuestionProbeState>;
+
+/**
+ * Évalue la sonde de chaque question de la sortie du collecteur contre une
+ * source injectée — la lecture que `collectorQuestionProbeState` ne fait pas.
+ * `evaluateDeathProbe` ne lève jamais : un lecteur muet, mal formé ou qui
+ * lève rend `INDÉTERMINÉE` avec sa cause.
+ *
+ * Un lecteur qui ne rend jamais la main retient l'appel : une source branchée
+ * en production borne ses lectures.
+ */
+async function evaluateCollectorQuestionProbes(
+  raw: unknown,
+  source: ProbeSource,
+): Promise<QuestionProbeStates> {
+  const states: QuestionProbeStates = new Map();
+  const data = isRecord(raw) ? raw : {};
+  const lanesRaw = Array.isArray(data.lanes) ? data.lanes : [];
+  for (const lane of lanesRaw.filter(isRecord)) {
+    const questionsRaw = Array.isArray(lane.questions) ? lane.questions : [];
+    for (const question of questionsRaw.filter(isQuestion)) {
+      const parsed = parseCollectorProbe(question);
+      if (parsed === undefined) {
+        states.set(question, collectorQuestionProbeState(question));
+        continue;
+      }
+      states.set(question, probeState(await evaluateDeathProbe(parsed, source), rawOf(parsed)));
+    }
+  }
+  return states;
 }
 
 function asString(value: unknown): string {
@@ -641,6 +732,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Une question telle que le collecteur la sert : une entrée qui porte un
+ * `qid`. Un objet sans `qid` (vide, ou réduit à un état) n'est pas une
+ * question : listé, il se lirait comme une question sans nom (remarque 2 de
+ * la revue du 13/12 sur ms#2160). Il compte comme illisible.
+ */
+function isQuestion(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && typeof value.qid === 'string' && value.qid.trim() !== '';
+}
+
+/**
  * Reformate la sortie `--json` du collecteur en vue servie par l'action.
  * Ne lit rien, ne calcule rien d'autre que des comptes et la provenance.
  *
@@ -649,14 +750,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * silence. Les questions illisibles sont annoncées dans `warnings`.
  *
  * Les extraits et les avertissements passent par le masqueur de publication :
- * un jeton glissé dans un extrait ne doit pas être servi tel quel.
+ * un jeton glissé dans un extrait ne doit pas être servi tel quel. Les états
+ * de sonde aussi : leur phrase et leur ligne (`raw`) reprennent du texte libre
+ * de la question (un label, un chemin).
+ *
+ * `probeStates` (source injectée) remplace l'état sans lecteur de chaque
+ * question qu'il couvre ; une question qu'il ne couvre pas garde
+ * `collectorQuestionProbeState`.
  */
-export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQuestionsView {
+export function formatUserQuestionsView(
+  raw: unknown,
+  elapsedMs: number,
+  probeStates?: QuestionProbeStates,
+): UserQuestionsView {
   const data = (raw ?? {}) as Record<string, unknown>;
   const lanesRaw = Array.isArray(data.lanes) ? data.lanes : [];
   const offGlobalRaw = Array.isArray(data.off_global) ? data.off_global : [];
 
   const mask = createPublicationMasker();
+  const probeOf = (question: Record<string, unknown>): UserQuestionProbeState => {
+    const state = probeStates?.get(question) ?? collectorQuestionProbeState(question);
+    return {
+      verdict: state.verdict,
+      cause: state.cause,
+      reason: mask(state.reason),
+      ...(state.raw === undefined ? {} : { raw: mask(state.raw) }),
+    };
+  };
 
   const laneRecords = lanesRaw.filter(isRecord);
   const invalidLanes = lanesRaw.length - laneRecords.length;
@@ -669,7 +789,7 @@ export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQu
     const laneId = asString(lane.lane);
     const ts = asString(lane.entry_ts);
     const questionsRaw = Array.isArray(lane.questions) ? lane.questions : [];
-    const questionRecords = questionsRaw.filter(isRecord);
+    const questionRecords = questionsRaw.filter(isQuestion);
     invalidQuestions += questionsRaw.length - questionRecords.length;
     lanes.push({
       lane: laneId,
@@ -689,7 +809,7 @@ export function formatUserQuestionsView(raw: unknown, elapsedMs: number): UserQu
         age_days: asNumber(question.age_days),
         state: asString(question.state),
         excerpt: mask(asString(question.excerpt)),
-        probe: collectorQuestionProbeState(),
+        probe: probeOf(question),
       })),
     });
   }
@@ -865,6 +985,13 @@ export async function collectUserQuestions(
     isFile?: (candidate: string) => boolean;
     runner?: CollectorRunner;
     now?: () => number;
+    /**
+     * Source des sondes de mort (roo-extensions #5295) — injectée, jamais lue
+     * de l'environnement : le RSM n'a pas d'accès GitHub interne et n'en
+     * branche aucune en production. Sans source, l'état de sonde de chaque
+     * question vient de `collectorQuestionProbeState`.
+     */
+    probeSource?: ProbeSource;
   } = {},
 ): Promise<UserQuestionsOutcome> {
   const env = options.env ?? process.env;
@@ -927,7 +1054,7 @@ export async function collectUserQuestions(
   for (const candidate of python.candidates) {
     const result = await runner({ python: candidate, scriptPath: collector.scriptPath, timeoutMs });
     if (result.ok) {
-      return parseCollectorOutput(result.stdout, elapsed(), degraded);
+      return parseCollectorOutput(result.stdout, elapsed(), degraded, options.probeSource);
     }
     lastFailure = result;
     if (result.kind !== 'python-missing') break;
@@ -946,11 +1073,12 @@ export async function collectUserQuestions(
 }
 
 /** Une sortie qui ne se parse pas, ou sans liste `lanes`, est un état dégradé — jamais une vue vide. */
-function parseCollectorOutput(
+async function parseCollectorOutput(
   stdout: string,
   elapsedMs: number,
   degraded: (cause: UserQuestionsDegradedCause, detail: string, extra?: { outputHead?: string }) => UserQuestionsOutcome,
-): UserQuestionsOutcome {
+  probeSource: ProbeSource | undefined,
+): Promise<UserQuestionsOutcome> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
@@ -964,5 +1092,8 @@ function parseCollectorOutput(
   if (parsed === null || typeof parsed !== 'object' || !Array.isArray((parsed as Record<string, unknown>).lanes)) {
     return degraded('invalid-json', "la sortie du collecteur ne porte pas de liste `lanes`");
   }
-  return { kind: 'served', view: formatUserQuestionsView(parsed, elapsedMs) };
+  const probeStates = probeSource === undefined
+    ? undefined
+    : await evaluateCollectorQuestionProbes(parsed, probeSource);
+  return { kind: 'served', view: formatUserQuestionsView(parsed, elapsedMs, probeStates) };
 }
