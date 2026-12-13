@@ -364,7 +364,7 @@ Le roo-state-manager propose **18 outils MCP consolidés** organisés en 11 cat�
 ### 📊 Dashboard (1 outil)
 | Outil | Description |
 |-------|-------------|
-| `roosync_dashboard` | Shared dashboards (global/machine/workspace) with auto-condensation at 92% (actions: read, write, append, list, delete, read_archive, read_overview, refresh, update) |
+| `roosync_dashboard` | Shared dashboards (global/machine/workspace) with auto-condensation at 92% (actions: read, write, append, list, delete, read_archive, read_overview, refresh, update, user_questions) — `user_questions` (read-only view of the questions asked to the user): [USER-QUESTIONS-USAGE.md](docs/roosync/USER-QUESTIONS-USAGE.md) |
 
 ### 🌀 Cascade Claudish (1 outil)
 | Outil | Description |

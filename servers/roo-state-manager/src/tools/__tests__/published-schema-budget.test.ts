@@ -29,6 +29,17 @@
  * PROVENANCE OF THE FROZEN VALUES — repo jsboige/jsboige-mcp-servers
  * (submodule mcps/internal), commit 88f2325274013e9cc9c48dec442394425d31c721
  * (origin/main), measured 2026-12-12 from a clean worktree at that commit.
+ *
+ * DELIBERATE RAISE — roo-extensions#5295 (tranche 2), 2026-12-13, by arbitration
+ * of the coordinator (dashboard/RooSync, 01:45Z): the schema `user_questions`
+ * needs is accepted. `roosync_dashboard` publishes that action — one enum value,
+ * the `type`/`action` descriptions that name it, one tool-description segment.
+ * Measured on the #5295 branch: description 1709 → 1867 (+158; the coordinator
+ * capped this growth at +200), inputSchema 7049 → 7226 (+177: the enum value
+ * +17, the `action` description +138, the `type` description +22), properties
+ * unchanged (25). The detail the description used to carry moved to
+ * docs/roosync/USER-QUESTIONS-USAGE.md. The other 17 ceilings are untouched, so
+ * FROZEN_TOTAL follows: 55 972 → 56 307 (+335).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -45,7 +56,8 @@ interface FrozenCeilings {
 }
 
 /**
- * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header).
+ * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
+ * except `roosync_dashboard`, raised for roo-extensions#5295 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
@@ -58,7 +70,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_claudish_cascade: { description: 1911, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 834, inputSchema: 852, properties: 6 },
     roosync_config: { description: 690, inputSchema: 1999, properties: 14 },
-    roosync_dashboard: { description: 1709, inputSchema: 7049, properties: 25 },
+    roosync_dashboard: { description: 1867, inputSchema: 7226, properties: 25 },
     roosync_diagnose: { description: 831, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 551, inputSchema: 2081, properties: 13 },
     roosync_indexing: { description: 287, inputSchema: 9546, properties: 40 },
@@ -69,8 +81,11 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_storage_management: { description: 208, inputSchema: 1057, properties: 9 },
 };
 
-/** Sum of (description.length + serialized inputSchema length) over all tools, frozen at the same commit. */
-const FROZEN_TOTAL = 55_972;
+/**
+ * Sum of (description.length + serialized inputSchema length) over all tools.
+ * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard` (see header).
+ */
+const FROZEN_TOTAL = 56_307;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
