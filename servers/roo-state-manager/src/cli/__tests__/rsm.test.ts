@@ -316,7 +316,7 @@ describe('rsm runCli', () => {
             expect(line.bootstrap_ms).toEqual(expect.any(Number));
         });
 
-        it('the journal cannot be written: exit 3, and stderr says the result above is NOT journaled', async () => {
+        it('the journal cannot be written: exit 3, and stderr says it is NOT journaled', async () => {
             const s = sinks();
             // A directory cannot be appended to.
             const unwritable = join(dir, 'is-a-directory');
@@ -356,9 +356,10 @@ describe('rsm runCli', () => {
             expect(exit).toBe(EXIT_JOURNAL);
             expect(s.stdout).toEqual(['LIST TEXT\n']);
             expect(s.stderr).toHaveLength(1);
-            expect(s.stderr[0]).toContain('journal not written: unexpected error: EIO: i/o error, write');
+            expect(s.stderr[0]).toContain('call journal: unexpected error: EIO: i/o error, write');
             expect(s.stderr[0]).toContain('exit 3');
-            expect(s.stderr[0]).toContain('NOT journaled');
+            // A stray error says nothing about whether the line landed.
+            expect(s.stderr[0]).toContain('whether the line was written is unknown');
         });
 
         it('the line was written but its mode could not be asserted: exit 3, and stderr does not claim "not journaled"', async () => {
@@ -380,7 +381,7 @@ describe('rsm runCli', () => {
             expect(exit).toBe(EXIT_JOURNAL);
             expect(s.stdout).toEqual(['LIST TEXT\n']);
             expect(s.stderr).toHaveLength(1);
-            expect(s.stderr[0]).toContain('exit 3 — the result above is journaled, but its mode was NOT asserted');
+            expect(s.stderr[0]).toContain('exit 3 — journaled, but its mode was NOT asserted');
             expect(s.stderr[0]).not.toContain('NOT journaled');
         });
     });

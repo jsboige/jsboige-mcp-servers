@@ -193,11 +193,13 @@ async function execute(
         // result the journal cannot vouch for.
         const journalError = error instanceof JournalError ? error : undefined;
         const message = journalError?.message
-            ?? `journal not written: unexpected error: ${error instanceof Error ? error.message : String(error)}`;
-        const outcome = journalError?.lineWritten === true
-            ? 'journaled, but its mode was NOT asserted'
-            : 'NOT journaled';
-        err(`rsm: ${message} (exit 3 — the result above is ${outcome})\n`);
+            ?? `call journal: unexpected error: ${error instanceof Error ? error.message : String(error)}`;
+        const outcome = journalError === undefined
+            ? 'whether the line was written is unknown'
+            : journalError.lineWritten === true
+                ? 'journaled, but its mode was NOT asserted'
+                : 'NOT journaled';
+        err(`rsm: ${message} (exit 3 — ${outcome})\n`);
         exit = EXIT_JOURNAL;
     }
     return exit;

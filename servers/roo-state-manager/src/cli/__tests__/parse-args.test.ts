@@ -45,6 +45,10 @@ describe('rsm parseArgs', () => {
                 .toEqual({ ok: true, kind: 'help', topic: 'list' });
             expect(parseArgs(['conversation-browser', 'view', '--task-id', 'a', '-h']))
                 .toEqual({ ok: true, kind: 'help', topic: 'view' });
+            // "What follows is not parsed" (review N6): a bad token after the
+            // request does not turn help into a usage error.
+            expect(parseArgs(['conversation-browser', 'list', '--help', '--bogus']))
+                .toEqual({ ok: true, kind: 'help', topic: 'list' });
             // An invalid token BEFORE the request still fails: help no longer
             // short-circuits validation.
             expect(message(['conversation-browser', 'list', '--bogus', '--help'])).toContain('unknown flag "--bogus"');
@@ -254,7 +258,7 @@ describe('rsm parseArgs', () => {
             expect(text).toContain('rsm conversation-browser list [flags]');
             expect(text).toContain('rsm conversation-browser view --task-id <id> [flags]');
             expect(text).toContain('cli-calls.jsonl');
-            expect(text).toContain('Exit codes: 0 ok · 1 tool error · 2 usage · 3 journal not written.');
+            expect(text).toContain('Exit codes: 0 ok · 1 tool error · 2 usage · 3 the call journal is missing or its mode was not asserted.');
             for (const flag of [...Object.keys(REFUSED_FLAGS), '--smart-truncation-config']) {
                 expect(text).toContain(flag);
             }

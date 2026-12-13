@@ -132,9 +132,11 @@ function parseFlags(kind: CommandKind, tokens: readonly string[]): FlagsResult {
 
     for (let i = 0; i < tokens.length; i += 1) {
         const token = tokens[i];
-        // Help is positional: every token before it has been validated in
-        // order, so an invalid flag or value can no longer be masked by a
-        // later --help. What follows the request is not parsed.
+        // Help is positional: the tokens before it are validated as they
+        // come, so an invalid flag or value can no longer be masked by a
+        // later --help. What follows the request is not parsed. (The
+        // duplicate check sits after this loop, so a flag repeated before a
+        // help request is not reported — the help request wins.)
         if (token === '--help' || token === '-h') {
             return { ok: true, args, help: true };
         }
@@ -210,7 +212,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     const tokens = [...argv];
 
     // No argument, or a help request in the leading position. A --help later in
-    // the line is handled by parseFlags, once every token before it passed.
+    // the line is handled by parseFlags, as it reads the tokens.
     if (tokens.length === 0 || tokens[0] === '--help' || tokens[0] === '-h') {
         const topic = tokens[1] === 'list' || tokens[1] === 'view' ? tokens[1] : undefined;
         return { ok: true, kind: 'help', topic };
@@ -291,7 +293,7 @@ export function usageText(version: string, topic?: 'list' | 'view'): string {
         '(ts, command, args, duration_ms, bootstrap_ms, startup_ms, cache_size, exit, output_bytes).\n' +
         'Environment: RSM_ENV_FILE=<path>  server .env to read (default: <server>/.env)\n' +
         '              RSM_CLI_JOURNAL=<path> journal file (default: path above)\n\n' +
-        'Exit codes: 0 ok · 1 tool error · 2 usage · 3 journal not written.\n' +
+        'Exit codes: 0 ok · 1 tool error · 2 usage · 3 the call journal is missing or its mode was not asserted.\n' +
         'Not exposed (use the MCP tool): tree, current, summarize, rebuild,\n' +
         '--output-file, --include-archives, --wait-for-archives, --smart-truncation-config.\n' +
         '"view" requires --task-id: the CLI never picks "the latest conversation" for you.';
