@@ -499,7 +499,19 @@ function applyMachineOutputMalus(score: number, chunkType: unknown, content: str
 // Rollback / A-B: SEMANTIC_HARNESS_TURN_MALUS=0.
 const HARNESS_TURN_MALUS_FACTOR = 0.85;
 
-export type HarnessTurnKind = 'compaction_summary' | 'resume_prompt' | 'scheduled_prompt';
+export type HarnessTurnKind =
+    | 'compaction_summary'
+    | 'resume_prompt'
+    | 'scheduled_prompt'
+    // #5367: recognised AT EXTRACTION, never from the content — a command body
+    // carries no envelope (`# Coordination Multi-Agent RooSync…` reads as prose).
+    // The transcript marks the harness-written user turns with `isMeta`, and the
+    // invocation record right before a command body tells that body from the
+    // other harness turns (skill bodies, one-shot prompts, cross-session
+    // messages…). The extractor stamps the kind on the message; every part of
+    // its split carries it in the point payload.
+    | 'command_expansion'
+    | 'meta_turn';
 
 /**
  * The exact openings, taken from the WRITERS rather than from memory:
@@ -596,11 +608,6 @@ export function effectiveHarnessTurnKind(content: string): HarnessTurnKind | nul
 export function effectiveHarnessTurnKindOf(carried: string | null | undefined, content: string): HarnessTurnKind | null {
     if (!isHarnessTurnMalusEnabled()) return null;
     return (carried as HarnessTurnKind | null | undefined) ?? classifyHarnessTurn(content);
-}
-
-function applyHarnessTurnMalus(score: number, content: string): { score: number; kind: HarnessTurnKind | null } {
-    const kind = effectiveHarnessTurnKind(content);
-    return kind ? { score: score * HARNESS_TURN_MALUS_FACTOR, kind } : { score, kind: null };
 }
 
 // ============================================================
@@ -1242,7 +1249,11 @@ async function classifyToolContinuations(
             // parent with the SAME classifier as every other chunk.
             // #4992: 'role' — the agent-report classifier never reads the form
             // alone; the parent's role is what tells a report from a human turn.
-            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role'] },
+            // #5367: 'harness_turn_kind' — a harness-written user turn (command
+            // body, skill body, …) is a property of the WHOLE message and its
+            // part 1 carries the kind; without it a continuation of a command body
+            // could only be certified human prose.
+            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind'] },
             with_vector: false,
         });
         for (const point of points ?? []) {
@@ -1263,7 +1274,7 @@ async function classifyToolContinuations(
             // #4992 bench task was returned as the TOP passage, with no kind).
             // The continuation inherits the kind the parent was recognised by,
             // under the same policy switch as every other consumer.
-            const parentHarnessKind = original ? effectiveHarnessTurnKind(original) : null;
+            const parentHarnessKind = original ? effectiveHarnessTurnKindOf(point.payload?.harness_turn_kind, original) : null;
             const parentAgentReportKind = original ? effectiveAgentReportKind(original, point.payload?.role) : null;
             for (const result of parents.get(String(point.id)) ?? []) {
                 if (!original) continue;
@@ -1835,7 +1846,7 @@ export async function collectAdjacentPassageCandidates(
                 },
                 limit: 12,
                 with_vector: false,
-                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index'] },
+                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index', 'harness_turn_kind'] },
             });
             const points = Array.isArray(scrollResult?.points)
                 ? scrollResult.points
@@ -1862,7 +1873,10 @@ export async function collectAdjacentPassageCandidates(
                 // the anchored classifier applies to it — a neighbouring compaction
                 // summary must not be promoted as the group's representative, and
                 // the stored chunk must carry the kind it was judged by.
-                const harnessKind = effectiveHarnessTurnKind(excerpt);
+                // #5367: a neighbour the transcript marked as harness-written (a
+                // command body) opens with no envelope — its carried kind is the
+                // only thing that tells it.
+                const harnessKind = effectiveHarnessTurnKindOf(turn.payload?.harness_turn_kind, excerpt);
                 // #4992: same contract for the agent REPORT — a neighbouring cycle
                 // report must not be promoted as the group's representative either.
                 const agentKind = effectiveAgentReportKind(excerpt, role);
@@ -2334,7 +2348,7 @@ export const searchTasksByContentTool = {
             const ANN_MAX_OFFSET = 10000;
             // Payload whitelist shared by the first window and the refill windows, so both
             // read exactly the same fields.
-            const ANN_PAYLOAD_INCLUDE = ['task_id', 'timestamp', 'chunk_type', 'content', 'content_summary', 'workspace', 'workspace_name', 'source', 'chunk_id', 'task_title', 'role', 'model', 'tool_name', 'has_error', 'host_os', 'message_index', 'total_messages', 'original_chunk_id', 'chunk_index'];
+            const ANN_PAYLOAD_INCLUDE = ['task_id', 'timestamp', 'chunk_type', 'content', 'content_summary', 'workspace', 'workspace_name', 'source', 'chunk_id', 'task_title', 'role', 'model', 'tool_name', 'has_error', 'host_os', 'message_index', 'total_messages', 'original_chunk_id', 'chunk_index', 'harness_turn_kind'];
             // #936: offset passthrough — pagination cursor for broad queries on the
             // 14M+ vector collection. Sent only when strictly positive so the
             // historical no-offset request shape (and its tests) stay unchanged.
@@ -2463,7 +2477,13 @@ export const searchTasksByContentTool = {
                 // scales — the coarse `chunk_type` cannot see these envelopes.
                 // The POLICY form: with the rollback switch off, a harness turn
                 // is an ordinary turn again on every scale (score, ramps, kind).
-                const harnessKind = effectiveHarnessTurnKind(fullContent);
+                // #5367: a harness turn that opens with NO envelope — a slash-command
+                // body, any other harness-written user turn — is recognised where the
+                // transcript can tell it, at extraction, and the point carries the
+                // kind. Read the CARRIED kind first, exactly like the rubric does
+                // (`effectiveHarnessTurnKindOf`); the content classifier stays the
+                // fallback for a point written before #5367.
+                const harnessKind = effectiveHarnessTurnKindOf(result.payload?.harness_turn_kind, fullContent);
                 // #4992: an agent REPORT is a third KIND of evidence, classified
                 // once, from the same full content, before both scales. It is
                 // agent-authored prose (a cycle report), not a human-authored
@@ -2499,7 +2519,11 @@ export const searchTasksByContentTool = {
                 }
                 // #4939: harness-turn de-rank — de-ranked, never dropped, so this one
                 // deliberately does NOT feed the `return null` above.
-                const harness = applyHarnessTurnMalus(machine.score, fullContent);
+                // #5367: the score follows the kind READ above (carried or classified);
+                // re-classifying the content here would drop every carried kind.
+                const harness = harnessKind
+                    ? { score: machine.score * HARNESS_TURN_MALUS_FACTOR, kind: harnessKind }
+                    : { score: machine.score, kind: null };
                 if (harness.kind) {
                     harnessTurnApplied++;
                     harnessTurnByKind[harness.kind] = (harnessTurnByKind[harness.kind] || 0) + 1;

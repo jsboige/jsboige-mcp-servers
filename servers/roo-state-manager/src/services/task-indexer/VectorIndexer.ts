@@ -1028,6 +1028,84 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
 }
 
 /**
+ * #5367 — the payload-only catch-up of an earlier pass's points.
+ *
+ * `harness_turn_kind` is stamped at extraction, so every point written from now
+ * on carries it. The points an EARLIER pass wrote carry nothing, and no pass
+ * rewrites them: both pre-flight dedups skip a sub-chunk whose content is
+ * already present, and a `repair:"headless"` pass only bypasses the
+ * decision-level skips — it lands in this same dedup path, writes nothing, and
+ * the old points stay unmarked for good.
+ *
+ * So a pass re-stamps them: for every harness turn this extraction produced, the
+ * task's points that share its `message_index` and carry NO kind yet get it, in
+ * one filter-scoped `setPayload` (no embedding, no scroll of the task). The
+ * `count` gate keeps the steady state silent — a pass over an already-stamped
+ * task issues no write at all — and the filter is scoped to one task and to the
+ * harness turns' own `message_index` values, so ordinary messages are never
+ * touched. `message_index` is stable: a session file is append-only, and dedup
+ * is per task (#4352 g7), so the twin of a skipped sub-chunk lives in this same
+ * task, under this same index.
+ *
+ * `is_empty` is a `should` clause under a `must` (Qdrant requires at least one
+ * matching `should` clause there) and matches the absent key of every
+ * pre-#5367 point.
+ *
+ * Non-blocking: a failed group is logged and the pass keeps its outcome — the
+ * next pass retries the same catch-up.
+ */
+export async function restampHarnessTurnKinds(
+    subChunks: ReadonlyArray<{ chunk: Chunk }>
+): Promise<{ messages: number; stamped: number }> {
+    type CarriedHarnessKind = NonNullable<Chunk['harness_turn_kind']>;
+    const wanted = new Map<string, Map<CarriedHarnessKind, Set<number>>>();
+    for (const { chunk } of subChunks) {
+        const kind = chunk.harness_turn_kind;
+        if (!kind || typeof chunk.message_index !== 'number') continue;
+        const byKind = wanted.get(chunk.task_id) ?? new Map<CarriedHarnessKind, Set<number>>();
+        const indices = byKind.get(kind) ?? new Set<number>();
+        indices.add(chunk.message_index);
+        byKind.set(kind, indices);
+        wanted.set(chunk.task_id, byKind);
+    }
+    if (wanted.size === 0) return { messages: 0, stamped: 0 };
+
+    const qdrant: any = getQdrantClient();
+    let messages = 0;
+    let stamped = 0;
+    for (const [ownTaskId, byKind] of wanted) {
+        for (const [kind, indices] of byKind) {
+            messages += indices.size;
+            const filter = {
+                must: [
+                    { key: 'task_id', match: { value: ownTaskId } },
+                    { key: 'message_index', match: { any: [...indices] } },
+                ],
+                should: [{ key: 'harness_turn_kind', is_empty: true }],
+            };
+            try {
+                const pending = await qdrant.count(COLLECTION_NAME, { filter, exact: true });
+                const n = Number(pending?.count ?? 0);
+                if (n > 0) {
+                    await qdrant.setPayload(COLLECTION_NAME, {
+                        payload: { harness_turn_kind: kind },
+                        filter,
+                        wait: true,
+                    });
+                    stamped += n;
+                }
+            } catch (error: any) {
+                console.warn(`⚠️ [#5367] harness-turn re-stamp skipped for ${ownTaskId} (${kind}): ${error?.message || error}`);
+            }
+        }
+    }
+    if (stamped > 0) {
+        loopLog(`⏱️ [#5367] re-stamped harness_turn_kind on ${stamped} point(s) over ${messages} harness turn(s) — points written before the extraction stamp`);
+    }
+    return { messages, stamped };
+}
+
+/**
  * #2018 Phase 2: Pre-flight dedup using deterministic chunk_ids.
  * Checks Qdrant for existing points BEFORE computing expensive embeddings.
  * Uses retrieve() API (O(1) per ID) instead of scroll-based contentHash filter.
@@ -2040,6 +2118,10 @@ export async function indexTask(taskId: string, taskPath: string, source: 'roo' 
          * ✅ CORRECTION P0 (2025-10-15) - Amélioration logging succès
          * Vérifier si des chunks valides ont été extraits avant de déclarer succès
          */
+        // #5367: the earlier passes' points carry no harness kind — this pass
+        // skipped them as "already indexed", so re-stamp them here (payload only,
+        // no embedding). A no-op on points this pass wrote.
+        await restampHarnessTurnKinds(allSubChunks);
         if (indexedPoints.length > 0) {
             console.log(`✅ Indexation réussie: ${indexedPoints.length} points pour tâche ${taskId}`);
         } else {

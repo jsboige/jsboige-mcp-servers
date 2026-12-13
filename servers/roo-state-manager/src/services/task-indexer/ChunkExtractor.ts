@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import * as readline from 'readline';
 import { v5 as uuidv5 } from 'uuid';
 import { StateManagerError } from '@vibesync/core/types/errors';
+import type { HarnessTurnKind } from '../../tools/search/search-semantic.tool.js';
 
 // Namespace pour UUID v5 (généré aléatoirement une fois, constant pour le projet)
 const UUID_NAMESPACE = '6ba7b810-9dad-11d1-80b4-00c04fd430c8';
@@ -109,6 +110,11 @@ export interface Chunk {
   // #2825 (volet A / G5): chunk_type 'task_summary' is the first-class type for
   // condensation outputs — already declared in the union above; this comment is
   // the marker for downstream consumers (search filters, dashboards).
+  // #5367: the harness turn a Claude Code `user` message IS, read from the
+  // transcript (`isMeta`) and stamped HERE, on the message — before the split —
+  // so every part inherits it (`splitChunk` spreads the message-level chunk).
+  // Absent on every message the harness did not write.
+  harness_turn_kind?: HarnessTurnKind;
 }
 
 // Fichiers de conversation bruts
@@ -839,6 +845,57 @@ export function splitChunk(chunk: Chunk, maxSize: number): Chunk[] {
     return subChunks;
 }
 
+// ============================================================
+// #5367 — the user turns the HARNESS wrote (Claude Code transcripts)
+// ============================================================
+//
+// Measured 13/12 on four transcripts of ai-01 (structural probe: flags, tag
+// names and lengths only): a line of `type: 'user'` carrying `isMeta: true` is
+// never a typed message. It is the body of a slash command (13 such bodies,
+// each the line right after its invocation record — the best passage of the
+// #2609 q2 bench was one: the `/coordinate` expansion of 20/10 10:53Z), the
+// body of a skill loaded through the Skill tool, a one-shot prompt, a
+// cross-session message, a notice or a nudge. None opens with a harness
+// envelope, so the #4939 classifier could not see them and each ranked — and
+// was certified — as human-authored prose.
+//
+// The invocation record Claude Code writes just before a command body is a
+// short `user` line that OPENS with `<command-message>` and carries the
+// `<command-name>` tag; it has no `isMeta` flag (13/13). A message that merely
+// QUOTES the tag is not one (measured: the launcher prompt of the session that
+// wrote this fix, 5 505 chars, `isMeta: false`) — hence the opening anchor,
+// never a free substring (RX133).
+//
+// Two kinds, because `isMeta` says "the harness wrote this" and nothing more:
+//  - `command_expansion`: a command — its invocation record (emitted as a
+//    `user` chunk of its own) and the body right after it;
+//  - `meta_turn`: every other harness-written user turn.
+// Both are de-ranked the same way; the kind only says what was recognised.
+const COMMAND_INVOCATION_OPENING = /^\s*<command-message>/;
+
+/** #5367: whether a transcript line is the invocation record of a slash command. */
+export function isClaudeCommandInvocation(content: unknown): boolean {
+    if (typeof content !== 'string') return false;
+    return COMMAND_INVOCATION_OPENING.test(content)
+        && content.includes('<command-name>')
+        && content.includes('</command-name>');
+}
+
+/**
+ * #5367: the harness turn a transcript line IS, or null when it is not a
+ * harness-written user turn. `afterCommandInvocation` is whether the line right
+ * before it in the file was a command invocation record.
+ */
+export function classifyClaudeHarnessTurn(
+    entry: { type?: unknown; isMeta?: unknown; message?: { content?: unknown } | null },
+    afterCommandInvocation: boolean
+): HarnessTurnKind | null {
+    if (entry.type !== 'user') return null;
+    if (isClaudeCommandInvocation(entry.message?.content)) return 'command_expansion';
+    if (entry.isMeta !== true) return null;
+    return afterCommandInvocation ? 'command_expansion' : 'meta_turn';
+}
+
 /**
  * Extract chunks from a Claude Code JSONL session file.
  * Reads the JSONL format (one JSON object per line) and converts
@@ -918,6 +975,9 @@ export async function extractChunksFromClaudeSession(
                 // this offset the boundary-patch branch would map boundaries
                 // from earlier files into the current file's range.
                 const fileStartGlobal = messageIndex + 1;
+                // #5367: whether the line right before the one being read is a
+                // command invocation record.
+                let lastLineWasCommandInvocation = false;
 
                 for await (const line of rl) {
                     if (!line.trim()) continue;
@@ -929,6 +989,11 @@ export async function extractChunksFromClaudeSession(
                         // Claude Code JSONL has entries with type and message fields
                         const entryType = entry.type;
                         const message = entry.message;
+
+                        // #5367: read and updated BEFORE the emit filters below, so a
+                        // line this extractor skips still counts as "the line before".
+                        const afterCommandInvocation = lastLineWasCommandInvocation;
+                        lastLineWasCommandInvocation = entryType === 'user' && isClaudeCommandInvocation(message?.content);
 
                         // Only index user and assistant messages (not tool results, system, etc.)
                         if (!message || !message.content) continue;
@@ -1004,6 +1069,8 @@ export async function extractChunksFromClaudeSession(
                             ? 'code_citation'
                             : 'message_exchange';
                         const chunkWorkspace = metadata?.workspace || derivedWorkspace;
+                        // #5367: stamped on the MESSAGE, before the split.
+                        const claudeHarnessKind = classifyClaudeHarnessTurn(entry, afterCommandInvocation);
                         chunks.push({
                             chunk_id: computeChunkId(claudeEffectiveTaskId, claudeChunkType, seq, contentText),
                             task_id: claudeEffectiveTaskId,
@@ -1030,6 +1097,7 @@ export async function extractChunksFromClaudeSession(
                             // #2825 (G2/G3): pagination metadata
                             child_unit_index: claudeChildUnitIdx,
                             child_unit_total: claudeChildUnitTotal,
+                            ...(claudeHarnessKind ? { harness_turn_kind: claudeHarnessKind } : {}),
                         });
 
                         // #2336 D2 étape B: Emit tool_interaction chunks for Claude Code tool_use blocks

@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { extractChunksFromClaudeSession } from '../../../../src/services/task-indexer/ChunkExtractor.js';
+import { extractChunksFromClaudeSession, splitChunk } from '../../../../src/services/task-indexer/ChunkExtractor.js';
 import { promises as fs, createReadStream as realCreateReadStream } from 'fs';
 import { Readable } from 'stream';
 
@@ -488,5 +488,97 @@ describe('extractChunksFromClaudeSession', () => {
         expect(toolChunks).toHaveLength(1);
         expect(toolChunks[0].tool_details!.tool_name).toBe('Glob');
         expect(toolChunks[0].tool_details!.parameters).toEqual({});
+    });
+
+    // ============================================================
+    // #5367 — the user turns the harness wrote
+    // ============================================================
+
+    /** The invocation record Claude Code writes before a command body: no `isMeta` flag. */
+    function commandInvocationEntry(command: string): Record<string, any> {
+        return entry('user', 'user',
+            `<command-message>${command.slice(1)}</command-message>\n<command-name>${command}</command-name>\n<command-args></command-args>`);
+    }
+
+    function harnessTextEntry(text: string): Record<string, any> {
+        return entry('user', 'user', [{ type: 'text', text }], { isMeta: true });
+    }
+
+    it('#5367 stamps a command expansion and its invocation record as command_expansion', async () => {
+        const jsonl = buildJsonl([
+            textEntry('user', 'Peux-tu coordonner la flotte ce matin ?'),
+            commandInvocationEntry('/coordinate'),
+            harnessTextEntry('# Coordination Multi-Agent RooSync\nLis les tableaux de bord.'),
+        ]);
+        setJsonlContent(jsonl);
+
+        const chunks = await extractChunksFromClaudeSession(taskId, jsonlPath, metadata);
+
+        expect(chunks.map(c => [c.role, c.harness_turn_kind])).toEqual([
+            ['user', undefined],
+            ['user', 'command_expansion'],
+            ['user', 'command_expansion'],
+        ]);
+    });
+
+    it('#5367 stamps a harness-written user turn that is not a command as meta_turn', async () => {
+        const jsonl = buildJsonl([
+            textEntry('assistant', 'Je relève les files.'),
+            harnessTextEntry('<system-reminder>\nUne nouvelle issue est ouverte.\n</system-reminder>'),
+        ]);
+        setJsonlContent(jsonl);
+
+        const chunks = await extractChunksFromClaudeSession(taskId, jsonlPath, metadata);
+
+        expect(chunks.map(c => [c.role, c.harness_turn_kind])).toEqual([
+            ['assistant', undefined],
+            ['user', 'meta_turn'],
+        ]);
+    });
+
+    it('#5367 does not read a message that merely quotes the <command-name> tag as an invocation record', async () => {
+        // Measured 13/12: the launcher prompt of the session that wrote this fix
+        // quotes the tag in the issue text — 5 505 chars, `isMeta: false`.
+        const jsonl = buildJsonl([
+            textEntry('user', 'Issue #5367 : le corps de <command-name>/coordinate</command-name> est classé comme de la prose.'),
+            harnessTextEntry('Une autre session t\'écrit : la lane est libre.'),
+        ]);
+        setJsonlContent(jsonl);
+
+        const chunks = await extractChunksFromClaudeSession(taskId, jsonlPath, metadata);
+
+        expect(chunks.map(c => c.harness_turn_kind)).toEqual([undefined, 'meta_turn']);
+    });
+
+    it('#5367 recognises a command body only right after its invocation record', async () => {
+        const jsonl = buildJsonl([
+            commandInvocationEntry('/coordinate'),
+            textEntry('assistant', 'Je prends le cycle.'),
+            harnessTextEntry('Rappel : consigne le rapport en fin de session.'),
+        ]);
+        setJsonlContent(jsonl);
+
+        const chunks = await extractChunksFromClaudeSession(taskId, jsonlPath, metadata);
+
+        expect(chunks.map(c => c.harness_turn_kind)).toEqual(['command_expansion', undefined, 'meta_turn']);
+    });
+
+    it('#5367 carries the kind on every part of a split harness turn', async () => {
+        const body = Array.from({ length: 60 }, (_, i) =>
+            `Étape ${i + 1} : relire le tableau de bord de la lane et consigner le résultat obtenu.`
+        ).join('\n');
+        const jsonl = buildJsonl([
+            commandInvocationEntry('/coordinate'),
+            harnessTextEntry(body),
+        ]);
+        setJsonlContent(jsonl);
+
+        const chunks = await extractChunksFromClaudeSession(taskId, jsonlPath, metadata);
+        const expansion = chunks.find(c => c.content.startsWith('Étape 1'));
+        expect(expansion?.harness_turn_kind).toBe('command_expansion');
+
+        const parts = splitChunk(expansion!, 800);
+        expect(parts.length).toBeGreaterThan(1);
+        expect(parts.map(p => p.harness_turn_kind)).toEqual(parts.map(() => 'command_expansion'));
     });
 });
