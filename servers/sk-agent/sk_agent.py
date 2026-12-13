@@ -258,10 +258,14 @@ async def _fetch_review_diff(repo: str, pr_number: int) -> dict[str, Any]:
     # Injected verbatim, with one exception: BOTH markers are neutralised,
     # so a diff carrying either one cannot open a second data block or close
     # its own early (Hermes review 13/12: the asymmetric single-marker rewrite
-    # let a lone `<pr_diff>` line forge a second opening). diff_chars is the
-    # size before any cut: above the bound the result still says how large
+    # let a lone `<pr_diff>` line forge a second opening). The match ignores
+    # case and spacing (coordinator review 13/12: `</PR_DIFF>` or
+    # `</pr_diff >` reads as the same closing tag to a model). diff_chars is
+    # the size before any cut: above the bound the result still says how large
     # the PR's diff is.
-    diff = raw.replace("<pr_diff>", "<pr_diff_>").replace("</pr_diff>", "</pr_diff_>")
+    diff = re.sub(
+        r"<(\s*/?\s*)pr_diff(\s*)>", r"<\1pr_diff_\2>", raw, flags=re.IGNORECASE
+    )
     total = len(diff)
     truncated = total > TIER1_DIFF_MAX_CHARS
     if truncated:
