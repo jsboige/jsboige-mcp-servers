@@ -979,7 +979,10 @@ export async function fillSeqGaps(
         }
 
         for (let at = 0; at < plan.length; at += chunkRows) {
-          await options.writer.upsertMessages(plan.slice(at, at + chunkRows));
+          // #5322: the writer holds any row a batch places inside an inner
+          // hole. This one is the exception it waits for: the rows are placed
+          // by the one alignment proven just above, so the fill is declared.
+          await options.writer.upsertMessages(plan.slice(at, at + chunkRows), { provenGapFill: true });
         }
         // `upsertMessages` is best-effort (withRetry resolves); the store is the
         // witness. The hole's own range answers exactly: the planned rows are
