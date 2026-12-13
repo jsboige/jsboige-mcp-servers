@@ -24,14 +24,23 @@
  *    naming a trigger,
  *  - a row is stale (its entry left the exclude array) or duplicated,
  *  - the census carries a second registry heading (its rows would be invisible).
+ *
+ * The Windows job guard (roo-extensions#5348) closes the loop for the rows that
+ * cite that tracker: the files they justify are exactly the ones the
+ * windows-latest job runs, through vitest.config.ci.windows.ts.
  */
 import { describe, it, expect } from 'vitest';
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import {
   auditJustifications,
   classifyEntries,
+  parseCiExclusions,
   parseExcludeSrc,
   parseJustificationRegistry,
 } from '../../scripts/count-ci-exclusions.mjs';
+import { WINDOWS_ONLY_TESTS } from '../../scripts/windows-only-tests.mjs';
 
 describe('CI exclusion justification-guard (roo-extensions#5343)', () => {
   const audit = auditJustifications();
@@ -304,5 +313,91 @@ describe('justification row checks — the row must state something (roo-extensi
       parsed
     );
     expect(audit.duplicateRegistryHeading).toEqual([7]);
+  });
+});
+
+/**
+ * Top-level job blocks of a workflow: `{ id, body }`, `body` being the block's
+ * lines. Layout rule relied upon: job ids sit at two spaces under `jobs:`.
+ */
+function splitWorkflowJobs(workflow: string): { id: string; body: string }[] {
+  const lines = workflow.replaceAll('\r\n', '\n').split('\n');
+  const from = lines.findIndex((line) => line.startsWith('jobs:'));
+  if (from === -1) throw new Error('workflow has no "jobs:" section');
+  const jobs: { id: string; body: string }[] = [];
+  for (const line of lines.slice(from + 1)) {
+    const id = line.match(/^ {2}([\w-]+):\s*$/);
+    if (id) jobs.push({ id: id[1], body: '' });
+    else if (jobs.length > 0) jobs[jobs.length - 1].body += `${line}\n`;
+  }
+  return jobs;
+}
+
+describe('workflow job splitter — behaviour on a synthetic workflow', () => {
+  const SYNTHETIC = [
+    'name: CI',
+    'on: push',
+    'jobs:',
+    '  linux:',
+    '    runs-on: ubuntu-22.04',
+    '    steps:',
+    '      - run: npm test',
+    '  windows:',
+    '    runs-on: windows-latest',
+    '    steps:',
+    '      - run: npm test',
+    '',
+  ].join('\n');
+
+  it('splits the top-level jobs and keeps the steps inside their job', () => {
+    expect(splitWorkflowJobs(SYNTHETIC).map(({ id }) => id)).toEqual(['linux', 'windows']);
+    const [linux, windows] = splitWorkflowJobs(SYNTHETIC);
+    expect(linux.body).toContain('ubuntu-22.04');
+    expect(linux.body).not.toContain('windows-latest');
+    expect(windows.body).toContain('windows-latest');
+  });
+
+  it('reads a CRLF workflow the same way', () => {
+    expect(splitWorkflowJobs(SYNTHETIC.replaceAll('\n', '\r\n')).map(({ id }) => id)).toEqual([
+      'linux',
+      'windows',
+    ]);
+  });
+
+  it('refuses a workflow without a jobs section instead of returning an empty list', () => {
+    expect(() => splitWorkflowJobs('name: CI\n')).toThrow(/jobs:/);
+  });
+});
+
+describe('Windows job guard (roo-extensions#5348) — the rows citing the tracker are the files the windows-latest job runs', () => {
+  const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+  const WORKFLOW = path.join(ROOT, '..', '..', '.github', 'workflows', 'ci.yml');
+  const TRACKER = /(?<![\w./-])(?:jsboige\/)?roo-extensions#5348\b/;
+
+  it('every Windows-only test is still an active exclusion of the CI config — a file that passes on Linux leaves the list', () => {
+    const { testFileEntries } = parseCiExclusions();
+    expect(WINDOWS_ONLY_TESTS.filter((entry) => !testFileEntries.includes(entry))).toEqual([]);
+  });
+
+  it('every Windows-only test exists on disk', () => {
+    expect(WINDOWS_ONLY_TESTS.filter((entry) => !existsSync(path.join(ROOT, entry)))).toEqual([]);
+  });
+
+  it('the registry rows citing the tracker are exactly the Windows-only tests, and each names where its file runs', () => {
+    const tracked = parseJustificationRegistry().rows.filter((row) => TRACKER.test(row.issueCell));
+    expect(tracked.map((row) => row.entry).sort()).toEqual([...WINDOWS_ONLY_TESTS].sort());
+    for (const row of tracked) {
+      expect(row.condition, `return condition of ${row.entry}`).toMatch(/vitest\.config\.ci\.windows\.ts/);
+    }
+  });
+
+  it('one job of the CI workflow runs on windows-latest and runs the Windows config; no other job names it', () => {
+    const jobs = splitWorkflowJobs(readFileSync(WORKFLOW, 'utf8'));
+    const windows = jobs.filter((job) => /^\s*runs-on:\s*windows-latest\s*$/m.test(job.body));
+    expect(windows.map((job) => job.id)).toHaveLength(1);
+    expect(windows[0].body).toMatch(/vitest\.config\.ci\.windows\.ts/);
+    expect(jobs.filter((job) => /vitest\.config\.ci\.windows\.ts/.test(job.body)).map((job) => job.id)).toEqual([
+      windows[0].id,
+    ]);
   });
 });
