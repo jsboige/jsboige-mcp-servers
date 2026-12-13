@@ -113,8 +113,7 @@ _PM_CWD_SIBLING = (HERE / "../../../jupyter-papermill-mcp-server").resolve()
 PM_CWD = Path(os.environ.get("NBCODER_PM_CWD",
                              str(_PM_CWD_SIBLING if _PM_CWD_SIBLING.is_dir()
                                  else Path(r"D:\roo-extensions\mcps\internal\servers\jupyter-papermill-mcp-server"))))
-GATE = Path(os.environ.get("NBCODER_GATE",
-                           str(VLLM_ROOT / "myia_vllm/scripts/adoption/swift_capacity_gate.py")))
+GATE = Path(os.environ.get("NBCODER_GATE", str(HERE.parent / "swift_capacity_gate.py")))
 # No seat default (F1, vllm#438): this value reaches the claim text, the [DELIVERED] marker and
 # the claim guard. A seat that forgets the variable would claim under ANOTHER seat's identity —
 # the exact failure the claim registry exists to prevent. Empty means "refuse at --claim time".

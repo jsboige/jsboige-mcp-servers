@@ -200,6 +200,8 @@ def test_the_gate_and_the_conventions_are_read_from_the_harness_tree(tmp_path, m
     args = scheduler.parse_args(["--queue", str(tmp_path / "q"), "--state-dir", str(tmp_path / "s"),
                                  "--repo", str(tmp_path), "--max-active", "1"])
     assert Path(args.gate) == gate and gate.is_file()
+    driver = _load("harness_nb_coder_driver_inputs", HARNESS / "nb_coder" / "nb_coder_driver.py")
+    assert driver.GATE == gate   # the driver's own fallback: gate_call runs it when --gate is None
     import subprocess
     import sys
     probe = subprocess.run([sys.executable, str(gate), "--selftest"], capture_output=True, text=True,
@@ -207,7 +209,6 @@ def test_the_gate_and_the_conventions_are_read_from_the_harness_tree(tmp_path, m
     assert probe.returncode == 0, probe.stdout[-300:] + probe.stderr[-300:]
 
     conventions = HARNESS / "nb_coder" / "nb-coder-conventions.md"
-    driver = _load("harness_nb_coder_driver_conv", HARNESS / "nb_coder" / "nb_coder_driver.py")
     assert driver.CONVENTIONS == conventions and conventions.is_file()
     assert 'default=str(nbcd.CONVENTIONS)' in (HARNESS / "nb_coder" / "nb_coder_verify.py").read_text(
         encoding="utf-8")
