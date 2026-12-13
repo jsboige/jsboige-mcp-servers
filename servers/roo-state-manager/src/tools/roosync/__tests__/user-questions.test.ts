@@ -301,11 +301,14 @@ describe('collectUserQuestions', () => {
     const seen: string[] = [];
     const runner: CollectorRunner = async ({ python }) => {
       seen.push(python);
-      if (python === 'python') return { ok: false, kind: 'python-missing', message: 'absent' };
+      // Le premier candidat dépend de la plateforme (`python` sous Windows,
+      // `python3` ailleurs) : c'est le premier essai qui échoue, pas un nom.
+      if (seen.length === 1) return { ok: false, kind: 'python-missing', message: 'absent' };
       return { ok: true, stdout: collectorJson() };
     };
     const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, isFile, runner });
-    expect(seen.length).toBeGreaterThan(1);
+    expect(seen).toHaveLength(2);
+    expect(new Set(seen).size).toBe(2);
     expect(outcome.kind).toBe('served');
   });
 
