@@ -157,10 +157,15 @@ transcript principal (`<projet>/<session>.jsonl`) **et** transcripts des sous-ag
 - la session qui a écrit en dernier est rendue, `updated_at` = cette date ;
 - absente du cache, son transcript est lu une fois et son en-tête mis en cache ;
 - `lastActivity` des entrées existantes n'est pas réécrit (le Worker A s'en sert de curseur) ;
-- sonde en échec : la réponse du cache, jamais une exception.
+- sonde en échec, ou plus lente que son budget (5 s) : la réponse du cache, jamais une
+  exception. Mesuré sur po-2027 : 3–6 ms pour la sonde, 424–632 ms pour l'en-tête d'un
+  transcript de 33 Mo, lu une seule fois par session ;
+- une entrée de cache corrompue ne lève pas : une date d'activité illisible vaut 0 (elle ne
+  prouve aucune récence), une entrée sans identifiant est ignorée.
 
 Limite : un dossier projet dont le cache ne connaît aucune session pour ce workspace n'est
-pas sondé. Les tâches Roo et Zoo restent classées par le cache.
+pas sondé. Comme le reste du détecteur, seuls les dossiers projet nommés à la façon de
+Windows (`<lettre>--<chemin>`) sont vus. Les tâches Roo et Zoo restent classées par le cache.
 
 ### Dépendances
 

@@ -283,6 +283,64 @@ describe('get-current-task — la session vive se lit sur le disque (#5343)', ()
         }
     });
 
+    it('lecture disque trop lente : la réponse du cache avant la limite de 30 s, jamais d’exception', async () => {
+        writeSession(liveDir, DEAD, T.dead);
+        writeSession(liveDir, LIVE, T.live);
+        const cache = new Map<string, StoredConversation>([[deadId, cached(deadId, T.dead)]]);
+        // La détection des emplacements ne répond jamais : le disque est bloqué.
+        const detect = vi.spyOn(ClaudeStorageDetector, 'detectStorageLocations').mockReturnValue(new Promise(() => {}));
+
+        vi.useFakeTimers();
+        try {
+            const pending = current(cache);
+            // Bien en deçà de la limite de 30 s de `conversation_browser`.
+            await vi.advanceTimersByTimeAsync(6_000);
+            expect((await pending).task_id).toBe(deadId);
+        } finally {
+            vi.useRealTimers();
+            detect.mockRestore();
+        }
+    });
+
+    it('date d’activité illisible dans le cache : la réponse du cache telle quelle, jamais d’exception', async () => {
+        // Aucun fichier sur le disque ; l'entrée la plus récente du cache porte une date illisible.
+        const entry = cached(deadId, T.dead);
+        entry.metadata.lastActivity = 'not-a-date';
+        const cache = new Map<string, StoredConversation>([[deadId, entry]]);
+
+        const data = await current(cache);
+
+        expect(data.task_id).toBe(deadId);
+        expect(data.updated_at).toBe('not-a-date');
+    });
+
+    it('date d’activité illisible dans le cache : une écriture disque plus récente gagne quand même', async () => {
+        writeSession(liveDir, DEAD, T.dead);
+        writeSession(liveDir, LIVE, T.live);
+        const dead = cached(deadId, T.dead);
+        dead.metadata.lastActivity = 'not-a-date';
+        const cache = new Map<string, StoredConversation>([[deadId, dead]]);
+
+        const data = await current(cache);
+
+        expect(data.task_id).toBe(liveId);
+        expect(data.updated_at).toBe(new Date(T.live).toISOString());
+    });
+
+    it('entrée du cache sans identifiant : ignorée, jamais d’exception', async () => {
+        const nameless = cached(deadId, T.liveMainOld) as Partial<StoredConversation>;
+        delete nameless.taskId;
+        const cache = new Map<string, StoredConversation>([
+            ['nameless', nameless as StoredConversation],
+            [deadId, cached(deadId, T.dead)],
+        ]);
+
+        const data = await current(cache);
+
+        expect(data.task_id).toBe(deadId);
+        expect(data.updated_at).toBe(new Date(T.dead).toISOString());
+    });
+
     it('fichier disparu : la session du cache est rendue telle quelle', async () => {
         // Aucun fichier sur le disque : le cache reste la seule source.
         const cache = new Map<string, StoredConversation>([[deadId, cached(deadId, T.dead)]]);
@@ -291,6 +349,32 @@ describe('get-current-task — la session vive se lit sur le disque (#5343)', ()
 
         expect(data.task_id).toBe(deadId);
         expect(data.updated_at).toBe(new Date(T.dead).toISOString());
+    });
+
+    it('tâches Roo et sessions Claude : une écriture disque plus récente que la tâche Roo du cache gagne', async () => {
+        writeSession(liveDir, LIVE, T.live);
+        const cache = new Map<string, StoredConversation>([
+            ['roo-task', cached('roo-task', T.dead)],
+            [liveId, cached(liveId, T.liveMainOld)],
+        ]);
+
+        const data = await current(cache);
+
+        expect(data.task_id).toBe(liveId);
+        expect(data.updated_at).toBe(new Date(T.live).toISOString());
+    });
+
+    it('tâches Roo et sessions Claude : la tâche Roo reste devant quand son activité du cache est plus récente', async () => {
+        writeSession(liveDir, LIVE, T.live);
+        const cache = new Map<string, StoredConversation>([
+            ['roo-task', cached('roo-task', T.live + 10 * MINUTE)],
+            [liveId, cached(liveId, T.liveMainOld)],
+        ]);
+
+        const data = await current(cache);
+
+        expect(data.task_id).toBe('roo-task');
+        expect(data.updated_at).toBe(new Date(T.live + 10 * MINUTE).toISOString());
     });
 
     it('hors Claude : le classement du cache est inchangé', async () => {
