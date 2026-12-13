@@ -1592,8 +1592,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * window. The proof lives with the caller that can make it: the heal of an
    * inner hole (ms#2150) aligns each of its rows once and only once against
    * the transcript before it sends them, and declares the fill as proven. The
-   * deviation from the wording of the issue is submitted for arbitration
-   * (pending) and stays in force until the coordinator answers.
+   * deviation from the wording of the issue is arbitrated by the coordinator,
+   * 2026-12-12 (#5322, option a): keep the strict rule, no anchoring exception
+   * in the writer. Decision:
+   * https://github.com/jsboige/roo-extensions/issues/5322#issuecomment-7662219898
    *
    * Behaviour-preserving by construction: the rows removed here are exactly the
    * rows `DO NOTHING` would have discarded — except the rows #5322 holds
