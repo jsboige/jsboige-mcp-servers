@@ -842,16 +842,17 @@ async def manage_async_job(
         {
             "operation": "status",
             "job_id": str,
-            "status": str,  # "running" | "completed" | "failed" | "cancelled"
+            "status": str,  # "queued" | "running" | "completed" | "failed" | "cancelled"
             "notebook_path": str,
             "output_path": str,
             "started_at": float,
             "completed_at": Optional[float],
             "execution_time": Optional[float],
             "progress": {
-                "cells_total": int,
-                "cells_executed": int,
-                "percent": float
+                "cells_total": Optional[int],
+                "cells_executed": Optional[int],
+                "percent": Optional[float],  # null si non mesurée (#5364)
+                "known": bool  # true = valeur mesurée, jamais inventée
             },
             "result": Optional[{
                 "cells_succeeded": int,
@@ -901,7 +902,7 @@ async def manage_async_job(
                     "status": str,
                     "started_at": float,
                     "execution_time": Optional[float],
-                    "progress_percent": float
+                    "progress_percent": Optional[float]  # null si non mesurée (#5364)
                 },
                 ...
             ],

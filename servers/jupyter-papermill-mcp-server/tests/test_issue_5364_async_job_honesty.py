@@ -6,9 +6,12 @@ logs, a fictitious progress, and the input notebook doubling as the output
 
 - empty logs come with an explanation (capture state, and *why* nothing is
   readable: papermill's --progress-bar writes carriage-return updates that
-  ``readline()`` never surfaces);
-- progress is ``None`` (unknown) unless the logs carry evidence, instead of
-  the former invented 50 %/100 %;
+  ``readline()`` never surfaces), and the reason is honest about a job whose
+  process never started;
+- progress is ``None`` (unknown) unless papermill's *own* progress bar is in
+  the logs, instead of the former invented 50 %/100 %; a bar the notebook
+  printed is never counted as a measurement;
+- a queued job (process not started) is reported ``queued``, unmeasured;
 - stdout and stderr are merged in arrival order, and ``log_tail`` keeps the
   chronological end;
 - an in-place run (input == output) executes to a distinct partial file and
@@ -16,12 +19,16 @@ logs, a fictitious progress, and the input notebook doubling as the output
   the input notebook;
 - ``log_output`` reaches the papermill command line (--log-output), which is
   what relays notebook cell output into the captured logs;
+- the single ``os.replace`` that publishes an in-place result is retried
+  briefly when Windows denies it because the target is held open;
 - on Windows, terminating a job also terminates its descendant tree
   (``terminate()`` alone is ``TerminateProcess`` on the parent only).
 """
 
+import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -61,6 +68,38 @@ def _running_job(job_id="job-running", **kwargs):
     )
 
 
+def _papermill_bar(percent, executed, total, rate="1.85s/cell"):
+    """One captured line of papermill's *own* tqdm bar, as tqdm renders it.
+
+    papermill creates its bar with ``unit="cell", desc="Executing"``
+    (papermill/engines.py); tqdm then formats
+    ``Executing:  NN%|bar| n/N [elapsed<remaining,  x.xxcell/s]``
+    (tqdm/std.py, format_meter).  A bar the notebook printed lacks this
+    signature and must not count as a measurement.
+    """
+    return (
+        f"[2026-12-13T18:00:00+00:00] Executing: {percent:3d}%|####      "
+        f"| {executed}/{total} [00:12<00:20,  {rate}]"
+    )
+
+
+def _fake_papermill_success(cmd, **kwargs):
+    """A papermill process that writes its output and exits 0."""
+    out_arg = Path(cmd[4])
+    out_path = out_arg if out_arg.is_absolute() else Path(kwargs["cwd"]) / out_arg
+    out_path.write_text(
+        '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}',
+        encoding="utf-8",
+    )
+    proc = MagicMock()
+    proc.pid = 987654323
+    proc.poll.return_value = 0
+    proc.wait.return_value = 0
+    proc.stdout.readline.return_value = ""
+    proc.stderr.readline.return_value = ""
+    return proc
+
+
 def _fake_papermill_writing_output_then_timeout(cmd, **kwargs):
     """Emulate what papermill does at ``notebook_start``: it saves the output
     notebook right away (``papermill/execute.py``), through ``open(..., 'w')``
@@ -92,7 +131,10 @@ def _fake_papermill_writing_output_then_timeout(cmd, **kwargs):
 @pytest.mark.asyncio
 async def test_status_explains_empty_logs():
     manager = AsyncJobService()
-    manager.jobs["job-running"] = _running_job()
+    job = _running_job()
+    job.process = MagicMock()  # the papermill process did start
+    job.log_output = False  # the --log-output advice applies to this job
+    manager.jobs["job-running"] = job
 
     result = await manager.manage_async_job_consolidated(
         action="status", job_id="job-running"
@@ -101,10 +143,59 @@ async def test_status_explains_empty_logs():
     state = result["log_state"]
     assert state["stdout_lines"] == 0
     assert state["stderr_lines"] == 0
-    assert state["process_started"] is False
+    assert state["process_started"] is True
     # The explanation names the actual trap: --progress-bar + readline().
     assert "log_output" in state["empty_reason"]
     assert "readline()" in state["empty_reason"]
+
+
+@pytest.mark.asyncio
+async def test_empty_reason_does_not_advise_log_output_when_it_is_already_on():
+    """A job already started with log_output=True gets no such advice (#5364)."""
+    manager = AsyncJobService()
+    job = _running_job()
+    job.process = MagicMock()
+    job.log_output = True
+    manager.jobs["job-running"] = job
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-running"
+    )
+
+    reason = result["log_state"]["empty_reason"]
+    assert "readline()" in reason
+    assert "--log-output" not in reason
+    assert "log_output=True" not in reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("log_output", [True, False])
+async def test_empty_reason_is_honest_when_the_process_never_started(log_output):
+    """The interpreter is missing or the job was cancelled while queued.
+
+    ``process_started`` is False, so the reason must say nothing ever ran —
+    not blame carriage-return progress updates or advise --log-output.
+    """
+    manager = AsyncJobService()
+    job = ExecutionJob(
+        job_id="job-never-started",
+        input_path="in.ipynb",
+        output_path="out.ipynb",
+        status=JobStatus.FAILED,
+        log_output=log_output,
+        error_message="[WinError 2] The system cannot find the file specified",
+    )
+    manager.jobs["job-never-started"] = job
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-never-started"
+    )
+
+    state = result["log_state"]
+    assert state["process_started"] is False
+    assert "never started" in state["empty_reason"]
+    assert "--log-output" not in state["empty_reason"]
+    assert "readline()" not in state["empty_reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -155,9 +246,8 @@ async def test_progress_unknown_after_failure():
 async def test_progress_parsed_from_papermill_progress_bar():
     manager = AsyncJobService()
     job = _running_job()
-    job.stderr_buffer = [
-        "[2026-12-13T18:00:00]  37%|████      | 37/100 [00:12<00:20, 3.1cell/s]"
-    ]
+    job.process = MagicMock()
+    job.stderr_buffer = [_papermill_bar(37, 37, 100, rate="3.1cell/s")]
     manager.jobs["job-running"] = job
 
     result = await manager.manage_async_job_consolidated(
@@ -169,6 +259,129 @@ async def test_progress_parsed_from_papermill_progress_bar():
     assert progress["percent"] == 37.0
     assert progress["cells_executed"] == 37
     assert progress["cells_total"] == 100
+
+
+@pytest.mark.asyncio
+async def test_progress_ignores_the_notebooks_own_progress_bar():
+    """A bar the notebook printed is not a measurement (#5364).
+
+    ``--log-output`` is on by default: a cell loop writing tqdm updates to
+    stderr reaches the captured buffer.  Before, the last ``NN%|`` line won
+    and the caller was told 28 % of a 40-iteration loop was the notebook
+    progress (a 1/40 cell count reported as ``known: true``).
+    """
+    manager = AsyncJobService()
+    job = _running_job()
+    job.process = MagicMock()
+    job.stderr_buffer = [
+        "[2026-12-13T18:00:01+00:00] cell 1 begin",
+        "[2026-12-13T18:00:02+00:00]  28%|##############      "
+        "| 28/40 [00:02<00:03, 12.3it/s]",
+        "[2026-12-13T18:00:03+00:00]  40%|####################"
+        "| 40/40 [00:03<00:00, 12.3it/s]",
+    ]
+    manager.jobs["job-running"] = job
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-running"
+    )
+
+    assert result["progress"] == {
+        "cells_total": None,
+        "cells_executed": None,
+        "percent": None,
+        "known": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_progress_ignores_notebook_text_that_looks_like_a_bar():
+    """A markdown/printed line carrying ``95%|`` is not papermill's bar."""
+    manager = AsyncJobService()
+    job = _running_job()
+    job.process = MagicMock()
+    job.stdout_buffer = [
+        "[2026-12-13T18:00:01+00:00] | model | bert-base | 95%| fine-tuning |",
+        "[2026-12-13T18:00:02+00:00] CPU: 87% busy",
+    ]
+    manager.jobs["job-running"] = job
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-running"
+    )
+
+    assert result["progress"]["known"] is False
+    assert result["progress"]["percent"] is None
+
+
+@pytest.mark.asyncio
+async def test_progress_prefers_stderr_over_stdout():
+    """The docstring says stderr first; the code used to read stdout first."""
+    manager = AsyncJobService()
+    job = _running_job()
+    job.process = MagicMock()
+    job.stdout_buffer = [_papermill_bar(10, 10, 100)]
+    job.stderr_buffer = [_papermill_bar(37, 37, 100)]
+    manager.jobs["job-running"] = job
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-running"
+    )
+
+    progress = result["progress"]
+    assert progress["percent"] == 37.0
+    assert progress["cells_executed"] == 37
+    assert progress["cells_total"] == 100
+
+
+@pytest.mark.asyncio
+async def test_progress_takes_the_last_state_of_a_carriage_return_line():
+    """A line joined by ``\\r`` updates must yield its last state, not its first."""
+    manager = AsyncJobService()
+    job = _running_job()
+    job.process = MagicMock()
+    job.stderr_buffer = [
+        "[2026-12-13T18:00:00+00:00] Executing:   0%|          "
+        "| 0/100 [00:00<?, ?cell/s]\rExecuting:  42%|####      "
+        "| 42/100 [00:12<00:20,  3.1cell/s]"
+    ]
+    manager.jobs["job-running"] = job
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-running"
+    )
+
+    progress = result["progress"]
+    assert progress["percent"] == 42.0
+    assert progress["cells_executed"] == 42
+    assert progress["cells_total"] == 100
+
+
+@pytest.mark.asyncio
+async def test_a_queued_job_is_not_reported_as_running_or_measured():
+    """A job whose process has not started has no measurement (#5364)."""
+    manager = AsyncJobService()
+    manager.jobs["job-queued"] = ExecutionJob(
+        job_id="job-queued",
+        input_path="in.ipynb",
+        output_path="out.ipynb",
+        status=JobStatus.PENDING,
+    )
+
+    result = await manager.manage_async_job_consolidated(
+        action="status", job_id="job-queued"
+    )
+
+    assert result["status"] == "queued"
+    assert result["progress"] == {
+        "cells_total": None,
+        "cells_executed": None,
+        "percent": None,
+        "known": False,
+    }
+    state = result["log_state"]
+    assert state["process_started"] is False
+    assert "queued" in state["empty_reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +495,140 @@ def test_in_place_success_still_replaces_the_target(temp_dir):
 
     with patch("subprocess.Popen", side_effect=fake_success):
         manager._execute_job(job, None, None)
+
+    assert job.status == JobStatus.SUCCEEDED
+    assert notebook.read_text(encoding="utf-8") == (
+        '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+    )
+    assert job.partial_output_path is None
+
+
+# ---------------------------------------------------------------------------
+# A completed in-place run survives a briefly held target
+# ---------------------------------------------------------------------------
+
+
+def test_in_place_replace_is_retried_when_windows_denies_it(temp_dir):
+    """A sync client holding the target for a few ms must not fail the run.
+
+    Windows denies ``os.replace`` while another process holds the target
+    open (PermissionError: WinError 5/32).  The replace is retried with a
+    short bounded backoff, still under the job lock; the input is never
+    touched.
+    """
+    manager = AsyncJobService()
+    notebook = temp_dir / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    real_replace = os.replace
+    attempts = []
+
+    def flaky_replace(src, dst):
+        attempts.append(dst)
+        if len(attempts) < 3:
+            raise PermissionError(13, "Permission denied", str(dst))
+        return real_replace(src, dst)
+
+    job = ExecutionJob(
+        job_id="job-retry",
+        input_path=str(notebook),
+        output_path=str(notebook),
+        timeout_seconds=5,
+    )
+
+    with patch(
+        "papermill_mcp.services.async_job_service.os.replace",
+        side_effect=flaky_replace,
+    ), patch(
+        "papermill_mcp.services.async_job_service._REPLACE_RETRY_DELAYS",
+        (0, 0, 0, 0),
+    ), patch(
+        "subprocess.Popen", side_effect=_fake_papermill_success
+    ):
+        manager._execute_job(job, None, None)
+
+    assert job.status == JobStatus.SUCCEEDED
+    assert len(attempts) == 3  # two denials, then the third attempt lands
+    assert notebook.read_text(encoding="utf-8") == (
+        '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+    )
+    assert job.partial_output_path is None
+
+
+def test_replace_failure_after_the_bounded_retries_stays_failed_with_the_partial(
+    temp_dir,
+):
+    """If the target stays denied, the honest reporting stays (failed + partial)."""
+    manager = AsyncJobService()
+    notebook = temp_dir / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    attempts = []
+
+    def always_denied(src, dst):
+        attempts.append(dst)
+        raise PermissionError(13, "Permission denied", str(dst))
+
+    job = ExecutionJob(
+        job_id="job-denied",
+        input_path=str(notebook),
+        output_path=str(notebook),
+        timeout_seconds=5,
+    )
+
+    with patch(
+        "papermill_mcp.services.async_job_service.os.replace",
+        side_effect=always_denied,
+    ), patch(
+        "papermill_mcp.services.async_job_service._REPLACE_RETRY_DELAYS", (0, 0)
+    ), patch(
+        "subprocess.Popen", side_effect=_fake_papermill_success
+    ):
+        manager._execute_job(job, None, None)
+
+    assert job.status == JobStatus.FAILED
+    assert "Permission denied" in job.error_message
+    assert len(attempts) == 3  # one attempt plus the two bounded retries
+    assert notebook.read_bytes() == NOTEBOOK_BYTES  # the input is untouched
+    assert job.partial_output_path is not None
+    assert Path(job.partial_output_path).exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows file-sharing semantics: an open handle blocks os.replace",
+)
+def test_in_place_success_when_the_target_is_briefly_held_open(temp_dir):
+    """The reported real case: the target is held open at completion."""
+    manager = AsyncJobService()
+    notebook = temp_dir / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold_target():
+        with open(notebook, "rb") as handle:
+            handle.read(1)
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold_target, daemon=True)
+    holder.start()
+    assert holding.wait(10)
+    timer = threading.Timer(0.4, release.set)
+    timer.start()
+    try:
+        job = ExecutionJob(
+            job_id="job-held",
+            input_path=str(notebook),
+            output_path=str(notebook),
+            timeout_seconds=5,
+        )
+        with patch("subprocess.Popen", side_effect=_fake_papermill_success):
+            manager._execute_job(job, None, None)
+    finally:
+        release.set()
+        timer.cancel()
+        holder.join(10)
 
     assert job.status == JobStatus.SUCCEEDED
     assert notebook.read_text(encoding="utf-8") == (
@@ -427,7 +774,8 @@ def test_terminate_job_kills_the_descendant_tree():
 
         assert job.status == JobStatus.CANCELED
         assert process.poll() is not None
-        # ParentProcessId, measured after the kill: nothing of the tree is left.
+        # Liveness by pid after the kill: nothing of the tree is left alive
+        # (ParentProcessId was asserted once, above, before the kill).
         assert not alive(child_pid)
         assert not any(alive(pid) for pid in tree_pids)
     finally:

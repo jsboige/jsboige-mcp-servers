@@ -27,11 +27,25 @@ try:
 except ImportError:  # pragma: no cover - declared dependency (pyproject)
     psutil = None
 
-# Barre de progression papermill (tqdm sur stderr) : «  37%|####| 37/100 [..] ».
-# readline() ne voit jamais ces lignes (retours chariot, pas de saut de
-# ligne) ; le motif ne sert que lorsqu'une ligne de ce type est capturée.
-_PROGRESS_PERCENT_RE = re.compile(r"(\d{1,3})%\|")
-_PROGRESS_CELLS_RE = re.compile(r"\b(\d+)/(\d+)\b")
+# Papermill's own progress bar. papermill creates its tqdm bar with
+# ``unit="cell", desc="Executing"`` (papermill/engines.py), so tqdm renders
+# ``Executing[ <cell>]:  NN%|bar| n/N [elapsed<remaining,  x.xxcell/s]``
+# (tqdm/std.py, format_meter). A bar the notebook itself printed — another
+# description, another unit — cannot be attributed to papermill and is not a
+# measurement (#5364). readline() does not surface the raw bar lines
+# (carriage returns, no newline); the pattern only matters when such a line
+# is captured.
+_PAPERMILL_BAR_RE = re.compile(
+    r"^\s*Executing\b[^|%]*:\s*(\d{1,3})%\|[^|]*\|\s*(\d+)/(\d+)\s*"
+    r"\[[^\]]*(?:cell/s|s/cell)\]"
+)
+
+#: Short bounded backoff for the single os.replace that publishes an
+#: in-place result (#5364). Windows denies the replace while another process
+#: holds the target open (indexer, antivirus, sync client) — a few
+#: milliseconds at the end of a long run must not turn success into failure.
+#: Total wait stays under two seconds.
+_REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 
 
 class JobStatus(Enum):
@@ -319,9 +333,13 @@ class AsyncJobService:
 
                     if return_code == 0 and run_output.exists():
                         if run_output != final_output:
-                            # Remplacement atomique, même dossier donc même
-                            # volume ; la cible n'est touchée qu'après succès.
-                            os.replace(run_output, final_output)
+                            # Atomic replace, same folder so same volume; the
+                            # target is only touched after success. Retried
+                            # briefly when Windows denies it because the
+                            # target is held open (#5364).
+                            self._replace_with_retry(
+                                run_output, final_output, job.job_id
+                            )
                             job.partial_output_path = None
                         job.status = JobStatus.SUCCEEDED
                         logger.info(
@@ -382,6 +400,31 @@ class AsyncJobService:
             return partial
         job.partial_output_path = None
         return final_output
+
+    def _replace_with_retry(self, source: Path, target: Path, job_id: str) -> None:
+        """
+        ``os.replace`` with a few retries on sharing/permission errors (#5364).
+
+        Windows raises ``PermissionError`` (WinError 5/32) while another
+        process holds the target open. The retries stay bounded (~1.5 s);
+        after that the error propagates and the job ends ``FAILED`` with its
+        partial file, as before. The caller holds the job lock: the target is
+        only ever replaced under it, and the input is never touched.
+        """
+        delays = list(_REPLACE_RETRY_DELAYS)
+        while True:
+            try:
+                os.replace(source, target)
+                return
+            except PermissionError as error:
+                if not delays:
+                    raise
+                delay = delays.pop(0)
+                logger.warning(
+                    f"Job {job_id}: replacing {target.name} is denied "
+                    f"({error}); retrying in {delay}s"
+                )
+                time.sleep(delay)
 
     def _capture_output_streams(self, job: ExecutionJob) -> None:
         """
@@ -937,7 +980,9 @@ class AsyncJobService:
             Status string in Phase 4 format
         """
         mapping = {
-            JobStatus.PENDING: "running",
+            # The process has not started: the job is queued, not "running"
+            # (#5364).
+            JobStatus.PENDING: "queued",
             JobStatus.RUNNING: "running",
             JobStatus.SUCCEEDED: "completed",
             JobStatus.FAILED: "failed",
@@ -948,53 +993,65 @@ class AsyncJobService:
 
     def _parse_progress_from_logs(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
         """
-        Dernière progression lisible dans les journaux, ou None.
+        Last progress measured by papermill itself, or None.
 
-        Source : la dernière ligne de barre de progression papermill (stderr
-        en premier) — seul un « NN%| » est accepté comme preuve ; « exécutées/
-        total » est lu sur la même ligne quand il y figure.
+        Only papermill's own bar counts: tqdm created with
+        ``unit="cell", desc="Executing"`` (papermill/engines.py), rendered as
+        ``Executing[ <cell>]:  NN%|...| n/N [.., x.xxcell/s]``. A bar the
+        notebook printed — its own tqdm loop relayed by --log-output, a line
+        of text carrying ``NN%|`` — does not have that signature and is never
+        reported as a measurement (#5364). stderr is read first; within a
+        stream the newest line wins; in a line joined by carriage returns the
+        last state wins.
         """
-        candidates = job.stderr_buffer[-20:] + job.stdout_buffer[-20:]
-        for line in reversed(candidates):
-            # On lit une ligne préfixée « [horodatage] message » : jamais la
-            # date (2026-12-13T18:00:00.123456 contient « 00:00 »).
-            message = line.split("]", 1)[-1] if line.startswith("[") else line
-            percent_match = _PROGRESS_PERCENT_RE.search(message)
-            if not percent_match:
-                continue
-            cells_match = _PROGRESS_CELLS_RE.search(message)
-            executed = total = None
-            if cells_match:
-                executed, total = int(cells_match.group(1)), int(cells_match.group(2))
-            return {
-                "cells_total": total,
-                "cells_executed": executed,
-                "percent": float(percent_match.group(1)),
-                "known": True,
-            }
+        for line in reversed(job.stderr_buffer[-20:]):
+            progress = self._parse_papermill_bar(line)
+            if progress is not None:
+                return progress
+        for line in reversed(job.stdout_buffer[-20:]):
+            progress = self._parse_papermill_bar(line)
+            if progress is not None:
+                return progress
+        return None
+
+    @staticmethod
+    def _parse_papermill_bar(line: str) -> Optional[Dict[str, Any]]:
+        """Last papermill bar state in one captured line, or None."""
+        # Captured lines are prefixed "[timestamp] message": never parse the
+        # date (2026-12-13T18:00:00.123456 contains "00:00").
+        message = line.split("]", 1)[-1] if line.startswith("[") else line
+        for segment in reversed(message.split("\r")):
+            match = _PAPERMILL_BAR_RE.search(segment)
+            if match:
+                return {
+                    "cells_total": int(match.group(3)),
+                    "cells_executed": int(match.group(2)),
+                    "percent": float(match.group(1)),
+                    "known": True,
+                }
         return None
 
     def _calculate_progress(self, job: ExecutionJob) -> Dict[str, Any]:
         """
-        Progression d'un job, honnête (#5364) : ``None`` quand elle est inconnue.
+        Progress of a job, honest (#5364): ``None`` when it is not measured.
 
-        Avant : 50 % fixe en cours, 100 % même en échec ou timeout — des
-        valeurs inventées, qui ne prouvaient aucune cellule exécutée.
+        Before: a flat 50 % while running, 100 % even on failure or timeout —
+        invented values that proved no cell had run.
 
-        - ``PENDING`` : rien n'a commencé (0 %).
-        - ``RUNNING`` : ce que disent les journaux, sinon inconnu.
-        - ``SUCCEEDED`` : papermill a fini (code 0, sortie produite) : 100 %.
-        - ``FAILED`` / ``TIMEOUT`` / ``CANCELED`` : inconnu — le notebook
-          n'a pas été exécuté jusqu'au bout.
+        - process not started (queued): nothing has been measured.
+        - ``RUNNING``: what papermill's own bar says, otherwise unknown.
+        - ``SUCCEEDED``: papermill finished (code 0, output produced): 100 %.
+        - ``FAILED`` / ``TIMEOUT`` / ``CANCELED``: unknown — the notebook did
+          not run to the end.
 
-        ``known`` dit si ``percent`` est une mesure ; ``cells_*`` restent
-        ``None`` tant qu'aucun journal ne les donne.
+        ``known`` says whether ``percent`` is a measurement; ``cells_*`` stay
+        ``None`` until a log line gives them.
 
         Args:
-            job: ExecutionJob pour lequel calculer la progression
+            job: ExecutionJob to compute the progress for
 
         Returns:
-            Dictionary avec cells_total, cells_executed, percent, known
+            Dictionary with cells_total, cells_executed, percent, known
         """
         unknown = {
             "cells_total": None,
@@ -1002,8 +1059,10 @@ class AsyncJobService:
             "percent": None,
             "known": False,
         }
-        if job.status == JobStatus.PENDING:
-            return {"cells_total": 0, "cells_executed": 0, "percent": 0.0, "known": True}
+        if job.process is None and job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            # Popen never returned: the job is queued, not "0 % done". A job
+            # whose process has not started has no measurement (#5364).
+            return unknown
         if job.status == JobStatus.RUNNING:
             return self._parse_progress_from_logs(job) or unknown
         if job.status == JobStatus.SUCCEEDED:
@@ -1038,17 +1097,36 @@ class AsyncJobService:
         threads = list(job.capture_threads)
         alive = sum(1 for thread in threads if thread.is_alive())
         empty_reason = None
-        if job.status == JobStatus.PENDING:
-            empty_reason = "job not started yet: no output has been produced"
-        elif not stdout_lines and not stderr_lines:
-            empty_reason = (
-                "no line captured: papermill's --progress-bar writes "
-                "carriage-return updates that readline() does not surface; "
-                "log_output=True (--log-output) relays notebook cell output "
-                "as newline-terminated log records"
-            )
-            if not alive:
-                empty_reason += "; the capture threads have ended"
+        if not stdout_lines and not stderr_lines:
+            if job.process is None:
+                # Popen never returned: nothing ran, so nothing could be
+                # captured. Say so — do not blame the carriage-return progress
+                # updates (#5364).
+                if job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+                    empty_reason = (
+                        "job queued: the papermill process has not started yet, "
+                        "so no output has been produced"
+                    )
+                else:
+                    empty_reason = (
+                        "the papermill process never started "
+                        f"(job {job.status.value.lower()}), "
+                        "so no output was produced"
+                    )
+            else:
+                empty_reason = (
+                    "no line captured: papermill's --progress-bar writes "
+                    "carriage-return updates that readline() does not surface"
+                )
+                if not job.log_output:
+                    # Only a started job that had the option off can be told
+                    # to turn it on (#5364).
+                    empty_reason += (
+                        "; log_output=True (--log-output) relays notebook cell "
+                        "output as newline-terminated log records"
+                    )
+                if not alive:
+                    empty_reason += "; the capture threads have ended"
         return {
             "stdout_lines": stdout_lines,
             "stderr_lines": stderr_lines,
@@ -1265,7 +1343,8 @@ class AsyncJobService:
         Lister tous les jobs (action="list").
 
         Args:
-            filter_status: Filtrer par statut ("running", "completed", "failed", "cancelled")
+            filter_status: Filter by status ("queued", "running", "completed",
+                "failed", "cancelled")
 
         Returns:
             Dictionary au format Phase 4
