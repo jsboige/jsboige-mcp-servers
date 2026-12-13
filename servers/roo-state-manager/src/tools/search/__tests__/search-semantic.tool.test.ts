@@ -3815,9 +3815,13 @@ describe('#4352 machine-output de-rank', () => {
 	});
 
 	test('a mode prompt is de-ranked and reported under its own kind', async () => {
+		// #4992 (a): the comparator is a HUMAN turn. An assistant-authored prose
+		// chunk now pays the authorship malus of its own, and this witness is
+		// about the machine class alone (the interplay is pinned in the
+		// assistant-turn block below).
 		mockQdrantClient.query.mockResolvedValue([
 			{ score: 0.84, payload: { task_id: 'task-mode', chunk_type: 'message_exchange', role: 'system', content: MODE_BLOCK, host_os: 'h1' } },
-			{ score: 0.78, payload: { task_id: 'task-prose', chunk_type: 'message_exchange', role: 'assistant', content: PROSE, host_os: 'h1' } }
+			{ score: 0.78, payload: { task_id: 'task-prose', chunk_type: 'message_exchange', role: 'user', content: PROSE, host_os: 'h1' } }
 		]);
 
 		const result = await searchTasksByContentTool.handler(
@@ -3854,7 +3858,8 @@ describe('#4352 machine-output de-rank', () => {
 	test('tool result de-ranked below the prose passage that explains it', async () => {
 		mockQdrantClient.query.mockResolvedValue([
 			{ score: 0.82, payload: { task_id: 'task-tool', chunk_type: 'message_exchange', role: 'user', content: CLAUDE_TOOL_RESULT, host_os: 'h1' } },
-			{ score: 0.78, payload: { task_id: 'task-prose', chunk_type: 'message_exchange', role: 'assistant', content: PROSE, host_os: 'h1' } }
+			// #4992 (a): a HUMAN turn, so the machine class is the only de-rank here.
+			{ score: 0.78, payload: { task_id: 'task-prose', chunk_type: 'message_exchange', role: 'user', content: PROSE, host_os: 'h1' } }
 		]);
 		const result = await searchTasksByContentTool.handler(
 			{ search_query: 'disque D sous cinq pour cent' },
@@ -4250,6 +4255,7 @@ describe('#4992 agent-written reports', () => {
 		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
 		delete process.env.SEMANTIC_FRAGMENT_MALUS;
 		delete process.env.SEMANTIC_REQUEST_MALUS;
+		delete process.env.SEMANTIC_ASSISTANT_TURN_MALUS;
 	});
 
 	test('every measured report opening is classified as a report', () => {
@@ -4318,6 +4324,125 @@ describe('#4992 agent-written reports', () => {
 		const parsed = JSON.parse(getTextContent(result));
 		expect(parsed.current_machine.agent_report_malus).toBeUndefined();
 		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+	});
+
+	// ============================================================
+	// #4992 (a) — an ASSISTANT turn is not a human passage
+	// ============================================================
+	// Decision ai-01, 2026-12-13 (option (a)): the authorship class is coarser
+	// than the report rule above — every assistant-authored PROSE chunk is
+	// de-ranked and carried as `assistant_turn`, whatever its form.
+
+	test('#4992 (a): an assistant-authored keeper is de-ranked and carried as assistant_turn', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-keeper', chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.results[0].chunks[0].assistant_turn_kind).toBe('assistant_turn');
+		expect(parsed.current_machine.assistant_turn_malus).toMatchObject({
+			applied: 1,
+			by_kind: { assistant_turn: 1 },
+			enabled: true
+		});
+	});
+
+	test('NEGATIVE WITNESS: the same keeper under the HUMAN role keeps its score', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks[0].assistant_turn_kind ?? null).toBeNull();
+		expect(parsed.current_machine.assistant_turn_malus).toBeUndefined();
+	});
+
+	test('rollback switch SEMANTIC_ASSISTANT_TURN_MALUS=0 covers the whole handling', async () => {
+		process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+		try {
+			mockQdrantClient.query.mockResolvedValue([
+				{ score: 0.9, payload: { task_id: 'task-keeper', chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+			expect(parsed.results[0].chunks[0].assistant_turn_kind).toBeUndefined();
+			expect(parsed.current_machine.assistant_turn_malus).toMatchObject({ applied: 0, enabled: false });
+		} finally {
+			delete process.env.SEMANTIC_ASSISTANT_TURN_MALUS;
+		}
+	});
+
+	test('#4992 (a): ONE CLASS, ONE MALUS — a machine chunk that is assistant-authored pays the machine malus only', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			// `chunk_type: tool_interaction` is machine output by type, whatever the text.
+			{ score: 0.9, payload: { task_id: 'task-call', chunk_type: 'tool_interaction', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.results[0].chunks[0].assistant_turn_kind ?? null).toBeNull();
+		expect(parsed.current_machine.assistant_turn_malus).toBeUndefined();
+		expect(parsed.current_machine.machine_output_malus).toMatchObject({ applied: 1, by_kind: { tool_call: 1 } });
+	});
+
+	test('#4992 (a): THE COST, PINNED — an assistant prose passage now ranks below a machine chunk of close raw score', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.84, payload: { task_id: 'task-call', chunk_type: 'tool_interaction', role: 'assistant', content: KEEPER_ISSUE, host_os: 'h1' } },
+			{ score: 0.78, payload: { task_id: 'task-keeper', chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const run = async () => JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		)));
+
+		// On main the prose kept its raw 0.78 and outranked the machine chunk
+		// (0.84 × 0.85 = 0.714). Under (a) it pays 0.85 as well (0.663) and
+		// the machine chunk takes the head — the decision passage a lane wrote
+		// about an open arbitration now sits under a tool call of close score.
+		const underA = await run();
+		expect(underA.results.map((r: any) => r.taskId)).toEqual(['task-call', 'task-keeper']);
+
+		process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+		try {
+			const legacy = await run();
+			expect(legacy.results.map((r: any) => r.taskId)).toEqual(['task-keeper', 'task-call']);
+		} finally {
+			delete process.env.SEMANTIC_ASSISTANT_TURN_MALUS;
+		}
 	});
 
 	// ============================================================
@@ -4412,6 +4537,37 @@ describe('#4992 agent-written reports', () => {
 		expect(parsed.results[0].chunks[0].tool_continuation_status).toBe('not_tool_result');
 	});
 
+	test('#4992 (a): a continuation without its own role inherits the parent authorship', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-2', original_chunk_id: 'split-original',
+					chunk_index: 2, total_chunks: 5, chunk_type: 'message_exchange',
+					content: CONTINUATION, host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES } },
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'cadence' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].chunks[0].assistant_turn_kind).toBe('assistant_turn');
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.assistant_turn_malus).toMatchObject({
+			applied: 1,
+			by_kind: { assistant_turn: 1 },
+		});
+	});
+
 	test('rollback switch SEMANTIC_HARNESS_TURN_MALUS=0 covers the carried kind too', async () => {
 		process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
 		try {
@@ -4449,16 +4605,27 @@ describe('#4992 agent-written reports', () => {
 
 		const report = mkGroup('r1', ROUND_CLOS, 0.75, { agent_report_kind: 'agent_report' });
 		expect(isPassageGroup(report)).toBe(false);
-		// The keeper, same authorship, stays a passage.
-		expect(isPassageGroup(mkGroup('p1', KEEPER_ARBITRAGES, 0.9))).toBe(true);
+		// #4992 (a): the keeper, same authorship, is NOT a passage any more — the
+		// pipeline carries `assistant_turn_kind` on every assistant-authored prose
+		// chunk (decision ai-01, 2026-12-13). This deliberately REVERSES the
+		// pre-(a) assertion; the 2026-11-28 measurement that made authorship
+		// invisible is documented in the engine block and in the PR.
+		expect(isPassageGroup(mkGroup('k1', KEEPER_ARBITRAGES, 0.9, { assistant_turn_kind: 'assistant_turn' }))).toBe(false);
+		// The same text under the HUMAN role is what the slot is reserved for.
+		expect(isPassageGroup(mkGroup('u1', KEEPER_ARBITRAGES, 0.88, { role: 'user' }))).toBe(true);
 
 		const groups = [
-			mkGroup('p1', KEEPER_ARBITRAGES, 0.90), mkGroup('p2', KEEPER_ISSUE, 0.85),
-			mkGroup('f1', 'court', 0.80), report,
+			mkGroup('k1', KEEPER_ARBITRAGES, 0.90, { assistant_turn_kind: 'assistant_turn' }),
+			mkGroup('k2', KEEPER_ISSUE, 0.85, { assistant_turn_kind: 'assistant_turn' }),
+			mkGroup('f1', 'court', 0.80),
+			mkGroup('u1', KEEPER_ARBITRAGES, 0.70, { role: 'user' }),
 		];
 		const stats = composePassageSlots(groups, 3, 3);
-		expect(stats.groups_promoted).toBe(0);
-		expect(groups.slice(0, 3).map(g => g.taskId)).toEqual(['p1', 'p2', 'f1']);
+		// One promotion — the user-role passage; the assistant keepers are not
+		// candidates (and are not counted as adjacent promotions either).
+		expect(stats.groups_promoted).toBe(1);
+		expect(stats.groups_promoted_adjacent).toBe(0);
+		expect(groups.slice(0, 3).map(g => g.taskId)).toEqual(['k1', 'k2', 'u1']);
 	});
 
 	test('the rollback switch covers the WHOLE handling — the kind is not carried any more', async () => {
@@ -4475,10 +4642,33 @@ describe('#4992 agent-written reports', () => {
 		);
 
 		const parsed = JSON.parse(getTextContent(result));
-		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
-		// Nothing is carried: the slot composition and the rubric see an ordinary turn.
+		// The REPORT kind is gone: the slot composition and the rubric no longer
+		// see a report. #4992 (a): authorship is a SEPARATE class and stays on —
+		// the chunk is still an assistant turn, so it now pays that malus alone.
 		expect(parsed.results[0].chunks?.[0]?.agent_report_kind).toBeUndefined();
 		expect(parsed.current_machine.agent_report_malus).toMatchObject({ applied: 0, enabled: false });
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.results[0].chunks?.[0]?.assistant_turn_kind).toBe('assistant_turn');
+	});
+
+	test('the legacy arm — both switches off — restores the raw score and carries no kind', async () => {
+		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
+		process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-report', chunk_type: 'message_exchange', role: 'assistant', content: ROUND_CLOS, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks?.[0]?.agent_report_kind).toBeUndefined();
+		expect(parsed.results[0].chunks?.[0]?.assistant_turn_kind).toBeUndefined();
 	});
 
 	// ---- #4992 (2): the scheduled prompt written OUTSIDE this repository ----

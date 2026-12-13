@@ -624,7 +624,10 @@ function applyHarnessTurnMalus(score: number, content: string): { score: number;
 // blanket authorship malus was implemented and MEASURED on the live bench: it
 // de-ranked the keepers as well and took q4 from 1/4 to 0/4. The
 // discriminator is the FORM of the opening — the report opener — read from the
-// turns themselves.
+// turns themselves. That measurement stands; the coarser AUTHORSHIP class of
+// #4992 (a) was nevertheless re-instated by decision ai-01 on 2026-12-13 as a
+// SEPARATE, switchable class — see the assistant-turn block below, which
+// carries the conflict and its rollback.
 //
 // RX133 (user, 2026-11-01, option c): exclusion by FORM, never by a free
 // substring. Every pattern below is anchored at the opening and carries report
@@ -747,6 +750,94 @@ function applyAgentReportMalus(
 ): { score: number; kind: AgentReportKind | null } {
     const kind = effectiveAgentReportKind(content, role);
     return kind ? { score: score * AGENT_REPORT_MALUS_FACTOR, kind } : { score, kind: null };
+}
+
+// ============================================================
+// #4992 (a) — an ASSISTANT turn is not a human passage
+// ============================================================
+//
+// Decision ai-01, 2026-12-13 (comment 7671875413, option (a) of #4992):
+// "un chunk role assistant n'est pas un passage humain". The three classes
+// above discriminate by FORM (machine markers, harness envelopes, report
+// openers); this one discriminates by AUTHORSHIP: `payload.role ===
+// 'assistant'` is agent-written text, and rubric (a) of q4 asks for passages
+// that establish a human decision. The report rule above keeps separating
+// report prose from decision prose INSIDE that class; this rule says the
+// class itself cannot satisfy the rubric.
+//
+// The measurement below is NOT re-litigated by this comment — it is the
+// reason this class ships with a rollback switch and with its own bench arm:
+//
+//   2026-11-28 (bench #2609, 15:39Z, submodule 79887626): a blanket
+//   authorship malus was implemented and measured; it de-ranked the q4
+//   keepers ("J'ai lu tes deux réponses…", "Trois arbitrages sont ouverts…",
+//   "#2128 est encore ouverte…") — all `role: assistant` — and took q4 from
+//   1/4 to 0/4. It was withdrawn in favour of the FORM-based report rule.
+//   2026-12-13 (live replay against the main build, 19:46:59Z): the
+//   qualifying passages of the `epic-wording` q4 formulation were all
+//   `role: assistant`. "assistant is never a human passage" and "no q4
+//   wording regresses" therefore cannot both be ASSUMED — the branch
+//   measurement, not this comment, decides (#4992 [RESULT]).
+//
+// De-ranked, never dropped: the same contract as machine output (#4352),
+// harness turns (#4939) and agent reports (#4992). Nothing is deleted from
+// the index.
+//
+// ONE CLASS, ONE MALUS: the authorship malus fires only on chunks no stronger
+// class already recognised — a tool result is machine output, a compaction
+// summary is a harness turn, a cycle report is an agent report; taxing them
+// again for being assistant-authored would charge one chunk twice for the
+// same non-human origin.
+//
+// Rollback / A-B: SEMANTIC_ASSISTANT_TURN_MALUS=0. The switch covers the
+// WHOLE handling — malus, carried kind, passage slot, q4 rubric — like
+// SEMANTIC_AGENT_REPORT_MALUS=0 for the report class, so the rollback cannot
+// be half-applied.
+export const ASSISTANT_TURN_MALUS_FACTOR = 0.85;
+
+export type AssistantTurnKind = 'assistant_turn';
+
+/**
+ * #4992 (a): authorship of the payload, never of the snippet. `role` is the
+ * structural field the indexer stores per message; it is the only provenance
+ * the store carries (`role: "user"` says nothing about who wrote the line —
+ * the harness writes into that role too, measured 2026-11-30).
+ */
+export function classifyAssistantTurn(role?: string | null): AssistantTurnKind | null {
+    return String(role ?? '') === 'assistant' ? 'assistant_turn' : null;
+}
+
+/** #4992 (a): rollback / A-B flag — read at call time so tests can toggle it post-import. */
+export function isAssistantTurnMalusEnabled(): boolean {
+    return process.env.SEMANTIC_ASSISTANT_TURN_MALUS !== '0';
+}
+
+/** #4992 (a): the POLICY-aware form — what the engine actually applies. */
+export function effectiveAssistantTurnKind(role?: string | null): AssistantTurnKind | null {
+    if (!isAssistantTurnMalusEnabled()) return null;
+    return classifyAssistantTurn(role);
+}
+
+/**
+ * #4992 (a): the POLICY applied to a chunk that may CARRY the kind the engine
+ * recognised (`assistant_turn_kind`). The carried kind is honoured only when
+ * the policy is on, so the rollback switch covers the whole handling — same
+ * contract as #4939's effectiveHarnessTurnKindOf and #4992's report form.
+ */
+export function effectiveAssistantTurnKindOf(
+    carried: string | null | undefined,
+    role?: string | null,
+): AssistantTurnKind | null {
+    if (!isAssistantTurnMalusEnabled()) return null;
+    return (carried as AssistantTurnKind | null | undefined) ?? classifyAssistantTurn(role);
+}
+
+function applyAssistantTurnMalus(
+    score: number,
+    role?: string | null,
+): { score: number; kind: AssistantTurnKind | null } {
+    const kind = effectiveAssistantTurnKind(role);
+    return kind ? { score: score * ASSISTANT_TURN_MALUS_FACTOR, kind } : { score, kind: null };
 }
 
 function getCachedQueryEmbedding(query: string): number[] | null {
@@ -1065,6 +1156,13 @@ interface RawSearchResult {
      */
     agentReportKind?: AgentReportKind | null;
     /**
+     * #4992 (a): `assistant_turn` when this chunk is agent-authored prose (the
+     * payload's role is `assistant`) and no stronger class already recognised
+     * it, or null/absent for a human turn. De-ranked like the other three and,
+     * like them, never dropped from the index.
+     */
+    assistantTurnKind?: AssistantTurnKind | null;
+    /**
      * Set only on split continuations (part > 1); absent means the chunk is whole.
      * 'tool_result' = the parent chunk IS machine output (any recognised kind -
      * the exact kind travels in machineOutputKind); 'not_tool_result' = the parent
@@ -1184,6 +1282,11 @@ interface GroupedTask {
         // REPORT from the slots reserved for human-authored passages (the snippet
         // may start anywhere, so re-classifying it there would miss the opening).
         agent_report_kind?: AgentReportKind | null;
+        // #4992 (a): carried so the passage-slot composition and the q4 rubric
+        // can exclude agent-authored prose from the slots reserved for
+        // human-authored passages (the snippet is cut around the query; the
+        // role is not reliably in it, so the carried kind is read instead).
+        assistant_turn_kind?: AssistantTurnKind | null;
         tool_continuation_status?: RawSearchResult['toolContinuationStatus'];
         chunk_type: string | undefined;
         role: string | undefined;
@@ -1212,6 +1315,8 @@ interface ToolContinuationDiagnostics {
     harnessCarried: Partial<Record<HarnessTurnKind, number>>;
     /** #4992: same, for the parent's agent REPORT (`agent_report_malus`). */
     agentReportCarried: Partial<Record<AgentReportKind, number>>;
+    /** #4992 (a): same, for the parent's authorship (`assistant_turn_malus`). */
+    assistantTurnCarried: Partial<Record<AssistantTurnKind, number>>;
 }
 
 async function classifyToolContinuations(
@@ -1223,7 +1328,7 @@ async function classifyToolContinuations(
         && !r.machineOutputKind
     );
     const diagnostics: ToolContinuationDiagnostics = {
-        classified: 0, unresolved: [], harnessCarried: {}, agentReportCarried: {},
+        classified: 0, unresolved: [], harnessCarried: {}, agentReportCarried: {}, assistantTurnCarried: {},
     };
     if (candidates.length === 0) return diagnostics;
 
@@ -1265,6 +1370,13 @@ async function classifyToolContinuations(
             // under the same policy switch as every other consumer.
             const parentHarnessKind = original ? effectiveHarnessTurnKind(original) : null;
             const parentAgentReportKind = original ? effectiveAgentReportKind(original, point.payload?.role) : null;
+            // #4992 (a): authorship is a property of the WHOLE message as well. A
+            // continuation whose own payload carries no role inherits the parent's;
+            // when a stronger class already recognised the parent (machine output,
+            // harness envelope, agent report) the chunk is already taxed once.
+            const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
+                ? effectiveAssistantTurnKind(point.payload?.role)
+                : null;
             for (const result of parents.get(String(point.id)) ?? []) {
                 if (!original) continue;
                 // 'not_tool_result' is reserved for a PROVEN non-machine parent
@@ -1285,6 +1397,12 @@ async function classifyToolContinuations(
                     result.score *= AGENT_REPORT_MALUS_FACTOR;
                     result.relevance = interpretScore(result.score);
                     diagnostics.agentReportCarried[parentAgentReportKind] = (diagnostics.agentReportCarried[parentAgentReportKind] ?? 0) + 1;
+                }
+                if (parentAssistantKind && !result.assistantTurnKind) {
+                    result.assistantTurnKind = parentAssistantKind;
+                    result.score *= ASSISTANT_TURN_MALUS_FACTOR;
+                    result.relevance = interpretScore(result.score);
+                    diagnostics.assistantTurnCarried[parentAssistantKind] = (diagnostics.assistantTurnCarried[parentAssistantKind] ?? 0) + 1;
                 }
                 diagnostics.classified++;
             }
@@ -1318,6 +1436,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                 ...(r.machineOutputKind ? { machine_output_kind: r.machineOutputKind } : {}),
                 ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                 ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
+                ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
                 ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                 chunk_type: r.metadata.chunk_type,
                 role: r.metadata.role,
@@ -1349,6 +1468,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                     ...(r.machineOutputKind ? { machine_output_kind: r.machineOutputKind } : {}),
                     ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                     ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
+                ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
                     ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                     chunk_type: r.metadata.chunk_type,
                     role: r.metadata.role,
@@ -1579,6 +1699,12 @@ function isPassageChunk(chunk: GroupedTask['chunks'][number] | undefined): boole
         // kind is only set while the policy is on, so the rollback switch
         // restores the slot too.
         && !chunk?.agent_report_kind
+        // #4992 (a): an ASSISTANT turn is agent-authored prose — not a
+        // human-authored passage either. Read from the carried kind, same
+        // reason as the two classes above (the snippet is cut around the
+        // query). The kind is only set while the policy is on, so the
+        // rollback switch restores the slot too.
+        && !chunk?.assistant_turn_kind
         && chunk?.tool_continuation_status !== 'unknown';
 }
 
@@ -1851,7 +1977,7 @@ export async function collectAdjacentPassageCandidates(
             }
             // Prefer the longer qualifying neighbor; both directions are the
             // same distance from the anchor, so length is the only criterion.
-            let best: { message_index: number; payload: any; excerpt: string; harnessKind: HarnessTurnKind | null; agentKind: AgentReportKind | null } | undefined;
+            let best: { message_index: number; payload: any; excerpt: string; harnessKind: HarnessTurnKind | null; agentKind: AgentReportKind | null; assistantKind: AssistantTurnKind | null } | undefined;
             for (const mi of [anchor + 1, anchor - 1]) {
                 const turn = byMessage.get(mi);
                 if (!turn) continue;
@@ -1866,6 +1992,9 @@ export async function collectAdjacentPassageCandidates(
                 // #4992: same contract for the agent REPORT — a neighbouring cycle
                 // report must not be promoted as the group's representative either.
                 const agentKind = effectiveAgentReportKind(excerpt, role);
+                // #4992 (a): an assistant neighbour is agent prose — not a human
+                // passage either, whatever its length or form.
+                const assistantKind = effectiveAssistantTurnKind(role);
                 if (!isPassageChunk({
                     snippet: excerpt,
                     chunk_type: 'message_exchange',
@@ -1873,9 +2002,10 @@ export async function collectAdjacentPassageCandidates(
                     tool_continuation_status: 'not_tool_result',
                     harness_turn_kind: harnessKind,
                     agent_report_kind: agentKind,
+                    assistant_turn_kind: assistantKind,
                 } as GroupedTask['chunks'][number])) continue;
                 if (!best || excerpt.length > best.excerpt.length) {
-                    best = { message_index: mi, payload: turn.payload, excerpt, harnessKind, agentKind };
+                    best = { message_index: mi, payload: turn.payload, excerpt, harnessKind, agentKind, assistantKind };
                 }
             }
             if (!best) continue;
@@ -1887,6 +2017,7 @@ export async function collectAdjacentPassageCandidates(
                 machine_output_kind: null,
                 harness_turn_kind: best.harnessKind,
                 agent_report_kind: best.agentKind,
+                assistant_turn_kind: best.assistantKind,
                 tool_continuation_status: 'not_tool_result',
                 chunk_type: 'message_exchange',
                 role: String(best.payload?.role ?? 'unknown'),
@@ -2449,6 +2580,8 @@ export const searchTasksByContentTool = {
             let harnessTurnApplied = 0;
             const agentReportByKind: Partial<Record<AgentReportKind, number>> = {};
             let agentReportApplied = 0;
+            const assistantTurnByKind: Partial<Record<AssistantTurnKind, number>> = {};
+            let assistantTurnApplied = 0;
             const results: RawSearchResult[] = rawPointsAll.map((result: any): RawSearchResult | null => {
                 // #982 FIX: Prefer full content for snippet extraction (content_summary is only 200 chars)
                 const fullContent = String(result.payload?.content || result.payload?.content_summary || '');
@@ -2511,7 +2644,20 @@ export const searchTasksByContentTool = {
                     agentReportApplied++;
                     agentReportByKind[agentReport.kind] = (agentReportByKind[agentReport.kind] || 0) + 1;
                 }
-                const score = agentReport.score;
+                // #4992 (a): authorship de-rank. ONE CLASS, ONE MALUS — a chunk a
+                // stronger class already recognised (machine output, harness
+                // turn, agent report) is already taxed for its non-human origin
+                // and pays nothing here; the authorship malus fires on
+                // assistant-authored PROSE only. De-ranked, never dropped: this
+                // one deliberately does not feed the `return null` above.
+                const assistantTurn = (machineKind !== null || harnessKind !== null || agentReportKind !== null)
+                    ? { score: agentReport.score, kind: null as AssistantTurnKind | null }
+                    : applyAssistantTurnMalus(agentReport.score, result.payload?.role);
+                if (assistantTurn.kind) {
+                    assistantTurnApplied++;
+                    assistantTurnByKind[assistantTurn.kind] = (assistantTurnByKind[assistantTurn.kind] || 0) + 1;
+                }
+                const score = assistantTurn.score;
                 // #2609 V3: raw ints for the handle — message_position is a display
                 // string and cannot drive a conversation_browser re-expansion.
                 const messageIndex = typeof result.payload?.message_index === 'number'
@@ -2527,6 +2673,7 @@ export const searchTasksByContentTool = {
                     machineMalusApplied: !!machine.kind,
                     harnessTurnKind: harnessKind,
                     agentReportKind: agentReportKind,
+                    assistantTurnKind: assistantTurn.kind,
                     originalChunkId: typeof result.payload?.original_chunk_id === 'string'
                         ? result.payload.original_chunk_id : undefined,
                     chunkIndex: typeof result.payload?.chunk_index === 'number' ? result.payload.chunk_index : undefined,
@@ -2559,7 +2706,7 @@ export const searchTasksByContentTool = {
 
             const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled())
                 ? await classifyToolContinuations(results, qdrant, collectionName)
-                : { classified: 0, unresolved: [] as string[], harnessCarried: {}, agentReportCarried: {} };
+                : { classified: 0, unresolved: [] as string[], harnessCarried: {}, agentReportCarried: {}, assistantTurnCarried: {} };
             // #4992: the kinds a continuation inherited from its parent are counted
             // on the same report as the kinds recognised on the chunk's own opening.
             for (const [kind, count] of Object.entries(continuationDiagnostics.harnessCarried)) {
@@ -2569,6 +2716,10 @@ export const searchTasksByContentTool = {
             for (const [kind, count] of Object.entries(continuationDiagnostics.agentReportCarried)) {
                 agentReportApplied += count;
                 agentReportByKind[kind as AgentReportKind] = (agentReportByKind[kind as AgentReportKind] ?? 0) + count;
+            }
+            for (const [kind, count] of Object.entries(continuationDiagnostics.assistantTurnCarried)) {
+                assistantTurnApplied += count;
+                assistantTurnByKind[kind as AssistantTurnKind] = (assistantTurnByKind[kind as AssistantTurnKind] ?? 0) + count;
             }
             const adjustedResults = results.filter(result => {
                 // Provenance can reveal tool output that a fragment alone could not
@@ -2905,6 +3056,18 @@ export const searchTasksByContentTool = {
                             by_kind: agentReportByKind,
                             factor: AGENT_REPORT_MALUS_FACTOR,
                             enabled: isAgentReportMalusEnabled(),
+                        }
+                    } : {}),
+                    // #4992 (a): assistant-authorship de-rank observability, same quiet
+                    // convention. `applied` counts assistant PROSE chunks only (the
+                    // one-class-one-malus guard above), so a reader does not mistake
+                    // it for the share of the corpus that is agent-authored.
+                    ...(assistantTurnApplied > 0 || !isAssistantTurnMalusEnabled() ? {
+                        assistant_turn_malus: {
+                            applied: assistantTurnApplied,
+                            by_kind: assistantTurnByKind,
+                            factor: ASSISTANT_TURN_MALUS_FACTOR,
+                            enabled: isAssistantTurnMalusEnabled(),
                         }
                     } : {}),
                     // #2609 review (MAJOR 2): the residual between the requested budget and what
