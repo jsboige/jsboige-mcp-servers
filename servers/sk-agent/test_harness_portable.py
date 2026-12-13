@@ -187,6 +187,35 @@ def test_every_copied_file_carries_the_provenance_header():
     assert missing == []
 
 
+# ------------------------------------------------------------------ bundled inputs
+def test_the_gate_and_the_conventions_are_read_from_the_harness_tree(tmp_path, monkeypatch):
+    """Until 13/12 the harness read two of its inputs from another repository, jsboige/vllm.
+    The scheduler's default --gate named harness/swift_capacity_gate.py, where no file was
+    (ai-01 passed $NBCODER_GATE), and --conventions defaulted to a vllm path that reads as
+    EMPTY on a seat without that repo: notebooks built with no delivery conventions,
+    silently. Both are bundled here and are the defaults."""
+    monkeypatch.delenv("NBCODER_GATE", raising=False)
+    gate = HARNESS / "swift_capacity_gate.py"
+    scheduler = _load("harness_nb_coder_scheduler_gate", HARNESS / "nb_coder" / "nb_coder_scheduler.py")
+    args = scheduler.parse_args(["--queue", str(tmp_path / "q"), "--state-dir", str(tmp_path / "s"),
+                                 "--repo", str(tmp_path), "--max-active", "1"])
+    assert Path(args.gate) == gate and gate.is_file()
+    import subprocess
+    import sys
+    probe = subprocess.run([sys.executable, str(gate), "--selftest"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=120)
+    assert probe.returncode == 0, probe.stdout[-300:] + probe.stderr[-300:]
+
+    conventions = HARNESS / "nb_coder" / "nb-coder-conventions.md"
+    driver = _load("harness_nb_coder_driver_conv", HARNESS / "nb_coder" / "nb_coder_driver.py")
+    assert driver.CONVENTIONS == conventions and conventions.is_file()
+    assert 'default=str(nbcd.CONVENTIONS)' in (HARNESS / "nb_coder" / "nb_coder_verify.py").read_text(
+        encoding="utf-8")
+    text = driver.read_conventions(str(conventions))   # the header is the file's, not the prompt's
+    assert text.startswith("# Conventions de livraison") and "<!--" not in text
+    assert "jamais dans le premier paragraphe" in text
+
+
 # ------------------------------------------------------------------ CI wiring
 def _sk_agent_pytest_lines() -> list[str]:
     ci = HERE.parents[1] / ".github" / "workflows" / "ci.yml"

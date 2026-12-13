@@ -70,12 +70,15 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 HERE = Path(__file__).resolve().parent
-# Anchor for the vllm-side defaults (scratch dirs, conventions doc). Inside the jsboige/vllm
-# fork this is the repo root; installed anywhere else -- the mutualised copy under
+# Anchor for the vllm-side defaults (scratch dirs). Inside the jsboige/vllm fork this is the
+# repo root; installed anywhere else -- the mutualised copy under
 # servers/sk-agent/harness/ (roo-extensions #4781) -- it falls back to this directory so the
-# defaults stay on-disk instead of naming a seat's tree.
+# defaults stay on-disk instead of naming a seat's tree. What the harness READS is bundled
+# beside it instead (nb-coder-conventions.md, ../swift_capacity_gate.py): a default that
+# names another repository reads nothing on a seat without it.
 _VLLM_CAND = HERE.parents[3]
 VLLM_ROOT = _VLLM_CAND if (_VLLM_CAND / "myia_vllm").is_dir() else HERE
+CONVENTIONS = HERE / "nb-coder-conventions.md"
 
 
 def _sk_dir() -> Path:
@@ -1821,11 +1824,15 @@ def _cut(text: str, limit: int, label: str, tail: bool = False) -> str:
 
 
 def read_conventions(path: str | None) -> str:
+    """The conventions as the prompts carry them. A leading HTML comment is dropped: it is the
+    provenance header the harness tree requires of every file, written for the reader."""
     if not path:
         return ""
     p = Path(path)
     try:
-        return p.read_text(encoding="utf-8").strip() if p.is_file() else ""
+        if not p.is_file():
+            return ""
+        return re.sub(r"\A\s*<!--.*?-->\s*", "", p.read_text(encoding="utf-8"), flags=re.S).strip()
     except Exception:
         return ""
 
@@ -12183,8 +12190,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fresh-worktree", action="store_true")
     ap.add_argument("--out-dir", default=str(VLLM_ROOT / ".tmp/nbcoder"))
     ap.add_argument("--agent", default="notebook-auditor", help="sk-agent agent id")
-    ap.add_argument("--conventions",
-                    default=str(VLLM_ROOT / "myia_vllm/docs/adoption/nb-coder-conventions.md"),
+    ap.add_argument("--conventions", default=str(CONVENTIONS),
                     help="house rules injected into the prompts ('' disables)")
     ap.add_argument("--intention", default="volet vllm du harnais nb-coder (passe a blanc)")
     ap.add_argument("--claim", action="store_true", help="post the [CLAIMED] comment (off in dry)")
