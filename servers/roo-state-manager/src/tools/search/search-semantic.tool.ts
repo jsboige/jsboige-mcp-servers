@@ -784,10 +784,11 @@ function applyAgentReportMalus(
 // the index.
 //
 // ONE CLASS, ONE MALUS: the authorship malus fires only on chunks no stronger
-// class already recognised — a tool result is machine output, a compaction
-// summary is a harness turn, a cycle report is an agent report; taxing them
-// again for being assistant-authored would charge one chunk twice for the
-// same non-human origin.
+// class already recognised — a RECOGNISED tool result is machine output, a
+// compaction summary is a harness turn, a cycle report is an agent report;
+// taxing them again for being assistant-authored would charge one chunk twice
+// for the same non-human origin. An UNRECOGNISED tool result is prose by the
+// #4352 residue: it is then charged as assistant prose, exactly once.
 //
 // Rollback / A-B: SEMANTIC_ASSISTANT_TURN_MALUS=0. The switch covers the
 // WHOLE handling — malus, carried kind, passage slot, q4 rubric — like
@@ -1370,9 +1371,10 @@ async function classifyToolContinuations(
             // under the same policy switch as every other consumer.
             const parentHarnessKind = original ? effectiveHarnessTurnKind(original) : null;
             const parentAgentReportKind = original ? effectiveAgentReportKind(original, point.payload?.role) : null;
-            // #4992 (a): authorship is a property of the WHOLE message as well. A
-            // continuation whose own payload carries no role inherits the parent's;
-            // when a stronger class already recognised the parent (machine output,
+            // #4992 (a): authorship is a property of the WHOLE message as well:
+            // the continuation is judged on its parent's role (part 1 of the same
+            // message) — a continuation carries no role of its own to consult.
+            // When a stronger class already recognised the parent (machine output,
             // harness envelope, agent report) the chunk is already taxed once.
             const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
                 ? effectiveAssistantTurnKind(point.payload?.role)
@@ -1468,7 +1470,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                     ...(r.machineOutputKind ? { machine_output_kind: r.machineOutputKind } : {}),
                     ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                     ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
-                ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
+                    ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
                     ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                     chunk_type: r.metadata.chunk_type,
                     role: r.metadata.role,
