@@ -280,6 +280,9 @@ class ExecuteNotebookConsolidated:
                 parameters=parameters or {},
                 kernel=kernel_name,
                 timeout=timeout,
+                # #5376 : le drapeau était accepté ici puis jeté — le chemin
+                # sync forçait log_output=True dans papermill.
+                log_output=log_output,
             )
 
             execution_time = time.time() - start_time

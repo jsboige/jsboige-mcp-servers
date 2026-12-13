@@ -47,6 +47,25 @@ _PAPERMILL_BAR_RE = re.compile(
 #: Total wait stays under two seconds.
 _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 
+#: Bornes des journaux d'un job (#5376) : un job très bavard ne fait plus
+#: croître la mémoire du serveur sans limite. Les lignes les plus anciennes
+#: sont écartées au-delà, et leur nombre est compté — jamais silencieusement.
+_DEFAULT_MAX_LOG_LINES = 5000
+
+#: TTL d'un résultat partiel laissé par un run in-place interrompu (#5376).
+#: Au-delà, le prochain run sur le même notebook le supprime.
+_PARTIAL_OUTPUT_TTL_HOURS = 24
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Lit une date naïve comme UTC (#5376).
+
+    Les jobs de ce service écrivent leurs dates en UTC aware ; les dates
+    naïves viennent d'un appelant (état construit à la main, ancien job).
+    Comparer naïf et aware lève ``TypeError`` : on normalise d'abord.
+    """
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
 
 class JobStatus(Enum):
     """États possibles des jobs d'exécution asynchrone."""
@@ -87,25 +106,29 @@ class ExecutionJob:
     capture_threads: List[threading.Thread] = field(default_factory=list)
     #: Résultat partiel d'un run interrompu quand input == output (None sinon).
     partial_output_path: Optional[str] = None
+    #: Lignes écartées par les bornes de journal (#5376) — visible, jamais tu.
+    dropped_log_lines: int = 0
 
     @property
     def duration_seconds(self) -> Optional[float]:
-        """Calcule la durée d'exécution en secondes."""
+        """Calcule la durée d'exécution en secondes.
+
+        Les deux bornes se lisent dans la même horloge (#5376). Toutes deux
+        naïves : ``datetime.now()``, le même ``now`` que celui qui les a
+        produites. Une seule naïve : elle est lue comme UTC, convention de ce
+        service qui écrit ses propres dates en UTC aware. Jamais de comparaison
+        naïf/aware telle quelle (``TypeError``) ni de durée négative.
+        """
         if not self.started_at:
             return None
 
-        # Ensure timezone awareness for calculation
         start = self.started_at
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-
         end = self.ended_at
-        if end is None:
-            end = datetime.now(timezone.utc)
-        elif end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
+        if start.tzinfo is None and (end is None or end.tzinfo is None):
+            return ((end or datetime.now()) - start).total_seconds()
 
-        return (end - start).total_seconds()
+        end = _as_utc(end) if end is not None else datetime.now(timezone.utc)
+        return (end - _as_utc(start)).total_seconds()
 
 
 class AsyncJobService:
@@ -120,17 +143,32 @@ class AsyncJobService:
     ThreadPoolExecutor pour gestion thread-safe des jobs multiples.
     """
 
-    def __init__(self, max_concurrent_jobs: int = 5):
+    def __init__(
+        self,
+        max_concurrent_jobs: int = 5,
+        max_log_lines: int = _DEFAULT_MAX_LOG_LINES,
+        partial_output_ttl_hours: float = _PARTIAL_OUTPUT_TTL_HOURS,
+    ):
         """
         Initialise le gestionnaire d'exécution.
 
         Args:
             max_concurrent_jobs: Nombre maximum de jobs simultanés
+            max_log_lines: Lignes de journal conservées par flux et dans le
+                journal fusionné (#5376) ; au-delà, les plus anciennes sont
+                écartées et comptées dans ``dropped_log_lines``.
+            partial_output_ttl_hours: Âge au-delà duquel le prochain run sur
+                le même notebook supprime un ``.partial-*.ipynb`` abandonné
+                (#5376).
         """
+        if max_log_lines < 1:
+            raise ValueError("max_log_lines must be at least 1")
         self.jobs: Dict[str, ExecutionJob] = {}
         self.lock = threading.RLock()
         self.executor = ThreadPoolExecutor(max_workers=max_concurrent_jobs)
         self.max_concurrent_jobs = max_concurrent_jobs
+        self.max_log_lines = max_log_lines
+        self.partial_output_ttl_hours = partial_output_ttl_hours
         logger.info(
             f"AsyncJobService initialized with max {max_concurrent_jobs} concurrent jobs"
         )
@@ -388,11 +426,14 @@ class AsyncJobService:
         réussi le remplace atomiquement par la cible et ``partial_output_path``
         revient à ``None``. Sans input == output, la cible elle-même, comme
         avant.
+
+        ``input == output`` couvre le même fichier atteint par un autre nom :
+        un lien physique (``os.link``) a deux chemins résolus distincts mais
+        une seule cible sur disque (#5376).
         """
-        same_file = os.path.normcase(str(final_output.resolve())) == os.path.normcase(
-            str(Path(job.input_path).resolve())
-        )
+        same_file = self._same_file(final_output, Path(job.input_path))
         if same_file:
+            self._sweep_stale_partials(final_output)
             partial = final_output.with_name(
                 f"{final_output.stem}.partial-{job.job_id}.ipynb"
             )
@@ -400,6 +441,62 @@ class AsyncJobService:
             return partial
         job.partial_output_path = None
         return final_output
+
+    @staticmethod
+    def _same_file(path_a: Path, path_b: Path) -> bool:
+        """Même fichier sur disque, pas seulement le même chemin (#5376).
+
+        Deux chemins distincts peuvent désigner un seul fichier : un lien
+        physique (``os.link``), ou deux montages du même volume. Comparer les
+        chemins résolus laissait alors papermill réécrire l'entrée par son
+        autre nom ; ``os.path.samefile`` compare l'identité sur disque.
+        """
+        resolved_a = os.path.normcase(str(path_a.resolve()))
+        resolved_b = os.path.normcase(str(path_b.resolve()))
+        if resolved_a == resolved_b:
+            return True
+        try:
+            return os.path.samefile(path_a, path_b)
+        except OSError:
+            return False
+
+    def _sweep_stale_partials(self, final_output: Path) -> List[str]:
+        """Supprime les partiels abandonnés à côté du notebook cible (#5376).
+
+        Un run in-place interrompu laisse ``<stem>.partial-<job>.ipynb`` : sans
+        fin de vie, il s'accumule. Au démarrage du run suivant sur le même
+        notebook, ceux qui dépassent ``partial_output_ttl_hours`` sont retirés —
+        jamais ceux d'un job encore suivi, ni un fichier plus récent. Chaque
+        retrait est journalisé ; le retour liste les chemins supprimés.
+        """
+        removed: List[str] = []
+        cutoff = time.time() - self.partial_output_ttl_hours * 3600
+        try:
+            candidates = list(
+                final_output.parent.glob(f"{final_output.stem}.partial-*.ipynb")
+            )
+        except OSError as e:
+            logger.warning(
+                f"Cannot list partial outputs next to {final_output}: {e}"
+            )
+            return removed
+        for candidate in candidates:
+            try:
+                if candidate.stat().st_mtime > cutoff:
+                    continue
+                job_id = candidate.stem.rsplit(".partial-", 1)[-1]
+                if job_id in self.jobs:
+                    continue
+                candidate.unlink()
+                removed.append(str(candidate))
+                logger.info(f"Removed stale partial output {candidate}")
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                logger.warning(
+                    f"Cannot remove stale partial output {candidate}: {e}"
+                )
+        return removed
 
     def _replace_with_retry(self, source: Path, target: Path, job_id: str) -> None:
         """
@@ -445,8 +542,7 @@ class AsyncJobService:
                             # Use UTC aware datetime
                             now = datetime.now(timezone.utc)
                             entry = f"[{now.isoformat()}] {line.rstrip()}"
-                            job.stdout_buffer.append(entry)
-                            job.log_entries.append(("stdout", entry))
+                            self._record_line(job, "stdout", entry)
                             job.updated_at = now
             except Exception as e:
                 logger.warning(f"Error capturing stdout for job {job.job_id}: {e}")
@@ -459,8 +555,7 @@ class AsyncJobService:
                             # Use UTC aware datetime
                             now = datetime.now(timezone.utc)
                             entry = f"[{now.isoformat()}] {line.rstrip()}"
-                            job.stderr_buffer.append(entry)
-                            job.log_entries.append(("stderr", entry))
+                            self._record_line(job, "stderr", entry)
                             job.updated_at = now
             except Exception as e:
                 logger.warning(f"Error capturing stderr for job {job.job_id}: {e}")
@@ -472,6 +567,25 @@ class AsyncJobService:
         job.capture_threads = [stdout_thread, stderr_thread]
         stdout_thread.start()
         stderr_thread.start()
+
+    def _record_line(self, job: ExecutionJob, stream: str, entry: str) -> None:
+        """Range une ligne capturée sous les bornes de journal du job (#5376).
+
+        Trois listes grandissent avec les sorties (stdout, stderr, et le
+        journal fusionné ``log_entries``) ; un job très bavard les faisait
+        croître sans limite. Chacune garde les ``max_log_lines`` dernières
+        lignes. Les lignes qui sortent du journal fusionné sont comptées dans
+        ``dropped_log_lines`` : la troncature se voit, elle ne se devine pas.
+        """
+        buffer = job.stdout_buffer if stream == "stdout" else job.stderr_buffer
+        buffer.append(entry)
+        job.log_entries.append((stream, entry))
+        for lines in (buffer, job.log_entries):
+            overflow = len(lines) - self.max_log_lines
+            if overflow > 0:
+                del lines[:overflow]
+                if lines is job.log_entries:
+                    job.dropped_log_lines += overflow
 
     def _descendants_of(self, job: ExecutionJob) -> List[Any]:
         """Descendants vivants du processus d'un job (psutil), avant l'arrêt."""
@@ -950,7 +1064,7 @@ class AsyncJobService:
                         JobStatus.TIMEOUT,
                     ]
                     and job.ended_at
-                    and job.ended_at < cutoff_time
+                    and _as_utc(job.ended_at) < cutoff_time
                 ):
                     jobs_to_remove.append(job_id)
 
@@ -1114,9 +1228,14 @@ class AsyncJobService:
                         "so no output was produced"
                     )
             else:
+                # Un job démarré dont les tampons sont vides : mesuré faux que
+                # readline() taise les mises à jour à retour chariot — avec
+                # text=True elles arrivent comme des fins de ligne et les
+                # lignes de barre sont capturées (#5376). On ne blâme donc
+                # plus un mécanisme qui fonctionne : on dit ce qui est mesuré.
                 empty_reason = (
-                    "no line captured: papermill's --progress-bar writes "
-                    "carriage-return updates that readline() does not surface"
+                    "no line captured: the papermill process started but no "
+                    "output line reached the capture buffers"
                 )
                 if not job.log_output:
                     # Only a started job that had the option off can be told
@@ -1130,6 +1249,7 @@ class AsyncJobService:
         return {
             "stdout_lines": stdout_lines,
             "stderr_lines": stderr_lines,
+            "dropped_lines": job.dropped_log_lines,
             "capture_threads": len(threads),
             "capture_threads_alive": alive,
             "process_started": job.process is not None,
@@ -1412,7 +1532,7 @@ class AsyncJobService:
                 if cleanup_older_than:
                     if job.ended_at is None:
                         continue
-                    age_hours = (now - job.ended_at).total_seconds() / 3600
+                    age_hours = (now - _as_utc(job.ended_at)).total_seconds() / 3600
                     if age_hours < cleanup_older_than:
                         continue
 

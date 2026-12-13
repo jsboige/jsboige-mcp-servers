@@ -67,4 +67,15 @@ jobs:
         # arrival-ordered logs, input == output preserved on interruption,
         # --log-output pass-through. The Windows process-tree guard it holds
         # is skipped here (ubuntu) and runs on the Windows seats.
-        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py tests/test_issue_5364_async_job_honesty.py
+        # test_issue_5376_async_job_followups.py carries the #5364 verifier's
+        # follow-ups (roo-extensions #5376): bounded job logs, hard-link
+        # in-place runs, partial-file TTL, a portable fake-process tree kill,
+        # and log_output reaching papermill on the synchronous path.
+        # test_manage_async_job_consolidation.py carries the manage_async_job
+        # dispatcher guards (status/logs/cancel/list/cleanup, including the
+        # PENDING -> 0 % honesty of #5364). It was collected by NO selection
+        # (roo-extensions #5376): its assertions only ran locally.
+        # test_robustness.py carries the datetime and concurrency guards whose
+        # two tests were red before #5376 (naive/aware comparison, and the
+        # multi-thread patch of subprocess.Popen -- defect #4481 W2).
+        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py tests/test_issue_5364_async_job_honesty.py tests/test_issue_5376_async_job_followups.py tests/test_manage_async_job_consolidation.py tests/test_robustness.py
