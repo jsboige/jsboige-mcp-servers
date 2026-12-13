@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { existsSync } from 'node:fs';
 import {
   AuthorSchema,
   IntercomMessageSchema,
@@ -646,6 +647,15 @@ describe('dashboardToolMetadata', () => {
 
   it('has non-empty description', () => {
     expect(dashboardToolMetadata.description.length).toBeGreaterThan(50);
+  });
+
+  it('user_questions (#5295): the compact description points at a doc that exists', () => {
+    // The published description is capped by the schema-budget ratchet
+    // (../../__tests__/published-schema-budget.test.ts): the detail lives in the
+    // doc, so a pointer to a moved or deleted file would lose it silently.
+    const doc = 'docs/roosync/USER-QUESTIONS-USAGE.md';
+    expect(dashboardToolMetadata.description).toContain(doc);
+    expect(existsSync(new URL(`../../../../${doc}`, import.meta.url))).toBe(true);
   });
 
   it('has valid JSON Schema inputSchema', () => {
