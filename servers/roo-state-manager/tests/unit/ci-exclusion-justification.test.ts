@@ -36,11 +36,13 @@ import path from 'node:path';
 import {
   auditJustifications,
   classifyEntries,
+  isHygieneEntry,
   parseCiExclusions,
   parseExcludeSrc,
   parseJustificationRegistry,
 } from '../../scripts/count-ci-exclusions.mjs';
 import { WINDOWS_ONLY_TESTS } from '../../scripts/windows-only-tests.mjs';
+import windowsConfig from '../../vitest.config.ci.windows.js';
 
 describe('CI exclusion justification-guard (roo-extensions#5343)', () => {
   const audit = auditJustifications();
@@ -318,7 +320,8 @@ describe('justification row checks — the row must state something (roo-extensi
 
 /**
  * Top-level job blocks of a workflow: `{ id, body }`, `body` being the block's
- * lines. Layout rule relied upon: job ids sit at two spaces under `jobs:`.
+ * lines. Layout rule relied upon: job ids sit at two spaces under `jobs:`; a
+ * trailing comment on the id line does not merge the job into the previous one.
  */
 function splitWorkflowJobs(workflow: string): { id: string; body: string }[] {
   const lines = workflow.replaceAll('\r\n', '\n').split('\n');
@@ -326,11 +329,33 @@ function splitWorkflowJobs(workflow: string): { id: string; body: string }[] {
   if (from === -1) throw new Error('workflow has no "jobs:" section');
   const jobs: { id: string; body: string }[] = [];
   for (const line of lines.slice(from + 1)) {
-    const id = line.match(/^ {2}([\w-]+):\s*$/);
+    const id = line.match(/^ {2}([\w-]+):\s*(?:#.*)?$/);
     if (id) jobs.push({ id: id[1], body: '' });
     else if (jobs.length > 0) jobs[jobs.length - 1].body += `${line}\n`;
   }
   return jobs;
+}
+
+/** Comment lines dropped: a name met in a comment is not a command. */
+function withoutCommentLines(block: string): string {
+  return block
+    .split('\n')
+    .filter((line) => !/^\s*#/.test(line))
+    .join('\n');
+}
+
+const WINDOWS_CONFIG_INVOCATION = /--config\s+vitest\.config\.ci\.windows\.ts/;
+
+/**
+ * Ids of the top-level jobs that INVOKE the Windows config. Filtering on the raw
+ * block would not do: the Windows job's own comment names the config, so the
+ * guard stayed green with the test step deleted or repointed to the CI config
+ * (measured by an independent review, roo-extensions#5348).
+ */
+function jobsRunningWindowsConfig(workflow: string): string[] {
+  return splitWorkflowJobs(workflow)
+    .filter((job) => WINDOWS_CONFIG_INVOCATION.test(withoutCommentLines(job.body)))
+    .map((job) => job.id);
 }
 
 describe('workflow job splitter — behaviour on a synthetic workflow', () => {
@@ -367,6 +392,36 @@ describe('workflow job splitter — behaviour on a synthetic workflow', () => {
   it('refuses a workflow without a jobs section instead of returning an empty list', () => {
     expect(() => splitWorkflowJobs('name: CI\n')).toThrow(/jobs:/);
   });
+
+  it('keeps a job whose id line carries a trailing comment instead of merging it into the previous job', () => {
+    const commented = SYNTHETIC.replace('  windows:', '  windows: # needs PowerShell');
+    expect(splitWorkflowJobs(commented).map(({ id }) => id)).toEqual(['linux', 'windows']);
+  });
+});
+
+describe('Windows-config invocation detector — a comment is not a run', () => {
+  const job = (lines: string[]) => ['name: CI', 'on: push', 'jobs:', '  windows:', ...lines, ''].join('\n');
+  const run = (config: string) => `      - run: npm run test:run -- --config ${config}`;
+  const comment = '    # runs vitest.config.ci.windows.ts';
+
+  it('counts the config only when a command line passes it to --config', () => {
+    expect(jobsRunningWindowsConfig(job([comment, run('vitest.config.ci.windows.ts')]))).toEqual(['windows']);
+    expect(jobsRunningWindowsConfig(job([comment]))).toEqual([]);
+    expect(jobsRunningWindowsConfig(job([comment, run('vitest.config.ci.ts')]))).toEqual([]);
+  });
+
+  it('reads a block-form run step like a single-line one', () => {
+    expect(
+      jobsRunningWindowsConfig(
+        job(['      - run: |', '        npx vitest run --config vitest.config.ci.windows.ts'])
+      )
+    ).toEqual(['windows']);
+  });
+
+  it('counts both jobs when two invoke it — the real-workflow guard refuses that', () => {
+    const two = ['name: CI', 'on: push', 'jobs:', '  a:', run('vitest.config.ci.windows.ts'), '  b:', run('vitest.config.ci.windows.ts'), ''].join('\n');
+    expect(jobsRunningWindowsConfig(two)).toEqual(['a', 'b']);
+  });
 });
 
 describe('Windows job guard (roo-extensions#5348) — the rows citing the tracker are the files the windows-latest job runs', () => {
@@ -391,13 +446,17 @@ describe('Windows job guard (roo-extensions#5348) — the rows citing the tracke
     }
   });
 
-  it('one job of the CI workflow runs on windows-latest and runs the Windows config; no other job names it', () => {
-    const jobs = splitWorkflowJobs(readFileSync(WORKFLOW, 'utf8'));
-    const windows = jobs.filter((job) => /^\s*runs-on:\s*windows-latest\s*$/m.test(job.body));
-    expect(windows.map((job) => job.id)).toHaveLength(1);
-    expect(windows[0].body).toMatch(/vitest\.config\.ci\.windows\.ts/);
-    expect(jobs.filter((job) => /vitest\.config\.ci\.windows\.ts/.test(job.body)).map((job) => job.id)).toEqual([
-      windows[0].id,
-    ]);
+  it('exactly the roo-state-manager-windows job invokes the Windows config, on a Windows runner', () => {
+    const workflow = readFileSync(WORKFLOW, 'utf8');
+    expect(jobsRunningWindowsConfig(workflow)).toEqual(['roo-state-manager-windows']);
+    const windows = splitWorkflowJobs(workflow).find((job) => job.id === 'roo-state-manager-windows');
+    expect(windows?.body ?? '').toMatch(/^\s*runs-on:\s*['"]?windows-/m);
+  });
+
+  it('the Windows config excludes nothing but hygiene — no declared exclusion of the CI or unit config reaches this leg', () => {
+    const excluded = windowsConfig.test?.exclude ?? [];
+    expect(excluded.filter((entry) => !isHygieneEntry(entry))).toEqual([]);
+    expect(excluded.length).toBeGreaterThan(0);
+    expect(windowsConfig.test?.include).toEqual(WINDOWS_ONLY_TESTS);
   });
 });

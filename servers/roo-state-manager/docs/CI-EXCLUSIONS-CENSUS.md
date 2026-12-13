@@ -254,7 +254,9 @@ Le job Linux tourne sur `ubuntu-22.04` ; ces tests requièrent Windows PowerShel
 `roo-state-manager-windows` (`.github/workflows/ci.yml`, `windows-latest`) exécute ces 6 fichiers et eux
 seuls, sous `vitest.config.ci.windows.ts` — la config CI (mêmes `setupFiles`, même environnement), avec
 l'`include` limité à cette liste (`scripts/windows-only-tests.mjs`) et l'exclusion de ces 6 fichiers levée
-pour ce job seul. Les entrées restent donc au tableau `exclude` du job Linux ; la liste, le tableau, le
+pour ce job seul. Son `exclude` ne garde que l'hygiène (le classificateur de ce censier décide) : aucune
+exclusion déclarée du config CI ni du config unit n'est héritée, sans quoi un glob qui matcherait un fichier
+de la liste réduirait la jambe en silence. Les entrées restent donc au tableau `exclude` du job Linux ; la liste, le tableau, le
 registre et le job sont liés par la garde `Windows job guard` de
 `tests/unit/ci-exclusion-justification.test.ts`. Le contrôle d'exécution manuel entre deux runs
 (roo-extensions#4194 point 3, arbitrage ai-01 du 14/10) est doublé d'un contrôle automatisé, pas retiré :
@@ -262,11 +264,12 @@ l'arbitrage du 14/10 écartait une passe locale périodique, pas un job de CI.
 
 **Premier tir sur `windows-latest`** (run
 [49135720340](https://github.com/jsboige/jsboige-mcp-servers/actions/runs/49135720340), job `151148889477`,
-2026-12-13, image « Microsoft Windows Server 2025 ») : job vert en 88 s — checkout 10 s, Node 8 s, `npm ci`
-38 s, build core 3 s, build roo-state-manager 19 s, tests 5 s (vitest : 6 fichiers, `Duration 2.82s`). Les 6
-fichiers passent avec 29 / 21 / 65 / 28 / 3 / 13 tests, soit les 159 du tableau ci-dessous (la ligne de total
-`Tests` n'a pas été capturée dans le journal du job ; le compte est la somme des 6 fichiers). Le job Linux du
-même run dure 436 s : la jambe Windows tourne en parallèle et n'ajoute 0 s à la durée du workflow.
+2026-12-13, image « Microsoft Windows Server 2025 ») : job vert en 88 s (16:46:27Z → 16:47:55Z) — checkout
+10 s, Node 8 s, `npm ci` 38 s, build core 3 s, build roo-state-manager 19 s, tests 5 s (vitest : 6 fichiers,
+`Test Files 6 passed (6)`, `Tests 159 passed (159)`, `Duration 2.82s`). Les 6 fichiers passent avec, dans
+l'ordre du tableau ci-dessous, 29 / 65 / 21 / 28 / 3 / 13 tests. Le job Linux du même run dure 436 s
+(16:49:07Z → 16:56:23Z) : il a démarré après la fin de la jambe Windows, donc ce run n'a pas allongé le
+workflow — ce qui vaut tant que les runners ne sont pas le goulot, pas en général.
 
 | Entrée | Tests | Datée |
 |---|---|---|

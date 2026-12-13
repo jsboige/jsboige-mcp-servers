@@ -22,7 +22,7 @@ npm run build && npx vitest run --config vitest.config.ci.ts
 | `vitest.config.ts` | Local dev | Only e2e/timeouts |
 | `vitest.config.ci.ts` | CI (GitHub Actions) | + 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
 
-The Windows leg of the CI (`roo-state-manager-windows` job, `windows-latest`) runs the 6 files that config excludes on Linux because they need Windows PowerShell / APPDATA, and only those: `vitest.config.ci.windows.ts` is the CI config with its include narrowed to that list. Run it locally on Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
+The Windows leg of the CI (`roo-state-manager-windows` job, `windows-latest`) runs the 6 files that config excludes on Linux because they need Windows PowerShell / APPDATA, and only those: `vitest.config.ci.windows.ts` is the CI config with its include narrowed to that list and its exclusions reduced to the hygiene ones (no declared exclusion is inherited). Run it locally on Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
 
 ### CI failure notifications
 
