@@ -482,8 +482,9 @@ async def main() -> int:
     # 1,917 s (the last one 12,972 tokens). A full ICT-02 audit took 4,431 s = 74 min, its stage C
     # alone about 3,457 s. sk-agent raises the ceiling to max(this, the model's request_timeout_s
     # + 30 s): that budget bounds ONE turn (2,400 s), this one bounds the stage, so it must exceed
-    # it. register_hourly.ps1 gives the task 2 stages + a margin: a pass killed there publishes
-    # nothing, since the runner writes the landing index only after the driver returns.
+    # it. The runner bounds the pass itself (PASS_BUDGET_S, nb_audit_runner.py): the task limit
+    # never reaches it (register_hourly.ps1), and a pass cut there publishes only what is finished,
+    # since the runner writes the landing index only after the driver returns.
     ap.add_argument("--timeout", type=int, default=3600, help="call_agent budget per stage (s)")
     ap.add_argument("--max-tokens", type=int, default=16384,
                     help="per LLM turn; a turn that reaches it costs about 17 min at the measured rate")

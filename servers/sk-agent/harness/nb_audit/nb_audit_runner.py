@@ -23,7 +23,8 @@ One run = one bounded batch, then exit; a user-level scheduled task calls it hou
 
 Nothing is posted anywhere from here: nb_audit_deliver.py sends the new records to each
 bot on the channel it reads, and the bot's FULL READ decides.
-A lock file prevents overlapping runs; a run killed mid-batch resumes at the next one.
+A lock held for exactly the life of the pass prevents overlapping runs; a run killed mid-batch
+resumes at the next one.
 
     python nb_audit_runner.py --series 17107 17239 --per-series 4 --dry-run
     python nb_audit_runner.py --ledger Hermes=<ledger.json> --repo <clone> --dry-run
@@ -46,14 +47,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "nb_audit_driver.py"
 
-# How long a runner.lock may look alive. The lock is written once, at the start of the pass, and
-# never refreshed, so its age is the age of the PASS. The pass is bounded by the task limit
-# (register_hourly.ps1: PT4H since 07/12) -- the scheduler kills the tree at the limit -- so a
-# lock older than the limit plus a grace is definitely orphaned, while a lock younger than the
-# limit may still belong to a live pass. The old 3 h was below the limit: between 3 h and 4 h a
-# live pass read as abandoned and a manual launch could double-run it (the scheduler itself
-# cannot: MultipleInstancesPolicy=IgnoreNew). Pinned by test_nb_audit_budgets.py.
-STALE_LOCK_S = 4 * 3600 + 900
+# What excludes two passes from each other, and bounds one: this file, not the scheduler. The
+# task's action is wscript.exe on a launcher whose Run(..., 0, False) returns at once
+# (register_hourly.ps1): the instance is over within seconds, so ExecutionTimeLimit never
+# reaches the detached tree and IgnoreNew never finds one running. Until 13/12 the lock was an
+# AGE rule (4 h 15, written once): a live pass past that age read as abandoned and the next
+# hourly launch double-ran it. Since then:
+#   - runner.lock is the OS's for exactly as long as its holder lives (take_lock): two launches
+#     at the same instant, or one on a pass of any age, meet one winner;
+#   - PASS_BUDGET_S ends a pass that overran -- the bound the task limit was believed to put on
+#     it. The driver's worst case for one wave is 2 stages x up to 2 attempts x (--timeout +
+#     the 120 s its client adds), and the budget sits above it: it only cuts a tree that
+#     overran its own budgets.
+# Pinned by test_nb_audit_budgets.py.
+PASS_BUDGET_S = 4 * (3600 + 120) + 600
+LOCK_OFFSET = 1 << 16  # locked past the pid note, which the launches it turns away still read
 
 
 def _sk_dir() -> Path:
@@ -87,8 +95,45 @@ SECRET_PATTERNS = [
 ]
 
 
+def lock_note(lock: Path) -> str:
+    """The pid the lock names, for the log of the launch it turned away."""
+    try:
+        return lock.read_text(encoding="utf-8").strip() or "?"
+    except OSError:
+        return "?"
+
+
 def log(msg: str) -> None:
     print(f"[{datetime.now(timezone.utc).strftime('%H:%M:%SZ')}] {msg}", flush=True)
+
+
+def take_lock(lock: Path):
+    """The open handle that holds `lock` for this pass; None when a live pass holds it.
+
+    The lock is the OS's, so its life is the holder's: released when the holder exits, however
+    it exits, and refused to every other launch for as long as it runs. The file is never
+    removed -- a lock file that comes and goes is a second lock, and nobody holds that one.
+    A runner of the age rule still in memory when this tree is deployed does not see this
+    lock; its pass ends by itself.
+    """
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock, "a+", encoding="utf-8")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(LOCK_OFFSET)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(f"{os.getpid()}\n")
+    fh.flush()
+    return fh
 
 
 def publish_verdict(published: int, planned: int, driver_rc: int, errors: int) -> int:
@@ -417,7 +462,7 @@ def rest_hours(reason: str, cooldown_h: int, transport_h: int) -> int:
     """How long a notebook rests after this attempt: 0 = retried at the next pass.
 
     Only an ATTEMPT rests. `no record` means the driver never reached the notebook (it crashed or
-    the scheduler killed it mid-batch): before this rule it was parked a full day, when the pre-PR
+    the pass budget cut it mid-batch): before this rule it was parked a full day, when the pre-PR
     behaviour retried it at the next pass. A transport failure is transient -- the source of the two
     07/12 timeouts -- so it rests `transport_h`, not a day; a content failure rests the full
     cooldown. `--fail-cooldown 0` still means "retry every pass" for both classes.
@@ -486,26 +531,31 @@ def pick(items: list[str], catalogue: list[str], index: dict, repo: Path,
     return picked, ahead, unresolved, waved, pr_skip, at_rest
 
 
-def one_wave(plan: list, concurrency: int) -> list:
+def one_wave(plan: list, concurrency: int, start: int = 0) -> list:
     """At most `concurrency` notebooks, taken round-robin across the sources.
 
     The driver runs the whole plan under ONE semaphore of `concurrency`, so a pass lasts
-    ceil(len(plan) / concurrency) waves of 2 stages x --timeout. The hourly task kills its tree
-    at the limit (PT4H) and the runner publishes only after the driver returns: a pass that
-    overruns publishes NOTHING. One wave keeps the worst case at 2 x --timeout, half the limit.
+    ceil(len(plan) / concurrency) waves, each of 2 stages x up to 2 attempts x (--timeout +
+    the 120 s the client adds) -- not 2 x --timeout, an empty answer costs a second call.
+    One wave keeps that inside PASS_BUDGET_S; a pass that overruns it is cut there.
     Round-robin, because the plan is walked source by source: a plain cut would starve every
-    series at the tail of the list.
+    series at the tail of the list. The walk starts at another source every hour, since the
+    pass is hourly: restarted from the first one every time, it gave the tail of a list wider
+    than `concurrency` nothing at all.
     """
     if len(plan) <= concurrency:
         return plan
     pools: dict[str, list] = {}
     for entry in plan:
         pools.setdefault(entry[1], []).append(entry)   # [1] = source dir
+    names = list(pools)
+    first = start % len(names)
+    order = names[first:] + names[:first]
     kept = []
     while len(kept) < concurrency and any(pools.values()):
-        for entries in pools.values():
-            if entries and len(kept) < concurrency:
-                kept.append(entries.pop(0))
+        for name in order:
+            if pools[name] and len(kept) < concurrency:
+                kept.append(pools[name].pop(0))
     return kept
 
 
@@ -594,12 +644,11 @@ def main() -> int:
         ledgers.append((owner.strip(), lpath.strip()))
 
     landing, work = Path(args.landing), Path(args.work_dir)
-    work.mkdir(parents=True, exist_ok=True)
     lock = work / "runner.lock"
-    if lock.exists() and time.time() - lock.stat().st_mtime < STALE_LOCK_S:
-        log(f"another run holds {lock} (age {int(time.time() - lock.stat().st_mtime)} s); exit")
+    held = take_lock(lock)
+    if held is None:
+        log(f"another run holds {lock} (pid {lock_note(lock)}); exit")
         return 0
-    lock.write_text(str(os.getpid()), encoding="utf-8")
     try:
         repo = Path(args.repo)
         head = refresh_clone(repo) if not args.dry_run else git(repo, "rev-parse", "HEAD").strip()
@@ -680,7 +729,7 @@ def main() -> int:
         if len(plan) > args.concurrency:
             log(f"plan of {len(plan)} capped at --concurrency ({args.concurrency}): one wave "
                 f"per pass, round-robin across sources (see one_wave)")
-            plan = one_wave(plan, args.concurrency)
+            plan = one_wave(plan, args.concurrency, start=int(time.time() // 3600))
         if not plan:
             rc = idle_verdict(errors, at_rest_total, ahead_total)
             if rc and not errors:
@@ -703,7 +752,12 @@ def main() -> int:
         cmd = [str(SK_PY), str(DRIVER), "--repo", str(repo), "--out-dir", str(run_dir),
                "--concurrency", str(args.concurrency), *[p[3] for p in plan]]
         t0 = time.time()
-        rc = subprocess.run(cmd, cwd=str(HERE)).returncode
+        try:
+            rc = subprocess.run(cmd, cwd=str(HERE), timeout=PASS_BUDGET_S).returncode
+        except subprocess.TimeoutExpired:
+            rc = -1
+            log(f"driver killed at the pass budget ({PASS_BUDGET_S} s): the records it finished "
+                f"are published below, the others are retried at the next pass")
         log(f"driver rc={rc} in {time.time() - t0:.0f} s")
 
         published = 0
@@ -745,7 +799,7 @@ def main() -> int:
                          errors, verdict)
         return verdict
     finally:
-        lock.unlink(missing_ok=True)
+        held.close()
 
 
 if __name__ == "__main__":
