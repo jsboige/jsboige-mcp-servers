@@ -644,3 +644,191 @@ class TestTierRouting:
         out = self._run_with_timeout(2, self._slow_runner(0.2), timeout=0)
         assert out["response"] == "late review"
         assert "error" not in out
+
+
+# --- roo-extensions#5335: tier 1 reviews a diff the server fetches -----------
+#
+# Measured 12/12 on the deployed sk-agent: tier 1 asked the model to fetch the
+# diff through GitHub tools, ran 5 tool rounds (SK's auto-invoke bound) and
+# its final call without tools came back empty, 3 times out 3. The server now
+# fetches the diff and injects it into the prompt.
+
+import sk_agent  # noqa: E402 — the module object, for the seams patched below
+
+# The real helper, bound before the autouse stub below replaces the attribute.
+REAL_FETCH_5335 = sk_agent._fetch_review_diff
+
+DIFF_5335 = "diff --git a/servers/x.py b/servers/x.py\n+MARKER-DIFF-5335\n"
+
+TYPED_EMPTY_5335 = {
+    "error": (
+        "empty model response — 5 tool rounds exhausted the auto-invoke limit, "
+        "the final call without tools produced no output"
+    ),
+    "error_code": "auto_invoke_exhausted",
+    "tool_rounds": 5,
+    "auto_invoke_limit": 5,
+    "round_index": 5,
+    "model_used": "glm-5.3-flash",
+    "usage": {"prompt_tokens": 85111, "completion_tokens": 881},
+}
+
+
+@pytest.fixture(autouse=True)
+def _tier1_diff(monkeypatch):
+    """Tier 1 reads a diff the server fetches: stub the fetch for every test
+    of this module (the real fetch helper has its own tests below)."""
+    stub = AsyncMock(return_value={
+        "diff": DIFF_5335,
+        "diff_chars": len(DIFF_5335),
+        "diff_truncated": False,
+    })
+    monkeypatch.setattr(sk_agent, "_fetch_review_diff", stub)
+    return stub
+
+
+class TestTier1InjectedDiff:
+    """The REAL review_pr: what tier 1 asks the model, and what it returns."""
+
+    @staticmethod
+    def _run(tier=1, call_result=None, **kwargs):
+        mgr = MagicMock()
+        mgr.call_agent = AsyncMock(
+            return_value=call_result or {"response": "ok", "model_used": "m"}
+        )
+        runner = MagicMock()
+        runner.run = AsyncMock(return_value={
+            "response": "review ok",
+            "agents_used": [],
+            "conversation_type": "group_chat",
+        })
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)):
+            out = json.loads(asyncio.run(
+                review_pr(repo="o/r", pr_number=5335, tier=tier, **kwargs)
+            ))
+        return out, mgr, runner
+
+    def test_tier1_prompt_carries_the_fetched_diff(self, _tier1_diff):
+        out, mgr, _ = self._run()
+        prompt = mgr.call_agent.await_args.kwargs["prompt"]
+        _tier1_diff.assert_awaited_once_with("o/r", 5335)
+        assert DIFF_5335 in prompt
+        assert "review the provided diff" in prompt.lower()
+        assert "Use the GitHub tools to fetch the PR diff" not in prompt
+        assert "response" in out and "error" not in out
+
+    def test_tier2_keeps_the_tool_fetching_prompt(self, _tier1_diff):
+        """Tiers >= 2 legitimately explore with tools: unchanged."""
+        out, mgr, runner = self._run(tier=2)
+        prompt = runner.run.await_args.kwargs["prompt"]
+        assert "Use the GitHub tools to fetch the PR diff, files, and metadata." in prompt
+        assert "<pr_diff>" not in prompt and DIFF_5335 not in prompt
+        _tier1_diff.assert_not_awaited()
+        assert out["response"] == "review ok"
+        assert "diff_truncated" not in out and "diff_chars" not in out
+
+    def test_tier1_first_call_answer_is_a_verdict(self, _tier1_diff):
+        verdict = '{"verdict": "COMMENT", "confidence": "HIGH", "summary": "s"}'
+        out, mgr, _ = self._run(call_result={
+            "response": verdict, "model_used": "glm-5.3-flash", "round_index": 0,
+        })
+        assert out["response"] == verdict
+        assert "error" not in out and "error_code" not in out
+        mgr.call_agent.assert_awaited_once()
+        assert out["diff_truncated"] is False
+        assert out["diff_chars"] == len(DIFF_5335)
+
+    def test_typed_empty_error_reaches_the_caller(self, _tier1_diff):
+        out, _, _ = self._run(call_result=dict(TYPED_EMPTY_5335))
+        assert out["error_code"] == "auto_invoke_exhausted"
+        assert out["tool_rounds"] == 5
+        assert out["auto_invoke_limit"] == 5
+        assert out["round_index"] == 5
+        assert "empty model response" in out["error"]
+        assert out["usage"]["completion_tokens"] == 881
+        assert out["model_used"] == "glm-5.3-flash"
+        assert "response" not in out
+
+    def test_failed_diff_fetch_is_a_typed_error(self, monkeypatch):
+        """No silent fall back to the tool-fetching prompt: the model is
+        not even called."""
+        monkeypatch.setattr(sk_agent, "_fetch_review_diff", AsyncMock(return_value={
+            "error": "diff fetch failed — HTTP 404",
+            "error_code": "diff_fetch_failed",
+            "detail": "HTTP 404",
+        }))
+        out, mgr, _ = self._run()
+        assert out["error_code"] == "diff_fetch_failed"
+        assert out["detail"] == "HTTP 404"
+        assert "HTTP 404" in out["error"]
+        assert out["agent_used"] == "fast-reviewer"
+        assert out["tier"] == 1
+        assert "response" not in out
+        mgr.call_agent.assert_not_awaited()
+
+    # --- the fetch helper itself, the gh CLI replaced by a fake plugin ---
+
+    @staticmethod
+    def _fetch(monkeypatch, output: str) -> dict:
+        class _Plugin:
+            def get_pr_diff(self, pr_number, repo=""):
+                return output
+
+        monkeypatch.setattr(sk_agent, "GitHubPlugin", _Plugin)
+        return asyncio.run(REAL_FETCH_5335("o/r", 9))
+
+    def test_fetch_helper_returns_the_diff(self, monkeypatch):
+        got = self._fetch(monkeypatch, DIFF_5335)
+        assert got == {
+            "diff": DIFF_5335, "diff_chars": len(DIFF_5335), "diff_truncated": False,
+        }
+
+    def test_fetch_helper_names_the_gh_error(self, monkeypatch):
+        got = self._fetch(
+            monkeypatch, '{"error": "HTTP 404: pull request not found"}'
+        )
+        assert got["error_code"] == "diff_fetch_failed"
+        assert got["detail"] == "HTTP 404: pull request not found"
+
+    def test_fetch_helper_names_an_empty_diff(self, monkeypatch):
+        got = self._fetch(monkeypatch, "   \n")
+        assert got["error_code"] == "diff_fetch_failed"
+        assert "empty diff" in got["detail"]
+
+    def test_fetch_helper_without_the_plugin_is_a_typed_error(self, monkeypatch):
+        monkeypatch.setattr(sk_agent, "HAS_GITHUB_PLUGIN", False)
+        got = asyncio.run(REAL_FETCH_5335("o/r", 9))
+        assert got["error_code"] == "diff_fetch_failed"
+        assert "plugin" in got["detail"]
+
+    # --- the explicit bound: never a silent truncation ---
+
+    def test_oversized_diff_is_cut_at_a_line_and_declared(self, monkeypatch):
+        bound = sk_agent.TIER1_DIFF_MAX_CHARS
+        line = "+x" + "y" * 47 + "\n"  # 50 characters
+        big = line * (bound // 50 + 2)
+        got = self._fetch(monkeypatch, big)
+        stripped = big  # injected verbatim: nothing is stripped
+        assert got["diff_truncated"] is True
+        assert got["diff_chars"] == len(stripped)
+        assert len(got["diff"]) <= bound
+        assert got["diff"] == stripped[: len(got["diff"])]
+        assert stripped[len(got["diff"])] == "\n"  # cut on a line boundary
+
+    def test_diff_at_the_bound_is_not_truncated(self, monkeypatch):
+        exact = "ab" * (sk_agent.TIER1_DIFF_MAX_CHARS // 2)
+        got = self._fetch(monkeypatch, exact)
+        assert got["diff_truncated"] is False
+        assert got["diff"] == exact and got["diff_chars"] == len(exact)
+
+    def test_truncation_is_declared_in_prompt_and_result(self, monkeypatch):
+        monkeypatch.setattr(sk_agent, "_fetch_review_diff", AsyncMock(return_value={
+            "diff": "d", "diff_chars": 76315, "diff_truncated": True,
+        }))
+        out, mgr, _ = self._run()
+        prompt = mgr.call_agent.await_args.kwargs["prompt"]
+        assert "TRUNCATED" in prompt
+        assert "76315" in prompt
+        assert out["diff_truncated"] is True
+        assert out["diff_chars"] == 76315
