@@ -312,4 +312,26 @@ describe('rsm parseArgs', () => {
             }
         });
     });
+
+    describe('names inherited from Object.prototype (roo-extensions#5380)', () => {
+        // The tables used to answer for these names: a function or an object was
+        // taken for a spec — a TypeError on --constructor, a flag accepted and
+        // journaled on --toString, --__proto__ dropped without a word.
+        const inherited = ['constructor', 'toString', '__proto__', 'hasOwnProperty'];
+
+        it.each(inherited)('--%s is an unknown flag, in every form', (name) => {
+            const unknown = `unknown flag "--${name}" for "conversation-browser list". Run "rsm conversation-browser list --help".`;
+            expect(message(['conversation-browser', 'list', `--${name}=x`])).toBe(unknown);
+            expect(message(['conversation-browser', 'list', `--${name}`, 'x'])).toBe(unknown);
+            expect(message(['conversation-browser', 'list', `--${name}`])).toBe(unknown);
+            // The table of the other command is read the same way.
+            expect(message(['conversation-browser', 'view', '--task-id', 'a', `--${name}=x`]))
+                .toBe(`unknown flag "--${name}" for "conversation-browser view". Run "rsm conversation-browser view --help".`);
+        });
+
+        it.each(inherited)('%s is an unknown action', (action) => {
+            expect(message(['conversation-browser', action]))
+                .toBe(`unknown action "${action}" for conversation-browser: list or view.`);
+        });
+    });
 });
