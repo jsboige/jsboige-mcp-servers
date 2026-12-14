@@ -40,6 +40,12 @@
  * An entry its author split (`[PART n/N]`) is checked and reported `split`:
  * a field may live in the other part.
  *
+ * Corpus baseline (14/12, the 2 392 appends of the ASK-USER entries since
+ * 14/11, split parts glued back, read through this module): 2 236 declarations
+ * — 1 947 complete, 289 flagged (12.9 %) — and 155 without verdict (125
+ * declarations the trigger does not claim plus 30 closures). The rate is the
+ * starting point of the week of measure #5295 asks before any refusal.
+ *
  * The regexes use explicit character classes only — no \b, \w, \d. Python's
  * regex engine is Unicode where Node's is ASCII: the fleet measured the two
  * disagreeing on `\b` next to an accented letter (see
@@ -84,33 +90,80 @@ const NOT_WORD_AFTER = `(?![${WORD}])`;
 
 // Collector MANDATE_FAMILIES (`demande`, `sans-reponse`, `reco`, `echeance`) and
 // FIELD_LABEL_RE (`ce qui se passe`, `sans action`, `recommandé`, `ce que …
-// recommande`). Two phrases are deliberately NOT a field:
+// recommande`, `ce qui est attendu`), plus the words the fleet writes for the
+// same fields, measured on the 2 392 appends (2 908 entries, 14/12): `Attendu :`, `Attendu de
+// toi :`, `Choix :` for the demand, and the closed form of a demand
+// (`oui/non`, `(a) ou (b)` — the collector's CLOSED_FORM_ASK_RE).
+// Two phrases are deliberately NOT a field:
 // - « sans réponse depuis N j » tells how long a question has been open
-//   (the collector's AGE_ANYWHERE_RE), not what happens if it stays so;
+//   (the collector's AGE_APPROX_RE), not what happens if it stays so;
 // - « demande » / « recommande » as a bare verb in prose is not a label, but
-//   the collector's `demande` family reads it, and reading generously is the
-//   chosen direction — only the participle « recommandé » and the label phrase
-//   are kept for the recommendation, whose family word is « reco ».
+//   the collector's `demande` family reads it, and the fleet writes « Je
+//   recommande … », « Recommande : (a) », « je recommande ce dépôt » — the verb
+//   forms of `recommand…` are read, as reading generously is the chosen
+//   direction.
+const RECOMMAND = 'recommand(?:ations?|é(?:e)?s?|e|es|ez|ent|ons|er|ait|ais|aient)';
 const FIELD_PATTERNS: readonly (readonly [AskUserMandateField, RegExp])[] = [
-  ['contexte', /ce qui (?:se passe|s['’]est pass[ée]|est pass[ée]|a [ée]t[ée] pass[ée])/i],
-  ['demande', new RegExp(`${NOT_WORD_BEFORE}demand(?:é|e)s?${NOT_WORD_AFTER}`, 'i')],
+  ['demande', new RegExp(
+    `${NOT_WORD_BEFORE}(?:demand(?:é|e)s?|attendu(?:e|es)?|choix)${NOT_WORD_AFTER}`
+    + `|oui\\s*\\/\\s*non|oui\\s+ou\\s+non|\\([a-c]\\)\\s+ou\\s+\\([a-c]\\)`, 'i')],
   ['sans-reponse', new RegExp(
     `${NOT_WORD_BEFORE}(?:sans\\s+r[ée]ponse(?!\\s+depuis${NOT_WORD_AFTER})|sans\\s+action)${NOT_WORD_AFTER}`, 'i')],
   ['reco', new RegExp(
-    `${NOT_WORD_BEFORE}(?:recommandation|recommandé(?:e)?s?|reco)${NOT_WORD_AFTER}`
+    `${NOT_WORD_BEFORE}(?:${RECOMMAND}|reco)${NOT_WORD_AFTER}`
     + `|ce que\\s+(?:(?:je|la lane|tu|vous)\\s+)?(?:te\\s+|vous\\s+)?recommande${NOT_WORD_AFTER}`, 'i')],
   ['echeance', /[ée]ch[ée]ance/i],
 ];
 
+// Field (1) is read last and generously. The fleet states the situation in
+// four measured forms: under the label « ce qui se passe », as the title of
+// the question (a bold item, a « Q18 — … » line, a numbered item), in a table,
+// or in a prose sentence that carries everything (`Q18 — po-2025:vllm.
+// L'image SenseNova AWQ est prête pour un premier essai, mais la mémoire libre
+// ne suffit pas…`). A sentence counts as such when it is long enough to say
+// something (60 characters), names no registry pointer (« source de vérité :
+// registre local »), and is not one of the other fields' sentences (« Sans
+// réponse, … », « Recommandation : … »). What is left flagged are entries
+// whose body is only a registry pointer — « 5 questions personnelles
+// ouvertes, traitées en session directe ; détail dans le registre local ».
+const CONTEXT_LABEL = /(?:ce|il) se passe/i;
+const QUESTION_TITLE_SIGNALS: readonly RegExp[] = [
+  /(?:^|\n)[ \t]*(?:\\?#){1,6}[ \t]+/, // a heading line
+  /(?:^|\n)[ \t]*(?:[-*+][ \t]+|[0-9]{1,3}[.)][ \t]+)/, // a list item
+  /(?:^|\n)[ \t]*\*{1,2}[^*\s]/, // a line opening on bold
+  /(?:^|\n)[ \t]*\|/, // a table row
+  /\?/, // a question mark
+  /(?:^|[^A-Za-zÀ-ÖØ-öø-ÿ0-9_])Q[0-9]{1,5}(?![A-Za-zÀ-ÖØ-öø-ÿ0-9_])/, // a question id
+  /(?:^|[^A-Za-zÀ-ÖØ-öø-ÿ0-9_])#[0-9]{2,}(?![0-9])/, // an issue reference
+];
+const REGISTRY_POINTER = /registre|source de v[ée]rit[ée]|vue du registre/i;
+const CONTEXT_SENTENCE_MIN = 60;
+
+function statesSituation(rest: string): boolean {
+  return rest
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((sentence) => sentence.replace(/^[\s>*#\-+]+/, '').trim())
+    .some((sentence) => sentence.length >= CONTEXT_SENTENCE_MIN
+      && !REGISTRY_POINTER.test(sentence)
+      && !FIELD_PATTERNS.some(([, pattern]) => pattern.test(sentence)));
+}
+
 // ─── What counts as an ASK-USER declaration ─────────────────────────────────
 
 const ASK_USER_TAG = 'ask-user';
+// The tag of the escalation ring itself (`check-degraded-escalations.py --ring`
+// posts `ASK-USER` + `DEGRADED-ESCALATION`): a ring is never a lane's
+// declaration, whatever part of it is being read.
+const RING_TAG = 'degraded-escalation';
 
 // The meta lines the RSM writes in front of a persisted entry (`[msg: …]`,
 // `[tags: …]`): not part of what the author wrote.
 const META_LINE = /^\[(?:msg|reply-to|ack|tags):[^\]]*\]$/;
-// A fragmentation marker of the collector (PART_MARKER_RE), on a line of its own.
+// A fragmentation marker of the collector (PART_MARKER_RE), on a line of its own…
 const PART_MARKER_LINE = /^\s*\*\*\[PART\s+[0-9]+\s*\/\s*[0-9]+\]\*\*\s*$/;
+// … or opening the declaration line itself (`**[PART 1/2]** [ASK-USER]…`): the
+// marker is stripped, what follows on the line is the head.
+const PART_MARKER_PREFIX = /^\[PART\s+[0-9]+\s*\/\s*[0-9]+\]\*{0,2}\s*/i;
 // Collector ASK_USER_HEADER_RE / CLOS_HEADER_RE, on a head stripped of its
 // markdown (heading marks, list bullet, bold marks). A persisted body keeps the
 // heading marks escaped (`\#\#\#`), the appended content does not: both read.
@@ -127,6 +180,21 @@ const PART_TOKEN = /^PART(?![A-Za-z0-9_])/i;
 // nothing — the form is global on purpose.
 const PROSE_CLOSURE = new RegExp(
   `${NOT_WORD_BEFORE}(?:plus\\s+aucune|aucune|z[ée]ro|0)\\s+(?:autres?\\s+|de\\s+plus\\s+)?questions?\\s+ouvert(?:e|es)${NOT_WORD_AFTER}`, 'i');
+// … unless the same line announces something that IS asked of the user: a
+// positive count — never a lone 0 — shortly followed by the noun. Measured
+// (2 908 entries, 14/12): « 1 question ouverte (… ; aucune autre question
+// ouverte) », « 1 question ouverte (Q90), 0 autre. … son résumé dit “0 question
+// ouverte”, ce qui est faux », and 26 entries « 0 question ouverte, 1 geste
+// attendu de toi » — a gesture asked of the user, the question in another
+// word. A count followed by a closed qualifier (« une question close », « 3
+// questions répondues ») or by a negation (« leurs cinq questions ne sont plus
+// à lire comme ouvertes ») announces nothing.
+const POSITIVE_COUNT = '(?:[1-9][0-9]*|un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze)';
+const ANY_WORD = '[^\\s,;.:()\\[\\]«»“”|]{1,40}';
+const ANNOUNCED_ASK = new RegExp(
+  `${NOT_WORD_BEFORE}${POSITIVE_COUNT}\\s+(?:${ANY_WORD}\\s+){0,4}?(?:questions?|actions?|gestes?)`
+  + `(?!(?:\\s+(?:clos|r[ée]pond|ferm|trait)[a-zà-ÿ]*|\\s+n(?:e|[’']))${NOT_WORD_AFTER})${NOT_WORD_AFTER}`
+  + `|${NOT_WORD_BEFORE}${POSITIVE_COUNT}\\s+${ANY_WORD}\\s+attend`, 'i');
 // Collector OTHER_HEADER_RE (a header in capitals: `[URGENT][DISK]`) and
 // LEGACY_HEADER_RE (`[done]`, `[Reply]`): behind the `ask-user` tag, a first
 // token that is another header makes the entry a cross-post, not the
@@ -134,8 +202,12 @@ const PROSE_CLOSURE = new RegExp(
 const OTHER_HEADER = /^\s*\[\s*(?!PART(?![A-Za-z0-9_]))(?!Q[A-Za-z0-9_-]*[0-9]|Q-[A-Za-z]|C-[0-9]+)[A-Z][A-Z0-9 _/-]{1,28}\s*\]/;
 const LEGACY_HEADER = /^\s*\[\s*(?:REPLY|DONE|INFO|ACK|TASK|WARN|ERROR|ASK|META|PROPOSAL|BLOCKED|CLAIMED|FRICTION|MANDATE|DEGRADED)\s*\]/i;
 
+function carriesTag(tags: readonly string[] | undefined, expected: string): boolean {
+  return !!tags?.some((tag) => tag.trim().replace(/^\[+|\]+$/g, '').trim().toLowerCase() === expected);
+}
+
 export function carriesAskUserTag(tags: readonly string[] | undefined): boolean {
-  return !!tags?.some((tag) => tag.trim().replace(/^\[+|\]+$/g, '').trim().toLowerCase() === ASK_USER_TAG);
+  return carriesTag(tags, ASK_USER_TAG);
 }
 
 function stripHeadMarks(line: string): string {
@@ -148,13 +220,18 @@ function stripHeadMarks(line: string): string {
  * fragmented entry (a marker belongs to the declaration — but the ring uses
  * it too, and the head behind it decides).
  */
-function declarationHead(content: string): string {
-  for (const raw of content.split(/\r?\n/)) {
+/** Index of the declaration line: the first that is not blank, meta or a lone `[PART n/N]` marker. */
+function declarationLineIndex(lines: readonly string[]): number {
+  return lines.findIndex((raw) => {
     const line = raw.trim();
-    if (line === '' || META_LINE.test(line) || PART_MARKER_LINE.test(line)) continue;
-    return stripHeadMarks(raw);
-  }
-  return '';
+    return line !== '' && !META_LINE.test(line) && !PART_MARKER_LINE.test(line);
+  });
+}
+
+function declarationHead(content: string): string {
+  const lines = content.split(/\r?\n/);
+  const index = declarationLineIndex(lines);
+  return index < 0 ? '' : stripHeadMarks(lines[index]).replace(PART_MARKER_PREFIX, '');
 }
 
 /**
@@ -168,8 +245,9 @@ function declarationHead(content: string): string {
 export function isAskUserDeclaration(tags: readonly string[] | undefined, content: string): boolean {
   const head = declarationHead(content);
   if (head === '') return false;
-  // The declaration line states that nothing remains open: a closure.
-  if (PROSE_CLOSURE.test(head)) return false;
+  // The declaration line states that nothing remains open — and announces
+  // nothing that is asked: a closure.
+  if (PROSE_CLOSURE.test(head) && !ANNOUNCED_ASK.test(head)) return false;
   const token = ASK_USER_HEAD.exec(head);
   if (token) {
     if (CLOS_HEAD.test(head)) return false;
@@ -180,7 +258,27 @@ export function isAskUserDeclaration(tags: readonly string[] | undefined, conten
     if (second && !QID_TOKEN.test(second[1]) && !PART_TOKEN.test(second[1])) return false;
     return true;
   }
+  if (carriesTag(tags, RING_TAG)) return false;
   return carriesAskUserTag(tags) && !OTHER_HEADER.test(head) && !LEGACY_HEADER.test(head);
+}
+
+// A separator rule (`---`) is layout, not a line the lane wrote.
+const SEPARATOR_LINE = /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/;
+
+/**
+ * What the lane wrote around its declaration line. An entry with no body line
+ * of its own — everything on the declaration line, followed by blank lines and
+ * a separator rule — is read whole: the declaration line IS the entry.
+ */
+function contextRest(content: string): string {
+  const lines = content.split(/\r?\n/);
+  const index = declarationLineIndex(lines);
+  const hasBody = lines.slice(index + 1).some((raw) => {
+    const line = raw.trim();
+    return line !== '' && !META_LINE.test(line) && !SEPARATOR_LINE.test(line) && !PART_MARKER_LINE.test(line);
+  });
+  if (index < 0 || !hasBody) return content;
+  return [...lines.slice(0, index), ...lines.slice(index + 1)].join('\n');
 }
 
 /**
@@ -192,6 +290,14 @@ export function isAskUserDeclaration(tags: readonly string[] | undefined, conten
  */
 export function missingAskUserMandateFields(content: string): AskUserMandateCheck {
   const absent = new Set<AskUserMandateField>();
+  // A one-line entry carries its head and its body on the same line: there is
+  // no declaration line to set apart, the line itself is what the lane wrote.
+  const rest = contextRest(content);
+  if (!CONTEXT_LABEL.test(content)
+    && !QUESTION_TITLE_SIGNALS.some((signal) => signal.test(rest))
+    && !statesSituation(rest)) {
+    absent.add('contexte');
+  }
   for (const [field, pattern] of FIELD_PATTERNS) {
     if (!pattern.test(content)) absent.add(field);
   }
