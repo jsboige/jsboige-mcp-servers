@@ -10,6 +10,10 @@
 
 import { defineConfig } from 'vitest/config';
 import path from 'path';
+import { adoptCanonicalCwd } from './tests/setup/canonical-cwd.js';
+
+// roo-extensions#5318 — canonical cwd first: a lower-case drive letter x junction splits the vitest runner
+adoptCanonicalCwd();
 
 export default defineConfig({
   test: {

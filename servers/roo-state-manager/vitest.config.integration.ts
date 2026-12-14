@@ -11,6 +11,10 @@ import { defineConfig } from 'vitest/config'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { serverPgEntry } from './tests/setup/vitest-pg-alias.js'
+import { adoptCanonicalCwd } from './tests/setup/canonical-cwd.js'
+
+// roo-extensions#5318 — canonical cwd first: a lower-case drive letter x junction splits the vitest runner
+adoptCanonicalCwd()
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
