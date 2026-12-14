@@ -549,7 +549,15 @@ def register_execution_tools(app: FastMCP) -> None:
             cleanup_older_than: Supprimer jobs terminés il y a plus de N heures (action="cleanup")
 
         Returns:
-            Mode "status", "logs", "cancel", "list", "cleanup" selon action
+            Payload depending on ``action``.
+
+            "status": ``status`` is "queued" while the papermill process has
+            not started; ``progress.percent`` is null and ``progress.known``
+            false when the progress is not measured (#5364); ``log_state``
+            explains an empty log (lines per stream, capture threads,
+            ``empty_reason``); ``partial_output_path`` is the partial result
+            of an interrupted in-place run.
+            "logs": both streams in arrival order, plus ``log_state``.
         """
         try:
             logger.info(

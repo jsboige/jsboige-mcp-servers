@@ -492,7 +492,8 @@ status = await get_execution_status_async(
     include_logs=False
 )
 print(f"Status: {status['status']}")
-print(f"Progress: {status['progress']['percent']}%")
+percent = status['progress']['percent']  # None tant que non mesurée (#5364)
+print(f"Progress: {'inconnu' if percent is None else str(percent) + '%'}")
 ```
 
 **APRÈS** (recommandé) :
@@ -504,7 +505,8 @@ result = await manage_async_job(
     include_logs=False
 )
 print(f"Status: {result['status']}")
-print(f"Progress: {result['progress']['percent']}%")
+percent = result['progress']['percent']  # None tant que non mesurée (#5364)
+print(f"Progress: {'inconnu' if percent is None else str(percent) + '%'}")
 ```
 
 ---
