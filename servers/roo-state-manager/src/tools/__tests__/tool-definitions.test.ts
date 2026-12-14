@@ -748,3 +748,40 @@ describe('tool-definitions.ts — Schema Validation', () => {
         });
     });
 });
+
+// #5341 lot 3 — the published descriptions of export_data and roosync_diagnose carry no
+// issue number and point to the notes; what they no longer carry must live in the notes.
+describe('#5341 lot 3 — export_data and roosync_diagnose compacted descriptions', () => {
+    const notes = readFileSync(new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url), 'utf-8');
+
+    it('export_data description is compact, issue-free and points to its notes section', () => {
+        const d = exportDataDefinition.description;
+        expect(d.length).toBeLessThanOrEqual(400);
+        expect(d).not.toMatch(/#\d{2,}/);
+        expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#export-data');
+        expect(d).toContain('jsonVariant:light');
+    });
+
+    it('roosync_diagnose description is compact, issue-free and points to its notes section', () => {
+        const d = roosyncDiagnoseDefinition.description;
+        expect(d.length).toBeLessThanOrEqual(400);
+        expect(d).not.toMatch(/#\d{2,}/);
+        expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#roosync-diagnose');
+    });
+
+    it('export_data filePath parameter description carries no issue reference', () => {
+        const props = exportDataDefinition.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.filePath?.description).not.toMatch(/#\d{2,}/);
+    });
+
+    it('notes keep the export_data and roosync_diagnose contract', () => {
+        expect(notes).toContain('<a id="export-data"></a>');
+        expect(notes).toContain('<a id="roosync-diagnose"></a>');
+        expect(notes).toContain('EMPTY_CONVERSATION_SEQUENCE');
+        expect(notes).toContain('Absolute Windows paths are rejected by');
+        expect(notes).toContain('the path guard (drive letter');
+        expect(notes).toContain('getSharedStatePath()');
+        expect(notes).toContain('only lazily-read keys are reloadable');
+        expect(notes).toContain('NOT cluster health');
+    });
+});
