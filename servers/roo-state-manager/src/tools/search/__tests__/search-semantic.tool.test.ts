@@ -4676,6 +4676,49 @@ describe('#4992 agent-written reports', () => {
 		});
 	});
 
+	test('#4992 (iii) P2: a continuation that earned its OWN stronger class is labelled by that class alone — the parent authorship does NOT pile up', async () => {
+		// Mirror of the test above, on the other sense of ONE CLASS, ONE PROVENANCE.
+		// The parent is plain prose written in the assistant role (KEEPER_ARBITRAGES),
+		// so `parentAssistantKind` is set. The continuation's own opening reads as an
+		// agent REPORT (ROUND_CLOS), so at the mapping it earned `agentReportKind` of
+		// its own. The inheritance branch must NOT also grant it `assistantTurnKind`:
+		// one chunk, one non-human origin, counted once. (On the reviewed head of
+		// ms#2174 the branch only checked `!result.assistantTurnKind`, so the chunk
+		// carried both classes and `assistant_turn_provenance.carried` was inflated
+		// even though the score was unaffected — the diagnostic lied.)
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split-p2', chunk_id: 'split-p2-part-2', original_chunk_id: 'split-p2-original',
+					chunk_index: 2, total_chunks: 5, chunk_type: 'message_exchange', role: 'assistant',
+					content: ROUND_CLOS, host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-p2-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES } },
+		]);
+
+		const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+			{ search_query: 'cadence' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		)));
+
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.agent_report_kind).toBe('agent_report');
+		expect(chunk.assistant_turn_kind ?? null).toBeNull();
+		// The report class pays its factor once; the authorship class pays nothing.
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.assistant_turn_provenance).toBeUndefined();
+		expect(parsed.current_machine.agent_report_malus).toMatchObject({
+			applied: 1,
+			by_kind: { agent_report: 1 },
+		});
+	});
+
 	test('rollback switch SEMANTIC_HARNESS_TURN_MALUS=0 covers the carried kind too', async () => {
 		process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
 		try {

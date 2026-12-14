@@ -1408,8 +1408,16 @@ async function classifyToolContinuations(
                     // cycle report is the measured case). The chunk is labelled by
                     // that class alone, as its part 1 is.
                     result.assistantTurnKind = null;
-                } else if (parentAssistantKind && !result.assistantTurnKind) {
+                } else if (parentAssistantKind && !result.assistantTurnKind
+                    && !result.machineOutputKind && !result.harnessTurnKind && !result.agentReportKind) {
                     // Provenance only: the kind travels, the score does not move.
+                    // A continuation that earned a STRONGER class of its own at the
+                    // mapping (its own opening reads as a report, a compaction
+                    // summary, or machine output) keeps that class alone — one
+                    // chunk, one non-human origin, counted once. Inheriting the
+                    // parent's authorship kind here would label the chunk twice
+                    // and inflate `assistant_turn_provenance.carried` (P2 of the
+                    // independent review of ms#2174).
                     result.assistantTurnKind = parentAssistantKind;
                 }
                 diagnostics.classified++;
