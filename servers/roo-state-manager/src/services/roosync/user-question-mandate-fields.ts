@@ -1,0 +1,225 @@
+/**
+ * Mandate fields of an ASK-USER entry, checked at append time (#5295, tranche 3).
+ *
+ * The user-arbitration mandate (2026-09-25) gives an ASK-USER entry five
+ * fields: (1) ce qui se passe, (2) ce qui est demandé (oui/non, a/b/c), (3) ce
+ * qui arrive sans réponse, (4) ce que la lane recommande, (5) l'échéance —
+ * "s'il y en a une". An entry that lacks one of them cannot be arbitrated as
+ * written: the user has to ask what is being decided.
+ *
+ * At `append`, an ASK-USER declaration that lacks a REQUIRED field (1–4) is
+ * still written — the response names the fields it does not carry. A refusal
+ * is a separate decision, to be taken on a week of measured rate of
+ * incomplete entries (#5295). The échéance is facultative: an entry without
+ * one is complete, its absence is only reported (`deadlineAbsent`).
+ *
+ * What is checked: the ENTRY. A field is present when the appended content
+ * carries its label or key phrase anywhere — a free read, as the collector
+ * (`collect_open_user_questions.py`) reads the mandate families on a
+ * declaration line (MANDATE_FAMILIES), plus the field labels FIELD_LABEL_RE
+ * lists. The three writing forms in circulation (numbered fields, title +
+ * fields, table — #5104) all carry those words. A consolidated entry that
+ * lists several questions is read as a whole: this module does not cut an
+ * entry into questions. That read belongs to the collector, and the RSM does
+ * not duplicate it (#5295, out of scope).
+ *
+ * Direction of the error: presence is read generously. A field read "present"
+ * by mistake only silences an advisory; a field read "missing" by mistake
+ * would blame a correct entry — and, the day a refusal is decided, block a
+ * legitimate question.
+ *
+ * No verdict (`null`), because no question is being posed there:
+ * - a closure: `[ASK-USER][CLOS]`, or a declaration line stating that no
+ *   question remains open (« plus aucune question ouverte »);
+ * - a ring or a cross-post: a second bracket token behind the ASK-USER one
+ *   that is neither a question id nor a `[PART n/N]` marker
+ *   (`[ASK-USER][DEGRADED-ESCALATION]`), and an entry tagged `ask-user` that
+ *   opens on another header (`[REPLY]`, `[DONE]`…);
+ * - an append that neither opens on ASK-USER nor carries the `ask-user` tag.
+ *
+ * An entry its author split (`[PART n/N]`) is checked and reported `split`:
+ * a field may live in the other part.
+ *
+ * The regexes use explicit character classes only — no \b, \w, \d. Python's
+ * regex engine is Unicode where Node's is ASCII: the fleet measured the two
+ * disagreeing on `\b` next to an accented letter (see
+ * user-question-death-probe.ts), and French labels are full of those.
+ *
+ * This module is pure: synchronous, no I/O.
+ */
+
+export type AskUserMandateField = 'contexte' | 'demande' | 'sans-reponse' | 'reco' | 'echeance';
+
+/** The fields the mandate requires, in its order. The échéance is facultative and stays out. */
+export const ASK_USER_REQUIRED_FIELDS: readonly AskUserMandateField[] = ['contexte', 'demande', 'sans-reponse', 'reco'];
+
+/** The field as the mandate words it — what the author is asked to write. */
+export const ASK_USER_FIELD_LABELS: Readonly<Record<AskUserMandateField, string>> = {
+  contexte: 'ce qui se passe',
+  demande: 'ce qui est demandé (oui/non, ou a/b/c)',
+  'sans-reponse': 'ce qui arrive sans réponse',
+  reco: 'ce que la lane recommande',
+  echeance: 'l\'échéance',
+};
+
+export interface AskUserMandateCheck {
+  /** Required fields the entry does not carry, in mandate order. Empty: the entry is complete. */
+  missing: AskUserMandateField[];
+  /** The facultative échéance is not written. Never counted in `missing`. */
+  deadlineAbsent: boolean;
+  /** The author split the entry (`[PART n/N]`): a field may live in the other part. */
+  split: boolean;
+}
+
+// ─── Classes ────────────────────────────────────────────────────────────────
+
+// A Latin letter, ASCII and accented. With digits and underscore, the explicit
+// form of the word side of Python's Unicode `\b`.
+const LETTER = 'A-Za-zÀ-ÖØ-öø-ÿ';
+const WORD = `${LETTER}0-9_`;
+const NOT_WORD_BEFORE = `(?<![${WORD}])`;
+const NOT_WORD_AFTER = `(?![${WORD}])`;
+
+// ─── The five fields ────────────────────────────────────────────────────────
+
+// Collector MANDATE_FAMILIES (`demande`, `sans-reponse`, `reco`, `echeance`) and
+// FIELD_LABEL_RE (`ce qui se passe`, `sans action`, `recommandé`, `ce que …
+// recommande`). Two phrases are deliberately NOT a field:
+// - « sans réponse depuis N j » tells how long a question has been open
+//   (the collector's AGE_ANYWHERE_RE), not what happens if it stays so;
+// - « demande » / « recommande » as a bare verb in prose is not a label, but
+//   the collector's `demande` family reads it, and reading generously is the
+//   chosen direction — only the participle « recommandé » and the label phrase
+//   are kept for the recommendation, whose family word is « reco ».
+const FIELD_PATTERNS: readonly (readonly [AskUserMandateField, RegExp])[] = [
+  ['contexte', /ce qui (?:se passe|s['’]est pass[ée]|est pass[ée]|a [ée]t[ée] pass[ée])/i],
+  ['demande', new RegExp(`${NOT_WORD_BEFORE}demand(?:é|e)s?${NOT_WORD_AFTER}`, 'i')],
+  ['sans-reponse', new RegExp(
+    `${NOT_WORD_BEFORE}(?:sans\\s+r[ée]ponse(?!\\s+depuis${NOT_WORD_AFTER})|sans\\s+action)${NOT_WORD_AFTER}`, 'i')],
+  ['reco', new RegExp(
+    `${NOT_WORD_BEFORE}(?:recommandation|recommandé(?:e)?s?|reco)${NOT_WORD_AFTER}`
+    + `|ce que\\s+(?:(?:je|la lane|tu|vous)\\s+)?(?:te\\s+|vous\\s+)?recommande${NOT_WORD_AFTER}`, 'i')],
+  ['echeance', /[ée]ch[ée]ance/i],
+];
+
+// ─── What counts as an ASK-USER declaration ─────────────────────────────────
+
+const ASK_USER_TAG = 'ask-user';
+
+// The meta lines the RSM writes in front of a persisted entry (`[msg: …]`,
+// `[tags: …]`): not part of what the author wrote.
+const META_LINE = /^\[(?:msg|reply-to|ack|tags):[^\]]*\]$/;
+// A fragmentation marker of the collector (PART_MARKER_RE), on a line of its own.
+const PART_MARKER_LINE = /^\s*\*\*\[PART\s+[0-9]+\s*\/\s*[0-9]+\]\*\*\s*$/;
+// Collector ASK_USER_HEADER_RE / CLOS_HEADER_RE, on a head stripped of its
+// markdown (heading marks, list bullet, bold marks). A persisted body keeps the
+// heading marks escaped (`\#\#\#`), the appended content does not: both read.
+const HEAD_MARKS = /^(?:>+\s*)?(?:\\?#){1,6}[ \t]+|(?:[-*+][ \t]+)|(?:\*+)/g;
+const ASK_USER_HEAD = /^\[?\s*ASK[- ]USER\s*\]?(?![A-Za-zÀ-ÖØ-öø-ÿ0-9_-])/i;
+const CLOS_HEAD = /^\[\s*ASK[- ]USER\s*\]\s*\[\s*CLOS(?:E|ED|ES|URES?)?\s*\]/i;
+const BRACKET_TOKEN = /^\[\s*([^\]\n]{1,40})\s*\]/;
+// Collector QID_PAT: `[Q18]`, `[Q-GOOGLE]`, `[C-30393]` name a question — they
+// do not turn a declaration into a ring.
+const QID_TOKEN = /Q[A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*|Q(?:-[A-Za-z][A-Za-z0-9_-]*)+|C-[0-9]+/;
+const PART_TOKEN = /^PART(?![A-Za-z0-9_])/i;
+// Collector PROSE_CLOSURE_RE: the declaration line itself says that nothing
+// remains open. « aucune question d'infra ouverte » names a subset and closes
+// nothing — the form is global on purpose.
+const PROSE_CLOSURE = new RegExp(
+  `${NOT_WORD_BEFORE}(?:plus\\s+aucune|aucune|z[ée]ro|0)\\s+(?:autres?\\s+|de\\s+plus\\s+)?questions?\\s+ouvert(?:e|es)${NOT_WORD_AFTER}`, 'i');
+// Collector OTHER_HEADER_RE (a header in capitals: `[URGENT][DISK]`) and
+// LEGACY_HEADER_RE (`[done]`, `[Reply]`): behind the `ask-user` tag, a first
+// token that is another header makes the entry a cross-post, not the
+// declaration of its lane (#5104).
+const OTHER_HEADER = /^\s*\[\s*(?!PART(?![A-Za-z0-9_]))(?!Q[A-Za-z0-9_-]*[0-9]|Q-[A-Za-z]|C-[0-9]+)[A-Z][A-Z0-9 _/-]{1,28}\s*\]/;
+const LEGACY_HEADER = /^\s*\[\s*(?:REPLY|DONE|INFO|ACK|TASK|WARN|ERROR|ASK|META|PROPOSAL|BLOCKED|CLAIMED|FRICTION|MANDATE|DEGRADED)\s*\]/i;
+
+export function carriesAskUserTag(tags: readonly string[] | undefined): boolean {
+  return !!tags?.some((tag) => tag.trim().replace(/^\[+|\]+$/g, '').trim().toLowerCase() === ASK_USER_TAG);
+}
+
+function stripHeadMarks(line: string): string {
+  return line.replace(HEAD_MARKS, '').trimStart();
+}
+
+/**
+ * The declaration head of an entry: its first useful line, stripped of the
+ * meta lines, of the blank lines and of the `[PART n/N]` markers that open a
+ * fragmented entry (a marker belongs to the declaration — but the ring uses
+ * it too, and the head behind it decides).
+ */
+function declarationHead(content: string): string {
+  for (const raw of content.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || META_LINE.test(line) || PART_MARKER_LINE.test(line)) continue;
+    return stripHeadMarks(raw);
+  }
+  return '';
+}
+
+/**
+ * Does this append pose a question to the user — an ASK-USER declaration?
+ *
+ * Three paths, as the collector's `question_kind` reads a journal entry:
+ * the ASK-USER token at the head, or the `ask-user` tag behind a head that is
+ * not another header. Closures and rings are told apart here, so that the
+ * fields are never asked of an entry that poses nothing.
+ */
+export function isAskUserDeclaration(tags: readonly string[] | undefined, content: string): boolean {
+  const head = declarationHead(content);
+  if (head === '') return false;
+  // The declaration line states that nothing remains open: a closure.
+  if (PROSE_CLOSURE.test(head)) return false;
+  const token = ASK_USER_HEAD.exec(head);
+  if (token) {
+    if (CLOS_HEAD.test(head)) return false;
+    // A second bracket token behind ASK-USER makes the entry a ring or a
+    // cross-post (`[ASK-USER][DEGRADED-ESCALATION]`) — unless it names a
+    // question or a fragmentation.
+    const second = BRACKET_TOKEN.exec(head.slice(token[0].length).trimStart());
+    if (second && !QID_TOKEN.test(second[1]) && !PART_TOKEN.test(second[1])) return false;
+    return true;
+  }
+  return carriesAskUserTag(tags) && !OTHER_HEADER.test(head) && !LEGACY_HEADER.test(head);
+}
+
+/**
+ * The mandate fields an entry does not carry.
+ *
+ * Reads the entry as a whole. A consolidated entry is complete when each
+ * field is written at least once: whether every question it lists has its own
+ * is the collector's read, not this one.
+ */
+export function missingAskUserMandateFields(content: string): AskUserMandateCheck {
+  const absent = new Set<AskUserMandateField>();
+  for (const [field, pattern] of FIELD_PATTERNS) {
+    if (!pattern.test(content)) absent.add(field);
+  }
+  return {
+    missing: ASK_USER_REQUIRED_FIELDS.filter((field) => absent.has(field)),
+    deadlineAbsent: absent.has('echeance'),
+    split: content.split(/\r?\n/).some((line) => PART_MARKER_LINE.test(line)),
+  };
+}
+
+/**
+ * The fields check of an append: `null` when the append is not an ASK-USER
+ * declaration (nothing is posed, nothing is asked of it).
+ */
+export function checkAskUserMandate(tags: readonly string[] | undefined, content: string): AskUserMandateCheck | null {
+  if (!isAskUserDeclaration(tags, content)) return null;
+  return missingAskUserMandateFields(content);
+}
+
+/**
+ * The advisory the append answers with — `undefined` when the entry is
+ * complete. An entry without an échéance is complete: the field is facultative.
+ */
+export function formatAskUserMandateAdvisory(check: AskUserMandateCheck): string | undefined {
+  if (check.missing.length === 0) return undefined;
+  const labels = check.missing.map((field) => `« ${ASK_USER_FIELD_LABELS[field]} »`).join(', ');
+  const split = check.split
+    ? ' — entrée fractionnée ([PART n/N]) : un champ peut être dans l\'autre partie.'
+    : '';
+  return `[ASK-USER #5295] l'append est passé, sans blocage. Champs du mandat non détectés dans l'entrée : ${labels}.${split}`;
+}
