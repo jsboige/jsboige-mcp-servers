@@ -188,7 +188,7 @@ export const roosyncIndexingDefinition = {
     inputSchema: {
         type: 'object',
         properties: {
-            action: { type: 'string', enum: ['index', 'reset', 'rebuild', 'diagnose', 'archive', 'status', 'repair_gaps', 'repair_workspace', 'cleanup', 'garbage_scan', 'cleanup_orphans', 'cleanup_failed', 'tool_usage_stats', 'save_snapshot', 'trend_report', 'index_code_supplement', 'probe_code_index', 'index_code_ws', 'ws_refresh_status'], description: "Action to perform; the per-action glossary (what each action does, which arguments it reads) is in the notes." },
+            action: { type: 'string', enum: ['index', 'reset', 'rebuild', 'diagnose', 'archive', 'status', 'repair_gaps', 'repair_workspace', 'cleanup', 'garbage_scan', 'cleanup_orphans', 'cleanup_failed', 'tool_usage_stats', 'save_snapshot', 'trend_report', 'index_code_supplement', 'probe_code_index', 'index_code_ws', 'ws_refresh_status'], description: "Action to perform; the per-action glossary (what each action does) is in the notes." },
             task_id: { type: 'string', description: 'Required for action=index' },
             repair: { type: 'string', enum: ['headless'], description: "For action=index: arm the one-shot headless repair for a task the gap scan named (never a global force)." },
             confirm: { type: 'boolean', description: 'Required for action=reset', default: false },

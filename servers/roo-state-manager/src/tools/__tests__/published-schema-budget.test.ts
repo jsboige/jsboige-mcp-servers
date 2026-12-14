@@ -46,11 +46,11 @@
  * object, action list, one pointer line to docs/TOOL-CONTRACT-NOTES.md); what
  * they used to carry moved to that document. Measured on the lot-1 branch at
  * the commit that lowers these ceilings (description + inputSchema):
- * roosync_indexing 9 833 → 6 637, roosync_dashboard 9 093 → 5 522,
+ * roosync_indexing 9 833 → 6 611, roosync_dashboard 9 093 → 5 522,
  * conversation_browser 6 021 → 5 143, roosync_messages 4 752 → 3 519. No
  * contract changed — tool and property names, order, types, enums, required
  * and defaults are identical — and no ceiling went up. FROZEN_TOTAL follows:
- * 56 307 → 47 429 (−8 878).
+ * 56 307 → 47 403 (−8 904).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -85,7 +85,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_dashboard: { description: 321, inputSchema: 5201, properties: 25 },
     roosync_diagnose: { description: 831, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 551, inputSchema: 2081, properties: 13 },
-    roosync_indexing: { description: 280, inputSchema: 6357, properties: 40 },
+    roosync_indexing: { description: 280, inputSchema: 6331, properties: 40 },
     roosync_inventory: { description: 354, inputSchema: 1152, properties: 10 },
     roosync_mcp_management: { description: 177, inputSchema: 877, properties: 9 },
     roosync_messages: { description: 260, inputSchema: 3259, properties: 33 },
@@ -98,7 +98,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
  * the #5341 lot-1 lowering (see header).
  */
-const FROZEN_TOTAL = 47_429;
+const FROZEN_TOTAL = 47_403;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
