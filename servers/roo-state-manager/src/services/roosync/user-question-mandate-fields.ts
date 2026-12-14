@@ -126,7 +126,7 @@ const FIELD_PATTERNS: readonly (readonly [AskUserMandateField, RegExp])[] = [
 // réponse, … », « Recommandation : … »). What is left flagged are entries
 // whose body is only a registry pointer — « 5 questions personnelles
 // ouvertes, traitées en session directe ; détail dans le registre local ».
-const CONTEXT_LABEL = /(?:ce|il) se passe/i;
+const CONTEXT_LABEL = /(?:ce qui|il) se passe/i;
 const QUESTION_TITLE_SIGNALS: readonly RegExp[] = [
   /(?:^|\n)[ \t]*(?:\\?#){1,6}[ \t]+/, // a heading line
   /(?:^|\n)[ \t]*(?:[-*+][ \t]+|[0-9]{1,3}[.)][ \t]+)/, // a list item
@@ -138,9 +138,28 @@ const QUESTION_TITLE_SIGNALS: readonly RegExp[] = [
 ];
 const REGISTRY_POINTER = /registre|source de v[ée]rit[ée]|vue du registre/i;
 const CONTEXT_SENTENCE_MIN = 60;
+// A line that opens on a field label (`Ce qui se passe :`, `**Demandé** :`,
+// `1. Ce qui arrive sans réponse :`) is one of the OTHER fields' lines, not a
+// question title. In the numbered-fields and title+fields forms of #5104 every
+// line is such a line: without this exclusion, any list or bold mark would
+// read field 1 present even when it is not written.
+const FIELD_LINE = /^(?:ce qui|ce que|il se passe|sans\s+(?:r[ée]ponse|action)|recommand|reco|[ée]ch[ée]ance|attendu|demand|choix)/i;
+
+function isFieldLine(line: string): boolean {
+  const bare = line
+    .replace(/^[\s>*#\-+]+/, '')
+    .replace(/^[0-9]{1,3}[.)][\s*]*/, '')
+    .replace(/^\*+/, '')
+    .trimStart();
+  return FIELD_LINE.test(bare);
+}
+
+function titleLines(rest: string): string {
+  return rest.split(/\r?\n/).filter((line) => !isFieldLine(line)).join('\n');
+}
 
 function statesSituation(rest: string): boolean {
-  return rest
+  return titleLines(rest)
     .split(/(?<=[.!?])\s+|\n+/)
     .map((sentence) => sentence.replace(/^[\s>*#\-+]+/, '').trim())
     .some((sentence) => sentence.length >= CONTEXT_SENTENCE_MIN
@@ -294,7 +313,7 @@ export function missingAskUserMandateFields(content: string): AskUserMandateChec
   // no declaration line to set apart, the line itself is what the lane wrote.
   const rest = contextRest(content);
   if (!CONTEXT_LABEL.test(content)
-    && !QUESTION_TITLE_SIGNALS.some((signal) => signal.test(rest))
+    && !QUESTION_TITLE_SIGNALS.some((signal) => signal.test(titleLines(rest)))
     && !statesSituation(rest)) {
     absent.add('contexte');
   }
