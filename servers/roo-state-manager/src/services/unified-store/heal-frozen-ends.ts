@@ -28,12 +28,13 @@
  * session. Re-running continues from the new stored top.
  *
  * #5320 — the measure says it is alive: every statement-timeout cut writes one
- * line (depth, slice size, first task) on stderr, and `maxDurationMs` bounds the
- * whole run for unattended launches (`notReached` says what the bound left
- * unmeasured). A row the store already holds elsewhere is counted, never
- * rewritten: `spareCopyRows` names how many transcript rows the spare-copy
- * matching consumed, so a run that left a skip that way is told apart from a
- * clean one.
+ * line (depth, slice size, first task) on stderr, and `maxDurationMs` bounds
+ * the run for unattended launches — read before every measure round trip and
+ * before every healed session (`notReached` and `notHealed` say what it left,
+ * `stoppedByDeadline` that it was crossed). A row the store already holds
+ * elsewhere is counted, never rewritten: `spareCopyRows` names how many
+ * transcript rows the spare-copy matching consumed, so a run that left a skip
+ * that way is told apart from a clean one.
  *
  * #5303 — a third outcome the end heal cannot repair: the writer once rejected
  * a batch for a lone UTF-16 surrogate (#5303/ms#2148), later batches landed,
@@ -153,13 +154,17 @@ export interface HealOptions {
    * #5320 — where the per-cut measure line goes (depth, slice size, first task
    * id), written on EVERY cut, no threshold. Default: `process.stderr` — an
    * operator must be able to tell a run that is cutting a slice from one that
-   * is stuck.
+   * is stuck. A sink that throws is left for stderr: the measure goes on.
    */
   onMeasureCut?: (line: string) => void;
   /**
-   * #5320 — outer bound for the whole run (measure + heal), in ms. Unattended
-   * launches get one; when it is reached the run stops cleanly, reports how many
-   * sessions it never reached and exits as it would have. Undefined: no bound.
+   * #5320 — a bound on the run (measure + heal), in ms. Unattended launches
+   * get one. It is read before each measure round trip — a slice, and either
+   * half of a cut — and before each healed session, never inside one session's
+   * heal (its anchor is proven over the whole transcript or nothing is
+   * written). A bound crossed during the last unit still reports
+   * `stoppedByDeadline`; `notReached` and `notHealed` count what it left.
+   * Undefined: no bound.
    */
   maxDurationMs?: number;
   onReport?: (report: HealSessionReport) => void;
@@ -188,7 +193,17 @@ export interface HealTotals {
    * "not frozen": a re-run measures them.
    */
   notReached: number;
-  /** #5320: the run stopped at its `maxDurationMs` bound (measure or heal). */
+  /**
+   * #5320 — sessions measured frozen and selected that the `maxDurationMs`
+   * bound kept from being healed. 0 unless the bound stopped the heal: a
+   * re-run heals them, from the new stored top.
+   */
+  notHealed: number;
+  /**
+   * #5320: the `maxDurationMs` bound was crossed (measure or heal). Decided
+   * after the loops too — a bound crossed during the last unit, where no loop
+   * stops, is still an overrun, and must not read as a finished run.
+   */
   stoppedByDeadline: boolean;
 }
 
@@ -572,14 +587,36 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     epochArtifacts: 0,
     slicesSplit: 0,
     notReached: 0,
+    notHealed: 0,
     stoppedByDeadline: false,
   };
 
-  // #5320 — the outer bound, read before each slice and each session so an
-  // unattended launch always ends.
+  // #5320 — the outer bound, read when a slice is entered — a top-level one or
+  // either half of a cut — and before each healed session. Read only in the
+  // loop over the slices, it would let a whole cut tree run past it: the hours
+  // of `57014` cuts #5320 names (review of ms#2189).
   const startedAt = Date.now();
   const outOfTime = (): boolean =>
     options.maxDurationMs !== undefined && Date.now() - startedAt >= options.maxDurationMs;
+  // The tasks the bound abandoned INSIDE an entered slice — the loop over the
+  // slices counts that slice as reached.
+  let abandonedInCuts = 0;
+
+  // A progress line must not decide the run's fate (review of ms#2189): a sink
+  // that throws is left for stderr, once, and the measure goes on.
+  let cutSink = options.onMeasureCut;
+  const reportCut = (line: string): void => {
+    if (cutSink) {
+      try {
+        cutSink(line);
+        return;
+      } catch (err) {
+        cutSink = undefined;
+        process.stderr.write(`[heal] measure cut: onMeasureCut threw (${err instanceof Error ? err.message : String(err)}) — the cut lines go to stderr from here\n`);
+      }
+    }
+    process.stderr.write(`${line}\n`);
+  };
 
   // A task the run leaves out, reported with its reason (`explainSkipped`).
   const skip = (taskId: string, status: 'not-frozen' | 'not-in-store', lagHours: number, error: string): void => {
@@ -628,8 +665,16 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
    * #5320 — every cut writes one progress line (depth, size, first task) on
    * `onMeasureCut`, default stderr: successive cuts can keep the measure busy
    * for hours, and an operator must be able to tell that run from a stuck one.
+   * The bound is read on every entry (review of ms#2189) — so before either
+   * half of a cut, since each half is measured by entering here: the tasks it
+   * abandons are `notReached`, not `error` — the store was never asked about
+   * them.
    */
   const measureSlice = async (slice: string[], depth = 0): Promise<void> => {
+    if (outOfTime()) {
+      abandonedInCuts += slice.length;
+      return;
+    }
     let ranges: UnifiedStoreMessageRange[];
     try {
       ranges = await options.writer.readMessageRanges(slice);
@@ -637,9 +682,7 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
       if (slice.length > 1 && isStatementTimeout(err)) {
         totals.slicesSplit++;
         const half = Math.floor(slice.length / 2);
-        const line = `[heal] measure cut: depth=${depth + 1} slice=${slice.length} first=${slice[0]}`;
-        if (options.onMeasureCut) options.onMeasureCut(line);
-        else process.stderr.write(`${line}\n`);
+        reportCut(`[heal] measure cut: depth=${depth + 1} slice=${slice.length} first=${slice[0]}`);
         await measureSlice(slice.slice(0, half), depth + 1);
         await measureSlice(slice.slice(half), depth + 1);
         return;
@@ -677,17 +720,14 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     reached = Math.min(unique.length, i + 200);
   }
   // #5320: what the bound kept the store from being asked about — unknown, not
-  // "not frozen".
-  totals.notReached = unique.length - reached;
-  if (totals.notReached > 0) totals.stoppedByDeadline = true;
+  // "not frozen". The top-level slices never entered, plus the tasks the bound
+  // abandoned inside an entered one.
+  totals.notReached = unique.length - reached + abandonedInCuts;
   measured.sort((a, b) => b.lagHours - a.lagHours);
 
   const selected = options.limit !== undefined ? measured.slice(0, Math.max(0, options.limit)) : measured;
   for (const { taskId } of selected) {
-    if (outOfTime()) {
-      totals.stoppedByDeadline = true;
-      break;
-    }
+    if (outOfTime()) break;
     const report = await healFrozenSession(taskId, options.resolveTranscript(taskId), options.writer, {
       apply, minLagHours, maxRowsPerSession: options.maxRowsPerSession, chunkRows: options.chunkRows,
     });
@@ -702,6 +742,15 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
     totals.rowsWritten += report.rowsLanded ?? 0;
     options.onReport?.(report);
   }
+  // #5320: the sessions measured frozen and selected that the bound kept from
+  // being healed. 0 unless the loop above stopped.
+  totals.notHealed = selected.length - totals.processed;
+  // The bound can run out during the LAST slice or the LAST session: no `break`
+  // fires then, and a run that crossed its bound must not read as a finished
+  // one (review of ms#2189). `notReached` and `notHealed` come from the bound
+  // alone — they keep the flag true should the clock step backwards between a
+  // break and here.
+  if (outOfTime() || totals.notReached > 0 || totals.notHealed > 0) totals.stoppedByDeadline = true;
   return { reports, totals };
 }
 
