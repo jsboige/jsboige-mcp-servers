@@ -76,6 +76,32 @@ jobs:
     - name: Run tests (CI config - excludes platform-dependent tests)
       run: npm run test:run --workspace roo-state-manager -- --config vitest.config.ci.ts
 
+  roo-state-manager-windows:
+    # roo-extensions#5348: the test files the job above excludes because they need
+    # Windows PowerShell / APPDATA run here, and only here. vitest.config.ci.windows.ts is
+    # the CI config with its include narrowed to that list (scripts/windows-only-tests.mjs)
+    # and the exclusion of those files lifted for this job alone.
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v3
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '22.x'
+
+    - name: Install workspace
+      run: npm ci
+
+    - name: Build @vibesync/core
+      run: npm run build --workspace @vibesync/core
+
+    - name: Build roo-state-manager
+      run: npm run build --workspace roo-state-manager
+
+    - name: Run the Windows-only tests (CI config, Windows leg)
+      run: npm run test:run --workspace roo-state-manager -- --config vitest.config.ci.windows.ts
+
   lint:
     runs-on: ubuntu-22.04
     strategy:
