@@ -34,7 +34,27 @@ describe('rsm parseArgs', () => {
         it('--help names its topic when the command is given', () => {
             expect(parseArgs(['--help'])).toEqual({ ok: true, kind: 'help', topic: undefined });
             expect(parseArgs(['conversation-browser', 'view', '--help'])).toEqual({ ok: true, kind: 'help', topic: 'view' });
-            expect(parseArgs(['conversation-browser', 'tree', '-h'])).toEqual({ ok: true, kind: 'help', topic: undefined });
+            // Positional (review pt 1b): an action that is refused stays refused —
+            // a trailing -h does not mask the refusal any more.
+            expect(message(['conversation-browser', 'tree', '-h'])).toBe(NOT_EXPOSED_ACTIONS.tree);
+            expect(message(['conversation-browser', 'rebuild', '--help'])).toBe(NOT_EXPOSED_ACTIONS.rebuild);
+        });
+
+        it('--help is positional: tokens before it are validated, what follows is not parsed', () => {
+            expect(parseArgs(['conversation-browser', 'list', '--limit', '3', '--help']))
+                .toEqual({ ok: true, kind: 'help', topic: 'list' });
+            expect(parseArgs(['conversation-browser', 'view', '--task-id', 'a', '-h']))
+                .toEqual({ ok: true, kind: 'help', topic: 'view' });
+            // "What follows is not parsed" (review N6): a bad token after the
+            // request does not turn help into a usage error.
+            expect(parseArgs(['conversation-browser', 'list', '--help', '--bogus']))
+                .toEqual({ ok: true, kind: 'help', topic: 'list' });
+            // An invalid token BEFORE the request still fails: help no longer
+            // short-circuits validation.
+            expect(message(['conversation-browser', 'list', '--bogus', '--help'])).toContain('unknown flag "--bogus"');
+            expect(message(['conversation-browser', 'list', '--limit', 'x', '--help'])).toContain('non-negative integer');
+            // A value position is a value position, not a help request.
+            expect(message(['conversation-browser', 'list', '--limit', '--help'])).toBe('--limit expects a value.');
         });
 
         it('--version', () => {
@@ -206,9 +226,17 @@ describe('rsm parseArgs', () => {
             expect(message(['conversation-browser', 'list', '--workspace='])).toBe('--workspace expects a non-empty value.');
         });
 
-        it.each(['-1', 'abc', '1.5', ''])('a number flag refuses "%s"', (raw) => {
+        it.each(['-1', 'abc', '1.5', '', '0x10', '1e2', ' 5', '+3', '5f', '0b11'])('a number flag refuses "%s"', (raw) => {
             expect(message(['conversation-browser', 'list', `--limit=${raw}`]))
                 .toBe(`--limit expects a non-negative integer, got "${raw}".`);
+        });
+
+        it('a number flag takes digits only — no radix, no exponent, no sign (review pt 1a)', () => {
+            expect(parseArgs(['conversation-browser', 'list', '--limit=007', '--page=0'])).toMatchObject({ args: { limit: 7, page: 0 } });
+            // Too many digits for a double lands on Infinity: refused, like any non-integer.
+            const huge = '9'.repeat(400);
+            expect(message(['conversation-browser', 'list', `--limit=${huge}`]))
+                .toBe(`--limit expects a non-negative integer, got "${huge}".`);
         });
 
         it.each([
@@ -230,7 +258,7 @@ describe('rsm parseArgs', () => {
             expect(text).toContain('rsm conversation-browser list [flags]');
             expect(text).toContain('rsm conversation-browser view --task-id <id> [flags]');
             expect(text).toContain('cli-calls.jsonl');
-            expect(text).toContain('Exit codes: 0 ok · 1 tool error · 2 usage · 3 journal not written.');
+            expect(text).toContain('Exit codes: 0 ok · 1 tool error · 2 usage · 3 the call journal is missing or its mode was not asserted.');
             for (const flag of [...Object.keys(REFUSED_FLAGS), '--smart-truncation-config']) {
                 expect(text).toContain(flag);
             }
