@@ -18,7 +18,7 @@
  * request classifier.
  */
 
-import { classifyMachineOutput, effectiveAgentReportKindOf, effectiveAssistantTurnKindOf, effectiveHarnessTurnKindOf } from '../../src/tools/search/search-semantic.tool.js';
+import { classifyMachineOutput, effectiveAgentReportKindOf, effectiveAssistantTurnKindOf, effectiveHarnessTurnKindOf, isAuthorshipBinsEnabled } from '../../src/tools/search/search-semantic.tool.js';
 
 /** Epic #2609 rubric (a): a passage is at least this long; a shorter chunk is a fragment or a bare request. */
 export const PASSAGE_FLOOR_CHARS = 100;
@@ -54,6 +54,19 @@ export interface RubricChunk {
    * not de-rank or evict the chunk.
    */
   assistant_turn_kind?: string | null;
+  /**
+   * #4992 (iv) (decision ai-01, 2026-12-14, roo-extensions#5388): the
+   * AUTHORSHIP BIN the engine carried — `human_passages`, `agent_syntheses` or
+   * `indeterminate`. Rule (a) asks for a HUMAN passage, so only
+   * `human_passages` qualifies; a chunk with no bin (a deterministic
+   * non-human envelope) or an `indeterminate` one (a Roo/Zoo archive, whose
+   * role says nothing about the author) does not count. Read from the carried
+   * field, never re-derived from the snippet: the snippet is cut around the
+   * query, so the opening the deterministic markers anchor on is not reliably
+   * in it. The switch `SEMANTIC_AUTHORSHIP_BINS=0` removes the requirement
+   * wholesale (rollback).
+   */
+  authorship_bin?: string | null;
   role?: string | null;
   tool_continuation_status?: string;
 }
@@ -95,6 +108,15 @@ export interface RubricGroup {
  * best q2 passage was a compaction summary and three of four q4 formulations were
  * beaten by such a turn. They state no decision, so they are excluded by FORM here,
  * exactly like machine output, never by vocabulary.
+ *
+ * #4992 (iv) (decision ai-01, 2026-12-14, roo-extensions#5388): the authorship
+ * class is re-based into two BINS the engine derives from the AUTHOR
+ * (`human_passages` / `agent_syntheses`), plus `indeterminate` for Roo/Zoo
+ * archives, whose stored `role` proves nothing. Rule (a) asks for a HUMAN
+ * passage: only a chunk the engine binned `human_passages` qualifies, and the
+ * bin is read from the carried field (the snippet cannot be re-tested — it is
+ * cut around the query). `SEMANTIC_AUTHORSHIP_BINS=0` removes the requirement
+ * wholesale, like the other rollback switches.
  */
 export function isHumanDecisionPassage(chunk: RubricChunk | undefined): boolean {
   const snippet = chunk?.snippet ?? '';
@@ -111,6 +133,14 @@ export function isHumanDecisionPassage(chunk: RubricChunk | undefined): boolean 
     // engine already judged the chunk); the role is the fallback for a chunk
     // the engine did not label. One switch covers both (see the docblock).
     && effectiveAssistantTurnKindOf(chunk?.assistant_turn_kind, chunk?.role) === null
+    // #4992 (iv) (decision ai-01, 2026-12-14, roo-extensions#5388): the rule is
+    // re-based on the AUTHOR. Only a chunk the engine binned `human_passages`
+    // qualifies — an `agent_syntheses` chunk is agent prose (the (iii) class
+    // again, by authorship rather than by form), an `indeterminate` one is a
+    // Roo/Zoo archive whose role proves nothing, and a chunk with no bin was
+    // proven non-human by a deterministic envelope. The carried field is the
+    // only read: the snippet is cut around the query and cannot be re-tested.
+    && (!isAuthorshipBinsEnabled() || chunk?.authorship_bin === 'human_passages')
     && chunk?.tool_continuation_status !== 'unknown'
     && DECISION_VOCABULARY.test(snippet);
 }

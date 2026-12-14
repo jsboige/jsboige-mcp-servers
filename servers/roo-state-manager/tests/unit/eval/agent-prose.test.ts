@@ -197,6 +197,8 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 		delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
 		// decision (a)/(iii) adds a second class: the rollback tests below turn it off.
 		delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		// decision (iv) adds the authorship bins: the rollback tests turn them off too.
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
 	});
 
 	test('the report that carries the coordination vocabulary never counts', () => {
@@ -225,12 +227,12 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 		expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
 		expect(isHumanDecisionPassage({ snippet: KEEPER_ISSUE, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
 		// The same text under the user role is still prose: only authorship moved.
-		expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+		expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' })).toBe(true);
 	});
 
 	test('the negative witness: a human decision sentence quoting "[DONE]" still counts', () => {
 		expect(HUMAN_QUOTING_DONE.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
-		expect(isHumanDecisionPassage({ snippet: HUMAN_QUOTING_DONE, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+		expect(isHumanDecisionPassage({ snippet: HUMAN_QUOTING_DONE, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' })).toBe(true);
 		// Decision (a): the same sentence in the assistant role is agent-authored,
 		// so it is not a HUMAN passage — the form witness survives at `user`.
 		expect(isHumanDecisionPassage({ snippet: HUMAN_QUOTING_DONE, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
@@ -239,17 +241,21 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 	test('rollback: the switch covers the whole handling — the rule counts it again', () => {
 		// The chunk is `role: assistant`, so the report policy's rollback is only
 		// observable with the authorship class off too: one class off does not
-		// resurrect another class's exclusion (one class, one exclusion).
+		// resurrect another class's exclusion (one class, one exclusion). Since
+		// decision (iv) the bins are a third layer: the whole authorship chain
+		// (iii + iv) must be off for the chunk to count again.
 		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
 		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
 		expect(isHumanDecisionPassage({ snippet: QUERY_ECHO, chunk_type: 'message_exchange', role: 'assistant' })).toBe(true);
 	});
 
 	test('rollback: the carried kind is not honoured either (the policy is whole or absent)', () => {
 		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
-		// Same interaction as above: the authorship class must be off for the
-		// carried report kind to be honoured again.
+		// Same interaction as above: the authorship chain (iii + iv) must be off
+		// for the carried report kind to be honoured again.
 		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
 		expect(isHumanDecisionPassage({
 			snippet: KEEPER_REGISTRE,
 			chunk_type: 'message_exchange',

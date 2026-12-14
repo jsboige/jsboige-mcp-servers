@@ -33,14 +33,17 @@ const OFF_TOPIC_PROSE =
   'J\'ai filé à vllm un nouveau token HF, fais le toi envoyer par lui puis relance le conteneur '
   + 'quand le téléchargement du modèle est fini.';
 
+// #4992 (iv): every chunk built here is a HUMAN passage unless the test says
+// otherwise — the bin is carried by the engine, so a group that meant "human"
+// must carry it (an `extra` can override).
 const group = (taskId: string, snippet: string, extra: Record<string, unknown> = {}): RubricGroup =>
-  ({ taskId, chunks: [{ snippet, chunk_type: 'message_exchange', ...extra }] });
+  ({ taskId, chunks: [{ snippet, chunk_type: 'message_exchange', authorship_bin: 'human_passages', ...extra }] });
 
 describe('#2609 q4 rubric (a): a request is excluded by its form, never by a substring (RX133)', () => {
   test('a passage that quotes a request still counts (the 298-char false negative)', () => {
     expect(ANALYSIS_QUOTING_A_REQUEST.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
     expect(ANALYSIS_QUOTING_A_REQUEST).toMatch(/REdétaille les arbitrages stp/);
-    expect(isHumanDecisionPassage({ snippet: ANALYSIS_QUOTING_A_REQUEST, chunk_type: 'message_exchange' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: ANALYSIS_QUOTING_A_REQUEST, chunk_type: 'message_exchange', authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('a bare request under the passage floor never counts', () => {
@@ -51,11 +54,11 @@ describe('#2609 q4 rubric (a): a request is excluded by its form, never by a sub
   test('the floor is the form: 99 chars do not count, 100 chars do', () => {
     const at = (n: number) => ('arbitrage ' + 'x'.repeat(200)).slice(0, n);
     expect(isHumanDecisionPassage({ snippet: at(PASSAGE_FLOOR_CHARS - 1) })).toBe(false);
-    expect(isHumanDecisionPassage({ snippet: at(PASSAGE_FLOOR_CHARS) })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: at(PASSAGE_FLOOR_CHARS), authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('a decision passage counts', () => {
-    expect(isHumanDecisionPassage({ snippet: DECISION_PASSAGE, chunk_type: 'message_exchange' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: DECISION_PASSAGE, chunk_type: 'message_exchange', authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('machine output never counts, by marker or by the engine label', () => {
@@ -83,7 +86,7 @@ describe('#2609 q4 rubric (a): a request is excluded by its form, never by a sub
       'Full body retrieved. Now reading all 15 comments (arbitrations may have landed since 08-31) '
       + 'and delegating the dashboard/inbox read to a subagent in parallel.';
     expect(ENGLISH_ARBITRATION.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
-    expect(isHumanDecisionPassage({ snippet: ENGLISH_ARBITRATION })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: ENGLISH_ARBITRATION, authorship_bin: 'human_passages' })).toBe(true);
     // The stem is matched, not every word that starts with "arbitr": an
     // unrelated english sentence stays out.
     const FALSE_FRIEND =
@@ -161,12 +164,12 @@ describe('#4939 q4 rubric (a): a harness-injected turn is not a human decision p
 
   test('a human sentence naming the compaction still counts (the negative witness)', () => {
     expect(PROSE_NAMING_COMPACTION.length).toBeGreaterThanOrEqual(PASSAGE_FLOOR_CHARS);
-    expect(isHumanDecisionPassage({ snippet: PROSE_NAMING_COMPACTION, chunk_type: 'message_exchange' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: PROSE_NAMING_COMPACTION, chunk_type: 'message_exchange', authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('rollback: the switch covers the whole handling — the rule counts it again', () => {
     process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
-    expect(isHumanDecisionPassage({ snippet: COMPACTION_SUMMARY, chunk_type: 'message_exchange' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: COMPACTION_SUMMARY, chunk_type: 'message_exchange', authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('rollback: the carried kind is not honoured either (the policy is whole or absent)', () => {
@@ -175,6 +178,7 @@ describe('#4939 q4 rubric (a): a harness-injected turn is not a human decision p
       snippet: DECISION_PASSAGE,
       chunk_type: 'message_exchange',
       harness_turn_kind: 'compaction_summary',
+      authorship_bin: 'human_passages',
     })).toBe(true);
   });
 });
@@ -214,12 +218,12 @@ describe('ms#1957 point 1 — the passage floor proves a FORM, never the author'
   });
 
   test('a human line naming the wake tag still counts (the negative witness)', () => {
-    expect(isHumanDecisionPassage({ snippet: PROSE_NAMING_WAKE, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: PROSE_NAMING_WAKE, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('`role: "user"` alone proves nothing: the rubric counts a user-role passage and keeps its word', () => {
     // What the rubric CLAIMS is stated in its docstring: a form, not an author.
-    expect(isHumanDecisionPassage({ snippet: DECISION_PASSAGE, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: DECISION_PASSAGE, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' })).toBe(true);
   });
 });
 
@@ -240,6 +244,7 @@ describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage
 
   afterEach(() => {
     delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+    delete process.env.SEMANTIC_AUTHORSHIP_BINS;
   });
 
   test('the assistant keepers never count, by their role alone (the red witness)', () => {
@@ -258,7 +263,7 @@ describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage
   });
 
   test('NEGATIVE WITNESS: the same text under the user role still counts', () => {
-    expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
+    expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' })).toBe(true);
   });
 
   test('with the rule alone, rubric (a) is RED on a page whose decision passages are all assistant-authored', () => {
@@ -266,28 +271,82 @@ describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage
     // keepers are assistant prose and the human turn beside them is a bare
     // request under the passage floor. No group qualifies — this is the q4
     // 0/4 simulated on the main build, pinned here on a page of that shape.
+    // The bins are the ones the engine carries for those authors: assistant
+    // prose is `agent_syntheses`, whatever the assistant switch says.
     const page = [
-      group('A', KEEPER_ARBITRAGES, { role: 'assistant', assistant_turn_kind: 'assistant_turn' }),
-      group('B', KEEPER_ISSUE, { role: 'assistant', assistant_turn_kind: 'assistant_turn' }),
-      group('C', BARE_REQUEST, { role: 'user' }),
+      group('A', KEEPER_ARBITRAGES, { role: 'assistant', assistant_turn_kind: 'assistant_turn', authorship_bin: 'agent_syntheses' }),
+      group('B', KEEPER_ISSUE, { role: 'assistant', assistant_turn_kind: 'assistant_turn', authorship_bin: 'agent_syntheses' }),
+      group('C', BARE_REQUEST, { role: 'user', authorship_bin: 'human_passages' }),
     ];
     expect(BARE_REQUEST.length).toBeLessThan(PASSAGE_FLOOR_CHARS);
     const { ok, passages } = decisionPassagesInTop3(page);
     expect(ok).toBe(false);
     expect(passages).toEqual([]);
-    // The false green this replaces: the SAME page, rule off, is green.
+    // The false green this replaces needs BOTH authorship layers off: the
+    // (iii) carried kind/provenance AND the (iv) bins. One off does not
+    // restore it — that is the layering, not a half-applied rollback.
     process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+    expect(decisionPassagesInTop3(page).ok).toBe(false);
+    process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
     expect(decisionPassagesInTop3(page).ok).toBe(true);
   });
 
-  test('rollback: SEMANTIC_ASSISTANT_TURN_PROVENANCE=0 counts the assistant keeper again — role and kind', () => {
+  test('rollback: the assistant switch alone no longer restores the keeper — the bins are a second layer (iv)', () => {
     process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+    expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
+    expect(isHumanDecisionPassage({
+      snippet: KEEPER_ARBITRAGES,
+      chunk_type: 'message_exchange',
+      assistant_turn_kind: 'assistant_turn',
+    })).toBe(false);
+    process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
     expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(true);
     expect(isHumanDecisionPassage({
       snippet: KEEPER_ARBITRAGES,
       chunk_type: 'message_exchange',
       assistant_turn_kind: 'assistant_turn',
     })).toBe(true);
+  });
+});
+
+describe('#4992 (iv) q4 rubric: only a HUMAN passage makes the rule green', () => {
+  // Decision ai-01, 2026-12-14 (roo-extensions#5388), option (b): the human bin
+  // is built from Claude Code archives only (`role: user` minus the
+  // deterministic envelopes); Roo/Zoo archives are `indeterminate` and stay
+  // out of both bins. The two 13/12 witnesses are pinned where the classifier
+  // lives (src/tools/search/__tests__/search-semantic.tool.test.ts); here the
+  // rule is pinned on the carried bins those witnesses produce.
+  afterEach(() => {
+    delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+  });
+
+  const human = { snippet: DECISION_PASSAGE, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' };
+
+  test('a human-binned decision passage counts', () => {
+    expect(isHumanDecisionPassage(human)).toBe(true);
+  });
+
+  test('an agent synthesis never counts, whatever the role says', () => {
+    expect(isHumanDecisionPassage({ ...human, role: 'assistant', authorship_bin: 'agent_syntheses' })).toBe(false);
+    // The bin alone is enough: a contradictory role cannot promote the chunk.
+    expect(isHumanDecisionPassage({ ...human, authorship_bin: 'agent_syntheses' })).toBe(false);
+  });
+
+  test('an indeterminate bin never counts (Roo/Zoo archive: role proves nothing)', () => {
+    expect(isHumanDecisionPassage({ ...human, authorship_bin: 'indeterminate' })).toBe(false);
+  });
+
+  test('NO bin never counts (deterministic non-human envelope: tool output, harness turn)', () => {
+    const { authorship_bin: _bin, ...noBin } = human;
+    expect(isHumanDecisionPassage(noBin)).toBe(false);
+  });
+
+  test('rollback SEMANTIC_AUTHORSHIP_BINS=0 removes the requirement wholesale', () => {
+    process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+    const { authorship_bin: _bin, ...noBin } = human;
+    expect(isHumanDecisionPassage(noBin)).toBe(true);
+    // The (iii) authorship class is a separate layer and still applies.
+    expect(isHumanDecisionPassage({ snippet: DECISION_PASSAGE, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
   });
 });
 

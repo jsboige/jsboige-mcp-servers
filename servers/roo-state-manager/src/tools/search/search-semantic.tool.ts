@@ -847,6 +847,123 @@ export function effectiveAssistantTurnKindOf(
     return (carried as AssistantTurnKind | null | undefined) ?? classifyAssistantTurn(role);
 }
 
+// ============================================================
+// #4992 (iv) — AUTHORSHIP BINS: human_passages / agent_syntheses / indeterminate
+// ============================================================
+//
+// Decision ai-01, 2026-12-14 (roo-extensions#5388, option (b) of #4992 (iv)):
+// rule (a) of q4 asks whether a HUMAN decision passage is on the page. The
+// classes above answer "is this prose?" by FORM; the bins answer "who wrote
+// it?" by AUTHOR — the axis the measured false positives of 13/12 defeated:
+// a DELIVERED body carrying only `</cross-session-message>` and a chunk
+// opening with `<tool-use-id>…<output-file>` are both stored in the `user`
+// role and were both counted as human prose by the form rules.
+//
+// The provenance is structural, never a text-shape heuristic:
+//  - Claude Code archives (`source: 'claude-code'`) are the only ones that
+//    carry a usable author: the indexer stores the JSONL role
+//    (`user`/`assistant`), and the harness writes into `user` only through
+//    the deterministic envelopes listed below. A `user` chunk whose content
+//    matches one of them is NOT a human passage.
+//  - Roo/Zoo archives carry NO author: `TaskArchiver.ts:73` and
+//    `ChunkExtractor.ts:721` derive the role from an `author` field Zoo never
+//    assigns, so an agent turn is stored as `user` too (measured 13/12:
+//    332/333 user, the one assistant being a synthetic test task). Their
+//    chunks are `indeterminate`, outside both bins (decision (b)).
+//  - any other/missing source or role is `indeterminate` (fail-closed).
+//
+// The exclusion list is the one of the 13/12 measurement (Méthode of #5388),
+// with the same positional rules, plus the two measured false positives —
+// condition 2 of the decision makes them witnesses. NO heuristic of length,
+// vocabulary or style enters this classifier: a rule that guesses "this looks
+// agent-written" is exactly what (iv) replaces.
+//
+// PROVENANCE ONLY, like (iii): no score factor, no slot eviction, no dropped
+// chunk. The bin is CARRIED (`authorship_bin`) for the q4 rubric and counted
+// in the diagnostic. Rollback / A-B: SEMANTIC_AUTHORSHIP_BINS=0 removes the
+// carried bin, the diagnostic counters and the rubric requirement wholesale.
+
+export type AuthorshipBin = 'human_passages' | 'agent_syntheses' | 'indeterminate';
+
+/**
+ * #4992 (iv): a deterministic non-human envelope inside the Claude Code `user`
+ * role — the list of the 13/12 measurement, positional rules included
+ * (start-of-content vs anywhere).
+ */
+export type HumanPassageExclusionKind =
+    | 'tool_result'
+    | 'local_command'
+    | 'cross_session'
+    | 'task_notification'
+    | 'interrupted'
+    | 'caveat'
+    | 'system_reminder'
+    | 'tool_use_envelope';
+
+const HUMAN_PASSAGE_EXCLUSIONS: ReadonlyArray<{ kind: HumanPassageExclusionKind; pattern: RegExp }> = [
+    { kind: 'tool_result', pattern: /^\[tool_result\] Result:/ },
+    { kind: 'local_command', pattern: /<local-command-stdout>|<command-name>/ },
+    // The OPENING tag of the envelope and its CLOSING tag: the 13/12 finding
+    // counted a DELIVERED body that only carries `</cross-session-message>`
+    // (the opening sat in the previous message, the chunk was cut on the
+    // body). Condition 2 of the decision makes it a witness — it must fall out
+    // of the human bin, and only a deterministic marker can put it there.
+    { kind: 'cross_session', pattern: /<\/?cross-session-message/ },
+    { kind: 'task_notification', pattern: /<task-notification>/ },
+    { kind: 'interrupted', pattern: /^\[Request interrupted/ },
+    { kind: 'caveat', pattern: /Caveat: The messages below/ },
+    { kind: 'system_reminder', pattern: /^\s*<system-reminder>/ },
+    // 13/12 finding 1, second witness: an UNRECOGNISED tool turn opening with
+    // the synthetic `<tool-use-id>…<output-file>` envelope. The machine-output
+    // classifier does not know it; the deterministic opening does.
+    { kind: 'tool_use_envelope', pattern: /^\s*<tool-use-id>/ },
+];
+
+/** #4992 (iv): the deterministic envelope this content opens with (or carries), or null. */
+export function classifyHumanPassageExclusion(content: string): HumanPassageExclusionKind | null {
+    const head = String(content ?? '').trimStart();
+    if (!head) return null;
+    for (const exclusion of HUMAN_PASSAGE_EXCLUSIONS) {
+        if (exclusion.pattern.test(head)) return exclusion.kind;
+    }
+    return null;
+}
+
+/** #4992 (iv): rollback / A-B flag — read at call time so tests can toggle it post-import. */
+export function isAuthorshipBinsEnabled(): boolean {
+    return process.env.SEMANTIC_AUTHORSHIP_BINS !== '0';
+}
+
+/**
+ * #4992 (iv): the authorship bin of a chunk, from STRUCTURAL provenance only.
+ *
+ * Returns null for a chunk the deterministic markers prove is not human prose:
+ * tool output and harness envelopes are neither a human passage nor an agent
+ * synthesis, so they stay OUT of the three counters (the machine-output and
+ * harness-turn counters already observe them).
+ */
+export function classifyAuthorshipBin(
+    source: string | null | undefined,
+    role: string | null | undefined,
+    content: string,
+): AuthorshipBin | null {
+    if (source !== 'claude-code') return 'indeterminate';
+    const author = String(role ?? '');
+    if (author === 'assistant') return 'agent_syntheses';
+    if (author !== 'user') return 'indeterminate';
+    return classifyHumanPassageExclusion(content) === null ? 'human_passages' : null;
+}
+
+/** #4992 (iv): the POLICY-aware form — what the engine actually carries. */
+export function effectiveAuthorshipBin(
+    source: string | null | undefined,
+    role: string | null | undefined,
+    content: string,
+): AuthorshipBin | null {
+    if (!isAuthorshipBinsEnabled()) return null;
+    return classifyAuthorshipBin(source, role, content);
+}
+
 function getCachedQueryEmbedding(query: string): number[] | null {
     const cached = queryEmbeddingCache.get(query);
     if (cached && Date.now() < cached.expiresAt) {
@@ -1171,6 +1288,14 @@ interface RawSearchResult {
      */
     assistantTurnKind?: AssistantTurnKind | null;
     /**
+     * #4992 (iv): the authorship bin derived from the payload's `source` and
+     * `role` — `human_passages` / `agent_syntheses` / `indeterminate` — or null
+     * when a deterministic marker proves the turn is neither (tool output,
+     * harness envelope). Carried for the q4 rubric and the diagnostic;
+     * PROVENANCE only, never a score.
+     */
+    authorshipBin?: AuthorshipBin | null;
+    /**
      * Set only on split continuations (part > 1); absent means the chunk is whole.
      * 'tool_result' = the parent chunk IS machine output (any recognised kind -
      * the exact kind travels in machineOutputKind); 'not_tool_result' = the parent
@@ -1295,6 +1420,11 @@ interface GroupedTask {
         // the role is not reliably in it, so the carried kind is read instead).
         // Provenance only — the passage-slot composition ignores it (decision (iii)).
         assistant_turn_kind?: AssistantTurnKind | null;
+        // #4992 (iv): the authorship bin derived from the author (source + role)
+        // and the deterministic envelopes — carried for the q4 rubric and the
+        // diagnostic. Absent when a marker proves the turn is neither human nor
+        // agent prose (tool output, harness envelope).
+        authorship_bin?: AuthorshipBin | null;
         tool_continuation_status?: RawSearchResult['toolContinuationStatus'];
         chunk_type: string | undefined;
         role: string | undefined;
@@ -1431,6 +1561,11 @@ async function classifyToolContinuations(
                     // independent review of ms#2174).
                     result.assistantTurnKind = parentAssistantKind;
                 }
+                // #4992 (iv): authorship is a property of the WHOLE message on
+                // this path too — a continuation carries no opening of its own
+                // to test, so its bin is the parent's (part 1), read from the
+                // parent's role and content.
+                result.authorshipBin = effectiveAuthorshipBin(result.metadata.source, point.payload?.role, original);
                 diagnostics.classified++;
             }
         }
@@ -1441,6 +1576,9 @@ async function classifyToolContinuations(
     for (const result of candidates) {
         if (!result.toolContinuationStatus) {
             result.toolContinuationStatus = 'unknown';
+            // #4992 (iv): an unresolved continuation has no certifiable author
+            // either — fail-closed, like its status.
+            result.authorshipBin = 'indeterminate';
             diagnostics.unresolved.push(result.metadata.chunk_id ?? result.originalChunkId ?? result.taskId);
         }
     }
@@ -1464,6 +1602,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                 ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                 ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
                 ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
+                ...(r.authorshipBin ? { authorship_bin: r.authorshipBin } : {}),
                 ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                 chunk_type: r.metadata.chunk_type,
                 role: r.metadata.role,
@@ -1496,6 +1635,7 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                     ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                     ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
                     ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
+                    ...(r.authorshipBin ? { authorship_bin: r.authorshipBin } : {}),
                     ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                     chunk_type: r.metadata.chunk_type,
                     role: r.metadata.role,
@@ -2690,6 +2830,13 @@ export const searchTasksByContentTool = {
                 const assistantTurnKind = nonProse
                     ? null
                     : effectiveAssistantTurnKind(result.payload?.role);
+                // #4992 (iv): the AUTHORSHIP BIN — structural author (payload
+                // source + role) and the deterministic envelopes, never a
+                // text-shape heuristic. Deliberately independent of the form
+                // classes above: an agent report or a harness envelope is
+                // judged by its AUTHOR here, which is the point — a bin is not
+                // another form class.
+                const authorshipBin = effectiveAuthorshipBin(result.payload?.source, result.payload?.role, fullContent);
                 const score = agentReport.score;
                 // #2609 V3: raw ints for the handle — message_position is a display
                 // string and cannot drive a conversation_browser re-expansion.
@@ -2707,6 +2854,7 @@ export const searchTasksByContentTool = {
                     harnessTurnKind: harnessKind,
                     agentReportKind: agentReportKind,
                     assistantTurnKind: assistantTurnKind,
+                    authorshipBin: authorshipBin,
                     originalChunkId: typeof result.payload?.original_chunk_id === 'string'
                         ? result.payload.original_chunk_id : undefined,
                     chunkIndex: typeof result.payload?.chunk_index === 'number' ? result.payload.chunk_index : undefined,
@@ -2737,7 +2885,7 @@ export const searchTasksByContentTool = {
                 };
             }).filter((result: RawSearchResult | null): result is RawSearchResult => result !== null);
 
-            const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled())
+            const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled() || isAuthorshipBinsEnabled())
                 ? await classifyToolContinuations(results, qdrant, collectionName)
                 : { classified: 0, unresolved: [] as string[], harnessCarried: {}, agentReportCarried: {} };
             // #4992: the kinds a continuation inherited from its parent are counted
@@ -2760,6 +2908,35 @@ export const searchTasksByContentTool = {
                 if (!result.assistantTurnKind) continue;
                 assistantTurnCarried++;
                 assistantTurnByKind[result.assistantTurnKind] = (assistantTurnByKind[result.assistantTurnKind] ?? 0) + 1;
+            }
+            // #4992 (iv): the authorship bins, counted once on the final state
+            // (after every continuation inherited its parent's bin). A chunk the
+            // deterministic markers prove non-human has a null bin and stays
+            // OUT of the three counters — it is neither a passage nor agent
+            // prose, and the machine-output / harness-turn counters already
+            // observe it.
+            let humanPassages = 0;
+            let agentSyntheses = 0;
+            let authorshipIndeterminate = 0;
+            let humanPassagesOther = 0;
+            if (isAuthorshipBinsEnabled()) {
+                for (const result of results) {
+                    switch (result.authorshipBin) {
+                        case 'human_passages':
+                            humanPassages++;
+                            // The 13/12 « autre » residual: the human bin is
+                            // built by EXCLUSION, so every entry in it is an
+                            // unread candidate human. Counted apart so the
+                            // unverified share stays visible (a future positive
+                            // human detector would make the two counters
+                            // diverge).
+                            humanPassagesOther++;
+                            break;
+                        case 'agent_syntheses': agentSyntheses++; break;
+                        case 'indeterminate': authorshipIndeterminate++; break;
+                        default: break;
+                    }
+                }
             }
             const adjustedResults = results.filter(result => {
                 // Provenance can reveal tool output that a fragment alone could not
@@ -3109,6 +3286,21 @@ export const searchTasksByContentTool = {
                             carried: assistantTurnCarried,
                             by_kind: assistantTurnByKind,
                             enabled: isAssistantTurnProvenanceEnabled(),
+                        }
+                    } : {}),
+                    // #4992 (iv): authorship-bin observability, same quiet
+                    // convention. `human_passages_other` is the 13/12 « autre »
+                    // residual inside the human bin — today the whole bin, by
+                    // construction (the bin is an exclusion list; no positive
+                    // human form exists), rendered so the unverified share is
+                    // visible rather than assumed clean.
+                    ...(humanPassages > 0 || agentSyntheses > 0 || authorshipIndeterminate > 0 || !isAuthorshipBinsEnabled() ? {
+                        authorship_bins: {
+                            human_passages: humanPassages,
+                            agent_syntheses: agentSyntheses,
+                            indeterminate: authorshipIndeterminate,
+                            human_passages_other: humanPassagesOther,
+                            enabled: isAuthorshipBinsEnabled(),
                         }
                     } : {}),
                     // #2609 review (MAJOR 2): the residual between the requested budget and what
