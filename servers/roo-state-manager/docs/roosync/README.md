@@ -119,6 +119,11 @@ Les deux systèmes utilisent un répertoire partagé (Google Drive) avec des fic
   - 5 scénarios d'usage
   - Workflows complets
 
+### 📊 Dashboard
+- **[USER-QUESTIONS-USAGE.md](USER-QUESTIONS-USAGE.md)** : `roosync_dashboard(action: "user_questions")` — vue en lecture seule des questions posées au user (roo-extensions #5295)
+  - États dégradés (jamais une liste vide) et provenance de la vue
+  - Délai borné, variables d'environnement, forme de la sortie
+
 ## 🧪 Tests
 
 ### Tests Unitaires

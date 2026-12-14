@@ -52,6 +52,15 @@ import {
 } from '../../utils/dashboard-helpers.js';
 import type OpenAI from 'openai';
 import { recordRooSyncActivityAsync } from './heartbeat-activity.js';
+// #5295 — action `user_questions` : la vue transverse des questions posées au
+// user, servie par le collecteur `collect_open_user_questions.py --json`
+// (un seul parseur — le collecteur ; cette action ne fait que reformater).
+import {
+  collectUserQuestions,
+  summarizeUserQuestionsView,
+  type UserQuestionsDegraded,
+  type UserQuestionsView,
+} from './user-questions.js';
 // #3226(a): global read cursor — advances ONLY on an effective read of the
 // global dashboard so the [NOTIF] footer can report what the reader has missed.
 import { advanceGlobalSeenCursor, advanceMachineSeenCursor, isEffectiveMachineRead } from '../../notifications/GlobalNotifState.js';
@@ -9839,6 +9848,19 @@ export interface DashboardResult {
    */
   censusCounts?: DashboardCensusCounts;
   /**
+   * #5295 — (user_questions) the served view of the questions asked to the
+   * user, per lane. Present only on a SERVED view; absent when `success:false`
+   * says no view was served — an empty list must never read as « zero
+   * question ».
+   */
+  userQuestions?: UserQuestionsView;
+  /**
+   * #5295 — (user_questions) why no view was served: the NAMED cause (python
+   * absent, collector not found, timeout, exit ≠ 0, unreadable output) and
+   * what the action tried to run. Present only on a degraded answer.
+   */
+  userQuestionsDegraded?: UserQuestionsDegraded;
+  /**
    * #4131 residual (review ms#1934) — how complete the PG half of a
    * `read_archive` answer is. `'complete'` = PG answered for the whole key;
    * any other value is the reason the window may be this seat's mirror alone
@@ -10050,6 +10072,12 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // restreindre à une clé.
   if (args.action === 'census') {
     return handleCensus(args, requestEcho);
+  }
+  // #5295 : `user_questions` lit le registre des questions posées au user
+  // (entrées `ASK-USER` du `global`) par le collecteur — pas une clé de
+  // dashboard, donc pas de `type` requis.
+  if (args.action === 'user_questions') {
+    return handleUserQuestions(requestEcho);
   }
 
   // #1935 Cluster B: refresh delegates to the inventory tool (no dashboard key).
@@ -14209,6 +14237,52 @@ async function readArchiveFromPg(
     data: { key, archivedAt: batch.archivedAt, messageCount: read.messages.length, messages: read.messages },
     gap: null,
     ambiguous: 0,
+  };
+}
+
+/**
+ * #5295 — `user_questions` : la vue transverse des questions posées au user.
+ *
+ * Une VUE, pas un état : l'entrée `ASK-USER` de chaque lane reste l'unique
+ * état (doctrine #4821), cette action n'écrit rien. Elle appelle le collecteur
+ * (`collect_open_user_questions.py --json`) et ne fait que reformater sa
+ * sortie — un seul parseur (décision `myia-ai-01` du 12/12, chemin (a)).
+ *
+ * Fail-closed comme les autres lectures du store : python absent, collecteur
+ * introuvable, délai dépassé, exit ≠ 0 ou sortie illisible rendent
+ * `success:false` avec la cause nommée dans `userQuestionsDegraded` — jamais
+ * une liste vide qui se lirait « zéro question ». La provenance servie (store
+ * PG ou miroir G:) est celle que le collecteur rapporte ; un repli ne se lit
+ * jamais comme une vue complète.
+ */
+async function handleUserQuestions(requestEcho: DashboardRequestEcho): Promise<DashboardResult> {
+  const outcome = await collectUserQuestions();
+  const base = {
+    action: 'user_questions',
+    key: 'global',
+    type: 'global',
+    request: requestEcho,
+  };
+  if (outcome.kind === 'degraded') {
+    const degraded = outcome.degraded;
+    logger.warn('[user_questions] vue NON servie', {
+      cause: degraded.cause,
+      elapsedMs: degraded.elapsedMs,
+      exitCode: degraded.exitCode,
+    });
+    return {
+      ...base,
+      success: false,
+      userQuestionsDegraded: degraded,
+      message: `user_questions NON servi — ${degraded.detail}`,
+    };
+  }
+  const view = outcome.view;
+  return {
+    ...base,
+    success: true,
+    userQuestions: view,
+    message: summarizeUserQuestionsView(view),
   };
 }
 

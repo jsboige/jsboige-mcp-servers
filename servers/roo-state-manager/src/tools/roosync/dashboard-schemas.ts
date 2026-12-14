@@ -201,11 +201,11 @@ export interface DashboardFrontmatter {
 // === Dashboard Args Schema (unified for all actions) ===
 
 export const DashboardArgsSchema = z.object({
-  action: z.enum(['read', 'write', 'append', 'list', 'delete', 'merge', 'read_archive', 'read_overview', 'refresh', 'update', 'scrub', 'census'])
-    .describe('Action to perform. Note: "condense" removed — auto-condensation handles space management at 92% threshold. "scrub" (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror) — only knows secrets held in this process env; archives/journal history need the manual withdrawal procedure. "census" (#5002) reads the archived journal rows carrying the given tags (as a tag or as the leading [TAG] token of the body), of ANY age — the permanent record behind the sliding archive window.'),
+  action: z.enum(['read', 'write', 'append', 'list', 'delete', 'merge', 'read_archive', 'read_overview', 'refresh', 'update', 'scrub', 'census', 'user_questions'])
+    .describe("Action to perform."),
 
   type: z.enum(['global', 'machine', 'workspace']).optional()
-    .describe('REQUIRED for read/write/append/update/delete/read_archive. Only list/read_overview/refresh may omit it.'),
+    .describe('REQUIRED for read/write/append/update/delete/read_archive. Only list/read_overview/refresh/census/user_questions may omit it.'),
 
   machineId: z.string().optional()
     .describe('Machine ID (default: local)'),
@@ -215,7 +215,7 @@ export const DashboardArgsSchema = z.object({
 
   // Pour read/update — section semantics depend on action
   section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
-    .describe('Section to read (status/intercom/all/pinned) or update (v3: status or pinned — create-or-replace on the same keys as write; legacy machine/global/decisions/metrics sections of the monolithic DASHBOARD.md no longer exist). \"pinned\" (#5148) is the per-lane part condensation never rewrites: `update` writes YOUR lane\'s block (keyed by author), `read` lists the blocks with their age. Default for update: status.'),
+    .describe("Section to read (status, intercom, all, pinned) or update (status, pinned; default status)."),
   intercomLimit: z.number().optional()
     .describe('Max messages to return (default: all)'),
   mentionsOnly: z.boolean().optional()
@@ -225,23 +225,23 @@ export const DashboardArgsSchema = z.object({
 
   // Pour write/append
   content: z.string().optional()
-    .describe('Markdown for write (replaces status), append (new message), or update (section content). With section=\"pinned\" (update): the block replaces yours as a whole; an EMPTY string removes your block (#5148).'),
+    .describe("Markdown for write (replaces the status), append (new message) or update (section content); an empty string removes your pinned block."),
   author: AuthorSchema.optional()
     .describe('Author (write/append)'),
   createIfNotExists: z.boolean().optional()
     .describe('Create if missing (default: true)'),
   messageId: z.string().optional()
-    .describe('(append) Custom message ID. Idempotency key (#3276): if an entry with this id already exists, the append is skipped (deduplicated=true)'),
+    .describe("(append) Custom message ID and idempotency key: an existing id skips the append (deduplicated=true)."),
 
   // Pour append — tags
   tags: z.array(z.string().min(1).max(64)).max(8).optional()
-    .describe('(append/census) Message tags. Canonical: INFO|TASK|DONE|WARN|ERROR|ASK|REPLY|ACK|PROPOSAL|BLOCKED|CLAIMED|IDLE (any case, surrounding brackets tolerated — normalized then persisted in the [tags: …] meta line, #4003). Free-form audience tags (e.g. claude-interactive) accepted verbatim; empty strings, >64 chars or >8 tags rejected. For census: required, the rows to select (case folded).'),
+    .describe("(append, census) Message tags, required for census; the canonical ones (INFO, TASK, DONE, WARN, ERROR, ASK, REPLY, ACK, PROPOSAL, BLOCKED, CLAIMED, IDLE) are normalized."),
 
   // Pour census (#5002)
   since: z.string().optional()
     .describe('(census) Lower bound on the row creation time, ISO-8601. Omit to read the whole journal.'),
   aggregate: z.boolean().optional()
-    .describe('(census, #5042) true = counts only, no message bodies: censusCounts = total, firstAt/lastAt, byTag, byDay (UTC), byDayTag, byAuthor (machine:workspace), and byDashboard when no type restricts the census. One call answers what the full census needs many paged calls for (30 days of global on 6 tags: 2 139 rows, 4.86 MB of bodies). Read the bodies afterwards with a narrow since/tag window.'),
+    .describe("(census) true = counts only, no message bodies (total, first/last, by tag, by day, by author, and by dashboard when no type is given)."),
 
   // Pour append — Team pipeline stage (#1853)
   teamStage: TeamStageSchema.optional()
@@ -263,7 +263,7 @@ export const DashboardArgsSchema = z.object({
 
   // Pour merge (#3537 §6.2)
   sourceKey: z.string().optional()
-    .describe('(merge) Raw source key to merge INTO this dashboard (exact key as listed by action=list, e.g. "machine-myia-po-2025 (1)"). Its intercom journal is unioned into the target (by message id, latest timestamp wins), the freshest status is kept, then the source key is archived and removed from BOTH artifacts (file + PG) — gated on the PG half actually persisting the union. This is the only operation that repairs a fork key in the store; filesystem gestures (cp/mv/rm) are inert on the PG half.'),
+    .describe("(merge) Raw source key to merge into this dashboard, exactly as listed by action=list."),
   deleteSource: z.boolean().optional()
     .describe('(merge) Remove the source key after the merge (default: true). Set false to keep the fork key alive (its content is still unioned into the target).'),
 
@@ -271,11 +271,11 @@ export const DashboardArgsSchema = z.object({
   baseline: z.string().optional()
     .describe('(refresh) Baseline machine (default: myia-ai-01)'),
   outputDir: z.string().optional()
-    .describe('(refresh) Output directory (default: <repo>/outputs, local and gitignored - #5257). Do not pass a directory under $ROOSYNC_SHARED_PATH: the report left GDrive on purpose.'),
+    .describe("(refresh) Output directory (default: <repo>/outputs, local and gitignored); never under $ROOSYNC_SHARED_PATH."),
 
   // Pour update (#1935 Cluster B, réécrit v3 #3549)
   mode: z.enum(['replace', 'append', 'prepend']).optional()
-    .describe('(update) Update mode for the status section: replace, append, prepend (default: replace). A pinned block always replaces as a whole (mode is refused with a reason, #5148).')
+    .describe("(update) Update mode for the status section: replace, append or prepend (default: replace); a pinned block always replaces as a whole.")
 }).passthrough().refine(
   // #2307 Phase 2: type is required EXCEPT for actions that don't need it.
   // #3549: update rejoint la famille v3 — même exigence de type que
@@ -283,7 +283,9 @@ export const DashboardArgsSchema = z.object({
   (data) => {
     // #5002 : `census` lit le journal ENTIER — il couvre tous les dashboards
     // quand `type` est omis (avec `type`, il se restreint à cette clé).
-    const TYPE_OPTIONAL_ACTIONS = ['list', 'read_overview', 'refresh', 'census'];
+    // #5295 : `user_questions` lit le REGISTRE des questions posées au user
+    // (entrées `ASK-USER` du `global`) — pas une clé de dashboard.
+    const TYPE_OPTIONAL_ACTIONS = ['list', 'read_overview', 'refresh', 'census', 'user_questions'];
     if (TYPE_OPTIONAL_ACTIONS.includes(data.action)) return true;
     return !!data.type;
   },
@@ -309,7 +311,7 @@ export type DashboardArgs = z.infer<typeof DashboardArgsSchema> & Record<string,
 
 export const dashboardToolMetadata = {
   name: 'roosync_dashboard',
-  description: 'Shared dashboards (global/machine/workspace). Actions: read, write, append, list, delete, merge, read_archive, read_overview, refresh, update (v3 create-or-replace on the status section, same keys as write; intercom is append-only via append), census (#5002: the archived journal rows carrying the given tags — as a tag or as the leading [TAG] token of the body, leadingTokens:true — of any age — success:false with pgCensusWindow when PG did not answer; never a partial list; without type it scans every dashboard and can time out on a cold cache — pass type (+ machineId/workspace) to read one dashboard per call). Team stages supported. For agent-parseable output, use format="json" on read/read_overview actions. Default is human-readable markdown. Gotchas: (1) Only 3 types exist: global, machine, workspace. (2) If response contains "written to file:", use Read tool on that file path. (3) Auto-condensation at 92% — no manual condense needed. (4) merge is the only key-repair operation (fork/twin keys) — pass the raw sourceKey listed by action=list; it writes BOTH artifacts (GDrive file + PG), archives the source via atomic rename, and removes the source only when the PG half verifiably holds the union. (5) delete destroys the whole dashboard and refuses a passed messageId — there is no message-scoped delete; the gesture is refused with the reason (#4553), the dashboard stays intact. (6) section="pinned" (#5148) is the per-lane part condensation NEVER rewrites: update section="pinned" writes YOUR block (keyed by author, empty content removes it), read shows the blocks with their age first; blocks are capped (4 KB each, 25% of the dashboard budget by default) and refusals name the numbers.',
+  description: "Read and write the shared RooSync dashboards (global, machine, workspace). Actions: read, write, append, list, delete, merge, read_archive, read_overview, refresh, update, scrub, census, user_questions. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-dashboard (user_questions: docs/roosync/USER-QUESTIONS-USAGE.md)",
   inputSchema: (() => {
     const schema = zodToJsonSchema(DashboardArgsSchema as any, { target: 'openApi3' }) as any;
     // #2307 Phase 2: Removed blanket 'type' required push — Zod .refine() now handles

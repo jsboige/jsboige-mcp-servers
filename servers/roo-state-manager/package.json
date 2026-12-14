@@ -3,6 +3,9 @@
   "version": "1.0.14",
   "description": "MCP server for unified Roo state management and conversation persistence",
   "main": "build-out/index.js",
+  "bin": {
+    "rsm": "bin/rsm.mjs"
+  },
   "type": "module",
   "scripts": {
     "prebuild": "npm run build -w @vibesync/core",

@@ -6,6 +6,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtemp, rm } from 'fs/promises';
+import { readFileSync } from 'node:fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
@@ -692,16 +693,20 @@ describe('roosync_dashboard', () => {
       .toBe('global-pre-delete-unreadable-T0.md');
   });
 
-  // === Test 23f (#4553 suite): le contrat de refus messageId est annoncé dans
-  // la description de l'outil ===
+  // === Test 23f (#4553 suite): le contrat de refus messageId est annoncé là où
+  // la description de l'outil renvoie ===
   // Le refus runtime (23b) ne protège que l'appelant qui l'a déjà déclenché ;
   // la description est le contrat que l'AGENT lit avant d'appeler. Sans elle,
   // un appelant continue de croire qu'un delete par message existe.
-  it('tool description announces that delete refuses messageId (no message-scoped delete)', async () => {
+  // #5341 : la description publiée ne porte plus de piège — elle renvoie en une
+  // ligne à docs/TOOL-CONTRACT-NOTES.md ; ce document doit garder le contrat.
+  it('tool description points to the notes that announce delete refuses messageId (no message-scoped delete)', async () => {
     const { dashboardToolMetadata } = await import('../dashboard-schemas.js');
     const d = dashboardToolMetadata.description;
-    expect(d).toContain('delete destroys the whole dashboard');
-    expect(d).toContain('refuses a passed messageId');
+    expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#roosync-dashboard');
+    const notes = readFileSync(new URL('../../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url), 'utf-8');
+    expect(notes).toContain('<a id="roosync-dashboard"></a>');
+    expect(notes).toContain('`delete` destroys the whole dashboard and refuses a passed `messageId`');
   });
 
   // === Test 23g (#5257, review ms#2144) : le défaut de sortie de refresh est

@@ -29,6 +29,28 @@
  * PROVENANCE OF THE FROZEN VALUES — repo jsboige/jsboige-mcp-servers
  * (submodule mcps/internal), commit 88f2325274013e9cc9c48dec442394425d31c721
  * (origin/main), measured 2026-12-12 from a clean worktree at that commit.
+ *
+ * DELIBERATE RAISE — roo-extensions#5295 (tranche 2), 2026-12-13, by arbitration
+ * of the coordinator (dashboard/RooSync, 01:45Z): the schema `user_questions`
+ * needs is accepted. `roosync_dashboard` publishes that action — one enum value,
+ * the `type`/`action` descriptions that name it, one tool-description segment.
+ * Measured on the #5295 branch: description 1709 → 1867 (+158; the coordinator
+ * capped this growth at +200), inputSchema 7049 → 7226 (+177: the enum value
+ * +17, the `action` description +138, the `type` description +22), properties
+ * unchanged (25). The detail the description used to carry moved to
+ * docs/roosync/USER-QUESTIONS-USAGE.md. The other 17 ceilings are untouched, so
+ * FROZEN_TOTAL follows: 55 972 → 56 307 (+335).
+ *
+ * LOWERED — volet A step 3, lot 1 (roo-extensions#5341), 2026-12-14: the four
+ * largest published descriptions were compacted to the wire contract (verb,
+ * object, action list, one pointer line to docs/TOOL-CONTRACT-NOTES.md); what
+ * they used to carry moved to that document. Measured on the lot-1 branch at
+ * the commit that lowers these ceilings (description + inputSchema):
+ * roosync_indexing 9 833 → 6 611, roosync_dashboard 9 093 → 5 522,
+ * conversation_browser 6 021 → 5 143, roosync_messages 4 752 → 3 519. No
+ * contract changed — tool and property names, order, types, enums, required
+ * and defaults are identical — and no ceiling went up. FROZEN_TOTAL follows:
+ * 56 307 → 47 403 (−8 904).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -45,32 +67,38 @@ interface FrozenCeilings {
 }
 
 /**
- * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header).
+ * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
+ * except `roosync_dashboard`, raised for roo-extensions#5295, and the four lot-1
+ * tools lowered for roo-extensions#5341 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
     claudish_traffic: { description: 1301, inputSchema: 1421, properties: 6 },
     codebase_search: { description: 434, inputSchema: 668, properties: 5 },
-    conversation_browser: { description: 642, inputSchema: 5379, properties: 57 },
+    conversation_browser: { description: 239, inputSchema: 4904, properties: 57 },
     export_data: { description: 645, inputSchema: 1669, properties: 21 },
     read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
     roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
     roosync_claudish_cascade: { description: 1911, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 834, inputSchema: 852, properties: 6 },
     roosync_config: { description: 690, inputSchema: 1999, properties: 14 },
-    roosync_dashboard: { description: 1709, inputSchema: 7049, properties: 25 },
+    roosync_dashboard: { description: 321, inputSchema: 5201, properties: 25 },
     roosync_diagnose: { description: 831, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 551, inputSchema: 2081, properties: 13 },
-    roosync_indexing: { description: 287, inputSchema: 9546, properties: 40 },
+    roosync_indexing: { description: 280, inputSchema: 6331, properties: 40 },
     roosync_inventory: { description: 354, inputSchema: 1152, properties: 10 },
     roosync_mcp_management: { description: 177, inputSchema: 877, properties: 9 },
-    roosync_messages: { description: 271, inputSchema: 4481, properties: 33 },
+    roosync_messages: { description: 260, inputSchema: 3259, properties: 33 },
     roosync_search: { description: 173, inputSchema: 1371, properties: 15 },
     roosync_storage_management: { description: 208, inputSchema: 1057, properties: 9 },
 };
 
-/** Sum of (description.length + serialized inputSchema length) over all tools, frozen at the same commit. */
-const FROZEN_TOTAL = 55_972;
+/**
+ * Sum of (description.length + serialized inputSchema length) over all tools.
+ * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
+ * the #5341 lot-1 lowering (see header).
+ */
+const FROZEN_TOTAL = 47_403;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

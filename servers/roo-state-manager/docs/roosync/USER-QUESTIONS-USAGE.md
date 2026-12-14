@@ -1,0 +1,269 @@
+# 📊 `roosync_dashboard(action: "user_questions")` — les questions posées au user
+
+**Version** : tranche 2 de roo-extensions#5295
+**Serveur MCP** : roo-state-manager
+**Nature** : **lecture seule** — l'action n'écrit rien, ni sur un dashboard ni ailleurs.
+
+> Cette page porte le détail que la description de l'outil ne porte plus : la
+> description publiée est plafonnée par le cliquet de budget de schéma
+> (`src/tools/__tests__/published-schema-budget.test.ts`, roo-extensions #5341)
+> et la campagne #5338 / #5341 vise des descriptions compactes.
+
+---
+
+## 🎯 Vue d'ensemble
+
+`roosync_dashboard(action: "user_questions")` rend **la vue transverse, à l'échelle
+de la flotte, des questions posées au user** : les entrées `ASK-USER` du registre
+`global`, regroupées par lane.
+
+- **Un seul parseur** : la grammaire des entrées et des questions reste celle de
+  `scripts/diagnostic/collect_open_user_questions.py` (roo-extensions #4821,
+  #5104). L'action appelle le collecteur en `--json` et **ne fait que reformater**
+  sa sortie — décision `myia-ai-01:roo-extensions` du 12/12 (commentaire
+  `7654538963`) : chemin **(a)** pour la grammaire existante, **(c)** pour la seule
+  grammaire des sondes (détail : « Les sondes de mort »).
+- **Aucune clé de dashboard** : `type` est facultatif pour cette action — le
+  registre lu est le `global`, pas une clé de machine ou d'espace de travail.
+- **L'entrée `ASK-USER` de chaque lane reste l'unique état** : l'action ne
+  réécrit rien, elle lit.
+
+---
+
+## 📥 Ce qui est lu
+
+| Élément | Origine |
+|---|---|
+| Registre des questions | entrées `ASK-USER` du dashboard `global` (vue vive, journal, bloc épinglé) |
+| Collecteur | `scripts/diagnostic/collect_open_user_questions.py`, chemin **dérivé de l'emplacement du serveur** (≤ 8 niveaux remontés) ; il doit désigner un **fichier**, pas un dossier |
+| Grammaire des entrées et des questions | celle du collecteur — l'action ne reparse rien |
+| Texte de chaque question (`question_text`) | rendu par le collecteur (roo-extensions #5295) ; l'action n'y lit que la **ligne de sonde**, et ne sert pas le texte |
+
+L'action **n'exécute aucun second parseur des entrées** : si le collecteur
+change de format, c'est lui qui fait foi. La seule grammaire parsée par le RSM
+est celle des sondes de mort, dans le texte de la question.
+
+---
+
+## ⚠️ Les états dégradés — jamais une liste vide
+
+Une liste vide se lirait comme « zéro question posée ». Ce n'est jamais rendu :
+un échec produit `success: false` **et** une cause nommée.
+
+| Cause | Quand |
+|---|---|
+| `python-missing` | aucun interpréteur candidat n'a démarré |
+| `collector-missing` | le script n'est pas trouvé sur ce siège |
+| `collector-not-a-file` | le chemin désigné (surcharge ou dérivé) est un **dossier** |
+| `timeout` | le délai borné a expiré — le collecteur a été tué par l'action |
+| `collector-killed` | le collecteur a été tué par un signal, sans que le délai soit atteint |
+| `exit-not-zero` | le collecteur a rendu un exit ≠ 0 (`exitCode` ; `outputHead` = début de sa sortie, secrets masqués) |
+| `invalid-json` | la sortie n'est pas du JSON exploitable, ou sans liste `lanes` |
+| `output-too-large` | la sortie a dépassé la borne tolérée (16 Mio cumulés sur `stdout` et `stderr`) |
+| `spawn-error` | l'enfant n'a pas pu être lancé |
+
+Le champ `detail` dit ce qui s'est passé **et par où le réparer** (variable
+d'environnement à définir). `invocation` rend ce qui a été cherché à exécuter —
+`python`, `collector`, `collectorLookedFor`, `timeoutMs`, et d'où vient chacun
+(`pythonSource` : `env` ou `default` ; `collectorSource` : `env` ou `derived`) —
+lisible depuis un autre siège, sans relancer.
+
+---
+
+## 🧭 La provenance — d'où vient la vue
+
+`provenance.source` ∈ `store PG` | `miroir G:` | **`null`**.
+
+- `null` : la sortie ne dit pas d'où vient la vue. **Une vue sans provenance ne
+  se lit jamais « store PG »** : elle est dégradée, avec une cause nommée.
+- `provenance.degraded` vaut `true` dès **qu'un** de ces défauts est présent :
+  un repli déclaré par le collecteur (`label`), un journal lu mais non servi,
+  un bloc épinglé non servi ou illisible, ou une provenance inconnue.
+- `provenance.journal` : `read`, `served`, `reason`, `count`, `elapsed_s`,
+  `pages`, `unserved` — un journal non servi se dit, il ne se cache pas.
+- `provenance.pinned` : le bloc épinglé du `global` (roo-extensions #5353), quand
+  le collecteur l'expose. **Absent** tant qu'il ne l'expose pas : rien n'est
+  dégradé sur simple absence. Non servi ou illisible ⇒ dégradé, motif nommé.
+- `provenance.lane_sources` : `live`, `journal`, et `pinned` si le bloc existe.
+
+La phrase de synthèse commence par `VUE DÉGRADÉE — … : ne pas la lire comme une
+vue complète.` dès qu'un repli, un journal non servi ou un bloc épinglé non servi
+est présent ; une provenance inconnue se dit telle quelle (« provenance inconnue
+(la sortie ne dit pas d'où vient la vue) »).
+
+---
+
+## ⏱️ Le délai borné
+
+| Valeur | Effet |
+|---|---|
+| défaut | **600 000 ms** (600 s) |
+| plafond | **900 000 ms** — le canon `hc-claude-settings-2.0.0` donne 900 s au client MCP ; au-delà, la cause nommée n'arriverait jamais |
+| valeur acceptée | un entier strict de chiffres seuls, dans `[1, 900 000]` |
+| toute autre valeur | retombe sur le défaut, sans avertissement (`600000abc`, `1e6`, `1.5`, `-5`, `0` sont refusés) |
+
+Mesures du même collecteur sur `myia-po-2024` le 12/12, en moins de 70 minutes :
+**15,6 s** (16:02Z), **158,8 s** (17:12Z, siège calme), **267,7 s** (17:03Z, suite
+CI concurrente) — même vue, exit 0 chacune. Un facteur 20 entre deux mesures : une
+borne serrée sur la seule mesure rapide coupait un collecteur sain (`cause:
+"timeout"` à 120 038 ms, mesuré par l'action elle-même).
+
+À l'échéance, le collecteur reçoit SIGTERM, puis SIGKILL 5 s plus tard
+(`KILL_GRACE_MS`) : un collecteur qui ignore SIGTERM finit quand même.
+
+---
+
+## 🔧 Variables d'environnement
+
+| Variable | Rôle |
+|---|---|
+| `ROOSYNC_USER_QUESTIONS_COLLECTOR` | chemin **absolu** du script `collect_open_user_questions.py` (sinon : dérivé de l'emplacement du serveur) |
+| `ROOSYNC_USER_QUESTIONS_PYTHON` | interpréteur python à employer (sinon : candidats par défaut, essayés dans l'ordre) |
+| `ROOSYNC_USER_QUESTIONS_TIMEOUT_MS` | délai borné (voir plus haut) |
+
+---
+
+## 📄 La sortie
+
+Servie (`success: true`) : `userQuestions` = la vue, `message` = sa phrase de
+synthèse (comptes, états de sonde, provenance, temps).
+
+```text
+generated_at
+provenance   { source, degraded, label, journal{…}, pinned{…}?, lane_sources{…} }
+totals       { lanes, questions_listed, open, closed, vivante, caduque,
+               indeterminee, off_global, unparsed_lanes, superseded_entries }
+lanes[]      { lane, entry{dashboard, ts, age_days, source}, locator, status,
+               open, closed, unparsed_format, questions[] }
+             questions[] { qid, age_days, state, excerpt,
+                           probe{ verdict, cause, reason, raw? } }
+off_global[] { lane, dashboard, ts, age_days, excerpt }
+warnings[]
+elapsed_ms
+```
+
+Dégradée (`success: false`) : `userQuestionsDegraded` = `{ cause, detail,
+invocation{…}, elapsedMs, exitCode?, outputHead? }`, **aucune vue**, et `message`
+= « user_questions NON servi — … ».
+
+Les extraits (questions, hors global), les avertissements et les états de sonde
+(phrase et ligne `raw`) passent par le **masqueur de publication** : un jeton
+glissé dans un extrait ou dans une ligne de sonde ne sort pas. La phrase et la
+ligne de sonde sont aussi **bornées** : 400 caractères, puis le suffixe
+`…[tronqué]` — une ligne hors norme ne grossit pas la vue (revue indépendante du
+13/12 : 2 000 000 de caractères étaient servis deux fois, dans `raw` et dans la
+phrase).
+
+Mesuré sur `myia-po-2024` le 13/12 : la sortie `--json` du collecteur pèse 76 Ko
+sans les textes de questions, 225 Ko avec ; la vue servie, 67 Ko — le texte de
+la question n'y entre pas.
+
+---
+
+## 🧪 Les sondes de mort — lues dans `question_text`
+
+Une question peut porter une **ligne de sonde** (roo-extensions #5295, tranche 1)
+— une condition de mort qu'une machine évalue sans agent. La grammaire est
+celle de `src/services/roosync/user-question-death-probe.ts` (`pr:`, `issue:`,
+`file:`, `msg:`, `label:`) : neuve, écrite en classes explicites, portable par
+construction.
+
+**Où se lit la sonde.** Le collecteur rend, pour chaque question du `global`, son
+texte dans `question_text` : la ligne de la question et celles qui la suivent,
+jusqu'à la question suivante — bornées par le parseur de déclarations
+lui-même, sans balise nouvelle à écrire. Une question posée en tableau ne lit
+**aucune** sonde : l'action ne donne à la grammaire que sa rangée. Le collecteur
+range pourtant sous la dernière rangée d'un tableau les lignes qui le suivent,
+et une rangée porte une question par issue — une sonde écrite dessous, ou dans
+une cellule, ne dit pas laquelle elle vise (revue indépendante du 13/12 : sans
+cette règle, toutes les questions d'une rangée lisaient la même sonde). Une
+sonde en exemple, dans un clauseau de code, n'est pas dans le texte. Des marques
+markdown devant la sonde (une puce `-` ou `*`, une citation `>`, chacune suivie
+d'une espace) sont tolérées, autant qu'écrites : une sonde imbriquée sous sa
+question se lit pareil — le raccord du 13/12 a mesuré qu'avec une seule marque
+tolérée, `- - pr:…` ressortait `probe-absent`, une sonde perdue en silence.
+
+**Pourquoi ce chemin** (mesuré le 13/12 sur `myia-po-2024`) : faire relire au
+RSM le journal `ASK-USER` par la primitive de census existante, pour y retrouver
+la ligne de sonde, ne tient pas depuis un siège exécuteur — fenêtre de 9 jours,
+1 276 lignes, 3,5 Mo : 19,1 s à froid, 4,1 s et 6,0 s en chaud, pour une course
+de 3 s (6 essais par la primitive, 0 servi). Le collecteur tient déjà ces textes
+en mémoire.
+
+| `probe.cause` | Quand | `probe.raw` |
+|---|---|---|
+| `probe-not-exposed` | le collecteur ne rend pas `question_text` (version antérieure à roo-extensions #5295) | absent |
+| `probe-absent` | la question ne porte pas de ligne de sonde — ou elle est posée en tableau | absent |
+| `probe-malformed` | la ligne de sonde ne respecte pas la grammaire | absent |
+| `reader-absent` | la sonde se lit, mais aucun lecteur de source n'est branché | la ligne de sonde, sans ses marques de liste ou de citation |
+| `source-unreadable` · `read-malformed` · `read-ambiguous` · `source-error` | source injectée : lecteur muet, mal formé, ambigu, ou qui lève | idem |
+| `condition-met` (`CADUQUE`) · `condition-not-met` (`VIVANTE`) | source injectée : la condition de mort est vraie / fausse | idem |
+
+**Aucun lecteur n'est branché en production** (le RSM n'a pas d'accès GitHub
+interne, mesuré le 12/12) : une question qui porte une sonde est
+`INDÉTERMINÉE`, cause `reader-absent`, et `probe.raw` rend sa ligne — un
+appelant sait **quoi vérifier lui-même**. `probeSource` est une injection des
+tests, jamais lue de l'environnement.
+
+Mesuré le 13/12 sur le vrai `global` : 177 questions listées, **177
+`probe-absent`**, 0 `probe-malformed` — aucune question de la flotte ne porte
+encore de sonde, et aucun texte réel n'en imite une.
+
+---
+
+## 🚧 Limites connues (mesurées ou dites comme supposées)
+
+- **Aucun lecteur de sonde n'est branché** : une question qui porte une sonde
+  est `INDÉTERMINÉE` (`reader-absent`) — **jamais** `VIVANTE` présenté comme tel.
+  Un appelant branche sur `probe.cause`, jamais sur la phrase `probe.reason`
+  (détail : « Les sondes de mort »).
+- **Un lecteur injecté qui ne rend jamais la main retient l'appel** : une source
+  branchée en production devra borner ses lectures (aucune ne l'est
+  aujourd'hui).
+- **HTTP : l'action est classée comme une écriture, pas comme une lecture** —
+  `user_questions` n'est **pas** dans `READ_ONLY_ACTIONS.roosync_dashboard`
+  (`src/transport/http-transport.ts`, lu dans le code le 13/12, non joué sur un
+  démon). Un appel sans identité reçoit `403 identity_required`. Un appel **avec
+  une identité de confiance** (`ROOSYNC_TRUSTED_CALLER_IDS`) est dispatché, et
+  déclenche le collecteur. Cette page disait l'inverse (reliquat 1 de la revue
+  de ms#2160). La classer en lecture est la décision du propriétaire du RSM :
+  non changée ici.
+- **Ce qu'une sonde dit de sa question dépend du découpage du collecteur**
+  (reproduit le 13/12 sur trois `global` synthétiques, canal hors ligne —
+  aucune question réelle ne porte de sonde) :
+  - les lignes écrites **après la dernière question** d'une entrée font partie
+    de son texte, même sous une rubrique étrangère (« Pour info ») — une sonde
+    écrite là se lira comme la sienne ;
+  - une question d'abord posée en puce avec sa sonde, puis reprise en rangée de
+    tableau, ne garde que sa rangée : la sonde de la puce est perdue, sans
+    signal ;
+  - une sonde écrite **entre la ligne de déclaration de l'entrée et sa première
+    question** n'appartient à aucune question.
+
+  **Condition avant de brancher un lecteur** : trancher ces trois cas dans le
+  collecteur, sinon un lecteur peut servir `CADUQUE` sur la sonde d'une autre
+  question.
+- **Les préfixes de sonde ne se lisent qu'en minuscules** : `PR:…` ne se lit
+  pas comme une sonde mal formée, mais comme `probe-absent`.
+- **Pas de regroupement des appels simultanés** : un appel = un collecteur
+  (effet non mesuré).
+- **L'enfant hérite de l'environnement du serveur** : le collecteur résout
+  lui-même son fichier d'environnement (risque supposé, non mesuré).
+
+---
+
+## 🔗 Références
+
+- roo-extensions **#5295** — tranche 2 ; décision `myia-ai-01:roo-extensions` du
+  12/12 (commentaire `7654538963`, message RooSync
+  `ai01-decision-5295-t2-20261212T1540Z`).
+- `src/tools/roosync/user-questions.ts` — l'implémentation et ses types.
+- `src/tools/roosync/__tests__/user-questions.test.ts` — 66 tests ; le collecteur
+  n'y est **jamais** lancé, le lanceur est injecté. Sa sortie réelle sur un
+  dashboard synthétique y est rejouée :
+  `__tests__/fixtures/user-questions-question-text.json`.
+- `src/services/roosync/__tests__/user-question-death-probe.test.ts` — la
+  grammaire des sondes et `peekDeathProbe` (ce qu'une sonde dit avant tout
+  lecteur).
+- roo-extensions **#5341** (EPIC #5338) — cliquet de budget de schéma publié,
+  descriptions compactes.

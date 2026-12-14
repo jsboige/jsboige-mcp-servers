@@ -83,6 +83,17 @@ export interface MessageAppendCounters {
    * stored sibling is counted with the drifted ones.
    */
   preAnchorAbsent: number;
+  /**
+   * #5322: rows a batch placed where the store cannot vouch for them and that
+   * were NOT written — inside an inner hole of a non-contiguous task, BELOW
+   * the lowest seq the store holds, or ABOVE the stored top without the run
+   * from it: no batch carries the proof of where those rows sit. A SIGHTING
+   * (per batch), not a number of distinct rows, and it does not say which of
+   * the three reasons it carries. Optional: a leader published before #5322
+   * carries no such field, and a reader that does not know it must not fail on
+   * it.
+   */
+  holeHeld?: number;
 }
 
 /**
@@ -107,6 +118,7 @@ export function readMessageAppendCounters(): MessageAppendCounters | null {
     ambiguous: metrics.messageAppendsAmbiguous,
     preAnchorSkipped: metrics.messageAppendsPreAnchorSkipped,
     preAnchorAbsent: metrics.messageAppendsPreAnchorAbsent,
+    holeHeld: metrics.messageAppendsHoleHeld,
   };
 }
 

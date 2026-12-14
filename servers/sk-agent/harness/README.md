@@ -35,6 +35,8 @@ of one harness was the mistake this cutover ends.
 | `nb_coder/nb_coder_verify.py` | stage 4 — independent verifier (producer ≠ verifier) |
 | `nb_coder/nb_coder_window_replay.py` | #4816 criterion 3 — the 262 144-token window witness: replays the CoursIA#27027 morphology through the REAL turn machinery (SK OpenAI connector over real HTTP) against an engine enforcing the incident contract; red (no condensation → 400 mid-turn) vs green (seat-entry condensation → turn completes under the window). `--live-probe` pins the modeled contract against a real engine with ONE over-window request |
 | `nb_coder/issue_from_finding.py` | deterministic issue body from an nb_audit finding |
+| `nb_coder/nb-coder-conventions.md` | the delivery conventions injected into the builder's, the repairer's and the verifier's prompts (`--conventions`, `''` disables) — **bundled 13/12** from jsboige/vllm `60fb92e33b72`; its leading provenance comment stays out of the prompts. `''` is read on the driver's and the verifier's command line only: the scheduler drops an empty value, so a scheduler-driven run carries the bundled text unless the seat's launcher passes its own |
+| `swift_capacity_gate.py` | the capacity probe the scheduler launches (`--gate`, else `$NBCODER_GATE`): green / yellow / red / unknown over the engine's `/metrics`, capped by the host commit when the engine runs on this host — **bundled 13/12** from jsboige/vllm `1013fb72ad64`, at the path the default always named. The driver runs the same file when it is launched without `--gate`. A seat that declares no engine (`SWIFT_GATE_ENGINE=none`) answers `not-applicable` with exit 0, but the scheduler launches only on the literal `green`: there use the scheduler's `--gate-mode off` |
 | `nb_audit/nb_audit_runner.py` | hourly pre-audit runner over two sources — checklist series (`--series`) and a bot's own ledger (`--ledger OWNER=PATH`, Hermes rule (b)) — with PR-skip and record writing |
 | `nb_audit/nb_audit_driver.py` | per-notebook audit driver through sk-agent (sk-agent stdio) |
 | `nb_audit/nb_audit_deliver.py` | delivers new records to the owning bot (DM) |
@@ -125,6 +127,13 @@ Every path the harness needs resolves in this order:
    (so an unrelated `../..` cannot shadow it), and the papermill MCP server is
    `../../../jupyter-papermill-mcp-server`;
 3. the legacy absolute paths of the original seat, kept only until the cutover completes.
+
+**What the harness READS is bundled, never looked up in another repository.** Measured 13/12:
+the scheduler's default `--gate` named `harness/swift_capacity_gate.py` and no file was there
+(ai-01 passed `NBCODER_GATE`, pointing into jsboige/vllm), and `--conventions` defaulted to a
+path of that repository which reads as an **empty** conventions text on any seat without it.
+Both files now live in this tree and are the defaults; `$NBCODER_GATE` and `--conventions`
+still override them.
 
 The hourly wrapper's interpreter cascade is the same spirit: `-Python`, then
 `NB_AUDIT_PYTHON`, then the sibling venv (only when `../../sk_agent.py` exists), then

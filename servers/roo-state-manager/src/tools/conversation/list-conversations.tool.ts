@@ -586,7 +586,11 @@ export const listConversationsTool = {
             // them in background (cooldown-gated readdirs, never per-entry stat).
             // GDrive-archive entries are spared; a source whose storage can't be
             // enumerated reliably is skipped (fail-open).
-            evictGoneLocalTasksInBackground(conversationCache);
+            // #5344: a one-shot process (the read-only `rsm` CLI) opts out — it
+            // never rewrites the shared skeleton index. Unset in every MCP host.
+            if (process.env.RSM_LIST_GHOST_EVICTION !== 'off') {
+                evictGoneLocalTasksInBackground(conversationCache);
+            }
 
             allSkeletons = Array.from(conversationCache.values()).filter(skeleton =>
                 skeleton.metadata

@@ -15,7 +15,7 @@ import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
-import { NullUnifiedStoreWriter, type MessageSeqGap, type UnifiedStoreMessageRange, type UnifiedStoreSeqRange } from '../UnifiedStoreWriter.js';
+import { NullUnifiedStoreWriter, type MessageSeqGap, type UnifiedStoreMessageRange, type UnifiedStoreSeqRange, type UpsertMessagesOptions } from '../UnifiedStoreWriter.js';
 import { fillSeqGaps, healFrozenSession, healFrozenSessions } from '../heal-frozen-ends.js';
 import { ClaudeStorageDetector } from '../../../utils/claude-storage-detector.js';
 import type { MessageRow } from '../types.js';
@@ -39,6 +39,8 @@ class FakeWriter extends NullUnifiedStoreWriter {
     rows: MessageRow[] = [];
     headerLastTs: string | null = null;
     writes: MessageRow[][] = [];
+    /** #5322: what each write DECLARED — `provenGapFill` only for an inner-hole fill. */
+    declared: Array<UpsertMessagesOptions | undefined> = [];
 
     override async readMessageRanges(taskIds: string[]): Promise<UnifiedStoreMessageRange[]> {
         const seqs = this.rows.map(r => r.seq);
@@ -47,6 +49,7 @@ class FakeWriter extends NullUnifiedStoreWriter {
             task_id,
             rows: this.rows.length,
             max_seq: seqs.length ? Math.max(...seqs) : 0,
+            min_seq: seqs.length ? Math.min(...seqs) : 0,
             first_msg_ts: stamps[0] ?? null,
             last_msg_ts: stamps[stamps.length - 1] ?? null,
             header_last_ts: this.headerLastTs,
@@ -86,8 +89,9 @@ class FakeWriter extends NullUnifiedStoreWriter {
         return gaps;
     }
 
-    override async upsertMessages(rows: MessageRow[]): Promise<void> {
+    override async upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void> {
         this.writes.push(rows);
+        this.declared.push(options);
         this.rows.push(...rows);
     }
 }
@@ -922,6 +926,7 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
           task_id: taskId,
           rows: rows.length,
           max_seq: rows.length ? Math.max(...rows.map(row => row.seq)) : 0,
+          min_seq: 0,
           first_msg_ts: ts(0),
           last_msg_ts: ts(9),
           header_last_ts: new Date(BASE_MS + 9 * 60_000 + (lagHoursOf.get(taskId) ?? 48) * HOURS).toISOString(),
@@ -951,6 +956,10 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     expect(totals.rowsPlanned).toBe(60);
     // What the store took of the plan — measured in the planned seq ranges.
     expect(totals.rowsWritten).toBe(60);
+    // #5322: the append past the stored top declares nothing — a declared fill
+    // is the inner-hole fill only.
+    expect(writer.declared.every(options => options === undefined)).toBe(true);
+    expect(writer.declared.length).toBeGreaterThan(0);
   });
 
   test('limit bounds the run; a store that does not answer is reported as errors', async () => {
@@ -981,6 +990,7 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
         task_id: taskId,
         rows: 10,
         max_seq: 9,
+        min_seq: 0,
         first_msg_ts: ts(0),
         last_msg_ts: ts(9),
         header_last_ts: new Date(BASE_MS + 9 * 60_000 + 48 * HOURS).toISOString(),
@@ -1022,6 +1032,7 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
           task_id: taskId,
           rows: rows.length,
           max_seq: rows.length ? Math.max(...rows.map(row => row.seq)) : 0,
+          min_seq: 0,
           first_msg_ts: ts(0),
           last_msg_ts: ts(9),
           header_last_ts: new Date(BASE_MS + 9 * 60_000 + (taskId === 'artefact' ? 20_000 * 24 : 48) * HOURS).toISOString(),
@@ -1052,6 +1063,7 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
         task_id: taskId,
         rows: 10,
         max_seq: 9,
+        min_seq: 0,
         first_msg_ts: ts(0),
         last_msg_ts: ts(9),
         header_last_ts: new Date(BASE_MS + 9 * 60_000 + 2 * HOURS).toISOString(),
@@ -1087,6 +1099,7 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
     task_id: taskId,
     rows: 10,
     max_seq: 9,
+        min_seq: 0,
     first_msg_ts: ts(0),
     last_msg_ts: ts(9),
     header_last_ts: new Date(BASE_MS + 9 * 60_000 + lagHours * HOURS).toISOString(),
@@ -1303,12 +1316,85 @@ describe('fillSeqGaps — #5303 the INNER holes between two stored rows', () => 
         expect(report.rowsLanded).toBe(2);
         expect(writer.writes).toHaveLength(1);
         expect(writer.writes[0].map(row => [row.seq, row.content])).toEqual([[3, 'msg-3'], [4, 'msg-4']]);
+        // #5322: the fill reaches the writer DECLARED — the one way a row is
+        // written inside an inner hole.
+        expect(writer.declared).toEqual([{ provenGapFill: true }]);
         // Read back at the hole's own seqs: the plan is there, and in order.
         expect(writer.rows.filter(row => row.seq >= 3 && row.seq <= 4).map(row => [row.seq, row.content]))
             .toEqual([[3, 'msg-3'], [4, 'msg-4']]);
         // Nothing stored was rewritten: the neighbours are untouched.
         expect(writer.rows.filter(row => row.seq === 2 || row.seq === 5).map(row => row.content))
             .toEqual(['msg-2', 'msg-5']);
+    });
+
+    test('fills a missing head: the rows under the store\'s lowest seq, proven by the edge at its own position', async () => {
+        await writeLines(Array.from({ length: 8 }, (_, i) => line(i)));
+        const writer = new FakeWriter();
+        // The store's lowest row is seq 3: the head 0..2 was never written.
+        writer.rows = [storedRow(3, 3), storedRow(4, 4), storedRow(5, 5), storedRow(6, 6), storedRow(7, 7)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('filled');
+        expect(report.gaps).toEqual([{ from: 0, to: 2, status: 'filled', rowsPlanned: 3, rowsLanded: 3 }]);
+        expect(report.rowsPlanned).toBe(3);
+        expect(report.rowsLanded).toBe(3);
+        expect(writer.writes).toHaveLength(1);
+        expect(writer.writes[0].map(row => [row.seq, row.content])).toEqual([[0, 'msg-0'], [1, 'msg-1'], [2, 'msg-2']]);
+        // The head's rows are written by the same declared path as a hole fill.
+        expect(writer.declared).toEqual([{ provenGapFill: true }]);
+        // Read back under the edge: the plan is there, in order.
+        expect(writer.rows.filter(row => row.seq >= 0 && row.seq <= 2).map(row => [row.seq, row.content]))
+            .toEqual([[0, 'msg-0'], [1, 'msg-1'], [2, 'msg-2']]);
+        // Nothing stored was rewritten: the edge is untouched.
+        expect(writer.rows.filter(row => row.seq === 3).map(row => row.content)).toEqual(['msg-3']);
+    });
+
+    test('writes nothing when the stored edge is not the transcript\'s entry at its own seq — a head cannot be placed', async () => {
+        // One extra line shifts the file: msg-3 is entry 4, not entry 3.
+        await writeLines([customLine('user', 'extra', 0, 'u-extra'), ...Array.from({ length: 8 }, (_, i) => line(i))]);
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(3, 3), storedRow(4, 4), storedRow(5, 5), storedRow(6, 6), storedRow(7, 7)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 0, to: 2, status: 'gap-unaligned', rowsPlanned: 0 }),
+        ]);
+        expect(writer.writes).toHaveLength(0);
+    });
+
+    test('a stored edge the transcript carries twice is ambiguous — nothing is written', async () => {
+        // msg-3 sits at its own position AND appears again at the end.
+        await writeLines([...Array.from({ length: 8 }, (_, i) => line(i)), line(3)]);
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(3, 3), storedRow(4, 4), storedRow(5, 5), storedRow(6, 6), storedRow(7, 7)];
+
+        const report = await fillSeqGaps('claude-proj--session', { writer, transcriptPath: filePath, apply: true });
+
+        expect(report.status).toBe('partial');
+        expect(report.gaps).toEqual([
+            expect.objectContaining({ from: 0, to: 2, status: 'ambiguous-gap', rowsPlanned: 0 }),
+        ]);
+        expect(writer.writes).toHaveLength(0);
+    });
+
+    test('a head longer than one chunk is written at its own seqs, in order', async () => {
+        await writeLines(Array.from({ length: 10 }, (_, i) => line(i)));
+        const writer = new FakeWriter();
+        writer.rows = [storedRow(5, 5), storedRow(6, 6), storedRow(7, 7), storedRow(8, 8), storedRow(9, 9)];
+
+        const report = await fillSeqGaps('claude-proj--session', {
+            writer, transcriptPath: filePath, apply: true, chunkRows: 2,
+        });
+
+        expect(report.status).toBe('filled');
+        expect(report.gaps).toEqual([{ from: 0, to: 4, status: 'filled', rowsPlanned: 5, rowsLanded: 5 }]);
+        // The transcript's rows are numbered per chunk: the plan renumbers them.
+        expect(writer.writes.map(chunk => chunk.map(row => row.seq))).toEqual([[0, 1], [2, 3], [4]]);
+        expect(writer.rows.filter(row => row.seq >= 0 && row.seq <= 4).map(row => [row.seq, row.content]))
+            .toEqual([[0, 'msg-0'], [1, 'msg-1'], [2, 'msg-2'], [3, 'msg-3'], [4, 'msg-4']]);
     });
 
     test('fills two holes of one task in one pass, each at its own seqs', async () => {

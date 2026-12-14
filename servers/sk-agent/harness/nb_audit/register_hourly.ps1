@@ -16,6 +16,17 @@
 # generated artifact OUTSIDE the tree instead of being committed (outputs never enter the
 # tree: a written file would dirty the checkout on every pass). It targets powershell.exe
 # 5.1, present on every seat, not pwsh 7. The scripts stay 5.1-compatible.
+# 2026-12-07: PT50M -> PT4H. nb_audit_driver.py gives each of its 2 stages --timeout 3600 s, and a
+# stage carries 2-5 turns (measured 07/12: a full ICT-02 audit took 4,431 s = 74 min, its slowest
+# turn 1,917 s). At 50 min a pass stopped mid-way and the runner, which writes the landing index
+# only after the driver returns, published nothing: the finished records went with the failed ones.
+# 2026-12-13 (ms#2112 review): neither this limit nor IgnoreNew reaches the pass. The action is
+# wscript.exe on a launcher (below) whose Run(..., 0, False) returns at once: the instance is over
+# within seconds, so nothing of the detached tree is bounded or serialised from here. The runner
+# does both itself (nb_audit_runner.py: PASS_BUDGET_S, runner.lock). Both settings stay as the
+# declared intent; the day the launcher waits they become real, and this limit -- below the
+# driver's own worst case -- must then be raised above PASS_BUDGET_S.
+# Re-register with -Apply between two passes.
 param([switch]$Apply, [switch]$Remove, [string]$Name = 'nbaudit-hourly', [string]$Start = '00:12')
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $wrapper = Join-Path $here 'nb_audit_hourly.ps1'
@@ -49,7 +60,7 @@ $xml = @"
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StartWhenAvailable>false</StartWhenAvailable>
-    <ExecutionTimeLimit>PT50M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT4H</ExecutionTimeLimit>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author">

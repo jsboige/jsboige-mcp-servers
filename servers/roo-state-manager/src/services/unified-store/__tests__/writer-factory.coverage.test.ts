@@ -324,7 +324,7 @@ describe('writer-factory — readMessageAppendCounters (#5278)', () => {
     vi.stubEnv('UNIFIED_STORE_PG_URL', 'postgres://u:p@host/db');
     getUnifiedStoreWriter();
     expect(readMessageAppendCounters()).toEqual({
-      anchored: 0, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0,
+      anchored: 0, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0, holeHeld: 0,
     });
   });
 });

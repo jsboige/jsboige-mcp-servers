@@ -8,8 +8,9 @@
  * unreadable, or its source cannot be read, the question is INDÉTERMINÉE —
  * never presented as alive.
  *
- * Grammar (one probe line per question; the probe opens the line, a leading
- * markdown bullet "- "/"* " or quote "> " is tolerated):
+ * Grammar (one probe line per question; the probe opens the line, behind no
+ * or several markdown bullet "- "/"* " or quote "> " markers — a probe nested
+ * under its question reads the same):
  *
  *   pr:<owner>/<name>#<number> merged|closed
  *   issue:<owner>/<name>#<number> closed
@@ -214,9 +215,13 @@ export function parseDeathProbe(questionText: string): ProbeParseResult {
   for (const rawLine of questionText.split('\n')) {
     let line = rawLine.trim();
     if (line === '') continue;
-    // Tolerate one markdown quote or bullet marker in front of the probe.
-    if (line.startsWith('> ')) line = line.slice(2).trim();
-    if (line.startsWith('- ') || line.startsWith('* ')) line = line.slice(2).trim();
+    // Tolerate the markdown quote or bullet markers in front of the probe —
+    // as many as written: a probe nested under its question was measured
+    // (13/12, seam with the collector) to come back `- - pr:…`, and a probe
+    // read as absent is a silent miss.
+    while (line.startsWith('> ') || line.startsWith('- ') || line.startsWith('* ')) {
+      line = line.slice(2).trim();
+    }
     for (const [prefix, kind] of PROBE_PREFIXES) {
       if (line.startsWith(prefix)) {
         return parseProbeLine(kind, line.slice(prefix.length), line);
@@ -244,6 +249,48 @@ function dead(reason: string): ProbeEvaluation {
  */
 export function probeNotExposed(reason: string): ProbeEvaluation {
   return indeterminate(reason, 'probe-not-exposed');
+}
+
+/** Which reader of a ProbeSource decides each probe kind. */
+const READER_OF: Readonly<Record<DeathProbe['kind'], 'pullRequest' | 'issue' | 'file' | 'entry'>> = {
+  pr: 'pullRequest',
+  issue: 'issue',
+  file: 'file',
+  msg: 'entry',
+  label: 'issue',
+};
+
+/**
+ * `probe-absent` or `probe-malformed`: the probe line decides alone, no
+ * reader is consulted.
+ */
+function unreadableProbe(
+  parsed: ProbeParseResult & { status: 'absent' | 'malformed' },
+): ProbeEvaluation {
+  return parsed.status === 'absent'
+    ? indeterminate('sonde absente : aucune ligne de sonde dans la question', 'probe-absent')
+    : indeterminate(`sonde illisible : « ${parsed.fragment} » (${parsed.reason})`, 'probe-malformed');
+}
+
+function readerMissing(probe: DeathProbe): ProbeEvaluation {
+  return indeterminate(`source absente : aucun lecteur ${probe.kind} (sonde ${probe.raw})`, 'reader-absent');
+}
+
+/**
+ * What a probe says before any reader is consulted.
+ *
+ * Returns the definite evaluation of a probe that is absent, malformed, or
+ * whose kind has no reader in `source`; returns `null` when a reader must be
+ * read — `evaluateDeathProbe` then finishes the job. Synchronous and never
+ * throws, so a synchronous view states the same INDÉTERMINÉE causes, with the
+ * same sentences, as the asynchronous evaluation. Without a source no reader
+ * exists: the result is then always definite.
+ */
+export function peekDeathProbe(parsed: ProbeParseResult): ProbeEvaluation;
+export function peekDeathProbe(parsed: ProbeParseResult, source: ProbeSource | undefined): ProbeEvaluation | null;
+export function peekDeathProbe(parsed: ProbeParseResult, source?: ProbeSource | undefined): ProbeEvaluation | null {
+  if (parsed.status !== 'parsed') return unreadableProbe(parsed);
+  return source?.[READER_OF[parsed.probe.kind]] ? null : readerMissing(parsed.probe);
 }
 
 function errorMessage(error: unknown): string {
@@ -318,18 +365,13 @@ export async function evaluateDeathProbe(
   parsed: ProbeParseResult,
   source: ProbeSource | undefined,
 ): Promise<ProbeEvaluation> {
-  if (parsed.status === 'absent') {
-    return indeterminate('sonde absente : aucune ligne de sonde dans la question', 'probe-absent');
-  }
-  if (parsed.status === 'malformed') {
-    return indeterminate(`sonde illisible : « ${parsed.fragment} » (${parsed.reason})`, 'probe-malformed');
-  }
+  if (parsed.status !== 'parsed') return unreadableProbe(parsed);
   const probe = parsed.probe;
   try {
     switch (probe.kind) {
       case 'pr': {
         const reader = source?.pullRequest;
-        if (!reader) return indeterminate(`source absente : aucun lecteur pr (sonde ${probe.raw})`, 'reader-absent');
+        if (!reader) return readerMissing(probe);
         const read = await reader(probe.repo, probe.number);
         if (!read) return indeterminate(`source muette : PR ${probe.repo}#${probe.number} illisible`, 'source-unreadable');
         const status = pullRequestStatus(read);
@@ -352,7 +394,7 @@ export async function evaluateDeathProbe(
       }
       case 'issue': {
         const reader = source?.issue;
-        if (!reader) return indeterminate(`source absente : aucun lecteur issue (sonde ${probe.raw})`, 'reader-absent');
+        if (!reader) return readerMissing(probe);
         const read = await reader(probe.repo, probe.number);
         if (!read) return indeterminate(`source muette : issue ${probe.repo}#${probe.number} illisible`, 'source-unreadable');
         if (!isIssueRead(read)) return malformedRead(`issue ${probe.repo}#${probe.number}`, read);
@@ -362,7 +404,7 @@ export async function evaluateDeathProbe(
       }
       case 'file': {
         const reader = source?.file;
-        if (!reader) return indeterminate(`source absente : aucun lecteur file (sonde ${probe.raw})`, 'reader-absent');
+        if (!reader) return readerMissing(probe);
         const read = await reader(probe.repo, probe.path);
         if (!read) return indeterminate(`source muette : fichier ${probe.repo}:${probe.path} illisible`, 'source-unreadable');
         if (!isFileRead(read)) return malformedRead(`fichier ${probe.repo}:${probe.path}`, read);
@@ -373,7 +415,7 @@ export async function evaluateDeathProbe(
       }
       case 'msg': {
         const reader = source?.entry;
-        if (!reader) return indeterminate(`source absente : aucun lecteur msg (sonde ${probe.raw})`, 'reader-absent');
+        if (!reader) return readerMissing(probe);
         const read = await reader(probe.messageId);
         if (!read) return indeterminate(`source muette : entrée ${probe.messageId} illisible`, 'source-unreadable');
         if (!isMessageRead(read)) return malformedRead(`entrée ${probe.messageId}`, read);
@@ -383,7 +425,7 @@ export async function evaluateDeathProbe(
       }
       case 'label': {
         const reader = source?.issue;
-        if (!reader) return indeterminate(`source absente : aucun lecteur label (sonde ${probe.raw})`, 'reader-absent');
+        if (!reader) return readerMissing(probe);
         const read = await reader(probe.repo, probe.number);
         if (!read) return indeterminate(`source muette : issue ${probe.repo}#${probe.number} illisible`, 'source-unreadable');
         if (!isIssueRead(read)) return malformedRead(`issue ${probe.repo}#${probe.number}`, read);

@@ -132,11 +132,40 @@ Veuillez spécifier un workspace explicitement.
 2. **Recherche de la tâche** :
    - Filtre les tâches par workspace (normalisation des chemins)
    - Sélectionne celle avec le `lastActivity` le plus récent
+   - Pour les sessions Claude Code, confronte ce classement à la dernière écriture sur le disque
+     (voir « Session vive » ci-dessous)
    - Retourne les métadonnées complètes
 
 3. **Normalisation des chemins** :
    - Utilise [`normalizePath()`](../../src/utils/path-normalizer.ts) pour assurer la cohérence
    - Gère les différences Windows/Unix (`\` vs `/`)
+
+### Session vive : les sessions Claude Code se lisent sur le disque (roo-extensions #5343)
+
+`metadata.lastActivity` vient du cache mémoire de l'hôte, rafraîchi par le seul processus
+« leader » du Worker A ([`services/worker-a-lock.ts`](../../src/services/worker-a-lock.ts)).
+Dans tout autre hôte il est figé depuis son démarrage : mesuré sur po-2027 le 13/12,
+`conversation_browser(action: "current")` a rendu une session dont la dernière écriture
+datait de 45 h.
+
+`current` relit donc sur le disque la dernière écriture des sessions Claude Code des
+dossiers projet que le cache connaît pour ce workspace
+([`utils/claude-session-liveness.ts`](../../src/utils/claude-session-liveness.ts)) :
+transcript principal (`<projet>/<session>.jsonl`) **et** transcripts des sous-agents
+(`<projet>/<session>/subagents/*.jsonl`). Un `stat` par fichier, aucun contenu lu.
+
+- la session qui a écrit en dernier est rendue, `updated_at` = cette date ;
+- absente du cache, son transcript est lu une fois et son en-tête mis en cache ;
+- `lastActivity` des entrées existantes n'est pas réécrit (le Worker A s'en sert de curseur) ;
+- sonde en échec, ou plus lente que son budget (5 s) : la réponse du cache, jamais une
+  exception. Mesuré sur po-2027 : 3–6 ms pour la sonde, 424–632 ms pour l'en-tête d'un
+  transcript de 33 Mo, lu une seule fois par session ;
+- une entrée de cache corrompue ne lève pas : une date d'activité illisible vaut 0 (elle ne
+  prouve aucune récence), une entrée sans identifiant est ignorée.
+
+Limite : un dossier projet dont le cache ne connaît aucune session pour ce workspace n'est
+pas sondé. Comme le reste du détecteur, seuls les dossiers projet nommés à la façon de
+Windows (`<lettre>--<chemin>`) sont vus. Les tâches Roo et Zoo restent classées par le cache.
 
 ### Dépendances
 
@@ -270,9 +299,10 @@ case toolExports.getCurrentTaskTool.definition.name:
 
 ---
 
-**Version** : 1.1.0
-**Dernière mise à jour** : 2025-10-16
+**Version** : 1.2.0
+**Dernière mise à jour** : 2026-12-13
 **Validé par** : Roo Code (Mode SDDD)
 **Changelog** :
+- v1.2.0 (2026-12-13) : session vive Claude Code lue sur le disque (roo-extensions #5343)
 - v1.1.0 (2025-10-16) : Ajout scan disque automatique
 - v1.0.0 (2025-10-16) : Version initiale

@@ -68,6 +68,25 @@ export interface UnifiedStoreWriterConfig {
   lockBeaconPoolMax?: number;
 }
 
+/**
+ * #5322 — what the CALLER knows about the rows it sends and the writer cannot
+ * know: whether they sit at their absolute seqs.
+ */
+export interface UpsertMessagesOptions {
+  /**
+   * true ONLY from the heal of an inner hole (ms#2150), which has proven ONE
+   * place of its rows against the stored rows around the hole. The writer
+   * then writes them as they are, inside an inner hole too.
+   *
+   * Without it, on a task whose stored range is not contiguous, a row that
+   * falls inside an INNER hole is NOT written. The writer cannot verify a
+   * position there: a batch numbered from 0 can repeat the identity (role,
+   * instant, content) of a stored row without holding its place, and the
+   * store has no UPDATE or DELETE to undo the row it would take.
+   */
+  provenGapFill?: boolean;
+}
+
 export interface IUnifiedStoreWriter {
   /** Lifecycle: connect pool. Idempotent. */
   init(): Promise<void>;
@@ -78,7 +97,7 @@ export interface IUnifiedStoreWriter {
   /** Conversation-only upsert (msg_count refresh, no message rows). */
   upsertConversationOnly(row: ConversationRow): Promise<void>;
   /** Batched message upsert. */
-  upsertMessages(rows: MessageRow[]): Promise<void>;
+  upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void>;
   /**
    * #5266 — what the store holds of these tasks: the message range (rows, max
    * seq, first/last ts) and the header's last_ts.
@@ -387,13 +406,19 @@ export interface IUnifiedStoreWriter {
 /**
  * #5266 — the store's message range for one task, with the header's last_ts.
  *
- * `rows` / `max_seq` describe the MESSAGE rows; `header_last_ts` is the
- * conversation header, which keeps moving when the rows stop (the frozen end).
+ * `rows` / `max_seq` / `min_seq` describe the MESSAGE rows; `header_last_ts` is
+ * the conversation header, which keeps moving when the rows stop (the frozen
+ * end).
  */
 export interface UnifiedStoreMessageRange {
   task_id: string;
   rows: number;
   max_seq: number;
+  /**
+   * #5355 — the lowest stored seq, 0 when no row is stored. `> 0` means the
+   * head of the session (seqs `0..min_seq - 1`) is missing from the store.
+   */
+  min_seq: number;
   first_msg_ts: string | null;
   last_msg_ts: string | null;
   header_last_ts: string | null;
