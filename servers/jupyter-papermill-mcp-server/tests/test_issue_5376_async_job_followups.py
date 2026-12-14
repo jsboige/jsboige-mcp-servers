@@ -11,7 +11,11 @@ the defect lived there):
 - such a partial file has a life cycle: the next run on the same notebook
   archives the abandoned ones past their TTL in ``.partials-archive/``,
   never a fresh one, never one whose job is still tracked in this process,
-  and never over an archived file of the same name;
+  and never over an archived file of the same name — including on a volume
+  without hard links (roo-extensions #5410: the rename fallback reserves its
+  name exclusively, a failed removal of the original is reported and adds no
+  copy on later sweeps, a notebook name with glob metacharacters sweeps only
+  its own partials, and a negative TTL is rejected);
 - the process-tree guard runs on every OS against fake processes (the real
   descendant kill stays Windows-only in
   ``test_issue_5364_async_job_honesty.py``);
@@ -26,6 +30,7 @@ CI selection: ``.github/workflows/ci-papermill.yml`` collects this file,
 and the #5364 guards.
 """
 
+import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -219,6 +224,186 @@ def test_archiving_never_overwrites_an_archived_file(tmp_path):
     assert archived == [str(moved)]
     assert moved.read_bytes() == NOTEBOOK_BYTES
     assert not stale.exists()
+
+
+# ---------------------------------------------------------------------------
+# Finding 3, follow-ups — the archive itself (roo-extensions #5410)
+# ---------------------------------------------------------------------------
+
+STALE_BYTES = b"outputs of an interrupted run"
+
+
+def _stale_partial(directory, name, content=STALE_BYTES):
+    """A partial output older than the 24 h TTL, written in ``directory``."""
+    path = directory / name
+    path.write_bytes(content)
+    old = time.time() - 25 * 3600
+    os.utime(path, (old, old))
+    return path
+
+
+def _no_hard_links(source, target):
+    raise OSError("hard links are not supported on this volume")
+
+
+def test_rename_fallback_never_overwrites_an_archived_file(tmp_path, monkeypatch):
+    """The rename fallback had no coverage: ``os.link`` succeeds on CI (#5410)."""
+    monkeypatch.setattr(os, "link", _no_hard_links)
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    archive = tmp_path / ".partials-archive"
+    archive.mkdir()
+    already_there = archive / "nb.partial-dead0003.ipynb"
+    already_there.write_bytes(b"outputs of an earlier sweep")
+    stale = _stale_partial(tmp_path, "nb.partial-dead0003.ipynb")
+
+    archived = AsyncJobService(partial_output_ttl_hours=24)._sweep_stale_partials(
+        notebook
+    )
+
+    assert already_there.read_bytes() == b"outputs of an earlier sweep"
+    moved = archive / "nb.partial-dead0003.1.ipynb"
+    assert archived == [str(moved)]
+    assert moved.read_bytes() == STALE_BYTES
+    assert not stale.exists()
+
+
+def test_rename_fallback_never_overwrites_a_name_taken_by_a_rival_sweep(
+    tmp_path, monkeypatch
+):
+    """Another sweep reserves the archive name between the check and the rename.
+
+    The rival follows the same rule, it never overwrites: it takes the name
+    it wants when free, else the next numbered one. Finding the name free and
+    then renaming onto it replaced the rival's copy (#5410).
+    """
+    archive = tmp_path / ".partials-archive"
+    rival_bytes = b"outputs archived by the rival sweep"
+    rival_paths = []
+
+    def reserve_as_the_rival(name):
+        for rival_name in (name, f"{Path(name).stem}.1{Path(name).suffix}"):
+            try:
+                descriptor = os.open(
+                    archive / rival_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                )
+            except FileExistsError:
+                continue
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(rival_bytes)
+            rival_paths.append(archive / rival_name)
+            return
+        raise AssertionError("the rival found no free archive name")
+
+    real_replace = os.replace
+
+    def replace_after_the_rival(source, target):
+        reserve_as_the_rival(Path(target).name)
+        return real_replace(source, target)
+
+    monkeypatch.setattr(os, "link", _no_hard_links)
+    monkeypatch.setattr(os, "replace", replace_after_the_rival)
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    stale = _stale_partial(tmp_path, "nb.partial-dead0004.ipynb")
+
+    archived = AsyncJobService(partial_output_ttl_hours=24)._sweep_stale_partials(
+        notebook
+    )
+
+    assert len(rival_paths) == 1
+    assert rival_paths[0].read_bytes() == rival_bytes
+    kept = archive / stale.name
+    assert archived == [str(kept)]
+    assert kept.read_bytes() == STALE_BYTES
+    assert not stale.exists()
+
+
+def test_failed_unlink_after_the_link_is_archived_and_adds_no_copy(
+    tmp_path, monkeypatch, caplog
+):
+    """A sharing violation on the unlink leaves the original beside its archive.
+
+    The sweep reports the partial as archived and warns; the next sweep
+    finishes the move instead of adding a numbered copy (#5410).
+    """
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    stale = _stale_partial(tmp_path, "nb.partial-dead0005.ipynb")
+    real_unlink = Path.unlink
+    denied = [True]
+
+    def unlink_denied_once(self, *args, **kwargs):
+        if self == stale and denied[0]:
+            denied[0] = False
+            raise PermissionError(13, "sharing violation")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink_denied_once)
+    service = AsyncJobService(partial_output_ttl_hours=24)
+
+    with caplog.at_level(logging.WARNING):
+        archived = service._sweep_stale_partials(notebook)
+
+    archive = tmp_path / ".partials-archive"
+    kept = archive / stale.name
+    assert archived == [str(kept)]
+    assert kept.read_bytes() == STALE_BYTES
+    assert stale.exists()
+    assert "could not remove the original" in caplog.text
+
+    assert service._sweep_stale_partials(notebook) == [str(kept)]
+    assert not stale.exists()
+    assert [path.name for path in archive.iterdir()] == [stale.name]
+
+
+def test_a_stem_with_glob_metacharacters_sweeps_only_its_own_partials(tmp_path):
+    """``nb[1]`` read as a character class matched the partials of ``nb1`` (#5410)."""
+    notebook = tmp_path / "nb[1].ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    own = _stale_partial(tmp_path, "nb[1].partial-own00001.ipynb")
+    neighbour = _stale_partial(
+        tmp_path, "nb1.partial-other002.ipynb", content=b"outputs of nb1"
+    )
+
+    archived = AsyncJobService(partial_output_ttl_hours=24)._sweep_stale_partials(
+        notebook
+    )
+
+    assert archived == [str(tmp_path / ".partials-archive" / own.name)]
+    assert (tmp_path / ".partials-archive" / own.name).read_bytes() == STALE_BYTES
+    assert not own.exists()
+    assert neighbour.exists()
+
+
+def test_a_negative_partial_ttl_is_rejected():
+    """A negative TTL made every untracked partial stale at once (#5410)."""
+    with pytest.raises(ValueError, match="partial_output_ttl_hours"):
+        AsyncJobService(partial_output_ttl_hours=-1)
+
+
+def test_a_partial_removed_meanwhile_leaves_no_empty_archive_entry(
+    tmp_path, monkeypatch
+):
+    """The exclusive reservation is an empty file: it must not outlive a failed move."""
+    monkeypatch.setattr(os, "link", _no_hard_links)
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    _stale_partial(tmp_path, "nb.partial-dead0006.ipynb")
+    real_replace = os.replace
+
+    def replace_a_vanished_file(source, target):
+        os.remove(source)  # another process removed the partial meanwhile
+        return real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace_a_vanished_file)
+
+    archived = AsyncJobService(partial_output_ttl_hours=24)._sweep_stale_partials(
+        notebook
+    )
+
+    assert archived == []
+    assert list((tmp_path / ".partials-archive").iterdir()) == []
 
 
 # ---------------------------------------------------------------------------
