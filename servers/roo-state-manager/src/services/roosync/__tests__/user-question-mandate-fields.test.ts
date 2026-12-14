@@ -53,8 +53,8 @@ describe('checkAskUserMandate — the five fields', () => {
       ['Ce que la lane recommande', 'reco'],
     ];
     for (const [fragment, field] of situations) {
-      // Remove the line, rewrite the others as prose so the remaining field
-      // names do not themselves signal the removed field.
+      // The remaining lines are the other fields' lines (label + colon),
+      // excluded from the title signals — only the removed field is absent.
       const content = withoutLine(fragment);
       const check = checkAskUserMandate(['ASK-USER'], content)!;
       expect(check.missing, fragment).toContain(field);
@@ -118,6 +118,26 @@ describe('checkAskUserMandate — the five fields', () => {
     }
   });
 
+  test('prose opening on « Demande de … » is a situation sentence, not a field line', () => {
+    const prose = [
+      '[ASK-USER] lane test — restitution',
+      'Demande de synchronisation restée sans suite depuis deux jours sur le miroir de cette lane.',
+      'Attendu : oui/non.',
+      'Sans réponse : rien ne change.',
+      'Recommandation : relancer.',
+    ].join('\n');
+    expect(missingAskUserMandateFields(prose).missing).toEqual([]);
+    // « attendus » (plural) reads as the demand.
+    const plural = [
+      '[ASK-USER] lane test — restitution',
+      'Ce qui se passe : le miroir ne répond plus.',
+      'Deux gestes attendus de toi.',
+      'Sans réponse : rien ne change.',
+      'Recommandation : relancer.',
+    ].join('\n');
+    expect(missingAskUserMandateFields(plural).missing).toEqual([]);
+  });
+
   test('uppercase accented labels are read', () => {
     const upper = [
       '[ASK-USER] Q18 — porter le miroir',
@@ -170,6 +190,12 @@ describe('isAskUserDeclaration — what poses a question', () => {
     for (const content of POSES) {
       expect(isAskUserDeclaration(['ASK-USER'], content), content).toBe(true);
     }
+  });
+
+  test('a blockquote marker in front of the head is markdown, not part of the token', () => {
+    expect(isAskUserDeclaration(['ASK-USER'], '> [ASK-USER] Q18 — porter le miroir')).toBe(true);
+    expect(isAskUserDeclaration(['ask-user'], '> [REPLY] vu — texte')).toBe(false);
+    expect(isAskUserDeclaration(['ask-user'], '> [DONE] fait — texte')).toBe(false);
   });
 
   test('the ask-user tag behind a neutral head poses a question', () => {
@@ -225,6 +251,12 @@ describe('split entries', () => {
     expect(check.split).toBe(true);
     const advisory = formatAskUserMandateAdvisory(check)!;
     expect(advisory).toContain('entrée fractionnée');
+  });
+
+  test('an inline marker opening the declaration line sets split too', () => {
+    const inline = '**[PART 1/2]** [ASK-USER] lane — 2 questions ouvertes :\n- Q18 : ...';
+    const check = checkAskUserMandate(['ASK-USER'], inline)!;
+    expect(check.split).toBe(true);
   });
 
   test('a complete entry split across parts is complete when each field is there', () => {

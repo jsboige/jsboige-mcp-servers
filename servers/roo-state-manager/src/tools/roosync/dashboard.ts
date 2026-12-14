@@ -11851,7 +11851,8 @@ async function handleAppend(
       // #5295 (tranche 3) — avis de champs manquants sur un append ASK-USER.
       askUserMandateAdvisory,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
-    askUserMandate: askUserMandate ?? undefined,
+    // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
+    ...(askUserMandate ? { askUserMandate } : {}),
     // #4286 — le miroir différé est un état, pas une panne : l'appelant doit
     // savoir que le fichier suit derrière (il ne peut pas en déduire l'inverse
     // d'un simple succès).

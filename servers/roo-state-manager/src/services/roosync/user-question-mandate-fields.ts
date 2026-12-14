@@ -41,10 +41,11 @@
  * a field may live in the other part.
  *
  * Corpus baseline (14/12, the 2 392 appends of the ASK-USER entries since
- * 14/11, split parts glued back, read through this module): 2 236 declarations
- * — 1 947 complete, 289 flagged (12.9 %) — and 155 without verdict (125
- * declarations the trigger does not claim plus 30 closures). The rate is the
- * starting point of the week of measure #5295 asks before any refusal.
+ * 14/11, split parts glued back, 1 empty body left out = 2 391 read through
+ * this module): 2 236 declarations — 1 953 complete, 283 flagged (12.7 %) —
+ * and 155 without verdict (125 entries the trigger does not claim plus 30
+ * closures; a closure is not a declaration). The rate is the starting point
+ * of the week of measure #5295 asks before any refusal.
  *
  * The regexes use explicit character classes only — no \b, \w, \d. Python's
  * regex engine is Unicode where Node's is ASCII: the fleet measured the two
@@ -91,8 +92,9 @@ const NOT_WORD_AFTER = `(?![${WORD}])`;
 // Collector MANDATE_FAMILIES (`demande`, `sans-reponse`, `reco`, `echeance`) and
 // FIELD_LABEL_RE (`ce qui se passe`, `sans action`, `recommandé`, `ce que …
 // recommande`, `ce qui est attendu`), plus the words the fleet writes for the
-// same fields, measured on the 2 392 appends (2 908 entries, 14/12): `Attendu :`, `Attendu de
-// toi :`, `Choix :` for the demand, and the closed form of a demand
+// same fields, measured on the 2 392 appends (2 908 entries, 14/12):
+// `Attendu :`, `Attendu de toi :`, `Choix :` for the demand, and the closed
+// form of a demand
 // (`oui/non`, `(a) ou (b)` — the collector's CLOSED_FORM_ASK_RE).
 // Two phrases are deliberately NOT a field:
 // - « sans réponse depuis N j » tells how long a question has been open
@@ -105,7 +107,7 @@ const NOT_WORD_AFTER = `(?![${WORD}])`;
 const RECOMMAND = 'recommand(?:ations?|é(?:e)?s?|e|es|ez|ent|ons|er|ait|ais|aient)';
 const FIELD_PATTERNS: readonly (readonly [AskUserMandateField, RegExp])[] = [
   ['demande', new RegExp(
-    `${NOT_WORD_BEFORE}(?:demand(?:é|e)s?|attendu(?:e|es)?|choix)${NOT_WORD_AFTER}`
+    `${NOT_WORD_BEFORE}(?:demand(?:é|e)s?|attendu(?:e|s|es)?|choix)${NOT_WORD_AFTER}`
     + `|oui\\s*\\/\\s*non|oui\\s+ou\\s+non|\\([a-c]\\)\\s+ou\\s+\\([a-c]\\)`, 'i')],
   ['sans-reponse', new RegExp(
     `${NOT_WORD_BEFORE}(?:sans\\s+r[ée]ponse(?!\\s+depuis${NOT_WORD_AFTER})|sans\\s+action)${NOT_WORD_AFTER}`, 'i')],
@@ -122,8 +124,8 @@ const FIELD_PATTERNS: readonly (readonly [AskUserMandateField, RegExp])[] = [
 // L'image SenseNova AWQ est prête pour un premier essai, mais la mémoire libre
 // ne suffit pas…`). A sentence counts as such when it is long enough to say
 // something (60 characters), names no registry pointer (« source de vérité :
-// registre local »), and is not one of the other fields' sentences (« Sans
-// réponse, … », « Recommandation : … »). What is left flagged are entries
+// registre local »), and is not a field line (label + colon, see below).
+// What is left flagged are entries
 // whose body is only a registry pointer — « 5 questions personnelles
 // ouvertes, traitées en session directe ; détail dans le registre local ».
 const CONTEXT_LABEL = /(?:ce qui|il) se passe/i;
@@ -138,20 +140,26 @@ const QUESTION_TITLE_SIGNALS: readonly RegExp[] = [
 ];
 const REGISTRY_POINTER = /registre|source de v[ée]rit[ée]|vue du registre/i;
 const CONTEXT_SENTENCE_MIN = 60;
-// A line that opens on a field label (`Ce qui se passe :`, `**Demandé** :`,
-// `1. Ce qui arrive sans réponse :`) is one of the OTHER fields' lines, not a
-// question title. In the numbered-fields and title+fields forms of #5104 every
-// line is such a line: without this exclusion, any list or bold mark would
-// read field 1 present even when it is not written.
-const FIELD_LINE = /^(?:ce qui|ce que|il se passe|sans\s+(?:r[ée]ponse|action)|recommand|reco|[ée]ch[ée]ance|attendu|demand|choix)/i;
+// A line that opens on a field label followed by its colon (`Ce qui se passe :`,
+// `**Demandé** :`, `1. Ce qui arrive sans réponse :`) is one of the OTHER
+// fields' lines, not a question title. In the numbered-fields and title+fields
+// forms of #5104 every line is such a line: without this exclusion, any list
+// or bold mark would read field 1 present even when it is not written. The
+// colon is required so that prose opening on « Demande de synchronisation
+// restée sans suite … » stays part of the situation.
+const FIELD_OPENING = /^(?:ce qui|ce que|il se passe|sans\s+(?:r[ée]ponse|action)|recommand|reco|[ée]ch[ée]ance|attendu|demand|choix)/i;
 
-function isFieldLine(line: string): boolean {
-  const bare = line
+function bareLine(line: string): string {
+  return line
     .replace(/^[\s>*#\-+]+/, '')
     .replace(/^[0-9]{1,3}[.)][\s*]*/, '')
     .replace(/^\*+/, '')
     .trimStart();
-  return FIELD_LINE.test(bare);
+}
+
+function isFieldLine(line: string): boolean {
+  const bare = bareLine(line);
+  return FIELD_OPENING.test(bare) && /[:：]/.test(bare.slice(0, 60));
 }
 
 function titleLines(rest: string): string {
@@ -161,10 +169,9 @@ function titleLines(rest: string): string {
 function statesSituation(rest: string): boolean {
   return titleLines(rest)
     .split(/(?<=[.!?])\s+|\n+/)
-    .map((sentence) => sentence.replace(/^[\s>*#\-+]+/, '').trim())
+    .map((sentence) => bareLine(sentence))
     .some((sentence) => sentence.length >= CONTEXT_SENTENCE_MIN
-      && !REGISTRY_POINTER.test(sentence)
-      && !FIELD_PATTERNS.some(([, pattern]) => pattern.test(sentence)));
+      && !REGISTRY_POINTER.test(sentence));
 }
 
 // ─── What counts as an ASK-USER declaration ─────────────────────────────────
@@ -230,7 +237,9 @@ export function carriesAskUserTag(tags: readonly string[] | undefined): boolean 
 }
 
 function stripHeadMarks(line: string): string {
-  return line.replace(HEAD_MARKS, '').trimStart();
+  // A quote marker (`> [ASK-USER] …`) or task bullet prefixes the whole token,
+  // heading or bracket alike.
+  return line.replace(/^(?:>\s*)+/, '').replace(HEAD_MARKS, '').trimStart();
 }
 
 /**
@@ -323,7 +332,10 @@ export function missingAskUserMandateFields(content: string): AskUserMandateChec
   return {
     missing: ASK_USER_REQUIRED_FIELDS.filter((field) => absent.has(field)),
     deadlineAbsent: absent.has('echeance'),
-    split: content.split(/\r?\n/).some((line) => PART_MARKER_LINE.test(line)),
+    // A marker on a line of its own, or opening the declaration line
+    // (`**[PART 1/2]** [ASK-USER] …`).
+    split: content.split(/\r?\n/).some(
+      (line) => PART_MARKER_LINE.test(line) || PART_MARKER_PREFIX.test(stripHeadMarks(line))),
   };
 }
 

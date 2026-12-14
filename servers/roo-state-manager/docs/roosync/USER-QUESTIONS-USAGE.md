@@ -255,12 +255,19 @@ pur et synchrone, aucune I/O ; grammaire neuve en classes explicites — pas de
 
 **Point de mesure** (rejeu du module pur sur les entrées `ASK-USER` du
 `global` depuis le 14/11, parties `[PART i/N]` recollées, 2 908 entrées =
-2 392 appends, mesuré le 14/12) : 2 236 déclarations — **1 947 complètes, 289
-signalées (12,9 %)**, 155 sans verdict (125 non revendiquées par le
-déclencheur, 30 fermetures). Une entrée signalée est typiquement une **vue du
-registre** qui liste des identifiants sans réécrire les champs du mandat. Pour
-la semaine de mesure, le même rejeu se refait en important le module TypeScript
-avec `node` et en lui passant `(tags, content)` de chaque append.
+2 392 appends dont 1 au corps vide, soit 2 391 lus, mesuré le 14/12) :
+2 236 déclarations — **1 953 complètes, 283 signalées (12,7 %)** — et 155 sans
+verdict (125 entrées non revendiquées par le déclencheur, 30 fermetures ; une
+fermeture n'est pas une déclaration). Une entrée signalée est typiquement une
+**vue du registre** qui liste des identifiants sans réécrire les champs du
+mandat. Pour la semaine de mesure, le même rejeu se refait en important le
+module TypeScript avec `node` et en lui passant `(tags, content)` de chaque
+append.
+
+Un append **dédupliqué** (même `messageId` déjà présent, `deduplicated: true`)
+est ignoré : ni contrôle ni avis (`askUserMandate` absent). `split` est vrai
+pour un marqueur `[PART n/N]` seul sur sa ligne ou ouvrant la ligne de
+déclaration (`**[PART 1/2]** [ASK-USER] …`).
 
 Hors périmètre : le parseur du collecteur (`collect_open_user_questions.py`,
 #5104 volet 4) et tout verdict sur le fond d'une question. Le critère « comment
