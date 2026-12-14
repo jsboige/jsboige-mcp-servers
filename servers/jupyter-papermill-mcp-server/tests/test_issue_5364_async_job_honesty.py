@@ -4,10 +4,10 @@ The reported failure: an async job reached its 1200 s timeout with empty
 logs, a fictitious progress, and the input notebook doubling as the output
 (input == output, no atomic replace).  These tests pin the minimal fix:
 
-- empty logs come with an explanation (capture state, and *why* nothing is
-  readable: papermill's --progress-bar writes carriage-return updates that
-  ``readline()`` never surfaces), and the reason is honest about a job whose
-  process never started;
+- empty logs come with an explanation (capture state), honest about a job
+  whose process never started; a started job says its buffers saw no line,
+  and does not blame carriage-return updates — measured false: with
+  ``text=True`` they arrive as line breaks and bar lines are captured (#5376);
 - progress is ``None`` (unknown) unless papermill's *own* progress bar is in
   the logs, instead of the former invented 50 %/100 %; a bar the notebook
   printed is never counted as a measurement;
@@ -144,9 +144,11 @@ async def test_status_explains_empty_logs():
     assert state["stdout_lines"] == 0
     assert state["stderr_lines"] == 0
     assert state["process_started"] is True
-    # The explanation names the actual trap: --progress-bar + readline().
+    # A started job says what is measured: no line reached the buffers.
+    # It no longer blames carriage returns (#5376: they are captured).
     assert "log_output" in state["empty_reason"]
-    assert "readline()" in state["empty_reason"]
+    assert "no line captured" in state["empty_reason"]
+    assert "readline()" not in state["empty_reason"]
 
 
 @pytest.mark.asyncio
@@ -163,7 +165,8 @@ async def test_empty_reason_does_not_advise_log_output_when_it_is_already_on():
     )
 
     reason = result["log_state"]["empty_reason"]
-    assert "readline()" in reason
+    assert "no line captured" in reason
+    assert "readline()" not in reason
     assert "--log-output" not in reason
     assert "log_output=True" not in reason
 
