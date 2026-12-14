@@ -11,17 +11,22 @@
  * passed as human prose and took the slots the q4 composition reserves for
  * human-authored passages.
  *
- * WHY THE FORM AND NOT THE AUTHORSHIP (2026-11-28 — SUPERSEDED 2026-12-13):
- * a blanket authorship exclusion was implemented and MEASURED on the live
- * bench — the three passages that make a q4 wording green ("J'ai lu tes deux
- * réponses…", "Trois arbitrages sont ouverts…", "#2128 est encore ouverte…")
- * are ALSO `role: assistant`, so the authorship rule de-ranked the keepers too
- * and took q4 from 1/4 to 0/4. Decision (a) of #4992 (ai-01, 2026-12-13)
- * overturns that call: assistant authorship IS a fourth proof class, and those
- * keepers no longer count as human passages. Consequence re-measured on the
- * same bench the same day: q4 3/4 on main -> 0/4 with the class on, 3/4 with
- * the class off (same code, same corpus). The assertions below pin the new
- * policy; the agent-REPORT discriminator (form) is unchanged and still tested.
+ * WHY THE FORM AND NOT THE AUTHORSHIP (2026-11-28 — then decision (a) of
+ * 2026-12-13, re-cut as (iii) on 2026-12-14): a blanket authorship exclusion
+ * was implemented and MEASURED on the live bench — the three passages that
+ * make a q4 wording green ("J'ai lu tes deux réponses…", "Trois arbitrages
+ * sont ouverts…", "#2128 est encore ouverte…") are ALSO `role: assistant`, so
+ * the authorship MALUS de-ranked the keepers too and took q4 from 1/4 to 0/4.
+ * Decision (a) of #4992 (ai-01, 2026-12-13) overturned that call: assistant
+ * authorship IS a fourth proof class, and those keepers no longer count as
+ * human passages. Decision (iii) (ai-01, 2026-12-14, comment 7683058568) kept
+ * the class as PROVENANCE ONLY: the engine carries the kind, it no longer
+ * de-ranks and no longer evicts a passage slot. The ranking is that of main;
+ * the rubric predicate below is the whole of rule (a), and with it q4 is RED
+ * (0/4 with the rule alone, simulated on the main build) — a red that tells
+ * the truth where main's green is carried by assistant prose. The assertions
+ * below pin that policy; the agent-REPORT discriminator (form) is unchanged
+ * and still tested.
  *
  * RX133 (user, 2026-11-01, option c): exclusion by FORM, never by a free
  * substring. The negative witness below is the proof: a HUMAN decision
@@ -107,7 +112,7 @@ const HUMAN_NOTHING_TO_REPORT =
  * The three passages that make a q4 wording green. They are ALSO
  * `role: assistant` — the measured reason the authorship rule was rejected on
  * 2026-11-28, and the exact chunks decision (a) of 2026-12-13 now excludes.
- * They stay as the witnesses of the reversal: the report classifier must still
+ * They stay as the witnesses of the rule: the report classifier must still
  * spare them (form), the q4 rubric must not count them (authorship).
  */
 const KEEPER_REGISTRE =
@@ -190,8 +195,8 @@ describe('#4992 the agent REPORT classifier: authorship AND form', () => {
 describe('#4992 q4 rubric (a): an agent report is not a human decision passage', () => {
 	afterEach(() => {
 		delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
-		// decision (a) adds a second class: the rollback tests below turn it off.
-		delete process.env.SEMANTIC_ASSISTANT_TURN_MALUS;
+		// decision (a)/(iii) adds a second class: the rollback tests below turn it off.
+		delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
 	});
 
 	test('the report that carries the coordination vocabulary never counts', () => {
@@ -212,8 +217,10 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 	});
 
 	test('the three measured keepers no longer count: authorship supersedes form (decision (a), 2026-12-13)', () => {
-		// GREEN under the 2026-11-28 policy (the form spared them), RED now: this
-		// is the q4 3/4 -> 0/4 measured on the #2609 bench the same day, pinned.
+		// GREEN under the 2026-11-28 policy (the form spared them), RED now. With
+		// the rule alone — decision (iii), no score factor, no slot eviction —
+		// this IS the q4 red: 0/4 with the rule alone, simulated on the main
+		// build (roo-extensions#4992, comment 7683058568), pinned here.
 		expect(isHumanDecisionPassage({ snippet: KEEPER_REGISTRE, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
 		expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
 		expect(isHumanDecisionPassage({ snippet: KEEPER_ISSUE, chunk_type: 'message_exchange', role: 'assistant' })).toBe(false);
@@ -232,9 +239,9 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 	test('rollback: the switch covers the whole handling — the rule counts it again', () => {
 		// The chunk is `role: assistant`, so the report policy's rollback is only
 		// observable with the authorship class off too: one class off does not
-		// resurrect another class's exclusion (one class, one malus).
+		// resurrect another class's exclusion (one class, one exclusion).
 		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
-		process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
 		expect(isHumanDecisionPassage({ snippet: QUERY_ECHO, chunk_type: 'message_exchange', role: 'assistant' })).toBe(true);
 	});
 
@@ -242,7 +249,7 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
 		// Same interaction as above: the authorship class must be off for the
 		// carried report kind to be honoured again.
-		process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
 		expect(isHumanDecisionPassage({
 			snippet: KEEPER_REGISTRE,
 			chunk_type: 'message_exchange',

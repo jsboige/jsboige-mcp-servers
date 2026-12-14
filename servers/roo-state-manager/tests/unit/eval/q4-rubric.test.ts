@@ -226,8 +226,11 @@ describe('ms#1957 point 1 — the passage floor proves a FORM, never the author'
 describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage', () => {
   // The VERBATIM keepers of the #2609 bench (2026-11-28): the passages that
   // made a q4 wording green, all `role: "assistant"`. Decision ai-01 of
-  // 2026-12-13 (option (a) of #4992) makes them non-passages; these are the
-  // witnesses that are RED on main and GREEN on the branch.
+  // 2026-12-13 (option (a) of #4992) makes them non-passages; these witnesses
+  // FAIL on main (the predicate returns true there — the false green of q4)
+  // and PASS under rule (a). Decision (iii) of 2026-12-14 keeps exactly this
+  // predicate and nothing else of the class: no score factor, no slot
+  // eviction, so q4 is RED with the rule alone and says the truth.
   const KEEPER_ARBITRAGES =
     'Trois arbitrages sont ouverts. Je vérifie d\'abord leur état actuel, pour vous donner des chiffres '
     + 'frais et non ceux de ce matin : #2693 (re-scoper), #1171 (différé) et Copilot.';
@@ -236,7 +239,7 @@ describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage
     + 'seulement, pas sur la surface qu\'un tiers peut ouvrir.';
 
   afterEach(() => {
-    delete process.env.SEMANTIC_ASSISTANT_TURN_MALUS;
+    delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
   });
 
   test('the assistant keepers never count, by their role alone (the red witness)', () => {
@@ -258,8 +261,27 @@ describe('#4992 (a) q4 rubric: an assistant turn is not a human decision passage
     expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user' })).toBe(true);
   });
 
-  test('rollback: SEMANTIC_ASSISTANT_TURN_MALUS=0 counts the assistant keeper again — role and kind', () => {
-    process.env.SEMANTIC_ASSISTANT_TURN_MALUS = '0';
+  test('with the rule alone, rubric (a) is RED on a page whose decision passages are all assistant-authored', () => {
+    // The shape of the measured q4 pages (#4992 [RESULT], 2026-12-13): the
+    // keepers are assistant prose and the human turn beside them is a bare
+    // request under the passage floor. No group qualifies — this is the q4
+    // 0/4 simulated on the main build, pinned here on a page of that shape.
+    const page = [
+      group('A', KEEPER_ARBITRAGES, { role: 'assistant', assistant_turn_kind: 'assistant_turn' }),
+      group('B', KEEPER_ISSUE, { role: 'assistant', assistant_turn_kind: 'assistant_turn' }),
+      group('C', BARE_REQUEST, { role: 'user' }),
+    ];
+    expect(BARE_REQUEST.length).toBeLessThan(PASSAGE_FLOOR_CHARS);
+    const { ok, passages } = decisionPassagesInTop3(page);
+    expect(ok).toBe(false);
+    expect(passages).toEqual([]);
+    // The false green this replaces: the SAME page, rule off, is green.
+    process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+    expect(decisionPassagesInTop3(page).ok).toBe(true);
+  });
+
+  test('rollback: SEMANTIC_ASSISTANT_TURN_PROVENANCE=0 counts the assistant keeper again — role and kind', () => {
+    process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
     expect(isHumanDecisionPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' })).toBe(true);
     expect(isHumanDecisionPassage({
       snippet: KEEPER_ARBITRAGES,
