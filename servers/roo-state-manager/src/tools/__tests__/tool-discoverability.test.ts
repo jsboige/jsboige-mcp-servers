@@ -466,7 +466,7 @@ describe('Category 5: Description Discoverability', () => {
         'conversation_browser': ['conversation'],
         'roosync_search': ['recherche', 'tâches'],       // "Outil unifié de recherche dans les tâches Roo..."
         // #1841 Cluster G: roosync_send/read removed from allToolDefinitions — fused into roosync_messages
-        'roosync_messages': ['messagerie', 'send', 'inbox'], // #1841 Cluster G: consolidated messaging
+        'roosync_messages': ['messag', 'send', 'inbox'],     // #1841 Cluster G: consolidated messaging (#5341: English description)
         'roosync_config': ['config'],                    // "Gestion de configuration RooSync"
         'roosync_compare_config': ['compare', 'config'], // "Compare les configurations Roo"
         // #1609: roosync_heartbeat removed — auto-heartbeat on any tool call
