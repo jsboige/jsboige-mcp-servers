@@ -550,7 +550,9 @@ describe('tool-definitions.ts — Schema Validation', () => {
             const props = roosyncMessagesDefinition.inputSchema.properties as Record<string, { description?: string; enum?: string[] }>;
             expect(props.priority?.description).toMatch(/inbox/i);
             expect(props.priority?.description).toMatch(/requires every field/i);
-            expect(props.priority?.description).toMatch(/3351/);
+            // #5341: a published description carries no issue number any more — what
+            // must survive on the wire is the warning itself (inbox filter, omit-or-empty).
+            expect(props.priority?.description).toMatch(/omit it/i);
             // Some generated clients expose every flat-schema property as a
             // required call argument even though JSON Schema only requires
             // `action`. The handler already strips '' before Zod (#1075), but
