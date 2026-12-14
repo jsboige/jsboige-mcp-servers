@@ -53,8 +53,13 @@ _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 _DEFAULT_MAX_LOG_LINES = 5000
 
 #: TTL d'un résultat partiel laissé par un run in-place interrompu (#5376).
-#: Au-delà, le prochain run sur le même notebook le supprime.
+#: Au-delà, le prochain run sur le même notebook l'archive.
 _PARTIAL_OUTPUT_TTL_HOURS = 24
+
+#: Dossier où le balayage range un partiel abandonné (#5376), à côté du
+#: notebook cible. Un partiel est la seule copie des sorties d'un run
+#: interrompu : on le déplace, on ne le supprime pas.
+_PARTIALS_ARCHIVE_DIRNAME = ".partials-archive"
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -158,7 +163,7 @@ class AsyncJobService:
                 journal fusionné (#5376) ; au-delà, les plus anciennes sont
                 écartées et comptées dans ``dropped_log_lines``.
             partial_output_ttl_hours: Âge au-delà duquel le prochain run sur
-                le même notebook supprime un ``.partial-*.ipynb`` abandonné
+                le même notebook archive un ``.partial-*.ipynb`` abandonné
                 (#5376).
         """
         if max_log_lines < 1:
@@ -461,15 +466,23 @@ class AsyncJobService:
             return False
 
     def _sweep_stale_partials(self, final_output: Path) -> List[str]:
-        """Supprime les partiels abandonnés à côté du notebook cible (#5376).
+        """Archive les partiels abandonnés à côté du notebook cible (#5376).
 
         Un run in-place interrompu laisse ``<stem>.partial-<job>.ipynb`` : sans
         fin de vie, il s'accumule. Au démarrage du run suivant sur le même
-        notebook, ceux qui dépassent ``partial_output_ttl_hours`` sont retirés —
-        jamais ceux d'un job encore suivi, ni un fichier plus récent. Chaque
-        retrait est journalisé ; le retour liste les chemins supprimés.
+        notebook, ceux qui dépassent ``partial_output_ttl_hours`` et dont le job
+        n'est pas suivi par CE service sont déplacés dans ``.partials-archive/``
+        — jamais ceux d'un job encore suivi, ni un fichier plus récent.
+
+        ``self.jobs`` est propre au processus : l'absence d'un ``job_id`` n'y
+        prouve pas l'abandon — un partiel peut appartenir à une autre session
+        ou avoir survécu au redémarrage du serveur. Il reste alors la seule
+        copie des sorties du run interrompu, d'où l'archive au lieu d'une
+        suppression. Chaque déplacement est journalisé ; le retour liste les
+        chemins archivés. Un nom déjà pris dans l'archive n'est jamais écrasé :
+        un suffixe numérique le distingue.
         """
-        removed: List[str] = []
+        archived: List[str] = []
         cutoff = time.time() - self.partial_output_ttl_hours * 3600
         try:
             candidates = list(
@@ -479,7 +492,8 @@ class AsyncJobService:
             logger.warning(
                 f"Cannot list partial outputs next to {final_output}: {e}"
             )
-            return removed
+            return archived
+        archive_dir = final_output.parent / _PARTIALS_ARCHIVE_DIRNAME
         for candidate in candidates:
             try:
                 if candidate.stat().st_mtime > cutoff:
@@ -487,16 +501,46 @@ class AsyncJobService:
                 job_id = candidate.stem.rsplit(".partial-", 1)[-1]
                 if job_id in self.jobs:
                     continue
-                candidate.unlink()
-                removed.append(str(candidate))
-                logger.info(f"Removed stale partial output {candidate}")
+                target = self._archive_partial(candidate, archive_dir)
+                archived.append(str(target))
+                logger.info(f"Archived stale partial output {candidate} -> {target}")
             except FileNotFoundError:
                 continue
             except OSError as e:
                 logger.warning(
-                    f"Cannot remove stale partial output {candidate}: {e}"
+                    f"Cannot archive stale partial output {candidate}: {e}"
                 )
-        return removed
+        return archived
+
+    @staticmethod
+    def _archive_partial(candidate: Path, archive_dir: Path) -> Path:
+        """Déplace ``candidate`` dans ``archive_dir`` sans jamais écraser (#5376).
+
+        ``os.link`` crée le nom d'archive de façon exclusive : si le nom est
+        déjà pris il lève ``FileExistsError`` et un suffixe numérique est
+        essayé. Le chemin d'origine est ensuite retiré, sans jamais toucher au
+        contenu. Un système de fichiers sans lien physique retombe sur un
+        renommage après vérification que le nom est libre.
+        """
+        archive_dir.mkdir(exist_ok=True)
+        stem, suffix = candidate.stem, candidate.suffix
+        counter = 0
+        while True:
+            name = candidate.name if counter == 0 else f"{stem}.{counter}{suffix}"
+            target = archive_dir / name
+            try:
+                os.link(candidate, target)
+                break
+            except FileExistsError:
+                counter += 1
+            except OSError:
+                while target.exists():
+                    counter += 1
+                    target = archive_dir / f"{stem}.{counter}{suffix}"
+                os.replace(candidate, target)
+                return target
+        candidate.unlink()
+        return target
 
     def _replace_with_retry(self, source: Path, target: Path, job_id: str) -> None:
         """

@@ -9,8 +9,9 @@ the defect lived there):
   run would rewrite the input through its other name — it now goes through a
   ``.partial-<job>.ipynb`` like a path-equal in-place run;
 - such a partial file has a life cycle: the next run on the same notebook
-  sweeps the abandoned ones past their TTL, never a fresh one nor one whose
-  job is still tracked;
+  archives the abandoned ones past their TTL in ``.partials-archive/``,
+  never a fresh one, never one whose job is still tracked in this process,
+  and never over an archived file of the same name;
 - the process-tree guard runs on every OS against fake processes (the real
   descendant kill stays Windows-only in
   ``test_issue_5364_async_job_honesty.py``);
@@ -144,7 +145,7 @@ def test_hard_linked_output_is_treated_as_an_in_place_run(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_stale_partials_are_swept_fresh_and_live_ones_kept(tmp_path):
+def test_stale_partials_are_archived_fresh_and_live_ones_kept(tmp_path):
     notebook = tmp_path / "nb.ipynb"
     notebook.write_bytes(NOTEBOOK_BYTES)
     stale = tmp_path / "nb.partial-dead0001.ipynb"
@@ -162,12 +163,62 @@ def test_stale_partials_are_swept_fresh_and_live_ones_kept(tmp_path):
         job_id="live0001", input_path=str(notebook), output_path=str(notebook)
     )
 
-    removed = service._sweep_stale_partials(notebook)
+    archived = service._sweep_stale_partials(notebook)
 
-    assert removed == [str(stale)]
+    kept = tmp_path / ".partials-archive" / stale.name
+    assert archived == [str(kept)]
     assert not stale.exists()
+    assert kept.read_bytes() == NOTEBOOK_BYTES
     assert fresh.exists()
     assert live.exists()
+
+
+def test_foreign_partial_is_archived_with_its_bytes(tmp_path):
+    """A partial owned by ANOTHER process is archived, never deleted.
+
+    ``self.jobs`` lives in this process only: a missing ``job_id`` there does
+    not prove abandonment, and the partial is the sole copy of the
+    interrupted run's outputs.
+    """
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    foreign_bytes = NOTEBOOK_BYTES + b"\n"
+    foreign = tmp_path / "nb.partial-other999.ipynb"
+    foreign.write_bytes(foreign_bytes)
+    old = time.time() - 30 * 3600
+    os.utime(foreign, (old, old))
+
+    service = AsyncJobService(partial_output_ttl_hours=24)
+    assert "other999" not in service.jobs  # this process never saw that job
+
+    archived = service._sweep_stale_partials(notebook)
+
+    assert not foreign.exists()
+    assert archived == [str(tmp_path / ".partials-archive" / foreign.name)]
+    assert Path(archived[0]).read_bytes() == foreign_bytes
+
+
+def test_archiving_never_overwrites_an_archived_file(tmp_path):
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    archive = tmp_path / ".partials-archive"
+    archive.mkdir()
+    already_there = archive / "nb.partial-dead0002.ipynb"
+    already_there.write_bytes(b"outputs of an earlier sweep")
+    stale = tmp_path / "nb.partial-dead0002.ipynb"
+    stale.write_bytes(NOTEBOOK_BYTES)
+    old = time.time() - 25 * 3600
+    os.utime(stale, (old, old))
+
+    archived = AsyncJobService(partial_output_ttl_hours=24)._sweep_stale_partials(
+        notebook
+    )
+
+    assert already_there.read_bytes() == b"outputs of an earlier sweep"
+    moved = archive / "nb.partial-dead0002.1.ipynb"
+    assert archived == [str(moved)]
+    assert moved.read_bytes() == NOTEBOOK_BYTES
+    assert not stale.exists()
 
 
 # ---------------------------------------------------------------------------
