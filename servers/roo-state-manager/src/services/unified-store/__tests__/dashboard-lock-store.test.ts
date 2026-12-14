@@ -289,11 +289,13 @@ describe('#5359 acquireDashboardSharedLock — balise de vie (wrapper)', () => {
 describe('#5359 releaseDashboardSharedLock — balise (wrapper)', () => {
   const HOLDER = JSON.stringify({ machineId: 'm', workspace: 'w', pid: 7, acquiredAt: 't' });
 
-  test('beacon: true → la balise est relâchée, puis la row dans ses DEUX formes', async () => {
+  test('beacon: true → la row est relâchée D\'ABORD, puis la balise', async () => {
     await releaseDashboardSharedLock('condense:k', HOLDER, { beacon: true });
     expect(mockReleaseBeacon).toHaveBeenCalledWith('condense:k', HOLDER);
     expect(mockRelease).toHaveBeenCalledWith('condense:k', HOLDER, { beaconTwin: true });
-    expect(mockReleaseBeacon.mock.invocationCallOrder[0]).toBeLessThan(mockRelease.mock.invocationCallOrder[0]);
+    // L'ordre inverse laisserait la row dire `beacon: true` sans balise
+    // derrière : un écrivain pourrait reprendre une passe qui vient de finir.
+    expect(mockRelease.mock.invocationCallOrder[0]).toBeLessThan(mockReleaseBeacon.mock.invocationCallOrder[0]);
   });
 
   test('une balise qui ne se relâche pas (rejet, attente) n\'empêche jamais la row de partir', async () => {
@@ -426,6 +428,29 @@ describe('#5359 PgUnifiedStoreWriter — balise de vie (verrou advisory de sessi
     // Mesuré sur un vrai store : le backend terminé remonte en 'error' sur le
     // client idle ; sans auditeur c'est une exception non interceptée.
     expect(() => s.client.emit('error', new Error('terminating connection due to administrator command'))).not.toThrow();
+  });
+
+  test("arm : un backend tué pendant la requête TRY est DÉJÀ écouté, et la perte de balise est un WARN", async () => {
+    const s = session();
+    mockConnect.mockResolvedValue(s.client);
+    // Un backend tué dans la fenêtre entre `pool.connect()` et l'attachement
+    // d'avant #5359 émet 'error' sans auditeur : EventEmitter jette, la balise
+    // est abandonnée (sur un vrai store, l'exception non interceptée que la PR
+    // corrige).
+    mockQuery.mockImplementationOnce(async () => {
+      s.client.emit('error', new Error('terminating connection due to administrator command'));
+      return { rows: [{ ok: true }] };
+    });
+    mockQuery.mockResolvedValueOnce({ rows: [] }); // keepalives
+
+    await expect(writer.armRooSyncDashboardLockBeacon('condense:early', HOLDER)).resolves.toBe(true);
+
+    // Le détenteur est prévenu au niveau WARN : sa balise est morte, les
+    // autres écrivains vont le lire « gone » alors qu'il vit peut-être encore.
+    expect(mockLoggerWarn).toHaveBeenCalledWith(
+      expect.stringContaining('reads as gone'),
+      expect.objectContaining({ lockKey: 'condense:early' })
+    );
   });
 
   test("arm : le verrou advisory est à un autre → false, et la session est DÉTRUITE (jamais rendue au pool)", async () => {

@@ -1173,16 +1173,6 @@ export async function releaseDashboardSharedLock(
   holderJson: string,
   opts?: { beacon?: true }
 ): Promise<void> {
-  if (opts?.beacon) {
-    try {
-      await withLockOpTimeout(
-        getUnifiedStoreWriter().releaseRooSyncDashboardLockBeacon(lockKey, holderJson),
-        undefined
-      );
-    } catch {
-      // Best-effort: the session ends with the process, which releases the lock.
-    }
-  }
   try {
     const timeout = new Promise<null>((resolve) => {
       setTimeout(() => resolve(null), LOCK_OP_TIMEOUT_MS);
@@ -1196,6 +1186,23 @@ export async function releaseDashboardSharedLock(
     ]);
   } catch {
     // Best-effort: the TTL steal recovers an unreleased row.
+  } finally {
+    // #5359 — the ROW goes first, the beacon second. While the row still says
+    // `beacon: true`, a live beacon behind it is what keeps a successor from
+    // taking a pass that has just ended; dropping the beacon first would leave
+    // the row advertising a beacon that is already free, and the next writer
+    // could reclaim a pass that is merely finishing. `finally`, so the beacon
+    // is released even when the row release has thrown.
+    if (opts?.beacon) {
+      try {
+        await withLockOpTimeout(
+          getUnifiedStoreWriter().releaseRooSyncDashboardLockBeacon(lockKey, holderJson),
+          undefined
+        );
+      } catch {
+        // Best-effort: the session ends with the process, which releases the lock.
+      }
+    }
   }
 }
 

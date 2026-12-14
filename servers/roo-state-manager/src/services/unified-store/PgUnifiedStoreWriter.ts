@@ -1524,6 +1524,27 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     try {
       const pool = this.getBeaconPool();
       client = await pool.connect();
+      // The session idles, checked out, for minutes. A backend that dies
+      // (termination, restart, network) is reported as an 'error' event on the
+      // client: unlistened, it is an uncaught exception that takes the whole
+      // process down (measured on a real store). Attached FIRST, before the
+      // first query, so a backend killed in that window cannot escape as an
+      // uncaught exception. Its lock died with it, which is exactly what the
+      // next probe must read — nothing to recover here.
+      //
+      // `warn`, not `debug`: this is the holder's own signal that it will now
+      // read as "gone" to every other writer. A "gone" verdict can be WRONG
+      // on a live holder — a beacon session dies while its holder lives (PG
+      // restart, a network cut longer than the keepalive, a laptop asleep,
+      // `pg_terminate_backend`), and then the next writer takes the row while
+      // this one still runs: two condense passes, the class of cost a TTL
+      // steal already carries.
+      client.on('error', (err: Error) => {
+        getLogger().warn('lock beacon session lost — this holder now reads as gone (#5359)', {
+          lockKey,
+          error: err?.message ?? String(err),
+        });
+      });
       const res = await client.query(ROOSYNC_LOCK_BEACON_TRY_SQL, [
         ROOSYNC_LOCK_BEACON_CLASSID,
         lockKey,
@@ -1535,17 +1556,6 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         client.release(true);
         return null;
       }
-      // The session idles, checked out, for minutes. A backend that dies
-      // (termination, restart, network) is reported as an 'error' event on the
-      // client: unlistened, it is an uncaught exception that takes the whole
-      // process down (measured on a real store). Its lock died with it, which
-      // is exactly what the next probe must read — nothing to recover here.
-      client.on('error', (err: Error) => {
-        getLogger().debug('lock beacon session lost — its lock died with it (#5359)', {
-          lockKey,
-          error: err?.message ?? String(err),
-        });
-      });
       // A host that vanishes (power loss, VM crash) leaves its backend — and
       // with it the advisory lock — alive until the kernel's own keepalive,
       // hours by default. Short keepalives on THIS session make PG drop it
