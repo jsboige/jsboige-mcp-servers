@@ -1114,9 +1114,11 @@ class AsyncJobService:
                         "so no output was produced"
                     )
             else:
-                # Started, buffers empty: measured false that readline() hides
-                # carriage-return updates — with text=True they end the line
-                # and bar lines are captured (#5376). Report what is measured.
+                # Un job démarré dont les tampons sont vides : mesuré faux que
+                # readline() taise les mises à jour à retour chariot — avec
+                # text=True elles arrivent comme des fins de ligne et les
+                # lignes de barre sont capturées (#5376). On ne blâme donc
+                # plus un mécanisme qui fonctionne : on dit ce qui est mesuré.
                 empty_reason = (
                     "no line captured: the papermill process started but no "
                     "output line reached the capture buffers"
