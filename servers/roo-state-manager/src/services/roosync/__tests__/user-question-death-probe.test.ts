@@ -8,6 +8,7 @@ import { describe, test, expect } from 'vitest';
 import {
   parseDeathProbe,
   evaluateDeathProbe,
+  peekDeathProbe,
   probeNotExposed,
   type ProbeEvaluation,
   type ProbeParseResult,
@@ -32,6 +33,26 @@ describe('parseDeathProbe — grammar', () => {
     expect(parseDeathProbe('le label:jsboige/roo-extensions#123 claude-only pose question')).toEqual({
       status: 'absent',
     });
+  });
+
+  test('a probe nested under its question reads the same, however deep (seam with the collector, 13/12)', () => {
+    // The collector strips the indentation only: a probe two bullets down
+    // comes back `- - pr:…`. Read as absent, it was a silent miss.
+    const expected = 'pr:jsboige/roo-extensions#5334 merged';
+    for (const written of [
+      `- ${expected}`,
+      `- - ${expected}`,
+      `- - - ${expected}`,
+      `> ${expected}`,
+      `> - ${expected}`,
+      `* * ${expected}`,
+    ]) {
+      const parsed = parseDeathProbe(`Faut-il fusionner ?\n${written}`);
+      expect(parsed.status, written).toBe('parsed');
+      if (parsed.status === 'parsed') expect(parsed.probe.raw, written).toBe(expected);
+    }
+    // Markers do not move a prefix that sits inside the line.
+    expect(parseDeathProbe('- - regarde pr:jsboige/roo-extensions#5334 merged stp').status).toBe('absent');
   });
 
   test('pr: parses repo, number and death', () => {
@@ -354,5 +375,61 @@ describe('ProbeEvaluation.cause — a discriminator, not a sentence to parse', (
       cause: 'probe-not-exposed',
       reason: 'la vue ne porte pas la ligne de sonde',
     });
+  });
+});
+
+describe('peekDeathProbe — what a probe says before any reader is consulted', () => {
+  const fiveLines = [
+    'pr:jsboige/roo-extensions#5334 merged',
+    'issue:jsboige/roo-extensions#5295 closed',
+    'file:jsboige/roo-extensions:docs/a.md exists',
+    'msg:abc-123 replied',
+    'label:jsboige/roo-extensions#5104 claude-only',
+  ];
+  const issueOnly: ProbeSource = { issue: async () => ({ closed: false, labels: [] }) };
+  const entryOnly: ProbeSource = { entry: async () => ({ replied: false }) };
+
+  test('without a source the peek IS the evaluation: same state, cause and sentence, on every path', async () => {
+    for (const text of ['aucune sonde', 'pr:x#1 merged', ...fiveLines]) {
+      const parsed = parseDeathProbe(text);
+      expect(peekDeathProbe(parsed), text).toEqual(await evaluateDeathProbe(parsed, undefined));
+      expect(peekDeathProbe(parsed).state, text).toBe('INDÉTERMINÉE');
+    }
+  });
+
+  test('an absent or malformed probe is definite whatever the source holds', () => {
+    const full: ProbeSource = {
+      pullRequest: async () => ({ state: 'open' }),
+      issue: async () => ({ closed: false, labels: [] }),
+      file: async () => ({ exists: true }),
+      entry: async () => ({ replied: false }),
+    };
+    expect(peekDeathProbe(parseDeathProbe('aucune sonde'), full)?.cause).toBe('probe-absent');
+    expect(peekDeathProbe(parseDeathProbe('pr:x#1 merged'), full)?.cause).toBe('probe-malformed');
+  });
+
+  test('reader-absent, with the evaluation\'s own sentence, when the source lacks the reader of the kind', async () => {
+    const lacking: Array<[string, ProbeSource | undefined]> = [
+      ['pr:jsboige/roo-extensions#5334 merged', undefined],
+      ['pr:jsboige/roo-extensions#5334 merged', issueOnly],
+      ['issue:jsboige/roo-extensions#5295 closed', entryOnly],
+      ['file:jsboige/roo-extensions:docs/a.md exists', issueOnly],
+      ['msg:abc-123 replied', issueOnly],
+      ['label:jsboige/roo-extensions#5104 claude-only', entryOnly],
+    ];
+    for (const [line, source] of lacking) {
+      const parsed = parseDeathProbe(line);
+      const peeked = peekDeathProbe(parsed, source);
+      expect(peeked?.cause, line).toBe('reader-absent');
+      expect(peeked, line).toEqual(await evaluateDeathProbe(parsed, source));
+    }
+  });
+
+  test('null exactly when the source holds the reader of the probe kind: the read must happen', () => {
+    expect(peekDeathProbe(parseDeathProbe('pr:jsboige/roo-extensions#5334 merged'), { pullRequest: async () => ({ state: 'open' }) })).toBeNull();
+    expect(peekDeathProbe(parseDeathProbe('issue:jsboige/roo-extensions#5295 closed'), issueOnly)).toBeNull();
+    expect(peekDeathProbe(parseDeathProbe('label:jsboige/roo-extensions#5104 claude-only'), issueOnly)).toBeNull();
+    expect(peekDeathProbe(parseDeathProbe('file:jsboige/roo-extensions:docs/a.md exists'), { file: async () => ({ exists: true }) })).toBeNull();
+    expect(peekDeathProbe(parseDeathProbe('msg:abc-123 replied'), entryOnly)).toBeNull();
   });
 });
