@@ -51,6 +51,20 @@
  * contract changed — tool and property names, order, types, enums, required
  * and defaults are identical — and no ceiling went up. FROZEN_TOTAL follows:
  * 56 307 → 47 403 (−8 904).
+ *
+ * LOWERED — volet A step 3, lot 2 (roo-extensions#5341), 2026-12-14: the same
+ * template applied to the next four published tools (verb and object, intent,
+ * action list, one pointer line to the notes document), in English; what the
+ * descriptions used to carry moved to the same docs/TOOL-CONTRACT-NOTES.md.
+ * Measured on the lot-2 branch at the commit that lowers these ceilings
+ * (description + inputSchema): roosync_claudish_cascade 3 463 → 1 930,
+ * claudish_traffic 2 722 → 1 666, roosync_config 2 689 → 2 357,
+ * roosync_harmonization 2 632 → 2 445. Per tool (description, inputSchema):
+ * 1 911 → 378 / 1 552 (unchanged); 1 301 → 393 / 1 421 → 1 273; 690 → 398 /
+ * 1 999 → 1 959; 551 → 380 / 2 081 → 2 065. Top-level property counts are
+ * unchanged (10, 6, 14, 13); the only parameter edits are description strings
+ * that carried an issue number, which moved to the notes. FROZEN_TOTAL
+ * follows: 47 403 → 44 295 (−3 108).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -68,23 +82,23 @@ interface FrozenCeilings {
 
 /**
  * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
- * except `roosync_dashboard`, raised for roo-extensions#5295, and the four lot-1
- * tools lowered for roo-extensions#5341 (see header).
+ * except `roosync_dashboard`, raised for roo-extensions#5295, and the eight
+ * lot-1/lot-2 tools lowered for roo-extensions#5341 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
-    claudish_traffic: { description: 1301, inputSchema: 1421, properties: 6 },
+    claudish_traffic: { description: 393, inputSchema: 1273, properties: 6 },
     codebase_search: { description: 434, inputSchema: 668, properties: 5 },
     conversation_browser: { description: 239, inputSchema: 4904, properties: 57 },
     export_data: { description: 645, inputSchema: 1669, properties: 21 },
     read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
     roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
-    roosync_claudish_cascade: { description: 1911, inputSchema: 1552, properties: 10 },
+    roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 834, inputSchema: 852, properties: 6 },
-    roosync_config: { description: 690, inputSchema: 1999, properties: 14 },
+    roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
     roosync_dashboard: { description: 321, inputSchema: 5201, properties: 25 },
     roosync_diagnose: { description: 831, inputSchema: 1461, properties: 16 },
-    roosync_harmonization: { description: 551, inputSchema: 2081, properties: 13 },
+    roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 6331, properties: 40 },
     roosync_inventory: { description: 354, inputSchema: 1152, properties: 10 },
     roosync_mcp_management: { description: 177, inputSchema: 877, properties: 9 },
@@ -96,9 +110,9 @@ const FROZEN: Record<string, FrozenCeilings> = {
 /**
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
- * the #5341 lot-1 lowering (see header).
+ * the #5341 lot-1 and lot-2 lowerings (see header).
  */
-const FROZEN_TOTAL = 47_403;
+const FROZEN_TOTAL = 44_295;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

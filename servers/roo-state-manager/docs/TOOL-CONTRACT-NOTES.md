@@ -7,8 +7,10 @@ schema fields, and the issue numbers that explain them — is kept here.
 
 Written for the description-compaction campaign (roo-extensions#5341, EPIC #5338 volet A).
 Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` and
-`roosync_messages`. Issue numbers are roo-extensions issues unless prefixed with `ms#`;
-`RX` and `CONS` labels are historical labels of the same tracker.
+`roosync_messages` (lot 1), and by `claudish_traffic`, `roosync_claudish_cascade`,
+`roosync_config` and `roosync_harmonization` (lot 2). Issue numbers are roo-extensions
+issues unless prefixed with `ms#`; `RX` and `CONS` labels are historical labels of the same
+tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
 
@@ -291,3 +293,145 @@ Paths are relative to `servers/roo-state-manager/`.
   otherwise rejected. Applies to `send`/`reply`/`amend` (as the sender),
   `message`/`mark_read`/`archive` (access check) and `inbox`/`bulk`/`cleanup`/`stats`
   (default machine). Rejected on `attachments_*`.
+
+---
+
+<a id="claudish-traffic"></a>
+
+## claudish_traffic
+
+### Actions
+
+| action | does |
+|---|---|
+| (none — no `action` parameter) | reads the claudish proxy container traces and renders one traffic report |
+
+### Notes and pitfalls
+
+- Reads the claudish proxy traces reliably (`docker logs --timestamps`): the traffic
+  histogram is ALWAYS rendered up to the current time, split cron/interactive per machine.
+- Answers "does this traffic persist?" without a second call or grep (#3391, #3174): a
+  declarative line `GAP: traffic STOPPED at <ts>` is rendered when the traffic is stopped.
+- `handler=NativeHandler` is the only path billed to Anthropic (`ComposedHandler` is
+  remapped, not billed).
+- `reqN` is reset to zero at every process start banner.
+- `[resp]`/`[ttft]` lines carry no `machine=`: the counts are request-based.
+- Zero request on a reachable container = a NOMINAL silent sidecar, NOT an outage — EXCEPT:
+  - (a) rotated corpus: docker serves the old file to `--since` without warning; the tool
+    then probes with `--tail` and returns UNKNOWN rather than a false NOMINAL or a false GAP;
+  - (b) sidecar in RELAY mode (#4769): it forwards to the hub and writes NO `[Request]` line
+    (routing happens on the hub). The tool detects it — the switch `[Relay] … relay resumed`
+    / `→ AUTONOMOUS`, and a `[ttft]` flow without `[Request]`; the per-request fallback
+    `→ this request served LOCALLY` is NOT a switch (#5201) — and returns a `RELAY:` verdict
+    with the count of `[ttft]` per REQUESTED model (the served model lives in the hub logs).
+    A zero `[Request]` there is NOT silence.
+- Never throws.
+- `bucket_minutes` (#4002): bounded at the schema AND validated at runtime (defence in
+  depth).
+- `since` (#4006): a TZ-naive value is rejected — it would be read in the server local time.
+- `docker_context` (#1169): empty/null = local default context.
+- `max_output_length` (#4002): bounded.
+
+---
+
+<a id="roosync-claudish-cascade"></a>
+
+## roosync_claudish_cascade
+
+### Actions
+
+| action | does |
+|---|---|
+| `publish` | validates, then writes an immutable versioned canon; republishing a version with DIFFERENT content is refused |
+| `list` | lists the published canon versions and the latest pointer |
+| `compare` | INTENDED vs WRITTEN vs RUNNING, concrete values, with coverage states |
+| `apply` | writes the LOCAL `.env` line by line, everything else byte-for-byte; `dry_run` DEFAULTS TO TRUE — writing requires `dry_run:false` |
+| `collect` | reads the container RUNNING env, allow-listed keys only — an unreadable container is a verdict, never an empty payload |
+| `confirm` | LIVE re-read: a claimed hash never counts; a muted consumer is NOT covered |
+| `status` | verdict of the canon on this seat (the same evaluation as `compare`) |
+
+### Notes and pitfalls
+
+- Claudish cascade synchronisation (#4427) — the INSTRUMENT, never the policy: it publishes,
+  compares and applies the `CLAUDISH_FAILOVER_*` canon across the fleet.
+- States, never merged: INTENDED (published canon), WRITTEN (the `.env` on disk — what
+  compose will read at the next create), RUNNING (the env the container received) and
+  CONSUMER (the `[Failover]` line its parser accepted — the only proof of acceptance).
+- `unrepresentable_notes`: every action that evaluates the canon (publish, compare, status,
+  apply, confirm) reports the notes the runtime will NOT read where the canon puts them.
+  - The runtime reads `_NOTE` POSITIONALLY since claudish `34941b09`: an empty slot is a
+    placeholder for a step without a note; older runtimes filtered empty slots. The claudish
+    version of the other seats is NOT measured here — the model follows main.
+  - The writer still stops at the first step without a note, so a note after a hole is not
+    written yet (the positional write is a follow-up grain), and a note containing `>` is
+    split.
+  - The field is ABSENT when every note is read as written, and it never moves a verdict.
+- Never reads, publishes or writes credentials, proxy keys, relay upstreams, ports, binds or
+  capture paths; only allow-listed cascade keys cross the boundary.
+- Never restarts or recreates a container — deployment stays with the seat owner.
+
+---
+
+<a id="roosync-config"></a>
+
+## roosync_config
+
+### Actions
+
+| action | does |
+|---|---|
+| `collect` | collect the local config |
+| `publish` | publish a package to GDrive |
+| `apply` | apply a package from GDrive |
+| `apply_profile` | apply a profile (`profileName`) |
+| `rollback` | roll back the workspace-template target only (#3111) |
+
+### Notes and pitfalls
+
+- Targets: `modes`, `mcp`, `profiles`, `roomodes`, `model-configs`, `rules`, `settings`,
+  `claude-config`, `claude-settings`, `modes-yaml`, `workspace-template`, `mcp:<name>`, and
+  `all` (collect only, exclusive).
+- `claude-settings` (#3545) is a masked snapshot of `~/.claude/settings.json`, for
+  COMPARISON only: apply requires an explicit canon, `claude-settings/canon.json` in the
+  package (explicit allow-listed keys) — a comparison snapshot is rejected as apply payload.
+- `workspace-template` (#3111) is create-only workspace scaffolding: apply is create-only and
+  never overwrites existing files, `dryRun` defaults to TRUE for apply (set `dryRun:false` to
+  actually write), and apply/rollback require `workspacePath`, an absolute destination
+  workspace.
+- Target `all` (collect only, exclusive with the other targets) returns the unified
+  MachineConfig built from this machine's real files (cases 7/14 of #603), secrets masked by
+  value (#4611).
+- `targetExtension` (#2543): `"roo"` = `RooVeterinaryInc.roo-cline`, `"zoo"` =
+  `ZooCodeOrganization.zoo-code`; default `"roo"`.
+
+---
+
+<a id="roosync-harmonization"></a>
+
+## roosync_harmonization
+
+### Actions
+
+| action | does |
+|---|---|
+| `create` | create the campaign with an explicit, immutable, versioned canon for `~/.claude/settings.json` |
+| `dispatch` | dispatch the canon to the fleet, machine:workspace DM |
+| `remind` | send an idempotent reminder (cooldown; failures are never marked sent) |
+| `apply` | apply the canon on the LOCAL machine only |
+| `confirm` | live re-read confirmation bound to the canon hash — a claimed hash never counts |
+| `status` | which machine is NOT harmonized, in one call |
+| `list` | list the campaigns |
+| `close` | close the campaign, gated on missing confirmations |
+
+### Notes and pitfalls
+
+- Fleet harmonization campaign primitive (#3545). No daemon: reminders ride the existing
+  coordinator cadence.
+- Per-machine exceptions exempt key paths (`exceptions`: machineId => exempted key paths),
+  and re-drift detection is part of the campaign.
+- `canon` allow-list (#3545): `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL`,
+  `env.ANTHROPIC_CUSTOM_MODEL_OPTION`, `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
+  `env.CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `env.*_TIMEOUT`, `model`,
+  `modelMap.{opus,sonnet,haiku,fable}`.
+- `env.ANTHROPIC_BASE_URL` is OBSERVE-ONLY (#4347): reported per seat by compare/snapshot,
+  never allowed in `canon.keys` or `exceptions`.

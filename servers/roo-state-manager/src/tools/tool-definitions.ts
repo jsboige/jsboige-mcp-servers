@@ -292,16 +292,16 @@ export const readVscodeLogsDefinition = {
 // never served, so the #4769 / #5201 corrections reached no client.
 export const claudishTrafficDefinition = {
     name: 'claudish_traffic',
-    description: 'Lecture fiable des traces du proxy claudish (docker logs --timestamps) : histogramme de trafic TOUJOURS rendu jusqu\u2019à l\u2019heure courante, split cron/interactif par machine, ligne déclarative "GAP: traffic STOPPED at <ts>" quand le trafic est arrêté — répond "ce trafic persiste-t-il ?" sans second appel ni grep (#3391, #3174). handler=NativeHandler = seul chemin facturé Anthropic (ComposedHandler = remappé, non facturé). reqN est remis à zéro à chaque bannière de démarrage process. [resp]/[ttft] ne portent pas machine= — les comptages sont request-based. Zéro requête sur conteneur joignable = sidecar NOMINAL silencieux, PAS une panne — SAUF (a) corpus rotationné : docker sert l’ancien fichier à `--since` sans prévenir, l’outil sonde alors en `--tail` et rend UNKNOWN plutôt qu’un NOMINAL ou un GAP faux ; (b) sidecar en mode RELAIS (#4769) : il transmet au hub et n’écrit AUCUNE ligne [Request] (le routage se fait sur le hub) — l’outil le détecte (bascule `[Relay] … relay resumed` / `→ AUTONOMOUS`, et flux [ttft] sans [Request] ; le repli par requête `→ this request served LOCALLY` n’est PAS une bascule, #5201) et rend un verdict `RELAY:` avec le décompte des [ttft] par modèle DEMANDÉ (le modèle servi vit dans les logs du hub) ; un zéro [Request] n’y est PAS un silence. Ne throw jamais.',
+    description: 'Read the claudish proxy traces (docker logs): traffic histogram always up to the current time, split cron/interactive per machine, answering "does this traffic persist?" in one call. Zero [Request] on a reachable container is NOMINAL silence, not an outage, unless the verdict is RELAY (relay sidecar) or UNKNOWN (rotated corpus). Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#claudish-traffic',
     inputSchema: {
         type: 'object',
         properties: {
-            bucket_minutes: { type: 'number', minimum: 1, maximum: 1440, description: 'REQUIRED. Histogram bucket size in minutes, integer (1-1440; e.g. 5, 30). Buckets are rendered up to the current time. #4002: bounded at the schema AND validated at runtime (defence in depth).' },
-            since: { type: 'string', description: 'docker logs --since window: "30m", "2h", "1h30m", or absolute ISO timestamp WITH timezone ("2026-10-01T12:00:00Z" — Z or ±HH:MM offset; a TZ-naive value is rejected, #4006: it would be read in the server local time). Default "2h". Hub emits 5-6k lines/h.', default: '2h' },
+            bucket_minutes: { type: 'number', minimum: 1, maximum: 1440, description: 'REQUIRED. Histogram bucket size in minutes, integer (1-1440; e.g. 5, 30). Buckets are rendered up to the current time.' },
+            since: { type: 'string', description: 'docker logs --since window: "30m", "2h", "1h30m", or absolute ISO timestamp WITH timezone ("2026-10-01T12:00:00Z" — Z or ±HH:MM offset; a TZ-naive value is rejected). Default "2h". Hub emits 5-6k lines/h.', default: '2h' },
             container: { type: 'string', description: 'Container name. Default "claudish-proxy"; if the default is absent and exactly one other claudish* container runs here, it is auto-selected (with a visible note). An explicitly-passed name is never substituted — candidates are listed instead.', default: 'claudish-proxy' },
             machine: { type: 'string', description: 'Filter to a single machine tag (x-claudish-machine).' },
-            docker_context: { type: 'string', description: 'EXPERIMENTAL: docker --context to query a remote hub. Empty/null = local default context (#1169).' },
-            max_output_length: { type: 'number', minimum: 500, maximum: 1000000, description: 'Hard bound on rendered output chars (default 20000; values below 500 are rejected). #4002: bounded.', default: 20000 }
+            docker_context: { type: 'string', description: 'EXPERIMENTAL: docker --context to query a remote hub. Empty/null = local default context.' },
+            max_output_length: { type: 'number', minimum: 500, maximum: 1000000, description: 'Hard bound on rendered output chars (default 20000; values below 500 are rejected).', default: 20000 }
         },
         required: ['bucket_minutes']
     }
@@ -488,7 +488,7 @@ export const roosyncBaselineDefinition = {
 
 export const roosyncConfigDefinition = {
     name: 'roosync_config',
-    description: 'Config management. Actions: collect (local), publish (GDrive), apply (from GDrive), apply_profile, rollback (workspace-template only, #3111). Targets: modes, mcp, profiles, roomodes, model-configs, rules, settings, claude-config, claude-settings (masked snapshot of ~/.claude/settings.json for COMPARISON only — apply requires an explicit canon, #3545), modes-yaml, workspace-template (#3111 — create-only workspace scaffolding; apply is create-only, never overwrites, dryRun defaults to TRUE, and requires workspacePath), mcp:<name>. Target "all" (collect only, exclusive): returns the unified MachineConfig built from this machine real files (cases 7/14 of #603), secrets masked by value.',
+    description: 'Collect, publish and apply RooSync config packages across machines. Actions: collect (local), publish (GDrive), apply (from GDrive), apply_profile, rollback (workspace-template only). Targets: modes, mcp, profiles, roomodes, model-configs, rules, settings, claude-config, claude-settings, modes-yaml, workspace-template, mcp:<name>, all. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-config',
     inputSchema: {
         type: 'object',
         properties: {
@@ -496,8 +496,8 @@ export const roosyncConfigDefinition = {
             machineId: { type: 'string' },
             dryRun: { type: 'boolean' },
             scope: { type: 'string', enum: ['user', 'project', 'settings'], description: 'user=~/.claude.json, project=.mcp.json, settings=~/.claude/settings.json' },
-            targets: { type: 'array', items: { type: 'string' }, description: 'Default: ["modes", "mcp"]. claude-settings = masked snapshot (collect/publish). Apply of claude-settings requires claude-settings/canon.json in the package (explicit allow-listed keys) — a comparison snapshot is rejected as apply payload (#3545). "all" = unified MachineConfig (collect only, exclusive with the other targets) (#4611). workspace-template (#3111) = create-only workspace models; apply/rollback require workspacePath; dryRun defaults to TRUE for apply.' },
-            workspacePath: { type: 'string', description: 'Required for action=apply/rollback with target workspace-template (#3111). Absolute destination workspace. Apply is create-only (existing files never overwritten) and dryRun defaults to TRUE — set dryRun:false to actually write.' },
+            targets: { type: 'array', items: { type: 'string' }, description: 'Default: ["modes", "mcp"]. claude-settings = masked snapshot (collect/publish). Apply of claude-settings requires claude-settings/canon.json in the package (explicit allow-listed keys) — a comparison snapshot is rejected as apply payload. "all" = unified MachineConfig (collect only, exclusive with the other targets). workspace-template = create-only workspace models; apply/rollback require workspacePath; dryRun defaults to TRUE for apply.' },
+            workspacePath: { type: 'string', description: 'Required for action=apply/rollback with target workspace-template. Absolute destination workspace. Apply is create-only (existing files never overwritten) and dryRun defaults to TRUE — set dryRun:false to actually write.' },
             packagePath: { type: 'string', description: 'Publish only. Omit with targets for collect+publish atomically' },
             version: { type: 'string', description: 'Required for publish. Default for apply: "latest"' },
             description: { type: 'string', description: 'Required for publish' },
@@ -505,7 +505,7 @@ export const roosyncConfigDefinition = {
             profileName: { type: 'string', description: 'Required for apply_profile' },
             sourceMachineId: { type: 'string', description: 'For model-configs.json' },
             validate: { type: 'boolean', description: 'Validate config is effectively applied after write (default: false)' },
-            targetExtension: { type: 'string', enum: ['roo', 'zoo'], description: 'Target extension for vscdb writes. "roo" = RooVeterinaryInc.roo-cline, "zoo" = ZooCodeOrganization.zoo-code. Default: "roo" (#2543)' }
+            targetExtension: { type: 'string', enum: ['roo', 'zoo'], description: 'Target extension for vscdb writes. "roo" = RooVeterinaryInc.roo-cline, "zoo" = ZooCodeOrganization.zoo-code. Default: "roo"' }
         },
         required: ['action'],
         additionalProperties: false
@@ -515,7 +515,7 @@ export const roosyncConfigDefinition = {
 // #3545 — Primitive campagne d'harmonisation flotte (~/.claude/settings.json)
 export const roosyncHarmonizationDefinition = {
     name: 'roosync_harmonization',
-    description: 'Fleet harmonization campaign primitive (#3545): explicit immutable versioned canon for ~/.claude/settings.json, machine:workspace DM dispatch, live-read confirmations bound to canon hash, idempotent reminders (cooldown, failures never marked sent), per-machine exceptions, re-drift detection, close gating. Actions: create, dispatch, remind, apply (LOCAL machine only), confirm (live re-read — a claimed hash never counts), status (which machine is NOT harmonized, in one call), list, close. No daemon: reminders ride the existing coordinator cadence.',
+    description: "Run a fleet harmonization campaign for ~/.claude/settings.json: an immutable versioned canon, dispatched per machine:workspace, confirmed only by live re-read bound to the canon hash. Actions: create, dispatch, remind, apply (LOCAL machine only), confirm, status (which machines are not harmonized), list, close. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-harmonization",
     inputSchema: {
         type: 'object',
         properties: {
@@ -524,7 +524,7 @@ export const roosyncHarmonizationDefinition = {
             target_file: { type: 'string', enum: ['claude-settings'], description: 'create only' },
             canon: {
                 type: 'object',
-                description: 'create only. Explicit allow-listed keys => scalar values; secrets and non-allow-listed paths rejected. Allowed: env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL, env.ANTHROPIC_CUSTOM_MODEL_OPTION, env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, env.*_TIMEOUT, model, modelMap.{opus,sonnet,haiku,fable} (#3545). env.ANTHROPIC_BASE_URL is OBSERVE-ONLY: reported per seat by compare/snapshot, never allowed in canon.keys or exceptions (#4347)',
+                description: 'create only. Explicit allow-listed keys => scalar values; secrets and non-allow-listed paths rejected. Allowed: env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU,FABLE}_MODEL, env.ANTHROPIC_CUSTOM_MODEL_OPTION, env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, env.*_TIMEOUT, model, modelMap.{opus,sonnet,haiku,fable}. env.ANTHROPIC_BASE_URL is OBSERVE-ONLY: reported per seat by compare/snapshot, never allowed in canon.keys or exceptions',
                 properties: {
                     version: { type: 'string' },
                     mode: { type: 'string', enum: ['ensure-present', 'enforce-value'] },
@@ -550,7 +550,7 @@ export const roosyncHarmonizationDefinition = {
 
 export const roosyncClaudishCascadeDefinition = {
     name: 'roosync_claudish_cascade',
-    description: 'Claudish cascade synchronisation (#4427) — the INSTRUMENT, never the policy: it publishes, compares and applies the CLAUDISH_FAILOVER_* canon across the fleet. Three states are never merged: INTENDED (published canon), WRITTEN (the .env on disk — what compose will read at the next create), RUNNING (the env the container received) and CONSUMER (the [Failover] line its parser accepted — the only proof of acceptance). Actions: publish (validates, then writes an immutable versioned canon; republishing a version with DIFFERENT content is refused), list, compare (INTENDED vs WRITTEN vs RUNNING, concrete values, with coverage states), apply (writes the LOCAL .env line by line, everything else byte-for-byte; dry_run DEFAULTS TO TRUE — writing requires dry_run:false), collect (reads the container RUNNING env, allow-listed keys only — an unreadable container is a verdict, never an empty payload), confirm (LIVE re-read: a claimed hash never counts; a muted consumer is NOT covered), status. Every action that evaluates the canon (publish, compare, status, apply, confirm) reports unrepresentable_notes: notes the runtime will NOT read where the canon puts them. The runtime reads _NOTE POSITIONALLY since claudish 34941b09 (an empty slot is a placeholder for a step without a note; older runtimes filtered empty slots — the claudish version of the other seats is NOT measured here, the model follows main); the writer still stops at the first step without a note, so a note after a hole is not written yet (the positional write is a follow-up grain) and a note containing ">" is split. The field is ABSENT when every note is read as written, and it never moves a verdict. Never reads, publishes or writes credentials, proxy keys, relay upstreams, ports, binds or capture paths; only allow-listed cascade keys cross the boundary. Never restarts or recreates a container — deployment stays with the seat owner.',
+    description: "Publish, compare, apply and confirm the CLAUDISH_FAILOVER_* cascade canon across the fleet (the instrument, never the policy). States, never merged: INTENDED, WRITTEN, RUNNING, CONSUMER. Actions: collect, publish, compare, apply, confirm, status, list. Never touches credentials; never restarts a container. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-claudish-cascade",
     inputSchema: {
         type: 'object',
         properties: {

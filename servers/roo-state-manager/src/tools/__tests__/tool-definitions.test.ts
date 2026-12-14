@@ -9,6 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { DetailLevelStrategyFactory } from '../../services/reporting/DetailLevelStrategyFactory.js';
 // #4352 (a3, 31/10): the handler's OWN schema — the drift guard below compares it
 // to the SERVED definition, which is the only wire contract. The handler-side
@@ -596,12 +597,22 @@ describe('tool-definitions.ts — Schema Validation', () => {
     // served definition said "zero requests = nominal silence" — on a relay
     // seat that zero is the normal regime.
     describe('#5208 drift-guard — claudish_traffic description served ≡ handler metadata', () => {
-        it('served definition carries the RELAY clause (switch = relay resumed / → AUTONOMOUS, never the per-request fallback)', () => {
+        // #5341 (lot 2): the published description carries no pitfall prose any more. What
+        // must survive on the wire is the instruction — a zero [Request] is silence only
+        // outside RELAY — plus the pointer to the notes, which now carry the relay clause
+        // (switch tokens, per-request fallback).
+        it('served definition carries the RELAY exception and points to the notes that carry the relay clause', () => {
             const served = claudishTrafficDefinition.description;
-            expect(served).toContain('relay resumed');
-            expect(served).toContain('→ AUTONOMOUS');
-            expect(served).toMatch(/served LOCALLY[^]*?PAS une bascule/);
-            expect(served).toMatch(/zéro \[Request\] n.y est PAS un silence/);
+            expect(served).toMatch(/NOMINAL silence, not an outage, unless the verdict is RELAY/);
+            expect(served).toContain('docs/TOOL-CONTRACT-NOTES.md#claudish-traffic');
+            const notes = readFileSync(new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url), 'utf-8');
+            expect(notes).toContain('<a id="claudish-traffic"></a>');
+            expect(notes).toContain('relay resumed');
+            expect(notes).toContain('→ AUTONOMOUS');
+            // A zero [Request] on a relay seat is NOT silence.
+            expect(notes).toMatch(/zero `\[Request\]` there is NOT silence/);
+            // The per-request fallback is documented as NOT a mode switch (#5201).
+            expect(notes).toMatch(/served LOCALLY[^]*?NOT a switch/);
         });
 
         it('handler metadata reuses the definition served by tools/list (one source)', () => {
