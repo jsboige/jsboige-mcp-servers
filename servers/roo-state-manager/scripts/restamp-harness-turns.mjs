@@ -9,16 +9,20 @@
  * (`restampHarnessTurnKinds`). Idempotent: an already-stamped point is not
  * matched again (`is_empty`), so re-running only pays the extraction.
  *
- * Selection: every `.jsonl` under `~/.claude/projects/`, freshest first —
- * `--limit N` bounds the sweep (resumable by re-running). `--task <id>`
- * restricts to the given task ids (repeatable).
+ * Selection: every `.jsonl` under `~/.claude/projects/`, freshest first.
+ * `--limit N` bounds one slice; `--offset N` skips the N freshest sessions
+ * before it, so a re-run with a growing offset advances the sweep (the mtime
+ * order does not move: without a cursor every re-run takes the same N sessions
+ * and the rest of the host is never reached). `--task <id>` restricts to the
+ * given task ids (repeatable).
  *
  * Safety: dry run by default — the write is intercepted and counted. `--apply`
- * writes. Exit 1 when any session failed to extract, so a scheduled run is
- * detectable; the failed session is named, the sweep continues.
+ * writes. Exit 1 when any session failed to extract OR any re-stamp write
+ * failed, so a scheduled run is detectable; the failed session is named, the
+ * sweep continues.
  *
  * Usage:
- *   node scripts/restamp-harness-turns.mjs [--limit N] [--task claude-... ] [--apply]
+ *   node scripts/restamp-harness-turns.mjs [--limit N] [--offset N] [--task claude-... ] [--apply]
  *
  * Requires build/ (run "npm run build" first). Loads .env automatically.
  */
@@ -56,8 +60,16 @@ function loadEnv(file) {
 const args = process.argv.slice(2);
 const APPLY = args.includes('--apply');
 const HELP = args.includes('--help') || args.includes('-h');
+/** A flag's value as a number; NaN when the value is missing or not numeric. */
+function countArg(raw) {
+  return typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN;
+}
 const limitIdx = args.indexOf('--limit');
-const LIMIT = limitIdx !== -1 ? parseInt(args[limitIdx + 1], 10) : undefined;
+const limitRaw = limitIdx !== -1 ? args[limitIdx + 1] : undefined;
+const LIMIT = limitIdx !== -1 ? countArg(limitRaw) : undefined;
+const offsetIdx = args.indexOf('--offset');
+const offsetRaw = offsetIdx !== -1 ? args[offsetIdx + 1] : undefined;
+const OFFSET = offsetIdx !== -1 ? countArg(offsetRaw) : 0;
 const buildDirIdx = args.indexOf('--build-dir');
 const BUILD_DIR_OVERRIDE = buildDirIdx !== -1 && args[buildDirIdx + 1] ? path.resolve(args[buildDirIdx + 1]) : undefined;
 const onlyTasks = [];
@@ -66,9 +78,11 @@ for (let i = 0; i < args.length; i++) {
 }
 
 if (HELP) {
-  console.log(`Usage: node scripts/restamp-harness-turns.mjs [--limit N] [--task <taskId>]... [--apply]
+  console.log(`Usage: node scripts/restamp-harness-turns.mjs [--limit N] [--offset N] [--task <taskId>]... [--apply]
 
-  --limit N     Process at most N sessions (freshest first). Re-run to continue.
+  --limit N     Process at most N sessions of the slice (freshest first).
+  --offset N    Skip the N freshest sessions before the slice. Advance the
+                cursor on a re-run: --limit 200 --offset 200 is the next slice.
   --task <id>   Restrict to this task id (repeatable).
   --apply       Write the re-stamps. Without it: dry run (counts only).
   --build-dir D Import the server code from D instead of the published vintage
@@ -80,6 +94,17 @@ Re-stamps harness_turn_kind on the points an earlier pass wrote, without
 embedding anything. Requires build/ (run "npm run build" first). Loads .env
 automatically.`);
   process.exit(0);
+}
+
+// A limit of 0/NaN bounds nothing and a negative cursor re-cuts from the top:
+// both would look like progress while sweeping the same sessions forever.
+if (LIMIT !== undefined && (!Number.isFinite(LIMIT) || LIMIT <= 0)) {
+  console.error(`[#5367] --limit must be a positive number, got "${limitRaw ?? ''}"`);
+  process.exit(2);
+}
+if (!Number.isFinite(OFFSET) || OFFSET < 0) {
+  console.error(`[#5367] --offset must be a non-negative number, got "${offsetRaw ?? ''}"`);
+  process.exit(2);
 }
 
 const RSM_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -107,7 +132,8 @@ for (const location of await ClaudeStorageDetector.detectStorageLocations()) {
 const withMtime = await Promise.all(sessions.map(async (s) => ({ ...s, mtime: (await stat(s.file)).mtimeMs })));
 withMtime.sort((a, b) => b.mtime - a.mtime);
 let selected = onlyTasks.length > 0 ? withMtime.filter((s) => onlyTasks.includes(s.taskId)) : withMtime;
-if (Number.isFinite(LIMIT) && LIMIT > 0) selected = selected.slice(0, LIMIT);
+selected = selected.slice(OFFSET);
+if (LIMIT !== undefined) selected = selected.slice(0, LIMIT);
 if (onlyTasks.length > 0) {
   const found = new Set(selected.map((s) => s.taskId));
   for (const wanted of onlyTasks) {
@@ -126,6 +152,7 @@ if (!APPLY) {
 let withHarness = 0;
 let stampedTotal = 0;
 let errors = 0;
+let failedTotal = 0;
 try {
   for (const s of selected) {
     try {
@@ -141,6 +168,7 @@ try {
       withHarness++;
       const result = await restampHarnessTurnKinds(subChunks);
       stampedTotal += result.stamped;
+      failedTotal += result.failed ?? 0;
       console.log(`[#5367] ${APPLY ? 'stamped' : 'would stamp'} ${s.taskId}: ${result.messages} harness turn(s), ${result.stamped} point(s)`);
     } catch (err) {
       errors++;
@@ -151,5 +179,5 @@ try {
   qdrant.setPayload = originalSetPayload;
 }
 
-console.log(`[#5367] sweep done: ${selected.length} session(s) scanned, ${withHarness} with harness turns, ${stampedTotal} point(s) ${APPLY ? 'stamped' : 'to stamp'}, ${errors} error(s)`);
-process.exit(errors > 0 ? 1 : 0);
+console.log(`[#5367] sweep done: ${selected.length} session(s) scanned, ${withHarness} with harness turns, ${stampedTotal} point(s) ${APPLY ? 'stamped' : 'to stamp'}, ${failedTotal} failed re-stamp(s), ${errors} error(s)`);
+process.exit(errors + failedTotal > 0 ? 1 : 0);

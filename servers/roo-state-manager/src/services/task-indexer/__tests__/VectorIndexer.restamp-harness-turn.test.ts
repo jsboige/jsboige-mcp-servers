@@ -301,4 +301,35 @@ describe('VectorIndexer — #5367 a pass re-stamps the harness kind on earlier p
 			restore();
 		}
 	});
+
+	test('6. a failing count is returned as a failed group — the sweep can exit non-zero', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			mockCount.mockRejectedValue(new Error('qdrant unavailable'));
+
+			const result = await restampHarnessTurnKinds([{ chunk: EXPANSION }]);
+
+			expect(result).toEqual({ messages: 1, stamped: 0, failed: 1 });
+			expect(mockSetPayload).not.toHaveBeenCalled();
+		} finally {
+			restore();
+		}
+	});
+
+	test('7. a failing setPayload is returned as a failed group too', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(2);
+			mockSetPayload.mockRejectedValue(new Error('qdrant unavailable'));
+
+			const result = await restampHarnessTurnKinds([{ chunk: EXPANSION }]);
+
+			expect(result).toEqual({ messages: 1, stamped: 0, failed: 1 });
+			expect(mockSetPayload).toHaveBeenCalledTimes(1);
+		} finally {
+			restore();
+		}
+	});
 });

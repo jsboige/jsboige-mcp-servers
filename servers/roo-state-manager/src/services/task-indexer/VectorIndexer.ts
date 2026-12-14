@@ -1051,12 +1051,14 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
  * matching `should` clause there) and matches the absent key of every
  * pre-#5367 point.
  *
- * Non-blocking: a failed group is logged and the pass keeps its outcome — the
- * next pass retries the same catch-up.
+ * Non-blocking: a failed group is logged and counted in `failed`, and the pass
+ * keeps its outcome — the next pass retries the same catch-up. The sweep
+ * (`scripts/restamp-harness-turns.mjs`) reads that count to exit non-zero: a
+ * swallow here made an `--apply` against a failing Qdrant look like a success.
  */
 export async function restampHarnessTurnKinds(
     subChunks: ReadonlyArray<{ chunk: Chunk }>
-): Promise<{ messages: number; stamped: number }> {
+): Promise<{ messages: number; stamped: number; failed: number }> {
     type CarriedHarnessKind = NonNullable<Chunk['harness_turn_kind']>;
     const wanted = new Map<string, Map<CarriedHarnessKind, Set<number>>>();
     for (const { chunk } of subChunks) {
@@ -1068,11 +1070,12 @@ export async function restampHarnessTurnKinds(
         byKind.set(kind, indices);
         wanted.set(chunk.task_id, byKind);
     }
-    if (wanted.size === 0) return { messages: 0, stamped: 0 };
+    if (wanted.size === 0) return { messages: 0, stamped: 0, failed: 0 };
 
     const qdrant: any = getQdrantClient();
     let messages = 0;
     let stamped = 0;
+    let failed = 0;
     for (const [ownTaskId, byKind] of wanted) {
         for (const [kind, indices] of byKind) {
             messages += indices.size;
@@ -1095,6 +1098,7 @@ export async function restampHarnessTurnKinds(
                     stamped += n;
                 }
             } catch (error: any) {
+                failed++;
                 console.warn(`⚠️ [#5367] harness-turn re-stamp skipped for ${ownTaskId} (${kind}): ${error?.message || error}`);
             }
         }
@@ -1102,7 +1106,7 @@ export async function restampHarnessTurnKinds(
     if (stamped > 0) {
         loopLog(`⏱️ [#5367] re-stamped harness_turn_kind on ${stamped} point(s) over ${messages} harness turn(s) — points written before the extraction stamp`);
     }
-    return { messages, stamped };
+    return { messages, stamped, failed };
 }
 
 /**
