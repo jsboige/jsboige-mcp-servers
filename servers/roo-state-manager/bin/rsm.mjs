@@ -15,8 +15,9 @@
  * clear error to rerun, not a reason to write into the build tree.
  *
  * Exit codes are runCli's: 0 ok · 1 tool error · 2 usage (also: no build) ·
- * 3 journal not written. The process exits explicitly: the run leaves
- * background work behind by design and must not wait for it.
+ * 3 the call journal is missing or its mode was not asserted. The process
+ * exits explicitly: the run leaves background work behind by design and must
+ * not wait for it.
  */
 
 import fs from 'node:fs';

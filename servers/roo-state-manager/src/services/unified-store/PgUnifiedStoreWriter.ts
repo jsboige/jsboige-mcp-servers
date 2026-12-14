@@ -476,6 +476,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         `SELECT c.task_id,
                 COUNT(m.seq)::int AS rows,
                 COALESCE(MAX(m.seq), 0)::int AS max_seq,
+                COALESCE(MIN(m.seq), 0)::int AS min_seq,
                 MIN(m.ts) AS first_msg_ts,
                 MAX(m.ts) AS last_msg_ts,
                 c.last_ts AS header_last_ts,
@@ -490,6 +491,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         task_id: String(r.task_id),
         rows: Number(r.rows),
         max_seq: Number(r.max_seq),
+        min_seq: Number(r.min_seq),
         first_msg_ts: r.first_msg_ts ? new Date(r.first_msg_ts as string).toISOString() : null,
         last_msg_ts: r.last_msg_ts ? new Date(r.last_msg_ts as string).toISOString() : null,
         header_last_ts: r.header_last_ts ? new Date(r.header_last_ts as string).toISOString() : null,
@@ -1727,7 +1729,34 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         // #5322: the stored range has holes (partial backfill, legacy rows).
         // The high-water assumption does not hold there, so the rows at or
         // below the top are held unless the store vouches for them.
-        above = taskRows.filter(r => r.seq > mark);
+        //
+        // #5356: the assumption fails for the rows ABOVE the top as well. A
+        // non-contiguous task can receive a windowed skeleton too (#5266), and
+        // that skeleton's positions are its own: keeping everything above
+        // `mark` wrote them as if they were the conversation's — measured on
+        // the real case, ~2 000 rows shifted by the window's offset, and the
+        // store has no UPDATE/DELETE. The alignment proof of the contiguous
+        // branch applies as soon as the batch carries rows above the top: the
+        // row AT the top must BE the stored top, otherwise those rows are
+        // anchored (or held) instead of written at the window's positions.
+        if (taskRows.some(r => r.seq > mark)) {
+          const batchAtMark = taskRows.find(r => r.seq === mark);
+          if (!batchAtMark) {
+            // Either the batch starts past the top — a slice written at
+            // absolute positions (the heal path) — or its positions overlap
+            // the stored range without including the top: a window shorter
+            // than the stored range, which the anchored rule can continue.
+            if (taskRows[0].seq > mark) {
+              above = taskRows;
+            } else {
+              above = await this.appendAnchoredRows(client, taskId, taskRows, state);
+            }
+          } else if (!state.top || PgUnifiedStoreWriter.sameMessage(batchAtMark, state.top)) {
+            above = taskRows.filter(r => r.seq > mark);
+          } else {
+            above = await this.appendAnchoredRows(client, taskId, taskRows, state);
+          }
+        }
         atOrBelow = taskRows.filter(r => r.seq <= mark);
       }
 
@@ -1797,8 +1826,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
             `${belowMin.length} row(s) of the batch sit below the lowest seq the store holds for ` +
               `this task (${state.minSeq}) and are NOT written — the store cannot tell where the ` +
               `batch's rows sit there, and a row written there could end up inside a hole another ` +
-              `batch opens later. No heal covers a missing head today: --fill-gaps only sees the ` +
-              `gaps BETWEEN two stored rows (roo-extensions#5355).`
+              `batch opens later. --fill-gaps proves and fills a missing head from the transcript ` +
+              `once the row stored at this seq is proven to be the transcript's entry at that ` +
+              `position (roo-extensions#5355).`
           );
         }
       }

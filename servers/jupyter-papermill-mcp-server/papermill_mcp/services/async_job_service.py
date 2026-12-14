@@ -32,9 +32,9 @@ except ImportError:  # pragma: no cover - declared dependency (pyproject)
 # ``Executing[ <cell>]:  NN%|bar| n/N [elapsed<remaining,  x.xxcell/s]``
 # (tqdm/std.py, format_meter). A bar the notebook itself printed — another
 # description, another unit — cannot be attributed to papermill and is not a
-# measurement (#5364). readline() does not surface the raw bar lines
-# (carriage returns, no newline); the pattern only matters when such a line
-# is captured.
+# measurement (#5364). With ``text=True`` a carriage return ends the line,
+# so readline() surfaces each bar state (#5376); the pattern only matters
+# when such a line is captured.
 _PAPERMILL_BAR_RE = re.compile(
     r"^\s*Executing\b[^|%]*:\s*(\d{1,3})%\|[^|]*\|\s*(\d+)/(\d+)\s*"
     r"\[[^\]]*(?:cell/s|s/cell)\]"

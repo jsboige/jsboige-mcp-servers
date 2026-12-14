@@ -13,7 +13,9 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 import { EventEmitter } from 'events';
 import {
   COLLECTOR_ENV_VAR,
@@ -21,6 +23,7 @@ import {
   PYTHON_ENV_VAR,
   TIMEOUT_ENV_VAR,
   collectUserQuestions,
+  collectorQuestionProbeState,
   formatUserQuestionsView,
   resolveCollector,
   resolvePython,
@@ -28,6 +31,7 @@ import {
   summarizeUserQuestionsView,
   type CollectorRunner,
 } from '../user-questions.js';
+import type { ProbeSource } from '../../../services/roosync/user-question-death-probe.js';
 // Import par espace de noms : les exports ajoutés par la revue (borne du
 // délai, lanceur `spawn`) sont lus ICI, pour qu'un test rouge sur la source
 // d'avant tombe sur CE test et pas sur tout le fichier.
@@ -409,6 +413,15 @@ describe('entrées illisibles', () => {
     expect(view.warnings).toContain('1 question(s) illisible(s) ignorée(s)');
   });
 
+  it('un objet sans `qid` n\'est pas une question : ignoré et annoncé', () => {
+    const raw = JSON.parse(collectorJson());
+    raw.lanes[0].questions = [{}, { qid: '  ', state: 'open' }, { state: 'open' }, ...raw.lanes[0].questions];
+    const view = formatUserQuestionsView(raw, 120);
+    expect(view.totals.questions_listed).toBe(3);
+    expect(view.lanes.flatMap((lane) => lane.questions).map((q) => q.qid)).not.toContain('');
+    expect(view.warnings).toContain('3 question(s) illisible(s) ignorée(s)');
+  });
+
   it('ignore une entrée hors global illisible et l\'annonce', () => {
     const raw = JSON.parse(collectorJson());
     raw.off_global = [null, ...raw.off_global];
@@ -434,6 +447,287 @@ describe('masquage des extraits', () => {
     expect(view.off_global[0].excerpt).toContain('<redacted-gh>');
     expect(view.warnings[0]).not.toContain('ghp_');
     expect(view.warnings[0]).toContain('<redacted-gh>');
+  });
+});
+
+// === Les sondes typées se lisent dans `question_text` (roo-extensions #5295) ===
+
+/** Une question de la sortie du collecteur — avec son texte quand le collecteur le rend. */
+function collectorQuestion(qid: string, text?: string): Record<string, unknown> {
+  const record: Record<string, unknown> = { qid, age_days: 1, excerpt: `Extrait ${qid}`, state: 'open' };
+  return text === undefined ? record : { ...record, question_text: text };
+}
+
+/**
+ * La sortie de `collectorJson`, la lane `po-2024` portant trois questions :
+ * sans texte (collecteur ancien), texte sans sonde, texte avec la sonde
+ * `probeLine`.
+ */
+function probeJson(probeLine: string): string {
+  const raw = JSON.parse(collectorJson());
+  raw.lanes[0].questions = [
+    collectorQuestion('Q-S0'),
+    collectorQuestion('Q-S1', '**Q-S1 — question sans sonde**\n\n(2) ce qui est demandé : oui ou non.'),
+    collectorQuestion('Q-S2', `**Q-S2 — question avec sonde**\n\n(5) échéance : 7 j.\n${probeLine}`),
+  ];
+  raw.lanes[0].question_count_open = 3;
+  return JSON.stringify(raw);
+}
+
+const PROBE_LINE = 'pr:owner/repo#12 merged';
+const PROBE_LANE = 'myia-po-2024|roo-extensions';
+
+function probesOf(view: ReturnType<typeof formatUserQuestionsView>): Record<string, ReturnType<typeof collectorQuestionProbeState>> {
+  const lane = view.lanes.find((candidate) => candidate.lane === PROBE_LANE);
+  return Object.fromEntries((lane?.questions ?? []).map((item) => [item.qid, item.probe]));
+}
+
+async function collectWith(stdout: string, probeSource?: ProbeSource) {
+  const runner: CollectorRunner = async () => ({ ok: true, stdout });
+  const outcome = await collectUserQuestions({
+    env: { [COLLECTOR_ENV_VAR]: path.join('D:', 'checkout', 'scripts', 'diagnostic', 'collect_open_user_questions.py') },
+    packageRoot: PKG_ROOT,
+    exists: () => true,
+    isFile,
+    runner,
+    probeSource,
+  });
+  if (outcome.kind !== 'served') throw new Error(outcome.degraded.detail);
+  return outcome.view;
+}
+
+describe('sondes typées — l\'état sans lecteur', () => {
+  it('un collecteur qui ne rend pas `question_text` : probe-not-exposed, comme avant', () => {
+    for (const record of [{}, { question_text: 42 }, { question_text: null }]) {
+      const probe = collectorQuestionProbeState(record);
+      expect(probe).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-not-exposed' });
+      expect(probe.reason).toContain('collecteur');
+      expect('raw' in probe).toBe(false);
+    }
+  });
+
+  it('une question sans ligne de sonde : probe-absent', () => {
+    const probe = collectorQuestionProbeState(collectorQuestion('Q', 'Veux-tu la route (a) ou (b) ?\nregarde pr:owner/repo#12 merged stp'));
+    expect(probe).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    expect('raw' in probe).toBe(false);
+  });
+
+  it('une sonde qui se lit : reader-absent, et la ligne de sonde est rendue', () => {
+    const probe = collectorQuestionProbeState(collectorQuestion('Q', `Faut-il fermer ?\n- ${PROBE_LINE}`));
+    expect(probe).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: PROBE_LINE });
+    expect(probe.reason).toContain(PROBE_LINE);
+  });
+
+  it('une sonde hors grammaire : probe-malformed, sans ligne rendue', () => {
+    const probe = collectorQuestionProbeState(collectorQuestion('Q', 'Faut-il fermer ?\npr:owner#12 merged'));
+    expect(probe).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-malformed' });
+    expect('raw' in probe).toBe(false);
+  });
+});
+
+describe('sondes typées — la vue servie', () => {
+  it('sert la cause de chaque question et n\'en présente aucune vivante', () => {
+    const view = formatUserQuestionsView(JSON.parse(probeJson(PROBE_LINE)), 120);
+    const probes = probesOf(view);
+    expect(probes['Q-S0']?.cause).toBe('probe-not-exposed');
+    expect(probes['Q-S1']?.cause).toBe('probe-absent');
+    expect(probes['Q-S2']?.cause).toBe('reader-absent');
+    expect(probes['Q-S2']?.raw).toBe(PROBE_LINE);
+    expect(view.totals).toMatchObject({ questions_listed: 4, vivante: 0, caduque: 0, indeterminee: 4 });
+  });
+
+  it('ne sert pas le texte de la question', () => {
+    const view = formatUserQuestionsView(JSON.parse(probeJson(PROBE_LINE)), 120);
+    const served = JSON.stringify(view);
+    expect(served).not.toContain('"question_text":');
+    expect(served).not.toContain('ce qui est demandé : oui ou non');
+    expect(served).not.toContain('échéance : 7 j.');
+  });
+
+  it('masque un jeton glissé dans une ligne de sonde', () => {
+    const view = formatUserQuestionsView(JSON.parse(probeJson('label:owner/repo#7 jeton ghp_' + 'c'.repeat(36))), 120);
+    expect(JSON.stringify(view)).not.toContain('ghp_');
+    expect(probesOf(view)['Q-S2']?.raw).toContain('<redacted-gh>');
+  });
+});
+
+describe('sondes typées — une source injectée décide la sonde', () => {
+  it('CADUQUE quand la condition de la sonde est vraie — et les comptes suivent', async () => {
+    const read: Array<[string, number]> = [];
+    const view = await collectWith(probeJson(PROBE_LINE), {
+      pullRequest: async (repo, number) => {
+        read.push([repo, number]);
+        return { state: 'merged' };
+      },
+    });
+    expect(read).toEqual([['owner/repo', 12]]);
+    const probes = probesOf(view);
+    expect(probes['Q-S2']).toMatchObject({ verdict: 'CADUQUE', cause: 'condition-met', raw: PROBE_LINE });
+    expect(probes['Q-S1']?.cause).toBe('probe-absent');
+    expect(probes['Q-S0']?.cause).toBe('probe-not-exposed');
+    expect(view.totals).toMatchObject({ caduque: 1, vivante: 0, indeterminee: 3 });
+    expect(summarizeUserQuestionsView(view)).toContain('1 CADUQUE, 3 INDÉTERMINÉE, 0 VIVANTE');
+  });
+
+  it('VIVANTE seulement quand le lecteur dit la condition fausse', async () => {
+    const view = await collectWith(probeJson(PROBE_LINE), { pullRequest: async () => ({ state: 'open' }) });
+    expect(probesOf(view)['Q-S2']).toMatchObject({ verdict: 'VIVANTE', cause: 'condition-not-met' });
+    expect(view.totals.vivante).toBe(1);
+  });
+
+  it('une source sans le lecteur de cette sonde, ou qui lève : INDÉTERMINÉE, la cause nommée', async () => {
+    const issueOnly = await collectWith(probeJson(PROBE_LINE), { issue: async () => ({ closed: false, labels: [] }) });
+    expect(probesOf(issueOnly)['Q-S2']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent' });
+    const throwing = await collectWith(probeJson(PROBE_LINE), {
+      pullRequest: async () => {
+        throw new Error('gh 502');
+      },
+    });
+    expect(probesOf(throwing)['Q-S2']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'source-error' });
+  });
+
+  it('sans source injectée l\'action ne lit rien : l\'état vient du seul texte', async () => {
+    const view = await collectWith(probeJson(PROBE_LINE));
+    expect(probesOf(view)['Q-S2']?.cause).toBe('reader-absent');
+    expect(view.totals.vivante).toBe(0);
+  });
+
+  it('une entrée illisible n\'arrête pas l\'évaluation contre une source', async () => {
+    const raw = JSON.parse(probeJson(PROBE_LINE));
+    raw.lanes = [null, ...raw.lanes];
+    raw.lanes[1].questions = [null, {}, ...raw.lanes[1].questions];
+    const view = await collectWith(JSON.stringify(raw), { pullRequest: async () => ({ state: 'merged' }) });
+    expect(view.totals).toMatchObject({ caduque: 1, indeterminee: 3, unparsed_lanes: 1 });
+    expect(view.warnings).toContain('2 question(s) illisible(s) ignorée(s)');
+  });
+});
+
+// === Le raccord avec le collecteur : sa VRAIE sortie, rejouée ===
+
+/**
+ * Sortie `--json` du collecteur de roo-extensions (#5295, champ
+ * `question_text`), telle qu'il l'a rendue — hors réseau — sur un dashboard
+ * `global` synthétique : six questions, cinq portent une ligne de sonde, dont
+ * une imbriquée sous deux puces. Les tests au-dessus écrivent la sortie à la
+ * main ; celui-ci relit la forme RÉELLE, pour qu'un changement du collecteur
+ * se voie ici.
+ *
+ * Régénérer : `python scripts/diagnostic/collect_open_user_questions.py
+ * --dashboard-file <global.md> --now 2026-12-13T10:00:00Z --journal-days 0
+ * --env-file= --json`.
+ */
+const seamFixture = JSON.parse(
+  readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'user-questions-question-text.json'), 'utf-8'),
+);
+
+function seamProbes(view: Awaited<ReturnType<typeof collectWith>>) {
+  return Object.fromEntries(view.lanes[0].questions.map((item) => [item.qid, item.probe]));
+}
+
+describe('sondes typées — raccord avec la sortie réelle du collecteur', () => {
+  it('lit chaque sonde là où le collecteur la rend', () => {
+    const view = formatUserQuestionsView(seamFixture, 120);
+    const probes = seamProbes(view);
+    expect(view.lanes[0].questions.map((item) => item.qid)).toEqual(['Q1', 'Q2', 'Q3', 'Q4', 'Q6', 'Q5']);
+    expect(probes.Q1).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: 'pr:owner/repo#12 merged' });
+    expect(probes.Q2).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: 'issue:owner/repo#40 closed' });
+    // `pr:owner#7 merged` : pas de dépôt en deux morceaux — hors grammaire.
+    expect(probes.Q3).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-malformed' });
+    expect('raw' in probes.Q3).toBe(false);
+    // Des puces devant la sonde sont tolérées ; la ligne rendue n'en garde aucune.
+    expect(probes.Q4).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: 'label:owner/repo#9 claude-only' });
+    // Le collecteur ne retire que l'indentation : deux puces restent deux.
+    expect(probes.Q6).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: 'pr:owner/repo#99 merged' });
+    // « Morte si : … » en prose n'est pas une sonde.
+    expect(probes.Q5).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    // Une sonde en exemple, dans un clauseau de code, n'en est pas une : le
+    // collecteur ne la met pas dans le texte de la question.
+    expect(JSON.stringify(view)).not.toContain('issue:owner/repo#1 closed');
+    expect(view.totals).toMatchObject({ questions_listed: 6, vivante: 0, caduque: 0, indeterminee: 6 });
+  });
+
+  it('la même sortie, décidée par une source injectée', async () => {
+    const view = await collectWith(JSON.stringify(seamFixture), {
+      pullRequest: async () => ({ state: 'merged' }),
+      issue: async () => ({ closed: true, labels: ['bug'] }),
+    });
+    const probes = seamProbes(view);
+    expect(probes.Q1?.verdict).toBe('CADUQUE');
+    expect(probes.Q2?.verdict).toBe('CADUQUE');
+    expect(probes.Q3?.verdict).toBe('INDÉTERMINÉE');
+    expect(probes.Q4?.verdict).toBe('VIVANTE');
+    expect(probes.Q6?.verdict).toBe('CADUQUE');
+    expect(probes.Q5?.verdict).toBe('INDÉTERMINÉE');
+    expect(view.totals).toMatchObject({ caduque: 3, vivante: 1, indeterminee: 2 });
+    expect(summarizeUserQuestionsView(view)).toContain('3 CADUQUE, 2 INDÉTERMINÉE, 1 VIVANTE');
+  });
+});
+
+// === Revue indépendante du 13/12 : ce que la vue ne doit pas servir ===
+
+describe('sondes typées — revue indépendante du 13/12', () => {
+  it('une question posée en tableau ne lit aucune sonde, même écrite dessous', async () => {
+    // Le collecteur range sous la dernière rangée d'un tableau les lignes
+    // qui le suivent, et une rangée porte une question par issue : une sonde
+    // écrite là ne dit pas laquelle elle vise.
+    const row = '| **A** (3 j) | panel humain — #20222, #10355 | 0 j |';
+    const read: Array<[string, number]> = [];
+    const raw = JSON.parse(probeJson(PROBE_LINE));
+    raw.lanes[0].questions = [
+      collectorQuestion('Q-T1', '| **Q-T1** (2 j) | oui/non | réponse |'),
+      collectorQuestion('#20222', `${row}\n- pr:owner/repo#55 merged`),
+      collectorQuestion('#10355', `${row}\n- pr:owner/repo#55 merged`),
+    ];
+    raw.lanes[0].question_count_open = 3;
+    const view = await collectWith(JSON.stringify(raw), {
+      pullRequest: async (repo, number) => {
+        read.push([repo, number]);
+        return { state: 'merged' };
+      },
+    });
+    const probes = probesOf(view);
+    expect(probes['Q-T1']?.cause).toBe('probe-absent');
+    expect(probes['#20222']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    expect(probes['#10355']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    // La sonde du dessous n'a été soumise à aucun lecteur.
+    expect(read).toEqual([]);
+    expect(view.totals).toMatchObject({ questions_listed: 4, caduque: 0, vivante: 0, indeterminee: 4 });
+  });
+
+  it('une sonde dans une cellule ne se lit pas ; une puce suivie d\'un tableau garde la sienne', () => {
+    const inCell = collectorQuestionProbeState(collectorQuestion('Q7', '| **Q7** (2 j) | oui/non | pr:owner/repo#77 merged |'));
+    expect(inCell).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'probe-absent' });
+    // La règle regarde la PREMIÈRE ligne : une question en puce, dont le
+    // texte contient ensuite un tableau, lit toujours sa sonde.
+    const bullet = collectorQuestionProbeState(collectorQuestion('Q8', `- **Q8** (1 j) — oui ou non ?\n${PROBE_LINE}\n|suite|---|`));
+    expect(bullet).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'reader-absent', raw: PROBE_LINE });
+  });
+
+  it('la phrase de résumé ne présente pas les verdicts comme un partage des ouvertes', async () => {
+    // Une question close est listée, et sa sonde est dite vraie : elle compte
+    // dans les verdicts, pas dans les ouvertes.
+    const raw = JSON.parse(probeJson(PROBE_LINE));
+    raw.lanes[1].questions = [
+      { ...collectorQuestion('Q-C1', `**Q-C1** — close le 10/12\n${PROBE_LINE}`), state: 'closed' },
+    ];
+    const view = await collectWith(JSON.stringify(raw), { pullRequest: async () => ({ state: 'merged' }) });
+    expect(view.totals).toMatchObject({ questions_listed: 4, open: 3, closed: 1, caduque: 2, indeterminee: 2, vivante: 0 });
+    const sentence = summarizeUserQuestionsView(view);
+    expect(sentence).toContain('4 question(s) listée(s) — 3 ouverte(s), 1 close(s) — sur 2 lane(s)');
+    expect(sentence).toContain('(2 CADUQUE, 2 INDÉTERMINÉE, 0 VIVANTE)');
+    expect(sentence).not.toContain('question(s) ouverte(s) sur');
+  });
+
+  it('un champ de sonde hors norme est borné : la vue ne grossit pas', () => {
+    const line = 'label:owner/repo#12 ' + 'x'.repeat(2_000_000);
+    const view = formatUserQuestionsView(JSON.parse(probeJson(line)), 120);
+    const probe = probesOf(view)['Q-S2'];
+    expect(probe?.cause).toBe('reader-absent');
+    expect(probe?.raw?.startsWith('label:owner/repo#12 xxxx')).toBe(true);
+    expect(probe?.raw?.length).toBeLessThan(500);
+    expect(probe?.raw?.endsWith('…[tronqué]')).toBe(true);
+    expect(probe?.reason.length).toBeLessThan(600);
+    expect(JSON.stringify(view).length).toBeLessThan(10_000);
   });
 });
 

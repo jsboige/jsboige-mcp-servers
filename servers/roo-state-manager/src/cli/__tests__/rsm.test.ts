@@ -17,6 +17,7 @@ import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
+import { JournalError, appendJournal } from '../journal.js';
 import {
     EXIT_JOURNAL,
     EXIT_OK,
@@ -37,6 +38,13 @@ vi.mock('../../tools/task/disk-scanner.js', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../tools/task/disk-scanner.js')>()),
     evictGoneLocalTasks: evictSpy
 }));
+
+// The real journal step, wrapped: a test can make it fail the way this file
+// system would not on its own (a stray error, a mode that cannot be asserted).
+vi.mock('../journal.js', async (importOriginal) => {
+    const original = await importOriginal<typeof import('../journal.js')>();
+    return { ...original, appendJournal: vi.fn(original.appendJournal) };
+});
 
 const noGhosts = () => ({ evicted: [], skippedRemote: 0, failOpenRoo: false, failOpenClaude: false });
 
@@ -308,7 +316,7 @@ describe('rsm runCli', () => {
             expect(line.bootstrap_ms).toEqual(expect.any(Number));
         });
 
-        it('the journal cannot be written: exit 3, and stderr says the result above is NOT journaled', async () => {
+        it('the journal cannot be written: exit 3, and stderr says it is NOT journaled', async () => {
             const s = sinks();
             // A directory cannot be appended to.
             const unwritable = join(dir, 'is-a-directory');
@@ -329,6 +337,52 @@ describe('rsm runCli', () => {
             expect(s.stderr[0]).toContain(unwritable);
             expect(s.stderr[0]).toContain('exit 3');
             expect(s.stderr[0]).toContain('NOT journaled');
+        });
+
+        it('a stray error from the journal step stays in the contract: exit 3, said on stderr (review pt 3)', async () => {
+            const s = sinks();
+            // Anything but a JournalError: runCli used to rethrow it — a rejection
+            // instead of an exit code, after the result was already printed.
+            vi.mocked(appendJournal).mockRejectedValueOnce(new Error('EIO: i/o error, write'));
+
+            const exit = await runCli(['conversation-browser', 'list'], {
+                ...s.deps,
+                journalPath,
+                version: 'test',
+                bootstrap: async () => ({ cache: cacheOf(1) }),
+                run: async () => toolText('LIST TEXT')
+            });
+
+            expect(exit).toBe(EXIT_JOURNAL);
+            expect(s.stdout).toEqual(['LIST TEXT\n']);
+            expect(s.stderr).toHaveLength(1);
+            expect(s.stderr[0]).toContain('call journal: unexpected error: EIO: i/o error, write');
+            expect(s.stderr[0]).toContain('exit 3');
+            // A stray error says nothing about whether the line landed.
+            expect(s.stderr[0]).toContain('whether the line was written is unknown');
+        });
+
+        it('the line was written but its mode could not be asserted: exit 3, and stderr does not claim "not journaled"', async () => {
+            const s = sinks();
+            vi.mocked(appendJournal).mockRejectedValueOnce(
+                new JournalError(`journal written but its mode was not asserted (0600): ${journalPath}: EPERM`, journalPath, {
+                    lineWritten: true
+                })
+            );
+
+            const exit = await runCli(['conversation-browser', 'list'], {
+                ...s.deps,
+                journalPath,
+                version: 'test',
+                bootstrap: async () => ({ cache: cacheOf(1) }),
+                run: async () => toolText('LIST TEXT')
+            });
+
+            expect(exit).toBe(EXIT_JOURNAL);
+            expect(s.stdout).toEqual(['LIST TEXT\n']);
+            expect(s.stderr).toHaveLength(1);
+            expect(s.stderr[0]).toContain('exit 3 — journaled, but its mode was NOT asserted');
+            expect(s.stderr[0]).not.toContain('NOT journaled');
         });
     });
 
@@ -352,6 +406,44 @@ describe('rsm runCli', () => {
             expect(s.stderr[0]).toContain('rsm 9.9.9');
             await expect(readFile(journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
         });
+
+        // The flag table used to answer for a name inherited from Object.prototype
+        // (roo-extensions#5380): --constructor=x threw out of the parser (exit 1
+        // and a stack trace), --toString=x was accepted and journaled. Such a name
+        // is an unknown flag: the exit and the stderr of an ordinary one.
+        it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+            '--%s=x: exit 2 and the stderr of an ordinary unknown flag, nothing loaded, nothing journaled',
+            async (name) => {
+                const ordinary = sinks();
+                const exitOfOrdinary = await runCli(['conversation-browser', 'list', '--bogus'], {
+                    ...ordinary.deps,
+                    journalPath,
+                    version: '9.9.9'
+                });
+
+                const s = sinks();
+                const bootstrap = vi.fn(async () => ({ cache: new Map() }));
+                const run = vi.fn<NonNullable<RunDependencies['run']>>(async () => toolText('LIST TEXT'));
+
+                const exit = await runCli(['conversation-browser', 'list', `--${name}=x`], {
+                    ...s.deps,
+                    journalPath,
+                    version: '9.9.9',
+                    bootstrap,
+                    run
+                });
+
+                expect(exitOfOrdinary).toBe(EXIT_USAGE);
+                expect(exit).toBe(EXIT_USAGE);
+                // The same text as for an ordinary unknown flag, the name apart — no stack trace.
+                expect(s.stderr).toHaveLength(1);
+                expect(s.stderr[0]?.replaceAll(`"--${name}"`, '"--bogus"')).toBe(ordinary.stderr[0]);
+                expect(s.stdout).toEqual([]);
+                expect(bootstrap).not.toHaveBeenCalled();
+                expect(run).not.toHaveBeenCalled();
+                await expect(readFile(journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+            }
+        );
 
         const answers: [argv: string[], startsWith: string, contains: string][] = [
             [['--help'], 'rsm 1.0 — read-only CLI pilot', 'Usage:'],

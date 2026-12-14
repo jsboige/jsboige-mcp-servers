@@ -343,13 +343,19 @@ export interface IUnifiedStoreWriter {
 /**
  * #5266 — the store's message range for one task, with the header's last_ts.
  *
- * `rows` / `max_seq` describe the MESSAGE rows; `header_last_ts` is the
- * conversation header, which keeps moving when the rows stop (the frozen end).
+ * `rows` / `max_seq` / `min_seq` describe the MESSAGE rows; `header_last_ts` is
+ * the conversation header, which keeps moving when the rows stop (the frozen
+ * end).
  */
 export interface UnifiedStoreMessageRange {
   task_id: string;
   rows: number;
   max_seq: number;
+  /**
+   * #5355 — the lowest stored seq, 0 when no row is stored. `> 0` means the
+   * head of the session (seqs `0..min_seq - 1`) is missing from the store.
+   */
+  min_seq: number;
   first_msg_ts: string | null;
   last_msg_ts: string | null;
   header_last_ts: string | null;

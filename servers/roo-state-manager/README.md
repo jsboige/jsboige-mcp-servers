@@ -22,6 +22,8 @@ npm run build && npx vitest run --config vitest.config.ci.ts
 | `vitest.config.ts` | Local dev | Only e2e/timeouts |
 | `vitest.config.ci.ts` | CI (GitHub Actions) | + 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
 
+The Windows leg of the CI (`roo-state-manager-windows` job, `windows-latest`) runs the 6 files that config excludes on Linux because they need Windows PowerShell / APPDATA, and only those: `vitest.config.ci.windows.ts` is the CI config with its include narrowed to that list and its exclusions reduced to the hygiene ones (no declared exclusion is inherited). Run it locally on Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
+
 ### CI failure notifications
 
 When CI fails on `main`, an issue is auto-created with the `ci-failure` label. Fix the issue and close the notification — or let it close itself: the next green run of `main`'s head closes it automatically, with the run URL as evidence (job `close-on-success` in `/.github/workflows/ci-notify.yml`).
@@ -1063,6 +1065,27 @@ npx jest tests/specific-test.test.ts --verbose
 # Tests avec plus de mémoire (si problèmes de heap)
 NODE_OPTIONS="--max-old-space-size=4096" npm test
 ```
+
+### Live integration tests (manual opt-in only)
+
+Two test files talk to real services. No workflow or scheduled-job script of the two repositories runs them
+(grep, 2026-12-13): the CI config excludes both. Decision of 2026-12-13, roo-extensions#5349, option (b):
+**manual opt-in only**. From `servers/roo-state-manager`, with the service credentials in its `.env`:
+
+```bash
+# Qdrant + embedding service: QDRANT_URL, EMBEDDING_API_BASE_URL, EMBEDDING_API_KEY.
+# 6 tests, read-only on the collections. Measured 2026-12-13 from myia-po-2027: 6 passed (6).
+npx vitest run src/tools/search/__tests__/search-live.integration.test.ts
+
+# Live LLM condensation repro (IIS 502 investigation, 2026-04-20): spends real tokens and writes
+# src/tools/roosync/__tests__/artifacts/llm-repro-<timestamp>.{json,html} (gitignored).
+LLM_LIVE_INTEGRATION=1 npx vitest run src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts
+```
+
+Under PowerShell, set the opt-in on its own line first: `$env:LLM_LIVE_INTEGRATION = '1'`. The decision is
+reversed by a nightly on a seat that hosts the services (roo-extensions#5274 — same remedy, same seat); the
+two registry rows and their return condition live in
+[docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md).
 
 ### Configuration Jest
 

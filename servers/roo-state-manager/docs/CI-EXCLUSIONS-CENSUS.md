@@ -2,6 +2,7 @@
 
 **Dernier audit :** 2026-12-12 (roo-extensions#5343 — les 17 entrées déclarées auditées une à une : 9 no-op retirées, 8 justifiées)
 **Dernière mesure :** 2026-12-12 (roo-extensions#5343 — registre des justifications, 9 entrées no-op retirées)
+**Jambe Windows :** 2026-12-13 (roo-extensions#5348 — job `roo-state-manager-windows` ; mesure : [§ POWERSHELL](#powershell--6-entrées-toutes-effectives-159-tests))
 **Mesure canonique :** `node scripts/count-ci-exclusions.mjs` (script, jamais à la main)
 **Drift-guard :** `tests/unit/ci-exclusion-drift-guard.test.ts` — échoue si le header du config dérive ou si une entrée ghost apparaît
 **Garde de justification :** `tests/unit/ci-exclusion-justification.test.ts` — échoue si une exclusion déclarée (fichier, glob **ou** dossier) n'a pas sa ligne au [registre des justifications](#registre-des-justifications) (issue de traqueur + condition de retour), si un numéro d'issue n'est pas qualifié par son dépôt, ou si une ligne est périmée
@@ -53,14 +54,21 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 
 | Entrée | Issue de traqueur | Condition de retour |
 |---|---|---|
-| `src/services/__tests__/PowerShellExecutor.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
-| `tests/unit/services/PowerShellExecutor.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
-| `tests/unit/services/powershell-executor.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
-| `tests/unit/services/InventoryCollector.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
-| `tests/unit/services/InventoryCollectorWrapper.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
-| `src/tools/roosync/__tests__/inventory.integration.test.ts` | jsboige/roo-extensions#5348 | Un job `windows-latest` exécute ce fichier vert sous `vitest.config.ci.ts` ; l'entrée et cette ligne sont retirées du même mouvement. |
+| `src/services/__tests__/PowerShellExecutor.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `tests/unit/services/PowerShellExecutor.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `tests/unit/services/powershell-executor.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `tests/unit/services/InventoryCollector.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `tests/unit/services/InventoryCollectorWrapper.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
+| `src/tools/roosync/__tests__/inventory.integration.test.ts` | jsboige/roo-extensions#5348 | Le job `roo-state-manager-windows` (`windows-latest`) l'exécute vert sous `vitest.config.ci.windows.ts` ; l'entrée reste en vigueur sur le job Linux seul, et l'entrée comme cette ligne sont retirées quand le fichier passe sous `ubuntu-22.04`. |
 | `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté l'exécute avec `LLM_LIVE_INTEGRATION=1` et l'entrée devient inutile, ou le fichier est retiré avec preuve de préservation ; sinon la décision datée du traqueur remplace cette condition. |
 | `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Un nightly documenté exécute ses 6 tests contre Qdrant et le service d'embeddings, et l'entrée devient inutile ; sinon la décision datée du traqueur remplace cette condition. |
+
+**Décision datée du 2026-12-13 (roo-extensions#5349, option b) — `dashboard-llm-live` et `search-live` :**
+opt-in manuel uniquement. Aucun workflow ni script de tâche planifiée des deux dépôts ne les exécute (grep du même jour) ;
+les commandes et les variables requises sont au README du serveur (« Live integration tests »). Les deux lignes ci-dessus
+restent en vigueur ; leur condition de retour se lit désormais ainsi : un nightly sur un siège qui héberge les services
+(roo-extensions#5274, même remède, même siège) les exécute et les entrées deviennent inutiles, ou le fichier est retiré avec
+preuve de préservation.
 
 **Mesure du 2026-12-12, avant ce registre :** 17 entrées déclarées, 17 sans condition de retour ; 9 portaient un
 numéro d'issue, tous fermés à cette date et aucun qualifié par son dépôt. Neuf entrées étaient des **no-op**
@@ -246,13 +254,29 @@ de #2639.
 
 ### POWERSHELL — 6 entrées, toutes effectives (159 tests)
 
-CI tourne sur `ubuntu-22.04` ; ces tests requièrent Windows PowerShell / APPDATA.
+Le job Linux tourne sur `ubuntu-22.04` ; ces tests requièrent Windows PowerShell / APPDATA. Mesuré le
+2026-12-12 : lever les 6 entrées ajoute 159 tests au job Linux.
 
-**Aucune automatisation n'exécute ces tests** : CI du sous-module et job vitest du parent tournent sous Ubuntu
-seulement (mesuré le 2026-12-12 : lever les 6 entrées ajoute 159 tests). Depuis le 2026-12-12
-(roo-extensions#5343), chaque entrée a sa ligne au [registre des justifications](#registre-des-justifications) et
-un traqueur ouvert (roo-extensions#5348) ; le contrôle d'exécution reste manuel (roo-extensions#4194 point 3,
-arbitrage ai-01 du 15/10).
+**Exécution automatisée depuis le 2026-12-13 (roo-extensions#5348, option a)** : le job
+`roo-state-manager-windows` (`.github/workflows/ci.yml`, `windows-latest`) exécute ces 6 fichiers et eux
+seuls, sous `vitest.config.ci.windows.ts` — la config CI (mêmes `setupFiles`, même environnement), avec
+l'`include` limité à cette liste (`scripts/windows-only-tests.mjs`) et l'exclusion de ces 6 fichiers levée
+pour ce job seul. Son `exclude` ne garde que l'hygiène (le classificateur de ce censier décide) : aucune
+exclusion déclarée du config CI ni du config unit n'est héritée, sans quoi un glob qui matcherait un fichier
+de la liste réduirait la jambe en silence. Les entrées restent donc au tableau `exclude` du job Linux ; la liste, le tableau, le
+registre et le job sont liés par la garde `Windows job guard` de
+`tests/unit/ci-exclusion-justification.test.ts`. Le contrôle d'exécution manuel entre deux runs
+(roo-extensions#4194 point 3, arbitrage ai-01 du 14/10) est doublé d'un contrôle automatisé, pas retiré :
+l'arbitrage du 14/10 écartait une passe locale périodique, pas un job de CI.
+
+**Premier tir sur `windows-latest`** (run
+[49135720340](https://github.com/jsboige/jsboige-mcp-servers/actions/runs/49135720340), job `151148889477`,
+2026-12-13, image « Microsoft Windows Server 2025 ») : job vert en 88 s (16:46:27Z → 16:47:55Z) — checkout
+10 s, Node 8 s, `npm ci` 38 s, build core 3 s, build roo-state-manager 19 s, tests 5 s (vitest : 6 fichiers,
+`Test Files 6 passed (6)`, `Tests 159 passed (159)`, `Duration 2.82s`). Les 6 fichiers passent avec, dans
+l'ordre du tableau ci-dessous, 29 / 65 / 21 / 28 / 3 / 13 tests. Le job Linux du même run dure 436 s
+(16:49:07Z → 16:56:23Z) : il a démarré après la fin de la jambe Windows, donc ce run n'a pas allongé le
+workflow — ce qui vaut tant que les runners ne sont pas le goulot, pas en général.
 
 | Entrée | Tests | Datée |
 |---|---|---|
@@ -300,6 +324,10 @@ voir historique.)*
 **Traqueur depuis le 2026-12-12 :** roo-extensions#5349 (nightly documenté ou décision datée). Le « #1578 » de la
 raison n'est pas qualifié par son dépôt et n'a pas été résolu à cette date : ni roo-extensions#1578 (nettoyage d'un
 worktree orphelin) ni mcp-servers#1578 (transport HTTP du démon) ne portent cette repro.
+
+**Décision du 2026-12-13 :** opt-in manuel uniquement (option b) — la commande est au README du serveur, la condition de
+retour au registre des justifications. Le fichier n'a pas été exécuté à cette date : il dépense des jetons réels, et la
+décision ne dépend pas de son verdict.
 
 **Correction de diagnostic (11e réactivation).** `refresh-dashboard.integration.test.ts` figurait
 ici comme « **plateforme dure** … seule entrée dont le label "platform-dependent" était exact ».
@@ -351,6 +379,9 @@ conditionnel (12e).)*
 
 **Traqueur depuis le 2026-12-12 :** roo-extensions#5349 (nightly documenté ou décision datée). Mesure du même jour :
 0 test collecté avec l'entrée, 6 en la levant.
+
+**Décision du 2026-12-13 :** opt-in manuel uniquement (option b), commande au README du serveur. Mesure du même jour depuis
+myia-po-2027, hors config CI, contre Qdrant et le service d'embeddings réels : 6 tests collectés, 6 verts, 11,8 s.
 
 ### STRESS — 0 entrée (réactivée, #2639 14e — grain 4)
 
@@ -413,8 +444,10 @@ n'est jamais lu par vitest : clés top-level inconnues ignorées, nettoyable dan
 
 Exclusions **sans raison datée** — à re-auditer avant d'en ajouter de nouvelles :
 
-1. **POWERSHELL (6)** — plateforme légitime (CI = ubuntu), mais rien n'empêcherait un job matrix
-   Windows de les exécuter. Candidat « job dédié », pas réactivation simple — traqueur : roo-extensions#5348.
+1. **POWERSHELL (6)** — plateforme légitime (job Linux = ubuntu). Job dédié depuis le 2026-12-13 :
+   `roo-state-manager-windows` (`windows-latest`) les exécute sous `vitest.config.ci.windows.ts` — traqueur :
+   roo-extensions#5348. Lever les entrées du job Linux est l'option (b) de ce traqueur (frontière PowerShell
+   simulée, fichiers indépendants de la plateforme).
 2. **État-dépendant / opt-in (1)** — `dashboard-llm-live` est un no-op (opt-in
    `LLM_LIVE_INTEGRATION=1`) : exclusion déclarative sans effet sur le delta, ni à réactiver ni à
    retirer sans décision d'hygiène (cf. § Hygiène) — traqueur : roo-extensions#5349.
@@ -457,3 +490,8 @@ node scripts/count-ci-exclusions.mjs          # vérifier le nouveau compte + gh
 #   (issue de traqueur qualifiée par son dépôt + condition de retour) — sans ligne, la CI est rouge
 npx vitest run tests/unit/ci-exclusion-drift-guard.test.ts tests/unit/ci-exclusion-justification.test.ts --config vitest.config.ci.ts
 ```
+
+Un fichier Windows-only entre ou sort par **trois gestes du même mouvement** : sa ligne dans
+`scripts/windows-only-tests.mjs`, son entrée au tableau `exclude` du config CI et sa ligne au registre des
+justifications. La garde `Windows job guard` (`tests/unit/ci-exclusion-justification.test.ts`) rend la CI rouge
+dès que les trois, ou le job `roo-state-manager-windows`, ne disent plus la même chose.

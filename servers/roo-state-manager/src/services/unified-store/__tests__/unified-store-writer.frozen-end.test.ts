@@ -948,12 +948,12 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
 
     expect(insertedSeqs()).toEqual([]);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(2);
-    // The warning tells the truth about the fate of those rows: no heal covers
-    // a missing head today (roo-extensions#5355). It must not send the operator
-    // to a heal that will not come.
+    // The warning tells the truth about the fate of those rows: --fill-gaps
+    // proves and fills a missing head once the stored edge sits at its own
+    // transcript position (roo-extensions#5355).
     const text = String(warn.mock.calls[0][0]);
     expect(text).toContain('below the lowest seq the store holds');
-    expect(text).toContain('No heal covers a missing head');
+    expect(text).toContain('--fill-gaps proves and fills a missing head');
     expect(text).not.toContain('They wait for the heal of inner holes');
     warn.mockRestore();
   });
@@ -1470,6 +1470,65 @@ describe('PgUnifiedStoreWriter — #5322 a batch inside an INNER hole', () => {
 
     expect(insertedSeqs()).toEqual([30, 31, 32]);
     expect(holeQueries()).toEqual([]);
+  });
+
+  /**
+   * #5356 — the OTHER shape of a batch above the top of a non-contiguous
+   * task. The slice of the test above is written at the conversation's own
+   * positions; a windowed skeleton (#4352 g9) is not — its positions are the
+   * window's. Before the fix, every row above the stored top was kept as it
+   * was: the window's positions 301..399 would have been written at seqs
+   * 301..399 carrying the transcript's entries 401..499 — ~2 000 rows shifted
+   * by the window's offset on the real case, and the store has no
+   * UPDATE/DELETE to take them back.
+   *
+   * The row AT the stored top is what tells the two apart: when it is not the
+   * stored top, the batch is a window, and the rows above the top are taken
+   * from the anchor — the window is searched for the stored top's identity,
+   * and what follows it is renumbered from the stored top. When the window
+   * does not carry the stored top, nothing is appended (held), never the
+   * window's positions.
+   */
+  test('a windowed batch above the top of a NON-contiguous task is anchored, not written at its positions', async () => {
+    const writer = createWriter();
+    await writer.init();
+    quietWarn();
+
+    // The store: seqs 0..100 and 151..300 — a hole, 101..150, and a top at
+    // 300. Entry `n` is stored at seq `n`.
+    const at = (n: number) =>
+      new Date(Date.parse('2026-06-01T00:00:00Z') + n * 60_000).toISOString();
+    const stored = [
+      ...Array.from({ length: 101 }, (_, i) => row(i, `e${i}`, at(i))),
+      ...Array.from({ length: 150 }, (_, i) => row(i + 151, `e${i + 151}`, at(i + 151))),
+    ];
+    mockStored([storedOf('task-1', stored)], stored, stored, [{ from: 101, to: 150 }]);
+
+    // A windowed skeleton numbered from 0: its position p carries the
+    // transcript's entry p + 100. The stored top (entry 300) sits at
+    // position 200 — and position 300 is NOT that top.
+    await writer.upsertMessages(
+      Array.from({ length: 400 }, (_, p) => row(p, `e${p + 100}`, at(p + 100)))
+    );
+
+    const seqList = insertedSeqs();
+    const contents = insertedContents();
+    const bySeq = new Map<number, string | null>();
+    seqList.forEach((seq, i) => bySeq.set(seq, contents[i]));
+
+    // Above the top, the INSERT carries the transcript's entries 301..499 at
+    // their own seqs — not the window's rows 301..399 carrying 401..499.
+    expect([...bySeq.keys()].filter(seq => seq > 300).sort((a, b) => a - b))
+      .toEqual(seqs([301, 499]));
+    expect(bySeq.get(301)).toBe('e301');
+    expect(bySeq.get(400)).toBe('e400');
+    expect(bySeq.get(499)).toBe('e499');
+    // The exact rewrite the defect wrote: window position 301 carried entry 401.
+    expect(bySeq.get(301)).not.toBe('e401');
+
+    expect(writer.getMetrics().messageAppendsAnchored).toBe(1);
+    // The window's rows landing in the hole are held, as for any batch.
+    expect(writer.getMetrics().messageAppendsHoleHeld).toBe(50);
   });
 
   test('the holes are read for the task they concern: two tasks, two holes, one batch', async () => {
