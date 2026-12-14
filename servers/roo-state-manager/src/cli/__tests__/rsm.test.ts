@@ -407,6 +407,44 @@ describe('rsm runCli', () => {
             await expect(readFile(journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
         });
 
+        // The flag table used to answer for a name inherited from Object.prototype
+        // (roo-extensions#5380): --constructor=x threw out of the parser (exit 1
+        // and a stack trace), --toString=x was accepted and journaled. Such a name
+        // is an unknown flag: the exit and the stderr of an ordinary one.
+        it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+            '--%s=x: exit 2 and the stderr of an ordinary unknown flag, nothing loaded, nothing journaled',
+            async (name) => {
+                const ordinary = sinks();
+                const exitOfOrdinary = await runCli(['conversation-browser', 'list', '--bogus'], {
+                    ...ordinary.deps,
+                    journalPath,
+                    version: '9.9.9'
+                });
+
+                const s = sinks();
+                const bootstrap = vi.fn(async () => ({ cache: new Map() }));
+                const run = vi.fn<NonNullable<RunDependencies['run']>>(async () => toolText('LIST TEXT'));
+
+                const exit = await runCli(['conversation-browser', 'list', `--${name}=x`], {
+                    ...s.deps,
+                    journalPath,
+                    version: '9.9.9',
+                    bootstrap,
+                    run
+                });
+
+                expect(exitOfOrdinary).toBe(EXIT_USAGE);
+                expect(exit).toBe(EXIT_USAGE);
+                // The same text as for an ordinary unknown flag, the name apart — no stack trace.
+                expect(s.stderr).toHaveLength(1);
+                expect(s.stderr[0]?.replaceAll(`"--${name}"`, '"--bogus"')).toBe(ordinary.stderr[0]);
+                expect(s.stdout).toEqual([]);
+                expect(bootstrap).not.toHaveBeenCalled();
+                expect(run).not.toHaveBeenCalled();
+                await expect(readFile(journalPath)).rejects.toMatchObject({ code: 'ENOENT' });
+            }
+        );
+
         const answers: [argv: string[], startsWith: string, contains: string][] = [
             [['--help'], 'rsm 1.0 — read-only CLI pilot', 'Usage:'],
             [['conversation-browser', 'view', '--help'], 'rsm 1.0 — read-only CLI pilot', 'Flags of "conversation-browser view"'],

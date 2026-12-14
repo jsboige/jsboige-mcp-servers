@@ -145,9 +145,11 @@ function parseFlags(kind: CommandKind, tokens: readonly string[]): FlagsResult {
         }
         const equals = token.indexOf('=');
         const name = equals === -1 ? token.slice(2) : token.slice(2, equals);
-        const spec = table[name];
+        // Own property only: `table['constructor']` answers Object, a truthy
+        // value that passes for a spec (roo-extensions#5380).
+        const spec = Object.hasOwn(table, name) ? table[name] : undefined;
         if (!spec) {
-            const refused = REFUSED_FLAGS[name];
+            const refused = Object.hasOwn(REFUSED_FLAGS, name) ? REFUSED_FLAGS[name] : undefined;
             return usageError(
                 refused
                     ? `--${name}: ${refused}`
@@ -235,7 +237,9 @@ export function parseArgs(argv: readonly string[]): ParseResult {
         return { ok: true, kind: 'help', topic: undefined };
     }
     if (action !== 'list' && action !== 'view') {
-        return usageError(NOT_EXPOSED_ACTIONS[action] ?? `unknown action "${action}" for conversation-browser: list or view.`);
+        // Read like the flag tables: an inherited name is not a reason to refuse.
+        const reason = Object.hasOwn(NOT_EXPOSED_ACTIONS, action) ? NOT_EXPOSED_ACTIONS[action] : undefined;
+        return usageError(reason ?? `unknown action "${action}" for conversation-browser: list or view.`);
     }
 
     const flags = parseFlags(action, rest);
