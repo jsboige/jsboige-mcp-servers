@@ -28,6 +28,12 @@
  * written at the hole's seqs. Zero or several such spans write nothing — the
  * store has no delete and no update, so a wrong row would stay forever.
  *
+ * --fill-gaps also fills a MISSING HEAD (#5355): when the store's lowest seq is
+ * above 0, every seq under it is unwritten. Those rows are written once the row
+ * stored at that lowest seq is proven to be the transcript's entry at that same
+ * position, with the stored rows above it matching there too; an edge at
+ * another position, repeated, or contradicted above writes nothing.
+ *
  * Usage (from servers/roo-state-manager/, after `npm run build`):
  *   node scripts/heal-frozen-claude-sessions.mjs                      # dry-run, every session
  *   node scripts/heal-frozen-claude-sessions.mjs --apply              # live
@@ -123,7 +129,10 @@ if (HELP) {
                      seqs a rejected batch left missing between two stored rows
                      (the end heal cannot reach them). REQUIRES --task. Each
                      hole is filled only when the transcript proves the span
-                     exactly N rows, uniquely, over the whole file.
+                     exactly N rows, uniquely, over the whole file. A missing
+                     HEAD (the store's lowest seq above 0, #5355) is filled the
+                     same way, proven by the row stored at that seq being the
+                     transcript's entry at that position.
   --help             Show this help.
 
 Runs on the seat that holds the transcripts. Requires a fresh build ("npm run build").
@@ -216,7 +225,7 @@ if (FILL_GAPS) {
   console.log('=== Result ===');
   console.log(`  task:               ${report.taskId}`);
   console.log(`  status:             ${report.status}`);
-  console.log(`  holes:              ${report.gaps.length}`);
+  console.log(`  holes (incl. head): ${report.gaps.length}`);
   console.log(`  rows planned:       ${report.rowsPlanned}`);
   if (APPLY) console.log(`  rows written:       ${report.rowsLanded}`);
   if (report.skippedLines !== undefined) console.log(`  skipped lines:      ${report.skippedLines}`);

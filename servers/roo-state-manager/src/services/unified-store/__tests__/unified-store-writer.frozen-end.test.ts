@@ -948,12 +948,12 @@ describe('PgUnifiedStoreWriter — #5266 the frozen end', () => {
 
     expect(insertedSeqs()).toEqual([]);
     expect(writer.getMetrics().messageAppendsHoleHeld).toBe(2);
-    // The warning tells the truth about the fate of those rows: no heal covers
-    // a missing head today (roo-extensions#5355). It must not send the operator
-    // to a heal that will not come.
+    // The warning tells the truth about the fate of those rows: --fill-gaps
+    // proves and fills a missing head once the stored edge sits at its own
+    // transcript position (roo-extensions#5355).
     const text = String(warn.mock.calls[0][0]);
     expect(text).toContain('below the lowest seq the store holds');
-    expect(text).toContain('No heal covers a missing head');
+    expect(text).toContain('--fill-gaps proves and fills a missing head');
     expect(text).not.toContain('They wait for the heal of inner holes');
     warn.mockRestore();
   });
