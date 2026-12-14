@@ -59,7 +59,9 @@ def strip_stale_papermill_metadata(nb):
         cell_meta.pop("execution", None)
 
 
-def normalize_papermill_metadata_paths(notebook_path, relative_paths=True):
+def normalize_papermill_metadata_paths(
+    notebook_path, relative_paths=True, final_output_name=None
+):
     """Rewrite the absolute paths Papermill stamps in ``metadata.papermill``
     to portable file names (#5337).
 
@@ -75,6 +77,13 @@ def normalize_papermill_metadata_paths(notebook_path, relative_paths=True):
     Only those two keys change; the rest of the block (``duration``,
     ``start_time``, ``end_time``, ``exception``) is kept as Papermill wrote
     it. The file is rewritten only when at least one value actually changes.
+
+    ``final_output_name`` (#5337 over #5364): the async service runs Papermill
+    into a partial file when ``input_path == output_path``, then atomically
+    replaces the target with it. Normalising before that replace would stamp
+    the partial's own name (``<nom>.partial-<job>.ipynb``) into the committed
+    notebook. Pass the target's file name so ``output_path`` names the file
+    the reader will actually find.
 
     Returns True when the file was rewritten, False otherwise (relative_paths
     disabled, no Papermill block, no path string, already file names, or an
@@ -98,6 +107,8 @@ def normalize_papermill_metadata_paths(notebook_path, relative_paths=True):
         if not isinstance(value, str) or not value:
             continue
         name = value.replace("\\", "/").rsplit("/", 1)[-1]
+        if key == "output_path" and final_output_name:
+            name = final_output_name
         if name and name != value:
             pm_meta[key] = name
             changed = True

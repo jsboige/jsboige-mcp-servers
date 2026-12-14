@@ -7,13 +7,14 @@ of concerns and independent testing capabilities.
 
 import logging
 import os
+import re
 import sys
 import threading
 import uuid
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -22,6 +23,31 @@ from enum import Enum
 from ..utils.papermill_meta import normalize_papermill_metadata_paths
 
 logger = logging.getLogger(__name__)
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover - declared dependency (pyproject)
+    psutil = None
+
+# Papermill's own progress bar. papermill creates its tqdm bar with
+# ``unit="cell", desc="Executing"`` (papermill/engines.py), so tqdm renders
+# ``Executing[ <cell>]:  NN%|bar| n/N [elapsed<remaining,  x.xxcell/s]``
+# (tqdm/std.py, format_meter). A bar the notebook itself printed — another
+# description, another unit — cannot be attributed to papermill and is not a
+# measurement (#5364). With ``text=True`` a carriage return ends the line,
+# so readline() surfaces each bar state (#5376); the pattern only matters
+# when such a line is captured.
+_PAPERMILL_BAR_RE = re.compile(
+    r"^\s*Executing\b[^|%]*:\s*(\d{1,3})%\|[^|]*\|\s*(\d+)/(\d+)\s*"
+    r"\[[^\]]*(?:cell/s|s/cell)\]"
+)
+
+#: Short bounded backoff for the single os.replace that publishes an
+#: in-place result (#5364). Windows denies the replace while another process
+#: holds the target open (indexer, antivirus, sync client) — a few
+#: milliseconds at the end of a long run must not turn success into failure.
+#: Total wait stays under two seconds.
+_REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 
 
 class JobStatus(Enum):
@@ -54,7 +80,17 @@ class ExecutionJob:
     stderr_buffer: List[str] = field(default_factory=list)
     timeout_seconds: Optional[int] = None
     kernel_name: Optional[str] = None
+    #: #5337 — chemins relatifs dans metadata.papermill (noms de fichiers).
     relative_paths: bool = True
+    # #5364
+    #: Relayer les sorties de cellules dans les journaux (papermill --log-output).
+    log_output: bool = True
+    #: Les deux flux dans leur ordre d'arrivée : (stream, ligne horodatée).
+    log_entries: List[Tuple[str, str]] = field(default_factory=list)
+    #: Threads de capture stdout/stderr (état de capture visible).
+    capture_threads: List[threading.Thread] = field(default_factory=list)
+    #: Résultat partiel d'un run interrompu quand input == output (None sinon).
+    partial_output_path: Optional[str] = None
 
     @property
     def duration_seconds(self) -> Optional[float]:
@@ -126,6 +162,7 @@ class AsyncJobService:
         timeout_seconds: Optional[int] = None,
         kernel_name: Optional[str] = None,
         wait_seconds: float = 0,
+        log_output: bool = True,
         relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
@@ -140,6 +177,8 @@ class AsyncJobService:
             timeout_seconds: Timeout personnalisé (auto-calculé si None)
             kernel_name: Kernel papermill demandé (None = kernelspec du notebook)
             wait_seconds: Attendre la confirmation de démarrage (0 = immédiat)
+            log_output: Relayer les sorties de cellules dans les journaux
+                (papermill --log-output, défaut False côté papermill ; #5364)
             relative_paths: Réécrire metadata.papermill.input_path/output_path en
                 noms de fichiers (défaut True) au lieu des chemins absolus (#5337)
 
@@ -179,6 +218,7 @@ class AsyncJobService:
                 parameters=parameters or {},
                 timeout_seconds=timeout_seconds,
                 kernel_name=kernel_name,
+                log_output=log_output,
                 relative_paths=relative_paths,
             )
 
@@ -241,16 +281,25 @@ class AsyncJobService:
             # remplace le chemin utilisateur hardcodé qui produisait WinError 2
             # sur tout siège sans l'env conda d'origine (rapport po-2028 2026-11-09)
             conda_python = self._resolve_interpreter()
+            # #5364 : avec input == output, écrire ailleurs que dans la cible.
+            final_output = Path(job.output_path)
+            run_output = self._run_output_path(job, final_output)
+
             cmd = [
                 conda_python,
                 "-m",
                 "papermill",
                 Path(job.input_path).name,  # Nom relatif dans le répertoire de travail
-                Path(job.output_path).name
-                if Path(job.output_path).parent == work_dir
-                else job.output_path,
+                run_output.name
+                if run_output.parent == work_dir
+                else str(run_output),
                 "--progress-bar",
             ]
+
+            # Sorties de cellules dans les journaux (#5364) : papermill ne les
+            # relaie que sur option (log_output=False par défaut, cli.py).
+            if job.log_output:
+                cmd.append("--log-output")
 
             # Kernel demandé (#5261) : sans --kernel, papermill suit le
             # kernelspec du notebook et le paramètre de l'appelant est ignoré.
@@ -290,9 +339,37 @@ class AsyncJobService:
                     job.ended_at = datetime.now(timezone.utc)
                     job.updated_at = job.ended_at
 
-                    if return_code == 0 and Path(job.output_path).exists():
+                    if return_code == 0 and run_output.exists():
+                        # #5337 over #5364 : papermill écrit dans run_output ;
+                        # normaliser AVANT le remplacement atomique, sinon la
+                        # cible garderait les chemins absolus du siège. Quand
+                        # input == output le partiel porte un autre nom que la
+                        # cible : l'output_path normalisé doit être le nom de
+                        # la CIBLE, sinon le carnet committé nomme un fichier
+                        # .partial-<job>.ipynb qui n'existe plus. Si la
+                        # normalisation échoue, NE PAS remplacer : le partiel
+                        # reste à côté (partial_output_path) plutôt que d'être
+                        # absorbé par la cible avec son erreur.
                         if job.relative_paths:
-                            normalize_papermill_metadata_paths(job.output_path)
+                            try:
+                                normalize_papermill_metadata_paths(
+                                    run_output, final_output_name=final_output.name
+                                )
+                            except Exception as normalize_error:
+                                raise RuntimeError(
+                                    f"metadata path normalisation failed for "
+                                    f"{run_output} — the partial file is kept "
+                                    f"aside, the target was not replaced"
+                                ) from normalize_error
+                        if run_output != final_output:
+                            # Atomic replace, same folder so same volume; the
+                            # target is only touched after success. Retried
+                            # briefly when Windows denies it because the
+                            # target is held open (#5364).
+                            self._replace_with_retry(
+                                run_output, final_output, job.job_id
+                            )
+                            job.partial_output_path = None
                         job.status = JobStatus.SUCCEEDED
                         logger.info(
                             f"Job {job.job_id} completed successfully in {job.duration_seconds:.2f}s"
@@ -325,9 +402,65 @@ class AsyncJobService:
                 job.ended_at = datetime.now(timezone.utc)
                 job.updated_at = job.ended_at
 
+    def _run_output_path(self, job: ExecutionJob, final_output: Path) -> Path:
+        """
+        Chemin vers lequel papermill écrit (#5364).
+
+        input == output : papermill sauvegarde la sortie dès `notebook_start`
+        puis au fil des cellules, par ``open(..., 'w')`` — non atomique. Un
+        run interrompu (échec, timeout, annulation) réécrirait donc le
+        notebook d'entrée. On exécute vers un fichier partiel distinct, dans
+        le même dossier (même volume : ``os.replace`` atomique).
+
+        Politique du résultat partiel : un run interrompu le laisse en place,
+        signalé par ``partial_output_path`` — jamais dans la cible. Un run
+        réussi le remplace atomiquement par la cible et ``partial_output_path``
+        revient à ``None``. Sans input == output, la cible elle-même, comme
+        avant.
+        """
+        same_file = os.path.normcase(str(final_output.resolve())) == os.path.normcase(
+            str(Path(job.input_path).resolve())
+        )
+        if same_file:
+            partial = final_output.with_name(
+                f"{final_output.stem}.partial-{job.job_id}.ipynb"
+            )
+            job.partial_output_path = str(partial)
+            return partial
+        job.partial_output_path = None
+        return final_output
+
+    def _replace_with_retry(self, source: Path, target: Path, job_id: str) -> None:
+        """
+        ``os.replace`` with a few retries on sharing/permission errors (#5364).
+
+        Windows raises ``PermissionError`` (WinError 5/32) while another
+        process holds the target open. The retries stay bounded (~1.5 s);
+        after that the error propagates and the job ends ``FAILED`` with its
+        partial file, as before. The caller holds the job lock: the target is
+        only ever replaced under it, and the input is never touched.
+        """
+        delays = list(_REPLACE_RETRY_DELAYS)
+        while True:
+            try:
+                os.replace(source, target)
+                return
+            except PermissionError as error:
+                if not delays:
+                    raise
+                delay = delays.pop(0)
+                logger.warning(
+                    f"Job {job_id}: replacing {target.name} is denied "
+                    f"({error}); retrying in {delay}s"
+                )
+                time.sleep(delay)
+
     def _capture_output_streams(self, job: ExecutionJob) -> None:
         """
         Capture stdout/stderr en continu dans des threads séparés.
+
+        Chaque ligne est rangée dans le tampon de son flux et dans
+        ``log_entries`` (#5364), l'ordre d'arrivée commun aux deux flux.
 
         Args:
             job: Job dont capturer les sorties
@@ -340,9 +473,9 @@ class AsyncJobService:
                         with self.lock:
                             # Use UTC aware datetime
                             now = datetime.now(timezone.utc)
-                            job.stdout_buffer.append(
-                                f"[{now.isoformat()}] {line.rstrip()}"
-                            )
+                            entry = f"[{now.isoformat()}] {line.rstrip()}"
+                            job.stdout_buffer.append(entry)
+                            job.log_entries.append(("stdout", entry))
                             job.updated_at = now
             except Exception as e:
                 logger.warning(f"Error capturing stdout for job {job.job_id}: {e}")
@@ -354,22 +487,66 @@ class AsyncJobService:
                         with self.lock:
                             # Use UTC aware datetime
                             now = datetime.now(timezone.utc)
-                            job.stderr_buffer.append(
-                                f"[{now.isoformat()}] {line.rstrip()}"
-                            )
+                            entry = f"[{now.isoformat()}] {line.rstrip()}"
+                            job.stderr_buffer.append(entry)
+                            job.log_entries.append(("stderr", entry))
                             job.updated_at = now
             except Exception as e:
                 logger.warning(f"Error capturing stderr for job {job.job_id}: {e}")
 
-        # Démarrer les threads de capture
-        threading.Thread(target=capture_stdout, daemon=True).start()
-        threading.Thread(target=capture_stderr, daemon=True).start()
+        # Démarrer les threads de capture (gardés sur le job : #5364, l'état
+        # de capture fait partie du diagnostic des journaux vides)
+        stdout_thread = threading.Thread(target=capture_stdout, daemon=True)
+        stderr_thread = threading.Thread(target=capture_stderr, daemon=True)
+        job.capture_threads = [stdout_thread, stderr_thread]
+        stdout_thread.start()
+        stderr_thread.start()
+
+    def _descendants_of(self, job: ExecutionJob) -> List[Any]:
+        """Descendants vivants du processus d'un job (psutil), avant l'arrêt."""
+        if psutil is None:
+            return []
+        try:
+            return psutil.Process(job.process.pid).children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return []
+        except Exception as e:
+            logger.warning(f"Cannot list descendants of job {job.job_id}: {e}")
+            return []
+
+    def _kill_survivors(self, job: ExecutionJob, descendants: List[Any]) -> int:
+        """Termine les descendants encore vivants après l'arrêt du parent."""
+        if psutil is None:
+            return 0
+        killed = 0
+        for child in descendants:
+            try:
+                if child.is_running():
+                    child.kill()
+                    killed += 1
+            except psutil.NoSuchProcess:
+                continue
+            except Exception as e:
+                logger.warning(
+                    f"Cannot kill descendant {getattr(child, 'pid', '?')} of job {job.job_id}: {e}"
+                )
+        if killed:
+            logger.info(
+                f"Job {job.job_id} killed {killed} descendant process(es) "
+                "left behind by the parent"
+            )
+        return killed
 
     def _terminate_job(
         self, job: ExecutionJob, status: JobStatus, error_message: str
     ) -> None:
         """
         Termine un job avec gestion Windows appropriée.
+
+        Arrête l'**arbre** de processus (#5364) : sous Windows ``terminate()``
+        vaut ``TerminateProcess`` sur le seul parent, et un noyau Jupyter (ou
+        ses enfants) peut lui survivre. Les descendants sont relevés avant
+        l'arrêt du parent — après, ils ne lui sont plus rattachables.
 
         Args:
             job: Job à terminer
@@ -378,6 +555,8 @@ class AsyncJobService:
         """
         try:
             if job.process and job.process.poll() is None:
+                descendants = self._descendants_of(job)
+
                 # Tentative de terminaison gracieuse
                 job.process.terminate()
                 try:
@@ -388,6 +567,8 @@ class AsyncJobService:
                     job.process.kill()
                     job.process.wait()
                     logger.warning(f"Job {job.job_id} force-killed")
+
+                self._kill_survivors(job, descendants)
 
             with self.lock:
                 job.status = status
@@ -828,7 +1009,9 @@ class AsyncJobService:
             Status string in Phase 4 format
         """
         mapping = {
-            JobStatus.PENDING: "running",
+            # The process has not started: the job is queued, not "running"
+            # (#5364).
+            JobStatus.PENDING: "queued",
             JobStatus.RUNNING: "running",
             JobStatus.SUCCEEDED: "completed",
             JobStatus.FAILED: "failed",
@@ -837,32 +1020,155 @@ class AsyncJobService:
         }
         return mapping.get(status, "unknown")
 
+    def _parse_progress_from_logs(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
+        """
+        Last progress measured by papermill itself, or None.
+
+        Only papermill's own bar counts: tqdm created with
+        ``unit="cell", desc="Executing"`` (papermill/engines.py), rendered as
+        ``Executing[ <cell>]:  NN%|...| n/N [.., x.xxcell/s]``. A bar the
+        notebook printed — its own tqdm loop relayed by --log-output, a line
+        of text carrying ``NN%|`` — does not have that signature and is never
+        reported as a measurement (#5364). stderr is read first; within a
+        stream the newest line wins; in a line joined by carriage returns the
+        last state wins.
+        """
+        for line in reversed(job.stderr_buffer[-20:]):
+            progress = self._parse_papermill_bar(line)
+            if progress is not None:
+                return progress
+        for line in reversed(job.stdout_buffer[-20:]):
+            progress = self._parse_papermill_bar(line)
+            if progress is not None:
+                return progress
+        return None
+
+    @staticmethod
+    def _parse_papermill_bar(line: str) -> Optional[Dict[str, Any]]:
+        """Last papermill bar state in one captured line, or None."""
+        # Captured lines are prefixed "[timestamp] message": never parse the
+        # date (2026-12-13T18:00:00.123456 contains "00:00").
+        message = line.split("]", 1)[-1] if line.startswith("[") else line
+        for segment in reversed(message.split("\r")):
+            match = _PAPERMILL_BAR_RE.search(segment)
+            if match:
+                return {
+                    "cells_total": int(match.group(3)),
+                    "cells_executed": int(match.group(2)),
+                    "percent": float(match.group(1)),
+                    "known": True,
+                }
+        return None
+
     def _calculate_progress(self, job: ExecutionJob) -> Dict[str, Any]:
         """
-        Calcule progression approximative basée sur l'état du job.
+        Progress of a job, honest (#5364): ``None`` when it is not measured.
 
-        Note: Approximation car ExecutionJob ne track pas nativement cells_total/cells_executed.
-        Solution future: Parser logs Papermill pour extraction précise.
+        Before: a flat 50 % while running, 100 % even on failure or timeout —
+        invented values that proved no cell had run.
+
+        - process not started (queued): nothing has been measured.
+        - ``RUNNING``: what papermill's own bar says, otherwise unknown.
+        - ``SUCCEEDED``: papermill finished (code 0, output produced): 100 %.
+        - ``FAILED`` / ``TIMEOUT`` / ``CANCELED``: unknown — the notebook did
+          not run to the end.
+
+        ``known`` says whether ``percent`` is a measurement; ``cells_*`` stay
+        ``None`` until a log line gives them.
 
         Args:
-            job: ExecutionJob pour lequel calculer la progression
+            job: ExecutionJob to compute the progress for
 
         Returns:
-            Dictionary avec cells_total, cells_executed, percent
+            Dictionary with cells_total, cells_executed, percent, known
         """
-        if job.status == JobStatus.PENDING:
-            return {"cells_total": 0, "cells_executed": 0, "percent": 0.0}
-        elif job.status == JobStatus.RUNNING:
-            # Approximation : 50% pendant exécution
-            return {"cells_total": 100, "cells_executed": 50, "percent": 50.0}
-        elif job.status in [
-            JobStatus.SUCCEEDED,
-            JobStatus.FAILED,
-            JobStatus.CANCELED,
-            JobStatus.TIMEOUT,
-        ]:
-            return {"cells_total": 100, "cells_executed": 100, "percent": 100.0}
-        return {"cells_total": 0, "cells_executed": 0, "percent": 0.0}
+        unknown = {
+            "cells_total": None,
+            "cells_executed": None,
+            "percent": None,
+            "known": False,
+        }
+        if job.process is None and job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            # Popen never returned: the job is queued, not "0 % done". A job
+            # whose process has not started has no measurement (#5364).
+            return unknown
+        if job.status == JobStatus.RUNNING:
+            return self._parse_progress_from_logs(job) or unknown
+        if job.status == JobStatus.SUCCEEDED:
+            return {
+                "cells_total": None,
+                "cells_executed": None,
+                "percent": 100.0,
+                "known": True,
+            }
+        return unknown
+
+    def _merged_logs(self, job: ExecutionJob) -> List[str]:
+        """
+        Journaux d'un job dans l'ordre d'arrivée des deux flux (#5364).
+
+        ``log_entries`` fait foi ; un job sans ce relevé (construit à la main,
+        ancien état) garde l'ancienne fusion : tout stdout puis tout stderr.
+        """
+        if job.log_entries:
+            return [line for _stream, line in job.log_entries]
+        return list(job.stdout_buffer) + list(job.stderr_buffer)
+
+    def _describe_log_state(self, job: ExecutionJob) -> Dict[str, Any]:
+        """
+        État de capture d'un job ; explique un journal vide (#5364).
+
+        Une liste vide peut vouloir dire « le job n'a pas démarré » ou
+        « rien de lisible n'est arrivé » — le statut seul ne les distingue pas.
+        """
+        stdout_lines = len(job.stdout_buffer)
+        stderr_lines = len(job.stderr_buffer)
+        threads = list(job.capture_threads)
+        alive = sum(1 for thread in threads if thread.is_alive())
+        empty_reason = None
+        if not stdout_lines and not stderr_lines:
+            if job.process is None:
+                # Popen never returned: nothing ran, so nothing could be
+                # captured. Say so — do not blame the carriage-return progress
+                # updates (#5364).
+                if job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+                    empty_reason = (
+                        "job queued: the papermill process has not started yet, "
+                        "so no output has been produced"
+                    )
+                else:
+                    empty_reason = (
+                        "the papermill process never started "
+                        f"(job {job.status.value.lower()}), "
+                        "so no output was produced"
+                    )
+            else:
+                # Un job démarré dont les tampons sont vides : mesuré faux que
+                # readline() taise les mises à jour à retour chariot — avec
+                # text=True elles arrivent comme des fins de ligne et les
+                # lignes de barre sont capturées (#5376). On ne blâme donc
+                # plus un mécanisme qui fonctionne : on dit ce qui est mesuré.
+                empty_reason = (
+                    "no line captured: the papermill process started but no "
+                    "output line reached the capture buffers"
+                )
+                if not job.log_output:
+                    # Only a started job that had the option off can be told
+                    # to turn it on (#5364).
+                    empty_reason += (
+                        "; log_output=True (--log-output) relays notebook cell "
+                        "output as newline-terminated log records"
+                    )
+                if not alive:
+                    empty_reason += "; the capture threads have ended"
+        return {
+            "stdout_lines": stdout_lines,
+            "stderr_lines": stderr_lines,
+            "capture_threads": len(threads),
+            "capture_threads_alive": alive,
+            "process_started": job.process is not None,
+            "empty_reason": empty_reason,
+        }
 
     async def manage_async_job_consolidated(
         self,
@@ -958,6 +1264,10 @@ class AsyncJobService:
                 "input_path": job.input_path,
                 "output_path": job.output_path,
                 "parameters": job.parameters,
+                # #5364 : résultat partiel (run interrompu avec input == output)
+                # et état de capture — un journal vide y trouve son explication.
+                "partial_output_path": self._existing_partial_output(job),
+                "log_state": self._describe_log_state(job),
             }
 
             # Ajouter résultat si completed
@@ -978,13 +1288,14 @@ class AsyncJobService:
 
             # Ajouter logs si demandé
             if include_logs:
-                # Fusionner stdout et stderr
-                all_logs = []
-                all_logs.extend(job.stdout_buffer)
-                all_logs.extend(job.stderr_buffer)
-                result["logs"] = all_logs
+                result["logs"] = self._merged_logs(job)
 
             return result
+
+    def _existing_partial_output(self, job: ExecutionJob) -> Optional[str]:
+        """Chemin du résultat partiel s'il existe sur disque, sinon None."""
+        partial = job.partial_output_path
+        return partial if partial and Path(partial).exists() else None
 
     async def _get_job_logs_consolidated(
         self, job_id: str, log_tail: Optional[int]
@@ -1005,14 +1316,12 @@ class AsyncJobService:
 
             job = self.jobs[job_id]
 
-            # Fusionner stdout et stderr
-            all_logs = []
-            all_logs.extend(job.stdout_buffer)
-            all_logs.extend(job.stderr_buffer)
+            # Les deux flux dans l'ordre d'arrivée (#5364)
+            all_logs = self._merged_logs(job)
 
             total_lines = len(all_logs)
 
-            # Appliquer tail si spécifié
+            # Appliquer tail si spécifié : la fin chronologique
             if log_tail:
                 all_logs = all_logs[-log_tail:]
 
@@ -1023,6 +1332,7 @@ class AsyncJobService:
                 "total_lines": total_lines,
                 "returned_lines": len(all_logs),
                 "tail": log_tail,
+                "log_state": self._describe_log_state(job),
             }
 
     async def _cancel_job_consolidated(self, job_id: str) -> Dict[str, Any]:
@@ -1067,7 +1377,8 @@ class AsyncJobService:
         Lister tous les jobs (action="list").
 
         Args:
-            filter_status: Filtrer par statut ("running", "completed", "failed", "cancelled")
+            filter_status: Filter by status ("queued", "running", "completed",
+                "failed", "cancelled")
 
         Returns:
             Dictionary au format Phase 4

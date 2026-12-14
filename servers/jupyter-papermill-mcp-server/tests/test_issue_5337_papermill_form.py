@@ -10,7 +10,7 @@ R2 of the friction issue asks for three form-only changes, no business change:
 
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import nbformat
 import pytest
@@ -210,8 +210,148 @@ class TestResponseSignalsOutputMode:
         assert kwargs["relative_paths"] is False
 
 
+class TestAsyncNormalisesThePartialBeforeReplace:
+    """#5337 posé sur #5364 (ms#2172) : papermill écrit dans un fichier
+    partiel quand input == output. La normalisation des métadonnées doit donc
+    viser CE fichier, avant ``os.replace`` — après, la cible garderait les
+    chemins absolus du siège."""
+
+    def test_normalises_before_the_atomic_replace(self, tmp_path):
+        from papermill_mcp.services import async_job_service as ajs
+
+        notebook = tmp_path / "nb.ipynb"
+        notebook.write_bytes(
+            b'{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+        )
+        job = ajs.ExecutionJob(
+            job_id="job-order",
+            input_path=str(notebook),
+            output_path=str(notebook),
+            timeout_seconds=5,
+        )
+        calls = []
+
+        def fake_normalize(path, final_output_name=None):
+            calls.append(Path(path))
+            assert Path(path).exists()
+            from papermill_mcp.utils.papermill_meta import (
+                normalize_papermill_metadata_paths as real_normalize,
+            )
+
+            real_normalize(path, final_output_name=final_output_name)
+        def fake_success(cmd, **kwargs):
+            out_arg = Path(cmd[4])
+            out_path = out_arg if out_arg.is_absolute() else Path(kwargs["cwd"]) / out_arg
+            _write_run_notebook(out_path, str(notebook.resolve()), str(out_path.resolve()))
+            proc = Mock()
+            proc.pid = 424242
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            proc.stdout.readline.return_value = ""
+            proc.stderr.readline.return_value = ""
+            return proc
+
+        with patch.object(
+            ajs, "normalize_papermill_metadata_paths", side_effect=fake_normalize
+        ), patch("subprocess.Popen", side_effect=fake_success):
+            ajs.AsyncJobService()._execute_job(job, None, None)
+
+        assert job.status == ajs.JobStatus.SUCCEEDED
+        # La cible de la normalisation est le partiel, pas job.output_path.
+        assert len(calls) == 1
+        assert calls[0] != Path(job.output_path)
+        assert ".partial-" in calls[0].name
+        # VRAI remplacement : si la normalisation avait lieu après, la cible
+        # porterait les chemins absolus du siège et le partiel aurait disparu.
+        assert not calls[0].exists()
+        meta = json.loads(notebook.read_text(encoding="utf-8"))["metadata"]["papermill"]
+        assert meta["input_path"] == "nb.ipynb"
+        assert meta["output_path"] == "nb.ipynb"
+
+    def test_relative_paths_false_does_not_touch_the_partial(self, tmp_path):
+        from papermill_mcp.services import async_job_service as ajs
+
+        notebook = tmp_path / "nb.ipynb"
+        notebook.write_bytes(
+            b'{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+        )
+        job = ajs.ExecutionJob(
+            job_id="job-absolute",
+            input_path=str(notebook),
+            output_path=str(notebook),
+            timeout_seconds=5,
+            relative_paths=False,
+        )
+
+        def fake_success(cmd, **kwargs):
+            out_arg = Path(cmd[4])
+            out_path = out_arg if out_arg.is_absolute() else Path(kwargs["cwd"]) / out_arg
+            out_path.write_text(
+                '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}',
+                encoding="utf-8",
+            )
+            proc = Mock()
+            proc.pid = 424243
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            proc.stdout.readline.return_value = ""
+            proc.stderr.readline.return_value = ""
+            return proc
+
+        with patch.object(
+            ajs, "normalize_papermill_metadata_paths"
+        ) as normalize_mock, patch("subprocess.Popen", side_effect=fake_success):
+            ajs.AsyncJobService()._execute_job(job, None, None)
+
+        assert job.status == ajs.JobStatus.SUCCEEDED
+        normalize_mock.assert_not_called()
+        assert job.partial_output_path is None
+
+
+    def test_a_failed_normalisation_keeps_the_partial_and_never_replaces(self, tmp_path):
+        """Sans cette garde, un échec de normalisation absorbait le partiel
+        dans la cible avant que l'exception ne soit levée : le job restait
+        FAILED avec partial_output_path pointant un fichier disparu."""
+        from papermill_mcp.services import async_job_service as ajs
+
+        original = b'{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+        notebook = tmp_path / "nb.ipynb"
+        notebook.write_bytes(original)
+        job = ajs.ExecutionJob(
+            job_id="job-normalize-fails",
+            input_path=str(notebook),
+            output_path=str(notebook),
+            timeout_seconds=5,
+        )
+
+        def fake_success(cmd, **kwargs):
+            out_arg = Path(cmd[4])
+            out_path = out_arg if out_arg.is_absolute() else Path(kwargs["cwd"]) / out_arg
+            out_path.write_bytes(original)
+            proc = Mock()
+            proc.pid = 424244
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            proc.stdout.readline.return_value = ""
+            proc.stderr.readline.return_value = ""
+            return proc
+
+        with patch.object(
+            ajs, "normalize_papermill_metadata_paths", side_effect=OSError("disk full")
+        ), patch.object(
+            ajs.AsyncJobService, "_replace_with_retry", autospec=True
+        ) as replace_mock, patch("subprocess.Popen", side_effect=fake_success):
+            ajs.AsyncJobService()._execute_job(job, None, None)
+
+        assert job.status == ajs.JobStatus.FAILED
+        assert "metadata path normalisation failed" in job.error_message
+        replace_mock.assert_not_called()
+        assert notebook.read_bytes() == original  # l'entrée est intacte
+        assert job.partial_output_path is not None
+        assert Path(job.partial_output_path).exists()
+
+
 class TestToolDescription:
-    def test_documents_in_place_and_relative_paths(self):
         import inspect
 
         source = inspect.getsource(execution_tools.register_execution_tools)
