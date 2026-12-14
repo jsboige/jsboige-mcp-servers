@@ -407,20 +407,18 @@ function collectIgnoredOptionWarnings(args: ExportDataArgs): string[] {
 }
 
 /**
- * #5400 (recovery of e1290860): append the ignored-option warnings to the
- * tool result. Successful results only — an error result already tells the
- * caller that nothing was exported.
+ * #5400 (recovery of e1290860): add the ignored-option warnings to the tool
+ * result as a SEPARATE content entry. An inline export carries its payload in
+ * the first entry; text appended after the document would make it unparsable.
+ * Successful results only — an error result already tells the caller that
+ * nothing was exported.
  */
 function appendIgnoredOptionWarnings(result: CallToolResult, warnings: string[]): CallToolResult {
     if (warnings.length === 0 || result.isError) {
         return result;
     }
-    const [first, ...rest] = result.content;
-    if (!first || first.type !== 'text') {
-        return result;
-    }
-    const warningBlock = '\n\n---\n**Warnings:**\n' + warnings.map(w => `- ${w}`).join('\n');
-    return { ...result, content: [{ type: 'text', text: first.text + warningBlock }, ...rest] };
+    const warningBlock = '**Warnings:**\n' + warnings.map(w => `- ${w}`).join('\n');
+    return { ...result, content: [...result.content, { type: 'text', text: warningBlock }] };
 }
 
 /**
@@ -531,7 +529,9 @@ async function handleConversationXml(
         prettyPrint,
         // #5400 (recovery of e1290860): the collector bounds the tree, but the
         // exporter recursed with its own default (Infinity) — forward the bound.
-        ...(maxDepth != null ? { maxDepth } : {})
+        // Only a positive bound: the collector reads 0 as "unlimited" while the
+        // exporter numbers depth from 1, so forwarding 0 would empty the tree.
+        ...(maxDepth != null && maxDepth > 0 ? { maxDepth } : {})
     });
 
     if (filePath) {

@@ -42,6 +42,14 @@ function textOf(result: CallToolResult): string {
     return first && first.type === 'text' ? first.text : '';
 }
 
+/** Text of every content entry after the payload (where warnings go). */
+function trailerOf(result: CallToolResult): string {
+    return result.content
+        .slice(1)
+        .map(c => (c.type === 'text' ? c.text : ''))
+        .join('\n');
+}
+
 describe('handleExportData — maxDepth reaches the exporter (#5400)', () => {
     let xmlService: {
         generateTaskXml: ReturnType<typeof vi.fn>;
@@ -106,6 +114,29 @@ describe('handleExportData — maxDepth reaches the exporter (#5400)', () => {
         expect(options).not.toHaveProperty('maxDepth');
         expect(children.map((t: StoredConversation) => t.taskId)).toEqual(['child', 'grandchild']);
     });
+
+    test('maxDepth 0 keeps meaning "unlimited": not forwarded, full tree', async () => {
+        const args: ExportDataArgs = {
+            target: 'conversation',
+            format: 'xml',
+            conversationId: 'root',
+            maxDepth: 0
+        };
+
+        await handleExportData(
+            args,
+            conversationCache(),
+            xmlService as never,
+            ensureFresh,
+            getSkeleton
+        );
+
+        // The exporter numbers depth from 1: a forwarded 0 would render an
+        // empty root, where the collector reads 0 as no bound at all.
+        const [, children, options] = xmlService.generateConversationXml.mock.calls[0];
+        expect(options).not.toHaveProperty('maxDepth');
+        expect(children.map((t: StoredConversation) => t.taskId)).toEqual(['child', 'grandchild']);
+    });
 });
 
 describe('handleExportData — ignored option warnings (#5400)', () => {
@@ -144,13 +175,17 @@ describe('handleExportData — ignored option warnings (#5400)', () => {
             vi.fn().mockResolvedValue(null)
         );
 
-        const text = textOf(result);
+        const warnings = trailerOf(result);
         expect(result.isError).toBeFalsy();
-        expect(text).toContain('**Warnings:**');
-        expect(text).toContain('csvVariant is only effective for format=csv');
-        expect(text).toContain('outputFormat is only effective for format=markdown');
-        // The export itself still ran and returned its payload.
-        expect(text).toContain('<conversation/>');
+        expect(warnings).toContain('**Warnings:**');
+        expect(warnings).toContain('csvVariant is only effective for format=csv');
+        expect(warnings).toContain('outputFormat is only effective for format=markdown');
+        // The export itself still ran, and its payload entry is left intact:
+        // the document ends the first entry, nothing is appended after it.
+        const payload = textOf(result);
+        expect(payload).toContain('<conversation/>');
+        expect(payload).not.toContain('Warnings');
+        expect(payload.trimEnd().endsWith('<conversation/>')).toBe(true);
     });
 
     test('reports maxDepth when the target/format combination ignores it', async () => {
@@ -169,7 +204,7 @@ describe('handleExportData — ignored option warnings (#5400)', () => {
             vi.fn().mockResolvedValue(skeleton('t1'))
         );
 
-        expect(textOf(result)).toContain(
+        expect(trailerOf(result)).toContain(
             'maxDepth is only effective for target=conversation format=xml|markdown, not target=task format=xml'
         );
         expect(xmlService.generateTaskXml).toHaveBeenCalledTimes(1);
@@ -193,5 +228,6 @@ describe('handleExportData — ignored option warnings (#5400)', () => {
         );
 
         expect(textOf(result)).not.toContain('Warnings');
+        expect(result.content).toHaveLength(1);
     });
 });
