@@ -476,6 +476,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         `SELECT c.task_id,
                 COUNT(m.seq)::int AS rows,
                 COALESCE(MAX(m.seq), 0)::int AS max_seq,
+                COALESCE(MIN(m.seq), 0)::int AS min_seq,
                 MIN(m.ts) AS first_msg_ts,
                 MAX(m.ts) AS last_msg_ts,
                 c.last_ts AS header_last_ts,
@@ -490,6 +491,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         task_id: String(r.task_id),
         rows: Number(r.rows),
         max_seq: Number(r.max_seq),
+        min_seq: Number(r.min_seq),
         first_msg_ts: r.first_msg_ts ? new Date(r.first_msg_ts as string).toISOString() : null,
         last_msg_ts: r.last_msg_ts ? new Date(r.last_msg_ts as string).toISOString() : null,
         header_last_ts: r.header_last_ts ? new Date(r.header_last_ts as string).toISOString() : null,
@@ -1824,8 +1826,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
             `${belowMin.length} row(s) of the batch sit below the lowest seq the store holds for ` +
               `this task (${state.minSeq}) and are NOT written — the store cannot tell where the ` +
               `batch's rows sit there, and a row written there could end up inside a hole another ` +
-              `batch opens later. No heal covers a missing head today: --fill-gaps only sees the ` +
-              `gaps BETWEEN two stored rows (roo-extensions#5355).`
+              `batch opens later. --fill-gaps proves and fills a missing head from the transcript ` +
+              `once the row stored at this seq is proven to be the transcript's entry at that ` +
+              `position (roo-extensions#5355).`
           );
         }
       }
