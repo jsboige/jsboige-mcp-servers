@@ -1064,6 +1064,27 @@ npx jest tests/specific-test.test.ts --verbose
 NODE_OPTIONS="--max-old-space-size=4096" npm test
 ```
 
+### Live integration tests (manual opt-in only)
+
+Two test files talk to real services. No workflow or scheduled-job script of the two repositories runs them
+(grep, 2026-12-13): the CI config excludes both. Decision of 2026-12-13, roo-extensions#5349, option (b):
+**manual opt-in only**. From `servers/roo-state-manager`, with the service credentials in its `.env`:
+
+```bash
+# Qdrant + embedding service: QDRANT_URL, EMBEDDING_API_BASE_URL, EMBEDDING_API_KEY.
+# 6 tests, read-only on the collections. Measured 2026-12-13 from myia-po-2027: 6 passed (6).
+npx vitest run src/tools/search/__tests__/search-live.integration.test.ts
+
+# Live LLM condensation repro (IIS 502 investigation, 2026-04-20): spends real tokens and writes
+# src/tools/roosync/__tests__/artifacts/llm-repro-<timestamp>.{json,html} (gitignored).
+LLM_LIVE_INTEGRATION=1 npx vitest run src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts
+```
+
+Under PowerShell, set the opt-in on its own line first: `$env:LLM_LIVE_INTEGRATION = '1'`. The decision is
+reversed by a nightly on a seat that hosts the services (roo-extensions#5274 — same remedy, same seat); the
+two registry rows and their return condition live in
+[docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md).
+
 ### Configuration Jest
 
 Le projet utilise Jest avec support ESM et TypeScript via `ts-jest`. Configuration optimisée pour :
