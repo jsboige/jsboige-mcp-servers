@@ -19,6 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 
+from ..utils.papermill_meta import normalize_papermill_metadata_paths
+
 logger = logging.getLogger(__name__)
 
 
@@ -52,6 +54,7 @@ class ExecutionJob:
     stderr_buffer: List[str] = field(default_factory=list)
     timeout_seconds: Optional[int] = None
     kernel_name: Optional[str] = None
+    relative_paths: bool = True
 
     @property
     def duration_seconds(self) -> Optional[float]:
@@ -123,6 +126,7 @@ class AsyncJobService:
         timeout_seconds: Optional[int] = None,
         kernel_name: Optional[str] = None,
         wait_seconds: float = 0,
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         Démarre l'exécution asynchrone d'un notebook.
@@ -136,6 +140,8 @@ class AsyncJobService:
             timeout_seconds: Timeout personnalisé (auto-calculé si None)
             kernel_name: Kernel papermill demandé (None = kernelspec du notebook)
             wait_seconds: Attendre la confirmation de démarrage (0 = immédiat)
+            relative_paths: Réécrire metadata.papermill.input_path/output_path en
+                noms de fichiers (défaut True) au lieu des chemins absolus (#5337)
 
         Returns:
             Dictionary avec job_id, status, started_at, etc.
@@ -173,6 +179,7 @@ class AsyncJobService:
                 parameters=parameters or {},
                 timeout_seconds=timeout_seconds,
                 kernel_name=kernel_name,
+                relative_paths=relative_paths,
             )
 
             self.jobs[job_id] = job
@@ -284,6 +291,8 @@ class AsyncJobService:
                     job.updated_at = job.ended_at
 
                     if return_code == 0 and Path(job.output_path).exists():
+                        if job.relative_paths:
+                            normalize_papermill_metadata_paths(job.output_path)
                         job.status = JobStatus.SUCCEEDED
                         logger.info(
                             f"Job {job.job_id} completed successfully in {job.duration_seconds:.2f}s"

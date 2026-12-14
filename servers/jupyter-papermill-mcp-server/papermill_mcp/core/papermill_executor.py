@@ -23,6 +23,7 @@ from papermill.exceptions import PapermillExecutionError
 from ..config import get_config, MCPConfig
 from ..utils.dotnet_environment import inject_dotnet_environment
 from ..utils.file_utils import FileUtils
+from ..utils.papermill_meta import normalize_papermill_metadata_paths
 
 
 @dataclass
@@ -249,16 +250,22 @@ class PapermillExecutor:
         parameters: Optional[Dict[str, Any]] = None,
         kernel: Optional[str] = None,
         timeout: Optional[int] = None,
+        relative_paths: bool = True,
     ) -> ExecutionResult:
         """
         Execute notebook with robust error handling and extended timeout support.
 
         Args:
             input_path: Path to input notebook
-            output_path: Path for output notebook (auto-generated if None)
+            output_path: Path for output notebook (auto-generated if None).
+                ``output_path == input_path`` executes in place (#5337).
             parameters: Parameters to inject into notebook
             kernel: Specific kernel to use (auto-detected if None)
             timeout: Execution timeout in seconds (uses config default if None, auto-extends for SemanticKernel notebooks)
+            relative_paths: When True (default), rewrite Papermill's absolute
+                ``metadata.papermill.input_path`` / ``output_path`` to file
+                names so an in-place run does not stamp the workstation path
+                into a committed notebook (#5337).
 
         Returns:
             ExecutionResult with metrics and error details
@@ -350,6 +357,7 @@ class PapermillExecutor:
                 kernel,
                 timeout,
                 metrics,
+                relative_paths,
             )
 
             return result
@@ -379,6 +387,7 @@ class PapermillExecutor:
         kernel: str,
         timeout: int,
         metrics: ExecutionMetrics,
+        relative_paths: bool = True,
     ) -> ExecutionResult:
         """
         Synchronous Papermill execution avec injection d'environnement .NET.
@@ -572,6 +581,10 @@ class PapermillExecutor:
             # notebook -- that one reached the outer except Exception of
             # execute_notebook with no normalization at all. The helper is
             # idempotent and best effort, so a third call site costs nothing.
+            # Path normalisation runs first: nbformat.write also rewrites the
+            # file, so the newline normaliser below must be the last writer.
+            if relative_paths:
+                normalize_papermill_metadata_paths(output_path)
             self._normalize_output_newlines(output_path)
 
     def _extract_error_context(self, error: PapermillExecutionError) -> List[str]:
