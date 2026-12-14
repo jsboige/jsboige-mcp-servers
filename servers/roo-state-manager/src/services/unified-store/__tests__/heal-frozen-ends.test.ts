@@ -633,6 +633,30 @@ describe('heal-frozen-ends — #5266', () => {
     );
   });
 
+  test('#5320 — a transcript row the store already holds elsewhere is counted, not planned (spareCopyRows)', async () => {
+    await transcript(20);
+    const writer = new FakeWriter();
+    // The store holds rows 0..5, 7..9 and — in place of msg-6 — an earlier copy
+    // of the transcript's msg-12, elsewhere in the task. Row 12 sits past the
+    // anchor and is already stored: it is not written again, which leaves a
+    // skip inside the written range while the stored count still matches the
+    // anchor's position (displacedRows = 0, so only the new counter tells this
+    // run from a clean one).
+    writer.rows = [
+      ...Array.from({ length: 6 }, (_, i) => storedRow(i, i)),
+      { ...storedRow(6, 12), seq: 6 },
+      ...Array.from({ length: 3 }, (_, k) => storedRow(7 + k, 7 + k)),
+    ];
+    writer.headerLastTs = ts(19);
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true });
+
+    expect(report.status).toBe('healed');
+    expect(report.spareCopyRows).toBe(1);
+    expect(report.rowsPlanned).toBe(9);
+    expect(report.displacedRows).toBe(0);
+  });
+
   test('a dry-run reports an ambiguous anchor as well — nothing is written either way', async () => {
     const lines = Array.from({ length: 20 }, (_, i) => line(i));
     lines[3] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-3' }, timestamp: ts(9), uuid: 'u-3' });
@@ -1245,6 +1269,88 @@ describe('healFrozenSessions — #5266 the frozen ones only', () => {
 
     expect(mostInFlight).toBe(1);
     expect(order).toEqual(['a,b,c,d', 'a,b', 'a', 'b', 'c,d', 'c', 'd']);
+  });
+
+  // ─── #5320 — the measure says it is alive, and the run has an outer bound ───
+
+  test('every cut writes one progress line — depth, slice size, first task — before its halves run', async () => {
+    const writer = new FakeWriter();
+    const lines: string[] = [];
+    const order: string[] = [];
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      order.push(taskIds.join(','));
+      if (taskIds.length > 1) throw statementTimeout();
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+
+    const { totals } = await healFrozenSessions({
+      writer, taskIds: ['a', 'b', 'c'], resolveTranscript: () => null, explainSkipped: true,
+      onMeasureCut: (line) => lines.push(line),
+    });
+
+    // [a,b,c] → [a] + [b,c] → [b] + [c]: two cuts, one line each, before the
+    // halves they announce.
+    expect(totals.slicesSplit).toBe(2);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('depth=1');
+    expect(lines[0]).toContain('slice=3');
+    expect(lines[0]).toContain('first=a');
+    expect(lines[1]).toContain('depth=2');
+    expect(lines[1]).toContain('slice=2');
+    expect(lines[1]).toContain('first=b');
+    expect(order).toEqual(['a,b,c', 'a', 'b,c', 'b', 'c']);
+  });
+
+  test('without an injected channel the cut line goes to stderr — an unattended run is not silent', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      if (taskIds.length > 1) throw statementTimeout();
+      return taskIds.map((taskId) => rangeOf(taskId));
+    });
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+    await healFrozenSessions({ writer, taskIds: ['a', 'b'], resolveTranscript: () => null });
+
+    expect(stderr).toHaveBeenCalledWith(expect.stringContaining('[heal] measure cut'));
+  });
+
+  test('maxDurationMs already spent stops before the first measure — unreached sessions are counted, none invented', async () => {
+    const writer = new FakeWriter();
+    const read = vi.spyOn(writer, 'readMessageRanges');
+
+    const { reports, totals } = await healFrozenSessions({
+      writer, taskIds: ['a', 'b', 'c'], resolveTranscript: () => null, explainSkipped: true, maxDurationMs: 0,
+    });
+
+    expect(read).not.toHaveBeenCalled();
+    expect(reports).toHaveLength(0);
+    expect(totals.scanned).toBe(0);
+    expect(totals.processed).toBe(0);
+    expect(totals.notReached).toBe(3);
+    expect(totals.stoppedByDeadline).toBe(true);
+    // The bound did not invent a verdict for a session the store never saw.
+    expect(totals.byStatus['not-frozen']).toBe(0);
+    expect(totals.byStatus['not-in-store']).toBe(0);
+  });
+
+  test('the bound also stops between two sessions — measured, then not healed', async () => {
+    const writer = new FakeWriter();
+    vi.spyOn(writer, 'readMessageRanges').mockImplementation(async (taskIds: string[]) => {
+      // The measure outlives the bound: the session is known when the heal
+      // starts, and the bound stops it before the first transcript is read.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return taskIds.map((taskId) => rangeOf(taskId, 48));
+    });
+
+    const { reports, totals } = await healFrozenSessions({
+      writer, taskIds: ['a'], resolveTranscript: () => 'no-such-file.jsonl', maxDurationMs: 100,
+    });
+
+    expect(totals.scanned).toBe(1);
+    expect(totals.notReached).toBe(0);
+    expect(totals.stoppedByDeadline).toBe(true);
+    expect(totals.processed).toBe(0);
+    expect(reports).toHaveLength(0);
   });
 });
 

@@ -43,7 +43,9 @@
  *   node scripts/heal-frozen-claude-sessions.mjs --fill-gaps --task claude-<project>--<sessionUuid>
  *
  * Bounded on purpose: --limit sessions per run, --max-rows rows per session
- * (per hole in --fill-gaps mode).
+ * (per hole in --fill-gaps mode), and --max-duration-seconds for an unattended
+ * launch (#5320: the run stops cleanly at the bound and says what it did not
+ * reach; every statement-timeout cut writes one progress line on stderr).
  * Re-running continues from the new stored top.
  *
  * The store is asked 200 sessions at a time. A slice that meets the pool's
@@ -111,6 +113,13 @@ const MAX_ROWS = intOpt('--max-rows');
 const MIN_LAG = Number.parseFloat(readOpt('--min-lag-hours') ?? '');
 const MIN_LAG_HOURS = Number.isFinite(MIN_LAG) && MIN_LAG >= 0 ? MIN_LAG : undefined;
 const TASK = readOpt('--task');
+// #5320 — outer bound for unattended launches (seconds): the run stops cleanly
+// at the bound and says how many sessions it never reached.
+const MAX_DURATION_S = (() => {
+  const raw = readOpt('--max-duration-seconds');
+  const value = Number.parseFloat(raw ?? '');
+  return Number.isFinite(value) && value >= 0 ? value : undefined;
+})();
 // #5303 — the second mode: fill the INNER holes of one session's rows.
 const FILL_GAPS = args.includes('--fill-gaps');
 
@@ -125,6 +134,10 @@ if (HELP) {
   --min-lag-hours H  Only sessions whose header is at least H hours ahead of
                      their last stored row (default 24).
   --task ID          One session only (claude-<project>--<sessionUuid>).
+  --max-duration-seconds S
+                     Stop cleanly after S seconds (measure and heal), for
+                     unattended launches. The run says how many sessions it
+                     never reached; a re-run continues from there.
   --fill-gaps        Fill the INNER holes of the store's rows for --task: the
                      seqs a rejected batch left missing between two stored rows
                      (the end heal cannot reach them). REQUIRES --task. Each
@@ -168,6 +181,7 @@ console.log(`.env: ${envLoaded ? 'loaded' : 'not found'} (${path.join(RSM_ROOT, 
 console.log(`Writer: ${writerKind}`);
 if (LIMIT !== undefined) console.log(`Limit: ${LIMIT} sessions`);
 if (MAX_ROWS !== undefined) console.log(`Max rows per session: ${MAX_ROWS}`);
+if (MAX_DURATION_S !== undefined) console.log(`Max duration: ${MAX_DURATION_S} s`);
 console.log(`Min lag: ${MIN_LAG_HOURS ?? 24} h`);
 if (TASK) console.log(`Task: ${TASK}`);
 console.log('');
@@ -262,6 +276,8 @@ const { reports, totals } = await healFrozenSessions({
   minLagHours: MIN_LAG_HOURS,
   limit: LIMIT,
   maxRowsPerSession: MAX_ROWS,
+  // #5320 — an unattended launch gets a bound; the run stops cleanly at it.
+  maxDurationMs: MAX_DURATION_S !== undefined ? MAX_DURATION_S * 1000 : undefined,
   // One session asked for by name never ends in silence: when the run leaves it
   // out, the report says why (not in the store, not frozen, epoch artefact).
   explainSkipped: Boolean(TASK),
@@ -287,6 +303,12 @@ if (totals.epochArtifacts > 0) {
 if (slicesSplit > 0) {
   console.log(`  slices cut:         ${slicesSplit} (measure slices over the statement timeout, cut in two until the store answered)`);
 }
+// #5320: what the bound left unmeasured — unknown, not "not frozen".
+if (totals.notReached > 0) {
+  console.log(`  sessions not reached: ${totals.notReached} (stopped at the --max-duration-seconds bound — a re-run measures them)`);
+} else if (totals.stoppedByDeadline) {
+  console.log('  stopped by the --max-duration-seconds bound during the heal — a re-run continues from the new stored top');
+}
 console.log(`  rows planned:       ${totals.rowsPlanned}`);
 if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
 if (reports.length) {
@@ -296,7 +318,8 @@ if (reports.length) {
     const after = report.rowsAfter !== undefined ? ` → ${report.rowsAfter}` : '';
     const error = report.error ? ` — ${report.error}` : '';
     const skipped = report.skippedLines !== undefined ? `  skippedLines=${report.skippedLines}` : '';
-    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${skipped}${error}`);
+    const spares = report.spareCopyRows > 0 ? `  spareCopies=${report.spareCopyRows}` : '';
+    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${spares}${skipped}${error}`);
   }
 }
 // Exit non-zero when the run failed, so a caller (operator, cron) notices:
