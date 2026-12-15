@@ -1041,4 +1041,87 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     expect(finalRaw).toContain('seule une réduction du statut');
     expect(finalRaw).not.toContain('repassée sous le seuil');
   });
+
+  // ─── #5403 — un throw de markCondenseAttempt ne fuit plus le verrou ────────
+  //
+  // Le verrou condense porte une balise de vie (session PG, pool de 3). Un
+  // throw entre l'acquisition et le `finally` libérateur laissait le verrou et
+  // sa balise tenus ; trois throws vidaient le pool, plus aucune balise armable.
+
+  it('#5403 append détaché : markCondenseAttempt rejette → le verrou condense (et sa balise) est rendu, pas de passe', async () => {
+    const { key, status } = await populateBelowThreshold();
+    mocks.acquireDashboardSharedLock.mockResolvedValue('acquired');
+    condenseHealthMocks.markCondenseAttempt.mockRejectedValueOnce(new Error('injected marker failure'));
+
+    const result = await roosyncDashboard({
+      action: 'append',
+      type: 'workspace',
+      content: crossingContent(status, 'LEAK-5403-DETACHED'),
+      tags: ['INFO'],
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.condensationDeferred).toBeUndefined();
+    expect(mocks.releaseDashboardSharedLock).toHaveBeenCalledWith(
+      `condense:${key}`,
+      expect.any(String),
+      { beacon: true }
+    );
+    await awaitDetachedCondense(key);
+    expect(llmCalls).toBe(0);
+    expect(await messageSurvivesAnywhere('LEAK-5403-DETACHED')).toBe(true);
+  });
+
+  it('#5403 voie synchrone (CONDENSE_DETACHED=0) : markCondenseAttempt rejette → le finally rend le verrou', async () => {
+    const { key, status } = await populateBelowThreshold();
+    process.env.CONDENSE_DETACHED = '0';
+    mocks.acquireDashboardSharedLock.mockResolvedValue('acquired');
+    condenseHealthMocks.markCondenseAttempt.mockRejectedValueOnce(new Error('injected marker failure'));
+
+    const result = await roosyncDashboard({
+      action: 'append',
+      type: 'workspace',
+      content: crossingContent(status, 'LEAK-5403-SYNC'),
+      tags: ['INFO'],
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.condensed).toBe(false);
+    expect(mocks.releaseDashboardSharedLock).toHaveBeenCalledWith(
+      `condense:${key}`,
+      expect.any(String),
+      { beacon: true }
+    );
+    expect(condenseHealthMocks.markCondenseOutcome).toHaveBeenCalledWith(
+      key,
+      'error',
+      expect.stringMatching(/\S/)
+    );
+    expect(llmCalls).toBe(0);
+  });
+
+  it('#5403 sweep : markCondenseAttempt rejette → verrou rendu, armement refusé en error, second sweep armable', async () => {
+    const { key } = await populateBelowThreshold();
+    await crossThresholdWithoutAppend(key, 'SWEEP-LEAK-5403');
+    condenseHealthMocks.noteOverThreshold.mockResolvedValue({ warn: true, hoursOver: 36 });
+    mocks.acquireDashboardSharedLock.mockResolvedValue('acquired');
+    condenseHealthMocks.markCondenseAttempt.mockRejectedValueOnce(new Error('injected marker failure'));
+
+    const annotations = await condenseStallSighting(key, 118);
+
+    expect(annotations.condensationStallSweepRefused).toBe('error');
+    expect(mocks.releaseDashboardSharedLock).toHaveBeenCalledWith(
+      `condense:${key}`,
+      expect.any(String),
+      { beacon: true }
+    );
+    await awaitDetachedCondense(key);
+    expect(llmCalls).toBe(0);
+
+    // Le verrou rendu : le sweep suivant arme la passe au lieu de la refuser.
+    condenseHealthMocks.noteOverThreshold.mockResolvedValue({ warn: true, hoursOver: 37 });
+    const second = await condenseStallSighting(key, 118);
+    expect(second.condensationStallSweepArmed).toBe(true);
+    await awaitDetachedCondense(key);
+  });
 });
