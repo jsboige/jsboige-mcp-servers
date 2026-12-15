@@ -35,15 +35,18 @@ function writeFile(file: string, ageMs: number): string {
   return full;
 }
 
-beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rsm-cb-sweep-test-'));
-});
-
-afterEach(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
 describe('sweepCondenseCbTestFiles (#4434)', () => {
+  // #5424 — portée à CE describe. Au niveau du fichier, le `beforeEach` imbriqué
+  // du describe #4554 écrasait `dir` et rendait orphelin le dossier créé ici.
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rsm-cb-sweep-test-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
   it('supprime les restes des workers morts et garde tout le reste', () => {
     const staleDead = writeFile(`rsm-condense-cb-test-${DEAD_PID}-${KEY}.json`, STALE_MS);
     const staleDeadTmp = writeFile(`rsm-condense-cb-test-${DEAD_PID}-${KEY}.json.tmp-${DEAD_PID}`, STALE_MS);

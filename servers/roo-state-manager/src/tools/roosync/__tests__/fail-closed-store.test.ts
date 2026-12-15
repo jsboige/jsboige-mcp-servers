@@ -41,10 +41,13 @@ vi.mock('@/services/openai', () => ({
 // A path guaranteed to be absent on disk — whatever the machine / mount state.
 // A unique per-run suffix means no previous run (or leftover state) can have
 // created it: `existsSync` is `false`, so the fail-closed guard is exercised.
-const MISSING_STORE = path.join(
-  path.resolve(os.tmpdir(), `roosync-failclosed-test-${Date.now()}-${process.pid}`),
-  'shared-state'
-);
+// #5424 — the cleanups remove the per-run ROOT: removing only `shared-state`
+// left one empty dir behind per run.
+// The base and the uniqueness token stay on ONE line: the ms#1539 guard
+// (temp-path-guard.test.ts) judges per line, and this file's baseline entry
+// is valid only while the hand-built path is still visible to it.
+const MISSING_STORE_ROOT = path.resolve(os.tmpdir(), `roosync-failclosed-test-${Date.now()}-${process.pid}`);
+const MISSING_STORE = path.join(MISSING_STORE_ROOT, 'shared-state');
 
 describe('roosync fail-closed when store is absent (#3459)', () => {
   beforeEach(() => {
@@ -65,7 +68,12 @@ describe('roosync fail-closed when store is absent (#3459)', () => {
     // #3459: a mutated guard in ONE test must not poison the next (the
     // recreated root makes every later root-absence assertion fail as a
     // cascade). Each test leaves the absent store absent.
-    rmSync(MISSING_STORE, { recursive: true, force: true });
+    // #5424: the WITNESS reads before this hook's own rmSync, so that it sees
+    // what the test left behind — read after, it could never fail (review
+    // ms#2202). The rmSync stays as the safety net of the #3459 cascade above.
+    const leftBehind = existsSync(MISSING_STORE_ROOT);
+    rmSync(MISSING_STORE_ROOT, { recursive: true, force: true });
+    expect(leftBehind, 'the test left its per-run root behind').toBe(false);
   });
 
   it('dashboard list fails (not an empty dashboards array)', async () => {
@@ -182,7 +190,7 @@ describe('roosync fail-closed when store is absent (#3459)', () => {
       expect(existsSync(path.join(MISSING_STORE, 'probe-subdir'))).toBe(true);
       expect(warnSpy).not.toHaveBeenCalled();
     } finally {
-      rmSync(MISSING_STORE, { recursive: true, force: true });
+      rmSync(MISSING_STORE_ROOT, { recursive: true, force: true });
     }
     warnSpy.mockRestore();
   });
