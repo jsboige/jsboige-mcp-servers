@@ -84,25 +84,34 @@ def test_async_driver_ignores_notebook_stdlib_homonyms(tmp_path, shadow):
         service.executor.shutdown(wait=True)
 
 
-def _where_inspect_comes_from(code, cwd, pythonpath):
-    """Run ``code`` with the real interpreter; tell which ``inspect`` it loads."""
-    probe = code.strip().rstrip(";") + "; import inspect; print(inspect.__file__)"
-    run = subprocess.run(
-        [sys.executable, "-c", probe],
+def _run_probe(code, cwd, pythonpath=None):
+    """Run ``code`` with the real interpreter, ``cwd`` as working directory."""
+    env = dict(os.environ)
+    if pythonpath is not None:
+        env["PYTHONPATH"] = str(pythonpath)
+    return subprocess.run(
+        [sys.executable, "-c", code],
         cwd=cwd,
-        env=dict(os.environ, PYTHONPATH=str(pythonpath)),
+        env=env,
         capture_output=True,
         text=True,
     )
-    return run
+
+
+def _filter_then(tail):
+    """The driver's path filter, followed by ``tail``."""
+    from papermill_mcp.services.async_job_service import DRIVER_PATH_FILTER
+
+    return DRIVER_PATH_FILTER.strip().rstrip(";") + "; " + tail
+
+
+WHERE_INSPECT = "import inspect; print(inspect.__file__)"
 
 
 def test_async_driver_path_filter_drops_folder_arriving_through_pythonpath(
     tmp_path,
 ):
     """``PYTHONPATH`` is the other road to the folder (issue point 2)."""
-    from papermill_mcp.services.async_job_service import DRIVER_PATH_FILTER
-
     trap = tmp_path / "trap"
     trap.mkdir()
     (trap / "inspect.py").write_text(SHADOW, encoding="utf-8")
@@ -110,14 +119,26 @@ def test_async_driver_path_filter_drops_folder_arriving_through_pythonpath(
 
     # Without the filter the homonym wins when the folder comes through
     # PYTHONPATH only.
-    unfiltered = _where_inspect_comes_from("pass", cwd=tmp_path, pythonpath=trap)
+    unfiltered = _run_probe(WHERE_INSPECT, cwd=tmp_path, pythonpath=trap)
     assert unfiltered.returncode != 0
     assert "shadow module imported" in unfiltered.stderr
 
     # Service layout: the folder is the working directory and PYTHONPATH
     # carries it too.
-    filtered = _where_inspect_comes_from(
-        DRIVER_PATH_FILTER, cwd=trap, pythonpath=trap
-    )
+    filtered = _run_probe(_filter_then(WHERE_INSPECT), cwd=trap, pythonpath=trap)
     assert filtered.returncode == 0, filtered.stderr
     assert Path(filtered.stdout.strip()).resolve() == stdlib_inspect
+
+
+def test_async_driver_path_filter_keeps_papermill_importable_from_its_own_folder():
+    """A notebook stored where papermill itself is installed (site-packages):
+    the working-directory entry goes, the installation entry stays."""
+    import papermill
+
+    site_dir = Path(papermill.__file__).resolve().parent.parent
+    run = _run_probe(
+        _filter_then("import papermill; print(len(papermill.__file__))"),
+        cwd=site_dir,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip().isdigit()

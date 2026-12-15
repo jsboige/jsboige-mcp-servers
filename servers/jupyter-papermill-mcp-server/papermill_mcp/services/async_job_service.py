@@ -51,14 +51,22 @@ _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 #: a file next to the notebook named like a standard-library module
 #: (``inspect.py``, ``json.py``...) replaced the real one inside the papermill
 #: process itself. This code runs first in the driver and drops that folder
-#: from its ``sys.path``: the current-directory entry and any ``PYTHONPATH``
-#: entry leading there. The kernel is another process -- it keeps its working
-#: directory and its environment, so relative reads and local imports in the
-#: notebook work as before. Standard library only, on every supported Python.
+#: from the part of its ``sys.path`` that comes before the standard library:
+#: the current-directory entry and any ``PYTHONPATH`` entry leading there.
+#: The entries listed after the standard library (the installation's own
+#: directories) are kept, so a notebook stored in site-packages still runs.
+#: The kernel is another process -- it keeps its working directory and its
+#: environment, so relative reads and local imports in the notebook work as
+#: before. Standard library only, on every supported Python.
 DRIVER_PATH_FILTER = (
     "import os, sys; "
     "folder = os.path.realpath(os.getcwd()); "
-    "sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != folder]; "
+    "paths = [os.path.realpath(p) for p in sys.path]; "
+    "stdlib = os.path.dirname(getattr(os, '__file__', '')); "
+    "stdlib = os.path.realpath(stdlib) if stdlib else None; "
+    "limit = paths.index(stdlib) + 1 if stdlib in paths else len(paths); "
+    "sys.path[:limit] = ["
+    "p for p in sys.path[:limit] if p and os.path.realpath(p) != folder]; "
 )
 
 #: What the driver runs instead of ``-m papermill``: the filter, then papermill
