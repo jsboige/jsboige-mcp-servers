@@ -1346,14 +1346,18 @@ def test_red_guards_counts_only_a_measured_rc():
 
 def _organ(repo: Path) -> Path:
     """The repo's stable-id organ, vendored next to this test
-    (`organ_fixtures/notebook_ids.py`): byte copy of CoursIA
+    (`organ_fixtures/notebook_ids.py.fixture`): byte copy of CoursIA
     scripts/notebook_tools/notebook_ids.py at blob 7c8ca58374cc (15/12). The
     real organ, not a miniature: these tests pin the insertion the PR gate
-    reads, and it depends on the standard library only. When CoursIA moves
-    its organ, re-copy it -- a stale fixture pins an old contract."""
+    reads, and it depends on the standard library only. A data extension, not
+    `.py`: it is another repository's file mirrored as test data, not harness
+    code (the copy-provenance guard reads every `.py` of this tree). When
+    CoursIA moves its organ, re-copy it -- a stale fixture pins an old
+    contract."""
     organ = repo / "scripts" / "notebook_tools"
     organ.mkdir(parents=True)
-    source = Path(__file__).resolve().parent / "organ_fixtures" / "notebook_ids.py"
+    source = (Path(__file__).resolve().parent / "organ_fixtures"
+              / "notebook_ids.py.fixture")
     organ.joinpath("notebook_ids.py").write_bytes(source.read_bytes())
     return organ / "notebook_ids.py"
 
@@ -1370,7 +1374,8 @@ def _mint_repo(tmp_path: Path) -> Path:
     subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "pr"],
                    check=True, capture_output=True)
     empty = subprocess.run(["git", "-C", str(repo), "mktree"], check=True,
-                           capture_output=True, text=True, input="").stdout.strip()
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", input="").stdout.strip()
     subprocess.run(["git", "-C", str(repo), "update-ref",
                     "refs/remotes/origin/main", empty], check=True,
                    capture_output=True)
