@@ -324,7 +324,7 @@ export const exportDataDefinition = {
         properties: {
             target: { type: 'string', enum: ['task', 'conversation', 'project'] },
             format: { type: 'string', enum: ['xml', 'json', 'csv', 'markdown', 'debug'] },
-            taskId: { type: 'string', description: 'Required for task target, or conversation with json/csv/debug' },
+            taskId: { type: 'string', description: 'Required for task target, or conversation with json/csv' },
             conversationId: { type: 'string', description: 'Required for conversation with xml/markdown' },
             projectPath: { type: 'string', description: 'Required for project' },
             filePath: { type: 'string', description: 'Output file path — RELATIVE, resolved against the MCP server process CWD (the submodule tree), NOT the agent workspace. Absolute Windows paths are rejected by the path guard (drive letter ":"). If omitted, returns content inline.' },

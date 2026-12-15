@@ -774,6 +774,11 @@ describe('#5341 lot 3 — export_data and roosync_diagnose compacted description
         expect(props.filePath?.description).not.toMatch(/#\d{2,}/);
     });
 
+    it('export_data taskId parameter description does not claim a conversation debug format', () => {
+        const props = exportDataDefinition.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.taskId?.description).not.toMatch(/debug/);
+    });
+
     it('notes keep the export_data and roosync_diagnose contract', () => {
         expect(notes).toContain('<a id="export-data"></a>');
         expect(notes).toContain('<a id="roosync-diagnose"></a>');

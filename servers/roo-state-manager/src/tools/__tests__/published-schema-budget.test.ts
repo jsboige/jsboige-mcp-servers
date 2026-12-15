@@ -68,12 +68,14 @@
  *
  * LOWERED — volet A step 3, lot 3 (roo-extensions#5341), 2026-12-15: the two next
  * largest published descriptions were compacted to the same wire contract, their
- * pitfalls moving to docs/TOOL-CONTRACT-NOTES.md (and the export_data filePath
- * parameter description losing its issue reference). Measured on the lot-3 branch at
- * the commit that lowers these ceilings (description + inputSchema): export_data
- * 645 → 400 / 1 669 → 1 662, roosync_diagnose 831 → 384 / 1 461 → 1 461. No contract
- * changed — names, order, types, enums, required and defaults are identical — and no
- * ceiling went up. FROZEN_TOTAL follows: 44 295 → 43 596 (−699).
+ * pitfalls moving to docs/TOOL-CONTRACT-NOTES.md (the export_data filePath parameter
+ * description lost its issue reference and its taskId parameter description no longer
+ * claims a conversation `debug` format, which validateTargetFormat never accepted).
+ * Measured on the lot-3 branch at the commit that lowers these ceilings (description +
+ * inputSchema): export_data 645 → 400 / 1 669 → 1 656, roosync_diagnose 831 → 384 /
+ * 1 461 → 1 461. No contract changed — names, order, types, enums, required and
+ * defaults are identical — and no ceiling went up. FROZEN_TOTAL follows:
+ * 44 295 → 43 590 (−705).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -100,7 +102,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     claudish_traffic: { description: 393, inputSchema: 1273, properties: 6 },
     codebase_search: { description: 434, inputSchema: 668, properties: 5 },
     conversation_browser: { description: 239, inputSchema: 4904, properties: 57 },
-    export_data: { description: 400, inputSchema: 1662, properties: 21 },
+    export_data: { description: 400, inputSchema: 1656, properties: 21 },
     read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
     roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
@@ -122,7 +124,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
  * the #5341 lot-1, lot-2 and lot-3 lowerings (see header).
  */
-const FROZEN_TOTAL = 43_596;
+const FROZEN_TOTAL = 43_590;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
