@@ -53,19 +53,19 @@ _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 #: process itself. This code runs first in the driver and drops that folder
 #: from ``sys.path``. It only looks at the entries the start-up put at the head
 #: of ``sys.path`` -- the current-directory entry and the entries ``PYTHONPATH``
-#: lists -- and stops at the first entry that comes from neither. So an
-#: installation directory (extension modules, standard library, site-packages)
-#: stays put: the driver still imports papermill and the extension modules
-#: when the notebook is stored in one of them. The folder of the notebook
-#: goes, whatever else it is: when ``PYTHONPATH`` lists it and it belongs to
-#: the installation, one ``sys.path`` entry is both the notebook's and the
-#: installation's, it goes as the notebook's, and the driver loses what it
-#: lent (measured on Windows: run from ``<prefix>\DLLs`` with that folder on
-#: ``PYTHONPATH``, ``unicodedata`` is not found any more). The kernel is
-#: another process -- it keeps its working directory and its environment, so
-#: relative reads and local imports in the notebook work as before. Standard
-#: library only (``os`` and ``sys``, both already loaded here), on every
-#: supported Python.
+#: lists -- and stops at the first entry that comes from neither. So the
+#: entries of the installation that are not that folder stay: from
+#: ``site-packages``, from ``<prefix>\DLLs`` and from the standard library's
+#: folder, the driver still starts (measured on Windows, Python 3.11, with
+#: the ``PYTHONPATH`` the service sets). The folder of the notebook goes,
+#: whatever else it is. On Windows (Python 3.11), a notebook kept in
+#: ``<prefix>\DLLs`` with that folder on ``PYTHONPATH``: the raw ``sys.path``
+#: holds it once, at the ``PYTHONPATH`` position; the filter removes that
+#: entry and ``unicodedata`` is not found any more. The kernel is another
+#: process -- it keeps its working directory and its environment, so relative
+#: reads and local imports in the notebook work as before. Standard library
+#: only (``os`` and ``sys``, both already loaded here), on every supported
+#: Python.
 DRIVER_PATH_FILTER = (
     "import os, sys; "
     "folder = os.path.realpath(os.getcwd()); "
