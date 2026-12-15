@@ -97,6 +97,10 @@
 -- A CONCURRENTLY build that fails leaves an INVALID index behind: DROP it and
 -- build again (an invalid index is never used, it blocks the IF NOT EXISTS
 -- re-run, and the reader keeps the predicate of before while it is invalid).
+-- After the build, `ANALYZE roosync_dashboard_messages;`: the planner has no
+-- statistics for an expression index until the table is analysed. Hygiene, not
+-- a measured requirement — on both bench copies the census already went through
+-- the two indexes with no ANALYZE run after the build.
 --
 -- Rollback — the ORDER matters, and the function is NOT dropped while an RSM
 -- host is running. A reader that has probed "both indexes VALID" keeps that
