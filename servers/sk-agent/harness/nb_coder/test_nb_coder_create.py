@@ -100,6 +100,58 @@ def test_verify_structure_create_count_and_signature(tmp_path):
     assert v3["ok"] is False and v3["stale_outputs"] == [1]      # outputs must come from EXECUTION
 
 
+@pytest.mark.parametrize("source_type,declared,written,coerced", [
+    ("raw", "markdown", "raw", [[0, "markdown", "raw"]]),
+    ("raw", "raw", "raw", []),
+    ("markdown", "raw", "markdown", [[0, "raw", "markdown"]]),
+])
+def test_create_non_executable_source_type(tmp_path, source_type, declared, written, coerced):
+    text = "---\nimage: assets/example.png\n---"
+    src = write_nb(tmp_path / "source.ipynb", [{"cell_type": source_type, "source": text}])
+    built = write_nb(tmp_path / "built.ipynb", [])
+    rep = D.apply_create(built, {"cells": [{"cell_type": declared, "source": text}]},
+                         [source_type])
+    cell = D._cells(built)[0]
+    assert cell == {"cell_type": written, "id": "cell-000", "metadata": {},
+                    "source": D._lines(text)}
+    assert rep["type_coerced"] == coerced
+    gate = D.verify_structure_create(src, built)
+    assert gate["ok"] and gate["type_mismatch_idx"] == []
+    assert D.build_view(src) == D.build_view(built)
+
+
+def test_create_raw_over_code_is_skipped(tmp_path):
+    src = write_nb(tmp_path / "source.ipynb", [{"cell_type": "code", "source": "x"}])
+    built = write_nb(tmp_path / "built.ipynb", [])
+    rep = D.apply_create(built, {"cells": [{"cell_type": "raw", "source": "x"}]}, ["code"])
+    assert rep["errors"] and D._cells(built) == []
+    gate = D.verify_structure_create(src, built)
+    assert not gate["ok"] and gate["type_mismatch_idx"] == []
+
+
+def test_create_code_markdown_swap_stays_strict(tmp_path):
+    src = write_nb(tmp_path / "source.ipynb", [{"cell_type": "code", "source": "x"}])
+    built = write_nb(tmp_path / "built.ipynb", [])
+    rep = D.apply_create(built, {"cells": [{"cell_type": "markdown", "source": "x"}]},
+                         ["code"])
+    assert rep["type_coerced"] == []
+    gate = D.verify_structure_create(src, built)
+    assert not gate["ok"] and gate["type_mismatch_idx"] == [0]
+
+
+def test_create_without_raw_preserves_existing_cells(tmp_path):
+    built = write_nb(tmp_path / "built.ipynb", [])
+    payload = {"cells": [{"cell_type": "markdown", "source": "title"},
+                         {"cell_type": "code", "source": "x = 1"}]}
+    rep = D.apply_create(built, payload, ["markdown", "code"])
+    assert rep["type_coerced"] == []
+    assert D._cells(built) == [
+        {"cell_type": "markdown", "id": "cell-000", "metadata": {}, "source": ["title"]},
+        {"cell_type": "code", "id": "cell-001", "metadata": {}, "source": ["x = 1"],
+         "execution_count": None, "outputs": []},
+    ]
+
+
 # ---------------------------------------------------------------- canonical meta
 def test_series_canonical_meta_picks_csharp_twin(tmp_path):
     repo = tmp_path
