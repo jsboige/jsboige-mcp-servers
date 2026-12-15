@@ -55,14 +55,17 @@ _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 #: of ``sys.path`` -- the current-directory entry and the entries ``PYTHONPATH``
 #: lists -- and stops at the first entry that comes from neither. So an
 #: installation directory (extension modules, standard library, site-packages)
-#: stays put, and a notebook stored in one of them still runs -- unless that
-#: folder is the notebook's and ``PYTHONPATH`` lists it: it then goes as the
-#: notebook's folder, and the driver loses what it lent (measured on Windows:
-#: run from ``<prefix>\DLLs`` with that folder on ``PYTHONPATH``, ``unicodedata``
-#: is not found any more). The kernel is another process -- it keeps its
-#: working directory and its environment, so relative reads and local imports
-#: in the notebook work as before. Standard library only (``os`` and ``sys``,
-#: both already loaded here), on every supported Python.
+#: stays put: the driver still imports papermill and the extension modules
+#: when the notebook is stored in one of them. The folder of the notebook
+#: goes, whatever else it is: when ``PYTHONPATH`` lists it and it belongs to
+#: the installation, one ``sys.path`` entry is both the notebook's and the
+#: installation's, it goes as the notebook's, and the driver loses what it
+#: lent (measured on Windows: run from ``<prefix>\DLLs`` with that folder on
+#: ``PYTHONPATH``, ``unicodedata`` is not found any more). The kernel is
+#: another process -- it keeps its working directory and its environment, so
+#: relative reads and local imports in the notebook work as before. Standard
+#: library only (``os`` and ``sys``, both already loaded here), on every
+#: supported Python.
 DRIVER_PATH_FILTER = (
     "import os, sys; "
     "folder = os.path.realpath(os.getcwd()); "
