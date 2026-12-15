@@ -130,15 +130,28 @@ def test_async_driver_path_filter_drops_folder_arriving_through_pythonpath(
     assert Path(filtered.stdout.strip()).resolve() == stdlib_inspect
 
 
-def test_async_driver_path_filter_keeps_papermill_importable_from_its_own_folder():
-    """A notebook stored where papermill itself is installed (site-packages):
-    the working-directory entry goes, the installation entry stays."""
+def _installation_folder(which):
+    """A folder that belongs to the installation and sits on ``sys.path``."""
     import papermill
 
-    site_dir = Path(papermill.__file__).resolve().parent.parent
+    if which == "site-packages":
+        return Path(papermill.__file__).resolve().parent.parent
+    # Windows lists the interpreter's extension modules before its library.
+    return Path(sysconfig.get_path("platstdlib")).parent / "DLLs"
+
+
+@pytest.mark.parametrize("which", ["site-packages", "extension-dir"])
+def test_async_driver_path_filter_keeps_papermill_importable_from_its_own_folder(which):
+    """A notebook stored in a folder of the installation itself: the
+    working-directory entry goes, the installation entries stay."""
+    import papermill
+
+    folder = _installation_folder(which)
+    if not folder.is_dir():
+        pytest.skip(f"this interpreter has no {which} folder")
     run = _run_probe(
-        _filter_then("import papermill; print(len(papermill.__file__))"),
-        cwd=site_dir,
+        _filter_then("import papermill, unicodedata; print(papermill.__file__)"),
+        cwd=folder,
     )
     assert run.returncode == 0, run.stderr
-    assert run.stdout.strip().isdigit()
+    assert Path(run.stdout.strip()).resolve() == Path(papermill.__file__).resolve()
