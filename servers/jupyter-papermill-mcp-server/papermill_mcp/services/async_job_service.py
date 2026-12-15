@@ -114,6 +114,12 @@ class ExecutionJob:
     partial_output_path: Optional[str] = None
     #: Lignes écartées par les bornes de journal (#5376) — visible, jamais tu.
     dropped_log_lines: int = 0
+    #: Lignes écartées en tête de chaque flux (#5376) : ``stdout_buffer[0]``
+    #: est la ligne absolue ``stdout_dropped_lines`` du flux. Le curseur de
+    #: ``get_job_logs`` reste un numéro de ligne absolu quand la borne fait
+    #: glisser le tampon.
+    stdout_dropped_lines: int = 0
+    stderr_dropped_lines: int = 0
 
     @property
     def duration_seconds(self) -> Optional[float]:
@@ -677,6 +683,10 @@ class AsyncJobService:
                 del lines[:overflow]
                 if lines is job.log_entries:
                     job.dropped_log_lines += overflow
+                elif stream == "stdout":
+                    job.stdout_dropped_lines += overflow
+                else:
+                    job.stderr_dropped_lines += overflow
 
     def _descendants_of(self, job: ExecutionJob) -> List[Any]:
         """Descendants vivants du processus d'un job (psutil), avant l'arrêt."""
@@ -797,10 +807,16 @@ class AsyncJobService:
 
         Args:
             job_id: ID du job
-            since_line: Ligne de départ pour la pagination
+            since_line: Ligne de départ pour la pagination — numéro de ligne
+                absolu dans le flux (le ``next_line`` d'une réponse
+                précédente). La borne de journal (#5376) fait glisser le
+                tampon, pas le curseur.
 
         Returns:
-            Dictionary avec chunks de logs
+            Dictionary avec chunks de logs ; ``stdout_skipped_lines`` /
+            ``stderr_skipped_lines`` comptent les lignes postérieures au
+            curseur déjà écartées par la borne (un curseur trop ancien se
+            voit, il ne se devine pas).
         """
         with self.lock:
             if job_id not in self.jobs:
@@ -812,15 +828,16 @@ class AsyncJobService:
 
             job = self.jobs[job_id]
 
-            stdout_chunk = (
-                job.stdout_buffer[since_line:]
-                if since_line < len(job.stdout_buffer)
-                else []
+            def from_cursor(buffer: List[str], dropped: int) -> Tuple[List[str], int]:
+                # buffer[0] est la ligne absolue `dropped` du flux.
+                start = max(since_line - dropped, 0)
+                return buffer[start:], max(dropped - since_line, 0)
+
+            stdout_chunk, stdout_skipped = from_cursor(
+                job.stdout_buffer, job.stdout_dropped_lines
             )
-            stderr_chunk = (
-                job.stderr_buffer[since_line:]
-                if since_line < len(job.stderr_buffer)
-                else []
+            stderr_chunk, stderr_skipped = from_cursor(
+                job.stderr_buffer, job.stderr_dropped_lines
             )
 
             return {
@@ -828,7 +845,12 @@ class AsyncJobService:
                 "job_id": job_id,
                 "stdout_chunk": stdout_chunk,
                 "stderr_chunk": stderr_chunk,
-                "next_line": max(len(job.stdout_buffer), len(job.stderr_buffer)),
+                "stdout_skipped_lines": stdout_skipped,
+                "stderr_skipped_lines": stderr_skipped,
+                "next_line": max(
+                    job.stdout_dropped_lines + len(job.stdout_buffer),
+                    job.stderr_dropped_lines + len(job.stderr_buffer),
+                ),
                 "stdout_eof": job.status
                 in [
                     JobStatus.SUCCEEDED,
