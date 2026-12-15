@@ -1,6 +1,6 @@
 # 📊 `roosync_dashboard(action: "user_questions")` — les questions posées au user
 
-**Version** : tranche 2 de roo-extensions#5295
+**Version** : tranches 1–3 de roo-extensions#5295
 **Serveur MCP** : roo-state-manager
 **Nature** : **lecture seule** — l'action n'écrit rien, ni sur un dashboard ni ailleurs.
 
@@ -211,6 +211,71 @@ encore de sonde, et aucun texte réel n'en imite une.
 
 ---
 
+## ✍️ Les champs du mandat à l'append (tranche 3)
+
+À l'`append` d'une déclaration `ASK-USER`, le RSM lit les **quatre champs
+requis** du format user du 25/09 — (1) ce qui se passe, (2) ce qui est demandé
+(oui/non, a/b/c), (3) ce qui arrive sans réponse, (4) ce que la lane
+recommande — et l'**échéance**, facultative (« s'il y en a une »). Une entrée à
+laquelle il manque un champ requis **passe quand même** : la réponse nomme les
+champs non détectés. Le refus chiffré est une décision séparée, à prendre sur
+une semaine de mesure du taux d'entrées incomplètes (#5295) ; cette tranche ne
+refuse rien.
+
+| Champ de la réponse (`append`) | Contenu |
+|---|---|
+| `askUserMandate` | `{ missing, deadlineAbsent, split }` — présent seulement sur une déclaration ASK-USER ; absent pour une fermeture, une sonnerie, un cross-post ou un append ordinaire |
+| `missing` | les champs requis non détectés, dans l'ordre du mandat (`contexte`, `demande`, `sans-reponse`, `reco`) |
+| `deadlineAbsent` | l'échéance n'est pas écrite — jamais comptée dans `missing` |
+| `split` | l'entrée porte un marqueur `[PART n/N]` : un champ peut être dans l'autre partie |
+| `warning` · `message` | l'avis `[ASK-USER #5295] l'append est passé, sans blocage. Champs du mandat non détectés dans l'entrée : …` — absent quand l'entrée est complète |
+
+**Ce qui est lu, et comment** (`src/services/roosync/user-question-mandate-fields.ts`,
+pur et synchrone, aucune I/O ; grammaire neuve en classes explicites — pas de
+`\b`, `\w`, `\d`) :
+
+- **les trois formes d'écriture** de #5104 (champs numérotés, titre + champs,
+  tableau) portent les mêmes mots ; la lecture est **généreuse** (un champ lu
+  « présent » par erreur ne tait qu'un avis) ;
+- **vocabulaire mesuré** : `Attendu`, `Choix`, `oui/non`, `(a) ou (b)`,
+  `Je recommande` / `Recommande :`, `il se passe` ; « sans réponse depuis N j »
+  est un âge (collecteur `AGE_APPROX_RE`), pas le champ 3 ;
+- **le contexte** (champ 1) est lu sous son étiquette, comme titre de question
+  (titre, puce, gras, tableau, `?`, `Q18`, `#NNNN`), ou dans une phrase de
+  prose qui dit la situation (≥ 60 caractères, hors renvoi au registre et hors
+  phrases des autres champs) ; une entrée sur une seule ligne est lue entière ;
+- **aucun verdict** pour ce qui ne pose rien : fermeture `[ASK-USER][CLOS]` ou
+  « plus aucune question ouverte » (sauf si la même ligne annonce une question
+  ou un geste attendu), sonnerie `[ASK-USER][DEGRADED-ESCALATION]` ou tag
+  `degraded-escalation`, cross-post derrière le tag `ask-user` (`[REPLY]`,
+  `[DONE]`…) ;
+- **l'entrée est lue comme un tout** : une entrée consolidée est complète quand
+  chaque champ est écrit au moins une fois. Le découpage par question reste
+  celui du collecteur — pas de second parseur.
+
+**Point de mesure** (rejeu du module pur sur les entrées `ASK-USER` du
+`global` depuis le 14/11, parties `[PART i/N]` recollées, 2 908 entrées =
+2 392 appends dont 1 au corps vide, soit 2 391 lus, mesuré le 14/12) :
+2 236 déclarations — **1 953 complètes, 283 signalées (12,7 %)** — et 155 sans
+verdict (125 entrées non revendiquées par le déclencheur, 30 fermetures ; une
+fermeture n'est pas une déclaration). Une entrée signalée est typiquement une
+**vue du registre** qui liste des identifiants sans réécrire les champs du
+mandat. Pour la semaine de mesure, le même rejeu se refait en important le
+module TypeScript avec `node` et en lui passant `(tags, content)` de chaque
+append.
+
+Un append **dédupliqué** (même `messageId` déjà présent, `deduplicated: true`)
+est ignoré : ni contrôle ni avis (`askUserMandate` absent). `split` est vrai
+pour un marqueur `[PART n/N]` seul sur sa ligne ou ouvrant la ligne de
+déclaration (`**[PART 1/2]** [ASK-USER] …`).
+
+Hors périmètre : le parseur du collecteur (`collect_open_user_questions.py`,
+#5104 volet 4) et tout verdict sur le fond d'une question. Le critère « comment
+vérifier qu'elle est morte » (#3656) n'est pas dans la liste des cinq champs de
+l'issue et n'est pas contrôlé.
+
+---
+
 ## 🚧 Limites connues (mesurées ou dites comme supposées)
 
 - **Aucun lecteur de sonde n'est branché** : une question qui porte une sonde
@@ -265,5 +330,9 @@ encore de sonde, et aucun texte réel n'en imite une.
 - `src/services/roosync/__tests__/user-question-death-probe.test.ts` — la
   grammaire des sondes et `peekDeathProbe` (ce qu'une sonde dit avant tout
   lecteur).
+- `src/services/roosync/user-question-mandate-fields.ts` et
+  `__tests__/user-question-mandate-fields.test.ts` — le contrôle des champs du
+  mandat (tranche 3) ; `src/tools/roosync/__tests__/dashboard-ask-user-mandate.test.ts`
+  — le même contrôle à l'append.
 - roo-extensions **#5341** (EPIC #5338) — cliquet de budget de schéma publié,
   descriptions compactes.

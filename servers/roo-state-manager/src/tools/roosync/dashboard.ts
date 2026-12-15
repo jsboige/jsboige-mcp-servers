@@ -138,6 +138,12 @@ import {
   isGdriveConflictCopyFile,
   canonicalKeyOfFork,
 } from '../../services/roosync/DashboardMirrorService.js';
+// #5295 (tranche 3) — champs du mandat user (format du 25/09) sur un append ASK-USER.
+import {
+  checkAskUserMandate,
+  formatAskUserMandateAdvisory,
+  type AskUserMandateCheck,
+} from '../../services/roosync/user-question-mandate-fields.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -9951,6 +9957,14 @@ export interface DashboardResult {
   /** Advisory warning (#2306). Non-blocking hint for agents about suboptimal usage patterns. */
   warning?: string;
   /**
+   * #5295 (tranche 3) — contrôle des champs du mandat user (format du 25/09)
+   * sur un append ASK-USER. Présent seulement quand l'append est une
+   * déclaration ASK-USER (une fermeture, une sonnerie ou un cross-post ne pose
+   * rien : absent, pas un objet vide). L'append passe toujours ; les champs
+   * manquants sont dans `warning` et `message`.
+   */
+  askUserMandate?: AskUserMandateCheck;
+  /**
    * #3276 idempotent append: true when the append was SKIPPED because an entry
    * with the same caller-provided `messageId` already exists (transcript-fork
    * double-execution guard). Present only on `append` results, and only when
@@ -11289,6 +11303,11 @@ async function handleAppend(
   // persistance ([tags: …]), la détection de cycle scheduler (#1442) et la
   // réponse de l'outil.
   const normalizedTags = args.tags ? normalizeDashboardTags(args.tags) : [];
+  // #5295 (tranche 3) — un append ASK-USER auquel il manque un champ du mandat
+  // (format du 25/09) passe ; la réponse nomme les champs non détectés. Le
+  // contenu est lu entier, avant le découpage en parties (#1589).
+  const askUserMandate = checkAskUserMandate(normalizedTags, args.content);
+  const askUserMandateAdvisory = askUserMandate ? formatAskUserMandateAdvisory(askUserMandate) : undefined;
   const newMessages: IntercomMessage[] = contentParts.map((partContent, idx) => ({
     // First part inherits the caller-provided messageId (so consumers that
     // referenced it via `messageId` still resolve). Subsequent parts get fresh
@@ -11935,7 +11954,11 @@ async function handleAppend(
             : `sous le seuil de condensation ${Math.round(PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / 1024)} Ko`}.`
         : undefined,
       storeMissing ? "[B2 #4131] store G: absent à l'entrée — écriture tentée en mode PG-seul" : undefined,
+      // #5295 (tranche 3) — avis de champs manquants sur un append ASK-USER.
+      askUserMandateAdvisory,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
+    // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
+    ...(askUserMandate ? { askUserMandate } : {}),
     // #4286 — le miroir différé est un état, pas une panne : l'appelant doit
     // savoir que le fichier suit derrière (il ne peut pas en déduire l'inverse
     // d'un simple succès).
@@ -11947,7 +11970,7 @@ async function handleAppend(
       writeMs,
       ...(Object.keys(writeStages).length > 0 ? { writeBreakdown: writeStages } : {})
     },
-    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}`
+    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}`
   };
 }
 
