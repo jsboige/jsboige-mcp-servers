@@ -277,6 +277,48 @@ describe('RooStorageDetector', () => {
     });
 
     // ============================================================
+    // Recherche des emplacements — un seul parcours par répertoire de base (#5431)
+    // ============================================================
+
+    describe('findPotentialStorageLocations', () => {
+        type DetectorInternals = {
+            COMMON_ROO_PATHS: string[];
+            findPotentialStorageLocations(): Promise<string[]>;
+        };
+        const detector = RooStorageDetector as unknown as DetectorInternals;
+        const globCwds = () => mockGlob.mock.calls.map((call) => (call[1] as { cwd: string }).cwd);
+
+        test('parcourt chaque répertoire de base une seule fois, tous les noms d\'extension en alternative d\'un seul glob', async () => {
+            await detector.findPotentialStorageLocations();
+
+            expect(detector.COMMON_ROO_PATHS.length).toBeGreaterThan(0);
+            expect(globCwds()).toEqual(detector.COMMON_ROO_PATHS);
+            for (const call of mockGlob.mock.calls) {
+                expect(call[0]).toBe('**/{saoudrizwan.claude-dev-*,claude-dev*,roo*,cline*,zoo-code*,zoocodeorgan*}');
+            }
+        });
+
+        test('ne parcourt pas un répertoire de base inaccessible', async () => {
+            mockAccess.mockImplementation(async (basePath: string) => {
+                if (basePath === detector.COMMON_ROO_PATHS[0]) {
+                    throw new Error('ENOENT');
+                }
+            });
+
+            await detector.findPotentialStorageLocations();
+
+            expect(globCwds()).toEqual(detector.COMMON_ROO_PATHS.slice(1));
+        });
+
+        test('ne garde que les répertoires, sans doublon', async () => {
+            mockGlob.mockResolvedValue(['/ext/roo-cline', '/ext/roo-cline', '/ext/roo-notes.md']);
+            mockStat.mockImplementation(async (target: string) => ({ isDirectory: () => !target.endsWith('.md') }));
+
+            await expect(detector.findPotentialStorageLocations()).resolves.toEqual(['/ext/roo-cline']);
+        });
+    });
+
+    // ============================================================
     // Gestion des erreurs
     // ============================================================
 
