@@ -16,6 +16,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Adressage par `index` et/ou `cell_id` ; les deux ensemble doivent désigner la même cellule
   - Résultat : écho de la cellule écrite (`index`, `id`, `previous_source`, `previous_source_truncated`, `previous_sha256`, `new_sha256`)
   - `dry_run=True` : valide l'adressage sans écrire (#4969)
+- `normalize_notebook_newlines` - Réécrire un notebook avec des fins de ligne LF, sans rien changer d'autre
+  - CRLF et CR seuls deviennent LF ; cellules, sorties et mise en page sont conservées à l'octet près
+  - Résultat : `rewritten`, `cr_before`, `cr_after` ; un chemin qui n'est pas un notebook `.ipynb` lisible est refusé et laissé intact (EPITA #3727 item 74, roo-extensions#5437)
 - **`read_cells`** 🆕 - **Outil consolidé** pour lire des cellules (remplace `read_cell`, `read_cells_range`, `list_notebook_cells`)
   - Mode `single` : Lire une cellule spécifique
   - Mode `range` : Lire une plage de cellules

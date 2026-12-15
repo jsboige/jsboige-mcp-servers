@@ -221,6 +221,18 @@ class NotebookService:
         """
         return await self.crud_service.remove_cell(path, index)
 
+    async def normalize_newlines(self, path: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Rewrite a notebook with LF line endings, changing nothing else.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.normalize_newlines(path)
+
     async def update_cell(
         self,
         path: Union[str, Path],
