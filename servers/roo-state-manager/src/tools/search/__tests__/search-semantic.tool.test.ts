@@ -4847,9 +4847,21 @@ describe('#4992 agent-written reports', () => {
 					}
 				}
 			]);
-			mockQdrantClient.retrieve.mockResolvedValue(parent ? [
-				{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: parent.role, source: parent.source, content: parent.content } }
-			] : []);
+			// A store returns ONLY the payload keys the retrieve asks for. The mock
+			// honours `with_payload.include`, so a key the engine forgets to request
+			// is absent here as it would be on a live Qdrant.
+			mockQdrantClient.retrieve.mockImplementation(async (_collection: string, params: any) => {
+				if (!parent) return [];
+				const stored: Record<string, unknown> = {
+					chunk_index: 1, chunk_type: 'message_exchange', role: parent.role, content: parent.content,
+					...(parent.source === undefined ? {} : { source: parent.source })
+				};
+				const include: string[] | undefined = params?.with_payload?.include;
+				return [{
+					id: splitChunkId('split-original', 1),
+					payload: Object.fromEntries(Object.entries(stored).filter(([key]) => !include || include.includes(key)))
+				}];
+			});
 			const result = await searchTasksByContentTool.handler(
 				{ search_query: 'cadence' },
 				makeCache(),
@@ -4874,6 +4886,18 @@ describe('#4992 agent-written reports', () => {
 		// Parent unreadable (no row retrieved): fail-closed.
 		const unresolved = await run(null);
 		expect(unresolved.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+
+		// NanoClaw P3 (review of ms#2185): source, role and content are read on
+		// the SAME point — the parent. This fragment says `claude-code` while its
+		// parent is a Roo archive: the parent's text is not promoted to
+		// `agent_syntheses` on the strength of the FRAGMENT's source.
+		const divergent = await run({ content: KEEPER_ARBITRAGES, role: 'assistant', source: 'roo' });
+		expect(divergent.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+
+		// Parent source not retrieved (points written before the field): no
+		// certifiable author either.
+		const unsourced = await run({ content: KEEPER_ARBITRAGES, role: 'assistant' });
+		expect(unsourced.results[0].chunks[0].authorship_bin).toBe('indeterminate');
 	});
 
 	test('#4992 (iv) rollback: SEMANTIC_AUTHORSHIP_BINS=0 carries no bin and renders no counters', async () => {
@@ -4893,6 +4917,38 @@ describe('#4992 agent-written reports', () => {
 			const parsed = JSON.parse(getTextContent(result));
 			expect(parsed.results[0].chunks[0].authorship_bin ?? null).toBeNull();
 			expect(parsed.current_machine.authorship_bins).toEqual({
+				human_passages: 0,
+				agent_syntheses: 0,
+				indeterminate: 0,
+				human_passages_other: 0,
+				enabled: false
+			});
+
+			// NanoClaw P2 (review of ms#2185): an UNRESOLVED continuation obeys the
+			// rollback too. `classifyToolContinuations` still runs with the bins
+			// off — the machine-output malus is on by default — and used to force
+			// `indeterminate` on it regardless of the switch. The `unknown` status
+			// proves the unresolved path was taken.
+			mockQdrantClient.retrieve.mockResolvedValue([]);
+			mockQdrantClient.query.mockResolvedValue([
+				{
+					score: 0.9,
+					payload: {
+						task_id: 'task-unresolved', chunk_id: 'unresolved-part-2', original_chunk_id: 'unresolved-original',
+						chunk_index: 2, total_chunks: 3, chunk_type: 'message_exchange', role: 'user',
+						source: 'claude-code', content: CONTINUATION, host_os: 'h1'
+					}
+				}
+			]);
+			const unresolved = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+				{ search_query: 'cadence' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			)));
+			expect(unresolved.results[0].chunks[0].tool_continuation_status).toBe('unknown');
+			expect(unresolved.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+			expect(unresolved.current_machine.authorship_bins).toEqual({
 				human_passages: 0,
 				agent_syntheses: 0,
 				indeterminate: 0,

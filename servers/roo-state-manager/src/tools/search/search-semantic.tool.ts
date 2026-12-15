@@ -1487,7 +1487,11 @@ async function classifyToolContinuations(
             // body, skill body, …) is a property of the WHOLE message and its
             // part 1 carries the kind; without it a continuation of a command body
             // could only be certified human prose.
-            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind'] },
+            // #4992 (iv): 'source' — the authorship bin of a continuation is its
+            // parent's, source included. One message, one provenance: the source
+            // read here is the one stored on the parent point, never the one the
+            // continuation fragment carries.
+            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind', 'source'] },
             with_vector: false,
         });
         for (const point of points ?? []) {
@@ -1564,8 +1568,15 @@ async function classifyToolContinuations(
                 // #4992 (iv): authorship is a property of the WHOLE message on
                 // this path too — a continuation carries no opening of its own
                 // to test, so its bin is the parent's (part 1), read from the
-                // parent's role and content.
-                result.authorshipBin = effectiveAuthorshipBin(result.metadata.source, point.payload?.role, original);
+                // parent's role and content. Source, role and content are the
+                // parent's THREE TOGETHER: mixing the fragment's source with the
+                // parent's role promoted a parent text on the strength of another
+                // message's provenance (P3 of the NanoClaw review of ms#2185).
+                // In practice the two agree — `splitChunk` spreads the
+                // message-level `source` and `role` into every part — but the
+                // parent is the reference, and a parent whose source was not
+                // retrieved stays `indeterminate` (fail-closed).
+                result.authorshipBin = effectiveAuthorshipBin(point.payload?.source, point.payload?.role, original);
                 diagnostics.classified++;
             }
         }
@@ -1577,8 +1588,11 @@ async function classifyToolContinuations(
         if (!result.toolContinuationStatus) {
             result.toolContinuationStatus = 'unknown';
             // #4992 (iv): an unresolved continuation has no certifiable author
-            // either — fail-closed, like its status.
-            result.authorshipBin = 'indeterminate';
+            // either — fail-closed, like its status. Under the SAME switch as
+            // every other write of the bin: this function still runs with the
+            // bins off (the machine-output malus is on by default), and nothing
+            // must be carried then (P2 of the NanoClaw review of ms#2185).
+            if (isAuthorshipBinsEnabled()) result.authorshipBin = 'indeterminate';
             diagnostics.unresolved.push(result.metadata.chunk_id ?? result.originalChunkId ?? result.taskId);
         }
     }
