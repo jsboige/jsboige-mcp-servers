@@ -2,6 +2,7 @@
 # --- provenance ---------------------------------------------------------------
 # Canonical home is sk-agent: ms#2208 (creation-mode operator notebook).
 # Authored here -- no vllm counterpart.
+# Harness base is the vllm re-copy @ 7a09e1caec22441d9402ab25a222206c8905bfe1.
 # -----------------------------------------------------------------------------
 """Offline pins for --operator-notebook (ms#2208): a whole notebook built by the lane
 operator replaces the coder on a fresh creation run. Admitted only when
