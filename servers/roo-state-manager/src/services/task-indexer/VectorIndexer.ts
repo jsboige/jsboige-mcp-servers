@@ -1060,21 +1060,25 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
  * `harness_turn_kind` carry no payload index, so Qdrant can only serve it point by
  * point: the payload of EVERY point of the task is re-read, at every pass, even
  * when nothing is pending. Measured read-only on the production collection
- * (15/12, Qdrant 1.20.2, 25.8 M points): 29–50 ms on a 1 590-point task; on a
- * 338 920-point task the count hit the 60 s timeout, twice out of twice — a read
- * held for a minute, and since a timed-out group is no measured zero, re-issued
- * by the next pass. Neither shortcut is an existence test there:
- * `scroll(limit: 1)` took 12 s and `exact: false` answered 84 729 — an estimate
- * is not a zero.
+ * (15/12, Qdrant 1.20.2, 25.8 M points), on the first read of a task: 382 ms at
+ * 1 590 points, 1.2 s at 2 192, 4.4 s at 3 518, 7.0 s at 6 198, 8.7 s at 10 006,
+ * 23 s at 29 729, 30 s at 50 347 — 0.5–1.25 ms per point — and the 60 s timeout
+ * (HTTP 500) from 152 591 points on, 4 reads out of 4. Read again within
+ * seconds, the same count costs 18–38 µs per point — consistent with a read that
+ * loads the task's payload pages the first time, not a fixed cost. Neither
+ * shortcut is an existence test there: `scroll(limit: 1)` took 12 s and
+ * `exact: false` answered 84 729 — an estimate is not a zero.
  *
  * So the size comes first, from the planner (`exact: false` on the indexed
  * `task_id`: 5–36 ms). Up to {@link RESTAMP_WIDE_MAX_POINTS} points the gate is
  * the #5367 request, unchanged. Above it the gate is INDEX-SERVED: `contentHash`
  * is a keyword index and the twin of a skipped sub-chunk carries the sub-chunk's
  * own hash (both dedups skip on it), so the count walks the group's hashes, not
- * the task — 55 ms for 50 hashes, 2.4 s for 2 000 on that same 338 920-point
- * task, hence batches of {@link RESTAMP_HASH_BATCH}. A point of the same message
- * that an older build cut differently is no twin and is outside that scope.
+ * the task — 40–594 ms for 50 hashes on tasks of 2 192 to 338 920 points, 2.4 s
+ * for 2 000, hence batches of {@link RESTAMP_HASH_BATCH}. A point of the same
+ * message that an older build cut differently is no twin and is outside that
+ * scope; reaching it again on a wide task takes a payload index on
+ * `message_index` and `harness_turn_kind`, which this does not build.
  *
  * And a group that MEASURED ZERO — every request answered 0 — is not asked again
  * for {@link RESTAMP_REVERIFY_MS}: the kind is stamped at extraction, so a point
@@ -1083,10 +1087,13 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
  * the next pass asks again.
  */
 
-/** #5442: up to this many points a task is counted with the #5367 filter (≈180 µs per point cold: ≤ 1.8 s). */
-export const RESTAMP_WIDE_MAX_POINTS = 10_000;
+/**
+ * #5442: up to this many points a task is counted with the #5367 filter. First read measured
+ * 382 ms at 1 590 points and 1.2 s at 2 192; the limit sits between the two.
+ */
+export const RESTAMP_WIDE_MAX_POINTS = 2_000;
 
-/** #5442: hashes per index-served `count` above the wide limit (≈1.2 ms per hash cold: ≤ 1.2 s). */
+/** #5442: hashes per index-served `count` above the wide limit (40–594 ms measured for 50, 2.4 s for 2 000). */
 export const RESTAMP_HASH_BATCH = 1_000;
 
 /** #5442: how long a group that measured zero is not asked again. */

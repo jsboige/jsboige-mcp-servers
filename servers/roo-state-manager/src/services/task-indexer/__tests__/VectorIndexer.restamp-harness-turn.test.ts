@@ -380,7 +380,7 @@ describe('VectorIndexer — #5367 a pass re-stamps the harness kind on earlier p
 
 			expect(result).toEqual({ messages: 1, stamped: 2, failed: 0 });
 			// The three numbers are measured decisions (see the function): a change is a new measure.
-			expect([RESTAMP_WIDE_MAX_POINTS, RESTAMP_HASH_BATCH, RESTAMP_REVERIFY_MS]).toEqual([10_000, 1_000, 24 * 60 * 60 * 1000]);
+			expect([RESTAMP_WIDE_MAX_POINTS, RESTAMP_HASH_BATCH, RESTAMP_REVERIFY_MS]).toEqual([2_000, 1_000, 24 * 60 * 60 * 1000]);
 			// The probe: the planner's estimate on the indexed task_id.
 			expect(mockCount.mock.calls.map(c => c[1]).filter(isSizeProbe))
 				.toEqual([{ filter: { must: [{ key: 'task_id', match: { value: TASK } }] }, exact: false }]);
@@ -424,7 +424,7 @@ describe('VectorIndexer — #5367 a pass re-stamps the harness kind on earlier p
 		const restore = silenceConsole();
 		try {
 			restampPending(500);
-			taskSize(10_001); // the first size above the 10 000-point limit
+			taskSize(RESTAMP_WIDE_MAX_POINTS + 1); // the first size above the limit
 			const input = expansion(RESTAMP_HASH_BATCH * 2 + 5);
 
 			const result = await restampHarnessTurnKinds(input);
@@ -454,11 +454,11 @@ describe('VectorIndexer — #5367 a pass re-stamps the harness kind on earlier p
 	});
 
 	test('11. #5442 a sub-chunk handed without its hash is hashed the way phase A stores it (the sweep)', async () => {
-		const { restampHarnessTurnKinds } = await freshModule();
+		const { restampHarnessTurnKinds, RESTAMP_WIDE_MAX_POINTS } = await freshModule();
 		const restore = silenceConsole();
 		try {
 			restampPending(1);
-			taskSize(10_001);
+			taskSize(RESTAMP_WIDE_MAX_POINTS + 1);
 
 			const result = await restampHarnessTurnKinds([{ chunk: EXPANSION }]);
 
