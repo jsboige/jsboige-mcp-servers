@@ -415,6 +415,50 @@ def register_notebook_tools(app: FastMCP) -> None:
                 "success": False,
             }
 
+    @app.tool()
+    async def normalize_papermill_paths(path: str) -> Dict[str, Any]:
+        """
+        Réduit les chemins Papermill d'un notebook au nom du fichier.
+
+        Papermill écrit dans ``metadata.papermill.input_path`` et
+        ``metadata.papermill.output_path`` les chemins absolus de la machine
+        qui l'a exécuté. Cette opération remplace chacun par le nom du fichier,
+        et rien d'autre : les cellules, les sorties (base64 compris), les ``id``
+        de cellules et les fins de ligne du fichier sont réécrits à l'octet
+        près. Le fichier n'est réécrit que si au moins une valeur change.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``normalized`` (clé -> nouveau nom de fichier), ``skipped`` (clé ->
+            raison de ne pas y toucher) et ``reason`` quand rien n'a été réécrit
+
+        Examples:
+            # Réduire les deux chemins au nom du fichier
+            normalize_papermill_paths("nb.ipynb")
+        """
+        try:
+            logger.info(f"Normalizing papermill paths in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.normalize_papermill_paths(path),
+                "normalize_papermill_paths",
+            )
+            logger.info(f"Successfully normalized papermill paths in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(
+                f"Error normalizing papermill paths in notebook {path}: {e}"
+            )
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
     # ============================================================================
     # DEPRECATED WRAPPERS - Commentés Phase 6c (2025-10-10)
     # Ces wrappers ont été remplacés par les outils consolidés (Phase 1A + 1B).
