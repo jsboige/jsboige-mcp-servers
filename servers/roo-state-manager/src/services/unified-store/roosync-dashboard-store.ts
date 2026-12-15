@@ -603,13 +603,33 @@ export interface TaggedDashboardCensus {
  * Rides the dedicated archive reader like the batch reads: one query, the same
  * connect and statement bounds, the same race, the same gap vocabulary.
  *
- * The rows are matched by tag OR by the leading [TAG] token of the body, so the
- * query scans the body text. Measured 29/11 (127 061 archived rows, tags
- * degraded+repaired, 1 313 rows served): without `key` 3.6 s on a cold cache,
- * 0.61 s warm — the cold figure is past ARCHIVE_STATEMENT_TIMEOUT_MS and
- * ARCHIVE_BATCH_TIMEOUT_MS, so the all-dashboards form can answer
- * `gap: 'timeout'` (never a partial list). With `key`, ≤ 149 ms warm for the
- * largest dashboard: callers that need a verdict read one key per call.
+ * The rows are matched by tag OR by the leading [TAG] token of the body, so
+ * without an index the query scans the body text. Measured 29/11, BEFORE
+ * migration 014 (127 061 archived rows, tags degraded+repaired, 1 313 rows
+ * served): without `key` 3.6 s on a cold cache, 0.61 s warm — the cold figure
+ * is past ARCHIVE_STATEMENT_TIMEOUT_MS and ARCHIVE_BATCH_TIMEOUT_MS, so the
+ * all-dashboards form can answer `gap: 'timeout'` (never a partial list). With
+ * `key`, ≤ 149 ms warm for the largest dashboard: callers that need a verdict
+ * read one key per call.
+ *
+ * #5382 — with the two indexes of migration 014 on the store, the reader sends
+ * the same census on the index expressions and the linear scan is gone.
+ * Re-measured 15/12 from this worktree on a synthetic journal of the issue's
+ * profile (154 614 rows, workspace-CoursIA = 32 712 archived rows, tags
+ * degraded+repaired, the reader's own statements under EXPLAIN (ANALYZE,
+ * BUFFERS), PostgreSQL 17.12 in throwaway containers, min-max of 28 and 25
+ * warm passes):
+ *   without `key` : 503-779 ms warm -> 12.3-26.5 ms ; ~29 800 -> 1 139 pages
+ *   with `key`    : 100-185 ms warm -> 1.45-3.52 ms ; 6 780 -> 354 pages,
+ *                   148 ms cold -> 4.34 ms cold (first statement after a
+ *                   cluster restart: cold shared buffers, OS cache not cold)
+ * The all-dashboards form is therefore no longer the timeout risk it was, and
+ * reading one key per call remains the cheap shape. Caveats, so no reader takes
+ * these for a live measure: a synthetic corpus; a tag carried by a large part
+ * of a key gains about 2.5x, not fiftyfold (the cost is then the rows served);
+ * and the live cold measure on the real largest key is NOT in these numbers —
+ * it needs migration 014 on the live store. Migration 014 carries the whole
+ * measurement and the order of its rollback.
  */
 export async function fetchTaggedDashboardMessages(
   tags: string[],

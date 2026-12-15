@@ -91,10 +91,11 @@ export const LEADING_TOKEN_CAPTURE = String.raw`^(\s*\[(msg|reply-to|ack|tags):[
 
 /**
  * #5382 — the two index names of migration 014. The reader emits the
- * index-served predicate only when PG reports both of them VALID: evaluated
- * row by row that predicate costs about three times the former one (measured
- * 14/12 on a 32 712-row key: 377 ms against 100 ms), so a store without the
- * indexes keeps the predicate of before, word for word.
+ * index-served predicate only when PG reports both of them VALID: without the
+ * indexes that predicate reads the same rows but costs more than the former
+ * one (measured 15/12 on a 32 712-row key, indexes dropped and the function
+ * still present: 173-210 ms against 100-149 ms for the predicate of before).
+ * So a store without the indexes keeps the predicate of before, word for word.
  */
 const TAGS_LOWER_INDEX = 'idx_roosync_dash_msgs_tags_lower';
 const LEADING_TOKEN_INDEX = 'idx_roosync_dash_msgs_leading_token';
@@ -916,6 +917,11 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    * question serves a store before and after the migration; a probe that
    * fails is a negative answer — the census then runs on the predicate of
    * before, which needs nothing from migration 014.
+   *
+   * The lifetime of a positive answer is what makes rolling the migration BACK
+   * a two-step operation: the hosts must be restarted before the objects go,
+   * otherwise this reader keeps sending the index-served predicate to a store
+   * that no longer holds the function. See the rollback note in migration 014.
    */
   private async isTagCensusIndexed(): Promise<boolean> {
     if (this.tagCensusIndexed) return true;
