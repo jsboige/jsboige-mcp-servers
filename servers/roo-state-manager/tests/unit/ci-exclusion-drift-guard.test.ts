@@ -40,10 +40,10 @@ describe('CI exclusion drift-guard (#3322)', () => {
     expect(header).toMatch(/Last audit:\s*\d{4}-\d{2}-\d{2}\s*\(#\d+\)/);
   });
 
-  it('README "Two Vitest configs" table carries the same declared count', () => {
+  it('README "Vitest configs" table carries the same declared count', () => {
     const readme = readFileSync(README, 'utf8');
     const m = readme.match(/(\d+)\s+declared test-file exclusions/);
-    expect(m, 'README must state "<N> declared test-file exclusions" in the Two Vitest configs table').not.toBeNull();
+    expect(m, 'README must state "<N> declared test-file exclusions" in the Vitest configs table').not.toBeNull();
     expect(Number(m![1])).toBe(census.testFileEntries.length);
   });
 });
