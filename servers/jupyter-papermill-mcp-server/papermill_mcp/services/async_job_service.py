@@ -47,6 +47,29 @@ _PAPERMILL_BAR_RE = re.compile(
 #: Total wait stays under two seconds.
 _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 
+#: #5432 -- ``python -m`` puts the working directory first on ``sys.path``, so
+#: a file next to the notebook named like a standard-library module
+#: (``inspect.py``, ``json.py``...) replaced the real one inside the papermill
+#: process itself. This code runs first in the driver and drops that folder
+#: from its ``sys.path``: the current-directory entry and any ``PYTHONPATH``
+#: entry leading there. The kernel is another process -- it keeps its working
+#: directory and its environment, so relative reads and local imports in the
+#: notebook work as before. Standard library only, on every supported Python.
+DRIVER_PATH_FILTER = (
+    "import os, sys; "
+    "folder = os.path.realpath(os.getcwd()); "
+    "sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != folder]; "
+)
+
+#: What the driver runs instead of ``-m papermill``: the filter, then papermill
+#: the way ``-m`` starts it (``alter_sys=True`` sets ``sys.argv[0]`` likewise).
+#: ``-P`` needs Python >= 3.11 and leaves ``PYTHONPATH`` alone; ``-I`` also
+#: drops the user site and every ``PYTHON*`` variable of the environment built
+#: for the job.
+DRIVER_BOOTSTRAP = DRIVER_PATH_FILTER + (
+    "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
+)
+
 
 class JobStatus(Enum):
     """États possibles des jobs d'exécution asynchrone."""
@@ -277,10 +300,12 @@ class AsyncJobService:
             final_output = Path(job.output_path)
             run_output = self._run_output_path(job, final_output)
 
+            # #5432 : le dossier du notebook reste hors du sys.path du pilote ;
+            # le répertoire de travail passé à Popen ci-dessous est inchangé.
             cmd = [
                 conda_python,
-                "-m",
-                "papermill",
+                "-c",
+                DRIVER_BOOTSTRAP,
                 Path(job.input_path).name,  # Nom relatif dans le répertoire de travail
                 run_output.name
                 if run_output.parent == work_dir

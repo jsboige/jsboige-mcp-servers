@@ -1,0 +1,123 @@
+"""The papermill driver must not import from the notebook's folder (#5432).
+
+With ``python -m``, the current directory comes first on ``sys.path``: an
+``inspect.py`` next to the notebook replaced the standard-library module
+inside the papermill process itself, and the job failed before any cell.
+The folder stays off the driver's ``sys.path`` while the kernel keeps its
+working directory (the notebook reads relative files and imports local
+modules).
+"""
+
+import os
+import subprocess
+import sys
+import sysconfig
+import time
+from pathlib import Path
+
+import nbformat
+import pytest
+
+from papermill_mcp.services.async_job_service import AsyncJobService, JobStatus
+
+SHADOW = 'raise RuntimeError("shadow module imported")\n'
+
+
+def _trap_notebook(notebook_dir, shadow):
+    """Notebook in a dedicated folder holding a stdlib homonym ``shadow``."""
+    (notebook_dir / f"{shadow}.py").write_text(SHADOW, encoding="utf-8")
+    (notebook_dir / "local_helper.py").write_text(
+        "marker = 'local import works'\n", encoding="utf-8"
+    )
+    (notebook_dir / "relative.txt").write_text(
+        "kernel cwd works", encoding="utf-8"
+    )
+    notebook = nbformat.v4.new_notebook(
+        cells=[
+            nbformat.v4.new_code_cell("import local_helper\nprint(local_helper.marker)"),
+            nbformat.v4.new_code_cell(
+                "from pathlib import Path\nprint(Path('relative.txt').read_text())"
+            ),
+        ],
+        metadata={
+            "kernelspec": {
+                "name": "python3",
+                "display_name": "Python 3",
+                "language": "python",
+            },
+            "language_info": {"name": "python"},
+        },
+    )
+    input_path = notebook_dir / "input.ipynb"
+    nbformat.write(notebook, input_path)
+    return input_path, notebook_dir / "output.ipynb"
+
+
+@pytest.mark.parametrize("shadow", ["inspect", "json"])
+def test_async_driver_ignores_notebook_stdlib_homonyms(tmp_path, shadow):
+    """Real async run: the cells execute although the folder shadows the stdlib."""
+    notebook_dir = tmp_path / "notebook"
+    notebook_dir.mkdir()
+    input_path, output_path = _trap_notebook(notebook_dir, shadow)
+    service = AsyncJobService()
+    try:
+        result = service.start_notebook_async(
+            str(input_path), str(output_path), timeout_seconds=60
+        )
+        job = service.jobs[result["job_id"]]
+        deadline = time.monotonic() + 75
+        while job.status in (JobStatus.PENDING, JobStatus.RUNNING) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.1)
+        for thread in job.capture_threads:
+            thread.join(timeout=2)
+        assert job.status == JobStatus.SUCCEEDED, "\n".join(job.stderr_buffer)
+        executed = nbformat.read(output_path, as_version=4)
+        assert [cell.execution_count is not None for cell in executed.cells] == [
+            True,
+            True,
+        ]
+        assert "local import works" in executed.cells[0].outputs[0].text
+        assert "kernel cwd works" in executed.cells[1].outputs[0].text
+    finally:
+        service.executor.shutdown(wait=True)
+
+
+def _where_inspect_comes_from(code, cwd, pythonpath):
+    """Run ``code`` with the real interpreter; tell which ``inspect`` it loads."""
+    probe = code.strip().rstrip(";") + "; import inspect; print(inspect.__file__)"
+    run = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=dict(os.environ, PYTHONPATH=str(pythonpath)),
+        capture_output=True,
+        text=True,
+    )
+    return run
+
+
+def test_async_driver_path_filter_drops_folder_arriving_through_pythonpath(
+    tmp_path,
+):
+    """``PYTHONPATH`` is the other road to the folder (issue point 2)."""
+    from papermill_mcp.services.async_job_service import DRIVER_PATH_FILTER
+
+    trap = tmp_path / "trap"
+    trap.mkdir()
+    (trap / "inspect.py").write_text(SHADOW, encoding="utf-8")
+    stdlib_inspect = Path(sysconfig.get_path("stdlib"), "inspect.py").resolve()
+
+    # Without the filter the homonym wins when the folder comes through
+    # PYTHONPATH only.
+    unfiltered = _where_inspect_comes_from("pass", cwd=tmp_path, pythonpath=trap)
+    assert unfiltered.returncode != 0
+    assert "shadow module imported" in unfiltered.stderr
+
+    # Service layout: the folder is the working directory and PYTHONPATH
+    # carries it too.
+    filtered = _where_inspect_comes_from(
+        DRIVER_PATH_FILTER, cwd=trap, pythonpath=trap
+    )
+    assert filtered.returncode == 0, filtered.stderr
+    assert Path(filtered.stdout.strip()).resolve() == stdlib_inspect
