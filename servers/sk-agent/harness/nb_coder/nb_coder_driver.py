@@ -10936,10 +10936,13 @@ async def run_revision(args, rec: dict) -> dict:
         if str(content_prior or "").startswith("gates-failed"):
             gate_resume = gate_repair_findings({"gates": prior.get("gates") or []})
             failing = [g.get("gate") for g in prior.get("gates") or [] if not g.get("ok")]
-            if _failing_on_an_empty_tolerance_table(prior.get("gates") or []):
+            if op_payload is None and _failing_on_an_empty_tolerance_table(prior.get("gates") or []):
                 # ms#1949: the strict-equality contract cannot be met by a code revision. A trace
                 # written before the gate recorded `spec_tolerances` carries no count and is
                 # not refused here (unknown is never 0).
+                # ms#2204 (15/12, CoursIA#32163): a valid operator payload is not that loop --
+                # it pays no coder turn, and a gate that fails again ends the run
+                # `gates-failed` for the cost of execution and gates (the ms#2012 regate).
                 rec["verdict"] = f"refused-revise-spec-without-tolerances:{content_prior}"
                 rec["refusal"] = f"{EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
                 return rec
