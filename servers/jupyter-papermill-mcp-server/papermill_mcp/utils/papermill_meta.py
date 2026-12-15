@@ -60,7 +60,7 @@ def strip_stale_papermill_metadata(nb):
 
 
 def normalize_papermill_metadata_paths(
-    notebook_path, relative_paths=True, final_output_name=None
+    notebook_path, relative_paths=True, final_output_name=None, strict=False
 ):
     """Rewrite the absolute paths Papermill stamps in ``metadata.papermill``
     to portable file names (#5337).
@@ -87,7 +87,12 @@ def normalize_papermill_metadata_paths(
 
     Returns True when the file was rewritten, False otherwise (relative_paths
     disabled, no Papermill block, no path string, already file names, or an
-    unreadable/invalid notebook). Best effort: never raises.
+    unreadable/invalid notebook). Best effort: never raises -- unless
+    ``strict=True`` (used by the async job, #5337 review): a read or WRITE
+    failure then re-raises, because the async caller refuses to let a partial
+    whose rewrite failed replace the target. ``nbformat.write`` truncates the
+    file before it may fail, so a swallowed write error would hand the caller
+    a truncated partial that still looks normal (True/False is not enough).
     """
     if not relative_paths:
         return False
@@ -96,6 +101,8 @@ def normalize_papermill_metadata_paths(
 
         nb = nbformat.read(notebook_path, as_version=4)
     except Exception:
+        if strict:
+            raise
         return False
     metadata = nb.get("metadata") or {}
     pm_meta = metadata.get("papermill")
@@ -117,5 +124,7 @@ def normalize_papermill_metadata_paths(
     try:
         nbformat.write(nb, notebook_path)
     except Exception:
+        if strict:
+            raise
         return False
     return True

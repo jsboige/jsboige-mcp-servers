@@ -349,11 +349,16 @@ class AsyncJobService:
                         # .partial-<job>.ipynb qui n'existe plus. Si la
                         # normalisation échoue, NE PAS remplacer : le partiel
                         # reste à côté (partial_output_path) plutôt que d'être
-                        # absorbé par la cible avec son erreur.
+                        # absorbé par la cible avec son erreur. strict=True :
+                        # sans lui la fonction best-effort avale l'échec
+                        # d'écriture (qui tronque déjà le partiel) et rend
+                        # False — le except ci-dessous serait mort (#5337 revue).
                         if job.relative_paths:
                             try:
                                 normalize_papermill_metadata_paths(
-                                    run_output, final_output_name=final_output.name
+                                    run_output,
+                                    final_output_name=final_output.name,
+                                    strict=True,
                                 )
                             except Exception as normalize_error:
                                 raise RuntimeError(

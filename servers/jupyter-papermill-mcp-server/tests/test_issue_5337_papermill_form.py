@@ -91,6 +91,27 @@ class TestNormalizeMetadataPaths:
     def test_unreadable_file_returns_false(self, tmp_path):
         assert normalize_papermill_metadata_paths(str(tmp_path / "missing.ipynb")) is False
 
+    def test_strict_raises_on_unreadable_file(self, tmp_path):
+        """strict=True (async caller): a read failure is not swallowed."""
+        with pytest.raises(OSError):
+            normalize_papermill_metadata_paths(
+                str(tmp_path / "missing.ipynb"), strict=True
+            )
+
+    def test_write_failure_returns_false_by_default_and_raises_when_strict(self, tmp_path):
+        """The write is the harmful case: nbformat.write truncates the file
+        before it may fail. Best effort returns False (sync callers keep
+        their pre-existing contract); strict=True lets the async caller see
+        the failure and refuse the atomic replace."""
+        path = _write_run_notebook(
+            tmp_path / "run.ipynb", r"C:\dev\wt\demo.ipynb", r"C:\dev\wt\demo.ipynb"
+        )
+        with patch("nbformat.write", side_effect=OSError("disk full")):
+            assert normalize_papermill_metadata_paths(str(path)) is False
+        with patch("nbformat.write", side_effect=OSError("disk full")):
+            with pytest.raises(OSError, match="disk full"):
+                normalize_papermill_metadata_paths(str(path), strict=True)
+
 
 class TestExecutorNormalisesAfterRun:
     @pytest.fixture
@@ -231,14 +252,14 @@ class TestAsyncNormalisesThePartialBeforeReplace:
         )
         calls = []
 
-        def fake_normalize(path, final_output_name=None):
+        def fake_normalize(path, final_output_name=None, **kwargs):
             calls.append(Path(path))
             assert Path(path).exists()
             from papermill_mcp.utils.papermill_meta import (
                 normalize_papermill_metadata_paths as real_normalize,
             )
 
-            real_normalize(path, final_output_name=final_output_name)
+            real_normalize(path, final_output_name=final_output_name, **kwargs)
         def fake_success(cmd, **kwargs):
             out_arg = Path(cmd[4])
             out_path = out_arg if out_arg.is_absolute() else Path(kwargs["cwd"]) / out_arg
@@ -347,6 +368,60 @@ class TestAsyncNormalisesThePartialBeforeReplace:
         assert "metadata path normalisation failed" in job.error_message
         replace_mock.assert_not_called()
         assert notebook.read_bytes() == original  # l'entrée est intacte
+        assert job.partial_output_path is not None
+        assert Path(job.partial_output_path).exists()
+
+    def test_a_real_write_failure_keeps_the_partial_and_never_replaces(self, tmp_path):
+        """Revue 6341891821 : l'échec est injecté DANS le helper (nbformat.write
+        lève), pas en patchant le helper lui-même. Sans strict=True il
+        avalait l'échec, rendait False, et la cible était remplacée par un
+        partiel tronqué — la perte que la PR veut empêcher."""
+        from papermill_mcp.services import async_job_service as ajs
+
+        original = b'{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
+        notebook = tmp_path / "nb.ipynb"
+        notebook.write_bytes(original)
+        job = ajs.ExecutionJob(
+            job_id="job-write-fails",
+            input_path=str(notebook),
+            output_path=str(notebook),
+            timeout_seconds=5,
+        )
+        # Le partiel écrit par papermill porte les chemins absolus : c'est ce
+        # qui fait entrer le helper dans l'écriture (changed=True).
+        partial_body = json.dumps({
+            "cells": [],
+            "metadata": {
+                "papermill": {
+                    "input_path": str(notebook.resolve()),
+                    "output_path": str(tmp_path.resolve()),
+                }
+            },
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }).encode("utf-8")
+
+        def fake_success(cmd, **kwargs):
+            out_arg = Path(cmd[4])
+            out_path = out_arg if out_arg.is_absolute() else Path(kwargs["cwd"]) / out_arg
+            out_path.write_bytes(partial_body)
+            proc = Mock()
+            proc.pid = 424245
+            proc.poll.return_value = 0
+            proc.wait.return_value = 0
+            proc.stdout.readline.return_value = ""
+            proc.stderr.readline.return_value = ""
+            return proc
+
+        with patch("nbformat.write", side_effect=OSError("disk full")), patch.object(
+            ajs.AsyncJobService, "_replace_with_retry", autospec=True
+        ) as replace_mock, patch("subprocess.Popen", side_effect=fake_success):
+            ajs.AsyncJobService()._execute_job(job, None, None)
+
+        assert job.status == ajs.JobStatus.FAILED
+        assert "metadata path normalisation failed" in job.error_message
+        replace_mock.assert_not_called()
+        assert notebook.read_bytes() == original  # la cible n'a pas bougé
         assert job.partial_output_path is not None
         assert Path(job.partial_output_path).exists()
 
