@@ -82,10 +82,14 @@ beforeEach(() => {
 
 afterEach(() => {
     // #5424 : les dossiers fixtures de chaque test partent avec lui — rien ne s'accumule dans os.tmpdir().
-    for (const dir of tempEnvDirs.splice(0)) {
+    const dirs = tempEnvDirs.splice(0);
+    for (const dir of dirs) {
         fs.rmSync(dir, { recursive: true, force: true });
-        expect(fs.existsSync(dir)).toBe(false);
     }
+    // Remove ALL, then assert (review ms#2202): an expect inside the loop
+    // stops it at the first failure, leaving the remaining dirs neither
+    // removed nor reported.
+    expect(dirs.filter((dir) => fs.existsSync(dir))).toEqual([]);
 });
 
 describe('writeSeatEnvAtomically — le .env ne passe jamais par un état tronqué', () => {
