@@ -17,6 +17,7 @@ idempotence, and the --sync-main conflict resolution.
 """
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -1335,3 +1336,165 @@ def test_red_guards_counts_only_a_measured_rc():
     assert nbci.red_guards([guards[1], guards[2]]) == []
     assert nbci.red_guards([{"guard": "x", "rc": 2}, {"guard": "y", "rc": "1"}]) == ["x"]
     assert nbci.red_guards(None) == [] and nbci.red_guards([]) == []
+
+
+# ------------------------------------------------------------------ stable id
+
+# A real git repo per test: the git-grep corpus is read out of the index, and
+# "already on origin/main" is decided by `ls-tree` -- both need real commits.
+
+
+def _organ(repo: Path) -> Path:
+    """The repo's stable-id organ, vendored next to this test
+    (`organ_fixtures/notebook_ids.py.fixture`): byte copy of CoursIA
+    scripts/notebook_tools/notebook_ids.py at blob 7c8ca58374cc (15/12). The
+    real organ, not a miniature: these tests pin the insertion the PR gate
+    reads, and it depends on the standard library only. A data extension, not
+    `.py`: it is another repository's file mirrored as test data, not harness
+    code (the copy-provenance guard reads every `.py` of this tree). When
+    CoursIA moves its organ, re-copy it -- a stale fixture pins an old
+    contract."""
+    organ = repo / "scripts" / "notebook_tools"
+    organ.mkdir(parents=True)
+    source = (Path(__file__).resolve().parent / "organ_fixtures"
+              / "notebook_ids.py.fixture")
+    organ.joinpath("notebook_ids.py").write_bytes(source.read_bytes())
+    return organ / "notebook_ids.py"
+
+
+def _mint_repo(tmp_path: Path) -> Path:
+    """A git worktree standing in for the repo: the organ, origin/main pinned
+    at an empty tree (nothing of the port is on main), and two notebooks -- a
+    twin and the port the driver built from it."""
+    repo = _git_repo(tmp_path)
+    _organ(repo)
+    _nb(repo / TWIN2, [_code("x=1\n")])
+    _nb(repo / PORT2, [_code("let x = 1;\n")])
+    _commit_all(repo)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "pr"],
+                   check=True, capture_output=True)
+    empty = subprocess.run(["git", "-C", str(repo), "mktree"], check=True,
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", input="").stdout.strip()
+    subprocess.run(["git", "-C", str(repo), "update-ref",
+                    "refs/remotes/origin/main", empty], check=True,
+                   capture_output=True)
+    return repo
+
+
+TWIN2 = "MyIA.AI.Notebooks/Serie/Serie-02-Python.ipynb"
+PORT2 = "MyIA.AI.Notebooks/Serie/Serie-02-Rust.ipynb"
+
+
+def _carried_id(repo: Path, rel: str) -> str | None:
+    return json.loads((repo / rel).read_text(encoding="utf-8"))["metadata"] \
+        .get("coursia", {}).get("id")
+
+
+def _tree(repo: Path) -> dict:
+    """Every file of the worktree outside `.git`."""
+    return {p.relative_to(repo).as_posix(): p.read_bytes()
+            for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+
+
+def test_mint_stable_id_mints_a_new_notebook(tmp_path):
+    repo = _mint_repo(tmp_path)
+    res = nbci.mint_stable_id(repo, PORT2)
+    assert res["todo"] is True and re.fullmatch(r"nb-[0-9a-f]{10}", res["id"])
+    assert _carried_id(repo, PORT2) == res["id"]
+    # the mint is a text-level insertion: the twin's bytes are untouched
+    assert _carried_id(repo, TWIN2) is None
+
+
+def test_mint_stable_id_is_a_noop_where_an_id_is_carried(tmp_path):
+    repo = _mint_repo(tmp_path)
+    first = nbci.mint_stable_id(repo, PORT2)
+    snapshot = (repo / PORT2).read_bytes()
+    second = nbci.mint_stable_id(repo, PORT2)
+    assert first["todo"] is True
+    assert second["todo"] is False and second["why"] == "id already carried"
+    assert (repo / PORT2).read_bytes() == snapshot
+    # the same id, not a new one
+    assert _carried_id(repo, PORT2) == first["id"]
+
+
+def test_mint_stable_id_is_a_noop_without_the_organ(tmp_path):
+    repo = _git_repo(tmp_path)
+    _nb(repo / PORT2, [_code("let x = 1;\n")])
+    assert nbci.mint_stable_id(repo, PORT2) == {"todo": False, "why": "organ absent"}
+    assert json.loads((repo / PORT2).read_text(encoding="utf-8"))["metadata"] == {}
+
+
+def test_mint_stable_id_is_a_noop_on_a_notebook_of_main(tmp_path):
+    repo = _mint_repo(tmp_path)
+    subprocess.run(["git", "-C", str(repo), "update-ref",
+                    "refs/remotes/origin/main", "HEAD"], check=True,
+                   capture_output=True)
+    res = nbci.mint_stable_id(repo, PORT2)
+    assert res == {"todo": False, "why": "notebook already on origin/main"}
+    assert _carried_id(repo, PORT2) is None
+
+
+def test_mint_stable_id_plans_without_writing(tmp_path):
+    repo = _mint_repo(tmp_path)
+    snapshot = (repo / PORT2).read_bytes()
+    res = nbci.mint_stable_id(repo, PORT2, apply=False)
+    assert res == {"todo": True}
+    assert (repo / PORT2).read_bytes() == snapshot
+
+
+def test_mint_stable_id_integrated_and_idempotent(tmp_path):
+    """The full pass: the new notebook leaves integrate() carrying the id and
+    is listed in `touched` (the gate reads the PR content, not the disk), and
+    a second integration writes nothing. Measured 15/12 on CoursIA: six port
+    PRs of one wave blocked by Notebook-ids gate, the ids minted by hand."""
+    repo = _mint_repo(tmp_path)
+    _readme(repo / "MyIA.AI.Notebooks/Serie/README.md",
+            "| 02 | [Titre](Serie-02-Python.ipynb) · "
+            "[jumeau C#](Serie-02-CSharp.ipynb) | desc |\n")
+    bar = NAV_BAR.replace("Serie-07", "Serie-02")
+    _nb(repo / TWIN2, [_md(bar), _code("x=1\n")])
+    _nb(repo / PORT2, [_md(bar), _code("let x = 1;\n")])  # the driver copies cell 0
+    first = nbci.integrate(repo, PORT2, TWIN2)
+    assert first["stable_id"]["todo"] is True
+    assert _carried_id(repo, PORT2) == first["stable_id"]["id"]
+    assert PORT2 in first["touched"]
+    # written AFTER the back link, which re-serialises the notebook: the id
+    # survived it, and the link is still there
+    assert first["back"]["todo"] is True
+    snapshot = _tree(repo)
+    second = nbci.integrate(repo, PORT2, TWIN2)
+    assert second["touched"] == [] and second["stable_id"]["todo"] is False
+    assert _tree(repo) == snapshot
+    msg = nbci.integration_commit_message(first, "myia-ai-01:vllm")
+    assert "lien retour + identifiant stable" in msg
+    assert f"`{first['stable_id']['id']}`" in msg
+    assert "identifiant stable" not in nbci.integration_commit_message(
+        second, "myia-ai-01:vllm")
+
+
+def test_plan_only_reports_the_mint_without_writing(tmp_path):
+    repo = _mint_repo(tmp_path)
+    snapshot = _tree(repo)
+    res = nbci.plan_only(repo, PORT2, TWIN2)
+    assert res["stable_id"] == {"todo": True} and res["todo"] is True
+    assert _tree(repo) == snapshot
+
+
+def test_mint_stable_id_refuses_a_worn_id(tmp_path, monkeypatch):
+    """Uniqueness is checked against the worktree corpus, not the organ's
+    rejeu alone: a candidate another notebook already carries is redrawn."""
+    repo = _mint_repo(tmp_path)
+    organ = nbci._ids_organ(repo)
+    assert organ is not None
+    # the twin wears a stable id; the draw proposes it first
+    organ.mint_into_file(repo / TWIN2, "nb-aaaaaaaaaa")
+    calls = iter(["nb-aaaaaaaaaa", "nb-bbbbbbbbbb"])
+    # `_ids_organ` loads the organ from the tree on each call: patch that seam
+    # (the real loader, with the draw stubbed), not an instance it reloads.
+    monkeypatch.setattr(organ, "generate_id", lambda existing: next(calls))
+    monkeypatch.setattr(nbci, "_ids_organ", lambda wt: organ)
+    res = nbci.mint_stable_id(repo, PORT2)
+    assert res["id"] == "nb-bbbbbbbbbb"
+    assert _carried_id(repo, TWIN2) == "nb-aaaaaaaaaa"
+
