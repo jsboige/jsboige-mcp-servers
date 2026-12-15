@@ -11547,8 +11547,21 @@ async function handleAppend(
         // périmé et saura que la relance est à lui. Le siège est enregistré avec
         // l'heure : sans lui, un `ok` dont le fichier ne suit pas ne s'attribue
         // ni à l'écrivain ni à son montage (mesuré 09/11 sur `global`).
-        await markCondenseAttempt(key, condenseSeat(lockHolder));
-        startDetachedCondense(key, updatedDashboard, effectiveKeep, payloadHash, lockHolder);
+        // #5403 — sous garde : un throw ici (écriture du marqueur) s'échappait
+        // sans libérer le verrou condense ni sa balise (pas de `finally` sur ce
+        // chemin) ; trois throws vidaient le pool de balises (3). On relâche et
+        // on abandonne la passe : le message est déjà persisté.
+        try {
+          await markCondenseAttempt(key, condenseSeat(lockHolder));
+          startDetachedCondense(key, updatedDashboard, effectiveKeep, payloadHash, lockHolder);
+        } catch (attemptErr) {
+          condensationDeferred = false;
+          logger.warn('Condense attempt marker failed — releasing condense lock, detached pass not started (#5403)', {
+            key,
+            error: attemptErr instanceof Error ? attemptErr.message : String(attemptErr),
+          });
+          await releaseCondenseLock(key, lockHolder);
+        }
       } else {
         // #4527 — chemin synchrone historique, conservé sous CONDENSE_DETACHED=0.
         // #4131: the timer must also cover the catch below — hoisted above the try
@@ -11556,9 +11569,11 @@ async function handleAppend(
         // threw, not a hardcoded 0 (the one path where the LLM's churn time is
         // the signal the operator needs).
         const tCondense = Date.now();
-        // #4608 — même marqueur durable que le chemin détaché.
-        await markCondenseAttempt(key, condenseSeat(lockHolder));
         try {
+          // #4608 — même marqueur durable que le chemin détaché.
+          // #5403 — dans le try/finally qui relâche le verrou : un throw du
+          // marqueur laissait le verrou (et sa balise) tenu sans libération.
+          await markCondenseAttempt(key, condenseSeat(lockHolder));
           const beforeCount = updatedDashboard.intercom.messages.length;
           const condenseDiag = newDiagnostic('post-append');
           finalDashboard = await condenseIntercom(key, updatedDashboard, effectiveKeep, condenseDiag);
@@ -12326,8 +12341,16 @@ async function sweepArmCondensePass(key: string): Promise<SweepArmResult> {
     // Marqueur durable AVANT le lancement (#4608) : si cet hôte meurt avec la
     // passe, le prochain balayage verra `attempting` périmé et saura que la
     // relance est à lui. La passe relâche le verrou dans son `finally`.
-    await markCondenseAttempt(key, condenseSeat(holder));
-    startDetachedCondense(key, target, effectiveKeep, payloadHash, holder);
+    // #5403 — un throw du marqueur avant le lancement laissait le verrou pris
+    // ici (et sa balise) sans libérateur : on relâche avant de remonter au
+    // catch qui rend `reason: 'error'`.
+    try {
+      await markCondenseAttempt(key, condenseSeat(holder));
+      startDetachedCondense(key, target, effectiveKeep, payloadHash, holder);
+    } catch (attemptErr) {
+      await releaseCondenseLock(key, holder);
+      throw attemptErr;
+    }
     logger.info('Sweep armed the detached condensation pass (#4608)', {
       key,
       estimatedSize: `${Math.round(estimatedSize / 1024)}KB`,

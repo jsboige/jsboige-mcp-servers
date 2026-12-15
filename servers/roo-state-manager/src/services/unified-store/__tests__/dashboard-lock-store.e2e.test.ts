@@ -34,6 +34,13 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { Client } from 'pg';
 import { PgUnifiedStoreWriter, ROOSYNC_LOCK_BEACON_CLASSID } from '../PgUnifiedStoreWriter.js';
+import {
+  acquireDashboardSharedLock,
+  readDashboardSharedLock,
+  releaseDashboardSharedLock,
+  type RooSyncLockBeaconOptions,
+} from '../roosync-dashboard-store.js';
+import { getUnifiedStoreWriter, resetWriterInstance } from '../writer-factory.js';
 
 const E2E_URL = process.env.ROOSYNC_E2E_PG_URL ?? '';
 const E2E_ENABLED = process.env.ROOSYNC_E2E_PG === '1' && E2E_URL !== '';
@@ -218,5 +225,104 @@ describe.skipIf(!E2E_ENABLED)('roosync_dashboard_locks e2e (#5359) — balise de
     await writerB.releaseRooSyncDashboardLockBeacon(KEY, holderB);
     await writerB.releaseRooSyncDashboardLock(KEY, holderB, { beaconTwin: true });
     expect(await writerB.readRooSyncDashboardLock(KEY)).toBeNull();
+  });
+});
+
+/**
+ * #5403 — OPT-IN, même porte que ci-dessus : le chemin RÉEL du wrapper
+ * (`acquireDashboardSharedLock` / `releaseDashboardSharedLock`) sur le VRAI
+ * store, plus l'assertion `count(*)` dans `pg_locks` après un verdict `gone`.
+ *
+ * Le test #5359 composait read/probe/reclaim à la main : il ne prouvait pas que
+ * l'assemblage du wrapper arme, reprend et relâche correctement, ni que le
+ * verrou advisory de l'ancien porteur a bien disparu de `pg_locks`.
+ */
+describe.skipIf(!E2E_ENABLED)('roosync_dashboard_locks e2e (#5403) — chemin réel du wrapper de verrou partagé', () => {
+  const url = E2E_URL;
+  const KEY = `e2e-lock-wrapper-${process.pid}-${Date.now()}`;
+  const TTL_MS = 60_000;
+  const holderC = JSON.stringify({ machineId: 'e2e-c', workspace: 'e2e', pid: 333, acquiredAt: new Date().toISOString() });
+  const holderD = JSON.stringify({ machineId: 'e2e-d', workspace: 'e2e', pid: 444, acquiredAt: new Date().toISOString() });
+  const raw = new Client({ connectionString: url });
+  const savedEnv = {
+    url: process.env.UNIFIED_STORE_PG_URL,
+    dual: process.env.UNIFIED_STORE_DUAL_WRITE,
+  };
+
+  beforeAll(async () => {
+    await raw.connect();
+    process.env.UNIFIED_STORE_PG_URL = url;
+    process.env.UNIFIED_STORE_DUAL_WRITE = '1';
+    resetWriterInstance();
+  });
+
+  afterAll(async () => {
+    await raw.query('DELETE FROM roosync_dashboard_locks WHERE lock_key = $1', [KEY]).catch(() => {});
+    await raw.end();
+    const writer = getUnifiedStoreWriter();
+    if (writer instanceof PgUnifiedStoreWriter) await writer.close().catch(() => {});
+    resetWriterInstance();
+    if (savedEnv.url === undefined) delete process.env.UNIFIED_STORE_PG_URL;
+    else process.env.UNIFIED_STORE_PG_URL = savedEnv.url;
+    if (savedEnv.dual === undefined) delete process.env.UNIFIED_STORE_DUAL_WRITE;
+    else process.env.UNIFIED_STORE_DUAL_WRITE = savedEnv.dual;
+  });
+
+  /** Combien de sessions PG tiennent encore la balise advisory de CE holder. */
+  async function beaconLockCount(holderJson: string): Promise<number> {
+    const res = await raw.query(
+      `SELECT count(*)::int AS n FROM pg_locks l
+        WHERE l.locktype = 'advisory' AND l.objsubid = 2
+          AND l.classid = $1 AND l.objid = hashtext($2 || '|' || $3)::int
+          AND l.granted AND l.pid <> pg_backend_pid()`,
+      [ROOSYNC_LOCK_BEACON_CLASSID, KEY, (JSON.parse(holderJson) as { acquiredAt: string }).acquiredAt]
+    );
+    return Number(res.rows[0]?.n ?? 0);
+  }
+
+  async function waitForBeaconLockCount(holderJson: string, expected: number): Promise<number> {
+    for (let i = 0; i < 50; i++) {
+      const n = await beaconLockCount(holderJson);
+      if (n === expected) return n;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return beaconLockCount(holderJson);
+  }
+
+  test('#5403 wrappers réels : balise armée, porteur tué → gone via pg_locks=0, reprise par B, release complet', async () => {
+    // A — acquisition réelle par le wrapper (row + balise + déclaration beacon).
+    const optsC: RooSyncLockBeaconOptions = { beacon: true };
+    expect(await acquireDashboardSharedLock(KEY, holderC, TTL_MS, optsC)).toBe('acquired');
+    const rowC = await readDashboardSharedLock(KEY);
+    expect((rowC?.holder as { beacon?: true } | undefined)?.beacon).toBe(true);
+    expect(await beaconLockCount(holderC)).toBe(1);
+
+    // Porteur mort simulé : le backend qui tient la balise est tué.
+    const pidRes = await raw.query(
+      `SELECT l.pid FROM pg_locks l
+        WHERE l.locktype = 'advisory' AND l.objsubid = 2
+          AND l.classid = $1 AND l.objid = hashtext($2 || '|' || $3)::int
+          AND l.granted AND l.pid <> pg_backend_pid()`,
+      [ROOSYNC_LOCK_BEACON_CLASSID, KEY, (JSON.parse(holderC) as { acquiredAt: string }).acquiredAt]
+    );
+    const pid = pidRes.rows[0]?.pid as number | undefined;
+    expect(pid).toBeDefined();
+    await raw.query('SELECT pg_terminate_backend($1)', [pid]);
+    // L'ancien verrou advisory a disparu de pg_locks (verdict 'gone').
+    expect(await waitForBeaconLockCount(holderC, 0)).toBe(0);
+
+    // B — le wrapper sonde, reprend la row et arme sa propre balise.
+    const optsD: RooSyncLockBeaconOptions = { beacon: true };
+    expect(await acquireDashboardSharedLock(KEY, holderD, TTL_MS, optsD)).toBe('acquired');
+    expect(optsD.holderLiveness).toBe('gone');
+    expect(await beaconLockCount(holderC)).toBe(0);
+    expect(await waitForBeaconLockCount(holderD, 1)).toBe(1);
+    const rowD = await readDashboardSharedLock(KEY);
+    expect((rowD?.holder as { machineId?: string } | undefined)?.machineId).toBe('e2e-d');
+
+    // Release par le wrapper : la row et le verrou advisory du repreneur partent.
+    await releaseDashboardSharedLock(KEY, holderD, { beacon: true });
+    expect(await readDashboardSharedLock(KEY)).toBeNull();
+    expect(await waitForBeaconLockCount(holderD, 0)).toBe(0);
   });
 });
