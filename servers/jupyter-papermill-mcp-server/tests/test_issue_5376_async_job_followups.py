@@ -410,6 +410,35 @@ def test_failed_unlink_after_the_link_is_archived_and_adds_no_copy(
     assert [path.name for path in archive.iterdir()] == [stale.name]
 
 
+def test_a_volume_that_cannot_tell_two_files_apart_never_loses_a_partial(
+    tmp_path, monkeypatch
+):
+    """``os.path.samefile`` answers True for two distinct files on such a volume.
+
+    The archive entry that holds the name is NOT the stale partial: the sweep
+    archives the partial under the next numbered name, never removes it as if
+    it were already archived (review of ms#2191 by myia-web1).
+    """
+    monkeypatch.setattr(os.path, "samefile", lambda path_a, path_b: True)
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    archive = tmp_path / ".partials-archive"
+    archive.mkdir()
+    already_there = archive / "nb.partial-dead0007.ipynb"
+    already_there.write_bytes(b"outputs of an earlier sweep")
+    stale = _stale_partial(tmp_path, "nb.partial-dead0007.ipynb")
+
+    archived = AsyncJobService(partial_output_ttl_hours=24)._sweep_stale_partials(
+        notebook
+    )
+
+    moved = archive / "nb.partial-dead0007.1.ipynb"
+    assert archived == [str(moved)]
+    assert moved.read_bytes() == STALE_BYTES
+    assert already_there.read_bytes() == b"outputs of an earlier sweep"
+    assert not stale.exists()
+
+
 def test_a_stem_with_glob_metacharacters_sweeps_only_its_own_partials(tmp_path):
     """``nb[1]`` read as a character class matched the partials of ``nb1`` (#5410)."""
     notebook = tmp_path / "nb[1].ipynb"

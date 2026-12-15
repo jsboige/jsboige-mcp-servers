@@ -526,6 +526,26 @@ class AsyncJobService:
         return archived
 
     @staticmethod
+    def _archived_not_removed(candidate: Path, target: Path) -> bool:
+        """Vrai si ``target`` est un lien physique de ``candidate`` (#5410).
+
+        État laissé par un balayage qui a lié puis n'a pu retirer l'original.
+        ``os.path.samefile`` seul ne suffit pas : sur un volume dont l'index de
+        fichier ne distingue pas deux fichiers, il répond vrai à tort et le
+        balayage retirerait un partiel jamais archivé. On exige donc aussi au
+        moins deux liens sur le partiel : un fichier jamais lié n'en a qu'un.
+        Compteur de liens non tenu : faux négatif, copie numérotée comme avant.
+        """
+        try:
+            source, archived = candidate.stat(), target.stat()
+        except OSError:
+            return False
+        return source.st_nlink >= 2 and (source.st_dev, source.st_ino) == (
+            archived.st_dev,
+            archived.st_ino,
+        )
+
+    @staticmethod
     def _archive_partial(candidate: Path, archive_dir: Path) -> Path:
         """Déplace ``candidate`` dans ``archive_dir`` sans jamais écraser (#5376).
 
@@ -547,7 +567,7 @@ class AsyncJobService:
             try:
                 os.link(candidate, target)
             except FileExistsError:
-                if AsyncJobService._same_file(candidate, target):
+                if AsyncJobService._archived_not_removed(candidate, target):
                     break
                 counter += 1
             except OSError:
