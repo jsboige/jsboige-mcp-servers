@@ -14,7 +14,19 @@
  *      counted first and written only when something is pending;
  *   2. an already-stamped task issues no write;
  *   3. a task with no harness turn issues no re-stamp query at all;
- *   4. a failed re-stamp leaves the pass successful (the next pass retries).
+ *   4. a failed re-stamp leaves the pass successful (the next pass retries);
+ *   5. a point written by a pass carries the kind in its payload;
+ *   6. a failing count — and a failing setPayload — is a failed group.
+ *
+ * #5442 — the `count` of that gate read the whole task (60 s timeout on a
+ * 338 920-point task). The suite now also pins:
+ *   8–9. the size comes from the planner, once per task; a task up to the wide
+ *      limit keeps the #5367 request, byte for byte;
+ *  10–11. above the limit nothing walks the task: the count is served by the
+ *      `contentHash` index, in batches, and the write carries its filter;
+ *  12–14. a group that MEASURED ZERO is silent for the re-verify delay — armed by
+ *      that zero only, never by a stamped or a failed group;
+ *  15. a failing size probe is a failed group: no gate is sent blind.
  *
  * File-backed ledger, real timers (like the sibling split-head suite).
  */
@@ -140,6 +152,30 @@ function restampPending(pending: number) {
 const restampCountParams = () => mockCount.mock.calls
 	.map(c => c[1])
 	.filter(p => JSON.stringify(p?.filter ?? null).includes('harness_turn_kind'));
+
+/** #5442: the size probe — `exact: false` on `task_id` alone. */
+const isSizeProbe = (p: any) =>
+	p?.exact === false && p?.filter?.must?.length === 1 && p?.filter?.must[0]?.key === 'task_id';
+
+/** #5442: a re-stamp `count` served by the `contentHash` index. */
+const isIndexServed = (p: any) => p?.filter?.must?.some((m: any) => m?.key === 'contentHash') === true;
+
+/** The planner's answer to the size probe of #5442; every other `count` keeps its answer. */
+function taskSize(points: number) {
+	const previous = mockCount.getMockImplementation();
+	mockCount.mockImplementation((_collection: string, params: any) =>
+		isSizeProbe(params) ? Promise.resolve({ count: points }) : previous?.(_collection, params) ?? Promise.resolve({ count: 100 })
+	);
+}
+
+/** A harness turn split into `n` sub-chunks — what `indexTask` hands over (chunk + contentHash). */
+function expansion(n: number): Array<{ chunk: any; contentHash: string }> {
+	return Array.from({ length: n }, (_, i) => ({
+		chunk: { ...EXPANSION, chunk_id: `msg-1-${i + 1}`, chunk_index: i + 1, total_chunks: n },
+		contentHash: `hash-${String(i + 1).padStart(5, '0')}`,
+	}));
+}
+const hashesOf = (subChunks: Array<{ contentHash: string }>) => subChunks.map(x => x.contentHash);
 
 let ledgerTmpDir: string;
 
@@ -328,6 +364,210 @@ describe('VectorIndexer — #5367 a pass re-stamps the harness kind on earlier p
 
 			expect(result).toEqual({ messages: 1, stamped: 0, failed: 1 });
 			expect(mockSetPayload).toHaveBeenCalledTimes(1);
+		} finally {
+			restore();
+		}
+	});
+
+	test('8. #5442 the size comes from the planner — a task up to the wide limit keeps the #5367 request', async () => {
+		const { restampHarnessTurnKinds, RESTAMP_WIDE_MAX_POINTS, RESTAMP_HASH_BATCH, RESTAMP_REVERIFY_MS } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(2);
+			taskSize(RESTAMP_WIDE_MAX_POINTS); // the limit itself is still a small task
+
+			const result = await restampHarnessTurnKinds(expansion(3));
+
+			expect(result).toEqual({ messages: 1, stamped: 2, failed: 0 });
+			// The three numbers are measured decisions (see the function): a change is a new measure.
+			expect([RESTAMP_WIDE_MAX_POINTS, RESTAMP_HASH_BATCH, RESTAMP_REVERIFY_MS]).toEqual([10_000, 1_000, 24 * 60 * 60 * 1000]);
+			// The probe: the planner's estimate on the indexed task_id.
+			expect(mockCount.mock.calls.map(c => c[1]).filter(isSizeProbe))
+				.toEqual([{ filter: { must: [{ key: 'task_id', match: { value: TASK } }] }, exact: false }]);
+			// The gate, byte for byte: no contentHash clause.
+			expect(restampCountParams()).toEqual([{
+				filter: {
+					must: [
+						{ key: 'task_id', match: { value: TASK } },
+						{ key: 'message_index', match: { any: [2401] } },
+					],
+					should: [{ key: 'harness_turn_kind', is_empty: true }],
+				},
+				exact: true,
+			}]);
+			expect(mockSetPayload.mock.calls[0][1].filter).toEqual(restampCountParams()[0].filter);
+		} finally {
+			restore();
+		}
+	});
+
+	test('9. #5442 one probe for a task, however many kinds it carries', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(0);
+			taskSize(12);
+
+			const result = await restampHarnessTurnKinds([{ chunk: EXPANSION, contentHash: 'h-1' }, { chunk: NOTICE, contentHash: 'h-2' }]);
+
+			expect(result).toEqual({ messages: 2, stamped: 0, failed: 0 });
+			expect(mockCount.mock.calls.map(c => c[1]).filter(isSizeProbe)).toHaveLength(1);
+			expect(restampCountParams()).toHaveLength(2);
+			expect(restampCountParams().some(isIndexServed)).toBe(false);
+		} finally {
+			restore();
+		}
+	});
+
+	test('10. #5442 a task above the wide limit is never scanned — the count is served by contentHash, in batches', async () => {
+		const { restampHarnessTurnKinds, RESTAMP_WIDE_MAX_POINTS, RESTAMP_HASH_BATCH } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(500);
+			taskSize(10_001); // the first size above the 10 000-point limit
+			const input = expansion(RESTAMP_HASH_BATCH * 2 + 5);
+
+			const result = await restampHarnessTurnKinds(input);
+
+			expect(result).toEqual({ messages: 1, stamped: 500 * 3, failed: 0 });
+			const counted = restampCountParams();
+			// Three requests — 1 000 hashes, 1 000, 5 — in the sub-chunks' order.
+			expect(counted.map(p => p.filter.must.find((m: any) => m.key === 'contentHash').match.any))
+				.toEqual([hashesOf(input).slice(0, 1000), hashesOf(input).slice(1000, 2000), hashesOf(input).slice(2000)]);
+			expect(counted[0]).toEqual({
+				filter: {
+					must: [
+						{ key: 'task_id', match: { value: TASK } },
+						{ key: 'contentHash', match: { any: hashesOf(input).slice(0, 1000) } },
+						{ key: 'message_index', match: { any: [2401] } },
+					],
+					should: [{ key: 'harness_turn_kind', is_empty: true }],
+				},
+				exact: true,
+			});
+			// No request walks the task, and each write carries the filter its count used.
+			expect(counted.every(isIndexServed)).toBe(true);
+			expect(mockSetPayload.mock.calls.map(c => c[1].filter)).toEqual(counted.map(p => p.filter));
+		} finally {
+			restore();
+		}
+	});
+
+	test('11. #5442 a sub-chunk handed without its hash is hashed the way phase A stores it (the sweep)', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(1);
+			taskSize(10_001);
+
+			const result = await restampHarnessTurnKinds([{ chunk: EXPANSION }]);
+
+			expect(result).toEqual({ messages: 1, stamped: 1, failed: 0 });
+			expect(restampCountParams()[0].filter.must[1]).toEqual({ key: 'contentHash', match: { any: [hashOf(EXPANSION.content)] } });
+		} finally {
+			restore();
+		}
+	});
+
+	test('12. #5442 a group that measured zero is not asked again before the re-verify delay', async () => {
+		const { restampHarnessTurnKinds, RESTAMP_REVERIFY_MS } = await freshModule();
+		const restore = silenceConsole();
+		const clock = vi.spyOn(Date, 'now'); // calls through until it is given a return value
+		try {
+			const startedAt = Date.now();
+			restampPending(0);
+			taskSize(12);
+			const input = expansion(2);
+			const quiet = { messages: 1, stamped: 0, failed: 0 };
+
+			expect(await restampHarnessTurnKinds(input)).toEqual(quiet);
+			expect(restampCountParams()).toHaveLength(1);
+			mockCount.mockClear();
+
+			// Next pass: not one request.
+			expect(await restampHarnessTurnKinds(input)).toEqual(quiet);
+			expect(mockCount).not.toHaveBeenCalled();
+			expect(mockSetPayload).not.toHaveBeenCalled();
+
+			// One ms before the delay: still silent. At the delay: asked again.
+			clock.mockReturnValue(startedAt + RESTAMP_REVERIFY_MS - 1);
+			expect(await restampHarnessTurnKinds(input)).toEqual(quiet);
+			expect(mockCount).not.toHaveBeenCalled();
+			clock.mockReturnValue(startedAt + RESTAMP_REVERIFY_MS);
+			expect(await restampHarnessTurnKinds(input)).toEqual(quiet);
+			expect(restampCountParams()).toHaveLength(1);
+		} finally {
+			clock.mockRestore();
+			restore();
+		}
+	});
+
+	test('13. #5442 the silence is armed by a measured zero only — a stamped group is asked again', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(2);
+			taskSize(12);
+			const input = expansion(2);
+
+			// 2 pending: written. Nothing is armed.
+			expect(await restampHarnessTurnKinds(input)).toEqual({ messages: 1, stamped: 2, failed: 0 });
+			expect(mockSetPayload).toHaveBeenCalledTimes(1);
+			mockCount.mockClear();
+
+			// Next pass: asked again — and this one measures zero.
+			restampPending(0);
+			expect(await restampHarnessTurnKinds(input)).toEqual({ messages: 1, stamped: 0, failed: 0 });
+			expect(restampCountParams()).toHaveLength(1);
+			mockCount.mockClear();
+
+			// From there: silent.
+			await restampHarnessTurnKinds(input);
+			expect(mockCount).not.toHaveBeenCalled();
+		} finally {
+			restore();
+		}
+	});
+
+	test('14. #5442 a failed group arms nothing — the next pass asks again', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			restampPending(0);
+			taskSize(12);
+			const input = expansion(2);
+			const answering = mockCount.getMockImplementation()!;
+			// The probe answers; the gate itself times out — the 338 920-point case.
+			mockCount.mockImplementation((_collection: string, params: any) =>
+				JSON.stringify(params?.filter ?? null).includes('harness_turn_kind')
+					? Promise.reject(new Error("Timeout error: Operation 'count' timed out after 60s"))
+					: answering(_collection, params)
+			);
+
+			expect(await restampHarnessTurnKinds(input)).toEqual({ messages: 1, stamped: 0, failed: 1 });
+			expect(mockSetPayload).not.toHaveBeenCalled();
+			mockCount.mockClear();
+
+			restampPending(0);
+			expect(await restampHarnessTurnKinds(input)).toEqual({ messages: 1, stamped: 0, failed: 0 });
+			expect(restampCountParams()).toHaveLength(1);
+		} finally {
+			restore();
+		}
+	});
+
+	test('15. #5442 a failing size probe is a failed group — no gate is sent blind', async () => {
+		const { restampHarnessTurnKinds } = await freshModule();
+		const restore = silenceConsole();
+		try {
+			const answering = mockCount.getMockImplementation()!;
+			mockCount.mockImplementation((_collection: string, params: any) =>
+				isSizeProbe(params) ? Promise.reject(new Error('qdrant unavailable')) : answering(_collection, params)
+			);
+
+			expect(await restampHarnessTurnKinds(expansion(2))).toEqual({ messages: 1, stamped: 0, failed: 1 });
+			expect(restampCountParams()).toHaveLength(0);
+			expect(mockSetPayload).not.toHaveBeenCalled();
 		} finally {
 			restore();
 		}
