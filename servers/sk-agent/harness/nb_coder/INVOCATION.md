@@ -187,6 +187,29 @@ même exigence entre deux cellules d'un tour à l'autre. Quatre règles, depuis 
 Tests : `test_nb_coder_operator_cells.py`, `test_nb_coder_revise.py`,
 `test_nb_coder_gh_pin.py`, `test_nb_coder_verify.py`, `test_nb_coder_claim_release.py`.
 
+### Carnet opérateur et garde de dérive (ms#2208)
+
+Deux changements pour les portages de création dont le jumeau source a bougé sur `main` :
+
+- **Mesurer avant de payer.** Sur une reprise `--revise-from` d'un grain de création
+  (`create_mode.source`), `run_revision` mesure `stage5_source_drift(..., rebase=False)` avant
+  `apply_operator_cells` et avant tout tour de modèle. `structure`, `code` ou `deleted` :
+  refus `refused-revise-source-drifted:<drift>`, la mesure (`base_blob`, `main_blob`,
+  `commits`) dans `revise_source_drift`, une ligne stderr `[revise source drift]` ; la trace
+  reste reprenable. `unmeasured` ou un fetch raté ne refuse jamais ; `markdown-*` et `none`
+  ne changent rien.
+- **`--operator-notebook <notebook.ipynb>`** : sur un run de création neuf (`--source-nb`,
+  hors reprise), le carnet complet fourni par l'opérateur remplace le codeur. Admis seulement
+  si `verify_structure_create` répond `ok` contre le jumeau source à `origin/main`
+  (`refused-operator-notebook-structure` avant toute réservation, claim ou jeton, tracé dans
+  `operator_notebook_gap`). Ensuite le harnais l'exécute en noyau neuf, passe les portes,
+  appelle le vérificateur indépendant et livre comme un build : `calls: []`, zéro tour coder
+  par défaut, `operator_notebook = {path, sha256, cells, code_cells}` dans la trace, ligne
+  « Carnet opérateur » dans le corps de la PR.
+
+Tests : `test_nb_coder_operator_notebook.py`, `test_nb_coder_preflight.py`,
+`test_nb_coder_revise.py`.
+
 ### audit — vérification indépendante (producteur ≠ vérificateur)
 
 | clé | requis | sens |

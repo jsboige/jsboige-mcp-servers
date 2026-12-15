@@ -490,6 +490,12 @@ ADMISSION_FAILURE_PREFIXES = (
     # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
     # spec's, never the engine's, so it judges nothing about the capacity either.
     "refused-revise-spec-without-tolerances",
+    # ms#2208: a creation-mode resume whose source twin moved on origin/main
+    # (structure/code/deleted) is refused by run_revision BEFORE apply_operator_cells and
+    # any model turn; a --operator-notebook not admitted by verify_structure_create is
+    # refused before any reservation, claim or token. Neither asks the engine anything.
+    "refused-revise-source-drifted",
+    "refused-operator-notebook",
 ) + SEAT_REFUSAL_VERDICTS
 
 

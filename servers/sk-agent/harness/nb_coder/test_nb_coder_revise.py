@@ -2460,3 +2460,61 @@ def test_admission_of_a_rust_creation_with_a_spec_carries_no_warning(monkeypatch
     asyncio.run(D.run(args, rec))
     assert rec["stages"]["issue"]["admission_warning"] is None
     assert "admission_warnings" not in rec
+
+
+# ---------------------------------------------------------------- ms#2208 source drift guard
+def _source_trace(tmp_path, **over):
+    """A creation-mode trace whose twin is a TRACKED source (--source-nb), not a spec twin."""
+    _nb(tmp_path / "wt" / "Series", "twin.ipynb")
+    return _trace(tmp_path, create_mode={"source": "Series/twin.ipynb"}, **over)
+
+
+@pytest.mark.parametrize("drift", ["structure", "code", "deleted"])
+def test_a_creation_resume_refuses_before_paying_when_the_source_twin_drifted(
+        monkeypatch, tmp_path, capsys, drift):
+    """ms#2208: the drift was measured at stage 5, AFTER the verifier was paid (9 calls,
+    522 s, 0 PR on CoursIA#27133). The resume now measures it before any model turn."""
+    seen = _stub_resume(monkeypatch)
+    called = {}
+
+    def fake_drift(*a, **kw):
+        called.update({"args": a, "kw": kw})
+        return {"drift": drift, "base_blob": "a65766f906a5", "main_blob": "30cbeb430b2b",
+                "commits": ["43abe18da7 2026-12-04T10:00:00Z #29749"]}
+
+    monkeypatch.setattr(D, "stage5_base_rev", lambda wt, rec: "13fb6ba545")
+    monkeypatch.setattr(D, "stage5_source_drift", fake_drift)
+    got = _resume(_rev_args(tmp_path, _source_trace(tmp_path)))
+    assert got["verdict"] == f"refused-revise-source-drifted:{drift}"
+    assert seen["loop"] == 0 and seen["pr"] == 0
+    assert got["revise_source_drift"]["base_blob"] == "a65766f906a5"
+    assert got["revise_source_drift"]["main_blob"] == "30cbeb430b2b"
+    assert got["revise_source_drift"]["base_rev"] == "13fb6ba545"
+    assert called["args"][1] == "Series/twin.ipynb"
+    assert called["kw"]["rebase"] is False and called["kw"]["base_rev"] == "13fb6ba545"
+    err = capsys.readouterr().err
+    assert "[revise source drift]" in err and drift in err and "43abe18da7" in err
+
+
+@pytest.mark.parametrize("drift", ["unmeasured", "none", "markdown-only", "markdown-added"])
+def test_a_creation_resume_continues_on_unmeasured_or_markdown_drift(
+        monkeypatch, tmp_path, drift):
+    """An instrument gap is not a verdict (as at stage 5), and markdown drift is stage 5's
+    graft's business: the resume proceeds as before."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "stage5_base_rev", lambda wt, rec: "13fb6ba545")
+    monkeypatch.setattr(D, "stage5_source_drift", lambda *a, **kw: {"drift": drift})
+    got = _resume(_rev_args(tmp_path, _source_trace(tmp_path)))
+    assert got["verdict"] == "pr-created" and seen["loop"] == 1 and seen["pr"] == 1
+    assert got["revise_source_drift"]["drift"] == drift
+
+
+def test_a_spec_twin_resume_does_not_call_the_source_drift_guard(monkeypatch, tmp_path):
+    """A --from-spec trace has no tracked source twin, nothing to measure (existing
+    resumes keep their exact call sequence)."""
+    seen = _stub_resume(monkeypatch)
+    called = []
+    monkeypatch.setattr(D, "stage5_source_drift",
+                        lambda *a, **kw: called.append(1) or {"drift": "none"})
+    got = _resume(_rev_args(tmp_path, _trace(tmp_path)))
+    assert got["verdict"] == "pr-created" and seen["loop"] == 1 and called == []
