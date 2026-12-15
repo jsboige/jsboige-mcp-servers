@@ -65,16 +65,39 @@ class FileUtils:
     @staticmethod
     def read_notebook_light(path: Union[str, Path]) -> NotebookNode:
         """Read a notebook with outputs stripped from code cells."""
+        return FileUtils.read_notebook_light_with_output_flags(path)[0]
+
+    @staticmethod
+    def read_notebook_light_with_output_flags(
+        path: Union[str, Path],
+    ) -> Tuple[NotebookNode, List[bool]]:
+        """Read a notebook with outputs stripped, and say which cells HAD outputs.
+
+        Returns the light notebook and, second, one boolean per cell of the
+        file, in cell order: True for a code cell whose ``outputs`` list was
+        not empty. The notebook itself cannot answer that question -- its
+        outputs are emptied on purpose -- and ``bool(cell.outputs)`` on it said
+        False for every cell (#5434).
+
+        The flags cover the top-level ``cells`` of the file, i.e. of a v4
+        notebook. A document nbformat upgrades from an older major version has
+        none to walk, so nothing was stripped there: its flags list is empty
+        and the returned notebook still carries the file's own outputs.
+        """
         path = Path(path)
         if not path.exists():
             raise FileNotFoundError(f"Notebook file not found: {path}")
         try:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
+            had_outputs: List[bool] = []
             for cell in raw.get("cells", []):
                 if cell.get("cell_type") == "code":
+                    had_outputs.append(bool(cell.get("outputs")))
                     cell["outputs"] = []
-            return nbformat.reads(json.dumps(raw), as_version=4)
+                else:
+                    had_outputs.append(False)
+            return nbformat.reads(json.dumps(raw), as_version=4), had_outputs
         except (json.JSONDecodeError, nbformat.ValidationError) as e:
             raise ValueError(f"Invalid notebook format in {path}: {e}")
 

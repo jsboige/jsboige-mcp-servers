@@ -361,7 +361,9 @@ def register_notebook_tools(app: FastMCP) -> None:
             mode: Mode de lecture
                 - "single": Une seule cellule (requiert index)
                 - "range": Plage de cellules (requiert start_index, end_index optionnel)
-                - "list": Liste avec preview de toutes les cellules (défaut)
+                - "list": Liste avec preview de toutes les cellules (défaut).
+                  Chaque cellule code porte "has_outputs": le FICHIER contient des
+                  sorties pour cette cellule (les sorties ne sont pas renvoyées)
                 - "all": Toutes les cellules complètes
             index: Index de la cellule pour mode="single" (0-based)
             start_index: Index de début pour mode="range" (0-based, inclus)
