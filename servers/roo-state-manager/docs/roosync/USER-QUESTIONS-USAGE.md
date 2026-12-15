@@ -22,7 +22,7 @@ de la flotte, des questions posées au user** : les entrées `ASK-USER` du regis
   #5104). L'action appelle le collecteur en `--json` et **ne fait que reformater**
   sa sortie — décision `myia-ai-01:roo-extensions` du 12/12 (commentaire
   `7654538963`) : chemin **(a)** pour la grammaire existante, **(c)** pour la seule
-  grammaire des sondes (état actuel : « Limites connues »).
+  grammaire des sondes (détail : « Les sondes de mort »).
 - **Aucune clé de dashboard** : `type` est facultatif pour cette action — le
   registre lu est le `global`, pas une clé de machine ou d'espace de travail.
 - **L'entrée `ASK-USER` de chaque lane reste l'unique état** : l'action ne
@@ -36,10 +36,12 @@ de la flotte, des questions posées au user** : les entrées `ASK-USER` du regis
 |---|---|
 | Registre des questions | entrées `ASK-USER` du dashboard `global` (vue vive, journal, bloc épinglé) |
 | Collecteur | `scripts/diagnostic/collect_open_user_questions.py`, chemin **dérivé de l'emplacement du serveur** (≤ 8 niveaux remontés) ; il doit désigner un **fichier**, pas un dossier |
-| Grammaire | celle du collecteur — l'action ne reparse rien |
+| Grammaire des entrées et des questions | celle du collecteur — l'action ne reparse rien |
+| Texte de chaque question (`question_text`) | rendu par le collecteur (roo-extensions #5295) ; l'action n'y lit que la **ligne de sonde**, et ne sert pas le texte |
 
-L'action **n'exécute aucun second parseur** : si le collecteur change de format,
-c'est lui qui fait foi.
+L'action **n'exécute aucun second parseur des entrées** : si le collecteur
+change de format, c'est lui qui fait foi. La seule grammaire parsée par le RSM
+est celle des sondes de mort, dans le texte de la question.
 
 ---
 
@@ -134,7 +136,7 @@ totals       { lanes, questions_listed, open, closed, vivante, caduque,
 lanes[]      { lane, entry{dashboard, ts, age_days, source}, locator, status,
                open, closed, unparsed_format, questions[] }
              questions[] { qid, age_days, state, excerpt,
-                           probe{ verdict, cause, reason } }
+                           probe{ verdict, cause, reason, raw? } }
 off_global[] { lane, dashboard, ts, age_days, excerpt }
 warnings[]
 elapsed_ms
@@ -144,24 +146,105 @@ Dégradée (`success: false`) : `userQuestionsDegraded` = `{ cause, detail,
 invocation{…}, elapsedMs, exitCode?, outputHead? }`, **aucune vue**, et `message`
 = « user_questions NON servi — … ».
 
-Les extraits (questions, hors global) et les avertissements passent par le
-**masqueur de publication** : un jeton glissé dans un extrait ne sort pas.
+Les extraits (questions, hors global), les avertissements et les états de sonde
+(phrase et ligne `raw`) passent par le **masqueur de publication** : un jeton
+glissé dans un extrait ou dans une ligne de sonde ne sort pas. La phrase et la
+ligne de sonde sont aussi **bornées** : 400 caractères, puis le suffixe
+`…[tronqué]` — une ligne hors norme ne grossit pas la vue (revue indépendante du
+13/12 : 2 000 000 de caractères étaient servis deux fois, dans `raw` et dans la
+phrase).
+
+Mesuré sur `myia-po-2024` le 13/12 : la sortie `--json` du collecteur pèse 76 Ko
+sans les textes de questions, 225 Ko avec ; la vue servie, 67 Ko — le texte de
+la question n'y entre pas.
+
+---
+
+## 🧪 Les sondes de mort — lues dans `question_text`
+
+Une question peut porter une **ligne de sonde** (roo-extensions #5295, tranche 1)
+— une condition de mort qu'une machine évalue sans agent. La grammaire est
+celle de `src/services/roosync/user-question-death-probe.ts` (`pr:`, `issue:`,
+`file:`, `msg:`, `label:`) : neuve, écrite en classes explicites, portable par
+construction.
+
+**Où se lit la sonde.** Le collecteur rend, pour chaque question du `global`, son
+texte dans `question_text` : la ligne de la question et celles qui la suivent,
+jusqu'à la question suivante — bornées par le parseur de déclarations
+lui-même, sans balise nouvelle à écrire. Une question posée en tableau ne lit
+**aucune** sonde : l'action ne donne à la grammaire que sa rangée. Le collecteur
+range pourtant sous la dernière rangée d'un tableau les lignes qui le suivent,
+et une rangée porte une question par issue — une sonde écrite dessous, ou dans
+une cellule, ne dit pas laquelle elle vise (revue indépendante du 13/12 : sans
+cette règle, toutes les questions d'une rangée lisaient la même sonde). Une
+sonde en exemple, dans un clauseau de code, n'est pas dans le texte. Des marques
+markdown devant la sonde (une puce `-` ou `*`, une citation `>`, chacune suivie
+d'une espace) sont tolérées, autant qu'écrites : une sonde imbriquée sous sa
+question se lit pareil — le raccord du 13/12 a mesuré qu'avec une seule marque
+tolérée, `- - pr:…` ressortait `probe-absent`, une sonde perdue en silence.
+
+**Pourquoi ce chemin** (mesuré le 13/12 sur `myia-po-2024`) : faire relire au
+RSM le journal `ASK-USER` par la primitive de census existante, pour y retrouver
+la ligne de sonde, ne tient pas depuis un siège exécuteur — fenêtre de 9 jours,
+1 276 lignes, 3,5 Mo : 19,1 s à froid, 4,1 s et 6,0 s en chaud, pour une course
+de 3 s (6 essais par la primitive, 0 servi). Le collecteur tient déjà ces textes
+en mémoire.
+
+| `probe.cause` | Quand | `probe.raw` |
+|---|---|---|
+| `probe-not-exposed` | le collecteur ne rend pas `question_text` (version antérieure à roo-extensions #5295) | absent |
+| `probe-absent` | la question ne porte pas de ligne de sonde — ou elle est posée en tableau | absent |
+| `probe-malformed` | la ligne de sonde ne respecte pas la grammaire | absent |
+| `reader-absent` | la sonde se lit, mais aucun lecteur de source n'est branché | la ligne de sonde, sans ses marques de liste ou de citation |
+| `source-unreadable` · `read-malformed` · `read-ambiguous` · `source-error` | source injectée : lecteur muet, mal formé, ambigu, ou qui lève | idem |
+| `condition-met` (`CADUQUE`) · `condition-not-met` (`VIVANTE`) | source injectée : la condition de mort est vraie / fausse | idem |
+
+**Aucun lecteur n'est branché en production** (le RSM n'a pas d'accès GitHub
+interne, mesuré le 12/12) : une question qui porte une sonde est
+`INDÉTERMINÉE`, cause `reader-absent`, et `probe.raw` rend sa ligne — un
+appelant sait **quoi vérifier lui-même**. `probeSource` est une injection des
+tests, jamais lue de l'environnement.
+
+Mesuré le 13/12 sur le vrai `global` : 177 questions listées, **177
+`probe-absent`**, 0 `probe-malformed` — aucune question de la flotte ne porte
+encore de sonde, et aucun texte réel n'en imite une.
 
 ---
 
 ## 🚧 Limites connues (mesurées ou dites comme supposées)
 
-- **L'état de sonde n'est pas lisible par ce chemin** (mesuré sur une fixture
-  rejouée sans réseau) : la sortie `--json` du collecteur ne porte aucune ligne
-  de sonde — l'extrait d'une question est tronqué à 90 caractères et la ligne
-  `sonde : …` n'est pas reprise. Chaque question est donc rendue `INDÉTERMINÉE`,
-  avec la cause `probe-not-exposed` — **jamais** `VIVANTE` présenté comme tel
-  (mesuré : 173 questions listées, 173 `INDÉTERMINÉE`, 0 `VIVANTE`, 0 `CADUQUE`).
-  Un appelant branche sur `probe.cause`, jamais sur la phrase `probe.reason`.
-- **Pas de surface HTTP** : `user_questions` n'est **pas** dans
-  `READ_ONLY_ACTIONS.roosync_dashboard` (`src/transport/http-transport.ts`) — un
-  appelant distant authentifié ne peut pas déclencher le collecteur.
-  Non-changement délibéré : l'ajout est la décision du propriétaire du RSM.
+- **Aucun lecteur de sonde n'est branché** : une question qui porte une sonde
+  est `INDÉTERMINÉE` (`reader-absent`) — **jamais** `VIVANTE` présenté comme tel.
+  Un appelant branche sur `probe.cause`, jamais sur la phrase `probe.reason`
+  (détail : « Les sondes de mort »).
+- **Un lecteur injecté qui ne rend jamais la main retient l'appel** : une source
+  branchée en production devra borner ses lectures (aucune ne l'est
+  aujourd'hui).
+- **HTTP : l'action est classée comme une écriture, pas comme une lecture** —
+  `user_questions` n'est **pas** dans `READ_ONLY_ACTIONS.roosync_dashboard`
+  (`src/transport/http-transport.ts`, lu dans le code le 13/12, non joué sur un
+  démon). Un appel sans identité reçoit `403 identity_required`. Un appel **avec
+  une identité de confiance** (`ROOSYNC_TRUSTED_CALLER_IDS`) est dispatché, et
+  déclenche le collecteur. Cette page disait l'inverse (reliquat 1 de la revue
+  de ms#2160). La classer en lecture est la décision du propriétaire du RSM :
+  non changée ici.
+- **Ce qu'une sonde dit de sa question dépend du découpage du collecteur**
+  (reproduit le 13/12 sur trois `global` synthétiques, canal hors ligne —
+  aucune question réelle ne porte de sonde) :
+  - les lignes écrites **après la dernière question** d'une entrée font partie
+    de son texte, même sous une rubrique étrangère (« Pour info ») — une sonde
+    écrite là se lira comme la sienne ;
+  - une question d'abord posée en puce avec sa sonde, puis reprise en rangée de
+    tableau, ne garde que sa rangée : la sonde de la puce est perdue, sans
+    signal ;
+  - une sonde écrite **entre la ligne de déclaration de l'entrée et sa première
+    question** n'appartient à aucune question.
+
+  **Condition avant de brancher un lecteur** : trancher ces trois cas dans le
+  collecteur, sinon un lecteur peut servir `CADUQUE` sur la sonde d'une autre
+  question.
+- **Les préfixes de sonde ne se lisent qu'en minuscules** : `PR:…` ne se lit
+  pas comme une sonde mal formée, mais comme `probe-absent`.
 - **Pas de regroupement des appels simultanés** : un appel = un collecteur
   (effet non mesuré).
 - **L'enfant hérite de l'environnement du serveur** : le collecteur résout
@@ -175,7 +258,12 @@ Les extraits (questions, hors global) et les avertissements passent par le
   12/12 (commentaire `7654538963`, message RooSync
   `ai01-decision-5295-t2-20261212T1540Z`).
 - `src/tools/roosync/user-questions.ts` — l'implémentation et ses types.
-- `src/tools/roosync/__tests__/user-questions.test.ts` — 47 tests ; le collecteur
-  n'y est **jamais** lancé, le lanceur est injecté.
+- `src/tools/roosync/__tests__/user-questions.test.ts` — 66 tests ; le collecteur
+  n'y est **jamais** lancé, le lanceur est injecté. Sa sortie réelle sur un
+  dashboard synthétique y est rejouée :
+  `__tests__/fixtures/user-questions-question-text.json`.
+- `src/services/roosync/__tests__/user-question-death-probe.test.ts` — la
+  grammaire des sondes et `peekDeathProbe` (ce qu'une sonde dit avant tout
+  lecteur).
 - roo-extensions **#5341** (EPIC #5338) — cliquet de budget de schéma publié,
   descriptions compactes.

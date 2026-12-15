@@ -476,11 +476,14 @@ class TestAsyncJobService:
 
         job_pending = ExecutionJob("1", "in", "out", status=JobStatus.PENDING)
         prog = manager._calculate_progress(job_pending)
-        assert prog["percent"] == 0.0
+        # PENDING has no process yet: queued, not "0 % done" (#5364).
+        assert prog["percent"] is None
+        assert prog["known"] is False
 
         job_running = ExecutionJob("2", "in", "out", status=JobStatus.RUNNING)
         prog = manager._calculate_progress(job_running)
-        assert prog["percent"] == 50.0
+        assert prog["percent"] is None  # #5364 : inconnu, plus 50 % inventé
+        assert prog["known"] is False
 
         job_done = ExecutionJob("3", "in", "out", status=JobStatus.SUCCEEDED)
         prog = manager._calculate_progress(job_done)

@@ -271,7 +271,11 @@ describe('condense lock — couche PG (#3782 locks-off-Drive)', () => {
       `condense:${KEY}`,
       JSON.stringify(h),
       // TTL passé au wrapper = TTL condense + tolérance d'horloge.
-      expect.any(Number)
+      expect.any(Number),
+      // #5359 — le verrou condense demande TOUJOURS la balise de vie ; le
+      // payload reste le holder nu (c'est le wrapper qui fait dire `beacon`
+      // à la row, et seulement une fois la balise tenue).
+      expect.objectContaining({ beacon: true })
     );
     // La couche fichier n'a JAMAIS couru : aucun verrou tmpdir.
     expect(await exists(getCondenseLockPath(KEY))).toBe(false);
@@ -285,13 +289,48 @@ describe('condense lock — couche PG (#3782 locks-off-Drive)', () => {
     expect(await exists(getCondenseLockPath(KEY))).toBe(false);
   });
 
+  // ─── #5359 — verdict de vie du détenteur, rendu à l'appelant ───────────────
+
+  it("#5359 PG 'held' + détenteur VIVANT → false, et le verdict 'alive' est rendu", async () => {
+    pgAcquireSpy.mockImplementation(async (_key: string, _holder: string, _ttl: number, opts: { holderLiveness?: string }) => {
+      opts.holderLiveness = 'alive';
+      return 'held';
+    });
+    const out: { holderLiveness?: string } = {};
+
+    expect(await tryAcquireCondenseLock(KEY, holder({ pid: 7171 }), out)).toBe(false);
+    expect(out.holderLiveness).toBe('alive');
+    expect(await exists(getCondenseLockPath(KEY))).toBe(false);
+  });
+
+  it("#5359 PG 'held' + détenteur MORT (balise libre) → la row est reprise : true, verdict 'gone'", async () => {
+    pgAcquireSpy.mockImplementation(async (_key: string, _holder: string, _ttl: number, opts: { holderLiveness?: string }) => {
+      opts.holderLiveness = 'gone';
+      return 'acquired';
+    });
+    const out: { holderLiveness?: string } = {};
+
+    expect(await tryAcquireCondenseLock(KEY, holder({ pid: 8181 }), out)).toBe(true);
+    expect(out.holderLiveness).toBe('gone');
+    // C'est la row PG qui est tenue : la couche fichier dort toujours.
+    expect(await exists(getCondenseLockPath(KEY))).toBe(false);
+  });
+
+  it("#5359 PG sans verdict (row sans balise, couche fichier) → holderLiveness reste indéfini", async () => {
+    pgAcquireSpy.mockResolvedValue('unavailable');
+    const out: { holderLiveness?: string } = {};
+
+    expect(await tryAcquireCondenseLock(KEY, holder({ pid: 9191 }), out)).toBe(true);
+    expect(out.holderLiveness).toBeUndefined();
+  });
+
   it("release relâche la couche PG (rowKey préfixé condense:, holder identique)", async () => {
     pgAcquireSpy.mockResolvedValue('acquired');
     const h = holder({ pid: 5151 });
     expect(await tryAcquireCondenseLock(KEY, h)).toBe(true);
 
     await releaseCondenseLock(KEY, h);
-    expect(pgReleaseSpy).toHaveBeenCalledWith(`condense:${KEY}`, JSON.stringify(h));
+    expect(pgReleaseSpy).toHaveBeenCalledWith(`condense:${KEY}`, JSON.stringify(h), { beacon: true });
   });
 
   it("PG 'unavailable' → dégradation SILENCIEUSE vers la couche fichier", async () => {

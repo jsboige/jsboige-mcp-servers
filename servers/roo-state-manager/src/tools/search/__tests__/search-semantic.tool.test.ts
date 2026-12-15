@@ -83,7 +83,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
@@ -4183,6 +4183,202 @@ describe('#4939 harness-injected user turns', () => {
 		)));
 		expect(off.current_machine.request_malus).toMatchObject({ applied: 1 });
 		expect(off.current_machine.harness_turn_malus).toMatchObject({ applied: 0, enabled: false });
+	});
+});
+
+// ============================================================
+// #5367 — a harness kind carried in the point's payload
+// ============================================================
+//
+// Measured 13/12 on the bench task (ai-01, structural probe): the best passage
+// of the #2609 q2 bench was the body of the `/coordinate` command, injected in
+// `user` role when the cron fired (20/10 10:53:00Z) — 46 116 chars, score
+// 0.8026, no malus. A command body opens with a title, not with an envelope, so
+// `classifyHarnessTurn` returns null on it by construction — for EVERY command.
+// The kind is therefore stamped at extraction (ChunkExtractor: the transcript's
+// `isMeta` flag and the invocation record) and read here from the payload
+// first; the content classifier stays the fallback for a point written before
+// the fix.
+describe('#5367 harness kind carried in the payload', () => {
+	const COMMAND_BODY =
+		'# Coordination Multi-Agent RooSync\n\n'
+		+ 'Tu es le coordinateur de la flotte. Lis le tableau de bord workspace, puis le global, avant toute décision. '
+		+ 'Vérifie chaque affirmation à la source, ne relaie jamais un artefact non vérifié, et consigne le rapport de cycle.';
+	const SKILL_BODY =
+		'# memory-inject — Auto-injection des leçons\n\n'
+		+ 'Détecte le type de tâche, lis MEMORY.md, filtre par pertinence, puis injecte au plus cinq leçons avant la première action.';
+	// A continuation reads as prose: only a carried kind tells what it is.
+	const COMMAND_CONTINUATION =
+		'La cadence reste à trois heures parce que cette décision abaisse la charge de coordination de chaque exécuteur, '
+		+ 'et le registre des questions user est relu à chaque cycle avant tout rapport.';
+
+	const run = async (query: { search_query: string; exclude_tool_results?: boolean }) =>
+		JSON.parse(getTextContent(await searchTasksByContentTool.handler(query, makeCache(), mockEnsureCache, defaultFallback)));
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
+		delete process.env.SEMANTIC_FRAGMENT_MALUS;
+		delete process.env.SEMANTIC_REQUEST_MALUS;
+	});
+
+	test('a command body and a skill body open with no envelope — the content classifier alone cannot see them', () => {
+		expect(classifyHarnessTurn(COMMAND_BODY)).toBeNull();
+		expect(classifyHarnessTurn(SKILL_BODY)).toBeNull();
+		expect(classifyHarnessTurn(COMMAND_CONTINUATION)).toBeNull();
+		expect(effectiveHarnessTurnKindOf('command_expansion', COMMAND_BODY)).toBe('command_expansion');
+	});
+
+	test('a point stamped command_expansion is de-ranked although its opening reads as prose', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-command', chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY, harness_turn_kind: 'command_expansion', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'coordination' });
+
+		expect(parsed.results).toHaveLength(1);
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.results[0].chunks[0].harness_turn_kind).toBe('command_expansion');
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({
+			applied: 1,
+			by_kind: { command_expansion: 1 },
+			enabled: true
+		});
+	});
+
+	test('a point stamped meta_turn (a skill body, a notice, a nudge) is de-ranked under its own kind', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-skill', chunk_type: 'message_exchange', role: 'user', content: SKILL_BODY, harness_turn_kind: 'meta_turn', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'leçons' });
+
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ meta_turn: 1 });
+	});
+
+	test('NEGATIVE WITNESS: the same opening on a point that carries no kind stays prose — no de-rank', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-prose', chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY, host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'coordination' });
+
+		expect(parsed.current_machine.harness_turn_malus).toBeUndefined();
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+	});
+
+	test('the carried kind is read before the opening', async () => {
+		const COMPACTION_OPENING = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.';
+		expect(classifyHarnessTurn(COMPACTION_OPENING)).toBe('compaction_summary');
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-carried', chunk_type: 'message_exchange', role: 'user', content: COMPACTION_OPENING, harness_turn_kind: 'meta_turn', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'arbitrage' });
+
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ meta_turn: 1 });
+	});
+
+	test('rollback SEMANTIC_HARNESS_TURN_MALUS=0 covers a carried kind too — nothing is carried any more', async () => {
+		process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-command', chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY, harness_turn_kind: 'command_expansion', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'coordination' });
+
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks[0].harness_turn_kind).toBeUndefined();
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({ applied: 0, enabled: false });
+	});
+
+	test('a point carrying a kind is not a passage — the same opening without it is', () => {
+		const group = (kind?: string) => ({
+			taskId: 'g1', task_title: 'g1', workspace: undefined, host_os: 'h1',
+			best_score: 0.9, relevance: 'good', source: undefined, model: undefined,
+			chunks: [{
+				score: 0.9, relevance: 'good', snippet: COMMAND_BODY,
+				chunk_type: 'message_exchange' as any, role: 'user' as const, relative_time: 'now',
+				message_position: undefined, tool_name: undefined, has_error: undefined,
+				...(kind ? { harness_turn_kind: kind } : {}),
+			}],
+		} as any);
+		expect(isPassageGroup(group())).toBe(true);
+		expect(isPassageGroup(group('command_expansion'))).toBe(false);
+	});
+
+	test('an adjacent turn carrying a kind is not promoted as the representative', async () => {
+		const fakeQdrant = {
+			scroll: async () => ({
+				points: [{
+					payload: {
+						message_index: 2, role: 'user', chunk_index: 1,
+						content: COMMAND_BODY, timestamp: '2026-10-20T10:53:00Z',
+						harness_turn_kind: 'command_expansion',
+					},
+				}],
+			}),
+		};
+		const targets = [{
+			taskId: 't1', task_title: 't1', workspace: undefined, host_os: 'h1',
+			best_score: 0.5, relevance: 'good', source: undefined, model: undefined,
+			chunks: [{
+				score: 0.5, relevance: 'weak', snippet: 'Demande courte de l’utilisateur, sans passage.',
+				chunk_type: 'message_exchange' as any, role: 'user' as const, relative_time: 'now',
+				message_position: undefined, message_index: 1, tool_name: undefined, has_error: undefined,
+			}],
+		} as any];
+
+		const stash = new Map<any, any>();
+		const promoted = await collectAdjacentPassageCandidates(targets, 1, fakeQdrant as any, 'coll', stash);
+		expect(promoted).toBe(0);
+		expect(stash.size).toBe(0);
+	});
+
+	const runSplit = async (part: { carries: boolean }, parent: { carries: boolean }) => {
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-2', original_chunk_id: 'split-original',
+					chunk_index: 2, total_chunks: 3, chunk_type: 'message_exchange', role: 'user',
+					content: COMMAND_CONTINUATION, host_os: 'h1',
+					...(part.carries ? { harness_turn_kind: 'command_expansion' } : {}),
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{
+				id: splitChunkId('split-original', 1),
+				payload: {
+					chunk_index: 1, chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY,
+					...(parent.carries ? { harness_turn_kind: 'command_expansion' } : {}),
+				},
+			},
+		]);
+		return run({ search_query: 'cadence' });
+	};
+
+	test('a split part carrying its kind pays ONE scale — its parent adds nothing', async () => {
+		const parsed = await runSplit({ carries: true }, { carries: true });
+		const chunk = parsed.results[0].chunks[0];
+
+		expect(chunk.harness_turn_kind).toBe('command_expansion');
+		expect(chunk.tool_continuation_status).toBe('not_tool_result');
+		expect(chunk.score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({ applied: 1, by_kind: { command_expansion: 1 } });
+	});
+
+	test('a split part written before the fix inherits the kind its parent point carries', async () => {
+		const parsed = await runSplit({ carries: false }, { carries: true });
+		const chunk = parsed.results[0].chunks[0];
+
+		expect(chunk.harness_turn_kind).toBe('command_expansion');
+		expect(chunk.score).toBeCloseTo(0.9 * 0.85, 8);
 	});
 });
 

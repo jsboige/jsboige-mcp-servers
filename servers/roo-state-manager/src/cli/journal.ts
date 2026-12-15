@@ -57,11 +57,18 @@ export class JournalError extends Error {
     constructor(
         message: string,
         readonly journalPath: string,
-        options?: { cause?: unknown }
+        options?: { cause?: unknown; lineWritten?: boolean }
     ) {
         super(message, options);
         this.name = 'JournalError';
+        this.lineWritten = options?.lineWritten === true;
     }
+
+    /**
+     * True when the line reached the file and only its privacy could not be
+     * asserted — the caller says that outcome differently from "not written".
+     */
+    readonly lineWritten: boolean;
 }
 
 export function defaultJournalPath(env: Readonly<Record<string, string | undefined>> = process.env): string {
@@ -80,5 +87,20 @@ export async function appendJournal(
     } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
         throw new JournalError(`journal not written: ${journalPath}: ${reason}`, journalPath, { cause: error });
+    }
+    // `mode:` above only applies when the file is created: a journal created
+    // earlier (another tool, an older CLI) would keep its own mode forever.
+    // Re-assert 0600 on every call. POSIX: the mode is real and enforced;
+    // Windows: chmod maps the read-only bit and proves nothing about ACLs —
+    // there the file relies on the ACLs of the profile directory it lives in.
+    try {
+        await fs.chmod(journalPath, 0o600);
+    } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new JournalError(
+            `journal written but its mode was not asserted (0600): ${journalPath}: ${reason}`,
+            journalPath,
+            { cause: error, lineWritten: true }
+        );
     }
 }

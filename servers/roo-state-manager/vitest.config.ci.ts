@@ -84,6 +84,8 @@ export default mergeConfig(unitConfig, defineConfig({
       // 'tests/unit/tools/view-conversation-tree.test.ts',
 
       // ===== CI-excluded: POWERSHELL (requires Windows PowerShell) =====
+      // Linux job only: roo-state-manager-windows (windows-latest) runs these 6 files under
+      // vitest.config.ci.windows.ts — roo-extensions#5348.
       'src/services/__tests__/PowerShellExecutor.test.ts',
       'tests/unit/services/PowerShellExecutor.test.ts',
       'tests/unit/services/powershell-executor.test.ts',

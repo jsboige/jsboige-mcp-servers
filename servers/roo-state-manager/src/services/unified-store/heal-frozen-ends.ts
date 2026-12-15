@@ -631,7 +631,7 @@ export async function healFrozenSessions(options: HealOptions): Promise<{ report
   return { reports, totals };
 }
 
-// ─── #5303 — filling an INNER hole between two stored rows ─────────
+// ─── #5303/#5355 — filling an INNER hole or a missing HEAD ─────────
 
 export interface FillGapsOptions {
   writer: IUnifiedStoreWriter;
@@ -648,7 +648,7 @@ export interface FillGapsOptions {
 export type FillGapsStatus =
   /** Every requested hole is fillable (dry-run), or was filled (apply). */
   | 'filled'
-  /** The task has no inner hole — nothing to do. */
+  /** The task has no inner hole and no missing head — nothing to do. */
   | 'no-gaps'
   /** The store holds no header for the task. */
   | 'not-in-store'
@@ -693,7 +693,10 @@ export interface FillGapEntry {
 export interface FillGapsReport {
   taskId: string;
   status: FillGapsStatus;
-  /** One entry per hole `readMessageSeqGaps` reported, in seq order. */
+  /**
+   * One entry per hole `readMessageSeqGaps` reported — plus the missing HEAD
+   * when the store's lowest seq is above 0 (#5355) — in seq order.
+   */
   gaps: FillGapEntry[];
   rowsPlanned: number;
   /** Apply only: the planned rows the store holds in the holes after the run. */
@@ -733,6 +736,27 @@ interface GapCandidate {
   pairs: number;
   /** Position of `right` for the single pair, until its context is read. */
   pendingAt: number | null;
+  plan: MessageRow[] | null;
+}
+
+/**
+ * #5355 — the missing HEAD: every seq under the store's lowest one, `0..n-1`.
+ * Unlike an inner hole it has ONE stored edge, above it (the row at seq `n`).
+ * The proof is positional: that row must be the transcript's entry at index
+ * `n`, with the stored rows above it matching the transcript there too.
+ */
+interface HeadCandidate {
+  /** Rows missing: the seqs `0..n-1`. */
+  n: number;
+  /** The stored row at seq `n`, the head's only edge. */
+  edge: MessageRow;
+  /** Stored rows above the edge, nearest first (seq n+1, n+2, ...). */
+  edgeContext: MessageRow[];
+  entry: FillGapEntry;
+  /** Transcript rows identical to `edge`; the proof needs exactly one. */
+  edgeCopies: number;
+  /** Position of the last row identical to `edge`, when one was seen. */
+  at: number | null;
   plan: MessageRow[] | null;
 }
 
@@ -790,7 +814,8 @@ class RowRing {
 }
 
 /**
- * #5303 — fill the INNER holes of one task's message rows.
+ * #5303 — fill the INNER holes of one task's message rows, and #5355 the
+ * missing HEAD under the store's lowest seq.
  *
  * A hole `from..to` holds `N` seqs between the stored rows `L` (seq `from-1`)
  * and `R` (seq `to+1`). The fill walks the transcript ONCE. The store has no
@@ -814,6 +839,13 @@ class RowRing {
  * place whose surroundings the original plan shifted; it is the conservative
  * side.
  *
+ * A missing HEAD (`min_seq > 0`, #5355) has only ONE edge, above it: it is
+ * filled when the stored row at `min_seq` occurs EXACTLY ONCE in the transcript,
+ * at position `min_seq`, and the stored rows above it match the transcript at
+ * the same positions. The rows under it are then the transcript's first
+ * `min_seq` rows. An edge at another position, repeated, or contradicted by its
+ * surroundings writes nothing: a head is proven by position, not by a pair.
+ *
  * The transcript must be read to its END before anything is written: the count
  * of places is what the decision rests on, and a partial read proves nothing
  * about the part it never saw. Bounded by `maxRows` per hole; `apply` false by
@@ -828,13 +860,78 @@ export async function fillSeqGaps(
   const chunkRows = Math.max(1, options.chunkRows ?? 500);
 
   const report: FillGapsReport = { taskId, status: 'error', gaps: [], rowsPlanned: 0, rowsLanded: 0 };
+
+  /** #5303/#5355 — write one proven plan at its own seqs, then read it back. */
+  const commitPlan = async (entry: FillGapEntry, from: number, plan: MessageRow[], n: number): Promise<void> => {
+    for (let at = 0; at < plan.length; at += chunkRows) {
+      // #5322: the writer holds any row a batch places inside an inner hole.
+      // This one is the exception it waits for: the rows are placed by the
+      // proof just made, so the fill is declared.
+      await options.writer.upsertMessages(plan.slice(at, at + chunkRows), { provenGapFill: true });
+    }
+    // `upsertMessages` is best-effort (withRetry resolves); the store is the
+    // witness. The range's own answer is exact: the planned rows are there or
+    // they are not, and the boundaries tell them from rows that merely occupy
+    // the same seqs.
+    const last = from + n - 1;
+    const landed = await options.writer.readMessageSeqRange(taskId, from, last);
+    const headIsPlanned = landed.first !== null && sameStoredRow(landed.first, plan[0]);
+    const tailIsPlanned = landed.last !== null && sameStoredRow(landed.last, plan[n - 1]);
+    // A range that opens on another writer's row is not the plan's.
+    entry.rowsLanded = headIsPlanned ? landed.rows : 0;
+    report.rowsLanded += entry.rowsLanded;
+    if (landed.rows !== n || !headIsPlanned || !tailIsPlanned) {
+      entry.status = 'write-failed';
+      entry.error = landed.rows === 0
+        ? `none of the ${n} planned rows reached the store at seqs ${from}..${last}`
+        : !headIsPlanned
+          ? `${landed.rows} rows sit at seqs ${from}..${last} but they are not the planned rows — the plan did not reach the store`
+          : landed.rows < n
+            ? `only ${landed.rows} of the ${n} planned rows reached the store at seqs ${from}..${last}`
+            : `the planned seqs ${from}..${last} are full but their last row is not the planned one — the plan did not reach the store whole`;
+      return;
+    }
+    entry.status = 'filled';
+  };
+
   try {
     const range = await readRange(options.writer, taskId);
     if (!range) return { ...report, status: 'not-in-store', error: 'the store holds no header for this task' };
     if (!options.transcriptPath) return { ...report, status: 'no-transcript' };
 
     const gaps = await options.writer.readMessageSeqGaps(taskId);
-    if (gaps.length === 0) return { ...report, status: 'no-gaps' };
+    // #5355 — the missing HEAD: the store's lowest seq above 0 means every seq
+    // under it is unwritten. `readMessageSeqGaps` only sees between two stored
+    // rows, so the head is built here, first in seq order.
+    const headMissing = range.min_seq > 0;
+    if (gaps.length === 0 && !headMissing) return { ...report, status: 'no-gaps' };
+
+    let head: HeadCandidate | null = null;
+    if (headMissing) {
+      const n = range.min_seq;
+      const entry: FillGapEntry = { from: 0, to: n - 1, status: 'gap-unaligned', rowsPlanned: 0 };
+      report.gaps.push(entry);
+      if (n > maxRows) {
+        entry.status = 'gap-too-large';
+        entry.error = `the missing head holds ${n} rows, over the ${maxRows} bound — nothing was written`;
+      } else {
+        const edge = (await options.writer.readMessageSeqRange(taskId, n, n)).first;
+        if (edge === null) {
+          throw new Error(
+            `the store reports its lowest seq at ${n} but holds no row there — the range is not a snapshot of this task, nothing was written`
+          );
+        }
+        // Only the rows ABOVE the edge exist: the head's place is proven by
+        // the edge's own position, checked against what the store holds above.
+        const edgeContext = await readContext(options.writer, taskId, n, 1, range.max_seq);
+        if (edgeContext.length === 0) {
+          entry.status = 'context-unproven';
+          entry.error = `the store holds no row at seq ${n + 1} above the missing head 0..${n - 1} (store edge or another hole) — the edge cannot be checked beyond itself, nothing was written`;
+        } else {
+          head = { n, edge, edgeContext, entry, edgeCopies: 0, at: null, plan: null };
+        }
+      }
+    }
 
     // The two neighbours of a hole are what the alignment is anchored on. One
     // bounded read per side, per hole: the reader answers with the row alone.
@@ -872,12 +969,17 @@ export async function fillSeqGaps(
       });
     }
 
-    if (candidates.length > 0) {
+    if (candidates.length > 0 || head !== null) {
       // ONE walk for all holes: their proofs share the same transcript, and a
       // walk costs the whole session. The ring reaches back from the last right
-      // context row to the farthest left one: n + 2 + both contexts.
-      const ring = new RowRing(Math.max(...candidates.map(candidate =>
-        candidate.n + 2 + candidate.leftContext.length + candidate.rightContext.length)));
+      // context row to the farthest left one: n + 2 + both contexts. The head
+      // starts at position 0: its reach is its n rows plus its edge context.
+      const ring = new RowRing(Math.max(
+        1,
+        ...candidates.map(candidate =>
+          candidate.n + 2 + candidate.leftContext.length + candidate.rightContext.length),
+        head === null ? 0 : head.n + head.edgeContext.length + 2
+      ));
       let position = 0;
       const stream = await ClaudeStorageDetector.streamSessionChunks(
         options.transcriptPath,
@@ -914,6 +1016,27 @@ export async function fillSeqGaps(
                 candidate.pendingAt = null;
               }
             }
+            if (head !== null) {
+              if (sameMessage(row, head.edge)) {
+                head.edgeCopies++;
+                head.at = position;
+              }
+              // The proof is positional: the stored edge must BE the
+              // transcript's entry at its own seq, and the stored rows above it
+              // must match the transcript there too. A copy elsewhere is
+              // counted and rejects the head as ambiguous. The plan is built
+              // wherever the edge's context closes; whether that place is the
+              // head's own is the verdict below.
+              const at = head.at;
+              if (at !== null && position === at + head.edgeContext.length) {
+                const aboveMatches = head.edgeContext.every((stored, i) => {
+                  const seen = ring.at(at + 1 + i);
+                  return seen !== null && sameMessage(seen, stored);
+                });
+                const rows = ring.range(0, head.n - 1);
+                head.plan = aboveMatches && rows.length === head.n ? rows : null;
+              }
+            }
             position++;
           }
           return true;
@@ -927,6 +1050,10 @@ export async function fillSeqGaps(
         for (const candidate of candidates) {
           candidate.entry.status = 'unproven';
           candidate.entry.error = 'the transcript could not be read to its end — the span count is not proven, nothing was written';
+        }
+        if (head !== null) {
+          head.entry.status = 'unproven';
+          head.entry.error = 'the transcript could not be read to its end — the head\'s place is not proven, nothing was written';
         }
         report.error = 'the transcript could not be read to its end — the span count is not proven, nothing was written';
         return { ...report, status: 'error' };
@@ -978,34 +1105,35 @@ export async function fillSeqGaps(
           continue;
         }
 
-        for (let at = 0; at < plan.length; at += chunkRows) {
-          // #5322: the writer holds any row a batch places inside an inner
-          // hole. This one is the exception it waits for: the rows are placed
-          // by the one alignment proven just above, so the fill is declared.
-          await options.writer.upsertMessages(plan.slice(at, at + chunkRows), { provenGapFill: true });
+        await commitPlan(entry, gap.from, plan, n);
+      }
+
+      if (head !== null) {
+        const { entry, n } = head;
+        if (head.edgeCopies === 0) {
+          entry.status = 'gap-unaligned';
+          entry.error = `the row stored at seq ${n} is not in the transcript — the missing head cannot be placed, nothing was written`;
+        } else if (head.edgeCopies > 1) {
+          entry.status = 'ambiguous-gap';
+          entry.error = `the row stored at seq ${n} occurs ${head.edgeCopies} times in the transcript — the head's place cannot be proven, nothing was written`;
+        } else if (head.at !== n) {
+          entry.status = 'gap-unaligned';
+          entry.error = `the row stored at seq ${n} is the transcript's entry ${head.at}, not its entry ${n} — the rows above it are not the head the store lacks, nothing was written`;
+        } else if (head.plan === null) {
+          entry.status = 'gap-unaligned';
+          entry.error = `the row stored at seq ${n} sits at the transcript's entry ${n}, but the stored rows above it (seqs ${n + 1}..${n + head.edgeContext.length}) do not match the transcript there — the edge is not proven in place, nothing was written`;
+        } else {
+          // The transcript rows carry the CHUNK's own numbering: renumber them
+          // to the head's seqs, as the inner-hole path does.
+          const plan = head.plan.map((row, offset) => ({ ...row, seq: offset }));
+          entry.rowsPlanned = plan.length;
+          report.rowsPlanned += plan.length;
+          if (!apply) {
+            entry.status = 'planned';
+          } else {
+            await commitPlan(entry, 0, plan, head.n);
+          }
         }
-        // `upsertMessages` is best-effort (withRetry resolves); the store is the
-        // witness. The hole's own range answers exactly: the planned rows are
-        // there or they are not, and the boundaries tell them from rows that
-        // merely occupy the same seqs.
-        const landed = await options.writer.readMessageSeqRange(taskId, gap.from, gap.to);
-        const headIsPlanned = landed.first !== null && sameStoredRow(landed.first, plan[0]);
-        const tailIsPlanned = landed.last !== null && sameStoredRow(landed.last, plan[n - 1]);
-        // A range that opens on another writer's row is not the plan's.
-        entry.rowsLanded = headIsPlanned ? landed.rows : 0;
-        report.rowsLanded += entry.rowsLanded;
-        if (landed.rows !== n || !headIsPlanned || !tailIsPlanned) {
-          entry.status = 'write-failed';
-          entry.error = landed.rows === 0
-            ? `none of the ${n} planned rows reached the store at seqs ${gap.from}..${gap.to}`
-            : !headIsPlanned
-              ? `${landed.rows} rows sit at seqs ${gap.from}..${gap.to} but they are not the planned rows — the plan did not reach the store`
-              : landed.rows < n
-                ? `only ${landed.rows} of the ${n} planned rows reached the store at seqs ${gap.from}..${gap.to}`
-                : `the planned seqs ${gap.from}..${gap.to} are full but their last row is not the planned one — the plan did not reach the store whole`;
-          continue;
-        }
-        entry.status = 'filled';
       }
     }
 

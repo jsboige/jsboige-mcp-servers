@@ -751,8 +751,7 @@ def main() -> int:
     ap.add_argument("--source-nb", required=True, help="pristine notebook (origin/main)")
     ap.add_argument("--built-nb", required=True, help="deliverable produced by the harness")
     ap.add_argument("--facts", default=None, help="builder trace JSON (claims to counter-check)")
-    ap.add_argument("--conventions",
-                    default=str(nbcd.VLLM_ROOT / "myia_vllm/docs/adoption/nb-coder-conventions.md"))
+    ap.add_argument("--conventions", default=str(nbcd.CONVENTIONS))
     ap.add_argument("--agent", default="critic",
                     help="verifier agent — must be a DIFFERENT model from the builder "
                          "(builder = notebook-auditor/Swift; default critic = GLM-5.3)")

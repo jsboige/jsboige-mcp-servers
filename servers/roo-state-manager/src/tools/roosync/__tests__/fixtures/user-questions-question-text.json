@@ -1,0 +1,70 @@
+{
+  "generated_at": "2026-12-13T10:00:00+00:00",
+  "lanes": [
+    {
+      "lane": "demo-lane|demo-ws",
+      "entry_ts": "2026-12-10T08:04:00+00:00",
+      "entry_age_days": 3,
+      "source": "live",
+      "parts": null,
+      "parts_orphan": false,
+      "excerpt": "**Ce qui se passe** : six questions ouvertes, cinq portent une ligne de sonde.",
+      "questions": [
+        {
+          "qid": "Q1",
+          "age_days": 3,
+          "excerpt": "activer le login par tunnel : oui ou non ?",
+          "state": "open",
+          "question_text": "- **Q1** (3 j) — activer le login par tunnel : oui ou non ?\n- **Demandé** : oui / non.\n- pr:owner/repo#12 merged"
+        },
+        {
+          "qid": "Q2",
+          "age_days": 3,
+          "excerpt": "quelle option pour la tranche 3 : a / b / c ?",
+          "state": "open",
+          "question_text": "- **Q2** (3 j) — quelle option pour la tranche 3 : a / b / c ?\n- **Demandé** : a / b / c.\n- issue:owner/repo#40 closed"
+        },
+        {
+          "qid": "Q3",
+          "age_days": 1,
+          "excerpt": "publier le corpus des questions : oui ou non ?",
+          "state": "open",
+          "question_text": "- **Q3** (1 j) — publier le corpus des questions : oui ou non ?\n- **Demandé** : oui / non.\n- pr:owner#7 merged"
+        },
+        {
+          "qid": "Q4",
+          "age_days": 1,
+          "excerpt": "préfixer les titres de la lane : oui ou non ?",
+          "state": "open",
+          "question_text": "- **Q4** (1 j) — préfixer les titres de la lane : oui ou non ?\n- **Demandé** : oui / non.\n- label:owner/repo#9 claude-only"
+        },
+        {
+          "qid": "Q6",
+          "age_days": 0,
+          "excerpt": "sonde imbriquée sous deux puces : oui ou non ?",
+          "state": "open",
+          "question_text": "- **Q6** (0 j) — sonde imbriquée sous deux puces : oui ou non ?\n- **Demandé** : oui / non.\n- - pr:owner/repo#99 merged"
+        },
+        {
+          "qid": "Q5",
+          "age_days": 0,
+          "excerpt": "relire la doc de l'action : oui ou non ?",
+          "state": "open",
+          "question_text": "- **Q5** (0 j) — relire la doc de l'action : oui ou non ?\n- **Demandé** : oui / non.\n- **Morte si** : la doc est relue."
+        }
+      ],
+      "question_count_open": 6,
+      "question_count_closed": 0,
+      "unparsed_format": false,
+      "status": "open",
+      "closure": null,
+      "announced_open": 6,
+      "declaration_notes": []
+    }
+  ],
+  "superseded_entries": 0,
+  "off_global": [],
+  "unparsed_lanes": [],
+  "declaration_note_lanes": [],
+  "warnings": []
+}

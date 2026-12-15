@@ -51,16 +51,16 @@ function nullableConversationProperties<T extends Record<string, ToolPropertySch
 // ============================================================
 export const conversationBrowserDefinition = {
     name: 'conversation_browser',
-    description: 'Navigate, visualize and summarize conversations. Actions: list, tree, current, view, summarize (trace/cluster), rebuild. Gotchas: (1) ALWAYS start with "list" to discover IDs — other actions need task_id. (2) synthesis is disabled (#788), use trace or cluster. (3) For view, use smart_truncation:true for conversations >10K chars. Validated usability criteria (#3174 AC4): view renders within the requested budget and is self-sufficient (no second call needed); list lets you pick a session from its output alone (ago, sizeHuman, workspaceShort, machineId, pagination); summarize reports exact numbers without render noise (no <style> block).',
+    description: "Browse and summarize stored conversations: list sessions first, then view, tree or summarize one. Actions: list, tree, current, view, summarize (trace or cluster), rebuild. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#conversation-browser",
     inputSchema: {
         type: 'object',
         properties: {
-            action: { type: 'string', enum: ['list', 'tree', 'current', 'view', 'summarize', 'rebuild'], description: 'Start with "list" to discover task IDs.' },
+            action: { type: 'string', enum: ['list', 'tree', 'current', 'view', 'summarize', 'rebuild'], description: "Action to perform." },
             ...nullableConversationProperties({
                 // --- list ---
             limit: { type: 'number', minimum: 1, maximum: 10000, description: '[list] Max conversations to return.' },
             page: { type: 'number', minimum: 1, maximum: 1000000, description: '[list] Page number (1-based). Default: 1.' },
-            per_page: { type: 'number', minimum: 1, maximum: 100, description: '[list] Results per page (1-100; integers 1-9 are floored to 10 at runtime, #1245). Default: 10. #4002: bounded — NaN/0/floats rejected loudly at runtime.' },
+            per_page: { type: 'number', minimum: 1, maximum: 100, description: "[list] Results per page (1-100, default 10)." },
             sortBy: { type: 'string', enum: ['lastActivity', 'messageCount', 'totalSize'] },
             sortOrder: { type: 'string', enum: ['asc', 'desc'] },
             pendingSubtaskOnly: { type: 'boolean' },
@@ -71,7 +71,7 @@ export const conversationBrowserDefinition = {
             machineId: { type: 'string', description: '[list] Filter by machine ID.' },
             includeArchives: { type: 'boolean', description: '[list] Include cross-machine GDrive archives (Tier 3).' },
             // #3255 — camelCase on the wire, like the adjacent includeArchives (registry dispatch passes raw args).
-            waitForArchives: { type: 'boolean', description: '[list] #3255 — Block until the Tier 3 archive cache is ready (bounded 45s). Default: false = local results render immediately; the response then carries the real tier3.status: ready | loading | deferred | failed (#4151 S3 — a PG-first seat reports deferred, not "loading", when the archive tier is simply not served).' },
+            waitForArchives: { type: 'boolean', description: "[list] Block until the cross-machine archive cache is ready (bounded 45s); default false returns local results at once." },
             // --- tree ---
             conversation_id: { type: 'string', description: '[tree] Conversation ID.' },
             max_depth: { type: 'number', description: '[tree] Max tree depth.' },
@@ -89,19 +89,19 @@ export const conversationBrowserDefinition = {
             max_output_length: { type: 'number' },
             smart_truncation: { type: 'boolean' },
             smart_truncation_config: { type: 'object', properties: { gradientStrength: { type: 'number' }, minPreservationRate: { type: 'number' }, maxTruncationRate: { type: 'number' } } },
-            messageStart: { type: 'number', minimum: 0, maximum: 1000000, description: '[view] 0-based start index (inclusive). #4002: bounded — NaN no longer bypasses the start > end guard.' },
-            messageEnd: { type: 'number', minimum: 0, maximum: 1000000, description: '[view] 0-based end index (exclusive). #4002: bounded — NaN no longer bypasses the start > end guard.' },
+            messageStart: { type: 'number', minimum: 0, maximum: 1000000, description: "[view] 0-based start index (inclusive)." },
+            messageEnd: { type: 'number', minimum: 0, maximum: 1000000, description: "[view] 0-based end index (exclusive)." },
             output_file: { type: 'string' },
             // --- summarize ---
-            summarize_type: { type: 'string', enum: ['trace', 'cluster'], description: 'trace=stats/timeline, cluster=parent-child. Note: synthesis disabled (#788).' },
+            summarize_type: { type: 'string', enum: ['trace', 'cluster'], description: "trace=stats/timeline, cluster=parent-child." },
             taskId: { type: 'string' },
             source: { type: 'string', enum: ['roo', 'claude', 'all'] },
             filePath: { type: 'string' },
             summarize_output_format: { type: 'string', enum: ['markdown', 'html', 'json'] },
-            detailLevel: { type: 'string', enum: ['Full', 'NoTools', 'NoToolParams', 'Compact', 'NoResults', 'Messages', 'Summary', 'UserOnly'], description: 'NoTools = alias of Compact (#881). NoToolParams = tool params masked, results kept (debug).' },
+            detailLevel: { type: 'string', enum: ['Full', 'NoTools', 'NoToolParams', 'Compact', 'NoResults', 'Messages', 'Summary', 'UserOnly'], description: "NoTools is an alias of Compact; NoToolParams masks tool parameters and keeps results." },
             truncationChars: { type: 'number', description: '0 = no truncation.' },
             compactStats: { type: 'boolean' },
-            includeCss: { type: 'boolean', description: 'Opt-in (#3178, défaut false).' },
+            includeCss: { type: 'boolean', description: "Include CSS in HTML output (opt-in, default false)." },
             generateToc: { type: 'boolean' },
             startIndex: { type: 'number', description: '1-based.' },
             endIndex: { type: 'number' },
@@ -184,34 +184,34 @@ export const roosyncSearchDefinition = {
 // ============================================================
 export const roosyncIndexingDefinition = {
     name: 'roosync_indexing',
-    description: "Manage semantic index, cache, and archiving (index, reset, rebuild, diagnose, archive, status, repair_gaps, repair_workspace, cleanup, garbage_scan, cleanup_orphans, tool_usage_stats, save_snapshot, trend_report, index_code_supplement, probe_code_index, index_code_ws, ws_refresh_status)",
+    description: "Manage the semantic index. Actions: index, reset, rebuild, diagnose, archive, status, repair_*, cleanup*, garbage_scan, tool_usage_stats, save_snapshot, trend_report, index_code_*, probe_code_index, ws_refresh_status. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-indexing",
     inputSchema: {
         type: 'object',
         properties: {
-            action: { type: 'string', enum: ['index', 'reset', 'rebuild', 'diagnose', 'archive', 'status', 'repair_gaps', 'repair_workspace', 'cleanup', 'garbage_scan', 'cleanup_orphans', 'cleanup_failed', 'tool_usage_stats', 'save_snapshot', 'trend_report', 'index_code_supplement', 'probe_code_index', 'index_code_ws', 'ws_refresh_status'], description: 'index=Qdrant, reset=clear, rebuild=SQLite, diagnose=health, archive=GDrive, status=metrics, repair_gaps=fix, repair_workspace=backfill workspace_name on existing points, cleanup=old vectors, garbage_scan=junk detection, cleanup_orphans=purge, cleanup_failed=operator dead-letter by error class, tool_usage_stats=usage aggregation, save_snapshot=persist weekly stats to shared storage, trend_report=compare snapshots with ↑/↓ trend arrows (fleet=true: fleet-wide aggregate across machines), index_code_supplement=build the sup- collection for files Zoo never indexes — .ps1, .sh, .yml, .mjs/.cjs and hidden dirs (#4352 a3; dry_run defaults to TRUE here), probe_code_index=read-only ws-* contract probe (#4736 P1): resolves the collections codebase_search serves for a workspace and returns points_count + vector config; never writes, index_code_ws=guarded incremental writer for the SERVED ws- collection (#4736 P3): Zoo-parity point ids, stale-point purge by id set difference, per-file hash cache, mono-writer sentinel; explicit bootstrap:true creates the missing PRIMARY ws- collection only when no corpus resolves (#5197), dry_run defaults to TRUE here, hash_path_prefix REQUIRED, ws_refresh_status=read-only status of the HEAD-poll refresh loop (#4736 P4): whether the loop is armed in this host, its announced delay, and the persisted per-seat state; never writes' },
+            action: { type: 'string', enum: ['index', 'reset', 'rebuild', 'diagnose', 'archive', 'status', 'repair_gaps', 'repair_workspace', 'cleanup', 'garbage_scan', 'cleanup_orphans', 'cleanup_failed', 'tool_usage_stats', 'save_snapshot', 'trend_report', 'index_code_supplement', 'probe_code_index', 'index_code_ws', 'ws_refresh_status'], description: "Action to perform; the per-action glossary (what each action does) is in the notes." },
             task_id: { type: 'string', description: 'Required for action=index' },
-            repair: { type: 'string', enum: ['headless'], description: "For action=index (#4352 g8): arm the one-shot headless-repair bypass for a task the g7 scan named (missing head pages, min(chunk_index)>1). A plain requeue is a NO-OP on a success task — shouldIndex skips it on TTL/unchanged-content — so the consumer arms repair:'headless' instead of resetting: the task keeps its success state, the skips are bypassed exactly once, and the marker is deleted on completion (success OR failure). Only for scan-named tasks; never a global force." },
+            repair: { type: 'string', enum: ['headless'], description: "For action=index: arm the one-shot headless repair for a task the gap scan named (never a global force)." },
             confirm: { type: 'boolean', description: 'Required for action=reset', default: false },
-            force: { type: 'boolean', description: 'For action=reset. Wipe even a populated collection above the safety floor, or when the point count cannot be determined (transient Qdrant error). Default: false.', default: false },
+            force: { type: 'boolean', description: "For action=reset: wipe even a populated collection above the safety floor, or when the point count is unknown.", default: false },
             workspace_filter: { type: 'string', description: 'Workspace filter (for rebuild)' },
             // #4352 (a3, 31/10): index_code_supplement shipped on the tool-module
             // schema only (ms#1514) — the served definition is the wire contract, so
             // the action, its four params and the inverted dry_run default live HERE
             // or no conforming client can reach them (8th occurrence of the #1038/
             // #3254 class; guard: tool-definitions.test.ts enum-equality).
-            workspace: { type: 'string', description: 'For index_code_supplement (#4352), probe_code_index (#4736) and index_code_ws (#4736 P3): workspace whose code collections are resolved. Resolved like codebase_search when omitted.' },
-            hash_path_prefix: { type: 'string', description: "For index_code_ws (#4736 P3), REQUIRED: the ABSOLUTE writer path prefix Zoo Code hashed under (on this corpus: d:\\dev\\roo-extensions). Zoo's segmentHash embeds the absolute path, so point-id parity is only possible under the exact historical prefix. Forward slashes are normalized to backslashes; a wrong prefix is refused by evidence (stored segmentHashes fail to recompute under it)." },
-            bootstrap: { type: 'boolean', description: 'For index_code_ws (#5197): when nothing resolves, create the missing PRIMARY ws- collection only. Default false; dry_run remains true unless explicitly false. Existing corpora, probe errors, a foreign writer on any sibling variant, and embedding-space divergence all refuse before creation.', default: false },
-            takeover: { type: 'boolean', description: 'For index_code_supplement (#4352) and index_code_ws (#4736 P3). One writer per collection is enforced in code by a sentinel record: set this ONLY to take ownership from another lane (the previous writer is recorded). A takeover does NOT cross an embedding-model change. Default: false.', default: false },
-            max_files: { type: 'number', description: 'For index_code_supplement (#4352) and index_code_ws (#4736 P3): cap on files selected per run (0 = all). Default: 0.', default: 0 },
-            batch_size: { type: 'number', description: 'For index_code_supplement (#4352) and index_code_ws (#4736 P3): chunks per embedding/upsert batch. Default: 32.', default: 32 },
+            workspace: { type: 'string', description: "For index_code_supplement, probe_code_index and index_code_ws: workspace whose code collections are resolved (like codebase_search when omitted)." },
+            hash_path_prefix: { type: 'string', description: "For index_code_ws, REQUIRED: absolute writer path prefix Zoo Code hashed under, so point ids stay at parity; forward slashes are normalized to backslashes." },
+            bootstrap: { type: 'boolean', description: "For index_code_ws: when nothing resolves, create the missing primary ws- collection only.", default: false },
+            takeover: { type: 'boolean', description: "For index_code_supplement and index_code_ws: take ownership from another writer (one writer per collection, enforced by a sentinel record).", default: false },
+            max_files: { type: 'number', description: "For index_code_supplement and index_code_ws: cap on files selected per run (0 = all).", default: 0 },
+            batch_size: { type: 'number', description: "For index_code_supplement and index_code_ws: chunks per embedding or upsert batch.", default: 32 },
             max_tasks: { type: 'number', description: '0 = all', default: 0 },
-            dry_run: { type: 'boolean', description: 'Simulation mode (rebuild, garbage_scan, cleanup_orphans, repair_workspace). INVERTED default for index_code_supplement (#4352) and index_code_ws (#4736 P3): omitting it means dry_run=TRUE — those actions write to Qdrant only when dry_run is explicitly false.', default: false },
+            dry_run: { type: 'boolean', description: "Simulation mode (rebuild, garbage_scan, cleanup_orphans, repair_workspace). INVERTED default for index_code_supplement and index_code_ws: omitting it means dry_run=TRUE, so those actions write to Qdrant only when dry_run is explicitly false.", default: false },
             machine_id: { type: 'string', description: 'Machine filter (for archive)' },
-            claude_code_sessions: { type: 'boolean', description: 'For action=archive. Archive Claude Code JSONL sessions to GDrive as cloud copies (#1747, RX46 24/09: sanctuary = access, not confinement). Sessions that grew since their last archive are re-archived. Never touches the source files.', default: false },
-            max_sessions: { type: 'number', description: 'For action=archive with claude_code_sessions=true. Max sessions to process (0 = all).', default: 0 },
+            claude_code_sessions: { type: 'boolean', description: "For action=archive: archive Claude Code JSONL sessions to GDrive as cloud copies; never touches the source files.", default: false },
+            max_sessions: { type: 'number', description: "For action=archive with claude_code_sessions=true: max sessions to process (0 = all).", default: 0 },
             source: { type: 'string', enum: ['roo', 'claude-code'], description: "For action=index. Default: 'roo'" },
-            max_age_days: { type: 'number', minimum: 1, maximum: 3650, description: 'For cleanup. Max age in days (default: 90, 1-3650). #4002: bounded — issue-dedicated guard separately refused 0 as wipe-total; schema now also refuses 0.', default: 90 },
+            max_age_days: { type: 'number', minimum: 1, maximum: 3650, description: "For cleanup: max age in days (1-3650, default 90).", default: 90 },
             workspace_name_filter: { type: 'string', description: 'For cleanup. Optional workspace_name filter.' },
             deep: { type: 'boolean', description: 'For diagnose. Enable deep diagnostic.', default: false },
             sample_size: { type: 'number', description: 'For diagnose with deep=true. Scroll sample size (default 1000, max 5000).', default: 1000 },
@@ -219,24 +219,24 @@ export const roosyncIndexingDefinition = {
             garbage_category: { type: 'string', enum: ['death_spiral', 'duplicate', 'low_value', 'all'], description: 'For garbage_scan. Default: all' },
             min_messages: { type: 'number', description: 'For garbage_scan. Min messages threshold (default: 10).', default: 10 },
             max_results: { type: 'number', description: 'For garbage_scan. Max results (default: 100).', default: 100 },
-            remove_skeletons: { type: 'boolean', description: 'For garbage_scan with dry_run=false. Delete skeletons. Default: false — opt in explicitly (#3984).', default: false },
-            remove_vectors: { type: 'boolean', description: 'For garbage_scan with dry_run=false. Delete Qdrant vectors. Default: false — opt in explicitly (#3984).', default: false },
+            remove_skeletons: { type: 'boolean', description: "For garbage_scan with dry_run=false: delete skeletons (explicit opt-in).", default: false },
+            remove_vectors: { type: 'boolean', description: "For garbage_scan with dry_run=false: delete Qdrant vectors (explicit opt-in).", default: false },
             confirm_orphan_cleanup: { type: 'boolean', description: 'For cleanup_orphans with dry_run=false. Required confirmation.', default: false },
             max_repair_tasks: { type: 'number', description: 'For repair_gaps. Max tasks per call (default: 50).', default: 50 },
             max_scan_points: { type: 'number', description: 'For repair_workspace. Max points to scan per call (default: 20000).', default: 20000 },
             max_repair_points: { type: 'number', description: 'For repair_workspace. Max points to repair per call (default: 5000).', default: 5000 },
             error_class: { type: 'string', enum: ['all', 'claude_session_not_found', 'file_not_found', 'access_denied', 'permission_denied', 'invalid_format', 'corrupted_data', 'quota_exceeded', 'auth_failed', 'network_timeout', 'service_503', 'rate_limit', 'connection_reset', 'dns_failure', 'embedding_timeout', 'embedding_incomplete', 'qdrant_upsert_failed', 'zero_points_written', 'unknown'], description: 'For cleanup_failed. Filter by error class (default: all).' },
             max_cleanup_tasks: { type: 'number', description: 'For cleanup_failed. Cap on skeletons to reset per call (default: 100).', default: 100 },
-            confirm_auth_failed_reset: { type: 'boolean', description: 'For cleanup_failed with error_class=auth_failed and dry_run=false. Required confirmation that the API key was fixed/rotated (anti-self-helix #1767, enforced #3984).', default: false },
+            confirm_auth_failed_reset: { type: 'boolean', description: "For cleanup_failed with error_class=auth_failed and dry_run=false: confirm that the API key was fixed or rotated.", default: false },
             start_date: { type: 'string', description: 'For tool_usage_stats. Start date (ISO 8601 or YYYY-MM-DD). Default: 4 weeks ago.' },
-            end_date: { type: 'string', description: 'For tool_usage_stats. End date (ISO 8601 or YYYY-MM-DD). Default: now. Inclusive: the whole end day is counted (day-key comparison, #753).' },
-            fleet: { type: 'boolean', description: 'For action=trend_report. Fleet-wide aggregate: per-machine cycle-over-cycle table PLUS a merged fleet view (only machines with ≥2 snapshots contribute to deltas). Default: false (single-machine comparison).', default: false },
+            end_date: { type: 'string', description: "For tool_usage_stats: end date (ISO 8601 or YYYY-MM-DD), whole day included (default: now)." },
+            fleet: { type: 'boolean', description: "For action=trend_report: fleet-wide aggregate (per-machine table plus a merged fleet view) instead of a single-machine comparison.", default: false },
             // #4985: the per-class partition of a tool's errors. error_texts lists
             // the text of the errors no rule classified — opt-in, because a tool
             // result text is session content and the weekly snapshot goes to
             // shared storage.
-            error_texts: { type: 'boolean', description: 'For tool_usage_stats. List the text of every error no classification rule caught (credential shapes masked). Default: false — a tool result text is session content, and the weekly snapshot this tool feeds goes to shared storage.', default: false },
-            tool_name: { type: 'string', description: 'For tool_usage_stats. Narrow to this one tool (bare name or mcp__<server>__<tool>): adds tool_error_rules — its window\'s errors by classification rule — and, with error_texts=true, its unclassified texts and their total. The text listing is capped at 50 rows across all tools, so a small tool\'s leftovers are otherwise drowned out.' }
+            error_texts: { type: 'boolean', description: "For tool_usage_stats: list the text of every error no classification rule caught (credential shapes masked).", default: false },
+            tool_name: { type: 'string', description: "For tool_usage_stats: narrow to this one tool (bare name or mcp__<server>__<tool>)." }
         },
         required: ['action'],
         // #4005 item 3 — key parity with the handler's own inputSchema, measured
@@ -777,7 +777,7 @@ export const roosyncAttachmentsDefinition = {
 // #1841 Cluster G: Outil consolide messagerie (4→1: send+read+manage+attachments)
 export const roosyncMessagesDefinition = {
     name: 'roosync_messages',
-    description: 'Messagerie inter-machines (CONS-8). Actions: send/reply/amend, inbox/message, mark_read/archive, bulk_*, cleanup/stats, attachments_list/get/delete. Gotcha: for cross-machine coordination, prefer roosync_dashboard (workspace) — messages are point-to-point, not broadcast.',
+    description: "Send, read and manage point-to-point messages between machines. Actions: send/reply/amend, inbox/message, mark_read/archive, bulk_mark_read/bulk_archive, cleanup/stats, attachments_list/get/delete. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-messages",
     inputSchema: {
         type: 'object' as const,
         properties: {
@@ -794,12 +794,12 @@ export const roosyncMessagesDefinition = {
             to: { type: 'string', description: 'machine or machine:workspace' },
             subject: { type: 'string' },
             body: { type: 'string' },
-            priority: { type: 'string', enum: ['', 'LOW', 'MEDIUM', 'HIGH', 'URGENT'], description: 'Priority — send/reply (server defaults to MEDIUM when omitted; do NOT pre-fill) + inbox filter (exact equality) + bulk filters. On action=inbox, omit it, or send "" when your binding requires every field; a real value filters. #3351 suite 07/09' },
+            priority: { type: 'string', enum: ['', 'LOW', 'MEDIUM', 'HIGH', 'URGENT'], description: "send/reply: priority, defaulted to MEDIUM by the server (do not pre-fill). inbox and bulk: exact-match filter; on inbox omit it, or send \"\" when your binding requires every field." },
             tags: { type: 'array', items: { type: 'string' } },
             thread_id: { type: 'string' },
-            reply_to: { type: 'string', description: 'Reference message ID — uniquement pour action="send" (thread un nouveau message sur un message existant). NE PAS utiliser pour action="reply"/"amend"/"mark_read" : voir message_id. #3029' },
-            message_id: { type: 'string', description: 'ID du message cible — requis pour actions reply/amend/mark_read/archive/message/attachments_list/get/delete. Alias rétro-compatible de reply_to accepté pour reply/amend. #3029' },
-            messageId: { type: 'string', description: '#1170 — clé d\'idempotence pour action="send" ET action="reply" (miroir du messageId dashboard append #3276). Caractères [A-Za-z0-9._:-], 1-128 (l\'id devient un nom de fichier). Si un message du même expéditeur porte déjà cet id, la 2e opération est absorbée (deduplicated) — un retry après timeout client ne fabrique plus de jumeau. L\'id est persisté tel quel. EXCLU de action="amend" (rejet bruyant : amend mute un message existant, son retry au contenu identique est naturellement convergent).' },
+            reply_to: { type: 'string', description: "For action=send only: message ID to thread the new message onto; use message_id for reply, amend and mark_read." },
+            message_id: { type: 'string', description: "Target message ID, required by reply, amend, mark_read, archive, message and the attachments_* actions." },
+            messageId: { type: 'string', description: "Idempotency key for action=send and action=reply: 1-128 characters of [A-Za-z0-9._:-]; a same-sender duplicate is absorbed, and action=amend rejects it." },
             new_content: { type: 'string' },
             reason: { type: 'string' },
             auto_destruct: { type: 'boolean' },
@@ -818,17 +818,17 @@ export const roosyncMessagesDefinition = {
             page: { type: 'number', description: '1-based' },
             per_page: { type: 'number' },
             mark_as_read: { type: 'boolean' },
-            deep: { type: 'boolean', description: '#3292 inbox: scan the ENTIRE pool instead of the cold-start recent slice (default false = ~100 most recent served synchronously, rest hydrating in background)' },
+            deep: { type: 'boolean', description: "inbox: scan the entire pool instead of the cold-start recent slice." },
             workspace: { type: 'string' },
             to_machine: { type: 'string' },
-            from: { type: 'string', description: 'Filter by sender — case-insensitive substring (inbox #3351 + bulk)' },
-            before_date: { type: 'string', pattern: '^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z)?$', description: 'Bulk only (bulk_mark_read/bulk_archive) — rejected on inbox (#3351). ISO-8601 UTC timestamp, Z suffix required — offset-less datetimes parse in the server local TZ and the filter window would slide per machine (#3996). On other actions, omit it, or send "" when your binding requires every field' },
-            subject_contains: { type: 'string', description: 'Filter by subject — case-insensitive substring (inbox #3351 + bulk)' },
-            tag: { type: 'string', description: 'Bulk only (bulk_mark_read/bulk_archive) — rejected on inbox (#3351)' },
-            uuid: { type: 'string', description: 'UUID piece jointe (requis pour attachments_get/delete). Pour attachments_get, alternative #3256 : message_id + filename si l UUID est inconnu' },
-            filename: { type: 'string', description: '#3256 — alternative a uuid pour attachments_get : nom du fichier, resolu via les refs du message_id fourni' },
+            from: { type: 'string', description: "Inbox and bulk: filter by sender (case-insensitive substring)." },
+            before_date: { type: 'string', pattern: '^(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z)?$', description: "Bulk only (bulk_mark_read, bulk_archive): ISO-8601 UTC timestamp, Z suffix required; on other actions omit it, or send \"\" when your binding requires every field." },
+            subject_contains: { type: 'string', description: "Inbox and bulk: filter by subject (case-insensitive substring)." },
+            tag: { type: 'string', description: "Bulk only (bulk_mark_read, bulk_archive): filter by tag." },
+            uuid: { type: 'string', description: "Attachment UUID, required by attachments_get and attachments_delete." },
+            filename: { type: 'string', description: "attachments_get alternative to uuid: file name, resolved through the attachments of the given message_id." },
             targetPath: { type: 'string' },
-            as: { type: 'string', description: '#3591 Caller identity assertion for gateway seats (mcp-remote chain resolves the caller server-side as the proxy host). Format "machine" or "machine:workspace". Honored only if the server env ROOSYNC_TRUSTED_CALLER_IDS lists it — entry "machine" (whole machine) or "machine:workspace" (that single lane only) — otherwise rejected. Applies to send/reply/amend (from), message/mark_read/archive (access check), inbox/bulk/cleanup/stats (default machine). Rejected on attachments_*.' },
+            as: { type: 'string', description: "Caller identity assertion for gateway seats, \"machine\" or \"machine:workspace\"; honored only when the server env ROOSYNC_TRUSTED_CALLER_IDS lists it." },
             format: { type: 'string', enum: ['json', 'markdown'], description: 'Output format for inbox/message actions (default: markdown)' }
         },
         required: ['action'],
