@@ -112,6 +112,59 @@ async def test_status_exposes_the_dropped_line_count():
     assert result["log_state"]["stdout_lines"] == 2
 
 
+def test_a_log_cursor_keeps_paging_past_the_bound():
+    """``get_job_logs(since_line)`` pages by absolute line number (review of ms#2176).
+
+    At the bound the buffer slides by one entry per new line: a cursor that
+    indexed the current list stopped delivering (10 of 40 lines, then empty
+    chunks). A follower that polls before the bound catches up gets every
+    line, in order, with a cursor that only moves forward.
+    """
+    service = AsyncJobService(max_log_lines=10)
+    job = _job(job_id="job-cursor")
+    service.jobs["job-cursor"] = job
+
+    delivered, cursor = [], 0
+    for step in range(8):
+        for i in range(step * 5, step * 5 + 5):
+            service._record_line(job, "stdout", f"line {i}")
+        page = service.get_job_logs("job-cursor", since_line=cursor)
+        assert page["stdout_skipped_lines"] == 0
+        assert page["next_line"] >= cursor
+        delivered.extend(page["stdout_chunk"])
+        cursor = page["next_line"]
+
+    assert delivered == [f"line {i}" for i in range(40)]
+    assert cursor == 40
+
+
+def test_a_late_log_cursor_is_told_what_the_bound_dropped():
+    """A cursor older than the retained window gets the retained lines and the
+    count of the lines it can no longer read; resuming at ``next_line`` then
+    returns only the new lines."""
+    service = AsyncJobService(max_log_lines=10)
+    job = _job(job_id="job-late")
+    service.jobs["job-late"] = job
+    for i in range(25):
+        service._record_line(job, "stdout", f"line {i}")
+
+    page = service.get_job_logs("job-late", since_line=5)
+
+    assert page["stdout_skipped_lines"] == 10  # lines 5..14 left the window
+    assert page["stdout_chunk"] == [f"line {i}" for i in range(15, 25)]
+    assert page["stderr_chunk"] == []
+    assert page["stderr_skipped_lines"] == 0
+    assert page["next_line"] == 25
+
+    assert service.get_job_logs("job-late", since_line=25)["stdout_chunk"] == []
+    for i in range(25, 30):
+        service._record_line(job, "stdout", f"line {i}")
+    resumed = service.get_job_logs("job-late", since_line=page["next_line"])
+    assert resumed["stdout_chunk"] == [f"line {i}" for i in range(25, 30)]
+    assert resumed["stdout_skipped_lines"] == 0
+    assert resumed["next_line"] == 30
+
+
 # ---------------------------------------------------------------------------
 # Finding 2 — a hard link to the input is the input
 # ---------------------------------------------------------------------------
