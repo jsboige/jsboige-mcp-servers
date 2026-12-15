@@ -10997,6 +10997,16 @@ async def run_revision(args, rec: dict) -> dict:
             rec["stages"]["claim_reservation"] = {**prior_cr, "live_recheck": live_v}
             rec["verdict"] = f"refused-revise-no-reservation:{live_v}"
             return rec
+        if (prior_cr.get("deferred") == LATE_CLAIM_TAKEN
+                and not lane_claim_covers(live.get("my_claim"), _norm_rel(args.notebook))):
+            # 14/12 (CoursIA#32119): the prior run took its late reservation and the
+            # live re-check above is CLEAR -- our claim no longer covers the notebook
+            # (why it was lost is not established, ms#2192 review). Carried as
+            # late-taken, late_reservation() would return True and stage 5 would push
+            # and open a PR with NO [CLAIMED] (CoursIA rule 21/11). Hand it back to
+            # late_reservation(), which re-posts; a claim that still covers the
+            # notebook keeps the carried stage and posts nothing.
+            live_cr = {**prior_cr, "deferred": "late", "reclaimed_on_resume": True}
     elif prior_cr:
         rec["verdict"] = "refused-revise-no-reservation"
         return rec
