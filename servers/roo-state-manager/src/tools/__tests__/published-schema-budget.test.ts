@@ -65,6 +65,16 @@
  * unchanged (10, 6, 14, 13); the only parameter edits are description strings
  * that carried an issue number, which moved to the notes. FROZEN_TOTAL
  * follows: 47 403 → 44 295 (−3 108).
+ *
+ * DELIBERATE RAISE — roo-extensions#5342 phase 2a (volet B de #5338),
+ * 2026-12-15: bounded dashboard reads need four optional parameters on
+ * `roosync_dashboard` (`full`, `maxChars`, `messageStart`, `messageEnd`) plus
+ * the `intercomLimit` description that points at them. Measured on the phase-2a
+ * branch: description 321 unchanged, inputSchema 5 201 → 6 149 (+948),
+ * properties 25 → 29 (+4). No existing property renamed, removed or given a
+ * new default; an explicit `intercomLimit` keeps the historical count-only
+ * behaviour. Only `roosync_dashboard` moves, so on top of lot 2 FROZEN_TOTAL
+ * follows: 44 295 → 45 243 (+948).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -82,8 +92,8 @@ interface FrozenCeilings {
 
 /**
  * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
- * except `roosync_dashboard`, raised for roo-extensions#5295, and the eight
- * lot-1/lot-2 tools lowered for roo-extensions#5341 (see header).
+ * except `roosync_dashboard`, raised for roo-extensions#5295 then #5342 phase 2a,
+ * and the eight lot-1/lot-2 tools lowered for roo-extensions#5341 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
@@ -96,7 +106,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 834, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5201, properties: 25 },
+    roosync_dashboard: { description: 321, inputSchema: 6149, properties: 29 },
     roosync_diagnose: { description: 831, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 6331, properties: 40 },
@@ -110,9 +120,9 @@ const FROZEN: Record<string, FrozenCeilings> = {
 /**
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
- * the #5341 lot-1 and lot-2 lowerings (see header).
+ * the #5341 lot-1 and lot-2 lowerings, plus the #5342 phase-2a raise (see header).
  */
-const FROZEN_TOTAL = 44_295;
+const FROZEN_TOTAL = 45_243;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

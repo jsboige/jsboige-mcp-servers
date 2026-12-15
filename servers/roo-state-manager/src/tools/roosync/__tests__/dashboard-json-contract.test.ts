@@ -241,6 +241,11 @@ function totalBytes(): number {
 interface Ctx {
   /** Statut + 3 messages (avec et sans tags) sur la clé workspace, un statut global et machine. */
   seed(): Promise<void>;
+  /**
+   * Trois messages de ~3 000 caractères (coût 3 110 chacun) : le budget par
+   * défaut de lecture (8 000) en sert exactement deux, le plus ancien est omis.
+   */
+  seedBig(): Promise<void>;
   /** Une copie-conflit ` (1)` de la clé workspace, porteuse d'un message absent du canonique. */
   seedFork(): Promise<void>;
   /** Une archive de 2 messages (avec et sans tags) pour la clé workspace. */
@@ -269,6 +274,20 @@ const CASES: ContractCase[] = [
     args: { action: 'read', ...WS, section: 'status', format: 'json' } },
   { name: 'read.intercom.limited.json', expect: 'ok', setup: (c) => c.seed(),
     args: { action: 'read', ...WS, section: 'intercom', intercomLimit: 2, format: 'json' } },
+  // #5342 phase 2a — lecture bornée : budget par défaut, full, fenêtre, maxChars.
+  // Le golden fige la FORME : le bloc `truncation` (placé avant `data`) et le
+  // pointeur `resume` ; les valeurs (raison, budget, omis) sont testées dans
+  // dashboard-read-budget.test.ts.
+  { name: 'read.intercom.bounded.json', expect: 'ok', setup: (c) => c.seedBig(),
+    args: { action: 'read', ...WS, section: 'intercom', format: 'json' } },
+  { name: 'read.intercom.full.json', expect: 'ok', setup: (c) => c.seedBig(),
+    args: { action: 'read', ...WS, section: 'intercom', format: 'json', full: true } },
+  { name: 'read.intercom.window.json', expect: 'ok', setup: (c) => c.seedBig(),
+    args: { action: 'read', ...WS, section: 'intercom', format: 'json', messageStart: 0, messageEnd: 2 } },
+  { name: 'read.intercom.maxChars.json', expect: 'ok', setup: (c) => c.seed(),
+    args: { action: 'read', ...WS, section: 'intercom', format: 'json', maxChars: 300 } },
+  { name: 'read.intercom.bounded.markdown', expect: 'ok', setup: (c) => c.seedBig(),
+    args: { action: 'read', ...WS, section: 'intercom' } },
   { name: 'read.pinned.json', expect: 'ok',
     setup: async (c) => {
       await c.seed();
@@ -310,7 +329,7 @@ const CASES: ContractCase[] = [
         counts: {
           total: 2, firstAt: '2026-11-25T08:08:50.465Z', lastAt: '2026-11-25T09:08:50.465Z',
           byTag: { degraded: 1 }, byDay: {}, byDayTag: {}, byAuthor: {},
-          byDashboard: { global: 1, 'machine-myia-po-2027:roo-extensions': 1 },
+          byDashboard: { global: 1, [`machine-${MACHINE}:${WORKSPACE}`]: 1 },
         },
         gap: null,
       });
@@ -399,6 +418,11 @@ const CASES: ContractCase[] = [
 
   // ─── exceptions (le registre rend `Error: …` + isError) ───
   { name: 'throws.schema.censusWithoutTags', expect: 'throws', args: { action: 'census' } },
+  // #5342 phase 2a — fenêtre de pagination invalide : refus explicite, jamais une page muette.
+  { name: 'throws.read.windowInverted', expect: 'throws', setup: (c) => c.seed(),
+    args: { action: 'read', ...WS, section: 'intercom', messageStart: 2, messageEnd: 1 } },
+  { name: 'throws.read.startBeyondList', expect: 'throws', setup: (c) => c.seed(),
+    args: { action: 'read', ...WS, section: 'intercom', messageStart: 9 } },
   { name: 'throws.typeRequired', expect: 'throws', args: { action: 'read' } },
   { name: 'throws.update.legacySection', expect: 'throws', setup: (c) => c.seed(),
     args: { action: 'update', ...WS, section: 'decisions', content: 'x' } },
@@ -442,6 +466,12 @@ const ctx: Ctx = {
     await roosyncDashboard({ action: 'append', ...WS, content: '[REPLY] message trois', author: AUTHOR, tags: ['REPLY'] });
     await roosyncDashboard({ action: 'write', type: 'global', content: '# Statut global de contrat', author: AUTHOR });
     await roosyncDashboard({ action: 'write', type: 'machine', content: '# Statut machine de contrat', author: AUTHOR });
+  },
+  async seedBig() {
+    const big = (n: number) => `[DONE] gros message ${n} ${'x'.repeat(2980)}`;
+    await roosyncDashboard({ action: 'append', ...WS, content: big(1), author: AUTHOR });
+    await roosyncDashboard({ action: 'append', ...WS, content: big(2), author: AUTHOR, tags: ['DONE'] });
+    await roosyncDashboard({ action: 'append', ...WS, content: big(3), author: AUTHOR });
   },
   async seedFork() {
     const fork = { type: 'workspace', workspace: FORK_WORKSPACE };

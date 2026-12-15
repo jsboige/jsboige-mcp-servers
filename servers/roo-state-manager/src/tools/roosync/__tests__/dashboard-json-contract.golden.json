@@ -138,6 +138,21 @@
    "hardCapBytes": "number",
    "utilizationPct": "number"
   },
+  "truncation": {
+   "reason": "string",
+   "budgetChars": "null",
+   "servedChars": "number",
+   "candidateMessages": "number",
+   "windowMessages": "number",
+   "servedMessages": "number",
+   "messageStart": "number",
+   "messageEnd": "number",
+   "oldestServedTimestamp": "string",
+   "omittedBefore": "number",
+   "omittedAfter": "number",
+   "omittedByCount": "number",
+   "resume": {"messageStart":"number","messageEnd":"number","hint":"string"}
+  },
   "data": {
    "intercom": {
     "messages": [
@@ -153,6 +168,271 @@
    }
   },
   "messageCount": "number"
+ },
+ "read.intercom.bounded.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "truncation": {
+   "reason": "string",
+   "budgetChars": "number",
+   "servedChars": "number",
+   "candidateMessages": "number",
+   "windowMessages": "number",
+   "servedMessages": "number",
+   "messageStart": "number",
+   "messageEnd": "number",
+   "oldestServedTimestamp": "string",
+   "omittedBefore": "number",
+   "omittedAfter": "number",
+   "omittedByCount": "number",
+   "resume": {"messageStart":"number","messageEnd":"number","hint":"string"}
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     },
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.intercom.full.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
+     },
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.intercom.window.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "truncation": {
+   "reason": "string",
+   "budgetChars": "number",
+   "servedChars": "number",
+   "candidateMessages": "number",
+   "windowMessages": "number",
+   "servedMessages": "number",
+   "messageStart": "number",
+   "messageEnd": "number",
+   "oldestServedTimestamp": "string",
+   "omittedBefore": "number",
+   "omittedAfter": "number",
+   "omittedByCount": "number",
+   "resume": {"messageStart":"number","messageEnd":"number","hint":"string"}
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
+     },
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.intercom.maxChars.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "truncation": {
+   "reason": "string",
+   "budgetChars": "number",
+   "servedChars": "number",
+   "candidateMessages": "number",
+   "windowMessages": "number",
+   "servedMessages": "number",
+   "messageStart": "number",
+   "messageEnd": "number",
+   "oldestServedTimestamp": "string",
+   "omittedBefore": "number",
+   "omittedAfter": "number",
+   "omittedByCount": "number",
+   "resume": {"messageStart":"number","messageEnd":"number","hint":"string"}
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.intercom.bounded.markdown": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "truncation": {
+   "reason": "string",
+   "budgetChars": "number",
+   "servedChars": "number",
+   "candidateMessages": "number",
+   "windowMessages": "number",
+   "servedMessages": "number",
+   "messageStart": "number",
+   "messageEnd": "number",
+   "oldestServedTimestamp": "string",
+   "omittedBefore": "number",
+   "omittedAfter": "number",
+   "omittedByCount": "number",
+   "resume": {"messageStart":"number","messageEnd":"number","hint":"string"}
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     },
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number",
+  "markdownContent": "string"
  },
  "read.pinned.json": {
   "success": "boolean",
@@ -435,7 +715,7 @@
    "byDay": {},
    "byDayTag": {},
    "byAuthor": {},
-   "byDashboard": {"global":"number","machine-myia-po-2027:roo-extensions":"number"}
+   "byDashboard": {"global":"number","machine-test-machine:test-workspace":"number"}
   }
  },
  "census.unserved": {
@@ -919,6 +1199,8 @@
  "merge.refused.noSourceKey": {"action":"'merge'","key":"string","type":"'workspace'","success":"boolean","message":"string"},
  "merge.refused.sameKey": {"action":"'merge'","key":"string","type":"'workspace'","success":"boolean","message":"string"},
  "throws.schema.censusWithoutTags": "throws",
+ "throws.read.windowInverted": "throws",
+ "throws.read.startBeyondList": "throws",
  "throws.typeRequired": "throws",
  "throws.update.legacySection": "throws",
  "throws.refresh.delegateFailure": "throws"

@@ -836,7 +836,9 @@ describe('roosync_dashboard', () => {
       await roosyncDashboard({ action: 'append', type: 'global', content: `ok ${i}` });
     }
 
-    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' });
+    // #5342 phase 2a: a bare read is bounded (8 000 chars); this test is about
+    // condensation (nothing archived), so it asks for the whole history.
+    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom', full: true });
     const messageCount = result.data?.intercom?.messages?.length ?? 0;
 
     // All 100 messages should be preserved — size is under 50KB
@@ -1232,7 +1234,8 @@ describe('roosync_dashboard', () => {
       expect(result.splitCount).toBeGreaterThan(1);
       expect(result.messageCount).toBe(result.splitCount);
       // Each part should be tagged with the PART marker for readers.
-      const dashboard = await roosyncDashboard({ action: 'read', type: 'global' });
+      // #5342 phase 2a: full:true — the 4 parts exceed the default read budget.
+      const dashboard = await roosyncDashboard({ action: 'read', type: 'global', full: true });
       const firstMsg = dashboard.data?.intercom?.messages?.[0];
       expect(firstMsg?.content).toMatch(/^\*\*\[PART 1\//);
     });
