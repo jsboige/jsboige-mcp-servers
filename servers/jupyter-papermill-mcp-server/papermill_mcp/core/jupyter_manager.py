@@ -7,6 +7,7 @@ Provides low-level kernel lifecycle management and interactive code execution.
 import asyncio
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -84,6 +85,28 @@ def _close_kernel_redirect_handles(km: "KernelManager") -> None:
                 h.close()
             except Exception:
                 pass
+
+
+# #5458: the kernel handshake wait was a fixed 30 s. A cold Rust (evcxr)
+# kernel measured 39.6 s on ai-01 (vllm lane, 16/12) and lost its grain. The
+# wait is now configurable per kernel -- kernelspec metadata first, then the
+# server-wide environment variable, then this unchanged default.
+DEFAULT_KERNEL_START_TIMEOUT = 30.0
+KERNEL_START_TIMEOUT_METADATA_KEY = "kernel_start_timeout"
+KERNEL_START_TIMEOUT_ENV = "PAPERMILL_MCP_KERNEL_START_TIMEOUT"
+
+
+def _positive_seconds(value: Any) -> Optional[float]:
+    """Parse a positive, finite number of seconds; None when unusable (#5458)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
 
 
 @dataclass
@@ -291,6 +314,46 @@ class JupyterManager:
             self.logger.error(f"Failed to list active kernels: {e}")
             return []
 
+    def _kernel_start_timeout(self, kernel_name: str) -> float:
+        """Handshake wait for this kernel, in seconds (#5458).
+
+        Precedence: kernelspec metadata ``kernel_start_timeout`` (kernel.json,
+        per kernel), then the server environment variable
+        PAPERMILL_MCP_KERNEL_START_TIMEOUT, then the 30 s default. An unusable
+        value (not a positive number) is reported and skipped.
+        """
+        declared = None
+        try:
+            spec = self._kernel_spec_manager.get_kernel_spec(kernel_name)
+            declared = (getattr(spec, "metadata", None) or {}).get(
+                KERNEL_START_TIMEOUT_METADATA_KEY
+            )
+        except Exception as e:
+            # Unknown or unreadable kernelspec: KernelManager will report the
+            # real error; the env/default timeout still applies here.
+            self.logger.debug(
+                f"#5458 no kernelspec metadata for '{kernel_name}': {e}"
+            )
+        if declared is not None:
+            seconds = _positive_seconds(declared)
+            if seconds is not None:
+                return seconds
+            self.logger.warning(
+                f"#5458 ignoring kernelspec metadata "
+                f"{KERNEL_START_TIMEOUT_METADATA_KEY}={declared!r} for "
+                f"'{kernel_name}': expected a positive number of seconds"
+            )
+        raw = os.environ.get(KERNEL_START_TIMEOUT_ENV)
+        if raw is not None:
+            seconds = _positive_seconds(raw)
+            if seconds is not None:
+                return seconds
+            self.logger.warning(
+                f"#5458 ignoring {KERNEL_START_TIMEOUT_ENV}={raw!r}: "
+                f"expected a positive number of seconds"
+            )
+        return DEFAULT_KERNEL_START_TIMEOUT
+
     async def start_kernel(
         self, kernel_name: str = "python3", working_dir: Optional[str] = None
     ) -> str:
@@ -349,9 +412,12 @@ class JupyterManager:
                     f"{_kernel_log_dir()}/kernel-{kernel_id}.(out|err).log"
                 )
 
-            # Wait for kernel to be ready
+            # Wait for kernel to be ready (#5458: configurable wait, default 30 s)
+            start_timeout = self._kernel_start_timeout(kernel_name)
             kc = km.client()
-            await asyncio.get_event_loop().run_in_executor(None, kc.wait_for_ready, 30)
+            await asyncio.get_event_loop().run_in_executor(
+                None, kc.wait_for_ready, start_timeout
+            )
 
             # Store kernel info
             now = datetime.now()
