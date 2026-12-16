@@ -83,7 +83,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
@@ -4447,6 +4447,7 @@ describe('#4992 agent-written reports', () => {
 		delete process.env.SEMANTIC_FRAGMENT_MALUS;
 		delete process.env.SEMANTIC_REQUEST_MALUS;
 		delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
 	});
 
 	test('every measured report opening is classified as a report', () => {
@@ -4704,6 +4705,258 @@ describe('#4992 agent-written reports', () => {
 			expect(strip(provenance)).toEqual(strip(legacy));
 		} finally {
 			delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		}
+	});
+
+	// ============================================================
+	// #4992 (iv) — AUTHORSHIP BINS: human_passages / agent_syntheses /
+	// indeterminate, derived from the AUTHOR (decision ai-01, 2026-12-14).
+	// ============================================================
+	// Option (b) of roo-extensions#5388: the human bin is built from Claude
+	// Code archives only — `role: user` minus the deterministic envelopes of
+	// the 13/12 measurement; Roo/Zoo archives are `indeterminate`, outside
+	// both bins. The two measured false positives of 13/12 become witnesses
+	// (condition 2 of the decision). PROVENANCE ONLY: no score moves, no slot
+	// eviction — the page of (iii) is unchanged.
+
+	// 13/12 witness 1: the body of a cross-session message was DELIVERED
+	// without its opening tag (the opening sat in the previous message).
+	const CROSS_SESSION_BODY =
+		'Livraison inter-session : le corps du message de la lane myia-ai-01 a été livré sans son ouverture, '
+		+ 'le détail de l arbitrage reste à relire.\n</cross-session-message>';
+	// 13/12 witness 2: an unrecognised tool turn opening with the synthetic
+	// envelope — `classifyMachineOutput` does not know it.
+	const TOOL_USE_ENVELOPE =
+		'<tool-use-id>toolu_01AbCdEf</tool-use-id><output-file>C:/tmp/out.txt</output-file>\n'
+		+ 'Looking up the arbitration record before answering the pending question.';
+	// NEGATIVE WITNESS: human prose that only NAMES the cross-session channel.
+	const HUMAN_NAMING_CROSS_SESSION =
+		'Le message inter-session reçu hier soir a été lu : l arbitrage du registre est toujours en attente, la décision du 30/11 tient.';
+
+	test('#4992 (iv): the bin comes from the source and the role, never from the text', () => {
+		expect(classifyAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBe('human_passages');
+		expect(classifyAuthorshipBin('claude-code', 'assistant', HUMAN_QUOTING_DONE)).toBe('agent_syntheses');
+		// Roo/Zoo: the indexer derives the role from an `author` field Zoo never
+		// assigns, so `user` says nothing — outside both bins (decision (b)).
+		expect(classifyAuthorshipBin('roo', 'user', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		expect(classifyAuthorshipBin('zoo-code', 'assistant', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		// Fail-closed: no source, missing role, unknown role.
+		expect(classifyAuthorshipBin(undefined, 'user', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		expect(classifyAuthorshipBin('claude-code', undefined, HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		expect(classifyAuthorshipBin('claude-code', 'system', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+	});
+
+	test('#4992 (iv): every deterministic envelope of the 13/12 list falls out of the human bin', () => {
+		const cases: Array<[string, string]> = [
+			['tool_result', '[tool_result] Result: ' + HUMAN_QUOTING_DONE],
+			['local_command', '<local-command-stdout>' + HUMAN_QUOTING_DONE + '</local-command-stdout>'],
+			['cross_session', '<cross-session-message from="myia-ai-01:roo-extensions">' + HUMAN_QUOTING_DONE + '</cross-session-message>'],
+			['task_notification', '<task-notification>' + HUMAN_QUOTING_DONE + '</task-notification>'],
+			['interrupted', '[Request interrupted by user] ' + HUMAN_QUOTING_DONE],
+			['caveat', 'Caveat: The messages below were generated by the user while running local commands.\n' + HUMAN_QUOTING_DONE],
+			['system_reminder', '<system-reminder>' + HUMAN_QUOTING_DONE + '</system-reminder>'],
+			['tool_use_envelope', TOOL_USE_ENVELOPE]
+		];
+		for (const [kind, content] of cases) {
+			expect(classifyHumanPassageExclusion(content), kind).toBe(kind);
+			expect(classifyAuthorshipBin('claude-code', 'user', content), kind).toBeNull();
+		}
+	});
+
+	test('#4992 (iv) WITNESS 13/12-1: a DELIVERED </cross-session-message> body falls out of the human bin', () => {
+		// The Méthode marker alone (`<cross-session-message`) would let this body
+		// through: it only carries the CLOSING tag.
+		expect(CROSS_SESSION_BODY).toContain('</cross-session-message>');
+		expect(CROSS_SESSION_BODY).not.toContain('<cross-session-message');
+		expect(classifyAuthorshipBin('claude-code', 'user', CROSS_SESSION_BODY)).toBeNull();
+	});
+
+	test('#4992 (iv) WITNESS 13/12-2: a chunk opening with <tool-use-id>…<output-file> falls out', () => {
+		// The machine-output classifier does not recognise the envelope (measured
+		// 13/12) — the deterministic opening does.
+		expect(classifyMachineOutput('message_exchange', TOOL_USE_ENVELOPE)).toBeNull();
+		expect(classifyAuthorshipBin('claude-code', 'user', TOOL_USE_ENVELOPE)).toBeNull();
+	});
+
+	test('#4992 (iv) NEGATIVE WITNESS: human prose that only NAMES the cross-session channel stays human', () => {
+		expect(HUMAN_NAMING_CROSS_SESSION).not.toContain('<cross-session-message');
+		expect(classifyAuthorshipBin('claude-code', 'user', HUMAN_NAMING_CROSS_SESSION)).toBe('human_passages');
+	});
+
+	test('#4992 (iv): the rollback switch covers the whole bin layer and is read at call time', () => {
+		expect(isAuthorshipBinsEnabled()).toBe(true);
+		expect(effectiveAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBe('human_passages');
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+		try {
+			expect(isAuthorshipBinsEnabled()).toBe(false);
+			expect(effectiveAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBeNull();
+			expect(effectiveAuthorshipBin('claude-code', 'assistant', KEEPER_ARBITRAGES)).toBeNull();
+			// The pure classifier is policy-free — only the effective form reads
+			// the switch.
+			expect(classifyAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBe('human_passages');
+		} finally {
+			delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+		}
+	});
+
+	test('#4992 (iv): the handler carries the bin and renders the three counters', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: HUMAN_QUOTING_DONE, host_os: 'h1' } },
+			{ score: 0.8, payload: { task_id: 'task-agent', chunk_type: 'message_exchange', role: 'assistant', source: 'claude-code', content: KEEPER_ARBITRAGES, host_os: 'h1' } },
+			{ score: 0.7, payload: { task_id: 'task-roo', chunk_type: 'message_exchange', role: 'user', source: 'roo', content: KEEPER_ISSUE, host_os: 'h1' } },
+			{ score: 0.6, payload: { task_id: 'task-tool', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: '[tool_result] Result: ' + KEEPER_ISSUE, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		const chunkByTask = new Map<string, any>(parsed.results.map((r: any) => [r.taskId, r.chunks[0]]));
+		expect(chunkByTask.get('task-human').authorship_bin).toBe('human_passages');
+		expect(chunkByTask.get('task-agent').authorship_bin).toBe('agent_syntheses');
+		expect(chunkByTask.get('task-roo').authorship_bin).toBe('indeterminate');
+		// A deterministic envelope is outside all three bins: no bin is carried
+		// (the machine-output counter already observes it).
+		expect(chunkByTask.get('task-tool').authorship_bin ?? null).toBeNull();
+		expect(parsed.current_machine.authorship_bins).toEqual({
+			human_passages: 1,
+			agent_syntheses: 1,
+			indeterminate: 1,
+			human_passages_other: 1,
+			enabled: true
+		});
+		// PROVENANCE ONLY: the scores are the ones of main — machine output pays
+		// its own factor, nothing else moves.
+		expect(chunkByTask.get('task-human').score).toBeCloseTo(0.9, 8);
+		expect(chunkByTask.get('task-agent').score).toBeCloseTo(0.8, 8);
+	});
+
+	test('#4992 (iv): a split continuation inherits its PARENT\'s bin; unresolved is indeterminate', async () => {
+		const run = async (parent: { content: string; role: string; source?: string } | null) => {
+			mockQdrantClient.query.mockResolvedValue([
+				{
+					score: 0.9,
+					payload: {
+						task_id: 'task-split', chunk_id: 'split-part-3', original_chunk_id: 'split-original',
+						chunk_index: 3, total_chunks: 5, chunk_type: 'message_exchange', role: 'user',
+						source: 'claude-code', content: CONTINUATION, host_os: 'h1'
+					}
+				}
+			]);
+			// A store returns ONLY the payload keys the retrieve asks for. The mock
+			// honours `with_payload.include`, so a key the engine forgets to request
+			// is absent here as it would be on a live Qdrant.
+			mockQdrantClient.retrieve.mockImplementation(async (_collection: string, params: any) => {
+				if (!parent) return [];
+				const stored: Record<string, unknown> = {
+					chunk_index: 1, chunk_type: 'message_exchange', role: parent.role, content: parent.content,
+					...(parent.source === undefined ? {} : { source: parent.source })
+				};
+				const include: string[] | undefined = params?.with_payload?.include;
+				return [{
+					id: splitChunkId('split-original', 1),
+					payload: Object.fromEntries(Object.entries(stored).filter(([key]) => !include || include.includes(key)))
+				}];
+			});
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'cadence' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+			return JSON.parse(getTextContent(result));
+		};
+
+		// The continuation's own role says `user` (and would read as human); its
+		// parent says assistant.
+		const agent = await run({ content: KEEPER_ARBITRAGES, role: 'assistant', source: 'claude-code' });
+		expect(agent.results[0].chunks[0].authorship_bin).toBe('agent_syntheses');
+
+		const human = await run({ content: HUMAN_QUOTING_DONE, role: 'user', source: 'claude-code' });
+		expect(human.results[0].chunks[0].authorship_bin).toBe('human_passages');
+
+		// Parent opening with a deterministic envelope: no bin at all.
+		const envelope = await run({ content: '<system-reminder>' + HUMAN_QUOTING_DONE, role: 'user', source: 'claude-code' });
+		expect(envelope.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+
+		// Parent unreadable (no row retrieved): fail-closed.
+		const unresolved = await run(null);
+		expect(unresolved.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+
+		// NanoClaw P3 (review of ms#2185): source, role and content are read on
+		// the SAME point — the parent. This fragment says `claude-code` while its
+		// parent is a Roo archive: the parent's text is not promoted to
+		// `agent_syntheses` on the strength of the FRAGMENT's source.
+		const divergent = await run({ content: KEEPER_ARBITRAGES, role: 'assistant', source: 'roo' });
+		expect(divergent.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+
+		// Parent source not retrieved (points written before the field): no
+		// certifiable author either.
+		const unsourced = await run({ content: KEEPER_ARBITRAGES, role: 'assistant' });
+		expect(unsourced.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+	});
+
+	test('#4992 (iv) rollback: SEMANTIC_AUTHORSHIP_BINS=0 carries no bin and renders no counters', async () => {
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+		try {
+			mockQdrantClient.query.mockResolvedValue([
+				{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: HUMAN_QUOTING_DONE, host_os: 'h1' } }
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+			expect(parsed.current_machine.authorship_bins).toEqual({
+				human_passages: 0,
+				agent_syntheses: 0,
+				indeterminate: 0,
+				human_passages_other: 0,
+				enabled: false
+			});
+
+			// NanoClaw P2 (review of ms#2185): an UNRESOLVED continuation obeys the
+			// rollback too. `classifyToolContinuations` still runs with the bins
+			// off — the machine-output malus is on by default — and used to force
+			// `indeterminate` on it regardless of the switch. The `unknown` status
+			// proves the unresolved path was taken.
+			mockQdrantClient.retrieve.mockResolvedValue([]);
+			mockQdrantClient.query.mockResolvedValue([
+				{
+					score: 0.9,
+					payload: {
+						task_id: 'task-unresolved', chunk_id: 'unresolved-part-2', original_chunk_id: 'unresolved-original',
+						chunk_index: 2, total_chunks: 3, chunk_type: 'message_exchange', role: 'user',
+						source: 'claude-code', content: CONTINUATION, host_os: 'h1'
+					}
+				}
+			]);
+			const unresolved = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+				{ search_query: 'cadence' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			)));
+			expect(unresolved.results[0].chunks[0].tool_continuation_status).toBe('unknown');
+			expect(unresolved.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+			expect(unresolved.current_machine.authorship_bins).toEqual({
+				human_passages: 0,
+				agent_syntheses: 0,
+				indeterminate: 0,
+				human_passages_other: 0,
+				enabled: false
+			});
+		} finally {
+			delete process.env.SEMANTIC_AUTHORSHIP_BINS;
 		}
 	});
 
