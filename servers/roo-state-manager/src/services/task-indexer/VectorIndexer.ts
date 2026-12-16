@@ -1055,47 +1055,132 @@ async function dedupByContentHash(points: PointStruct[]): Promise<PointStruct[]>
  * keeps its outcome — the next pass retries the same catch-up. The sweep
  * (`scripts/restamp-harness-turns.mjs`) reads that count to exit non-zero: a
  * swallow here made an `--apply` against a failing Qdrant look like a success.
+ *
+ * #5442 — that `count` must not read the whole task. `message_index` and
+ * `harness_turn_kind` carry no payload index, so Qdrant can only serve it point by
+ * point: the payload of EVERY point of the task is re-read, at every pass, even
+ * when nothing is pending. Measured read-only on the production collection
+ * (15/12, Qdrant 1.20.2, 25.8 M points), on the first read of a task: 382 ms at
+ * 1 590 points, 1.2 s at 2 192, 4.4 s at 3 518, 7.0 s at 6 198, 8.7 s at 10 006,
+ * 23 s at 29 729, 30 s at 50 347 — 0.5–1.25 ms per point — and the 60 s timeout
+ * (HTTP 500) from 152 591 points on, 4 reads out of 4. Read again within
+ * seconds, the same count costs 18–38 µs per point — consistent with a read that
+ * loads the task's payload pages the first time, not a fixed cost. Neither
+ * shortcut is an existence test there: `scroll(limit: 1)` took 12 s and
+ * `exact: false` answered 84 729 — an estimate is not a zero.
+ *
+ * So the size comes first, from the planner (`exact: false` on the indexed
+ * `task_id`: 5–36 ms). Up to {@link RESTAMP_WIDE_MAX_POINTS} points the gate is
+ * the #5367 request, unchanged. Above it the gate is INDEX-SERVED: `contentHash`
+ * is a keyword index and the twin of a skipped sub-chunk carries the sub-chunk's
+ * own hash (both dedups skip on it), so the count walks the group's hashes, not
+ * the task — 40–594 ms for 50 hashes on tasks of 2 192 to 338 920 points, 2.4 s
+ * for 2 000, hence batches of {@link RESTAMP_HASH_BATCH}. A point of the same
+ * message that an older build cut differently is no twin and is outside that
+ * scope; reaching it again on a wide task takes a payload index on
+ * `message_index` and `harness_turn_kind`, which this does not build.
+ *
+ * And a group that MEASURED ZERO — every request answered 0 — is not asked again
+ * for {@link RESTAMP_REVERIFY_MS}: the kind is stamped at extraction, so a point
+ * written meanwhile carries it; only a build without #5367 writing the same task
+ * can reopen one, which the delay bounds. A stamped or failed group arms nothing:
+ * the next pass asks again.
  */
+
+/**
+ * #5442: up to this many points a task is counted with the #5367 filter. First read measured
+ * 382 ms at 1 590 points and 1.2 s at 2 192; the limit sits between the two.
+ */
+export const RESTAMP_WIDE_MAX_POINTS = 2_000;
+
+/** #5442: hashes per index-served `count` above the wide limit (40–594 ms measured for 50, 2.4 s for 2 000). */
+export const RESTAMP_HASH_BATCH = 1_000;
+
+/** #5442: how long a group that measured zero is not asked again. */
+export const RESTAMP_REVERIFY_MS = 24 * 60 * 60 * 1000;
+
+/** #5442: bound of the measured-zero memory — expired entries are dropped before it grows past this. */
+const RESTAMP_MEASURED_ZERO_MAX_ENTRIES = 20_000;
+
+/** #5442: `<task>\0<kind>` → when that group last measured zero. Process memory: a restart asks again. */
+const restampMeasuredZeroAt = new Map<string, number>();
+
 export async function restampHarnessTurnKinds(
-    subChunks: ReadonlyArray<{ chunk: Chunk }>
+    subChunks: ReadonlyArray<{ chunk: Chunk; contentHash?: string }>
 ): Promise<{ messages: number; stamped: number; failed: number }> {
     type CarriedHarnessKind = NonNullable<Chunk['harness_turn_kind']>;
-    const wanted = new Map<string, Map<CarriedHarnessKind, Set<number>>>();
-    for (const { chunk } of subChunks) {
+    type Group = { indices: Set<number>; hashes: Set<string> };
+    const wanted = new Map<string, Map<CarriedHarnessKind, Group>>();
+    for (const { chunk, contentHash } of subChunks) {
         const kind = chunk.harness_turn_kind;
         if (!kind || typeof chunk.message_index !== 'number') continue;
-        const byKind = wanted.get(chunk.task_id) ?? new Map<CarriedHarnessKind, Set<number>>();
-        const indices = byKind.get(kind) ?? new Set<number>();
-        indices.add(chunk.message_index);
-        byKind.set(kind, indices);
+        const byKind = wanted.get(chunk.task_id) ?? new Map<CarriedHarnessKind, Group>();
+        const group = byKind.get(kind) ?? { indices: new Set<number>(), hashes: new Set<string>() };
+        group.indices.add(chunk.message_index);
+        // #5442: the sweep hands `{ chunk }` only — hash the content the way phase A stores it.
+        group.hashes.add(contentHash ?? crypto.createHash('sha256').update(chunk.content.replace(UNPAIRED_SURROGATES_RE, '')).digest('hex'));
+        byKind.set(kind, group);
         wanted.set(chunk.task_id, byKind);
     }
     if (wanted.size === 0) return { messages: 0, stamped: 0, failed: 0 };
 
     const qdrant: any = getQdrantClient();
+    const now = Date.now();
+    const sizes = new Map<string, number>(); // #5442: one planner answer per task and per call
     let messages = 0;
     let stamped = 0;
     let failed = 0;
     for (const [ownTaskId, byKind] of wanted) {
-        for (const [kind, indices] of byKind) {
-            messages += indices.size;
-            const filter = {
-                must: [
-                    { key: 'task_id', match: { value: ownTaskId } },
-                    { key: 'message_index', match: { any: [...indices] } },
-                ],
-                should: [{ key: 'harness_turn_kind', is_empty: true }],
-            };
+        for (const [kind, group] of byKind) {
+            messages += group.indices.size;
+            const measuredZeroAt = restampMeasuredZeroAt.get(`${ownTaskId}\u0000${kind}`);
+            if (measuredZeroAt !== undefined && now - measuredZeroAt < RESTAMP_REVERIFY_MS) continue;
+
+            const task = { key: 'task_id', match: { value: ownTaskId } };
             try {
-                const pending = await qdrant.count(COLLECTION_NAME, { filter, exact: true });
-                const n = Number(pending?.count ?? 0);
-                if (n > 0) {
-                    await qdrant.setPayload(COLLECTION_NAME, {
-                        payload: { harness_turn_kind: kind },
-                        filter,
-                        wait: true,
-                    });
-                    stamped += n;
+                if (!sizes.has(ownTaskId)) {
+                    const planned = await qdrant.count(COLLECTION_NAME, { filter: { must: [task] }, exact: false });
+                    sizes.set(ownTaskId, Number(planned?.count ?? 0));
+                }
+                const indices = [...group.indices];
+                const messageIndex = { key: 'message_index', match: { any: indices } };
+                const pendingKind = { key: 'harness_turn_kind', is_empty: true };
+                const hashes = [...group.hashes];
+                // One filter per `count`; the `setPayload` that follows writes exactly what it counted.
+                const filters = (sizes.get(ownTaskId) ?? 0) > RESTAMP_WIDE_MAX_POINTS
+                    ? Array.from(
+                        { length: Math.ceil(hashes.length / RESTAMP_HASH_BATCH) },
+                        (_, batch) => ({
+                            must: [
+                                task,
+                                { key: 'contentHash', match: { any: hashes.slice(batch * RESTAMP_HASH_BATCH, (batch + 1) * RESTAMP_HASH_BATCH) } },
+                                messageIndex,
+                            ],
+                            should: [pendingKind],
+                        })
+                    )
+                    : [{ must: [task, messageIndex], should: [pendingKind] }];
+                let pending = 0;
+                for (const filter of filters) {
+                    const counted = await qdrant.count(COLLECTION_NAME, { filter, exact: true });
+                    const n = Number(counted?.count ?? 0);
+                    if (n > 0) {
+                        await qdrant.setPayload(COLLECTION_NAME, {
+                            payload: { harness_turn_kind: kind },
+                            filter,
+                            wait: true,
+                        });
+                        pending += n;
+                    }
+                }
+                stamped += pending;
+                if (pending === 0) {
+                    if (restampMeasuredZeroAt.size >= RESTAMP_MEASURED_ZERO_MAX_ENTRIES) {
+                        for (const [key, at] of restampMeasuredZeroAt) {
+                            if (now - at >= RESTAMP_REVERIFY_MS) restampMeasuredZeroAt.delete(key);
+                        }
+                    }
+                    restampMeasuredZeroAt.set(`${ownTaskId}\u0000${kind}`, now);
                 }
             } catch (error: any) {
                 failed++;
