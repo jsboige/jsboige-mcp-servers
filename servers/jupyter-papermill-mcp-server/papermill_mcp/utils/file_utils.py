@@ -745,6 +745,284 @@ class FileUtils:
         return {"changed": True, "normalized": normalized, "skipped": skipped}
 
     @staticmethod
+    def _member_layout(text: str, span: Tuple[int, int]) -> Optional[Dict[str, Any]]:
+        """
+        How the object spanning ``text[start:end]`` lays out its first member.
+
+        Returns ``newline``, ``pad`` (the whitespace in front of the members)
+        and ``outdent`` (the whitespace in front of the closing brace, None when
+        it is glued to the last member). None when the object sits on one line,
+        i.e. when no line break follows its opening brace.
+        """
+        start, end = span
+        first = start + 1
+        while first < end and text[first] in " \t\r\n":
+            first += 1
+        if "\n" not in text[start:first]:
+            return None
+        pad_start = first
+        while text[pad_start - 1] in " \t":
+            pad_start -= 1
+        close = end - 1
+        while text[close - 1] in " \t":
+            close -= 1
+        return {
+            "newline": "\r\n" if text[pad_start - 2 : pad_start] == "\r\n" else "\n",
+            "pad": text[pad_start:first],
+            "outdent": text[close : end - 1] if text[close - 1] == "\n" else None,
+        }
+
+    @staticmethod
+    def _indent_step(text: str) -> str:
+        """
+        The whitespace the document puts in front of its first member; ""
+        when that member is written on the opening brace's line.
+        """
+        after = text.index("{") + 1
+        stop = after
+        while stop < len(text) and text[stop] in " \t\r\n":
+            stop += 1
+        gap = text[after:stop]
+        return gap.rsplit("\n", 1)[-1] if "\n" in gap else ""
+
+    @staticmethod
+    def _line_indent(text: str, position: int) -> str:
+        """The whitespace that starts the line holding ``position``."""
+        line_start = text.rfind("\n", 0, position) + 1
+        head = text[line_start:position]
+        return head[: len(head) - len(head.lstrip(" \t"))]
+
+    @staticmethod
+    def _newline_at(text: str, index: int) -> str:
+        """The line ending of the first line that ends at or after ``index``."""
+        eol = text.find("\n", index)
+        return "\r\n" if eol > 0 and text[eol - 1] == "\r" else "\n"
+
+    @staticmethod
+    def _pretty_object(
+        obj: Dict[str, Any], newline: str, pad: str, outdent: Optional[str]
+    ) -> str:
+        """``obj`` as a JSON object, one member per line, as a pretty-printed file writes it."""
+        members = [
+            pad + json.dumps(key, ensure_ascii=False) + ": "
+            + json.dumps(value, ensure_ascii=False)
+            for key, value in obj.items()
+        ]
+        body = "{" + newline + ("," + newline).join(members)
+        return body + (" }" if outdent is None else newline + outdent + "}")
+
+    @staticmethod
+    def _prepend_member(
+        text: str,
+        span: Tuple[int, int],
+        key: str,
+        obj: Dict[str, Any],
+        empty: bool,
+    ) -> str:
+        """
+        ``key: obj`` inserted as the first member of the object at ``span``,
+        laid out like the object it enters (or, for an empty one, like the
+        document).
+        """
+        start, end = span
+        member = json.dumps(key, ensure_ascii=False) + ": "
+        compact = json.dumps(obj, ensure_ascii=False)
+        layout = FileUtils._member_layout(text, span)
+        if layout is not None and not empty:
+            pad, newline = layout["pad"], layout["newline"]
+            own = FileUtils._line_indent(text, start)
+            step = (
+                pad[len(own) :]
+                if pad.startswith(own) and len(pad) > len(own)
+                else FileUtils._indent_step(text)
+            )
+            member += FileUtils._pretty_object(obj, newline, pad + step, pad)
+            return text[: start + 1] + newline + pad + member + "," + text[start + 1 :]
+
+        if not empty:
+            # One line, like the object it enters.
+            spacer = "" if text[start + 1] in " \t\r\n" else " "
+            return text[: start + 1] + member + compact + "," + spacer + text[start + 1 :]
+
+        # An empty object takes the layout of the document.
+        step = FileUtils._indent_step(text)
+        if not step:
+            return text[:start] + "{" + member + compact + "}" + text[end:]
+        own = FileUtils._line_indent(text, start)
+        pad = own + step
+        newline = FileUtils._newline_at(text, start)
+        return (
+            text[:start]
+            + "{"
+            + newline
+            + pad
+            + member
+            + FileUtils._pretty_object(obj, newline, pad + step, pad)
+            + newline
+            + own
+            + "}"
+            + text[end:]
+        )
+
+    @staticmethod
+    def set_kernelspec(
+        path: Union[str, Path],
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.kernelspec`` of a notebook, changing no other byte of
+        the file.
+
+        The block is replaced by exactly ``display_name``, ``language`` and
+        ``name``, the way ``create_notebook`` writes it for a new notebook --
+        a seat-specific kernel name, or a key the seat added, does not
+        survive. A field left None keeps the value of the block being
+        replaced when that block names the same kernel, and is derived from
+        ``name`` otherwise. A notebook without a kernelspec block gets one,
+        as the first member of ``metadata``. Every other byte -- cells,
+        outputs (base64 included), cell ids, the other metadata, line
+        endings -- is written back as it was read: the file is spliced, not
+        re-serialized. The block is written in the layout of the one it
+        replaces (line ending, indentation, one line or several).
+
+        The file is rewritten only when the block differs from the one asked
+        for, and never on a dry run.
+
+        Args:
+            path: Notebook file to rewrite
+            name: Name of the kernel (``jupyter kernelspec list``), e.g. ``python3``
+            display_name: Display name of the kernel; None keeps or derives it
+            language: Language of the kernel; None keeps or derives it
+            dry_run: Report what a real call would write, and write nothing
+
+        Returns:
+            ``changed``: the file was rewritten. ``would_change``: a call
+            without ``dry_run`` rewrites it. ``created``: the block was absent
+            and is added. ``dry_run``. ``before``: the block as it was (None
+            when absent). ``after``: the block written, or that a real call
+            would write. ``reason`` when nothing would be rewritten.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: ``name`` is not a kernel name, the file is not UTF-8,
+                is not a notebook JSON object, holds no ``metadata`` object,
+                its ``kernelspec`` is not an object, or the block cannot be
+                spliced without ambiguity -- the file is then left untouched
+            OSError: The write failed
+        """
+        if not name or name.split() != [name] or "/" in name or "\\" in name:
+            raise ValueError(f"Not a kernel name: {name!r}")
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None:
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        span = scan["members"].get("metadata")
+        if span is None or text[span[0]] != "{":
+            raise ValueError(
+                f"The notebook has no metadata object to hold a kernelspec: {path}"
+            )
+        metadata = FileUtils._scan_raw_members(text, span[0], span[1])
+        if metadata is None:
+            raise ValueError(
+                "The metadata object cannot be spliced without ambiguity "
+                f"(a key appears twice): {path}"
+            )
+
+        before = None
+        if "kernelspec" in metadata:
+            before = json.loads(text[slice(*metadata["kernelspec"])])
+            if not isinstance(before, dict):
+                raise ValueError(f"metadata.kernelspec is not an object: {path}")
+        # An omitted field describes the kernel being asked for: it is kept
+        # from the block being replaced only when that one names that kernel.
+        same_kernel = before is not None and before.get("name") == name
+        if display_name is None:
+            display_name = (
+                before["display_name"]
+                if same_kernel and isinstance(before.get("display_name"), str)
+                else name.title()
+            )
+        if language is None:
+            language = (
+                before["language"]
+                if same_kernel and isinstance(before.get("language"), str)
+                else ("python" if "python" in name.lower() else name)
+            )
+        block = {"display_name": display_name, "language": language, "name": name}
+
+        result: Dict[str, Any] = {
+            "changed": False,
+            "created": False,
+            "dry_run": dry_run,
+            "before": before,
+            "after": block,
+        }
+        if before == block:
+            return {**result, "would_change": False, "reason": "already this kernelspec"}
+
+        if before is None:
+            spliced = FileUtils._prepend_member(
+                text, span, "kernelspec", block, empty=not metadata
+            )
+            result["created"] = True
+        else:
+            block_span = metadata["kernelspec"]
+            layout = FileUtils._member_layout(text, block_span)
+            literal = (
+                json.dumps(block, ensure_ascii=False)
+                if layout is None
+                else FileUtils._pretty_object(
+                    block, layout["newline"], layout["pad"], layout["outdent"]
+                )
+            )
+            start, end = block_span
+            spliced = text[:start] + literal + text[end:]
+
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with the kernelspec block replaced, nothing else.
+        expected = json.loads(text)
+        expected["metadata"]["kernelspec"] = block
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        result["would_change"] = True
+        if dry_run:
+            return result
+
+        # Same atomic swap as normalize_papermill_paths: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        result["changed"] = True
+        return result
+
+    @staticmethod
     def create_empty_notebook(kernel_name: str = "python3") -> NotebookNode:
         """
         Create a new empty notebook.

@@ -277,6 +277,34 @@ class NotebookService:
         """
         return await self.crud_service.normalize_papermill_paths(path)
 
+    async def set_kernelspec(
+        self,
+        path: Union[str, Path],
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.kernelspec`` of a notebook.
+
+        Only the kernelspec block changes; the cells, the outputs and every
+        other byte of the file are kept (#5462).
+
+        Args:
+            path: Path to the notebook file
+            name: Name of the kernel
+            display_name: Display name of the kernel; None keeps or derives it
+            language: Language of the kernel; None keeps or derives it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.set_kernelspec(
+            path, name, display_name=display_name, language=language, dry_run=dry_run
+        )
+
     async def execute_notebook(
         self,
         path: Union[str, Path],
