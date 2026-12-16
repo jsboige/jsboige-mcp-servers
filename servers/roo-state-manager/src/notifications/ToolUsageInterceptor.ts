@@ -48,6 +48,8 @@ type InboxNotificationItem = Pick<MessageListItem, 'id' | 'from' | 'subject' | '
 const BACKGROUND_CHECK_INTERVAL_MS = 60_000;
 /** Initial delay before first background check (ms) */
 const BACKGROUND_CHECK_INITIAL_DELAY_MS = 5_000;
+/** Window asked by the tick: with a page, the reader applies the `unread` filter in SQL instead of transferring the whole mailbox. */
+export const BACKGROUND_UNREAD_PAGE_SIZE = 1_000;
 /** Max unread count displayed in footer before capping */
 const DEFAULT_MAX_COUNT = 5;
 
@@ -278,7 +280,9 @@ export class ToolUsageInterceptor {
           this.config.machineId,
           'unread',
           undefined,
-          getLocalWorkspaceId()
+          getLocalWorkspaceId(),
+          1,
+          BACKGROUND_UNREAD_PAGE_SIZE
         );
 
         // Only notify about messages we haven't already notified about

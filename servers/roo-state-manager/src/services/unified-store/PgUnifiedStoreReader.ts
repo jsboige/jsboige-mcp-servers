@@ -33,6 +33,7 @@ import type {
 } from './types.js';
 import type {
   IUnifiedStoreReader,
+  MailboxQueryTiming,
   UnifiedStoreReaderConfig,
   RooSyncMailboxReadOptions,
   RooSyncMailboxPageOptions,
@@ -186,6 +187,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   /** #5382 — the last answer of isTagCensusIndexed(), and when it was asked. */
   private tagCensusIndexed = false;
   private tagCensusIndexedAt: number | null = null;
+  /** Clients the pool opened and no read has taken yet: the first taker did not reuse a connection. */
+  private readonly unusedClients = new WeakSet<pg.PoolClient>();
+  private lastMailboxQueryTiming: MailboxQueryTiming | null = null;
 
   constructor(config: UnifiedStoreReaderConfig) {
     this.config = config;
@@ -224,6 +228,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     pool.on('error', err => {
       console.warn('[PgUnifiedStoreReader] Idle pool client error — pool stays usable', err?.message ?? err);
     });
+    pool.on('connect', client => this.unusedClients.add(client));
     return pool;
   }
 
@@ -406,9 +411,64 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
 
   // ─── RooSync channel reads (#3151 Phase B) ─────────────────────
 
+  takeLastMailboxQueryTiming(): MailboxQueryTiming | null {
+    const timing = this.lastMailboxQueryTiming;
+    this.lastMailboxQueryTiming = null;
+    return timing;
+  }
+
+  /**
+   * One mailbox query, timed in its two halves. Same sequence as `pool.query`
+   * — connect, query, release, the client dropped on a failed query — with the
+   * timing and the pool state kept for `takeLastMailboxQueryTiming`.
+   */
+  private async timedMailboxQuery(pool: pg.Pool, text: string, values: unknown[]): Promise<pg.QueryResult> {
+    const connectStartedAt = performance.now();
+    let client: pg.PoolClient;
+    try {
+      client = await pool.connect();
+    } catch (error) {
+      this.lastMailboxQueryTiming = {
+        connectMs: Math.round(performance.now() - connectStartedAt),
+        queryMs: 0,
+        reused: false,
+        totalCount: pool.totalCount,
+        idleCount: pool.idleCount,
+        waitingCount: pool.waitingCount,
+        failed: true,
+      };
+      throw error;
+    }
+    const timing: MailboxQueryTiming = {
+      connectMs: Math.round(performance.now() - connectStartedAt),
+      queryMs: 0,
+      reused: !this.unusedClients.has(client),
+      totalCount: pool.totalCount,
+      idleCount: pool.idleCount,
+      waitingCount: pool.waitingCount,
+      failed: false,
+    };
+    this.unusedClients.delete(client);
+    const queryStartedAt = performance.now();
+    try {
+      const result = await client.query(text, values);
+      timing.queryMs = Math.round(performance.now() - queryStartedAt);
+      this.lastMailboxQueryTiming = timing;
+      client.release();
+      return result;
+    } catch (error) {
+      timing.queryMs = Math.round(performance.now() - queryStartedAt);
+      timing.failed = true;
+      this.lastMailboxQueryTiming = timing;
+      client.release(error instanceof Error ? error : true);
+      throw error;
+    }
+  }
+
   async getRooSyncMailbox(machineId: string, opts?: RooSyncMailboxReadOptions): Promise<RooSyncMessageRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    const pool = this.pool;
 
     // #4131 B15 — array-shaped recipient clause + explicit columns so the
     // partial index idx_roosync_messages_mailbox_live (to_machine,
@@ -424,7 +484,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const params: Array<string | number | string[]> = [[machineId, 'all', 'All']];
     if (bodyChars !== undefined && bodyChars > 0) params.push(bodyChars);
 
-    const result = await this.pool.query(
+    const result = await this.timedMailboxQuery(
+      pool,
       `SELECT ${mailboxColumnsSql(bodyExpr)}
        FROM roosync_messages
        WHERE status <> 'archived'
@@ -485,6 +546,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   ): Promise<{ total: number; unread: number; read: number }> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    const pool = this.pool;
 
     const params: Array<string | string[]> = [[machineId, 'all', 'All']];
     // $1 = [machineId, 'all', 'All'] (the mailbox candidate clause, index
@@ -512,7 +574,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const effectiveUnread = mailboxEffectiveUnreadSql();
     const recipientVisible = mailboxRecipientVisibleSql();
 
-    const result = await this.pool.query(
+    const result = await this.timedMailboxQuery(
+      pool,
       `SELECT COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE ${effectiveUnread})::int AS unread,
               COUNT(*) FILTER (WHERE NOT (${effectiveUnread}))::int AS read
@@ -561,6 +624,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   ): Promise<RooSyncMessageRow[]> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    const pool = this.pool;
 
     const limit = opts.limit;
     const offset = opts.offset;
@@ -617,7 +681,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     const limitPh = bind(limit);
     const offsetPh = bind(offset);
 
-    const result = await this.pool.query(
+    const result = await this.timedMailboxQuery(
+      pool,
       `SELECT ${mailboxColumnsSql(bodyExpr)}
        FROM roosync_messages
        WHERE status <> 'archived'

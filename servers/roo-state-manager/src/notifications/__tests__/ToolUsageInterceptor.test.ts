@@ -31,7 +31,7 @@ vi.mock('../../utils/message-helpers.js', () => ({
   getLocalWorkspaceId: () => 'test-workspace',
 }));
 
-import { ToolUsageInterceptor } from '../ToolUsageInterceptor.js';
+import { ToolUsageInterceptor, BACKGROUND_UNREAD_PAGE_SIZE } from '../ToolUsageInterceptor.js';
 import { NotificationService } from '../NotificationService.js';
 import type { InterceptorConfig } from '../ToolUsageInterceptor.js';
 import type { StoredConversation } from '../../services/unified-store/types.js';
@@ -359,6 +359,28 @@ describe('ToolUsageInterceptor', () => {
       // After initial delay (5s)
       await vi.advanceTimersByTimeAsync(6_000);
       expect(msgManager.readInbox).toHaveBeenCalledTimes(1);
+
+      interceptor.dispose();
+    });
+
+    test('the tick asks a page: the unread filter runs in SQL, not on the whole mailbox', async () => {
+      const msgManager = makeMockMessageManager([]);
+      const interceptor = new ToolUsageInterceptor(
+        notificationService,
+        msgManager as any,
+        conversationCache,
+        makeConfig({ checkInbox: true })
+      );
+
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(msgManager.readInbox).toHaveBeenNthCalledWith(
+        1, 'test-machine', 'unread', undefined, 'test-workspace', 1, BACKGROUND_UNREAD_PAGE_SIZE
+      );
+      expect(msgManager.readInbox).toHaveBeenNthCalledWith(
+        2, 'test-machine', 'unread', undefined, 'test-workspace', 1, BACKGROUND_UNREAD_PAGE_SIZE
+      );
 
       interceptor.dispose();
     });

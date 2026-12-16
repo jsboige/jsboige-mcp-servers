@@ -158,6 +158,25 @@ export interface ConversationListRow extends ConversationRow {
   first_user_message: string | null;
 }
 
+/**
+ * How long each half of one mailbox read took, and the state of the pool at
+ * the moment the connection was handed out.
+ */
+export interface MailboxQueryTiming {
+  /** Getting a connection from the pool: near zero on a warm connection. */
+  connectMs: number;
+  /** The query itself, from its submission to its result. */
+  queryMs: number;
+  /** False on the first read of a newly opened connection. */
+  reused: boolean;
+  /** Open connections, idle ones, and callers waiting for one. */
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+  /** True when the query rejected (the connect half may have succeeded). */
+  failed: boolean;
+}
+
 export interface IUnifiedStoreReader {
   init(): Promise<void>;
   close(): Promise<void>;
@@ -251,6 +270,16 @@ export interface IUnifiedStoreReader {
     machineId: string,
     opts: RooSyncMailboxPageOptions
   ): Promise<RooSyncMessageRow[]>;
+  /**
+   * The last mailbox read (list, page or count), timed in its two halves:
+   * getting a connection from the pool, then the query itself. Consumed by
+   * the call that reads it — a second call answers null. With two mailbox
+   * reads in flight in one process the two readings can be swapped.
+   *
+   * OPTIONAL on the interface, like the paged read: only the real PG reader
+   * has a pool to observe.
+   */
+  takeLastMailboxQueryTiming?(): MailboxQueryTiming | null;
   /** Full-fidelity lookup of one channel message by id (any status). */
   getRooSyncMessageById(id: string): Promise<RooSyncMessageRow | null>;
   /**
