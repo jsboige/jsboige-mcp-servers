@@ -957,3 +957,47 @@ class NotebookCRUDService:
         except Exception as e:
             logger.error(f"Error reading cells from notebook {path}: {e}")
             raise
+
+    async def normalize_papermill_paths(
+        self, path: Union[str, Path]
+    ) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook's metadata to file names.
+
+        Only ``metadata.papermill.input_path`` / ``output_path`` change: the
+        cells, the outputs and every other byte of the file are written back
+        as they were read (#5433). The file is rewritten only when at least one
+        of the two values changes.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``normalized`` (key -> file name), ``skipped`` (key ->
+            reason) and ``reason`` when nothing was rewritten
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If the file cannot be spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Normalizing papermill paths in notebook: {path} -> {resolved_path}"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.normalize_papermill_paths(resolved_path)
+
+            logger.info(
+                f"Papermill paths of {path}: changed={result['changed']} "
+                f"normalized={sorted(result['normalized'])}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error normalizing papermill paths in notebook {path}: {e}")
+            raise

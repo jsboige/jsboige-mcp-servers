@@ -29,6 +29,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Mode `outputs` : Analyse des sorties de toutes les cellules code
   - Mode `validate` : Validation nbformat + rapport de problèmes
   - Mode `full` : Combinaison de metadata + outputs + validate
+- `normalize_papermill_paths` - Réduire `metadata.papermill.input_path` / `output_path` au nom du fichier
+  - Seuls ces deux littéraux JSON sont remplacés : cellules, sorties (base64 compris) et fins de ligne sont réécrits à l'octet près
+  - Résultat : `changed`, `normalized` (clé -> nom), `skipped` (clé -> raison), `reason` quand rien n'a été réécrit
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)
 - `read_cell` ⚠️ DEPRECATED - Utiliser `read_cells(mode="single")` à la place
