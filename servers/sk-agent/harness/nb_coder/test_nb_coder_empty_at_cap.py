@@ -92,6 +92,26 @@ def test_the_predicate_reads_sk_agents_error_and_the_usage_only():
                                "usage": {"completion_tokens": CAP}}, CAP)
 
 
+def test_the_predicate_reads_the_answer_itself_not_only_the_error_wording():
+    """Review 6376414103 (P3): the error says `produced no output`, and the predicate reads the
+    answer. An envelope that carries text (or a non-text `response`) with that error and a usage
+    at the cap is NOT read as empty: its retry is kept and its text is not dropped."""
+    assert d.empty_at_cap(_empty_at(CAP, response=""), CAP)
+    assert d.empty_at_cap(_empty_at(CAP, response=" \n\t"), CAP)            # blank = empty
+    assert d.empty_at_cap(_empty_at(CAP, response=None), CAP)               # absent = empty
+    assert not d.empty_at_cap(_empty_at(CAP, response='```json\n{"cells": []}\n```'), CAP)
+    assert not d.empty_at_cap(_empty_at(CAP, response=[{"type": "text", "text": "x"}]), CAP)
+
+
+def test_a_token_count_that_is_not_a_number_is_never_read_as_at_the_cap():
+    """Review 6376414103 (P3): a serialised, boolean, null or listed count is dropped by
+    `usage_fields` — the predicate says False, without exception; the retry is kept."""
+    for not_a_number in ("32768", True, None, [CAP]):
+        assert d.empty_at_cap(_empty_at(not_a_number), CAP) is False, not_a_number
+    assert d.empty_at_cap(_empty_at(3.5), CAP) is False                    # a number, under the cap
+    assert d.empty_at_cap(_empty_at(float(CAP)), CAP) is True              # 32768.0 = 32768
+
+
 def test_the_exhausted_loop_variant_is_not_read_as_at_the_cap():
     """`error_code` auto_invoke_exhausted names its own rounds: the usage is a sum over a
     full auto-invoke loop, not a completion cut at the cap — that one keeps its retry."""
@@ -234,6 +254,28 @@ def test_a_bisected_half_empty_at_the_cap_spends_one_call_too(monkeypatch):
     out, rec, seen = _retry(monkeypatch, [_empty_at(CAP), {"response": "ok"}], "2-build+8+h0")
     assert len(seen) == 1 and [c["stage"] for c in rec["calls"]] == ["2-build+8+h0"]
     assert out["error"] == EMPTY_ERR
+
+
+def test_an_error_envelope_that_carries_text_keeps_its_fresh_retry(monkeypatch):
+    """Review 6376414103 (P3): the wording of the error is not enough. An envelope that carries
+    text is not read as empty at the cap: its one fresh retry is spent as before."""
+    env = _empty_at(CAP, response='```json\n{"cells": []}\n```')
+    out, rec, seen = _retry(monkeypatch, [env, {"response": "ok"}], "2-build+8")
+    assert len(seen) == 2 and out == {"response": "ok"}
+    assert seen[1]["prompt"].endswith(d.RETRY_NOTE)
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+8", "2-build+8-retry"]
+
+
+def test_a_tranche_whose_error_envelope_carries_text_is_not_bisected(monkeypatch):
+    """Same reading on the build path: no bisect, the retry is asked, the grain goes on."""
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP, response="un texte"),
+                             _cells(PLAN[8:16])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(16))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8-retry"]
+    assert "bisected" not in rec and "verdict" not in rec
 
 
 @pytest.mark.parametrize("stage", ["2-build", "2-build+8+repair", "2-build+8+recover",

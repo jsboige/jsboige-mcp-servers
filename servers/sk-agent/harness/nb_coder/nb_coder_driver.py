@@ -6353,13 +6353,21 @@ def empty_cut_refusal(env: dict) -> str:
 # (sk-agent returns before setting them), so a single capped completion cannot be told from a
 # tool turn that ended empty past the cap — both take the bisect. And the exhausted-loop
 # variant (`error_code` auto_invoke_exhausted, which names its rounds) keeps its retry.
+# The answer itself must be EMPTY: the predicate reads `response`, not only sk-agent's wording
+# (review 6376414103) — an envelope that carries text with that error keeps its retry and is
+# never bisected as empty. A `completion_tokens` that is not a number is dropped by
+# `usage_fields`: never read as at the cap, the retry is kept, no exception.
 def empty_at_cap(env: dict, max_tokens: int | None) -> bool:
-    """True when sk-agent's empty-output error came back with a usage that reached the call's
-    `max_tokens`: nothing to parse, and nothing a fresh retry of the same prompt would change."""
+    """True when sk-agent's empty-output error came back with nothing written and a usage that
+    reached the call's `max_tokens`: nothing to parse, and nothing a fresh retry of the same
+    prompt would change."""
     if not (env.get("error") or "").startswith("empty model response"):
         return False
     if not max_tokens or env.get("error_code") == "auto_invoke_exhausted":
         return False
+    response = env.get("response")
+    if response is not None and (not isinstance(response, str) or response.strip()):
+        return False        # text came back with the error: not known empty, keep the retry
     comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
     return comp is not None and comp >= max_tokens
 
