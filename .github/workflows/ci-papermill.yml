@@ -37,6 +37,11 @@ jobs:
         # via its own packaging; NOT requirements-test.txt, which carries a full
         # dev toolchain (tox, sphinx, black, pickle5...) irrelevant here.
         pip install ./servers/jupyter-papermill-mcp-server
+        # The real async witness of roo-extensions#5432 (tests/test_unit/
+        # test_issue_5432_driver_path.py) executes notebook cells: the python3
+        # kernel is not pulled in by the runtime dependencies (ipykernel sits in
+        # the test-kernels extra), so it is installed here.
+        pip install ipykernel
         # pytest.ini addopts require pytest-asyncio (--asyncio-mode=auto, the 59
         # async tests) and pytest-timeout (timeout = 300); without them the run
         # is 59 failed / 36 passed (measured 20/10, pytest 9.1.1).

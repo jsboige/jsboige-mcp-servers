@@ -355,6 +355,73 @@ function validateRequiredParams(args: ExportDataArgs): void {
 }
 
 /**
+ * #5400 (recovery of e1290860): list the option parameters that the chosen
+ * target/format combination ignores. Those options never reach a renderer, so
+ * the export silently differs from what the caller asked for — the handler
+ * returns them as warnings instead of dropping them without a trace.
+ */
+function collectIgnoredOptionWarnings(args: ExportDataArgs): string[] {
+    const warnings: string[] = [];
+    const {
+        target, format, maxDepth, csvVariant, jsonVariant, truncationChars,
+        startIndex, endIndex, startDate, endDate, includeContent, outputFormat
+    } = args;
+
+    // maxDepth bounds the conversation tree: applied by the collector and
+    // forwarded to XmlExporterService (XML) or the tree exporter (markdown).
+    // Task/project XML and the JSON/CSV renderers never read it.
+    if (maxDepth != null && !(target === 'conversation' && (format === 'xml' || format === 'markdown'))) {
+        warnings.push(`maxDepth is only effective for target=conversation format=xml|markdown, not target=${target} format=${format}`);
+    }
+
+    // csvVariant / jsonVariant are single-format options.
+    if (csvVariant && format !== 'csv') {
+        warnings.push(`csvVariant is only effective for format=csv, not format=${format}`);
+    }
+    if (jsonVariant && format !== 'json') {
+        warnings.push(`jsonVariant is only effective for format=json, not format=${format}`);
+    }
+
+    // truncationChars/startIndex/endIndex belong to the JSON/CSV summary renderers.
+    if ((truncationChars || startIndex || endIndex) && format !== 'json' && format !== 'csv') {
+        warnings.push(`truncationChars/startIndex/endIndex are only effective for format=json|csv, not format=${format}`);
+    }
+
+    // startDate/endDate filter project XML only.
+    if ((startDate || endDate) && !(target === 'project' && format === 'xml')) {
+        warnings.push(`startDate/endDate are only effective for target=project format=xml`);
+    }
+
+    // includeContent is rendered by task and conversation XML, not project XML
+    // (generateProjectXml only emits the conversation index).
+    if (includeContent && !(format === 'xml' && (target === 'task' || target === 'conversation'))) {
+        warnings.push(`includeContent is only effective for target=task|conversation format=xml, not target=${target} format=${format}`);
+    }
+
+    // outputFormat selects the markdown sub-format.
+    if (outputFormat && format !== 'markdown') {
+        warnings.push(`outputFormat is only effective for format=markdown, not format=${format}`);
+    }
+
+    return warnings;
+}
+
+/**
+ * #5400 (recovery of e1290860): add the ignored-option warnings to the tool
+ * result as a SEPARATE content entry. An inline export carries its payload in
+ * the first entry; text appended after the document would make it unparsable.
+ * Successful results only — an error result already tells the caller that
+ * nothing was exported.
+ */
+function appendIgnoredOptionWarnings(result: CallToolResult, warnings: string[]): CallToolResult {
+    if (warnings.length === 0 || result.isError) {
+        return result;
+    }
+    const warningBlock = '**Warnings:**\n' + warnings.map(w => `- ${w}`).join('\n');
+    return { ...result, content: [...result.content, { type: 'text', text: warningBlock }] };
+}
+
+/**
  * #4005 fix: Path validation moved to ../../utils/export-file-path.ts.
  * Both export-data.ts and XmlExporterService.validateFilePath now share that
  * single implementation — no risk of silent drift.
@@ -459,7 +526,12 @@ async function handleConversationXml(
     const children = collectTasks(conversationId!).slice(1);
     const xmlContent = xmlExporterService.generateConversationXml(rootSkeleton, children, {
         includeContent,
-        prettyPrint
+        prettyPrint,
+        // #5400 (recovery of e1290860): the collector bounds the tree, but the
+        // exporter recursed with its own default (Infinity) — forward the bound.
+        // Only a positive bound: the collector reads 0 as "unlimited" while the
+        // exporter numbers depth from 1, so forwarding 0 would empty the tree.
+        ...(maxDepth != null && maxDepth > 0 ? { maxDepth } : {})
     });
 
     if (filePath) {
@@ -778,6 +850,58 @@ async function handleTaskDebug(args: ExportDataArgs): Promise<CallToolResult> {
 }
 
 /**
+ * #5400 (recovery of e1290860): the routing table lives in its own function so
+ * that ignored-option warnings can be appended in one place, whatever handler
+ * the target/format combination reaches.
+ */
+async function dispatchExport(
+    args: ExportDataArgs,
+    conversationCache: Map<string, StoredConversation>,
+    xmlExporterService: XmlExporterService,
+    ensureSkeletonCacheIsFresh: (options?: { workspace?: string }) => Promise<void>,
+    getConversationSkeleton: (taskId: string) => Promise<StoredConversation | null>
+): Promise<CallToolResult> {
+    const { target, format } = args;
+
+    if (target === 'task') {
+        if (format === 'xml') {
+            return await handleTaskXml(args, conversationCache, xmlExporterService, ensureSkeletonCacheIsFresh, getConversationSkeleton);
+        }
+        if (format === 'debug') {
+            return await handleTaskDebug(args);
+        }
+    }
+
+    if (target === 'conversation') {
+        if (format === 'xml') {
+            return await handleConversationXml(args, conversationCache, xmlExporterService, ensureSkeletonCacheIsFresh);
+        }
+        if (format === 'json') {
+            return await handleConversationJson(args, getConversationSkeleton);
+        }
+        if (format === 'csv') {
+            return await handleConversationCsv(args, getConversationSkeleton);
+        }
+        if (format === 'markdown') {
+            return await handleConversationMarkdown(args, conversationCache, ensureSkeletonCacheIsFresh);
+        }
+    }
+
+    if (target === 'project' && format === 'xml') {
+        return await handleProjectXml(args, conversationCache, xmlExporterService, ensureSkeletonCacheIsFresh);
+    }
+
+    // Cas non géré (ne devrait pas arriver si validation OK)
+    return {
+        isError: true,
+        content: [{
+            type: 'text',
+            text: `Combinaison target='${target}' / format='${format}' non implémentée`
+        }]
+    };
+}
+
+/**
  * Handler principal consolidé pour export_data
  */
 export async function handleExportData(
@@ -815,45 +939,20 @@ export async function handleExportData(
         // Valider les paramètres requis
         validateRequiredParams(args);
 
+        // #5400 (recovery of e1290860): options the chosen target/format
+        // ignores are surfaced as warnings instead of being dropped silently.
+        const warnings = collectIgnoredOptionWarnings(args);
+
         // Router vers le handler approprié
-        const { target, format } = args;
+        const result = await dispatchExport(
+            args,
+            conversationCache,
+            xmlExporterService,
+            ensureSkeletonCacheIsFresh,
+            getConversationSkeleton
+        );
 
-        if (target === 'task') {
-            if (format === 'xml') {
-                return await handleTaskXml(args, conversationCache, xmlExporterService, ensureSkeletonCacheIsFresh, getConversationSkeleton);
-            }
-            if (format === 'debug') {
-                return await handleTaskDebug(args);
-            }
-        }
-
-        if (target === 'conversation') {
-            if (format === 'xml') {
-                return await handleConversationXml(args, conversationCache, xmlExporterService, ensureSkeletonCacheIsFresh);
-            }
-            if (format === 'json') {
-                return await handleConversationJson(args, getConversationSkeleton);
-            }
-            if (format === 'csv') {
-                return await handleConversationCsv(args, getConversationSkeleton);
-            }
-            if (format === 'markdown') {
-                return await handleConversationMarkdown(args, conversationCache, ensureSkeletonCacheIsFresh);
-            }
-        }
-
-        if (target === 'project' && format === 'xml') {
-            return await handleProjectXml(args, conversationCache, xmlExporterService, ensureSkeletonCacheIsFresh);
-        }
-
-        // Cas non géré (ne devrait pas arriver si validation OK)
-        return {
-            isError: true,
-            content: [{
-                type: 'text',
-                text: `Combinaison target='${target}' / format='${format}' non implémentée`
-            }]
-        };
+        return appendIgnoredOptionWarnings(result, warnings);
 
     } catch (error) {
         if (error instanceof StateManagerError) {

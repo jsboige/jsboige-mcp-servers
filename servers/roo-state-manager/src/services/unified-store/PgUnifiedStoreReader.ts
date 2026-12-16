@@ -81,24 +81,93 @@ export function leadingTokenPattern(tokens: string[]): string {
 }
 
 /**
+ * #5382 — the pattern above with the asked tokens replaced by `[^]]+`: it
+ * captures WHATEVER token opens the body. It is the expression of the
+ * `idx_roosync_dash_msgs_leading_token` index (migration 014, which carries
+ * the same literal — `roosync-dashboard-census.test.ts` pins both), so the
+ * asked tags stay a bind parameter and one index serves every census.
+ */
+export const LEADING_TOKEN_CAPTURE = String.raw`^(\s*\[(msg|reply-to|ack|tags):[^]]*\])*\s*\[([^\]]+)\]`;
+
+/**
+ * #5382 — the two index names of migration 014. The reader emits the
+ * index-served predicate only when PG reports both of them VALID: without the
+ * indexes that predicate reads the same rows but costs more than the former
+ * one (measured 15/12 on a 32 712-row key, indexes dropped and the function
+ * still present: 173-210 ms against 100-149 ms for the predicate of before).
+ * So a store without the indexes keeps the predicate of before, word for word.
+ */
+const TAGS_LOWER_INDEX = 'idx_roosync_dash_msgs_tags_lower';
+const LEADING_TOKEN_INDEX = 'idx_roosync_dash_msgs_leading_token';
+
+/** A negative answer is asked again after this delay; a positive one stands. */
+const CENSUS_INDEX_PROBE_TTL_MS = 10 * 60 * 1000;
+
+/** The head of a `[msg:/reply-to:/ack:/tags:]` meta line. */
+const META_LINE_HEAD = /^(msg|reply-to|ack|tags):/i;
+
+/**
+ * #5382 — can the leading-token index stand in for `content ~* $2`? The
+ * capture is the same regex up to group 3, where `[^]]+` replaces the asked
+ * tokens; the two read the same token on every row the pattern accepts, and
+ * a later path can only hand the capture a META LINE HEAD as token. So a
+ * token that could itself be that head, a token carrying `]` (the capture
+ * stops at the first one), or a blank one keeps the regex leg verbatim. So
+ * does one edged with whitespace: the pattern folds it (`trim`), `$1` keeps
+ * it as written.
+ */
+function tokensServableByCapture(lowered: string[]): boolean {
+  return lowered.length > 0 && lowered.every(
+    t => t.trim() !== '' && t === t.trim() && !t.includes(']') && !META_LINE_HEAD.test(t),
+  );
+}
+
+/**
  * #5002/#5042 — the census WHERE clause, shared by the full and the aggregate
- * census so both select exactly the same rows. `$1` = the folded tags, `$2` =
- * the leading-token pattern (the aggregate read captures its token from it);
- * the optional bounds are plain predicates, never `OR $n IS NULL`.
+ * census so both select exactly the same rows. `$1` = the folded tags; the
+ * leading-token pattern is the next parameter whenever the statement reads it
+ * (the regex leg, or the aggregate read's SELECT list); the optional bounds
+ * follow, as plain predicates, never `OR $n IS NULL`.
+ *
+ * #5382 — `indexed` selects between two predicates that read the same rows:
+ *   * `false` (migration 014 not applied): the original one, unchanged (SQL
+ *     and parameters);
+ *   * `true`: each leg written on the expression of its index — the lowercased
+ *     tags (`&&` is the same test as `lower(t.tag) = ANY($1)`), and the
+ *     captured token compared folded to the same `$1`.
+ *
+ * A parameter nothing reads is not sent: PostgreSQL cannot type a bind
+ * parameter that appears nowhere in the statement (`could not determine data
+ * type of parameter $2`, measured 14/12 on the e2e). When the capture serves
+ * the body leg, the full census therefore drops the pattern and the aggregate
+ * keeps it — `readsPattern` says which.
  */
 function tagCensusWhere(
   tags: string[],
   sinceIso: string | null,
   key: string | null,
+  indexed: boolean,
+  readsPattern: boolean,
 ): { where: string; params: unknown[] } {
   const lowered = tags.map(t => String(t).toLowerCase());
+  const tagsLeg = indexed
+    ? 'roosync_dashboard_tags_lower(tags) && $1::text[]'
+    : `EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
+                WHERE lower(t.tag) = ANY($1::text[]))`;
+  const params: unknown[] = [lowered];
+  let bodyLeg: string;
+  if (indexed && tokensServableByCapture(lowered)) {
+    bodyLeg = `lower((regexp_match(content, '${LEADING_TOKEN_CAPTURE}', 'i'))[3]) = ANY($1::text[])`;
+    if (readsPattern) params.push(leadingTokenPattern(lowered));
+  } else {
+    params.push(leadingTokenPattern(lowered));
+    bodyLeg = `content ~* $${params.length}::text`;
+  }
   const clauses = [
     'archived_at IS NOT NULL',
-    `(EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) AS t(tag)
-                WHERE lower(t.tag) = ANY($1::text[]))
-        OR content ~* $2::text)`,
+    `(${tagsLeg}
+        OR ${bodyLeg})`,
   ];
-  const params: unknown[] = [lowered, leadingTokenPattern(lowered)];
   if (sinceIso !== null) {
     params.push(sinceIso);
     clauses.push(`created_at >= $${params.length}::timestamptz`);
@@ -114,6 +183,9 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   private pool: pg.Pool | null = null;
   private readonly config: UnifiedStoreReaderConfig;
   private initialized = false;
+  /** #5382 — the last answer of isTagCensusIndexed(), and when it was asked. */
+  private tagCensusIndexed = false;
+  private tagCensusIndexedAt: number | null = null;
 
   constructor(config: UnifiedStoreReaderConfig) {
     this.config = config;
@@ -836,6 +908,44 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
   }
 
   /**
+   * #5382 — are both census indexes of migration 014 VALID on this store?
+   *
+   * Asked on the pool, once per reader: a positive answer stands for the life
+   * of the reader, a negative one is asked again after
+   * CENSUS_INDEX_PROBE_TTL_MS (the migration may land under a running host).
+   * `to_regclass` answers NULL for an index that does not exist, so the same
+   * question serves a store before and after the migration; a probe that
+   * fails is a negative answer — the census then runs on the predicate of
+   * before, which needs nothing from migration 014.
+   *
+   * The lifetime of a positive answer is what makes rolling the migration BACK
+   * a two-step operation: the hosts must be restarted before the objects go,
+   * otherwise this reader keeps sending the index-served predicate to a store
+   * that no longer holds the function. See the rollback note in migration 014.
+   */
+  private async isTagCensusIndexed(): Promise<boolean> {
+    if (this.tagCensusIndexed) return true;
+    const now = Date.now();
+    if (this.tagCensusIndexedAt !== null && now - this.tagCensusIndexedAt < CENSUS_INDEX_PROBE_TTL_MS) {
+      return false;
+    }
+    this.tagCensusIndexedAt = now;
+    const pool = this.pool;
+    if (!pool) return false;
+    try {
+      const result = await pool.query(
+        `SELECT count(*) = 2 AND bool_and(indisvalid) AS indexed
+         FROM pg_index
+         WHERE indexrelid IN (to_regclass('${TAGS_LOWER_INDEX}'), to_regclass('${LEADING_TOKEN_INDEX}'))`,
+      );
+      this.tagCensusIndexed = result.rows[0]?.indexed === true;
+    } catch {
+      this.tagCensusIndexed = false;
+    }
+    return this.tagCensusIndexed;
+  }
+
+  /**
    * #5002 — the archived journal rows carrying at least one of `tags`, case
    * folded (the live 25/11 declaration is stored `['DEGRADED', 'WARN']`), oldest
    * first — in the JSONB array OR as the leading `[TAG]` token of the body.
@@ -859,7 +969,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const { where, params } = tagCensusWhere(tags, sinceIso, key);
+    const { where, params } = tagCensusWhere(tags, sinceIso, key, await this.isTagCensusIndexed(), false);
     const result = await this.pool.query(
       `SELECT * FROM roosync_dashboard_messages
        WHERE ${where}
@@ -887,7 +997,8 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
 
-    const { where, params } = tagCensusWhere(tags, sinceIso, key);
+    // the SELECT list reads the pattern (the token of every served row)
+    const { where, params } = tagCensusWhere(tags, sinceIso, key, await this.isTagCensusIndexed(), true);
     const result = await this.pool.query(
       `SELECT dashboard_key, author_machine, author_workspace, tags, created_at,
               (regexp_match(content, $2::text, 'i'))[3] AS leading_token

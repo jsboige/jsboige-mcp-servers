@@ -144,7 +144,10 @@ describe('registry.ts - Tool Registration', () => {
         // allToolDefinitions; CallTool only reads `.handler`). A client reading
         // the schema was told a zero [Request] is nominal silence, while on a
         // relay seat that zero is the normal regime.
-        it('serves the RELAY clause in the claudish_traffic description (#4769, #5201, #5208)', async () => {
+        // #5341 (lot 2): the published description keeps the instruction and the pointer to
+        // docs/TOOL-CONTRACT-NOTES.md, which now carries the relay clause itself (pinned in
+        // tool-definitions.test.ts).
+        it('serves the RELAY exception in the claudish_traffic description (#4769, #5201, #5208)', async () => {
             const mockServer = {
                 setRequestHandler: vi.fn()
             } as any;
@@ -155,12 +158,9 @@ describe('registry.ts - Tool Registration', () => {
             const result = await handler();
             const served = result.tools.find((t: any) => t.name === 'claudish_traffic').description;
 
-            expect(served).toContain('relay resumed');
-            expect(served).toContain('→ AUTONOMOUS');
             // A zero [Request] on a relay seat is NOT silence.
-            expect(served).toMatch(/zéro \[Request\] n.y est PAS un silence/);
-            // The per-request fallback is documented as NOT a mode switch (#5201).
-            expect(served).toMatch(/served LOCALLY[^]*?PAS une bascule/);
+            expect(served).toMatch(/NOMINAL silence, not an outage, unless the verdict is RELAY/);
+            expect(served).toContain('docs/TOOL-CONTRACT-NOTES.md#claudish-traffic');
         });
 
         // [REMOVED #291] export_config test removed — tool removed from allToolDefinitions (ListTools)

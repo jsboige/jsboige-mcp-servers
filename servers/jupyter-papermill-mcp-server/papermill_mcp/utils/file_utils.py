@@ -531,6 +531,197 @@ class FileUtils:
         return True
 
     @staticmethod
+    def _scan_raw_members(
+        text: str, start: int, end: int
+    ) -> Optional[Dict[str, Tuple[int, int]]]:
+        """
+        Locate the members of the raw JSON object spanning ``text[start:end]``.
+
+        Same walk as the top level of ``_scan_raw_notebook``, bounded by the
+        object's own span: returns, per key, the span of its value -- the
+        positions ``json.JSONDecoder.raw_decode`` stops at. None when a key
+        appears twice: the walk maps a name to ONE span, and the other value
+        would stay in place.
+        """
+        decoder = json.JSONDecoder()
+
+        def skip_ws(index: int) -> int:
+            while index < end and text[index] in " \t\r\n":
+                index += 1
+            return index
+
+        members: Dict[str, Tuple[int, int]] = {}
+        index = start + 1
+        while True:
+            index = skip_ws(index)
+            if index >= end - 1 or text[index] == "}":
+                break
+            try:
+                key, after_key = decoder.raw_decode(text, index)
+            except ValueError:
+                return None
+            if not isinstance(key, str) or key in members:
+                return None
+            colon = skip_ws(after_key)
+            if colon >= end or text[colon] != ":":
+                return None
+            value_start = skip_ws(colon + 1)
+            try:
+                _, after_value = decoder.raw_decode(text, value_start)
+            except ValueError:
+                return None
+            members[key] = (value_start, after_value)
+            index = skip_ws(after_value)
+            if index < end and text[index] == ",":
+                index += 1
+                continue
+            break
+        return members
+
+    @staticmethod
+    def normalize_papermill_paths(path: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook to file names, changing no
+        other byte of the file.
+
+        Papermill stamps ``metadata.papermill.input_path`` and ``output_path``
+        with the absolute paths of the machine that ran it. Re-serializing the
+        notebook (``write_notebook``) would also rewrite the cells, the outputs
+        and the formatting; here the file is spliced: each of the two JSON
+        string literals is replaced in place, and every other byte -- line
+        endings included -- is written back as it was read.
+
+        The file is rewritten only when at least one value changes.
+
+        Args:
+            path: Notebook file to rewrite
+
+        Returns:
+            ``changed``: True when the file was rewritten. ``normalized``:
+            key -> file name, for the keys rewritten. ``skipped``: key ->
+            reason, for the keys left as they are. ``reason``: why nothing was
+            rewritten, when ``changed`` is False.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: The file is not UTF-8, is not a notebook JSON object,
+                or the block to edit cannot be located without ambiguity --
+                the file is then left untouched
+            OSError: The write failed
+        """
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None:
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        members = scan["members"]
+
+        def object_members(
+            span: Optional[Tuple[int, int]], where: str
+        ) -> Optional[Dict[str, Tuple[int, int]]]:
+            """Members of the object at ``span``; None when ``span`` holds no object."""
+            if span is None or text[span[0]] != "{":
+                return None
+            found = FileUtils._scan_raw_members(text, span[0], span[1])
+            if found is None:
+                raise ValueError(
+                    f"The {where} object cannot be spliced without ambiguity "
+                    f"(a key appears twice): {path}"
+                )
+            return found
+
+        metadata_members = object_members(members.get("metadata"), "metadata")
+        block_members = (
+            object_members(
+                metadata_members.get("papermill"), "metadata.papermill"
+            )
+            if metadata_members is not None
+            else None
+        )
+
+        normalized: Dict[str, str] = {}
+        skipped: Dict[str, str] = {}
+        edits: List[Tuple[int, int, str]] = []
+        if block_members is None:
+            reason = "no metadata.papermill block"
+        else:
+            for key in ("input_path", "output_path"):
+                if key not in block_members:
+                    skipped[key] = "absent"
+                    continue
+                value_start, value_end = block_members[key]
+                value = json.loads(text[value_start:value_end])
+                if not isinstance(value, str):
+                    skipped[key] = "not a string"
+                    continue
+                # The last segment, whichever separator the path was written with.
+                name = value.replace("\\", "/").rsplit("/", 1)[-1]
+                if not value:
+                    skipped[key] = "empty"
+                elif not name:
+                    skipped[key] = "reduces to an empty name"
+                elif name == value:
+                    skipped[key] = "already a file name"
+                else:
+                    normalized[key] = name
+                    edits.append(
+                        (
+                            value_start,
+                            value_end,
+                            json.dumps(name, ensure_ascii=False),
+                        )
+                    )
+            reason = "no path to reduce"
+
+        if not edits:
+            return {
+                "changed": False,
+                "normalized": {},
+                "skipped": skipped,
+                "reason": reason,
+            }
+
+        spliced = text
+        # From the end, so the offsets of the edits still to come stay valid.
+        for value_start, value_end, literal in sorted(edits, reverse=True):
+            spliced = spliced[:value_start] + literal + spliced[value_end:]
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with the two values replaced, nothing else.
+        expected = json.loads(text)
+        for key, name in normalized.items():
+            expected["metadata"]["papermill"][key] = name
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        # Same atomic swap as normalize_newlines: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        return {"changed": True, "normalized": normalized, "skipped": skipped}
+
+    @staticmethod
     def create_empty_notebook(kernel_name: str = "python3") -> NotebookNode:
         """
         Create a new empty notebook.

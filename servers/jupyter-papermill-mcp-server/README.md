@@ -16,6 +16,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Adressage par `index` et/ou `cell_id` ; les deux ensemble doivent désigner la même cellule
   - Résultat : écho de la cellule écrite (`index`, `id`, `previous_source`, `previous_source_truncated`, `previous_sha256`, `new_sha256`)
   - `dry_run=True` : valide l'adressage sans écrire (#4969)
+- `normalize_notebook_newlines` - Réécrire un notebook avec des fins de ligne LF, sans rien changer d'autre
+  - CRLF et CR seuls deviennent LF ; cellules, sorties et mise en page sont conservées à l'octet près
+  - Résultat : `rewritten`, `cr_before`, `cr_after` ; un chemin qui n'est pas un notebook `.ipynb` lisible est refusé et laissé intact (EPITA #3727 item 74, roo-extensions#5437)
 - **`read_cells`** 🆕 - **Outil consolidé** pour lire des cellules (remplace `read_cell`, `read_cells_range`, `list_notebook_cells`)
   - Mode `single` : Lire une cellule spécifique
   - Mode `range` : Lire une plage de cellules
@@ -26,6 +29,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Mode `outputs` : Analyse des sorties de toutes les cellules code
   - Mode `validate` : Validation nbformat + rapport de problèmes
   - Mode `full` : Combinaison de metadata + outputs + validate
+- `normalize_papermill_paths` - Réduire `metadata.papermill.input_path` / `output_path` au nom du fichier
+  - Seuls ces deux littéraux JSON sont remplacés : cellules, sorties (base64 compris) et fins de ligne sont réécrits à l'octet près
+  - Résultat : `changed`, `normalized` (clé -> nom), `skipped` (clé -> raison), `reason` quand rien n'a été réécrit
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)
 - `read_cell` ⚠️ DEPRECATED - Utiliser `read_cells(mode="single")` à la place

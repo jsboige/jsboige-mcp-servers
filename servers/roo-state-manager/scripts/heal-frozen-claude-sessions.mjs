@@ -43,7 +43,11 @@
  *   node scripts/heal-frozen-claude-sessions.mjs --fill-gaps --task claude-<project>--<sessionUuid>
  *
  * Bounded on purpose: --limit sessions per run, --max-rows rows per session
- * (per hole in --fill-gaps mode).
+ * (per hole in --fill-gaps mode), and --max-duration-seconds for an unattended
+ * launch (#5320). The bound is read before every measure round trip and before
+ * every healed session — never inside one session's heal. A run that crosses
+ * it says what it left (sessions not reached, sessions not healed) and exits 3.
+ * Every statement-timeout cut writes one progress line on stderr.
  * Re-running continues from the new stored top.
  *
  * The store is asked 200 sessions at a time. A slice that meets the pool's
@@ -59,7 +63,9 @@
  * not happen (`write-failed`, `ambiguous-anchor`; in --fill-gaps mode a hole
  * not filled — `write-failed`, `ambiguous-gap`, `gap-unaligned`,
  * `context-unproven`, `gap-too-large`); 2 when nothing was run (including --fill-gaps without the
- * --task it requires).
+ * --task it requires, and a --max-duration-seconds that is not a number of
+ * seconds); 3 when the run crossed --max-duration-seconds — nothing failed,
+ * some sessions may be unmeasured or unhealed, and a re-run continues.
  */
 
 import { resolveBuildDir } from './lib/resolve-build-dir.mjs';
@@ -111,11 +117,19 @@ const MAX_ROWS = intOpt('--max-rows');
 const MIN_LAG = Number.parseFloat(readOpt('--min-lag-hours') ?? '');
 const MIN_LAG_HOURS = Number.isFinite(MIN_LAG) && MIN_LAG >= 0 ? MIN_LAG : undefined;
 const TASK = readOpt('--task');
+// #5320 — a bound on the run for unattended launches (seconds): the run stops
+// cleanly at the bound and says how many sessions it never reached. A value
+// that is not a number of seconds is REFUSED below (exit 2): read as "no
+// bound", it would silently remove the bound an unattended launch was given.
+const MAX_DURATION_RAW = readOpt('--max-duration-seconds');
+const MAX_DURATION_S = MAX_DURATION_RAW === undefined ? undefined : Number.parseFloat(MAX_DURATION_RAW);
+const MAX_DURATION_INVALID = args.includes('--max-duration-seconds')
+  && !(MAX_DURATION_RAW !== undefined && MAX_DURATION_RAW.trim() !== '' && Number.isFinite(MAX_DURATION_S) && MAX_DURATION_S >= 0);
 // #5303 — the second mode: fill the INNER holes of one session's rows.
 const FILL_GAPS = args.includes('--fill-gaps');
 
 if (HELP) {
-  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--fill-gaps] [--help]
+  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--max-duration-seconds S] [--fill-gaps] [--help]
 
                 DRY-RUN by default: plans and prints counts, writes nothing.
   --apply            Write the planned rows into the unified store.
@@ -125,6 +139,13 @@ if (HELP) {
   --min-lag-hours H  Only sessions whose header is at least H hours ahead of
                      their last stored row (default 24).
   --task ID          One session only (claude-<project>--<sessionUuid>).
+  --max-duration-seconds S
+                     Stop cleanly after S seconds. The bound is read before
+                     every measure round trip and before every healed session,
+                     never inside one session's heal. A run that crosses it
+                     says how many sessions it did not reach or heal, and
+                     exits 3. NOT applied in --fill-gaps mode (one session:
+                     each hole is proven whole, or nothing is written).
   --fill-gaps        Fill the INNER holes of the store's rows for --task: the
                      seqs a rejected batch left missing between two stored rows
                      (the end heal cannot reach them). REQUIRES --task. Each
@@ -143,6 +164,13 @@ Loads .env automatically. Re-running continues from the new stored top.`);
 // --fill-gaps is a one-session proof: without --task there is no span to prove.
 if (FILL_GAPS && !TASK) {
   console.error('--fill-gaps fills the holes of ONE session: --task is required (claude-<project>--<sessionUuid>). Nothing was done.');
+  process.exit(2);
+}
+// A bound that is not a number of seconds (or is negative) is refused before
+// anything runs: taken as "no bound", it would silently leave an unattended
+// launch without the bound it was given.
+if (MAX_DURATION_INVALID) {
+  console.error(`--max-duration-seconds takes a number of seconds (0 or more), not "${MAX_DURATION_RAW ?? ''}" — nothing was done.`);
   process.exit(2);
 }
 
@@ -168,6 +196,13 @@ console.log(`.env: ${envLoaded ? 'loaded' : 'not found'} (${path.join(RSM_ROOT, 
 console.log(`Writer: ${writerKind}`);
 if (LIMIT !== undefined) console.log(`Limit: ${LIMIT} sessions`);
 if (MAX_ROWS !== undefined) console.log(`Max rows per session: ${MAX_ROWS}`);
+if (MAX_DURATION_S !== undefined) {
+  // --fill-gaps is one session, proven whole: that mode never reaches the run
+  // the bound applies to, and says so instead of listing an active bound.
+  console.log(FILL_GAPS
+    ? `Max duration: ${MAX_DURATION_S} s — NOT applied in --fill-gaps mode`
+    : `Max duration: ${MAX_DURATION_S} s`);
+}
 console.log(`Min lag: ${MIN_LAG_HOURS ?? 24} h`);
 if (TASK) console.log(`Task: ${TASK}`);
 console.log('');
@@ -262,6 +297,8 @@ const { reports, totals } = await healFrozenSessions({
   minLagHours: MIN_LAG_HOURS,
   limit: LIMIT,
   maxRowsPerSession: MAX_ROWS,
+  // #5320 — an unattended launch gets a bound; the run stops cleanly at it.
+  maxDurationMs: MAX_DURATION_S !== undefined ? MAX_DURATION_S * 1000 : undefined,
   // One session asked for by name never ends in silence: when the run leaves it
   // out, the report says why (not in the store, not frozen, epoch artefact).
   explainSkipped: Boolean(TASK),
@@ -287,6 +324,14 @@ if (totals.epochArtifacts > 0) {
 if (slicesSplit > 0) {
   console.log(`  slices cut:         ${slicesSplit} (measure slices over the statement timeout, cut in two until the store answered)`);
 }
+// #5320: what the bound left — the store was never asked about the first
+// count, and never wrote the second. Unknown or undone, never "not frozen".
+if (totals.notReached > 0) {
+  console.log(`  sessions not reached: ${totals.notReached} (stopped at the --max-duration-seconds bound — a re-run measures them)`);
+}
+if (totals.notHealed > 0) {
+  console.log(`  sessions not healed:  ${totals.notHealed} (measured frozen, stopped at the --max-duration-seconds bound — a re-run heals them from the new stored top)`);
+}
 console.log(`  rows planned:       ${totals.rowsPlanned}`);
 if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
 if (reports.length) {
@@ -296,7 +341,8 @@ if (reports.length) {
     const after = report.rowsAfter !== undefined ? ` → ${report.rowsAfter}` : '';
     const error = report.error ? ` — ${report.error}` : '';
     const skipped = report.skippedLines !== undefined ? `  skippedLines=${report.skippedLines}` : '';
-    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${skipped}${error}`);
+    const spares = report.spareCopyRows > 0 ? `  spareCopies=${report.spareCopyRows}` : '';
+    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${spares}${skipped}${error}`);
   }
 }
 // Exit non-zero when the run failed, so a caller (operator, cron) notices:
@@ -307,16 +353,27 @@ if (reports.length) {
 //     reach the store, or an anchor too ambiguous to write past. A dry-run
 //     writes nothing on purpose: it reports those in the counts and exits 0.
 const failed = totals.byStatus.error > 0 || (APPLY && (failedWrites > 0 || ambiguousAnchors > 0));
+// #5320: a run that crossed its bound is not a finished run. Its own exit code
+// — a scheduler tells it from a failure (1) and from a complete run (0). A
+// failure comes first: it is the more important fact about the run.
+const crossedBound = totals.stoppedByDeadline === true;
 
 // The last line agrees with the exit code (review of e75ac25a: a LIVE run that
-// exited 1 still printed "heal complete").
+// exited 1 still printed "heal complete"; review of ms#2189: a run that
+// crossed its bound still printed it).
 console.log('');
 if (failed) {
   console.log(`${APPLY ? 'LIVE' : 'DRY RUN'} heal FAILED for part of the run (exit 1) — see the per-session lines above.`);
+} else if (crossedBound) {
+  // Exact in every case: the bound can also be crossed during the LAST unit,
+  // when every session was reached and healed and the run only ran long.
+  const left = totals.notReached + totals.notHealed;
+  console.log(`${APPLY ? 'LIVE heal' : 'DRY RUN'} crossed the --max-duration-seconds bound (exit 3) — ${totals.notReached} session(s) not reached, ${totals.notHealed} not healed.`
+    + (left > 0 ? ' A re-run continues from the new stored top.' : ' Every session was reached and healed: the run only ran long.'));
 } else if (!APPLY) {
   console.log('DRY RUN complete — 0 rows written. Re-run with --apply to write the planned rows.');
 } else {
   console.log('LIVE heal complete. Re-run scripts/pg/probe-frozen-session-ends.mjs to measure the frozen ends.');
 }
 
-process.exit(failed ? 1 : 0);
+process.exit(failed ? 1 : crossedBound ? 3 : 0);

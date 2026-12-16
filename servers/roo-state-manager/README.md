@@ -15,14 +15,43 @@ cd servers/roo-state-manager
 npm run build && npx vitest run --config vitest.config.ci.ts
 ```
 
-### Two Vitest configs
+### Vitest configs
 
-| Config | Usage | Excludes |
-|--------|-------|----------|
-| `vitest.config.ts` | Local dev | Only e2e/timeouts |
-| `vitest.config.ci.ts` | CI (GitHub Actions) | + 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
+| Config | Who uses it | Selection |
+|--------|-------------|-----------|
+| `vitest.config.ts` | Local dev default (`npx vitest run`) | `tests/unit`, `tests/integration`, `tests/performance`, `src/**/__tests__` + the 2 named e2e files |
+| `vitest.config.ci.ts` | Linux CI job (`/.github/workflows/ci.yml`, `roo-state-manager`) | the unit selection, plus 2 e2e files, minus 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
+| `vitest.config.unit.ts` | Base of the CI config (`mergeConfig`), `npm run test:unit:config` | `tests/unit` + `src/**/__tests__` |
+| `vitest.config.ci.windows.ts` | Windows CI job (`roo-state-manager-windows`, `windows-latest`) | the 6 Windows-only files, CI exclusions of those files lifted |
+| `vitest.config.integration.ts` | `npm run test:integration:config` | `tests/integration` + `tests/performance`: 7 files, 3 of them archived (local only, not run by CI) |
+| `vitest.config.eval-harness.ts` | `npm run eval:harness`, parent `scripts/claude/run-eval-harness.ps1` | `tests/eval-harness/**/*.eval.test.ts` (7 files), live services |
 
-The Windows leg of the CI (`roo-state-manager-windows` job, `windows-latest`) runs the 6 files that config excludes on Linux because they need Windows PowerShell / APPDATA, and only those: `vitest.config.ci.windows.ts` is the CI config with its include narrowed to that list and its exclusions reduced to the hygiene ones (no declared exclusion is inherited). Run it locally on Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
+**Authority:** `vitest.config.ci.ts` decides what the Linux job runs; its Windows leg runs `vitest.config.ci.windows.ts`.
+The 6 Windows-only files need Windows PowerShell / APPDATA and are excluded on Linux; the Windows config narrows the
+`include` to that list and keeps only the hygiene exclusions (no declared exclusion is inherited). Run it locally on
+Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
+
+**Not in the registry yet:** the two named exclusions of `vitest.config.unit.ts` (`FileLockManager.simple`,
+`PresenceManager.integration`) are merged into the CI config and have no row of their own (limit 1 of the census's
+"Limites mesurées de la garde").
+
+**Removed 2026-12-14 (roo-extensions#5343, no caller left, history preserved by git):**
+- `vitest.config.filelock.ts` — added by `757fffb8e` (2026-01-09). Referenced by no script, workflow or doc in either
+  repository, only by its own header. The need it met — the real filesystem for proper-lockfile — is met inside the
+  other configs by `tests/setup/filelock.setup.js` (`vi.unmock('fs')`, `vi.unmock('fs/promises')`), added by the same
+  commit and still wired into the default, unit and integration configs. Last touched by `dc71cc26d` (2026-12-14, the
+  drive-case sweep of roo-extensions#5318 across the config files — not a use).
+- `vitest.config.minimal.ts` — added by `912a43b02`, reporter changed by `7cdb0abb9` (both 2026-03-24), untouched
+  since. Referenced by nothing in either repository outside its own header. Its purpose was to bound the vitest output
+  read by an LLM; no launcher selects it.
+
+**Dead code in `vitest.config.ts` (not removed here):** its root-level `ci: { ... }` block (~75 lines, extra excludes,
+timeouts, coverage) is never read by Vitest 3.2.4 — the resolved config carries no `ci` key even with `CI=true`,
+measured through `createVitest()`. Those excludes name `tests/unit/services/roosync/PresenceManager.test.ts` and
+`tests/integration/file-lock-manager-integration.test.ts`, neither of which is tracked.
+
+**Dangling:** `tests/e2e/run-real-machines-tests.ps1` invokes `./vitest.config.real-machines.ts`, a file no commit of
+this repository has ever tracked (`git log --all -- <file>`: empty).
 
 ### CI failure notifications
 

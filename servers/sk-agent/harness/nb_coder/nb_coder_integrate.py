@@ -43,6 +43,11 @@ cycle (~1 h) for remedies a deterministic pass applies itself:
      `semantic`, never `native-both`: the registry schema reserves
      `native-both` for a pair whose EACH side works through a named external
      engine, and a port re-implements the subject by hand (CoursIA#28196).
+  5. ``Notebook-ids gate`` -- every notebook a PR ADDS must carry the stable
+     id ``metadata.coursia.id`` (CoursIA#30906), and a port notebook is built
+     with ``kernelspec``+``language_info`` only. Fix: the repo's own organ
+     mints it into the new notebook (``mint_stable_id``), written after the
+     edits that re-serialise the notebook.
 
 All file surgery a script does better than a model turn. The twin edit is
 asserted MARKDOWN-ONLY (cell count and every non-source key identical, code
@@ -59,6 +64,7 @@ from __future__ import annotations
 import argparse
 import csv
 import difflib
+import importlib.util
 import io
 import json
 import os
@@ -2532,13 +2538,82 @@ def red_guards(guards: list[dict] | None) -> list[str]:
             if isinstance(g.get("rc"), int) and g["rc"] != 0]
 
 
+# ------------------------------------------------------------------ stable id
+
+# The stable-id organ belongs to the CONSUMED repository: it mints
+# `metadata.coursia.id` at text level, with the file's own indentation and
+# line endings. Loaded by path from the worktree, never imported here -- a
+# repository without it mints nothing.
+NB_IDS_ORGAN = Path("scripts/notebook_tools/notebook_ids.py")
+
+
+def _ids_organ(worktree: Path):
+    """The repo's stable-id organ, or None where the repo does not carry it."""
+    path = worktree / NB_IDS_ORGAN
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("nb_ids_organ", path)
+    organ = importlib.util.module_from_spec(spec)
+    # no .pyc in the consumed repository: this pass leaves nothing of its own
+    # on a PR branch.
+    bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(organ)
+    finally:
+        sys.dont_write_bytecode = bytecode
+    return organ
+
+
+def _id_worn(worktree: Path, ident: str, organ) -> bool:
+    """Another notebook of this worktree already carries `ident`. One git grep
+    over the tree (0.5 s for the 1 184 ids of CoursIA, measured 15/12) rather
+    than the organ's own `load_ids` walk (68 s on the same tree); that walk
+    remains the answer where git cannot read the tree."""
+    rc, _ = _git(worktree, "grep", "-I", "-q", "-F", f'"id": "{ident}"',
+                 "--", f"{organ.NOTEBOOKS_ROOT}/*.ipynb")
+    if rc in (0, 1):
+        return rc == 0
+    return ident in {v for v in organ.load_ids(worktree).values() if v}
+
+
+def mint_stable_id(worktree: Path, notebook: str, apply: bool = True) -> dict:
+    """Give a PR-added notebook the stable id the repo's gate demands
+    (CoursIA#30906: every notebook a PR adds carries `metadata.coursia.id`;
+    the twins nb_coder builds carry kernelspec+language_info only).
+
+    To be written LAST on the notebook: the organ inserts at text level, and
+    a later `apply_nb` would re-serialise around it. No-op, said in `why`,
+    when the organ is absent, the id is already there, or the notebook is not
+    added by this branch (the gate judges additions only: a notebook already
+    on origin/main receives its id from the repo's minting batch)."""
+    worktree = Path(worktree)
+    notebook = notebook.replace("\\", "/")
+    organ = _ids_organ(worktree)
+    if organ is None:
+        return {"todo": False, "why": "organ absent"}
+    if organ.read_id(worktree / notebook) is not None:
+        return {"todo": False, "why": "id already carried"}
+    rc, on_main = _git(worktree, "ls-tree", "origin/main", "--", notebook)
+    if rc == 0 and on_main:
+        return {"todo": False, "why": "notebook already on origin/main"}
+    if not apply:
+        return {"todo": True}
+    ident = organ.generate_id(set())
+    while _id_worn(worktree, ident, organ):
+        ident = organ.generate_id(set())
+    organ.mint_into_file(worktree / notebook, ident)
+    return {"todo": True, "id": ident}
+
+
 # ------------------------------------------------------------------ integrate
 
 def integrate(worktree: Path, notebook: str, source_nb: str,
               spec_body: str | None = None, spec_ref: str | None = None) -> dict:
-    """Apply the two file edits (README row + inbound nav link). Returns the
-    plan for each plus the touched repo-relative files. Idempotent: on an
-    already-integrated branch both plans report todo=False and nothing moves.
+    """Apply the file edits (README row, inbound nav link, back link,
+    conformance entry, stable id). Returns the plan for each plus the touched
+    repo-relative files. Idempotent: on an already-integrated branch every
+    plan reports todo=False and nothing moves.
     The twin links are navigation edges (`marked`) unless the organ reports the
     series as not judged (`nav_form`, read BEFORE any write).
     `spec_body`/`spec_ref` thread the lot spec's `## Tolerances` contract into
@@ -2562,8 +2637,9 @@ def integrate(worktree: Path, notebook: str, source_nb: str,
     conf = plan_conformance(worktree, notebook, source_nb,
                             spec_body=spec_body, spec_ref=spec_ref)
     apply_conformance(conf)
+    sid = mint_stable_id(worktree, notebook)
     touched = ([source_nb] if nav.get("todo") else []) + \
-              ([notebook] if back.get("todo") else []) + \
+              ([notebook] if back.get("todo") or sid["todo"] else []) + \
               ([readme["file"]] if readme.get("todo") else []) + \
               ([conf["file"]] if conf.get("todo") else [])
     return {"notebook": notebook, "source_nb": source_nb,
@@ -2572,6 +2648,7 @@ def integrate(worktree: Path, notebook: str, source_nb: str,
             "back": {k: v for k, v in back.items() if not k.startswith("_")},
             "readme": {k: v for k, v in readme.items() if k != "path"},
             "conformance": _conformance_summary(conf),
+            "stable_id": sid,
             "pair": find_twin_pair(worktree, source_nb),
             "touched": touched}
 
@@ -2597,10 +2674,14 @@ def integration_commit_message(result: dict, lane: str) -> str:
             parts.append("arête nav")
             why.append("arête entrante exigée par check-nav-chain (le jumeau Python ne "
                        "change qu'en markdown : barre/section Navigation)")
-    if result.get("notebook") in touched:
+    if result.get("back", {}).get("todo") and result.get("notebook") in touched:
         parts.append("lien retour")
         why.append("lien du nouveau carnet vers son jumeau d'origine (la barre "
                    "recopiée du jumeau ne peut pas le nommer ; markdown seul)")
+    sid = result.get("stable_id") or {}
+    if sid.get("todo") and result.get("notebook") in touched:
+        parts.append("identifiant stable")
+        why.append(f"identifiant `{sid.get('id', '?')}` exigé par Notebook-ids gate")
     conf = result.get("conformance") or {}
     if conf.get("file") in touched:
         parts.append("entrée rust_conformance")
@@ -2634,6 +2715,7 @@ def plan_only(worktree: Path, notebook: str, source_nb: str,
     readme = plan_readme_row(worktree, notebook, source_nb)
     conf = plan_conformance(worktree, notebook, source_nb,
                             spec_body=spec_body, spec_ref=spec_ref)
+    sid = mint_stable_id(worktree, notebook, apply=False)
     return {"notebook": notebook, "source_nb": source_nb, "nav_form": nav_form,
             "nav": {k: v for k, v in nav.items()
                     if not k.startswith("_") and k != "file"},
@@ -2641,9 +2723,10 @@ def plan_only(worktree: Path, notebook: str, source_nb: str,
                      if not k.startswith("_") and k != "file"},
             "readme": {k: v for k, v in readme.items() if k != "path"},
             "conformance": _conformance_summary(conf),
+            "stable_id": sid,
             "pair": find_twin_pair(worktree, source_nb),
             "todo": bool(nav.get("todo") or back.get("todo") or readme.get("todo")
-                         or conf.get("todo"))}
+                         or conf.get("todo") or sid["todo"])}
 
 
 # ------------------------------------------------------------------ sync-main

@@ -211,9 +211,13 @@ describe.each(CROSS_CONVERSATION_QUERIES)('roosync_search — Epic #2609 scenari
     console.log(`machines_found=${JSON.stringify(parsed.cross_machine_analysis?.machines_found)}`);
     console.log(`context_expansion=${JSON.stringify(parsed.current_machine?.context_expansion ?? null)}`);
     console.log(`fragment_malus=${JSON.stringify(fragMalus ?? null)}`);
+    // #4992 (iv): the bins the engine carried — a q4 red must say WHETHER the
+    // top-3 chunks were human passages (rule rejected the page) or not (the
+    // corpus offered no human passage to count).
+    console.log(`authorship_bins=${JSON.stringify(parsed.current_machine?.authorship_bins ?? null)}`);
     for (const r of top3) {
       const c = r?.chunks?.[0];
-      console.log(`- [${r.taskId}] ws=${r.workspace} score=${r.best_score?.toFixed(4)} len=${c?.snippet?.length ?? 0}c :: ${String(c?.snippet ?? '').slice(0, 140)}`);
+      console.log(`- [${r.taskId}] ws=${r.workspace} score=${r.best_score?.toFixed(4)} bin=${c?.authorship_bin ?? 'none'} len=${c?.snippet?.length ?? 0}c :: ${String(c?.snippet ?? '').slice(0, 140)}`);
     }
     console.log('checks:', JSON.stringify(checks.map(c => ({ n: c.name, ok: c.ok }))));
 

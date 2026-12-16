@@ -77,6 +77,23 @@ describe('#4939 q2 rubric (a): the best passage must be human-authored prose', (
     expect(verdict.observed).toBe('compaction_summary');
   });
 
+  test('#5367 a command expansion never counts — its body opens with no envelope, only the carried kind sees it', () => {
+    // The best passage of the q2 bench before the fix: the body of `/coordinate`,
+    // injected in `user` role when the cron fired (20/10 10:53:00Z).
+    const commandBody =
+      '# Coordination Multi-Agent RooSync\n\n'
+      + 'Tu es le coordinateur de la flotte. Lis le tableau de bord workspace, puis le global, avant toute décision.';
+    const verdict = classifyQ2HumanPassage({
+      snippet: commandBody,
+      chunk_type: 'message_exchange',
+      harness_turn_kind: 'command_expansion',
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.observed).toBe('command_expansion');
+    // Without the carried kind the same opening is prose — the fallback cannot see it.
+    expect(classifyQ2HumanPassage({ snippet: commandBody, chunk_type: 'message_exchange' }).observed).toBe('prose');
+  });
+
   test('a chunk of an unknown tool continuation never counts', () => {
     expect(classifyQ2HumanPassage({ snippet: DECISION_PASSAGE, tool_continuation_status: 'unknown' }).ok).toBe(false);
   });

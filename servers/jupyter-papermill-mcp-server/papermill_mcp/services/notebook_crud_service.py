@@ -411,6 +411,77 @@ class NotebookCRUDService:
             logger.error(f"Error removing cell from notebook {path}: {e}")
             raise
 
+    async def normalize_newlines(self, path: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Rewrite a notebook with LF line endings, changing nothing else.
+
+        An ``update_cell`` copies the untouched cells byte for byte (#5194),
+        so a notebook written with CRLF keeps its CRs through every edit. This
+        rewrites the line endings only. The file is read as a notebook first:
+        ``FileUtils.normalize_newlines`` has no content guard and would strip
+        a CR from any file, a binary included.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with the operation result: ``rewritten`` (the file was
+            rewritten), ``cr_before`` / ``cr_after`` (CR bytes counted in the
+            file before and after)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If the path is not a ``.ipynb`` file or does not hold
+                a readable notebook
+        """
+        try:
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(f"Normalizing line endings of notebook: {path} -> {resolved_path}")
+
+            if resolved_path.suffix.lower() != ".ipynb":
+                raise ValueError(
+                    "normalize_notebook_newlines rewrites a .ipynb file, "
+                    f"not {resolved_path.name!r}"
+                )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                # The content guard, whatever the line endings: a document that
+                # parses as a notebook has no CR inside a string (there it is
+                # the two characters "\r"), so dropping its CRs leaves the same
+                # document.
+                FileUtils.read_notebook(resolved_path)
+
+                cr_before = resolved_path.read_bytes().count(b"\r")
+                if cr_before == 0:
+                    # Nothing to rewrite: the file is not even touched.
+                    return {
+                        "path": str(resolved_path),
+                        "rewritten": False,
+                        "cr_before": 0,
+                        "cr_after": 0,
+                        "success": True,
+                    }
+
+                rewritten = FileUtils.normalize_newlines(resolved_path)
+                result = {
+                    "path": str(resolved_path),
+                    "rewritten": rewritten,
+                    "cr_before": cr_before,
+                    "cr_after": resolved_path.read_bytes().count(b"\r"),
+                    "success": True,
+                }
+
+            logger.info(
+                f"Line endings of {path}: rewritten={result['rewritten']} "
+                f"cr_before={cr_before} cr_after={result['cr_after']}"
+            )
+            return result
+
+        except Exception as e:
+            logger.error(f"Error normalizing line endings of notebook {path}: {e}")
+            raise
+
     async def update_cell(
         self,
         path: Union[str, Path],
@@ -885,4 +956,48 @@ class NotebookCRUDService:
 
         except Exception as e:
             logger.error(f"Error reading cells from notebook {path}: {e}")
+            raise
+
+    async def normalize_papermill_paths(
+        self, path: Union[str, Path]
+    ) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook's metadata to file names.
+
+        Only ``metadata.papermill.input_path`` / ``output_path`` change: the
+        cells, the outputs and every other byte of the file are written back
+        as they were read (#5433). The file is rewritten only when at least one
+        of the two values changes.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``normalized`` (key -> file name), ``skipped`` (key ->
+            reason) and ``reason`` when nothing was rewritten
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If the file cannot be spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Normalizing papermill paths in notebook: {path} -> {resolved_path}"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.normalize_papermill_paths(resolved_path)
+
+            logger.info(
+                f"Papermill paths of {path}: changed={result['changed']} "
+                f"normalized={sorted(result['normalized'])}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error normalizing papermill paths in notebook {path}: {e}")
             raise
