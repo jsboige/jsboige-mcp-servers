@@ -766,8 +766,11 @@ class NotebookCRUDService:
                     raise ValueError("mode='range' requires 'start_index' parameter")
 
             # Read notebook — use lightweight parse for list mode (#2108)
+            file_has_outputs: List[bool] = []
             if mode == "list":
-                notebook = FileUtils.read_notebook_light(resolved_path)
+                notebook, file_has_outputs = (
+                    FileUtils.read_notebook_light_with_output_flags(resolved_path)
+                )
             else:
                 notebook = FileUtils.read_notebook(resolved_path)
             total_cells = len(notebook.cells)
@@ -898,8 +901,13 @@ class NotebookCRUDService:
                         cell_info["execution_count"] = getattr(
                             cell, "execution_count", None
                         )
-                        cell_info["has_outputs"] = hasattr(cell, "outputs") and bool(
-                            cell.outputs
+                        # Read from the FILE, never from `cell.outputs`: the light
+                        # view this mode works on has its outputs emptied (#2108),
+                        # so bool(cell.outputs) answered False for every cell (#5434).
+                        cell_info["has_outputs"] = (
+                            file_has_outputs[i]
+                            if i < len(file_has_outputs)
+                            else bool(getattr(cell, "outputs", None))
                         )
 
                     cells_info.append(cell_info)
