@@ -44,6 +44,10 @@ import {
 	readWsWriterRecord,
 	claimWsWriter,
 	runWsIndexWriter,
+	describeErrorWithCause,
+	isFetchFailedError,
+	CACHE_CONTENT_CHECK_FETCH_RETRIES,
+	CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS,
 	WS_WRITER_SENTINEL_ID,
 	wsWriterCachePointId,
 	MAX_WS_WRITER_FILE_BYTES,
@@ -992,6 +996,105 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 		// the refusal lands before the sentinel claim and before any write
 		expect(fake.upsertCalls).toHaveLength(upsertsBefore);
 		expect(fake.deleteCalls).toHaveLength(deletesBefore);
+	});
+
+	test('A FETCH FAILED COUNT IS RETRIED ONCE — the cut kept-alive socket answers on the next try', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		dropContentPoints(fake, 'docs/a.md', DOC_V1);
+
+		const sleeps: number[] = [];
+		const originalCount = fake.count.bind(fake);
+		let attempts = 0;
+		(fake as any).count = async (name: string, body: any) => {
+			attempts++;
+			if (attempts === 1) {
+				throw Object.assign(new TypeError('fetch failed'), {
+					cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+				});
+			}
+			return originalCount(name, body);
+		};
+		const second = baseDeps({
+			client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles,
+			sleep: async (ms) => { sleeps.push(ms); },
+		});
+		const report = await runWsIndexWriter({ ...second, dryRun: false });
+
+		expect(report.cache_hit_without_content).toBe(1);
+		expect(report.files_skipped_unchanged).toBe(0);
+		expect(attempts).toBe(1 + CACHE_CONTENT_CHECK_FETCH_RETRIES);
+		expect(sleeps).toEqual([CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS]);
+	});
+
+	test('A SECOND FETCH FAILED REFUSES THE RUN AND NAMES THE CAUSE — the transport reason reaches the message', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		const upsertsBefore = fake.upsertCalls.length;
+		const deletesBefore = fake.deleteCalls.length;
+
+		let attempts = 0;
+		(fake as any).count = async () => {
+			attempts++;
+			throw Object.assign(new TypeError('fetch failed'), {
+				cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+			});
+		};
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const outcome = runWsIndexWriter({ ...second, dryRun: false });
+		await expect(outcome).rejects.toThrow(/refusing to trust a cache hit blind/);
+		await expect(outcome).rejects.toThrow(/fetch failed — cause: other side closed \[UND_ERR_SOCKET\]/);
+		// one attempt + the single retry, no more
+		expect(attempts).toBe(1 + CACHE_CONTENT_CHECK_FETCH_RETRIES);
+		expect(fake.upsertCalls).toHaveLength(upsertsBefore);
+		expect(fake.deleteCalls).toHaveLength(deletesBefore);
+	});
+
+	test('A NON-TRANSPORT ERROR IS NOT RETRIED — only fetch failed gets the second attempt', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+
+		let attempts = 0;
+		(fake as any).count = async () => { attempts++; throw new Error('Request Timeout'); };
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await expect(runWsIndexWriter({ ...second, dryRun: false })).rejects.toThrow(/Request Timeout/);
+		expect(attempts).toBe(1);
+	});
+});
+
+describe('describeErrorWithCause / isFetchFailedError — the transport reason under `cause`', () => {
+	test('renders the code, the cause chain and an AggregateError members', () => {
+		const agg = new AggregateError(
+			[
+				Object.assign(new Error('connect ECONNREFUSED 10.0.0.1:6333'), { code: 'ECONNREFUSED' }),
+				Object.assign(new Error('connect EHOSTUNREACH 10.0.0.2:6333'), { code: 'EHOSTUNREACH' }),
+			],
+			'all addresses failed',
+		);
+		const top = Object.assign(new TypeError('fetch failed'), { cause: agg });
+		const text = describeErrorWithCause(top);
+		expect(text).toContain('fetch failed');
+		expect(text).toContain('all addresses failed');
+		expect(text).toContain('ECONNREFUSED');
+		expect(text).toContain('EHOSTUNREACH');
+	});
+
+	test('a plain error keeps the previous rendering', () => {
+		expect(describeErrorWithCause('boom')).toBe('boom');
+		expect(describeErrorWithCause(new Error('Request Timeout'))).toBe('Request Timeout');
+	});
+
+	test('isFetchFailedError sees a nested fetch failed cause and ignores other errors', () => {
+		expect(isFetchFailedError(new TypeError('fetch failed'))).toBe(true);
+		expect(isFetchFailedError(Object.assign(new Error('socket closed'), { cause: new TypeError('fetch failed') }))).toBe(true);
+		expect(isFetchFailedError('fetch failed')).toBe(true);
+		expect(isFetchFailedError(new Error('Request Timeout'))).toBe(false);
 	});
 });
 
