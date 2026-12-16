@@ -97,11 +97,13 @@ class TestRefusedWrite:
         try:
             with pytest.raises(OSError, match="disk full"):
                 _rewrite(writer, path)
+            mode_after = path.stat().st_mode & 0o777
         finally:
             path.chmod(0o666)
 
         assert removed == [True]
         assert path.read_bytes() == data
+        assert mode_after == 0o444
         assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
 
     @pytest.mark.skipif(os.name != "nt", reason="on POSIX os.replace swaps a read-only file")
@@ -113,8 +115,10 @@ class TestRefusedWrite:
         try:
             with pytest.raises(PermissionError):
                 _rewrite(writer, path)
+            mode_after = path.stat().st_mode & 0o777
         finally:
             path.chmod(0o666)
 
         assert path.read_bytes() == data
+        assert mode_after == 0o444
         assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
