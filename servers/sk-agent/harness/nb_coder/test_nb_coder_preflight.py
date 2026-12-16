@@ -99,7 +99,7 @@ def _git(*argv):
     return p.stdout
 
 
-def _repo_with(tmp_path, files=("S/Present.ipynb",)):
+def _repo_with(tmp_path, files=("S/Present.ipynb",), contents=None):
     """A work repo whose origin/main holds exactly `files`."""
     origin = tmp_path / "origin.git"
     _git("init", "--bare", "-q", str(origin))
@@ -110,7 +110,7 @@ def _repo_with(tmp_path, files=("S/Present.ipynb",)):
     for rel in files:
         p = seed / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("{}\n", encoding="utf-8")
+        p.write_text((contents or {}).get(rel, "{}\n"), encoding="utf-8")
     _git("-C", str(seed), "add", "-A")
     _git("-C", str(seed), "commit", "-q", "-m", "seed")
     _git("-C", str(seed), "branch", "-M", "main")
@@ -615,3 +615,97 @@ def test_the_out_dir_is_absolute_before_its_first_reader(monkeypatch, tmp_path, 
     assert seen["out_dir"] == str((tmp_path / "out").resolve())
     rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
     assert rec["verdict"] == "refused-wiring-unresolved"
+
+
+# ---------------------------------------------------------------- --operator-notebook (ms#2208)
+def _nb_text(types=("markdown", "code", "markdown"), outputs=False):
+    cells = []
+    for i, t in enumerate(types):
+        if t == "code":
+            cells.append({"cell_type": "code", "metadata": {},
+                          "execution_count": 1 if outputs else None,
+                          "source": [f"x = {i}"],
+                          "outputs": [{"output_type": "stream", "name": "stdout",
+                                       "text": ["1\n"]}] if outputs else []})
+        else:
+            cells.append({"cell_type": "markdown", "metadata": {},
+                          "source": [f"texte {i}"]})
+    return json.dumps({"cells": cells, "metadata": {}, "nbformat": 4, "nbformat_minor": 5})
+
+
+def _nb_repo(tmp_path, twin=None):
+    twin = twin or _nb_text()
+    _repo_with(tmp_path, files=("S/Present.ipynb", "S/Twin.ipynb"),
+               contents={"S/Twin.ipynb": twin})
+    return twin
+
+
+def test_an_operator_notebook_aligned_with_the_source_twin_is_admitted(tmp_path):
+    _nb_repo(tmp_path)
+    op = tmp_path / "op.ipynb"
+    op.write_text(_nb_text(), encoding="utf-8")
+    args = _args(tmp_path, source_nb="S/Twin.ipynb", operator_notebook=str(op))
+    assert D._operator_notebook_gap(args) is None
+
+
+@pytest.mark.parametrize("made, reason", [
+    (lambda: _nb_text(("markdown", "code", "code", "markdown")), "structure-mismatch"),
+    (lambda: _nb_text(outputs=True), "structure-mismatch"),
+])
+def test_an_unadmitted_operator_notebook_is_refused_before_any_reservation(
+        monkeypatch, tmp_path, made, reason):
+    _nb_repo(tmp_path)
+    _seat(monkeypatch, tmp_path)
+    op = tmp_path / "op.ipynb"
+    op.write_text(made(), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path, "--source-nb", "S/Twin.ipynb",
+                                           "--operator-notebook", str(op)))
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    rec = json.loads((tmp_path / "out" / "issue-28079.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-operator-notebook-structure"
+    gap = rec["operator_notebook_gap"]
+    assert gap["reason"] == reason and gap["structure"]["ok"] is False
+    assert gap["origin_main"] and gap["source_nb"] == "S/Twin.ipynb"
+    assert not (tmp_path / "wt").exists(), "no worktree may be built before this refusal"
+    led = json.loads((tmp_path / "out" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert led["verdict"] == "refused-operator-notebook-structure"
+
+
+def test_a_stale_output_on_the_operator_notebook_is_named(tmp_path):
+    _nb_repo(tmp_path)
+    op = tmp_path / "op.ipynb"
+    op.write_text(_nb_text(outputs=True), encoding="utf-8")
+    gap = D._operator_notebook_gap(_args(tmp_path, source_nb="S/Twin.ipynb",
+                                         operator_notebook=str(op)))
+    assert gap["structure"]["stale_outputs"] == [1]
+
+
+def test_a_missing_operator_notebook_is_refused(tmp_path):
+    _nb_repo(tmp_path)
+    gap = D._operator_notebook_gap(_args(tmp_path, source_nb="S/Twin.ipynb",
+                                         operator_notebook=str(tmp_path / "absent.ipynb")))
+    assert gap["reason"] == "operator-notebook-missing"
+
+
+def test_operator_notebook_requires_a_source_twin(monkeypatch, tmp_path, capsys):
+    _seat(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path, "--operator-notebook",
+                                           str(tmp_path / "op.ipynb")))
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    assert "--source-nb" in capsys.readouterr().err
+
+
+def test_operator_notebook_is_refused_on_a_resume(monkeypatch, tmp_path, capsys):
+    _seat(monkeypatch, tmp_path)
+    monkeypatch.setattr(sys, "argv", _argv(tmp_path,
+                                           "--operator-notebook", str(tmp_path / "op.ipynb"),
+                                           "--revise-from", str(tmp_path / "issue-1.json"),
+                                           "--revise-rounds", "2"))
+    with pytest.raises(SystemExit) as e:
+        D.main()
+    assert e.value.code == 2
+    assert "fresh creation run only" in capsys.readouterr().err
