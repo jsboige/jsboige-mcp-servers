@@ -7,6 +7,7 @@ Agent-centric LLM proxy server for Claude Code and Roo Code.
 - **Agent-centric architecture**: Agents combine model + system prompt + tools + optional memory
 - **Shared resource pools**: Models and MCP plugins are shared; agents compose them
 - **Multi-agent conversations**: DeepSearch (research pipeline) and DeepThink (deliberation)
+- **Background trio core** (`sk_agent_trio.py`): three independent answers, six cross-critiques, bounded synthesis, complete traces, typed errors, job invocation (roo-extensions#5436)
 - **Vector memory**: Per-agent persistent memory via Qdrant + embeddings
 - **Tool calling**: Agents can use MCP plugins (SearXNG, Playwright, etc.)
 - **Vision support**: Image, video, and document analysis
@@ -135,6 +136,34 @@ Round 2: (deeper analysis building on Round 1)
 
 Agents: `optimist`, `devils-advocate`, `pragmatist`, `synthesizer-dt`
 Max rounds: 8
+
+### Background trio core (`sk_agent_trio.py`, roo-extensions#5436 — milestone 1)
+
+A reusable agent core, not yet exposed as an MCP tool: `sk_agent_trio.TrioRunner`
+takes an adapter and a `TrioConfig` (3 writers, 1 synthesizer, an explicit
+`SynthesisBound(max_tokens, max_chars)`, optional corpus) and runs:
+
+1. **three independent writers** — one fresh call each, prompt = task + corpus
+   only, never another writer's answer;
+2. **six cross-critiques** — every writer critiques the other two answers, one
+   call per ordered `(critic, target)` pair, carrying the target's answer only;
+3. **one bounded synthesis** — `max_tokens` travels on the synthesis call
+   (`call_agent`'s `agent_spec.sampling.max_tokens`), `max_chars` is enforced:
+   an over-cap synthesis is refused with the typed `synthesis_over_cap` error,
+   never truncated; no vote is implemented and the prompt forbids deciding by
+   majority vote alone.
+
+The result is a complete trace: full texts (responses, critiques, synthesis —
+never an excerpt), corpus and task sha256, `model_used`, `served_model` (only
+when the envelope carried it), usage and metadata of every call. A writer or
+critique that raises, returns an error envelope, answers blank or times out
+yields a typed error (`TrioError` payload in `errors`, `status: "error"`,
+`synthesis: null`). `TrioRunner.submit(task)` returns a `TrioJob` at once
+(asyncio task), observed with `job.wait(timeout)` / `runner.status(job_id)`.
+`make_call_agent_adapter(sk_agent.call_agent)` is the production seam over the
+existing `call_agent` JSON envelope; `TrioRunner(..., trace_path=...)` writes
+the trace as LF JSON atomically. MCP tool wiring and `run_conversation`
+integration are the next step.
 
 ## Configuration
 
