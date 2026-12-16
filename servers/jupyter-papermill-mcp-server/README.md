@@ -33,9 +33,9 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Seuls ces deux littéraux JSON sont remplacés : cellules, sorties (base64 compris) et fins de ligne sont réécrits à l'octet près
   - Résultat : `changed`, `normalized` (clé -> nom), `skipped` (clé -> raison), `reason` quand rien n'a été réécrit
 - `set_notebook_kernelspec` - Remplacer le seul bloc `metadata.kernelspec` d'un notebook existant
-  - Le bloc devient exactement `name`, `display_name`, `language` (comme `create_notebook`) ; bloc absent : créé en tête de `metadata`
-  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté
-  - Résultat : `changed`, `would_change`, `created`, `before`, `after` ; `dry_run=True` rend le bloc avant et après sans rien écrire (roo-extensions#5462)
+  - Le bloc devient exactement `display_name`, `language`, `name` (comme `create_notebook`) ; bloc absent : créé en tête de `metadata`
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté ou de mise en forme non reproductible
+  - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le bloc avant et après sans rien écrire (roo-extensions#5462)
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)
 - `read_cell` ⚠️ DEPRECATED - Utiliser `read_cells(mode="single")` à la place

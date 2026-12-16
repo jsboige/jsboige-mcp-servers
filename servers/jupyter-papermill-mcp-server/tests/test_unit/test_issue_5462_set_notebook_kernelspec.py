@@ -44,7 +44,6 @@ PORTABLE = {"display_name": "Python 3", "language": "python", "name": "python3"}
 WINDOWS_INPUT = "C:\\work\\project\\notebooks\\analysis.ipynb"
 POSIX_OUTPUT = "/srv/project/analysis.ipynb"
 NAME = "analysis.ipynb"
-CELL_IDS = ["a1b2c3d4", "e5f6a7b8", "c9d0e1f2"]
 
 
 def _cells():
@@ -148,12 +147,18 @@ def _write(tmp_path, notebook, crlf=False, layout="two-spaces", name=NAME):
 
 
 def _laid_out(block, newline, pad, outdent):
-    """A flat JSON object as a pretty-printed file writes it: one member per line."""
-    members = [
-        pad + json.dumps(key) + ": " + json.dumps(value)
-        for key, value in block.items()
-    ]
-    return "{" + newline + ("," + newline).join(members) + newline + outdent + "}"
+    """A flat JSON object as a pretty-printed file writes it: one member per line.
+
+    The layout comes from ``json.dumps`` itself -- its ``indent`` is the step
+    from ``outdent`` (the closing brace) to ``pad`` (the members) -- not from
+    a formula of this file.
+    """
+    step = pad[len(outdent) :]
+    assert pad.startswith(outdent) and step, (pad, outdent)
+    lines = json.dumps(
+        block, indent=step if step == "\t" else len(step), ensure_ascii=False
+    ).split("\n")
+    return lines[0] + "".join(newline + outdent + line for line in lines[1:])
 
 
 def _swapped(text, old, new):
@@ -175,7 +180,6 @@ class TestBlockReplaced:
         self, service, tmp_path, layout, crlf
     ):
         path, text = _write(tmp_path, _notebook(), crlf=crlf, layout=layout)
-        before = path.read_bytes()
         # The fixture is not in the form nbformat writes: a re-serialization
         # could not pass the byte comparison below.
         assert nbformat.writes(nbformat.reads(text, as_version=4), version=4) != text
@@ -199,22 +203,9 @@ class TestBlockReplaced:
             "before": SEAT_KERNEL,
             "after": PORTABLE,
         }
-        # Every byte outside the block is the same; the block keeps the layout.
+        # Every byte outside the block is the same -- so are the cells, the
+        # base64 output, the ids and the line endings; the block keeps the layout.
         assert after == _swapped(text, old, new)
-        assert after.count(b"\r\n") == before.count(b"\r\n") - (old.count("\r\n") - new.count("\r\n"))
-        if crlf:
-            assert after.count(b"\r") == after.count(b"\n")  # no lone LF in the new block
-        else:
-            assert after.count(b"\r") == 0
-
-        model_before = json.loads(before)
-        model_after = json.loads(after)
-        assert model_after["cells"] == model_before["cells"]
-        assert model_after["cells"][1]["outputs"][0]["data"]["image/png"] == PNG_1X1_B64
-        assert [c["id"] for c in model_after["cells"]] == CELL_IDS
-        assert model_after["metadata"]["papermill"] == _papermill()
-        model_before["metadata"]["kernelspec"] = PORTABLE
-        assert model_after == model_before
         nbformat.validate(nbformat.reads(after.decode("utf-8"), as_version=4))
 
     @pytest.mark.asyncio
@@ -323,6 +314,75 @@ class TestBlockReplaced:
         assert result["would_change"] is False
         assert path.read_bytes() == text.encode("utf-8")
 
+    @pytest.mark.parametrize(
+        "old_closing, new_closing",
+        [
+            (" }", " }"),  # glued to the last member, one space
+            ("}", "}"),  # glued to the last member
+            ("\n}", "\n}"),  # its own line, column 0
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_closing_brace_keeps_its_place(
+        self, service, tmp_path, old_closing, new_closing
+    ):
+        pad = "      "
+        old = (
+            "{\n" + pad + '"display_name": "Python (coursia-py313)",\n'
+            + pad + '"language": "python",\n' + pad + '"name": "coursia-py313"'
+            + old_closing
+        )
+        text = (
+            '{\n  "cells": [],\n  "metadata": {\n    "kernelspec": ' + old
+            + ',\n    "language_info": {"name": "python"}\n  },\n  "nbformat": 4,'
+            '\n  "nbformat_minor": 5\n}\n'
+        )
+        path = tmp_path / NAME
+        path.write_bytes(text.encode("utf-8"))
+
+        result = await service.set_kernelspec(str(path), "python3", display_name="Python 3")
+
+        new = (
+            "{\n" + pad + '"display_name": "Python 3",\n'
+            + pad + '"language": "python",\n' + pad + '"name": "python3"'
+            + new_closing
+        )
+        assert result["changed"] is True
+        assert path.read_bytes() == _swapped(text, old, new)
+
+    @pytest.mark.asyncio
+    async def test_fields_with_quotes_backslash_and_accents(self, service, tmp_path):
+        path, text = _write(tmp_path, _notebook())
+        fancy = 'Py "thon" \\ ünïcödé — ok'
+
+        result = await service.set_kernelspec(str(path), "python3", display_name=fancy)
+
+        asked = {"display_name": fancy, "language": "python", "name": "python3"}
+        assert result["after"] == asked
+        assert path.read_bytes() == _swapped(
+            text,
+            _laid_out(SEAT_KERNEL, "\n", "      ", "    "),
+            _laid_out(asked, "\n", "      ", "    "),
+        )
+        assert json.loads(path.read_bytes())["metadata"]["kernelspec"] == asked
+
+    @pytest.mark.asyncio
+    async def test_a_block_with_other_line_endings_than_the_file_keeps_its_own(
+        self, service, tmp_path
+    ):
+        # The file is CRLF; the block alone is LF.
+        path, text = _write(tmp_path, _notebook(), crlf=True)
+        old = _laid_out(SEAT_KERNEL, "\n", "      ", "    ")
+        text = text.replace(_laid_out(SEAT_KERNEL, "\r\n", "      ", "    "), old)
+        path.write_bytes(text.encode("utf-8"))
+
+        result = await service.set_kernelspec(str(path), "python3", display_name="Python 3")
+
+        assert result["changed"] is True
+        assert path.read_bytes() == _swapped(
+            text, old, _laid_out(PORTABLE, "\n", "      ", "    ")
+        )
+
 
 class TestBlockCreated:
     @pytest.mark.parametrize("layout", sorted(LAYOUTS))
@@ -332,7 +392,6 @@ class TestBlockCreated:
         self, service, tmp_path, layout, crlf
     ):
         path, text = _write(tmp_path, _notebook(kernelspec=None), crlf=crlf, layout=layout)
-        before = path.read_bytes()
         assert "kernelspec" not in json.loads(text)["metadata"]
 
         result = await service.set_kernelspec(
@@ -351,14 +410,8 @@ class TestBlockCreated:
         assert result["created"] is True
         assert result["before"] is None
         assert result["after"] == PORTABLE
+        # Every byte outside the inserted member is the same -- so are the cells.
         assert after == _swapped(text, anchor, '"metadata": {' + inserted)
-
-        model_before = json.loads(before)
-        model_after = json.loads(after)
-        assert list(model_after["metadata"]) == ["kernelspec", "language_info", "papermill"]
-        assert model_after["cells"] == model_before["cells"]
-        del model_after["metadata"]["kernelspec"]
-        assert model_after == model_before
         nbformat.validate(nbformat.reads(after.decode("utf-8"), as_version=4))
 
     @pytest.mark.parametrize("crlf", [False, True])
@@ -458,6 +511,61 @@ class TestBlockCreated:
         )
         assert json.loads(path.read_bytes())["metadata"]["kernelspec"] == PORTABLE
 
+    @pytest.mark.parametrize(
+        "inner, newline",
+        [
+            (" ", "\n"),  # a space between the braces
+            ("\n", "\n"),  # the closing brace on its own line, column 0
+            ("\n\n  ", "\n"),  # a blank line before the closing brace
+            ("\r\n  ", "\r\n"),  # the object's own line ending, in an LF file
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_absent_block_in_an_empty_metadata_keeps_what_stood_between_the_braces(
+        self, service, tmp_path, inner, newline
+    ):
+        path, text = _write(tmp_path, _notebook(metadata={}))
+        # The notebook's metadata, not a cell's: top-level members sit at two spaces.
+        empty = "\n  " + '"metadata": {' + inner + "}"
+        text = text.replace("\n  " + '"metadata": {}', empty)
+        path.write_bytes(text.encode("utf-8"))
+
+        result = await service.set_kernelspec(str(path), "python3", display_name="Python 3")
+
+        # The two-space layout of the fixture: metadata at two spaces, its
+        # member at four, the block's members at six.
+        opened = (
+            "\n  " + '"metadata": {' + newline + '    "kernelspec": '
+            + _laid_out(PORTABLE, newline, "      ", "    ") + inner + "}"
+        )
+        assert result["created"] is True
+        assert path.read_bytes() == _swapped(text, empty, opened)
+        nbformat.validate(nbformat.reads(path.read_bytes().decode("utf-8"), as_version=4))
+
+    @pytest.mark.asyncio
+    async def test_absent_block_in_a_metadata_indented_like_its_key(self, service, tmp_path):
+        # The metadata object shows no indentation step (its member sits at the
+        # key's own indent): the document's step is used.
+        text = (
+            '{\n  "cells": [{"cell_type": "code", "id": "a1b2c3d4", "metadata": {},'
+            ' "outputs": [], "source": ["print(1)"]}],\n  "metadata": {\n'
+            '  "language_info": {"name": "python"}\n  },\n  "nbformat": 4,\n'
+            '  "nbformat_minor": 5\n}\n'
+        )
+        path = tmp_path / NAME
+        path.write_bytes(text.encode("utf-8"))
+
+        result = await service.set_kernelspec(str(path), "python3", display_name="Python 3")
+
+        inserted = (
+            '\n  "kernelspec": ' + _laid_out(PORTABLE, "\n", "    ", "  ")
+            + ',\n  "language_info"'
+        )
+        assert result["created"] is True
+        assert path.read_bytes() == _swapped(
+            text, '"metadata": {\n  "language_info"', '"metadata": {' + inserted
+        )
+
 
 class TestDryRun:
     @pytest.mark.asyncio
@@ -510,6 +618,7 @@ class TestDryRun:
         )
         assert result["before"] is None
         assert path.read_bytes() == text.encode("utf-8")
+        assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
 
     @pytest.mark.asyncio
     async def test_dry_run_on_the_block_already_in_place(self, service, tmp_path):
@@ -588,14 +697,68 @@ class TestRefusals:
         self, tmp_path, monkeypatch
     ):
         path, text = _write(tmp_path, _notebook())
+        # Read-only: the temp file receives that mode too, and on Windows a
+        # read-only file cannot be unlinked -- the cleanup must undo that first.
+        path.chmod(0o444)
+        removed = []
+        real_unlink = os.unlink
 
         def refuse(*args, **kwargs):
             raise OSError("disk full")
 
-        monkeypatch.setattr(os, "replace", refuse)
+        def spy_unlink(target, *args, **kwargs):
+            removed.append(bool(os.stat(target).st_mode & 0o200))
+            real_unlink(target, *args, **kwargs)
 
-        with pytest.raises(OSError, match="disk full"):
-            FileUtils.set_kernelspec(path, "python3")
+        monkeypatch.setattr(os, "replace", refuse)
+        monkeypatch.setattr(os, "unlink", spy_unlink)
+
+        try:
+            with pytest.raises(OSError, match="disk full"):
+                FileUtils.set_kernelspec(path, "python3")
+        finally:
+            path.chmod(0o666)
+
+        assert removed == [True]
+        assert path.read_bytes() == text.encode("utf-8")
+        assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
+
+    @pytest.mark.skipif(os.name != "nt", reason="on POSIX os.replace swaps a read-only file")
+    def test_a_read_only_notebook_is_refused_and_leaves_no_temp_file(self, tmp_path):
+        path, text = _write(tmp_path, _notebook())
+        path.chmod(0o444)
+
+        try:
+            with pytest.raises(PermissionError):
+                FileUtils.set_kernelspec(path, "python3")
+        finally:
+            path.chmod(0o666)
+
+        assert path.read_bytes() == text.encode("utf-8")
+        assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
+
+    @pytest.mark.parametrize(
+        "block",
+        [
+            # First member on the opening brace's line.
+            '{"display_name": "a",\n      "language": "python",\n      "name": "a"\n    }',
+            # Lines that end with a lone CR.
+            '{\r      "display_name": "a",\r      "language": "python",\r      "name": "a"\r    }',
+        ],
+    )
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_a_block_in_a_layout_that_cannot_be_reproduced_is_refused(
+        self, tmp_path, block, dry_run
+    ):
+        text = (
+            '{"cells": [], "metadata": {"kernelspec": ' + block
+            + ', "language_info": {"name": "python"}}, "nbformat": 4, "nbformat_minor": 5}'
+        )
+        path = tmp_path / NAME
+        path.write_bytes(text.encode("utf-8"))
+
+        with pytest.raises(ValueError, match="does not reproduce"):
+            FileUtils.set_kernelspec(path, "python3", dry_run=dry_run)
 
         assert path.read_bytes() == text.encode("utf-8")
         assert [entry.name for entry in tmp_path.iterdir()] == [NAME]

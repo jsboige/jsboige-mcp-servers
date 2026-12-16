@@ -514,7 +514,7 @@ def register_notebook_tools(app: FastMCP) -> None:
         """
         Remplace le bloc metadata.kernelspec d'un notebook, et rien d'autre.
 
-        Le bloc devient exactement ``name``, ``display_name`` et ``language``
+        Le bloc devient exactement ``display_name``, ``language`` et ``name``
         (comme ``create_notebook`` l'écrit) : un nom de kernel propre au siège
         ou une clé ajoutée par le siège ne survit pas. ``display_name`` et
         ``language`` omis sont gardés du bloc remplacé s'il nomme le même
@@ -534,8 +534,9 @@ def register_notebook_tools(app: FastMCP) -> None:
         Returns:
             Dictionary with ``changed`` (le fichier a été réécrit),
             ``would_change`` (un appel sans dry_run le réécrit), ``created``
-            (le bloc était absent et est ajouté), ``dry_run``, ``before`` et
-            ``after`` (le bloc avant et après)
+            (le bloc était absent : il est ajouté, ou le serait sans dry_run),
+            ``dry_run``, ``before`` et ``after`` (le bloc avant et après),
+            ``reason`` (pourquoi rien n'est réécrit : ``already this kernelspec``)
 
         Examples:
             # Rendre un carnet portable : kernel python3

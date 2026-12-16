@@ -747,12 +747,13 @@ class FileUtils:
     @staticmethod
     def _member_layout(text: str, span: Tuple[int, int]) -> Optional[Dict[str, Any]]:
         """
-        How the object spanning ``text[start:end]`` lays out its first member.
+        How the object spanning ``text[start:end]`` lays out its members.
 
         Returns ``newline``, ``pad`` (the whitespace in front of the members)
-        and ``outdent`` (the whitespace in front of the closing brace, None when
-        it is glued to the last member). None when the object sits on one line,
-        i.e. when no line break follows its opening brace.
+        and ``closing`` (what stands between the last member and the closing
+        brace: its line ending and indentation, or only a space when the brace
+        is glued to the member). None when the object sits on one line, i.e.
+        when no line break follows its opening brace.
         """
         start, end = span
         first = start + 1
@@ -766,10 +767,16 @@ class FileUtils:
         close = end - 1
         while text[close - 1] in " \t":
             close -= 1
+        if text[close - 1] in "\r\n":
+            closing = (
+                "\r\n" if text[close - 2 : close] == "\r\n" else "\n"
+            ) + text[close : end - 1]
+        else:
+            closing = text[close : end - 1]
         return {
             "newline": "\r\n" if text[pad_start - 2 : pad_start] == "\r\n" else "\n",
             "pad": text[pad_start:first],
-            "outdent": text[close : end - 1] if text[close - 1] == "\n" else None,
+            "closing": closing,
         }
 
     @staticmethod
@@ -799,17 +806,14 @@ class FileUtils:
         return "\r\n" if eol > 0 and text[eol - 1] == "\r" else "\n"
 
     @staticmethod
-    def _pretty_object(
-        obj: Dict[str, Any], newline: str, pad: str, outdent: Optional[str]
-    ) -> str:
-        """``obj`` as a JSON object, one member per line, as a pretty-printed file writes it."""
+    def _pretty_object(obj: Dict[str, Any], newline: str, pad: str, closing: str) -> str:
+        """``obj`` as a JSON object, one member per line, closed by ``closing`` and a brace."""
         members = [
             pad + json.dumps(key, ensure_ascii=False) + ": "
             + json.dumps(value, ensure_ascii=False)
             for key, value in obj.items()
         ]
-        body = "{" + newline + ("," + newline).join(members)
-        return body + (" }" if outdent is None else newline + outdent + "}")
+        return "{" + newline + ("," + newline).join(members) + closing + "}"
 
     @staticmethod
     def _prepend_member(
@@ -822,7 +826,7 @@ class FileUtils:
         """
         ``key: obj`` inserted as the first member of the object at ``span``,
         laid out like the object it enters (or, for an empty one, like the
-        document).
+        document, every byte that stood between its braces kept).
         """
         start, end = span
         member = json.dumps(key, ensure_ascii=False) + ": "
@@ -836,7 +840,7 @@ class FileUtils:
                 if pad.startswith(own) and len(pad) > len(own)
                 else FileUtils._indent_step(text)
             )
-            member += FileUtils._pretty_object(obj, newline, pad + step, pad)
+            member += FileUtils._pretty_object(obj, newline, pad + step, newline + pad)
             return text[: start + 1] + newline + pad + member + "," + text[start + 1 :]
 
         if not empty:
@@ -844,22 +848,28 @@ class FileUtils:
             spacer = "" if text[start + 1] in " \t\r\n" else " "
             return text[: start + 1] + member + compact + "," + spacer + text[start + 1 :]
 
-        # An empty object takes the layout of the document.
+        # An empty object takes the layout of the document; what stood between
+        # its braces stays, after the member.
+        inner = text[start + 1 : end - 1]
         step = FileUtils._indent_step(text)
         if not step:
-            return text[:start] + "{" + member + compact + "}" + text[end:]
+            return text[:start] + "{" + member + compact + inner + "}" + text[end:]
         own = FileUtils._line_indent(text, start)
         pad = own + step
-        newline = FileUtils._newline_at(text, start)
+        lf = inner.find("\n")
+        newline = (
+            FileUtils._newline_at(text, start)
+            if lf < 0
+            else ("\r\n" if lf > 0 and inner[lf - 1] == "\r" else "\n")
+        )
         return (
             text[:start]
             + "{"
             + newline
             + pad
             + member
-            + FileUtils._pretty_object(obj, newline, pad + step, pad)
-            + newline
-            + own
+            + FileUtils._pretty_object(obj, newline, pad + step, newline + pad)
+            + (inner or newline + own)
             + "}"
             + text[end:]
         )
@@ -886,7 +896,8 @@ class FileUtils:
         outputs (base64 included), cell ids, the other metadata, line
         endings -- is written back as it was read: the file is spliced, not
         re-serialized. The block is written in the layout of the one it
-        replaces (line ending, indentation, one line or several).
+        replaces (line ending, indentation, one line or several); a block
+        whose layout cannot be reproduced is refused.
 
         The file is rewritten only when the block differs from the one asked
         for, and never on a dry run.
@@ -900,16 +911,18 @@ class FileUtils:
 
         Returns:
             ``changed``: the file was rewritten. ``would_change``: a call
-            without ``dry_run`` rewrites it. ``created``: the block was absent
-            and is added. ``dry_run``. ``before``: the block as it was (None
-            when absent). ``after``: the block written, or that a real call
-            would write. ``reason`` when nothing would be rewritten.
+            without ``dry_run`` rewrites it. ``created``: the block was
+            absent, so one is -- or, on a dry run, would be -- added.
+            ``dry_run``. ``before``: the block as it was (None when absent).
+            ``after``: the block written, or that a real call would write.
+            ``reason`` when nothing would be rewritten.
 
         Raises:
             FileNotFoundError: The file does not exist
             ValueError: ``name`` is not a kernel name, the file is not UTF-8,
                 is not a notebook JSON object, holds no ``metadata`` object,
-                its ``kernelspec`` is not an object, or the block cannot be
+                its ``kernelspec`` is not an object or is written in a layout
+                the operation does not reproduce, or the block cannot be
                 spliced without ambiguity -- the file is then left untouched
             OSError: The write failed
         """
@@ -977,11 +990,20 @@ class FileUtils:
         else:
             block_span = metadata["kernelspec"]
             layout = FileUtils._member_layout(text, block_span)
+            old_block = text[slice(*block_span)]
+            if layout is None and ("\n" in old_block or "\r" in old_block):
+                # Written over several lines, but not one member per line under
+                # the opening brace: no layout to reproduce, so nothing is written.
+                raise ValueError(
+                    "The kernelspec block is written in a layout this operation "
+                    "does not reproduce (a member on the opening brace's line, "
+                    f"or a line that ends with a lone CR): {path}"
+                )
             literal = (
                 json.dumps(block, ensure_ascii=False)
                 if layout is None
                 else FileUtils._pretty_object(
-                    block, layout["newline"], layout["pad"], layout["outdent"]
+                    block, layout["newline"], layout["pad"], layout["closing"]
                 )
             )
             start, end = block_span
@@ -1013,6 +1035,12 @@ class FileUtils:
             os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp_name)
             except OSError:
