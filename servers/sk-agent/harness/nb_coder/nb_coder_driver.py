@@ -3396,10 +3396,13 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         return bool(r) and not (r.endswith("```") or r.endswith("}"))
 
     def why_bisect(env: dict) -> str:
-        """'truncated', 'timeout' or '' — the two failures a smaller tranche can cure."""
+        """'truncated', 'timeout', 'capped' or '' — the three failures a smaller tranche can
+        cure."""
         if truncated(env):
             return "truncated"
-        return "timeout" if call_timed_out(env) else ""
+        if call_timed_out(env):
+            return "timeout"
+        return "capped" if empty_at_cap(env, BUILD_MAX_TOKENS) else ""
 
     async def recover_empty(tranche: list, stage: str, cls: str, part: dict, env: dict,
                             where: str):
@@ -3474,6 +3477,9 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             # cells at ~25-35 tok/s per stream under 4-6 concurrent streams do not fit
             # the model's 600 s request budget (x2 with the client's own retry: 1 201 s,
             # 0 char). Half the tranche is half the output: the same cure.
+            # 16/12 (ai-01:vllm, CoursIA#32375): the third shape, EMPTY AT THE CAP — the tour
+            # reasoned to max_tokens and wrote nothing (empty_at_cap); the fresh retry of the
+            # same tranche met the same cap. Half the tranche is half the thinking.
             halves = [seg[:max(1, len(seg) // 2)], seg[max(1, len(seg) // 2):]]
             kept, missing, chars_first = [], [], 0
             for hi, half in enumerate(h for h in halves if h):
@@ -5819,6 +5825,13 @@ def stage_uses_tools(stage: str) -> bool:
     return not TOOLLESS_STAGE_RE.search(stage)
 
 
+# A build TRANCHE — the whole of it (`2-build+<si>`) or one bisected half (`+h<k>`) — is the
+# one model call whose owner cures an EMPTY answer that spent the whole output budget:
+# create_segments halves it. For that call alone `sk_call_retry` skips its fresh retry (see
+# empty_at_cap). The repair, recover and format tours keep theirs.
+BUILD_TRANCHE_RE = re.compile(r"^2-build\+\d+(?:\+h\d+)?$")
+
+
 # The preset's system prompt still tells the coder to write cells with add_cell /
 # update_cell: on a tool-less tour it must hear, in the turn itself, that the answer is the
 # JSON and nothing else (otherwise it may narrate a tool call it cannot make).
@@ -5898,6 +5911,7 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
                         conv: str | None, max_tokens: int | None = None,
                         model: str | None = None) -> dict:
     tools = stage_uses_tools(stage)
+    cap = max_tokens or getattr(args, "max_tokens", None)   # what sk_call asks for
     attempt = 0
     waited = 0
     continues = 0
@@ -5952,11 +5966,14 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             waited += GATE_WAIT_POLL_S
             continue        # same call: a refused fresh turn committed nothing, a refused
             #                 continue keeps its paused epoch (resume stays set)
-        if attempt == 0 and (env.get("error") or "").startswith("empty model response"):
+        if (attempt == 0 and (env.get("error") or "").startswith("empty model response")
+                and not (BUILD_TRANCHE_RE.match(stage) and empty_at_cap(env, cap))):
+            # a build tranche empty AT THE CAP is not retried: same prompt, same cap
+            # (877 s measured, see empty_at_cap) — its caller bisects it instead
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
             continue
-        cut = empty_cut(env, max_tokens or getattr(args, "max_tokens", None), tools)
+        cut = empty_cut(env, cap, tools)
         if cut:
             rec["calls"][-1]["error"] = cut     # the record names it like any dead call
             return {**env, "response": "", "error": cut}
@@ -6318,6 +6335,33 @@ def empty_cut_refusal(env: dict) -> str:
     if not err.startswith(EMPTY_CUT_MARKER):
         return ""
     return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
+
+
+# An EMPTY answer that spent the WHOLE output budget is the third failure a smaller tranche
+# cures (with a cut and a timed-out answer). Measured 16/12 on ai-01:vllm, CoursIA#32375,
+# 4th pass (conveyor-20261203-reprise): tranche `2-build+8` answered `empty model response —
+# agent.invoke produced no output` after 419.8 s, completion_tokens 32768 = BUILD_MAX_TOKENS,
+# 0 visible char; the one fresh retry of the SAME tranche ran 877.2 s, 65 919 completion
+# tokens over its tool rounds, 0 char, and the grain died `stage2-call-failed: …:8`. Three of
+# four passes ended so — about 2 h of engine, nothing delivered. The same prompt meets the
+# same cap (thinking counts toward max_tokens), and a higher cap would meet the request
+# timeout: half the tranche is half the output. Unlike the empty cut above (a rerouted call,
+# deferred, never bisected), this one is read on sk-agent's own error.
+# The cap is read with no margin, as `empty_cut` and `revision_cut` read it: reached when
+# completion_tokens >= max_tokens. Two limits are the envelope's own. The usage is the call's
+# SUM over its completions (sk-agent's UsageMeter) and this error envelope carries no `steps`
+# (sk-agent returns before setting them), so a single capped completion cannot be told from a
+# tool turn that ended empty past the cap — both take the bisect. And the exhausted-loop
+# variant (`error_code` auto_invoke_exhausted, which names its rounds) keeps its retry.
+def empty_at_cap(env: dict, max_tokens: int | None) -> bool:
+    """True when sk-agent's empty-output error came back with a usage that reached the call's
+    `max_tokens`: nothing to parse, and nothing a fresh retry of the same prompt would change."""
+    if not (env.get("error") or "").startswith("empty model response"):
+        return False
+    if not max_tokens or env.get("error_code") == "auto_invoke_exhausted":
+        return False
+    comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
+    return comp is not None and comp >= max_tokens
 
 
 def github_rate_refusal(env: dict) -> str:
