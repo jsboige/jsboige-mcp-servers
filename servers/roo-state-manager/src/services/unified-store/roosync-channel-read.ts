@@ -38,6 +38,7 @@ import { parseMachineWorkspace, matchesRecipient, perReaderStatus, canonicalMach
 import { applyReadTracking } from '../../utils/read-tracking.js';
 import { updateRooSyncMessagePrimary } from './roosync-channel-write.js';
 import { mapMessageToRow } from './roosync-channel-dual-write.js';
+import { startEventLoopLagMonitor, type EventLoopLagMonitor } from '../../utils/event-loop-lag.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 
 const logger = createLogger('roosync-channel-read');
@@ -186,6 +187,30 @@ function filterMailboxRows(
 }
 
 /**
+ * One line per mailbox read, read apart: the pool connect, the query, the
+ * whole read (a cold-pool retry included), the JS filter, the pool state at
+ * connect and the longest event-loop stall over the read.
+ */
+function logMailboxReadDetail(
+  kind: 'list' | 'page',
+  reader: IUnifiedStoreReader,
+  readStartedAt: number,
+  filterStartedAt: number,
+  rowCount: number,
+  lagMonitor: EventLoopLagMonitor,
+): void {
+  const timing = reader.takeLastMailboxQueryTiming?.() ?? null;
+  const connection = timing
+    ? `${timing.reused ? 'warm' : 'new'} pool(total=${timing.totalCount} idle=${timing.idleCount} waiting=${timing.waitingCount})`
+    : '?';
+  logger.info(
+    `[channel-pg] inbox ${kind} read detail: connect=${timing?.connectMs ?? '?'}ms query=${timing?.queryMs ?? '?'}ms conn=${connection}`
+    + ` read=${Math.round(filterStartedAt - readStartedAt)}ms filter=${Math.round(performance.now() - filterStartedAt)}ms`
+    + ` rows=${rowCount} loopLagMax=${lagMonitor.read()}ms`,
+  );
+}
+
+/**
  * Read the mailbox from PG.
  *
  * @returns The filtered list items (newest first), or **null** when PG is
@@ -198,6 +223,8 @@ export async function readChannelInboxFromPg(
   status?: 'unread' | 'read' | 'all',
   workspaceId?: string
 ): Promise<MessageListItem[] | null> {
+  const readStartedAt = performance.now();
+  const lagMonitor = startEventLoopLagMonitor();
   try {
     // #4131 B15 — 101 body chars: filterMailboxRows builds the list preview
     // from substring(0,100) + length>100 ellipsis, exact parity on the first
@@ -206,10 +233,18 @@ export async function readChannelInboxFromPg(
       () => reader.getRooSyncMailbox(parseMachineWorkspace(machineId).machineId, { bodyChars: 101 }),
       'channel:mailbox'
     );
-    return filterMailboxRows(rows, machineId, status, workspaceId);
+    const filterStartedAt = performance.now();
+    const items = filterMailboxRows(rows, machineId, status, workspaceId);
+    logMailboxReadDetail('list', reader, readStartedAt, filterStartedAt, rows.length, lagMonitor);
+    return items;
   } catch (error) {
     reportChannelPgReadError(reader, error);
-    logger.warn('[channel-pg] mailbox read failed — caller should fall back to GDrive', { error: String(error) });
+    logger.warn('[channel-pg] mailbox read failed — caller should fall back to GDrive', {
+      error: String(error),
+      readMs: Math.round(performance.now() - readStartedAt),
+      timing: reader.takeLastMailboxQueryTiming?.() ?? null,
+      loopLagMax: `${lagMonitor.read()}ms`,
+    });
     return null;
   }
 }
@@ -290,6 +325,8 @@ export async function readChannelInboxPageFromPg(
 ): Promise<MessageListItem[] | null> {
   const pageMethod = reader.getRooSyncMailboxPage;
   if (typeof pageMethod !== 'function') return null;
+  const readStartedAt = performance.now();
+  const lagMonitor = startEventLoopLagMonitor();
   try {
     // 101 body chars, exactly as the full read: the preview is
     // substring(0,100) + length>100 ellipsis — parity on the first 101 chars
@@ -304,6 +341,7 @@ export async function readChannelInboxPageFromPg(
       }),
       'channel:mailbox'
     );
+    const filterStartedAt = performance.now();
     // The verdict stays the JS one: the rows go through the SAME
     // `filterMailboxRows` the full read uses, so the item status is
     // `perReaderStatus` — the single source of truth. The SQL already
@@ -316,10 +354,16 @@ export async function readChannelInboxPageFromPg(
         kept: items.length,
       });
     }
+    logMailboxReadDetail('page', reader, readStartedAt, filterStartedAt, rows.length, lagMonitor);
     return items;
   } catch (error) {
     reportChannelPgReadError(reader, error);
-    logger.warn('[channel-pg] paged mailbox read failed — caller should fall back to GDrive', { error: String(error) });
+    logger.warn('[channel-pg] paged mailbox read failed — caller should fall back to GDrive', {
+      error: String(error),
+      readMs: Math.round(performance.now() - readStartedAt),
+      timing: reader.takeLastMailboxQueryTiming?.() ?? null,
+      loopLagMax: `${lagMonitor.read()}ms`,
+    });
     return null;
   }
 }

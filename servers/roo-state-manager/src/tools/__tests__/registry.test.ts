@@ -1055,7 +1055,11 @@ describe('registry.ts - Tool Registration', () => {
             expect(warnSpy).toHaveBeenCalled();
             expect(warnSpy).toHaveBeenCalledWith(
                 `Tool call SLOW: touch_mcp_settings`,
-                { tool: 'touch_mcp_settings', elapsed: expect.stringContaining('ms') }
+                expect.objectContaining({
+                    tool: 'touch_mcp_settings',
+                    elapsed: expect.stringContaining('ms'),
+                    loopLagMax: expect.stringContaining('ms'),
+                })
             );
 
             // Clean up
