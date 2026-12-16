@@ -413,12 +413,31 @@ def test_failed_unlink_after_the_link_is_archived_and_adds_no_copy(
 def test_a_volume_that_cannot_tell_two_files_apart_never_loses_a_partial(
     tmp_path, monkeypatch
 ):
-    """``os.path.samefile`` answers True for two distinct files on such a volume.
+    """On such a volume two distinct files report the same identity.
 
-    The archive entry that holds the name is NOT the stale partial: the sweep
-    archives the partial under the next numbered name, never removes it as if
-    it were already archived (review of ms#2191 by myia-web1).
+    ``stat()`` gives every file the same ``(st_dev, st_ino)`` and
+    ``os.path.samefile`` answers True; the link count stays real. The archive
+    entry that holds the name is NOT the stale partial: the sweep archives the
+    partial under the next numbered name, never removes it as if it were
+    already archived (review of ms#2191 by myia-web1). The premise is staged on
+    ``Path.stat``, which the guard reads: patching ``os.path.samefile`` alone
+    left the ``st_nlink`` bar untested (review of ms#2191 by NanoClaw).
     """
+    real_stat = Path.stat
+
+    class _SameIdentity:
+        """A stat result whose file identity is the one every file has here."""
+
+        def __init__(self, real):
+            self._real = real
+
+        def __getattr__(self, name):
+            return 1 if name == "st_ino" else getattr(self._real, name)
+
+    def same_identity_stat(self, *args, **kwargs):
+        return _SameIdentity(real_stat(self, *args, **kwargs))
+
+    monkeypatch.setattr(Path, "stat", same_identity_stat)
     monkeypatch.setattr(os.path, "samefile", lambda path_a, path_b: True)
     notebook = tmp_path / "nb.ipynb"
     notebook.write_bytes(NOTEBOOK_BYTES)
