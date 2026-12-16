@@ -472,9 +472,14 @@ describe('VectorIndexer — #5367 a pass re-stamps the harness kind on earlier p
 	test('12. #5442 a group that measured zero is not asked again before the re-verify delay', async () => {
 		const { restampHarnessTurnKinds, RESTAMP_REVERIFY_MS } = await freshModule();
 		const restore = silenceConsole();
-		const clock = vi.spyOn(Date, 'now'); // calls through until it is given a return value
+		const clock = vi.spyOn(Date, 'now');
 		try {
 			const startedAt = Date.now();
+			// The module stamps its zero with its own Date.now(): it reads this test's clock from
+			// the first pass on. Left to call through, one real millisecond under load puts the
+			// stamp past `startedAt`, and the "at the delay" pass below is skipped (seen 16/12 in
+			// the full suite: the stamp at startedAt + 1 ms makes startedAt + delay fall short).
+			clock.mockReturnValue(startedAt);
 			restampPending(0);
 			taskSize(12);
 			const input = expansion(2);
