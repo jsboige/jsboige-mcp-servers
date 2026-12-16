@@ -624,12 +624,29 @@ export interface TaggedDashboardCensus {
  *                   148 ms cold -> 4.34 ms cold (first statement after a
  *                   cluster restart: cold shared buffers, OS cache not cold)
  * The all-dashboards form is therefore no longer the timeout risk it was, and
- * reading one key per call remains the cheap shape. Caveats, so no reader takes
- * these for a live measure: a synthetic corpus; a tag carried by a large part
- * of a key gains about 2.5x, not fiftyfold (the cost is then the rows served);
- * and the live cold measure on the real largest key is NOT in these numbers —
- * it needs migration 014 on the live store. Migration 014 carries the whole
- * measurement and the order of its rollback.
+ * reading one key per call remains the cheap shape; a tag carried by a large
+ * part of a key gains about 2.5x, not fiftyfold (the cost is then the rows
+ * served).
+ *
+ * Measured 15/12 20:28Z on the live store (pg.myia.io, PostgreSQL 18.7,
+ * shared_buffers 1 GB, migration 014 applied at 19:38Z; 169 073 rows, 159 234
+ * archived, workspace-CoursIA = 33 183 archived). Both forms were built from
+ * tagCensusWhere and run read-only, warm, `read = 0`, indexed passes after
+ * legacy passes, same rows before and after (row-by-row md5 equal):
+ *   with `key`, full rows : 233.1-273.3 ms (median 255.3) -> 5.6-13.1 ms
+ *                           (median 7.5) ; buffers 48 689 -> 1 001-1 007
+ *   with `key`, light rows: 274.5-338.1 ms (median 326.6) -> 10.4-19.9 ms
+ *                           (median 12.8) ; 48 723 -> 1 035
+ *   whole journal         : 1 353.8-1 506.9 ms (median 1 467.0) -> 4.5-8.5 ms
+ *                           (median 6.0) ; 206 527 -> 1 976
+ * The live store has no cold figure: the indexed form already ran there and
+ * the reader role has no way to evict buffers. What carries over to a cold
+ * host is the page count (about 1 000 instead of 48 700 for the same key). In
+ * production (16/12 05:48:59Z) a host rebuilt from this reader sent the
+ * indexed predicate on a workspace-CoursIA census — captured in
+ * pg_stat_activity, 10 ms server-side (state_change - query_start).
+ *
+ * Migration 014 carries the whole measurement and the order of its rollback.
  */
 export async function fetchTaggedDashboardMessages(
   tags: string[],
