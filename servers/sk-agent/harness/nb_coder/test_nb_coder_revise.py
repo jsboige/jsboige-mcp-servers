@@ -993,11 +993,11 @@ def _rev_args(tmp_path, trace, **kw):
     return SimpleNamespace(**base)
 
 
-def _stub_resume(monkeypatch, claim_rc=0, blocking=False):
+def _stub_resume(monkeypatch, claim_rc=0, blocking=False, claim=None):
     seen = {"loop": 0, "pr": 0}
     monkeypatch.setattr(D.subprocess, "run", lambda *a, **kw: SimpleNamespace(
         stdout="https://github.com/jsboige/CoursIA.git\n"))
-    monkeypatch.setattr(D, "check_claim", lambda *a: {"rc": claim_rc})
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"rc": claim_rc, **(claim or {})})
     monkeypatch.setattr(D, "app_token", lambda repo: "")
     monkeypatch.setattr(D, "read_conventions", lambda p: "")
     monkeypatch.setattr(D, "fetch_issue", lambda *a: {"title": "T", "body": "B",
