@@ -3,7 +3,8 @@
 # NEW in this tree (16/12): the failure class it pins (a build tranche that reasons to
 # BUILD_MAX_TOKENS and writes nothing, then pays a fresh retry that meets the same cap) was
 # measured on ai-01:vllm, CoursIA#32375, 4th pass (conveyor-20261203-reprise). This tree is
-# the source of truth.
+# the source of truth; the vllm copy of the sibling tests stays frozen at
+# 7a09e1caec22441d9402ab25a222206c8905bfe1 — never re-copy it over this tree.
 # -----------------------------------------------------------------------------
 """Offline tests for bisecting a build TRANCHE that came back EMPTY AT THE CAP.
 
