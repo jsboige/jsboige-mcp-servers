@@ -169,8 +169,12 @@ export function describeErrorWithCause(error: unknown, depth = 0): string {
  * po-2026 (15/12): the cache-content count failed on the tool's host while 192
  * identical probes from the same seat all answered (median 8 ms, max 88 ms) —
  * a kept-alive connection cut by the far end fails once and answers on the
- * next attempt. Any other error (timeout, 4xx, malformed answer) is NOT
- * retried: the refusal is meant to surface it.
+ * next attempt. Every error that is NOT a `fetch failed` wrapper — a
+ * Qdrant-side `Request Timeout`, a 4xx, a malformed answer — is NOT retried:
+ * the refusal is meant to surface it. `TypeError: fetch failed` is undici's
+ * transport wrapper whatever its cause, so a connect timeout
+ * (`UND_ERR_CONNECT_TIMEOUT`) gets the same single retry: at most one extra
+ * request, 250 ms later.
  */
 export const CACHE_CONTENT_CHECK_FETCH_RETRIES = 1;
 
@@ -336,7 +340,7 @@ export async function validateHashPathPrefix(
 			with_vector: false,
 		});
 	} catch (error) {
-		return { verified: 0, sampled: 0, read_error: error instanceof Error ? error.message : String(error) };
+		return { verified: 0, sampled: 0, read_error: describeErrorWithCause(error) };
 	}
 	const points = res?.points ?? res?.result?.points ?? [];
 	const out: PrefixValidation = { verified: 0, sampled: 0 };
@@ -402,7 +406,6 @@ export async function readWsWriterRecord(
 	client: QdrantLike,
 	collection: string,
 ): Promise<WsWriterRecord | null> {
-	const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
 	try {
 		if (typeof client.retrieve === 'function') {
 			const res: any = await client.retrieve(collection, {
@@ -424,8 +427,9 @@ export async function readWsWriterRecord(
 		return null;
 	} catch (error) {
 		throw new Error(
-			`cannot read the ws-writer sentinel on ${collection} (${describe(error)}) — a failed read is not ` +
-			`"no writer": a foreign owner could be hidden behind it. Nothing was written.`
+			`cannot read the ws-writer sentinel on ${collection} (${describeErrorWithCause(error)}) — a failed read is not ` +
+			`"no writer": a foreign owner could be hidden behind it. Nothing was written.`,
+			{ cause: error }
 		);
 	}
 }
@@ -624,7 +628,8 @@ async function contentPointIdsForFile(client: QdrantLike, collection: string, re
 			// writer exists to prevent. Refuse instead.
 			throw new Error(
 				`cannot read existing points of ${relNative} in ${collection} ` +
-				`(${describeErrorWithCause(error)}) — refusing to skip the stale purge.`
+				`(${describeErrorWithCause(error)}) — refusing to skip the stale purge.`,
+				{ cause: error }
 			);
 		}
 		for (const p of res?.points ?? res?.result?.points ?? []) ids.push(String(p.id));
@@ -688,7 +693,8 @@ async function filesWithContentPoints(
 					}
 					throw new Error(
 						`cannot count the content points of ${relNative} in ${collection} ` +
-						`(${describeErrorWithCause(error)}) — refusing to trust a cache hit blind (#4938).`
+						`(${describeErrorWithCause(error)}) — refusing to trust a cache hit blind (#4938).`,
+						{ cause: error }
 					);
 				}
 			}
@@ -730,7 +736,8 @@ async function scrollCachePoints(
 			// whole corpus AND miss the deleted-file GC. Refuse like the others.
 			throw new Error(
 				`cannot read the writer cache points of ${collection} ` +
-				`(${describeErrorWithCause(error)}) — refusing to re-index blind.`
+				`(${describeErrorWithCause(error)}) — refusing to re-index blind.`,
+				{ cause: error }
 			);
 		}
 		for (const p of res?.points ?? res?.result?.points ?? []) {
@@ -1297,7 +1304,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				landed.add(b.id);
 			}
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
+			const message = describeErrorWithCause(error);
 			report.batches_failed++;
 			const affected = Array.from(new Set(batch.map((b) => b.relPath)));
 			const preview = affected.slice(0, 3).join(', ') + (affected.length > 3 ? `, +${affected.length - 3} more` : '');

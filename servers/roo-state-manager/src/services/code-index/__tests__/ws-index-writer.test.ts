@@ -1038,16 +1038,25 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 		const deletesBefore = fake.deleteCalls.length;
 
 		let attempts = 0;
+		const original = Object.assign(new TypeError('fetch failed'), {
+			cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+		});
 		(fake as any).count = async () => {
 			attempts++;
-			throw Object.assign(new TypeError('fetch failed'), {
-				cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
-			});
+			throw original;
 		};
 		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
-		const outcome = runWsIndexWriter({ ...second, dryRun: false });
-		await expect(outcome).rejects.toThrow(/refusing to trust a cache hit blind/);
-		await expect(outcome).rejects.toThrow(/fetch failed — cause: other side closed \[UND_ERR_SOCKET\]/);
+		let caught: unknown;
+		try {
+			await runWsIndexWriter({ ...second, dryRun: false });
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect((caught as Error).message).toMatch(/refusing to trust a cache hit blind/);
+		expect((caught as Error).message).toMatch(/fetch failed — cause: other side closed \[UND_ERR_SOCKET\]/);
+		// the transport error itself is kept as `cause`, not only rendered in the text
+		expect((caught as Error).cause).toBe(original);
 		// one attempt + the single retry, no more
 		expect(attempts).toBe(1 + CACHE_CONTENT_CHECK_FETCH_RETRIES);
 		expect(fake.upsertCalls).toHaveLength(upsertsBefore);
