@@ -1259,7 +1259,169 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
             "pair": name}
 
 
-def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
+_NAV_FILTER = None
+
+
+def _nav_filter():
+    """Lazy load of the bounded nav-insertion reseal filter (same folder)."""
+    global _NAV_FILTER
+    if _NAV_FILTER is None:
+        spec = importlib.util.spec_from_file_location(
+            "nb_coder_nav_reseal_filter",
+            Path(__file__).resolve().with_name("nb_coder_nav_reseal_filter.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _NAV_FILTER = mod
+    return _NAV_FILTER
+
+
+def _pair_intent_fields(worktree: Path, pair_name: str) -> dict | None:
+    """`python:` member (and siblings) of the registered pair `pair_name`,
+    read flat from `twin_pairs.d/*.yaml` intent files (no yaml import)."""
+    d = worktree / TWIN_PAIRS_DIR
+    if not d.is_dir():
+        return None
+    for f in sorted(d.glob("*.yaml")):
+        if f.name.startswith("_"):
+            continue
+        text = f.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"^-\s+name:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text, re.MULTILINE)
+        if not m or m.group(1).strip() != pair_name:
+            continue
+        fields = {"name": pair_name}
+        for key in ("python", "csharp", "rust"):
+            mk = re.search(rf"^\s+{key}:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text,
+                           re.MULTILINE)
+            if mk:
+                fields[key] = mk.group(1).strip()
+        return fields
+    return None
+
+
+def _latest_attestation(worktree: Path, pair_name: str) -> dict | None:
+    """The pair's last attestation (highest zero-padded index file)."""
+    d = worktree / TWIN_PAIRS_DIR / _slug(pair_name)
+    files = sorted(p for p in d.glob("*.yaml")) if d.is_dir() else []
+    if not files:
+        return None
+    out = {"file": files[-1].relative_to(worktree).as_posix()}
+    for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^([a-z_]+):\s*'?([^'\n]*)'?\s*$", line)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
+    """Read-only half of ``nav_filter_reseal``: all the refusal checks, the
+    filter decision and the reason text. Returns ``{"ok", "matched", "why",
+    "filter", "reason", "stale"}``; writes nothing (the replay on past port
+    commits calls this directly)."""
+    navf = _nav_filter()
+    notebook = notebook.replace("\\", "/")
+    out: dict = {"ok": False, "matched": False}
+    _, lang = split_port_name(notebook)
+    if lang != "Rust":
+        return out | {"why": f"not a Rust port ({lang})"}
+    intent = _pair_intent_fields(worktree, pair_name) or {}
+    py = intent.get("python", "").replace("\\", "/")
+    if not py:
+        return out | {"why": "pair python member not found in twin_pairs.d"}
+    att = _latest_attestation(worktree, pair_name)
+    if not att or not att.get("python_sha") or not att.get("content_python_sha"):
+        return out | {"why": "no attestation with python_sha/content_python_sha"}
+    attested_git, attested_content = att["python_sha"], att["content_python_sha"]
+    rc, parent_sha = _git(worktree, "rev-parse", f"HEAD^:{py}")
+    parent_sha = parent_sha.strip()
+    if rc != 0 or not parent_sha:
+        return out | {"why": f"parent blob of {py} unreadable"}
+    if parent_sha != attested_git:
+        return out | {"why": f"base périmée : parent {parent_sha[:12]} != blob "
+                             f"attesté {attested_git[:12]}", "stale": True}
+    rc, target_sha = _git(worktree, "rev-parse", f"HEAD:{notebook}")
+    if rc != 0 or not target_sha.strip():
+        return out | {"why": f"cible absente à HEAD : {notebook}"}
+    rc, base_text = _git(worktree, "cat-file", "-p", attested_git)
+    if rc != 0:
+        return out | {"why": "blob attesté illisible (objet absent du dépôt)"}
+    try:
+        got_content = navf.content_sha(base_text)
+    except ValueError as exc:
+        return out | {"why": f"blob attesté illisible : {exc}"}
+    if got_content != attested_content:
+        return out | {"why": f"attestation incohérente : contenu {got_content[:12]} "
+                             f"!= content_python_sha {attested_content[:12]}",
+                      "stale": True}
+    rc, head_text = _git(worktree, "show", f"HEAD:{py}")
+    if rc != 0:
+        return out | {"why": f"jumeau illisible à HEAD : {py}"}
+    fres = navf.filter_nav_only_change(
+        base_text, head_text, twin_rel=py, target_name=Path(notebook).name)
+    out["filter"] = fres
+    if not fres.get("ok"):
+        return out | {"why": fres.get("why") or "filtre : refus"}
+    reason = navf.build_reason(
+        fres, twin_rel=py, target_name=Path(notebook).name,
+        attested_git_sha=attested_git, attested_content_sha=attested_content,
+        attested_file=att.get("file", "?"))
+    return out | {"matched": True, "reason": reason,
+                  "attested_file": att.get("file")}
+
+
+def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
+                      lane: str) -> dict:
+    """Bounded AUTOMATIC reseal when the organ refused an asymmetric drift.
+
+    Defect (step 5, Rust ports of CoursIA, 15..17/12): `plan_nav_link` appends
+    the inbound edge to the Python twin; the twin blob changes, its registered
+    counterpart does not, `check_twin_parity.py --update` (and `--force`)
+    refuses as `asymetrique` (#22267) and the guard `twin-parity-changed`
+    stays red with no attestation to commit.
+
+    This path writes nothing itself. It admits the reseal ONLY when ALL hold
+    (`nav_filter_assess`): the port is a Rust port; the pair is registered
+    with a Python member; the parent commit's twin blob IS the pair's latest
+    attested blob (a stale attestation is refused); the target exists at
+    HEAD; and the ONLY difference parent twin -> HEAD twin is one of the two
+    canonical generated shapes (extended nav bar / final pointer), target =
+    the Rust sister of this twin, no other cell, key, output, order or prose
+    change (`nb_coder_nav_reseal_filter.filter_nav_only_change`). It then
+    hands a narrow machine reason to the repo's own organ (`--update --reason
+    … --audit-kind measured` — automatic provenance, never a simulated
+    `manual` audit, never a general reason) and replays `--check`.
+    """
+    out = nav_filter_assess(worktree, pair_name, notebook)
+    if not out.get("matched"):
+        return out
+    reason = out["reason"]
+    proc = run_guard_bounded(
+        ["scripts/notebook_tools/check_twin_parity.py", "--update",
+         "--pair", pair_name, "--by", lane, "--reason", reason,
+         "--audit-kind", "measured"],
+        cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+    audit = _status(worktree, TWIN_PAIRS_DIR.as_posix())
+    if getattr(proc, "timed_out", False) or proc.returncode != 0 or not audit:
+        return out | {"ok": False,
+                      "why": f"organe : rc={getattr(proc, 'returncode', None)} "
+                             f"audit={len(audit)}",
+                      "rc": getattr(proc, "returncode", None),
+                      "audit_files": audit,
+                      "tail": ((proc.stdout or "") + (proc.stderr or ""))[-400:]}
+    chk = run_guard_bounded(
+        ["scripts/notebook_tools/check_twin_parity.py", "--check",
+         "--pair", pair_name],
+        cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+    if getattr(chk, "timed_out", False) or chk.returncode != 0:
+        return out | {"ok": False,
+                      "why": f"rejeu --check rc={getattr(chk, 'returncode', None)}",
+                      "audit_files": audit,
+                      "tail": ((chk.stdout or "") + (chk.stderr or ""))[-400:]}
+    return out | {"ok": True, "reason": reason, "audit_files": audit,
+                  "check_rc": 0}
+
+
+def reseal_pair(worktree: Path, pair_name: str, lane: str,
+                notebook: str | None = None) -> dict:
     """Re-seal a pair with the repo's own tool (``check_twin_parity.py
     --update``), like the lot-1 hand reseal. Records the git blob SHAs AT
     HEAD, so the notebook, README row and inbound link must already be
@@ -1267,7 +1429,10 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
     blob-only on a content change (measured po-2028): before retrying with
     ``--force``, the pair's OWN check decides whether a seal is actually
     missing -- a forced duplicate attestation on an already-sealed pair would
-    be exactly the false audit the registry's design gate forbids (#9399)."""
+    be exactly the false audit the registry's design gate forbids (#9399).
+    When both refusals are the asymmetric drift of a canonical nav insertion
+    (Rust port), the bounded automatic filter ``nav_filter_reseal`` is tried
+    last -- never on anything else."""
     out = {"pair": pair_name, "forced": False}
 
     def _run(*extra: str) -> subprocess.CompletedProcess:
@@ -1303,6 +1468,16 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
     if out["ok"]:
         out["superseded"] = drop_superseded_attestations(
             worktree, pair_name, lane, audit)
+    elif notebook:
+        # Asymmetric drift refused by the organ: bounded automatic filter.
+        auto = nav_filter_reseal(worktree, pair_name, notebook, lane)
+        out["nav_filter"] = auto
+        if auto.get("ok"):
+            out.update({"ok": True, "auto_nav_filter": True, "rc": 0,
+                        "audit_files": auto.get("audit_files", []),
+                        "tail": (auto.get("reason") or "")[-400:]})
+            out["superseded"] = drop_superseded_attestations(
+                worktree, pair_name, lane, out["audit_files"])
     return out
 
 
@@ -2816,7 +2991,7 @@ def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
     pair = find_twin_pair(worktree, source_nb)
     if not pair:
         return {"registered": reg, "why": "no pair to seal"}
-    reseal = reseal_pair(worktree, pair, lane)
+    reseal = reseal_pair(worktree, pair, lane, notebook)
     if reg.get("registered") or reseal.get("audit_files"):
         _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
         msg = (f"Chore(twin-parity): rescelle « {pair} » après intégration "
