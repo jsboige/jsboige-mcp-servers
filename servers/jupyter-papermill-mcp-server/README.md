@@ -224,6 +224,9 @@ journaux). Le plafond de durée de l'outil suit la valeur retenue : 120 s avec l
 (30 s + 90 s de marge pour le lancement du processus et le nettoyage d'un démarrage échoué), la valeur
 retenue + 90 s au-delà.
 
+Allonger l'attente ne sert à rien si le noyau ne peut pas joindre son client : un noyau lancé dans
+une VM WSL en mode réseau `nat` n'atteint pas les ports de bouclage de l'hôte et ne répond jamais.
+
 Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
 `PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
 (activée par défaut), `PAPERMILL_MCP_KERNEL_LOG_DIR` choisit leur dossier.
