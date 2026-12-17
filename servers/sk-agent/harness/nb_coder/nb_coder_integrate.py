@@ -1567,7 +1567,11 @@ NONDETERMINISTIC_RE = re.compile(r"\bat 0x[0-9a-fA-F]{6,}")
 # Short outputs only -- a long cell that mentions a version still carries results.
 ENV_BANNER_RE = re.compile(
     r"(?im)\bPython\s+3\.\d+|\bversion\b\s*[:=]?\s*v?\d+\.\d+"
-    r"|^\s*[\w.-]+\s*[:=]\s*v?\d+\.\d+\.\d+\s*$")
+    r"|^\s*[\w.-]+\s*[:=]\s*v?\d+\.\d+\.\d+\s*$"
+    # A configuration announcement (« Configuration terminee: numpy, matplotlib »,
+    # CoursIA#32623 c2): the libraries a twin loaded, not a result -- each twin
+    # names its own, and no port can be asked to print Python's.
+    r"|^\s*configuration\s+(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b")
 ENV_BANNER_MAX_LINES = 6
 
 
@@ -1680,11 +1684,52 @@ def _first_diff(ref: str, other: str) -> str:
 
 DIFF_CONTEXT_BEFORE = 20
 DIFF_WINDOW = 60
+# Differing lines a conformance divergence names before it counts the rest.
+DIFF_LINES_MAX = 12
 
 
 def _window(line: str, start: int) -> str:
     cut = line[start:start + DIFF_WINDOW]
     return ("…" if start else "") + cut + ("…" if start + DIFF_WINDOW < len(line) else "")
+
+
+def _diff_lines(ref: str, other: str, max_lines: int = DIFF_LINES_MAX) -> str:
+    """Every differing line of two outputs, oldest first, bounded: the repair
+    loop reads the WHOLE gap. The first phrase is `_first_diff`'s own.
+    Measured 17/12 (CoursIA#32522 c2): a 24-line table whose 8 rows printed
+    `0` for `0.00` showed its first row only -- the revision fixed that row
+    and failed on the next. Lines are paired by their longest common runs, so
+    a line the port adds does not make every later line read as different."""
+    a, b = ref.split("\n"), other.replace("\r\n", "\n").split("\n")
+    phrases: list[str] = []
+    total = 0
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for d in range(max(i2 - i1, j2 - j1)):
+            total += 1
+            if len(phrases) >= max_lines:
+                continue
+            if d < i2 - i1 and d < j2 - j1:
+                la, lb = a[i1 + d], b[j1 + d]
+                if la.strip() == lb.strip():
+                    la, lb = repr(la), repr(lb)
+                col = next((c for c, (x, y) in enumerate(zip(la, lb)) if x != y),
+                           min(len(la), len(lb)))
+                start = max(0, col - DIFF_CONTEXT_BEFORE)
+                phrases.append(f"ligne {i1 + d + 1} : « {_window(lb, start)} » contre "
+                               f"« {_window(la, start)} » côté Python")
+            elif d < i2 - i1:
+                phrases.append(f"ligne {i1 + d + 1} : « {_window(a[i1 + d], 0)} » côté "
+                               "Python, absente côté Rust")
+            else:
+                phrases.append(f"ligne {j1 + d + 1} : « {_window(b[j1 + d], 0)} » en plus "
+                               "côté Rust")
+    if not phrases:
+        return "texte identique"
+    return " ; ".join(phrases) + (f" ; … et {total - len(phrases)} autre(s) ligne(s)"
+                                  if total > len(phrases) else "")
 
 
 def _label_lines(text: str) -> dict[str, str]:
@@ -1739,6 +1784,237 @@ def rich_output_cells(path: Path) -> set[int]:
 def is_env_banner(text: str) -> bool:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     return 0 < len(lines) <= ENV_BANNER_MAX_LINES and bool(ENV_BANNER_RE.search(text))
+
+
+# ------------------------------------------------- noise around result lines
+# Rust ports, 17/12: of the 26 conformance findings of five stuck grains
+# (CoursIA#32522, #32519, #32595, #32644, #32623) 11 were none of the port's
+# doing. A progress bar (`  0%|          | 0/100 [00:00<?, ?it/s]`, redrawn
+# after each `\r`) is not a result, on either side; the evcxr `Timing: true`
+# line reports a kernel directive; `true` is Rust's spelling of `True`; `12.0`
+# is `12`. The stray `()` is NOT noise here: it stays a divergence
+# (CoursIA#27803, `test_stray_unit_is_a_divergence_never_smoothed`) and the
+# stage-3 gate `unit-result` carries its fix.
+PROGRESS_RE = re.compile(r"[ \t]*\d+%\|[^|\n\r]*\|[^\n\r]*")
+KERNEL_TIMING_RE = re.compile(r"[ \t]*Timing:[ \t]*(?:true|false)[ \t]*")
+_PROG_SRC = r"[ \t]*\d+%\|[^|\n\r]*\|[^\n\r]*"
+_TIMING_SRC = r"[ \t]*Timing:[ \t]*(?:true|false)[ \t]*"
+# A standalone number of an output line (`12`, `0.00e+00`, `1,5`): never part
+# of a word, an identifier or a version (`v1.2.3` stays text).
+NUM_SRC = r"-?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?"
+NUM_TOKEN_RE = re.compile(r"(?<![\w.])(" + NUM_SRC + r")(?![\w.])")
+BOOL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:True|true|False|false)(?![A-Za-z0-9_])")
+
+
+def _bool_fold(line: str) -> str:
+    return BOOL_TOKEN_RE.sub(lambda m: m.group(0).lower(), line)
+
+
+def _line_tokens(line: str) -> list[tuple[str, str]]:
+    """`[("t", text), ("n", number), …]`: the line cut on its standalone numbers."""
+    toks, pos = [], 0
+    for m in NUM_TOKEN_RE.finditer(line):
+        if m.start() > pos:
+            toks.append(("t", line[pos:m.start()]))
+        toks.append(("n", m.group(1)))
+        pos = m.end()
+    if pos < len(line):
+        toks.append(("t", line[pos:]))
+    return toks
+
+
+def _line_class(py_line: str, rs_line: str) -> str | None:
+    """`same`, `bool` (True/true), `num` (same text, same numbers, another
+    spelling) -- or None: a real difference, which stays a divergence."""
+    if py_line == rs_line:
+        return "same"
+    if _bool_fold(py_line) == _bool_fold(rs_line):
+        return "bool"
+    a, b = _line_tokens(py_line), _line_tokens(rs_line)
+    if [k for k, _ in a] != [k for k, _ in b]:
+        return None
+    num = False
+    for (ka, ta), (_, tb) in zip(a, b):
+        if ka == "t":
+            if _bool_fold(ta) != _bool_fold(tb):
+                return None
+        elif float(ta.replace(",", ".")) != float(tb.replace(",", ".")):
+            return None
+        else:
+            num = True
+    return "num" if num else None
+
+
+def _result_lines(text: str, rust: bool) -> list[str]:
+    """The lines that carry a result: split on `\n` then `\r` (a progress bar
+    is redrawn after each `\r`), blank fragments and progress bars dropped on
+    both sides, the kernel's `Timing` line dropped on the Rust side."""
+    out: list[str] = []
+    for line in text.split("\n"):
+        for fr in line.split("\r"):
+            if not fr.strip() or PROGRESS_RE.fullmatch(fr):
+                continue
+            if rust and KERNEL_TIMING_RE.fullmatch(fr):
+                continue
+            out.append(fr.rstrip())
+    return out
+
+
+def _dropped(text: str, rust: bool) -> dict[str, int]:
+    out = {"progress": 0, "timing": 0, "blank": 0}
+    for line in text.split("\n"):
+        for fr in line.split("\r"):
+            if not fr.strip():
+                out["blank"] += 1
+            elif PROGRESS_RE.fullmatch(fr):
+                out["progress"] += 1
+            elif rust and KERNEL_TIMING_RE.fullmatch(fr):
+                out["timing"] += 1
+    return out
+
+
+def _checker_value(text: str, spec: dict) -> float | str | None:
+    """What the repo checker reads for one side: its extraction (`re.search`
+    DOTALL, first group, strip), then its `float` or `text` transform. A
+    MIRROR of `check_rust_conformance.py`: the generator writes no measure
+    the organ would read otherwise. The organ's `float` keeps the FIRST
+    number of the region and no exponent (`1e-05` reads 1): the generator
+    never leans on it for a value it did not already compare exactly."""
+    region = _extract(text, spec["pattern"])
+    if region is None:
+        return None
+    if spec.get("transform") == "float":
+        m = re.search(r"-?\d+(?:[.,]\d+)?", region)
+        return None if m is None else float(m.group(0).replace(",", "."))
+    return region
+
+
+def _sequence_pattern(lines: list[str], rust: bool, cap: int = 0) -> str:
+    """Anchored on the WHOLE cell (start to end): the result lines in order
+    and in number, each on its own line, nothing but noise between them; the
+    compared value is line `cap`. One flat separator (a mandatory line break,
+    then a loop that never matches empty): no nested quantifier, so a long
+    cell cannot make the checker backtrack."""
+    noise = "(?:" + _PROG_SRC + ("|" + _TIMING_SRC if rust else "") + ")"
+    lead = r"[ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
+    sep = r"[ \t]*[\r\n][ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
+    pieces = ["(" + re.escape(l) + ")" if k == cap else re.escape(l)
+              for k, l in enumerate(lines)]
+    return r"\A" + lead + pieces[0] + "".join(sep + p for p in pieces[1:]) + lead + r"\Z"
+
+
+def _number_pattern(line: str, rank: int) -> str:
+    """The line, anchored on its own (`(?m)^…$`), every standalone number a
+    `NUM` class and the number of rank `rank` the captured group."""
+    parts, pos, k = [], 0, 0
+    for m in NUM_TOKEN_RE.finditer(line):
+        parts.append(re.escape(line[pos:m.start()]))
+        k += 1
+        parts.append("(" + NUM_SRC + ")" if k == rank else "(?:" + NUM_SRC + ")")
+        pos = m.end()
+    parts.append(re.escape(line[pos:]))
+    return r"(?m)^[ \t]*" + "".join(parts) + r"[ \t]*\r?$"
+
+
+def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str) -> dict | None:
+    """The strict measure of a segment failed although the port prints the
+    Python twin's result lines: same lines, same order, same number -- around
+    noise, with Rust's spelling of a boolean or of a number. What replaces the
+    strict measure:
+
+    * `mid`, a SEQUENCE measure: one pattern per side, anchored on the whole
+      cell, so any missing, extra or different line makes the checker fail
+      (`motif absent`) exactly as before. Its compared value is the first
+      strictly identical line (the first line otherwise): `case_insensitive`
+      when a boolean differs in case only, `transform: float` when that line
+      differs in number spelling only;
+    * `c<i>_l<k>_n<j>`, one measure per respelled number: the generator
+      compared the two values EXACTLY (tolerance 0) before writing it.
+
+    None whenever anything else differs -- or whenever the organ, on the
+    generator's own mirror of its reading, would not read a measure the same
+    on both sides: the strict divergence stands."""
+    py_l, rs_l = _result_lines(py_txt, False), _result_lines(rs_txt, True)
+    n = len(py_l)
+    if not py_l or len(rs_l) != n:
+        return None
+    kinds = [_line_class(a, b) for a, b in zip(py_l, rs_l)]
+    if any(k is None for k in kinds):
+        return None
+    bool_case = "bool" in kinds
+    cap = kinds.index("same") if "same" in kinds else 0
+    transform = "float" if kinds[cap] == "num" else "text"
+    pat_py = _sequence_pattern(py_l, False, cap)
+    pat_rs = _sequence_pattern(rs_l, True, cap)
+    if (_extract(py_txt, pat_py) != py_l[cap].strip()
+            or _extract(rs_txt, pat_rs) != rs_l[cap].strip()):
+        return None
+    seq: dict = {"id": mid, "tolerance": 0, "reference": "python",
+                 "sides": {"python": {"cell": i, "pattern": pat_py, "transform": transform},
+                           "rust": {"cell": i, "pattern": pat_rs, "transform": transform}}}
+    if bool_case:
+        seq["case_insensitive"] = True
+    measures: list[dict] = [seq]
+    for k, (kind, a, b) in enumerate(zip(kinds, py_l, rs_l), 1):
+        if kind != "num":
+            continue
+        j = 0
+        for (ka, va), (_, vb) in zip(_line_tokens(a), _line_tokens(b)):
+            if ka != "n":
+                continue
+            j += 1
+            if va == vb:
+                continue
+            if "e" in va.lower() or "e" in vb.lower():
+                # Exponent notation: the organ's `float` would compare two
+                # mantissas, not two values (`1e-05` is `0.00001`). Not ours to
+                # write -- the strict divergence names the line.
+                return None
+            pp, pr = _number_pattern(a, j), _number_pattern(b, j)
+            if _extract(py_txt, pp) != va or _extract(rs_txt, pr) != vb:
+                return None
+            measures.append({
+                "id": f"c{i}_l{k}_n{j}", "tolerance": 0, "reference": "python",
+                "description": (f"Ligne {k} de la cellule {i}, nombre {j} : même valeur "
+                                f"exacte côté Rust, écriture seule différente "
+                                f"(« {va} » côté Python, « {vb} » côté Rust)"),
+                "sides": {"python": {"cell": i, "pattern": pp, "transform": "float"},
+                          "rust": {"cell": i, "pattern": pr, "transform": "float"}}})
+    # Read back as the organ will: a measure it would not read equal on both
+    # sides is a measure the generator must not write.
+    for m in measures:
+        values = []
+        for side, txt in (("python", py_txt), ("rust", rs_txt)):
+            v = _checker_value(txt, m["sides"][side])
+            if v is None:
+                return None
+            values.append(v)
+        if m.get("case_insensitive"):
+            if str(values[0]).strip().lower() != str(values[1]).strip().lower():
+                return None
+        elif values[0] != values[1]:
+            return None
+    respelled = len(measures) - 1
+    seq["description"] = (
+        f"Sortie de la cellule {i} : {n} ligne(s) résultat, dans le même ordre et "
+        "identiques au jumeau Python, barres de progression et lignes du noyau exceptées"
+        + (" ; booléens comparés sans casse (True/true)" if bool_case else "")
+        + (f" ; {respelled} nombre(s) de même valeur exacte écrits autrement, "
+           "mesurés un à un ci-dessous" if respelled else ""))
+    seen = _dropped(py_txt, False)
+    rs_seen = _dropped(rs_txt, True)
+    seen["progress"] += rs_seen["progress"]
+    seen["timing"] = rs_seen["timing"]
+    bits = [f"{seen[key]} {word}" for key, word in
+            (("progress", "barre(s) de progression"),
+             ("timing", "ligne(s) « Timing » du noyau Rust"),
+             ("blank", "ligne(s) vide(s)")) if seen[key]]
+    note = (f"{mid}: séquence de {n} ligne(s) résultat identique(s) au jumeau Python"
+            + (f" ; bruit ignoré : {', '.join(bits)}" if bits else "")
+            + (" ; casse des booléens ignorée" if bool_case else "")
+            + (f" ; {respelled} nombre(s) de même valeur exacte, mesurés un à un"
+               if respelled else ""))
+    return {"measures": measures, "note": note}
 
 
 # --------------------------------------------------------- spec `## Tolerances`
@@ -2466,9 +2742,21 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 skipped.append(f"{mid}: côté Rust déclaré absent -- {absent_reason}")
                 spec_absent.append({"id": mid, "cell": i, "reason": absent_reason})
             elif not strict_ok:
+                soft = None
+                if len(segs) == 1 and got is not None and rs_txt:
+                    # The port prints the Python twin's result lines around
+                    # noise: the strict measure gives way to a sequence
+                    # measure (and one exact measure per respelled number).
+                    # Anything else -- a missing, an extra or a different
+                    # line -- stays a divergence, and says every one of them.
+                    soft = _normalized_measures(i, mid, py_out[i], rs_txt)
+                if soft is not None:
+                    measures.extend(soft["measures"])
+                    skipped.append(soft["note"])
+                    continue
                 text = ("la cellule Rust n'imprime rien" if not rs_txt
                         else "les lignes-ancres de durée du segment Python manquent"
-                        if got is None else _first_diff(seg["text"], got))
+                        if got is None else _diff_lines(seg["text"], got))
                 held = [r for r in all_rows.get(i, [])
                         if _spec_one_row_kind(r) in ("invariants", "mixed")]
                 if held:
@@ -2630,8 +2918,10 @@ def render_conformance_yaml(built: dict) -> str:
     lines += [f"  rust: {e['rust']}", "  measures:"]
     for m in e["measures"]:
         lines += [f"    - id: {m['id']}", f"      description: {_yq(m['description'])}",
-                  f"      tolerance: {m['tolerance']}", f"      reference: {m['reference']}",
-                  "      sides:"]
+                  f"      tolerance: {m['tolerance']}", f"      reference: {m['reference']}"]
+        if m.get("case_insensitive"):
+            lines.append("      case_insensitive: true")
+        lines.append("      sides:")
         for side in ("python", "rust", "csharp"):
             spec = m["sides"].get(side)
             if spec is None:
