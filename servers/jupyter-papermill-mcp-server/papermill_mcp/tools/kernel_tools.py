@@ -9,6 +9,7 @@ import logging
 from typing import Any, Dict, Optional, Literal
 
 from mcp.server.fastmcp import FastMCP
+from ..core.jupyter_manager import DEFAULT_KERNEL_START_TIMEOUT
 from ..services.kernel_service import KernelService
 from ..config import MCPConfig
 
@@ -17,6 +18,30 @@ logger = logging.getLogger(__name__)
 # Global service instance
 _kernel_service: Optional[KernelService] = None
 _config: Optional[MCPConfig] = None
+
+# Transport cap of manage_kernel (#2206): start can take longer (kernel
+# init), the other actions should be fast.
+MGMT_START_TIMEOUT = 120.0
+MGMT_FAST_TIMEOUT = 30.0
+# #5458: the start cap follows the handshake wait resolved for that kernel.
+# The historical flat 120 s is the 30 s default wait plus these 90 s, which
+# cover the process launch and the bounded failed-start cleanup (tree kill +
+# 15 s shutdown). A configured wait of 120 s or more used to be pre-empted by
+# the flat cap.
+KERNEL_START_CAP_MARGIN = MGMT_START_TIMEOUT - DEFAULT_KERNEL_START_TIMEOUT
+
+
+def _kernel_mgmt_timeout(action: str, handshake_wait: Optional[float]) -> float:
+    """
+    Transport cap of manage_kernel for ``action`` (#2206, #5458).
+
+    ``handshake_wait`` is the start wait resolved for the kernel; None (no
+    kernel name yet) sizes the cap for the default wait.
+    """
+    if action != "start":
+        return MGMT_FAST_TIMEOUT
+    wait = DEFAULT_KERNEL_START_TIMEOUT if handshake_wait is None else handshake_wait
+    return max(MGMT_START_TIMEOUT, wait + KERNEL_START_CAP_MARGIN)
 
 
 def initialize_kernel_tools(
@@ -287,9 +312,16 @@ def register_kernel_tools(app: FastMCP) -> None:
             logger.info(f"Managing kernel with action: {action}")
             service = get_kernel_service()
 
-            # Transport timeout for kernel management ops (#2206)
-            # Start can take longer (kernel init), others should be fast
-            mgmt_timeout = 120 if action == "start" else 30
+            # Transport timeout for kernel management ops (#2206). Start can
+            # take longer (kernel init), others should be fast. #5458: the
+            # start cap follows the handshake wait resolved for that kernel,
+            # so a configured wait is never pre-empted by the cap.
+            handshake_wait = (
+                service.kernel_start_timeout(kernel_name)
+                if action == "start" and kernel_name
+                else None
+            )
+            mgmt_timeout = _kernel_mgmt_timeout(action, handshake_wait)
 
             async def _manage():
                 return await service.manage_kernel_consolidated(
@@ -304,10 +336,10 @@ def register_kernel_tools(app: FastMCP) -> None:
             return result
         except asyncio.TimeoutError:
             logger.error(
-                f"manage_kernel timed out ({mgmt_timeout}s) for action: {action}"
+                f"manage_kernel timed out ({mgmt_timeout:g}s) for action: {action}"
             )
             return {
-                "error": f"Kernel management timed out ({mgmt_timeout}s)",
+                "error": f"Kernel management timed out ({mgmt_timeout:g}s)",
                 "action": action,
                 "kernel_id": kernel_id,
                 "status": "timeout",

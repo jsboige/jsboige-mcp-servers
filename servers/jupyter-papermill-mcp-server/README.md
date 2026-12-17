@@ -209,6 +209,25 @@ export JUPYTER_MCP_LOG_LEVEL=DEBUG
 export JUPYTER_MCP_MAX_KERNELS=5
 ```
 
+#### Démarrage d'un noyau lent
+
+`manage_kernel(action="start")` attend par défaut **30 s** que le noyau réponde (un noyau Rust
+`evcxr` à froid a été mesuré à 39,6 s). Cette attente se règle, par ordre de priorité :
+
+1. métadonnées du kernelspec (`kernel.json`) : `"metadata": {"kernel_start_timeout": 90}` — en
+   secondes, pour ce noyau seulement ;
+2. variable d'environnement du serveur : `PAPERMILL_MCP_KERNEL_START_TIMEOUT=90` — pour tous les noyaux ;
+3. sinon 30 s.
+
+Une valeur qui n'est pas un nombre de secondes positif et fini est ignorée (avertissement dans les
+journaux). Le plafond de durée de l'outil suit la valeur retenue : 120 s avec le réglage par défaut
+(30 s + 90 s de marge pour le lancement du processus et le nettoyage d'un démarrage échoué), la valeur
+retenue + 90 s au-delà.
+
+Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
+`PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
+(activée par défaut), `PAPERMILL_MCP_KERNEL_LOG_DIR` choisit leur dossier.
+
 ### Utilisation avec un client MCP
 
 ```python

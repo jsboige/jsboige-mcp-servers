@@ -12,7 +12,9 @@ unchanged 30 s default. An unusable value is ignored and the next source
 applies.
 """
 
-from unittest.mock import MagicMock, patch
+import asyncio
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from jupyter_client.kernelspec import NoSuchKernel
@@ -21,6 +23,8 @@ from papermill_mcp.core.jupyter_manager import (
     DEFAULT_KERNEL_START_TIMEOUT,
     KERNEL_START_TIMEOUT_ENV,
     JupyterManager,
+    _kernel_redirect_handles,
+    _positive_seconds,
 )
 
 ENV = KERNEL_START_TIMEOUT_ENV  # "PAPERMILL_MCP_KERNEL_START_TIMEOUT"
@@ -40,9 +44,50 @@ def _manager(metadata=None, spec_error=None):
     return mgr
 
 
+def _spawned_kernel(KM):
+    """Patched KernelManager: a spawned process whose client is ``kc_mock``."""
+    km_mock = MagicMock()
+    kc_mock = MagicMock()
+    km_mock.client.return_value = kc_mock
+    KM.return_value = km_mock
+    return km_mock, kc_mock
+
+
+async def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            return False
+        await asyncio.sleep(0.01)
+    return True
+
+
 @pytest.fixture(autouse=True)
 def _no_env(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _kernel_logs_in_tmp(tmp_path, monkeypatch):
+    """#1819 console redirection stays on, but writes under tmp_path."""
+    monkeypatch.setenv("PAPERMILL_MCP_KERNEL_LOG_DIR", str(tmp_path))
+
+
+@pytest.fixture
+def redirect_handles_opened():
+    """The console handles start_kernel opened, kept visible after cleanup."""
+    opened = []
+
+    def _capture(kernel_id):
+        handles = _kernel_redirect_handles(kernel_id)
+        opened.extend(handles.values())
+        return handles
+
+    with patch(
+        "papermill_mcp.core.jupyter_manager._kernel_redirect_handles",
+        side_effect=_capture,
+    ):
+        yield opened
 
 
 def test_default_is_the_unchanged_30_seconds():
@@ -103,3 +148,216 @@ async def test_start_kernel_default_handshake_wait_is_30_seconds():
         KM.return_value = km_mock
         await mgr.start_kernel("python3")
     km_mock.client.return_value.wait_for_ready.assert_called_once_with(30.0)
+
+
+# ---------------------------------------------------------------------------
+# Review of ms#2230 (NanoClaw, 16/12): a huge integer is "unusable", not an
+# error, and the wait is resolved before anything spawns.
+# ---------------------------------------------------------------------------
+
+
+def test_huge_integer_setting_is_ignored_and_default_applies():
+    """float(10**400) raises OverflowError -- neither TypeError nor ValueError,
+    so it used to escape as "int too large to convert to float"."""
+    assert _positive_seconds(10**400) is None
+    assert _manager({"kernel_start_timeout": 10**400})._kernel_start_timeout("rust") == 30.0
+
+
+@pytest.mark.asyncio
+async def test_huge_integer_setting_starts_with_the_default_wait():
+    mgr = _manager({"kernel_start_timeout": 10**400})
+    with patch("papermill_mcp.core.jupyter_manager.KernelManager") as KM:
+        km_mock, _ = _spawned_kernel(KM)
+        kernel_id = await mgr.start_kernel("rust")
+    km_mock.client.return_value.wait_for_ready.assert_called_once_with(30.0)
+    km_mock.shutdown_kernel.assert_not_called()
+    assert kernel_id in mgr._kernel_info
+
+
+@pytest.mark.asyncio
+async def test_a_failing_wait_resolution_never_spawns_a_process():
+    """The wait is resolved before anything spawns: a resolution that fails
+    leaves no process to kill."""
+    mgr = _manager({})
+    with patch.object(mgr, "_kernel_start_timeout", side_effect=RuntimeError("boom")), patch(
+        "papermill_mcp.core.jupyter_manager.KernelManager"
+    ) as KM:
+        km_mock, _ = _spawned_kernel(KM)
+        with pytest.raises(RuntimeError, match="Failed to start kernel 'rust': boom"):
+            await mgr.start_kernel("rust")
+    km_mock.start_kernel.assert_not_called()
+    km_mock.shutdown_kernel.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Review of ms#2230: a cancelled handshake gets the #3346 cleanup too.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_handshake_cleans_up_the_spawned_kernel(redirect_handles_opened):
+    """manage_kernel caps a start with asyncio.wait_for (#2206). When that cap
+    fires first, the handshake await is cancelled -- and CancelledError is not
+    an Exception, so the #3346 cleanup used to be skipped: orphan process,
+    open console handles, channels never closed."""
+    mgr = _manager({"kernel_start_timeout": 5})
+    with patch("papermill_mcp.core.jupyter_manager.KernelManager") as KM:
+        km_mock, kc_mock = _spawned_kernel(KM)
+        kc_mock.wait_for_ready.side_effect = lambda timeout: time.sleep(0.4)
+        # The tool's transport cap, cut short: outer 0.05 s < handshake 5 s
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(mgr.start_kernel("rust"), timeout=0.05)
+        km_mock.shutdown_kernel.assert_called_once_with(now=True)
+    assert len(redirect_handles_opened) == 2
+    assert all(handle.closed for handle in redirect_handles_opened)
+    assert mgr._active_kernels == {}
+    assert mgr._kernel_info == {}
+    # The handshake worker is the only user of the client's ZMQ sockets: it
+    # closes the channels itself once it returns, never from the loop thread.
+    kc_mock.stop_channels.assert_not_called()
+    assert await _wait_until(lambda: kc_mock.stop_channels.called)
+    kc_mock.stop_channels.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_handshake_finished_before_cancellation_has_its_channels_closed():
+    """Other interleave: the worker returned before the cancellation landed.
+    That thread is gone -- the cleanup closes the channels itself."""
+    mgr = _manager({})
+    loop = asyncio.get_running_loop()
+    with patch("papermill_mcp.core.jupyter_manager.KernelManager") as KM:
+        km_mock, kc_mock = _spawned_kernel(KM)
+        # The kernel answers at once, and the task is cancelled before the
+        # coroutine resumes on that answer.
+        kc_mock.wait_for_ready.side_effect = lambda timeout: loop.call_soon_threadsafe(
+            task.cancel
+        )
+        task = asyncio.create_task(mgr.start_kernel("rust"))
+        results = await asyncio.gather(task, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    km_mock.shutdown_kernel.assert_called_once_with(now=True)
+    kc_mock.stop_channels.assert_called_once()
+    assert mgr._kernel_info == {}
+
+
+# ---------------------------------------------------------------------------
+# Review of ms#2230: manage_kernel's transport cap follows the resolved wait.
+# A flat 120 s pre-empted any configured wait of 120 s or more.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "action, handshake_wait, cap",
+    [
+        # the historical flat caps, unchanged for the default wait
+        ("start", None, 120.0),
+        ("start", 30.0, 120.0),
+        ("stop", 30.0, 30.0),
+        ("interrupt", None, 30.0),
+        ("restart", 30.0, 30.0),
+        # the cap follows the configured wait, with the same 90 s margin
+        ("start", 120.0, 210.0),
+        ("start", 180, 270.0),
+        ("start", 45.5, 135.5),
+    ],
+)
+def test_start_cap_follows_the_resolved_handshake_wait(action, handshake_wait, cap):
+    from papermill_mcp.tools.kernel_tools import _kernel_mgmt_timeout
+
+    assert _kernel_mgmt_timeout(action, handshake_wait) == cap
+
+
+async def _run_manage_kernel(service, arguments):
+    """Call the registered manage_kernel tool against ``service``."""
+    from mcp.server.fastmcp import FastMCP
+    from papermill_mcp.tools.kernel_tools import register_kernel_tools
+
+    app = FastMCP("test_kernel_start_timeout")
+    register_kernel_tools(app)
+    tool = app._tool_manager.get_tool("manage_kernel")
+    with patch("papermill_mcp.tools.kernel_tools.get_kernel_service", return_value=service):
+        return await tool.run(arguments, None, None)
+
+
+@pytest.mark.asyncio
+async def test_manage_kernel_sizes_its_cap_from_the_resolved_wait(monkeypatch):
+    """End to end through the tool, constants shrunk to keep the test short:
+    a start longer than the flat floor still completes when the resolved wait
+    (plus its margin) lifts the cap above that floor."""
+    from papermill_mcp.tools import kernel_tools
+
+    service = MagicMock()
+    service.kernel_start_timeout.return_value = 1.0
+
+    async def _start(**kwargs):
+        await asyncio.sleep(0.3)  # over the floor (0.1), under the cap (2.0)
+        return {"action": "start", "success": True}
+
+    service.manage_kernel_consolidated.side_effect = _start
+    monkeypatch.setattr(kernel_tools, "MGMT_START_TIMEOUT", 0.1)
+    monkeypatch.setattr(kernel_tools, "KERNEL_START_CAP_MARGIN", 1.0)
+    result = await _run_manage_kernel(service, {"action": "start", "kernel_name": "rust"})
+    service.kernel_start_timeout.assert_called_once_with("rust")
+    assert result == {"action": "start", "success": True}
+
+
+@pytest.mark.asyncio
+async def test_manage_kernel_cap_still_bounds_a_hung_start(monkeypatch):
+    """The cap is still a cap: a start that never returns is cut at the
+    derived value, which the error names."""
+    from papermill_mcp.tools import kernel_tools
+
+    service = MagicMock()
+    service.kernel_start_timeout.return_value = 0.3
+
+    async def _hang(**kwargs):
+        await asyncio.sleep(30)
+
+    service.manage_kernel_consolidated.side_effect = _hang
+    monkeypatch.setattr(kernel_tools, "MGMT_START_TIMEOUT", 0.1)
+    monkeypatch.setattr(kernel_tools, "KERNEL_START_CAP_MARGIN", 0.2)
+    result = await _run_manage_kernel(service, {"action": "start", "kernel_name": "rust"})
+    assert result == {
+        "error": "Kernel management timed out (0.5s)",
+        "action": "start",
+        "kernel_id": None,
+        "status": "timeout",
+        "success": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "action, arguments",
+    [("stop", {"kernel_id": "k1"}), ("start", {})],
+)
+@pytest.mark.asyncio
+async def test_manage_kernel_resolves_no_wait_without_a_kernel_to_start(action, arguments):
+    """Other actions, and a start with no kernel name (the service raises the
+    validation error): the flat caps apply and nothing is resolved."""
+    service = MagicMock()
+    service.manage_kernel_consolidated = AsyncMock(
+        side_effect=ValueError("kernel_name is required for start action")
+        if action == "start"
+        else None,
+        return_value={"action": action, "success": True},
+    )
+    result = await _run_manage_kernel(service, {"action": action, **arguments})
+    service.kernel_start_timeout.assert_not_called()
+    assert result["action"] == action
+    assert result["success"] is (action == "stop")
+
+
+def test_service_resolves_the_wait_for_the_tool_and_never_raises():
+    from papermill_mcp.config import MCPConfig
+    from papermill_mcp.services.kernel_service import KernelService
+
+    service = KernelService(MCPConfig())
+    service.jupyter_manager = _manager({})
+    assert service.kernel_start_timeout("python3") == DEFAULT_KERNEL_START_TIMEOUT
+
+    # a resolution that fails must not turn into a tool error: the cap falls
+    # back to the default wait and the real start error gets to surface
+    with patch.object(
+        service.jupyter_manager, "_kernel_start_timeout", side_effect=RuntimeError("boom")
+    ):
+        assert service.kernel_start_timeout("rust") == DEFAULT_KERNEL_START_TIMEOUT
