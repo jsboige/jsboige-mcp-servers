@@ -1351,5 +1351,76 @@ def test_a_parenthesis_inside_a_string_or_a_comment_of_a_signature_opens_nothing
         "open_only(s=\" (\")", "scaled(x, factor=1.0)", "plain(a, b)"]
 
 
+# ---- 17/12: the plan's own VOID lines (ai-01:vllm, CoursIA#32577) -------------------------
+# The plan must address every source cell once; for a line the twin has no cell for, the
+# planner wrote a placeholder and SAID SO in its role. Asked for it, the coder answered the
+# repair `{"cells": [], "notes": "idx 13 est un artefact du plan … le harnais doit ignorer
+# idx 13"}`; read as "still missing", the grain died `stage2-short-segment:8` with 38 of 39
+# cells built after 2 457 s.
+from types import SimpleNamespace                                   # noqa: E402
+
+VOID_ROLE = "Aucune : la numérotation du plan suit la source ; cette ligne n'existe pas."
+
+
+def _built_plan(monkeypatch, plan_cells, answers):
+    seen = []
+    monkeypatch.setattr(D, "engine_tokens", lambda: {})
+
+    async def fake_sk(session, args, prompt, conv, max_tokens=None, model=None, **kw):
+        seen.append(prompt)
+        return dict(answers.pop(0)), 1.0
+
+    monkeypatch.setattr(D, "sk_call", fake_sk)
+    rec = {"calls": []}
+    args = SimpleNamespace(agent="notebook-coder", timeout=600, max_tokens=4096,
+                           coder_model=None)
+    out = asyncio.run(D.create_segments(None, args, rec, None, plan_cells,
+                                        len(plan_cells), ""))
+    return out, rec, seen
+
+
+def _answer(cells):
+    return {"response": "```json\n" + json.dumps({"cells": [
+        {"idx": c["idx"], "cell_type": c["cell_type"], "source": f"s{c['idx']}"}
+        for c in cells]}) + "\n```", "conversation_id": "cx"}
+
+
+def test_a_plan_line_whose_role_says_it_does_not_exist_is_void(monkeypatch):
+    plan = [{"idx": 0, "cell_type": "markdown", "titre": "a"},
+            {"idx": 1, "cell_type": "markdown", "titre": "(réordonnancement — voir remarque)",
+             "role": VOID_ROLE},
+            {"idx": 2, "cell_type": "code", "titre": "c"}]
+    out, rec, seen = _built_plan(monkeypatch, plan, [_answer([plan[0], plan[2]])])
+    assert [c["idx"] for c in out["cells"]] == [0, 2]
+    assert len(seen) == 1 and "verdict" not in rec      # never asked, so never "missing"
+    assert rec["plan_void"] == [{"idx": 1, "titre": "(réordonnancement — voir remarque)",
+                                 "role": VOID_ROLE}]
+    assert [c["idx"] for c in plan] == [0, 1, 2]        # the plan itself is not rewritten
+
+
+def test_without_a_void_line_the_record_carries_no_plan_void(monkeypatch):
+    plan = [{"idx": i, "cell_type": "markdown", "titre": f"c{i}"} for i in range(3)]
+    out, rec, seen = _built_plan(monkeypatch, plan, [_answer(plan)])
+    assert len(out["cells"]) == 3 and "plan_void" not in rec
+
+
+@pytest.mark.parametrize("role", [
+    "Cellule d'illustration : cette cellule n'existe pas dans le jumeau C#",
+    "Calcule l'équilibre ; la cellule 4 n'existe pas encore",
+    "Aucune : réutilise la cellule précédente",
+    "None: the plain-text twin of cell 7",
+    ""])
+def test_a_real_cell_is_never_void_whatever_it_says_about_other_cells(role):
+    assert not D.plan_cell_void({"idx": 3, "role": role})
+
+
+def test_only_the_role_declares_a_void_line():
+    assert not D.plan_cell_void({"idx": 3, "titre": "cette ligne n'existe pas",
+                                 "note": "Aucune : cette ligne n'existe pas"})
+    assert not D.plan_cell_void({"idx": 3}) and not D.plan_cell_void("x")
+    assert D.plan_cell_void({"idx": 13, "role": "None: this line does not exist in the twin"})
+    assert D.plan_cell_void({"idx": 13, "role": "Aucune cellule : cette entrée n’existe pas"})
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

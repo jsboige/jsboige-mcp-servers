@@ -390,3 +390,30 @@ def test_the_announced_reset_survives_the_excerpt_and_reaches_the_wait():
                  "'type': 'rate_limit_error', 'code': None}}\"))")
     now = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
     assert S.provider_wall_wait(v, now) == 359.0 + S.PROVIDER_WALL_RESET_MARGIN_S
+
+
+# ---- 17/12 (ai-01:vllm, conveyor-20261203-reprise): the claim guard's own wording --------
+# The guard's GraphQL leg came back « GraphQL: API rate limit already exceeded for user ID
+# 3159389. » (rc 2, implicit_occupation_measured false). « already » was not read as a drained
+# bucket: three grains (#32623, #32611, and #32644's re-run) were REFUSED
+# `refused-claim-check-not-scoped` and failed with zero model call.
+GUARD_1712 = (
+    "[TRANSPORT] gh issue view (GraphQL) indisponible (GraphQL: API rate limit already "
+    "exceeded for user ID 3159389.) -- bascule REST, quota distinct.\n"
+    "WARN: la jambe PR-ouverte n'a pas pu tourner sur `--paths` (gh repo view failed "
+    "(exit 1): GraphQL: API rate limit already exceeded for user ID 3159389.)")
+
+
+def test_the_guard_wording_already_exceeded_defers_never_refuses(monkeypatch):
+    """Driver -> scheduler, on the guard's verbatim wording."""
+    assert d.github_rate_limited(GUARD_1712)
+    assert d.github_rate_bucket(GUARD_1712) == "graphql"      # GraphQL's own reset is read
+    monkeypatch.setattr(d, "github_reset", lambda bucket="core", token=None: 1_800_000_000)
+    v = d.claim_verdict({"rc": 2, "out": GUARD_1712, "warnings": GUARD_1712})
+    assert v == "deferred-by-github-rate-limit:reset=1800000000"
+    assert v.startswith(S.DEFERRED_VERDICT_PREFIXES)
+    assert S.github_reset_wait(v, 1_800_000_000 - 600) == 600 + S.GITHUB_RESET_MARGIN_S
+
+
+def test_the_older_wording_still_reads_the_same(monkeypatch):
+    assert d.github_rate_limited(REAL) and not d.github_rate_limited("gh: command not found")
