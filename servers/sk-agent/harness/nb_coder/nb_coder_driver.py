@@ -180,8 +180,14 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
 # first (it reads the open-PR legs through GraphQL). None says anything about the grain,
 # so a run that dies on one is deferred, not failed (21/11, CoursIA#27134 2.3c;
 # 04/12, CoursIA#30328: a verifier's issue fetch, 35.4 M prompt tokens in).
+# 17/12 (ai-01:vllm, conveyor-20261203-reprise): the claim guard's own wording for a drained
+# GraphQL bucket is « GraphQL: API rate limit already exceeded for user ID … » — « already »
+# was not matched, so three grains (#32623, #32611 and a re-run) were REFUSED
+# `refused-claim-check-not-scoped` at admission and failed with zero model call, where the
+# contract says: a drained bucket defers until its reset. Measured again on the guard's
+# verbatim rc 2 (test_nb_coder_rate_limit.py::test_guard_wording_already_exceeded_defers).
 _GH_RATE_LIMIT_RE = re.compile(
-    r"API rate limit exceeded|secondary rate limit"
+    r"API rate limit (?:already )?exceeded|secondary rate limit"
     r'|"type"\s*:\s*"RATE_LIMITED"', re.I)
 
 
@@ -3129,6 +3135,37 @@ def segment_keep_valid(got: list, seg: list) -> tuple[list, list]:
             [asked[i] for i in sorted(asked) if i not in kept])
 
 
+# 17/12 (ai-01:vllm, CoursIA#32577, conveyor-20261203-reprise): a plan must address every
+# source cell exactly once (creation_plan_addressing). When the source has a line the twin
+# has no cell for, the planner does what that rule asks AND SAYS SO in the line's own role:
+# idx 13 of 39, titre « (réordonnancement — voir remarque) », role « Aucune : la
+# numérotation du plan suit la source ; cette ligne n'existe pas. ». The tranche was asked
+# for it; the coder answered the missing-idx repair `{"cells": [], "notes": "idx 13 est un
+# artefact du plan … le harnais doit ignorer idx 13"}` — read as "still missing", the grain
+# was failed `stage2-short-segment:8` after 2 457 s of build with 38 of 39 cells built. Such
+# a line is VOID: never asked, never counted missing, LISTED on the run record
+# (rec["plan_void"]) — nothing is dropped silently (the segment_keep_valid rule). Two
+# conditions, both on the `role` alone: it IS « none » (Aucune / None / No cell …) and it
+# says the line does not exist. A real cell the planner adds could say « cette cellule
+# n'existe pas dans le jumeau » under a real role — the first condition keeps it. The
+# coverage rule itself is untouched: it is what makes the planner write the line.
+_PLAN_NONE_ROLE_RE = re.compile(
+    r"^\W*(?:aucune(?:\s+(?:cellule|sortie|action|fonction))?|rien\b|none\b|no\s+cell\b)", re.I)
+_PLAN_NOT_EXIST_RE = re.compile(
+    r"\b(?:cette\s+(?:ligne|cellule|entr[ée]e)|this\s+(?:line|cell|entry))\s+"
+    r"(?:n['’]?\s*existe\s+pas|does\s+n[o']t\s+exist)\b", re.I)
+
+
+def plan_cell_void(cell) -> bool:
+    """True when a plan cell's own `role` declares the line void: the role is « none » AND
+    says the line does not exist (_PLAN_NONE_ROLE_RE + _PLAN_NOT_EXIST_RE). Only the role is
+    read — a titre or a note is not a declaration."""
+    if not isinstance(cell, dict):
+        return False
+    role = str(cell.get("role") or "")
+    return bool(_PLAN_NONE_ROLE_RE.match(role) and _PLAN_NOT_EXIST_RE.search(role))
+
+
 # 29/11 (myia-po-2028:claudish): census of the stage-2 build failures kept on disk. Four
 # answers PARSED and carried no cell, and each grain died stage2-empty-segment on its first
 # answer: the loop re-asks a SHORT segment (#27104) and a CUT one (wave-1c), never an EMPTY
@@ -3462,6 +3499,17 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
 
     for si in range(0, len(plan_cells), CREATE_SEGMENT):
         seg = plan_cells[si:si + CREATE_SEGMENT]
+        # 17/12 (CoursIA#32577, see plan_cell_void): the plan's own VOID lines are never
+        # asked and never counted missing — each one is listed on the run record.
+        live = [c for c in seg if not plan_cell_void(c)]
+        if len(live) != len(seg):
+            rec.setdefault("plan_void", []).extend(
+                {"idx": c.get("idx"), "titre": str(c.get("titre") or "")[:120],
+                 "role": str(c.get("role") or "")[:240]}
+                for c in seg if plan_cell_void(c))
+        seg = live
+        if not seg:
+            continue
         if claim_stop(f"build+{si}"):
             return {}
         kept, missing, part, env = await ask_tranche(seg, f"2-build+{si}")
@@ -5832,6 +5880,15 @@ def stage_uses_tools(stage: str) -> bool:
 BUILD_TRANCHE_RE = re.compile(r"^2-build\+\d+(?:\+h\d+)?$")
 
 
+def nothink_model(args) -> str:
+    """The seat model entry the thinking-off attempt routes to (`--nothink-model`,
+    NBCODER_NOTHINK_MODEL), or '' when the seat declares none — the attempt is then never
+    made. The entry is the SAME served model with `thinking: false`: sk-agent injects
+    chat_template_kwargs.enable_thinking=false for that turn alone (ai-01:vllm declares
+    `swift-1.5-27b-no-thinking` for the Qwen4 alias)."""
+    return (getattr(args, "nothink_model", None) or "").strip()
+
+
 # The preset's system prompt still tells the coder to write cells with add_cell /
 # update_cell: on a tool-less tour it must hear, in the turn itself, that the answer is the
 # JSON and nothing else (otherwise it may narrate a tool call it cannot make).
@@ -5916,15 +5973,18 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
     waited = 0
     continues = 0
     resume = False
+    nothink = False        # the ONE thinking-off attempt (NOTHINK), spent at most once
     while True:
         tob = engine_tokens()
         env, dt = await sk_call(session, args,
                                 prompt + ("" if tools else TOOLLESS_NOTE)
-                                + (RETRY_NOTE if attempt else ""), conv,
-                                max_tokens, model=model, tools=tools, resume=resume)
+                                + (RETRY_NOTE if attempt and not nothink else ""), conv,
+                                max_tokens,
+                                model=(nothink_model(args) or model) if nothink else model,
+                                tools=tools, resume=resume)
         toa = engine_tokens()
         pause = resumable_pause(env)
-        label = stage if not attempt else f"{stage}-retry"
+        label = f"{stage}-nothink" if nothink else (stage if not attempt else f"{stage}-retry")
         rec["calls"].append({"stage": f"{label}-continue" if resume else label,
                              "tools": tools,
                              **({"gate_waited_s": waited} if waited else {}),
@@ -5966,12 +6026,33 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             waited += GATE_WAIT_POLL_S
             continue        # same call: a refused fresh turn committed nothing, a refused
             #                 continue keeps its paused epoch (resume stays set)
-        if (attempt == 0 and (env.get("error") or "").startswith("empty model response")
+        if (attempt == 0 and not nothink
+                and (env.get("error") or "").startswith("empty model response")
                 and not (BUILD_TRANCHE_RE.match(stage) and empty_at_cap(env, cap))):
             # a build tranche empty AT THE CAP is not retried: same prompt, same cap
             # (877 s measured, see empty_at_cap) — its caller bisects it instead
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
+            continue
+        # 17/12 (ai-01:vllm, conveyor-20261203-reprise, 8 launches / 0 delivered): the cap
+        # is where the grain dies. Empty AT THE CAP on 4 of 19 whole tranches; once bisected,
+        # the half met the same cap again (CoursIA#32531 `2-build+16+h0`, 575.6 s, 32 768
+        # completion tokens, 0 char; #32577 and #32644 likewise on +h0) and the grain was
+        # failed; and on #32595 nine of the fourteen revision calls came back empty at
+        # REVISE_MAX_TOKENS (12 288) — a built, executed notebook lost to three gates. The
+        # same prompt at the same cap answers nothing again (877 s measured, above); half the
+        # tranche is not always half the thinking. What is left to remove is the thinking
+        # itself: ONE attempt on the same prompt with the model's thinking switched off
+        # (`--nothink-model`, a seat entry that injects enable_thinking=false). It comes
+        # AFTER the thinking cures — a whole tranche keeps its bisect (the caller's), every
+        # other stage keeps its fresh retry — and only on an answer that is empty AT THE CAP:
+        # an empty answer under the cap is not this defect. Off when no model is declared:
+        # nothing changes for a seat that does not set it. An attempt that is empty too
+        # returns as any dead call: the verdict is the caller's, unchanged.
+        if (nothink_model(args) and not nothink and empty_at_cap(env, cap)
+                and (attempt or (BUILD_TRANCHE_RE.match(stage) and "+h" in stage))):
+            nothink = True
+            resume = False
             continue
         cut = empty_cut(env, cap, tools)
         if cut:
@@ -12339,6 +12420,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--spec-model", default=os.environ.get("NBCODER_SPEC_MODEL"),
                     help="model serving the spec pre-chew turn (required with "
                          "--spec-mode run)")
+    ap.add_argument("--nothink-model", default=os.environ.get("NBCODER_NOTHINK_MODEL"),
+                    help="seat model entry with the thinking off: ONE last attempt on an "
+                         "answer that came back empty at the cap, after the thinking cures "
+                         "(see nothink_model); unset = no such attempt")
     ap.add_argument("--verify-timeout", type=int, default=900)
     ap.add_argument("--pr-base", default="main")
     ap.add_argument("--pr-repo", default=None,
