@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# --- provenance (roo-extensions #4781 harness mutualisation) -----------------
+# NEW in this tree (17/12): no jsboige/vllm original. The failure it answers is
+# MEASURED on the ai-01:vllm campaign (16 Rust-port grains of CoursIA, 15..17/12): a
+# stage-5 integration that adds one navigation line to the Python twin leaves the
+# twin-parity guard red because the reseal is refused as asymmetric. This tree is
+# the source of truth; the vllm copy of the harness stays frozen at
+# 7a09e1caec22441d9402ab25a222206c8905bfe1 -- never re-copy it over this tree.
+# -----------------------------------------------------------------------------
 """Bounded automatic reseal filter — stage-5 twin-parity drift after a nav insertion.
 
 Measured defect (step 5, 2026-12-15..17, 16 Rust-port grains of CoursIA): when

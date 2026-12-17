@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# --- provenance (roo-extensions #4781 harness mutualisation) -----------------
+# NEW in this tree (17/12): no jsboige/vllm original. Pins the bounded automatic
+# reseal filter (nb_coder_nav_reseal_filter) and its wiring in nb_coder_integrate.
+# This tree is the source of truth; the vllm copy of the sibling tests stays frozen
+# at 7a09e1caec22441d9402ab25a222206c8905bfe1 -- never re-copy it over this tree.
+# -----------------------------------------------------------------------------
 """Tests for the bounded automatic nav-insertion reseal filter (step 5 defect).
 
 Pins the exact acceptance set of ``nb_coder_nav_reseal_filter`` and the
@@ -330,7 +336,8 @@ sys.exit(0)
 
 
 def _git(wt, *args):
-    p = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True)
+    p = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     return p.returncode, (p.stdout or p.stderr or "").strip()
 
 
