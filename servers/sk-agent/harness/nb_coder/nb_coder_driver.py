@@ -5834,8 +5834,21 @@ def verify_structure_create(src_path: Path, built_path: Path) -> dict:
 BUILD_MAX_TOKENS = 32768
 
 
+def thinking_budget_for(max_tokens: int, budget) -> int | None:
+    """The thinking budget sent for ONE call capped at `max_tokens`: `--thinking-token-budget`,
+    never more than HALF the cap, so the answer always keeps the other half. None (no key)
+    when no budget is declared or it is not a positive number."""
+    try:
+        b = int(budget) if budget is not None and not isinstance(budget, bool) else 0
+    except (TypeError, ValueError):
+        return None
+    if b <= 0 or max_tokens <= 0:
+        return None
+    return min(b, max_tokens // 2)
+
+
 def agent_spec_for(agent: str, model: str | None, max_tokens: int, temperature: float,
-                   tools: bool = True) -> dict:
+                   tools: bool = True, thinking_budget=None) -> dict:
     """call_agent composition spec (#4831: model per step). The `model` key is present
     ONLY when a per-step model is declared — absent, the extends preset's own model
     serves the call (the seat default). The server validates the ref against its
@@ -5843,9 +5856,16 @@ def agent_spec_for(agent: str, model: str | None, max_tokens: int, temperature: 
     envelope (served_fields), never from this declaration.
 
     tools=False strips every MCP and the GitHub read tools from THIS turn only (the
-    preset, its model and its capacity gate are kept). See TOOLLESS_STAGE_RE."""
+    preset, its model and its capacity gate are kept). See TOOLLESS_STAGE_RE.
+
+    thinking_budget: a positive number adds `sampling.thinking_token_budget` — at most
+    half of max_tokens (thinking_budget_for); the engine then cuts the thinking there
+    and the model spends the rest of the cap on its answer."""
     spec: dict = {"extends": agent,
                   "sampling": {"max_tokens": max_tokens, "temperature": temperature}}
+    budget = thinking_budget_for(max_tokens, thinking_budget)
+    if budget:
+        spec["sampling"]["thinking_token_budget"] = budget
     if model:
         spec["model"] = model
     if not tools:
@@ -5904,7 +5924,8 @@ async def sk_call(session: ClientSession, args, prompt: str, conv: str | None,
     # resume: re-enter the PAUSED loop of `conv` (sk-agent #4742 options.continue). No new
     # user message is added, and the tool rounds already run are never re-run.
     spec = agent_spec_for(args.agent, model or getattr(args, "coder_model", None),
-                          max_tokens or args.max_tokens, 0.4, tools=tools)
+                          max_tokens or args.max_tokens, 0.4, tools=tools,
+                          thinking_budget=getattr(args, "thinking_token_budget", None))
     payload = {"prompt": "" if resume else prompt, "agent": args.agent,
                "timeout": args.timeout, "include_steps": True,
                "agent_spec": json.dumps(spec)}
@@ -12469,6 +12490,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "the build cap is too far for a loaded stream to reach inside the "
                          "model entry's request timeout, so a long revision died there with "
                          "nothing to bisect (0 = the build cap, as before)")
+    ap.add_argument("--thinking-token-budget", type=int,
+                    default=os.environ.get("NBCODER_THINKING_TOKEN_BUDGET"),
+                    help="cut the thinking of every model call at this many tokens; the "
+                         "answer keeps the rest of the call's cap, and at least half of it "
+                         "(unset or 0 = the model thinks until the cap; default from "
+                         "NBCODER_THINKING_TOKEN_BUDGET)")
     ap.add_argument("--revise-drain", type=int, default=REVISE_DRAIN_DEFAULT,
                     help="after a parsed revision answer, ask again unanswered major findings, "
                          "up to this many answers in the same round, then execute and verify "

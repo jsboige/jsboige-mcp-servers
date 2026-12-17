@@ -167,6 +167,12 @@ class SamplingSpec(BaseModel):
     # a vLLM extra (strictly positive, vLLM's own constraint).
     presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     repetition_penalty: float | None = Field(default=None, gt=0.0)
+    # A vLLM extra as well: the thinking part of ONE answer is cut at this many
+    # tokens and the rest of max_tokens goes to the answer itself. Measured
+    # 17/12 on ai-01:vllm: the engine honours it (reasoning_tokens = the
+    # budget, finish_reason = stop), while the chat template ignores its own
+    # `thinking_budget` kwarg (the reasoning ran on to the cap).
+    thinking_token_budget: int | None = Field(default=None, ge=1, le=32_768)
 
     def overrides(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)

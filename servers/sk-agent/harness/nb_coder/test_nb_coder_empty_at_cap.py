@@ -411,3 +411,59 @@ def test_on_the_build_path_the_whole_tranche_keeps_its_bisect_first(monkeypatch)
     assert [c["stage"] for c in rec["calls"]] == [
         "2-build+0", "2-build+8", "2-build+8+h0", "2-build+8+h0-nothink", "2-build+8+h1"]
     assert rec["bisected"] == [8] and "verdict" not in rec
+
+
+# ---- f: the thinking of ONE call is cut at a budget ----------------------------------------
+# 17/12, 66 calls read in the driver.log of four grains: the 58 answered ones reason
+# 0-13659 tokens (median 4885), 8 reason to their cap and write nothing. The engine cuts
+# the thinking at `thinking_token_budget` (measured 16:45Z: reasoning_tokens = the budget,
+# finish_reason = stop, an answer follows); the chat template ignores its own
+# `thinking_budget` kwarg (the reasoning ran on to the cap).
+class _Res:
+    def __init__(self, text):
+        self.content = [SimpleNamespace(text=text)]
+
+
+class _Session:
+    def __init__(self):
+        self.payloads = []
+
+    async def call_tool(self, name, payload, **kw):
+        self.payloads.append(payload)
+        return _Res('{"response": "ok"}')
+
+
+def _sk(args, **kw):
+    """The REAL sk_call: the sampling of the one agent_spec it sent."""
+    session = _Session()
+    env, _ = asyncio.run(d.sk_call(session, args, "P", "cv", **kw))
+    assert env == {"response": "ok"}
+    return json.loads(session.payloads[0]["agent_spec"])["sampling"]
+
+
+def test_the_budget_reaches_the_call_and_never_takes_more_than_half_the_cap():
+    args = SimpleNamespace(agent="notebook-coder", timeout=600, max_tokens=4096,
+                           coder_model=None, thinking_token_budget=16384)
+    assert _sk(args, max_tokens=CAP)["thinking_token_budget"] == 16384
+    assert _sk(args, max_tokens=12288)["thinking_token_budget"] == 6144   # half of 12288
+    spec = _sk(args)                                                      # args.max_tokens
+    assert spec["thinking_token_budget"] == 2048 and spec["max_tokens"] == 4096
+
+
+def test_no_budget_declared_no_key_sent():
+    args = SimpleNamespace(agent="notebook-coder", timeout=600, max_tokens=4096,
+                           coder_model=None)
+    assert "thinking_token_budget" not in _sk(args, max_tokens=CAP)      # flag absent
+    for value in (0, "0", "abc", True):                                   # True is an int in Python
+        args.thinking_token_budget = value
+        assert "thinking_token_budget" not in _sk(args, max_tokens=CAP), value
+    args.thinking_token_budget = "8192"                                   # an environment value
+    assert _sk(args, max_tokens=CAP)["thinking_token_budget"] == 8192
+
+
+def test_the_flag_reads_the_environment_and_defaults_to_no_budget(monkeypatch):
+    monkeypatch.delenv("NBCODER_THINKING_TOKEN_BUDGET", raising=False)
+    bare = ["--issue", "1", "--notebook", "n.ipynb"]
+    assert d.build_parser().parse_args(bare).thinking_token_budget is None
+    monkeypatch.setenv("NBCODER_THINKING_TOKEN_BUDGET", "16384")     # the launcher exports it
+    assert d.build_parser().parse_args(bare).thinking_token_budget == 16384

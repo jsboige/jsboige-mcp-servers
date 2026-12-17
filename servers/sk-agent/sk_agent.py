@@ -3541,6 +3541,12 @@ class SKAgentManager:
             if call_rp is not None:
                 extra_body = dict(extra_body) if extra_body else {}
                 extra_body["repetition_penalty"] = call_rp
+            # Same road for a per-call thinking budget: it rides in extra_body
+            # and owns a model-declared key of the same name.
+            call_ttb = sampling_override.get("thinking_token_budget")
+            if call_ttb is not None:
+                extra_body = dict(extra_body) if extra_body else {}
+                extra_body["thinking_token_budget"] = call_ttb
             call_pp = sampling_override.get("presence_penalty")
             if (
                 call_pp is not None

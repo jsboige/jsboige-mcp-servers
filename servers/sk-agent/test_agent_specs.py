@@ -228,6 +228,13 @@ class TestSpecValidation:
         spec = parse_agent_spec({"sampling": {"max_tokens": 512}})
         assert spec.sampling.overrides() == {"max_tokens": 512}
 
+    def test_sampling_thinking_token_budget_ok(self):
+        spec = parse_agent_spec(
+            {"sampling": {"max_tokens": 32768, "thinking_token_budget": 16384}}
+        )
+        assert spec.sampling.overrides() == {
+            "max_tokens": 32768, "thinking_token_budget": 16384}
+
     def test_conversation_spec_validation(self):
         with pytest.raises(Exception):
             parse_conversation_spec({"type": "bogus"})

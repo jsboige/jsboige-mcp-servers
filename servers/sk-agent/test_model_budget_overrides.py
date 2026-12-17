@@ -258,6 +258,41 @@ class TestExtraBodyPassthrough:
         assert s.extra_body["top_k"] == 50
         assert s.extra_body["chat_template_kwargs"] == {"thinking_budget": 2048}
 
+    def test_per_call_thinking_budget_rides_in_extra_body(self):
+        manager = _manager()
+        s = _settings(
+            manager._get_invoke_kwargs(
+                "a-std", sampling_override={"thinking_token_budget": 16384}
+            )
+        )
+        assert s.extra_body["thinking_token_budget"] == 16384
+
+    def test_call_budget_wins_over_a_model_key_and_keeps_the_rest(self):
+        manager = SKAgentManager(
+            SKAgentConfig(
+                models=[
+                    _model("m-ttb", model_id="ttb",
+                           extra_body={"thinking_token_budget": 4096})
+                ],
+                agents=[AgentConfig(id="a-ttb", model="m-ttb")],
+                sampling=SamplingConfig(top_k=20),
+            )
+        )
+        own = _settings(manager._get_invoke_kwargs("a-ttb"))
+        assert own.extra_body["thinking_token_budget"] == 4096       # the model's, no call
+        call = _settings(
+            manager._get_invoke_kwargs("a-ttb", sampling_override={"thinking_token_budget": 16384})
+        )
+        assert call.extra_body["thinking_token_budget"] == 16384    # call > model
+        assert call.extra_body["top_k"] == 20                       # sampling-derived kept
+
+    def test_no_call_budget_no_new_key(self):
+        manager = _manager()
+        s = _settings(
+            manager._get_invoke_kwargs("a-std", sampling_override={"temperature": 0.3})
+        )
+        assert "thinking_token_budget" not in (s.extra_body or {})
+
 
 # ---------------------------------------------------------------------------
 # (e) wait_for ceiling coupling
