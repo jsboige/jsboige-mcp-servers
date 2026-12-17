@@ -1253,6 +1253,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         // row with it, the whole transaction, at every retry. The LAST
         // occurrence of a key is kept, at the place of its first: the newest
         // state of the message, the order of the batch.
+        // The key is the pair AS PRINTED (a template literal): an id that
+        // reaches this method as a number (5) and its string form ('5') are
+        // ONE key — `$2::text[]` would hand both to the server as '5', and
+        // the conflict target holds that once. By contract the id is always
+        // a string (`RooSyncDashboardMessageRow.message_id`); a number is a
+        // caller that breaks the type, and the row it brought is counted
+        // like any dropped duplicate.
         const byKey = new Map<string, RooSyncDashboardMessageRow>();
         for (const m of withId) byKey.set(`${m.dashboard_key}\u0000${m.message_id}`, m);
         const syncable = Array.from(byKey.values());

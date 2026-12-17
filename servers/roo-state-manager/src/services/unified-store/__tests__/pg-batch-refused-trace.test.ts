@@ -631,6 +631,26 @@ describe('a dashboard sync that dropped duplicates is counted and named (roo-ext
     expect(line).not.toContain('row 0'); // the rows' content is not on the line
   });
 
+  test('an id that arrives as a number and its string form are one key — the pair is read as printed', async () => {
+    // By contract the id is a string; a number is a caller that breaks the
+    // type. `$2::text[]` would hand both to the server as '5': one proposal,
+    // and the row that brought the number is counted like any duplicate.
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const rows = dashboardRows('workspace-seat-a', 2);
+    rows.push({ ...rows[0], message_id: 5 as unknown as string, content: 'numeric' });
+    rows.push({ ...rows[0], message_id: '5', content: 'text' });
+    const writer = createWriter();
+
+    const outcome = await writer.syncRooSyncDashboardChecked(dashboardRow(), rows);
+
+    expect(outcome).toMatchObject({ ok: true, reason: 'written' });
+    const insert = mockClient.query.mock.calls.find((call) => String(call[0]).includes('INSERT INTO roosync_dashboard_messages'));
+    expect(insert, 'the journal batch was sent').toBeDefined();
+    expect((insert![1] as unknown[])[1]).toEqual(['m-0', 'm-1', '5']); // $2: one proposal for the pair
+    expect((insert![1] as unknown[])[4]).toEqual(['row 0', 'row 1', 'text']); // $5: the last occurrence, at the first's place
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(1);
+  });
+
   test('one line per dashboard per hour — the counter counts every sync', async () => {
     mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
