@@ -163,8 +163,10 @@ describe('roosync_search — Epic #2609 scenario 2 (decision passage)', () => {
     // #4939: the rule lives in q2-rule-a.ts so a CI-included suite can pin it
     // (this suite never runs in CI); it excludes the harness-injected turns
     // (compaction summary, resume instruction, scheduler prompt) by FORM.
+    // #4992 (a)/(iii) and (iv): it also reads the AUTHOR — an assistant turn
+    // and a chunk binned out of `human_passages` are not human passages.
     const humanPassage = classifyQ2HumanPassage(bestChunk);
-    checks.push({ name: 'rubric(a): best passage is human-authored prose, not machine output nor a harness-injected turn', ok: humanPassage.ok, observed: humanPassage.observed });
+    checks.push({ name: 'rubric(a): best passage is human-authored prose, not machine output, harness turn nor agent-authored text', ok: humanPassage.ok, observed: humanPassage.observed });
     const cadenceDecisionOk = /cadence|cron|coordinateur|coordinator|dispatch/i.test(bestChunk?.snippet ?? '')
       && /(?:\d+\s*(?:h|min|heure)|every\s+\d+|toutes?\s+les\s+\d+)/i.test(bestChunk?.snippet ?? '');
     checks.push({ name: 'known-answer: passage states the coordinator cadence decision', ok: cadenceDecisionOk, observed: cadenceDecisionOk ? 'cadence + interval' : 'decision vocabulary or interval missing' });
@@ -224,6 +226,8 @@ describe('roosync_search — Epic #2609 scenario 2 (decision passage)', () => {
     console.log(`context_expansion=${JSON.stringify(parsed.current_machine?.context_expansion ?? null)}`);
     if (bestChunk) {
       console.log(`snippet (${snippet.length} chars): ${snippet.slice(0, 240)}`);
+      // #4992 (iii)/(iv): a red must say what the engine carried about the author.
+      console.log(`authorship: role=${bestChunk.role ?? 'none'} bin=${bestChunk.authorship_bin ?? 'none'} assistant_turn_kind=${bestChunk.assistant_turn_kind ?? 'none'} bins=${JSON.stringify(parsed.current_machine?.authorship_bins ?? null)}`);
       console.log(`drill_down: ${JSON.stringify(bestChunk.drill_down)}`);
       if (ctx?.before_turn) console.log(`before_turn[${ctx.before_turn.message_index}/${ctx.before_turn.role}]: ${ctx.before_turn.excerpt.slice(0, 160)}`);
       if (ctx?.after_turn) console.log(`after_turn[${ctx.after_turn.message_index}/${ctx.after_turn.role}]: ${ctx.after_turn.excerpt.slice(0, 160)}`);
