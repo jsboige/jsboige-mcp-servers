@@ -605,7 +605,24 @@ class AsyncJobService:
             "host_python": sys.version.split()[0],
         }
 
-    def _process_snapshot(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
+    def _driver_process(self, job: ExecutionJob) -> Optional[Any]:
+        """Le ``psutil.Process`` du pilote d'un job, ouvert une fois avant son arrêt.
+
+        Le relevé (#5490) et la lecture de l'arbre lisent le même objet. ``None``
+        quand psutil manque, quand le job n'a pas de processus, ou quand le
+        processus a disparu ou refuse la lecture.
+        """
+        if psutil is None or job.process is None:
+            return None
+        try:
+            return psutil.Process(job.process.pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return None
+        except Exception as e:  # pragma: no cover - plateforme
+            logger.warning(f"Cannot open job {job.job_id} process: {e}")
+            return None
+
+    def _process_snapshot(self, job: ExecutionJob, child: Any = None) -> Optional[Dict[str, Any]]:
         """Temps CPU et threads du pilote, relevés juste avant son arrêt (#5490).
 
         Un enfant bloqué sur une entrée/sortie attend sans consommer de CPU ;
@@ -615,24 +632,32 @@ class AsyncJobService:
         durée du job -- de quoi lire « il attendait » sans le confondre avec
         « il calculait ». ``None`` quand le processus n'existe pas ou que
         psutil manque : aucune mesure n'est inventée.
+
+        Ne lève jamais : une lecture ou une valeur qui ne s'y prête pas rend
+        ``None``. Le relevé est une observation ; appelé depuis ``_terminate_job``,
+        il ne doit pas empêcher l'arrêt. ``child`` est l'objet déjà ouvert par
+        ``_driver_process`` (ouvert ici quand il manque).
         """
-        process = job.process
-        if process is None or psutil is None:
+        if job.process is None or psutil is None:
+            return None
+        if child is None:
+            child = self._driver_process(job)
+        if child is None:
             return None
         elapsed = job.duration_seconds
         try:
-            child = psutil.Process(process.pid)
             with child.oneshot():
                 cpu = child.cpu_times()
                 threads = child.num_threads()
                 status = child.status()
+            # float() : un temps qui n'en est pas un est refusé ici, dans la garde.
+            user_s = round(float(cpu.user), 3)
+            system_s = round(float(cpu.system), 3)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return None
         except Exception as e:  # pragma: no cover - plateforme
             logger.warning(f"Cannot sample job {job.job_id} process: {e}")
             return None
-        user_s = round(cpu.user, 3)
-        system_s = round(cpu.system, 3)
         snapshot: Dict[str, Any] = {
             "cpu_user_s": user_s,
             "cpu_system_s": system_s,
@@ -966,12 +991,18 @@ class AsyncJobService:
                 else:
                     job.stderr_dropped_lines += overflow
 
-    def _descendants_of(self, job: ExecutionJob) -> List[Any]:
-        """Descendants vivants du processus d'un job (psutil), avant l'arrêt."""
-        if psutil is None:
+    def _descendants_of(self, job: ExecutionJob, parent: Any = None) -> List[Any]:
+        """Descendants vivants du processus d'un job (psutil), avant l'arrêt.
+
+        ``parent`` : le ``psutil.Process`` déjà ouvert pour ce job (le relevé de
+        #5490) ; sans lui, il est ouvert ici.
+        """
+        if parent is None:
+            parent = self._driver_process(job)
+        if parent is None:
             return []
         try:
-            return psutil.Process(job.process.pid).children(recursive=True)
+            return parent.children(recursive=True)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return []
         except Exception as e:
@@ -1018,12 +1049,14 @@ class AsyncJobService:
             error_message: Message d'erreur
         """
         try:
-            # #5490 : relevé du processus avant son arrêt -- temps CPU,
-            # threads. Un enfant qui a attendu sans travailler le montre ici.
+            # #5490 : le processus est ouvert une fois, avant son arrêt -- temps
+            # CPU et threads pour le relevé, arbre pour les descendants. Un
+            # relevé qui ne se fait pas rend None : il n'empêche jamais l'arrêt.
+            driver = self._driver_process(job)
             if job.stop_snapshot is None:
-                job.stop_snapshot = self._process_snapshot(job)
+                job.stop_snapshot = self._process_snapshot(job, driver)
             if job.process and job.process.poll() is None:
-                descendants = self._descendants_of(job)
+                descendants = self._descendants_of(job, driver)
 
                 # Tentative de terminaison gracieuse
                 job.process.terminate()

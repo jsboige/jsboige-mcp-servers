@@ -34,6 +34,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import nbformat
@@ -344,3 +345,55 @@ async def test_timeout_job_records_stop_snapshot_and_phase(tmp_path, monkeypatch
     assert "waiting" in snapshot["reading"]
     assert snapshot["threads"] >= 1
     assert status["launch"]["argv"][2] == "<DRIVER_BOOTSTRAP>"
+
+
+def test_a_stop_snapshot_that_cannot_be_computed_does_not_stop_the_termination(
+    monkeypatch,
+):
+    """The snapshot is an observation: a time that is not a number is refused
+    inside the guard, and the job is terminated all the same.
+
+    Measured before the fix (18/12): the computation sat outside the guard,
+    the TypeError reached the ``except`` of ``_terminate_job``, and the job was
+    neither terminated nor marked -- ``test_terminate_job_kills_the_descendant_
+    tree_with_fake_processes`` (#5376) went red on it. The driver process is
+    opened once for the snapshot and for the tree.
+    """
+    fake_psutil = MagicMock()
+
+    class FakeNoSuchProcess(Exception):
+        pass
+
+    class FakeAccessDenied(Exception):
+        pass
+
+    fake_psutil.NoSuchProcess = FakeNoSuchProcess
+    fake_psutil.AccessDenied = FakeAccessDenied
+    child = fake_psutil.Process.return_value
+    child.cpu_times.return_value = SimpleNamespace(user=None, system=0.0)
+    child.num_threads.return_value = 1
+    child.status.return_value = "running"
+    monkeypatch.setattr(service_module, "psutil", fake_psutil)
+    process = MagicMock()
+    process.pid = 4242
+    process.poll.return_value = None
+    job = ExecutionJob(
+        job_id="job-no-snapshot",
+        input_path="in.ipynb",
+        output_path="out.ipynb",
+        status=JobStatus.RUNNING,
+        started_at=datetime.now(timezone.utc),
+    )
+    job.process = process
+    service = AsyncJobService()
+    try:
+        service._terminate_job(job, JobStatus.CANCELED, "snapshot refused")
+    finally:
+        service.executor.shutdown(wait=True)
+
+    process.terminate.assert_called_once()
+    fake_psutil.Process.assert_called_once_with(4242)
+    child.children.assert_called_once_with(recursive=True)
+    assert job.status == JobStatus.CANCELED
+    assert job.error_message == "snapshot refused"
+    assert job.stop_snapshot is None
