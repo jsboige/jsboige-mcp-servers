@@ -2867,16 +2867,20 @@ _MASK_FNS = {"non_comparable": _mask_non_comparable, "form": _mask_form,
 
 def _declared_sequence_pattern(lines: list[str], cap: int) -> str:
     """Anchored on the WHOLE cell (`\\A…\\Z`): the lines in order, each its own
-    line, nothing between them but the line break (CRLF tolerated) -- a line
+    line, nothing between them but the line break -- a line
     more, a line less, a moved line fails the match. The compared value is the
-    line of index `cap`."""
+    line of index `cap`.
+    A line break is `\\r\\n`, `\\n` or a lone `\\r`: the three the CR->LF
+    normalisation of `_reconcile_declared` reads as ONE, so the pattern reads
+    again on the FULL raw output the repo checker replays it on (ms#2255,
+    CoursIA#32644 c30/c34: a lone `\\r` between two tqdm fragments)."""
     pieces = []
     for k, ln in enumerate(lines):
         code = re.escape(ln)
         if k == cap:
             code = "(" + code + ")"
-        pieces.append(code + r"[ \t]*\r?")
-    return r"\A" + r"\n".join(pieces) + r"\s*\Z"
+        pieces.append(code + r"[ \t]*")
+    return r"\A" + r"(?:\r\n|\r|\n)".join(pieces) + r"\s*\Z"
 
 
 def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
@@ -2888,14 +2892,17 @@ def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
       (each literal must remove >= 1 line; the side contract was already
       verified by `_declared_side_reasons`);
     * remove from the Rust lines those that carry a `rust_only` literal;
-    * the two remaining sequences must be IDENTICAL, in order, byte for byte;
+    * the two remaining sequences must be IDENTICAL, in order, byte for byte,
+      empty lines set aside (no row can name one);
     * a remaining Rust line carrying an `absent_rust` literal is a divergence.
 
     Then ONE sequence measure is written per side (`_declared_sequence_pattern`:
     every line escaped in order, anchored `\\A…\\Z`; a line more, less or
     changed fails the checker's extraction), the captured value being the first
-    non-blank common line, and the `spec_masked` entry NAMES the tolerance rows
-    and cites the spec. `spec_masked` (not `spec_absent`) is the vehicle: the
+    non-blank common line read at its own rank on each side -- the first kept
+    blank line when none remains -- and the `spec_masked` entry NAMES the
+    tolerance rows, cites the spec and counts the blank lines set aside on each
+    side. `spec_masked` (not `spec_absent`) is the vehicle: the
     cell STAYS measured under its written contract -- the ordinary measures
     keep being compared, what changes is which lines are declared one-sided --
     and the renderer/PR body already quote `spec_masked` as the spec's tolerance
@@ -2931,11 +2938,18 @@ def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
     rm_py, rm_rs = hit_idx(py_l, always), hit_idx(rs_l, only)
     kept_py = [ln for i, ln in enumerate(py_l) if i not in rm_py]
     kept_rs = [ln for i, ln in enumerate(rs_l) if i not in rm_rs]
-    if kept_py != kept_rs:
+    # Compared WITHOUT the empty lines, as the soft path drops them: the two
+    # streams do not split blanks the same way (CoursIA#32644 c30/c34: tqdm's
+    # final `\n` arrives as its own stream after a stdout ending in `\n`; a
+    # `\n` + `\r` stream boundary) and no row can name an empty line --
+    # `needle in ''` is false for every literal.
+    common_py = [ln for ln in kept_py if ln.strip()]
+    common_rs = [ln for ln in kept_rs if ln.strip()]
+    if common_py != common_rs:
         return bad(f"après retrait des lignes déclarées ({len(rm_py)} côté Python, "
-                   f"{len(rm_rs)} côté Rust), les {len(kept_py)} contre "
-                   f"{len(kept_rs)} lignes restantes diffèrent : "
-                   f"{_first_diff(chr(10).join(kept_py), chr(10).join(kept_rs))}")
+                   f"{len(rm_rs)} côté Rust), les {len(common_py)} contre "
+                   f"{len(common_rs)} lignes restantes diffèrent : "
+                   f"{_first_diff(chr(10).join(common_py), chr(10).join(common_rs))}")
     leaked = [i for i, ln in enumerate(kept_rs, 1)
               if any(_literal_hits(ln, lit) for lit in always)]
     if leaked:
@@ -2948,19 +2962,32 @@ def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
             out = out[:-1]
         return out
 
-    pl, rl = pat_lines(py_l), pat_lines(rs_l)
+    # Captured line: the first non-blank common line, read at ITS OWN rank on
+    # each side -- the blank lines stay in `kept_py`/`kept_rs` and do not fall
+    # at the same rank on both sides (a separator line after a declared banner,
+    # on one side only: ms#2256); the comparison above guarantees the two lines
+    # are identical. When the declared lines took every content line
+    # (CoursIA#32644 c43) only blank lines remain on both sides: the capture is
+    # the first kept blank line of each side, which may be the TRAILING one --
+    # that line stays in the pattern.
+    blank_only = not any(ln.strip() for ln in kept_py)
+    pl = [ln.rstrip() for ln in py_l]
+    rl = [ln.rstrip() for ln in rs_l]
+    if not blank_only:
+        pl, rl = pat_lines(py_l), pat_lines(rs_l)
     kpy = [i for i in range(len(py_l)) if i not in rm_py]
     krs = [i for i in range(len(rs_l)) if i not in rm_rs]
-    k = next((q for q, ln in enumerate(kept_py) if ln.strip()), 0)
-    cap_py = kpy[k] if kpy else 0
-    cap_rs = krs[k] if krs else 0
+    k_py = next((q for q, ln in enumerate(kept_py) if ln.strip()), 0)
+    k_rs = next((q for q, ln in enumerate(kept_rs) if ln.strip()), 0)
+    cap_py = kpy[k_py] if kpy else 0
+    cap_rs = krs[k_rs] if krs else 0
     if cap_py >= len(pl):
         cap_py = len(pl) - 1
     if cap_rs >= len(rl):
         cap_rs = len(rl) - 1
     pat_py = _declared_sequence_pattern(pl, cap_py)
     pat_rs = _declared_sequence_pattern(rl, cap_rs)
-    want = kept_py[k].strip() if kept_py else ""
+    want = kept_py[k_py].strip() if kept_py else ""
     if _extract(py_txt, pat_py) != want or _extract(rs_txt, pat_rs) != want:
         return {"divergence": {"id": mid, "cell": cell, "text": (
             f"réconciliation des lignes déclarées ({at}) : motif de séquence non relu "
@@ -2969,15 +2996,20 @@ def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
     tol_words = " ; ".join(" ".join(str(r.get("tolerance") or r.get("compare") or "").split())
                            for r in rows)
     quote = lambda xs: ", ".join("« " + x + " »" for x in xs) or "aucun"
+    # The motif names the blanks the comparison set aside on each side, as the
+    # ordinary path names its noise (`bruit ignoré`): the trailing empty line
+    # of a text ending in a line break counts there as here.
+    blank_py, blank_rs = len(kept_py) - len(common_py), len(kept_rs) - len(common_rs)
     reason = (f"lignes déclarées par la spec ({at}) : réconciliation de séquences -- "
               f"absent côté Rust : {quote(always)} ({len(rm_py)} ligne(s) retirée(s) côté "
               f"Python) ; propres à Rust : {quote(only)} ({len(rm_rs)} ligne(s) retirée(s) "
-              f"côté Rust) ; {len(kept_py)} ligne(s) commune(s) identique(s) à l'octet près "
-              f"-- tolérance : {tol_words}")
+              f"côté Rust) ; {len(common_py)} ligne(s) commune(s) identique(s) à l'octet près "
+              f"; bruit ignoré : {blank_py} ligne(s) vide(s) côté Python, {blank_rs} côté Rust"
+              f" -- tolérance : {tol_words}")
     measure = {
         "id": mid,
         "description": (f"Sortie de la cellule {cell} : séquence identique au jumeau Python "
-                        f"après réconciliation des lignes déclarées ({len(kept_py)} lignes "
+                        f"après réconciliation des lignes déclarées ({len(common_py)} lignes "
                         f"communes comparées à l'octet près ; lignes d'un seul côté "
                         f"déclarées par la spec ({at}))"),
         "tolerance": 0, "reference": "python",
