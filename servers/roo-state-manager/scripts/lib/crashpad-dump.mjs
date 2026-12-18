@@ -218,6 +218,15 @@ function parseMinidump(src, limits, sinks) {
     let incomplete = false;
     const annotations = {};
 
+    // One rule for every annotation source: first writer wins (module index
+    // order; within a module, simple annotations before annotation objects).
+    // `hasOwn` keeps keys that exist on Object.prototype, such as `constructor`.
+    const fill = (entries) => {
+        for (const [k, v] of Object.entries(entries)) {
+            if (!Object.hasOwn(annotations, k)) annotations[k] = v;
+        }
+    };
+
     const simple = readSimpleDictionary(src, simpleDesc, limits, sinks);
     incomplete = incomplete || simple.incomplete;
 
@@ -243,23 +252,19 @@ function parseMinidump(src, limits, sinks) {
             if (modSimpleDesc.rva && modSimpleDesc.size) {
                 const modSimple = readSimpleDictionary(src, modSimpleDesc, limits, sinks);
                 incomplete = incomplete || modSimple.incomplete;
-                for (const [k, v] of Object.entries(modSimple.entries)) {
-                    if (!(k in annotations)) annotations[k] = v;
-                }
+                fill(modSimple.entries);
             }
             if (modAnnotationsDesc.rva && modAnnotationsDesc.size) {
                 const modAnnotations = readAnnotationList(src, modAnnotationsDesc, limits, sinks);
                 incomplete = incomplete || modAnnotations.incomplete;
-                Object.assign(annotations, modAnnotations.entries);
+                fill(modAnnotations.entries);
             }
         }
     }
 
-    // Process-level simple annotations win nothing over module ones: first-writer wins
-    // for module annotations, process-level entries fill what is still absent.
-    for (const [k, v] of Object.entries(simple.entries)) {
-        if (!(k in annotations)) annotations[k] = v;
-    }
+    // Process-level simple annotations win nothing over module ones: they only
+    // fill what is still absent.
+    fill(simple.entries);
 
     return {
         timeDateStamp,
@@ -368,8 +373,7 @@ export function readDumpSignature(filePath, options = {}) {
         }
         if (fileSize < MDMP_HEADER_BYTES) {
             signature.reason = 'truncated-header';
-            signature.bytesRead = fileSize;
-            return signature;
+            return signature; // nothing was read: the size comes from fstat
         }
         const src = makeFileSource(fd, fileSize, limits.maxBytesPerDump);
         const structural = [];
@@ -447,15 +451,29 @@ export function localOffsetMinutesEast(epochMs) {
 
 /**
  * Replace the user-home path in any text with `<home>` (crit 4: exportable
- * evidence carries no personal path). Covers `C:\Users\<user>`, `C:/Users/<user>`
- * and the URL-encoded `c%3A/Users/<user>` form seen in `v8-oom-stack` values.
+ * evidence carries no personal path). Covers the seat's own home directory in
+ * either separator direction (`C:\Users\<user>`, `/home/<user>`, `/root`), any
+ * `Users/<user>` or `home/<user>` segment (other roots, other separators) and
+ * the URL-encoded `c%3A/Users/<user>` form seen in `v8-oom-stack` values.
+ *
+ * Applied by the CLI (`scripts/crashpad-dumps.mjs`) to everything it prints.
+ * `readDumpSignature` and `inventoryCrashpadReports` return raw annotation
+ * values: any other consumer calls this before exporting them.
  */
 export function redactHome(text, homeDir = os.homedir()) {
     if (typeof text !== 'string' || text.length === 0 || !homeDir) return text;
-    const user = homeDir.replace(/[\\/]+$/, '').split(/[\\/]/).pop(); // POSIX & Windows separators
+    const trimmed = homeDir.replace(/[\\/]+$/, '');
+    const user = trimmed.split(/[\\/]/).pop(); // POSIX & Windows separators
     if (!user) return text;
-    const escaped = user.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`(?:[A-Za-z](?::|%3A))?[\\\\/]*Users[\\\\/]+${escaped}`, 'gi');
+    const escaped = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const sep = '[\\\\/]+';
+    // The seat's own home as a path prefix: keeps leading separators, so `/root`
+    // and `/home/<user>` are covered without a `Users` segment. Needs a
+    // separator — a bare `C:` (degenerate homeDir) is no home path.
+    const segments = trimmed.split(/[\\/]+/).map(escaped);
+    const ownHome =
+        segments.length < 2 ? '' : (segments[0] === '' ? sep + segments.slice(1).join(sep) : segments.join(sep)) + '|';
+    const re = new RegExp(`${ownHome}(?:[A-Za-z](?::|%3A))?[\\\\/]*(?:Users|home)[\\\\/]+${escaped(user)}`, 'gi');
     return text.replace(re, '<home>');
 }
 

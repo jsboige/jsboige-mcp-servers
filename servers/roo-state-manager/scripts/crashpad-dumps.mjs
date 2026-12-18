@@ -121,13 +121,23 @@ function main() {
     const opts = { dir: null, since: null, maxFiles: DEFAULT_MAX_FILES, json: false, annotations: false };
     for (let i = 0; i < args.length; i++) {
         const a = args[i];
+        // A value option takes the next argument unless it is missing, empty or
+        // another option (never swallowed): that is a usage error, not a default.
         const next = () => {
-            const value = args[++i];
-            return value === undefined || value.startsWith('--') ? null : value;
+            const value = args[i + 1];
+            if (value === undefined || value === '' || value.startsWith('--')) return null;
+            i++;
+            return value;
         };
-        if (a === '--dir') opts.dir = next();
-        else if (a === '--since') opts.since = next();
-        else if (a === '--max-files') opts.maxFiles = Number(next());
+        if (a === '--dir' || a === '--since') {
+            const value = next();
+            if (value === null) {
+                console.error(`${a} requires a ${a === '--dir' ? 'path' : 'date'} value`);
+                return 2;
+            }
+            if (a === '--dir') opts.dir = value;
+            else opts.since = value;
+        } else if (a === '--max-files') opts.maxFiles = Number(next());
         else if (a === '--json') opts.json = true;
         else if (a === '--annotations') opts.annotations = true;
         else if (a === '--help' || a === '-h') {
@@ -137,10 +147,6 @@ function main() {
             console.error(`Unknown argument: ${a}\n\n${USAGE}`);
             return 2;
         }
-    }
-    if (args.includes('--since') && opts.since === null) {
-        console.error('--since requires a date value');
-        return 2;
     }
     if (!Number.isInteger(opts.maxFiles) || opts.maxFiles <= 0) {
         console.error('--max-files must be a positive integer');

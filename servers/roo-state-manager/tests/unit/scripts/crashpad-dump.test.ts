@@ -16,8 +16,12 @@
  *     before a cap stays positive;
  *   - bounds: annotation count, value length, per-dump byte budget;
  *   - UTC + explicit local offset timestamps, --since retention, list cap;
- *   - home-directory redaction (Windows, forward-slash, URL-encoded forms);
- *   - CLI exit codes (0 measured, 1 unreadable dir, 2 usage error).
+ *   - home-directory redaction (Windows, forward-slash, URL-encoded, Linux
+ *     /home/<user> and /root forms);
+ *   - annotation precedence: first writer wins across modules and sources,
+ *     a nameless annotation is skipped, an empty v8-oom value is not positive;
+ *   - CLI exit codes (0 measured, 1 unreadable dir, 2 usage error — including
+ *     a value option given without its value).
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -55,10 +59,16 @@ interface AnnotationSpec {
     value: string;
     type?: number;
 }
+interface ModuleSources {
+    simple?: Record<string, string>;
+    annotations?: AnnotationSpec[];
+}
 interface DumpSpec {
     timeDateStamp?: number;
     simple?: Record<string, string>;
     annotations?: AnnotationSpec[];
+    moduleSimple?: Record<string, string>;
+    laterModules?: ModuleSources[];
     extraStreams?: number;
     moduleLinks?: number;
     crashpadInfoVersion?: number;
@@ -131,6 +141,39 @@ function buildMinidump(spec: DumpSpec = {}): Buffer {
         void infoOff;
     }
 
+    // Module-level sources the fixture never carried before: a simple dictionary
+    // on module 0 (`moduleSimple`) and both sources on the later modules
+    // (`laterModules[i-1]` = module i) — the shape that pins the cross-module
+    // precedence. Appended after the module info blocks, so a fixture without
+    // them keeps its exact bytes.
+    interface DictBuf {
+        off: number;
+        pairs: Array<[string, string]>;
+        strings: Array<{ keyOff: number; valueOff: number }>;
+    }
+    interface ListBuf {
+        off: number;
+        items: AnnotationSpec[];
+        strings: Array<{ nameOff: number; valueOff: number }>;
+    }
+    const addDict = (dict?: Record<string, string>): DictBuf | null => {
+        const pairs = Object.entries(dict ?? {});
+        if (!pairs.length) return null;
+        const off = w.append(Buffer.alloc(4 + pairs.length * 8));
+        const strings = pairs.map(([k, v]) => ({ keyOff: w.append(utf8String(k)), valueOff: w.append(utf8String(v)) }));
+        return { off, pairs, strings };
+    };
+    const addList = (items?: AnnotationSpec[]): ListBuf | null => {
+        if (!items?.length) return null;
+        const off = w.append(Buffer.alloc(4 + items.length * 12));
+        const strings = items.map((a) => ({ nameOff: w.append(utf8String(a.name)), valueOff: w.append(utf8String(a.value)) }));
+        return { off, items, strings };
+    };
+    const laterModules = spec.laterModules ?? [];
+    const moduleDicts = [addDict(spec.moduleSimple), ...laterModules.map((m) => addDict(m.simple))];
+    const laterLists = laterModules.map((m) => addList(m.annotations));
+    const descOfList = (l: ListBuf | null) => (l ? loc(4 + l.items.length * 12, l.off) : loc(0, 0));
+
     const out = w.buffer();
 
     // header: MDMP version nStreams dirRva checksum timeDateStamp flags(u64)
@@ -180,8 +223,10 @@ function buildMinidump(spec: DumpSpec = {}): Buffer {
         // MinidumpModuleCrashpadInfo: version | list_annotations | simple_annotations | annotation_objects
         out.writeUInt32LE(1, infoOff);
         loc(0, 0).copy(out, infoOff + 4);
-        loc(0, 0).copy(out, infoOff + 12);
-        (i === 0 ? annDesc : loc(0, 0)).copy(out, infoOff + 20);
+        const dict = moduleDicts[i];
+        const list = i === 0 ? annDesc : descOfList(laterLists[i - 1]);
+        (dict ? loc(4 + dict.pairs.length * 8, dict.off) : loc(0, 0)).copy(out, infoOff + 12);
+        list.copy(out, infoOff + 20);
     });
 
     if (annotations.length) {
@@ -194,6 +239,25 @@ function buildMinidump(spec: DumpSpec = {}): Buffer {
             out.writeUInt32LE(a.valueOff, off + 8);
         });
     }
+    moduleDicts.forEach((d) => {
+        if (!d) return;
+        out.writeUInt32LE(d.pairs.length, d.off);
+        d.strings.forEach((s, i) => {
+            out.writeUInt32LE(s.keyOff, d.off + 4 + i * 8);
+            out.writeUInt32LE(s.valueOff, d.off + 4 + i * 8 + 4);
+        });
+    });
+    laterLists.forEach((l) => {
+        if (!l) return;
+        out.writeUInt32LE(l.items.length, l.off);
+        l.strings.forEach((a, i) => {
+            const off = l.off + 4 + i * 12;
+            out.writeUInt32LE(a.nameOff, off);
+            out.writeUInt16LE(l.items[i].type ?? 1, off + 4);
+            out.writeUInt16LE(0, off + 6);
+            out.writeUInt32LE(a.valueOff, off + 8);
+        });
+    });
     return out;
 }
 
@@ -316,6 +380,59 @@ describe('readDumpSignature — classification', () => {
         expect(sig.classification).toBe('renderer-v8-oom');
     });
 
+    it('applies one precedence rule across modules and sources: first writer wins, the process level fills', () => {
+        const sig = readDumpSignature(
+            writeDump('modules.dmp', {
+                moduleLinks: 3,
+                annotations: [
+                    { name: 'ptype', value: 'renderer-objects' },
+                    { name: 'only-first-module', value: 'objects' },
+                ],
+                moduleSimple: { ptype: 'renderer-simple', source: 'module-0-simple' },
+                laterModules: [
+                    {
+                        simple: { source: 'module-1-simple', 'only-later-module': 'simple' },
+                        annotations: [
+                            { name: 'ptype', value: 'gpu-process' },
+                            { name: 'source', value: 'module-1-objects' },
+                        ],
+                    },
+                    { annotations: [{ name: 'ptype', value: 'utility' }] },
+                ],
+                simple: { ptype: 'browser', source: 'process', filled: 'by-process' },
+            }),
+        );
+        expect(sig.status).toBe('measured');
+        expect(sig.complete).toBe(true);
+        // module 0 (simple, then objects) writes first; later modules and the
+        // process level never overwrite it, they only fill what is absent
+        expect(sig.annotations).toEqual({
+            ptype: 'renderer-simple',
+            source: 'module-0-simple',
+            'only-first-module': 'objects',
+            'only-later-module': 'simple',
+            filled: 'by-process',
+        });
+        expect(sig.annotationsTotal).toBe(5);
+    });
+
+    it('keeps an annotation whose name is an Object.prototype key (constructor)', () => {
+        const sig = readDumpSignature(
+            writeDump('constructor.dmp', {
+                simple: { constructor: 'process-level' },
+                annotations: [
+                    { name: 'constructor', value: 'module-level' },
+                    { name: 'ptype', value: 'renderer' },
+                ],
+            }),
+        );
+        expect(Object.hasOwn(sig.annotations, 'constructor')).toBe(true);
+        expect(sig.annotations.constructor).toBe('module-level');
+        expect(Object.hasOwn(sig.simpleAnnotations, 'constructor')).toBe(true);
+        expect(sig.simpleAnnotations.constructor).toBe('process-level');
+        expect(sig.annotationsTotal).toBe(2);
+    });
+
     it('reads a measured dump without any ptype annotation as unknown-process (not unmeasured)', () => {
         const sig = readDumpSignature(writeDump('noptype.dmp', { annotations: [{ name: 'osarch', value: 'x86_64' }] }));
         expect(sig.status).toBe('measured');
@@ -354,7 +471,38 @@ describe('readDumpSignature — unmeasured is never a false negative', () => {
 
         const short = path.join(tmpRoot, 'short.dmp');
         fs.writeFileSync(short, buildMinidump({ annotations: OOM_ANNOTATIONS }).subarray(0, 12));
-        expect(readDumpSignature(short)).toMatchObject({ status: 'unmeasured', reason: 'truncated-header' });
+        expect(readDumpSignature(short)).toMatchObject({ status: 'unmeasured', reason: 'truncated-header', bytesRead: 0, fileSize: 12 });
+    });
+
+    it('skips an annotation object without a name: no empty key, its value never read', () => {
+        const full = writeDump('noname.dmp', {
+            annotations: [
+                { name: '', value: 'x'.repeat(200) },
+                { name: 'ptype', value: 'renderer' },
+            ],
+        });
+        const sig = readDumpSignature(full, { limits: { maxAnnotationValueBytes: 32 } });
+        expect(Object.keys(sig.annotations)).toEqual(['ptype']);
+        expect(sig.annotationsTotal).toBe(1);
+        // the 200-byte orphan value was never read: no truncation flag, dump complete
+        expect(sig.truncatedReasons).toEqual([]);
+        expect(sig.complete).toBe(true);
+    });
+
+    it('does not read an empty v8-oom value as positive OOM evidence', () => {
+        expect(hasV8OomAnnotation({ 'v8-oom-location': '' })).toBe(false);
+        expect(hasV8OomAnnotation({ 'v8-oom-location': 'CALL_AND_RETRY_LAST' })).toBe(true);
+        const sig = readDumpSignature(
+            writeDump('empty-oom.dmp', {
+                annotations: [
+                    { name: 'ptype', value: 'renderer' },
+                    { name: 'v8-oom-location', value: '' },
+                ],
+            }),
+        );
+        expect(sig.status).toBe('measured');
+        expect(sig.v8Oom).toBeNull();
+        expect(sig.classification).toBe('renderer');
     });
 
     it('reports a dump cut mid-structure as unmeasured/truncated-dump', () => {
@@ -572,6 +720,21 @@ describe('redactHome', () => {
         expect(redactHome('C:\\Users\\SomeoneElse\\x', home)).toBe('C:\\Users\\SomeoneElse\\x');
         expect(redactHome('', home)).toBe('');
         expect(redactHome(null as any, home)).toBeNull();
+        // degenerate homeDir with no separator: a bare drive `C:` is not a home path
+        expect(redactHome('file:///c:/Users/x', 'C:\\')).toBe('file:///c:/Users/x');
+    });
+
+    it('replaces Linux homes: /home/<user>, /root and the vscode-resource URL form', () => {
+        expect(redactHome('boom /home/node/.config/x', '/home/node')).toBe('boom <home>/.config/x');
+        expect(redactHome('/home/node/a/b', '/home/node/')).toBe('<home>/a/b');
+        expect(redactHome('https://file+.vscode-resource.vscode-cdn.net/home/node/.vscode/extensions/x', '/home/node')).toBe(
+            'https://file+.vscode-resource.vscode-cdn.net<home>/.vscode/extensions/x',
+        );
+        expect(redactHome('at /root/.vscode', '/root')).toBe('at <home>/.vscode');
+        expect(redactHome('/home/node', '/home/node')).toBe('<home>');
+        // another user's home is not this seat's home
+        expect(redactHome('/home/other/x', '/home/node')).toBe('/home/other/x');
+        expect(redactHome('at /home/other/.vscode', '/root')).toBe('at /home/other/.vscode');
     });
 });
 
@@ -652,5 +815,31 @@ describe('crashpad-dumps.mjs CLI', () => {
 
     it('--help exits 0', () => {
         expect(run(['--help'])).toContain('--since');
+    });
+
+    it('exits 2 (usage error) when a value option is given without its value, instead of using a default', () => {
+        const attempt = (args: string[]) => {
+            try {
+                return { status: 0, stdout: run(args), stderr: '' };
+            } catch (err: any) {
+                return { status: err.status, stdout: String(err.stdout), stderr: String(err.stderr) };
+            }
+        };
+        fs.writeFileSync(path.join(tmpRoot, 'oom.dmp'), buildMinidump({ annotations: OOM_ANNOTATIONS }));
+        // control: the same flag WITH a value measures the directory
+        expect(attempt(['--dir', tmpRoot, '--json']).status).toBe(0);
+        for (const args of [['--dir'], ['--dir', ''], ['--dir', '--json']]) {
+            const res = attempt(args);
+            expect(res.status).toBe(2);
+            expect(res.stderr).toContain('--dir requires a path value');
+            expect(res.stdout).toBe(''); // nothing measured, so nothing printed
+        }
+        const sinceEmpty = attempt(['--since', '']);
+        expect(sinceEmpty.status).toBe(2);
+        expect(sinceEmpty.stderr).toContain('--since requires a date value');
+        expect(sinceEmpty.stdout).toBe('');
+        const sinceSwallow = attempt(['--since', '--dir', tmpRoot, '--json']);
+        expect(sinceSwallow.status).toBe(2);
+        expect(sinceSwallow.stderr).toContain('--since requires a date value');
     });
 });
