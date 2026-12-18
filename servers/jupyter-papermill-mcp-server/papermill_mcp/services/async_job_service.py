@@ -80,12 +80,30 @@ DRIVER_PATH_FILTER = (
     "p for p in sys.path[:limit] if p and os.path.realpath(p) != folder]; "
 )
 
-#: What the driver runs instead of ``-m papermill``: the filter, then papermill
-#: the way ``-m`` starts it (``alter_sys=True`` sets ``sys.argv[0]`` likewise).
+#: #5490 -- what the driver says before it imports papermill. Importing
+#: papermill loads close to 2 800 modules (measured on Windows, Python 3.11:
+#: 4.1 s on a quiet seat), and papermill's first line ("Input Notebook:")
+#: only comes once they are. A job that expired with an empty log could not
+#: tell an interpreter still importing from an interpreter that runs no
+#: Python at all (reported on two seats: 120 s, not one line). Written
+#: before the import, the line separates the two in the job's logs: no
+#: start line, the interpreter itself did not get that far; a start line
+#: and nothing after it, the import did not finish -- or the capture
+#: stopped (``capture_threads_alive`` / ``capture_note`` in
+#: ``_describe_log_state``). ASCII only, so that the line never fails on an
+#: encoding.
+DRIVER_START_STAMP = (
+    "sys.stderr.write('[papermill-driver] interpreter ' + sys.version.split()[0]"
+    " + ' started, importing papermill\\n'); sys.stderr.flush(); "
+)
+
+#: What the driver runs instead of ``-m papermill``: the filter, the start
+#: line, then papermill the way ``-m`` starts it (``alter_sys=True`` sets
+#: ``sys.argv[0]`` likewise).
 #: ``-P`` needs Python >= 3.11 and leaves ``PYTHONPATH`` alone; ``-I`` also
 #: drops the user site and every ``PYTHON*`` variable of the environment built
 #: for the job.
-DRIVER_BOOTSTRAP = DRIVER_PATH_FILTER + (
+DRIVER_BOOTSTRAP = DRIVER_PATH_FILTER + DRIVER_START_STAMP + (
     "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
 )
 
@@ -1441,9 +1459,14 @@ class AsyncJobService:
                 # text=True elles arrivent comme des fins de ligne et les
                 # lignes de barre sont capturées (#5376). On ne blâme donc
                 # plus un mécanisme qui fonctionne : on dit ce qui est mesuré.
+                # Le pilote écrit une ligne de démarrage avant d'importer
+                # papermill (#5490) : sans même cette ligne, ce n'est pas
+                # l'import qui bloque.
                 empty_reason = (
                     "no line captured: the papermill process started but no "
-                    "output line reached the capture buffers"
+                    "output line reached the capture buffers; the driver's own "
+                    "start line (written before it imports papermill) has not "
+                    "arrived either"
                 )
                 if not job.log_output:
                     # Only a started job that had the option off can be told
@@ -1454,6 +1477,21 @@ class AsyncJobService:
                     )
                 if not alive:
                     empty_reason += "; the capture threads have ended"
+        capture_note = None
+        if (stdout_lines or stderr_lines) and not alive and job.status in (
+            JobStatus.PENDING,
+            JobStatus.RUNNING,
+            JobStatus.TIMEOUT,
+        ):
+            # Lines captured while the job is still going, yet no capture
+            # thread is alive: the capture stopped (a line the parent could
+            # not decode ends its thread).  "A start line and nothing after
+            # it" then means the capture stopped, not that the import hangs.
+            capture_note = (
+                "lines were captured but no capture thread is alive: "
+                "the capture stopped before the job ended, so the log may "
+                "be incomplete"
+            )
         return {
             "stdout_lines": stdout_lines,
             "stderr_lines": stderr_lines,
@@ -1462,6 +1500,7 @@ class AsyncJobService:
             "capture_threads_alive": alive,
             "process_started": job.process is not None,
             "empty_reason": empty_reason,
+            "capture_note": capture_note,
         }
 
     async def manage_async_job_consolidated(
