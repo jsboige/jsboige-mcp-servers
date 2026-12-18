@@ -113,6 +113,91 @@ def test_track_usage_ignores_result_without_model_used(usage_log):
 
 
 # ---------------------------------------------------------------------------
+# Failures returned as DATA (roo-extensions#4085 step 2): call_agent reports a
+# timeout, a typed refusal or an empty model response as an error payload, not
+# an exception. On 30/11 the journal wrote ok:true on 3 timeouts out of 3.
+# ---------------------------------------------------------------------------
+def test_track_usage_logs_timeout_payload_as_failure(usage_log):
+    # Shape returned by call_agent on asyncio.TimeoutError.
+    @sk_agent.track_usage
+    async def call_agent(prompt: str = "", agent: str = "") -> str:
+        return json.dumps({
+            "error": "call_agent timed out after 120s",
+            "timeout": 120,
+            "conversation_id": "c1",
+            "status": "error",
+        })
+
+    asyncio.run(call_agent("hi", agent="analyst"))
+    (rec,) = _records(usage_log)
+    assert rec["ok"] is False
+    assert rec["error"] == "call_agent timed out after 120s"
+    assert rec["agent"] == "analyst"
+
+
+def test_track_usage_keeps_model_and_usage_on_error_payload(usage_log):
+    # Empty model response: the completions ran (and cost tokens) before the
+    # guard turned the result into an error — both stay on the record.
+    @sk_agent.track_usage
+    async def call_agent(prompt: str = "", agent: str = "") -> str:
+        return json.dumps({
+            "model_used": "swift-1.5-27b",
+            "usage": {"prompt_tokens": 900, "completion_tokens": 0},
+            "error": "empty model response — agent.invoke produced no output",
+            "error_code": "empty_model_response",
+            "status": "error",
+        })
+
+    asyncio.run(call_agent("hi", agent="analyst"))
+    (rec,) = _records(usage_log)
+    assert rec["ok"] is False
+    assert rec["model"] == "swift-1.5-27b"
+    assert rec["usage"] == {"prompt_tokens": 900, "completion_tokens": 0}
+    assert rec["error"].startswith("empty model response")
+
+
+def test_track_usage_logs_error_status_without_error_text(usage_log):
+    @sk_agent.track_usage
+    async def run_conversation(prompt: str = "") -> str:
+        return json.dumps({"status": "error", "errors": ["round 2 failed"]})
+
+    asyncio.run(run_conversation("hi"))
+    (rec,) = _records(usage_log)
+    assert rec["ok"] is False
+    assert rec["error"] == "status=error"
+
+
+def test_track_usage_success_payload_stays_ok(usage_log):
+    # A null or empty error field is not a failure, and a completed status
+    # stays a success.
+    @sk_agent.track_usage
+    async def call_agent(prompt: str = "", agent: str = "") -> str:
+        return json.dumps({"response": "fine", "error": None, "status": "completed"})
+
+    @sk_agent.track_usage
+    async def other(prompt: str = "", agent: str = "") -> str:
+        return json.dumps({"response": "fine", "error": ""})
+
+    asyncio.run(call_agent("hi"))
+    asyncio.run(other("hi"))
+    first, second = _records(usage_log)
+    assert first["ok"] is True and "error" not in first
+    assert second["ok"] is True and "error" not in second
+
+
+def test_track_usage_logs_dict_error_payload_as_failure(usage_log):
+    # Some tools return the dict itself rather than a JSON string.
+    @sk_agent.track_usage
+    async def list_agents() -> dict:
+        return {"error": "No agents configured"}
+
+    asyncio.run(list_agents())
+    (rec,) = _records(usage_log)
+    assert rec["ok"] is False
+    assert rec["error"] == "No agents configured"
+
+
+# ---------------------------------------------------------------------------
 # Token usage (calibration of the nb_coder harness — vllm#431)
 # ---------------------------------------------------------------------------
 def test_log_usage_writes_usage_when_given(usage_log):
