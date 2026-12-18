@@ -980,8 +980,8 @@ def test_prefix_refuses_a_non_numeric_clock_value(tmp_path):
     wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(bad))
     b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
     assert len(b["divergences"]) == 1
-    assert "prefix : ligne 3 : « abc » côté Rust, une valeur d'horloge est attendue" in \
-        b["divergences"][0]["text"]
+    assert ("prefix : ligne 3 : « abc » côté Rust, une valeur d'horloge est attendue"
+            in b["divergences"][0]["text"])
     assert b["spec_masked"] == []
     # the Python side is checked the same way: a non-clock final token there is
     # refused too, and the motif names the Python side
@@ -990,8 +990,8 @@ def test_prefix_refuses_a_non_numeric_clock_value(tmp_path):
     wt2 = _repo(tmp_path / "python-side", _cell_text(bad_py), _cell_text(_PFX_RS))
     b2 = nbci.build_conformance_entry(wt2, RS, PY, spec_body=spec, spec_ref="#32656")
     assert len(b2["divergences"]) == 1
-    assert "prefix : ligne 3 : « abc » côté Python, une valeur d'horloge est attendue" in \
-        b2["divergences"][0]["text"]
+    assert ("prefix : ligne 3 : « abc » côté Python, une valeur d'horloge est attendue"
+            in b2["divergences"][0]["text"])
     assert b2["spec_masked"] == []
 
 
@@ -1356,3 +1356,71 @@ def test_reconciliation_motif_counts_the_blank_lines_set_aside_on_each_side(tmp_
             "2 ligne(s) vide(s) côté Python, 1 côté Rust") in reason
     assert "2 lignes communes comparées à l'octet près" in \
         b["entry"]["measures"][0]["description"]
+
+
+# =============================================================================
+# ms#2259 (18/12), review 6417710777: the twin of the pinned guard on the
+# `prefix` path (`not decl_broken`), and the two `rust_only` refusals of
+# `_declared_side_reasons`.
+# =============================================================================
+
+
+def test_a_broken_declared_line_refuses_the_prefix_mask_of_its_cell(tmp_path):
+    """The `not decl_broken` term of the PREFIX branch (`prefix_rows and not
+    decl_broken ...`, twin of the `line_gap` guard above). The port COPIED the
+    two Python loading lines the `absent_rust` row declares absent from Rust,
+    and the same cell carries a `prefix` row that holds on the very same texts.
+    A declared line that does not hold masks NOTHING of its cell: the
+    divergence stays reported, every broken declared line is named, no masked
+    piece is written. Without the guard the whole-cell prefix mask masked the
+    clock column, the copied lines went unreported and the cell turned green."""
+    spec = _spec(_ROW_PREFIX + _ROW_ABSENT)
+    load = ["Socle charge depuis twin.ipynb", "  OPENSPIEL_AVAILABLE: True"]
+    wt = _repo(tmp_path, _cell_text(_PFX_PY + [""] + load),
+               _cell_text(_PFX_RS + [""] + load))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"]
+    assert b["divergences"][0]["text"].startswith(
+        "ligne de tolérance non applicable (#32656, Tolerances, cellule 1) : "
+        "absent_rust : « Socle charge depuis … » apparaît côté Rust (1 ligne(s)) ; "
+        "absent_rust : « OPENSPIEL_AVAILABLE: True » apparaît côté Rust (1 ligne(s))")
+    assert b["spec_masked"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]    # the strict measure alone
+    # the `prefix` row holds on these very texts: ALONE it masks the clock gap
+    alone = _repo(tmp_path / "prefix-alone", _cell_text(_PFX_PY + [""] + load),
+                  _cell_text(_PFX_RS + [""] + load))
+    b2 = nbci.build_conformance_entry(alone, RS, PY, spec_body=_spec(_ROW_PREFIX))
+    assert b2["divergences"] == [] and len(b2["spec_masked"]) == 1
+
+
+def test_a_rust_only_row_naming_no_literal_is_refused_and_named_rust_only(tmp_path):
+    """The « la ligne ne nomme aucun littéral entre backticks » refusal is
+    named after the KIND of the row: a `rust_only` row without a backticked
+    literal is refused as `rust_only`, never as `absent_rust`."""
+    spec = _spec("| 1 | 2 lignes propres à Rust | propres à Rust | sortie Rust mesurée |\n")
+    same = ["ligne commune 1", "ligne commune 2"]
+    wt = _repo(tmp_path, _cell_text(same), _cell_text(same))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"]
+    assert b["divergences"][0]["text"].startswith(
+        "ligne de tolérance non applicable (#32656, Tolerances, cellule 1) : "
+        "rust_only : la ligne ne nomme aucun littéral entre backticks")
+    assert b["spec_masked"] == []
+
+
+def test_a_rust_only_literal_missing_from_rust_is_named(tmp_path):
+    """The mirror of `test_absent_rust_literal_missing_from_python_is_named`: a
+    `rust_only` row whose literal does not appear in the Rust output holds
+    nothing, even on texts already equal, and the motif names the sort and each
+    literal in citation order."""
+    spec = _spec(_ROW_RUSTONLY)
+    same = ["ligne commune 1", "ligne commune 2"]
+    wt = _repo(tmp_path, _cell_text(same), _cell_text(same))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"]
+    assert b["divergences"][0]["text"].startswith(
+        "ligne de tolérance non applicable (#32656, Tolerances, cellule 1) : "
+        "rust_only : « Socle Rust : definitions locales » est absent côté Rust ; "
+        "rust_only : «   OpenSpiel non requis : exploitabilite locale » est absent "
+        "côté Rust")
+    assert b["spec_masked"] == []
