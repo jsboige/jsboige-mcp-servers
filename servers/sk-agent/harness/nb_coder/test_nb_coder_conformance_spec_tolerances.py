@@ -686,3 +686,325 @@ def test_an_unreadable_table_is_recorded_as_unknown_never_as_zero(monkeypatch, t
     assert "cause" not in got["detail"]
     assert nbcd._failing_on_an_empty_tolerance_table([got]) is False
     assert nbcd._failing_on_an_empty_tolerance_table([got | {"detail": got["detail"] | {"spec_tolerances": 0}}])
+
+
+# =============================================================================
+# CoursIA#32656 / #32531 (18/12) : les lignes que la PAGE declare et que
+# l'organe ne lisait pas -- `\|` dans une cellule, lignes « absentes côté
+# Rust », lignes « propres à Rust », colonne « hors mesure », lignes « N et M
+# ... déclaré ici ».
+# =============================================================================
+
+# The real #32531 cell-17 row, shape for shape: escaped pipes in the cells.
+_ROW_32531 = ("| 17 | tremble critique (×2), `\\|H(0)\\|` (×4), census (×7 lignes), "
+              "coefficient cubique (×3), verdict du tremble fermé, racine triple, "
+              "`solve_cutoff` (×5 lignes), bord de fenêtre | exacte (texte) sur "
+              "**24 lignes** ; les deux lignes 5 et 7 portent une borne "
+              "`\\|H_ferme - H_carnet\\|` différente en Rust (`2.2e-16` contre "
+              "`4.4e-16`) : **hors registre**, déclaré ici | sortie Python 17 |\n")
+
+
+def test_parse_keeps_escaped_pipes_inside_a_cell():
+    """#32531: `strip('|').split('|')` cut the row into six pieces and truncated
+    its three columns. A `|` escaped `\\|` stays inside its cell, unescaped."""
+    cells = nbci._split_spec_table_row("| 17 | a \\| b \\| c | tol | sortie |")
+    assert cells == ["17", "a | b | c", "tol", "sortie"]
+    rows = nbci.parse_spec_tolerance_rows(_spec(_ROW_32531))
+    assert set(rows) == {17} and len(rows[17]) == 1
+    r = rows[17][0]
+    assert "`|H(0)|` (×4)" in r["quantity"]
+    assert r["tolerance"].startswith("exacte (texte) sur **24 lignes**")
+    assert "`|H_ferme - H_carnet|`" in r["tolerance"]
+    assert r["compare"] == "sortie Python 17"
+    # an unescaped pipe still splits; a row that does not yield 4 cells is ignored
+    assert nbci._split_spec_table_row("| 1 | a | b | c | d |") == ["1", "a", "b", "c", "d"]
+    body = _spec("| 1 | only | three |\n" + _ROW_32531)
+    assert set(nbci.parse_spec_tolerance_rows(body)) == {17}
+
+
+def test_new_row_kinds_are_classified():
+    rows = nbci.parse_spec_tolerance_rows(_spec(_ROW_32531))[17]
+    assert [nbci._spec_one_row_kind(r) for r in rows] == ["line_gap"]
+    assert nbci._declared_line_numbers(rows[0]) == [5, 7]
+    # each new word, accents and English spellings
+    assert nbci._spec_one_row_kind({
+        "quantity": "4 lignes de chargement Python (`X`)",
+        "tolerance": "**absentes côté Rust** (témoins négatifs `c03_l21_ref`)",
+        "compare": "sortie Python 03"}) == "absent_rust"
+    assert nbci._spec_one_row_kind({
+        "quantity": "2 lignes", "tolerance": "absent on the rust side",
+        "compare": "sortie Python 3"}) == "absent_rust"
+    assert nbci._spec_one_row_kind({
+        "quantity": "2 lignes propres à Rust (`Socle Rust`)",
+        "tolerance": "exactes au motif Rust, tolérance 0",
+        "compare": "sortie Rust mesurée"}) == "rust_only"
+    assert nbci._spec_one_row_kind({
+        "quantity": "2 lignes", "tolerance": "propres au jumeau Rust",
+        "compare": "sortie Rust mesurée"}) == "rust_only"
+    assert nbci._spec_one_row_kind({
+        "quantity": "8 lignes de table (`mode solveur exploitabilite strategie Q`)",
+        "tolerance": "exacte sur le **préfixe stable** (colonnes mode, solveur), "
+                     "tolérance 0 ; **colonne temps horloge hors mesure**",
+        "compare": "sortie Python 11 (préfixe)"}) == "prefix"
+    assert nbci._spec_one_row_kind({
+        "quantity": "table", "tolerance": "colonne temps horloge hors de la mesure",
+        "compare": "sortie Python 11"}) == "prefix"
+    assert nbci._spec_one_row_kind({
+        "quantity": "borne", "tolerance": "2 lignes ; lines 5 and 7 differ, declared here",
+        "compare": "sortie Python 17"}) == "line_gap"
+    # non-regression: a count written BEFORE the word, or no `déclaré`, stays strict
+    assert nbci._spec_one_row_kind({
+        "quantity": "9 lignes communes (2 lignes 3/6 donnes)", "tolerance": "exacte, tolérance 0",
+        "compare": "sortie Python 11"}) == "strict"
+    assert nbci._spec_one_row_kind({
+        "quantity": "x", "tolerance": "lignes 5 et 7 exactes", "compare": "sortie Python 17"}
+    ) == "strict"
+    # every existing word keeps its kind (the new checks come AFTER them)
+    assert nbci._spec_one_row_kind({"quantity": "`Temps(ms)`", "tolerance": "**non comparée**",
+                                    "compare": "x"}) == "non_comparable"
+    assert nbci._spec_one_row_kind({"quantity": "x", "tolerance": "**forme seulement**",
+                                    "compare": "y"}) == "form"
+    assert nbci._spec_one_row_kind({"quantity": "x", "tolerance": "**écart déclaré**",
+                                    "compare": "y"}) == "declared_gap"
+    # a cell with these rows keeps its exact rows (kind of the cell is `strict`)
+    assert nbci.spec_rows_kind(rows + [{"quantity": "21 lignes communes",
+                                        "tolerance": "exacte, tolérance 0",
+                                        "compare": "sortie Python 17"}]) == "strict"
+
+
+def test_declared_literals_drop_witness_names_and_reference():
+    row = {"quantity": "2 lignes (`Socle Rust : x`, `  OpenSpiel non requis : y` ; "
+                       "`reference: rust`) et témoins `c03_l21_ref`, `c11_t01_ref`",
+           "tolerance": "propres à Rust", "compare": "sortie Rust mesurée"}
+    assert nbci._declared_literals(row) == [
+        "Socle Rust : x", "  OpenSpiel non requis : y"]
+
+
+def _cell_text(lines: list[str]) -> list:
+    return [_md(), _code([_stream("\n".join(lines) + "\n")])]
+
+
+_ROW_ABSENT = ("| 1 | 2 lignes de chargement Python (`Socle charge depuis …`, "
+               "`OPENSPIEL_AVAILABLE: True`) | **absentes côté Rust** (témoins négatifs "
+               "`c01_l03_ref`, `c01_l05_ref`) | sortie Python 1 |\n")
+_ROW_RUSTONLY = ("| 1 | 2 lignes propres à Rust (`Socle Rust : definitions locales`, "
+                 "`  OpenSpiel non requis : exploitabilite locale` ; `reference: rust`) | "
+                 "exactes au motif Rust, tolérance 0 | sortie Rust mesurée |\n")
+_PY_RECON = ["ligne commune 1", "ligne commune 2",
+             "Socle charge depuis twin.ipynb", "  Classes: A, B", "  OPENSPIEL_AVAILABLE: True"]
+_RS_RECON = ["ligne commune 1", "ligne commune 2",
+             "Socle Rust : definitions locales", "  Classes: A, B",
+             "  OpenSpiel non requis : exploitabilite locale"]
+
+
+def test_absent_rust_and_rust_only_lines_are_reconciled(tmp_path):
+    """#32656 cell 03: the spec FORBIDS copying the 4 Python loading lines and
+    declares 2 lines Rust-only. The organ removes the declared lines from each
+    side and compares the rest byte for byte; the cell stays measured."""
+    spec = _spec(_ROW_ABSENT + _ROW_RUSTONLY)
+    wt = _repo(tmp_path, _cell_text(_PY_RECON), _cell_text(_RS_RECON))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert b["divergences"] == []
+    assert len(b["spec_masked"]) == 1 and b["spec_masked"][0]["cell"] == 1
+    reason = b["spec_masked"][0]["reason"]
+    assert "#32656, Tolerances, cellule 1" in reason
+    assert "Socle charge depuis …" in reason and "Socle Rust : definitions locales" in reason
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]
+    _assert_checker_reads_back(wt, b)
+    assert nbci.conformance_divergences(wt / PY, wt / RS, spec_body=spec,
+                                        spec_ref="#32656") == []
+
+
+def test_absent_rust_refuses_a_copied_line_even_when_the_text_is_equal(tmp_path):
+    """The negative witness of #32656: the `built` notebook COPIED the 4 Python
+    loading lines. Strict equality held; the spec says they are ABSENT on the
+    Rust side -- the gate refuses them now."""
+    spec = _spec(_ROW_ABSENT + _ROW_RUSTONLY)
+    wt = _repo(tmp_path, _cell_text(_PY_RECON), _cell_text(_PY_RECON))  # copied verbatim
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1
+    text = b["divergences"][0]["text"]
+    assert "ligne de tolérance non applicable (#32656, Tolerances, cellule 1)" in text
+    assert "absent_rust" in text and "apparaît côté Rust" in text
+    assert b["spec_masked"] == []
+
+
+@pytest.mark.parametrize("rs_lines, need", [
+    (["ligne commune 1 bis", "ligne commune 2", "Socle Rust : definitions locales",
+      "  Classes: A, B", "  OpenSpiel non requis : exploitabilite locale"],
+     "restantes diffèrent"),                                   # undeclared line changed
+    (["ligne commune 1", "ligne commune 2", "Socle charge depuis twin.ipynb",
+      "  Classes: A, B", "  OpenSpiel non requis : exploitabilite locale"],
+     "apparaît côté Rust"),                                    # absent line still copied
+    (["ligne commune 1", "ligne commune 2", "Socle Rust : definitions locales",
+      "  Classes: A, B", "  Classes: A, B",
+      "  OpenSpiel non requis : exploitabilite locale"],
+     "restantes diffèrent"),                                   # a line more
+])
+def test_reconciliation_is_fail_closed(tmp_path, rs_lines, need):
+    spec = _spec(_ROW_ABSENT + _ROW_RUSTONLY)
+    wt = _repo(tmp_path, _cell_text(_PY_RECON), _cell_text(rs_lines))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1, rs_lines
+    assert need in b["divergences"][0]["text"]
+    assert b["spec_masked"] == []
+
+
+def test_absent_rust_literal_missing_from_python_is_named(tmp_path):
+    spec = _spec(_ROW_ABSENT)
+    py = ["ligne commune 1", "Socle charge depuis twin.ipynb", "  Classes: A, B"]
+    rs = ["ligne commune 1", "  Classes: A, B"]
+    wt = _repo(tmp_path, _cell_text(py), _cell_text(rs))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec)
+    assert len(b["divergences"]) == 1
+    assert "absent côté Python" in b["divergences"][0]["text"]
+    assert "OPENSPIEL_AVAILABLE: True" in b["divergences"][0]["text"]
+
+
+def test_rust_only_literal_appearing_in_python_is_named(tmp_path):
+    spec = _spec(_ROW_RUSTONLY)
+    py = ["ligne commune 1", "Socle Rust : definitions locales"]
+    rs = ["ligne commune 1", "Socle Rust : definitions locales"]
+    wt = _repo(tmp_path, _cell_text(py), _cell_text(rs))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec)
+    assert len(b["divergences"]) == 1
+    assert "rust_only" in b["divergences"][0]["text"]
+    assert "apparaît côté Python" in b["divergences"][0]["text"]
+
+
+# --- `lignes N et M … déclaré` (CoursIA#32531 cell 17) ---------------------
+
+_ROW_LINE_GAP = ("| 1 | borne | exacte (texte) sur **2 lignes** ; la ligne 2 porte une "
+                 "borne `2.2e-16` contre `4.4e-16` : déclaré ici | sortie Python 1 |\n")
+_GAP_PY = ["alpha 1.5", "beta 4.4e-16", "gamma ok"]
+_GAP_RS = ["alpha 1.5", "beta 2.2e-16", "gamma ok"]
+
+
+def test_line_gap_masks_only_the_declared_line_and_one_number(tmp_path):
+    spec = _spec(_ROW_LINE_GAP)
+    wt = _repo(tmp_path, _cell_text(_GAP_PY), _cell_text(_GAP_RS))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32531")
+    assert b["divergences"] == []
+    assert len(b["spec_masked"]) == 1
+    ids = [m["id"] for m in b["entry"]["measures"]]
+    assert "c1_text_l1" in ids and "c1_text_l2" in ids and "c1_text_l3" in ids
+    assert "c1_text_structure" in ids
+    _assert_checker_reads_back(wt, b)
+    assert nbci.conformance_divergences(wt / PY, wt / RS, spec_body=spec) == []
+
+
+@pytest.mark.parametrize("rs_lines, need", [
+    (["alpha 1.5", "beta 2.2e-16", "gamma NOPE"], "ligne 3 non déclarée diffère"),
+    (["alpha 1.5", "beta 2.2e-16 oops", "gamma ok"],
+     "la structure diffère par autre chose qu'un nombre"),
+    (["alpha 1.5", "beta 2.2e-16 changed", "gamma ok"],
+     "la structure diffère par autre chose qu'un nombre"),
+    (["alpha 1.5", "beta 2.2e-16", "gamma ok", "delta en plus"],
+     "lignes côté Python, 4 côté Rust"),
+])
+def test_line_gap_is_fail_closed(tmp_path, rs_lines, need):
+    spec = _spec(_ROW_LINE_GAP)
+    wt = _repo(tmp_path, _cell_text(_GAP_PY), _cell_text(rs_lines))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32531")
+    assert len(b["divergences"]) == 1, rs_lines
+    assert "ligne de tolérance non applicable (#32531, Tolerances, cellule 1)" in \
+        b["divergences"][0]["text"]
+    assert need in b["divergences"][0]["text"]
+    assert b["spec_masked"] == []
+
+
+def test_line_gap_tolerates_one_differing_number_when_the_line_has_several(tmp_path):
+    spec = _spec("| 1 | borne | la ligne 2 diffère : déclaré ici | sortie Python 1 |\n")
+    py = ["alpha ok", "beta 4.4e-16 1.0", "gamma ok"]
+    two = ["alpha ok", "beta 2.2e-16 2.0", "gamma ok"]
+    wt = _repo(tmp_path / "two", _cell_text(py), _cell_text(two))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec)
+    assert len(b["divergences"]) == 1
+    assert "2 jeton(s) numérique(s) diffèrent" in b["divergences"][0]["text"]
+    one = ["alpha ok", "beta 2.2e-16 1.0", "gamma ok"]
+    wt2 = _repo(tmp_path / "one", _cell_text(py), _cell_text(one))
+    b2 = nbci.build_conformance_entry(wt2, RS, PY, spec_body=spec)
+    assert b2["divergences"] == [] and len(b2["spec_masked"]) == 1
+    _assert_checker_reads_back(wt2, b2)
+
+
+def test_line_gap_out_of_range_is_named(tmp_path):
+    spec = _spec("| 1 | borne | la ligne 9 diffère : déclaré ici | sortie Python 1 |\n")
+    wt = _repo(tmp_path, _cell_text(_GAP_PY), _cell_text(_GAP_RS))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec)
+    assert len(b["divergences"]) == 1
+    assert "la ligne déclarée 9 n'existe pas" in b["divergences"][0]["text"]
+
+
+# --- `préfixe stable … colonne … hors mesure` (CoursIA#32656 cell 11) ------
+
+_ROW_PREFIX = ("| 1 | 3 lignes de table (`mode solveur exploitabilite`) | exacte sur le "
+               "**préfixe stable** (colonnes mode, solveur, exploitabilité, stratégie Q), "
+               "tolérance 0 ; **colonne temps horloge hors mesure** | sortie Python 1 "
+               "(préfixe) |\n")
+_PFX_PY = ["tableau des modes",
+           "      mode  solveur  exploitabilite  temps total",
+           "simultaneous  CFR  0.006505  7.243"]
+_PFX_RS = ["tableau des modes",
+           "      mode  solveur  exploitabilite  temps total",
+           "simultaneous  CFR  0.006505  0.048"]
+
+
+def test_prefix_masks_the_final_clock_column_and_keeps_the_prefix(tmp_path):
+    spec = _spec(_ROW_PREFIX)
+    wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(_PFX_RS))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert b["divergences"] == []
+    assert len(b["spec_masked"]) == 1 and "colonne temps horloge hors mesure" in \
+        b["spec_masked"][0]["reason"]
+    ids = [m["id"] for m in b["entry"]["measures"]]
+    assert any(i.startswith("c1_text_l") for i in ids) and "c1_text_structure" in ids
+    _assert_checker_reads_back(wt, b)
+    assert nbci.conformance_divergences(wt / PY, wt / RS, spec_body=spec) == []
+
+
+def test_prefix_refuses_a_changed_stable_column(tmp_path):
+    spec = _spec(_ROW_PREFIX)
+    bad = list(_PFX_RS)
+    bad[2] = bad[2].replace("CFR", "DCFR")
+    wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(bad))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1
+    assert "ne couvre que la valeur qu'elle nomme" in b["divergences"][0]["text"]
+
+
+def test_prefix_refuses_a_non_numeric_clock_value(tmp_path):
+    spec = _spec(_ROW_PREFIX)
+    bad = list(_PFX_RS)
+    bad[2] = bad[2].replace("0.048", "abc")
+    wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(bad))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1
+    assert "une valeur d'horloge est attendue" in b["divergences"][0]["text"]
+
+
+def test_prefix_names_the_missing_named_column(tmp_path):
+    spec = _spec("| 1 | 3 lignes de table (`mode solveur exploitabilite`) | exacte sur le "
+                 "**préfixe stable** (colonnes mode, solveur) ; **colonne horloge hors "
+                 "mesure** | sortie Python 1 (préfixe) |\n")
+    wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(_PFX_RS))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1
+    text = b["divergences"][0]["text"]
+    assert "la colonne « horloge » ne se retrouve pas" in text
+    assert b["spec_masked"] == []
+
+
+def test_gate_goes_green_on_the_declared_rows_and_red_off_contract(tmp_path):
+    nbcd = _driver()
+    spec = _spec(_ROW_LINE_GAP)
+    src = _nb(tmp_path / "twin.ipynb", _cell_text(_GAP_PY))
+    built = _nb(tmp_path / "built.ipynb", _cell_text(_GAP_RS), "rust")
+    strict = nbcd.rust_conformance_gate(src, built)
+    assert strict["ok"] is False
+    tol = nbcd.rust_conformance_gate(src, built, spec_body=spec, spec_ref="#32531")
+    assert tol["ok"] is True and tol["detail"]["cells"] == []
+    bad = _nb(tmp_path / "bad.ipynb",
+              _cell_text(["alpha 1.5", "beta 2.2e-16", "gamma NOPE"]), "rust")
+    red = nbcd.rust_conformance_gate(src, bad, spec_body=spec, spec_ref="#32531")
+    assert red["ok"] is False and red["detail"]["cells"] == [1]
