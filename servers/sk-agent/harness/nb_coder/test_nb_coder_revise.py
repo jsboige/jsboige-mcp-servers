@@ -2186,6 +2186,57 @@ def test_revise_loop_hands_the_twin_reference_to_the_reviser(monkeypatch, tmp_pa
     assert "VALEURS :" in p
 
 
+def _conformance_rejected_rec(python: str = "0.5\n", rust: str = "0.6\n",
+                              with_full: bool = True) -> dict:
+    """A gates-failed rust-conformance trace as the gate records it since 18/12: the
+    finding, and `detail.full` with the cell's complete outputs on both sides
+    (`with_full=False`: the same trace as a gate recorded before recorded it)."""
+    detail = {"measured": True, "spec_tolerances": 0, "cells": [1],
+              "findings": [{"cell": 1, "text": "cellule 1 (c1_text) : ligne 1 : « 0.6 » contre "
+                                              "« 0.5 » côté Python"}]}
+    if with_full:
+        detail["full"] = [{"cell": 1, "python": python, "rust": rust,
+                           "python_chars": len(python), "rust_chars": len(rust)}]
+    rec = _rejected_rec()
+    rec["gates"] = [{"gate": "rust-conformance", "ok": False, "detail": detail}]
+    rec["verify"] = {"verdict": "gate-reject", "findings": D.gate_repair_findings(rec),
+                     "source": "gates"}
+    return rec
+
+
+def test_revise_loop_hands_the_complete_outputs_of_a_failing_conformance_cell(monkeypatch, tmp_path):
+    """Wiring pin (18/12, CoursIA#32522): the reviser of a gates-failed
+    rust-conformance round sees the COMPLETE outputs of the failing cells under the
+    findings -- unit-testing revision_prompt alone would miss a call site that stops
+    passing them."""
+    _twin(tmp_path)
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    rec = _conformance_rejected_rec()
+    _loop(_loop_args(), rec, built, tmp_path)
+    p = calls["sk"][0]["prompt"]
+    title = "## " + D.CONFORMANCE_FULL_TITLE
+    assert p.index("## Constats du vérificateur") < p.index(title) < p.index("## Règles")
+    assert "### Cellule 1 — référence Python (4 caractères)\n\n````text\n0.5\n````" in p
+    assert "### Cellule 1 — sortie Rust actuelle (4 caractères)\n\n````text\n0.6\n````" in p
+    assert "section « Sorties complètes »" in p
+
+
+def test_revise_loop_shows_no_complete_outputs_without_a_gate_record(monkeypatch, tmp_path):
+    """A verifier reject (no gate failed) and a trace recorded before the complete
+    outputs were kept both render exactly the prompt of before."""
+    _twin(tmp_path)
+    built = _nb(tmp_path)
+    title = "## " + D.CONFORMANCE_FULL_TITLE
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    _loop(_loop_args(), _rejected_rec(), built, tmp_path)
+    assert title not in calls["sk"][0]["prompt"]
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    _loop(_loop_args(), _conformance_rejected_rec(with_full=False), built, tmp_path)
+    assert title not in calls["sk"][0]["prompt"]
+    assert "section « Sorties complètes »" not in calls["sk"][0]["prompt"]
+
+
 # ---------------------------------------------------------------- a markdown-only round
 REVISION_MD = ('```json\n{"cells":[{"idx":2,"cell_type":"markdown",'
                '"source":"Synthèse : le calcul affiche 0.5."}],'
