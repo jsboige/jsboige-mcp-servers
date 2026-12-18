@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 
+from ..utils.papermill_meta import normalize_papermill_metadata_paths
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -142,6 +144,8 @@ class ExecutionJob:
     stderr_buffer: List[str] = field(default_factory=list)
     timeout_seconds: Optional[int] = None
     kernel_name: Optional[str] = None
+    #: #5337 — chemins relatifs dans metadata.papermill (noms de fichiers).
+    relative_paths: bool = True
     # #5364
     #: Relayer les sorties de cellules dans les journaux (papermill --log-output).
     log_output: bool = True
@@ -250,6 +254,7 @@ class AsyncJobService:
         kernel_name: Optional[str] = None,
         wait_seconds: float = 0,
         log_output: bool = True,
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         Démarre l'exécution asynchrone d'un notebook.
@@ -265,6 +270,8 @@ class AsyncJobService:
             wait_seconds: Attendre la confirmation de démarrage (0 = immédiat)
             log_output: Relayer les sorties de cellules dans les journaux
                 (papermill --log-output, défaut False côté papermill ; #5364)
+            relative_paths: Réécrire metadata.papermill.input_path/output_path en
+                noms de fichiers (défaut True) au lieu des chemins absolus (#5337)
 
         Returns:
             Dictionary avec job_id, status, started_at, etc.
@@ -303,6 +310,7 @@ class AsyncJobService:
                 timeout_seconds=timeout_seconds,
                 kernel_name=kernel_name,
                 log_output=log_output,
+                relative_paths=relative_paths,
             )
 
             self.jobs[job_id] = job
@@ -425,6 +433,32 @@ class AsyncJobService:
                     job.updated_at = job.ended_at
 
                     if return_code == 0 and run_output.exists():
+                        # #5337 over #5364 : papermill écrit dans run_output ;
+                        # normaliser AVANT le remplacement atomique, sinon la
+                        # cible garderait les chemins absolus du siège. Quand
+                        # input == output le partiel porte un autre nom que la
+                        # cible : l'output_path normalisé doit être le nom de
+                        # la CIBLE, sinon le carnet committé nomme un fichier
+                        # .partial-<job>.ipynb qui n'existe plus. Si la
+                        # normalisation échoue, NE PAS remplacer : le partiel
+                        # reste à côté (partial_output_path) plutôt que d'être
+                        # absorbé par la cible avec son erreur. strict=True :
+                        # sans lui la fonction best-effort avale l'échec
+                        # d'écriture (qui tronque déjà le partiel) et rend
+                        # False — le except ci-dessous serait mort (#5337 revue).
+                        if job.relative_paths:
+                            try:
+                                normalize_papermill_metadata_paths(
+                                    run_output,
+                                    final_output_name=final_output.name,
+                                    strict=True,
+                                )
+                            except Exception as normalize_error:
+                                raise RuntimeError(
+                                    f"metadata path normalisation failed for "
+                                    f"{run_output} — the partial file is kept "
+                                    f"aside, the target was not replaced"
+                                ) from normalize_error
                         if run_output != final_output:
                             # Atomic replace, same folder so same volume; the
                             # target is only touched after success. Retried

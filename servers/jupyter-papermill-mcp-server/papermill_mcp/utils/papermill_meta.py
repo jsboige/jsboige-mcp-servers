@@ -57,3 +57,74 @@ def strip_stale_papermill_metadata(nb):
             continue
         cell_meta.pop("papermill", None)
         cell_meta.pop("execution", None)
+
+
+def normalize_papermill_metadata_paths(
+    notebook_path, relative_paths=True, final_output_name=None, strict=False
+):
+    """Rewrite the absolute paths Papermill stamps in ``metadata.papermill``
+    to portable file names (#5337).
+
+    Papermill always writes ``metadata.papermill.input_path`` and
+    ``metadata.papermill.output_path`` as the absolute paths of the machine
+    that ran it. An in-place execution (``input_path == output_path``) of a
+    committed notebook therefore carries the workstation path into the repo,
+    and every run needs a cleanup pass before the commit (two paths per run,
+    measured on CoursIA 2026-12-12). With ``relative_paths=True`` both values
+    become the file name only -- portable across checkouts and machines;
+    ``relative_paths=False`` leaves Papermill's absolute values untouched.
+
+    Only those two keys change; the rest of the block (``duration``,
+    ``start_time``, ``end_time``, ``exception``) is kept as Papermill wrote
+    it. The file is rewritten only when at least one value actually changes.
+
+    ``final_output_name`` (#5337 over #5364): the async service runs Papermill
+    into a partial file when ``input_path == output_path``, then atomically
+    replaces the target with it. Normalising before that replace would stamp
+    the partial's own name (``<nom>.partial-<job>.ipynb``) into the committed
+    notebook. Pass the target's file name so ``output_path`` names the file
+    the reader will actually find.
+
+    Returns True when the file was rewritten, False otherwise (relative_paths
+    disabled, no Papermill block, no path string, already file names, or an
+    unreadable/invalid notebook). Best effort: never raises -- unless
+    ``strict=True`` (used by the async job, #5337 review): a read or WRITE
+    failure then re-raises, because the async caller refuses to let a partial
+    whose rewrite failed replace the target. ``nbformat.write`` truncates the
+    file before it may fail, so a swallowed write error would hand the caller
+    a truncated partial that still looks normal (True/False is not enough).
+    """
+    if not relative_paths:
+        return False
+    try:
+        import nbformat
+
+        nb = nbformat.read(notebook_path, as_version=4)
+    except Exception:
+        if strict:
+            raise
+        return False
+    metadata = nb.get("metadata") or {}
+    pm_meta = metadata.get("papermill")
+    if not isinstance(pm_meta, dict):
+        return False
+    changed = False
+    for key in ("input_path", "output_path"):
+        value = pm_meta.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        name = value.replace("\\", "/").rsplit("/", 1)[-1]
+        if key == "output_path" and final_output_name:
+            name = final_output_name
+        if name and name != value:
+            pm_meta[key] = name
+            changed = True
+    if not changed:
+        return False
+    try:
+        nbformat.write(nb, notebook_path)
+    except Exception:
+        if strict:
+            raise
+        return False
+    return True

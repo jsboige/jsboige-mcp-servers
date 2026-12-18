@@ -89,6 +89,7 @@ class NotebookService:
         log_output: bool = True,
         progress_bar: bool = False,
         report_mode: str = "summary",
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         🆕 PHASE 3 - Exécution consolidée de notebook avec Papermill.
@@ -98,7 +99,8 @@ class NotebookService:
 
         Args:
             input_path: Chemin du notebook source
-            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None)
+            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None).
+                Égal à input_path = exécution en place (#5337).
             parameters: Paramètres à injecter dans le notebook (dict clé-valeur)
             mode: Mode d'exécution ("sync" | "async")
             kernel_name: Nom du kernel à utiliser (auto-détecté si None)
@@ -106,6 +108,8 @@ class NotebookService:
             log_output: Activer logging des outputs pendant exécution
             progress_bar: Afficher barre de progression (mode sync uniquement)
             report_mode: Niveau de détail du rapport ("full" | "summary" | "minimal")
+            relative_paths: Réécrire metadata.papermill.input_path/output_path en
+                noms de fichiers (défaut True) au lieu des chemins absolus (#5337)
 
         Returns:
             Dictionary avec résultat selon le mode (voir ExecuteNotebookConsolidated.execute_notebook)
@@ -120,6 +124,7 @@ class NotebookService:
             log_output=log_output,
             progress_bar=progress_bar,
             report_mode=report_mode,
+            relative_paths=relative_paths,
         )
 
     def resolve_path(self, path: Union[str, Path]) -> str:
