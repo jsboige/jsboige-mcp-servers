@@ -193,7 +193,7 @@ export function contentMatchCacheKey(workspace: string): string {
 export interface ContentMatchDetails {
 	jaccard: number; jaccard_threshold: number;
 	overlap?: number; overlap_threshold?: number;
-	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap';
+	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap' | 'writer';
 	selection_basis?: 'score' | 'liveness' | 'writer';
 	liveness_ratio?: number; liveness_checked_paths?: number;
 	liveness_flipped_selection?: boolean;
@@ -1654,14 +1654,15 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// A live probe read `jaccard: 0.167 < threshold 0.6` alongside
 				// resolved_by=content-match as self-contradictory — it isn't (the
 				// overlap/containment path accepted), but the reader had to re-derive the
-				// gate from source to know that. accepted_via says it in one field.
+				// gate from source to know that. accepted_via says it in one field — as
+				// the service computes it, a writer second chance included (#5443).
 				contentMatchDetails = {
 					jaccard: contentMatch.jaccard,
 					jaccard_threshold: CONTENT_MATCH_MIN_JACCARD,
 					overlap: contentMatch.overlap,
 					overlap_threshold: CONTENT_MATCH_MIN_OVERLAP,
 					shared_discriminant_dirs: contentMatch.sharedDiscriminants,
-					accepted_via: contentMatch.jaccard >= CONTENT_MATCH_MIN_JACCARD ? 'jaccard' : 'overlap',
+					accepted_via: contentMatch.accepted_via,
 					// #2609 grain 3: what selected the served collection among accepted
 					// candidates — liveness (share of sampled paths alive under this
 					// workspace) or structural score — plus the winner's liveness numbers.
