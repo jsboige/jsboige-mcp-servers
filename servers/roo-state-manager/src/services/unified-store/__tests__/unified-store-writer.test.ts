@@ -37,6 +37,11 @@ vi.mock('pg', () => ({
   },
 }));
 
+// #5312: the writer names a lone surrogate in the journal — the real Logger stays out of these tests.
+vi.mock('@vibesync/core/utils/logger', () => ({
+  createLogger: vi.fn(() => ({ error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() })),
+}));
+
 // ─── Helpers ─────────────────────────────────────────────────────────
 
 function createWriter(overrides?: {
@@ -286,6 +291,34 @@ describe('PgUnifiedStoreWriter', () => {
       );
       expect(insertCalls.length).toBe(1);
     });
+
+    /**
+     * #5303 — the conversation header's metadata (jsonb) carries the title that
+     * claude-storage-detector cuts with substring(0, 80): a cut through a pair left
+     * a lone surrogate, the header upsert failed as a data error, and last_ts /
+     * msg_count froze while the messages still landed.
+     *
+     * #5312: under the describe it exercises, so `-t upsertConversationOnly`
+     * finds it.
+     */
+    test('a lone UTF-16 surrogate in the header metadata never reaches the jsonb bind', async () => {
+      const writer = createWriter();
+      await writer.init();
+
+      await writer.upsertConversationOnly(createConversationRow({
+        metadata: { title: 'x'.repeat(79) + '\uD83D', nested: ['\uDE00 tail', 'pair \uD83D\uDE00 ok'] },
+      }));
+
+      const insertCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('INSERT INTO conversations')
+      );
+      const metadataParam = insertCall![1][9] as string;
+      expect(metadataParam).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
+      expect(JSON.parse(metadataParam)).toEqual({
+        title: 'x'.repeat(79) + '\uFFFD',
+        nested: ['\uFFFD tail', 'pair \uD83D\uDE00 ok'],
+      });
+    });
   });
 
   // ─── Upsert Messages ────────────────────────────────────────────
@@ -437,31 +470,6 @@ describe('PgUnifiedStoreWriter', () => {
         { name: 'bash', output: 'cut \uFFFD', nested: { lines: ['\uFFFD tail', 'pair \uD83D\uDE00 ok'] } },
       ]);
       expect(toolCallsParam[1]).toContain('read_file');
-    });
-
-    /**
-     * #5303 — the conversation header's metadata (jsonb) carries the title that
-     * claude-storage-detector cuts with substring(0, 80): a cut through a pair left
-     * a lone surrogate, the header upsert failed as a data error, and last_ts /
-     * msg_count froze while the messages still landed.
-     */
-    test('a lone UTF-16 surrogate in the header metadata never reaches the jsonb bind', async () => {
-      const writer = createWriter();
-      await writer.init();
-
-      await writer.upsertConversationOnly(createConversationRow({
-        metadata: { title: 'x'.repeat(79) + '\uD83D', nested: ['\uDE00 tail', 'pair \uD83D\uDE00 ok'] },
-      }));
-
-      const insertCall = mockQuery.mock.calls.find(
-        c => typeof c[0] === 'string' && c[0].includes('INSERT INTO conversations')
-      );
-      const metadataParam = insertCall![1][9] as string;
-      expect(metadataParam).not.toMatch(/\\ud[89a-f][0-9a-f]{2}/i);
-      expect(JSON.parse(metadataParam)).toEqual({
-        title: 'x'.repeat(79) + '\uFFFD',
-        nested: ['\uFFFD tail', 'pair \uD83D\uDE00 ok'],
-      });
     });
   });
 

@@ -37,6 +37,11 @@ jobs:
         # via its own packaging; NOT requirements-test.txt, which carries a full
         # dev toolchain (tox, sphinx, black, pickle5...) irrelevant here.
         pip install ./servers/jupyter-papermill-mcp-server
+        # The real async witness of roo-extensions#5432 (tests/test_unit/
+        # test_issue_5432_driver_path.py) executes notebook cells: the python3
+        # kernel is not pulled in by the runtime dependencies (ipykernel sits in
+        # the test-kernels extra), so it is installed here.
+        pip install ipykernel
         # pytest.ini addopts require pytest-asyncio (--asyncio-mode=auto, the 59
         # async tests) and pytest-timeout (timeout = 300); without them the run
         # is 59 failed / 36 passed (measured 20/10, pytest 9.1.1).
@@ -67,4 +72,15 @@ jobs:
         # arrival-ordered logs, input == output preserved on interruption,
         # --log-output pass-through. The Windows process-tree guard it holds
         # is skipped here (ubuntu) and runs on the Windows seats.
-        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py tests/test_issue_5364_async_job_honesty.py
+        # test_issue_5376_async_job_followups.py carries the #5364 verifier's
+        # follow-ups (roo-extensions #5376): bounded job logs, hard-link
+        # in-place runs, partial-file TTL, a portable fake-process tree kill,
+        # and log_output reaching papermill on the synchronous path.
+        # test_manage_async_job_consolidation.py carries the manage_async_job
+        # dispatcher guards (status/logs/cancel/list/cleanup, including the
+        # PENDING -> 0 % honesty of #5364). It was collected by NO selection
+        # (roo-extensions #5376): its assertions only ran locally.
+        # test_robustness.py carries the datetime and concurrency guards whose
+        # two tests were red before #5376 (naive/aware comparison, and the
+        # multi-thread patch of subprocess.Popen -- defect #4481 W2).
+        python -m pytest tests/test_unit tests/test_file_utils.py tests/test_issue_4481_fixes.py tests/test_execute_notebook_consolidation.py tests/test_issue_5364_async_job_honesty.py tests/test_issue_5376_async_job_followups.py tests/test_manage_async_job_consolidation.py tests/test_robustness.py

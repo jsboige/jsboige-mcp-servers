@@ -49,6 +49,69 @@ _PAPERMILL_BAR_RE = re.compile(
 #: Total wait stays under two seconds.
 _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 
+#: #5432 -- ``python -m`` puts the working directory first on ``sys.path``, so
+#: a file next to the notebook named like a standard-library module
+#: (``inspect.py``, ``json.py``...) replaced the real one inside the papermill
+#: process itself. This code runs first in the driver and drops that folder
+#: from ``sys.path``. It only looks at the entries the start-up put at the head
+#: of ``sys.path`` -- the current-directory entry and the entries ``PYTHONPATH``
+#: lists -- and stops at the first entry that comes from neither. So the
+#: entries of the installation that are not that folder stay: from
+#: ``site-packages``, from ``<prefix>\DLLs`` and from the standard library's
+#: folder, the driver still starts (measured on Windows, Python 3.11, with
+#: the ``PYTHONPATH`` the service sets). The folder of the notebook goes,
+#: whatever else it is. On Windows (Python 3.11), a notebook kept in
+#: ``<prefix>\DLLs`` with that folder on ``PYTHONPATH``: the raw ``sys.path``
+#: holds it once, at the ``PYTHONPATH`` position; the filter removes that
+#: entry and ``unicodedata`` is not found any more. The kernel is another
+#: process -- it keeps its working directory and its environment, so relative
+#: reads and local imports in the notebook work as before. Standard library
+#: only (``os`` and ``sys``, both already loaded here), on every supported
+#: Python.
+DRIVER_PATH_FILTER = (
+    "import os, sys; "
+    "folder = os.path.realpath(os.getcwd()); "
+    "fed = [os.path.realpath(p) "
+    "for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]; "
+    "limit = next((i for i, p in enumerate(sys.path) "
+    "if p and os.path.realpath(p) not in fed), len(sys.path)); "
+    "sys.path[:limit] = ["
+    "p for p in sys.path[:limit] if p and os.path.realpath(p) != folder]; "
+)
+
+#: What the driver runs instead of ``-m papermill``: the filter, then papermill
+#: the way ``-m`` starts it (``alter_sys=True`` sets ``sys.argv[0]`` likewise).
+#: ``-P`` needs Python >= 3.11 and leaves ``PYTHONPATH`` alone; ``-I`` also
+#: drops the user site and every ``PYTHON*`` variable of the environment built
+#: for the job.
+DRIVER_BOOTSTRAP = DRIVER_PATH_FILTER + (
+    "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
+)
+
+#: Bornes des journaux d'un job (#5376) : un job très bavard ne fait plus
+#: croître la mémoire du serveur sans limite. Les lignes les plus anciennes
+#: sont écartées au-delà, et leur nombre est compté — jamais silencieusement.
+_DEFAULT_MAX_LOG_LINES = 5000
+
+#: TTL d'un résultat partiel laissé par un run in-place interrompu (#5376).
+#: Au-delà, le prochain run sur le même notebook l'archive.
+_PARTIAL_OUTPUT_TTL_HOURS = 24
+
+#: Dossier où le balayage range un partiel abandonné (#5376), à côté du
+#: notebook cible. Un partiel est la seule copie des sorties d'un run
+#: interrompu : on le déplace, on ne le supprime pas.
+_PARTIALS_ARCHIVE_DIRNAME = ".partials-archive"
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Lit une date naïve comme UTC (#5376).
+
+    Les jobs de ce service écrivent leurs dates en UTC aware ; les dates
+    naïves viennent d'un appelant (état construit à la main, ancien job).
+    Comparer naïf et aware lève ``TypeError`` : on normalise d'abord.
+    """
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
 
 class JobStatus(Enum):
     """États possibles des jobs d'exécution asynchrone."""
@@ -91,25 +154,35 @@ class ExecutionJob:
     capture_threads: List[threading.Thread] = field(default_factory=list)
     #: Résultat partiel d'un run interrompu quand input == output (None sinon).
     partial_output_path: Optional[str] = None
+    #: Lignes écartées par les bornes de journal (#5376) — visible, jamais tu.
+    dropped_log_lines: int = 0
+    #: Lignes écartées en tête de chaque flux (#5376) : ``stdout_buffer[0]``
+    #: est la ligne absolue ``stdout_dropped_lines`` du flux. Le curseur de
+    #: ``get_job_logs`` reste un numéro de ligne absolu quand la borne fait
+    #: glisser le tampon.
+    stdout_dropped_lines: int = 0
+    stderr_dropped_lines: int = 0
 
     @property
     def duration_seconds(self) -> Optional[float]:
-        """Calcule la durée d'exécution en secondes."""
+        """Calcule la durée d'exécution en secondes.
+
+        Les deux bornes se lisent dans la même horloge (#5376). Toutes deux
+        naïves : ``datetime.now()``, le même ``now`` que celui qui les a
+        produites. Une seule naïve : elle est lue comme UTC, convention de ce
+        service qui écrit ses propres dates en UTC aware. Jamais de comparaison
+        naïf/aware telle quelle (``TypeError``) ni de durée négative.
+        """
         if not self.started_at:
             return None
 
-        # Ensure timezone awareness for calculation
         start = self.started_at
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-
         end = self.ended_at
-        if end is None:
-            end = datetime.now(timezone.utc)
-        elif end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
+        if start.tzinfo is None and (end is None or end.tzinfo is None):
+            return ((end or datetime.now()) - start).total_seconds()
 
-        return (end - start).total_seconds()
+        end = _as_utc(end) if end is not None else datetime.now(timezone.utc)
+        return (end - _as_utc(start)).total_seconds()
 
 
 class AsyncJobService:
@@ -124,17 +197,32 @@ class AsyncJobService:
     ThreadPoolExecutor pour gestion thread-safe des jobs multiples.
     """
 
-    def __init__(self, max_concurrent_jobs: int = 5):
+    def __init__(
+        self,
+        max_concurrent_jobs: int = 5,
+        max_log_lines: int = _DEFAULT_MAX_LOG_LINES,
+        partial_output_ttl_hours: float = _PARTIAL_OUTPUT_TTL_HOURS,
+    ):
         """
         Initialise le gestionnaire d'exécution.
 
         Args:
             max_concurrent_jobs: Nombre maximum de jobs simultanés
+            max_log_lines: Lignes de journal conservées par flux et dans le
+                journal fusionné (#5376) ; au-delà, les plus anciennes sont
+                écartées et comptées dans ``dropped_log_lines``.
+            partial_output_ttl_hours: Âge au-delà duquel le prochain run sur
+                le même notebook archive un ``.partial-*.ipynb`` abandonné
+                (#5376).
         """
+        if max_log_lines < 1:
+            raise ValueError("max_log_lines must be at least 1")
         self.jobs: Dict[str, ExecutionJob] = {}
         self.lock = threading.RLock()
         self.executor = ThreadPoolExecutor(max_workers=max_concurrent_jobs)
         self.max_concurrent_jobs = max_concurrent_jobs
+        self.max_log_lines = max_log_lines
+        self.partial_output_ttl_hours = partial_output_ttl_hours
         logger.info(
             f"AsyncJobService initialized with max {max_concurrent_jobs} concurrent jobs"
         )
@@ -285,10 +373,12 @@ class AsyncJobService:
             final_output = Path(job.output_path)
             run_output = self._run_output_path(job, final_output)
 
+            # #5432 : le dossier du notebook reste hors du sys.path du pilote ;
+            # le répertoire de travail passé à Popen ci-dessous est inchangé.
             cmd = [
                 conda_python,
-                "-m",
-                "papermill",
+                "-c",
+                DRIVER_BOOTSTRAP,
                 Path(job.input_path).name,  # Nom relatif dans le répertoire de travail
                 run_output.name
                 if run_output.parent == work_dir
@@ -422,11 +512,14 @@ class AsyncJobService:
         réussi le remplace atomiquement par la cible et ``partial_output_path``
         revient à ``None``. Sans input == output, la cible elle-même, comme
         avant.
+
+        ``input == output`` couvre le même fichier atteint par un autre nom :
+        un lien physique (``os.link``) a deux chemins résolus distincts mais
+        une seule cible sur disque (#5376).
         """
-        same_file = os.path.normcase(str(final_output.resolve())) == os.path.normcase(
-            str(Path(job.input_path).resolve())
-        )
+        same_file = self._same_file(final_output, Path(job.input_path))
         if same_file:
+            self._sweep_stale_partials(final_output)
             partial = final_output.with_name(
                 f"{final_output.stem}.partial-{job.job_id}.ipynb"
             )
@@ -434,6 +527,101 @@ class AsyncJobService:
             return partial
         job.partial_output_path = None
         return final_output
+
+    @staticmethod
+    def _same_file(path_a: Path, path_b: Path) -> bool:
+        """Même fichier sur disque, pas seulement le même chemin (#5376).
+
+        Deux chemins distincts peuvent désigner un seul fichier : un lien
+        physique (``os.link``), ou deux montages du même volume. Comparer les
+        chemins résolus laissait alors papermill réécrire l'entrée par son
+        autre nom ; ``os.path.samefile`` compare l'identité sur disque.
+        """
+        resolved_a = os.path.normcase(str(path_a.resolve()))
+        resolved_b = os.path.normcase(str(path_b.resolve()))
+        if resolved_a == resolved_b:
+            return True
+        try:
+            return os.path.samefile(path_a, path_b)
+        except OSError:
+            return False
+
+    def _sweep_stale_partials(self, final_output: Path) -> List[str]:
+        """Archive les partiels abandonnés à côté du notebook cible (#5376).
+
+        Un run in-place interrompu laisse ``<stem>.partial-<job>.ipynb`` : sans
+        fin de vie, il s'accumule. Au démarrage du run suivant sur le même
+        notebook, ceux qui dépassent ``partial_output_ttl_hours`` et dont le job
+        n'est pas suivi par CE service sont déplacés dans ``.partials-archive/``
+        — jamais ceux d'un job encore suivi, ni un fichier plus récent.
+
+        ``self.jobs`` est propre au processus : l'absence d'un ``job_id`` n'y
+        prouve pas l'abandon — un partiel peut appartenir à une autre session
+        ou avoir survécu au redémarrage du serveur. Il reste alors la seule
+        copie des sorties du run interrompu, d'où l'archive au lieu d'une
+        suppression. Chaque déplacement est journalisé ; le retour liste les
+        chemins archivés. Un nom déjà pris dans l'archive n'est jamais écrasé :
+        un suffixe numérique le distingue.
+        """
+        archived: List[str] = []
+        cutoff = time.time() - self.partial_output_ttl_hours * 3600
+        try:
+            candidates = list(
+                final_output.parent.glob(f"{final_output.stem}.partial-*.ipynb")
+            )
+        except OSError as e:
+            logger.warning(
+                f"Cannot list partial outputs next to {final_output}: {e}"
+            )
+            return archived
+        archive_dir = final_output.parent / _PARTIALS_ARCHIVE_DIRNAME
+        for candidate in candidates:
+            try:
+                if candidate.stat().st_mtime > cutoff:
+                    continue
+                job_id = candidate.stem.rsplit(".partial-", 1)[-1]
+                if job_id in self.jobs:
+                    continue
+                target = self._archive_partial(candidate, archive_dir)
+                archived.append(str(target))
+                logger.info(f"Archived stale partial output {candidate} -> {target}")
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                logger.warning(
+                    f"Cannot archive stale partial output {candidate}: {e}"
+                )
+        return archived
+
+    @staticmethod
+    def _archive_partial(candidate: Path, archive_dir: Path) -> Path:
+        """Déplace ``candidate`` dans ``archive_dir`` sans jamais écraser (#5376).
+
+        ``os.link`` crée le nom d'archive de façon exclusive : si le nom est
+        déjà pris il lève ``FileExistsError`` et un suffixe numérique est
+        essayé. Le chemin d'origine est ensuite retiré, sans jamais toucher au
+        contenu. Un système de fichiers sans lien physique retombe sur un
+        renommage après vérification que le nom est libre.
+        """
+        archive_dir.mkdir(exist_ok=True)
+        stem, suffix = candidate.stem, candidate.suffix
+        counter = 0
+        while True:
+            name = candidate.name if counter == 0 else f"{stem}.{counter}{suffix}"
+            target = archive_dir / name
+            try:
+                os.link(candidate, target)
+                break
+            except FileExistsError:
+                counter += 1
+            except OSError:
+                while target.exists():
+                    counter += 1
+                    target = archive_dir / f"{stem}.{counter}{suffix}"
+                os.replace(candidate, target)
+                return target
+        candidate.unlink()
+        return target
 
     def _replace_with_retry(self, source: Path, target: Path, job_id: str) -> None:
         """
@@ -479,8 +667,7 @@ class AsyncJobService:
                             # Use UTC aware datetime
                             now = datetime.now(timezone.utc)
                             entry = f"[{now.isoformat()}] {line.rstrip()}"
-                            job.stdout_buffer.append(entry)
-                            job.log_entries.append(("stdout", entry))
+                            self._record_line(job, "stdout", entry)
                             job.updated_at = now
             except Exception as e:
                 logger.warning(f"Error capturing stdout for job {job.job_id}: {e}")
@@ -493,8 +680,7 @@ class AsyncJobService:
                             # Use UTC aware datetime
                             now = datetime.now(timezone.utc)
                             entry = f"[{now.isoformat()}] {line.rstrip()}"
-                            job.stderr_buffer.append(entry)
-                            job.log_entries.append(("stderr", entry))
+                            self._record_line(job, "stderr", entry)
                             job.updated_at = now
             except Exception as e:
                 logger.warning(f"Error capturing stderr for job {job.job_id}: {e}")
@@ -506,6 +692,29 @@ class AsyncJobService:
         job.capture_threads = [stdout_thread, stderr_thread]
         stdout_thread.start()
         stderr_thread.start()
+
+    def _record_line(self, job: ExecutionJob, stream: str, entry: str) -> None:
+        """Range une ligne capturée sous les bornes de journal du job (#5376).
+
+        Trois listes grandissent avec les sorties (stdout, stderr, et le
+        journal fusionné ``log_entries``) ; un job très bavard les faisait
+        croître sans limite. Chacune garde les ``max_log_lines`` dernières
+        lignes. Les lignes qui sortent du journal fusionné sont comptées dans
+        ``dropped_log_lines`` : la troncature se voit, elle ne se devine pas.
+        """
+        buffer = job.stdout_buffer if stream == "stdout" else job.stderr_buffer
+        buffer.append(entry)
+        job.log_entries.append((stream, entry))
+        for lines in (buffer, job.log_entries):
+            overflow = len(lines) - self.max_log_lines
+            if overflow > 0:
+                del lines[:overflow]
+                if lines is job.log_entries:
+                    job.dropped_log_lines += overflow
+                elif stream == "stdout":
+                    job.stdout_dropped_lines += overflow
+                else:
+                    job.stderr_dropped_lines += overflow
 
     def _descendants_of(self, job: ExecutionJob) -> List[Any]:
         """Descendants vivants du processus d'un job (psutil), avant l'arrêt."""
@@ -626,10 +835,16 @@ class AsyncJobService:
 
         Args:
             job_id: ID du job
-            since_line: Ligne de départ pour la pagination
+            since_line: Ligne de départ pour la pagination — numéro de ligne
+                absolu dans le flux (le ``next_line`` d'une réponse
+                précédente). La borne de journal (#5376) fait glisser le
+                tampon, pas le curseur.
 
         Returns:
-            Dictionary avec chunks de logs
+            Dictionary avec chunks de logs ; ``stdout_skipped_lines`` /
+            ``stderr_skipped_lines`` comptent les lignes postérieures au
+            curseur déjà écartées par la borne (un curseur trop ancien se
+            voit, il ne se devine pas).
         """
         with self.lock:
             if job_id not in self.jobs:
@@ -641,15 +856,16 @@ class AsyncJobService:
 
             job = self.jobs[job_id]
 
-            stdout_chunk = (
-                job.stdout_buffer[since_line:]
-                if since_line < len(job.stdout_buffer)
-                else []
+            def from_cursor(buffer: List[str], dropped: int) -> Tuple[List[str], int]:
+                # buffer[0] est la ligne absolue `dropped` du flux.
+                start = max(since_line - dropped, 0)
+                return buffer[start:], max(dropped - since_line, 0)
+
+            stdout_chunk, stdout_skipped = from_cursor(
+                job.stdout_buffer, job.stdout_dropped_lines
             )
-            stderr_chunk = (
-                job.stderr_buffer[since_line:]
-                if since_line < len(job.stderr_buffer)
-                else []
+            stderr_chunk, stderr_skipped = from_cursor(
+                job.stderr_buffer, job.stderr_dropped_lines
             )
 
             return {
@@ -657,7 +873,12 @@ class AsyncJobService:
                 "job_id": job_id,
                 "stdout_chunk": stdout_chunk,
                 "stderr_chunk": stderr_chunk,
-                "next_line": max(len(job.stdout_buffer), len(job.stderr_buffer)),
+                "stdout_skipped_lines": stdout_skipped,
+                "stderr_skipped_lines": stderr_skipped,
+                "next_line": max(
+                    job.stdout_dropped_lines + len(job.stdout_buffer),
+                    job.stderr_dropped_lines + len(job.stderr_buffer),
+                ),
                 "stdout_eof": job.status
                 in [
                     JobStatus.SUCCEEDED,
@@ -984,7 +1205,7 @@ class AsyncJobService:
                         JobStatus.TIMEOUT,
                     ]
                     and job.ended_at
-                    and job.ended_at < cutoff_time
+                    and _as_utc(job.ended_at) < cutoff_time
                 ):
                     jobs_to_remove.append(job_id)
 
@@ -1169,6 +1390,7 @@ class AsyncJobService:
         return {
             "stdout_lines": stdout_lines,
             "stderr_lines": stderr_lines,
+            "dropped_lines": job.dropped_log_lines,
             "capture_threads": len(threads),
             "capture_threads_alive": alive,
             "process_started": job.process is not None,
@@ -1451,7 +1673,7 @@ class AsyncJobService:
                 if cleanup_older_than:
                     if job.ended_at is None:
                         continue
-                    age_hours = (now - job.ended_at).total_seconds() / 3600
+                    age_hours = (now - _as_utc(job.ended_at)).total_seconds() / 3600
                     if age_hours < cleanup_older_than:
                         continue
 

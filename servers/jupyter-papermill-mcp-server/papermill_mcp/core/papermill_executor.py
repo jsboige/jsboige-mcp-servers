@@ -251,6 +251,7 @@ class PapermillExecutor:
         kernel: Optional[str] = None,
         timeout: Optional[int] = None,
         relative_paths: bool = True,
+        log_output: bool = True,
     ) -> ExecutionResult:
         """
         Execute notebook with robust error handling and extended timeout support.
@@ -266,6 +267,9 @@ class PapermillExecutor:
                 ``metadata.papermill.input_path`` / ``output_path`` to file
                 names so an in-place run does not stamp the workstation path
                 into a committed notebook (#5337).
+            log_output: Relay cell outputs in papermill's log (#5376). The
+                flag was accepted by ``execute_notebook`` but the synchronous
+                path hardcoded ``True``; it now reaches papermill.
 
         Returns:
             ExecutionResult with metrics and error details
@@ -358,6 +362,7 @@ class PapermillExecutor:
                 timeout,
                 metrics,
                 relative_paths,
+                log_output,
             )
 
             return result
@@ -388,6 +393,7 @@ class PapermillExecutor:
         timeout: int,
         metrics: ExecutionMetrics,
         relative_paths: bool = True,
+        log_output: bool = True,
     ) -> ExecutionResult:
         """
         Synchronous Papermill execution avec injection d'environnement .NET.
@@ -416,7 +422,7 @@ class PapermillExecutor:
                 "parameters": parameters or {},
                 "kernel_name": kernel,
                 "progress_bar": False,  # Disable for MCP server
-                "log_output": True,
+                "log_output": log_output,
                 "request_timeout": timeout,
                 "store_widget_state": True,  # Support ipywidgets for notebook 05
             }

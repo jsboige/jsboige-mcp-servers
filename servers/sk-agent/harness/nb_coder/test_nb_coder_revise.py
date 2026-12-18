@@ -993,11 +993,11 @@ def _rev_args(tmp_path, trace, **kw):
     return SimpleNamespace(**base)
 
 
-def _stub_resume(monkeypatch, claim_rc=0, blocking=False):
+def _stub_resume(monkeypatch, claim_rc=0, blocking=False, claim=None):
     seen = {"loop": 0, "pr": 0}
     monkeypatch.setattr(D.subprocess, "run", lambda *a, **kw: SimpleNamespace(
         stdout="https://github.com/jsboige/CoursIA.git\n"))
-    monkeypatch.setattr(D, "check_claim", lambda *a: {"rc": claim_rc})
+    monkeypatch.setattr(D, "check_claim", lambda *a: {"rc": claim_rc, **(claim or {})})
     monkeypatch.setattr(D, "app_token", lambda repo: "")
     monkeypatch.setattr(D, "read_conventions", lambda p: "")
     monkeypatch.setattr(D, "fetch_issue", lambda *a: {"title": "T", "body": "B",
@@ -2291,6 +2291,34 @@ def test_revise_from_refuses_a_spec_without_tolerances_before_any_turn(monkeypat
     assert seen["loop"] == 0 and seen["pr"] == 0
     assert "## Tolerances" in got["refusal"] and "#28072" in got["refusal"]
     assert D.EMPTY_TOLERANCES_CAUSE in got["refusal"]
+
+
+def test_operator_payload_passes_empty_tolerance_refusal_without_coder_round(monkeypatch, tmp_path):
+    real_loop = D.revise_loop
+    _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "revise_loop", real_loop)
+    seen = []
+
+    async def apply(rec, payload, info, **kw):
+        seen.append(payload)
+        rec["operator_revisions"] = [{"contested": []}]
+        return True
+
+    def regate(args, rec, *a, **kw):
+        rec["verdict"] = "verify-reject"
+        rec["verify"] = {"verdict": "reject", "findings": FINDINGS}
+
+    monkeypatch.setattr(D, "apply_operator_cells", apply)
+    monkeypatch.setattr(D, "gates_then_verify", regate)
+    payload = tmp_path / "operator.json"
+    payload.write_text(json.dumps({"cells": [{"idx": 1, "cell_type": "code",
+                                             "source": "print(1)"}]}), encoding="utf-8")
+    trace = _trace(tmp_path, verdict="gates-failed:rust-conformance", gates=[RC_NO_TOL])
+    got = _resume(_rev_args(tmp_path, trace, operator_cells=str(payload), revise_rounds=0,
+                            max_stage=4))
+    assert len(seen) == 1 and got["revised_from"]["mode"] == "operator"
+    assert got["verdict"] == "verify-reject" and not got.get("revisions")
+    assert not got["calls"]
 
 
 def test_revise_from_still_repairs_when_the_table_has_rows_or_is_not_recorded(monkeypatch, tmp_path):

@@ -8,11 +8,11 @@
  * ladder's convergence rules, the re-export identity (tool and service expose
  * one function object, not copies) and the probe's read-only guarantee.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { basename, join } from 'path';
 
 const { mockGetQdrantClient, mockEmbeddingCreate } = vi.hoisted(() => ({
 	mockGetQdrantClient: vi.fn(),
@@ -34,6 +34,7 @@ vi.mock('openai', () => ({
 import {
 	getWorkspaceCollectionName,
 	getWorkspaceCollectionVariants,
+	getWorkspaceRootSignature,
 	parseVectorsConfig,
 	probeWorkspaceCollections,
 	readPayloadIndexFields,
@@ -303,5 +304,117 @@ describe('probeWorkspaceCollections (#4736 P1 — read-only resolution probe)', 
 		expect(probe.variants.every(v => !v.exists && v.error === 'client has no getCollection')).toBe(true);
 		expect(probe.resolved).toBeNull();
 		expect(probe.resolved_by).toBe('none');
+	});
+});
+
+describe('findCollectionByContent (roo-extensions#5443) — the writer second chance for a near miss', () => {
+	// The live shape (ai-01, 17/12, D:\CoursIA): a 200-point sample under-represents a
+	// large collection, the collection a writer refreshes misses the overlap gate by a
+	// hair while a frozen twin passes — and the reader served the frozen twin.
+	const NM = 'ws-nm';
+	const TWIN = 'ws-twin';
+	const sample = (dirs: string[], filePathOf: (dir: string) => string) =>
+		dirs.map((dir) => ({ payload: { pathSegments: { 0: dir }, filePath: filePathOf(dir) } }));
+	const NM_SAMPLE = sample(['alpha', 'beta', 'gone1', 'gone2', 'gone3', 'gone4', 'gone5'], (d) => `${d}/${d === 'alpha' ? 'x' : d === 'beta' ? 'y' : 'old'}.ts`);
+	const TWIN_SAMPLE = sample(['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'gone1', 'gone2'], (d) => `${d}/old.ts`);
+
+	let root: string;
+	let writer: string;
+	beforeEach(() => {
+		root = mkdtempSync(join(tmpdir(), 'p1-nm-'));
+		// 7 dirs: 5 discriminant, 2 generic. Both samples share 7 entries with them.
+		for (const d of ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'src', 'docs']) mkdirSync(join(root, d));
+		writeFileSync(join(root, 'alpha', 'x.ts'), 'export const x = 1;');
+		writeFileSync(join(root, 'beta', 'y.ts'), 'export const y = 2;');
+		writer = `myia-ai-01:${basename(root)}`;
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	const clientWith = (sentinelOf: Record<string, { writer: string; since: string } | undefined>) => ({
+		scroll: vi.fn(async (name: string) => ({
+			points: name === NM ? NM_SAMPLE : name === TWIN ? TWIN_SAMPLE : [],
+		})),
+		retrieve: vi.fn(async (name: string) => (sentinelOf[name] ? [{ payload: sentinelOf[name] }] : [])),
+	});
+
+	it('promotes a near miss whose sentinel names THIS workspace, and it beats the accepted frozen twin', async () => {
+		const signature = getWorkspaceRootSignature(root)!;
+		// the gate, pinned: the near miss fails it (overlap 2/7), the twin passes it (overlap 5/7)
+		expect(signature.size).toBe(7);
+
+		const match = await findCollectionByContent(clientWith({ [NM]: { writer, since: '2026-12-17T18:30:32.615Z' } }) as any, [TWIN, NM], signature, root);
+
+		expect(match?.name).toBe(NM);
+		expect(match?.accepted_via).toBe('writer');
+		expect(match?.overlap).toBeCloseTo(2 / 7, 5);
+		expect(match?.liveness?.ratio).toBeCloseTo(2 / 7, 5);
+		expect(match?.selection_basis).toBe('writer');
+		expect(match?.writer?.writer).toBe(writer);
+	});
+
+	it('does NOT promote a near miss whose sentinel names ANOTHER workspace — the twin stays', async () => {
+		const signature = getWorkspaceRootSignature(root)!;
+		const match = await findCollectionByContent(clientWith({ [NM]: { writer: 'myia-ai-01:Other-Repo', since: 'x' } }) as any, [TWIN, NM], signature, root);
+		expect(match?.name).toBe(TWIN);
+		expect(match?.accepted_via).toBe('overlap');
+		expect(match?.writer).toBeNull();
+	});
+
+	it('does NOT promote a writer-less near miss', async () => {
+		const signature = getWorkspaceRootSignature(root)!;
+		const match = await findCollectionByContent(clientWith({}) as any, [TWIN, NM], signature, root);
+		expect(match?.name).toBe(TWIN);
+	});
+
+	it('resolves a lone near miss on its writer, where the strict gate found nothing', async () => {
+		const signature = getWorkspaceRootSignature(root)!;
+		expect(await findCollectionByContent(clientWith({}) as any, [NM], signature, root)).toBeNull();
+		const match = await findCollectionByContent(clientWith({ [NM]: { writer, since: 'x' } }) as any, [NM], signature, root);
+		expect(match?.name).toBe(NM);
+		expect(match?.accepted_via).toBe('writer');
+	});
+
+	it('asks the sentinel only of a candidate that shares ≥ 2 discriminant dirs', async () => {
+		const signature = getWorkspaceRootSignature(root)!;
+		const client = {
+			scroll: vi.fn(async () => ({ points: sample(['alpha', 'gone1', 'gone2', 'gone3', 'gone4', 'gone5', 'gone6'], (d) => `${d}/old.ts`) })),
+			retrieve: vi.fn(async () => [{ payload: { writer, since: 'x' } }]),
+		};
+		expect(await findCollectionByContent(client as any, [NM], signature, root)).toBeNull();
+		// one shared discriminant dir is not a near miss: the sentinel was never read
+		expect(client.retrieve).not.toHaveBeenCalled();
+	});
+
+	it('WRITER_SIGNAL=0 restores the strict gate alone', async () => {
+		vi.stubEnv('WRITER_SIGNAL', '0');
+		const signature = getWorkspaceRootSignature(root)!;
+		const client = clientWith({ [NM]: { writer, since: 'x' } });
+		expect(await findCollectionByContent(client as any, [NM], signature, root)).toBeNull();
+		expect(client.retrieve).not.toHaveBeenCalled();
+	});
+
+	it('the probe reports the second chance as accepted_via: writer', async () => {
+		const absent = (name: string) => {
+			const err = new Error(`Collection ${name} not found!`);
+			(Object as any).assign(err, { status: 404 });
+			throw err;
+		};
+		const client = {
+			getCollection: vi.fn((name: string) => {
+				if (name === NM) return { points_count: 264748, config: { params: { vectors: { size: 2560, distance: 'Cosine' } } } };
+				absent(name);
+			}),
+			getCollections: vi.fn(() => ({ collections: [{ name: NM }] })),
+			scroll: vi.fn(async () => ({ points: NM_SAMPLE })),
+			retrieve: vi.fn(async () => [{ payload: { writer, since: 'x' } }]),
+		};
+		const probe = await probeWorkspaceCollections(client as any, root);
+		expect(probe.resolved).toBe(NM);
+		expect(probe.resolved_by).toBe('content-match');
+		expect(probe.content_match?.match?.accepted_via).toBe('writer');
+		expect(probe.resolved_writer?.writer).toBe(writer);
 	});
 });

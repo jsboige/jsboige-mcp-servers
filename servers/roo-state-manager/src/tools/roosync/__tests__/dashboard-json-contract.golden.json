@@ -1,0 +1,925 @@
+{
+ "read.default": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "data": {
+   "type": "'workspace'",
+   "key": "string",
+   "lastModified": "string",
+   "lastModifiedBy": {"machineId":"string","workspace":"string"},
+   "status": {"markdown":"string"},
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
+     },
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number",
+  "markdownContent": "string"
+ },
+ "read.all.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "data": {
+   "type": "'workspace'",
+   "key": "string",
+   "lastModified": "string",
+   "lastModifiedBy": {"machineId":"string","workspace":"string"},
+   "status": {"markdown":"string"},
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
+     },
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.status.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "data": {"status":{"markdown":"string"}},
+  "messageCount": "number",
+  "warning": "string"
+ },
+ "read.intercom.limited.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "number",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.pinned.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "data": {},
+  "messageCount": "number",
+  "pinned": [
+   {
+    "lane": "string",
+    "machine": "string",
+    "workspace": "string",
+    "content": "string",
+    "updatedAt": "string",
+    "bytes": "number",
+    "stale": "boolean",
+    "ageDays": "number"
+   }
+  ],
+  "pinnedCount": "number"
+ },
+ "read.absent": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'machine'",
+  "request": {"action":"'read'","type":"'machine'","section":"null","intercomLimit":"null","machineId":"string"},
+  "message": "string"
+ },
+ "list": {
+  "success": "boolean",
+  "action": "'list'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'list'","section":"null","intercomLimit":"null"},
+  "dashboards": [
+   {
+    "key": "string",
+    "type": "string",
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"},
+    "messageCount": "number",
+    "statusLength": "number",
+    "intercomLength": "number",
+    "totalLength": "number",
+    "utilizationPct": "number"
+   }
+  ],
+  "forks": [{"canonical":"string","canonicalPresent":"boolean","forks":["string"]}],
+  "message": "string"
+ },
+ "list.empty": {
+  "success": "boolean",
+  "action": "'list'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'list'","section":"null","intercomLimit":"null"},
+  "dashboards": [],
+  "message": "string"
+ },
+ "read_overview.json": {
+  "success": "boolean",
+  "action": "'read_overview'",
+  "key": "string",
+  "type": "'overview'",
+  "request": {"action":"'read_overview'","section":"null","intercomLimit":"null"},
+  "overview": {
+   "global": {
+    "key": "string",
+    "status": "string",
+    "intercom": {"totalMessages":"number","recentMessages":[]},
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"}
+   },
+   "machine": {
+    "key": "string",
+    "status": "string",
+    "intercom": {"totalMessages":"number","recentMessages":[]},
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"}
+   },
+   "workspace": {
+    "key": "string",
+    "status": "string",
+    "intercom": {
+     "totalMessages": "number",
+     "recentMessages": [
+      {
+       "id": "string",
+       "timestamp": "string",
+       "author": {"machineId":"string","workspace":"string"},
+       "content": "string"
+      },
+      {
+       "id": "string",
+       "timestamp": "string",
+       "author": {"machineId":"string","workspace":"string"},
+       "content": "string",
+       "tags": ["string"]
+      }
+     ]
+    },
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"}
+   }
+  },
+  "message": "string"
+ },
+ "read_overview.markdown": {
+  "success": "boolean",
+  "action": "'read_overview'",
+  "key": "string",
+  "type": "'overview'",
+  "request": {"action":"'read_overview'","section":"null","intercomLimit":"null"},
+  "overview": {
+   "global": {
+    "key": "string",
+    "status": "string",
+    "intercom": {"totalMessages":"number","recentMessages":[]},
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"}
+   },
+   "machine": {
+    "key": "string",
+    "status": "string",
+    "intercom": {"totalMessages":"number","recentMessages":[]},
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"}
+   },
+   "workspace": {
+    "key": "string",
+    "status": "string",
+    "intercom": {
+     "totalMessages": "number",
+     "recentMessages": [
+      {
+       "id": "string",
+       "timestamp": "string",
+       "author": {"machineId":"string","workspace":"string"},
+       "content": "string"
+      },
+      {
+       "id": "string",
+       "timestamp": "string",
+       "author": {"machineId":"string","workspace":"string"},
+       "content": "string",
+       "tags": ["string"]
+      }
+     ]
+    },
+    "lastModified": "string",
+    "lastModifiedBy": {"machineId":"string","workspace":"string"}
+   }
+  },
+  "message": "string",
+  "markdownContent": "string"
+ },
+ "read_archive.list": {
+  "success": "boolean",
+  "action": "'read_archive'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read_archive'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "archives": ["string"],
+  "pgArchiveWindow": "'no-url'",
+  "identityBudgetStop": "null",
+  "message": "string"
+ },
+ "read_archive.file": {
+  "success": "boolean",
+  "action": "'read_archive'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read_archive'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "archiveData": {
+   "key": "string",
+   "archivedAt": "string",
+   "messageCount": "number",
+   "messages": [
+    {
+     "id": "string",
+     "timestamp": "string",
+     "author": {"machineId":"string","workspace":"string"},
+     "content": "string",
+     "tags": ["string"]
+    },
+    {
+     "id": "string",
+     "timestamp": "string",
+     "author": {"machineId":"string","workspace":"string"},
+     "content": "string"
+    }
+   ]
+  },
+  "message": "string"
+ },
+ "read_archive.absent": {
+  "success": "boolean",
+  "action": "'read_archive'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read_archive'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "message": "string"
+ },
+ "census.served": {
+  "success": "boolean",
+  "action": "'census'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'census'","section":"null","intercomLimit":"null"},
+  "messageCount": "number",
+  "pgCensusWindow": "'complete'",
+  "leadingTokens": "boolean",
+  "message": "string",
+  "messages": [
+   {
+    "id": "string",
+    "timestamp": "string",
+    "author": {"machineId":"string","workspace":"string"},
+    "content": "string",
+    "tags": ["string"]
+   },
+   {
+    "id": "string",
+    "timestamp": "string",
+    "author": {"machineId":"string","workspace":"string"},
+    "content": "string"
+   }
+  ]
+ },
+ "census.aggregate": {
+  "success": "boolean",
+  "action": "'census'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'census'","section":"null","intercomLimit":"null"},
+  "messageCount": "number",
+  "pgCensusWindow": "'complete'",
+  "leadingTokens": "boolean",
+  "message": "string",
+  "censusCounts": {
+   "total": "number",
+   "firstAt": "string",
+   "lastAt": "string",
+   "byTag": {"degraded":"number"},
+   "byDay": {},
+   "byDayTag": {},
+   "byAuthor": {},
+   "byDashboard": {"global":"number","machine-myia-po-2027:roo-extensions":"number"}
+  }
+ },
+ "census.unserved": {
+  "success": "boolean",
+  "action": "'census'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'census'","section":"null","intercomLimit":"null"},
+  "pgCensusWindow": "'timeout'",
+  "message": "string"
+ },
+ "census.badSince": {
+  "success": "boolean",
+  "action": "'census'",
+  "key": "string",
+  "type": "''",
+  "request": {"action":"'census'","section":"null","intercomLimit":"null"},
+  "message": "string"
+ },
+ "user_questions.served": {
+  "action": "'user_questions'",
+  "key": "string",
+  "type": "'global'",
+  "request": {"action":"'user_questions'","section":"null","intercomLimit":"null"},
+  "success": "boolean",
+  "userQuestions": {
+   "generated_at": "string",
+   "provenance": {
+    "source": "string",
+    "degraded": "boolean",
+    "label": "null",
+    "journal": {
+     "read": "boolean",
+     "served": "boolean",
+     "reason": "null",
+     "count": "number",
+     "elapsed_s": "number",
+     "pages": "number",
+     "unserved": []
+    },
+    "lane_sources": {"live":"number","journal":"number"}
+   },
+   "totals": {
+    "lanes": "number",
+    "questions_listed": "number",
+    "open": "number",
+    "closed": "number",
+    "vivante": "number",
+    "caduque": "number",
+    "indeterminee": "number",
+    "off_global": "number",
+    "unparsed_lanes": "number",
+    "superseded_entries": "number"
+   },
+   "lanes": [],
+   "off_global": [],
+   "warnings": [],
+   "elapsed_ms": "number"
+  },
+  "message": "string"
+ },
+ "user_questions.degraded": {
+  "action": "'user_questions'",
+  "key": "string",
+  "type": "'global'",
+  "request": {"action":"'user_questions'","section":"null","intercomLimit":"null"},
+  "success": "boolean",
+  "userQuestionsDegraded": {
+   "cause": "string",
+   "detail": "string",
+   "invocation": {
+    "python": "string",
+    "pythonSource": "string",
+    "collector": "null",
+    "collectorLookedFor": "string",
+    "collectorSource": "string",
+    "timeoutMs": "number"
+   },
+   "elapsedMs": "number"
+  },
+  "message": "string"
+ },
+ "refresh.ok": {
+  "success": "boolean",
+  "action": "'refresh'",
+  "key": "string",
+  "type": "'inventory'",
+  "request": {"action":"'refresh'","section":"null","intercomLimit":"null"},
+  "data": {
+   "success": "boolean",
+   "dashboardPath": "string",
+   "timestamp": "string",
+   "baseline": "string",
+   "machines": [],
+   "metrics": {"totalMachines":"number","machinesWithInventory":"number","machinesWithoutInventory":"number"}
+  },
+  "message": "string"
+ },
+ "write.create": {
+  "success": "boolean",
+  "action": "'write'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'write'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "message": "string"
+ },
+ "write.replace": {
+  "success": "boolean",
+  "action": "'write'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'write'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "message": "string"
+ },
+ "write.absent.refused": {
+  "success": "boolean",
+  "action": "'write'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'write'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "message": "string"
+ },
+ "append.plain": {
+  "success": "boolean",
+  "action": "'append'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'append'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "messageCount": "number",
+  "condensed": "boolean",
+  "archivedCount": "number",
+  "splitCount": "number",
+  "durationBreakdown": {
+   "totalMs": "number",
+   "preemptiveCondenseMs": "number",
+   "reactiveCondenseMs": "number",
+   "writeMs": "number",
+   "writeBreakdown": {
+    "lockWaitMs": "number",
+    "gdriveReadMs": "number",
+    "gdriveWriteMs": "number",
+    "pgMirrorWriteMs": "number",
+    "storeVerifyMs": "number"
+   }
+  },
+  "message": "string"
+ },
+ "append.noAuthor": {
+  "success": "boolean",
+  "action": "'append'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'append'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "authorResolution": "string",
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "messageCount": "number",
+  "condensed": "boolean",
+  "archivedCount": "number",
+  "splitCount": "number",
+  "durationBreakdown": {
+   "totalMs": "number",
+   "preemptiveCondenseMs": "number",
+   "reactiveCondenseMs": "number",
+   "writeMs": "number",
+   "writeBreakdown": {
+    "lockWaitMs": "number",
+    "gdriveReadMs": "number",
+    "gdriveWriteMs": "number",
+    "pgMirrorWriteMs": "number",
+    "storeVerifyMs": "number"
+   }
+  },
+  "message": "string"
+ },
+ "append.tags": {
+  "success": "boolean",
+  "action": "'append'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'append'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "messageCount": "number",
+  "condensed": "boolean",
+  "archivedCount": "number",
+  "splitCount": "number",
+  "tags": ["string"],
+  "durationBreakdown": {
+   "totalMs": "number",
+   "preemptiveCondenseMs": "number",
+   "reactiveCondenseMs": "number",
+   "writeMs": "number",
+   "writeBreakdown": {
+    "lockWaitMs": "number",
+    "gdriveReadMs": "number",
+    "gdriveWriteMs": "number",
+    "pgMirrorWriteMs": "number",
+    "storeVerifyMs": "number"
+   }
+  },
+  "message": "string"
+ },
+ "append.crossPost": {
+  "success": "boolean",
+  "action": "'append'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'append'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "messageCount": "number",
+  "condensed": "boolean",
+  "archivedCount": "number",
+  "crossPost": [{"key":"string","ok":"boolean"}],
+  "splitCount": "number",
+  "durationBreakdown": {
+   "totalMs": "number",
+   "preemptiveCondenseMs": "number",
+   "reactiveCondenseMs": "number",
+   "writeMs": "number",
+   "writeBreakdown": {
+    "lockWaitMs": "number",
+    "gdriveReadMs": "number",
+    "gdriveWriteMs": "number",
+    "pgMirrorWriteMs": "number",
+    "storeVerifyMs": "number"
+   }
+  },
+  "message": "string"
+ },
+ "append.deduplicated": {
+  "success": "boolean",
+  "action": "'append'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'append'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "deduplicated": "boolean",
+  "messageCount": "number",
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "durationBreakdown": {
+   "totalMs": "number",
+   "preemptiveCondenseMs": "number",
+   "reactiveCondenseMs": "number",
+   "writeMs": "number"
+  },
+  "message": "string"
+ },
+ "update.status": {
+  "success": "boolean",
+  "action": "'update'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'update'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "message": "string"
+ },
+ "update.pinned": {
+  "success": "boolean",
+  "action": "'update'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'update'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "pinned": [
+   {
+    "lane": "string",
+    "machine": "string",
+    "workspace": "string",
+    "content": "string",
+    "updatedAt": "string",
+    "bytes": "number",
+    "stale": "boolean",
+    "ageDays": "number"
+   }
+  ],
+  "pinnedCount": "number",
+  "pinnedUpdate": {"reason":"string","blockBytes":"number","dashboardBytes":"number"},
+  "message": "string"
+ },
+ "update.pinned.refused": {
+  "success": "boolean",
+  "action": "'update'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'update'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "pinnedUpdate": {"reason":"string","blockBytes":"number","dashboardBytes":"number","detail":"string"},
+  "message": "string"
+ },
+ "scrub": {
+  "success": "boolean",
+  "action": "'scrub'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'scrub'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "message": "string"
+ },
+ "delete.existing": {
+  "success": "boolean",
+  "action": "'delete'",
+  "key": "string",
+  "type": "'machine'",
+  "request": {"action":"'delete'","type":"'machine'","section":"null","intercomLimit":"null"},
+  "message": "string"
+ },
+ "delete.absent": {
+  "success": "boolean",
+  "action": "'delete'",
+  "key": "string",
+  "type": "'machine'",
+  "request": {
+   "action": "'delete'",
+   "type": "'machine'",
+   "section": "null",
+   "intercomLimit": "null",
+   "machineId": "string"
+  },
+  "message": "string"
+ },
+ "merge.ok": {
+  "action": "'merge'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'merge'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "success": "boolean",
+  "messageCount": "number",
+  "tombstonesUnavailable": "boolean",
+  "writeVerification": {"forkSuspected":"boolean","forkDetail":"string","forkPath":"string","pgChecked":"boolean"},
+  "message": "string"
+ },
+ "merge.keepSource": {
+  "action": "'merge'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'merge'",
+   "type": "'workspace'",
+   "section": "null",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "success": "boolean",
+  "messageCount": "number",
+  "tombstonesUnavailable": "boolean",
+  "writeVerification": {"forkSuspected":"boolean","forkDetail":"string","forkPath":"string","pgChecked":"boolean"},
+  "message": "string"
+ },
+ "merge.refused.noSourceKey": {"action":"'merge'","key":"string","type":"'workspace'","success":"boolean","message":"string"},
+ "merge.refused.sameKey": {"action":"'merge'","key":"string","type":"'workspace'","success":"boolean","message":"string"},
+ "throws.schema.censusWithoutTags": "throws",
+ "throws.typeRequired": "throws",
+ "throws.update.legacySection": "throws",
+ "throws.refresh.delegateFailure": "throws"
+}

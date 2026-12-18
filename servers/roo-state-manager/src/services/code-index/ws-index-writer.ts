@@ -140,6 +140,60 @@ export function isWsWriterCacheContentCheckEnabled(env: NodeJS.ProcessEnv = proc
 export const CACHE_CONTENT_CHECK_BATCH = 8;
 
 /**
+ * #4938 follow-up (po-2026:Embeddings ask, 15/12): Node's `fetch` reports only
+ * `TypeError: fetch failed` and keeps the transport reason under `cause`
+ * (ECONNRESET, UND_ERR_SOCKET, ETIMEDOUT, an AggregateError for multi-address
+ * hosts). A refusal that quotes `error.message` alone names nothing actionable.
+ * This renders the message, the `code` when present, and the cause chain
+ * (bounded to 4 levels; an AggregateError's members are listed too).
+ */
+export function describeErrorWithCause(error: unknown, depth = 0): string {
+	if (!(error instanceof Error)) return String(error);
+	const code = (error as { code?: unknown }).code;
+	let text = typeof code === 'string' && code ? `${error.message} [${code}]` : error.message;
+	if (depth < 4) {
+		const cause = (error as { cause?: unknown }).cause;
+		if (cause !== undefined && cause !== null && cause !== error) {
+			text += ` — cause: ${describeErrorWithCause(cause, depth + 1)}`;
+		}
+		const nested = (error as { errors?: unknown }).errors;
+		if (Array.isArray(nested) && nested.length > 0) {
+			text += ` — errors: ${nested.map((e) => describeErrorWithCause(e, depth + 1)).join('; ')}`;
+		}
+	}
+	return text;
+}
+
+/**
+ * One retry, and only for a `fetch failed` transport error. Measured on
+ * po-2026 (15/12): the cache-content count failed on the tool's host while 192
+ * identical probes from the same seat all answered (median 8 ms, max 88 ms) —
+ * a kept-alive connection cut by the far end fails once and answers on the
+ * next attempt. Every error that is NOT a `fetch failed` wrapper — a
+ * Qdrant-side `Request Timeout`, a 4xx, a malformed answer — is NOT retried:
+ * the refusal is meant to surface it. `TypeError: fetch failed` is undici's
+ * transport wrapper whatever its cause, so a connect timeout
+ * (`UND_ERR_CONNECT_TIMEOUT`) gets the same single retry: at most one extra
+ * request, 250 ms later.
+ *
+ * roo-extensions#5443 (ai-01, 17/12): the stale-purge read of step 9 shares the
+ * single retry — it is the first Qdrant request after the synchronous parse phase.
+ */
+export const CACHE_CONTENT_CHECK_FETCH_RETRIES = 1;
+
+/** Delay before the single fetch-failed retry — enough for a dead socket to be dropped. */
+export const CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS = 250;
+
+/** Whether the failure is Node fetch's generic transport error (message, or a cause). */
+export function isFetchFailedError(error: unknown, depth = 0): boolean {
+	if (!(error instanceof Error)) return /fetch failed/i.test(String(error));
+	if (/fetch failed/i.test(error.message)) return true;
+	if (depth >= 2) return false;
+	const cause = (error as { cause?: unknown }).cause;
+	return cause !== undefined && cause !== null && cause !== error ? isFetchFailedError(cause, depth + 1) : false;
+}
+
+/**
  * #4938 (coordinator decision of 27/11, option (a) — index in code) — the two
  * payload indexes the cache-content count needs. Without an index on
  * `filePath`, the non-exact `count` answers the collection's own estimate for
@@ -289,7 +343,7 @@ export async function validateHashPathPrefix(
 			with_vector: false,
 		});
 	} catch (error) {
-		return { verified: 0, sampled: 0, read_error: error instanceof Error ? error.message : String(error) };
+		return { verified: 0, sampled: 0, read_error: describeErrorWithCause(error) };
 	}
 	const points = res?.points ?? res?.result?.points ?? [];
 	const out: PrefixValidation = { verified: 0, sampled: 0 };
@@ -355,7 +409,6 @@ export async function readWsWriterRecord(
 	client: QdrantLike,
 	collection: string,
 ): Promise<WsWriterRecord | null> {
-	const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
 	try {
 		if (typeof client.retrieve === 'function') {
 			const res: any = await client.retrieve(collection, {
@@ -377,8 +430,9 @@ export async function readWsWriterRecord(
 		return null;
 	} catch (error) {
 		throw new Error(
-			`cannot read the ws-writer sentinel on ${collection} (${describe(error)}) — a failed read is not ` +
-			`"no writer": a foreign owner could be hidden behind it. Nothing was written.`
+			`cannot read the ws-writer sentinel on ${collection} (${describeErrorWithCause(error)}) — a failed read is not ` +
+			`"no writer": a foreign owner could be hidden behind it. Nothing was written.`,
+			{ cause: error }
 		);
 	}
 }
@@ -530,6 +584,19 @@ export interface WsIndexWriterReport {
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
+ * One event-loop turn between the synchronous parse phase (step 8b) and the
+ * first Qdrant request that follows it (step 9). Measured on ai-01 (17/12,
+ * roo-extensions#5443): Qdrant closes a kept-alive connection after ~5 s idle;
+ * a parse phase longer than that holds the event loop past the close, the pooled
+ * socket is reused before the close is processed, and the read dies on
+ * `UND_ERR_SOCKET other side closed` — the `fetch failed` the ws-refresh loop
+ * served 99 times in a row. The turn lets the close land before the reuse
+ * (0/6 answered without it, 6/6 with it); a close landing during the turn is
+ * covered by the single fetch-failed retry of the read.
+ */
+const yieldToEventLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
  * Points carried by a Qdrant response, whatever the endpoint's shape.
  *
  * The pinned SDK (`@qdrant/js-client-rest` 1.16.2, ms#1789 review) UNWRAPS the
@@ -553,32 +620,46 @@ export function responsePoints(res: any): any[] {
 }
 
 /** Existing content-point ids under one filePath (native separators), metadata excluded, paged. */
-async function contentPointIdsForFile(client: QdrantLike, collection: string, relNative: string): Promise<string[]> {
+async function contentPointIdsForFile(
+	client: QdrantLike,
+	collection: string,
+	relNative: string,
+	sleep: (ms: number) => Promise<void> = defaultSleep,
+): Promise<string[]> {
 	if (typeof client.scroll !== 'function') return [];
 	const ids: string[] = [];
 	let offset: any;
 	for (let page = 0; page < 20; page++) {
 		let res: any;
-		try {
-			res = await client.scroll(collection, {
-				limit: 1000,
-				...(offset !== undefined && offset !== null ? { offset } : {}),
-				filter: {
-					must: [{ key: 'filePath', match: { value: relNative } }],
-					must_not: [{ key: 'type', match: { value: 'metadata' } }],
-				},
-				with_payload: false,
-				with_vector: false,
-			});
-		} catch (error) {
-			// Same class as the prefix guard (#4736 P3 review): an empty id list
-			// would silently skip the stale purge and the upsert would then ADD a
-			// new generation beside the old one — the exact P2 duplication this
-			// writer exists to prevent. Refuse instead.
-			throw new Error(
-				`cannot read existing points of ${relNative} in ${collection} ` +
-				`(${error instanceof Error ? error.message : String(error)}) — refusing to skip the stale purge.`
-			);
+		for (let attempt = 0; ; attempt++) {
+			try {
+				res = await client.scroll(collection, {
+					limit: 1000,
+					...(offset !== undefined && offset !== null ? { offset } : {}),
+					filter: {
+						must: [{ key: 'filePath', match: { value: relNative } }],
+						must_not: [{ key: 'type', match: { value: 'metadata' } }],
+					},
+					with_payload: false,
+					with_vector: false,
+				});
+				break;
+			} catch (error) {
+				// A page that failed was not advanced: the retry asks the same page again.
+				if (attempt < CACHE_CONTENT_CHECK_FETCH_RETRIES && isFetchFailedError(error)) {
+					await sleep(CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS);
+					continue;
+				}
+				// Same class as the prefix guard (#4736 P3 review): an empty id list
+				// would silently skip the stale purge and the upsert would then ADD a
+				// new generation beside the old one — the exact P2 duplication this
+				// writer exists to prevent. Refuse instead.
+				throw new Error(
+					`cannot read existing points of ${relNative} in ${collection} ` +
+					`(${describeErrorWithCause(error)}) — refusing to skip the stale purge.`,
+					{ cause: error }
+				);
+			}
 		}
 		for (const p of res?.points ?? res?.result?.points ?? []) ids.push(String(p.id));
 		offset = res?.next_page_offset ?? res?.result?.next_page_offset;
@@ -609,6 +690,7 @@ async function filesWithContentPoints(
 	client: QdrantLike,
 	collection: string,
 	relNativePaths: string[],
+	sleep: (ms: number) => Promise<void> = defaultSleep,
 ): Promise<Set<string>> {
 	const withContent = new Set<string>();
 	if (relNativePaths.length === 0) return withContent;
@@ -623,19 +705,27 @@ async function filesWithContentPoints(
 		const batch = relNativePaths.slice(i, i + CACHE_CONTENT_CHECK_BATCH);
 		await Promise.all(batch.map(async (relNative) => {
 			let res: any;
-			try {
-				res = await client.count!(collection, {
-					exact: false,
-					filter: {
-						must: [{ key: 'filePath', match: { value: relNative } }],
-						must_not: [{ key: 'type', match: { value: 'metadata' } }],
-					},
-				});
-			} catch (error) {
-				throw new Error(
-					`cannot count the content points of ${relNative} in ${collection} ` +
-					`(${error instanceof Error ? error.message : String(error)}) — refusing to trust a cache hit blind (#4938).`
-				);
+			for (let attempt = 0; ; attempt++) {
+				try {
+					res = await client.count!(collection, {
+						exact: false,
+						filter: {
+							must: [{ key: 'filePath', match: { value: relNative } }],
+							must_not: [{ key: 'type', match: { value: 'metadata' } }],
+						},
+					});
+					break;
+				} catch (error) {
+					if (attempt < CACHE_CONTENT_CHECK_FETCH_RETRIES && isFetchFailedError(error)) {
+						await sleep(CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS);
+						continue;
+					}
+					throw new Error(
+						`cannot count the content points of ${relNative} in ${collection} ` +
+						`(${describeErrorWithCause(error)}) — refusing to trust a cache hit blind (#4938).`,
+						{ cause: error }
+					);
+				}
 			}
 			// SDK-unwrapped (`{ count }`) first; the raw HTTP envelope tolerated
 			// for the same reason as responsePoints above.
@@ -675,7 +765,8 @@ async function scrollCachePoints(
 			// whole corpus AND miss the deleted-file GC. Refuse like the others.
 			throw new Error(
 				`cannot read the writer cache points of ${collection} ` +
-				`(${error instanceof Error ? error.message : String(error)}) — refusing to re-index blind.`
+				`(${describeErrorWithCause(error)}) — refusing to re-index blind.`,
+				{ cause: error }
 			);
 		}
 		for (const p of res?.points ?? res?.result?.points ?? []) {
@@ -1028,7 +1119,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		cacheCheckIndexed = cacheCheckTrusted;
 	}
 	const hitsToVerify = cacheCheckTrusted ? hitsNeedingDecision : [];
-	const hitsWithContent = await filesWithContentPoints(deps.client, collection, hitsToVerify);
+	const hitsWithContent = await filesWithContentPoints(deps.client, collection, hitsToVerify, sleep);
 	let cacheHitWithoutContent = 0;
 
 	// 6c. Budget in candidate order: a verified hit costs no budget, an orphaned
@@ -1180,13 +1271,14 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// replacement lands, the old generation is the file's only content.
 	// A read that cannot answer still refuses (same class as the prefix guard):
 	// an empty id list would leave the old generation beside the new one.
+	await yieldToEventLoop();
 	const oldIdsByFile = new Map<string, string[]>();
 	for (const { item } of planned) {
-		oldIdsByFile.set(item.relPath, await contentPointIdsForFile(deps.client, collection, item.relNative));
+		oldIdsByFile.set(item.relPath, await contentPointIdsForFile(deps.client, collection, item.relNative, sleep));
 	}
 	const oldIdsByRemoved = new Map<string, string[]>();
 	for (const filePath of removed) {
-		oldIdsByRemoved.set(filePath, await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath)));
+		oldIdsByRemoved.set(filePath, await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath), sleep));
 	}
 	let pointsDeleted = 0;
 
@@ -1242,7 +1334,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				landed.add(b.id);
 			}
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
+			const message = describeErrorWithCause(error);
 			report.batches_failed++;
 			const affected = Array.from(new Set(batch.map((b) => b.relPath)));
 			const preview = affected.slice(0, 3).join(', ') + (affected.length > 3 ? `, +${affected.length - 3} more` : '');

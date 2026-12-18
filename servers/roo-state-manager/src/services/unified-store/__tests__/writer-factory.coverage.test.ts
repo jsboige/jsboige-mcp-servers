@@ -32,6 +32,12 @@ function clearUnifiedStoreEnv(): void {
   delete process.env.UNIFIED_STORE_PG_URL;
   delete process.env.UNIFIED_STORE_POOL_MAX;
   delete process.env.UNIFIED_STORE_TIMEOUT_MS;
+  delete process.env.UNIFIED_STORE_LOCK_BEACON_POOL_MAX;
+}
+
+/** #5403 — read the private writer config (runtime property) to assert wiring. */
+function writerConfig(writer: unknown): { lockBeaconPoolMax?: number } {
+  return (writer as { config: { lockBeaconPoolMax?: number } }).config;
 }
 
 describe('writer-factory — env-gate branches', () => {
@@ -93,6 +99,18 @@ describe('writer-factory — env-gate branches', () => {
     vi.stubEnv('UNIFIED_STORE_TIMEOUT_MS', '12000');
     const writer = getUnifiedStoreWriter();
     expect(writer).toBeInstanceOf(PgUnifiedStoreWriter);
+  });
+
+  test('#5403 — lockBeaconPoolMax is wired with default 3 and reads UNIFIED_STORE_LOCK_BEACON_POOL_MAX', () => {
+    vi.stubEnv('UNIFIED_STORE_DUAL_WRITE', '1');
+    vi.stubEnv('UNIFIED_STORE_PG_URL', 'postgres://u:p@host/db');
+    const defaultWriter = getUnifiedStoreWriter();
+    expect(writerConfig(defaultWriter).lockBeaconPoolMax).toBe(3);
+
+    resetWriterInstance();
+    vi.stubEnv('UNIFIED_STORE_LOCK_BEACON_POOL_MAX', '7');
+    const customWriter = getUnifiedStoreWriter();
+    expect(writerConfig(customWriter).lockBeaconPoolMax).toBe(7);
   });
 
   test('non-numeric UNIFIED_STORE_POOL_MAX falls through parseInt (NaN passed to pg.Pool)', () => {

@@ -34,7 +34,7 @@ import type {
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
-import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome, UpsertMessagesOptions } from './UnifiedStoreWriter.js';
+import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome, UpsertMessagesOptions } from './UnifiedStoreWriter.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
 
@@ -53,6 +53,49 @@ let cachedLogger: ReturnType<typeof createLogger> | null = null;
 function getLogger(): ReturnType<typeof createLogger> {
   if (!cachedLogger) cachedLogger = createLogger('PgUnifiedStoreWriter');
   return cachedLogger;
+}
+
+// ─── #5359 — lock liveness beacon (session-level advisory lock) ──────────────
+
+/**
+ * #5359 — classid of the liveness beacon in PG's TWO-int4 advisory-lock key
+ * space (classid, objid). The two-int4 space does NOT overlap the
+ * single-bigint one the pinned-block writer uses
+ * (`pg_advisory_xact_lock(hashtext(...))`), so a beacon can never collide
+ * with a pinned-block lock.
+ */
+export const ROOSYNC_LOCK_BEACON_CLASSID = 0x52534c42; // 'RSLB'
+
+/**
+ * #5359 — the advisory key of ONE ACQUISITION: the lock key mixed with the
+ * holder's own `acquiredAt`. Two successive acquisitions of the same
+ * dashboard therefore never share a beacon — a holder that lingers past its
+ * TTL cannot block its successor's beacon.
+ */
+const ROOSYNC_LOCK_BEACON_TRY_SQL =
+  `SELECT pg_try_advisory_lock($1::int, hashtext($2 || '|' || $3)::int) AS ok`;
+const ROOSYNC_LOCK_BEACON_UNLOCK_SQL =
+  `SELECT pg_advisory_unlock($1::int, hashtext($2 || '|' || $3)::int) AS unlocked`;
+/**
+ * #5359 — TCP keepalives of a beacon session (idle 15 s, probe every 5 s,
+ * 3 probes). Best-effort: a server that refuses the setting keeps its default.
+ */
+const ROOSYNC_LOCK_BEACON_KEEPALIVE_SQL =
+  `SET tcp_keepalives_idle = 15; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3`;
+
+/** #5359 — the `acquiredAt` of a holder payload (the beacon key's second half). */
+function holderAcquiredAt(holderJson: string): string {
+  try {
+    const parsed = JSON.parse(holderJson) as { acquiredAt?: unknown };
+    return typeof parsed?.acquiredAt === 'string' ? parsed.acquiredAt : '';
+  } catch {
+    return '';
+  }
+}
+
+/** #5359 — process-side key of one acquisition's beacon. */
+function beaconKeyOf(lockKey: string, holderJson: string): string {
+  return `${lockKey}|${holderAcquiredAt(holderJson)}`;
 }
 
 // ─── Circuit Breaker ───────────────────────────────────────────────
@@ -155,8 +198,91 @@ interface WriterMetrics {
    * carries (the warning does).
    */
   messageAppendsHoleHeld: number;
+  /**
+   * #5312: lone UTF-16 surrogates written as U+FFFD in a `jsonb` bind — the
+   * substitutions of `jsonbSafe` (`messages.tool_calls`,
+   * `conversations.metadata`), which were silent. Counted per surrogate, when
+   * the statement the server took carries the row. For nothing: a bind the
+   * server refused, and a row the store already holds that a later batch
+   * sends again (`ON CONFLICT DO NOTHING` writes nothing new — the refresh
+   * worker re-sends those rows every 2 min). Not in this count either: a lone
+   * surrogate in a `text` bind — the driver replaces it when it encodes the
+   * bind, the writer makes no substitution there.
+   */
+  loneSurrogateSanitized: number;
+  /**
+   * #5312: message rows PostgreSQL refused ON THEIR OWN — a batched INSERT
+   * failed, the batch was sent again in halves, and this row failed alone. The
+   * row is not in the store; the journal names it (`[PG-ROW-REFUSED]`). A
+   * SIGHTING: a row a later batch sends again and the server refuses again
+   * counts again.
+   */
+  messageRowsRefused: number;
+  /**
+   * #5312: rows the fallback did not reach. It stops after
+   * `SPLIT_MAX_STATEMENTS`; the rows still unsent are left to the next batch,
+   * and nothing was refused about them.
+   */
+  messageRowsSplitHeld: number;
   lastError?: string;
   lastErrorTs?: string;
+}
+
+// ─── Per-row fallback (#5312) ──────────────────────────────────────
+
+/** One message row PostgreSQL refused on its own, with the error it refused it with. */
+interface RefusedMessageRow {
+  row: MessageRow;
+  error: Error;
+}
+
+/** #5312: per task, the lone surrogates of the rows a statement the server took carried, in ONE write. */
+type WrittenSubstituted = Map<string, number>;
+
+/**
+ * #5312: what became of a batched INSERT the server refused, sent again in
+ * halves. `systematic`: the refusal was the batch's, not a row's — nothing was
+ * written, and the batch error goes back to the retry engine.
+ */
+type SplitOutcome =
+  | { systematic: true }
+  | { systematic: false; accepted: number; held: number; statements: number; refused: RefusedMessageRow[] };
+
+/**
+ * #5312: how a message write may fall back, and how its journal lines name
+ * it. Outside a transaction a refused batch can be sent again in halves; inside
+ * one it cannot — the refused statement has aborted the transaction.
+ */
+interface MessageWriteMode {
+  readonly splitRefusedBatch: boolean;
+  /** What the caller handed over — the row count of the batch line (#5330); null when there is no row list. */
+  readonly handedRows: number | null;
+  /** The write path, on the journal lines. */
+  readonly label: string;
+}
+
+/**
+ * #5312: a batch of message rows bound ONCE — the seven columns the UNNEST
+ * reads, in row order. The fallback sends slices of the same arrays, so no row
+ * is serialized twice.
+ */
+interface BoundMessageRows {
+  rows: MessageRow[];
+  taskIds: string[];
+  messageIds: (string | null)[];
+  seqs: number[];
+  roles: string[];
+  contents: (string | null)[];
+  toolCalls: (string | null)[];
+  timestamps: string[];
+  /**
+   * Per row: the lone surrogates `jsonbSafe` replaced in its `tool_calls`.
+   * Zero for a row the store already holds (it is sent again, and writes
+   * nothing new) and for a `tool_calls` that could not be serialized.
+   */
+  substituted: number[];
+  /** Per row: a statement the server took carried it — what its bind wrote is in the store. */
+  taken: boolean[];
 }
 
 // ─── Stored range (#5266) ─────────────────────────────────────────
@@ -178,6 +304,19 @@ interface StoredRange {
 
 export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private pool: pg.Pool | null = null;
+  /**
+   * #5359 — dedicated pool for the lock LIVENESS BEACONS. A beacon is a
+   * session-level advisory lock, so its session must stay checked out for the
+   * whole hold (minutes): it cannot come from the 5-connection writer pool
+   * without starving every other query of this host.
+   */
+  private beaconPool: pg.Pool | null = null;
+  /**
+   * #5359 — beacons this process holds (or is still arming), keyed by
+   * acquisition. A promise, not a client: a release that lands while the arm
+   * is still connecting must wait for it, or it would leak the session.
+   */
+  private readonly lockBeacons = new Map<string, Promise<pg.PoolClient | null>>();
   private readonly config: UnifiedStoreWriterConfig;
   private breaker: CircuitBreaker;
   private metrics: WriterMetrics;
@@ -196,6 +335,28 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    */
   private readonly holeHoldWarnedAt = new Map<string, number>();
   private static readonly HOLE_HOLD_WARN_MAX_TASKS = 4096;
+  /** #5312: last time a task was named for a lone surrogate in its jsonb bind — one line per task per hour, same bound. */
+  private readonly surrogateWarnedAt = new Map<string, number>();
+  /**
+   * #5312: the statement budget of the fallback. One refused row costs about
+   * `2 × log2(rows)` statements; beyond the budget the rows still unsent are
+   * left to the next batch, so one batch cannot hold the writer for long.
+   */
+  private static readonly SPLIT_MAX_STATEMENTS = 64;
+  /**
+   * #5312: the walk stops looking for a row's refusal once this many single
+   * rows have been refused and nothing has been taken — a batch the server
+   * refuses whole (a conversation whose header the store lacks fails every row
+   * on the foreign key) would otherwise spend the whole budget, at every
+   * refresh. Nothing has been written at that point.
+   */
+  private static readonly SPLIT_SYSTEMATIC_REFUSED = 4;
+  /** #5312: the message write of `upsertConversation` — inside its transaction, no fallback. */
+  private static readonly IN_TRANSACTION: MessageWriteMode = {
+    splitRefusedBatch: false,
+    handedRows: null,
+    label: 'upsertConversation',
+  };
 
   // Retry config
   private readonly maxRetries: number;
@@ -217,6 +378,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       messageAppendsPreAnchorSkipped: 0,
       messageAppendsPreAnchorAbsent: 0,
       messageAppendsHoleHeld: 0,
+      loneSurrogateSanitized: 0,
+      messageRowsRefused: 0,
+      messageRowsSplitHeld: 0,
     };
     this.maxRetries = config.maxRetries ?? 2;
     this.baseDelayMs = config.baseDelayMs ?? 500;
@@ -270,6 +434,17 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   async close(): Promise<void> {
+    // #5359 — the beacons die with the writer: ending a beacon session is
+    // exactly what makes PG drop its advisory lock.
+    for (const beaconKey of [...this.lockBeacons.keys()]) {
+      const arming = this.lockBeacons.get(beaconKey);
+      this.lockBeacons.delete(beaconKey);
+      (await arming?.catch(() => null))?.release(true);
+    }
+    if (this.beaconPool) {
+      await this.beaconPool.end().catch(() => {});
+      this.beaconPool = null;
+    }
     if (this.pool) {
       await this.pool.end();
       this.pool = null;
@@ -411,11 +586,21 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       const client = await this.pool.connect();
       try {
         await client.query('BEGIN');
-        await this.upsertConversationRow(client, bundle.conversation);
+        // #5312: what the write substituted — counted and named once the
+        // transaction is committed: a write the server refused wrote nothing.
+        const taskId = bundle.conversation.task_id;
+        const substitutedInHeader = await this.upsertConversationRow(client, bundle.conversation);
+        const written: WrittenSubstituted = new Map();
         if (bundle.messages.length > 0) {
-          await this.upsertMessagesRows(client, bundle.messages);
+          // #5312: no per-row fallback here — the refused statement has
+          // aborted this transaction, the caller rolls the whole write back.
+          await this.upsertMessagesRows(client, bundle.messages, false, PgUnifiedStoreWriter.IN_TRANSACTION, written);
         }
         await client.query('COMMIT');
+        // #5312: counted and named once the transaction is committed — a
+        // write the server refused, or rolled back, wrote nothing.
+        written.set(taskId, substitutedInHeader + (written.get(taskId) ?? 0));
+        this.countWritten(written, 'upsertConversation');
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {}); // swallow rollback error
         throw err;
@@ -431,7 +616,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       if (!this.pool) throw new Error('Pool not initialized');
       const client = await this.pool.connect();
       try {
-        await this.upsertConversationRow(client, row);
+        // #5312: counted and named once the header row is written.
+        const substituted = await this.upsertConversationRow(client, row);
+        this.countSubstituted('upsertConversationOnly', row.task_id, substituted);
       } finally {
         client.release();
       }
@@ -450,10 +637,19 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       if (!this.pool) await this.init(); // #2816: no path calls init() explicitly — self-init on first use
       if (!this.pool) throw new Error('Pool not initialized');
       const client = await this.pool.connect();
+      // #5312: what this attempt wrote. Also when it is thrown back to the
+      // retry engine: the halves a split took before that are written.
+      const written: WrittenSubstituted = new Map();
       try {
-        await this.upsertMessagesRows(client, rows, provenGapFill);
+        await this.upsertMessagesRows(client, rows, provenGapFill, {
+          splitRefusedBatch: true,
+          handedRows: rows.length,
+          label: 'upsertMessages',
+        }, written);
       } finally {
         client.release();
+        // Never throws (`countSubstituted`): it cannot keep the client from being released above.
+        this.countWritten(written, 'upsertMessages');
       }
     }, rows.length);
   }
@@ -1367,11 +1563,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   }
 
   /** #3782 — release only if still owned by this exact holder payload. */
-  async releaseRooSyncDashboardLock(lockKey: string, holderJson: string): Promise<void> {
+  async releaseRooSyncDashboardLock(
+    lockKey: string,
+    holderJson: string,
+    opts?: { beaconTwin?: true }
+  ): Promise<void> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
+    // #5359 — the beacon-declared twin: the same holder plus `beacon` (the
+    // form the row carries once its beacon is armed).
+    const ownerMatch = opts?.beaconTwin
+      ? `(holder = $2::jsonb OR holder = ($2::jsonb || '{"beacon":true}'::jsonb))`
+      : 'holder = $2::jsonb';
     await this.pool.query(
-      `DELETE FROM roosync_dashboard_locks WHERE lock_key = $1 AND holder = $2::jsonb`,
+      `DELETE FROM roosync_dashboard_locks WHERE lock_key = $1 AND ${ownerMatch}`,
       [lockKey, holderJson]
     );
   }
@@ -1381,21 +1586,249 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * payload + server-clock acquired_at, for the lock AGE surfaced at
    * condensationStalled='lock-held'. Single-shot, no retry loop (same policy
    * as the acquire): a failed read just omits the age, the stall stays visible.
+   *
+   * #5359 — `ageMs` is measured ON the PG clock (NOW() - acquired_at): the
+   * local clock of the reader may sit minutes away, and a lock age read
+   * across clocks is exactly what made the 12/12 stall unreadable.
    */
   async readRooSyncDashboardLock(
     lockKey: string
-  ): Promise<{ holder: unknown; acquiredAt: string } | null> {
+  ): Promise<{ holder: unknown; acquiredAt: string; ageMs?: number } | null> {
     if (!this.pool) await this.init();
     if (!this.pool) throw new Error('Pool not initialized');
     const res = await this.pool.query(
-      `SELECT holder, acquired_at FROM roosync_dashboard_locks WHERE lock_key = $1`,
+      `SELECT holder, acquired_at,
+              (EXTRACT(EPOCH FROM (NOW() - acquired_at)) * 1000)::double precision AS age_ms
+         FROM roosync_dashboard_locks
+        WHERE lock_key = $1`,
       [lockKey]
     );
-    const row = res.rows?.[0] as { holder?: unknown; acquired_at?: Date | string } | undefined;
+    const row = res.rows?.[0] as
+      | { holder?: unknown; acquired_at?: Date | string; age_ms?: number | string }
+      | undefined;
     if (!row || row.acquired_at == null) return null;
     const acquiredAt =
       row.acquired_at instanceof Date ? row.acquired_at.toISOString() : String(row.acquired_at);
-    return { holder: row.holder, acquiredAt };
+    const ageMs = Number(row.age_ms);
+    return { holder: row.holder, acquiredAt, ...(Number.isFinite(ageMs) ? { ageMs } : {}) };
+  }
+
+  // ─── #5359 — liveness beacon of a held lock row ────────────────────────────
+  //
+  // Measured 12/12 (roo-extensions#5359): a condense lock HELD by a holder
+  // that died with its host kept every writer out until the TTL steal, and
+  // `workspace-Maintenance` stayed at 112–121 % of the hard cap for ~3 h 30
+  // (its `lastCondensedAt` frozen since 17:30:29Z). The row itself cannot
+  // say whether its holder is alive: it carries a payload and a timestamp.
+  //
+  // The beacon closes that gap with the primitive PG already offers: a
+  // SESSION-level advisory lock, released by the server the moment its
+  // session ends — a process that dies takes its advisory lock with it. The
+  // holder keeps one session checked out for the whole hold; a writer that
+  // finds the row held probes the advisory lock: taken ⇒ nobody is alive
+  // ⇒ the row is reclaimable NOW instead of at the TTL.
+
+  /**
+   * #5359 — arm the beacon of one acquisition: a dedicated session takes the
+   * session-level advisory lock and STAYS checked out until release.
+   */
+  async armRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<boolean> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return false;
+    const beaconKey = beaconKeyOf(lockKey, holderJson);
+    const existing = this.lockBeacons.get(beaconKey);
+    if (existing) return (await existing) !== null;
+    const arming = this.armBeacon(beaconKey, lockKey, holderJson);
+    this.lockBeacons.set(beaconKey, arming);
+    return (await arming) !== null;
+  }
+
+  /** #5359 — open the beacon session and take the advisory lock. */
+  private async armBeacon(
+    beaconKey: string,
+    lockKey: string,
+    holderJson: string
+  ): Promise<pg.PoolClient | null> {
+    let client: pg.PoolClient | null = null;
+    try {
+      const pool = this.getBeaconPool();
+      client = await pool.connect();
+      // The session idles, checked out, for minutes. A backend that dies
+      // (termination, restart, network) is reported as an 'error' event on the
+      // client: unlistened, it is an uncaught exception that takes the whole
+      // process down (measured on a real store). Attached FIRST, before the
+      // first query, so a backend killed in that window cannot escape as an
+      // uncaught exception. Its lock died with it, which is exactly what the
+      // next probe must read — nothing to recover here.
+      //
+      // `warn`, not `debug`: this is the holder's own signal that it will now
+      // read as "gone" to every other writer. A "gone" verdict can be WRONG
+      // on a live holder — a beacon session dies while its holder lives (PG
+      // restart, a network cut longer than the keepalive, a laptop asleep,
+      // `pg_terminate_backend`), and then the next writer takes the row while
+      // this one still runs: two condense passes, the class of cost a TTL
+      // steal already carries.
+      client.on('error', (err: Error) => {
+        getLogger().warn('lock beacon session lost — this holder now reads as gone (#5359)', {
+          lockKey,
+          error: err?.message ?? String(err),
+        });
+      });
+      const res = await client.query(ROOSYNC_LOCK_BEACON_TRY_SQL, [
+        ROOSYNC_LOCK_BEACON_CLASSID,
+        lockKey,
+        holderAcquiredAt(holderJson),
+      ]);
+      if (res.rows?.[0]?.ok !== true) {
+        // Someone else already holds this acquisition's advisory lock: this
+        // process is NOT the holder — no beacon, no false liveness.
+        client.release(true);
+        return null;
+      }
+      // A host that vanishes (power loss, VM crash) leaves its backend — and
+      // with it the advisory lock — alive until the kernel's own keepalive,
+      // hours by default. Short keepalives on THIS session make PG drop it
+      // within ~30 s of the peer going silent: a dead host then reads as gone.
+      await client.query(ROOSYNC_LOCK_BEACON_KEEPALIVE_SQL).catch(() => {});
+      return client;
+    } catch (err) {
+      if (client) client.release(true);
+      getLogger().debug('lock beacon arm failed — the TTL bound stays the only reclaim (#5359)', {
+        lockKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * #5359 — drop the beacon of the acquisition described by `holderJson`.
+   * Waits for an arm still in flight (a release that overtakes its own arm
+   * must not leak the session), then unlocks and destroys the session:
+   * destroying it guarantees PG drops the advisory lock, even when the unlock
+   * could not be sent.
+   */
+  async releaseRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<void> {
+    const beaconKey = beaconKeyOf(lockKey, holderJson);
+    const arming = this.lockBeacons.get(beaconKey);
+    if (!arming) return;
+    this.lockBeacons.delete(beaconKey);
+    const client = await arming.catch(() => null);
+    if (!client) return;
+    try {
+      await client.query(ROOSYNC_LOCK_BEACON_UNLOCK_SQL, [
+        ROOSYNC_LOCK_BEACON_CLASSID,
+        lockKey,
+        holderAcquiredAt(holderJson),
+      ]);
+    } catch {
+      // The session is gone: PG already dropped the lock with it.
+    }
+    client.release(true);
+  }
+
+  /** #5359 — set `beacon` on the row this holder still owns (compare-and-set). */
+  async declareRooSyncDashboardLockBeacon(lockKey: string, holderJson: string): Promise<boolean> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return false;
+    const res = await this.pool.query(
+      `UPDATE roosync_dashboard_locks
+         SET holder = holder || '{"beacon":true}'::jsonb
+       WHERE lock_key = $1 AND holder = $2::jsonb`,
+      [lockKey, holderJson]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * #5359 — is a live session holding the beacon of the row's holder?
+   * 'gone' = the probe TOOK the advisory lock (nobody held it — the holder's
+   * session ended), 'alive' = someone holds it, 'unknown' = no opinion.
+   */
+  async probeRooSyncDashboardLockHolder(
+    lockKey: string,
+    holderJson: string
+  ): Promise<RooSyncLockHolderLiveness> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return 'unknown';
+    let client: pg.PoolClient | null = null;
+    try {
+      client = await this.pool.connect();
+      const res = await client.query(ROOSYNC_LOCK_BEACON_TRY_SQL, [
+        ROOSYNC_LOCK_BEACON_CLASSID,
+        lockKey,
+        holderAcquiredAt(holderJson),
+      ]);
+      if (res.rows?.[0]?.ok !== true) {
+        client.release();
+        return 'alive';
+      }
+      // The probe took it: the holder is gone. Give the lock straight back —
+      // the probe session must not become the new holder.
+      try {
+        const unlock = await client.query(ROOSYNC_LOCK_BEACON_UNLOCK_SQL, [
+          ROOSYNC_LOCK_BEACON_CLASSID,
+          lockKey,
+          holderAcquiredAt(holderJson),
+        ]);
+        // Back to the pool only once this session provably holds no advisory
+        // lock any more.
+        client.release(unlock.rows?.[0]?.unlocked === true ? undefined : true);
+      } catch {
+        client.release(true);
+      }
+      return 'gone';
+    } catch (err) {
+      if (client) client.release(true);
+      getLogger().debug('lock beacon probe failed — no opinion (#5359)', {
+        lockKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return 'unknown';
+    }
+  }
+
+  /**
+   * #5359 — take the row from a holder proven gone: compare-and-set on the
+   * very row that was probed (`expectedHolderJson`).
+   */
+  async reclaimRooSyncDashboardLock(
+    lockKey: string,
+    holderJson: string,
+    expectedHolderJson: string
+  ): Promise<boolean> {
+    if (!this.pool) await this.init();
+    if (!this.pool) return false;
+    const res = await this.pool.query(
+      `UPDATE roosync_dashboard_locks
+         SET holder = $2::jsonb, acquired_at = NOW()
+       WHERE lock_key = $1
+         AND holder = $3::jsonb`,
+      [lockKey, holderJson, expectedHolderJson]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  /** #5359 — the beacon pool: small, dedicated, and never the writer pool's. */
+  private getBeaconPool(): pg.Pool {
+    if (this.beaconPool) return this.beaconPool;
+    this.beaconPool = new pg.Pool({
+      connectionString: this.config.connectionString,
+      // A beacon session is held for MINUTES: the pool must be able to carry
+      // the concurrent holds of one host (one per dashboard in flight).
+      max: this.config.lockBeaconPoolMax ?? 3,
+      // A beacon is not worth a long wait: past this budget the arm gives up
+      // and the TTL bound stays the only reclaim.
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: this.config.idleTimeoutMillis ?? 30000,
+      // #5359 — the beacon sessions are the ones an operator must SEE in
+      // pg_stat_activity: a lock row without its session is a dead holder.
+      application_name: pgApplicationName('lock-beacon'),
+    });
+    this.beaconPool.on('error', err => {
+      console.warn('[PgUnifiedStoreWriter] Idle beacon pool client error — pool stays usable', err?.message ?? err);
+    });
+    return this.beaconPool;
   }
 
   /**
@@ -1441,9 +1874,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * JSON-bound values are NOT safe by construction (#5294): JSON.stringify
    * writes NUL as the escape \u0000, and PostgreSQL `jsonb` rejects that escape
    * ("unsupported Unicode escape sequence") — one NUL in one row fails the
-   * whole batched INSERT. `messages.tool_calls` (transcript tool inputs and
-   * results) therefore goes through `jsonbSafe`, which applies the same
-   * substitution to every string VALUE before serialization. Object keys are
+   * whole batched INSERT (outside a transaction, the per-row fallback of #5312
+   * then writes the other rows). Two binds therefore go through `jsonbSafe`,
+   * which applies the same substitution to every string VALUE before
+   * serialization: `messages.tool_calls` (transcript tool inputs and results,
+   * #5294) and the header `conversations.metadata` (#5303). Object keys are
    * not rewritten (a JSON replacer cannot), and the other jsonb binds (dashboard
    * status, RooSync tags, payloads) have not been observed carrying NUL.
    */
@@ -1477,12 +1912,23 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * string value (see the block above). A replacer, not a substitution on the
    * serialized text: the text form of a literal backslash-u-0000 string is
    * `\\u0000`, and rewriting the text would alter it.
+   *
+   * #5303: the same replacer writes a lone surrogate as U+FFFD. #5312: says
+   * how many it replaced — the caller counts them when the row is written.
    */
-  private jsonbSafe(value: unknown): string {
-    return JSON.stringify(value, (_key, item: unknown) =>
-      typeof item === 'string'
-        ? this.sanitizeText(item).replace(PgUnifiedStoreWriter.LONE_SURROGATE_RE, PgUnifiedStoreWriter.NUL_REPLACEMENT)
-        : item);
+  private jsonbSafe(value: unknown): { json: string; substituted: number } {
+    let substituted = 0;
+    const json = JSON.stringify(value, (_key, item: unknown) => {
+      if (typeof item !== 'string') return item;
+      const sanitized = this.sanitizeText(item);
+      // `match` on a global regex answers null when nothing matches: the probe
+      // costs no more than the replacement it guards.
+      const lone = sanitized.match(PgUnifiedStoreWriter.LONE_SURROGATE_RE);
+      if (!lone) return sanitized;
+      substituted += lone.length;
+      return sanitized.replace(PgUnifiedStoreWriter.LONE_SURROGATE_RE, PgUnifiedStoreWriter.NUL_REPLACEMENT);
+    });
+    return { json, substituted };
   }
 
   /**
@@ -1498,7 +1944,25 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     return err.message.includes('invalid byte sequence for encoding');
   }
 
-  private async upsertConversationRow(client: pg.PoolClient, row: ConversationRow): Promise<void> {
+  /**
+   * #5312: a refusal PostgreSQL answers for the ROWS of the message INSERT —
+   * deterministic for the row that carries it, and a matter of WHICH row
+   * carries it: the same statement without that row passes. SQLSTATE class 22
+   * (data exception: a jsonb or encoding case, a timestamp or number out of
+   * range), 23 (integrity constraint violation: a NOT NULL, a foreign key, a
+   * unique or check constraint) and 54 (program limit exceeded: on this
+   * statement, a row the server cannot take for its size). Anything else is
+   * the statement's, the connection's or the server's — a statement timeout
+   * (57014) first of all: halving the batch says nothing about it, and the
+   * retry engine keeps it.
+   */
+  private static isRowRefusal(err: Error): boolean {
+    const code = (err as Error & { code?: unknown }).code;
+    if (typeof code === 'string' && code.length >= 2 && /^(22|23|54)$/.test(code.slice(0, 2))) return true;
+    return PgUnifiedStoreWriter.isDeterministicDataError(err);
+  }
+
+  private async upsertConversationRow(client: pg.PoolClient, row: ConversationRow): Promise<number> {
     const sql = `
       INSERT INTO conversations (task_id, machine_id, harness, workspace, parent_task_id, title, first_ts, last_ts, msg_count, metadata)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -1513,6 +1977,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         msg_count = EXCLUDED.msg_count,
         metadata = COALESCE(EXCLUDED.metadata, conversations.metadata)
     `;
+    // #5303: metadata carries the title cut by substring(0, 80) — a lone surrogate
+    // there failed the header upsert (jsonb), freezing last_ts/msg_count silently.
+    // #5312: returns how many the bind replaced; the caller counts them once the row is written.
+    const safe = row.metadata ? this.jsonbSafe(row.metadata) : null;
     const params = [
       this.sanitizeText(row.task_id),
       this.sanitizeText(row.machine_id),
@@ -1523,11 +1991,10 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       row.first_ts ?? null,
       row.last_ts ?? null,
       row.msg_count,
-      // #5303: metadata carries the title cut by substring(0, 80) — a lone surrogate
-      // there failed the header upsert (jsonb), freezing last_ts/msg_count silently.
-      row.metadata ? this.jsonbSafe(row.metadata) : null,
+      safe ? safe.json : null,
     ];
     await client.query(sql, params);
+    return safe?.substituted ?? 0;
   }
 
   /**
@@ -1557,6 +2024,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    *   - ONE dense run above the stored top, from `top + 1`;
    *   - the rows of a fill the caller declares as proven (`provenGapFill`).
    *
+   * `storedAgain` (#5312) receives the rows of the first bullet — the ones the
+   * store already holds and the batch sends again. They are bound like the
+   * others; what their bind substituted is not counted, since nothing new is
+   * written.
+   *
    * Every other row the store does not hold is HELD. A windowed skeleton
    * (#4352 g9) numbers its rows from 0: on a task whose stored range has
    * holes, those positions fall inside the holes, where the store takes them
@@ -1583,6 +2055,12 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * BOTH shapes: a contiguous task gets its first hole from a batch that
    * skips a seq above the top, and until that is closed the hole it opens can
    * swallow the row another batch wrote there a moment earlier.
+   *
+   * #5312 — the one exception, and it is deliberate: when PostgreSQL refuses
+   * a row of the run, the per-row fallback (`splitRefusedMessages`) writes the
+   * rows on both sides of it. That opens a one-row hole at a seq the run DID
+   * carry. The hole is real — the server refuses that row for good — and the
+   * journal names it (`[PG-ROW-REFUSED]`); the heal meets the same refusal.
    *
    * The issue asks for the rows of a hole to be written when the batch is
    * "anchored on the stored rows around it" (the identity rule of #5266). That
@@ -1625,7 +2103,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private async selectNewMessageRows(
     client: pg.PoolClient,
     rows: MessageRow[],
-    provenGapFill: boolean
+    provenGapFill: boolean,
+    /** #5312: receives the kept rows the store already holds (see the block above). */
+    storedAgain?: Set<MessageRow>
   ): Promise<MessageRow[]> {
     const taskIds = [...new Set(rows.map(r => r.task_id))];
     const result = await client.query(
@@ -1838,7 +2318,12 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       // hold in a hole. Pushing the batch minus the holds would throw the
       // anchored re-numbering away and write the window's own positions.
       for (const row of above) if (!held.has(row)) kept.push(row);
-      for (const row of atOrBelow) if (!held.has(row)) kept.push(row);
+      for (const row of atOrBelow) {
+        if (held.has(row)) continue;
+        kept.push(row);
+        // Not in a hole, not below the minimum: the store holds it.
+        storedAgain?.add(row);
+      }
     }
     return kept;
   }
@@ -2268,14 +2753,55 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     );
   }
 
-  private async upsertMessagesRows(client: pg.PoolClient, allRows: MessageRow[], provenGapFill = false): Promise<void> {
+  private async upsertMessagesRows(
+    client: pg.PoolClient,
+    allRows: MessageRow[],
+    provenGapFill = false,
+    mode: MessageWriteMode = PgUnifiedStoreWriter.IN_TRANSACTION,
+    /** #5312: receives, per task, the lone surrogates of the rows a statement the server took carried. */
+    written: WrittenSubstituted = new Map(),
+  ): Promise<void> {
     // #2427 client-side: skip what the store already holds. An empty result means the whole
     // batch was redundant -- the common case for a conversation re-scanned by the 2-min
     // refresh worker, and the reason nothing is sent at all in that case.
-    const rows = await this.selectNewMessageRows(client, allRows, provenGapFill);
+    // #5312: the rows the store already holds and the batch sends again.
+    const storedAgain = new Set<MessageRow>();
+    const rows = await this.selectNewMessageRows(client, allRows, provenGapFill, storedAgain);
     if (rows.length === 0) return;
 
     // Batch insert using UNNEST for efficiency (up to 100x faster than individual INSERTs)
+    const bound = this.bindMessageRows(rows, storedAgain);
+    try {
+      await this.sendMessages(client, bound, 0, rows.length);
+      PgUnifiedStoreWriter.markTaken(bound, 0, rows.length);
+    } catch (err) {
+      const refusal = err instanceof Error ? err : new Error(String(err));
+      if (!mode.splitRefusedBatch || !PgUnifiedStoreWriter.isRowRefusal(refusal)) throw refusal;
+      const split = await this.splitRefusedMessages(client, bound, refusal);
+      // The batch's own refusal, not a row's: back to the retry engine, as before #5312.
+      if (split.systematic) throw refusal;
+      this.metrics.messageRowsRefused += split.refused.length;
+      this.metrics.messageRowsSplitHeld += split.held;
+      this.traceRefusedBatch(
+        'deterministic',
+        mode.label,
+        refusal,
+        mode.handedRows,
+        `accepted=${split.accepted} refused=${split.refused.length} held=${split.held} statements=${split.statements}`,
+      );
+      for (const { row, error } of split.refused) this.traceRefusedRow(row, error, mode.label);
+    } finally {
+      // #5312: also when the write is thrown back to the retry engine above —
+      // the halves taken before that are written.
+      this.collectWritten(bound, written);
+    }
+  }
+
+  /**
+   * #5312: bind a batch ONCE — every column the UNNEST reads, in row order.
+   * The fallback sends slices of these arrays, so no row is serialized twice.
+   */
+  private bindMessageRows(rows: MessageRow[], storedAgain: ReadonlySet<MessageRow>): BoundMessageRows {
     const taskIds: string[] = [];
     const messageIds: (string | null)[] = [];
     const seqs: number[] = [];
@@ -2283,6 +2809,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     const contents: (string | null)[] = [];
     const toolCalls: (string | null)[] = [];
     const timestamps: string[] = [];
+    const substituted: number[] = [];
 
     for (const row of rows) {
       // #3342: raw text params pass through sanitizeText (NUL → U+FFFD);
@@ -2295,12 +2822,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       // #2426 Phase C+: Guard jsonb[] cast — validate JSON before pushing to pg array
       // pg transforms JS string[] into Postgres array literal {val1,val2,...}
       // which breaks if strings contain commas, braces, quotes. Validate + stringify safely.
+      let substitutedInRow = 0;
       if (row.tool_calls) {
         try {
-          const json = this.jsonbSafe(row.tool_calls);
+          const safe = this.jsonbSafe(row.tool_calls);
           // Verify round-trip to catch non-serializable values
-          JSON.parse(json);
-          toolCalls.push(json);
+          JSON.parse(safe.json);
+          toolCalls.push(safe.json);
+          substitutedInRow = safe.substituted;
         } catch {
           // Non-serializable tool_calls — store null rather than break the entire batch
           toolCalls.push(null);
@@ -2308,17 +2837,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       } else {
         toolCalls.push(null);
       }
+      // The store already holds this row: the bind is sent again, nothing new is written.
+      substituted.push(storedAgain.has(row) ? 0 : substitutedInRow);
       timestamps.push(row.ts);
     }
 
-    const sql = `
-      INSERT INTO messages (task_id, message_id, seq, role, content, tool_calls, ts)
-      SELECT * FROM UNNEST(
-        $1::text[], $2::text[], $3::integer[], $4::text[], $5::text[], $6::jsonb[], $7::timestamptz[]
-      )
-      ON CONFLICT (task_id, seq) DO NOTHING
-    `;
-    await client.query(sql, [
+    return {
+      rows,
       taskIds,
       messageIds,
       seqs,
@@ -2326,7 +2851,162 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       contents,
       toolCalls,
       timestamps,
+      substituted,
+      taken: rows.map(() => false),
+    };
+  }
+
+  /** #5312: the rows `[from, to)` of a bound batch were carried by a statement the server took. */
+  private static markTaken(bound: BoundMessageRows, from: number, to: number): void {
+    for (let i = from; i < to; i++) bound.taken[i] = true;
+  }
+
+  /**
+   * #5312: the lone surrogates the TAKEN rows of a bound batch carried, per
+   * task, added to what the write wrote so far. A row no statement took
+   * contributes nothing.
+   */
+  private collectWritten(bound: BoundMessageRows, written: WrittenSubstituted): void {
+    for (let i = 0; i < bound.rows.length; i++) {
+      if (!bound.taken[i] || bound.substituted[i] === 0) continue;
+      const taskId = bound.rows[i].task_id;
+      written.set(taskId, (written.get(taskId) ?? 0) + bound.substituted[i]);
+    }
+  }
+
+  /** #5312: count, per task, what ONE write wrote as U+FFFD, and name each conversation (`countSubstituted`). */
+  private countWritten(written: WrittenSubstituted, label: string): void {
+    for (const [taskId, substituted] of written) this.countSubstituted(label, taskId, substituted);
+  }
+
+  private static readonly INSERT_MESSAGES_SQL = `
+      INSERT INTO messages (task_id, message_id, seq, role, content, tool_calls, ts)
+      SELECT * FROM UNNEST(
+        $1::text[], $2::text[], $3::integer[], $4::text[], $5::text[], $6::jsonb[], $7::timestamptz[]
+      )
+      ON CONFLICT (task_id, seq) DO NOTHING
+    `;
+
+  /** #5312: the batched INSERT for the rows `[from, to)` of a bound batch — one statement, in autocommit. */
+  private async sendMessages(client: pg.PoolClient, bound: BoundMessageRows, from: number, to: number): Promise<void> {
+    const whole = from === 0 && to === bound.rows.length;
+    const column = <T>(values: T[]): T[] => (whole ? values : values.slice(from, to));
+    await client.query(PgUnifiedStoreWriter.INSERT_MESSAGES_SQL, [
+      column(bound.taskIds),
+      column(bound.messageIds),
+      column(bound.seqs),
+      column(bound.roles),
+      column(bound.contents),
+      column(bound.toolCalls),
+      column(bound.timestamps),
     ]);
+  }
+
+  /**
+   * #5312 — send the batch the server refused again, in halves, left to right.
+   *
+   * One statement carries a whole batch (`UNNEST`), so one row the server
+   * rejects failed every row of it: measured on ai-01, 11/12, holes of whole
+   * batches. The cause of the day is closed (#5303); any other refusal a row
+   * can carry would do the same. So, outside a transaction, when the server
+   * answers a refusal for the rows (`isRowRefusal`):
+   *
+   *   - a half it takes is WRITTEN — the rows before the bad one and the rows
+   *     after it, which is the point: before, neither was;
+   *   - a half it refuses for a row is halved again, down to the single row,
+   *     which is refused FOR GOOD: named in the journal with its key
+   *     (`[PG-ROW-REFUSED]`), counted, never written;
+   *   - the batch line of #5330 is still written, with what became of the
+   *     batch: `accepted=… refused=… held=… statements=…`.
+   *
+   * When the server takes NOTHING, none of this happened: the batch fails as
+   * it did before (third bound below).
+   *
+   * A refused row leaves a one-row hole in the stored range (see
+   * `selectNewMessageRows`). The hole is the truth about the store; a frozen
+   * end behind a bad row was not.
+   *
+   * Three bounds, each with its own way out:
+   *
+   *   - `SPLIT_MAX_STATEMENTS`. Past it, the rows still unsent are NOT sent:
+   *     counted as held, left to the next batch. Nothing is refused about
+   *     them, so no row is named. They are a suffix of the batch — the walk is
+   *     left to right — which opens no hole above them.
+   *   - NOTHING TAKEN IS NOT A ROW'S DOING. The walk is left to right: when it
+   *     ends without one row taken, every row it reached was refused alone.
+   *     The refusal is the batch's (a conversation whose header the store
+   *     lacks fails every row on the foreign key; so does a refused prefix
+   *     long enough to eat the budget), not a row's. Nothing has been written:
+   *     the batch error is thrown again, the batch fails exactly as before —
+   *     fail fast for class 22, retries and breaker for the others — and no
+   *     row is named, none having been refused apart from the others.
+   *     `SPLIT_SYSTEMATIC_REFUSED` ends such a walk early — four single rows
+   *     refused before anything is taken — so a batch the server refuses whole
+   *     does not spend its budget at every refresh.
+   *   - an error that is not a row refusal (a timeout, a lost connection):
+   *     thrown at once. Everything left of it is settled — taken, or refused
+   *     alone — so the rows taken are written up to that point and nothing
+   *     past it; the retry engine does the rest. On the retry the selection
+   *     finds them stored, writes the rows past them, and holds the refused
+   *     ones like any hole: no row the server never refused is left behind.
+   */
+  private async splitRefusedMessages(
+    client: pg.PoolClient,
+    bound: BoundMessageRows,
+    refusal: Error,
+  ): Promise<SplitOutcome> {
+    const split: {
+      /** The walk stopped looking: enough single rows refused, nothing taken. */
+      stopped: boolean;
+      accepted: number;
+      held: number;
+      statements: number;
+      refused: RefusedMessageRow[];
+    } = { stopped: false, accepted: 0, held: 0, statements: 0, refused: [] };
+
+    /** `[from, to)` is known refused as a whole; `by` is the error it was refused with. */
+    const halve = async (from: number, to: number, by: Error): Promise<void> => {
+      if (to - from === 1) {
+        // The server refused this row ALONE, with `by`: it is refused for good.
+        split.refused.push({ row: bound.rows[from], error: by });
+        if (split.accepted === 0 && split.refused.length >= PgUnifiedStoreWriter.SPLIT_SYSTEMATIC_REFUSED) {
+          split.stopped = true;
+        }
+        return;
+      }
+      const mid = from + ((to - from) >> 1);
+      await probe(from, mid);
+      await probe(mid, to);
+    };
+
+    const probe = async (from: number, to: number): Promise<void> => {
+      if (split.stopped || split.statements >= PgUnifiedStoreWriter.SPLIT_MAX_STATEMENTS) {
+        split.held += to - from;
+        return;
+      }
+      split.statements++;
+      try {
+        await this.sendMessages(client, bound, from, to);
+        split.accepted += to - from;
+        PgUnifiedStoreWriter.markTaken(bound, from, to);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        // Not a row's refusal: the statement's, the connection's, the server's.
+        if (!PgUnifiedStoreWriter.isRowRefusal(error)) throw error;
+        await halve(from, to, error);
+      }
+    };
+
+    await halve(0, bound.rows.length, refusal);
+    // Nothing taken: not one row was refused apart from the others — the refusal is the batch's.
+    if (split.accepted === 0) return { systematic: true };
+    return {
+      systematic: false,
+      accepted: split.accepted,
+      held: split.held,
+      statements: split.statements,
+      refused: split.refused,
+    };
   }
 
   // ─── Retry + Circuit Breaker ──────────────────────────────────
@@ -2458,7 +3138,8 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * keeps — and moved counters that only tests read: no lane could later say
    * « c'est moi » or « ce n'est pas moi ». The line goes to the journal Logger
    * (the journal file the Logger opened when it was built — on the first
-   * refusal of the process) and names the seat, the role and the label on the
+   * traced event of the process: a refusal, or since #5312 a lone surrogate)
+   * and names the seat, the role and the label on the
    * SAME line as the marker, so a one-line grep finds it and it can be matched
    * with the server's own error line — which carries the same
    * `application_name` — at the same minute. The Logger stamps that line to
@@ -2493,19 +3174,26 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * no fallback line is printed — it says so on stderr (`[Logger] Failed to
    * write to log file`) unless its log directory contains `test` or
    * `fixtures`; the stderr line printed by the caller still goes out.
+   *
+   * #5312: `split` is what became of the batch when the per-row fallback ran
+   * (`accepted=… refused=… held=… statements=…`) — four more tokens, before
+   * the separator. Present only on a line whose batch was split; without them
+   * the batch was lost whole, as before.
    */
   private traceRefusedBatch(
     reason: Exclude<RetryFailureReason, 'breaker-skip'>,
     label: string,
     error: Error,
     rows: number | null,
+    split?: string,
   ): void {
+    const outcome = split ? ` ${split}` : '';
     try {
       const sqlstate = (error as Error & { code?: unknown }).code;
-      const message = error.message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ');
+      const message = PgUnifiedStoreWriter.traceMessage(error.message);
       const line =
         `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
-        `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} — ${message}`;
+        `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'}${outcome} — ${message}`;
       getLogger().error(line, {
         sqlstate: typeof sqlstate === 'string' ? sqlstate : null,
         ts: new Date().toISOString(),
@@ -2515,15 +3203,122 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       // line that says so is read under a guard of its own: the seat, or the
       // server's message, may be exactly what could not be read.
       let fallback =
-        `[PG-BATCH-REFUSED] label=${label} role=writer reason=${reason} rows=${rows ?? 'n/a'} (journal Logger unavailable)`;
+        `[PG-BATCH-REFUSED] label=${label} role=writer reason=${reason} rows=${rows ?? 'n/a'}${outcome} (journal Logger unavailable)`;
       try {
         fallback =
           `[PG-BATCH-REFUSED] label=${label} seat=${resolveSeatId()} role=writer reason=${reason} ` +
-          `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'} (journal Logger unavailable)`;
+          `rows=${rows ?? 'n/a'} vintage=${resolveServedVintage() ?? 'unknown'}${outcome} (journal Logger unavailable)`;
       } catch {
         // no seat can be read: the line goes out without it
       }
       console.error(fallback);
+    }
+  }
+
+  /** #5312: the server's message as a trace prints it — one line, with no character that can break the read (see `traceRefusedBatch`). */
+  private static traceMessage(message: string): string {
+    return message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ');
+  }
+
+  /**
+   * #5312: a value of the DATA printed as one `key=value` token — a task id, a
+   * message id. Control, format and whitespace runs become `-`, and 128
+   * characters are kept: the value can forge neither a token nor a line.
+   */
+  private static traceToken(value: unknown): string {
+    return (typeof value === 'string' ? value : String(value ?? ''))
+      .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, '-')
+      .slice(0, 128);
+  }
+
+  /**
+   * #5312 — one line per message row PostgreSQL refused on its own.
+   *
+   * `[PG-ROW-REFUSED] label=upsertMessages seat=<seat> role=writer task=<task_id> seq=<seq> message_id=<id | none> — <the server's message>`
+   *
+   * The key is the row's in the store: `task_id` and `seq` — the conflict
+   * target — and `message_id` when the source gave one. Never the content.
+   * `task` and `message_id` are values of the data, printed as one token each
+   * (`traceToken`). The line reads like the batch line: the tokens sit before
+   * the first ` — `, the server's message follows. It follows ITS batch line
+   * (`[PG-BATCH-REFUSED] … refused=1 …`), in the order of the rows.
+   *
+   * Written once per refusal: a row the next batch sends again and the server
+   * refuses again is named again — the batch line already reads once per
+   * refused batch (#5330). Never throws, like the batch line; the fallback
+   * carries the key, never the server's message.
+   */
+  private traceRefusedRow(row: MessageRow, error: Error, label: string): void {
+    let key = '';
+    try {
+      key =
+        `task=${PgUnifiedStoreWriter.traceToken(row.task_id)} seq=${row.seq} ` +
+        `message_id=${row.message_id ? PgUnifiedStoreWriter.traceToken(row.message_id) : 'none'}`;
+    } catch {
+      // a key that cannot be read is not printed: the row is still named as refused
+    }
+    try {
+      const sqlstate = (error as Error & { code?: unknown }).code;
+      getLogger().error(
+        `[PG-ROW-REFUSED] label=${label} seat=${resolveSeatId()} role=writer ${key} — ` +
+          PgUnifiedStoreWriter.traceMessage(error.message),
+        {
+          sqlstate: typeof sqlstate === 'string' ? sqlstate : null,
+          ts: new Date().toISOString(),
+        },
+      );
+    } catch {
+      console.error(`[PG-ROW-REFUSED] label=${label} role=writer ${key} (journal Logger unavailable)`);
+    }
+  }
+
+  /**
+   * #5312 — count the lone surrogates a write wrote as U+FFFD, and name
+   * their conversation.
+   *
+   * `[PG-SURROGATE-SUBSTITUTED] label=<label> seat=<seat> role=writer task=<task_id> substitutions=<n> — <what happened>`
+   *
+   * `jsonbSafe` replaced them without leaving a trace (#5303): the counter
+   * (`loneSurrogateSanitized`) says how many, this line says which
+   * conversation, and how many THAT write wrote. Called once the write is
+   * durable — the statement taken (autocommit), the transaction committed —
+   * so `substitutions` is what the write wrote for the task. A write the
+   * server refused, or rolled back, counts and names nothing; so does a row
+   * the store already held (its bind's count is zero).
+   *
+   * One line per task per hour: the refresh worker runs every 2 min, and a
+   * conversation that grows carries its surrogates in batch after batch. The
+   * counter counts every substitution.
+   *
+   * Never throws. The fallback carries the label, the task and the count.
+   */
+  private countSubstituted(label: string, taskId: string, substitutions: number): void {
+    if (substitutions <= 0) return;
+    this.metrics.loneSurrogateSanitized += substitutions;
+    const now = Date.now();
+    if (now - (this.surrogateWarnedAt.get(taskId) ?? 0) < 3_600_000) return;
+    if (this.surrogateWarnedAt.size >= PgUnifiedStoreWriter.HOLE_HOLD_WARN_MAX_TASKS) {
+      this.surrogateWarnedAt.clear();
+    }
+    this.surrogateWarnedAt.set(taskId, now);
+    let task = '';
+    try {
+      task = `task=${PgUnifiedStoreWriter.traceToken(taskId)} `;
+    } catch {
+      // a task that cannot be read is not printed: the count still goes out
+    }
+    try {
+      getLogger().error(
+        `[PG-SURROGATE-SUBSTITUTED] label=${label} seat=${resolveSeatId()} role=writer ` +
+          `${task}substitutions=${substitutions} — ${substitutions} lone UTF-16 surrogate(s) in the data ` +
+          `of this write were written as U+FFFD in a jsonb bind (#5303).`,
+        { ts: new Date(now).toISOString() },
+      );
+    } catch {
+      console.warn(
+        `[PG-SURROGATE-SUBSTITUTED] label=${label} role=writer ${task}` +
+          `substitutions=${substitutions} (journal Logger unavailable)`
+      );
     }
   }
 

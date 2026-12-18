@@ -3584,20 +3584,34 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     return {"cells": all_cells, "notes": f"assembled from {len(seg_reports)} segments"}
 
 
-def apply_create(nb_path: Path, payload: dict) -> dict:
+def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) -> dict:
     """Creation-mode applier: fill the harness-made skeleton with every model cell, ONE
     read-modify-write. Ids follow nbformat 4.5+ (required by the papermill server)."""
     raw = nb_path.read_text(encoding="utf-8")
     nb = json.loads(raw)
     cells_in = payload.get("cells") or []
-    rep = {"cells_written": 0, "types": [], "empty_sources": [], "errors": []}
+    rep = {"cells_written": 0, "types": [], "empty_sources": [], "errors": [],
+           "type_coerced": []}
     new_cells = []
     for k, c in enumerate(cells_in):
         ctype = c.get("cell_type")
         src = c.get("source") or ""
-        if ctype not in ("code", "markdown"):
+        # ms#2203 (15/12, CoursIA#32162): a source cell that does not execute (raw or
+        # markdown) imposes its type on the twin cell written over it. The plan rule wants
+        # the first plan cell markdown and the build prompt offers markdown|code, so the
+        # coder cannot declare the source's `raw` front matter: a whole paid build used to
+        # fail the structure gate on that one cell. `raw` over a `code` source is still an
+        # error, and nothing is coerced to or from `code`.
+        if ctype not in ("code", "markdown", "raw") or (ctype == "raw" and
+                src_types is not None and len(src_types) == len(cells_in)
+                and src_types[k] == "code"):
             rep["errors"].append(f"cell {k}: cell_type invalide {ctype!r}")
             continue
+        if (src_types is not None and len(src_types) == len(cells_in)
+                and ctype in ("markdown", "raw") and src_types[k] in ("markdown", "raw")
+                and ctype != src_types[k]):
+            rep["type_coerced"].append([k, ctype, src_types[k]])
+            ctype = src_types[k]
         if not src.strip():
             rep["empty_sources"].append(k)
             continue
@@ -5743,7 +5757,9 @@ def verify_structure_create(src_path: Path, built_path: Path) -> dict:
     sig_b = [c.get("cell_type") for c in built]
     d = {"src_cells": len(src), "built_cells": len(built),
          "type_signature_ok": sig_src == sig_b,
-         "counts_ok": len(src) == len(built)}
+         "counts_ok": len(src) == len(built),
+         "type_mismatch_idx": ([i for i, (a, b) in enumerate(zip(sig_src, sig_b)) if a != b]
+                               if len(src) == len(built) else [])}
     # every code cell must be non-empty (no degenerate twin) and carry NO output yet
     d["empty_code_cells"] = [i for i, c in enumerate(built)
                              if c.get("cell_type") == "code"
@@ -10936,10 +10952,13 @@ async def run_revision(args, rec: dict) -> dict:
         if str(content_prior or "").startswith("gates-failed"):
             gate_resume = gate_repair_findings({"gates": prior.get("gates") or []})
             failing = [g.get("gate") for g in prior.get("gates") or [] if not g.get("ok")]
-            if _failing_on_an_empty_tolerance_table(prior.get("gates") or []):
+            if op_payload is None and _failing_on_an_empty_tolerance_table(prior.get("gates") or []):
                 # ms#1949: the strict-equality contract cannot be met by a code revision. A trace
                 # written before the gate recorded `spec_tolerances` carries no count and is
                 # not refused here (unknown is never 0).
+                # ms#2204 (15/12, CoursIA#32163): a valid operator payload is not that loop --
+                # it pays no coder turn, and a gate that fails again ends the run
+                # `gates-failed` for the cost of execution and gates (the ms#2012 regate).
                 rec["verdict"] = f"refused-revise-spec-without-tolerances:{content_prior}"
                 rec["refusal"] = f"{EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
                 return rec
@@ -10997,6 +11016,16 @@ async def run_revision(args, rec: dict) -> dict:
             rec["stages"]["claim_reservation"] = {**prior_cr, "live_recheck": live_v}
             rec["verdict"] = f"refused-revise-no-reservation:{live_v}"
             return rec
+        if (prior_cr.get("deferred") == LATE_CLAIM_TAKEN
+                and not lane_claim_covers(live.get("my_claim"), _norm_rel(args.notebook))):
+            # 14/12 (CoursIA#32119): the prior run took its late reservation and the
+            # live re-check above is CLEAR -- our claim no longer covers the notebook
+            # (why it was lost is not established, ms#2192 review). Carried as
+            # late-taken, late_reservation() would return True and stage 5 would push
+            # and open a PR with NO [CLAIMED] (CoursIA rule 21/11). Hand it back to
+            # late_reservation(), which re-posts; a claim that still covers the
+            # notebook keeps the carried stage and posts nothing.
+            live_cr = {**prior_cr, "deferred": "late", "reclaimed_on_resume": True}
     elif prior_cr:
         rec["verdict"] = "refused-revise-no-reservation"
         return rec
@@ -11495,7 +11524,7 @@ async def run(args, rec: dict) -> dict:
                     if not rec.get("verdict"):
                         rec["verdict"] = "build-no-cells"
                 elif built:
-                    rec["apply"] = apply_create(scratch, built)
+                    rec["apply"] = apply_create(scratch, built, [c.get("cell_type") for c in src_cells])
                 if rec.get("verdict"):     # a failed segment returns NOW (tail persisted)
                     rec["stage2_s"] = round(time.time() - t2, 1)
                     return rec

@@ -226,6 +226,18 @@ class NotebookService:
         """
         return await self.crud_service.remove_cell(path, index)
 
+    async def normalize_newlines(self, path: Union[str, Path]) -> Dict[str, Any]:
+        """
+        Rewrite a notebook with LF line endings, changing nothing else.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.normalize_newlines(path)
+
     async def update_cell(
         self,
         path: Union[str, Path],
@@ -252,6 +264,23 @@ class NotebookService:
         return await self.crud_service.update_cell(
             path, index, source, metadata, cell_id, dry_run
         )
+
+    async def normalize_papermill_paths(
+        self, path: Union[str, Path]
+    ) -> Dict[str, Any]:
+        """
+        Reduce the Papermill paths of a notebook's metadata to file names.
+
+        Only ``metadata.papermill.input_path`` / ``output_path`` change; the
+        cells, the outputs and every other byte of the file are kept.
+
+        Args:
+            path: Path to the notebook file
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.normalize_papermill_paths(path)
 
     async def execute_notebook(
         self,

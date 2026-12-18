@@ -211,17 +211,42 @@ def test_resume_late_refusal_opens_no_pr(monkeypatch, tmp_path):
     assert seen["loop"] == 1 and seen["pr"] == 0
 
 
+def _taken_stages(tmp_path):
+    return {"worktree": {"path": str(tmp_path / "wt"), "ok": True},
+            "claim_reservation": {**D.LATE_CLAIM_DEFERRED,
+                                  "deferred": D.LATE_CLAIM_TAKEN}}
+
+
 def test_resume_of_a_taken_late_claim_is_attested(monkeypatch, tmp_path):
-    """A trace whose late claim WAS taken (stage 5 then failed) holds a reservation:
-    the resume neither re-checks live nor re-posts."""
-    seen = _stub_resume(monkeypatch)
+    """A trace whose late claim WAS taken (stage 5 then failed) and whose claim still
+    covers this notebook holds its reservation: the resume live-checks and does NOT
+    re-post."""
+    import datetime
+    mine = {"my_claim": {"marker": "CLAIMED", "locked": False, "pr_ref": None,
+                         "claimed_at": datetime.datetime.now(
+                             datetime.timezone.utc).isoformat(),
+                         "paths": ["Series/New-08.ipynb"]}}
+    seen = _stub_resume(monkeypatch, claim=mine)
     calls = _reserve_seq(monkeypatch, [])
-    stages = {"worktree": {"path": str(tmp_path / "wt"), "ok": True},
-              "claim_reservation": {**D.LATE_CLAIM_DEFERRED,
-                                    "deferred": D.LATE_CLAIM_TAKEN}}
+    stages = _taken_stages(tmp_path)
     got = _resume(_rev_args(tmp_path, _trace(tmp_path, stages=stages),
                             intention="witness"))
     assert got["verdict"] == "pr-created" and seen["pr"] == 1 and calls == []
+
+
+def test_resume_of_a_missing_late_claim_retakes_it(monkeypatch, tmp_path):
+    """14/12 (CoursIA#32119): the prior run took its late claim and the live re-check
+    is CLEAR because our claim is gone at resume (why it was lost is not established,
+    ms#2192 review). The resume must re-post before stage 5, never open a PR with no
+    [CLAIMED] standing (CoursIA rule 21/11)."""
+    seen = _stub_resume(monkeypatch)                      # check_claim: CLEAR, no my_claim
+    calls = _reserve_seq(monkeypatch, [None])
+    stages = _taken_stages(tmp_path)
+    got = _resume(_rev_args(tmp_path, _trace(tmp_path, stages=stages),
+                            intention="witness"))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1
+    assert calls == ["Series/New-08.ipynb"]
+    assert got["stages"]["claim_reservation"]["deferred"] == D.LATE_CLAIM_TAKEN
 
 
 # ---------------------------------------------------------------- CLI
