@@ -1792,8 +1792,11 @@ def _ws_amount(run: str) -> str:
         n = run.count(ch)
         if n:
             parts.append(f"{n} {word}" + ("s" if n > 1 else ""))
-    if any(ch not in " \t" for ch in run):
-        parts.append(f"{sum(1 for ch in run if ch not in ' \t')} autre(s) blanc(s)")
+    # The count leaves the f-string: a backslash inside an f-string expression is a
+    # SyntaxError before Python 3.12 (PEP 701), and the image and ci.yml pin 3.11.
+    n_other = sum(1 for ch in run if ch not in " \t")
+    if n_other:
+        parts.append(f"{n_other} autre(s) blanc(s)")
     return " + ".join(parts) or "rien"
 
 
