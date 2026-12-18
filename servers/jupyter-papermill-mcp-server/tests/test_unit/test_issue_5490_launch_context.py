@@ -30,6 +30,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -209,6 +210,46 @@ def test_driver_phase_reads_the_marks():
         )
     finally:
         service.executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_dead_capture_after_the_up_line_is_named_by_both_readings():
+    """The up line is the first one, so the capture can stop before the start line.
+
+    #2242 names a stopped capture after its start line. Here the last mark
+    read is the up line: the phase says ``path-filter``, the capture note says
+    the log may be incomplete. Either reading alone would blame the filter.
+    """
+    manager = AsyncJobService()
+    job = ExecutionJob(
+        job_id="job-capture-dead-up",
+        input_path="in.ipynb",
+        output_path="out.ipynb",
+        status=JobStatus.TIMEOUT,
+        started_at=datetime.now(timezone.utc),
+    )
+    job.process = MagicMock()
+    job.stderr_buffer.append(
+        "[2026-12-18T07:00:00+00:00] [papermill-driver] interpreter 3.13.2 up"
+    )
+    dead_thread = threading.Thread(target=lambda: None)
+    dead_thread.start()
+    dead_thread.join()
+    job.capture_threads.append(dead_thread)
+    manager.jobs["job-capture-dead-up"] = job
+    try:
+        result = await manager.manage_async_job_consolidated(
+            action="status", job_id="job-capture-dead-up"
+        )
+    finally:
+        manager.executor.shutdown(wait=True)
+
+    state = result["log_state"]
+    assert state["stderr_lines"] == 1
+    assert state["driver_phase"] == "path-filter"
+    assert state["capture_threads_alive"] == 0
+    assert state["empty_reason"] is None
+    assert "capture stopped" in state["capture_note"]
 
 
 @pytest.mark.asyncio
