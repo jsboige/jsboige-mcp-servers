@@ -49,9 +49,12 @@ like a link?":
 
 The base compared against is the pair's LAST ATTESTATION (its
 ``content_python_sha``), never the merge-base guessed from git: the caller
-(``nb_coder_integrate.reseal_pair``) checks that the attested git blob is the
-parent's version of the twin (a stale attestation is refused as
-``base périmée``) and that the target exists at HEAD.
+(``nb_coder_integrate.reseal_pair``) checks that the parent's twin carries
+the attested content -- same git blob as the attestation, or the same
+content after a notebook-metadata-only change of the twin (kernelspec fix
+of a whole series, CoursIA#31140; the comparison base is then the parent's
+twin, and ``build_reason`` names it) -- a stale attestation is refused as
+``base périmée`` -- and that the target exists at HEAD.
 
 The caller writes nothing itself: on ``ok`` it hands the narrow machine reason
 of ``build_reason`` to the repo's own organ (``check_twin_parity.py --update
@@ -348,18 +351,34 @@ def filter_nav_only_change(base_text: str, head_text: str, *,
 
 def build_reason(result: dict, *, twin_rel: str, target_name: str,
                  attested_git_sha: str, attested_content_sha: str,
-                 attested_file: str) -> str:
+                 attested_file: str, base_git_sha: str | None = None) -> str:
     """Narrow machine reason handed to ``check_twin_parity.py --update
     --reason … --audit-kind measured``: says WHAT was compared and by WHAT,
-    never poses as a human reading."""
+    never poses as a human reading.
+
+    ``base_git_sha`` = the twin blob HEAD was ACTUALLY compared with.  It is
+    the attested blob, except after a drift of the twin since the seal whose
+    parent's twin still carries the ATTESTED CONTENT (``content_python_sha``,
+    canonicalised, its top-level ``metadata`` excepted): the reason then names
+    the parent's blob and the content actually measured, and does not claim
+    the attested blob was read (this path does not open it)."""
     forms = "+".join(result.get("forms") or [])
     labels = ", ".join(result.get("labels") or [])
     cells = ",".join(str(c) for c in result.get("cells") or [])
+    base_git_sha = base_git_sha or attested_git_sha
+    if base_git_sha == attested_git_sha:
+        base = f"au blob attesté {attested_git_sha[:12]}"
+    else:
+        base = (f"au jumeau du commit parent (blob {base_git_sha[:12]}, "
+                f"contenu identique au content_python_sha attesté "
+                f"{attested_content_sha[:12]} — hors métadonnées de premier niveau, "
+                f"à canonicalisation près ; blob attesté {attested_git_sha[:12]} "
+                "non relu)")
     return (
         f"{FILTER_ID} {FILTER_VERSION} — insertion canonique {forms} de "
         f"[{target_name}] dans le jumeau Python {twin_rel} "
-        f"(libellé « {labels} », cellules {cells}) ; comparée exactement au blob "
-        f"attesté {attested_git_sha[:12]} / contenu {attested_content_sha[:12]} "
+        f"(libellé « {labels} », cellules {cells}) ; comparée exactement {base}"
+        f" / contenu {attested_content_sha[:12]} "
         f"(attestation {attested_file}) : aucune autre différence (cellules, code, "
         "sorties, ordre, prose, métadonnées). Filtre automatique du harnais "
         "nb_coder (nb_coder_nav_reseal_filter), PAS une relecture humaine.")

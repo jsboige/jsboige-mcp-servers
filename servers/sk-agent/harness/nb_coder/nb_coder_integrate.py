@@ -1315,8 +1315,23 @@ def _latest_attestation(worktree: Path, pair_name: str) -> dict | None:
 def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
     """Read-only half of ``nav_filter_reseal``: all the refusal checks, the
     filter decision and the reason text. Returns ``{"ok", "matched", "why",
-    "filter", "reason", "stale"}``; writes nothing (the replay on past port
-    commits calls this directly)."""
+    "filter", "reason", "stale", "base_git_sha", "metadata_only_drift"}``;
+    writes nothing (the replay on past port commits calls this directly).
+
+    Which base is "current" (measured 18/12, CoursIA#32861, station 4): the
+    attestation is current when the parent commit's twin carries the ATTESTED
+    CONTENT (``content_python_sha``) -- the very criterion of the registry's
+    own gate, which answered ``base=OK`` on that grain.  Its git blob may
+    differ from ``python_sha`` when the twin received a notebook-metadata-only
+    change after the seal (kernelspec, ``language_info``...): #31140 fixed
+    the kernelspec of the whole ArgumentAnalysis series on 08/12, twelve days
+    after the seals of 26/11, and every port of that series was then refused
+    as ``base périmée`` with a guard still red.  A parent whose CONTENT
+    differs from the attested one is still refused as ``base périmée``: the
+    seal then no longer describes what the reseal would bless.  In the
+    metadata-only case the nav filter compares HEAD to the PARENT's twin
+    (the attested blob carries the old metadata, and top-level keys must be
+    equal on both sides of the comparison)."""
     navf = _nav_filter()
     notebook = notebook.replace("\\", "/")
     out: dict = {"ok": False, "matched": False}
@@ -1335,23 +1350,42 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
     parent_sha = parent_sha.strip()
     if rc != 0 or not parent_sha:
         return out | {"why": f"parent blob of {py} unreadable"}
+    base_text, base_git = None, attested_git
     if parent_sha != attested_git:
-        return out | {"why": f"base périmée : parent {parent_sha[:12]} != blob "
-                             f"attesté {attested_git[:12]}", "stale": True}
+        # Not the attested blob: a stale base ONLY if the CONTENT moved too.
+        rc, parent_text = _git(worktree, "show", f"HEAD^:{py}")
+        if rc != 0 or not parent_text.strip():
+            return out | {"why": f"jumeau illisible au parent : {py}"}
+        try:
+            parent_content = navf.content_sha(parent_text)
+        except ValueError as exc:
+            return out | {"why": f"jumeau illisible au parent : {exc}"}
+        if parent_content != attested_content:
+            return out | {"why": f"base périmée : parent {parent_sha[:12]} != blob "
+                                 f"attesté {attested_git[:12]} (contenu "
+                                 f"{parent_content[:12]} != content_python_sha "
+                                 f"{attested_content[:12]})", "stale": True}
+        # The parent's twin carries the ATTESTED CONTENT (canonicalised, its
+        # top-level `metadata` excepted): the drift is metadata-only up to
+        # canonicalisation (a re-serialisation changes a blob too), and the
+        # attested blob itself is NOT read on this path. The comparison base is
+        # the parent's twin -- it carries the new metadata.
+        base_text, base_git = parent_text, parent_sha
     rc, target_sha = _git(worktree, "rev-parse", f"HEAD:{notebook}")
     if rc != 0 or not target_sha.strip():
         return out | {"why": f"cible absente à HEAD : {notebook}"}
-    rc, base_text = _git(worktree, "cat-file", "-p", attested_git)
-    if rc != 0:
-        return out | {"why": "blob attesté illisible (objet absent du dépôt)"}
-    try:
-        got_content = navf.content_sha(base_text)
-    except ValueError as exc:
-        return out | {"why": f"blob attesté illisible : {exc}"}
-    if got_content != attested_content:
-        return out | {"why": f"attestation incohérente : contenu {got_content[:12]} "
-                             f"!= content_python_sha {attested_content[:12]}",
-                      "stale": True}
+    if base_text is None:
+        rc, base_text = _git(worktree, "cat-file", "-p", attested_git)
+        if rc != 0:
+            return out | {"why": "blob attesté illisible (objet absent du dépôt)"}
+        try:
+            got_content = navf.content_sha(base_text)
+        except ValueError as exc:
+            return out | {"why": f"blob attesté illisible : {exc}"}
+        if got_content != attested_content:
+            return out | {"why": f"attestation incohérente : contenu {got_content[:12]} "
+                                 f"!= content_python_sha {attested_content[:12]}",
+                          "stale": True}
     rc, head_text = _git(worktree, "show", f"HEAD:{py}")
     if rc != 0:
         return out | {"why": f"jumeau illisible à HEAD : {py}"}
@@ -1359,13 +1393,16 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
         base_text, head_text, twin_rel=py, target_name=Path(notebook).name)
     out["filter"] = fres
     if not fres.get("ok"):
-        return out | {"why": fres.get("why") or "filtre : refus"}
+        return out | {"why": fres.get("why") or "filtre : refus",
+                      "base_git_sha": base_git,
+                      "metadata_only_drift": base_git != attested_git}
     reason = navf.build_reason(
         fres, twin_rel=py, target_name=Path(notebook).name,
         attested_git_sha=attested_git, attested_content_sha=attested_content,
-        attested_file=att.get("file", "?"))
+        attested_file=att.get("file", "?"), base_git_sha=base_git)
     return out | {"matched": True, "reason": reason,
-                  "attested_file": att.get("file")}
+                  "attested_file": att.get("file"), "base_git_sha": base_git,
+                  "metadata_only_drift": base_git != attested_git}
 
 
 def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
@@ -1380,12 +1417,14 @@ def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
 
     This path writes nothing itself. It admits the reseal ONLY when ALL hold
     (`nav_filter_assess`): the port is a Rust port; the pair is registered
-    with a Python member; the parent commit's twin blob IS the pair's latest
-    attested blob (a stale attestation is refused); the target exists at
-    HEAD; and the ONLY difference parent twin -> HEAD twin is one of the two
-    canonical generated shapes (extended nav bar / final pointer), target =
-    the Rust sister of this twin, no other cell, key, output, order or prose
-    change (`nb_coder_nav_reseal_filter.filter_nav_only_change`). It then
+    with a Python member; the parent commit's twin IS the pair's latest
+    attested twin (same git blob, or at least the same attested CONTENT after
+    a notebook-metadata-only change -- a stale attestation is refused); the
+    target exists at HEAD; and the ONLY difference base twin -> HEAD twin is
+    one of the two canonical generated shapes (extended nav bar / final
+    pointer), target = the Rust sister of this twin, no other cell, key,
+    output, order or prose change
+    (`nb_coder_nav_reseal_filter.filter_nav_only_change`). It then
     hands a narrow machine reason to the repo's own organ (`--update --reason
     … --audit-kind measured` — automatic provenance, never a simulated
     `manual` audit, never a general reason) and replays `--check`.
