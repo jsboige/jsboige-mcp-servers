@@ -980,7 +980,49 @@ def test_prefix_refuses_a_non_numeric_clock_value(tmp_path):
     wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(bad))
     b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
     assert len(b["divergences"]) == 1
-    assert "une valeur d'horloge est attendue" in b["divergences"][0]["text"]
+    assert "prefix : ligne 3 : « abc » côté Rust, une valeur d'horloge est attendue" in \
+        b["divergences"][0]["text"]
+    assert b["spec_masked"] == []
+    # the Python side is checked the same way: a non-clock final token there is
+    # refused too, and the motif names the Python side
+    bad_py = list(_PFX_PY)
+    bad_py[2] = bad_py[2].replace("7.243", "abc")
+    wt2 = _repo(tmp_path / "python-side", _cell_text(bad_py), _cell_text(_PFX_RS))
+    b2 = nbci.build_conformance_entry(wt2, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b2["divergences"]) == 1
+    assert "prefix : ligne 3 : « abc » côté Python, une valeur d'horloge est attendue" in \
+        b2["divergences"][0]["text"]
+    assert b2["spec_masked"] == []
+
+
+def test_prefix_refuses_a_table_with_a_different_line_count(tmp_path):
+    """`_mask_prefix` refuses by name when the two sides do not carry the same
+    number of lines: one table line more on the Rust side is not a clock gap to
+    mask, and the motif counts both sides."""
+    spec = _spec(_ROW_PREFIX)
+    bad = list(_PFX_RS) + ["MAC  CFR  0.006505  0.011"]
+    wt = _repo(tmp_path, _cell_text(_PFX_PY), _cell_text(bad))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1
+    assert "prefix : 3 lignes côté Python, 4 côté Rust" in b["divergences"][0]["text"]
+    assert b["spec_masked"] == []
+
+
+def test_prefix_refuses_a_table_line_at_the_blank_line_end(tmp_path):
+    """The Python table ends at a blank line; the Rust cell still carries tokens
+    there. `_mask_prefix` stops at the blank line and refuses a table line
+    present on ONE side only, naming the line -- the text after the table is
+    never masked."""
+    spec = _spec(_ROW_PREFIX)
+    py = list(_PFX_PY) + ["", "note apres la table"]
+    bad = list(_PFX_RS) + ["ligne de table en plus", "note apres la table"]
+    wt = _repo(tmp_path, _cell_text(py), _cell_text(bad))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert len(b["divergences"]) == 1
+    assert b["divergences"][0]["text"].startswith(
+        "ligne de tolérance non applicable (#32656, Tolerances, cellule 1) : "
+        "prefix : ligne 4 : ligne de table présente d'un seul côté")
+    assert b["spec_masked"] == []
 
 
 def test_prefix_names_the_missing_named_column(tmp_path):
