@@ -926,7 +926,8 @@ def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards
             integrate=lambda *a, **k: integ,
             register_pair=register_pair,
             find_twin_pair=lambda *a: ("x.yaml" if reseal else None),
-            reseal_pair=lambda *a, **k: {"audit_files": ["x.yaml"]},
+            reseal_pair=lambda *a, **k: (sent.__setitem__("reseal_args", a),
+                                         {"audit_files": ["x.yaml"]})[1],
             replay_guards=lambda *a: list(guards or []),
             red_guards=real.red_guards))
     d.stage5_pr(args, rec, wt, built, {"issue": 27947}, None)
@@ -1227,6 +1228,18 @@ def test_stage5_reseal_commit_names_the_link_that_was_added(tmp_path, monkeypatc
     if other:
         assert other not in last
 
+
+
+def test_stage5_hands_the_port_path_to_the_reseal(tmp_path, monkeypatch):
+    """17/12 (CoursIA#32623, measured): called without the port's own path,
+    `reseal_pair` never tried its bounded nav-insertion filter
+    (`nb_coder_integrate.nav_filter_reseal`) -- every Rust port stayed red on
+    `twin-parity-changed` and the reseal was done by hand."""
+    sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
+                                   create_mode=True, nav_form={"form": "marked"},
+                                   reseal=True)
+    assert sent["reseal_args"][1:] == ("x.yaml", "myia-po-2028:claudish",
+                                       "Series/Planners-05c-Rust.ipynb")
 
 _STALE_KERNEL_TRACE = {
     "plan": {"plan": []},

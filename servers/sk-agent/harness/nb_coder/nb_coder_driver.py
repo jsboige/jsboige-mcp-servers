@@ -9531,7 +9531,11 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             nbci = _load_integrate_module()
             pair = nbci.find_twin_pair(wt_path, str(src_twin))
             if pair:
-                reseal = nbci.reseal_pair(wt_path, pair, args.lane)
+                # 17/12 (CoursIA#32623, measured): called without the port's own
+                # path, `reseal_pair` never tried its bounded nav-insertion
+                # filter (`nav_filter_reseal`), every Rust port stayed red on
+                # `twin-parity-changed` and the reseal was done by hand.
+                reseal = nbci.reseal_pair(wt_path, pair, args.lane, nb_rel)
                 if reseal.get("audit_files"):
                     _git(wt_path, "add", "--",
                          "scripts/notebook_tools/twin_pairs.d")

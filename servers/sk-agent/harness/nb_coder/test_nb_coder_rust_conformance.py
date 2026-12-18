@@ -385,3 +385,225 @@ def test_integration_commit_message_names_only_what_was_written():
     title = nbci.integration_commit_message(full, "lane:x").splitlines()[0]
     assert title == "Chore(integration): ligne README + arête nav + entrée rust_conformance pour X-Rust"
     assert "Lane: lane:x" in nbci.integration_commit_message(full, "lane:x")
+
+
+# ------------------------------------------- noise around the result lines
+
+
+def _bar(state: int) -> str:
+    return f"\r  {state}%|████      | {state}/100 [00:01<00:03, 33.1it/s]"
+
+
+def test_kernel_and_progress_noise_yield_a_sequence_measure(tmp_path):
+    """17/12, four stuck grains (CoursIA#32644 c13/c25, #32595 c3): the Python
+    twin's tqdm bars, the evcxr `Timing: true` line and blank lines made 11 of
+    26 conformance findings none of the port's doing."""
+    py = "Entrainement..." + _bar(0) + _bar(50) + _bar(100) + "\n\nResultat : 0.3333\n\nConverge : True\n"
+    rs = "Entrainement...\nResultat : 0.3333\nConverge : True\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])],
+               [_code([_stream("Entrainement...\n"), _result("Timing: true\n"),
+                       _stream("Resultat : 0.3333\nConverge : True\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_text"]
+    m = b["entry"]["measures"][0]
+    assert set(m["sides"]) == {"python", "rust"} and m["tolerance"] == 0
+    assert "case_insensitive" not in m
+    # one pattern per side: the Rust one knows the kernel's `Timing` line
+    assert m["sides"]["python"]["pattern"] != m["sides"]["rust"]["pattern"]
+    _assert_checker_reads_back(wt, b)
+    note = next(s for s in b["skipped"] if s.startswith("c0_text:"))
+    assert "séquence de 3 ligne(s)" in note and "3 barre(s) de progression" in note
+    assert "1 ligne(s) « Timing » du noyau Rust" in note
+    # the sequence is anchored on the WHOLE cell: a line the port adds is not read
+    assert _checker_read("Entrainement...\nResultat : 0.3333\nx = 9\nConverge : True\n",
+                         m["sides"]["rust"]["pattern"]) is None
+
+
+def test_boolean_case_is_compared_case_insensitively(tmp_path):
+    """17/12 (CoursIA#32519 c20/c45): Rust prints `true`/`false` where Python
+    prints `True`/`False` -- the spelling of the language, not another result."""
+    py = "Coherence : True\nStable : False\nx = 1\n"
+    rs = "Coherence : true\nStable : false\nx = 1\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    # the compared value is the first strictly identical line, wherever it sits
+    assert _checker_read(rs, b["entry"]["measures"][0]["sides"]["rust"]["pattern"]) == "x = 1"
+    # no strictly identical line: the first line, its boolean case aside
+    py0, rs0 = "Coherence : True\nStable : False\n", "Coherence : true\nStable : false\n"
+    wt0 = _repo(tmp_path / "zero", [_code([_stream(py0)])], [_code([_stream(rs0)])])
+    b0 = nbci.build_conformance_entry(wt0, RS, PY)
+    assert b0["divergences"] == [] and b0["entry"]["measures"][0]["case_insensitive"] is True
+    wt, b = wt0, b0
+    m = b["entry"]["measures"][0]
+    assert m["id"] == "c0_text" and m["case_insensitive"] is True
+    yaml = pytest.importorskip("yaml")
+    doc = yaml.safe_load(nbci.render_conformance_yaml(b))
+    assert doc[0]["measures"] == b["entry"]["measures"]
+    assert "      case_insensitive: true" in nbci.render_conformance_yaml(b)
+    for side, spec in m["sides"].items():
+        got = _checker_read(nbci.notebook_outputs(wt / (PY if side == "python" else RS))
+                            [spec["cell"]], spec["pattern"])
+        assert got.lower() == "coherence : true"
+    # a boolean that DIFFERS is a result: never smoothed
+    wt2 = _repo(tmp_path / "two", [_code([_stream(py)])],
+                [_code([_stream("Coherence : false\nStable : False\nx = 1\n")])])
+    b2 = nbci.build_conformance_entry(wt2, RS, PY)
+    assert [d["id"] for d in b2["divergences"]] == ["c0_text"]
+    assert "case_insensitive" not in b2["entry"]["measures"][0]
+
+
+def test_respelled_numbers_get_one_exact_measure_each(tmp_path):
+    """17/12: `12.0` for `12` (CoursIA#32522 c12). The value is compared EXACTLY
+    (tolerance 0): another number is another result."""
+    py = "sigma = 0.50\nv(N) = 12\necart = 1.000\nprobabilite : 0.3330\n"
+    rs = "sigma = 0.5\nv(N) = 12.0\necart = 1.0\nprobabilite : 0.3330\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    measures = b["entry"]["measures"]
+    assert [m["id"] for m in measures] == ["c0_text", "c0_l1_n1", "c0_l2_n1", "c0_l3_n1"]
+    # the compared value is the first strictly identical line (line 4 here)
+    assert measures[0]["sides"]["python"]["transform"] == "text"
+    outs = {"python": nbci.notebook_outputs(wt / PY), "rust": nbci.notebook_outputs(wt / RS)}
+    for m in measures:
+        read = {s: _checker_read(outs[s][sp["cell"]], sp["pattern"])
+                for s, sp in m["sides"].items()}
+        assert None not in read.values(), m["id"]
+        if m["sides"]["python"]["transform"] == "float":
+            # the checker's own `float` transform: the first number of the region
+            first = lambda region: float(re.search(r"-?\d+(?:[.,]\d+)?", region).group(0))
+            assert m["tolerance"] == 0 and first(read["python"]) == first(read["rust"])
+        else:
+            assert read["python"] == read["rust"]
+    assert "3 nombre(s) de même valeur exacte" in next(
+        s for s in b["skipped"] if s.startswith("c0_text:"))
+    # another number is another result, the strict divergence stands
+    wt2 = _repo(tmp_path / "two", [_code([_stream(py)])],
+                [_code([_stream(py.replace("= 12", "= 13"))])])
+    b2 = nbci.build_conformance_entry(wt2, RS, PY)
+    assert [d["id"] for d in b2["divergences"]] == ["c0_text"]
+    assert len(b2["entry"]["measures"]) == 1
+    # nor is a different TEXT around equal numbers
+    wt3 = _repo(tmp_path / "three", [_code([_stream(py)])],
+                [_code([_stream(py.replace("sigma", "sigma*"))])])
+    assert "sigma*" in nbci.build_conformance_entry(wt3, RS, PY)["divergences"][0]["text"]
+    assert [d["id"] for d in nbci.build_conformance_entry(wt3, RS, PY)["divergences"]] == ["c0_text"]
+
+
+def test_exponent_notation_is_left_to_the_strict_divergence(tmp_path):
+    """The organ's `float` keeps the mantissa and no exponent (`1e-05` reads
+    1): the generator never writes a measure the organ would read wrong, even
+    for two truly equal spellings. The line stays named, the port formats it."""
+    py = "ecart = 1e-05\nverifie : True\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])],
+               [_code([_stream("ecart = 0.00001\nverifie : True\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+    assert "1e-05" in b["divergences"][0]["text"]
+    assert not any(s.startswith("c0_text:") for s in b["skipped"])
+    wt2 = _repo(tmp_path / "two", [_code([_stream("x = 0.00e+00\ny = 1\n")])],
+                [_code([_stream("x = 0.00e0\ny = 1\n")])])
+    assert [d["id"] for d in nbci.build_conformance_entry(wt2, RS, PY)["divergences"]] == ["c0_text"]
+    # what the organ reads for a `float` side, mirrored
+    assert nbci._checker_value("ecart = 1e-05\n", {"pattern": r"(1e-05)", "transform": "float"}) == 1.0
+    assert nbci._checker_value("a = 12,5\n", {"pattern": r"a = (12,5)", "transform": "float"}) == 12.5
+    assert nbci._checker_value(" a = 12 \n", {"pattern": r"(a = 12)", "transform": "text"}) == "a = 12"
+
+
+def test_sequence_compares_a_float_when_no_line_is_strictly_identical(tmp_path):
+    """No strictly identical line to anchor the compared value on: the first
+    line's first number is compared as a float (12 = 12.0)."""
+    py = "x = 12\ny = 7.0\n"
+    rs = "x = 12.0\ny = 7\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_text", "c0_l1_n1", "c0_l2_n1"]
+    assert b["entry"]["measures"][0]["sides"]["python"]["transform"] == "float"
+
+
+def test_a_number_of_another_value_is_never_respelled(tmp_path):
+    """Monte-Carlo and CFR cells (CoursIA#32595 c6, #32644 c30): 0.94431 is not
+    0.94337. Only the spec's own `## Tolerances` row may leave it uncompared."""
+    py = "  Monte-Carlo 0.94337  (10494 tirages autour de x)\n"
+    rs = "  Monte-Carlo 0.94431  (10480 tirages autour de x)\n"
+    b = nbci.build_conformance_entry(_repo(tmp_path, [_code([_stream(py)])],
+                                          [_code([_stream(rs)])]), RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+    assert not any(s.startswith("c0_text:") for s in b["skipped"])
+
+
+def test_an_extra_or_missing_result_line_stays_a_divergence(tmp_path):
+    """Fail-closed: the noise rule never hides a line of the port's own."""
+    b = nbci.build_conformance_entry(
+        _repo(tmp_path, [_code([_stream("a = 1\nb = 2\n")])],
+              [_code([_stream("a = 1\nb = 2\nc = 3\n")])]), RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+    assert "c = 3" in b["divergences"][0]["text"] and "en plus côté Rust" in b["divergences"][0]["text"]
+    b2 = nbci.build_conformance_entry(
+        _repo(tmp_path / "two", [_code([_stream("a = 1\nb = 2\n")])],
+              [_code([_stream("a = 1\n")])]), RS, PY)
+    assert "absente côté Rust" in b2["divergences"][0]["text"]
+
+
+def test_divergence_names_every_differing_line():
+    """17/12 (CoursIA#32522 c2): a 24-line table whose 8 rows printed `0` for
+    `0.00` showed its first row only -- the revision fixed that row and failed
+    on the next."""
+    py = "\n".join(f"{k}  {k}.00  {k}.00" for k in range(20)) + "\n"
+    rs = "\n".join(f"{k}  {k}  {k}.00" for k in range(20)) + "\n"
+    text = nbci._diff_lines(py, rs)
+    assert text.startswith("ligne 1 : « 0  0  0.00 » contre « 0  0.00  0.00 » côté Python")
+    assert text.count("ligne ") == nbci.DIFF_LINES_MAX and "autre(s) ligne(s)" in text
+    assert nbci._diff_lines(py, py) == "texte identique"
+    assert nbci._first_diff(py, rs).startswith("ligne 1 : « 0  0  0.00 »")
+    assert nbci._diff_lines("a\nb\n", "a\nx\nb\n") == "ligne 2 : « x » en plus côté Rust"
+    assert nbci._diff_lines("a\nb\n", "a\n") == "ligne 2 : « b » côté Python, absente côté Rust"
+    assert nbci._diff_lines("x = 1", "x = 2") == nbci._first_diff("x = 1", "x = 2")
+    # after an inserted line, the common lines are not read as different
+    assert nbci._diff_lines("a\nb\nc\n", "a\nx\nb\nc\n").count("ligne ") == 1
+
+
+def test_sequence_keeps_the_lines_in_their_order(tmp_path):
+    """The compared value is the first strictly identical line, wherever it
+    sits: the pattern still walks the lines in order, nothing else between."""
+    py = "Coherence : True\nx = 1\ny = 2\n"
+    rs = "Coherence : true\nx = 1\ny = 2\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    assert nbci.build_conformance_entry(wt, RS, PY)["divergences"] == []
+    pat = nbci.build_conformance_entry(wt, RS, PY)["entry"]["measures"][0]["sides"]["rust"]["pattern"]
+    assert _checker_read(rs, pat) == "x = 1"
+    # a line moved, added or dropped is not read
+    assert _checker_read("Coherence : true\nx = 1\ny = 9\n", pat) is None
+    assert _checker_read("x = 1\nCoherence : true\ny = 2\n", pat) is None
+    assert _checker_read("Coherence : true\nx = 1\nz = 0\ny = 2\n", pat) is None
+    # noise is read where it stands
+    ok = "Coherence : true\n\r  0%|     | 0/10 [00:00<?, ?it/s]\rx = 1\nTiming: true\n\ny = 2\n"
+    assert _checker_read(ok, pat) == "x = 1"
+
+
+def test_stray_unit_stays_a_divergence_next_to_the_noise_rule(tmp_path):
+    """The noise rule does not take over the `unit-result` gate's finding."""
+    b = nbci.build_conformance_entry(
+        _repo(tmp_path, [_code([_stream("W | coût\n1 | 3\n")])],
+              [_code([_stream("W | coût\n1 | 3\n"), _result("()")])]), RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+
+
+def test_configuration_announcement_is_an_environment_banner(tmp_path):
+    """CoursIA#32623 c2: each twin names the libraries it loaded -- the only
+    finding left between an approved build and its PR."""
+    assert nbci.is_env_banner("Configuration terminee: numpy, matplotlib, dataclasses, itertools\n")
+    assert nbci.is_env_banner("Configuration terminée : pandas 2.2\n")
+    assert nbci.is_env_banner("Configuration OK : SocialChoice 02 - Mariage Stable\n")
+    assert not nbci.is_env_banner("Configuration valide : True\n")
+    assert not nbci.is_env_banner("Configuration terminee: numpy\n" + "".join(f"l{k}\n" for k in range(7)))
+    wt = _repo(tmp_path,
+               [_code([_stream("Configuration terminee: numpy, matplotlib\n")]),
+                _code([_stream("x = 1\n")])],
+               [_code([_stream("Configuration terminee: myia_nb, rand, plotters\n")]),
+                _code([_stream("x = 1\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == [] and [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]
