@@ -5,6 +5,7 @@ Extracts ExecutionManager from NotebookService to provide better separation
 of concerns and independent testing capabilities.
 """
 
+import glob
 import logging
 import os
 import re
@@ -213,6 +214,8 @@ class AsyncJobService:
         """
         if max_log_lines < 1:
             raise ValueError("max_log_lines must be at least 1")
+        if partial_output_ttl_hours < 0:
+            raise ValueError("partial_output_ttl_hours must not be negative")
         self.jobs: Dict[str, ExecutionJob] = {}
         self.lock = threading.RLock()
         self.executor = ThreadPoolExecutor(max_workers=max_concurrent_jobs)
@@ -527,13 +530,17 @@ class AsyncJobService:
         copie des sorties du run interrompu, d'où l'archive au lieu d'une
         suppression. Chaque déplacement est journalisé ; le retour liste les
         chemins archivés. Un nom déjà pris dans l'archive n'est jamais écrasé :
-        un suffixe numérique le distingue.
+        un suffixe numérique le distingue. Le préfixe est échappé : un nom de
+        notebook peut contenir des métacaractères de glob (``[...]``), qui
+        désignaient les partiels d'un autre notebook (#5410).
         """
         archived: List[str] = []
         cutoff = time.time() - self.partial_output_ttl_hours * 3600
         try:
             candidates = list(
-                final_output.parent.glob(f"{final_output.stem}.partial-*.ipynb")
+                final_output.parent.glob(
+                    f"{glob.escape(final_output.stem)}.partial-*.ipynb"
+                )
             )
         except OSError as e:
             logger.warning(
@@ -560,14 +567,37 @@ class AsyncJobService:
         return archived
 
     @staticmethod
+    def _archived_not_removed(candidate: Path, target: Path) -> bool:
+        """Vrai si ``target`` est un lien physique de ``candidate`` (#5410).
+
+        État laissé par un balayage qui a lié puis n'a pu retirer l'original.
+        ``os.path.samefile`` seul ne suffit pas : sur un volume dont l'index de
+        fichier ne distingue pas deux fichiers, il répond vrai à tort et le
+        balayage retirerait un partiel jamais archivé. On exige donc aussi au
+        moins deux liens sur le partiel : un fichier jamais lié n'en a qu'un.
+        Compteur de liens non tenu : faux négatif, copie numérotée comme avant.
+        """
+        try:
+            source, archived = candidate.stat(), target.stat()
+        except OSError:
+            return False
+        return source.st_nlink >= 2 and (source.st_dev, source.st_ino) == (
+            archived.st_dev,
+            archived.st_ino,
+        )
+
+    @staticmethod
     def _archive_partial(candidate: Path, archive_dir: Path) -> Path:
         """Déplace ``candidate`` dans ``archive_dir`` sans jamais écraser (#5376).
 
         ``os.link`` crée le nom d'archive de façon exclusive : si le nom est
         déjà pris il lève ``FileExistsError`` et un suffixe numérique est
-        essayé. Le chemin d'origine est ensuite retiré, sans jamais toucher au
-        contenu. Un système de fichiers sans lien physique retombe sur un
-        renommage après vérification que le nom est libre.
+        essayé — sauf si l'entrée prise est déjà ``candidate`` elle-même : un
+        balayage précédent l'a archivée sans pouvoir retirer l'original, on
+        rejoue ce retrait au lieu d'ajouter une copie (#5410). Un retrait qui
+        échoue ne remet pas en cause l'archive : un avertissement le signale.
+        Un système de fichiers sans lien physique passe par
+        ``_archive_by_rename``.
         """
         archive_dir.mkdir(exist_ok=True)
         stem, suffix = candidate.stem, candidate.suffix
@@ -577,17 +607,54 @@ class AsyncJobService:
             target = archive_dir / name
             try:
                 os.link(candidate, target)
-                break
             except FileExistsError:
+                if AsyncJobService._archived_not_removed(candidate, target):
+                    break
                 counter += 1
             except OSError:
-                while target.exists():
-                    counter += 1
-                    target = archive_dir / f"{stem}.{counter}{suffix}"
-                os.replace(candidate, target)
-                return target
-        candidate.unlink()
+                return AsyncJobService._archive_by_rename(
+                    candidate, archive_dir, stem, suffix, counter
+                )
+            else:
+                break
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(
+                f"Archived stale partial output {candidate} -> {target}, but could "
+                f"not remove the original: {e}"
+            )
         return target
+
+    @staticmethod
+    def _archive_by_rename(
+        candidate: Path, archive_dir: Path, stem: str, suffix: str, counter: int
+    ) -> Path:
+        """Archive par renommage, pour un volume sans lien physique (#5410).
+
+        Le nom est réservé par création exclusive (``O_CREAT | O_EXCL``) et le
+        renommage passe par-dessus cette réservation, vide et à nous.
+        Vérifier que le nom est libre puis renommer laissait une fenêtre où un
+        autre balayage le prenait et se faisait écraser. Nom pris :
+        ``FileExistsError`` et suffixe numérique, comme pour ``os.link``.
+        """
+        while True:
+            name = candidate.name if counter == 0 else f"{stem}.{counter}{suffix}"
+            target = archive_dir / name
+            try:
+                os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                counter += 1
+                continue
+            try:
+                os.replace(candidate, target)
+            except OSError:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+                raise
+            return target
 
     def _replace_with_retry(self, source: Path, target: Path, job_id: str) -> None:
         """
