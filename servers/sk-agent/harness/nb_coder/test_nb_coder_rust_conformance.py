@@ -607,3 +607,364 @@ def test_configuration_announcement_is_an_environment_banner(tmp_path):
                 _code([_stream("x = 1\n")])])
     b = nbci.build_conformance_entry(wt, RS, PY)
     assert b["divergences"] == [] and [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]
+
+
+# ------------------------------------------ whitespace-only gaps (18/12)
+# CoursIA#32577 c14: two lines of a 59-line census differed by ONE space in a column
+# (« sigma = cdf   WSE » against « sigma = cdf  WSE ») and the finding quoted two
+# 60-char windows the model had to eyeball. The contract does not move (exact text): a
+# gap of whitespace alone is still a divergence -- it is SAID, and shown.
+
+
+def test_a_whitespace_only_gap_is_said_and_stays_a_divergence(tmp_path):
+    py = "Candidat  WSE   I1 fixe OK\n   sigma = cdf   WSE   I1 fixe OK\nTotal : 2\n"
+    rs = "Candidat  WSE   I1 fixe OK\n   sigma = cdf  WSE   I1 fixe OK\nTotal : 2\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+    text = b["divergences"][0]["text"]
+    assert text.startswith(nbci.WS_ONLY_HEAD) and "écart d'espacement seul" in text
+    assert ("ligne 2 : « ···sigma·=·cdf··WSE···I1·fixe·OK¶ » contre "
+            "« ···sigma·=·cdf···WSE···I1·fixe·OK¶ » côté Python") in text
+    assert "(colonne 15 : 3 espaces côté Python contre 2 espaces côté Rust)" in text
+    # the contract: the strict measure is written and still reads two different texts
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_text"]
+    pat = b["entry"]["measures"][0]["sides"]["rust"]["pattern"]
+    assert _checker_read(py, pat) != _checker_read(rs, pat)
+    assert not any(s.startswith("c0_text:") for s in b["skipped"])     # no noise measure
+
+
+@pytest.mark.parametrize("py,rs,note", [
+    ("a = 1\n  b = 2\n", "a = 1\nb = 2\n",
+     "ligne 2 : « b·=·2¶ » contre « ··b·=·2¶ » côté Python "
+     "(colonne 1 : 2 espaces côté Python contre rien côté Rust)"),
+    ("a = 1\n\tb = 2\n", "a = 1\n  b = 2\n",
+     "ligne 2 : « ··b·=·2¶ » contre « →b·=·2¶ » côté Python "
+     "(colonne 1 : 1 tabulation côté Python contre 2 espaces côté Rust)"),
+])
+def test_an_indent_or_a_tab_is_a_whitespace_only_divergence(tmp_path, py, rs, note):
+    b = nbci.build_conformance_entry(_repo(tmp_path, [_code([_stream(py)])],
+                                          [_code([_stream(rs)])]), RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+    assert b["divergences"][0]["text"] == nbci.WS_ONLY_HEAD + note
+
+
+def test_a_value_difference_is_never_read_as_whitespace(tmp_path):
+    """CoursIA#32656 c3: -0.0555 is not -0.0556. A number is a result, never a blank."""
+    py, rs = "Utilite finale: -0.0556\n", "Utilite finale: -0.0555\n"
+    b = nbci.build_conformance_entry(_repo(tmp_path, [_code([_stream(py)])],
+                                          [_code([_stream(rs)])]), RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_text"]
+    assert b["divergences"][0]["text"] == \
+        "ligne 1 : « …ilite finale: -0.0555 » contre « …ilite finale: -0.0556 » côté Python"
+    assert nbci._ws_only(py, py.replace("5", "6")) is False
+
+
+def test_a_blank_line_inside_a_measured_segment_is_said(tmp_path):
+    """A blank line the port drops INSIDE a measured segment is whitespace alone: said,
+    a divergence. Alone in a one-segment cell it is the 17/12 noise rule's (a sequence
+    measure, not a divergence) -- pinned so the two rules are not conflated."""
+    py = "Grille 1\nTemps moyen : 1.25 ms\na = 1\n\nb = 2\n"
+    rs = "Grille 1\nTemps moyen : 0.031 ms\na = 1\nb = 2\n"
+    b = nbci.build_conformance_entry(_repo(tmp_path, [_code([_stream(py)])],
+                                          [_code([_stream(rs)])]), RS, PY)
+    assert [d["id"] for d in b["divergences"]] == ["c0_seg2"]
+    assert b["divergences"][0]["text"] == (nbci.WS_ONLY_HEAD
+                                           + "ligne 2 : « ¶ » côté Python, absente côté Rust")
+    one = nbci.build_conformance_entry(
+        _repo(tmp_path / "one", [_code([_stream("a = 1\n\nb = 2\n")])],
+              [_code([_stream("a = 1\nb = 2\n")])]), RS, PY)
+    assert one["divergences"] == []
+    # (the cell's own final newline counts as one blank line: the 17/12 wording)
+    assert any("bruit ignoré : 2 ligne(s) vide(s)" in s for s in one["skipped"])
+
+
+def test_whitespace_notes_name_whole_runs_whatever_the_alignment():
+    """difflib may align the characters of a run any way; the note names the run."""
+    assert nbci._ws_notes("sigma = cdf   WSE", "sigma = cdf  WSE") == \
+        "colonne 12 : 3 espaces côté Python contre 2 espaces côté Rust"
+    assert nbci._ws_notes("a\t b", "a  b") == \
+        "colonne 2 : 1 espace + 1 tabulation côté Python contre 2 espaces côté Rust"
+    assert nbci._ws_notes("a  b", "a  b") == ""
+    many = nbci._ws_notes("".join(f"l{k}  " for k in range(9)), "".join(f"l{k} " for k in range(9)))
+    assert many.count("colonne ") == nbci.WS_NOTES_MAX and "autre(s) écart(s)" in many
+
+
+# ------------------------------------------ complete outputs of a failing cell
+# CoursIA#32522: six revision rounds on formatting, each finding quoting 12 lines x
+# 60-char windows of a cell the model never saw whole. A divergence now carries the
+# COMPLETE outputs of its cell, bounded per side.
+
+
+def test_a_divergence_carries_the_complete_outputs_of_its_cell(tmp_path):
+    py = "En-tete\n" + "".join(f"ligne {k:02d} : {k}.00\n" for k in range(40))
+    rs = py.replace("ligne 07 : 7.00", "ligne 07 : 7.01")
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    (d,) = nbci.conformance_divergences(wt / PY, wt / RS)
+    assert d["full"] == {"python": py, "rust": rs,
+                         "python_chars": len(py), "rust_chars": len(rs)}
+    # the integration entry carries them too (the gate reads it through the module)
+    assert nbci.build_conformance_entry(wt, RS, PY)["divergences"] == [d]
+
+
+def test_bounded_full_keeps_head_and_tail_and_says_the_cut():
+    assert nbci.bounded_full("ab" * 3000) == "ab" * 3000                 # fits: whole
+    assert nbci.bounded_full("a" * 3000 + "b" * 4001) == \
+        "a" * 3000 + "\n… 1001 caractères omis …\n" + "b" * 3000
+    assert nbci.bounded_full("") == "" and nbci.bounded_full(None) == ""
+
+
+def test_a_long_cell_is_bounded_per_side_in_the_complete_outputs(tmp_path):
+    py = "x = 1\n" * 1400 + "fin : 9\n"            # 8408 chars
+    rs = "x = 1\n" * 1400 + "fin : 8\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    (d,) = nbci.conformance_divergences(wt / PY, wt / RS)
+    full = d["full"]
+    assert full["python_chars"] == len(py) and full["rust_chars"] == len(rs)
+    assert full["python"] == "x = 1\n" * 500 + "\n… 2408 caractères omis …\n" + \
+        py[len(py) - nbci.CONFORMANCE_FULL_CAP // 2:]
+    assert "fin : 9" in full["python"] and "fin : 8" in full["rust"]
+
+
+def test_the_complete_outputs_go_to_the_first_failing_cells_only(tmp_path):
+    n = nbci.CONFORMANCE_FULL_CELLS_MAX + 2
+    wt = _repo(tmp_path, [_code([_stream(f"v = {k}\n")]) for k in range(n)],
+               [_code([_stream(f"v = {k + 1}\n")]) for k in range(n)])
+    divs = nbci.conformance_divergences(wt / PY, wt / RS)
+    assert len(divs) == n                        # every cell still fails
+    assert [d["cell"] for d in divs if "full" in d] == list(range(nbci.CONFORMANCE_FULL_CELLS_MAX))
+
+
+def test_an_empty_rust_cell_keeps_its_message_and_an_empty_complete_side(tmp_path):
+    b = nbci.build_conformance_entry(_repo(tmp_path, [_code([_stream("a = 1\n")])],
+                                          [_code([])]), RS, PY)
+    (d,) = b["divergences"]
+    assert d["text"] == "la cellule Rust n'imprime rien"
+    assert d["full"]["rust"] == "" and d["full"]["rust_chars"] == 0
+    assert d["full"]["python"] == "a = 1\n"
+
+
+def test_an_integration_record_keeps_the_findings_not_the_texts(tmp_path):
+    """The complete outputs serve the stage-3 repair prompt; a plan, a record or a
+    trace summary keeps the finding alone."""
+    wt = _repo(tmp_path, [_code([_stream("a = 1\nb = 2\n")])], [_code([_stream("a = 1\nb = 3\n")])])
+    plan = nbci.plan_conformance(wt, RS, PY)
+    assert "full" in plan["divergences"][0]
+    slim = nbci._conformance_summary(plan)
+    assert set(slim["divergences"][0]) == {"id", "cell", "text"}
+    assert slim["divergences"][0]["text"] == plan["divergences"][0]["text"]
+    assert "full" not in nbci.render_conformance_yaml(nbci.build_conformance_entry(wt, RS, PY))
+
+
+def test_gate_record_carries_the_complete_outputs_of_the_failing_cells(tmp_path):
+    nbcd = _driver()
+    py, rs = "a = 1\nb = 2\n", "a = 1\nb = 3\n"
+    src = _nb(tmp_path / "twin.ipynb", [_code([_stream(py)])])
+    built = _nb(tmp_path / "built.ipynb", [_code([_stream(rs)])], "rust")
+    g = nbcd.rust_conformance_gate(src, built)
+    rows = [{"cell": 0, "python": py, "rust": rs, "python_chars": 12, "rust_chars": 12}]
+    assert g["detail"]["full"] == rows and list(g["detail"])[-1] == "full"
+    assert nbcd.conformance_full_outputs({"gates": [g]}) == rows
+    assert nbcd.conformance_full_outputs({"gates": [g]}, cells=[0]) == rows
+    assert nbcd.conformance_full_outputs({"gates": [g]}, cells=[3]) == []
+    assert nbcd.conformance_full_outputs({"gates": [g | {"ok": True}]}) == []
+    old = {"gates": [g | {"detail": {k: v for k, v in g["detail"].items() if k != "full"}}]}
+    assert nbcd.conformance_full_outputs(old) == []           # a trace recorded before
+    assert nbcd.CONFORMANCE_FULL_TITLE not in nbcd.revision_prompt(
+        {"title": "T", "body": "B"}, "V", nbcd.gate_repair_findings(old),
+        conformance_full=nbcd.conformance_full_outputs(old))
+    assert nbcd.conformance_full_outputs({}) == []
+
+
+def test_revision_prompt_shows_the_complete_outputs_under_the_findings(tmp_path):
+    nbcd = _driver()
+    py, rs = "a = 1\nb = 2\n", "a = 1\nb = 3\n"
+    src = _nb(tmp_path / "twin.ipynb", [_code([_stream(py)])])
+    built = _nb(tmp_path / "built.ipynb", [_code([_stream(rs)])], "rust")
+    rec = {"gates": [nbcd.rust_conformance_gate(src, built)]}
+    p = nbcd.revision_prompt({"title": "T", "body": "B"}, "VUE", nbcd.gate_repair_findings(rec),
+                             conformance_full=nbcd.conformance_full_outputs(rec))
+    constats, full, rules = (p.index("## Constats du vérificateur"),
+                             p.index("## " + nbcd.CONFORMANCE_FULL_TITLE), p.index("## Règles"))
+    assert constats < full < rules
+    section = p[full:rules]
+    assert "### Cellule 0 — référence Python (12 caractères)\n\n````text\na = 1\nb = 2\n````" in section
+    assert "### Cellule 0 — sortie Rust actuelle (12 caractères)\n\n````text\na = 1\nb = 3\n````" in section
+    assert "\n… " not in section                     # no cut inside a 12-character text
+    bare = nbcd.revision_prompt({"title": "T", "body": "B"}, "VUE", [], conformance_full=[])
+    assert nbcd.CONFORMANCE_FULL_TITLE not in bare
+
+
+def test_the_complete_outputs_block_survives_backticks_and_says_an_empty_side():
+    nbcd = _driver()
+    block = nbcd.conformance_full_block([
+        {"cell": 3, "python": "```\nx\n```\n", "rust": "", "python_chars": 10, "rust_chars": 0},
+        {"cell": 4, "python": "`````\ny\n", "rust": "b\n", "python_chars": 8, "rust_chars": 2}])
+    assert "### Cellule 3 — référence Python (10 caractères)\n\n````text\n```\nx\n```\n````" in block
+    assert "### Cellule 3 — sortie Rust actuelle (0 caractères)\n\n(la cellule Rust n'imprime rien)" in block
+    # one backtick more than the longest run of the text: the text cannot close its fence
+    assert "``````text\n`````\ny\n``````" in block
+    assert "### Cellule 4 — sortie Rust actuelle (2 caractères)\n\n````text\nb\n````" in block
+    assert block.startswith("## " + nbcd.CONFORMANCE_FULL_TITLE + "\n\n") and block.endswith("\n\n")
+    assert nbcd.conformance_full_block([]) == "" and nbcd.conformance_full_block(None) == ""
+    assert nbcd.conformance_full_block(["junk"]) == ""
+
+
+def test_a_whitespace_finding_names_the_gap_and_the_complete_outputs_section(tmp_path):
+    nbcd = _driver()
+    py = "WSE   I1 fixe OK\n   sigma = cdf   WSE   I1 fixe OK\n"
+    rs = "WSE   I1 fixe OK\n   sigma = cdf  WSE   I1 fixe OK\n"
+    src = _nb(tmp_path / "twin.ipynb", [_code([_stream(py)])])
+    built = _nb(tmp_path / "built.ipynb", [_code([_stream(rs)])], "rust")
+    (f,) = nbcd.gate_repair_findings({"gates": [nbcd.rust_conformance_gate(src, built)]})
+    assert f["cell"] == 0 and f["severity"] == "major"
+    assert "écart d'espacement seul" in f["detail"]
+    assert "l'écart tient aux seuls blancs" in f["detail"]
+    assert "section « Sorties complètes »" in f["detail"]
+    # the finding SAYS the gap and the section, it does not quote the texts: they stay
+    # in the gate's record
+    assert "sigma = cdf" not in f["detail"]
+    # a value gap gets the section pointer, never the whitespace clause
+    src2 = _nb(tmp_path / "twin2.ipynb", [_code([_stream("Utilite finale: -0.0556\n")])])
+    built2 = _nb(tmp_path / "built2.ipynb", [_code([_stream("Utilite finale: -0.0555\n")])], "rust")
+    (f2,) = nbcd.gate_repair_findings({"gates": [nbcd.rust_conformance_gate(src2, built2)]})
+    assert "écart d'espacement" not in f2["detail"] and "seuls blancs" not in f2["detail"]
+    assert "section « Sorties complètes »" in f2["detail"]
+
+
+# ------------------------------------------ leading version-banner lines (18/12)
+# CoursIA#32577 c1: Python prints `numpy 2.5.2 | matplotlib 3.10.8`, the Rust port
+# `Tete compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`. Each twin names
+# ITS OWN environment; neither shape was read by `is_env_banner`. Leading banner lines
+# are dropped from BOTH sides (at most ENV_BANNER_MAX_LINES), named in `skipped`, and
+# the rest of the cell stays strictly compared -- the skip sits in the measure pattern
+# itself, so the repo checker (which replays it on the FULL outputs) forgives exactly
+# what the gate did not measure.
+
+PY_BANNER = "numpy 2.5.2 | matplotlib 3.10.8\n"
+RS_BANNER = ("Tete compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7 "
+             "(evcxr, line_series)\n")
+BANNER_NOTE = ("c0: lignes d'environnement (versions) en tête, non mesurées "
+               "(1 côté Python, 1 côté Rust)")
+
+
+@pytest.mark.parametrize("line,banner", [
+    ("numpy 2.5.2 | matplotlib 3.10.8", True),
+    ("Tete compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7 (evcxr, line_series)", True),
+    ("Python 3.13.16, stdlib only", True),
+    ("Z3 version : 4.16.0", True),
+    ("Environnement pret : .NET=10.0.16, SDK 17.0.0", True),
+    ("numpy 1.26.4", False),                       # ONE version pair: a datum, not a banner
+    ("Tete compilee : myia_nb 0.1.0", False),
+    ("Utilité finale: -0.0556", False),
+    ("x = 1.5, y = 2.5", False),                   # two decimals, no name: a result
+    ("Score : 3.25", False),
+])
+def test_banner_line_detector(line, banner):
+    assert bool(nbci.ENV_BANNER_LINE_RE.search(line)) is banner
+
+
+def test_leading_version_banners_are_dropped_from_both_sides_and_said(tmp_path):
+    py = PY_BANNER + "Utilite finale: -0.0556\n"
+    rs = RS_BANNER + "Utilite finale: -0.0556\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_text"]
+    assert b["skipped"] == [BANNER_NOTE]
+    # the skip is IN the measure, read on the FULL outputs: the checker reads the same
+    # text on both sides without the banner
+    _assert_checker_reads_back(wt, b)
+    pat = b["entry"]["measures"][0]["sides"]["python"]["pattern"]
+    assert pat.startswith(r"\A" + nbci.LEAD_BANNER_SKIP)
+    assert _checker_read(py, pat) == _checker_read(rs, pat) == "Utilite finale: -0.0556"
+
+
+def test_a_leading_banner_covers_no_result_line(tmp_path):
+    py = PY_BANNER + "Utilite finale: -0.0556\n"
+    rs = RS_BANNER + "Utilite finale: -0.0555\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    (d,) = b["divergences"]
+    assert d["id"] == "c0_text"
+    # line 2: the number of the PRINTED output, the banner counted
+    assert d["text"] == ("ligne 2 : « …ilite finale: -0.0555 » contre "
+                         "« …ilite finale: -0.0556 » côté Python")
+    assert b["skipped"] == [BANNER_NOTE]
+    assert "full" in d and d["full"]["python"] == py and d["full"]["rust"] == rs
+    pat = b["entry"]["measures"][0]["sides"]["rust"]["pattern"]
+    assert _checker_read(py, pat) == "Utilite finale: -0.0556"
+    assert _checker_read(rs, pat) == "Utilite finale: -0.0555"
+    # the banner itself is not what the measure compares: another banner on the Rust
+    # side changes nothing
+    rs2 = "Rust 1.90.0, plotters 0.3.7 (evcxr)\nUtilite finale: -0.0556\n"
+    wt2 = _repo(tmp_path / "two", [_code([_stream(py)])], [_code([_stream(rs2)])])
+    assert nbci.build_conformance_entry(wt2, RS, PY)["divergences"] == []
+
+
+def test_rust_printing_only_its_banner_under_a_result_still_fails(tmp_path):
+    wt = _repo(tmp_path, [_code([_stream(PY_BANNER + "Utilite finale: -0.0556\n")])],
+               [_code([_stream(RS_BANNER)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    (d,) = b["divergences"]
+    assert d["text"] == ("la cellule Rust n'imprime rien hors la (les) ligne(s) "
+                         "d'environnement en tête")
+    assert d["full"]["rust"] == RS_BANNER and b["skipped"] == [BANNER_NOTE]
+
+
+def test_a_result_line_is_never_a_leading_banner():
+    for first in ("Utilité finale: -0.0556", "Tete compilee : myia_nb 0.1.0",
+                  "numpy 1.26.4", "Monte-Carlo 0.94337  (10494 tirages autour de x)"):
+        text = first + "\nTotal : 3\n"
+        assert nbci.drop_leading_env_banner(text) == (text, 0, 0), first
+    assert nbci.drop_leading_env_banner(PY_BANNER + "x = 1\n") == ("x = 1\n", 1, 1)
+    # blank lines around the banner go with it: 5 printed lines before the result
+    assert nbci.drop_leading_env_banner("\n\n" + PY_BANNER + "\n\nx = 1\n") == ("x = 1\n", 1, 5)
+
+
+def test_the_leading_banner_is_bounded_by_env_banner_max_lines():
+    libs = [f"lib{k} 1.0.{k}, tool{k} 2.0.{k}" for k in range(nbci.ENV_BANNER_MAX_LINES + 1)]
+    text = "\n".join(libs) + "\nfin : 1\n"
+    rest, banners, lines = nbci.drop_leading_env_banner(text)
+    assert (banners, lines) == (nbci.ENV_BANNER_MAX_LINES, nbci.ENV_BANNER_MAX_LINES)
+    assert rest == libs[nbci.ENV_BANNER_MAX_LINES] + "\nfin : 1\n"     # the 7th stays measured
+
+
+def test_a_version_list_cell_is_a_whole_cell_banner_in_the_unread_shape(tmp_path):
+    """CoursIA#32577 c1: the WHOLE Python output is `numpy 2.5.2 | matplotlib 3.10.8`."""
+    wt = _repo(tmp_path, [_code([_stream(PY_BANNER)]), _code([_stream("x = 1\n")])],
+               [_code([_stream(RS_BANNER)]), _code([_stream("x = 1\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == [] and [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]
+    assert b["skipped"] == ["c0: bannière d'environnement (versions) côté Python, non mesurée"]
+    assert ("#   - c0: bannière d'environnement (versions) côté Python, non mesurée"
+            in nbci.render_conformance_yaml(b))
+
+
+def test_a_banner_then_noise_keeps_the_sequence_measure_readable_on_the_full_outputs(tmp_path):
+    py = PY_BANNER + "Entrainement..." + _bar(0) + _bar(50) + "\n\nResultat : 0.3333\n\nConverge : True\n"
+    rs = RS_BANNER + "Entrainement...\nResultat : 0.3333\nConverge : true\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_text"]
+    _assert_checker_reads_back(wt, b)
+    assert BANNER_NOTE in b["skipped"]
+    note = next(s for s in b["skipped"] if s.startswith("c0_text:"))
+    assert "séquence de 3 ligne(s)" in note and "2 barre(s) de progression" in note
+    assert "casse des booléens ignorée" in note
+    # the sequence is anchored after the skip: a line of the port's own is not read
+    pat = b["entry"]["measures"][0]["sides"]["rust"]["pattern"]
+    assert _checker_read(rs + "x = 9\n", pat) is None
+
+
+def test_a_leading_banner_with_duration_segments_reads_back(tmp_path):
+    py = PY_BANNER + "Grille 1\nTemps moyen : 1.25 ms\nTotal OK\n"
+    rs = RS_BANNER + "Grille 1\nTemps moyen : 0.031 ms\nTotal OK\n"
+    wt = _repo(tmp_path, [_code([_stream(py)])], [_code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert b["divergences"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_seg1", "c0_seg2"]
+    _assert_checker_reads_back(wt, b)
+    assert BANNER_NOTE in b["skipped"]
+    assert _checker_read(rs, b["entry"]["measures"][1]["sides"]["rust"]["pattern"]) == "Total OK"

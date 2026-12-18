@@ -686,3 +686,28 @@ def test_an_unreadable_table_is_recorded_as_unknown_never_as_zero(monkeypatch, t
     assert "cause" not in got["detail"]
     assert nbcd._failing_on_an_empty_tolerance_table([got]) is False
     assert nbcd._failing_on_an_empty_tolerance_table([got | {"detail": got["detail"] | {"spec_tolerances": 0}}])
+
+
+def test_a_leading_banner_leaves_a_masked_cell_masked_and_readable(tmp_path):
+    """18/12: the leading environment banner (LEAD_BANNER_SKIP carried by every
+    pattern) and a `non comparée` mask row compose: the cell stays masked, the repo
+    checker reads the pieces on the FULL outputs (banner skipped), and a changed
+    counter still fails."""
+    spec = _spec(_ROW_NON_COMPARABLE)
+    banner_py = "numpy 2.5.2 | matplotlib 3.10.8\n"
+    banner_rs = "Tete compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7\n"
+    wt = _repo(tmp_path, [_md(), _code([_stream(banner_py + _TEMPS_PY)])],
+               [_md(), _code([_stream(banner_rs + _TEMPS_RS)])])
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#28944")
+    assert b["divergences"] == []
+    assert len(b["spec_masked"]) == 1 and b["spec_masked"][0]["cell"] == 1
+    ids = [m["id"] for m in b["entry"]["measures"]]
+    assert "c1_text_structure" in ids and "c1_text_l1" in ids
+    assert ("c1: lignes d'environnement (versions) en tête, non mesurées "
+            "(1 côté Python, 1 côté Rust)") in b["skipped"]
+    _assert_checker_reads_back(wt, b)
+    bad = banner_rs + _TEMPS_RS.replace("2889322", "2889323")
+    wt2 = _repo(tmp_path / "counter", [_md(), _code([_stream(banner_py + _TEMPS_PY)])],
+                [_md(), _code([_stream(bad)])])
+    b2 = nbci.build_conformance_entry(wt2, RS, PY, spec_body=spec, spec_ref="#28944")
+    assert [d["id"] for d in b2["divergences"]] == ["c1_text"]
