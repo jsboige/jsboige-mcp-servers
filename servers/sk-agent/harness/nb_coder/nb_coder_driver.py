@@ -2635,7 +2635,12 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
            "et ordre des sorties identiques au Python.\n\n" if cs_view else "")
         + "Le jumeau C# rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
         "cellule du jumeau C# (markdown adapté au contexte .NET, code traduit selon la table "
-        "de l'issue). Respecte les interdits de l'issue (pas de NotImplementedException, "
+        "de l'issue). TYPE : le `cell_type` de chaque cellule du plan est celui de la cellule "
+        "source de même idx (code → code, markdown → markdown, raw → raw), quel que soit le "
+        "découpage du jumeau C# -- le harnais refuse un carnet dont la signature de types "
+        "diffère. Une "
+        "cellule de code source sans équivalent exact reste une cellule de code. "
+        "Respecte les interdits de l'issue (pas de NotImplementedException, "
         "stubs `// TODO étudiant` + valeur neutre, pas d'appel réseau). La dernière cellule "
         "markdown est le pied de provenance.\n\n"
         "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
@@ -2929,7 +2934,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
         "listées ci-dessous, et rien d'autre. Le harnais assemble lui-même le fichier "
         "(squelette + metadata de série déjà posés) ; tu n'écris aucun fichier et tu "
         "n'appelles aucun outil d'écriture.\n\n"
-        f"Cellules de cette tranche (index du PLAN, ordre du carnet) :\n"
+        f"Cellules de cette tranche (index du PLAN, ordre du carnet) -- le `cell_type` de "
+        f"chaque cellule est celui de la cellule source de même idx, rends-la avec CE type :\n"
         + json.dumps(segment_cells, ensure_ascii=False)[:9000] + "\n"
         + prose + comments + refs + local_module_block(modules) + "\n"
         + CREATION_LINK_COUNT_RULES + "\n"
@@ -3275,6 +3281,41 @@ def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
     return errors
 
 
+def reconcile_plan_types(plan_cells: list, src_cells: list | None) -> list:
+    """Creation mode: impose the SOURCE cell's type on every plan entry, in place.
+
+    17/12 (CoursIA#32511, #32523): the model plans the twin from the C# port of the same
+    notebook, whose cell layout differs -- 6 plan entries of #32523 declared the swapped
+    types of the C# twin. `verify_structure_create` refuses any signature but the source's,
+    and that verdict only comes AFTER the whole build (20-37 min). The signature is not a
+    modelling decision: it is imposed. Every reconciled entry carries the fact in its role
+    (the build prompt renders the plan), and the run record lists them. Inert when the
+    caller passes no source cells (from-spec: the [SPEC] twin keeps its own contract).
+    Returns [[idx, declared, imposed], ...] of the entries changed."""
+    if not src_cells:
+        return []
+    changed: list = []
+    for c in plan_cells:
+        if not isinstance(c, dict):
+            continue
+        try:
+            i = int(c.get("idx"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= i < len(src_cells):
+            continue
+        want = src_cells[i].get("cell_type")
+        got = c.get("cell_type")
+        if want in ("code", "markdown", "raw") and got != want:
+            c["cell_type"] = want
+            # one separator: an empty role must not start the note with a space
+            role = str(c.get("role") or "").rstrip()
+            c["role"] = (f"{role} " if role else "") + (
+                f"[type imposé par le harnais : {want}, celui de la cellule source {i}]")
+            changed.append([i, got, want])
+    return changed
+
+
 def creation_plan_seq_fill(cells: list, n_src_cells: int) -> bool:
     """Fill sequential idx 0..N-1 into a plan that carries NONE of them.
 
@@ -3415,6 +3456,14 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         rec["verdict"] = "stage1-unaddressable-creation-plan"
         rec["creation_plan_addressing_errors"] = addressing_errors
         return {}
+
+    # 17/12 (CoursIA#32511, #32523): impose the source's cell types on the plan BEFORE the
+    # first build call -- a plan typed like the C# twin (see reconcile_plan_types) used to
+    # poison every segment prompt and die at the structure gate after the whole build.
+    # rec['plan']['cells'] is this same list: the trace carries the reconciled plan.
+    types_reconciled = reconcile_plan_types(plan_cells, src_cells)
+    if types_reconciled:
+        rec["creation_plan_types"] = {"reconciled": types_reconciled}
 
     async def ask_tranche(tranche: list, stage: str):
         """One build tour; returns (kept, missing, parsed, env). Raises nothing — an
@@ -3655,14 +3704,20 @@ def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) ->
         # the first plan cell markdown and the build prompt offers markdown|code, so the
         # coder cannot declare the source's `raw` front matter: a whole paid build used to
         # fail the structure gate on that one cell. `raw` over a `code` source is still an
-        # error, and nothing is coerced to or from `code`.
+        # error. 17/12 (CoursIA#32511, #32523, arbre a0fca912): every OTHER type
+        # disagreement is imposed too -- verify_structure_create refuses any differing
+        # signature, so a declared `markdown` over a code source (a figure cell the model
+        # prefers to prose) killed the grain AFTER the whole build (22 and 20 min, 3 grains
+        # in the run). The cell's CONTENT answers to the execution-repair loop, never to
+        # the structure gate.
         if ctype not in ("code", "markdown", "raw") or (ctype == "raw" and
                 src_types is not None and len(src_types) == len(cells_in)
                 and src_types[k] == "code"):
             rep["errors"].append(f"cell {k}: cell_type invalide {ctype!r}")
             continue
         if (src_types is not None and len(src_types) == len(cells_in)
-                and ctype in ("markdown", "raw") and src_types[k] in ("markdown", "raw")
+                and ctype in ("code", "markdown", "raw")
+                and src_types[k] in ("code", "markdown", "raw")
                 and ctype != src_types[k]):
             rep["type_coerced"].append([k, ctype, src_types[k]])
             ctype = src_types[k]
