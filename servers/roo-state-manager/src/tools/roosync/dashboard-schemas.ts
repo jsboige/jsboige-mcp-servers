@@ -217,7 +217,16 @@ export const DashboardArgsSchema = z.object({
   section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
     .describe("Section to read (status, intercom, all, pinned) or update (status, pinned; default status)."),
   intercomLimit: z.number().optional()
-    .describe('Max messages to return (default: all)'),
+    .describe('(read) Max messages to return. Explicit count = compatibility mode: whole messages, no character budget. Default: all messages of a budgeted read, see full/maxChars.'),
+  // Pour read — budget de réponse (#5338-B / #5342 phase 2a)
+  full: z.boolean().optional()
+    .describe('(read) true = no character budget: the whole requested window is served. Default false; a bare read is bounded, an explicit intercomLimit stays count-only.'),
+  maxChars: z.number().int().positive().optional()
+    .describe('(read) Character budget for the intercom part (Σ content + 110 per message), newest first, messages never cut. Default 8000 unless intercomLimit or full:true; explicit maxChars bounds even with intercomLimit.'),
+  messageStart: z.number().int().nonnegative().optional()
+    .describe('(read) Start index in the candidate list (after mentionsOnly, oldest first, 0-based, inclusive); pairs with messageEnd to page a budgeted read.'),
+  messageEnd: z.number().int().nonnegative().optional()
+    .describe('(read) End index, exclusive; default: end of the candidate list.'),
   mentionsOnly: z.boolean().optional()
     .describe('(read) Only messages mentioning local machine/agent'),
   format: z.enum(['markdown', 'json']).optional()
