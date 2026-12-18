@@ -88,6 +88,8 @@ import {
   releaseDashboardSharedLock,
   readDashboardSharedLock,
   isDashboardPgPrimary,
+  type RooSyncLockBeaconOptions,
+  type RooSyncLockHolderLiveness,
 } from '../../services/unified-store/roosync-dashboard-store.js';
 import type { ArchivePgGap, RooSyncPinnedWriteOutcome } from '../../services/unified-store/types.js';
 // #5148 — pinned per-lane blocks: condensation-blind by construction (journal
@@ -136,6 +138,12 @@ import {
   isGdriveConflictCopyFile,
   canonicalKeyOfFork,
 } from '../../services/roosync/DashboardMirrorService.js';
+// #5295 (tranche 3) — champs du mandat user (format du 25/09) sur un append ASK-USER.
+import {
+  checkAskUserMandate,
+  formatAskUserMandateAdvisory,
+  type AskUserMandateCheck,
+} from '../../services/roosync/user-question-mandate-fields.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -442,6 +450,17 @@ const condenseLockClockSkewMs = (): number => {
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? n : 120000;
 };
+
+// #5359 — the RECLAIM BOUND of a condense lock, written in the code. It is the
+// bound for a holder that LIVES but never releases, and it is not shortened: a
+// legitimate degraded pass (the LLM hanging until the truncation fallback) runs
+// for ~12 min, and stealing it mid-flight buys a redundant pass, not a shorter
+// stall. A holder whose PG session is GONE is not bound by it: its row carries
+// a liveness beacon (roosync-dashboard-store), and the next writer takes the
+// row back as soon as the beacon is free — the 12/12 incident left a dashboard
+// at 112–121 % of the hard cap for ~3 h 30 behind a lock whose holder was gone.
+/** #5359 — the ABSOLUTE reclaim bound of a condense lock (TTL + clock skew). */
+const condenseLockReclaimBoundMs = (): number => CONDENSE_LOCK_TTL_MS + condenseLockClockSkewMs();
 
 // #3205 write-side: cross-process file-lock for the dashboard append read→rename
 // window. Unlike the condense lock (first-wins, others SKIP — safe, the message
@@ -2538,6 +2557,13 @@ function formatCondenseLockAge(ageMs: number): string {
   return `${Math.round(ageMs / 60000)} min`;
 }
 
+/** #5359 — PG's verdict on the holder of a lock-held stall, for the stall phrase. */
+function condenseLockLivenessPhrase(liveness: RooSyncLockHolderLiveness | undefined): string {
+  if (liveness === 'alive') return ' — détenteur vivant (balise PG)';
+  if (liveness === 'unknown') return ' — détenteur vivant ou mort, indécidable (pas de balise PG ni de réponse)';
+  return '';
+}
+
 /** Parse a lock payload (file or PG row) — null when it isn't CondenseLockInfo-shaped. */
 function asCondenseLockInfo(holder: unknown): CondenseLockInfo | null {
   if (holder && typeof holder === 'object' && typeof (holder as CondenseLockInfo).machineId === 'string') {
@@ -2561,7 +2587,12 @@ export async function readCondenseLockHolderInfo(
   const pgRow = await readDashboardSharedLock(condenseLockRowKey(key));
   if (pgRow) {
     const info = asCondenseLockInfo(pgRow.holder);
-    const ageMs = Date.now() - new Date(pgRow.acquiredAt).getTime();
+    // #5359 — the PG clock measures the age (the reader's clock may sit
+    // minutes away: an age read across clocks is what made the 12/12 stall
+    // unreadable — "vol au-delà de 1020 s" on a 728 s lock).
+    const ageMs = Number.isFinite(pgRow.ageMs)
+      ? (pgRow.ageMs as number)
+      : Date.now() - new Date(pgRow.acquiredAt).getTime();
     if (info && Number.isFinite(ageMs)) {
       return { holder: summarizeCondenseLockHolder(info), ageMs };
     }
@@ -2613,19 +2644,43 @@ function isCondenseLockStale(existing: CondenseLockInfo): boolean {
  * condense). A bug in the locking layer must never be able to wedge condensation
  * for a saturated dashboard — the pre-lock behavior (everyone condenses) is the
  * safe fallback.
+ *
+ * #5359 — the PG row is taken WITH its liveness beacon: this holder keeps a
+ * PG session for the whole hold, so the next writer takes the row back at once
+ * if this host dies with the pass; and a row whose holder is already gone is
+ * taken back now, not at the TTL (the 12/12 incident paid ~3 h 30 of a
+ * saturated dashboard for waiting). On 'acquired' the caller MUST release
+ * through releaseCondenseLock, which drops both the row and its beacon.
+ *
+ * @param out `holderLiveness` = PG's verdict on the holder that kept us out
+ *   ('gone' when we took the row from a dead one); undefined when PG said
+ *   nothing, including on the machine-local fallback layer, which has no
+ *   beacon.
  */
-export async function tryAcquireCondenseLock(key: string, holder: CondenseLockInfo): Promise<boolean> {
+export async function tryAcquireCondenseLock(
+  key: string,
+  holder: CondenseLockInfo,
+  out?: { holderLiveness?: RooSyncLockHolderLiveness }
+): Promise<boolean> {
   const payload = JSON.stringify(holder);
-  const pg = await acquireDashboardSharedLock(
-    condenseLockRowKey(key),
-    payload,
-    CONDENSE_LOCK_TTL_MS + condenseLockClockSkewMs()
-  );
+  const lockKey = condenseLockRowKey(key);
+  const beacon: RooSyncLockBeaconOptions = { beacon: true };
+  const pg = await acquireDashboardSharedLock(lockKey, payload, condenseLockReclaimBoundMs(), beacon);
+  if (out) out.holderLiveness = beacon.holderLiveness;
   if (pg === 'acquired') {
+    if (beacon.holderLiveness === 'gone') {
+      logger.warn('Condense lock held by a DEAD holder — reclaimed now instead of at the TTL (#5359)', {
+        key,
+        by: `${holder.machineId}:${holder.workspace}#${holder.pid}`,
+      });
+    }
     return true;
   }
   if (pg === 'held') {
-    logger.info('Condense lock held by fresh holder (PG row) — skipping redundant condense (#3782)', { key });
+    logger.info('Condense lock held by a live holder (PG row) — skipping redundant condense (#3782)', {
+      key,
+      holderLiveness: beacon.holderLiveness ?? 'unknown',
+    });
     return false;
   }
   // 'unavailable' → machine-local fallback layer.
@@ -2689,7 +2744,10 @@ export async function tryAcquireCondenseLock(key: string, holder: CondenseLockIn
  * one this acquisition actually used, the other is a no-op.
  */
 export async function releaseCondenseLock(key: string, holder: CondenseLockInfo): Promise<void> {
-  await releaseDashboardSharedLock(condenseLockRowKey(key), JSON.stringify(holder));
+  const payload = JSON.stringify(holder);
+  // #5359 — the beacon goes with the row; whichever of the two this
+  // acquisition actually holds, the other half is a no-op.
+  await releaseDashboardSharedLock(condenseLockRowKey(key), payload, { beacon: true });
   const lockPath = getCondenseLockPath(key);
   try {
     const raw = await fs.readFile(lockPath, 'utf8');
@@ -9682,6 +9740,24 @@ export interface DashboardResult {
    */
   condensationStallLockOwnPass?: true;
   /**
+   * #5359 — PG's verdict on the holder of a `lock-held` stall: `alive` = a live
+   * PG session holds the lock's beacon (a pass is really in flight, bounded by
+   * the TTL); `unknown` = no beacon declared, or no answer (the TTL is then the
+   * only bound). Absent when PG gave no verdict at all (machine-local layer).
+   */
+  condensationStallLockHolderLiveness?: RooSyncLockHolderLiveness;
+  /**
+   * #5359 — the condense lock is older than the bound (TTL + clock skew) at
+   * which it must be reclaimed: an abnormal stall, said instead of left to read
+   * as an ordinary one. The next append retries the reclaim.
+   */
+  condensationStallLockPastBound?: true;
+  /**
+   * #5359 — the condense pass this append launches took the lock from a holder
+   * whose PG session was gone: it did not wait for the TTL.
+   */
+  condensationLockReclaimed?: true;
+  /**
    * #4536 (#4527 follow-up) — issue de la dernière passe de condensation
    * DÉTACHÉE terminée pour cette clé dans CE process (ok / fork-suspected /
    * gdrive-degraded / error), avec son diagnostic complet. L'append qui a
@@ -9880,6 +9956,14 @@ export interface DashboardResult {
   };
   /** Advisory warning (#2306). Non-blocking hint for agents about suboptimal usage patterns. */
   warning?: string;
+  /**
+   * #5295 (tranche 3) — contrôle des champs du mandat user (format du 25/09)
+   * sur un append ASK-USER. Présent seulement quand l'append est une
+   * déclaration ASK-USER (une fermeture, une sonnerie ou un cross-post ne pose
+   * rien : absent, pas un objet vide). L'append passe toujours ; les champs
+   * manquants sont dans `warning` et `message`.
+   */
+  askUserMandate?: AskUserMandateCheck;
   /**
    * #3276 idempotent append: true when the append was SKIPPED because an entry
    * with the same caller-provided `messageId` already exists (transcript-fork
@@ -11219,6 +11303,11 @@ async function handleAppend(
   // persistance ([tags: …]), la détection de cycle scheduler (#1442) et la
   // réponse de l'outil.
   const normalizedTags = args.tags ? normalizeDashboardTags(args.tags) : [];
+  // #5295 (tranche 3) — un append ASK-USER auquel il manque un champ du mandat
+  // (format du 25/09) passe ; la réponse nomme les champs non détectés. Le
+  // contenu est lu entier, avant le découpage en parties (#1589).
+  const askUserMandate = checkAskUserMandate(normalizedTags, args.content);
+  const askUserMandateAdvisory = askUserMandate ? formatAskUserMandateAdvisory(askUserMandate) : undefined;
   const newMessages: IntercomMessage[] = contentParts.map((partContent, idx) => ({
     // First part inherits the caller-provided messageId (so consumers that
     // referenced it via `messageId` still resolve). Subsequent parts get fresh
@@ -11306,6 +11395,16 @@ async function handleAppend(
   // condensation progresse, son issue va au journal), un détenteur étranger est
   // un vrai stall. Discriminant in-process, sans parser l'identité du holder.
   let condensationStallOwnPass = false;
+  // #5359 — PG's verdict on the holder that kept this append out ('alive' = a
+  // live PG session holds the lock's beacon; 'unknown' = no beacon declared, or
+  // no answer). undefined = the PG row layer gave no verdict at all.
+  let condensationStallLockHolderLiveness: RooSyncLockHolderLiveness | undefined;
+  // #5359 — the lock-held stall outlived the bound at which a condense lock
+  // must have been reclaimed: the stall is abnormal and has to be said.
+  let condensationStallLockPastBound = false;
+  // #5359 — this append took the condense lock from a holder proven GONE: the
+  // pass it launches IS the relaunch of the pass that died with its host.
+  let condensationLockReclaimed = false;
 
   const tWrite = Date.now();
   const writeStages: WriteStageTimings = {};
@@ -11414,7 +11513,9 @@ async function handleAppend(
         });
         await markDeadPassRecovered(key);
       }
-      const gotCondenseLock = await tryAcquireCondenseLock(key, lockHolder);
+      const lockProbe: { holderLiveness?: RooSyncLockHolderLiveness } = {};
+      const gotCondenseLock = await tryAcquireCondenseLock(key, lockHolder, lockProbe);
+      condensationLockReclaimed = gotCondenseLock && lockProbe.holderLiveness === 'gone';
       if (!gotCondenseLock) {
         // Another agent holds the condense lock. Skip — message is already on disk
         // and will be merged into the holder's condensed result (#2328).
@@ -11425,7 +11526,14 @@ async function handleAppend(
         // healthy concurrent condense, near-TTL = steal horizon. Best-effort:
         // null keeps the stall visible, just without the qualifier.
         condensationStallLock = await readCondenseLockHolderInfo(key);
+        condensationStallLockHolderLiveness = lockProbe.holderLiveness;
         condensationStallOwnPass = detachedCondenseInFlight.has(key);
+        // #5359 — a lock older than the reclaim bound should be holding nobody
+        // out: said here rather than left to read as an ordinary stall.
+        condensationStallLockPastBound =
+          !condensationStallOwnPass
+          && condensationStallLock !== null
+          && condensationStallLock.ageMs >= condenseLockReclaimBoundMs();
         const skippedDiag = newDiagnostic('post-append');
         skippedDiag.outcome = 'skipped-lock-held';
         condenseDiagnostics.push(skippedDiag);
@@ -11439,8 +11547,21 @@ async function handleAppend(
         // périmé et saura que la relance est à lui. Le siège est enregistré avec
         // l'heure : sans lui, un `ok` dont le fichier ne suit pas ne s'attribue
         // ni à l'écrivain ni à son montage (mesuré 09/11 sur `global`).
-        await markCondenseAttempt(key, condenseSeat(lockHolder));
-        startDetachedCondense(key, updatedDashboard, effectiveKeep, payloadHash, lockHolder);
+        // #5403 — sous garde : un throw ici (écriture du marqueur) s'échappait
+        // sans libérer le verrou condense ni sa balise (pas de `finally` sur ce
+        // chemin) ; trois throws vidaient le pool de balises (3). On relâche et
+        // on abandonne la passe : le message est déjà persisté.
+        try {
+          await markCondenseAttempt(key, condenseSeat(lockHolder));
+          startDetachedCondense(key, updatedDashboard, effectiveKeep, payloadHash, lockHolder);
+        } catch (attemptErr) {
+          condensationDeferred = false;
+          logger.warn('Condense attempt marker failed — releasing condense lock, detached pass not started (#5403)', {
+            key,
+            error: attemptErr instanceof Error ? attemptErr.message : String(attemptErr),
+          });
+          await releaseCondenseLock(key, lockHolder);
+        }
       } else {
         // #4527 — chemin synchrone historique, conservé sous CONDENSE_DETACHED=0.
         // #4131: the timer must also cover the catch below — hoisted above the try
@@ -11448,9 +11569,11 @@ async function handleAppend(
         // threw, not a hardcoded 0 (the one path where the LLM's churn time is
         // the signal the operator needs).
         const tCondense = Date.now();
-        // #4608 — même marqueur durable que le chemin détaché.
-        await markCondenseAttempt(key, condenseSeat(lockHolder));
         try {
+          // #4608 — même marqueur durable que le chemin détaché.
+          // #5403 — dans le try/finally qui relâche le verrou : un throw du
+          // marqueur laissait le verrou (et sa balise) tenu sans libération.
+          await markCondenseAttempt(key, condenseSeat(lockHolder));
           const beforeCount = updatedDashboard.intercom.messages.length;
           const condenseDiag = newDiagnostic('post-append');
           finalDashboard = await condenseIntercom(key, updatedDashboard, effectiveKeep, condenseDiag);
@@ -11749,7 +11872,7 @@ async function handleAppend(
         // Both lock layers steal at TTL + clock-skew grace (tryAcquireCondenseLock,
         // isCondenseLockStale): naming the bare TTL made a lock inside the grace
         // read as "expired but never stolen" (po-2028, workspace-claudish 01/11).
-        ? `verrou condense détenu depuis ${formatCondenseLockAge(condensationStallLock.ageMs)} par ${condensationStallLock.holder} (vol au-delà de ${Math.round((CONDENSE_LOCK_TTL_MS + condenseLockClockSkewMs()) / 1000)} s = TTL ${Math.round(CONDENSE_LOCK_TTL_MS / 1000)} s + marge d'horloge ${Math.round(condenseLockClockSkewMs() / 1000)} s)`
+        ? `verrou condense détenu depuis ${formatCondenseLockAge(condensationStallLock.ageMs)} par ${condensationStallLock.holder}${condenseLockLivenessPhrase(condensationStallLockHolderLiveness)} (vol au-delà de ${Math.round((CONDENSE_LOCK_TTL_MS + condenseLockClockSkewMs()) / 1000)} s = TTL ${Math.round(CONDENSE_LOCK_TTL_MS / 1000)} s + marge d'horloge ${Math.round(condenseLockClockSkewMs() / 1000)} s)${condensationStallLockPastBound ? ' — ⚠️ au-delà de la borne de reprise : ce verrou aurait déjà dû être repris (#5359)' : ''}`
         : 'verrou condense détenu par un autre process (âge du verrou indéterminable)')
     : 'contenu inchangé depuis la dernière passe (#2464)';
   const stallSuffix = condensationStalled && !condensed
@@ -11797,6 +11920,23 @@ async function handleAppend(
       condensationStalled === 'lock-held' && !condensed && condensationStallOwnPass
         ? true
         : undefined,
+    // #5359 — PG's verdict on the holder of the stall: 'alive' = a live PG
+    // session holds the lock's beacon (a pass is really in flight, bounded by
+    // the TTL); 'unknown' = no beacon declared, or no answer (the TTL is then
+    // the only bound).
+    condensationStallLockHolderLiveness:
+      condensationStalled === 'lock-held' && !condensed && condensationStallLockHolderLiveness
+        ? condensationStallLockHolderLiveness
+        : undefined,
+    // #5359 — the lock is older than the bound at which it must be reclaimed:
+    // an abnormal stall, said rather than left to read as an ordinary one.
+    condensationStallLockPastBound:
+      condensationStalled === 'lock-held' && !condensed && condensationStallLockPastBound
+        ? true
+        : undefined,
+    // #5359 — the pass this append launches took the condense lock from a
+    // holder whose PG session was gone: it did not wait for the TTL.
+    condensationLockReclaimed: condensationLockReclaimed || undefined,
     // #4536 — verdict de la dernière passe détachée TERMINÉE pour cette clé
     // (celle que CET append a lancée répondra condensationDeferred et son
     // verdict paraîtra à la prochaine lecture/append).
@@ -11829,7 +11969,11 @@ async function handleAppend(
             : `sous le seuil de condensation ${Math.round(PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / 1024)} Ko`}.`
         : undefined,
       storeMissing ? "[B2 #4131] store G: absent à l'entrée — écriture tentée en mode PG-seul" : undefined,
+      // #5295 (tranche 3) — avis de champs manquants sur un append ASK-USER.
+      askUserMandateAdvisory,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
+    // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
+    ...(askUserMandate ? { askUserMandate } : {}),
     // #4286 — le miroir différé est un état, pas une panne : l'appelant doit
     // savoir que le fichier suit derrière (il ne peut pas en déduire l'inverse
     // d'un simple succès).
@@ -11841,7 +11985,7 @@ async function handleAppend(
       writeMs,
       ...(Object.keys(writeStages).length > 0 ? { writeBreakdown: writeStages } : {})
     },
-    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}`
+    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}`
   };
 }
 
@@ -12197,8 +12341,16 @@ async function sweepArmCondensePass(key: string): Promise<SweepArmResult> {
     // Marqueur durable AVANT le lancement (#4608) : si cet hôte meurt avec la
     // passe, le prochain balayage verra `attempting` périmé et saura que la
     // relance est à lui. La passe relâche le verrou dans son `finally`.
-    await markCondenseAttempt(key, condenseSeat(holder));
-    startDetachedCondense(key, target, effectiveKeep, payloadHash, holder);
+    // #5403 — un throw du marqueur avant le lancement laissait le verrou pris
+    // ici (et sa balise) sans libérateur : on relâche avant de remonter au
+    // catch qui rend `reason: 'error'`.
+    try {
+      await markCondenseAttempt(key, condenseSeat(holder));
+      startDetachedCondense(key, target, effectiveKeep, payloadHash, holder);
+    } catch (attemptErr) {
+      await releaseCondenseLock(key, holder);
+      throw attemptErr;
+    }
     logger.info('Sweep armed the detached condensation pass (#4608)', {
       key,
       estimatedSize: `${Math.round(estimatedSize / 1024)}KB`,

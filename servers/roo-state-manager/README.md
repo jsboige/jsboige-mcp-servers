@@ -15,14 +15,70 @@ cd servers/roo-state-manager
 npm run build && npx vitest run --config vitest.config.ci.ts
 ```
 
-### Two Vitest configs
+### Vitest configs
 
-| Config | Usage | Excludes |
-|--------|-------|----------|
-| `vitest.config.ts` | Local dev | Only e2e/timeouts |
-| `vitest.config.ci.ts` | CI (GitHub Actions) | + 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
+| Config | Who uses it | Selection |
+|--------|-------------|-----------|
+| `vitest.config.ts` | Local dev default (`npx vitest run`) | `tests/unit`, `tests/integration`, `tests/performance`, `src/**/__tests__` + the 2 named e2e files |
+| `vitest.config.ci.ts` | Linux CI job (`/.github/workflows/ci.yml`, `roo-state-manager`) | the unit selection, plus 2 e2e files, minus 8 declared test-file exclusions, each with a registry row — tracking issue + return condition (census: [docs/CI-EXCLUSIONS-CENSUS.md](./docs/CI-EXCLUSIONS-CENSUS.md)) |
+| `vitest.config.unit.ts` | Base of the CI config (`mergeConfig`), `npm run test:unit:config` | `tests/unit` + `src/**/__tests__` |
+| `vitest.config.ci.windows.ts` | Windows CI job (`roo-state-manager-windows`, `windows-latest`) | the 6 Windows-only files, CI exclusions of those files lifted |
+| `vitest.config.integration.ts` | `npm run test:integration:config` | `tests/integration` + `tests/performance`: 7 files, 3 of them archived (local only, not run by CI) |
+| `vitest.config.eval-harness.ts` | `npm run eval:harness`, parent `scripts/claude/run-eval-harness.ps1` | `tests/eval-harness/**/*.eval.test.ts` (7 files), live services |
 
-The Windows leg of the CI (`roo-state-manager-windows` job, `windows-latest`) runs the 6 files that config excludes on Linux because they need Windows PowerShell / APPDATA, and only those: `vitest.config.ci.windows.ts` is the CI config with its include narrowed to that list and its exclusions reduced to the hygiene ones (no declared exclusion is inherited). Run it locally on Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
+**Authority:** `vitest.config.ci.ts` decides what the Linux job runs; its Windows leg runs `vitest.config.ci.windows.ts`.
+The 6 Windows-only files need Windows PowerShell / APPDATA and are excluded on Linux; the Windows config narrows the
+`include` to that list and keeps only the hygiene exclusions (no declared exclusion is inherited). Run it locally on
+Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
+
+**Not in the registry yet:** the two named exclusions of `vitest.config.unit.ts` (`FileLockManager.simple`,
+`PresenceManager.integration`) are merged into the CI config and have no row of their own (limit 1 of the census's
+"Limites mesurées de la garde").
+
+**Removed 2026-12-14 (roo-extensions#5343, no caller left, history preserved by git):**
+- `vitest.config.filelock.ts` — added by `757fffb8e` (2026-01-09). Referenced by no script, workflow or doc in either
+  repository, only by its own header. The need it met — the real filesystem for proper-lockfile — is met inside the
+  other configs by `tests/setup/filelock.setup.js` (`vi.unmock('fs')`, `vi.unmock('fs/promises')`), added by the same
+  commit and still wired into the default, unit and integration configs. Last touched by `dc71cc26d` (2026-12-14, the
+  drive-case sweep of roo-extensions#5318 across the config files — not a use).
+- `vitest.config.minimal.ts` — added by `912a43b02`, reporter changed by `7cdb0abb9` (both 2026-03-24), untouched
+  since. Referenced by nothing in either repository outside its own header. Its purpose was to bound the vitest output
+  read by an LLM; no launcher selects it.
+
+**Dead code in `vitest.config.ts` (not removed here):** its root-level `ci: { ... }` block (~75 lines, extra excludes,
+timeouts, coverage) is never read by Vitest 3.2.4 — the resolved config carries no `ci` key even with `CI=true`,
+measured through `createVitest()`. Those excludes name `tests/unit/services/roosync/PresenceManager.test.ts` and
+`tests/integration/file-lock-manager-integration.test.ts`, neither of which is tracked.
+
+**Dangling:** `tests/e2e/run-real-machines-tests.ps1` invokes `./vitest.config.real-machines.ts`, a file no commit of
+this repository has ever tracked (`git log --all -- <file>`: empty).
+
+**Real services in CI: no test runs against one (measured 2026-12-15, roo-extensions#5343 step 4).** No workflow of
+either repository starts a PostgreSQL or a Qdrant container, and none names an address for one (`services:`,
+`container:`, `docker run`, `ROOSYNC_E2E_PG`, `QDRANT_URL`, `EMBEDDING_API`, `LLM_LIVE_INTEGRATION`: 0 hit under
+`.github/` of both). `main` is green without them (run 49537309584 on `8f936af38`). Of the 1,032 test files the
+Linux CI config selects (at `d6d8a0362`), the share that runs against a real PostgreSQL or a real Qdrant is **0**:
+
+- **Needs a real PostgreSQL — 3 files, 13 tests, collected then skipped.** All under
+  `src/services/unified-store/__tests__/`: `dashboard-lock-store.e2e.test.ts` (6),
+  `roosync-dashboard-pinned.e2e.test.ts` (5) and `pg-list-conversations-date.e2e.test.ts` (2). They match the CI
+  include; the gate is `ROOSYNC_E2E_PG=1` **and** `ROOSYNC_E2E_PG_URL`, which no workflow sets. Measured with
+  `vitest.config.ci.ts` and neither set: `Test Files  3 skipped (3)`, `Tests  13 skipped (13)`.
+- **Needs a real Qdrant and embedding service, or a live LLM — 2 files, declared CI exclusions:**
+  `search-live.integration.test.ts` (6 tests) and `dashboard-llm-live.integration.test.ts`. Manual opt-in only
+  (roo-extensions#5349) — see "Live integration tests" below.
+- **Named `e2e` but needing no server:** `pg-connection-timeout.e2e.test.ts` (2 tests) runs in CI with the real driver
+  against an unreachable address. In the other test files of that directory the `pg` module is mocked (27 files) or
+  built without a connection (`pg-application-name.driver.test.ts`), and the CI config empties the seat's connection
+  variables (`pinnedTestEnvEmpty()`).
+- **Outside CI:** `vitest.config.integration.ts` (7 files, local only) and `vitest.config.eval-harness.ts` (7 files,
+  live services) — see the table above.
+
+**Nightly.** The 13 gated tests are the only ones that exercise a real PostgreSQL, so they belong to a seat rather
+than to CI. Proposal — roo-extensions#5274, whose pull request roo-extensions#5419 (open on 2026-12-15) runs the
+three PostgreSQL suites daily against a throwaway container. The Qdrant, embedding and live-LLM files have no
+nightly yet: the return condition of their two registry rows is a nightly on a seat that hosts the services, along
+the same lines (a scheduled run, a recorded verdict), the live-LLM file staying opt-in until a token budget is set.
 
 ### CI failure notifications
 
@@ -1070,7 +1126,8 @@ NODE_OPTIONS="--max-old-space-size=4096" npm test
 
 Two test files talk to real services. No workflow or scheduled-job script of the two repositories runs them
 (grep, 2026-12-13): the CI config excludes both. Decision of 2026-12-13, roo-extensions#5349, option (b):
-**manual opt-in only**. From `servers/roo-state-manager`, with the service credentials in its `.env`:
+**manual opt-in only**. Three opt-in suites also talk to a real PostgreSQL (13 tests, skipped in CI — see "Real
+services in CI" under "Vitest configs"). From `servers/roo-state-manager`, with the service credentials in its `.env`:
 
 ```bash
 # Qdrant + embedding service: QDRANT_URL, EMBEDDING_API_BASE_URL, EMBEDDING_API_KEY.

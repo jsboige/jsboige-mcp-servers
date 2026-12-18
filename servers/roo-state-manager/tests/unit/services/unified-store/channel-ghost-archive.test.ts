@@ -282,7 +282,7 @@ vi.mock('pg', () => ({
     Pool: vi.fn(() => ({
       on: vi.fn(),
       connect: vi.fn().mockResolvedValue({
-        query: vi.fn().mockResolvedValue({ rows: [] }),
+        query: mockQuery,
         release: vi.fn(),
       }),
       end: vi.fn(),
@@ -297,17 +297,19 @@ describe('PgUnifiedStoreReader.getRooSyncMailbox — destroyed guard', () => {
   });
 
   it('filters destroyed_at IS NULL in the mailbox query', async () => {
-    mockQuery.mockResolvedValueOnce({ rows: [] });
+    mockQuery.mockResolvedValue({ rows: [] });
     const { PgUnifiedStoreReader } = await import('../../../../src/services/unified-store/PgUnifiedStoreReader.js');
     const reader = new PgUnifiedStoreReader({
       connectionString: 'postgres://test:test@localhost:5433/unified_store',
     });
     await reader.getRooSyncMailbox('myia-po-2026');
-    expect(mockQuery).toHaveBeenCalledTimes(1);
-    const sql = mockQuery.mock.calls[0][0] as string;
+    // The connect probe of `init()` and the read itself share the client's query.
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(mockQuery.mock.calls[0][0]).toBe('SELECT 1');
+    const [sql, params] = mockQuery.mock.calls[1] as [string, unknown[]];
     expect(sql).toContain("status <> 'archived'");
     expect(sql).toContain('destroyed_at IS NULL');
     expect(sql).toContain('ORDER BY created_at DESC');
-    expect(mockQuery.mock.calls[0][1]).toEqual([['myia-po-2026', 'all', 'All']]);
+    expect(params).toEqual([['myia-po-2026', 'all', 'All']]);
   });
 });

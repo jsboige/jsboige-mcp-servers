@@ -83,7 +83,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, classifyAgentReport, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
@@ -4187,6 +4187,202 @@ describe('#4939 harness-injected user turns', () => {
 });
 
 // ============================================================
+// #5367 — a harness kind carried in the point's payload
+// ============================================================
+//
+// Measured 13/12 on the bench task (ai-01, structural probe): the best passage
+// of the #2609 q2 bench was the body of the `/coordinate` command, injected in
+// `user` role when the cron fired (20/10 10:53:00Z) — 46 116 chars, score
+// 0.8026, no malus. A command body opens with a title, not with an envelope, so
+// `classifyHarnessTurn` returns null on it by construction — for EVERY command.
+// The kind is therefore stamped at extraction (ChunkExtractor: the transcript's
+// `isMeta` flag and the invocation record) and read here from the payload
+// first; the content classifier stays the fallback for a point written before
+// the fix.
+describe('#5367 harness kind carried in the payload', () => {
+	const COMMAND_BODY =
+		'# Coordination Multi-Agent RooSync\n\n'
+		+ 'Tu es le coordinateur de la flotte. Lis le tableau de bord workspace, puis le global, avant toute décision. '
+		+ 'Vérifie chaque affirmation à la source, ne relaie jamais un artefact non vérifié, et consigne le rapport de cycle.';
+	const SKILL_BODY =
+		'# memory-inject — Auto-injection des leçons\n\n'
+		+ 'Détecte le type de tâche, lis MEMORY.md, filtre par pertinence, puis injecte au plus cinq leçons avant la première action.';
+	// A continuation reads as prose: only a carried kind tells what it is.
+	const COMMAND_CONTINUATION =
+		'La cadence reste à trois heures parce que cette décision abaisse la charge de coordination de chaque exécuteur, '
+		+ 'et le registre des questions user est relu à chaque cycle avant tout rapport.';
+
+	const run = async (query: { search_query: string; exclude_tool_results?: boolean }) =>
+		JSON.parse(getTextContent(await searchTasksByContentTool.handler(query, makeCache(), mockEnsureCache, defaultFallback)));
+
+	beforeEach(() => {
+		mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+		mockUnifiedStoreReader.isNull.mockReturnValue(true);
+		mockQdrantClient.scroll.mockReset();
+		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
+		delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
+		delete process.env.SEMANTIC_FRAGMENT_MALUS;
+		delete process.env.SEMANTIC_REQUEST_MALUS;
+	});
+
+	test('a command body and a skill body open with no envelope — the content classifier alone cannot see them', () => {
+		expect(classifyHarnessTurn(COMMAND_BODY)).toBeNull();
+		expect(classifyHarnessTurn(SKILL_BODY)).toBeNull();
+		expect(classifyHarnessTurn(COMMAND_CONTINUATION)).toBeNull();
+		expect(effectiveHarnessTurnKindOf('command_expansion', COMMAND_BODY)).toBe('command_expansion');
+	});
+
+	test('a point stamped command_expansion is de-ranked although its opening reads as prose', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-command', chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY, harness_turn_kind: 'command_expansion', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'coordination' });
+
+		expect(parsed.results).toHaveLength(1);
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.results[0].chunks[0].harness_turn_kind).toBe('command_expansion');
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({
+			applied: 1,
+			by_kind: { command_expansion: 1 },
+			enabled: true
+		});
+	});
+
+	test('a point stamped meta_turn (a skill body, a notice, a nudge) is de-ranked under its own kind', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-skill', chunk_type: 'message_exchange', role: 'user', content: SKILL_BODY, harness_turn_kind: 'meta_turn', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'leçons' });
+
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ meta_turn: 1 });
+	});
+
+	test('NEGATIVE WITNESS: the same opening on a point that carries no kind stays prose — no de-rank', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-prose', chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY, host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'coordination' });
+
+		expect(parsed.current_machine.harness_turn_malus).toBeUndefined();
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+	});
+
+	test('the carried kind is read before the opening', async () => {
+		const COMPACTION_OPENING = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.';
+		expect(classifyHarnessTurn(COMPACTION_OPENING)).toBe('compaction_summary');
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-carried', chunk_type: 'message_exchange', role: 'user', content: COMPACTION_OPENING, harness_turn_kind: 'meta_turn', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'arbitrage' });
+
+		expect(parsed.current_machine.harness_turn_malus.by_kind).toEqual({ meta_turn: 1 });
+	});
+
+	test('rollback SEMANTIC_HARNESS_TURN_MALUS=0 covers a carried kind too — nothing is carried any more', async () => {
+		process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-command', chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY, harness_turn_kind: 'command_expansion', host_os: 'h1' } }
+		]);
+
+		const parsed = await run({ search_query: 'coordination' });
+
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks[0].harness_turn_kind).toBeUndefined();
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({ applied: 0, enabled: false });
+	});
+
+	test('a point carrying a kind is not a passage — the same opening without it is', () => {
+		const group = (kind?: string) => ({
+			taskId: 'g1', task_title: 'g1', workspace: undefined, host_os: 'h1',
+			best_score: 0.9, relevance: 'good', source: undefined, model: undefined,
+			chunks: [{
+				score: 0.9, relevance: 'good', snippet: COMMAND_BODY,
+				chunk_type: 'message_exchange' as any, role: 'user' as const, relative_time: 'now',
+				message_position: undefined, tool_name: undefined, has_error: undefined,
+				...(kind ? { harness_turn_kind: kind } : {}),
+			}],
+		} as any);
+		expect(isPassageGroup(group())).toBe(true);
+		expect(isPassageGroup(group('command_expansion'))).toBe(false);
+	});
+
+	test('an adjacent turn carrying a kind is not promoted as the representative', async () => {
+		const fakeQdrant = {
+			scroll: async () => ({
+				points: [{
+					payload: {
+						message_index: 2, role: 'user', chunk_index: 1,
+						content: COMMAND_BODY, timestamp: '2026-10-20T10:53:00Z',
+						harness_turn_kind: 'command_expansion',
+					},
+				}],
+			}),
+		};
+		const targets = [{
+			taskId: 't1', task_title: 't1', workspace: undefined, host_os: 'h1',
+			best_score: 0.5, relevance: 'good', source: undefined, model: undefined,
+			chunks: [{
+				score: 0.5, relevance: 'weak', snippet: 'Demande courte de l’utilisateur, sans passage.',
+				chunk_type: 'message_exchange' as any, role: 'user' as const, relative_time: 'now',
+				message_position: undefined, message_index: 1, tool_name: undefined, has_error: undefined,
+			}],
+		} as any];
+
+		const stash = new Map<any, any>();
+		const promoted = await collectAdjacentPassageCandidates(targets, 1, fakeQdrant as any, 'coll', stash);
+		expect(promoted).toBe(0);
+		expect(stash.size).toBe(0);
+	});
+
+	const runSplit = async (part: { carries: boolean }, parent: { carries: boolean }) => {
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-2', original_chunk_id: 'split-original',
+					chunk_index: 2, total_chunks: 3, chunk_type: 'message_exchange', role: 'user',
+					content: COMMAND_CONTINUATION, host_os: 'h1',
+					...(part.carries ? { harness_turn_kind: 'command_expansion' } : {}),
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{
+				id: splitChunkId('split-original', 1),
+				payload: {
+					chunk_index: 1, chunk_type: 'message_exchange', role: 'user', content: COMMAND_BODY,
+					...(parent.carries ? { harness_turn_kind: 'command_expansion' } : {}),
+				},
+			},
+		]);
+		return run({ search_query: 'cadence' });
+	};
+
+	test('a split part carrying its kind pays ONE scale — its parent adds nothing', async () => {
+		const parsed = await runSplit({ carries: true }, { carries: true });
+		const chunk = parsed.results[0].chunks[0];
+
+		expect(chunk.harness_turn_kind).toBe('command_expansion');
+		expect(chunk.tool_continuation_status).toBe('not_tool_result');
+		expect(chunk.score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.harness_turn_malus).toMatchObject({ applied: 1, by_kind: { command_expansion: 1 } });
+	});
+
+	test('a split part written before the fix inherits the kind its parent point carries', async () => {
+		const parsed = await runSplit({ carries: false }, { carries: true });
+		const chunk = parsed.results[0].chunks[0];
+
+		expect(chunk.harness_turn_kind).toBe('command_expansion');
+		expect(chunk.score).toBeCloseTo(0.9 * 0.85, 8);
+	});
+});
+
+// ============================================================
 // #4992 — agent-written reports
 // ============================================================
 //
@@ -4250,6 +4446,8 @@ describe('#4992 agent-written reports', () => {
 		delete process.env.SEMANTIC_HARNESS_TURN_MALUS;
 		delete process.env.SEMANTIC_FRAGMENT_MALUS;
 		delete process.env.SEMANTIC_REQUEST_MALUS;
+		delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
 	});
 
 	test('every measured report opening is classified as a report', () => {
@@ -4318,6 +4516,448 @@ describe('#4992 agent-written reports', () => {
 		const parsed = JSON.parse(getTextContent(result));
 		expect(parsed.current_machine.agent_report_malus).toBeUndefined();
 		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+	});
+
+	// ============================================================
+	// #4992 (a)/(iii) — an ASSISTANT turn is not a human passage:
+	// PROVENANCE ONLY
+	// ============================================================
+	// Decision ai-01, 2026-12-13 (option (a)), re-cut by decision (iii) on
+	// 2026-12-14 (roo-extensions#4992, comment 7683058568): the authorship
+	// class is coarser than the report rule above — every assistant-authored
+	// PROSE chunk is CARRIED as `assistant_turn`, whatever its form. It is not
+	// de-ranked (no ×0.85) and not evicted from a passage slot, so the rendered
+	// ranking is the one of `main`; the q4 rubric is what rejects the chunk as
+	// a HUMAN passage (tests/unit/eval/q4-rubric.test.ts).
+
+	test('#4992 (iii): an assistant-authored keeper is carried as assistant_turn and keeps its raw score', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-keeper', chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		// No score factor: the raw score is the rendered score, as on main.
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks[0].assistant_turn_kind).toBe('assistant_turn');
+		// The diagnostic block is exact: there is no `factor` to report.
+		expect(parsed.current_machine.assistant_turn_provenance).toEqual({
+			carried: 1,
+			by_kind: { assistant_turn: 1 },
+			enabled: true
+		});
+	});
+
+	test('NEGATIVE WITNESS: the same keeper under the HUMAN role carries no kind', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks[0].assistant_turn_kind ?? null).toBeNull();
+		expect(parsed.current_machine.assistant_turn_provenance).toBeUndefined();
+	});
+
+	test('rollback switch SEMANTIC_ASSISTANT_TURN_PROVENANCE=0 covers the whole handling', async () => {
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		try {
+			mockQdrantClient.query.mockResolvedValue([
+				{ score: 0.9, payload: { task_id: 'task-keeper', chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			// The score never depended on the switch; the kind and the block do.
+			expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+			expect(parsed.results[0].chunks[0].assistant_turn_kind).toBeUndefined();
+			expect(parsed.current_machine.assistant_turn_provenance).toEqual({ carried: 0, by_kind: {}, enabled: false });
+		} finally {
+			delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		}
+	});
+
+	test('#4992 (iii): the provenance helpers — switch read at call time, carried kind preferred, role the fallback', () => {
+		expect(isAssistantTurnProvenanceEnabled()).toBe(true);
+		// Authorship is the payload's role, never the snippet's.
+		expect(classifyAssistantTurn('assistant')).toBe('assistant_turn');
+		expect(classifyAssistantTurn('user')).toBeNull();
+		expect(classifyAssistantTurn(null)).toBeNull();
+		expect(classifyAssistantTurn(undefined)).toBeNull();
+		// The carried kind outranks the role; the role is the fallback.
+		expect(effectiveAssistantTurnKind('assistant')).toBe('assistant_turn');
+		expect(effectiveAssistantTurnKindOf('assistant_turn', 'user')).toBe('assistant_turn');
+		expect(effectiveAssistantTurnKindOf(null, 'assistant')).toBe('assistant_turn');
+		expect(effectiveAssistantTurnKindOf(null, 'user')).toBeNull();
+
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		try {
+			// Whole or absent: with the switch off nothing is carried, whatever the role.
+			expect(isAssistantTurnProvenanceEnabled()).toBe(false);
+			expect(effectiveAssistantTurnKind('assistant')).toBeNull();
+			expect(effectiveAssistantTurnKindOf('assistant_turn', 'assistant')).toBeNull();
+		} finally {
+			delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		}
+	});
+
+	test('#4992 (iii): ONE CLASS, ONE PROVENANCE — a chunk a stronger class recognised is labelled by it alone', async () => {
+		// The independent review of ms#2174 named this guard as having no direct
+		// witness ("anti-double-payment"). Without the malus it no longer decides
+		// a score, but it stays on the conserved path: it decides which class
+		// CARRIES the chunk. Each input is authored in the assistant role; the
+		// stronger class is carried, the authorship kind is not, and each factor
+		// is paid exactly once (0.9 × 0.85, never 0.9 × 0.85 × 0.85). The
+		// continuation counterpart is pinned further down ("… on the
+		// continuation path too").
+		const COMPACTION =
+			'This session is being continued from a previous conversation that ran out of context. '
+			+ 'The summary below covers the earlier portion of the conversation. Arbitrations were read from the evidence files.';
+		const cases: Array<{ label: string; payload: Record<string, unknown>; kindKey: string; kind: string }> = [
+			// `chunk_type: tool_interaction` is machine output by type, whatever the text.
+			{ label: 'machine output', kindKey: 'machine_output_kind', kind: 'tool_call', payload: { chunk_type: 'tool_interaction', content: KEEPER_ARBITRAGES } },
+			{ label: 'harness turn', kindKey: 'harness_turn_kind', kind: 'compaction_summary', payload: { chunk_type: 'message_exchange', content: COMPACTION } },
+			{ label: 'agent report', kindKey: 'agent_report_kind', kind: 'agent_report', payload: { chunk_type: 'message_exchange', content: ROUND_CLOS } },
+		];
+		for (const c of cases) {
+			mockQdrantClient.query.mockResolvedValue([
+				{ score: 0.9, payload: { task_id: 'task-strong', role: 'assistant', host_os: 'h1', ...c.payload } }
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results[0].chunks[0][c.kindKey], c.label).toBe(c.kind);
+			expect(parsed.results[0].chunks[0].assistant_turn_kind ?? null, c.label).toBeNull();
+			expect(parsed.results[0].best_score, c.label).toBeCloseTo(0.9 * 0.85, 8);
+			expect(parsed.current_machine.assistant_turn_provenance, c.label).toBeUndefined();
+		}
+	});
+
+	test('#4992 (iii): NO RANKING MOVES — the assistant prose keeps its place above a machine chunk of close raw score, as on main', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.84, payload: { task_id: 'task-call', chunk_type: 'tool_interaction', role: 'assistant', content: KEEPER_ISSUE, host_os: 'h1' } },
+			{ score: 0.78, payload: { task_id: 'task-keeper', chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES, host_os: 'h1' } }
+		]);
+
+		const run = async () => JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		)));
+
+		// The former "cost, pinned" witness went with the malus: it asserted the
+		// opposite order (['task-call', 'task-keeper']). On main the prose keeps
+		// its raw 0.78 and outranks the machine chunk (0.84 × 0.85 = 0.714). Under
+		// (iii) it is the same page: same order, same scores; the provenance keys
+		// are the only addition.
+		const provenance = await run();
+		expect(provenance.results.map((r: any) => r.taskId)).toEqual(['task-keeper', 'task-call']);
+		expect(provenance.results[0].best_score).toBeCloseTo(0.78, 8);
+		expect(provenance.results[1].best_score).toBeCloseTo(0.84 * 0.85, 8);
+		expect(provenance.results[0].chunks[0].assistant_turn_kind).toBe('assistant_turn');
+		expect(provenance.results[1].chunks[0].assistant_turn_kind ?? null).toBeNull();
+		expect(provenance.current_machine.assistant_turn_provenance).toEqual({
+			carried: 1,
+			by_kind: { assistant_turn: 1 },
+			enabled: true
+		});
+
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		try {
+			const legacy = await run();
+			// The rollback arm is the page of `main`. Stripped of the two additive
+			// provenance keys (and of the wall-clock stamp of the query), the two
+			// pages are equal — that is the "output unchanged" of decision (iii),
+			// on the pair the malus used to swap.
+			const strip = (page: any) => {
+				const copy = JSON.parse(JSON.stringify(page));
+				for (const r of copy.results ?? []) for (const c of r.chunks ?? []) delete c.assistant_turn_kind;
+				delete copy.current_machine.assistant_turn_provenance;
+				delete copy.current_machine.search_timestamp;
+				return copy;
+			};
+			expect(strip(provenance)).toEqual(strip(legacy));
+		} finally {
+			delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		}
+	});
+
+	// ============================================================
+	// #4992 (iv) — AUTHORSHIP BINS: human_passages / agent_syntheses /
+	// indeterminate, derived from the AUTHOR (decision ai-01, 2026-12-14).
+	// ============================================================
+	// Option (b) of roo-extensions#5388: the human bin is built from Claude
+	// Code archives only — `role: user` minus the deterministic envelopes of
+	// the 13/12 measurement; Roo/Zoo archives are `indeterminate`, outside
+	// both bins. The two measured false positives of 13/12 become witnesses
+	// (condition 2 of the decision). PROVENANCE ONLY: no score moves, no slot
+	// eviction — the page of (iii) is unchanged.
+
+	// 13/12 witness 1: the body of a cross-session message was DELIVERED
+	// without its opening tag (the opening sat in the previous message).
+	const CROSS_SESSION_BODY =
+		'Livraison inter-session : le corps du message de la lane myia-ai-01 a été livré sans son ouverture, '
+		+ 'le détail de l arbitrage reste à relire.\n</cross-session-message>';
+	// 13/12 witness 2: an unrecognised tool turn opening with the synthetic
+	// envelope — `classifyMachineOutput` does not know it.
+	const TOOL_USE_ENVELOPE =
+		'<tool-use-id>toolu_01AbCdEf</tool-use-id><output-file>C:/tmp/out.txt</output-file>\n'
+		+ 'Looking up the arbitration record before answering the pending question.';
+	// NEGATIVE WITNESS: human prose that only NAMES the cross-session channel.
+	const HUMAN_NAMING_CROSS_SESSION =
+		'Le message inter-session reçu hier soir a été lu : l arbitrage du registre est toujours en attente, la décision du 30/11 tient.';
+
+	test('#4992 (iv): the bin comes from the source and the role, never from the text', () => {
+		expect(classifyAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBe('human_passages');
+		expect(classifyAuthorshipBin('claude-code', 'assistant', HUMAN_QUOTING_DONE)).toBe('agent_syntheses');
+		// Roo/Zoo: the indexer derives the role from an `author` field Zoo never
+		// assigns, so `user` says nothing — outside both bins (decision (b)).
+		expect(classifyAuthorshipBin('roo', 'user', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		expect(classifyAuthorshipBin('zoo-code', 'assistant', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		// Fail-closed: no source, missing role, unknown role.
+		expect(classifyAuthorshipBin(undefined, 'user', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		expect(classifyAuthorshipBin('claude-code', undefined, HUMAN_QUOTING_DONE)).toBe('indeterminate');
+		expect(classifyAuthorshipBin('claude-code', 'system', HUMAN_QUOTING_DONE)).toBe('indeterminate');
+	});
+
+	test('#4992 (iv): every deterministic envelope of the 13/12 list falls out of the human bin', () => {
+		const cases: Array<[string, string]> = [
+			['tool_result', '[tool_result] Result: ' + HUMAN_QUOTING_DONE],
+			['local_command', '<local-command-stdout>' + HUMAN_QUOTING_DONE + '</local-command-stdout>'],
+			['cross_session', '<cross-session-message from="myia-ai-01:roo-extensions">' + HUMAN_QUOTING_DONE + '</cross-session-message>'],
+			['task_notification', '<task-notification>' + HUMAN_QUOTING_DONE + '</task-notification>'],
+			['interrupted', '[Request interrupted by user] ' + HUMAN_QUOTING_DONE],
+			['caveat', 'Caveat: The messages below were generated by the user while running local commands.\n' + HUMAN_QUOTING_DONE],
+			['system_reminder', '<system-reminder>' + HUMAN_QUOTING_DONE + '</system-reminder>'],
+			['tool_use_envelope', TOOL_USE_ENVELOPE]
+		];
+		for (const [kind, content] of cases) {
+			expect(classifyHumanPassageExclusion(content), kind).toBe(kind);
+			expect(classifyAuthorshipBin('claude-code', 'user', content), kind).toBeNull();
+		}
+	});
+
+	test('#4992 (iv) WITNESS 13/12-1: a DELIVERED </cross-session-message> body falls out of the human bin', () => {
+		// The Méthode marker alone (`<cross-session-message`) would let this body
+		// through: it only carries the CLOSING tag.
+		expect(CROSS_SESSION_BODY).toContain('</cross-session-message>');
+		expect(CROSS_SESSION_BODY).not.toContain('<cross-session-message');
+		expect(classifyAuthorshipBin('claude-code', 'user', CROSS_SESSION_BODY)).toBeNull();
+	});
+
+	test('#4992 (iv) WITNESS 13/12-2: a chunk opening with <tool-use-id>…<output-file> falls out', () => {
+		// The machine-output classifier does not recognise the envelope (measured
+		// 13/12) — the deterministic opening does.
+		expect(classifyMachineOutput('message_exchange', TOOL_USE_ENVELOPE)).toBeNull();
+		expect(classifyAuthorshipBin('claude-code', 'user', TOOL_USE_ENVELOPE)).toBeNull();
+	});
+
+	test('#4992 (iv) NEGATIVE WITNESS: human prose that only NAMES the cross-session channel stays human', () => {
+		expect(HUMAN_NAMING_CROSS_SESSION).not.toContain('<cross-session-message');
+		expect(classifyAuthorshipBin('claude-code', 'user', HUMAN_NAMING_CROSS_SESSION)).toBe('human_passages');
+	});
+
+	test('#4992 (iv): the rollback switch covers the whole bin layer and is read at call time', () => {
+		expect(isAuthorshipBinsEnabled()).toBe(true);
+		expect(effectiveAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBe('human_passages');
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+		try {
+			expect(isAuthorshipBinsEnabled()).toBe(false);
+			expect(effectiveAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBeNull();
+			expect(effectiveAuthorshipBin('claude-code', 'assistant', KEEPER_ARBITRAGES)).toBeNull();
+			// The pure classifier is policy-free — only the effective form reads
+			// the switch.
+			expect(classifyAuthorshipBin('claude-code', 'user', HUMAN_QUOTING_DONE)).toBe('human_passages');
+		} finally {
+			delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+		}
+	});
+
+	test('#4992 (iv): the handler carries the bin and renders the three counters', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: HUMAN_QUOTING_DONE, host_os: 'h1' } },
+			{ score: 0.8, payload: { task_id: 'task-agent', chunk_type: 'message_exchange', role: 'assistant', source: 'claude-code', content: KEEPER_ARBITRAGES, host_os: 'h1' } },
+			{ score: 0.7, payload: { task_id: 'task-roo', chunk_type: 'message_exchange', role: 'user', source: 'roo', content: KEEPER_ISSUE, host_os: 'h1' } },
+			{ score: 0.6, payload: { task_id: 'task-tool', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: '[tool_result] Result: ' + KEEPER_ISSUE, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		const chunkByTask = new Map<string, any>(parsed.results.map((r: any) => [r.taskId, r.chunks[0]]));
+		expect(chunkByTask.get('task-human').authorship_bin).toBe('human_passages');
+		expect(chunkByTask.get('task-agent').authorship_bin).toBe('agent_syntheses');
+		expect(chunkByTask.get('task-roo').authorship_bin).toBe('indeterminate');
+		// A deterministic envelope is outside all three bins: no bin is carried
+		// (the machine-output counter already observes it).
+		expect(chunkByTask.get('task-tool').authorship_bin ?? null).toBeNull();
+		expect(parsed.current_machine.authorship_bins).toEqual({
+			human_passages: 1,
+			agent_syntheses: 1,
+			indeterminate: 1,
+			human_passages_other: 1,
+			enabled: true
+		});
+		// PROVENANCE ONLY: the scores are the ones of main — machine output pays
+		// its own factor, nothing else moves.
+		expect(chunkByTask.get('task-human').score).toBeCloseTo(0.9, 8);
+		expect(chunkByTask.get('task-agent').score).toBeCloseTo(0.8, 8);
+	});
+
+	test('#4992 (iv): a split continuation inherits its PARENT\'s bin; unresolved is indeterminate', async () => {
+		const run = async (parent: { content: string; role: string; source?: string } | null) => {
+			mockQdrantClient.query.mockResolvedValue([
+				{
+					score: 0.9,
+					payload: {
+						task_id: 'task-split', chunk_id: 'split-part-3', original_chunk_id: 'split-original',
+						chunk_index: 3, total_chunks: 5, chunk_type: 'message_exchange', role: 'user',
+						source: 'claude-code', content: CONTINUATION, host_os: 'h1'
+					}
+				}
+			]);
+			// A store returns ONLY the payload keys the retrieve asks for. The mock
+			// honours `with_payload.include`, so a key the engine forgets to request
+			// is absent here as it would be on a live Qdrant.
+			mockQdrantClient.retrieve.mockImplementation(async (_collection: string, params: any) => {
+				if (!parent) return [];
+				const stored: Record<string, unknown> = {
+					chunk_index: 1, chunk_type: 'message_exchange', role: parent.role, content: parent.content,
+					...(parent.source === undefined ? {} : { source: parent.source })
+				};
+				const include: string[] | undefined = params?.with_payload?.include;
+				return [{
+					id: splitChunkId('split-original', 1),
+					payload: Object.fromEntries(Object.entries(stored).filter(([key]) => !include || include.includes(key)))
+				}];
+			});
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'cadence' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+			return JSON.parse(getTextContent(result));
+		};
+
+		// The continuation's own role says `user` (and would read as human); its
+		// parent says assistant.
+		const agent = await run({ content: KEEPER_ARBITRAGES, role: 'assistant', source: 'claude-code' });
+		expect(agent.results[0].chunks[0].authorship_bin).toBe('agent_syntheses');
+
+		const human = await run({ content: HUMAN_QUOTING_DONE, role: 'user', source: 'claude-code' });
+		expect(human.results[0].chunks[0].authorship_bin).toBe('human_passages');
+
+		// Parent opening with a deterministic envelope: no bin at all.
+		const envelope = await run({ content: '<system-reminder>' + HUMAN_QUOTING_DONE, role: 'user', source: 'claude-code' });
+		expect(envelope.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+
+		// Parent unreadable (no row retrieved): fail-closed.
+		const unresolved = await run(null);
+		expect(unresolved.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+
+		// NanoClaw P3 (review of ms#2185): source, role and content are read on
+		// the SAME point — the parent. This fragment says `claude-code` while its
+		// parent is a Roo archive: the parent's text is not promoted to
+		// `agent_syntheses` on the strength of the FRAGMENT's source.
+		const divergent = await run({ content: KEEPER_ARBITRAGES, role: 'assistant', source: 'roo' });
+		expect(divergent.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+
+		// Parent source not retrieved (points written before the field): no
+		// certifiable author either.
+		const unsourced = await run({ content: KEEPER_ARBITRAGES, role: 'assistant' });
+		expect(unsourced.results[0].chunks[0].authorship_bin).toBe('indeterminate');
+	});
+
+	test('#4992 (iv) rollback: SEMANTIC_AUTHORSHIP_BINS=0 carries no bin and renders no counters', async () => {
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+		try {
+			mockQdrantClient.query.mockResolvedValue([
+				{ score: 0.9, payload: { task_id: 'task-human', chunk_type: 'message_exchange', role: 'user', source: 'claude-code', content: HUMAN_QUOTING_DONE, host_os: 'h1' } }
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+			expect(parsed.current_machine.authorship_bins).toEqual({
+				human_passages: 0,
+				agent_syntheses: 0,
+				indeterminate: 0,
+				human_passages_other: 0,
+				enabled: false
+			});
+
+			// NanoClaw P2 (review of ms#2185): an UNRESOLVED continuation obeys the
+			// rollback too. `classifyToolContinuations` still runs with the bins
+			// off — the machine-output malus is on by default — and used to force
+			// `indeterminate` on it regardless of the switch. The `unknown` status
+			// proves the unresolved path was taken.
+			mockQdrantClient.retrieve.mockResolvedValue([]);
+			mockQdrantClient.query.mockResolvedValue([
+				{
+					score: 0.9,
+					payload: {
+						task_id: 'task-unresolved', chunk_id: 'unresolved-part-2', original_chunk_id: 'unresolved-original',
+						chunk_index: 2, total_chunks: 3, chunk_type: 'message_exchange', role: 'user',
+						source: 'claude-code', content: CONTINUATION, host_os: 'h1'
+					}
+				}
+			]);
+			const unresolved = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+				{ search_query: 'cadence' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			)));
+			expect(unresolved.results[0].chunks[0].tool_continuation_status).toBe('unknown');
+			expect(unresolved.results[0].chunks[0].authorship_bin ?? null).toBeNull();
+			expect(unresolved.current_machine.authorship_bins).toEqual({
+				human_passages: 0,
+				agent_syntheses: 0,
+				indeterminate: 0,
+				human_passages_other: 0,
+				enabled: false
+			});
+		} finally {
+			delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+		}
 	});
 
 	// ============================================================
@@ -4412,6 +5052,122 @@ describe('#4992 agent-written reports', () => {
 		expect(parsed.results[0].chunks[0].tool_continuation_status).toBe('not_tool_result');
 	});
 
+	test('#4992 (iii): a continuation without its own role inherits the parent authorship — the kind travels, the score does not', async () => {
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-2', original_chunk_id: 'split-original',
+					chunk_index: 2, total_chunks: 5, chunk_type: 'message_exchange',
+					content: CONTINUATION, host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES } },
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'cadence' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].chunks[0].assistant_turn_kind).toBe('assistant_turn');
+		// Provenance only: the continuation keeps the score it was measured at.
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.current_machine.assistant_turn_provenance).toEqual({
+			carried: 1,
+			by_kind: { assistant_turn: 1 },
+			enabled: true
+		});
+	});
+
+	test('#4992 (iii): ONE CLASS, ONE PROVENANCE on the continuation path too — a prose continuation of an agent REPORT is labelled by the report alone', async () => {
+		// Part 2 of a split cycle report: its own opening is plain prose written in
+		// the assistant role, so read alone it earns the authorship kind. Its
+		// parent opens as a report — a stronger class. The continuation inherits
+		// the report kind and RELEASES the authorship kind: one chunk, one
+		// non-human origin, counted once. (On the malus head this chunk carried
+		// both kinds and paid ×0.85 twice.)
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split', chunk_id: 'split-part-2', original_chunk_id: 'split-original',
+					chunk_index: 2, total_chunks: 5, chunk_type: 'message_exchange', role: 'assistant',
+					content: CONTINUATION, host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'assistant', content: ROUND_CLOS } },
+		]);
+
+		const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+			{ search_query: 'cadence' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		)));
+
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.agent_report_kind).toBe('agent_report');
+		expect(chunk.assistant_turn_kind ?? null).toBeNull();
+		// The report class pays its factor once; the authorship class pays nothing.
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.assistant_turn_provenance).toBeUndefined();
+		expect(parsed.current_machine.agent_report_malus).toMatchObject({
+			applied: 1,
+			by_kind: { agent_report: 1 },
+		});
+	});
+
+	test('#4992 (iii) P2: a continuation that earned its OWN stronger class is labelled by that class alone — the parent authorship does NOT pile up', async () => {
+		// Mirror of the test above, on the other sense of ONE CLASS, ONE PROVENANCE.
+		// The parent is plain prose written in the assistant role (KEEPER_ARBITRAGES),
+		// so `parentAssistantKind` is set. The continuation's own opening reads as an
+		// agent REPORT (ROUND_CLOS), so at the mapping it earned `agentReportKind` of
+		// its own. The inheritance branch must NOT also grant it `assistantTurnKind`:
+		// one chunk, one non-human origin, counted once. (On the reviewed head of
+		// ms#2174 the branch only checked `!result.assistantTurnKind`, so the chunk
+		// carried both classes and `assistant_turn_provenance.carried` was inflated
+		// even though the score was unaffected — the diagnostic lied.)
+		mockQdrantClient.query.mockResolvedValue([
+			{
+				score: 0.9,
+				payload: {
+					task_id: 'task-split-p2', chunk_id: 'split-p2-part-2', original_chunk_id: 'split-p2-original',
+					chunk_index: 2, total_chunks: 5, chunk_type: 'message_exchange', role: 'assistant',
+					content: ROUND_CLOS, host_os: 'h1',
+				},
+			},
+		]);
+		mockQdrantClient.retrieve.mockResolvedValue([
+			{ id: splitChunkId('split-p2-original', 1), payload: { chunk_index: 1, chunk_type: 'message_exchange', role: 'assistant', content: KEEPER_ARBITRAGES } },
+		]);
+
+		const parsed = JSON.parse(getTextContent(await searchTasksByContentTool.handler(
+			{ search_query: 'cadence' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		)));
+
+		const chunk = parsed.results[0].chunks[0];
+		expect(chunk.agent_report_kind).toBe('agent_report');
+		expect(chunk.assistant_turn_kind ?? null).toBeNull();
+		// The report class pays its factor once; the authorship class pays nothing.
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9 * 0.85, 8);
+		expect(parsed.current_machine.assistant_turn_provenance).toBeUndefined();
+		expect(parsed.current_machine.agent_report_malus).toMatchObject({
+			applied: 1,
+			by_kind: { agent_report: 1 },
+		});
+	});
+
 	test('rollback switch SEMANTIC_HARNESS_TURN_MALUS=0 covers the carried kind too', async () => {
 		process.env.SEMANTIC_HARNESS_TURN_MALUS = '0';
 		try {
@@ -4459,9 +5215,61 @@ describe('#4992 agent-written reports', () => {
 		const stats = composePassageSlots(groups, 3, 3);
 		expect(stats.groups_promoted).toBe(0);
 		expect(groups.slice(0, 3).map(g => g.taskId)).toEqual(['p1', 'p2', 'f1']);
+
+		// #4992 (iii): the carried authorship kind does NOT evict a passage
+		// slot — decision ai-01 of 2026-12-14 removed the eviction with the
+		// malus. The same page, with the kind on every assistant keeper,
+		// composes exactly as the page above. The q4 rubric, not the slot, is
+		// what refuses an assistant turn as a HUMAN passage.
+		const kind = { assistant_turn_kind: 'assistant_turn' };
+		expect(isPassageGroup(mkGroup('k1', KEEPER_ARBITRAGES, 0.9, kind))).toBe(true);
+		const carried = [
+			mkGroup('p1', KEEPER_ARBITRAGES, 0.90, kind), mkGroup('p2', KEEPER_ISSUE, 0.85, kind),
+			mkGroup('f1', 'court', 0.80), report,
+		];
+		expect(composePassageSlots(carried, 3, 3)).toEqual(stats);
+		expect(carried.slice(0, 3).map(g => g.taskId)).toEqual(['p1', 'p2', 'f1']);
 	});
 
-	test('the rollback switch covers the WHOLE handling — the kind is not carried any more', async () => {
+	test('#4992 (iii): an assistant neighbour is NOT skipped by the adjacent promotion — it is promoted, as on main', async () => {
+		// The independent review of ms#2174 named the adjacent-promotion SKIP
+		// as having no direct witness. The skip went with the malus (decision
+		// (iii)): this is its direct counterpart on the conserved path — it
+		// failed on the malus head (promoted 0). The promoted chunk carries its
+		// `role`, which is what the q4 rubric reads to refuse it as a HUMAN
+		// passage; the stash is composed exactly as on main. What the rubric
+		// makes of that role is pinned in tests/unit/eval/q4-rubric.test.ts.
+		const fakeQdrant = {
+			scroll: async () => ({
+				points: [{
+					payload: {
+						message_index: 2, role: 'assistant', chunk_index: 1,
+						content: KEEPER_ARBITRAGES, timestamp: '2026-12-13T00:00:00Z',
+					},
+				}],
+			}),
+		};
+		const targets = [{
+			taskId: 't1', task_title: 't1', workspace: undefined, host_os: 'h1',
+			best_score: 0.5, relevance: 'good', source: undefined, model: undefined,
+			chunks: [{
+				score: 0.5, relevance: 'weak', snippet: 'Demande courte de l’utilisateur, sans passage.',
+				chunk_type: 'message_exchange' as any, role: 'user' as const, relative_time: 'now',
+				message_position: undefined, message_index: 1, tool_name: undefined, has_error: undefined,
+			}],
+		} as any];
+
+		const stash = new Map<any, any>();
+		const promoted = await collectAdjacentPassageCandidates(targets, 1, fakeQdrant as any, 'coll', stash);
+		expect(promoted).toBe(1);
+		expect(stash.size).toBe(1);
+		const representative = stash.get(targets[0]);
+		expect(representative.role).toBe('assistant');
+		expect(representative.snippet).toBe(KEEPER_ARBITRAGES);
+		expect(representative.assistant_turn_kind).toBeUndefined();
+	});
+
+	test('the report rollback switch covers the report kind only — the authorship provenance stays on', async () => {
 		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
 		mockQdrantClient.query.mockResolvedValue([
 			{ score: 0.9, payload: { task_id: 'task-report', chunk_type: 'message_exchange', role: 'assistant', content: ROUND_CLOS, host_os: 'h1' } }
@@ -4475,10 +5283,34 @@ describe('#4992 agent-written reports', () => {
 		);
 
 		const parsed = JSON.parse(getTextContent(result));
-		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
-		// Nothing is carried: the slot composition and the rubric see an ordinary turn.
+		// The REPORT kind is gone: the slot composition and the rubric no longer
+		// see a report. #4992 (iii): authorship is a SEPARATE class and stays
+		// on — the chunk is still an assistant turn, now carried as such. No
+		// score moves: the raw 0.9 is what the other classes left.
 		expect(parsed.results[0].chunks?.[0]?.agent_report_kind).toBeUndefined();
 		expect(parsed.current_machine.agent_report_malus).toMatchObject({ applied: 0, enabled: false });
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks?.[0]?.assistant_turn_kind).toBe('assistant_turn');
+	});
+
+	test('the legacy arm — both switches off — carries no kind at all', async () => {
+		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		mockQdrantClient.query.mockResolvedValue([
+			{ score: 0.9, payload: { task_id: 'task-report', chunk_type: 'message_exchange', role: 'assistant', content: ROUND_CLOS, host_os: 'h1' } }
+		]);
+
+		const result = await searchTasksByContentTool.handler(
+			{ search_query: 'arbitrage' },
+			makeCache(),
+			mockEnsureCache,
+			defaultFallback
+		);
+
+		const parsed = JSON.parse(getTextContent(result));
+		expect(parsed.results[0].best_score).toBeCloseTo(0.9, 8);
+		expect(parsed.results[0].chunks?.[0]?.agent_report_kind).toBeUndefined();
+		expect(parsed.results[0].chunks?.[0]?.assistant_turn_kind).toBeUndefined();
 	});
 
 	// ---- #4992 (2): the scheduled prompt written OUTSIDE this repository ----

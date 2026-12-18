@@ -16,7 +16,7 @@
  * @module services/__tests__/cascade-env-file
  */
 
-import { describe, test, expect, vi, beforeEach } from 'vitest';
+import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -58,8 +58,12 @@ vi.mock('fs', async (importOriginal) => {
     };
 });
 
+/** #5424 — tous les dossiers que `tempEnvDir()` crée, pour que l'`afterEach` les retire. */
+const tempEnvDirs: string[] = [];
+
 function tempEnvDir(): { dir: string; envPath: string } {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cascade-env-file-'));
+    tempEnvDirs.push(dir);
     const envPath = path.join(dir, '.env');
     fs.writeFileSync(envPath, 'OLD=0\n', 'utf8');
     return { dir, envPath };
@@ -74,6 +78,18 @@ beforeEach(() => {
     mockFsState.rereadOverride = null;
     mockFsState.failReread = false;
     mockFsState.chmodCalls = [];
+});
+
+afterEach(() => {
+    // #5424 : les dossiers fixtures de chaque test partent avec lui — rien ne s'accumule dans os.tmpdir().
+    const dirs = tempEnvDirs.splice(0);
+    for (const dir of dirs) {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+    // Remove ALL, then assert (review ms#2202): an expect inside the loop
+    // stops it at the first failure, leaving the remaining dirs neither
+    // removed nor reported.
+    expect(dirs.filter((dir) => fs.existsSync(dir))).toEqual([]);
 });
 
 describe('writeSeatEnvAtomically — le .env ne passe jamais par un état tronqué', () => {

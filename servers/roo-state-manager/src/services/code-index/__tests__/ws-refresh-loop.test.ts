@@ -40,9 +40,12 @@ import {
 	stopWsRefreshLoop,
 	isWsRefreshLoopRunning,
 	wsRefreshBackoffSeconds,
+	wsRefreshDegradedMessageId,
+	WS_REFRESH_DEGRADED_AFTER_FAILURES,
 	tryAcquireWsRefreshLease,
 	releaseWsRefreshLeaseIfOurs,
 	type WsRefreshCheckDeps,
+	type WsRefreshSignal,
 } from '../ws-refresh-loop.js';
 
 const PREFIX = 'd:\\test\\ws';
@@ -386,6 +389,205 @@ describe('wsRefreshBackoffSeconds', () => {
 		// The 1 h cap binds once 16× poll exceeds it.
 		expect(wsRefreshBackoffSeconds(4, 600)).toBe(3600);
 		expect(wsRefreshBackoffSeconds(9, 3600)).toBe(3600);
+	});
+
+	test('the degraded threshold sits past a blip: 11 failures back off for 4 h 44 min at poll 120 s', () => {
+		let total = 0;
+		for (let failures = 1; failures < WS_REFRESH_DEGRADED_AFTER_FAILURES; failures++) {
+			total += wsRefreshBackoffSeconds(failures, 120);
+		}
+		expect(total).toBe(4 * 3600 + 44 * 60);
+	});
+});
+
+// ── Unit: the degraded signal (roo-extensions#5443) ───────────────────────────
+
+describe('checkWsRefreshOnce — degraded signal (roo-extensions#5443)', () => {
+	const HEAD = 'a'.repeat(40);
+	const N = WS_REFRESH_DEGRADED_AFTER_FAILURES;
+
+	const failing: WsRefreshCheckDeps['runWriter'] = async () =>
+		syntheticReport({ status: 'failed', files_failed: [{ path: 'doc.md', error: 'embedding endpoint unreachable' }] });
+	const poisoning: WsRefreshCheckDeps['runWriter'] = async () =>
+		syntheticReport({ status: 'partial', files_failed: [{ path: 'doc.md', error: 'batch 1/2 failed (embedding timeout)' }] });
+
+	/** A controllable clock; every post is recorded with the state file AS READ at post time. */
+	function signalFixture(runWriter: WsRefreshCheckDeps['runWriter']) {
+		const fx = unitFixture({ head: HEAD });
+		let ms = Date.UTC(2026, 11, 17, 18, 0, 0);
+		let refusePosts = false;
+		const posted: Array<WsRefreshSignal & { onDisk: ReturnType<typeof readWsRefreshState> }> = [];
+		fx.deps.runWriter = runWriter;
+		fx.deps.now = () => ({ iso: new Date(ms).toISOString(), ms });
+		fx.deps.signal = async (signal) => {
+			posted.push({ ...signal, onDisk: readWsRefreshState(fx.statePath) });
+			if (refusePosts) throw new Error('dashboard store unreachable');
+		};
+		return {
+			...fx,
+			posted,
+			refuse: (on: boolean) => { refusePosts = on; },
+			advance: (seconds: number) => { ms += seconds * 1000; },
+		};
+	}
+
+	/** N failing checks, each past the previous backoff; the clock is NOT advanced after the last one. */
+	async function failNTimes(fx: ReturnType<typeof signalFixture>, times: number) {
+		for (let i = 0; i < times; i++) {
+			if (i > 0) fx.advance(2_000);
+			await checkWsRefreshOnce(fx.deps);
+		}
+	}
+
+	test('below the threshold nothing is posted and no escalation is recorded', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N - 1);
+		expect(fx.posted).toEqual([]);
+		const persisted = readWsRefreshState(fx.statePath)!;
+		expect(persisted.consecutive_failures).toBe(N - 1);
+		expect(persisted.degraded_escalation).toBeNull();
+	});
+
+	test('the Nth consecutive failure posts [DEGRADED], its id already on disk', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded']);
+		const degraded = fx.posted[0];
+		expect(degraded.state.consecutive_failures).toBe(N);
+		// Persisted BEFORE the post: a crash here retries under the same id.
+		expect(degraded.onDisk?.degraded_escalation).toEqual({
+			message_id: degraded.messageId,
+			degraded_posted_at: null,
+			repaired_posted_at: null,
+		});
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toEqual({
+			message_id: degraded.messageId,
+			degraded_posted_at: expect.any(String),
+			repaired_posted_at: null,
+		});
+	});
+
+	test("a 'partial' run counts: a poison file blocking every refresh escalates too", async () => {
+		const fx = signalFixture(poisoning);
+		await failNTimes(fx, N);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded']);
+	});
+
+	test('a refused post is retried on the next backoff tick under the same id, and never re-posted once landed', async () => {
+		const fx = signalFixture(failing);
+		fx.refuse(true);
+		await failNTimes(fx, N);
+		expect(fx.posted).toHaveLength(1);
+		const openedId = fx.posted[0].messageId;
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toMatchObject({ message_id: openedId, degraded_posted_at: null });
+		expect(fx.logs.at(-1)).toMatch(/degraded signal not posted/);
+		// Still failing, still inside the backoff: the next tick retries the post.
+		fx.refuse(false);
+		const retry = await checkWsRefreshOnce(fx.deps);
+		expect(retry.reason).toBe('backoff');
+		expect(fx.posted.map((p) => [p.kind, p.messageId])).toEqual([['degraded', openedId], ['degraded', openedId]]);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toMatchObject({ message_id: openedId, degraded_posted_at: expect.any(String) });
+		// Further failing ticks do not post again.
+		fx.advance(2_000);
+		await checkWsRefreshOnce(fx.deps);
+		expect(fx.posted).toHaveLength(2);
+	});
+
+	test('the first full success posts a [REPAIRED] carrying the same id, clears the escalation, and a later episode opens a new id', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N);
+		const degradedId = fx.posted[0].messageId;
+		fx.deps.runWriter = async () => syntheticReport();
+		fx.advance(2_000);
+		const repaired = await checkWsRefreshOnce(fx.deps);
+		expect(repaired.reason).toBe('refreshed');
+		expect(fx.posted.map((p) => [p.kind, p.messageId])).toEqual([['degraded', degradedId], ['repaired', degradedId]]);
+		expect(fx.posted[1].state.last_run?.status).toBe('success');
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+		// Next episode: a new commit fails again → a second [DEGRADED], under a NEW id.
+		fx.deps.runWriter = failing;
+		fx.setHead('b'.repeat(40));
+		await failNTimes(fx, N);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded', 'repaired', 'degraded']);
+		expect(fx.posted[2].messageId).not.toBe(degradedId);
+	});
+
+	test('a refused [REPAIRED] post is retried on the next (unchanged) tick', async () => {
+		const fx = signalFixture(failing);
+		await failNTimes(fx, N);
+		fx.deps.runWriter = async () => syntheticReport();
+		fx.refuse(true);
+		fx.advance(2_000);
+		await checkWsRefreshOnce(fx.deps);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded', 'repaired']);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toMatchObject({ repaired_posted_at: null });
+		expect(fx.logs.at(-1)).toMatch(/repaired signal not posted/);
+		fx.refuse(false);
+		const retry = await checkWsRefreshOnce(fx.deps);
+		expect(retry.reason).toBe('unchanged');
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded', 'repaired', 'repaired']);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+	});
+
+	test('recovered before the [DEGRADED] landed: closed silently, no orphan [REPAIRED]', async () => {
+		const fx = signalFixture(failing);
+		fx.refuse(true);
+		await failNTimes(fx, N);
+		fx.refuse(false);
+		fx.deps.runWriter = async () => syntheticReport();
+		fx.advance(2_000);
+		await checkWsRefreshOnce(fx.deps);
+		expect(fx.posted.map((p) => p.kind)).toEqual(['degraded']);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+	});
+
+	test('a state file left by an older build escalates on its very first tick, even in backoff', async () => {
+		// The 10-15/12 incident's shape: 99 failures, no escalation record, an hour of backoff left.
+		const fx = signalFixture(failing);
+		writeFileSync(fx.statePath, JSON.stringify({
+			workspace_root: fx.deps.workspaceRoot,
+			writer: fx.deps.writer,
+			poll_seconds: 120,
+			indexed_head: '0'.repeat(40),
+			last_run: null,
+			last_error: 'run failed: fetch failed',
+			consecutive_failures: 99,
+			// Half an hour after the fixture clock starts (18:00:00Z) — deterministic backoff.
+			retry_not_before_ms: Date.UTC(2026, 11, 17, 18, 30, 0),
+			announced_delay_s: null,
+			last_refresh_ms: null,
+			updated_at: '2026-12-10T23:59:18.000Z',
+		}));
+		const result = await checkWsRefreshOnce(fx.deps);
+		expect(result.reason).toBe('backoff');
+		expect(result.ran).toBe(false);
+		expect(fx.posted.map((p) => [p.kind, p.state.consecutive_failures])).toEqual([['degraded', 99]]);
+	});
+
+	test('without a signal sink no escalation is recorded', async () => {
+		const fx = unitFixture({ head: HEAD });
+		let ms = Date.UTC(2026, 11, 17, 18, 0, 0);
+		const deps: WsRefreshCheckDeps = { ...fx.deps, runWriter: failing, now: () => ({ iso: new Date(ms).toISOString(), ms }) };
+		for (let i = 0; i < N; i++) {
+			ms += 2_000_000;
+			await checkWsRefreshOnce(deps);
+		}
+		expect(readWsRefreshState(fx.statePath)!.consecutive_failures).toBe(N);
+		expect(readWsRefreshState(fx.statePath)!.degraded_escalation).toBeNull();
+	});
+});
+
+describe('wsRefreshDegradedMessageId', () => {
+	test('is dashboard-messageId safe, bounded, and unique per episode', () => {
+		const id = wsRefreshDegradedMessageId('myia-ai-01:2025-Epita-Intelligence-Symbolique', '2026-12-17T18:00:00.123Z');
+		expect(id).toBe('ws-refresh-degraded-myia-ai-01:2025-epita-intelligence-symbolique-20261217T180000Z');
+		expect(id.length).toBeLessThanOrEqual(128);
+		expect(wsRefreshDegradedMessageId('myia-ai-01:CoursIA', '2026-12-17T18:00:00.123Z')).not.toBe(
+			wsRefreshDegradedMessageId('myia-ai-01:CoursIA', '2026-12-18T18:00:00.123Z'));
+		// Spaces, accents and an over-long name still yield a safe, bounded slug.
+		const odd = wsRefreshDegradedMessageId('myia-po-2025:Mon Projet Été ' + 'x'.repeat(200), '2026-12-17T18:00:00.123Z');
+		expect(odd).toMatch(/^[A-Za-z0-9._:-]+$/);
+		expect(odd.length).toBeLessThanOrEqual(128);
 	});
 });
 

@@ -46,6 +46,10 @@ export function getUnifiedStoreWriter(): IUnifiedStoreWriter {
       connectionTimeoutMillis: parseInt(process.env.UNIFIED_STORE_CONNECT_TIMEOUT_MS ?? '15000', 10),
       // #4731 — same idle recycling as the reader factory (30 s default).
       idleTimeoutMillis: parseInt(process.env.UNIFIED_STORE_IDLE_TIMEOUT_MS ?? '30000', 10),
+      // #5403 — lockBeaconPoolMax was declared on the writer config but never
+      // wired here, so the beacon pool stayed at its hard-coded default of 3
+      // (3 leaked beacons = no holder could arm one any more).
+      lockBeaconPoolMax: parseInt(process.env.UNIFIED_STORE_LOCK_BEACON_POOL_MAX ?? '3', 10),
     });
   } else {
     console.error('[UnifiedStore] Dual-write DISABLED — using NullUnifiedStoreWriter');

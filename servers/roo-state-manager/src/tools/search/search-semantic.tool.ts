@@ -499,7 +499,19 @@ function applyMachineOutputMalus(score: number, chunkType: unknown, content: str
 // Rollback / A-B: SEMANTIC_HARNESS_TURN_MALUS=0.
 const HARNESS_TURN_MALUS_FACTOR = 0.85;
 
-export type HarnessTurnKind = 'compaction_summary' | 'resume_prompt' | 'scheduled_prompt';
+export type HarnessTurnKind =
+    | 'compaction_summary'
+    | 'resume_prompt'
+    | 'scheduled_prompt'
+    // #5367: recognised AT EXTRACTION, never from the content — a command body
+    // carries no envelope (`# Coordination Multi-Agent RooSync…` reads as prose).
+    // The transcript marks the harness-written user turns with `isMeta`, and the
+    // invocation record right before a command body tells that body from the
+    // other harness turns (skill bodies, one-shot prompts, cross-session
+    // messages…). The extractor stamps the kind on the message; every part of
+    // its split carries it in the point payload.
+    | 'command_expansion'
+    | 'meta_turn';
 
 /**
  * The exact openings, taken from the WRITERS rather than from memory:
@@ -598,11 +610,6 @@ export function effectiveHarnessTurnKindOf(carried: string | null | undefined, c
     return (carried as HarnessTurnKind | null | undefined) ?? classifyHarnessTurn(content);
 }
 
-function applyHarnessTurnMalus(score: number, content: string): { score: number; kind: HarnessTurnKind | null } {
-    const kind = effectiveHarnessTurnKind(content);
-    return kind ? { score: score * HARNESS_TURN_MALUS_FACTOR, kind } : { score, kind: null };
-}
-
 // ============================================================
 // #4992 (1) — an agent-written REPORT is not human-authored prose
 // ============================================================
@@ -624,7 +631,9 @@ function applyHarnessTurnMalus(score: number, content: string): { score: number;
 // blanket authorship malus was implemented and MEASURED on the live bench: it
 // de-ranked the keepers as well and took q4 from 1/4 to 0/4. The
 // discriminator is the FORM of the opening — the report opener — read from the
-// turns themselves.
+// turns themselves. That measurement stands; the coarser AUTHORSHIP class of
+// #4992 was nevertheless kept by decision ai-01 on 2026-12-14 as PROVENANCE
+// ONLY — no de-rank, no slot eviction — see the assistant-turn block below.
 //
 // RX133 (user, 2026-11-01, option c): exclusion by FORM, never by a free
 // substring. Every pattern below is anchored at the opening and carries report
@@ -747,6 +756,212 @@ function applyAgentReportMalus(
 ): { score: number; kind: AgentReportKind | null } {
     const kind = effectiveAgentReportKind(content, role);
     return kind ? { score: score * AGENT_REPORT_MALUS_FACTOR, kind } : { score, kind: null };
+}
+
+// ============================================================
+// #4992 (a)/(iii) — an ASSISTANT turn is not a human passage: PROVENANCE
+// ============================================================
+//
+// Decision ai-01, 2026-12-13 (comment 7671875413, option (a) of #4992):
+// "un chunk role assistant n'est pas un passage humain". The three classes
+// above discriminate by FORM (machine markers, harness envelopes, report
+// openers); this one discriminates by AUTHORSHIP: `payload.role ===
+// 'assistant'` is agent-written text, and rubric (a) of q4 asks for passages
+// that establish a human decision. The report rule above keeps separating
+// report prose from decision prose INSIDE that class; this rule says the
+// class itself cannot satisfy the rubric.
+//
+// Re-cut by decision (iii) (ai-01, 2026-12-14, comment 7683058568):
+// PROVENANCE ONLY. The class CARRIES the authorship (`assistant_turn_kind`)
+// so the q4 rubric can tell an assistant turn from a human one; it does NOT
+// de-rank (no score factor — the rendered output and the ranking are those of
+// `main`) and does NOT take a passage slot. The measurement below is why: an
+// authorship MALUS was measured and it cost q4; the provenance alone costs
+// nothing, and a red that tells the truth is worth more than a green carried
+// by the passages the rule rejects.
+//
+//   2026-11-28 (bench #2609, 15:39Z, submodule 79887626): a blanket
+//   authorship malus was implemented and measured; it de-ranked the q4
+//   keepers ("J'ai lu tes deux réponses…", "Trois arbitrages sont ouverts…",
+//   "#2128 est encore ouverte…") — all `role: assistant` — and took q4 from
+//   1/4 to 0/4. It was withdrawn in favour of the FORM-based report rule.
+//   2026-12-13 (live replay against the main build, 19:46:59Z): the
+//   qualifying passages of the `epic-wording` q4 formulation were all
+//   `role: assistant`. "assistant is never a human passage" and "no q4
+//   wording regresses" therefore cannot both hold; q4 stays red with the rule
+//   alone (0/4 simulated on `main`), and that red is honest (#4992 [RESULT],
+//   decision (iii)).
+//
+// Never dropped: the chunk stays in the index and in the result, as on main.
+//
+// ONE CLASS, ONE PROVENANCE: the authorship kind is carried only on chunks no
+// stronger class already recognised — a RECOGNISED tool result is machine
+// output, a compaction summary is a harness turn, a cycle report is an agent
+// report; labelling them again as assistant prose would count one chunk under
+// two non-human origins. An UNRECOGNISED tool result is prose by the #4352
+// residue: it is then carried as assistant prose, exactly once. The same holds
+// for a continuation: when its parent (part 1) is recognised by a stronger
+// class, the kind the continuation's own opening earned is released
+// (`classifyToolContinuations`), and the report counts the kinds on that final
+// state.
+//
+// Rollback / A-B: SEMANTIC_ASSISTANT_TURN_PROVENANCE=0. The switch covers the
+// WHOLE handling — carried kind and q4 rubric — like
+// SEMANTIC_AGENT_REPORT_MALUS=0 for the report class, so the rollback cannot
+// be half-applied.
+
+export type AssistantTurnKind = 'assistant_turn';
+
+/**
+ * #4992 (a): authorship of the payload, never of the snippet. `role` is the
+ * structural field the indexer stores per message; it is the only provenance
+ * the store carries (`role: "user"` says nothing about who wrote the line —
+ * the harness writes into that role too, measured 2026-11-30).
+ */
+export function classifyAssistantTurn(role?: string | null): AssistantTurnKind | null {
+    return String(role ?? '') === 'assistant' ? 'assistant_turn' : null;
+}
+
+/** #4992 (iii): rollback / A-B flag — read at call time so tests can toggle it post-import. */
+export function isAssistantTurnProvenanceEnabled(): boolean {
+    return process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE !== '0';
+}
+
+/** #4992 (iii): the POLICY-aware form — what the engine actually carries. */
+export function effectiveAssistantTurnKind(role?: string | null): AssistantTurnKind | null {
+    if (!isAssistantTurnProvenanceEnabled()) return null;
+    return classifyAssistantTurn(role);
+}
+
+/**
+ * #4992 (iii): the POLICY applied to a chunk that may CARRY the kind the engine
+ * recognised (`assistant_turn_kind`). The carried kind is honoured only when
+ * the policy is on, so the rollback switch covers the whole handling — same
+ * contract as #4939's effectiveHarnessTurnKindOf and #4992's report form.
+ */
+export function effectiveAssistantTurnKindOf(
+    carried: string | null | undefined,
+    role?: string | null,
+): AssistantTurnKind | null {
+    if (!isAssistantTurnProvenanceEnabled()) return null;
+    return (carried as AssistantTurnKind | null | undefined) ?? classifyAssistantTurn(role);
+}
+
+// ============================================================
+// #4992 (iv) — AUTHORSHIP BINS: human_passages / agent_syntheses / indeterminate
+// ============================================================
+//
+// Decision ai-01, 2026-12-14 (roo-extensions#5388, option (b) of #4992 (iv)):
+// rule (a) of q4 asks whether a HUMAN decision passage is on the page. The
+// classes above answer "is this prose?" by FORM; the bins answer "who wrote
+// it?" by AUTHOR — the axis the measured false positives of 13/12 defeated:
+// a DELIVERED body carrying only `</cross-session-message>` and a chunk
+// opening with `<tool-use-id>…<output-file>` are both stored in the `user`
+// role and were both counted as human prose by the form rules.
+//
+// The provenance is structural, never a text-shape heuristic:
+//  - Claude Code archives (`source: 'claude-code'`) are the only ones that
+//    carry a usable author: the indexer stores the JSONL role
+//    (`user`/`assistant`), and the harness writes into `user` only through
+//    the deterministic envelopes listed below. A `user` chunk whose content
+//    matches one of them is NOT a human passage.
+//  - Roo/Zoo archives carry NO author: `TaskArchiver.ts:73` and
+//    `ChunkExtractor.ts:721` derive the role from an `author` field Zoo never
+//    assigns, so an agent turn is stored as `user` too (measured 13/12:
+//    332/333 user, the one assistant being a synthetic test task). Their
+//    chunks are `indeterminate`, outside both bins (decision (b)).
+//  - any other/missing source or role is `indeterminate` (fail-closed).
+//
+// The exclusion list is the one of the 13/12 measurement (Méthode of #5388),
+// with the same positional rules, plus the two measured false positives —
+// condition 2 of the decision makes them witnesses. NO heuristic of length,
+// vocabulary or style enters this classifier: a rule that guesses "this looks
+// agent-written" is exactly what (iv) replaces.
+//
+// PROVENANCE ONLY, like (iii): no score factor, no slot eviction, no dropped
+// chunk. The bin is CARRIED (`authorship_bin`) for the q4 rubric and counted
+// in the diagnostic. Rollback / A-B: SEMANTIC_AUTHORSHIP_BINS=0 removes the
+// carried bin, the diagnostic counters and the rubric requirement wholesale.
+
+export type AuthorshipBin = 'human_passages' | 'agent_syntheses' | 'indeterminate';
+
+/**
+ * #4992 (iv): a deterministic non-human envelope inside the Claude Code `user`
+ * role — the list of the 13/12 measurement, positional rules included
+ * (start-of-content vs anywhere).
+ */
+export type HumanPassageExclusionKind =
+    | 'tool_result'
+    | 'local_command'
+    | 'cross_session'
+    | 'task_notification'
+    | 'interrupted'
+    | 'caveat'
+    | 'system_reminder'
+    | 'tool_use_envelope';
+
+const HUMAN_PASSAGE_EXCLUSIONS: ReadonlyArray<{ kind: HumanPassageExclusionKind; pattern: RegExp }> = [
+    { kind: 'tool_result', pattern: /^\[tool_result\] Result:/ },
+    { kind: 'local_command', pattern: /<local-command-stdout>|<command-name>/ },
+    // The OPENING tag of the envelope and its CLOSING tag: the 13/12 finding
+    // counted a DELIVERED body that only carries `</cross-session-message>`
+    // (the opening sat in the previous message, the chunk was cut on the
+    // body). Condition 2 of the decision makes it a witness — it must fall out
+    // of the human bin, and only a deterministic marker can put it there.
+    { kind: 'cross_session', pattern: /<\/?cross-session-message/ },
+    { kind: 'task_notification', pattern: /<task-notification>/ },
+    { kind: 'interrupted', pattern: /^\[Request interrupted/ },
+    { kind: 'caveat', pattern: /Caveat: The messages below/ },
+    { kind: 'system_reminder', pattern: /^\s*<system-reminder>/ },
+    // 13/12 finding 1, second witness: an UNRECOGNISED tool turn opening with
+    // the synthetic `<tool-use-id>…<output-file>` envelope. The machine-output
+    // classifier does not know it; the deterministic opening does.
+    { kind: 'tool_use_envelope', pattern: /^\s*<tool-use-id>/ },
+];
+
+/** #4992 (iv): the deterministic envelope this content opens with (or carries), or null. */
+export function classifyHumanPassageExclusion(content: string): HumanPassageExclusionKind | null {
+    const head = String(content ?? '').trimStart();
+    if (!head) return null;
+    for (const exclusion of HUMAN_PASSAGE_EXCLUSIONS) {
+        if (exclusion.pattern.test(head)) return exclusion.kind;
+    }
+    return null;
+}
+
+/** #4992 (iv): rollback / A-B flag — read at call time so tests can toggle it post-import. */
+export function isAuthorshipBinsEnabled(): boolean {
+    return process.env.SEMANTIC_AUTHORSHIP_BINS !== '0';
+}
+
+/**
+ * #4992 (iv): the authorship bin of a chunk, from STRUCTURAL provenance only.
+ *
+ * Returns null for a chunk the deterministic markers prove is not human prose:
+ * tool output and harness envelopes are neither a human passage nor an agent
+ * synthesis, so they stay OUT of the three counters (the machine-output and
+ * harness-turn counters already observe them).
+ */
+export function classifyAuthorshipBin(
+    source: string | null | undefined,
+    role: string | null | undefined,
+    content: string,
+): AuthorshipBin | null {
+    if (source !== 'claude-code') return 'indeterminate';
+    const author = String(role ?? '');
+    if (author === 'assistant') return 'agent_syntheses';
+    if (author !== 'user') return 'indeterminate';
+    return classifyHumanPassageExclusion(content) === null ? 'human_passages' : null;
+}
+
+/** #4992 (iv): the POLICY-aware form — what the engine actually carries. */
+export function effectiveAuthorshipBin(
+    source: string | null | undefined,
+    role: string | null | undefined,
+    content: string,
+): AuthorshipBin | null {
+    if (!isAuthorshipBinsEnabled()) return null;
+    return classifyAuthorshipBin(source, role, content);
 }
 
 function getCachedQueryEmbedding(query: string): number[] | null {
@@ -1065,6 +1280,22 @@ interface RawSearchResult {
      */
     agentReportKind?: AgentReportKind | null;
     /**
+     * #4992 (a)/(iii): `assistant_turn` when this chunk is agent-authored prose
+     * (the payload's role is `assistant`) and no stronger class already
+     * recognised it, or null/absent for a human turn. PROVENANCE only: carried
+     * for the q4 rubric, never a de-rank and never a dropped chunk (decision
+     * (iii), ai-01 2026-12-14).
+     */
+    assistantTurnKind?: AssistantTurnKind | null;
+    /**
+     * #4992 (iv): the authorship bin derived from the payload's `source` and
+     * `role` — `human_passages` / `agent_syntheses` / `indeterminate` — or null
+     * when a deterministic marker proves the turn is neither (tool output,
+     * harness envelope). Carried for the q4 rubric and the diagnostic;
+     * PROVENANCE only, never a score.
+     */
+    authorshipBin?: AuthorshipBin | null;
+    /**
      * Set only on split continuations (part > 1); absent means the chunk is whole.
      * 'tool_result' = the parent chunk IS machine output (any recognised kind -
      * the exact kind travels in machineOutputKind); 'not_tool_result' = the parent
@@ -1184,6 +1415,16 @@ interface GroupedTask {
         // REPORT from the slots reserved for human-authored passages (the snippet
         // may start anywhere, so re-classifying it there would miss the opening).
         agent_report_kind?: AgentReportKind | null;
+        // #4992 (a)/(iii): carried so the q4 rubric can tell an assistant turn
+        // from a human-authored passage (the snippet is cut around the query;
+        // the role is not reliably in it, so the carried kind is read instead).
+        // Provenance only — the passage-slot composition ignores it (decision (iii)).
+        assistant_turn_kind?: AssistantTurnKind | null;
+        // #4992 (iv): the authorship bin derived from the author (source + role)
+        // and the deterministic envelopes — carried for the q4 rubric and the
+        // diagnostic. Absent when a marker proves the turn is neither human nor
+        // agent prose (tool output, harness envelope).
+        authorship_bin?: AuthorshipBin | null;
         tool_continuation_status?: RawSearchResult['toolContinuationStatus'];
         chunk_type: string | undefined;
         role: string | undefined;
@@ -1242,7 +1483,15 @@ async function classifyToolContinuations(
             // parent with the SAME classifier as every other chunk.
             // #4992: 'role' — the agent-report classifier never reads the form
             // alone; the parent's role is what tells a report from a human turn.
-            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role'] },
+            // #5367: 'harness_turn_kind' — a harness-written user turn (command
+            // body, skill body, …) is a property of the WHOLE message and its
+            // part 1 carries the kind; without it a continuation of a command body
+            // could only be certified human prose.
+            // #4992 (iv): 'source' — the authorship bin of a continuation is its
+            // parent's, source included. One message, one provenance: the source
+            // read here is the one stored on the parent point, never the one the
+            // continuation fragment carries.
+            with_payload: { include: ['content', 'content_summary', 'chunk_index', 'chunk_type', 'role', 'harness_turn_kind', 'source'] },
             with_vector: false,
         });
         for (const point of points ?? []) {
@@ -1263,8 +1512,18 @@ async function classifyToolContinuations(
             // #4992 bench task was returned as the TOP passage, with no kind).
             // The continuation inherits the kind the parent was recognised by,
             // under the same policy switch as every other consumer.
-            const parentHarnessKind = original ? effectiveHarnessTurnKind(original) : null;
+            const parentHarnessKind = original ? effectiveHarnessTurnKindOf(point.payload?.harness_turn_kind, original) : null;
             const parentAgentReportKind = original ? effectiveAgentReportKind(original, point.payload?.role) : null;
+            // #4992 (a)/(iii): authorship is a property of the WHOLE message as
+            // well: the continuation is judged on its parent's role (part 1 of
+            // the same message) — a continuation carries no role of its own to
+            // consult. The kind is CARRIED for provenance only: no score change,
+            // so the rendered output stays that of `main`. When a stronger class
+            // already recognised the parent (machine output, harness envelope,
+            // agent report) the chunk is already labelled once.
+            const parentAssistantKind = (original && parentKind === null && !parentHarnessKind && !parentAgentReportKind)
+                ? effectiveAssistantTurnKind(point.payload?.role)
+                : null;
             for (const result of parents.get(String(point.id)) ?? []) {
                 if (!original) continue;
                 // 'not_tool_result' is reserved for a PROVEN non-machine parent
@@ -1286,6 +1545,38 @@ async function classifyToolContinuations(
                     result.relevance = interpretScore(result.score);
                     diagnostics.agentReportCarried[parentAgentReportKind] = (diagnostics.agentReportCarried[parentAgentReportKind] ?? 0) + 1;
                 }
+                if (result.assistantTurnKind && (parentKind || parentHarnessKind || parentAgentReportKind)) {
+                    // ONE CLASS, ONE PROVENANCE, on this path too. Read alone, the
+                    // continuation's opening is prose written in the assistant role,
+                    // so it earned the authorship kind where the results were mapped;
+                    // its parent just proved a stronger origin (part 2+ of a split
+                    // cycle report is the measured case). The chunk is labelled by
+                    // that class alone, as its part 1 is.
+                    result.assistantTurnKind = null;
+                } else if (parentAssistantKind && !result.assistantTurnKind
+                    && !result.machineOutputKind && !result.harnessTurnKind && !result.agentReportKind) {
+                    // Provenance only: the kind travels, the score does not move.
+                    // A continuation that earned a STRONGER class of its own at the
+                    // mapping (its own opening reads as a report, a compaction
+                    // summary, or machine output) keeps that class alone — one
+                    // chunk, one non-human origin, counted once. Inheriting the
+                    // parent's authorship kind here would label the chunk twice
+                    // and inflate `assistant_turn_provenance.carried` (P2 of the
+                    // independent review of ms#2174).
+                    result.assistantTurnKind = parentAssistantKind;
+                }
+                // #4992 (iv): authorship is a property of the WHOLE message on
+                // this path too — a continuation carries no opening of its own
+                // to test, so its bin is the parent's (part 1), read from the
+                // parent's role and content. Source, role and content are the
+                // parent's THREE TOGETHER: mixing the fragment's source with the
+                // parent's role promoted a parent text on the strength of another
+                // message's provenance (P3 of the NanoClaw review of ms#2185).
+                // In practice the two agree — `splitChunk` spreads the
+                // message-level `source` and `role` into every part — but the
+                // parent is the reference, and a parent whose source was not
+                // retrieved stays `indeterminate` (fail-closed).
+                result.authorshipBin = effectiveAuthorshipBin(point.payload?.source, point.payload?.role, original);
                 diagnostics.classified++;
             }
         }
@@ -1296,6 +1587,12 @@ async function classifyToolContinuations(
     for (const result of candidates) {
         if (!result.toolContinuationStatus) {
             result.toolContinuationStatus = 'unknown';
+            // #4992 (iv): an unresolved continuation has no certifiable author
+            // either — fail-closed, like its status. Under the SAME switch as
+            // every other write of the bin: this function still runs with the
+            // bins off (the machine-output malus is on by default), and nothing
+            // must be carried then (P2 of the NanoClaw review of ms#2185).
+            if (isAuthorshipBinsEnabled()) result.authorshipBin = 'indeterminate';
             diagnostics.unresolved.push(result.metadata.chunk_id ?? result.originalChunkId ?? result.taskId);
         }
     }
@@ -1318,6 +1615,8 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                 ...(r.machineOutputKind ? { machine_output_kind: r.machineOutputKind } : {}),
                 ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                 ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
+                ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
+                ...(r.authorshipBin ? { authorship_bin: r.authorshipBin } : {}),
                 ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                 chunk_type: r.metadata.chunk_type,
                 role: r.metadata.role,
@@ -1349,6 +1648,8 @@ function groupResultsByTask(results: RawSearchResult[]): GroupedTask[] {
                     ...(r.machineOutputKind ? { machine_output_kind: r.machineOutputKind } : {}),
                     ...(r.harnessTurnKind ? { harness_turn_kind: r.harnessTurnKind } : {}),
                     ...(r.agentReportKind ? { agent_report_kind: r.agentReportKind } : {}),
+                    ...(r.assistantTurnKind ? { assistant_turn_kind: r.assistantTurnKind } : {}),
+                    ...(r.authorshipBin ? { authorship_bin: r.authorshipBin } : {}),
                     ...(r.toolContinuationStatus ? { tool_continuation_status: r.toolContinuationStatus } : {}),
                     chunk_type: r.metadata.chunk_type,
                     role: r.metadata.role,
@@ -1579,6 +1880,11 @@ function isPassageChunk(chunk: GroupedTask['chunks'][number] | undefined): boole
         // kind is only set while the policy is on, so the rollback switch
         // restores the slot too.
         && !chunk?.agent_report_kind
+        // #4992 (iii): assistant authorship is deliberately NOT an exclusion
+        // here — decision ai-01 of 2026-12-14 removed the slot eviction. The
+        // kind stays on the chunk for the q4 rubric, which is what rejects an
+        // assistant turn as a HUMAN passage; the engine's display slots
+        // reserve passages BY FORM, as on `main`.
         && chunk?.tool_continuation_status !== 'unknown';
 }
 
@@ -1835,7 +2141,7 @@ export async function collectAdjacentPassageCandidates(
                 },
                 limit: 12,
                 with_vector: false,
-                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index'] },
+                with_payload: { include: ['message_index', 'role', 'content', 'timestamp', 'chunk_index', 'harness_turn_kind'] },
             });
             const points = Array.isArray(scrollResult?.points)
                 ? scrollResult.points
@@ -1862,10 +2168,17 @@ export async function collectAdjacentPassageCandidates(
                 // the anchored classifier applies to it — a neighbouring compaction
                 // summary must not be promoted as the group's representative, and
                 // the stored chunk must carry the kind it was judged by.
-                const harnessKind = effectiveHarnessTurnKind(excerpt);
+                // #5367: a neighbour the transcript marked as harness-written (a
+                // command body) opens with no envelope — its carried kind is the
+                // only thing that tells it.
+                const harnessKind = effectiveHarnessTurnKindOf(turn.payload?.harness_turn_kind, excerpt);
                 // #4992: same contract for the agent REPORT — a neighbouring cycle
                 // report must not be promoted as the group's representative either.
                 const agentKind = effectiveAgentReportKind(excerpt, role);
+                // #4992 (iii): an assistant neighbour is NOT skipped. Decision
+                // ai-01 of 2026-12-14 removed the adjacent-promotion skip with
+                // the malus: the promoted chunk is composed as on `main`, and
+                // the q4 rubric judges the role it carries.
                 if (!isPassageChunk({
                     snippet: excerpt,
                     chunk_type: 'message_exchange',
@@ -2334,7 +2647,7 @@ export const searchTasksByContentTool = {
             const ANN_MAX_OFFSET = 10000;
             // Payload whitelist shared by the first window and the refill windows, so both
             // read exactly the same fields.
-            const ANN_PAYLOAD_INCLUDE = ['task_id', 'timestamp', 'chunk_type', 'content', 'content_summary', 'workspace', 'workspace_name', 'source', 'chunk_id', 'task_title', 'role', 'model', 'tool_name', 'has_error', 'host_os', 'message_index', 'total_messages', 'original_chunk_id', 'chunk_index'];
+            const ANN_PAYLOAD_INCLUDE = ['task_id', 'timestamp', 'chunk_type', 'content', 'content_summary', 'workspace', 'workspace_name', 'source', 'chunk_id', 'task_title', 'role', 'model', 'tool_name', 'has_error', 'host_os', 'message_index', 'total_messages', 'original_chunk_id', 'chunk_index', 'harness_turn_kind'];
             // #936: offset passthrough — pagination cursor for broad queries on the
             // 14M+ vector collection. Sent only when strictly positive so the
             // historical no-offset request shape (and its tests) stay unchanged.
@@ -2463,7 +2776,13 @@ export const searchTasksByContentTool = {
                 // scales — the coarse `chunk_type` cannot see these envelopes.
                 // The POLICY form: with the rollback switch off, a harness turn
                 // is an ordinary turn again on every scale (score, ramps, kind).
-                const harnessKind = effectiveHarnessTurnKind(fullContent);
+                // #5367: a harness turn that opens with NO envelope — a slash-command
+                // body, any other harness-written user turn — is recognised where the
+                // transcript can tell it, at extraction, and the point carries the
+                // kind. Read the CARRIED kind first, exactly like the rubric does
+                // (`effectiveHarnessTurnKindOf`); the content classifier stays the
+                // fallback for a point written before #5367.
+                const harnessKind = effectiveHarnessTurnKindOf(result.payload?.harness_turn_kind, fullContent);
                 // #4992: an agent REPORT is a third KIND of evidence, classified
                 // once, from the same full content, before both scales. It is
                 // agent-authored prose (a cycle report), not a human-authored
@@ -2499,7 +2818,11 @@ export const searchTasksByContentTool = {
                 }
                 // #4939: harness-turn de-rank — de-ranked, never dropped, so this one
                 // deliberately does NOT feed the `return null` above.
-                const harness = applyHarnessTurnMalus(machine.score, fullContent);
+                // #5367: the score follows the kind READ above (carried or classified);
+                // re-classifying the content here would drop every carried kind.
+                const harness = harnessKind
+                    ? { score: machine.score * HARNESS_TURN_MALUS_FACTOR, kind: harnessKind }
+                    : { score: machine.score, kind: null };
                 if (harness.kind) {
                     harnessTurnApplied++;
                     harnessTurnByKind[harness.kind] = (harnessTurnByKind[harness.kind] || 0) + 1;
@@ -2511,6 +2834,23 @@ export const searchTasksByContentTool = {
                     agentReportApplied++;
                     agentReportByKind[agentReport.kind] = (agentReportByKind[agentReport.kind] || 0) + 1;
                 }
+                // #4992 (a)/(iii): authorship PROVENANCE, not a de-rank. The kind is
+                // carried so the q4 rubric can tell an assistant turn from a
+                // human one; the score is the one the classes above computed, as
+                // on `main` — decision (iii) removed the ×0.85. ONE CLASS, ONE
+                // PROVENANCE: a chunk a stronger class already recognised
+                // (machine output, harness turn, agent report) is labelled
+                // once, by that class.
+                const assistantTurnKind = nonProse
+                    ? null
+                    : effectiveAssistantTurnKind(result.payload?.role);
+                // #4992 (iv): the AUTHORSHIP BIN — structural author (payload
+                // source + role) and the deterministic envelopes, never a
+                // text-shape heuristic. Deliberately independent of the form
+                // classes above: an agent report or a harness envelope is
+                // judged by its AUTHOR here, which is the point — a bin is not
+                // another form class.
+                const authorshipBin = effectiveAuthorshipBin(result.payload?.source, result.payload?.role, fullContent);
                 const score = agentReport.score;
                 // #2609 V3: raw ints for the handle — message_position is a display
                 // string and cannot drive a conversation_browser re-expansion.
@@ -2527,6 +2867,8 @@ export const searchTasksByContentTool = {
                     machineMalusApplied: !!machine.kind,
                     harnessTurnKind: harnessKind,
                     agentReportKind: agentReportKind,
+                    assistantTurnKind: assistantTurnKind,
+                    authorshipBin: authorshipBin,
                     originalChunkId: typeof result.payload?.original_chunk_id === 'string'
                         ? result.payload.original_chunk_id : undefined,
                     chunkIndex: typeof result.payload?.chunk_index === 'number' ? result.payload.chunk_index : undefined,
@@ -2557,7 +2899,7 @@ export const searchTasksByContentTool = {
                 };
             }).filter((result: RawSearchResult | null): result is RawSearchResult => result !== null);
 
-            const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled())
+            const continuationDiagnostics = (exclude_tool_results || isMachineOutputMalusEnabled() || isAuthorshipBinsEnabled())
                 ? await classifyToolContinuations(results, qdrant, collectionName)
                 : { classified: 0, unresolved: [] as string[], harnessCarried: {}, agentReportCarried: {} };
             // #4992: the kinds a continuation inherited from its parent are counted
@@ -2569,6 +2911,46 @@ export const searchTasksByContentTool = {
             for (const [kind, count] of Object.entries(continuationDiagnostics.agentReportCarried)) {
                 agentReportApplied += count;
                 agentReportByKind[kind as AgentReportKind] = (agentReportByKind[kind as AgentReportKind] ?? 0) + count;
+            }
+            // #4992 (iii): the authorship kinds are counted ONCE, on the final
+            // state — after every continuation has inherited its parent's kind or
+            // released the one its own opening earned — so the report never counts
+            // one chunk under two non-human origins.
+            let assistantTurnCarried = 0;
+            const assistantTurnByKind: Partial<Record<AssistantTurnKind, number>> = {};
+            for (const result of results) {
+                if (!result.assistantTurnKind) continue;
+                assistantTurnCarried++;
+                assistantTurnByKind[result.assistantTurnKind] = (assistantTurnByKind[result.assistantTurnKind] ?? 0) + 1;
+            }
+            // #4992 (iv): the authorship bins, counted once on the final state
+            // (after every continuation inherited its parent's bin). A chunk the
+            // deterministic markers prove non-human has a null bin and stays
+            // OUT of the three counters — it is neither a passage nor agent
+            // prose, and the machine-output / harness-turn counters already
+            // observe it.
+            let humanPassages = 0;
+            let agentSyntheses = 0;
+            let authorshipIndeterminate = 0;
+            let humanPassagesOther = 0;
+            if (isAuthorshipBinsEnabled()) {
+                for (const result of results) {
+                    switch (result.authorshipBin) {
+                        case 'human_passages':
+                            humanPassages++;
+                            // The 13/12 « autre » residual: the human bin is
+                            // built by EXCLUSION, so every entry in it is an
+                            // unread candidate human. Counted apart so the
+                            // unverified share stays visible (a future positive
+                            // human detector would make the two counters
+                            // diverge).
+                            humanPassagesOther++;
+                            break;
+                        case 'agent_syntheses': agentSyntheses++; break;
+                        case 'indeterminate': authorshipIndeterminate++; break;
+                        default: break;
+                    }
+                }
             }
             const adjustedResults = results.filter(result => {
                 // Provenance can reveal tool output that a fragment alone could not
@@ -2905,6 +3287,34 @@ export const searchTasksByContentTool = {
                             by_kind: agentReportByKind,
                             factor: AGENT_REPORT_MALUS_FACTOR,
                             enabled: isAgentReportMalusEnabled(),
+                        }
+                    } : {}),
+                    // #4992 (iii): assistant-authorship PROVENANCE observability, same quiet
+                    // convention. There is no factor: the class carries a kind
+                    // and never moves a score. `carried` counts assistant PROSE
+                    // chunks only (the one-class-one-provenance guard above), so a
+                    // reader does not mistake it for the share of the corpus that
+                    // is agent-authored.
+                    ...(assistantTurnCarried > 0 || !isAssistantTurnProvenanceEnabled() ? {
+                        assistant_turn_provenance: {
+                            carried: assistantTurnCarried,
+                            by_kind: assistantTurnByKind,
+                            enabled: isAssistantTurnProvenanceEnabled(),
+                        }
+                    } : {}),
+                    // #4992 (iv): authorship-bin observability, same quiet
+                    // convention. `human_passages_other` is the 13/12 « autre »
+                    // residual inside the human bin — today the whole bin, by
+                    // construction (the bin is an exclusion list; no positive
+                    // human form exists), rendered so the unverified share is
+                    // visible rather than assumed clean.
+                    ...(humanPassages > 0 || agentSyntheses > 0 || authorshipIndeterminate > 0 || !isAuthorshipBinsEnabled() ? {
+                        authorship_bins: {
+                            human_passages: humanPassages,
+                            agent_syntheses: agentSyntheses,
+                            indeterminate: authorshipIndeterminate,
+                            human_passages_other: humanPassagesOther,
+                            enabled: isAuthorshipBinsEnabled(),
                         }
                     } : {}),
                     // #2609 review (MAJOR 2): the residual between the requested budget and what

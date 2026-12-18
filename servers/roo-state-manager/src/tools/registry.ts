@@ -23,6 +23,7 @@ import { getToolTimeoutMs } from '@vibesync/core/config/tool-timeouts';
 import { formatErrorForLog } from '../utils/error-format.js';
 import { getServerCapabilities, type Capability } from '@vibesync/core/utils/server-capabilities';
 import { resolveFullConversationSkeleton, hydrateTier3SkeletonFromCache } from '../utils/server-helpers.js';
+import { startEventLoopLagMonitor } from '../utils/event-loop-lag.js';
 import { ensureBackfillMarkersFresh } from '@vibesync/core/services/unified-store/pg-backfill-marker';
 
 // 511396f0: Lazy-loaded heavy modules — these pull deep ESM dependency chains
@@ -132,6 +133,7 @@ export function registerCallToolHandler(
         const cache = state.conversationCache as any as Map<string, import('../services/unified-store/types.js').StoredConversation>;
 
         const toolCallStart = Date.now();
+        const loopLag = startEventLoopLagMonitor();
         let result: CallToolResult;
 
         // #1635: Capability guard — check degraded capabilities before executing tool.
@@ -888,6 +890,7 @@ export function registerCallToolHandler(
             registryLogger.error(`Tool call FAILED: ${name}`, {
                 tool: name,
                 elapsed: `${elapsed}ms`,
+                loopLagMax: `${loopLag.read()}ms`,
                 error: errInfo.message,
                 stack: errInfo.stack
             });
@@ -897,12 +900,13 @@ export function registerCallToolHandler(
         // Log successful tool calls with duration
         const elapsed = Date.now() - toolCallStart;
         const isError = result?.isError === true;
+        const loopLagMax = `${loopLag.read()}ms`;
         if (isError) {
-            registryLogger.warn(`Tool call returned error: ${name}`, { tool: name, elapsed: `${elapsed}ms` });
+            registryLogger.warn(`Tool call returned error: ${name}`, { tool: name, elapsed: `${elapsed}ms`, loopLagMax });
         } else if (elapsed > 5000) {
-            registryLogger.warn(`Tool call SLOW: ${name}`, { tool: name, elapsed: `${elapsed}ms` });
+            registryLogger.warn(`Tool call SLOW: ${name}`, { tool: name, elapsed: `${elapsed}ms`, loopLagMax });
         } else {
-            registryLogger.info(`Tool call OK: ${name}`, { tool: name, elapsed: `${elapsed}ms` });
+            registryLogger.info(`Tool call OK: ${name}`, { tool: name, elapsed: `${elapsed}ms`, loopLagMax });
         }
 
         // #1609: Auto-heartbeat on any successful tool call

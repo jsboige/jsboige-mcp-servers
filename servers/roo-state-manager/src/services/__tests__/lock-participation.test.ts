@@ -9,8 +9,8 @@
  *   - each election has its own flag, either satisfies the gate;
  *   - the gate stays false until a production primitive actually ran.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { promises as fs } from 'fs';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { promises as fs, existsSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import {
@@ -60,6 +60,12 @@ describe('production primitives raise the participation flags — #4352 W2', () 
         __resetLockParticipationForTests();
         sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'rsm-4352-w2-'));
         lockPath = path.join(sandbox, 'participation.lock');
+    });
+
+    afterEach(async () => {
+        // #5424: the sandbox leaves with its test — nothing accumulates in os.tmpdir().
+        await fs.rm(sandbox, { recursive: true, force: true });
+        expect(existsSync(sandbox)).toBe(false);
     });
 
     it('tryAcquireWorkerALeaderLock marks participation even when it stays follower', async () => {

@@ -10,8 +10,8 @@
  * @see docs/roosync/convergence-v1-v2-analysis-20251022.md Phase 1.1
  */
 
-import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, unlinkSync } from 'fs';
-import { join, dirname } from 'path';
+import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, promises as fsp } from 'fs';
+import { join, dirname, resolve } from 'path';
 import { tmpdir } from 'os';
 
 // ANSI color codes for console output
@@ -118,6 +118,82 @@ function metadataReplacer(_key: string, value: unknown): unknown {
     return value;
 }
 
+export const LOG_CLEANUP_DELAY_MS = 30_000;
+
+const scheduledLogCleanups = new Set<string>();
+
+/**
+ * Schedule the retention sweep of a log directory, once per directory per process.
+ * Resolves true when this call scheduled it, false when it was already scheduled.
+ */
+export function scheduleLogCleanup(
+    logDir: string,
+    filePrefix: string,
+    retentionDays: number,
+    delayMs: number = LOG_CLEANUP_DELAY_MS
+): boolean {
+    const key = resolve(logDir);
+    if (scheduledLogCleanups.has(key)) {
+        return false;
+    }
+    scheduledLogCleanups.add(key);
+    // Deferred and asynchronous: the directory holds thousands of files, and a synchronous sweep at each construction blocked the event loop for seconds.
+    const timer = setTimeout(() => {
+        // Nothing awaits this promise: a rejection left alone would terminate the process.
+        cleanupOldLogFiles(logDir, filePrefix, retentionDays).catch((error) => {
+            console.error('[Logger] Error during log cleanup:', error);
+        });
+    }, delayMs);
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+    return true;
+}
+
+function isNotFound(error: unknown): boolean {
+    return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT';
+}
+
+/**
+ * Remove the log files past the retention period. Resolves with the number removed.
+ */
+export async function cleanupOldLogFiles(logDir: string, filePrefix: string, retentionDays: number): Promise<number> {
+    let removed = 0;
+    let files: string[];
+    try {
+        files = await fsp.readdir(logDir);
+    } catch (error) {
+        if (!isNotFound(error)) {
+            console.error('[Logger] Error during log cleanup:', error);
+        }
+        return removed;
+    }
+
+    const now = Date.now();
+    const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
+    for (const file of files) {
+        if (!file.startsWith(filePrefix) || !file.endsWith('.log')) {
+            continue;
+        }
+
+        const filePath = join(logDir, file);
+        try {
+            const stats = await fsp.stat(filePath);
+            if (now - stats.mtimeMs > retentionMs) {
+                await fsp.unlink(filePath);
+                removed++;
+                console.error(`[Logger] Cleaned up old log file: ${file}`);
+            }
+        } catch (error) {
+            // ENOENT: another process swept the same directory meanwhile.
+            if (!isNotFound(error)) {
+                console.error('[Logger] Error during log cleanup:', error);
+            }
+        }
+    }
+    return removed;
+}
+
 export class Logger {
     private logDir: string;
     private filePrefix: string;
@@ -157,8 +233,7 @@ export class Logger {
         // Initialize current log file
         this.currentLogFile = this.getLogFilePath();
 
-        // Perform initial cleanup of old logs
-        this.cleanupOldLogs();
+        scheduleLogCleanup(this.logDir, this.filePrefix, this.retentionDays);
     }
 
     /**
@@ -358,38 +433,6 @@ export class Logger {
             console.error(`[Logger] Log rotated to: ${this.currentLogFile}`);
         } catch (error) {
             console.error('[Logger] Failed to rotate log:', error);
-        }
-    }
-
-    /**
-     * Clean up old log files beyond retention period
-     */
-    private cleanupOldLogs(): void {
-        try {
-            if (!existsSync(this.logDir)) {
-                return;
-            }
-
-            const now = Date.now();
-            const retentionMs = this.retentionDays * 24 * 60 * 60 * 1000;
-
-            const files = readdirSync(this.logDir);
-            for (const file of files) {
-                if (!file.startsWith(this.filePrefix) || !file.endsWith('.log')) {
-                    continue;
-                }
-
-                const filePath = join(this.logDir, file);
-                const stats = statSync(filePath);
-                const age = now - stats.mtimeMs;
-
-                if (age > retentionMs) {
-                    unlinkSync(filePath);
-                    console.error(`[Logger] Cleaned up old log file: ${file}`);
-                }
-            }
-        } catch (error) {
-            console.error('[Logger] Error during log cleanup:', error);
         }
     }
 

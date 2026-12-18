@@ -14,7 +14,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,13 +38,21 @@ const STUBS: Record<string, string> = {
   // The run's totals are the test's, through the env: what is under test is
   // what the script DOES with them.
   'services/unified-store/heal-frozen-ends.js': `
+    import { writeFileSync } from 'node:fs';
     const ZERO = { healed: 0, partial: 0, 'not-frozen': 0, 'no-transcript': 0, 'not-in-store': 0, 'no-anchor': 0,
                    'already-complete': 0, 'ambiguous-anchor': 0, 'write-failed': 0, error: 0 };
-    export async function healFrozenSessions() {
+    export async function healFrozenSessions(options) {
+      // What the script passed, minus what JSON cannot carry: the test reads it back.
+      const { writer, resolveTranscript, onReport, ...rest } = options;
+      if (process.env.HEAL_CLI_OPTIONS_FILE) writeFileSync(process.env.HEAL_CLI_OPTIONS_FILE, JSON.stringify(rest));
       const byStatus = { ...ZERO, ...JSON.parse(process.env.HEAL_CLI_BY_STATUS ?? '{}') };
       const processed = Object.values(byStatus).reduce((sum, count) => sum + count, 0);
-      return { reports: [], totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0,
-        slicesSplit: Number(process.env.HEAL_CLI_SLICES_SPLIT ?? 0) } };
+      return { reports: JSON.parse(process.env.HEAL_CLI_REPORTS ?? '[]'),
+               totals: { scanned: processed, processed, byStatus, rowsPlanned: 0, rowsWritten: 0,
+                         slicesSplit: Number(process.env.HEAL_CLI_SLICES_SPLIT ?? 0),
+                         notReached: Number(process.env.HEAL_CLI_NOT_REACHED ?? 0),
+                         notHealed: Number(process.env.HEAL_CLI_NOT_HEALED ?? 0),
+                         stoppedByDeadline: process.env.HEAL_CLI_CROSSED === '1' } };
     }
     export async function fillSeqGaps(taskId) {
       const report = JSON.parse(process.env.HEAL_CLI_FILL_REPORT ?? '{"status":"no-gaps","gaps":[]}');
@@ -54,6 +62,35 @@ const STUBS: Record<string, string> = {
 };
 
 let root: string;
+
+/** A temp RSM root holding the real script and the stub build; returned as `root`. */
+function makeRoot(): string {
+  const made = mkdtempSync(path.join(tmpdir(), 'rsm-heal-cli-test-'));
+  mkdirSync(path.join(made, 'scripts', 'lib'), { recursive: true });
+  copyFileSync(
+    path.join(SCRIPTS, 'heal-frozen-claude-sessions.mjs'),
+    path.join(made, 'scripts', 'heal-frozen-claude-sessions.mjs')
+  );
+  copyFileSync(
+    path.join(SCRIPTS, 'lib', 'resolve-build-dir.mjs'),
+    path.join(made, 'scripts', 'lib', 'resolve-build-dir.mjs')
+  );
+  writeFileSync(path.join(made, 'package.json'), '{"type":"module"}');
+  for (const [rel, source] of Object.entries(STUBS)) {
+    const file = path.join(made, 'build', rel);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, source);
+  }
+  return made;
+}
+
+/** This seat holds a transcript for `claude-proj--abc`. */
+function seatWithTranscript(): Record<string, string> {
+  const project = path.join(root, 'projects', 'proj');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(path.join(project, 'abc.jsonl'), '{}\n');
+  return { HEAL_CLI_PROJECT_DIR: project };
+}
 
 /** Run the real script; `byStatus` is what its heal reports for the run. */
 function runCli(
@@ -83,22 +120,7 @@ function runCli(
 
 describe('heal-frozen-claude-sessions.mjs — exit code of the run (#5266)', () => {
   beforeEach(() => {
-    root = mkdtempSync(path.join(tmpdir(), 'rsm-heal-cli-test-'));
-    mkdirSync(path.join(root, 'scripts', 'lib'), { recursive: true });
-    copyFileSync(
-      path.join(SCRIPTS, 'heal-frozen-claude-sessions.mjs'),
-      path.join(root, 'scripts', 'heal-frozen-claude-sessions.mjs')
-    );
-    copyFileSync(
-      path.join(SCRIPTS, 'lib', 'resolve-build-dir.mjs'),
-      path.join(root, 'scripts', 'lib', 'resolve-build-dir.mjs')
-    );
-    writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
-    for (const [rel, source] of Object.entries(STUBS)) {
-      const file = path.join(root, 'build', rel);
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, source);
-    }
+    root = makeRoot();
   });
 
   afterEach(() => {
@@ -173,35 +195,12 @@ describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
   const TASK = 'claude-proj--abc';
 
   beforeEach(() => {
-    root = mkdtempSync(path.join(tmpdir(), 'rsm-heal-cli-test-'));
-    mkdirSync(path.join(root, 'scripts', 'lib'), { recursive: true });
-    copyFileSync(
-      path.join(SCRIPTS, 'heal-frozen-claude-sessions.mjs'),
-      path.join(root, 'scripts', 'heal-frozen-claude-sessions.mjs')
-    );
-    copyFileSync(
-      path.join(SCRIPTS, 'lib', 'resolve-build-dir.mjs'),
-      path.join(root, 'scripts', 'lib', 'resolve-build-dir.mjs')
-    );
-    writeFileSync(path.join(root, 'package.json'), '{"type":"module"}');
-    for (const [rel, source] of Object.entries(STUBS)) {
-      const file = path.join(root, 'build', rel);
-      mkdirSync(path.dirname(file), { recursive: true });
-      writeFileSync(file, source);
-    }
+    root = makeRoot();
   });
 
   afterEach(() => {
     rmSync(root, { recursive: true, force: true });
   });
-
-  /** This seat holds a transcript for `claude-proj--abc`. */
-  function seatWithTranscript(): Record<string, string> {
-    const project = path.join(root, 'projects', 'proj');
-    mkdirSync(project, { recursive: true });
-    writeFileSync(path.join(project, 'abc.jsonl'), '{}\n');
-    return { HEAL_CLI_PROJECT_DIR: project };
-  }
 
   test('--fill-gaps without --task is refused with a clear message, before anything runs', () => {
     const run = runCli(['--fill-gaps'], {});
@@ -291,5 +290,129 @@ describe('heal-frozen-claude-sessions.mjs — --fill-gaps (#5303)', () => {
     expect(run.stdout).toContain('connection refused');
     expect(run.stdout).toContain('fill-gaps FAILED');
     expect(run.status, run.stderr).toBe(1);
+  });
+});
+
+// ─── #5320 — the --max-duration-seconds bound (review of ms#2189: these lines had no test) ───
+
+describe('heal-frozen-claude-sessions.mjs — the --max-duration-seconds bound (#5320)', () => {
+  beforeEach(() => {
+    root = makeRoot();
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('--max-duration-seconds reaches the heal in ms, and the banner says the bound', () => {
+    const seen = path.join(root, 'seen-options.json');
+    const run = runCli(['--max-duration-seconds', '90'], { healed: 2 }, 0, { HEAL_CLI_OPTIONS_FILE: seen });
+
+    expect(run.stdout).toContain('Max duration: 90 s');
+    expect(JSON.parse(readFileSync(seen, 'utf-8')).maxDurationMs).toBe(90_000);
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a run stopped at its bound says how many sessions it did not reach, and exits 3 — not 0, not "complete"', () => {
+    const run = runCli([], { healed: 5 }, 0, { HEAL_CLI_NOT_REACHED: '120', HEAL_CLI_CROSSED: '1' });
+
+    expect(run.stdout).toContain('sessions not reached: 120 (stopped at the --max-duration-seconds bound — a re-run measures them)');
+    expect(run.stdout).not.toContain('sessions not healed');
+    expect(run.stdout).toContain('DRY RUN crossed the --max-duration-seconds bound (exit 3) — 120 session(s) not reached, 0 not healed. A re-run continues from the new stored top.');
+    expect(run.stdout).not.toContain('DRY RUN complete');
+    expect(run.status, run.stdout).toBe(3);
+  });
+
+  test('sessions measured frozen and left unhealed are counted, and a LIVE run that crossed its bound exits 3', () => {
+    const run = runCli(['--apply'], { healed: 1 }, 0, { HEAL_CLI_NOT_HEALED: '3', HEAL_CLI_CROSSED: '1' });
+
+    expect(run.stdout).toContain('sessions not healed:  3 (measured frozen, stopped at the --max-duration-seconds bound — a re-run heals them from the new stored top)');
+    expect(run.stdout).toContain('LIVE heal crossed the --max-duration-seconds bound (exit 3) — 0 session(s) not reached, 3 not healed. A re-run continues from the new stored top.');
+    expect(run.stdout).not.toContain('LIVE heal complete');
+    expect(run.status, run.stdout).toBe(3);
+  });
+
+  test('a bound crossed during the last unit, with nothing left, still exits 3 — and says that nothing was left', () => {
+    const run = runCli([], { healed: 4 }, 0, { HEAL_CLI_CROSSED: '1' });
+
+    expect(run.stdout).not.toContain('sessions not reached');
+    expect(run.stdout).not.toContain('sessions not healed');
+    expect(run.stdout).toContain('DRY RUN crossed the --max-duration-seconds bound (exit 3) — 0 session(s) not reached, 0 not healed. Every session was reached and healed: the run only ran long.');
+    expect(run.status, run.stdout).toBe(3);
+  });
+
+  test('a failure comes first: a run that failed AND crossed its bound exits 1 and says FAILED', () => {
+    const run = runCli([], { error: 2, healed: 1 }, 0, { HEAL_CLI_NOT_REACHED: '40', HEAL_CLI_CROSSED: '1' });
+
+    expect(run.stdout).toContain('sessions not reached: 40');
+    expect(run.stdout).toContain('DRY RUN heal FAILED');
+    expect(run.stdout).not.toContain('crossed the --max-duration-seconds bound (exit 3)');
+    expect(run.status, run.stdout).toBe(1);
+  });
+
+  test('a run that stayed inside its bound prints none of the bound lines', () => {
+    const run = runCli([], { healed: 4 });
+
+    expect(run.stdout).not.toContain('not reached');
+    expect(run.stdout).not.toContain('not healed');
+    expect(run.stdout).not.toContain('max-duration');
+    expect(run.stdout).toContain('DRY RUN complete');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test.each([
+    ['letters', ['abc']],
+    ['a negative number', ['-5']],
+    ['no value at all', []],
+    ['another flag as its value', ['--apply']],
+  ])('--max-duration-seconds given as %s is refused with exit 2 — never read as "no bound"', (_case, value) => {
+    const run = runCli(['--apply', '--max-duration-seconds', ...value], { healed: 1 });
+
+    expect(run.stderr).toContain('--max-duration-seconds takes a number of seconds (0 or more)');
+    expect(run.status, run.stderr).toBe(2);
+    // The store was not even reached: the refusal is arg parsing.
+    expect(run.stdout).not.toContain('Writer:');
+  });
+
+  test('0 is a bound — spent before the first measure — not a refusal', () => {
+    const seen = path.join(root, 'seen-options.json');
+    const run = runCli(['--max-duration-seconds', '0'], {}, 0, {
+      HEAL_CLI_OPTIONS_FILE: seen, HEAL_CLI_NOT_REACHED: '12', HEAL_CLI_CROSSED: '1',
+    });
+
+    expect(JSON.parse(readFileSync(seen, 'utf-8')).maxDurationMs).toBe(0);
+    expect(run.stdout).toContain('sessions not reached: 12');
+    expect(run.status, run.stdout).toBe(3);
+  });
+
+  test('the help carries the option, its exit code, and that --fill-gaps does not apply it', () => {
+    const run = runCli(['--help'], {});
+
+    expect(run.stdout).toContain('[--task ID] [--max-duration-seconds S] [--fill-gaps]');
+    expect(run.stdout).toContain('never inside one session\'s heal');
+    expect(run.stdout).toContain('exits 3');
+    expect(run.stdout).toContain('NOT applied in --fill-gaps mode');
+    expect(run.status).toBe(0);
+  });
+
+  test('--fill-gaps does not list an active bound it never enforces', () => {
+    const run = runCli(['--fill-gaps', '--task', 'claude-proj--abc', '--max-duration-seconds', '60'], {}, 0, seatWithTranscript());
+
+    expect(run.stdout).toContain('Max duration: 60 s — NOT applied in --fill-gaps mode');
+    expect(run.stdout).toContain('DRY RUN complete');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a session whose plan consumed spare copies says how many — one that consumed none says nothing', () => {
+    const report = (spareCopyRows: number) => ({
+      taskId: 'claude-proj--abc', status: 'partial', lagHours: 30, rowsBefore: 10, rowsPlanned: 5, displacedRows: 0, spareCopyRows,
+    });
+
+    const withSpares = runCli([], { partial: 1 }, 0, { HEAL_CLI_REPORTS: JSON.stringify([report(4)]) });
+    expect(withSpares.stdout).toContain('claude-proj--abc  partial  10  displaced=0  spareCopies=4');
+
+    const without = runCli([], { partial: 1 }, 0, { HEAL_CLI_REPORTS: JSON.stringify([report(0)]) });
+    expect(without.stdout).toContain('claude-proj--abc  partial  10  displaced=0');
+    expect(without.stdout).not.toContain('spareCopies=');
   });
 });

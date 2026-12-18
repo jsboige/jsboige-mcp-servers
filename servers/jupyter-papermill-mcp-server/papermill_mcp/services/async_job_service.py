@@ -48,6 +48,45 @@ _PAPERMILL_BAR_RE = re.compile(
 #: Total wait stays under two seconds.
 _REPLACE_RETRY_DELAYS = (0.1, 0.2, 0.4, 0.8)
 
+#: #5432 -- ``python -m`` puts the working directory first on ``sys.path``, so
+#: a file next to the notebook named like a standard-library module
+#: (``inspect.py``, ``json.py``...) replaced the real one inside the papermill
+#: process itself. This code runs first in the driver and drops that folder
+#: from ``sys.path``. It only looks at the entries the start-up put at the head
+#: of ``sys.path`` -- the current-directory entry and the entries ``PYTHONPATH``
+#: lists -- and stops at the first entry that comes from neither. So the
+#: entries of the installation that are not that folder stay: from
+#: ``site-packages``, from ``<prefix>\DLLs`` and from the standard library's
+#: folder, the driver still starts (measured on Windows, Python 3.11, with
+#: the ``PYTHONPATH`` the service sets). The folder of the notebook goes,
+#: whatever else it is. On Windows (Python 3.11), a notebook kept in
+#: ``<prefix>\DLLs`` with that folder on ``PYTHONPATH``: the raw ``sys.path``
+#: holds it once, at the ``PYTHONPATH`` position; the filter removes that
+#: entry and ``unicodedata`` is not found any more. The kernel is another
+#: process -- it keeps its working directory and its environment, so relative
+#: reads and local imports in the notebook work as before. Standard library
+#: only (``os`` and ``sys``, both already loaded here), on every supported
+#: Python.
+DRIVER_PATH_FILTER = (
+    "import os, sys; "
+    "folder = os.path.realpath(os.getcwd()); "
+    "fed = [os.path.realpath(p) "
+    "for p in os.environ.get('PYTHONPATH', '').split(os.pathsep) if p]; "
+    "limit = next((i for i, p in enumerate(sys.path) "
+    "if p and os.path.realpath(p) not in fed), len(sys.path)); "
+    "sys.path[:limit] = ["
+    "p for p in sys.path[:limit] if p and os.path.realpath(p) != folder]; "
+)
+
+#: What the driver runs instead of ``-m papermill``: the filter, then papermill
+#: the way ``-m`` starts it (``alter_sys=True`` sets ``sys.argv[0]`` likewise).
+#: ``-P`` needs Python >= 3.11 and leaves ``PYTHONPATH`` alone; ``-I`` also
+#: drops the user site and every ``PYTHON*`` variable of the environment built
+#: for the job.
+DRIVER_BOOTSTRAP = DRIVER_PATH_FILTER + (
+    "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
+)
+
 #: Bornes des journaux d'un job (#5376) : un job très bavard ne fait plus
 #: croître la mémoire du serveur sans limite. Les lignes les plus anciennes
 #: sont écartées au-delà, et leur nombre est compté — jamais silencieusement.
@@ -329,10 +368,12 @@ class AsyncJobService:
             final_output = Path(job.output_path)
             run_output = self._run_output_path(job, final_output)
 
+            # #5432 : le dossier du notebook reste hors du sys.path du pilote ;
+            # le répertoire de travail passé à Popen ci-dessous est inchangé.
             cmd = [
                 conda_python,
-                "-m",
-                "papermill",
+                "-c",
+                DRIVER_BOOTSTRAP,
                 Path(job.input_path).name,  # Nom relatif dans le répertoire de travail
                 run_output.name
                 if run_output.parent == work_dir

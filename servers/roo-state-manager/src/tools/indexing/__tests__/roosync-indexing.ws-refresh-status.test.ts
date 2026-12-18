@@ -52,6 +52,7 @@ vi.mock('../../../services/code-index/ws-refresh-loop.js', () => ({
 	isWsRefreshLoopRunning: mockIsRunning,
 	readWsRefreshState: mockReadState,
 	defaultWsRefreshStatePath: mockDefaultStatePath,
+	WS_REFRESH_DEGRADED_AFTER_FAILURES: 12,
 }));
 
 import { handleRooSyncIndexing } from '../roosync-indexing.tool.js';
@@ -115,6 +116,11 @@ describe('ws_refresh_status — HANDLER boundary (#4736 P4)', () => {
 		// The SLO's meaning is served WITH the number — a delay without its
 		// formula is not an announced delay.
 		expect(payload.announced_delay_meaning).toMatch(/poll_seconds \+ ceil/);
+		// roo-extensions#5443 — the escalation threshold is served WITH the
+		// failure count it applies to, and its meaning names the signal.
+		expect(payload.degraded_after_failures).toBe(12);
+		expect(payload.degraded_meaning).toMatch(/\[DEGRADED\].*\[REPAIRED\]/);
+		expect(payload.state.consecutive_failures).toBe(0);
 		// No hint when the loop runs.
 		expect(payload.hint).toBeUndefined();
 	});

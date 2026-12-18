@@ -31,7 +31,11 @@
  * The id IS the completion witness — a first-copied file (package.json) says
  * nothing about the files that follow it.
  *
- * @version 1.4.0 — issue #5165 (a `.ref-<pid>` pin survives its writer when the
+ * @version 1.4.1 — issue #5453 (an unreadable pid no longer voids the batch:
+ *   the query exits 0 whatever its loop caught, so a protected process, or a
+ *   pid gone since the existence check, leaves its own entry unmeasured and
+ *   every other pid measured).
+ *   1.4.0 — issue #5165 (a `.ref-<pid>` pin survives its writer when the
  *   pid is reused; a pin whose pid now names a process that started AFTER the
  *   pin was written is lifted, so retention is no longer held open by a dead
  *   pin); 1.3.0 — issue #5000 (a dependency is regular when its real path is
@@ -338,6 +342,13 @@ export function processStartTimesMs(pids) {
     '    Write-Output "$p=$t"',
     '  } catch { }',
     '}',
+    // PowerShell exits with the status of its last statement, and an empty
+    // catch does not clear the failure it caught: an unreadable pid in last
+    // position (a protected process, a pid gone since the existence check)
+    // exited the query with 1 and threw here — null for the whole batch,
+    // so one unmeasured pid unmeasured them all (#5453). The lines printed
+    // are the answer, whatever the loop caught.
+    'exit 0',
   ].join('\r\n');
   try {
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
