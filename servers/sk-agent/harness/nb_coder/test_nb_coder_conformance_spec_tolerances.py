@@ -1142,3 +1142,63 @@ def test_declared_reconciliation_captures_a_blank_line_when_no_common_line_remai
     assert [d["id"] for d in b2["divergences"]] == ["c1_text"]
     assert "lignes restantes diffèrent" in b2["divergences"][0]["text"]
     assert b2["spec_masked"] == []
+
+
+# =============================================================================
+# jsboige-mcp-servers#2252, review 6414081105 (18/12) : the two fail-closed
+# guards of the declared lines. The head behaved well, but neither guard was
+# pinned: this file stayed green with either one removed.
+# =============================================================================
+
+# Cell 1 carries a `line_gap` row that HOLDS on the texts below (line 4 differs
+# by ONE number) beside a declared line that does not.
+_ROW_GAP_LINE_4 = ("| 1 | borne | exacte (texte) sur **5 lignes** ; la ligne 4 porte "
+                   "une borne `2.2e-16` contre `4.4e-16` : déclaré ici | sortie Python 1 |\n")
+_COPIED_PY = ["ligne commune 1", "Socle charge depuis twin.ipynb",
+              "  OPENSPIEL_AVAILABLE: True", "beta 4.4e-16", "gamma ok"]
+_COPIED_RS = ["ligne commune 1", "Socle charge depuis twin.ipynb",
+              "  OPENSPIEL_AVAILABLE: True", "beta 2.2e-16", "gamma ok"]
+
+
+def test_a_broken_declared_line_refuses_the_masks_of_its_cell(tmp_path):
+    """The `not decl_broken` term of the masking condition. The port COPIED the
+    two Python loading lines the `absent_rust` row declares absent from Rust,
+    and the same cell carries a `line_gap` row that holds on the very same
+    texts. A declared line that does not hold masks NOTHING of its cell: the
+    divergence stays reported, every broken declared line is named, no masked
+    piece is written. Without the guard the `line_gap` row masked the bound,
+    the copied lines went unreported and the cell turned green."""
+    spec = _spec(_ROW_ABSENT + _ROW_GAP_LINE_4)
+    wt = _repo(tmp_path, _cell_text(_COPIED_PY), _cell_text(_COPIED_RS))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"]
+    assert b["divergences"][0]["text"].startswith(
+        "ligne de tolérance non applicable (#32656, Tolerances, cellule 1) : "
+        "absent_rust : « Socle charge depuis … » apparaît côté Rust (1 ligne(s)) ; "
+        "absent_rust : « OPENSPIEL_AVAILABLE: True » apparaît côté Rust (1 ligne(s))")
+    assert b["spec_masked"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c1_text"]    # the strict measure alone
+    assert nbci.conformance_divergences(wt / PY, wt / RS, spec_body=spec,
+                                        spec_ref="#32656") == b["divergences"]
+    # the `line_gap` row holds on these very texts: ALONE it masks the bound
+    alone = _repo(tmp_path / "gap-alone", _cell_text(_COPIED_PY), _cell_text(_COPIED_RS))
+    b2 = nbci.build_conformance_entry(alone, RS, PY, spec_body=_spec(_ROW_GAP_LINE_4))
+    assert b2["divergences"] == [] and len(b2["spec_masked"]) == 1
+
+
+def test_a_declared_line_naming_no_literal_is_refused_on_equal_texts(tmp_path):
+    """The `la ligne ne nomme aucun littéral entre backticks` refusal of
+    `_declared_side_reasons`. An `absentes côté Rust` row without a backticked
+    literal says nothing about which lines are one-sided: it holds nothing, even
+    on texts already equal (nothing else in the cell would report it). Without
+    the refusal the row read as holding and the cell turned green."""
+    spec = _spec("| 1 | 2 lignes de chargement Python | **absentes côté Rust** |"
+                 " sortie Python 1 |\n")
+    same = ["ligne commune 1", "ligne commune 2"]
+    wt = _repo(tmp_path, _cell_text(same), _cell_text(same))
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#32656")
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"]
+    assert b["divergences"][0]["text"].startswith(
+        "ligne de tolérance non applicable (#32656, Tolerances, cellule 1) : "
+        "absent_rust : la ligne ne nomme aucun littéral entre backticks")
+    assert b["spec_masked"] == []
