@@ -2474,12 +2474,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     // not. The stored TOP is that boundary, so it is looked for — the last row
     // of the store, on its exact identity first.
     //
-    // A match is only an anchor when it is UNIQUE. Several rows of the batch can
-    // carry the identity of the stored top (58 % of the transcript rows have an
-    // empty content): taking the last one of them would skip the rows between,
-    // and taking the first would write rows the store already holds. The store
-    // has no UPDATE/DELETE on `messages`, so a wrong anchor is permanent — an
-    // ambiguous match is HELD instead, like no match at all.
+    // A single match is the anchor. Several rows of the batch can carry the
+    // identity of the stored top (58 % of the transcript rows have an empty
+    // content): taking the last one of them would skip the rows between, and
+    // taking the first would write rows the store already holds. The store has
+    // no UPDATE/DELETE on `messages`, so a wrong anchor is permanent — unless
+    // the store itself holds that many copies of the identity (#5266 follow-up,
+    // twinned stored top: the n-th strong match is the anchor, see below); a
+    // match that cannot be placed is HELD, like no match at all.
     let anchor = -1;
     let ambiguous = false;
     if (state.top) {
@@ -2488,9 +2490,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       if (strong.length === 1) {
         anchor = strong[0];
       } else if (strong.length > 1) {
-        // The strong identity is ambiguous: the weak one would not be more
-        // precise, and falling through to it would pick a different boundary.
-        ambiguous = true;
+        // #5266 follow-up (twinned stored top): a multi-block assistant response
+        // yields twin rows — same role, same millisecond, empty content — so the
+        // stored top can be one of SEVERAL stored copies of the same identity.
+        // The boundary is then the n-th strong match of the batch, n = the rows
+        // the store holds with that identity at or below `maxSeq`: the earlier
+        // matches stand for the stored copies, the n-th for the stored top.
+        // Fewer matches than stored copies and the batch omits one of them: the
+        // anchor stays unknowable and the batch is HELD as ambiguous.
+        const storedCopiesOfTop = await this.countStoredCopiesOf(client, taskId, state.top, state.maxSeq);
+        if (storedCopiesOfTop > 0 && strong.length >= storedCopiesOfTop) {
+          anchor = strong[storedCopiesOfTop - 1];
+        } else {
+          ambiguous = true;
+        }
       } else {
         // The stored top is absent from the batch: the weaker identity (role and
         // ts alone) is tried — but it must be unique too.
@@ -2558,6 +2571,22 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     await this.recordPreAnchorSkips(client, taskId, batch, anchor, state);
     this.metrics.messageAppendsAnchored++;
     return fresh.map((row, i) => ({ ...row, seq: state.maxSeq + 1 + i }));
+  }
+
+  /**
+   * #5266 follow-up: how many copies of the stored top's identity the store
+   * holds at or below `maxSeq` — counted in the whole task by instant, like the
+   * post-anchor filter (a copy can sit far below the lookback). The stored top
+   * is the last of them.
+   */
+  private async countStoredCopiesOf(
+    client: pg.PoolClient,
+    taskId: string,
+    top: { role: string; content: string | null; ts: string },
+    maxSeq: number
+  ): Promise<number> {
+    const stored = await this.readStoredAt(client, taskId, [top.ts], maxSeq);
+    return stored.filter(row => PgUnifiedStoreWriter.sameMessage(row, top)).length;
   }
 
   /** #5266: `sameMessage` as a map key, for counting copies of a message. */
