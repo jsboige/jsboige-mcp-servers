@@ -2532,6 +2532,15 @@ def _numeric_line_cut(line: str) -> list[tuple[str, str, int, int]]:
     return out
 
 
+def _line_excerpt(a: str, b: str) -> str:
+    """The first differing window of two single lines: `_first_diff`'s words
+    without its « ligne 1 » prefix (inside a message that already names the
+    cell line, a nested « ligne 1 » would mislead)."""
+    col = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    start = max(0, col - DIFF_CONTEXT_BEFORE)
+    return f"« {_window(b, start)} » côté Rust contre « {_window(a, start)} » côté Python"
+
+
 def _mask_line_gap(py: str, rs: str, row: dict) -> tuple[
         list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
     """`lignes N et M … déclaré` -- a COUNTED gap: only the listed lines
@@ -2551,34 +2560,45 @@ def _mask_line_gap(py: str, rs: str, row: dict) -> tuple[
         rs_l = rs_l[:-1]
     if len(py_l) != len(rs_l):
         return [], [], f"{len(py_l)} lignes côté Python, {len(rs_l)} côté Rust"
-    for n in declared:
-        if n < 1 or n > len(py_l):
-            return [], [], f"la ligne déclarée {n} n'existe pas ({len(py_l)} lignes)"
+    out_of_range = [n for n in declared if n < 1 or n > len(py_l)]
+    if out_of_range:
+        return [], [], " ; ".join(f"la ligne déclarée {n} n'existe pas ({len(py_l)} lignes)"
+                                  for n in out_of_range)
     spans: list[tuple[int, int, str]] = []
     rust: list[tuple[int, int, str]] = []
+    reasons: list[str] = []
     base = rbase = 0
     for n, (a, b) in enumerate(zip(py_l, rs_l), 1):
         if a != b:
             if n not in declared:
-                return [], [], (f"ligne {n} non déclarée diffère : "
-                                f"{_first_diff(a, b)}")
-            ta, tb = _numeric_line_cut(a), _numeric_line_cut(b)
-            if [k for k, *_ in ta] != [k for k, *_ in tb]:
-                return [], [], (f"ligne {n} déclarée : la structure diffère par autre "
-                                "chose qu'un nombre")
-            diffs = [(x, y) for x, y in zip(ta, tb) if x[0] == "n" and x[1] != y[1]]
-            for x, y in zip(ta, tb):
-                if x[0] == "t" and x[1] != y[1]:
-                    return [], [], (f"ligne {n} déclarée : le texte diffère par autre "
-                                    "chose qu'un nombre")
-            if len(diffs) != 1:
-                return [], [], (f"ligne {n} déclarée : {len(diffs)} jeton(s) numérique(s) "
-                                "diffèrent, un seul est déclaré")
-            (xa, xb) = diffs[0]
-            spans.append((base + xa[2], base + xa[3], _MASK_EXP_CLASS))
-            rust.append((rbase + xb[2], rbase + xb[3], _MASK_EXP_CLASS))
+                reasons.append(f"ligne {n} non déclarée diffère : {_line_excerpt(a, b)}")
+            else:
+                ta, tb = _numeric_line_cut(a), _numeric_line_cut(b)
+                if [k for k, *_ in ta] != [k for k, *_ in tb]:
+                    reasons.append(f"ligne {n} déclarée : la structure diffère par autre "
+                                   "chose qu'un nombre")
+                elif any(x[0] == "t" and x[1] != y[1] for x, y in zip(ta, tb)):
+                    reasons.append(f"ligne {n} déclarée : le texte diffère par autre "
+                                   "chose qu'un nombre")
+                else:
+                    diffs = [(x, y) for x, y in zip(ta, tb)
+                             if x[0] == "n" and x[1] != y[1]]
+                    if len(diffs) != 1:
+                        reasons.append(f"ligne {n} déclarée : {len(diffs)} jeton(s) "
+                                       "numérique(s) diffèrent, un seul est déclaré")
+                    else:
+                        (xa, xb) = diffs[0]
+                        spans.append((base + xa[2], base + xa[3], _MASK_EXP_CLASS))
+                        rust.append((rbase + xb[2], rbase + xb[3], _MASK_EXP_CLASS))
         base += len(a) + 1
         rbase += len(b) + 1
+    if reasons:
+        # Every offending line is named (the repair loop reads the WHOLE gap),
+        # bounded like `_diff_lines`; nothing is masked.
+        shown = reasons[:DIFF_LINES_MAX]
+        if len(reasons) > len(shown):
+            shown.append(f"… et {len(reasons) - len(shown)} autre(s) ligne(s)")
+        return [], [], " ; ".join(shown)
     if not spans:
         return [], [], "aucune ligne déclarée ne diffère : rien à masquer"
     return spans, rust, None
