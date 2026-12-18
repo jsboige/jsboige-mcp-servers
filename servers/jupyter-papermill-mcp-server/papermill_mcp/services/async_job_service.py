@@ -97,14 +97,31 @@ DRIVER_START_STAMP = (
     " + ' started, importing papermill\\n'); sys.stderr.flush(); "
 )
 
-#: What the driver runs instead of ``-m papermill``: the filter, the start
-#: line, then papermill the way ``-m`` starts it (``alter_sys=True`` sets
-#: ``sys.argv[0]`` likewise).
+#: #5490 -- the driver's first line, written before the path filter runs.
+#: ``DRIVER_START_STAMP`` comes after the filter; when the filter itself
+#: never returns (``os.path.realpath`` opens every path of the working
+#: folder and of ``sys.path`` -- on a stalled network or cloud volume that
+#: call waits without using the CPU), the later line would blame the
+#: interpreter. This one is the first statement the ``-c`` program runs, so
+#: it imports ``sys`` itself. ASCII only, as for the start line.
+DRIVER_UP_STAMP = (
+    "import sys; sys.stderr.write('[papermill-driver] interpreter ' + "
+    "sys.version.split()[0] + ' up\\n'); sys.stderr.flush(); "
+)
+
+#: What the driver runs instead of ``-m papermill``: the up line, the filter,
+#: the start line, then papermill the way ``-m`` starts it (``alter_sys=True``
+#: sets ``sys.argv[0]`` likewise).
 #: ``-P`` needs Python >= 3.11 and leaves ``PYTHONPATH`` alone; ``-I`` also
 #: drops the user site and every ``PYTHON*`` variable of the environment built
 #: for the job.
-DRIVER_BOOTSTRAP = DRIVER_PATH_FILTER + DRIVER_START_STAMP + (
-    "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
+DRIVER_BOOTSTRAP = (
+    DRIVER_UP_STAMP
+    + DRIVER_PATH_FILTER
+    + DRIVER_START_STAMP
+    + (
+        "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
+    )
 )
 
 #: Bornes des journaux d'un job (#5376) : un job très bavard ne fait plus
@@ -171,6 +188,16 @@ class ExecutionJob:
     log_entries: List[Tuple[str, str]] = field(default_factory=list)
     #: Threads de capture stdout/stderr (état de capture visible).
     capture_threads: List[threading.Thread] = field(default_factory=list)
+    #: #5490 : ce que le lancement a reçu -- interpréteur résolu, dossier de
+    #: travail, pid, arguments (la valeur des paramètres est masquée),
+    #: entrée standard, drapeaux de création, nombre de variables
+    #: d'environnement (aucune valeur hors ``PYTHONPATH``). Vide pour un job
+    #: construit à la main ou antérieur à ce champ.
+    launch: Dict[str, Any] = field(default_factory=dict)
+    #: #5490 : temps CPU et threads du pilote relevés juste avant son arrêt
+    #: (expiration ou annulation) -- un processus bloqué sur une
+    #: entrée/sortie attend sans consommer de CPU ; ce relevé le dit.
+    stop_snapshot: Optional[Dict[str, Any]] = None
     #: Résultat partiel d'un run interrompu quand input == output (None sinon).
     partial_output_path: Optional[str] = None
     #: Lignes écartées par les bornes de journal (#5376) — visible, jamais tu.
@@ -424,7 +451,11 @@ class AsyncJobService:
             logger.info(f"Job {job.job_id} command: {' '.join(cmd)}")
             logger.info(f"Job {job.job_id} working directory: {work_dir}")
 
-            # Démarrer le processus avec subprocess.Popen pour capture non-bloquante
+            # Démarrer le processus avec subprocess.Popen pour capture non-bloquante.
+            # #5490 : pas de ``stdin`` passé -> l'enfant hérite du handle
+            # d'entrée standard de l'hôte (le tube JSON-RPC du serveur MCP) ;
+            # aucun drapeau de création. Les deux sont consignés dans
+            # ``job.launch`` ci-dessous.
             process = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -436,6 +467,13 @@ class AsyncJobService:
 
             with self.lock:
                 job.process = process
+                job.launch = self._describe_launch(
+                    cmd, conda_python, work_dir, process.pid, env
+                )
+            logger.info(
+                f"Job {job.job_id} launched: interpreter={conda_python} "
+                f"cwd={work_dir} pid={process.pid} stdin=inherited creationflags=0"
+            )
 
             # Capturer stdout/stderr en continu
             self._capture_output_streams(job)
@@ -517,6 +555,133 @@ class AsyncJobService:
                 # Use UTC aware datetime
                 job.ended_at = datetime.now(timezone.utc)
                 job.updated_at = job.ended_at
+
+    def _describe_launch(
+        self,
+        cmd: List[str],
+        interpreter: str,
+        work_dir: Path,
+        pid: int,
+        env: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """Contexte de lancement du pilote, tel que l'enregistrement du job le porte (#5490).
+
+        Ce que le processus enfant reçoit réellement, pour qu'un journal vide
+        se lise depuis l'enregistrement du job : l'interpréteur résolu, le
+        dossier de travail (celui du carnet par défaut), le pid, les
+        arguments (le code du pilote et la valeur des paramètres sont
+        masqués), le nombre de variables d'environnement -- leurs valeurs ne
+        sont jamais recopiées, l'environnement porte des clés ; ``PYTHONPATH``
+        est gardé, c'est un chemin --, l'entrée standard et les drapeaux de
+        création (``Popen`` n'en passe aucun : l'enfant hérite du handle
+        d'entrée standard de l'hôte).
+        """
+        masked: List[str] = []
+        index = 0
+        while index < len(cmd):
+            arg = cmd[index]
+            if arg == "-c" and index + 1 < len(cmd):
+                masked.extend(["-c", "<DRIVER_BOOTSTRAP>"])
+                index += 2
+                continue
+            if arg == "-p" and index + 2 < len(cmd):
+                masked.extend(["-p", cmd[index + 1], "<value>"])
+                index += 3
+                continue
+            masked.append(arg)
+            index += 1
+        return {
+            "interpreter": interpreter,
+            "cwd": str(work_dir),
+            "pid": pid,
+            "argv": masked,
+            "stdin": (
+                "inherited: Popen was called without stdin, the child got "
+                "the host process's stdin handle"
+            ),
+            "creationflags": 0,
+            "env_var_count": len(env),
+            "pythonpath": env.get("PYTHONPATH"),
+            "host_python": sys.version.split()[0],
+        }
+
+    def _process_snapshot(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
+        """Temps CPU et threads du pilote, relevés juste avant son arrêt (#5490).
+
+        Un enfant bloqué sur une entrée/sortie attend sans consommer de CPU ;
+        les compteurs Windows sont échantillonnés par tick (15,625 ms), ce qui
+        rend un démarrage court invisible (zéro tick utilisateur). Le relevé
+        donne les deux temps, le nombre de threads et la part de CPU sur la
+        durée du job -- de quoi lire « il attendait » sans le confondre avec
+        « il calculait ». ``None`` quand le processus n'existe pas ou que
+        psutil manque : aucune mesure n'est inventée.
+        """
+        process = job.process
+        if process is None or psutil is None:
+            return None
+        elapsed = job.duration_seconds
+        try:
+            child = psutil.Process(process.pid)
+            with child.oneshot():
+                cpu = child.cpu_times()
+                threads = child.num_threads()
+                status = child.status()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return None
+        except Exception as e:  # pragma: no cover - plateforme
+            logger.warning(f"Cannot sample job {job.job_id} process: {e}")
+            return None
+        user_s = round(cpu.user, 3)
+        system_s = round(cpu.system, 3)
+        snapshot: Dict[str, Any] = {
+            "cpu_user_s": user_s,
+            "cpu_system_s": system_s,
+            "threads": threads,
+            "status": status,
+        }
+        if elapsed:
+            total_s = user_s + system_s
+            snapshot["cpu_share"] = round(total_s / elapsed, 4)
+            snapshot["reading"] = (
+                f"{total_s:.3f} s of CPU over {elapsed:.1f} s: "
+                + (
+                    "the process was waiting, not running Python code"
+                    if total_s < 0.25
+                    else "the process did run code"
+                )
+            )
+        return snapshot
+
+    def _driver_phase(self, job: ExecutionJob) -> Optional[str]:
+        """Où le pilote s'est arrêté, lu dans ses propres marques (#5490).
+
+        - ``None`` : le processus n'a pas démarré, ou sa sortie ne dit rien ;
+        - ``"not-up"`` : démarré sans sa première marque -- le programme
+          ``-c`` n'a pas exécuté sa première instruction (chargement de
+          l'interpréteur, console, handles) ;
+        - ``"path-filter"`` : la marque « up » est là, pas la suivante --
+          arrêt dans le filtre ``sys.path`` (``os.path.realpath`` sur le
+          dossier de travail et les entrées de ``sys.path``) ;
+        - ``"importing"`` : les deux marques, pas la première ligne de
+          papermill -- l'import n'a pas fini ;
+        - ``"papermill"`` : la première ligne de papermill est arrivée.
+        """
+        if job.process is None:
+            return None
+        lines = [line.rstrip() for line in job.stderr_buffer]
+        has_papermill = any("Input Notebook:" in line for line in lines)
+        has_start = any("started, importing papermill" in line for line in lines)
+        has_up = any(
+            "] [papermill-driver] interpreter " in line and line.endswith(" up")
+            for line in lines
+        )
+        if has_papermill:
+            return "papermill"
+        if has_start:
+            return "importing"
+        if has_up:
+            return "path-filter"
+        return "not-up"
 
     def _run_output_path(self, job: ExecutionJob, final_output: Path) -> Path:
         """
@@ -853,6 +1018,10 @@ class AsyncJobService:
             error_message: Message d'erreur
         """
         try:
+            # #5490 : relevé du processus avant son arrêt -- temps CPU,
+            # threads. Un enfant qui a attendu sans travailler le montre ici.
+            if job.stop_snapshot is None:
+                job.stop_snapshot = self._process_snapshot(job)
             if job.process and job.process.poll() is None:
                 descendants = self._descendants_of(job)
 
@@ -1465,8 +1634,8 @@ class AsyncJobService:
                 empty_reason = (
                     "no line captured: the papermill process started but no "
                     "output line reached the capture buffers; the driver's own "
-                    "start line (written before it imports papermill) has not "
-                    "arrived either"
+                    "start lines (written before it imports papermill) have "
+                    "not arrived either"
                 )
                 if not job.log_output:
                     # Only a started job that had the option off can be told
@@ -1499,6 +1668,8 @@ class AsyncJobService:
             "capture_threads": len(threads),
             "capture_threads_alive": alive,
             "process_started": job.process is not None,
+            # #5490 : où le pilote s'est arrêté (marques « up » / « started »)
+            "driver_phase": self._driver_phase(job),
             "empty_reason": empty_reason,
             "capture_note": capture_note,
         }
@@ -1600,6 +1771,11 @@ class AsyncJobService:
                 # #5364 : résultat partiel (run interrompu avec input == output)
                 # et état de capture — un journal vide y trouve son explication.
                 "partial_output_path": self._existing_partial_output(job),
+                # #5490 : contexte de lancement et relevé du processus à
+                # l'arrêt (None : job antérieur, construit à la main, ou
+                # processus jamais démarré).
+                "launch": dict(job.launch),
+                "stop_snapshot": job.stop_snapshot,
                 "log_state": self._describe_log_state(job),
             }
 
