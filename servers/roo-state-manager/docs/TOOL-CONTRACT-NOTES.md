@@ -44,6 +44,9 @@ Paths are relative to `servers/roo-state-manager/`.
 - `per_page` (#1245): integers 1-9 are floored to 10 at runtime; the schema accepts 1-100.
 - `per_page`, `messageStart`, `messageEnd` (#4002): bounded — NaN, 0 or floats are
   rejected loudly at runtime, and NaN can no longer bypass the `start > end` guard.
+- `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
+  loudly (#2235) instead of rendering the whole thread: page a `view` with
+  `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to
   45 s. Default false renders local results immediately; the response then carries the
   real `tier3.status`: `ready`, `loading`, `deferred` or `failed`. A PG-first seat
