@@ -2254,14 +2254,68 @@ _SPEC_FORM_ONLY_RE = re.compile(r"forme\s+seule(?:ment)?|forme\s+uniquement")
 _SPEC_DECLARED_GAP_RE = re.compile(r"ecart\s+declare|declared\s+(?:gap|difference)")
 _SPEC_DECLARED_COUNT_RE = re.compile(r"\((\d+)\s+(?:valeurs?|values?)\)")
 _SPEC_DECLARED_LINES_RE = re.compile(r"(?:une\s+seule|(\d+))\s+lignes?\s+concerne")
+# --- rows a spec declares BEYOND the three mask words (CoursIA#32656, #32531,
+# 18/12). Two real grains stayed blocked because the organ did not READ the
+# rows the page wrote: `| 03 | 4 lignes de chargement Python (…) | **absentes
+# côté Rust** … |` was classified `strict`, so the gate demanded the very
+# lines the spec forbids copying; `| 17 | … les deux lignes 5 et 7 … déclaré
+# ici |` was split on its `\|` and fell to `strict` too. Each word below names
+# its own contract, enforced fail-closed:
+#   `absentes côté Rust`  a literal the Python side prints and Rust must NOT
+#                         (the reconciliation removes its Python line);
+#   `propres à Rust` /    a literal ONLY the Rust side prints (removed from
+#   `sortie Rust mesurée` the Rust sequence before comparing the rest);
+#   `préfixe stable …      the final column named after `colonne … hors mesure`
+#   colonne … hors mesure` is not compared, the prefix of each table line is;
+#   `lignes N et M …       the LISTED lines (1-based) may differ by ONE numeric
+#   déclaré`              token each, every other line byte-identical.
+_SPEC_ABSENT_RUST_RE = re.compile(
+    r"\babsent(?:e|s|es)?\s+(?:cote\s+rust|du\s+cote\s+rust|on\s+the\s+rust\s+side"
+    r"|from\s+(?:the\s+)?rust|side\s+rust)\b")
+_SPEC_RUST_ONLY_RE = re.compile(
+    r"\bpropres?\s+(?:a|au\s+jumeau)\s+rust\b|\bsortie\s+rust\s+mesuree\b"
+    r"|\brust[\s-]+only\b")
+_SPEC_PREFIX_RE = re.compile(
+    r"\bprefixe\s+stable\b|\bcolonne\b[^;]*\bhors\s+(?:de\s+)?(?:la\s+)?mesure\b")
+_SPEC_LINE_GAP_DECL_RE = re.compile(r"\bdeclar(?:e|ee|es|ees|ed)\b")
+_SPEC_LINE_GAP_LINES_RE = re.compile(r"\blignes?\s+\d+|\blines?\s+\d+")
+_SPEC_LINE_LIST_RE = re.compile(
+    r"\blignes?\s+(\d+(?:\s*(?:,|;|\bet\b|\band\b|&|\ba\b|-)\s*\d+)*)")
+# A backticked token that is a WITNESS NAME (`c03_l21_ref`, `c11_t01_ref`), not
+# a string to find in the output: the spec names the registry rows it stands for.
+_SPEC_WITNESS_NAME_RE = re.compile(r"^[a-z0-9]+_(?:l\d+|t\d+)_ref$")
+_SPEC_REFERENCE_RUST_RE = re.compile(r"^\s*reference\s*:\s*rust\s*$", re.I)
 # A value a mask row tolerates: a number, and nothing else.
 _MASK_NUMBER_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 # Its wildcard in a measure's pattern. NON-capturing on purpose: the checker
 # (and `_extract`) read group 1, the first literal run of the cell.
 _WILD_NUMBER = r"[0-9]+(?:[.,][0-9]+)?"
+# A numeric token with an exponent (`4.4e-16`) as the `lignes N et M` row
+# masks it, and a clock value (`7.243s`, `0.048s`) as the `préfixe stable`
+# row masks the final column.
+_MASK_EXP_CLASS = r"[-+]?[0-9]+(?:[.,][0-9]+)?(?:[eE][-+]?[0-9]+)?"
+_MASK_CLOCK_CLASS = _MASK_EXP_CLASS + r"[a-zA-Zµ]*"
+_MASK_CLOCK_RE = re.compile(_MASK_EXP_CLASS + r"[a-zA-Zµ]*")
 _BACKTICKED_RE = re.compile(r"`([^`\n]+)`")
 _REGEX_META = set("\\[]{}+*?|^$")
-_MASK_KINDS = ("non_comparable", "form", "declared_gap")
+_MASK_KINDS = ("non_comparable", "form", "declared_gap", "line_gap", "prefix")
+_DECLARED_SIDE_KINDS = ("absent_rust", "rust_only")
+# A markdown row may carry a pipe INSIDE a cell, escaped `\|` (CoursIA#32531
+# cell 17: `` `\|H(0)\|` `` and `` `\|H_ferme - H_carnet\|` ``). Splitting on
+# every `|` cut that row into six pieces and truncated its three columns.
+_TABLE_SPLIT_RE = re.compile(r"(?<!\\)\|")
+
+
+def _split_spec_table_row(line: str) -> list[str]:
+    """Cells of one markdown table row: split on `|` not escaped by a
+    backslash, then unescape `\\|` -> `|` in each cell. A row that does not
+    yield four cells is ignored by the caller, as before."""
+    raw = _TABLE_SPLIT_RE.split(line.strip())
+    if raw and not raw[0].strip():
+        raw = raw[1:]                       # the leading pipe
+    if raw and not raw[-1].strip():
+        raw = raw[:-1]                      # the trailing pipe
+    return [c.replace("\\|", "|").strip() for c in raw]
 
 
 def parse_spec_tolerance_rows(spec_body: str | None) -> dict[int, list[dict]]:
@@ -2286,7 +2340,7 @@ def parse_spec_tolerance_rows(spec_body: str | None) -> dict[int, list[dict]]:
             continue
         if not in_section or not stripped.startswith("|"):
             continue
-        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        cells = _split_spec_table_row(stripped)
         if len(cells) < 4:
             continue
         if not header_seen:
@@ -2335,7 +2389,13 @@ def _spec_one_row_kind(row: dict | None) -> str:
       (« durees : presence seule »);
     - `non_comparable` / `form` / `declared_gap`: a MASK row (see the block
       comment above) -- the rest of the cell stays exactly compared;
-    - `strict` (or no row at all): today's exact-text rule."""
+    - `line_gap` / `prefix`: the two mask rows the #32656/#32531 tables write
+      (counted lines differing by one number; a wall-clock final column);
+    - `absent_rust` / `rust_only`: rows that declare LINES of one side only
+      (reconciled by the core, see `_reconcile_declared`);
+    - `strict` (or no row at all): today's exact-text rule. The new words are
+      tested AFTER every existing rule, so no row that classified before
+      changes kind."""
     if not row:
         return "strict"
     blob = _flat(" ".join((row.get("compare") or "", row.get("tolerance") or "",
@@ -2354,6 +2414,14 @@ def _spec_one_row_kind(row: dict | None) -> str:
         return "declared_gap"
     if _SPEC_NON_COMPARABLE_RE.search(blob):
         return "non_comparable"
+    if _SPEC_ABSENT_RUST_RE.search(blob):
+        return "absent_rust"
+    if _SPEC_RUST_ONLY_RE.search(blob):
+        return "rust_only"
+    if _SPEC_PREFIX_RE.search(blob):
+        return "prefix"
+    if _SPEC_LINE_GAP_DECL_RE.search(blob) and _SPEC_LINE_GAP_LINES_RE.search(blob):
+        return "line_gap"
     return "strict"
 
 
@@ -2563,8 +2631,362 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
             [(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(dec), rs)], None)
 
 
+def _declared_literals(row: dict) -> list[str]:
+    """The backticked literals of a row's `Grandeur comparee` column that name
+    TEXT -- the row's contract. A WITNESS NAME (`c03_l21_ref`, `c11_t01_ref`)
+    is the registry's label, not a string to find; `reference: rust` says
+    where the comparison lives. Both are dropped."""
+    out: list[str] = []
+    for lit in _BACKTICKED_RE.findall(row.get("quantity") or ""):
+        if _SPEC_WITNESS_NAME_RE.match(lit) or _SPEC_REFERENCE_RUST_RE.match(lit):
+            continue
+        if lit not in out:
+            out.append(lit)
+    return out
+
+
+def _literal_hits(text: str, lit: str) -> list[str]:
+    """The lines of `text` that carry a declared literal: the literal verbatim,
+    or -- when it ends in `…`/`...` -- its prefix (CoursIA#32656: `Socle charge
+    depuis …` stands for `Socle charge depuis GameTheory-…`)."""
+    stripped = lit.rstrip()
+    if stripped.endswith("..."):
+        needle = stripped[:-3].rstrip()
+    elif stripped.endswith("…"):
+        needle = stripped[:-1].rstrip()
+    else:
+        needle = lit
+    if not needle:
+        return []
+    return [ln for ln in text.replace("\r\n", "\n").split("\n") if needle in ln]
+
+
+def _declared_side_reasons(py_txt: str, rs_txt: str, rows: list[dict]) -> list[str]:
+    """Why a cell's `absent_rust` / `rust_only` rows do NOT hold -- empty when
+    every contract holds. Fail-closed: an `absent_rust` literal must exist on
+    the Python side (>= 1 line) and appear NOWHERE on the Rust side; a
+    `rust_only` literal the other way round. A row that names no literal at
+    all does not hold."""
+    reasons: list[str] = []
+    for row in rows:
+        kind = _spec_one_row_kind(row)
+        lits = _declared_literals(row)
+        if not lits:
+            reasons.append(f"{kind} : la ligne ne nomme aucun littéral entre backticks")
+            continue
+        for lit in lits:
+            py_hits = _literal_hits(py_txt, lit)
+            rs_hits = _literal_hits(rs_txt, lit)
+            if kind == "absent_rust":
+                if not py_hits:
+                    reasons.append(f"absent_rust : « {lit} » est absent côté Python")
+                if rs_hits:
+                    reasons.append(f"absent_rust : « {lit} » apparaît côté Rust "
+                                   f"({len(rs_hits)} ligne(s))")
+            else:
+                if not rs_hits:
+                    reasons.append(f"rust_only : « {lit} » est absent côté Rust")
+                if py_hits:
+                    reasons.append(f"rust_only : « {lit} » apparaît côté Python "
+                                   f"({len(py_hits)} ligne(s))")
+    return reasons
+
+
+def _declared_line_numbers(row: dict) -> list[int]:
+    """The 1-based line numbers a `line_gap` row lists (`les deux lignes 5 et 7`,
+    `lines 5 and 7`, `ligne 6`), in citation order, deduplicated. A count written
+    BEFORE the word (`24 lignes`) is not a citation and is not read."""
+    blob = _flat(" ".join((row.get("tolerance") or "", row.get("quantity") or "",
+                           row.get("compare") or "")))
+    out: list[int] = []
+    for m in _SPEC_LINE_LIST_RE.finditer(blob):
+        for n in re.findall(r"\d+", m.group(1)):
+            if int(n) not in out:
+                out.append(int(n))
+    return out
+
+
+def _numeric_line_cut(line: str) -> list[tuple[str, str, int, int]]:
+    """`[("t", text, start, end), ("n", number, start, end), …]`: the line cut on
+    its standalone numbers (`NUM_TOKEN_RE`, exponent notation included)."""
+    out: list[tuple[str, str, int, int]] = []
+    pos = 0
+    for m in NUM_TOKEN_RE.finditer(line):
+        if m.start() > pos:
+            out.append(("t", line[pos:m.start()], pos, m.start()))
+        out.append(("n", m.group(1), m.start(), m.end()))
+        pos = m.end()
+    if pos < len(line):
+        out.append(("t", line[pos:], pos, len(line)))
+    return out
+
+
+def _line_excerpt(a: str, b: str) -> str:
+    """The first differing window of two single lines: `_first_diff`'s words
+    without its « ligne 1 » prefix (inside a message that already names the
+    cell line, a nested « ligne 1 » would mislead)."""
+    col = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    start = max(0, col - DIFF_CONTEXT_BEFORE)
+    return f"« {_window(b, start)} » côté Rust contre « {_window(a, start)} » côté Python"
+
+
+def _mask_line_gap(py: str, rs: str, row: dict) -> tuple[
+        list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
+    """`lignes N et M … déclaré` -- a COUNTED gap: only the listed lines
+    (1-based, in the cell text) may differ between the two sides, and each of
+    them by ONE numeric token alone (a tolerance bound `4.4e-16` against
+    `2.2e-16`). Fail-closed: a non-listed line that differs, a listed line that
+    differs by anything else than a single number, a missing line, or a listed
+    number out of range does not mask and says why."""
+    declared = _declared_line_numbers(row)
+    if not declared:
+        return [], [], "la ligne dit « déclaré » sans citer de numéro de ligne"
+    py_l = py.split("\n")
+    rs_l = rs.split("\n")
+    if py_l and py_l[-1] == "":
+        py_l = py_l[:-1]
+    if rs_l and rs_l[-1] == "":
+        rs_l = rs_l[:-1]
+    if len(py_l) != len(rs_l):
+        return [], [], f"{len(py_l)} lignes côté Python, {len(rs_l)} côté Rust"
+    out_of_range = [n for n in declared if n < 1 or n > len(py_l)]
+    if out_of_range:
+        return [], [], " ; ".join(f"la ligne déclarée {n} n'existe pas ({len(py_l)} lignes)"
+                                  for n in out_of_range)
+    spans: list[tuple[int, int, str]] = []
+    rust: list[tuple[int, int, str]] = []
+    reasons: list[str] = []
+    base = rbase = 0
+    for n, (a, b) in enumerate(zip(py_l, rs_l), 1):
+        if a != b:
+            if n not in declared:
+                reasons.append(f"ligne {n} non déclarée diffère : {_line_excerpt(a, b)}")
+            else:
+                ta, tb = _numeric_line_cut(a), _numeric_line_cut(b)
+                if [k for k, *_ in ta] != [k for k, *_ in tb]:
+                    reasons.append(f"ligne {n} déclarée : la structure diffère par autre "
+                                   "chose qu'un nombre")
+                elif any(x[0] == "t" and x[1] != y[1] for x, y in zip(ta, tb)):
+                    reasons.append(f"ligne {n} déclarée : le texte diffère par autre "
+                                   "chose qu'un nombre")
+                else:
+                    diffs = [(x, y) for x, y in zip(ta, tb)
+                             if x[0] == "n" and x[1] != y[1]]
+                    if len(diffs) != 1:
+                        reasons.append(f"ligne {n} déclarée : {len(diffs)} jeton(s) "
+                                       "numérique(s) diffèrent, un seul est déclaré")
+                    else:
+                        (xa, xb) = diffs[0]
+                        spans.append((base + xa[2], base + xa[3], _MASK_EXP_CLASS))
+                        rust.append((rbase + xb[2], rbase + xb[3], _MASK_EXP_CLASS))
+        base += len(a) + 1
+        rbase += len(b) + 1
+    if reasons:
+        # Every offending line is named (the repair loop reads the WHOLE gap),
+        # bounded like `_diff_lines`; nothing is masked.
+        shown = reasons[:DIFF_LINES_MAX]
+        if len(reasons) > len(shown):
+            shown.append(f"… et {len(reasons) - len(shown)} autre(s) ligne(s)")
+        return [], [], " ; ".join(shown)
+    if not spans:
+        return [], [], "aucune ligne déclarée ne diffère : rien à masquer"
+    return spans, rust, None
+
+
+def _mask_prefix(py: str, rs: str, row: dict) -> tuple[
+        list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
+    """`préfixe stable … colonne … hors mesure` -- the FINAL column named by
+    the row (the word before `hors mesure`) holds values never compared; the
+    prefix of each table line stays exact. The table header is located by the
+    stable column labels the row quotes between backticks (`mode solveur
+    exploitabilite strategie Q`); the named column must share a word with the
+    header's trailing tokens (`temps horloge` against `temps total`), else the
+    row does not apply and says so. Every data line's last whitespace token
+    must be a clock-shaped value on BOTH sides."""
+    tol_flat = _flat(row.get("tolerance") or "")
+    m = re.search(r"\bcolonne\s+([^*;()]+?)\s+hors\s+(?:de\s+)?(?:la\s+)?mesure\b", tol_flat)
+    if not m:
+        return [], [], "la ligne dit « hors mesure » sans nommer de colonne"
+    col_name = " ".join(m.group(1).split())
+    named_keys = {_col_key(w) for w in re.findall(r"[a-z0-9]+", col_name) if _col_key(w)}
+    lits = _BACKTICKED_RE.findall(row.get("quantity") or "")
+    if not lits:
+        return [], [], "la ligne ne nomme pas les colonnes stables entre backticks"
+    stable_raw = _flat(lits[0])
+    stable_keys = [_col_key(w) for w in re.findall(r"[a-z0-9]+", stable_raw) if _col_key(w)]
+    if not stable_keys:
+        return [], [], f"les colonnes stables « {lits[0]} » sont illisibles"
+    py_l = py.split("\n")
+    rs_l = rs.split("\n")
+    header = None
+    for n, line in enumerate(py_l):
+        keys = [_col_key(t) for t in line.split()]
+        if len(keys) > len(stable_keys) and keys[:len(stable_keys)] == stable_keys:
+            header = n
+            break
+    if header is None:
+        return [], [], (f"aucune ligne de la sortie Python ne porte l'en-tête « "
+                        f"{' '.join(stable_keys)} »")
+    trailing = [_col_key(t) for t in py_l[header].split()[len(stable_keys):]]
+    if not named_keys & set(trailing):
+        return [], [], (f"la colonne « {col_name} » ne se retrouve pas dans l'en-tête "
+                        f"« {' '.join(trailing)} »")
+    if len(py_l) != len(rs_l):
+        return [], [], f"{len(py_l)} lignes côté Python, {len(rs_l)} côté Rust"
+    spans: list[tuple[int, int, str]] = []
+    rust: list[tuple[int, int, str]] = []
+    base = sum(len(py_l[k]) + 1 for k in range(header + 1))
+    rbase = sum(len(rs_l[k]) + 1 for k in range(header + 1))
+    for n in range(header + 1, len(py_l)):
+        pt, rt = list(re.finditer(r"\S+", py_l[n])), list(re.finditer(r"\S+", rs_l[n]))
+        if not pt and not rt:
+            break                            # the table ends at the blank line
+        if not pt or not rt:
+            return [], [], f"ligne {n + 1} : ligne de table présente d'un seul côté"
+        a, b = pt[-1], rt[-1]
+        if not _MASK_CLOCK_RE.fullmatch(a.group(0)):
+            return [], [], (f"ligne {n + 1} : « {a.group(0)} » côté Python, "
+                            "une valeur d'horloge est attendue")
+        if not _MASK_CLOCK_RE.fullmatch(b.group(0)):
+            return [], [], (f"ligne {n + 1} : « {b.group(0)} » côté Rust, "
+                            "une valeur d'horloge est attendue")
+        spans.append((base + a.start(), base + a.end(), _MASK_CLOCK_CLASS))
+        rust.append((rbase + b.start(), rbase + b.end(), _MASK_CLOCK_CLASS))
+        if n + 1 < len(py_l):
+            base += len(py_l[n]) + 1
+            rbase += len(rs_l[n]) + 1
+    if not spans:
+        return [], [], "aucune ligne de table sous l'en-tête"
+    return spans, rust, None
+
+
 _MASK_FNS = {"non_comparable": _mask_non_comparable, "form": _mask_form,
-             "declared_gap": _mask_declared_gap}
+             "declared_gap": _mask_declared_gap, "line_gap": _mask_line_gap,
+             "prefix": _mask_prefix}
+
+
+def _declared_sequence_pattern(lines: list[str], cap: int) -> str:
+    """Anchored on the WHOLE cell (`\\A…\\Z`): the lines in order, each its own
+    line, nothing between them but the line break (CRLF tolerated) -- a line
+    more, a line less, a moved line fails the match. The compared value is the
+    line of index `cap`."""
+    pieces = []
+    for k, ln in enumerate(lines):
+        code = re.escape(ln)
+        if k == cap:
+            code = "(" + code + ")"
+        pieces.append(code + r"[ \t]*\r?")
+    return r"\A" + r"\n".join(pieces) + r"\s*\Z"
+
+
+def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
+                        rows: list[dict], spec_ref: str | None) -> dict:
+    """Sequence reconciliation for a cell whose spec declares lines of ONE side
+    only (`absent_rust` + `rust_only`, CoursIA#32656 cell 03) -- fail-closed:
+
+    * remove from the Python lines those that carry an `absent_rust` literal
+      (each literal must remove >= 1 line; the side contract was already
+      verified by `_declared_side_reasons`);
+    * remove from the Rust lines those that carry a `rust_only` literal;
+    * the two remaining sequences must be IDENTICAL, in order, byte for byte;
+    * a remaining Rust line carrying an `absent_rust` literal is a divergence.
+
+    Then ONE sequence measure is written per side (`_declared_sequence_pattern`:
+    every line escaped in order, anchored `\\A…\\Z`; a line more, less or
+    changed fails the checker's extraction), the captured value being the first
+    non-blank common line, and the `spec_masked` entry NAMES the tolerance rows
+    and cites the spec. `spec_masked` (not `spec_absent`) is the vehicle: the
+    cell STAYS measured under its written contract -- the ordinary measures
+    keep being compared, what changes is which lines are declared one-sided --
+    and the renderer/PR body already quote `spec_masked` as the spec's tolerance
+    at work. Returns `{"measures", "masked", "note"}` on success, `{"divergence",
+    ...}` otherwise (nothing is masked)."""
+    at = (f"{spec_ref}, Tolerances, cellule {cell}" if spec_ref
+          else f"Tolerances, cellule {cell}")
+    py_n = py_txt.replace("\r\n", "\n").replace("\r", "\n")
+    rs_n = rs_txt.replace("\r\n", "\n").replace("\r", "\n")
+    always = [lit for r in rows if _spec_one_row_kind(r) == "absent_rust"
+              for lit in _declared_literals(r)]
+    only = [lit for r in rows if _spec_one_row_kind(r) == "rust_only"
+            for lit in _declared_literals(r)]
+    py_l, rs_l = py_n.split("\n"), rs_n.split("\n")
+
+    def bad(reason: str) -> dict:
+        return {"divergence": {"id": mid, "cell": cell, "text": (
+            f"réconciliation des lignes déclarées ({at}) : {reason} -- la cellule "
+            f"reste comparée strictement ; premier écart : "
+            f"{_first_diff(py_txt, rs_txt)}")}, "masked": None, "measures": [],
+            "note": ""}
+
+    def hit_idx(lines: list[str], lits: list[str]) -> set[int]:
+        return {i for i, ln in enumerate(lines)
+                if any(_literal_hits(ln, lit) for lit in lits)}
+
+    for lit in always:
+        if len(hit_idx(py_l, [lit])) < 1:
+            return bad(f"absent_rust : « {lit} » ne retire aucune ligne côté Python")
+    for lit in only:
+        if len(hit_idx(rs_l, [lit])) < 1:
+            return bad(f"rust_only : « {lit} » ne retire aucune ligne côté Rust")
+    rm_py, rm_rs = hit_idx(py_l, always), hit_idx(rs_l, only)
+    kept_py = [ln for i, ln in enumerate(py_l) if i not in rm_py]
+    kept_rs = [ln for i, ln in enumerate(rs_l) if i not in rm_rs]
+    if kept_py != kept_rs:
+        return bad(f"après retrait des lignes déclarées ({len(rm_py)} côté Python, "
+                   f"{len(rm_rs)} côté Rust), les {len(kept_py)} contre "
+                   f"{len(kept_rs)} lignes restantes diffèrent : "
+                   f"{_first_diff(chr(10).join(kept_py), chr(10).join(kept_rs))}")
+    leaked = [i for i, ln in enumerate(kept_rs, 1)
+              if any(_literal_hits(ln, lit) for lit in always)]
+    if leaked:
+        return bad(f"ligne(s) restante(s) côté Rust portant un littéral « absent côté "
+                   f"Rust » : {', '.join(map(str, leaked[:4]))}")
+
+    def pat_lines(lines: list[str]) -> list[str]:
+        out = [ln.rstrip() for ln in lines]
+        if out and out[-1] == "":
+            out = out[:-1]
+        return out
+
+    pl, rl = pat_lines(py_l), pat_lines(rs_l)
+    kpy = [i for i in range(len(py_l)) if i not in rm_py]
+    krs = [i for i in range(len(rs_l)) if i not in rm_rs]
+    k = next((q for q, ln in enumerate(kept_py) if ln.strip()), 0)
+    cap_py = kpy[k] if kpy else 0
+    cap_rs = krs[k] if krs else 0
+    if cap_py >= len(pl):
+        cap_py = len(pl) - 1
+    if cap_rs >= len(rl):
+        cap_rs = len(rl) - 1
+    pat_py = _declared_sequence_pattern(pl, cap_py)
+    pat_rs = _declared_sequence_pattern(rl, cap_rs)
+    want = kept_py[k].strip() if kept_py else ""
+    if _extract(py_txt, pat_py) != want or _extract(rs_txt, pat_rs) != want:
+        return {"divergence": {"id": mid, "cell": cell, "text": (
+            f"réconciliation des lignes déclarées ({at}) : motif de séquence non relu "
+            "côté Python ou côté Rust, mesure non écrite par fail-closed")},
+            "masked": None, "measures": [], "note": ""}
+    tol_words = " ; ".join(" ".join(str(r.get("tolerance") or r.get("compare") or "").split())
+                           for r in rows)
+    quote = lambda xs: ", ".join("« " + x + " »" for x in xs) or "aucun"
+    reason = (f"lignes déclarées par la spec ({at}) : réconciliation de séquences -- "
+              f"absent côté Rust : {quote(always)} ({len(rm_py)} ligne(s) retirée(s) côté "
+              f"Python) ; propres à Rust : {quote(only)} ({len(rm_rs)} ligne(s) retirée(s) "
+              f"côté Rust) ; {len(kept_py)} ligne(s) commune(s) identique(s) à l'octet près "
+              f"-- tolérance : {tol_words}")
+    measure = {
+        "id": mid,
+        "description": (f"Sortie de la cellule {cell} : séquence identique au jumeau Python "
+                        f"après réconciliation des lignes déclarées ({len(kept_py)} lignes "
+                        f"communes comparées à l'octet près ; lignes d'un seul côté "
+                        f"déclarées par la spec ({at}))"),
+        "tolerance": 0, "reference": "python",
+        "sides": {"python": {"cell": cell, "pattern": pat_py, "transform": "text"},
+                  "rust": {"cell": cell, "pattern": pat_rs, "transform": "text"}}}
+    return {"measures": [measure],
+            "masked": {"id": mid, "cell": cell, "reason": reason},
+            "note": f"{mid}: {reason} -- 1 mesure de séquence",
+            "divergence": None}
 
 
 def _spec_mask(py: str, rs: str, rows: list[dict]) -> tuple[
@@ -2947,6 +3369,48 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         row = tolerances.get(i)
         kind = spec_row_kind(row)
         segs = _segments(py_txt, lead)
+        decl_rows = [r for r in all_rows.get(i, [])
+                     if _spec_one_row_kind(r) in _DECLARED_SIDE_KINDS]
+        decl_broken: list[str] = []
+        if decl_rows:
+            # Fail-closed EVEN when the strict text already matches: a row
+            # saying these lines are ABSENT from the Rust side refuses the
+            # port that COPIED them (CoursIA#32656: the loading lines copied
+            # from the twin are the very defect the spec forbids). Read on the
+            # FULL outputs: the declared literals are cell lines and the
+            # reconciliation patterns anchor on `\A…\Z`.
+            decl_broken = (_declared_side_reasons(py_out[i], rs_full, decl_rows)
+                           if rs_full else ["la cellule Rust n'imprime rien"])
+        decl_at = f" ({spec_ref}, Tolerances, cellule {i})" if spec_ref else ""
+        prefix_rows = [r for r in all_rows.get(i, [])
+                       if _spec_one_row_kind(r) == "prefix"]
+        if prefix_rows and not decl_broken and kind == "strict" and rs_full:
+            # `préfixe stable … colonne … hors mesure`: the wall-clock column a
+            # duration-anchor cell splits its segments on is NOT compared, the
+            # prefix of each table line is. A whole-cell mask is the faithful
+            # reading (the anchors stop at the very lines the row governs: when
+            # Rust's clock column changes width the anchors no longer match and
+            # the segment path says « les lignes-ancres manquent »). The pattern
+            # skips a leading banner (`lead`) and reads the FULL outputs.
+            whole = {"pattern": r"\A" + lead + r"\s*(.*?)\s*\Z", "text": py_txt.strip(),
+                     "durations": 0}
+            got_w = _extract(rs_full, whole["pattern"])
+            if (got_w is not None and got_w != whole["text"]
+                    and _extract(py_out[i], whole["pattern"]) == whole["text"]):
+                wm = _masked_segment(f"c{i}_text", i, whole, got_w, rs_full, py_out[i],
+                                     prefix_rows, spec_ref, cs_out, cs_code)
+                if wm is not None and wm["masked"] is not None:
+                    measures.extend(wm["measures"])
+                    if wm["divergence"] is not None:
+                        emit(wm["divergence"])
+                    spec_masked.append(wm["masked"])
+                    skipped.append(f"c{i}_text: {wm['masked']['reason']} -- "
+                                   f"{len(wm['measures'])} morceaux mesurés")
+                    continue
+                if wm is not None and wm["divergence"] is not None:
+                    # The prefix row does not apply: named, nothing masked.
+                    emit(wm["divergence"])
+                    continue
         for k, seg in enumerate(segs):
             mid = f"c{i}_text" if len(segs) == 1 else f"c{i}_seg{k + 1}"
             desc = (f"Sortie de la cellule {i}, texte identique au jumeau Python"
@@ -2971,7 +3435,8 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 absent_reason = _spec_absent_reason(kind, i, row, spec_ref)
             masked = None
             mask_rows = [r for r in all_rows.get(i, []) if _spec_one_row_kind(r) in _MASK_KINDS]
-            if not strict_ok and got is not None and absent_reason is None and mask_rows:
+            if (not strict_ok and got is not None and absent_reason is None
+                    and mask_rows and not decl_broken):
                 masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
             if masked is not None and masked["masked"] is not None:
@@ -2984,8 +3449,36 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 skipped.append(f"{mid}: {masked['masked']['reason']} -- "
                                f"{len(masked['measures'])} morceaux mesurés")
                 continue
-            if masked is not None and masked["divergence"] is not None:
+            if decl_broken:
+                # A declared row that does NOT hold masks nothing and names
+                # its reason beside the strict divergence.
+                emit({"id": mid, "cell": i, "text": (
+                    f"ligne de tolérance non applicable{decl_at} : "
+                    f"{' ; '.join(decl_broken)} -- la cellule reste comparée "
+                    f"strictement ; premier écart : "
+                    f"{_first_diff(py_out[i], rs_full or '')}")})
+            elif masked is not None and masked["divergence"] is not None:
                 emit(masked["divergence"])
+            elif (not strict_ok and got is not None and absent_reason is None
+                  and decl_rows and not mask_rows):
+                # `absent_rust` / `rust_only` lines: sequence reconciliation,
+                # fail-closed (only when the cell is ONE segment -- the anchors
+                # of a multi-segment cell are not lines to reconcile).
+                if len(segs) == 1:
+                    rec = _reconcile_declared(i, mid, py_out[i], rs_full, decl_rows,
+                                              spec_ref)
+                    if rec.get("masked") is not None:
+                        measures.extend(rec["measures"])
+                        spec_masked.append(rec["masked"])
+                        skipped.append(rec["note"])
+                        continue
+                    emit(rec["divergence"])
+                else:
+                    emit({"id": mid, "cell": i, "text": (
+                        f"lignes déclarées par la spec{decl_at} : réconciliation non "
+                        "appliquée sur une cellule à plusieurs segments (ancres de "
+                        f"durée) -- la cellule reste comparée strictement ; premier "
+                        f"écart : {_first_diff(seg['text'], got)}")})
             elif absent_reason is not None:
                 # Fail-closed stays readable: the spec's own contract replaces
                 # the strict measure, the motif quotes the row, the checker
