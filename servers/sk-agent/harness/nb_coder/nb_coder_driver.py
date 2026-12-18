@@ -2635,7 +2635,12 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
            "et ordre des sorties identiques au Python.\n\n" if cs_view else "")
         + "Le jumeau C# rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
         "cellule du jumeau C# (markdown adapté au contexte .NET, code traduit selon la table "
-        "de l'issue). Respecte les interdits de l'issue (pas de NotImplementedException, "
+        "de l'issue). TYPE : le `cell_type` de chaque cellule du plan est celui de la cellule "
+        "source de même idx (code → code, markdown → markdown, raw → raw), quel que soit le "
+        "découpage du jumeau C# -- le harnais refuse un carnet dont la signature de types "
+        "diffère. Une "
+        "cellule de code source sans équivalent exact reste une cellule de code. "
+        "Respecte les interdits de l'issue (pas de NotImplementedException, "
         "stubs `// TODO étudiant` + valeur neutre, pas d'appel réseau). La dernière cellule "
         "markdown est le pied de provenance.\n\n"
         "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
@@ -2929,7 +2934,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
         "listées ci-dessous, et rien d'autre. Le harnais assemble lui-même le fichier "
         "(squelette + metadata de série déjà posés) ; tu n'écris aucun fichier et tu "
         "n'appelles aucun outil d'écriture.\n\n"
-        f"Cellules de cette tranche (index du PLAN, ordre du carnet) :\n"
+        f"Cellules de cette tranche (index du PLAN, ordre du carnet) -- le `cell_type` de "
+        f"chaque cellule est celui de la cellule source de même idx, rends-la avec CE type :\n"
         + json.dumps(segment_cells, ensure_ascii=False)[:9000] + "\n"
         + prose + comments + refs + local_module_block(modules) + "\n"
         + CREATION_LINK_COUNT_RULES + "\n"
@@ -3275,6 +3281,41 @@ def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
     return errors
 
 
+def reconcile_plan_types(plan_cells: list, src_cells: list | None) -> list:
+    """Creation mode: impose the SOURCE cell's type on every plan entry, in place.
+
+    17/12 (CoursIA#32511, #32523): the model plans the twin from the C# port of the same
+    notebook, whose cell layout differs -- 6 plan entries of #32523 declared the swapped
+    types of the C# twin. `verify_structure_create` refuses any signature but the source's,
+    and that verdict only comes AFTER the whole build (20-37 min). The signature is not a
+    modelling decision: it is imposed. Every reconciled entry carries the fact in its role
+    (the build prompt renders the plan), and the run record lists them. Inert when the
+    caller passes no source cells (from-spec: the [SPEC] twin keeps its own contract).
+    Returns [[idx, declared, imposed], ...] of the entries changed."""
+    if not src_cells:
+        return []
+    changed: list = []
+    for c in plan_cells:
+        if not isinstance(c, dict):
+            continue
+        try:
+            i = int(c.get("idx"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= i < len(src_cells):
+            continue
+        want = src_cells[i].get("cell_type")
+        got = c.get("cell_type")
+        if want in ("code", "markdown", "raw") and got != want:
+            c["cell_type"] = want
+            # one separator: an empty role must not start the note with a space
+            role = str(c.get("role") or "").rstrip()
+            c["role"] = (f"{role} " if role else "") + (
+                f"[type imposé par le harnais : {want}, celui de la cellule source {i}]")
+            changed.append([i, got, want])
+    return changed
+
+
 def creation_plan_seq_fill(cells: list, n_src_cells: int) -> bool:
     """Fill sequential idx 0..N-1 into a plan that carries NONE of them.
 
@@ -3415,6 +3456,14 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         rec["verdict"] = "stage1-unaddressable-creation-plan"
         rec["creation_plan_addressing_errors"] = addressing_errors
         return {}
+
+    # 17/12 (CoursIA#32511, #32523): impose the source's cell types on the plan BEFORE the
+    # first build call -- a plan typed like the C# twin (see reconcile_plan_types) used to
+    # poison every segment prompt and die at the structure gate after the whole build.
+    # rec['plan']['cells'] is this same list: the trace carries the reconciled plan.
+    types_reconciled = reconcile_plan_types(plan_cells, src_cells)
+    if types_reconciled:
+        rec["creation_plan_types"] = {"reconciled": types_reconciled}
 
     async def ask_tranche(tranche: list, stage: str):
         """One build tour; returns (kept, missing, parsed, env). Raises nothing — an
@@ -3655,14 +3704,20 @@ def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) ->
         # the first plan cell markdown and the build prompt offers markdown|code, so the
         # coder cannot declare the source's `raw` front matter: a whole paid build used to
         # fail the structure gate on that one cell. `raw` over a `code` source is still an
-        # error, and nothing is coerced to or from `code`.
+        # error. 17/12 (CoursIA#32511, #32523, arbre a0fca912): every OTHER type
+        # disagreement is imposed too -- verify_structure_create refuses any differing
+        # signature, so a declared `markdown` over a code source (a figure cell the model
+        # prefers to prose) killed the grain AFTER the whole build (22 and 20 min, 3 grains
+        # in the run). The cell's CONTENT answers to the execution-repair loop, never to
+        # the structure gate.
         if ctype not in ("code", "markdown", "raw") or (ctype == "raw" and
                 src_types is not None and len(src_types) == len(cells_in)
                 and src_types[k] == "code"):
             rep["errors"].append(f"cell {k}: cell_type invalide {ctype!r}")
             continue
         if (src_types is not None and len(src_types) == len(cells_in)
-                and ctype in ("markdown", "raw") and src_types[k] in ("markdown", "raw")
+                and ctype in ("code", "markdown", "raw")
+                and src_types[k] in ("code", "markdown", "raw")
                 and ctype != src_types[k]):
             rep["type_coerced"].append([k, ctype, src_types[k]])
             ctype = src_types[k]
@@ -5696,9 +5751,79 @@ TWIN_VALUES_RULE = (
     "dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.\n")
 
 
+# ------------------------------------------------- rust-conformance: complete outputs
+# 18/12 (CoursIA#32522 c2, #32577 c14): a conformance finding names lines through
+# 12 x 60-character windows; six rounds went to formatting because the model never saw
+# the cell it was asked to reproduce. The gate's record now carries the COMPLETE
+# outputs of the failing cells (`detail.full`, bounded per side by the integrate module)
+# and the revision prompt shows them, right under the findings that cite them.
+CONFORMANCE_FULL_TITLE = ("Sorties complètes des cellules en échec de la porte "
+                          "rust-conformance")
+
+
+def conformance_full_outputs(rec: dict, cells=None) -> list[dict]:
+    """`detail.full` of the failing rust-conformance gate(s) of `rec`: one row per failing
+    cell (`cell`, `python`, `rust`, `python_chars`, `rust_chars`), restricted to `cells`
+    when any is given. Empty without such a gate -- a gate that passed, or a trace
+    recorded before the complete outputs were kept: the prompt then has no section."""
+    rows: list[dict] = []
+    seen: set = set()
+    for g in rec.get("gates") or []:
+        if not isinstance(g, dict) or g.get("ok") or g.get("gate") != "rust-conformance":
+            continue
+        detail = g.get("detail")
+        for r in (detail.get("full") or []) if isinstance(detail, dict) else []:
+            if not isinstance(r, dict) or r.get("cell") in seen:
+                continue
+            if cells and r.get("cell") not in cells:
+                continue
+            seen.add(r.get("cell"))
+            rows.append(r)
+    return rows
+
+
+def _fence(text: str) -> str:
+    """A backtick fence no run of backticks of `text` can close (never fewer than four)."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(4, longest + 1)
+
+
+def conformance_full_block(rows: list) -> str:
+    """The revision prompt's section for the failing rust-conformance cells: each cell's
+    Python reference WHOLE, then its Rust output WHOLE (each bounded; a cut is written
+    « … N caractères omis … » inside the text). Verbatim texts in raw fences: the layout
+    to reproduce is the point, so nothing of it is reformatted here."""
+    rows = [r for r in rows or [] if isinstance(r, dict)]
+    if not rows:
+        return ""
+    out: list[str] = [f"## {CONFORMANCE_FULL_TITLE}",
+                      "Le texte EXACT de chaque côté, la référence Python d'abord puis la "
+                      "sortie Rust actuelle : les constats ci-dessus n'en citaient que des "
+                      "fenêtres. Une coupe est dite « … N caractères omis … » dans le texte. "
+                      "Reproduis la référence caractère pour caractère (espaces, tabulations "
+                      "et fins de ligne compris) ; les fins de ligne finales ne sont pas "
+                      "répétées dans le bloc."]
+    for r in rows:
+        cell = r.get("cell")
+        for side, key, empty in (
+                ("référence Python", "python", "(aucune sortie de référence)"),
+                ("sortie Rust actuelle", "rust", "(la cellule Rust n'imprime rien)")):
+            text = str(r.get(key) or "")
+            chars = r.get(f"{key}_chars")
+            size = (f" ({chars} caractères)"
+                    if isinstance(chars, int) and not isinstance(chars, bool) else "")
+            out.append(f"### Cellule {cell} — {side}{size}")
+            if not text:
+                out.append(empty)
+                continue
+            fence = _fence(text)
+            out.append(f"{fence}text\n{text.rstrip(chr(10))}\n{fence}")
+    return "\n\n".join(out) + "\n\n"
+
+
 def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: str = "",
                     spec: bool = False, twin_view: str = "", api_block: str = "",
-                    modules: list | None = None) -> str:
+                    modules: list | None = None, conformance_full: list | None = None) -> str:
     """Self-contained on purpose: the build conversation may be gone (sk-agent keeps no
     durable store here, and --revise-from runs in a new process). The reviser gets the
     spec, the whole notebook with its REAL outputs, the twin's code cells with THEIR real
@@ -5709,7 +5834,9 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
     block the creation prompt uses. A revision used to carry the twin's CALLS
     (`SP.spectral_summary(...)`) but never the module defining them, so the only move
     left was a substitute — CoursIA#27742 lost six rounds to « le message ne fournit
-    pas les algorithmes de spectral_… » while the 14 KB source sat one pass away."""
+    pas les algorithmes de spectral_… » while the 14 KB source sat one pass away.
+    ``conformance_full`` (18/12): rows of `conformance_full_outputs` -- the complete
+    outputs of the cells the rust-conformance gate fails, shown under the findings."""
     fl = [{"cell": f.get("cell"), "severity": f.get("severity"), "detail": f.get("detail")}
           for f in findings if isinstance(f, dict)]
     return (
@@ -5731,7 +5858,8 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         + local_module_block(modules)
         + (f"## {api_block}\n\n" if api_block else "")
         + f"## Constats du vérificateur\n{json.dumps(fl, ensure_ascii=False, indent=1)}\n\n"
-        "## Règles\n"
+        + conformance_full_block(conformance_full)
+        + "## Règles\n"
         + (TWIN_VALUES_RULE if twin_view else "")
         + PORT_CONTENT_RULES.split("\n", 1)[1]
         + "- Ne crée ni ne supprime aucune cellule : index et types inchangés (le plan est "
@@ -8097,13 +8225,36 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
     detail = {"measured": True,
               "spec_tolerances": spec_tolerances,
               "cells": sorted({d["cell"] for d in divs})[:10],
-                       "findings": [{"cell": d["cell"],
-                                     "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
+              "findings": [{"cell": d["cell"],
+                            "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
                                     for d in divs][:REPO_GUARD_FINDINGS_MAX]}
     if divs and spec_tolerances == 0:
         detail["cause"] = EMPTY_TOLERANCES_CAUSE
         detail["remedy"] = EMPTY_TOLERANCES_REMEDY
+    # Last on purpose: a reader that dumps the detail and cuts it (the release cause)
+    # keeps the same head as before the complete outputs were recorded (18/12).
+    full = conformance_full_rows(divs)
+    if full:
+        detail["full"] = full
     return {"gate": "rust-conformance", "ok": not divs, "detail": detail}
+
+
+def conformance_full_rows(divs: list) -> list[dict]:
+    """`detail.full` of the rust-conformance gate: the COMPLETE outputs of each failing
+    cell the integrate module attached to its divergences (`full`: bounded per side, the
+    first failing cells only), one row per cell."""
+    out: list[dict] = []
+    seen: set = set()
+    for d in divs or []:
+        full = d.get("full") if isinstance(d, dict) else None
+        if not isinstance(full, dict) or d.get("cell") in seen:
+            continue
+        seen.add(d.get("cell"))
+        out.append({"cell": d.get("cell"), "python": str(full.get("python") or ""),
+                    "rust": str(full.get("rust") or ""),
+                    "python_chars": full.get("python_chars"),
+                    "rust_chars": full.get("rust_chars")})
+    return out
 
 
 # The kernel's own extension-loading notice, one line per loaded package:
@@ -10268,7 +10419,12 @@ def gate_repair_findings(rec: dict) -> list[dict]:
     """Synthesize verifier-shaped findings from the failing gates, so the EXISTING
     constructive loop can repair a gates-failed build instead of dying terminal.
     Measured 20/11: gates-failed killed ~8 grains with no retry path at all — the
-    revise loop only triggered on a verify-reject."""
+    revise loop only triggered on a verify-reject.
+
+    A rust-conformance finding (18/12) also says, in one clause, that the gap is
+    whitespace alone, and names the section of the revision message that shows the
+    cell's complete outputs on both sides -- the texts themselves stay in the gate's
+    record (`detail.full`), never in a persisted finding."""
     out: list[dict] = []
     for g in rec.get("gates") or []:
         if g.get("ok") or g.get("gate") in _GATE_NON_REPAIRABLE:
@@ -10282,10 +10438,22 @@ def gate_repair_findings(rec: dict) -> list[dict]:
             tail = ""
             if g.get("gate") == "rust-conformance"                     and isinstance(g.get("detail"), dict) and g["detail"].get("spec_tolerances") == 0:
                 tail = f" ; {EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
+            with_full = ({r["cell"] for r in conformance_full_outputs({"gates": [g]})}
+                         if g.get("gate") == "rust-conformance" else set())
             for e in entries:
+                extra = ""
+                if isinstance(e, dict) and e.get("cell") in with_full:
+                    if "écart d'espacement seul" in str(e.get("text") or ""):
+                        extra += (" ; l'écart tient aux seuls blancs (espaces, tabulations, "
+                                  "fins de ligne) : reprends l'alignement du jumeau caractère "
+                                  "pour caractère (largeurs et alignement des formats, "
+                                  "séparateurs répétés, blancs de fin de ligne)")
+                    extra += (" ; sorties COMPLÈTES des deux côtés de cette cellule : "
+                              "fournies en entier dans le message de révision "
+                              "(section « Sorties complètes »)")
                 out.append({"cell": e.get("cell"), "severity": "major",
                             "detail": (f"porte {g.get('gate')} en échec — {fix} ; "
-                                       f"{e.get('text')}{tail}")})
+                                       f"{e.get('text')}{tail}{extra}")})
             continue
         hits = (g.get("detail") or {}).get("hits") \
             if isinstance(g.get("detail"), dict) and g.get("gate") in _GATE_EXCERPT_GATES else None
@@ -10298,8 +10466,12 @@ def gate_repair_findings(rec: dict) -> list[dict]:
                                 "detail": f"porte {g['gate']} en échec — {fix} ; extrait "
                                           f"fautif : « {str(h.get('excerpt') or '').strip()} »"})
             continue
-        detail = g.get("detail") if isinstance(g.get("detail"), (str, int, float)) else json.dumps(
-            g.get("detail") or {}, ensure_ascii=False)
+        raw = g.get("detail")
+        # `full` (the failing cells' complete outputs) is shown by the revision prompt,
+        # never dumped into a finding: a gate without `findings` names the rest.
+        detail = (raw if isinstance(raw, (str, int, float))
+                  else json.dumps({k: v for k, v in raw.items() if k != "full"}
+                                  if isinstance(raw, dict) else raw, ensure_ascii=False))
         cells = (g.get("detail") or {}).get("cells") if isinstance(g.get("detail"), dict) else None
         out.append({"cell": (cells or [None])[0], "severity": "major",
                     "detail": f"porte {g.get('gate')} en échec — "
@@ -10657,6 +10829,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                 # `findings` = what THIS call answers: the round's, one half of them, or the
                 # ones a previous answer of the round left unanswered (`view_path`: the
                 # working copy, so a drain answer sees the sources already rewritten)
+                # The complete outputs come from the CURRENT failing gate, and for the
+                # cells THIS call cites only (a bisect half sees its own cells).
                 # noinspection PyTypeChecker
                 e = await sk_call_retry(
                     sk, args, rec, stage,
@@ -10664,7 +10838,9 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                                         cited=cited_cells(findings)),
                                     findings, conventions,
                                     spec=bool(getattr(args, "from_spec", False)),
-                                    twin_view=twin, api_block=api_block, modules=mods),
+                                    twin_view=twin, api_block=api_block, modules=mods,
+                                    conformance_full=conformance_full_outputs(
+                                        rec, cells=cited_cells(findings))),
                     None, max_tokens=answer_cap)
                 return await parse_or_repair(sk, args, rec, stage, e, None,
                                              max_tokens=answer_cap,

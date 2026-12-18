@@ -13,6 +13,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -129,14 +130,115 @@ def test_create_raw_over_code_is_skipped(tmp_path):
     assert not gate["ok"] and gate["type_mismatch_idx"] == []
 
 
-def test_create_code_markdown_swap_stays_strict(tmp_path):
-    src = write_nb(tmp_path / "source.ipynb", [{"cell_type": "code", "source": "x"}])
+def test_create_markdown_over_code_is_imposed_the_source_type(tmp_path):
+    """17/12 (CoursIA#32511, arbre a0fca912): the build declared markdown over a figure
+    cell the source executes. The type signature is the structure gate's, not the model's:
+    the applier imposes the source type instead of letting the whole paid build die there
+    (22 min). What the cell PRINTS is then the execution-repair loop's business."""
+    src = write_nb(tmp_path / "source.ipynb", [{"cell_type": "code", "source": "plt.show()"}])
     built = write_nb(tmp_path / "built.ipynb", [])
-    rep = D.apply_create(built, {"cells": [{"cell_type": "markdown", "source": "x"}]},
+    rep = D.apply_create(built, {"cells": [{"cell_type": "markdown", "source": "*non portée*"}]},
                          ["code"])
-    assert rep["type_coerced"] == []
+    assert rep["type_coerced"] == [[0, "markdown", "code"]]
+    cell = D._cells(built)[0]
+    assert cell["cell_type"] == "code" and cell["outputs"] == []
     gate = D.verify_structure_create(src, built)
-    assert not gate["ok"] and gate["type_mismatch_idx"] == [0]
+    assert gate["type_signature_ok"] and gate["type_mismatch_idx"] == []
+
+
+def test_create_code_over_markdown_is_imposed_the_source_type(tmp_path):
+    src = write_nb(tmp_path / "source.ipynb",
+                   [{"cell_type": "markdown", "source": "**Lecture.**"}])
+    built = write_nb(tmp_path / "built.ipynb", [])
+    rep = D.apply_create(built, {"cells": [{"cell_type": "code", "source": "println!(1);"}]},
+                         ["markdown"])
+    assert rep["type_coerced"] == [[0, "code", "markdown"]]
+    assert D.verify_structure_create(src, built)["ok"]
+    assert "execution_count" not in D._cells(built)[0]
+
+
+def test_apply_create_without_source_types_never_coerces_a_path_without_caller(tmp_path):
+    """`src_types=None` is the applier's no-op branch -- NOT a creation mode (review
+    ms#2245, 18/12). Only `reconcile_plan_types` is inert without source cells:
+    from-spec hands `create_segments` `src_cells=None`. `apply_create` coerces in
+    from-spec too: its single caller always passes
+    `[c.get("cell_type") for c in src_cells]`, and there `src_nb` is the `[SPEC]` twin
+    (`spec-twin-<issue>.ipynb`, one cell per plan row carrying the plan's type). No
+    caller passes None today: this pins the parameter's contract, not a production path."""
+    built = write_nb(tmp_path / "built.ipynb", [])
+    rep = D.apply_create(built, {"cells": [{"cell_type": "markdown", "source": "x"}]}, None)
+    assert rep["type_coerced"] == [] and D._cells(built)[0]["cell_type"] == "markdown"
+
+
+def test_reconcile_plan_types_imposes_the_source_signature():
+    """17/12 (CoursIA#32523, arbre a0fca912): 6 plan entries carried the C# twin's swapped
+    types; the build followed the plan and the structure gate killed the grain (20 min)."""
+    src = [{"cell_type": "code"}, {"cell_type": "markdown"}, {"cell_type": "raw"}]
+    plan = [{"idx": 0, "cell_type": "markdown", "role": "prose"},
+            {"idx": 1, "cell_type": "code", "role": "figure"},
+            {"idx": 2, "cell_type": "markdown", "role": "front matter"},
+            {"idx": 3, "cell_type": "code", "role": "hors bornes"}]
+    changed = D.reconcile_plan_types(plan, src)
+    assert changed == [[0, "markdown", "code"], [1, "code", "markdown"], [2, "markdown", "raw"]]
+    assert [c["cell_type"] for c in plan] == ["code", "markdown", "raw", "code"]
+    assert plan[0]["role"] == ("prose [type imposé par le harnais : code, celui de la "
+                              "cellule source 0]")
+    assert plan[3]["role"] == "hors bornes"           # out of bounds: never touched
+    assert D.reconcile_plan_types(plan, src) == []    # idempotent
+    assert D.reconcile_plan_types([{"idx": 0, "cell_type": "code"}], None) == []   # from-spec
+
+
+@pytest.mark.parametrize("role,expected", [
+    ("", "[type imposé par le harnais : raw, celui de la cellule source 0]"),
+    (None, "[type imposé par le harnais : raw, celui de la cellule source 0]"),
+    ("   ", "[type imposé par le harnais : raw, celui de la cellule source 0]"),
+    ("front matter  \n", "front matter [type imposé par le harnais : raw, celui de la "
+                         "cellule source 0]"),
+])
+def test_reconcile_plan_types_role_suffix_is_clean_whatever_the_role(role, expected):
+    """Review ms#2245 (18/12): an empty role produced a LEADING space before the
+    imposed-type note; a role with trailing blanks produced two separators."""
+    plan = [{"idx": 0, "cell_type": "markdown", "role": role}]
+    assert D.reconcile_plan_types(plan, [{"cell_type": "raw"}]) == [[0, "markdown", "raw"]]
+    assert plan[0]["role"] == expected
+
+
+def test_create_segments_imposes_the_source_types_before_any_build_call(monkeypatch):
+    src = [{"cell_type": "code", "source": "plt.show()"},
+           {"cell_type": "markdown", "source": "**Lecture.**"}]
+    plan_cells = [{"idx": 0, "cell_type": "markdown", "role": "prose"},
+                  {"idx": 1, "cell_type": "code", "role": "figure"}]
+    rec, asked = {}, []
+
+    async def fake_call(session, args, rec_, stage, prompt, conv, **kw):
+        asked.append(prompt)
+        return {"error": "stopped by the test", "response": ""}
+
+    async def fake_parse(session, args, rec_, stage, env, conv, **kw):
+        return None, env
+
+    monkeypatch.setattr(D, "sk_call_retry", fake_call)
+    monkeypatch.setattr(D, "parse_or_repair", fake_parse)
+    out = asyncio.run(D.create_segments(None, SimpleNamespace(source_nb=None), rec, None,
+                                        plan_cells, 2, "", src_cells=src))
+    assert out == {} and len(asked) == 1
+    assert rec["creation_plan_types"] == {
+        "reconciled": [[0, "markdown", "code"], [1, "code", "markdown"]]}
+    assert [c["cell_type"] for c in plan_cells] == ["code", "markdown"]
+    # the FIRST build call already renders the imposed types
+    assert '"cell_type": "code"' in asked[0] and "type imposé par le harnais" in asked[0]
+
+
+def test_creation_prompts_state_the_type_rule():
+    seg = [{"idx": 0, "cell_type": "code", "titre": "T", "role": "r"}]
+    assert "rends-la avec CE type" in D.creation_json_prompt(seg, 1, "")
+    cp = D.creation_prompt(7, {"title": "t", "body": "b", "comments": ""}, "x-Rust.ipynb",
+                           "x-Python.ipynb", {"kernel_name": "rust"}, "", "")
+    assert "le `cell_type` de chaque cellule du plan est celui de la cellule source" in cp
+    assert "reste une cellule de code" in cp
+    # reconcile_plan_types imposes `raw` too (a non-executable source cell): the rule
+    # names all three types, not two of them
+    assert "code → code, markdown → markdown, raw → raw" in cp
 
 
 def test_create_without_raw_preserves_existing_cells(tmp_path):

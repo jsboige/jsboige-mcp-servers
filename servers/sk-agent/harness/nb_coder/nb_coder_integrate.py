@@ -1574,6 +1574,55 @@ ENV_BANNER_RE = re.compile(
     r"|^\s*configuration\s+(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b")
 ENV_BANNER_MAX_LINES = 6
 
+# ------------------------------------------------- leading banner lines (18/12)
+# CoursIA#32577 c1: Python prints `numpy 2.5.2 | matplotlib 3.10.8`, the Rust port
+# answers `Tete compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7 (...)` --
+# each twin names ITS OWN environment, and `is_env_banner` read neither shape (no
+# `Python 3.x`, no `version`, no `name : x.y.z` alone on the line). A version banner
+# is noise wherever it stands: the whole cell (as before), or the LEADING lines of a
+# cell whose other lines are results -- those are dropped from BOTH sides and the rest
+# stays strictly compared. ONE regex decides (LEAD_BANNER_SKIP) and the same source is
+# embedded in every measure pattern of the cell: the repo checker replays the pattern
+# on the FULL outputs, so a pattern that ignored the banner would make the checker
+# compare exactly what the gate had not measured.
+_IN_LINE_WS = r"[^\S\r\n]"      # a space or a tab INSIDE a line (never a line break)
+# `name x.y.z`: a library or a crate followed by its three-part version. Three parts
+# on purpose: `x = 1.5, y = 2.5` is a result line, `numpy 2.5.2, matplotlib 3.10.8` is
+# not -- two named decimals must never read as a banner.
+_VERSION_PAIR_SRC = (r"[A-Za-z_][\w.-]*(?:" + _IN_LINE_WS + r"*[:=]+" + _IN_LINE_WS + r"*|"
+                     + _IN_LINE_WS + r"+)v?\d+\.\d+\.\d+")
+# A line that announces the environment: the four shapes of ENV_BANNER_RE, read on ONE
+# line (`(?m:…)` keeps `^`/`$` line-scoped once the source sits inside a larger
+# pattern), and a line naming at least two `name x.y.z` anywhere on it (`Tete
+# compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`).
+ENV_BANNER_LINE_SRC = (
+    r"\bPython" + _IN_LINE_WS + r"+3\.\d+"
+    r"|\bversion\b" + _IN_LINE_WS + r"*[:=]?" + _IN_LINE_WS + r"*v?\d+\.\d+"
+    r"|(?m:^" + _IN_LINE_WS + r"*[\w.-]+" + _IN_LINE_WS + r"*[:=]" + _IN_LINE_WS + r"*"
+    r"v?\d+\.\d+\.\d+" + _IN_LINE_WS + r"*\r?$)"
+    r"|(?m:^" + _IN_LINE_WS + r"*configuration" + _IN_LINE_WS + r"+"
+    r"(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b)"
+    r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC)
+ENV_BANNER_LINE_RE = re.compile(ENV_BANNER_LINE_SRC)
+# The skip every measure of a cell with a leading banner carries, right after `\A`:
+# leading blank lines, then at most ENV_BANNER_MAX_LINES banner lines (the rest of each
+# line, blank lines between and after them). The generator drops what this regex
+# matches (`drop_leading_env_banner`): the two cannot drift apart.
+LEAD_BANNER_SKIP = (r"(?:[ \t]*\r?\n)*(?:(?:" + ENV_BANNER_LINE_SRC + r")[^\n]*"
+                    r"(?:\r?\n|\Z)(?:[ \t]*\r?\n)*){0," + str(ENV_BANNER_MAX_LINES) + "}")
+_LEAD_BANNER_RE = re.compile(r"\A" + LEAD_BANNER_SKIP)
+
+
+def drop_leading_env_banner(text: str) -> tuple[str, int, int]:
+    """`(text without its leading environment-banner lines, banner lines dropped, lines
+    dropped)`. A banner that is only the head of a cell is not measured: the rest is,
+    strictly. (0 banner lines -> the text unchanged.)"""
+    m = _LEAD_BANNER_RE.match(text or "")
+    head = m.group(0) if m else ""
+    if not head.strip():
+        return text or "", 0, 0
+    return text[m.end():], sum(1 for ln in head.split("\n") if ln.strip()), head.count("\n")
+
 
 def is_rust_port(nb_rel: str) -> bool:
     return Path(nb_rel.replace("\\", "/")).name.endswith("-Rust.ipynb")
@@ -1624,14 +1673,17 @@ def _duration_template(line: str) -> str:
     return "".join(parts)
 
 
-def _segments(text: str) -> list[dict]:
+def _segments(text: str, lead: str = "") -> list[dict]:
     """Split a reference output on its duration lines. Each segment is the
     text BETWEEN two anchors; its pattern captures it, the anchors (duration
-    lines with floating values) must match on the compared side too."""
+    lines with floating values) must match on the compared side too.
+    `lead`: what every pattern skips right after `\\A` (LEAD_BANNER_SKIP when
+    `text` was cut of its leading banner lines: the pattern reads the FULL output)."""
     lines = text.split("\n")
     dur = [i for i, l in enumerate(lines) if DURATION_RE.search(l)]
     if not dur:
-        return [{"pattern": r"\A\s*(.*?)\s*\Z", "text": text.strip(), "durations": 0}]
+        return [{"pattern": r"\A" + lead + r"\s*(.*?)\s*\Z", "text": text.strip(),
+                 "durations": 0}]
     # `\r?$`: the C# kernel writes CRLF; a bare `$` would never anchor there.
     anchor = {i: r"(?m:^" + _duration_template(lines[i].rstrip("\r")) + r"\r?$)" for i in dur}
     bounds = [None, *dur, None]
@@ -1646,7 +1698,8 @@ def _segments(text: str) -> list[dict]:
         # The left anchor walks EVERY earlier duration line in order: two
         # `Temps moyen : … ms` lines share one template, and a lone anchor
         # would match the first occurrence for the second segment.
-        left = r"\A" + "".join(r"(?:.*?)" + anchor[j] for j in dur if a is not None and j <= a)
+        left = r"\A" + lead + "".join(r"(?:.*?)" + anchor[j]
+                                      for j in dur if a is not None and j <= a)
         right = r"\Z" if b is None else anchor[b]
         segs.append({"pattern": left + r"\s*(.*?)\s*" + right, "text": body,
                      "durations": len(dur)})
@@ -1693,16 +1746,124 @@ def _window(line: str, start: int) -> str:
     return ("…" if start else "") + cut + ("…" if start + DIFF_WINDOW < len(line) else "")
 
 
-def _diff_lines(ref: str, other: str, max_lines: int = DIFF_LINES_MAX) -> str:
+# ------------------------------------------------ whitespace-only divergences (18/12)
+# CoursIA#32577 c14: two lines of a 59-line census differed by ONE space in a column
+# (« sigma = cdf   WSE » against « sigma = cdf  WSE »); the finding quoted two 60-char
+# windows the model had to eyeball. A difference of whitespace alone is still a
+# divergence -- the contract is the exact text -- but it is SAID, and the lines are
+# rendered with their whitespace visible instead of two windows that read alike.
+WS_ONLY_HEAD = ("écart d'espacement seul — les deux textes sont identiques caractère pour "
+                "caractère hors espaces, tabulations et lignes vides ; "
+                "`·` = espace, `→` = tabulation, `¶` = fin de ligne ; ")
+WS_LEGEND = "(`·` = espace, `→` = tabulation, `¶` = fin de ligne) "
+# A line whose visible rendering exceeds this is shown through the window around its
+# first difference, as any other line.
+WS_LINE_MAX = 400
+# Whitespace differences named per line, the rest counted.
+WS_NOTES_MAX = 6
+
+
+def _ws_only(ref: str, other: str) -> bool:
+    """True when nothing but whitespace separates the two texts."""
+    return "".join(ref.split()) == "".join(other.split())
+
+
+def _visible_run(run: str) -> str:
+    """A whitespace run made visible: `···`, `→`, `∅` when the side has none."""
+    if not run:
+        return "∅"
+    out = []
+    for ch in run:
+        out.append("·" if ch == " " else "→" if ch == "\t" else f"⟨U+{ord(ch):04X}⟩")
+    return "".join(out)
+
+
+def _visible_ws(line: str) -> str:
+    """A line with every space `·`, every tab `→`, its end `¶`."""
+    return "".join("·" if ch == " " else "→" if ch == "\t"
+                   else ch if not ch.isspace() else f"⟨U+{ord(ch):04X}⟩" for ch in line) + "¶"
+
+
+def _ws_amount(run: str) -> str:
+    """A whitespace run in words: `3 espaces`, `1 tabulation`, `2 espaces + 1 tabulation`,
+    `rien` when the side has none there."""
+    parts = []
+    for ch, word in ((" ", "espace"), ("\t", "tabulation")):
+        n = run.count(ch)
+        if n:
+            parts.append(f"{n} {word}" + ("s" if n > 1 else ""))
+    if any(ch not in " \t" for ch in run):
+        parts.append(f"{sum(1 for ch in run if ch not in ' \t')} autre(s) blanc(s)")
+    return " + ".join(parts) or "rien"
+
+
+def _ws_run(s: str, lo: int, hi: int) -> tuple[int, int]:
+    """The whole whitespace run of `s` around `s[lo:hi]` (a line pair that differs in
+    whitespace only: that slice is whitespace, or empty on the side that has none)."""
+    while lo > 0 and s[lo - 1].isspace():
+        lo -= 1
+    while hi < len(s) and s[hi].isspace():
+        hi += 1
+    return lo, hi
+
+
+def _ws_notes(la: str, lb: str) -> str:
+    """Where two lines differ in whitespace only, oldest first:
+    `colonne 12 : 3 espaces côté Python contre 2 espaces côté Rust` (the column is
+    Python's, 1-based; one note per whitespace run, however the differencing aligned
+    the individual characters)."""
+    notes: list[str] = []
+    runs: set[tuple[int, int]] = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, la, lb, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        a0, a1 = _ws_run(la, i1, i2)
+        b0, b1 = _ws_run(lb, j1, j2)
+        if (a0, b0) in runs:
+            continue
+        runs.add((a0, b0))
+        notes.append(f"colonne {a0 + 1} : {_ws_amount(la[a0:a1])} côté Python contre "
+                     f"{_ws_amount(lb[b0:b1])} côté Rust")
+    if len(notes) > WS_NOTES_MAX:
+        notes = notes[:WS_NOTES_MAX] + [f"… et {len(notes) - WS_NOTES_MAX} autre(s) écart(s)"]
+    return " ; ".join(notes)
+
+
+def _ws_pair_phrase(n: int, la: str, lb: str) -> str:
+    """One line pair that differs in whitespace only: both lines WHOLE with their
+    whitespace visible (a line longer than WS_LINE_MAX through the usual window), then
+    where they part."""
+    va, vb = _visible_ws(la), _visible_ws(lb)
+    cut = ""
+    if max(len(va), len(vb)) > WS_LINE_MAX:
+        col = next((c for c, (x, y) in enumerate(zip(la, lb)) if x != y),
+                   min(len(la), len(lb)))
+        start = max(0, col - DIFF_CONTEXT_BEFORE)
+        va, vb = _window(va, start), _window(vb, start)
+        cut = f" ; ligne de {len(la)} caractère(s) côté Python, fenêtre autour du 1er écart"
+    return (f"ligne {n} : « {vb} » contre « {va} » côté Python ({_ws_notes(la, lb)}{cut})")
+
+
+def _diff_lines(ref: str, other: str, max_lines: int = DIFF_LINES_MAX,
+                offset_py: int = 0, offset_rs: int = 0) -> str:
     """Every differing line of two outputs, oldest first, bounded: the repair
     loop reads the WHOLE gap. The first phrase is `_first_diff`'s own.
     Measured 17/12 (CoursIA#32522 c2): a 24-line table whose 8 rows printed
     `0` for `0.00` showed its first row only -- the revision fixed that row
     and failed on the next. Lines are paired by their longest common runs, so
-    a line the port adds does not make every later line read as different."""
+    a line the port adds does not make every later line read as different.
+
+    Two texts identical once their whitespace is removed open with
+    `écart d'espacement seul` (the difference is real and stays a divergence);
+    a line pair that differs in whitespace only is rendered with the whitespace
+    visible, WHOLE. `offset_py`/`offset_rs`: lines the caller dropped from the head
+    of each side (a leading banner), so the numbers stay those of the printed output."""
     a, b = ref.split("\n"), other.replace("\r\n", "\n").split("\n")
     phrases: list[str] = []
     total = 0
+    ws_only = _ws_only(ref, other)
+    shown_ws = False
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
             None, a, b, autojunk=False).get_opcodes():
         if tag == "equal":
@@ -1713,23 +1874,34 @@ def _diff_lines(ref: str, other: str, max_lines: int = DIFF_LINES_MAX) -> str:
                 continue
             if d < i2 - i1 and d < j2 - j1:
                 la, lb = a[i1 + d], b[j1 + d]
-                if la.strip() == lb.strip():
-                    la, lb = repr(la), repr(lb)
+                if _ws_only(la, lb):
+                    shown_ws = True
+                    phrases.append(_ws_pair_phrase(i1 + d + 1 + offset_py, la, lb))
+                    continue
                 col = next((c for c, (x, y) in enumerate(zip(la, lb)) if x != y),
                            min(len(la), len(lb)))
                 start = max(0, col - DIFF_CONTEXT_BEFORE)
-                phrases.append(f"ligne {i1 + d + 1} : « {_window(lb, start)} » contre "
+                phrases.append(f"ligne {i1 + d + 1 + offset_py} : « {_window(lb, start)} » contre "
                                f"« {_window(la, start)} » côté Python")
             elif d < i2 - i1:
-                phrases.append(f"ligne {i1 + d + 1} : « {_window(a[i1 + d], 0)} » côté "
+                line, n = a[i1 + d], i1 + d + 1 + offset_py
+                if ws_only:
+                    shown_ws = True
+                    line = _visible_ws(line)
+                phrases.append(f"ligne {n} : « {_window(line, 0)} » côté "
                                "Python, absente côté Rust")
             else:
-                phrases.append(f"ligne {j1 + d + 1} : « {_window(b[j1 + d], 0)} » en plus "
+                line, n = b[j1 + d], j1 + d + 1 + offset_rs
+                if ws_only:
+                    shown_ws = True
+                    line = _visible_ws(line)
+                phrases.append(f"ligne {n} : « {_window(line, 0)} » en plus "
                                "côté Rust")
     if not phrases:
         return "texte identique"
-    return " ; ".join(phrases) + (f" ; … et {total - len(phrases)} autre(s) ligne(s)"
-                                  if total > len(phrases) else "")
+    head = WS_ONLY_HEAD if ws_only else (WS_LEGEND if shown_ws else "")
+    return head + " ; ".join(phrases) + (f" ; … et {total - len(phrases)} autre(s) ligne(s)"
+                                         if total > len(phrases) else "")
 
 
 def _label_lines(text: str) -> dict[str, str]:
@@ -1889,18 +2061,20 @@ def _checker_value(text: str, spec: dict) -> float | str | None:
     return region
 
 
-def _sequence_pattern(lines: list[str], rust: bool, cap: int = 0) -> str:
+def _sequence_pattern(lines: list[str], rust: bool, cap: int = 0, lead: str = "") -> str:
     """Anchored on the WHOLE cell (start to end): the result lines in order
     and in number, each on its own line, nothing but noise between them; the
     compared value is line `cap`. One flat separator (a mandatory line break,
     then a loop that never matches empty): no nested quantifier, so a long
-    cell cannot make the checker backtrack."""
+    cell cannot make the checker backtrack. `lead` (LEAD_BANNER_SKIP): what the
+    pattern skips right after `\\A` -- the leading banner lines the generator
+    dropped from `lines`."""
     noise = "(?:" + _PROG_SRC + ("|" + _TIMING_SRC if rust else "") + ")"
-    lead = r"[ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
+    pad = r"[ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
     sep = r"[ \t]*[\r\n][ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
     pieces = ["(" + re.escape(l) + ")" if k == cap else re.escape(l)
               for k, l in enumerate(lines)]
-    return r"\A" + lead + pieces[0] + "".join(sep + p for p in pieces[1:]) + lead + r"\Z"
+    return r"\A" + lead + pad + pieces[0] + "".join(sep + p for p in pieces[1:]) + pad + r"\Z"
 
 
 def _number_pattern(line: str, rank: int) -> str:
@@ -1916,7 +2090,27 @@ def _number_pattern(line: str, rank: int) -> str:
     return r"(?m)^[ \t]*" + "".join(parts) + r"[ \t]*\r?$"
 
 
-def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str) -> dict | None:
+def _organ_reads_same(measures: list[dict], py_txt: str, rs_txt: str) -> bool:
+    """Read back as the organ will, on the two texts it will read: False as soon as
+    a measure would not be read, or not read equal, on both sides. A measure the
+    organ would read wrong is a measure the generator must not write."""
+    for m in measures:
+        values = []
+        for side, txt in (("python", py_txt), ("rust", rs_txt)):
+            v = _checker_value(txt, m["sides"][side])
+            if v is None:
+                return False
+            values.append(v)
+        if m.get("case_insensitive"):
+            if str(values[0]).strip().lower() != str(values[1]).strip().lower():
+                return False
+        elif values[0] != values[1]:
+            return False
+    return True
+
+
+def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str,
+                         lead: str = "") -> dict | None:
     """The strict measure of a segment failed although the port prints the
     Python twin's result lines: same lines, same order, same number -- around
     noise, with Rust's spelling of a boolean or of a number. What replaces the
@@ -1933,7 +2127,9 @@ def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str) -> dict | N
 
     None whenever anything else differs -- or whenever the organ, on the
     generator's own mirror of its reading, would not read a measure the same
-    on both sides: the strict divergence stands."""
+    on both sides: the strict divergence stands. `lead`: the skip the sequence
+    patterns carry after `\\A` when the texts given here are a cell's lines
+    WITHOUT its leading banner (the checker reads the full output)."""
     py_l, rs_l = _result_lines(py_txt, False), _result_lines(rs_txt, True)
     n = len(py_l)
     if not py_l or len(rs_l) != n:
@@ -1944,8 +2140,8 @@ def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str) -> dict | N
     bool_case = "bool" in kinds
     cap = kinds.index("same") if "same" in kinds else 0
     transform = "float" if kinds[cap] == "num" else "text"
-    pat_py = _sequence_pattern(py_l, False, cap)
-    pat_rs = _sequence_pattern(rs_l, True, cap)
+    pat_py = _sequence_pattern(py_l, False, cap, lead)
+    pat_rs = _sequence_pattern(rs_l, True, cap, lead)
     if (_extract(py_txt, pat_py) != py_l[cap].strip()
             or _extract(rs_txt, pat_rs) != rs_l[cap].strip()):
         return None
@@ -1982,18 +2178,8 @@ def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str) -> dict | N
                           "rust": {"cell": i, "pattern": pr, "transform": "float"}}})
     # Read back as the organ will: a measure it would not read equal on both
     # sides is a measure the generator must not write.
-    for m in measures:
-        values = []
-        for side, txt in (("python", py_txt), ("rust", rs_txt)):
-            v = _checker_value(txt, m["sides"][side])
-            if v is None:
-                return None
-            values.append(v)
-        if m.get("case_insensitive"):
-            if str(values[0]).strip().lower() != str(values[1]).strip().lower():
-                return None
-        elif values[0] != values[1]:
-            return None
+    if not _organ_reads_same(measures, py_txt, rs_txt):
+        return None
     respelled = len(measures) - 1
     seq["description"] = (
         f"Sortie de la cellule {i} : {n} ligne(s) résultat, dans le même ordre et "
@@ -3069,6 +3255,32 @@ def _masked_segment(mid: str, cell: int, seg: dict, got: str, rs_txt: str, py_tx
             "divergence": divergence}
 
 
+def _leading_banner_note(cell: int, py_n: int, rs_n: int) -> str:
+    """The `skipped` entry of a cell whose leading banner lines were not measured."""
+    n = py_n + rs_n
+    return (f"c{cell}: {'ligne' if n == 1 else 'lignes'} d'environnement (versions) en tête, "
+            f"non mesurée{'s' if n > 1 else ''} ({py_n} côté Python, {rs_n} côté Rust)")
+
+
+# The COMPLETE outputs a failing cell carries for the repair prompt, per side: head and
+# tail with the omission said, never a silent window (the findings name lines, the
+# full texts show the layout to reproduce).
+CONFORMANCE_FULL_CAP = 6000
+# Failing cells that carry them: a trace stays sane however many cells fail.
+CONFORMANCE_FULL_CELLS_MAX = 6
+
+
+def bounded_full(text: str, cap: int = CONFORMANCE_FULL_CAP) -> str:
+    """A text whole when it fits `cap`, else its head and tail around an explicit
+    « … N caractères omis … »."""
+    t = text or ""
+    if len(t) <= cap:
+        return t
+    head = cap // 2
+    return (t[:head] + f"\n… {len(t) - cap} caractères omis …\n"
+            + t[len(t) - (cap - head):])
+
+
 def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                       spec_body: str | None = None,
                       spec_ref: str | None = None) -> dict:
@@ -3087,7 +3299,13 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     A mask row (`non comparée`, `forme seulement`, `écart déclaré`) works the
     other way round: the cell STAYS measured, under one pattern per piece that
     masks the value the row names and compares everything else
-    (`_masked_segment`); the replaced measure is named in `spec_masked`."""
+    (`_masked_segment`); the replaced measure is named in `spec_masked`.
+
+    Leading environment-banner lines of a cell (a version announcement, at most
+    ENV_BANNER_MAX_LINES) are dropped from both sides before any of this and
+    named in `skipped`; the rest of the cell is compared exactly as before
+    (18/12, CoursIA#32577 c1). A divergence carries `full`: the bounded COMPLETE
+    outputs of its cell (Python reference, Rust), for the repair prompt."""
     py_out = notebook_outputs(py_path)
     rs_out = notebook_outputs(rs_path)
     cs_out = notebook_outputs(cs_path) if cs_path is not None and Path(cs_path).is_file() else None
@@ -3100,6 +3318,22 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     spec_absent: list[dict] = []
     spec_masked: list[dict] = []
     cs_code = set(cs_out) if cs_out is not None else set()
+    full_cells: set[int] = set()
+
+    def emit(divergence: dict) -> None:
+        """Record a divergence. The first CONFORMANCE_FULL_CELLS_MAX failing cells also
+        carry their COMPLETE outputs (bounded, both sides): the repair prompt shows the
+        whole reference at once (18/12, CoursIA#32522: six rounds on formatting because
+        a finding only ever quoted 12 lines x 60-char windows)."""
+        cell = divergence["cell"]
+        if cell not in full_cells and len(full_cells) < CONFORMANCE_FULL_CELLS_MAX:
+            full_cells.add(cell)
+            py_full, rs_whole = py_out[cell], rs_out.get(cell) or ""
+            divergence["full"] = {"python": bounded_full(py_full),
+                                  "rust": bounded_full(rs_whole),
+                                  "python_chars": len(py_full), "rust_chars": len(rs_whole)}
+        divergences.append(divergence)
+
     for i in sorted(py_out):
         if not py_out[i].strip():
             continue
@@ -3112,10 +3346,26 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         if is_env_banner(py_out[i]):
             skipped.append(f"c{i}: bannière d'environnement (versions) côté Python, non mesurée")
             continue
+        # Leading environment-banner lines (18/12, CoursIA#32577 c1): dropped from BOTH
+        # sides, the rest compared as strictly as before. A banner that is the WHOLE
+        # Python output is the whole-cell banner of the rule above, in a shape
+        # ENV_BANNER_RE does not read. `py_txt`/`rs_txt` are what remains; every
+        # pattern is read on the FULL outputs (`py_out[i]`, `rs_full`) and skips the
+        # banner itself, exactly as the repo checker will.
+        rs_full = rs_out.get(i) or ""
+        py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
+        rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
+        lead = ""
+        if py_banners or rs_banners:
+            if not py_txt.strip():
+                skipped.append(f"c{i}: bannière d'environnement (versions) côté Python, "
+                               "non mesurée")
+                continue
+            skipped.append(_leading_banner_note(i, py_banners, rs_banners))
+            lead = LEAD_BANNER_SKIP
         row = tolerances.get(i)
         kind = spec_row_kind(row)
-        segs = _segments(py_out[i])
-        rs_txt = rs_out.get(i)
+        segs = _segments(py_txt, lead)
         decl_rows = [r for r in all_rows.get(i, [])
                      if _spec_one_row_kind(r) in _DECLARED_SIDE_KINDS]
         decl_broken: list[str] = []
@@ -3123,37 +3373,40 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
             # Fail-closed EVEN when the strict text already matches: a row
             # saying these lines are ABSENT from the Rust side refuses the
             # port that COPIED them (CoursIA#32656: the loading lines copied
-            # from the twin are the very defect the spec forbids).
-            decl_broken = (_declared_side_reasons(py_out[i], rs_txt, decl_rows)
-                           if rs_txt else ["la cellule Rust n'imprime rien"])
+            # from the twin are the very defect the spec forbids). Read on the
+            # FULL outputs: the declared literals are cell lines and the
+            # reconciliation patterns anchor on `\A…\Z`.
+            decl_broken = (_declared_side_reasons(py_out[i], rs_full, decl_rows)
+                           if rs_full else ["la cellule Rust n'imprime rien"])
         decl_at = f" ({spec_ref}, Tolerances, cellule {i})" if spec_ref else ""
         prefix_rows = [r for r in all_rows.get(i, [])
                        if _spec_one_row_kind(r) == "prefix"]
-        if prefix_rows and not decl_broken and kind == "strict" and rs_txt:
+        if prefix_rows and not decl_broken and kind == "strict" and rs_full:
             # `préfixe stable … colonne … hors mesure`: the wall-clock column a
             # duration-anchor cell splits its segments on is NOT compared, the
             # prefix of each table line is. A whole-cell mask is the faithful
             # reading (the anchors stop at the very lines the row governs: when
             # Rust's clock column changes width the anchors no longer match and
-            # the segment path says « les lignes-ancres manquent »).
-            whole = {"pattern": r"\A\s*(.*?)\s*\Z", "text": py_out[i].strip(),
+            # the segment path says « les lignes-ancres manquent »). The pattern
+            # skips a leading banner (`lead`) and reads the FULL outputs.
+            whole = {"pattern": r"\A" + lead + r"\s*(.*?)\s*\Z", "text": py_txt.strip(),
                      "durations": 0}
-            got_w = _extract(rs_txt, whole["pattern"])
+            got_w = _extract(rs_full, whole["pattern"])
             if (got_w is not None and got_w != whole["text"]
                     and _extract(py_out[i], whole["pattern"]) == whole["text"]):
-                wm = _masked_segment(f"c{i}_text", i, whole, got_w, rs_txt, py_out[i],
+                wm = _masked_segment(f"c{i}_text", i, whole, got_w, rs_full, py_out[i],
                                      prefix_rows, spec_ref, cs_out, cs_code)
                 if wm is not None and wm["masked"] is not None:
                     measures.extend(wm["measures"])
                     if wm["divergence"] is not None:
-                        divergences.append(wm["divergence"])
+                        emit(wm["divergence"])
                     spec_masked.append(wm["masked"])
                     skipped.append(f"c{i}_text: {wm['masked']['reason']} -- "
                                    f"{len(wm['measures'])} morceaux mesurés")
                     continue
                 if wm is not None and wm["divergence"] is not None:
                     # The prefix row does not apply: named, nothing masked.
-                    divergences.append(wm["divergence"])
+                    emit(wm["divergence"])
                     continue
         for k, seg in enumerate(segs):
             mid = f"c{i}_text" if len(segs) == 1 else f"c{i}_seg{k + 1}"
@@ -3167,7 +3420,7 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 continue
             sides: dict = {"python": {"cell": i, "pattern": seg["pattern"], "transform": "text"},
                            "rust": {"cell": i, "pattern": seg["pattern"], "transform": "text"}}
-            got = _extract(rs_txt, seg["pattern"]) if rs_txt else None
+            got = _extract(rs_full, seg["pattern"]) if rs_full else None
             strict_ok = got == seg["text"]
             absent_reason: str | None = None
             if kind == "invariants":
@@ -3181,14 +3434,14 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
             mask_rows = [r for r in all_rows.get(i, []) if _spec_one_row_kind(r) in _MASK_KINDS]
             if (not strict_ok and got is not None and absent_reason is None
                     and mask_rows and not decl_broken):
-                masked = _masked_segment(mid, i, seg, got, rs_txt, py_out[i], mask_rows,
+                masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
             if masked is not None and masked["masked"] is not None:
                 # The mask holds and every piece is written: the cell stays
                 # measured, only the named value is never compared.
                 measures.extend(masked["measures"])
                 if masked["divergence"] is not None:
-                    divergences.append(masked["divergence"])
+                    emit(masked["divergence"])
                 spec_masked.append(masked["masked"])
                 skipped.append(f"{mid}: {masked['masked']['reason']} -- "
                                f"{len(masked['measures'])} morceaux mesurés")
@@ -3196,29 +3449,29 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
             if decl_broken:
                 # A declared row that does NOT hold masks nothing and names
                 # its reason beside the strict divergence.
-                divergences.append({"id": mid, "cell": i, "text": (
+                emit({"id": mid, "cell": i, "text": (
                     f"ligne de tolérance non applicable{decl_at} : "
                     f"{' ; '.join(decl_broken)} -- la cellule reste comparée "
                     f"strictement ; premier écart : "
-                    f"{_first_diff(py_out[i], rs_txt or '')}")})
+                    f"{_first_diff(py_out[i], rs_full or '')}")})
             elif masked is not None and masked["divergence"] is not None:
-                divergences.append(masked["divergence"])
+                emit(masked["divergence"])
             elif (not strict_ok and got is not None and absent_reason is None
                   and decl_rows and not mask_rows):
                 # `absent_rust` / `rust_only` lines: sequence reconciliation,
                 # fail-closed (only when the cell is ONE segment -- the anchors
                 # of a multi-segment cell are not lines to reconcile).
                 if len(segs) == 1:
-                    rec = _reconcile_declared(i, mid, py_out[i], rs_txt, decl_rows,
+                    rec = _reconcile_declared(i, mid, py_out[i], rs_full, decl_rows,
                                               spec_ref)
                     if rec.get("masked") is not None:
                         measures.extend(rec["measures"])
                         spec_masked.append(rec["masked"])
                         skipped.append(rec["note"])
                         continue
-                    divergences.append(rec["divergence"])
+                    emit(rec["divergence"])
                 else:
-                    divergences.append({"id": mid, "cell": i, "text": (
+                    emit({"id": mid, "cell": i, "text": (
                         f"lignes déclarées par la spec{decl_at} : réconciliation non "
                         "appliquée sur une cellule à plusieurs segments (ancres de "
                         f"durée) -- la cellule reste comparée strictement ; premier "
@@ -3233,20 +3486,26 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 spec_absent.append({"id": mid, "cell": i, "reason": absent_reason})
             elif not strict_ok:
                 soft = None
-                if len(segs) == 1 and got is not None and rs_txt:
+                if len(segs) == 1 and got is not None and rs_full:
                     # The port prints the Python twin's result lines around
                     # noise: the strict measure gives way to a sequence
                     # measure (and one exact measure per respelled number).
                     # Anything else -- a missing, an extra or a different
                     # line -- stays a divergence, and says every one of them.
-                    soft = _normalized_measures(i, mid, py_out[i], rs_txt)
+                    soft = _normalized_measures(i, mid, py_txt, rs_txt, lead=lead)
+                    if soft is not None and lead and not _organ_reads_same(
+                            soft["measures"], py_out[i], rs_full):
+                        soft = None        # the checker reads the FULL outputs
                 if soft is not None:
                     measures.extend(soft["measures"])
                     skipped.append(soft["note"])
                     continue
-                text = ("la cellule Rust n'imprime rien" if not rs_txt
+                text = ("la cellule Rust n'imprime rien" if not rs_full
+                        else "la cellule Rust n'imprime rien hors la (les) ligne(s) "
+                             "d'environnement en tête" if not rs_txt.strip()
                         else "les lignes-ancres de durée du segment Python manquent"
-                        if got is None else _diff_lines(seg["text"], got))
+                        if got is None else _diff_lines(seg["text"], got, offset_py=py_off,
+                                                        offset_rs=rs_off))
                 held = [r for r in all_rows.get(i, [])
                         if _spec_one_row_kind(r) in ("invariants", "mixed")]
                 if held:
@@ -3261,7 +3520,7 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                              f" cellule : {quoted} -- une grandeur tolérée à côté de compteurs"
                              " exacts s'écrit « non comparée », « forme seulement » ou"
                              " « écart déclaré »")
-                divergences.append({"id": mid, "cell": i, "text": text})
+                emit({"id": mid, "cell": i, "text": text})
             if cs_out is not None:
                 cs_txt = cs_out.get(i)
                 cs_got = _extract(cs_txt, seg["pattern"]) if cs_txt else None
@@ -3274,8 +3533,8 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                         "la comparaison stricte porte sur Python et Rust.")}
             measures.append({"id": mid, "description": desc, "tolerance": 0,
                              "reference": "python", "sides": sides})
-        if cs_out is not None and rs_txt and cs_out.get(i):
-            py_l, rs_l, cs_l = (_label_lines(py_out[i]), _label_lines(rs_txt),
+        if cs_out is not None and rs_full and cs_out.get(i):
+            py_l, rs_l, cs_l = (_label_lines(py_txt), _label_lines(rs_txt),
                                 _label_lines(cs_out[i]))
             for label, value in py_l.items():
                 if rs_l.get(label) != value or cs_l.get(label) != value:
@@ -3285,8 +3544,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 # search, so only a cell's LAST line would ever match.
                 pat = r"(?m:^" + re.escape(label) + r"[ \t]+([^\n]*?)[ \t]*\r?$)"
                 # Self-check with the checker's own extraction on all three
-                # sides: a measure the organ cannot read is never written.
-                if any(_extract(t, pat) != value for t in (py_out[i], rs_txt, cs_out[i])):
+                # sides, on the FULL outputs (the organ's own reading: a banner
+                # line of the same label would be read first): a measure the
+                # organ cannot read is never written.
+                if any(_extract(t, pat) != value for t in (py_out[i], rs_full, cs_out[i])):
                     continue
                 lid = f"c{i}_{_ascii_slug(label)[:40] or 'ligne'}"
                 if any(m["id"] == lid for m in measures):
@@ -3650,7 +3911,13 @@ def integration_commit_message(result: dict, lane: str) -> str:
 
 
 def _conformance_summary(plan: dict) -> dict:
-    return {k: v for k, v in plan.items() if k not in ("path", "text", "entry")}
+    out = {k: v for k, v in plan.items() if k not in ("path", "text", "entry")}
+    # The complete outputs serve the stage-3 repair prompt (the gate record carries
+    # them); an integration record keeps the findings alone.
+    if isinstance(out.get("divergences"), list):
+        out["divergences"] = [{k: v for k, v in d.items() if k != "full"}
+                              for d in out["divergences"] if isinstance(d, dict)]
+    return out
 
 
 def plan_only(worktree: Path, notebook: str, source_nb: str,
