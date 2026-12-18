@@ -4350,8 +4350,30 @@ def log_usage(
         pass
 
 
+def _payload_failure(payload: dict) -> str:
+    """Error text carried by a tool payload that reports a failure, else "".
+
+    sk-agent tools report most failures as DATA, not exceptions: a call_agent
+    timeout, a typed refusal (#4741/#4755/#4814) and an empty model response all
+    return ``{"error": ..., "status": "error"}``. Same rule as the turn envelope
+    (``"error" in result`` -> status error): a payload carrying an error, or the
+    error status, is a failed call (roo-extensions#4085, step 2 — the journal
+    wrote ``ok: true`` on 3 timeouts out of 3 on 30/11).
+    """
+    error = payload.get("error")
+    if error not in (None, ""):
+        return str(error)
+    if payload.get("status") == "error":
+        return "status=error"
+    return ""
+
+
 def track_usage(fn):
     """Log one usage record per call of an MCP tool, then return or re-raise.
+
+    A tool that returns an error payload (see ``_payload_failure``) is logged
+    ``ok: false`` with that error; its model and token usage stay on the record,
+    since a failed call still cost its completions.
 
     ``functools.wraps`` keeps ``__wrapped__``, so FastMCP still derives the
     tool schema from the original signature.
@@ -4373,6 +4395,7 @@ def track_usage(fn):
         # every completion of this call).
         model = None
         usage = None
+        failure = ""
         try:
             payload = json.loads(result) if isinstance(result, str) else result
             if isinstance(payload, dict):
@@ -4380,10 +4403,15 @@ def track_usage(fn):
                 usage = payload.get("usage")
                 if not isinstance(usage, dict):
                     usage = None
+                failure = _payload_failure(payload)
         except Exception:
             model = None
             usage = None
-        log_usage(fn.__name__, True, started, agent=agent, model=model, usage=usage)
+            failure = ""
+        log_usage(
+            fn.__name__, not failure, started, failure,
+            agent=agent, model=model, usage=usage,
+        )
         return result
 
     return wrapper
