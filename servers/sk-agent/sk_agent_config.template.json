@@ -923,12 +923,12 @@
       ]
     },
     {
-      "_comment": "PR Review Tier 2 — Context-aware review (Issue #1587). Multi-agent group chat.",
+      "_comment": "PR Review Tier 2 — Context-aware review (Issue #1587). Multi-agent group chat. 3 rounds = one pass per reviewer, then the synthesizer (#5514: 6 rounds = 6 LLM turns, each up to the 5-tool-round auto-invoke bound, 174 s warm with empty reviewer turns; 3 rounds with the empty-turn recovery measured 177.7 s).",
       "id": "pr-review-tier2",
       "description": "Multi-perspective PR review with context exploration, integration tracing, and synthesis",
       "type": "group_chat",
       "agents": ["integration-reviewer", "context-explorer", "review-synthesizer-t2"],
-      "max_rounds": 6,
+      "max_rounds": 3,
       "inline_agents": [
         {
           "id": "review-synthesizer-t2",

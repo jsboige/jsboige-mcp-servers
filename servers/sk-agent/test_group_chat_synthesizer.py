@@ -13,6 +13,7 @@ Contract under test, for a 4-agent chat (3 reviewers + synthesizer):
 """
 
 import asyncio
+import copy
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -21,6 +22,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from sk_agent_config import _parse_config
 from sk_conversations import ConversationRunner
+from semantic_kernel.connectors.ai.function_choice_behavior import FunctionChoiceType
+from semantic_kernel.connectors.ai.open_ai import OpenAIChatPromptExecutionSettings
+from semantic_kernel.functions import KernelArguments
 
 PROMPT = "Review this diff."
 SEC, PERF, MAINT, SYNTH = (
@@ -144,3 +148,192 @@ class TestSingleAgentConversation:
         assert [s["agent"] for s in result["steps"]] == [SYNTH]
         assert result["response"] == f"{SYNTH}-reply"
         assert len(agents[SYNTH].seen) == 1
+
+
+class _EmptyThenRecoverAgent:
+    """Turn 1 yields no text (auto-invoke budget spent); the retry answers."""
+
+    def __init__(self, name: str, recovery_reply: str):
+        self.name = name
+        self.kernel = MagicMock()
+        self.recovery_reply = recovery_reply
+        self.calls: list[dict] = []
+
+    def invoke(self, messages=None, thread=None, **kwargs):
+        self.calls.append(
+            {"content": messages.content, "thread": thread, "kwargs": kwargs}
+        )
+        reply = self.recovery_reply if "arguments" in kwargs else ""
+
+        class _Response:
+            def __str__(self) -> str:
+                return reply
+
+        async def _gen():
+            yield _Response()
+
+        return _gen()
+
+
+# roo-extensions#5514
+class TestEmptyTurnRecovery:
+    def _run(self):
+        review = '{"verdict": "COMMENT", "confidence": "MEDIUM"}'
+        agents = {
+            "integration-reviewer": _EmptyThenRecoverAgent(
+                "integration-reviewer", review
+            ),
+            "context-explorer": _RecordingAgent("context-explorer", "context ok"),
+            "review-synthesizer-t2": _RecordingAgent("review-synthesizer-t2", "synth"),
+        }
+        config = _parse_config(
+            {
+                "config_version": 2,
+                "models": [{"id": "m1", "base_url": "http://test", "model_id": "v1"}],
+                "agents": [
+                    {"id": "integration-reviewer", "model": "m1"},
+                    {"id": "context-explorer", "model": "m1"},
+                    {"id": "review-synthesizer-t2", "model": "m1"},
+                ],
+                "conversations": [
+                    {
+                        "id": "conv",
+                        "description": "test",
+                        "type": "group_chat",
+                        "agents": [
+                            "integration-reviewer",
+                            "context-explorer",
+                            "review-synthesizer-t2",
+                        ],
+                        "max_rounds": 3,
+                    }
+                ],
+                "default_agent": "integration-reviewer",
+            }
+        )
+        result = asyncio.run(
+            ConversationRunner(config, agents).run(PROMPT, conversation_id="conv")
+        )
+        return result, agents, review
+
+    def test_empty_turn_is_retried_on_the_same_thread_with_tools_off(self):
+        """An exhausted turn (empty text) answers on a tool_choice='none' retry."""
+        result, agents, review = self._run()
+        assert "error" not in result
+        ir = agents["integration-reviewer"]
+        assert len(ir.calls) == 2
+        first, second = ir.calls
+        assert "arguments" not in first
+        assert second["thread"] is first["thread"], "the retry keeps the thread"
+        args = second["kwargs"]["arguments"]
+        settings = next(iter(args.execution_settings.values()))
+        assert settings.function_choice_behavior.type_ is FunctionChoiceType.NONE
+
+    def test_recovered_text_enters_the_transcript(self):
+        result, agents, review = self._run()
+        assert result["steps"][0]["content"] == review
+        assert review in agents["context-explorer"].seen[0]
+
+    def test_a_turn_with_text_is_not_retried(self):
+        _result, agents, _review = self._run()
+        # _RecordingAgent records one entry per invoke: a text answer is final
+        assert len(agents["context-explorer"].seen) == 1
+        assert len(agents["review-synthesizer-t2"].seen) == 1
+
+    def test_result_carries_models_used(self):
+        result, _agents, _review = self._run()
+        assert result["models_used"] == ["m1"]
+
+
+class _BudgetedEmptyAgent:
+    """An agent carrying per-model execution settings (#3797), like a real one."""
+
+    def __init__(self, name: str, recovery_reply: str):
+        self.name = name
+        self.kernel = MagicMock()
+        self.recovery_reply = recovery_reply
+        self.arguments = KernelArguments(
+            settings=OpenAIChatPromptExecutionSettings(
+                service_id="glm-5.3", max_tokens=4321
+            )
+        )
+        self.calls: list[dict] = []
+
+    def model_copy(self, update=None):
+        clone = copy.copy(self)
+        if update and "arguments" in update:
+            clone.arguments = update["arguments"]
+        return clone
+
+    def invoke(self, messages=None, thread=None, **kwargs):
+        settings = next(iter(self.arguments.execution_settings.values()))
+        recovery = settings.function_choice_behavior is not None and (
+            settings.function_choice_behavior.type_ is FunctionChoiceType.NONE
+        )
+        self.calls.append(
+            {
+                "content": messages.content,
+                "thread": thread,
+                "settings": settings,
+                "recovery": recovery,
+            }
+        )
+        reply = self.recovery_reply if recovery else ""
+
+        class _Response:
+            def __str__(self) -> str:
+                return reply
+
+        async def _gen():
+            yield _Response()
+
+        return _gen()
+
+
+class TestBudgetedAgentRecovery:
+    def test_retry_overrides_the_agents_own_settings_on_a_copy(self):
+        """#5514 + #3797: an override under another service_id loses SK's
+        merge and the retry goes out with tool_choice='auto' (measured on
+        ai-01: five more tool rounds instead of an answer)."""
+        review = '{"verdict": "COMMENT", "confidence": "MEDIUM"}'
+        agent = _BudgetedEmptyAgent("integration-reviewer", review)
+        config = _parse_config(
+            {
+                "config_version": 2,
+                "models": [
+                    {"id": "glm-5.3", "base_url": "http://test", "model_id": "v1"}
+                ],
+                "agents": [{"id": "integration-reviewer", "model": "glm-5.3"}],
+                "conversations": [
+                    {
+                        "id": "pr-review-tier2",
+                        "description": "test",
+                        "type": "sequential",
+                        "agents": ["integration-reviewer"],
+                        "max_rounds": 1,
+                    }
+                ],
+                "default_agent": "integration-reviewer",
+            }
+        )
+        result = asyncio.run(
+            ConversationRunner(config, {"integration-reviewer": agent}).run(
+                PROMPT, conversation_id="pr-review-tier2"
+            )
+        )
+
+        assert result["response"] == review
+        assert len(agent.calls) == 2
+        first, second = agent.calls
+        assert first["recovery"] is False
+        assert second["recovery"] is True
+        assert second["thread"] is first["thread"]
+        assert second["settings"].service_id == "glm-5.3"
+        assert second["settings"].max_tokens == 4321  # the agent's own budget
+        assert (
+            second["settings"].function_choice_behavior.type_
+            is FunctionChoiceType.NONE
+        )
+        # the retry ran on a copy: the agent's own settings are untouched
+        own = agent.arguments.execution_settings["glm-5.3"]
+        assert own.function_choice_behavior is None

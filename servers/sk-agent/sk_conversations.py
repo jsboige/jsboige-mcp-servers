@@ -31,6 +31,7 @@ from semantic_kernel.agents.strategies import (
 )
 from semantic_kernel.contents import ChatMessageContent, AuthorRole
 from semantic_kernel.connectors.ai.chat_completion_client_base import ChatCompletionClientBase
+from semantic_kernel.connectors.ai.function_choice_behavior import FunctionChoiceBehavior
 from semantic_kernel.connectors.ai.open_ai import OpenAIChatPromptExecutionSettings
 from semantic_kernel.functions import KernelArguments
 
@@ -59,6 +60,60 @@ _INVALID_NAME_CHARS = _re.compile(r"[^0-9A-Za-z_-]")
 def _sanitize_agent_name(name: str) -> str:
     sanitized = _INVALID_NAME_CHARS.sub("-", name)
     return sanitized.strip("-")
+
+
+# roo-extensions#5514: a turn that spent the kernel's auto-invoke budget can
+# end on a bare tool-call message with no text (measured on glm-5.3 via the
+# fleet hub: SK's tool-less final call still came back as tool_calls). One
+# more user turn on the same thread with tool_choice="none" makes the model
+# answer from the tool results it already gathered.
+_NO_TEXT_RECOVERY_PROMPT = (
+    "Stop calling tools: none are available. Using the context already "
+    "gathered above, output your final answer now."
+)
+
+
+async def _invoke_turn(agent: ChatCompletionAgent, message: ChatMessageContent) -> str:
+    """Run one agent turn and return its text, recovering an empty one (#5514)."""
+    from semantic_kernel.agents import ChatHistoryAgentThread
+
+    thread = ChatHistoryAgentThread()
+    text = ""
+    async for response in agent.invoke(messages=message, thread=thread):
+        text = str(response) if response else ""
+    if text.strip():
+        return text
+
+    # An agent built with a per-model budget (#3797) carries its own
+    # execution settings keyed by service_id. An argument override under
+    # another key is not the one the kernel selects (Agent._merge_arguments
+    # keeps the agent's entry), so start from the agent's settings, flip
+    # the tool choice, and invoke a copy: SK's merge updates the agent's
+    # execution_settings dict in place and would strip the next turn's tools.
+    existing = (
+        getattr(getattr(agent, "arguments", None), "execution_settings", None) or {}
+    )
+    if existing:
+        settings = copy.deepcopy(next(iter(existing.values())))
+        settings.function_choice_behavior = FunctionChoiceBehavior.NoneInvoke()
+        recovery_agent = agent.model_copy(
+            update={"arguments": KernelArguments(settings=settings)}
+        )
+        arguments = None
+    else:
+        settings = OpenAIChatPromptExecutionSettings(
+            function_choice_behavior=FunctionChoiceBehavior.NoneInvoke()
+        )
+        recovery_agent = agent
+        arguments = KernelArguments(settings=settings)
+
+    recovery = ChatMessageContent(role=AuthorRole.USER, content=_NO_TEXT_RECOVERY_PROMPT)
+    invoke_kwargs: dict[str, Any] = {"messages": recovery, "thread": thread}
+    if arguments is not None:
+        invoke_kwargs["arguments"] = arguments
+    async for response in recovery_agent.invoke(**invoke_kwargs):
+        text = str(response) if response else ""
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -369,7 +424,35 @@ class ConversationRunner:
             result["effective_conversation"] = effective_conversation_config(
                 conv_config
             )
+        if isinstance(result, dict) and "error" not in result:
+            # #5514: the conversation's models, in declared agent order —
+            # the conversation counterpart of call_agent's model_used.
+            result["models_used"] = self._conversation_models(conv_config)
         return result
+
+    def _conversation_models(self, conv_config: ConversationConfig) -> list[str]:
+        """Distinct model ids of a conversation's agents, in declared order.
+
+        Mirrors `_resolve_conversation_agents`: a config agent wins over its
+        inline namesake; an inline agent without a model runs on the default
+        agent's model (see `_create_inline_agent`).
+        """
+        inline_map = {a.id: a for a in conv_config.inline_agents}
+        default_cfg = self.config.get_default_agent()
+        default_model = default_cfg.model if default_cfg else ""
+        models: list[str] = []
+        for agent_id in conv_config.agents:
+            cfg = self.config.get_agent(agent_id)
+            inline_cfg = inline_map.get(agent_id)
+            if cfg is not None and cfg.model:
+                model = cfg.model
+            elif inline_cfg is not None and inline_cfg.model:
+                model = inline_cfg.model
+            else:
+                model = default_model
+            if model and model not in models:
+                models.append(model)
+        return models
 
     def _resolve_conversation(
         self, conversation_id: str | None
@@ -396,20 +479,6 @@ class ConversationRunner:
         2. Lazy creation via agent_factory (triggers on-demand initialization)
         3. Inline agent definitions (conversation-scoped fallback)
         """
-        # Bootstrap: if no agents exist yet and inline agents are needed,
-        # create the default agent to seed a kernel for inline agent creation (#2130).
-        # Inline agents borrow a kernel from self.sk_agents, which is empty on
-        # a fresh MCP session where no call_agent has been triggered yet.
-        if not self.sk_agents and conv_config.inline_agents and self._agent_factory:
-            default_cfg = self.config.get_default_agent()
-            if default_cfg:
-                log.info(
-                    "Bootstrapping default agent '%s' for inline conversation '%s'",
-                    default_cfg.id,
-                    conv_config.id,
-                )
-                await self._agent_factory(default_cfg.id)
-
         agents = []
         inline_map = {a.id: a for a in conv_config.inline_agents}
 
@@ -443,6 +512,22 @@ class ConversationRunner:
                     # wrong model (PR #1091 review, concern 5).
                     agent = await self._spec_agent_builder(inline_cfg)
                 else:
+                    # #2130: _create_inline_agent borrows a kernel from
+                    # self.sk_agents, which is empty on a fresh MCP session.
+                    # Seed the default agent on this legacy path only: an
+                    # inline agent that pins a model or MCPs is built above
+                    # with its own kernel, and bootstrapping for it made the
+                    # conversation pay for the default agent's MCPs (#5514:
+                    # analyst's three MCPs, 104 s measured on ai-01).
+                    if not self.sk_agents and self._agent_factory:
+                        default_cfg = self.config.get_default_agent()
+                        if default_cfg:
+                            log.info(
+                                "Bootstrapping default agent '%s' for inline conversation '%s'",
+                                default_cfg.id,
+                                conv_config.id,
+                            )
+                            await self._agent_factory(default_cfg.id)
                     agent = self._create_inline_agent(inline_cfg)
                 if agent:
                     agents.append(agent)
@@ -669,8 +754,6 @@ class ConversationRunner:
         agent of the conversation — its synthesizer by convention — speaks
         last and is what gets returned.
         """
-        from semantic_kernel.agents import ChatHistoryAgentThread
-
         synthesizer = agents[-1]
         if conv_config.type == "sequential":
             turns = list(agents)  # each agent speaks exactly once, in order
@@ -695,10 +778,7 @@ class ConversationRunner:
                     f"[{name}] {text}" for name, text in transcript
                 )
             message = ChatMessageContent(role=AuthorRole.USER, content=content)
-            thread = ChatHistoryAgentThread()
-            text = ""
-            async for response in agent.invoke(messages=message, thread=thread):
-                text = str(response) if response else ""
+            text = await _invoke_turn(agent, message)
             steps.append({"agent": agent.name, "content": text})
             transcript.append((agent.name, text))
             if agent is synthesizer:
@@ -720,17 +800,12 @@ class ConversationRunner:
         conv_config: ConversationConfig,
     ) -> dict[str, Any]:
         """Run all agents concurrently on the same prompt."""
-        from semantic_kernel.agents import ChatHistoryAgentThread
 
         async def run_single(agent: ChatCompletionAgent) -> dict:
-            thread = ChatHistoryAgentThread()
             message = ChatMessageContent(role=AuthorRole.USER, content=prompt)
-            final = None
-            async for response in agent.invoke(messages=message, thread=thread):
-                final = response
             return {
                 "agent": agent.name,
-                "response": str(final) if final else "",
+                "response": await _invoke_turn(agent, message),
             }
 
         results = await asyncio.gather(

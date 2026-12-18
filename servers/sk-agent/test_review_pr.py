@@ -85,7 +85,7 @@ def resolve_effective_timeout(timeout: int, tier: int) -> int:
     When explicitly set by the caller, respect it.
     """
     if timeout == DEFAULT_TIMEOUT:
-        return {1: 60, 2: 180, 3: 300}.get(tier, DEFAULT_TIMEOUT)
+        return {1: 60, 2: 300, 3: 300}.get(tier, DEFAULT_TIMEOUT)
     return timeout
 
 
@@ -245,8 +245,9 @@ class TestResolveEffectiveTimeout:
     def test_tier1_default_gets_60(self):
         assert resolve_effective_timeout(120, 1) == 60
 
-    def test_tier2_default_gets_180(self):
-        assert resolve_effective_timeout(120, 2) == 180
+    def test_tier2_default_gets_300(self):
+        """#5514: 180 s cut a fixed tier-2 run (177.7 s measured) too close."""
+        assert resolve_effective_timeout(120, 2) == 300
 
     def test_tier3_default_gets_300(self):
         assert resolve_effective_timeout(120, 3) == 300
@@ -528,6 +529,7 @@ class TestTierRouting:
             "response": response or "review ok",
             "agents_used": ["integration-reviewer", "review-synthesizer-t2"],
             "conversation_type": "group_chat",
+            "models_used": ["glm-5.3"],
             "steps": [],
         })
         return runner
@@ -550,6 +552,22 @@ class TestTierRouting:
         assert out["conversation_used"] == "pr-review-tier2"
         assert out["conversation_type"] == "group_chat"
         assert out["agents_used"] == ["integration-reviewer", "review-synthesizer-t2"]
+        # #5514: the conversation's models stand for the single model_used
+        assert out["model_used"] == "glm-5.3"
+
+    def test_tier2_model_used_joins_distinct_models(self):
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        runner = self._runner_returning()
+        runner.run = AsyncMock(return_value={
+            "response": "ok",
+            "agents_used": ["a", "b", "c"],
+            "conversation_type": "group_chat",
+            "models_used": ["glm-5.3", "glm-5.3-flash"],
+            "steps": [],
+        })
+        out = self._run(2, runner, manager)
+        assert out["model_used"] == "glm-5.3, glm-5.3-flash"
 
     def test_tier3_calls_conversation_runner_with_preset(self):
         manager = MagicMock()
@@ -629,6 +647,7 @@ class TestTierRouting:
         out = self._run_with_timeout(tier, self._slow_runner(5), timeout=1)
         assert "error" in out
         assert "timed out after 1s" in out["error"]
+        assert out["error_code"] == "timeout"
         assert "response" not in out
         assert out["tier"] == tier
         assert out["timeout_used"] == 1

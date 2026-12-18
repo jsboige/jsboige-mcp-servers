@@ -2219,6 +2219,110 @@ class TestSharedAgentResolutionPriority:
         assert len(resolved) == 0  # skipped, not crashed
 
 
+# roo-extensions#5514
+class TestConversationBootstrapOnlyOnLegacyInlinePath:
+    """The default agent is seeded only when an inline agent borrows a kernel.
+
+    A preset whose inline agents pin a model (pr-review-tier2's synthesizer)
+    is built by the spec builder with its own kernel; bootstrapping the
+    default agent first made the conversation pay for its MCPs (analyst's
+    searxng/playwright/markitdown: 104 s measured on ai-01).
+    """
+
+    @staticmethod
+    def _config():
+        return make_v2_config(
+            models=[{"id": "m1", "base_url": "http://test", "model_id": "v1"}],
+            agents=[
+                {"id": "reviewer", "model": "m1"},
+                {"id": "analyst", "model": "m1"},
+            ],
+            default_agent="analyst",
+        )
+
+    def test_model_pinned_inline_agent_does_not_bootstrap_default(self):
+        runner = ConversationRunner.__new__(ConversationRunner)
+        runner.config = self._config()
+        runner.sk_agents = {}
+        factory_calls: list[str] = []
+        built: list[str] = []
+
+        async def recording_factory(agent_id):
+            factory_calls.append(agent_id)
+            if agent_id == "reviewer":
+                return MagicMock(spec=ChatCompletionAgent)
+            return None
+
+        async def fake_builder(inline_cfg):
+            built.append(inline_cfg.id)
+            return MagicMock(spec=ChatCompletionAgent)
+
+        runner._agent_factory = recording_factory
+        runner._spec_agent_builder = fake_builder
+        conv = ConversationConfig(
+            id="pr-review-tier2",
+            description="tier 2",
+            type="group_chat",
+            agents=["reviewer", "synth"],
+            max_rounds=3,
+            inline_agents=[
+                AgentConfig(
+                    id="synth",
+                    description="synthesizer",
+                    model="m1",
+                    system_prompt="synthesize",
+                )
+            ],
+        )
+
+        resolved = asyncio.run(runner._resolve_conversation_agents(conv))
+        assert len(resolved) == 2
+        assert factory_calls == ["reviewer", "synth"]
+        assert "analyst" not in factory_calls
+        assert built == ["synth"]
+
+    def test_unpinned_inline_agent_still_bootstraps_default(
+        self, monkeypatch
+    ):
+        runner = ConversationRunner.__new__(ConversationRunner)
+        runner.config = self._config()
+        runner.sk_agents = {}
+        factory_calls: list[str] = []
+        legacy_calls: list[str] = []
+
+        async def recording_factory(agent_id):
+            factory_calls.append(agent_id)
+            return None
+
+        def fake_create_inline(inline_cfg):
+            legacy_calls.append(inline_cfg.id)
+            return MagicMock(spec=ChatCompletionAgent)
+
+        runner._agent_factory = recording_factory
+        runner._spec_agent_builder = None
+        monkeypatch.setattr(runner, "_create_inline_agent", fake_create_inline)
+        conv = ConversationConfig(
+            id="deep-think",
+            description="preset",
+            type="group_chat",
+            agents=["optimist"],
+            max_rounds=3,
+            inline_agents=[
+                AgentConfig(
+                    id="optimist",
+                    description="preset inline",
+                    model="",
+                    system_prompt="be optimistic",
+                )
+            ],
+        )
+
+        resolved = asyncio.run(runner._resolve_conversation_agents(conv))
+        assert len(resolved) == 1
+        assert factory_calls == ["optimist", "analyst"]
+        assert legacy_calls == ["optimist"]
+
+
 class TestSharedConversationAgentConfig:
     """Tests that shared conversation agents in config/presets are well-formed."""
 
