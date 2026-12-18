@@ -85,8 +85,10 @@ DRIVER_PATH_FILTER = (
 #: Python at all (reported on two seats: 120 s, not one line). Written
 #: before the import, the line separates the two in the job's logs: no
 #: start line, the interpreter itself did not get that far; a start line
-#: and nothing after it, the import did not finish. ASCII only, so that the
-#: line never fails on an encoding.
+#: and nothing after it, the import did not finish -- or the capture
+#: stopped (``capture_threads_alive`` / ``capture_note`` in
+#: ``_describe_log_state``). ASCII only, so that the line never fails on an
+#: encoding.
 DRIVER_START_STAMP = (
     "sys.stderr.write('[papermill-driver] interpreter ' + sys.version.split()[0]"
     " + ' started, importing papermill\\n'); sys.stderr.flush(); "
@@ -1194,6 +1196,21 @@ class AsyncJobService:
                     )
                 if not alive:
                     empty_reason += "; the capture threads have ended"
+        capture_note = None
+        if (stdout_lines or stderr_lines) and not alive and job.status in (
+            JobStatus.PENDING,
+            JobStatus.RUNNING,
+            JobStatus.TIMEOUT,
+        ):
+            # Lines captured while the job is still going, yet no capture
+            # thread is alive: the capture stopped (a line the parent could
+            # not decode ends its thread).  "A start line and nothing after
+            # it" then means the capture stopped, not that the import hangs.
+            capture_note = (
+                "lines were captured but no capture thread is alive: "
+                "the capture stopped before the job ended, so the log may "
+                "be incomplete"
+            )
         return {
             "stdout_lines": stdout_lines,
             "stderr_lines": stderr_lines,
@@ -1201,6 +1218,7 @@ class AsyncJobService:
             "capture_threads_alive": alive,
             "process_started": job.process is not None,
             "empty_reason": empty_reason,
+            "capture_note": capture_note,
         }
 
     async def manage_async_job_consolidated(

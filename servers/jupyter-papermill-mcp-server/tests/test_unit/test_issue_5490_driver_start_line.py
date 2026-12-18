@@ -12,13 +12,15 @@ The driver now writes one ASCII line to stderr before the import.  It
 separates the cases in the job's own logs:
 
 - no start line: the interpreter itself did not get that far;
-- a start line and nothing after it: the import did not finish.
+- a start line and nothing after it: the import did not finish, or the
+  capture stopped (``capture_threads_alive`` / ``capture_note``).
 
 The cause on the failing seats is not settled here; it is measured there.
 """
 
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -169,12 +171,55 @@ async def test_start_line_alone_is_not_an_empty_log():
         "[2026-12-17T20:27:24.000000+00:00] [papermill-driver] interpreter "
         "3.11.9 started, importing papermill"
     )
+    release = threading.Event()
+    alive_thread = threading.Thread(target=release.wait)
+    alive_thread.start()
+    job.capture_threads.append(alive_thread)
     manager.jobs["job-importing"] = job
 
+    try:
+        result = await manager.manage_async_job_consolidated(
+            action="status", job_id="job-importing"
+        )
+    finally:
+        release.set()
+        alive_thread.join(timeout=2)
+
+    state = result["log_state"]
+    assert state["stderr_lines"] == 1
+    assert state["capture_threads_alive"] == 1
+    assert state["empty_reason"] is None
+    assert state["capture_note"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_dead_capture_after_the_start_line_is_named():
+    """One captured line and no live capture thread: say the capture stopped."""
+    manager = AsyncJobService()
+    job = ExecutionJob(
+        job_id="job-capture-dead",
+        input_path="in.ipynb",
+        output_path="out.ipynb",
+        status=JobStatus.RUNNING,
+        started_at=datetime.now(timezone.utc),
+    )
+    job.process = MagicMock()
+    job.stderr_buffer.append(
+        "[2026-12-17T20:27:24.000000+00:00] [papermill-driver] interpreter "
+        "3.11.9 started, importing papermill"
+    )
+    dead_thread = threading.Thread(target=lambda: None)
+    dead_thread.start()
+    dead_thread.join()
+    job.capture_threads.append(dead_thread)
+    manager.jobs["job-capture-dead"] = job
+
     result = await manager.manage_async_job_consolidated(
-        action="status", job_id="job-importing"
+        action="status", job_id="job-capture-dead"
     )
 
     state = result["log_state"]
     assert state["stderr_lines"] == 1
+    assert state["capture_threads_alive"] == 0
     assert state["empty_reason"] is None
+    assert "capture stopped" in state["capture_note"]
