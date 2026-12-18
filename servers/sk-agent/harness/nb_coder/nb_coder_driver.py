@@ -9480,7 +9480,10 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     git_env = git_auth_env(token)
     git_auth, git_auth_sources = git_auth_state(wt_path, token, git_env)
     nb_rel = args.notebook.replace("\\", "/")
+    pr_revision = (rec.get("stages") or {}).get("pr_revision")
     branch = delivery_branch(args)
+    if pr_revision:
+        branch = pr_revision["branch"]
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
     entry: dict = {"branch": branch, "gh_token": gh_token_state, "git_auth": git_auth}
     if gh_token_state != "no-app":
@@ -9524,11 +9527,16 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         # build (stages.pr_resume carries it), else the build's base, the head the
         # trace recorded (stage5_base_rev).
         base_rev = stage5_base_rev(wt_path, rec)
-        old_blob = ((rec.get("stages") or {}).get("pr_resume") or {}).get("main_blob")
+        old_blob = (pr_revision or ((rec.get("stages") or {}).get("pr_resume") or {})).get("main_blob")
         drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
                                     old_blob=old_blob, **_env_kw(git_env))
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
+        if pr_revision and (drift.get("fetch_error") or drift.get("drift") not in
+                            ("none", "markdown-only", "markdown-added", "structure", "code", "deleted")):
+            entry["error"] = "source drift could not be measured against current origin/main"
+            rec["verdict"], rec["pr"] = "refused-pr-revision-drift-unmeasured", entry
+            return
         if drift.get("drift") in ("structure", "code", "deleted"):
             entry["error"] = (f"source twin {src0} changed on origin/main since the build "
                               f"({drift['drift']}): the port is stale, no PR")
@@ -9550,7 +9558,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 return
         # The integration lands on the fresh twin. Every refusal above has returned
         # already, so nothing below finds the worktree on origin/main by accident.
-        if drift.get("drift") in ("markdown-only", "markdown-added"):
+        if pr_revision:
+            pass  # the existing PR head, never origin/main, is the revision base
+        elif drift.get("drift") in ("markdown-only", "markdown-added"):
             if _rebase():
                 drift["rebased"] = True
             else:
@@ -9573,7 +9583,19 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # It also meets the branch its previous attempt left in the repo (the scheduler
     # releases a failed grain's worktree, never its branch). Nothing is force-pushed -- a
     # branch already on origin with other bytes is refused by the push below, as before.
-    rc, out = _git(wt_path, "checkout", "-B" if pr_resume else "-b", branch)
+    if pr_revision:
+        rc, current = _git(wt_path, "rev-parse", "HEAD")
+        if rc != 0 or current.strip() != pr_revision["head_sha"]:
+            entry["error"] = "worktree no longer at the delivered PR head"
+            rec["verdict"], rec["pr"] = "refused-pr-revision-worktree-mismatch", entry
+            return
+        rc_ref, local_head = _git(wt_path, "rev-parse", "--verify", "--quiet",
+                                  f"refs/heads/{branch}")
+        if rc_ref not in (0, 1) or (rc_ref == 0 and local_head.strip() != pr_revision["head_sha"]):
+            entry["error"] = "local branch does not match the delivered PR head"
+            rec["verdict"], rec["pr"] = "refused-pr-revision-local-branch-mismatch", entry
+            return
+    rc, out = _git(wt_path, "checkout", "-B" if pr_resume or pr_revision else "-b", branch)
     if rc != 0:
         entry["error"] = out[:300]
         rec["verdict"], rec["pr"] = "pr-branch-failed", entry
@@ -9731,14 +9753,88 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # would loop to `pr-push-failed` (ai-01, #1885). The lease is the commit that attempt
     # recorded at its push: origin is replaced only while it still sits there. A first run,
     # and every other resume, pushes without one and is refused as before.
-    lease = ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
+    if pr_revision:
+        rc, output = gh(["api", f"repos/{pr_revision['repo']}/pulls/{pr_revision['number']}"],
+                        token, timeout=120)
+        try:
+            live = json.loads(output) if rc == 0 else {}
+            live_head = live.get("head") or {}
+            if live.get("state") != "open":
+                rec["verdict"], rec["pr"] = (f"refused-pr-revision-pr-closed:"
+                                               f"{live.get('state') or 'unreadable'}"), entry
+                return
+            if (live_head.get("sha") != pr_revision["head_sha"]
+                    or live_head.get("ref") != branch
+                    or (live_head.get("repo") or {}).get("full_name") != pr_revision["repo"]):
+                rec["verdict"], rec["pr"] = (f"refused-pr-revision-head-moved:"
+                                               f"{live_head.get('sha') or 'unreadable'}"), entry
+                return
+        except (ValueError, AttributeError, TypeError):
+            rec["verdict"], rec["pr"] = "refused-pr-revision-pr-closed:unreadable", entry
+            return
+    lease = None if pr_revision else ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
     rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
-        rec["verdict"], rec["pr"] = "pr-push-failed", entry
+        non_ff = any(s in out.lower() for s in ("non-fast-forward", "fetch first"))
+        verdict = ("pr-revision-non-fast-forward" if non_ff else "pr-revision-push-failed")
+        if pr_revision:
+            rec["verdict"], rec["pr"] = verdict, entry
+        else:
+            rec["verdict"], rec["pr"] = "pr-push-failed", entry
         return
     # The full commit origin now holds: what a later resume may replace, under lease.
     _, entry["head_sha"] = _git(wt_path, "rev-parse", "HEAD")
+
+    if pr_revision:
+        slug, number = pr_revision["repo"], pr_revision["number"]
+        entry.update({"number": number, "url": pr_revision.get("url"), "repo": slug})
+        rec["pr_revision"] = {**pr_revision, "pushed_sha": entry["head_sha"]}
+        rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], token, timeout=120)
+        try:
+            live = json.loads(output) if rc == 0 else {}
+            body = live.get("body")
+            if not isinstance(body, str):
+                raise ValueError("PR body unavailable")
+            if (live.get("state") != "open" or (live.get("head") or {}).get("ref") != branch
+                    or (live.get("head") or {}).get("sha") != entry["head_sha"]):
+                raise ValueError("PR closed or head changed after push")
+        except (ValueError, TypeError, AttributeError) as exc:
+            entry["error"] = str(exc)
+            rec["verdict"], rec["pr"] = "pr-revision-read-failed", entry
+            return
+        cell_text = ", ".join(f"{c['idx']} ({c['cell_type']})" for c in pr_revision["cells"])
+        gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
+        repo_guards = (entry.get("integration") or {}).get("guards") or []
+        repo_summary = ", ".join(f"{g.get('guard')}: {g.get('rc') if g.get('rc') is not None else 'non mesuré'}"
+                                 for g in repo_guards if isinstance(g, dict)) or "non mesurées"
+        section = (f"\n\n## Révision après livraison — {utcnow()}\n\n"
+                   f"- Cellules opérateur : {cell_text}.\n"
+                   f"- Vérificateur : {(rec.get('verify') or {}).get('verdict')} ; modèle "
+                   f"{(rec.get('verify') or {}).get('model_used')}.\n"
+                   f"- Gates : {', '.join(gates_ok) or 'aucune'} OK ; "
+                   f"non mesurées : {', '.join(gates_unmeasured) or 'aucune'}.\n"
+                   f"- Gardes dépôt (codes de sortie) : {repo_summary}.\n")
+        body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
+        body_file.write_text(body + section, encoding="utf-8")
+        rc, output = gh(["api", "--method", "PATCH", f"repos/{slug}/pulls/{number}",
+                         "-F", f"body=@{body_file}"], token, timeout=120)
+        body_file.unlink(missing_ok=True)
+        if rc != 0:
+            entry["error"] = f"PR patch: {output[:300]}"
+            rec["verdict"], rec["pr"] = "pr-revision-patch-failed", entry
+            return
+        comment = (f"[DELIVERED] lane {args.lane} -- PR #{number} -- paths: {nb_rel}\n\n"
+                   f"Révision après livraison : cellules {cell_text}. Vérificateur : "
+                   f"{(rec.get('verify') or {}).get('verdict')} ; commit {entry['head_sha']}.")
+        rc, output = gh(["api", f"repos/{slug}/issues/{args.issue}/comments", "-f",
+                         f"body={comment}"], token, timeout=120)
+        entry["delivery_comment"] = rc == 0
+        if rc != 0:
+            entry["delivery_comment_error"] = output[:200]
+        rec["pr"], rec["verdict"] = entry, "pr-created"
+        rec["stage5_s"] = round(time.time() - t0, 1)
+        return
 
     n_exec = len(rec.get("execution") or [])
     gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
@@ -11223,7 +11319,13 @@ async def run_revision(args, rec: dict) -> dict:
     before any spend: same issue + notebook, the expected prior verdict (verify-reject for
     a revise, verify-error for a crash recovery), a successful reservation in the
     trace re-read NOW by the scoped claim guard (no new [CLAIMED] comment), and the
-    worktree, source/twin and built notebook still on disk."""
+    worktree, source/twin and built notebook still on disk.
+
+    A delivered PR may be revised only with operator cells. To requeue a done grain,
+    explicitly withdraw its queue line, then add a revision line after validating a
+    copy with the production load_queue. The scheduler deliberately does not relaunch
+    done grains merely because a line changed; its attempt and gate limits still apply.
+    """
     # Two resume modes on the same fail-closed skeleton:
     #   --revise-from : the verifier DELIVERED a verdict — reject with findings to answer;
     #   --verify-from : the verifier CRASHED (instrument failure, e.g. the GitHub REST
@@ -11261,7 +11363,77 @@ async def run_revision(args, rec: dict) -> dict:
     # The content field, when present, is what this gate decides on; old traces fall back
     # to the top-level verdict unchanged.
     content_prior = prior.get("last_content_verdict") or prior.get("verdict")
+    if ((prior.get("stages") or {}).get("pr_revision")
+            and (resume_from or prior.get("verdict") != "pr-created")):
+        rec["verdict"] = "refused-pr-revision-recovery-required"
+        return rec
     stage5_only = False
+    pr_revision = None
+    if (not resume_from and op_payload is not None and content_prior == "verify-approved"
+            and prior.get("verdict") == "pr-created"):
+        delivered = prior.get("pr") or {}
+        if not isinstance(delivered, dict):
+            rec["verdict"] = "refused-pr-revision-no-pr"
+            return rec
+        number, branch, head = (delivered.get("number"), delivered.get("branch"),
+                                delivered.get("head_sha"))
+        if (not isinstance(number, int) or isinstance(number, bool) or number <= 0
+                or not isinstance(branch, str) or not branch
+                or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+            rec["verdict"] = "refused-pr-revision-no-pr"
+            return rec
+        repo = Path(args.repo)
+        rc_origin, origin_url = _git(repo, "remote", "get-url", "origin")
+        if (rc_origin != 0 or ("jsboige/CoursIA" not in origin_url
+                               and not args.allow_foreign_origin)):
+            rec["verdict"] = "refused-foreign-origin:untrusted-or-unreadable"
+            return rec
+        slug = getattr(args, "pr_repo", None) or _repo_slug(repo)
+        if (not slug or _repo_slug(repo) != slug
+                or _git(repo, "check-ref-format", "--branch", branch)[0] != 0):
+            rec["verdict"] = "refused-pr-revision-no-pr"
+            return rec
+        admission_token = refresh_gh_token(repo)
+        rec["token_mint"] = token_mint_record()
+        if not admission_token and (os.environ.get("NBCODER_GH_APP_ID")
+                                    or os.environ.get("NBCODER_GH_KEY")):
+            rec["verdict"] = "refused-gh-token-refresh"
+            return rec
+        admission_env = git_auth_env(admission_token)
+        auth, sources = git_auth_state(repo, admission_token, admission_env)
+        if auth == "shadowed":
+            rec["stages"]["pr_revision_auth"] = {"state": auth, "sources": sources}
+            rec["verdict"] = "pr-auth-shadowed"
+            return rec
+        rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], admission_token)
+        try:
+            live = json.loads(output) if rc == 0 else {}
+            state = live.get("state")
+            live_head = (live.get("head") or {}).get("sha")
+            live_branch = (live.get("head") or {}).get("ref")
+            live_repo = ((live.get("head") or {}).get("repo") or {}).get("full_name")
+        except (ValueError, AttributeError, TypeError):
+            state, live_head, live_branch, live_repo = None, None, None, None
+        if state != "open":
+            rec["verdict"] = f"refused-pr-revision-pr-closed:{state or 'unreadable'}"
+            return rec
+        if live_branch != branch or live_head != head or live_repo != slug:
+            rec["verdict"] = f"refused-pr-revision-head-moved:{live_head or 'unreadable'}"
+            return rec
+        rc, _ = _git(repo, "fetch", "origin", branch, **_env_kw(admission_env))
+        rc_head, fetched = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        if rc != 0 or rc_head != 0:
+            rec["verdict"] = "refused-pr-revision-head-absent"
+            return rec
+        if fetched.strip() != head:
+            rec["verdict"] = f"refused-pr-revision-head-moved:{fetched.strip() or 'unreadable'}"
+            return rec
+        pr_revision = {"number": number, "branch": branch, "head_sha": head,
+                       "repo": slug, "url": delivered.get("url"),
+                       "cells": [{"idx": c["idx"], "cell_type": c["cell_type"]}
+                                 for c in op_payload["cells"]],
+                       "main_blob": ((delivered.get("source_drift") or {}).get("main_blob"))}
+        rec["revised_from"]["mode"] = "pr"
     if resume_from:
         # a late-claim refusal is resumable once the holder RELEASED the notebook: the
         # build was approved and only the reservation failed (21/11, #27851). The live
@@ -11272,12 +11444,13 @@ async def run_revision(args, rec: dict) -> dict:
         # made of one markdown cell). The build on disk is the one the verifier
         # approved: stage 5 is re-run on it as it is -- no gate, no verify, no model turn.
         stage5_only = (str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+                       and not ((prior.get("stages") or {}).get("pr_revision"))
                        and content_prior == "verify-approved"
                        and (prior.get("verify") or {}).get("verdict") == "approve")
         if prior.get("verdict") != "verify-error" and not late_refused and not stage5_only:
             rec["verdict"] = f"refused-verify-not-crashed:{prior.get('verdict')}"
             return rec
-    elif content_prior != "verify-reject":
+    elif content_prior != "verify-reject" and pr_revision is None:
         # gates-failed:<gates> is resumable too (20/11: w2u lost 2 grains to it one
         # base BEFORE gate-repair landed): the trace carries the failing gates and the
         # build on disk — repair findings are synthesized from the gates exactly like
@@ -11400,10 +11573,22 @@ async def run_revision(args, rec: dict) -> dict:
     rec["stages"]["claim_reservation"] = live_cr or (prior.get("stages") or {}).get("claim_reservation")
     wt_path = Path(((prior.get("stages") or {}).get("worktree") or {}).get("path") or "")
     built = Path((prior.get("built_notebook") or {}).get("path") or "")
+    if pr_revision and (wt_path == Path("") or not wt_path.is_absolute()):
+        rec["verdict"] = "refused-pr-revision-worktree-mismatch"
+        return rec
     if str(wt_path) and wt_path != Path("") and not wt_path.exists() and built.is_file():
         rec["stages"]["worktree_restored"] = restore_worktree(
             Path(args.repo), wt_path,
+            pr_revision["head_sha"] if pr_revision else
             ((prior.get("stages") or {}).get("worktree") or {}).get("head"))
+    if pr_revision:
+        if wt_path.exists():
+            rc, actual = _git(wt_path, "rev-parse", "HEAD")
+            st_rc, dirty = _git(wt_path, "status", "--porcelain")
+            if rc != 0 or actual.strip() != pr_revision["head_sha"] or st_rc != 0 or dirty.strip():
+                rec["verdict"] = "refused-pr-revision-worktree-mismatch"
+                return rec
+        rec["stages"]["pr_revision"] = pr_revision
     src_nb = _prior_src_nb(prior, wt_path, args.notebook)
     exec_dir = Path(prior.get("kernel_cwd") or "")
     for label, p in (("worktree", wt_path), ("built", built), ("source", src_nb),
@@ -11492,7 +11677,8 @@ async def run_revision(args, rec: dict) -> dict:
                                  if isinstance(f, dict)],
                     "addressed": op_payload.get("addressed") or [],
                     "contested": op_payload.get("contested") or []}
-        rec["revised_from"]["mode"] = "operator"
+        if not pr_revision:
+            rec["revised_from"]["mode"] = "operator"
         if not await apply_operator_cells(rec, op_payload, op_info, built=built, kname=kname,
                                           exec_dir=exec_dir, out_dir=out_dir):
             # refused before anything changed on disk: the carried judgment stays, so the
@@ -12433,14 +12619,22 @@ def _refuse_held_branch(ap, args) -> None:
     (`--verify-from` a trace whose verdict is in PR_REFUSED_VERDICTS). It pays no model
     call and re-creates ITS OWN branch (`checkout -B`, lease push): refusing it would
     close the very path that recycles a `pr-integration-red` or `pr-create-failed`
-    grain. Every other launch -- fresh, `--revise-from`, `--verify-from` a crash -- cuts
-    with `checkout -b` and is refused as before.
+    grain. A delivered-PR operator revision also passes this preflight, but must prove
+    its trace, open PR, branch, remote head and worktree in run_revision before any edit.
+    Other launches still cut with `checkout -b` and are refused as before.
 
     The gate stands before `engine_tokens()` is read: zero model call. Two readings,
     one per verdict suffix -- `:pushed` (origin holds the branch: the delivery exists,
     follow the PR) and `:local` (the kept commits are local only: repair and push that
     branch, or move it aside deliberately before a rebuild). Either way the commits are
     NOT touched: the refusal is what keeps them."""
+    if getattr(args, "revise_from", None):
+        try:
+            prior = json.loads(Path(args.revise_from).read_text(encoding="utf-8"))
+            if prior.get("verdict") == "pr-created":
+                return  # run_revision refuses an absent payload or validates the live PR
+        except (OSError, ValueError, AttributeError):
+            pass
     if getattr(args, "verify_from", None):
         try:
             prior_v = str((json.loads(Path(args.verify_from).read_text(encoding="utf-8"))
@@ -12747,8 +12941,14 @@ def main() -> int:
         # source of 478/2183). Zero rounds is what makes the payload authoritative: the
         # resumed build is re-executed, gated and judged like any revision, and a reject
         # surfaces as verify-reject instead of buying a model rewrite.
-        ap.error("--revise-from needs --revise-rounds >= 1 unless --operator-cells "
-                 "carries the repair (a mechanical payload takes 0 model rounds)")
+        try:
+            zero_prior = json.loads(Path(args.revise_from).read_text(encoding="utf-8"))
+            delivered_trace = zero_prior.get("verdict") == "pr-created"
+        except (OSError, ValueError, AttributeError):
+            delivered_trace = False
+        if not delivered_trace:
+            ap.error("--revise-from needs --revise-rounds >= 1 unless --operator-cells "
+                     "carries the repair (a mechanical payload takes 0 model rounds)")
     if args.operator_cells and not args.revise_from:
         ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
                  "--verify-from recovery has no prior judgment for the operator to answer")
@@ -12850,7 +13050,8 @@ def main() -> int:
                      | {"verify": (rec.get("verify") or {}).get("verdict"),
                         "revisions": [r.get("result") for r in rec.get("revisions") or []],
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))
-    return 0 if rec.get("verdict", "").endswith(
+    verdict = rec.get("verdict", "")
+    return 0 if not verdict.startswith("refused-") and verdict.endswith(
         ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created")) else 1
 
 

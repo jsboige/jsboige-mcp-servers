@@ -287,6 +287,14 @@ CLAIM_RELEASED_VERDICT = "refused-claim-not-qualified:RELACHEE"
 # deferral and terminated the grain. Classification, failure_class and last_verdict
 # all see the unwrapped inner form; the raw line stays in the driver log.
 REVISE_REFUSAL_PREFIX = "refused-revise-no-reservation:"
+# A --revise-from launch refused BEFORE any model call because the trace it names was never
+# rejected (the driver's run_revision): "refused-revise-not-rejected:<content verdict of the
+# prior>". Measured 18/12 by ai-01:vllm: with <prior> = verify-approved the verdict ENDS
+# with a DONE_VERDICT_SUFFIX, so the reaper counted the grain `done` -- on a stage-5 seat
+# that is an APPROVED build nobody delivered (the prior launch had stopped at stage 5).
+# The reaper reads the prior's own top-level verdict in the launch record: the grain is done
+# only when THAT verdict was already a done one (the refusal then re-ran a finished grain).
+REVISE_NOT_REJECTED_PREFIX = "refused-revise-not-rejected:"
 CLAIM_RELEASED_WAIT_S = 3 * 86400.0 + 60.0
 # The whole window from the refusal is the starting point, not the last word: the probe
 # below reads the thread and bounds the wait to the guard's own expiry. Measured 24/11 on
@@ -422,6 +430,21 @@ DONE_VERDICT_SUFFIXES = (
     "verify-approved",
     "pr-created",
 )
+
+
+def revise_refusal_keeps_done(refused: dict) -> bool:
+    """True when the trace a `refused-revise-not-rejected:` launch was asked to revise had
+    already reached a done verdict (REVISE_NOT_REJECTED_PREFIX): the refusal re-ran a
+    finished grain and the grain stays done. False for any other prior verdict -- an
+    approved build that stage 5 never delivered -- and for an unreadable record: unknown
+    never counts a grain done. The prior is held to this reaper's own rule: the unwrapped
+    form, a suffix match, and a refused revision is never a done verdict (a chain of
+    refused revisions stays failed)."""
+    v = str((refused or {}).get("verdict") or "").strip()
+    if v.startswith(REVISE_REFUSAL_PREFIX):
+        v = v[len(REVISE_REFUSAL_PREFIX):]
+    return (not v.startswith(REVISE_NOT_REJECTED_PREFIX)
+            and any(v.endswith(s) for s in DONE_VERDICT_SUFFIXES))
 
 # Failures where the engine served the whole conversation and the harness reached a
 # CONTENT judgement: the notebook did not pass, the capacity did not fail. They prove a
@@ -1827,6 +1850,10 @@ class Scheduler:
                     break
             if verdict.startswith(REVISE_REFUSAL_PREFIX):
                 verdict = verdict[len(REVISE_REFUSAL_PREFIX):]
+            # a revise refused on a trace that was never rejected: what the launch recorded
+            # about that trace decides done / not done (REVISE_NOT_REJECTED_PREFIX)
+            refused = (self.refused_revision(entry.get("item"))
+                       if verdict.startswith(REVISE_NOT_REJECTED_PREFIX) else None)
             g = self.state["grains"][key]
             elapsed = round(now - entry["started"], 1)
             g.update({"finished": utcnow(), "returncode": rc,
@@ -1910,7 +1937,11 @@ class Scheduler:
                 ramp["deferred"] += 1
                 self._event("deferred", key=key, rc=rc, verdict=verdict,
                             retry_in_s=wait)
-            elif rc == 0 or any(verdict.endswith(s) for s in DONE_VERDICT_SUFFIXES):
+            elif ((rc == 0 or any(verdict.endswith(s) for s in DONE_VERDICT_SUFFIXES))
+                  and (refused is None or revise_refusal_keeps_done(refused))):
+                # a refused revision counts done only when the trace it was asked to revise
+                # was already at a done verdict (18/12): a suffix match on the refusal
+                # itself (`...:verify-approved`) is not a delivery
                 g["status"] = "done"
                 ramp["done"] += 1
                 self._event("completed", key=key, rc=rc, verdict=verdict,
@@ -1993,6 +2024,8 @@ class Scheduler:
                 counter = FAILURE_COUNTERS[cls]
                 ramp[counter] = ramp.get(counter, 0) + 1
                 handover = self._note_needs_operator(key, entry.get("item"), verdict)
+                if refused:
+                    handover["prior_verdict"] = refused.get("verdict")
                 self._event("failed", key=key, rc=rc, verdict=verdict,
                             elapsed_s=elapsed, failure_class=cls, **handover)
                 self._release_claim(key, entry.get("item"), verdict)
@@ -2094,6 +2127,45 @@ class Scheduler:
                     and isinstance(verify, dict) and verify.get("verdict") == "approve")
         return path if approved else None
 
+    def refused_revision(self, item: dict | None) -> dict:
+        """What a `refused-revise-not-rejected:` launch recorded about the trace it was
+        asked to revise (REVISE_NOT_REJECTED_PREFIX).
+
+        {'verdict': that trace's top-level verdict as the driver read it at admission,
+        'record': the path of its record -- renamed aside by the driver (`kept_as`), or the
+        file the queue line names when the launch wrote elsewhere -- or None when no record
+        of it can be read, 'approved': True when that record is an approved build with no
+        PR}. `{}` when the launch left no readable record: unknown never counts the grain
+        done. Never raises."""
+        out: dict = {}
+        try:
+            path = self.launch_record(item) if item else None
+            if path is None:
+                return {}
+            rec = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            revised = rec.get("revised_from") if isinstance(rec, dict) else None
+            if not isinstance(revised, dict):
+                return {}
+            out["verdict"] = str(revised.get("verdict") or "")
+            explicit = item.get("revise_from") or item.get("verify_from")
+            kept = revised.get("kept_as") or (
+                explicit if explicit and Path(explicit) != path else None)
+            if not (isinstance(kept, str) and kept and Path(kept).is_file()):
+                return out
+            prior = json.loads(Path(kept).read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(prior, dict):
+                return out
+            verify, delivered = prior.get("verify"), prior.get("pr")
+            out["record"] = kept
+            # the driver's own stage-5-only test: the approval of the verifier, and no PR
+            out["approved"] = (
+                prior.get("last_content_verdict") == "verify-approved"
+                and isinstance(verify, dict) and verify.get("verdict") == "approve"
+                and not (isinstance(delivered, dict) and delivered.get("number")))
+        except Exception:
+            return out
+        return out
+
     def _note_needs_operator(self, key: str, item: dict | None, verdict: str) -> dict:
         """A failed grain whose OWN record hands the draft over to the operator keeps that
         hand-over on its grain: the contested claims, the majors that still stand, the
@@ -2173,6 +2245,19 @@ class Scheduler:
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="approved-build-undelivered", verdict=verdict,
                                trace=str(approved))
+        if (verdict or "").strip().startswith(REVISE_NOT_REJECTED_PREFIX):
+            # the revise was refused on a trace that was never rejected (18/12): when that
+            # trace is an approved build with no PR, it is the same waiting delivery as
+            # above -- a [RELEASED] would freeze the notebook 3 days. The grain names the
+            # record the next batch delivers from; anything else releases as before.
+            prior = self.refused_revision(item)
+            if prior.get("record") and prior.get("approved"):
+                grain = (self.state.get("grains") or {}).get(key)
+                if grain is not None:
+                    grain["deliverable_trace"] = prior["record"]
+                return self._event("claim-release-skipped", key=key, issue=issue,
+                                   reason="approved-build-undelivered", verdict=verdict,
+                                   trace=prior["record"])
         if (verdict or "").strip().startswith("refused-branch-held"):
             # refused before any call too, and the grain's delivery sits on that branch
             # (kept commits, or a pushed PR to follow): a [RELEASED] would hand the issue

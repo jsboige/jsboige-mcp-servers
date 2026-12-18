@@ -117,6 +117,37 @@ Verdicts `ok` : `built-executed-ok`, `gates-ok`, `stage0-only`, `stage1-only`,
 `verify-approved`, `pr-created`. Sous `max_stage 5` le run est **sec** : ni
 branche, ni commit, ni push, ni PR.
 
+### Révision après livraison
+
+Pour une PR encore ouverte, une reprise `--revise-from` de sa trace `pr-created` exige
+`--operator-cells`, `--revise-rounds 0` et `--max-stage 5`. Le driver recontrôle la PR,
+sa branche et son SHA avant d'appliquer les cellules, puis met à jour la PR existante.
+Pour le scheduler, retirer explicitement la ligne du grain `done`, puis reposer une ligne
+avec `revise_from`, `operator_cells`, `revise_rounds: 0`, `max_stage: 5` après validation
+avec le `load_queue` de production sur une copie. Le scheduler ne relance jamais un grain
+`done` par simple modification de sa ligne : c'est une protection contre les relances
+accidentelles. Le retrait doit laisser au moins une ligne dans la file : `load_queue` refuse
+une file vide. Le retrait/réajout conserve les compteurs ; vérifier qu'ils restent sous
+`max_attempts` et `max_gate_refusals` avant de compter sur le lancement. Après un échec
+de révision, `refused-pr-revision-recovery-required` interdit les reprises génériques :
+la branche peut déjà être poussée, donc la lane doit d'abord inspecter la trace et la PR.
+
+### Une révision refusée n'est jamais une livraison (18/12)
+
+`--revise-from` sur une trace qui n'a jamais été rejetée rend, avant tout appel modèle,
+`refused-revise-not-rejected:<verdict de contenu de la trace>`. Avec `verify-approved`, ce
+verdict se termine par un suffixe « ok » et le scheduler comptait le grain `done` : sous
+`max_stage 5`, c'est un build approuvé que l'étape 5 n'a pas livré (mesuré sur la trace de
+CoursIA#32861, `pr-integration-red:twin-parity-changed`). La récolte (`_reap`) lit désormais le
+verdict de tête de la trace dans l'enregistrement du lancement. `done` seulement si cette
+trace était déjà `done` (le refus a rejoué un grain fini : rien ne change pour un siège
+dont la dernière étape est la vérification). Sinon le grain échoue, sans changement de
+classe (`run`), et un build approuvé sans PR garde son claim
+(`claim-release-skipped:approved-build-undelivered`) : l'événement `failed` porte
+`prior_verdict`, le grain porte `deliverable_trace` — la reprise est un `--verify-from`
+seul (étape 5 seule), une fois la cause de l'échec réparée. Un enregistrement illisible ne
+compte jamais `done`.
+
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 
 Mesuré sur CoursIA#29955 (o136) : le producteur conteste le même majeur à chaque tour et en
