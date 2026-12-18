@@ -8,6 +8,7 @@ R2 of the friction issue asks for three form-only changes, no business change:
 * signal the case where the two paths differ (a separate file was written).
 """
 
+import inspect
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -427,8 +428,7 @@ class TestAsyncNormalisesThePartialBeforeReplace:
 
 
 class TestToolDescription:
-        import inspect
-
+    def test_tool_description_contains_markers(self):
         source = inspect.getsource(execution_tools.register_execution_tools)
         assert "EN PLACE" in source
         assert "relative_paths" in source
