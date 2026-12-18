@@ -24,7 +24,7 @@
  * agent-authored prose whatever its form (`assistant_turn_kind`, role
  * fallback), and only a chunk the engine binned `human_passages` qualifies
  * (#4992 (iv), switch `SEMANTIC_AUTHORSHIP_BINS=0` removes that requirement
- * wholesale). Measured live on the #2609 bench (2026-12-18, 17:10Z and 17:38Z):
+ * wholesale). Measured live on the #2609 bench (2026-12-18, 17:10Z and 17:55Z):
  * the best passage of q2 was `**Planning hourly cron scheduling****Planning
  * coordinated scheduling prompt**` — role `assistant`, carried kind
  * `assistant_turn`, bin `agent_syntheses` — and this rule passed it as prose,

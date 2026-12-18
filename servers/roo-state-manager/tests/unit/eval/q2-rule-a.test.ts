@@ -29,7 +29,7 @@ import { classifyQ2HumanPassage, type Q2BestChunk } from '../../eval-harness/q2-
 const human = (chunk: Q2BestChunk): Q2BestChunk =>
   ({ chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages', ...chunk });
 
-// The best passage of the live #2609 bench on 2026-12-18 (17:10Z and 17:38Z):
+// The best passage of the live #2609 bench on 2026-12-18 (17:10Z and 17:55Z):
 // two glued headings the model writes at the opening of its turns, from the
 // "Onboarding Sol" conversation (gpt-5.6-sol, myia-po-2025).
 const PLANNING_HEADINGS = '**Planning hourly cron scheduling****Planning coordinated scheduling prompt**';
@@ -159,9 +159,9 @@ describe('#4992 (a)/(iii) q2 rubric (a): an assistant turn is agent-authored pro
   });
 
   test('an assistant turn never counts, by the carried kind alone', () => {
+    // The role stays `user` (the helper's default): the kind alone must exclude.
     const verdict = classifyQ2HumanPassage(human({
       snippet: DECISION_PASSAGE,
-      role: 'assistant',
       assistant_turn_kind: 'assistant_turn',
     }));
     expect(verdict.ok).toBe(false);
