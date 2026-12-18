@@ -122,7 +122,8 @@ const FROZEN: Record<string, FrozenCeilings> = {
 /**
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
- * the #5341 lot-1, lot-2 and lot-3 lowerings (see header).
+ * the #5341 lot-1, lot-2 and lot-3 lowerings (see header). Asserted with
+ * equality: re-derive it in the PR that changes any ceiling.
  */
 const FROZEN_TOTAL = 43_590;
 
@@ -204,11 +205,15 @@ describe('published schema budget — ratchet (roo-extensions#5341, volet A éta
         ).toEqual([]);
     });
 
-    it('the published total does not exceed the frozen total', () => {
+    it('the published total equals the frozen total', () => {
+        // Equality, not a ceiling (review of #2200, 2026-12-18). No tool may exceed its
+        // ceilings (the test above), so a total below FROZEN_TOTAL means a ceiling was
+        // lowered without re-deriving the total in the same PR, and a total above means the
+        // schema grew. An equal total makes "every ceiling is the measured value" mechanical.
         expect(
             total,
-            `published total ${total} chars > frozen ${FROZEN_TOTAL} — lower FROZEN_TOTAL only by shrinking the schema`
-        ).toBeLessThanOrEqual(FROZEN_TOTAL);
+            `published total ${total} chars, frozen ${FROZEN_TOTAL} — every ceiling is a measured value: re-derive FROZEN_TOTAL in the PR that changes one`
+        ).toBe(FROZEN_TOTAL);
     });
 
     it('reports distance to the proposed campaign targets (report only, not a step-1 criterion)', () => {
