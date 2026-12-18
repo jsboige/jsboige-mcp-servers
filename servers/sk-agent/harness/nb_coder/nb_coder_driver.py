@@ -2636,8 +2636,9 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
         + "Le jumeau C# rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
         "cellule du jumeau C# (markdown adapté au contexte .NET, code traduit selon la table "
         "de l'issue). TYPE : le `cell_type` de chaque cellule du plan est celui de la cellule "
-        "source de même idx (code → code, markdown → markdown), quel que soit le découpage du "
-        "jumeau C# -- le harnais refuse un carnet dont la signature de types diffère. Une "
+        "source de même idx (code → code, markdown → markdown, raw → raw), quel que soit le "
+        "découpage du jumeau C# -- le harnais refuse un carnet dont la signature de types "
+        "diffère. Une "
         "cellule de code source sans équivalent exact reste une cellule de code. "
         "Respecte les interdits de l'issue (pas de NotImplementedException, "
         "stubs `// TODO étudiant` + valeur neutre, pas d'appel réseau). La dernière cellule "
@@ -3307,9 +3308,10 @@ def reconcile_plan_types(plan_cells: list, src_cells: list | None) -> list:
         got = c.get("cell_type")
         if want in ("code", "markdown", "raw") and got != want:
             c["cell_type"] = want
-            c["role"] = (str(c.get("role") or "").rstrip()
-                         + f" [type imposé par le harnais : {want}, celui de la cellule "
-                           f"source {i}]")
+            # one separator: an empty role must not start the note with a space
+            role = str(c.get("role") or "").rstrip()
+            c["role"] = (f"{role} " if role else "") + (
+                f"[type imposé par le harnais : {want}, celui de la cellule source {i}]")
             changed.append([i, got, want])
     return changed
 
