@@ -1365,8 +1365,11 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
                                  f"attesté {attested_git[:12]} (contenu "
                                  f"{parent_content[:12]} != content_python_sha "
                                  f"{attested_content[:12]})", "stale": True}
-        # Notebook-metadata-only drift since the seal: same content, the
-        # comparison base is the parent's twin (it carries the new metadata).
+        # The parent's twin carries the ATTESTED CONTENT (canonicalised, its
+        # top-level `metadata` excepted): the drift is metadata-only up to
+        # canonicalisation (a re-serialisation changes a blob too), and the
+        # attested blob itself is NOT read on this path. The comparison base is
+        # the parent's twin -- it carries the new metadata.
         base_text, base_git = parent_text, parent_sha
     rc, target_sha = _git(worktree, "rev-parse", f"HEAD:{notebook}")
     if rc != 0 or not target_sha.strip():

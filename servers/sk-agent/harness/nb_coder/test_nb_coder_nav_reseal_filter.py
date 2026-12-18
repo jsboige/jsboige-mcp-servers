@@ -508,11 +508,22 @@ def test_nav_filter_reseal_admits_metadata_only_drift(tmp_path):
     assert res["metadata_only_drift"] is True and res["base_git_sha"] == parent_blob
     assert "au jumeau du commit parent" in res["reason"]
     assert attested[:12] in res["reason"] and parent_blob[:12] in res["reason"]
+    # the reason states what was MEASURED: the parent's content against the
+    # attested content_python_sha; the attested blob is named as NOT read, and
+    # no claim is made that only the metadata changed (a re-serialisation
+    # changes a blob too -- identical only once canonicalised, metadata excepted)
+    content = (wt / _PAIR_DIR / "0001-2026-11-21-x.yaml").read_text(
+        encoding="utf-8").split("content_python_sha: ")[1].split("\n")[0]
+    assert f"contenu identique au content_python_sha attesté {content[:12]}" in res["reason"]
+    assert f"blob attesté {attested[:12]} non relu" in res["reason"]
+    assert "identique au blob attesté" not in res["reason"]
+    assert "à canonicalisation près" in res["reason"]
     assert "PAS une relecture humaine" in res["reason"]
     assert "manual" not in res["reason"].lower()
     written = (wt / res["audit_files"][0]).read_text(encoding="utf-8")
     assert "audit_kind: measured" in written
     assert "au jumeau du commit parent" in written
+    assert "contenu identique au content_python_sha attesté" in written
 
 
 def test_nav_filter_reseal_refuses_stale_content_under_new_metadata(tmp_path):
@@ -551,8 +562,66 @@ def test_build_reason_names_the_parent_blob_when_base_differs():
     assert reason.startswith("auto:nav_filter v1")
     assert "au jumeau du commit parent (blob cccccccccccc" in reason
     assert "blob attesté aaaaaaaaaaaa" in reason and "bbbbbbbbbbbb" in reason
+    # what was MEASURED is the content, against the attested content_python_sha;
+    # the attested blob is named as NOT read (this path never opens it), and
+    # nothing claims the metadata alone changed (a re-serialisation changes a
+    # blob too -- identical only once canonicalised)
+    assert "contenu identique au content_python_sha attesté bbbbbbbbbbbb" in reason
+    assert "blob attesté aaaaaaaaaaaa non relu" in reason
+    assert "identique au blob attesté" not in reason
+    assert "à canonicalisation près" in reason and "métadonnées de premier niveau" in reason
+    assert "métadonnées du carnet seules" not in reason
     assert "PAS une relecture humaine" in reason
     assert "manual" not in reason.lower()
     # same blob as the attestation (or not given): the historical text, unchanged
     assert navf.build_reason(r, base_git_sha="a" * 40, **kw) == navf.build_reason(r, **kw)
     assert "au blob attesté aaaaaaaaaaaa / contenu bbbbbbbbbbbb" in navf.build_reason(r, **kw)
+
+
+# =============================================================================
+# ms#2257 (18/12), review 6417176865: the three surviving mutants -- a parent
+# twin that is not a notebook (M05), the ordinary path's attestation
+# consistency check (M07), `metadata_only_drift` read False on the ordinary
+# path (M08) -- and the reason of the drift path that states only what was
+# measured (the attested blob is not read there).
+# =============================================================================
+
+_TARGET_REL = "MyIA.AI.Notebooks/GameTheory/Metajeux/" + TARGET
+
+
+def test_ordinary_path_reports_no_metadata_only_drift(tmp_path):
+    """The parent's twin IS the attested blob: the reseal is admitted and the
+    drift flag is read False (it belongs to the parent-drift path only)."""
+    wt = _repo(tmp_path)
+    res = nbci.nav_filter_reseal(wt, "Demo Pair", _TARGET_REL, "myia-ai-01:vllm")
+    assert res["ok"] and res["matched"], res
+    assert res["metadata_only_drift"] is False
+    assert res["base_git_sha"] == _attested_blob(wt)
+
+
+def test_ordinary_path_refuses_an_inconsistent_attestation(tmp_path):
+    """The parent's twin is the attested blob, but the declared
+    content_python_sha is not the blob's content (a hand-edited YAML): refused
+    as « attestation incohérente », stale, and nothing is written."""
+    wt = _repo(tmp_path)
+    att = wt / _PAIR_DIR / "0001-2026-11-21-x.yaml"
+    text = att.read_text(encoding="utf-8")
+    content = text.split("content_python_sha: ")[1].split("\n")[0]
+    att.write_text(text.replace(content, "0" * 64), encoding="utf-8")
+    res = nbci.nav_filter_reseal(wt, "Demo Pair", _TARGET_REL, "myia-ai-01:vllm")
+    assert not res["ok"] and not res.get("matched") and res.get("stale"), res
+    assert res["why"].startswith("attestation incohérente :")
+    assert "content_python_sha" in res["why"]
+    assert [p.name[:4] for p in (wt / _PAIR_DIR).glob("*.yaml")] == ["0001"]
+
+
+def test_drift_path_refuses_a_parent_twin_that_is_not_a_notebook(tmp_path):
+    """The parent's twin is not the attested blob AND not a notebook (a broken
+    file after a drift): refused as « jumeau illisible au parent », not stale,
+    nothing written."""
+    wt = _repo_meta_drift(tmp_path, drift_nb=["pas", "un", "carnet"],
+                          port_nb=_extend(1, nb=_metadata_only(_base())))
+    res = nbci.nav_filter_reseal(wt, "Demo Pair", _TARGET_REL, "myia-ai-01:vllm")
+    assert not res["ok"] and not res.get("matched") and not res.get("stale"), res
+    assert res["why"] == "jumeau illisible au parent : not a notebook object"
+    assert [p.name[:4] for p in (wt / _PAIR_DIR).glob("*.yaml")] == ["0001"]
