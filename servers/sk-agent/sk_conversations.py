@@ -29,7 +29,7 @@ from semantic_kernel.agents.strategies import (
     DefaultTerminationStrategy,
     SequentialSelectionStrategy,
 )
-from semantic_kernel.contents import ChatMessageContent, AuthorRole
+from semantic_kernel.contents import ChatMessageContent, AuthorRole, FunctionCallContent
 from semantic_kernel.connectors.ai.chat_completion_client_base import ChatCompletionClientBase
 from semantic_kernel.connectors.ai.function_choice_behavior import FunctionChoiceBehavior
 from semantic_kernel.connectors.ai.open_ai import OpenAIChatPromptExecutionSettings
@@ -62,27 +62,55 @@ def _sanitize_agent_name(name: str) -> str:
     return sanitized.strip("-")
 
 
-# roo-extensions#5514: a turn that spent the kernel's auto-invoke budget can
-# end on a bare tool-call message with no text (measured on glm-5.3 via the
-# fleet hub: SK's tool-less final call still came back as tool_calls). One
-# more user turn on the same thread with tool_choice="none" makes the model
-# answer from the tool results it already gathered.
+# roo-extensions#5514: a turn that spent the kernel's auto-invoke budget ends
+# on SK's tool-less final call, which on glm-5.3 through the fleet hub came
+# back as a bare tool_calls message or as a short announcement ("I'll fetch
+# the PR data...") instead of the answer. One more user turn on the same
+# thread with tool_choice="none" makes the model answer from the tool
+# results it already gathered.
 _NO_TEXT_RECOVERY_PROMPT = (
-    "Stop calling tools: none are available. Using the context already "
-    "gathered above, output your final answer now."
+    "No tools are available in this turn: stop announcing or requesting "
+    "tool calls. Using the context already gathered above, output your "
+    "complete final answer now, in the format the task asked for."
 )
+# A spent budget plus a final message shorter than this is an announcement,
+# not an answer; a longer one is kept as is (a full review runs to kilobytes).
+_EXHAUSTED_ANSWER_MIN_CHARS = 600
+
+
+async def _tool_rounds(thread: Any) -> int:
+    """Auto-invoke rounds a turn used: one assistant tool-call message each."""
+    get_messages = getattr(thread, "get_messages", None)
+    if get_messages is None:
+        return 0
+    rounds = 0
+    async for message in get_messages():
+        if any(isinstance(item, FunctionCallContent) for item in message.items):
+            rounds += 1
+    return rounds
+
+
+def _auto_invoke_limit(agent: Any, settings: dict) -> int:
+    """The agent's auto-invoke budget: its settings', else its own behavior."""
+    behavior = next(
+        (
+            s.function_choice_behavior
+            for s in settings.values()
+            if s.function_choice_behavior is not None
+        ),
+        None,
+    ) or getattr(agent, "function_choice_behavior", None)
+    return int(getattr(behavior, "maximum_auto_invoke_attempts", 0) or 0)
 
 
 async def _invoke_turn(agent: ChatCompletionAgent, message: ChatMessageContent) -> str:
-    """Run one agent turn and return its text, recovering an empty one (#5514)."""
+    """Run one agent turn and return its text, recovering a non-answer (#5514)."""
     from semantic_kernel.agents import ChatHistoryAgentThread
 
     thread = ChatHistoryAgentThread()
     text = ""
     async for response in agent.invoke(messages=message, thread=thread):
         text = str(response) if response else ""
-    if text.strip():
-        return text
 
     # An agent built with a per-model budget (#3797) carries its own
     # execution settings keyed by service_id. An argument override under
@@ -93,6 +121,10 @@ async def _invoke_turn(agent: ChatCompletionAgent, message: ChatMessageContent) 
     existing = (
         getattr(getattr(agent, "arguments", None), "execution_settings", None) or {}
     )
+    spent = await _tool_rounds(thread) >= _auto_invoke_limit(agent, existing) > 0
+    if text.strip() and not (spent and len(text.strip()) < _EXHAUSTED_ANSWER_MIN_CHARS):
+        return text
+
     if existing:
         settings = copy.deepcopy(next(iter(existing.values())))
         settings.function_choice_behavior = FunctionChoiceBehavior.NoneInvoke()

@@ -526,7 +526,7 @@ class TestTierRouting:
     def _runner_returning(self, response=None):
         runner = MagicMock()
         runner.run = AsyncMock(return_value={
-            "response": response or "review ok",
+            "response": response or '{"verdict": "APPROVE"}',
             "agents_used": ["integration-reviewer", "review-synthesizer-t2"],
             "conversation_type": "group_chat",
             "models_used": ["glm-5.3"],
@@ -548,7 +548,7 @@ class TestTierRouting:
         runner.run.assert_awaited_once()
         assert runner.run.await_args.kwargs["conversation_id"] == "pr-review-tier2"
         manager.call_agent.assert_not_awaited()
-        assert out["response"] == "review ok"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert out["conversation_used"] == "pr-review-tier2"
         assert out["conversation_type"] == "group_chat"
         assert out["agents_used"] == ["integration-reviewer", "review-synthesizer-t2"]
@@ -560,7 +560,7 @@ class TestTierRouting:
         manager.call_agent = AsyncMock()
         runner = self._runner_returning()
         runner.run = AsyncMock(return_value={
-            "response": "ok",
+            "response": '{"verdict": "APPROVE"}',
             "agents_used": ["a", "b", "c"],
             "conversation_type": "group_chat",
             "models_used": ["glm-5.3", "glm-5.3-flash"],
@@ -568,6 +568,21 @@ class TestTierRouting:
         })
         out = self._run(2, runner, manager)
         assert out["model_used"] == "glm-5.3, glm-5.3-flash"
+
+    def test_tier2_answer_without_verdict_is_a_typed_error(self):
+        """#5514: measured on ms#2248 — both reviewers' final tool-less call
+        announced tool calls instead of reviewing, and the synthesizer
+        echoed them; that text left as `response` reads as a review."""
+        preamble = "I'll fetch PR #2248 data to synthesize the review."
+        runner = self._runner_returning(response=preamble)
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, runner, manager)
+        assert "response" not in out
+        assert out["error_code"] == "no_verdict"
+        assert out["raw_response"] == preamble
+        assert out["conversation_used"] == "pr-review-tier2"
+        assert out["tier"] == 2
 
     def test_tier3_calls_conversation_runner_with_preset(self):
         manager = MagicMock()
@@ -624,7 +639,7 @@ class TestTierRouting:
     def _slow_runner(delay_s: float):
         async def slow_run(**kwargs):
             await asyncio.sleep(delay_s)
-            return {"response": "late review", "agents_used": [],
+            return {"response": '{"verdict": "APPROVE"}', "agents_used": [],
                     "conversation_type": "group_chat", "steps": []}
         runner = MagicMock()
         runner.run = slow_run
@@ -655,13 +670,13 @@ class TestTierRouting:
 
     def test_runner_within_timeout_is_served(self):
         out = self._run_with_timeout(2, self._slow_runner(0.05), timeout=5)
-        assert out["response"] == "late review"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert "error" not in out
 
     def test_zero_timeout_does_not_bound_the_runner(self):
         """0 = no limit, as for run_conversation."""
         out = self._run_with_timeout(2, self._slow_runner(0.2), timeout=0)
-        assert out["response"] == "late review"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert "error" not in out
 
 
@@ -717,7 +732,7 @@ class TestTier1InjectedDiff:
         )
         runner = MagicMock()
         runner.run = AsyncMock(return_value={
-            "response": "review ok",
+            "response": '{"verdict": "APPROVE"}',
             "agents_used": [],
             "conversation_type": "group_chat",
         })
@@ -744,7 +759,7 @@ class TestTier1InjectedDiff:
         assert "Use the GitHub tools to fetch the PR diff, files, and metadata." in prompt
         assert "<pr_diff>" not in prompt and DIFF_5335 not in prompt
         _tier1_diff.assert_not_awaited()
-        assert out["response"] == "review ok"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert "diff_truncated" not in out and "diff_chars" not in out
 
     def test_tier1_first_call_answer_is_a_verdict(self, _tier1_diff):

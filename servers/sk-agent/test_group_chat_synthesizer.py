@@ -22,8 +22,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from sk_agent_config import _parse_config
 from sk_conversations import ConversationRunner
-from semantic_kernel.connectors.ai.function_choice_behavior import FunctionChoiceType
+from semantic_kernel.connectors.ai.function_choice_behavior import (
+    FunctionChoiceBehavior,
+    FunctionChoiceType,
+)
 from semantic_kernel.connectors.ai.open_ai import OpenAIChatPromptExecutionSettings
+from semantic_kernel.contents import AuthorRole, ChatMessageContent, FunctionCallContent
 from semantic_kernel.functions import KernelArguments
 
 PROMPT = "Review this diff."
@@ -337,3 +341,92 @@ class TestBudgetedAgentRecovery:
         # the retry ran on a copy: the agent's own settings are untouched
         own = agent.arguments.execution_settings["glm-5.3"]
         assert own.function_choice_behavior is None
+
+
+class _SpentBudgetAgent:
+    """`rounds` tool-call rounds in the thread, then SK's tool-less final text.
+
+    Measured on ms#2248 (roo-extensions#5514): after five rounds the final
+    call without tools came back as a short announcement, not as empty text.
+    """
+
+    def __init__(self, name: str, final: str, recovery_reply: str, rounds: int = 5):
+        self.name = name
+        self.kernel = MagicMock()
+        self.function_choice_behavior = FunctionChoiceBehavior.Auto()
+        self.final = final
+        self.recovery_reply = recovery_reply
+        self.rounds = rounds
+        self.retried = False
+
+    def invoke(self, messages=None, thread=None, **kwargs):
+        recovery = "arguments" in kwargs
+        reply = self.recovery_reply if recovery else self.final
+
+        async def _gen():
+            if recovery:
+                self.retried = True
+            else:
+                for _ in range(self.rounds):
+                    await thread.on_new_message(
+                        ChatMessageContent(
+                            role=AuthorRole.ASSISTANT,
+                            content="",
+                            items=[FunctionCallContent(name="GitHubPlugin-read_file")],
+                        )
+                    )
+
+            class _Response:
+                def __str__(self) -> str:
+                    return reply
+
+            yield _Response()
+
+        return _gen()
+
+
+class TestSpentBudgetTurnRecovery:
+    LONG = '{"verdict": "COMMENT", "summary": "' + "x" * 700 + '"}'
+
+    def _run(self, final: str, rounds: int = 5):
+        agent = _SpentBudgetAgent(
+            "integration-reviewer", final, '{"verdict": "COMMENT"}', rounds=rounds
+        )
+        config = _parse_config(
+            {
+                "config_version": 2,
+                "models": [{"id": "m1", "base_url": "http://test", "model_id": "v1"}],
+                "agents": [{"id": "integration-reviewer", "model": "m1"}],
+                "conversations": [
+                    {
+                        "id": "conv",
+                        "description": "test",
+                        "type": "group_chat",
+                        "agents": ["integration-reviewer"],
+                        "max_rounds": 1,
+                    }
+                ],
+                "default_agent": "integration-reviewer",
+            }
+        )
+        result = asyncio.run(
+            ConversationRunner(config, {"integration-reviewer": agent}).run(
+                PROMPT, conversation_id="conv"
+            )
+        )
+        return result, agent
+
+    def test_short_final_after_a_spent_budget_is_retried(self):
+        result, agent = self._run("I'll fetch the PR data to synthesize the review.")
+        assert agent.retried
+        assert result["response"] == '{"verdict": "COMMENT"}'
+
+    def test_long_final_after_a_spent_budget_is_kept(self):
+        result, agent = self._run(self.LONG)
+        assert not agent.retried
+        assert result["response"] == self.LONG
+
+    def test_short_final_within_the_budget_is_kept(self):
+        """The model stopped by itself: its short answer is its answer."""
+        _result, agent = self._run("LGTM", rounds=1)
+        assert not agent.retried

@@ -4833,8 +4833,10 @@ async def review_pr(
         agents.
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
-        timeout), auto_invoke_exhausted or empty_model_response (no output;
-        with tool_rounds, auto_invoke_limit, round_index, usage).
+        timeout), no_verdict (a tier >= 2 conversation answered without one;
+        raw_response keeps its text), auto_invoke_exhausted or
+        empty_model_response (no output; with tool_rounds,
+        auto_invoke_limit, round_index, usage).
         Tier 1 adds: diff_chars, diff_truncated.
     """
     import time
@@ -5022,6 +5024,23 @@ async def review_pr(
             "tier": tier,
             "duration_seconds": elapsed,
             "timeout_used": effective_timeout,
+            **forwarded,
+            **diff_fields,
+        }, indent=2, ensure_ascii=False)
+
+    if tier >= 2 and "verdict" not in str(response_text).lower():
+        # #5514: a synthesizer handed the reviewers' announcements answers
+        # with one ("I'll fetch the PR data...") — a failure, typed, its
+        # text kept, never a successful-looking review.
+        return json.dumps({
+            "error": f"review_pr tier {tier} conversation returned no verdict",
+            "error_code": "no_verdict",
+            "agent_used": agent_id,
+            "tier": tier,
+            "duration_seconds": elapsed,
+            "timeout_used": effective_timeout,
+            "conversation_used": conv_id,
+            "raw_response": str(response_text)[:2000],
             **forwarded,
             **diff_fields,
         }, indent=2, ensure_ascii=False)
