@@ -14,6 +14,7 @@
     "build": "npm run clean:build && tsc && node scripts/publish-build.mjs",
     "build:noclean": "tsc && node scripts/publish-build.mjs",
     "build:tests": "tsc -p tests/tsconfig.json",
+    "typecheck:eval-harness": "tsc --noEmit -p tests/eval-harness/tsconfig.json",
     "start": "npm run build && node --env-file=.env build-out/index.js",
     "dev": "tsc -w",
     "test:e2e:run": "node build/tests/e2e-runner.js",
