@@ -8,13 +8,16 @@ from test_nb_coder_operator_cells import D, OP, _args, _harness, _payload, _resu
 
 HEAD = "a" * 40
 NEW = "b" * 40
+LIVE = "c" * 40
+OLD = "d" * 40
 BRANCH = "nbcoder/existing"
 REAL_STAGE5 = D.stage5_pr
 REAL_PUSH = D._push_branch
 
 
 def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch_ok=True,
-                   pr=None, payload=True, push_rc=0, max_stage=5):
+                   pr=None, payload=True, push_rc=0, max_stage=5, compare=None,
+                   pr_user="owner", fetched=None, refs=None, wt_head=HEAD, worktrees=""):
     calls = _harness(monkeypatch, verdicts=[("approve", [])])
     trace = _trace(tmp_path, verdict="pr-created", last_content_verdict="verify-approved",
                    pr=pr if pr is not None else {"number": 123, "branch": BRANCH,
@@ -28,9 +31,23 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
         if argv[:1] == ("fetch",):
             return (0, "") if fetch_ok else (1, "not found")
         if argv[:2] == ("rev-parse", "--verify"):
+            if fetched is not None and argv[-1] == "FETCH_HEAD^{commit}":
+                return 0, fetched
+            if refs is not None and argv[-1].startswith("refs/heads/"):
+                return (0, refs[argv[-1]]) if refs.get(argv[-1]) else (1, "")
             return 0, HEAD
+        if refs is not None and argv[:1] == ("update-ref",):
+            ref, new, old = argv[-3:]
+            if refs.get(ref) != old:
+                return 1, "cannot lock ref"
+            refs[ref] = new
+            return 0, ""
+        if refs is not None and argv[:2] == ("merge-base", "--is-ancestor"):
+            return (0, "") if argv[2] in (HEAD, OLD) else (1, "")
+        if argv[:3] == ("worktree", "list", "--porcelain"):
+            return 0, worktrees
         if argv[:2] == ("rev-parse", "HEAD"):
-            return 0, NEW if calls["committed"] else HEAD
+            return 0, NEW if calls["committed"] else wt_head
         if argv[:1] == ("commit",) or "commit" in argv:
             calls["committed"] = True
         if argv[:2] == ("rev-parse", "--short"):
@@ -43,10 +60,14 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
             arg = next(a for a in argv if a.startswith("body=@"))
             calls["patched_body"] = Path(arg[6:]).read_text(encoding="utf-8")
         if argv[:1] == ["api"] and len(argv) > 1 and argv[1].endswith("/pulls/123"):
-            return 0, json.dumps({"state": state, "body": "Original body", "head":
+            return 0, json.dumps({"state": state, "body": "Original body",
+                                  "user": {"login": pr_user}, "head":
                                   {"sha": NEW if calls["push"] and not push_rc else live_head,
                                    "ref": BRANCH,
                                    "repo": {"full_name": "owner/repo"}}})
+        if compare is not None and len(argv) > 1 and "/compare/" in argv[1]:
+            calls["compare"] = argv[1]
+            return 0, json.dumps(compare)
         return 0, "{}"
     def push(wt, branch, **kw):
         calls["push"].append((branch, kw))
@@ -197,16 +218,15 @@ def test_source_drift_must_be_measured_without_rebasing(monkeypatch, tmp_path, d
 
 
 def test_divergent_local_branch_is_not_reset(monkeypatch, tmp_path):
-    args, calls = setup_revision(monkeypatch, tmp_path)
-    original = D._git
-    def git(wt, *argv, **kw):
-        if argv[:3] == ("rev-parse", "--verify", "--quiet"):
-            return 0, "c" * 40
-        return original(wt, *argv, **kw)
-    monkeypatch.setattr(D, "_git", git)
+    refs = {f"refs/heads/{BRANCH}": "e" * 40}
+    args, calls = setup_revision(monkeypatch, tmp_path, refs=refs)
     result = _resume(args)
     assert result["verdict"] == "refused-pr-revision-local-branch-mismatch"
+    # ms#2271: refused at admission, before any kernel or model call (was stage 5)
+    assert result["local_branch"]["reason"] == "diverged" and calls["kernels"] == 0
     assert not calls["push"] and ("checkout", "-B", BRANCH) not in calls["git"]
+    assert not any(cmd[:1] == ("update-ref",) for cmd in calls["git"])
+    assert refs[f"refs/heads/{BRANCH}"] == "e" * 40
 
 
 def test_pr_revision_is_never_recovered_as_a_new_pr(monkeypatch, tmp_path):
@@ -379,3 +399,102 @@ def test_existing_integration_and_attestation_are_idempotent(monkeypatch, tmp_pa
     assert nbci.reseal_pair(tmp_path, "pair", "lane:a")["skipped"] == "already sealed at HEAD"
     assert nbci.integrate(tmp_path, notebook, source)["touched"] == []
     assert {p: p.read_bytes() for p in paths} == before
+
+
+# ms#2271 (19/12, CoursIA#32881/#32888/#32893): the lane's own README commit after delivery.
+def _readme_compare(**over):
+    cmp = {"status": "ahead", "ahead_by": 1, "behind_by": 0,
+           "commits": [{"sha": LIVE, "author": {"login": "owner"}}],
+           "files": [{"filename": "Series/README.md"}]}
+    cmp.update(over)
+    return cmp
+
+
+def test_lane_fast_forward_is_taken_as_the_base_and_disclosed(monkeypatch, tmp_path):
+    refs = {f"refs/heads/{BRANCH}": HEAD}
+    args, calls = setup_revision(monkeypatch, tmp_path, live_head=LIVE, compare=_readme_compare(),
+                                 fetched=LIVE, refs=refs, wt_head=LIVE)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert calls["compare"] == f"repos/owner/repo/compare/{HEAD}...{LIVE}"
+    rebased = result["pr_revision"]["head_rebased"]
+    assert rebased["ok"] and rebased["from"] == HEAD and rebased["to"] == LIVE
+    assert rebased["commits"] == [LIVE] and rebased["files"] == ["Series/README.md"]
+    assert result["pr_revision"]["head_sha"] == LIVE
+    # the stale local ref was fast-forwarded with its old value as the guard
+    upd = [cmd for cmd in calls["git"] if cmd[:1] == ("update-ref",)]
+    assert len(upd) == 1 and upd[0][-3:] == (f"refs/heads/{BRANCH}", LIVE, HEAD)
+    assert result["pr_revision"]["local_ref_ff"] == {"from": HEAD, "to": LIVE}
+    assert f"`{LIVE[:12]}`" in calls["patched_body"] and f"`{HEAD[:12]}`" in calls["patched_body"]
+    assert calls["push"][0][1]["lease"] is None
+
+
+@pytest.mark.parametrize("over, reason", [
+    ({"status": "diverged", "behind_by": 1}, "not-a-small-fast-forward"),
+    ({"status": "behind", "ahead_by": 0, "behind_by": 1}, "not-a-small-fast-forward"),
+    ({"ahead_by": 4, "commits": [{"sha": LIVE, "author": {"login": "owner"}}] * 4},
+     "not-a-small-fast-forward"),
+    ({"ahead_by": 2}, "commits-unreadable"),
+    ({"commits": [{"sha": LIVE, "author": {"login": "someone-else"}}]}, "foreign-author"),
+    ({"commits": [{"sha": LIVE, "author": None}]}, "foreign-author"),
+    ({"files": [{"filename": "Series/README.md"}, {"filename": "Series/Page-Rust.ipynb"}]},
+     "grain-file-touched"),
+    ({"files": [{"filename": "scripts/notebook_tools/rust_conformance.d/page.yaml"}]},
+     "grain-file-touched"),
+    ({"files": []}, "files-unreadable"),
+    ({"files": [{"filename": f"f{i}.md"} for i in range(300)]}, "files-unreadable"),
+])
+def test_lane_fast_forward_refusals_keep_head_moved(monkeypatch, tmp_path, over, reason):
+    refs = {f"refs/heads/{BRANCH}": HEAD}
+    args, calls = setup_revision(monkeypatch, tmp_path, live_head=LIVE,
+                                 compare=_readme_compare(**over), fetched=LIVE, refs=refs,
+                                 wt_head=LIVE)
+    result = _resume(args)
+    assert result["verdict"] == f"refused-pr-revision-head-moved:{LIVE}"
+    assert result["head_moved"]["reason"].startswith(reason), result["head_moved"]
+    assert calls["kernels"] == 0 and not calls["push"]
+    assert not any(cmd[:1] in (("fetch",), ("update-ref",)) for cmd in calls["git"])
+
+
+def test_lane_fast_forward_needs_the_pr_author(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path, live_head=LIVE, compare=_readme_compare(),
+                                 fetched=LIVE, pr_user=None, wt_head=LIVE)
+    result = _resume(args)
+    assert result["verdict"] == f"refused-pr-revision-head-moved:{LIVE}"
+    assert result["head_moved"]["reason"] == "commits-unreadable"
+
+
+def test_unreadable_compare_keeps_head_moved(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path, live_head=LIVE, fetched=LIVE)
+    result = _resume(args)
+    assert result["verdict"] == f"refused-pr-revision-head-moved:{LIVE}"
+    assert result["head_moved"]["reason"].startswith("not-a-small-fast-forward")
+
+
+def test_stale_local_ref_is_fast_forwarded_at_admission(monkeypatch, tmp_path):
+    refs = {f"refs/heads/{BRANCH}": OLD}
+    args, calls = setup_revision(monkeypatch, tmp_path, refs=refs)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert result["pr_revision"]["local_ref_ff"] == {"from": OLD, "to": HEAD}
+    assert "head_rebased" not in result["pr_revision"]
+    assert refs[f"refs/heads/{BRANCH}"] == HEAD
+
+
+def test_absent_local_ref_needs_no_move(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path, refs={})
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert "local_ref_ff" not in result["pr_revision"]
+    assert not any(cmd[:1] == ("update-ref",) for cmd in calls["git"])
+
+
+def test_checked_out_stale_branch_is_refused_at_admission(monkeypatch, tmp_path):
+    refs = {f"refs/heads/{BRANCH}": OLD}
+    listing = f"worktree /x\nHEAD {OLD}\nbranch refs/heads/{BRANCH}"
+    args, calls = setup_revision(monkeypatch, tmp_path, refs=refs, worktrees=listing)
+    result = _resume(args)
+    assert result["verdict"] == "refused-pr-revision-local-branch-mismatch"
+    assert result["local_branch"]["reason"] == "checked-out"
+    assert calls["kernels"] == 0 and not calls["push"]
+    assert refs[f"refs/heads/{BRANCH}"] == OLD

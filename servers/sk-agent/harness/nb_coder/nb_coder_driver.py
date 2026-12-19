@@ -9829,6 +9829,13 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                    f"- Gates : {', '.join(gates_ok) or 'aucune'} OK ; "
                    f"non mesurées : {', '.join(gates_unmeasured) or 'aucune'}.\n"
                    f"- Gardes dépôt (codes de sortie) : {repo_summary}.\n")
+        rebased = pr_revision.get("head_rebased")
+        if rebased:
+            # ms#2271: a revision that started from the live head says so in the PR itself.
+            section += (f"- Base : `{rebased['to'][:12]}`, avance rapide de "
+                        f"{len(rebased.get('commits') or [])} commit(s) de {rebased.get('author')} "
+                        f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
+                        f"{', '.join(rebased.get('files') or [])}).\n")
         body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
         body_file.write_text(body + section, encoding="utf-8")
         rc, output = gh(["api", "--method", "PATCH", f"repos/{slug}/pulls/{number}",
@@ -11327,6 +11334,87 @@ def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict
                   "verify_finished": t.isoformat(timespec="seconds")}
 
 
+LANE_FF_MAX_COMMITS = 3
+# GitHub's compare endpoint lists at most 300 files: a list that long may be cut.
+_COMPARE_FILES_CAP = 300
+
+
+def _grain_file(path: str) -> bool:
+    """A path a post-delivery revision owns: any notebook (the target, its twin, a
+    sibling) and any conformance registry entry. A commit touching one is never a base
+    the revision may silently build on."""
+    return path.endswith(".ipynb") or "rust_conformance.d/" in path
+
+
+def _lane_fast_forward(slug: str, delivered: str, live: str, pr: dict,
+                       token: str | None) -> dict:
+    """ms#2271: may a post-delivery revision start from the live PR head instead of
+    the delivered one? Only for a small fast-forward (`ahead`, behind 0, at most
+    LANE_FF_MAX_COMMITS) whose commits are ALL authored by the PR's author and touch no
+    grain file (`_grain_file`). Anything unreadable, foreign, behind, rewritten or
+    touching a notebook keeps the head-moved refusal (fail closed)."""
+    out = {"from": delivered, "to": live, "ok": False}
+    rc, output = gh(["api", f"repos/{slug}/compare/{delivered}...{live}"], token, timeout=120)
+    try:
+        cmp = json.loads(output) if rc == 0 else None
+    except ValueError:
+        cmp = None
+    if not isinstance(cmp, dict):
+        return out | {"reason": "compare-unreadable"}
+    status, ahead, behind = cmp.get("status"), cmp.get("ahead_by"), cmp.get("behind_by")
+    if (status != "ahead" or behind != 0 or not isinstance(ahead, int)
+            or isinstance(ahead, bool) or not 1 <= ahead <= LANE_FF_MAX_COMMITS):
+        return out | {"reason": f"not-a-small-fast-forward:{status}:{ahead}:{behind}"}
+    commits = cmp.get("commits")
+    owner = (pr.get("user") or {}).get("login") if isinstance(pr, dict) else None
+    if not isinstance(commits, list) or len(commits) != ahead or not owner:
+        return out | {"reason": "commits-unreadable"}
+    authors = sorted({str(((c or {}).get("author") or {}).get("login") or "")
+                      for c in commits if isinstance(c, dict)})
+    if authors != [owner]:
+        return out | {"reason": f"foreign-author:{','.join(a or '?' for a in authors)}"}
+    files = cmp.get("files")
+    if (not isinstance(files, list) or not files or len(files) >= _COMPARE_FILES_CAP
+            or not all(isinstance(f, dict) and isinstance(f.get("filename"), str)
+                       for f in files)):
+        return out | {"reason": "files-unreadable"}
+    names = [f["filename"] for f in files]
+    touched = [n for n in names if _grain_file(n)]
+    if touched:
+        return out | {"reason": "grain-file-touched", "files": touched}
+    return out | {"ok": True, "author": owner, "files": names,
+                  "commits": [str((c or {}).get("sha") or "") for c in commits]}
+
+
+def _fast_forward_local_branch(repo: Path, branch: str, head: str, number: int) -> dict:
+    """ms#2271 facet 2: the revision builds on `head`, and stage 5 refuses a local
+    `refs/heads/<branch>` at any other commit. A lane commit pushed from another clone
+    leaves that ref behind (CoursIA#32893, 19/12). An ancestor of `head` that no worktree
+    has checked out loses nothing by moving: it is fast-forwarded here, old value
+    guarded. A divergent ref, a checked-out branch or an unreadable state is refused
+    now, before any model call, instead of after it."""
+    ref = f"refs/heads/{branch}"
+    rc, local = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+    local = local.strip()
+    if rc == 1 or (rc == 0 and local == head):
+        return {"ok": True}
+    out = {"ok": False, "ref": ref, "local": local or None, "head": head}
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", local):
+        return out | {"reason": "local-ref-unreadable"}
+    rc_anc, _ = _git(repo, "merge-base", "--is-ancestor", local, head)
+    if rc_anc != 0:
+        return out | {"reason": "diverged" if rc_anc == 1 else "ancestry-unreadable"}
+    rc_wt, listing = _git(repo, "worktree", "list", "--porcelain")
+    if rc_wt != 0 or f"branch {ref}" in listing.splitlines():
+        return out | {"reason": "checked-out" if rc_wt == 0 else "worktrees-unreadable"}
+    rc_up, msg = _git(repo, "update-ref", "-m",
+                      f"nb_coder: fast-forward to PR #{number} head before a post-delivery revision",
+                      ref, head, local)
+    if rc_up != 0:
+        return out | {"reason": f"update-ref-failed:{msg.strip()[:120]}"}
+    return {"ok": True, "from": local, "to": head}
+
+
 async def run_revision(args, rec: dict) -> dict:
     """--revise-from <issue-N.json> / --verify-from <issue-N.json>: resume a grain without
     re-paying plan and build (IT08 #27460: 22.9 min and 4 calls already spent). Fail-closed
@@ -11439,9 +11527,22 @@ async def run_revision(args, rec: dict) -> dict:
         if state != "open":
             rec["verdict"] = f"refused-pr-revision-pr-closed:{state or 'unreadable'}"
             return rec
-        if live_branch != branch or live_head != head or live_repo != slug:
+        if (live_branch != branch or live_repo != slug or not isinstance(live_head, str)
+                or not re.fullmatch(r"[0-9a-f]{40}", live_head)):
             rec["verdict"] = f"refused-pr-revision-head-moved:{live_head or 'unreadable'}"
             return rec
+        head_rebased = None
+        if live_head != head:
+            # ms#2271 (19/12, CoursIA#32881/#32888/#32893): the owning lane answered a
+            # review with a README commit after delivery, and every revision was refused.
+            # A small fast-forward of the PR author's own commits that touches no
+            # notebook and no conformance registry is taken as the new base, and said so.
+            head_rebased = _lane_fast_forward(slug, head, live_head, live, admission_token)
+            if not head_rebased.get("ok"):
+                rec["head_moved"] = head_rebased
+                rec["verdict"] = f"refused-pr-revision-head-moved:{live_head}"
+                return rec
+            head = live_head
         rc, _ = _git(repo, "fetch", "origin", branch, **_env_kw(admission_env))
         rc_head, fetched = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
         if rc != 0 or rc_head != 0:
@@ -11450,11 +11551,22 @@ async def run_revision(args, rec: dict) -> dict:
         if fetched.strip() != head:
             rec["verdict"] = f"refused-pr-revision-head-moved:{fetched.strip() or 'unreadable'}"
             return rec
+        local_ff = _fast_forward_local_branch(repo, branch, head, number)
+        if not local_ff.get("ok"):
+            # ms#2271 facet 2 (#32893, 19/12): stage 5 refused this after 726 s of model
+            # and verifier time; the same check now runs before any of it.
+            rec["local_branch"] = local_ff
+            rec["verdict"] = "refused-pr-revision-local-branch-mismatch"
+            return rec
         pr_revision = {"number": number, "branch": branch, "head_sha": head,
                        "repo": slug, "url": delivered.get("url"),
                        "cells": [{"idx": c["idx"], "cell_type": c["cell_type"]}
                                  for c in op_payload["cells"]],
                        "main_blob": ((delivered.get("source_drift") or {}).get("main_blob"))}
+        if head_rebased:
+            pr_revision["head_rebased"] = head_rebased
+        if local_ff.get("from"):
+            pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
         rec["revised_from"]["mode"] = "pr"
     if resume_from:
         # a late-claim refusal is resumable once the holder RELEASED the notebook: the
