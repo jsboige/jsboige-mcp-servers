@@ -569,6 +569,62 @@ def register_notebook_tools(app: FastMCP) -> None:
                 "success": False,
             }
 
+    @app.tool()
+    async def set_notebook_coursia_id(
+        path: str,
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Remplace le seul membre metadata.coursia.id d'un notebook, et rien d'autre.
+
+        Le membre devient exactement ``id``. Un bloc ``metadata.coursia`` sans
+        ``id`` en reçoit un en tête ; un notebook sans bloc ``metadata.coursia``
+        en reçoit un, tenant seulement ``id``, en tête de ``metadata`` -- les
+        deux formes que frappe ``notebook_ids.py`` (CoursIA), qui tire
+        ``nb-`` suivi de dix chiffres hexadécimaux ; l'identifiant ne se tire
+        pas ici. Les cellules, les sorties (base64 compris), les ``id`` de
+        cellules, les autres métadonnées et les fins de ligne sont réécrits à
+        l'octet près. Le fichier n'est réécrit que si le membre diffère de
+        celui demandé.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            id: Valeur de metadata.coursia.id (chaîne non vide, sans blanc)
+            dry_run: Rendre le membre avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (le membre était absent : il est ajouté, ou le serait sans dry_run),
+            ``dry_run``, ``before`` et ``after`` (le membre avant et après),
+            ``reason`` (pourquoi rien n'est réécrit : ``already this coursia id``)
+
+        Examples:
+            # Frapper l'identifiant stable d'un carnet
+            set_notebook_coursia_id("nb.ipynb", id="nb-0123456789")
+
+            # Voir le changement sans écrire
+            set_notebook_coursia_id("nb.ipynb", id="nb-0123456789", dry_run=True)
+        """
+        try:
+            logger.info(f"Setting coursia id in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_coursia_id(path, id, dry_run=dry_run),
+                "set_notebook_coursia_id",
+            )
+            logger.info(f"Successfully set coursia id in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting coursia id in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
     # ============================================================================
     # DEPRECATED WRAPPERS - Commentés Phase 6c (2025-10-10)
     # Ces wrappers ont été remplacés par les outils consolidés (Phase 1A + 1B).
