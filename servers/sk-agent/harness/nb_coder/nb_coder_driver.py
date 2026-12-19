@@ -11393,6 +11393,15 @@ async def run_revision(args, rec: dict) -> dict:
             # here, at admission, before any model call, git call or token mint.
             rec["verdict"] = f"refused-pr-revision-max-stage:{args.max_stage}"
             return rec
+        rounds = revise_rounds_of(args)
+        if rounds > 0:
+            # c0377 follow-up (coordinator, 19/12): the operator payload is the repair, and
+            # a model round rewrites the very cells it restored verbatim (03/12, #30168).
+            # `--revise-rounds 0` was required by INVOCATION.md alone; a launcher that never
+            # read it would buy a rewrite of an open, reviewed PR. Same form as max-stage:
+            # refused at admission, before any model call, git call or token mint.
+            rec["verdict"] = f"refused-pr-revision-revise-rounds:{rounds}"
+            return rec
         delivered = prior.get("pr") or {}
         if not isinstance(delivered, dict):
             rec["verdict"] = "refused-pr-revision-no-pr"
