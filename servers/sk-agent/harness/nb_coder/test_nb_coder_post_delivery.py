@@ -10,10 +10,11 @@ HEAD = "a" * 40
 NEW = "b" * 40
 BRANCH = "nbcoder/existing"
 REAL_STAGE5 = D.stage5_pr
+REAL_PUSH = D._push_branch
 
 
 def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch_ok=True,
-                   pr=None, payload=True, push_rc=0):
+                   pr=None, payload=True, push_rc=0, max_stage=5):
     calls = _harness(monkeypatch, verdicts=[("approve", [])])
     trace = _trace(tmp_path, verdict="pr-created", last_content_verdict="verify-approved",
                    pr=pr if pr is not None else {"number": 123, "branch": BRANCH,
@@ -59,7 +60,8 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
     monkeypatch.setattr(D, "stage5_pr", REAL_STAGE5)
     args = _args(tmp_path, trace, _payload(tmp_path, OP) if payload else None,
                  revise_rounds=0, pr_repo="owner/repo", pr_branch=None, agent="builder",
-                 verifier_agent="critic", grain_tier="MED", pr_base="main")
+                 verifier_agent="critic", grain_tier="MED", pr_base="main",
+                 max_stage=max_stage)
     return args, calls
 
 
@@ -243,6 +245,77 @@ def test_revision_push_error_is_distinct_from_non_fast_forward(monkeypatch, tmp_
     monkeypatch.setattr(D, "_push_branch", lambda *a, **k: (1, "credential failure"))
     assert _resume(args)["verdict"] == "pr-revision-push-failed"
     assert not any("PATCH" in cmd for cmd in calls["gh"])
+
+
+# --- review c0377: max-stage 5 at admission, push on both streams, real push argv ---
+
+@pytest.mark.parametrize("max_stage", [4, 3])
+def test_pr_revision_refuses_a_max_stage_below_five(monkeypatch, tmp_path, max_stage):
+    """Point 2: the post-delivery revision ends on the push of the open PR, a stage-5
+    act. Admitted under 5 it stopped at the verify, left stages.pr_revision behind and
+    answered refused-pr-revision-recovery-required to every later generic resume, while
+    the reaper counted the grain done. Refused at admission, before any git, gh or
+    kernel work."""
+    args, calls = setup_revision(monkeypatch, tmp_path, max_stage=max_stage)
+    assert _resume(args)["verdict"] == f"refused-pr-revision-max-stage:{max_stage}"
+    assert calls["git"] == [] and calls["gh"] == [] and not calls["push"]
+    assert calls["kernels"] == 0
+
+
+def test_pr_revision_admits_max_stage_five_as_before(monkeypatch, tmp_path):
+    """The boundary: 5 is the stage the revision needs, and it is admitted as before."""
+    args, calls = setup_revision(monkeypatch, tmp_path)          # max_stage 5 by default
+    assert _resume(args)["verdict"] == "pr-created"
+    assert calls["push"]
+
+
+def test_push_rejection_on_stderr_is_classified_non_fast_forward(monkeypatch, tmp_path):
+    """Point 3: the pre-push hook writes its chatter to stdout while git's rejection
+    lands on stderr. `stdout or stderr` kept the chatter and the verdict said a plain
+    push failure; the push now reads both streams."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    monkeypatch.setattr(D, "_push_branch", REAL_PUSH)
+    chatter = "pre-push: 3 LFS files (1.1 MB)"
+    rejected = ("To github.com:jsboige/CoursIA.git\n"
+                " ! [rejected] nbcoder/existing -> nbcoder/existing (non-fast-forward)\n"
+                "error: failed to push some refs")
+
+    def run(argv, **kw):
+        if "push" in argv:
+            return SimpleNamespace(returncode=1, stdout=chatter, stderr=rejected)
+        return SimpleNamespace(returncode=0,
+                               stdout="https://github.com/jsboige/CoursIA.git\n", stderr="")
+    monkeypatch.setattr(D.subprocess, "run", run)
+    result = _resume(args)
+    assert result["verdict"] == "pr-revision-non-fast-forward"
+    assert chatter in result["pr"]["error"]
+    assert "non-fast-forward" in result["pr"]["error"].lower()
+    assert not any("PATCH" in cmd for cmd in calls["gh"])
+
+
+def test_the_revision_push_argv_is_a_plain_push_of_the_branch(monkeypatch, tmp_path):
+    """Point 4: the real argv of the revision push was exercised by no test
+    (_push_branch was mocked). It is a plain push: no --force, no -f, no
+    --force-with-lease, no +refspec -- the open PR's head is only ever advanced."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    monkeypatch.setattr(D, "_push_branch", REAL_PUSH)
+    pushes = []
+
+    def run(argv, **kw):
+        if "push" in argv:
+            pushes.append(list(argv))
+            calls["push"].append((argv[-1], kw))   # what the gh fake reads after the push
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0,
+                               stdout="https://github.com/jsboige/CoursIA.git\n", stderr="")
+    monkeypatch.setattr(D.subprocess, "run", run)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    argv, = pushes
+    assert argv[argv.index("push") + 1:] == ["-u", "origin", BRANCH]
+    assert "--force" not in argv and "-f" not in argv
+    assert not any(a.startswith("--force-with-lease") for a in argv)
+    assert not any(a.startswith("+") for a in argv)
 
 
 def test_revision_read_failure_preserves_the_pushed_head(monkeypatch, tmp_path):

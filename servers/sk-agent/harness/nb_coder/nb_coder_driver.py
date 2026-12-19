@@ -8596,6 +8596,20 @@ def _git(wt: Path, *git_args: str, timeout: int = 300,
     return p.returncode, (p.stdout or p.stderr).strip()
 
 
+def _git_both(wt: Path, *git_args: str, timeout: int = 300,
+              env: dict | None = None) -> tuple[int, str]:
+    """`_git` answering BOTH streams concatenated (review c0377, point 3).
+
+    A push git rejects writes `! [rejected] ... (non-fast-forward)` to STDERR while the
+    pre-push hook (`git lfs pre-push`) writes its chatter to STDOUT: `stdout or stderr`
+    kept the chatter and masked the rejection, and stage 5 classified the failure a plain
+    pr-revision-push-failed. Only the push reads this: the call sites that PARSE a git
+    answer keep `_git`'s single-stream contract."""
+    p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout, env=env)
+    return p.returncode, (p.stdout + "\n" + p.stderr).strip()
+
+
 # Measured 29/11 on CoursIA#29186: a revision round was built, re-executed and APPROVED in
 # 12 min, then its push died on "Invalid username or token" and the scheduler released the
 # claim. The launcher had minted an App token (1-hour life) hours before, while it waited
@@ -8927,8 +8941,8 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
     the push, and the ls-remote that judges a timed-out one. None inherits the driver's."""
     extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
     try:
-        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
-                    **_env_kw(env))
+        return _git_both(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
+                         **_env_kw(env))
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -11371,6 +11385,14 @@ async def run_revision(args, rec: dict) -> dict:
     pr_revision = None
     if (not resume_from and op_payload is not None and content_prior == "verify-approved"
             and prior.get("verdict") == "pr-created"):
+        if args.max_stage < 5:
+            # Review c0377 (point 2): a post-delivery revision ENDS on the push of the open
+            # PR, a stage-5 act. Admitted under --max-stage 4, it stopped at the verify,
+            # left stages.pr_revision behind and answered refused-pr-revision-recovery-required
+            # to every later generic resume, while the reaper counted the grain done. Refused
+            # here, at admission, before any model call, git call or token mint.
+            rec["verdict"] = f"refused-pr-revision-max-stage:{args.max_stage}"
+            return rec
         delivered = prior.get("pr") or {}
         if not isinstance(delivered, dict):
             rec["verdict"] = "refused-pr-revision-no-pr"

@@ -120,8 +120,14 @@ branche, ni commit, ni push, ni PR.
 ### Révision après livraison
 
 Pour une PR encore ouverte, une reprise `--revise-from` de sa trace `pr-created` exige
-`--operator-cells`, `--revise-rounds 0` et `--max-stage 5`. Le driver recontrôle la PR,
-sa branche et son SHA avant d'appliquer les cellules, puis met à jour la PR existante.
+`--operator-cells`, `--revise-rounds 0` et `--max-stage 5` — le `--max-stage 5` est exigé
+par le code (relecture c0377) : un `max_stage` inférieur à 5 est refusé à l'admission par
+`refused-pr-revision-max-stage:<n>` (exit 1, avant tout appel modèle, tout git et toute
+frappe GitHub) — la révision se termine par le push de la PR ouverte, un acte d'étape 5 ;
+admise sous 5 elle s'arrêterait à `verify-approved` en laissant `stages.pr_revision`
+dans la trace, et toute reprise générique répondrait ensuite
+`refused-pr-revision-recovery-required`. Le driver recontrôle la PR, sa branche et son
+SHA avant d'appliquer les cellules, puis met à jour la PR existante.
 Pour le scheduler, retirer explicitement la ligne du grain `done`, puis reposer une ligne
 avec `revise_from`, `operator_cells`, `revise_rounds: 0`, `max_stage: 5` après validation
 avec le `load_queue` de production sur une copie. Le scheduler ne relance jamais un grain
@@ -146,7 +152,10 @@ classe (`run`), et un build approuvé sans PR garde son claim
 (`claim-release-skipped:approved-build-undelivered`) : l'événement `failed` porte
 `prior_verdict`, le grain porte `deliverable_trace` — la reprise est un `--verify-from`
 seul (étape 5 seule), une fois la cause de l'échec réparée. Un enregistrement illisible ne
-compte jamais `done`.
+compte jamais `done`. Sur les relances successives de la même ligne de file, le nom de
+fichier de la trace est occupé par l'enregistrement du lancement refusé précédent : le
+maillage `kept_as` est suivi jusqu'au premier enregistrement non `refused-*` (relecture
+c0377, borné et sans cycle) — un maillon illisible ou manquant n'approuve rien.
 
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 

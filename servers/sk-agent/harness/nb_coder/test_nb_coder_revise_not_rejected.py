@@ -212,3 +212,67 @@ def test_the_two_refusal_prefixes_are_not_confused(tmp_path):
     assert g["status"] == "failed"
     assert [e["verdict"] for e in _events(sched, "failed")] == ["refused-claim-not-verified"]
     assert "prior_verdict" not in _events(sched, "failed")[0]
+
+
+# --- review c0377, point 1: the kept_as chain on a relaunch of the same line ------------
+
+def _refused_launch(run, kept, prior_verdict):
+    """A refused launch's own record: it renamed `kept` aside (`kept_as`) and read
+    `prior_verdict` at admission -- itself a `refused-*` launch's record when `kept`
+    names one, which is the shape of every relaunch of the line but the first."""
+    return {"issue": ISSUE, "verdict": REFUSED, "calls": [], "stages": {},
+            "revised_from": {"trace": str(run / f"issue-{ISSUE}.json"),
+                             "verdict": prior_verdict, "mode": "revise",
+                             "kept_as": str(kept)}}
+
+
+@pytest.mark.parametrize("refusals", [2, 3], ids=["two", "three"])
+def test_chained_refused_launches_still_keep_the_approved_build(tmp_path, refusals):
+    """Every relaunch of the same queue line renames the PREVIOUS refused launch aside:
+    the newest launch's `kept_as` names a `refused-*` launch, not the approved trace. The
+    chain is followed to the first non-refused record, or the release would post
+    [RELEASED] over a build that waits on disk -- exactly the freeze this PR refuses."""
+    run, approved = _prior(tmp_path)
+    kept, verdict = approved, STAGE5_REFUSED
+    for i in range(refusals - 1):          # every refusal but the live one, renamed aside
+        p = run / f"issue-{ISSUE}.pre-revise-20261218T1703{i:02d}Z.json"
+        p.write_text(json.dumps(_refused_launch(run, kept, verdict)), encoding="utf-8")
+        kept, verdict = p, REFUSED
+    claims = FakeClaims()
+    sched = _sched(tmp_path, [_item(run)],
+                   _Delivery([(_refused_launch(run, kept, verdict), REFUSED, 1)]),
+                   claims, max_active=1)
+    sched.tick()                           # launch: the driver refuses again
+    sched.tick()                           # reap
+    g = sched.state["grains"][KEY]
+    assert g["status"] == "failed" and not _events(sched, "completed")
+    assert claims.releases == [] and not _events(sched, "claim-released")
+    skip, = _events(sched, "claim-release-skipped")
+    assert skip["reason"] == "approved-build-undelivered"
+    assert skip["trace"] == g["deliverable_trace"] == str(approved)
+
+
+@pytest.mark.parametrize("shape", ["missing", "unreadable", "looping"])
+def test_a_chain_that_cannot_be_followed_never_counts_the_grain_done(tmp_path, shape):
+    """The chain's last link is the approved trace: gone, garbled, or pointing backwards,
+    nothing proves a build waits -- the grain is never done, and the claim is released as
+    before (unknown is not an approval)."""
+    run, approved = _prior(tmp_path)
+    if shape == "missing":
+        approved.unlink()
+    elif shape == "unreadable":
+        approved.write_text("{not json", encoding="utf-8")
+    r1 = run / f"issue-{ISSUE}.pre-revise-20261218T170300Z.json"
+    kept = r1 if shape == "looping" else approved
+    verdict = REFUSED if shape == "looping" else STAGE5_REFUSED
+    r1.write_text(json.dumps(_refused_launch(run, kept, verdict)), encoding="utf-8")
+    claims = FakeClaims()
+    sched = _sched(tmp_path, [_item(run)],
+                   _Delivery([(_refused_launch(run, r1, REFUSED), REFUSED, 1)]),
+                   claims, max_active=1)
+    sched.tick()
+    sched.tick()
+    g = sched.state["grains"][KEY]
+    assert g["status"] == "failed" and not _events(sched, "completed")
+    assert "deliverable_trace" not in g
+    assert len(claims.releases) == 1

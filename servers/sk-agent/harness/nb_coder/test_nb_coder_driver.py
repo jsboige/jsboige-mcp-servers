@@ -809,6 +809,8 @@ def test_push_timeout_is_a_recorded_failure_not_a_crash(tmp_path, monkeypatch):
             raise subprocess.TimeoutExpired(["git", *a], timeout)
         return real(w, *a, timeout=timeout)
     monkeypatch.setattr(d, "_git", slow_push)
+    # the push reads _git_both (both streams, review c0377): patch it the same way
+    monkeypatch.setattr(d, "_git_both", slow_push)
     rc, out = d._push_branch(wt, "main", timeout=5)
     assert rc != 0 and "timed out after 5 s" in out and "not at HEAD" in out
 
@@ -826,6 +828,8 @@ def test_push_timeout_after_the_branch_landed_goes_on(tmp_path, monkeypatch):
             raise subprocess.TimeoutExpired(["git", *a], timeout)
         return real(w, *a, timeout=timeout)
     monkeypatch.setattr(d, "_git", slow_push)
+    # the push reads _git_both (both streams, review c0377): patch it the same way
+    monkeypatch.setattr(d, "_git_both", slow_push)
     rc, out = d._push_branch(wt, "main", timeout=5)
     assert rc == 0 and "is at HEAD" in out
 
@@ -1417,6 +1421,8 @@ def test_push_branch_hands_its_environment_to_both_calls_that_reach_origin(tmp_p
             raise subprocess.TimeoutExpired(["git", *a], timeout)
         return 0, ""
     monkeypatch.setattr(d, "_git", git)
+    # the push reads _git_both (both streams, review c0377): patch it the same way
+    monkeypatch.setattr(d, "_git_both", git)
     env = {"GIT_CONFIG_COUNT": "0"}
     d._push_branch(tmp_path, "b", timeout=5, env=env)
     # the local rev-parse between them never reaches origin: it inherits

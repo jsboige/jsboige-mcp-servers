@@ -295,6 +295,11 @@ REVISE_REFUSAL_PREFIX = "refused-revise-no-reservation:"
 # The reaper reads the prior's own top-level verdict in the launch record: the grain is done
 # only when THAT verdict was already a done one (the refusal then re-ran a finished grain).
 REVISE_NOT_REJECTED_PREFIX = "refused-revise-not-rejected:"
+# The `kept_as` chain is followed through at most this many links (review c0377, point 1):
+# one link per relaunch of the same queue line, and _keep_prior_trace names each renamed
+# record with its own timestamp, so a genuine loop is impossible -- the bound only ends a
+# crafted or corrupt record that points backwards.
+KEPT_AS_CHAIN_MAX = 8
 CLAIM_RELEASED_WAIT_S = 3 * 86400.0 + 60.0
 # The whole window from the refusal is the starting point, not the last word: the probe
 # below reads the thread and bounds the wait to the guard's own expiry. Measured 24/11 on
@@ -2127,6 +2132,37 @@ class Scheduler:
                     and isinstance(verify, dict) and verify.get("verdict") == "approve")
         return path if approved else None
 
+    def _kept_launch_record(self, kept: str) -> tuple[dict, str] | None:
+        """The record a `kept_as` link names, following the chain of refused launches to
+        the first record that is not one (review c0377, point 1).
+
+        `kept_as` is what occupied the launch record's own name before the driver renamed
+        it aside: on the SECOND relaunch of the same queue line that file is the record of
+        the previous REFUSED launch, which names the real trace in its own
+        `revised_from.kept_as`. A record that is itself a `refused-*` launch is never
+        accepted as the prior. The chain is bounded (KEPT_AS_CHAIN_MAX links) and
+        cycle-safe; a link that is missing, unreadable, not an object, or a loop answers
+        None -- unknown is never approved and never counts a grain done. Never raises."""
+        path, seen = kept, set()
+        for _ in range(KEPT_AS_CHAIN_MAX):
+            if not (isinstance(path, str) and path) or path in seen:
+                return None
+            seen.add(path)
+            try:
+                p = Path(path)
+                if not p.is_file():
+                    return None
+                rec = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                return None
+            if not isinstance(rec, dict):
+                return None
+            if not str(rec.get("verdict") or "").startswith("refused-"):
+                return rec, path
+            nxt = rec.get("revised_from")
+            path = nxt.get("kept_as") if isinstance(nxt, dict) else None
+        return None
+
     def refused_revision(self, item: dict | None) -> dict:
         """What a `refused-revise-not-rejected:` launch recorded about the trace it was
         asked to revise (REVISE_NOT_REJECTED_PREFIX).
@@ -2136,7 +2172,13 @@ class Scheduler:
         file the queue line names when the launch wrote elsewhere -- or None when no record
         of it can be read, 'approved': True when that record is an approved build with no
         PR}. `{}` when the launch left no readable record: unknown never counts the grain
-        done. Never raises."""
+        done. Never raises.
+
+        The record is read through the `kept_as` CHAIN (review c0377, point 1): on the
+        second relaunch of the same queue line, the file that line names holds the record
+        of the previous REFUSED launch, and that launch names the real trace in its own
+        `revised_from.kept_as` -- the chain is followed to the first non-`refused-*`
+        record, and a link that cannot be followed answers no record at all."""
         out: dict = {}
         try:
             path = self.launch_record(item) if item else None
@@ -2150,16 +2192,17 @@ class Scheduler:
             explicit = item.get("revise_from") or item.get("verify_from")
             kept = revised.get("kept_as") or (
                 explicit if explicit and Path(explicit) != path else None)
-            if not (isinstance(kept, str) and kept and Path(kept).is_file()):
+            if not (isinstance(kept, str) and kept):
                 return out
-            prior = json.loads(Path(kept).read_text(encoding="utf-8", errors="replace"))
-            if not isinstance(prior, dict):
+            prior = self._kept_launch_record(kept)
+            if prior is None:
                 return out
-            verify, delivered = prior.get("verify"), prior.get("pr")
-            out["record"] = kept
+            kept_rec, kept_path = prior
+            verify, delivered = kept_rec.get("verify"), kept_rec.get("pr")
+            out["record"] = kept_path
             # the driver's own stage-5-only test: the approval of the verifier, and no PR
             out["approved"] = (
-                prior.get("last_content_verdict") == "verify-approved"
+                kept_rec.get("last_content_verdict") == "verify-approved"
                 and isinstance(verify, dict) and verify.get("verdict") == "approve"
                 and not (isinstance(delivered, dict) and delivered.get("number")))
         except Exception:
