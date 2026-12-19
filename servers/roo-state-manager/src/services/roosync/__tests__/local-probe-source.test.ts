@@ -44,6 +44,12 @@ function envWithRoots(repo: string, root: string): NodeJS.ProcessEnv {
   return { [FILE_ROOTS_ENV_VAR]: `${repo}=${root}` };
 }
 
+function notFound(): NodeJS.ErrnoException {
+  const error = new Error('n\'existe pas') as NodeJS.ErrnoException;
+  error.code = 'ENOENT';
+  return error;
+}
+
 describe('parseFileRoots — les racines déclarées', () => {
   test('une entrée bien formée, séparateurs ; et retours à la ligne', () => {
     // une racine est ABSOLUE SUR LE SIÈGE qui la lit : elle s'écrit dans la forme de l'hôte
@@ -99,6 +105,41 @@ describe('lecteur file — existence seule, sous la racine', () => {
     expect(await source.file?.('jsboige/roo-extensions', 'sous/')).toEqual({ exists: true });
   });
 
+  test('une racine qui n\'est pas un répertoire (un fichier) rend le même silence', async () => {
+    const dir = tmpRoot();
+    const fichier = join(dir, 'pas-un-dossier.md');
+    writeFileSync(fichier, 'x');
+    const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', fichier) });
+    expect(await source.file?.('jsboige/roo-extensions', 'ailleurs.md')).toBeUndefined();
+  });
+
+  test('la racine se vérifie une fois tant qu\'elle tient — et se revérifie avant tout « n\'existe pas »', async () => {
+    const root = resolvePath('/racine');
+    let rootThere = true;
+    const rootReads: string[] = [];
+    const source = createLocalProbeSource({
+      env: envWithRoots('jsboige/roo-extensions', root),
+      stat: async (candidate) => {
+        if (candidate === root) {
+          rootReads.push(candidate);
+          if (!rootThere) throw notFound();
+          return { isDirectory: () => true } as unknown as fsSync.Stats;
+        }
+        if (candidate.endsWith('present.md')) return { isDirectory: () => false } as unknown as fsSync.Stats;
+        throw notFound();
+      },
+    });
+    expect(await source.file?.('jsboige/roo-extensions', 'present.md')).toEqual({ exists: true });
+    expect(await source.file?.('jsboige/roo-extensions', 'present.md')).toEqual({ exists: true });
+    expect(rootReads).toHaveLength(1);          // mémorisée : deux lectures, une vérification
+    expect(await source.file?.('jsboige/roo-extensions', 'absent.md')).toEqual({ exists: false });
+    expect(rootReads).toHaveLength(2);          // un « n'existe pas » revérifie la racine
+    // la racine disparaît entre deux sondes : le même chemin ne répond plus
+    rootThere = false;
+    expect(await source.file?.('jsboige/roo-extensions', 'absent.md')).toBeUndefined();
+    expect(rootReads).toHaveLength(3);
+  });
+
   test('une sonde écrite avec des `\\` se lit comme avec des `/`', async () => {
     const root = tmpRoot();
     mkdirSync(join(root, 'sous'));
@@ -138,11 +179,18 @@ describe('lecteur file — existence seule, sous la racine', () => {
   });
 
   test('un stat qui ne rend pas la main lève à sa borne — l\'appel ne reste pas ouvert', async () => {
+    const root = resolvePath('/racine');
+    const read: string[] = [];
     const source = createLocalProbeSource({
-      env: envWithRoots('jsboige/roo-extensions', resolvePath('/racine')),
-      stat: () => new Promise<fsSync.Stats>(() => { /* jamais */ }),
+      env: envWithRoots('jsboige/roo-extensions', root),
+      stat: (candidate) => {
+        read.push(candidate);
+        return new Promise<fsSync.Stats>(() => { /* jamais */ });
+      },
     });
+    // la racine est lue la première : à sa borne, la cible ne l'est pas
     await expect(source.file?.('jsboige/roo-extensions', 'x.md')).rejects.toThrow('stat dépassé');
+    expect(read).toEqual([root]);
   });
 });
 
@@ -220,6 +268,17 @@ describe('verdicts de bout en bout sur des fichiers réels', () => {
     expect(await verdict('file:jsboige/roo-extensions:preuve.md exists', source)).toMatchObject({ state: 'CADUQUE' });
     expect(await verdict('file:jsboige/roo-extensions:ailleurs.md exists', source)).toMatchObject({ state: 'VIVANTE' });
     expect(await verdict('file:jsboige/roo-extensions:preuve.md absent', source)).toMatchObject({ state: 'VIVANTE' });
+  });
+
+  test('racine absente + sonde `absent` : la question reste indéterminée — jamais CADUQUE', async () => {
+    // faute de frappe, lecteur non monté, checkout déplacé : sous une racine
+    // qui n'existe pas, tout chemin « n'existe pas » — le vrai `stat` le dit
+    const root = join(tmpRoot(), 'racine-absente');
+    const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', root) });
+    expect(await verdict('file:jsboige/roo-extensions:ailleurs.md absent', source))
+      .toMatchObject({ state: 'INDÉTERMINÉE', cause: 'source-unreadable' });
+    expect(await verdict('file:jsboige/roo-extensions:ailleurs.md exists', source))
+      .toMatchObject({ state: 'INDÉTERMINÉE', cause: 'source-unreadable' });
   });
 
   test('msg: rend CADUQUE quand l\'entrée a une réponse', async () => {

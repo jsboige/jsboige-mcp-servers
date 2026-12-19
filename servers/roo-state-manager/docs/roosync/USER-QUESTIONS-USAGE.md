@@ -237,8 +237,16 @@ qui sert l'appel (`ROOSYNC_USER_QUESTIONS_FILE_ROOTS`,
   INDÉTERMINÉE tant qu'aucun siège ne déclare la racine — déclarer les
   racines est un geste de config de siège (fichier `.env` du RSM), pas de
   registre ;
-- « n'existe pas » (`ENOENT`/`ENOTDIR`) est une réponse : `{exists:false}` —
-  c'est la sonde `absent` qui en fait sa condition de mort.
+- la **racine déclarée doit tenir** — exister et être un répertoire. Elle est
+  vérifiée avant toute lecture : une fois tant qu'elle tient, et de nouveau
+  avant chaque « n'existe pas ». Une racine absente (faute de frappe, lecteur
+  non monté, checkout déplacé) ou qui n'est pas un répertoire rend le même
+  silence pour **toute** sonde sous elle — sous une racine disparue tout
+  chemin « n'existe pas », et une sonde `absent` y lisait CADUQUE sur une
+  question encore ouverte (revue de ms#2268, 19/12) ;
+- « n'existe pas » (`ENOENT`/`ENOTDIR`) est une réponse **sous une racine qui
+  tient** : `{exists:false}` — c'est la sonde `absent` qui en fait sa
+  condition de mort.
 
 ### `msg:` — le journal du `global`
 
@@ -345,7 +353,10 @@ l'issue et n'est pas contrôlé.
 - **Les lecteurs locaux sont bornés et mémoïsés** : `stat` 1,5 s (`file:`),
   requêtes journal 2,5 s / course 3 s (`msg:`), un id lu une fois par appel.
   Une panne de PG ne paie qu'une course (mémoïsation du silence), et le
-  silence se lit `source-unreadable` (INDÉTERMINÉE), jamais VIVANTE.
+  silence se lit `source-unreadable` (INDÉTERMINÉE), jamais VIVANTE. Une
+  sonde `file:` paie au plus deux `stat` bornés — la racine, puis la cible,
+  la racine étant revérifiée avant un « n'existe pas » — et son résultat
+  n'est pas mémoïsé.
 - **Aucun siège ne déclare encore de racine `file:`** : la variable existe,
   aucun `.env` de la flotte ne la porte — `file:` rend donc `source-unreadable`
   partout jusqu'à la première déclaration (geste de config de siège, à
@@ -433,6 +444,6 @@ l'issue et n'est pas contrôlé.
   s'arrête au premier titre, une sonde rattachée à aucune question lue est
   comptée ; décision `myia-ai-01:roo-extensions` du 18/12.
 - roo-extensions **#5509** (volet 2) — les lecteurs locaux `file:` et `msg:` :
-  `src/services/roosync/local-probe-source.ts` et ses 16 tests, le prédicat
+  `src/services/roosync/local-probe-source.ts` et ses 21 tests, le prédicat
   `reply_to` du journal dans `__tests__/roosync-dashboard-entry-read.test.ts`
   (4) ; décision `myia-ai-01:roo-extensions` du 19/12.

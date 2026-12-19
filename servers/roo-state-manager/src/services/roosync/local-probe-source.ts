@@ -14,6 +14,11 @@
  *   absolus, des remontées `..`, du NUL ; résolution puis contrôle « sous la
  *   racine »). Un dépôt sans racine déclarée sur le siège rend `undefined` :
  *   `source-unreadable`, INDÉTERMINÉE — jamais VIVANTE sur un silence.
+ *   La racine déclarée doit **tenir** (elle existe et c'est un répertoire) :
+ *   absente — faute de frappe, lecteur non monté, checkout déplacé — elle rend
+ *   le même silence pour toute sonde sous elle. Sous une racine disparue,
+ *   « n'existe pas » n'est que le silence du lecteur : lu comme une réponse,
+ *   il ferait CADUQUE toute sonde `absent` (revue de ms#2268, 19/12).
  * - `msg:<id> replied` — le **journal PG du dashboard `global`** (les ids du
  *   corpus sont des ids d'entrée, pas des ids de messages RooSync — mesuré
  *   12/12). Lecture légère : la réponse est décidée en SQL (voir
@@ -95,6 +100,39 @@ function isNotFoundError(error: unknown): boolean {
 }
 
 /**
+ * Un `stat` borné — celui d'une sonde comme celui de sa racine. Rend les
+ * stats, `undefined` pour « n'existe pas » (`ENOENT`/`ENOTDIR`) ; à la borne
+ * et sur toute autre erreur, il lève : la lecture est alors une panne
+ * (`source-error`), pas une réponse.
+ */
+async function statBounded(
+  stat: (candidate: string) => Promise<fsSync.Stats>,
+  candidate: string,
+  label: string,
+): Promise<fsSync.Stats | undefined> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, FILE_STAT_TIMEOUT_MS);
+  });
+  try {
+    const stats = await Promise.race([stat(candidate), timeout]);
+    if (stats === null) {
+      if (timedOut) {
+        throw new Error(`stat dépassé (${FILE_STAT_TIMEOUT_MS} ms) : ${label}`);
+      }
+      return undefined;
+    }
+    return stats;
+  } catch (error) {
+    if (isNotFoundError(error)) return undefined;
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * Le chemin d'une sonde, résolu SOUS la racine déclarée — ou `null` quand il
  * ne peut pas l'être : chemin absolu, vide, NUL, ou qui ressort de la racine
  * (`..`, disque différent). Le refus se lit comme une source muette
@@ -137,10 +175,12 @@ function probePathUnderRoot(root: string, candidate: string): string | null {
  * La source locale des sondes de mort : les lecteurs `file` et `entry` seuls.
  * La construction ne fait aucune entrée/sortie — les lectures partent des
  * appels (`evaluateCollectorQuestionProbes` ne consulte un lecteur que pour
- * une sonde qui se lit), et chaque résultat est mémoïsé pour la vie de
- * l'instance : deux questions qui citent la même entrée ne la lisent qu'une
+ * une sonde qui se lit), et chaque lecture d'entrée est mémoïsée pour la vie
+ * de l'instance : deux questions qui citent la même entrée ne la lisent qu'une
  * fois, et une source muette (PG en panne, dépôt non déclaré) ne paie qu'une
- * course.
+ * course. Une sonde `file` paie au plus deux `stat` bornés : la racine (une
+ * fois tant qu'elle tient, de nouveau avant chaque « n'existe pas ») et la
+ * cible — son résultat n'est pas mémoïsé.
  */
 export function createLocalProbeSource(options: LocalProbeSourceOptions = {}): ProbeSource {
   const env = options.env ?? process.env;
@@ -150,6 +190,20 @@ export function createLocalProbeSource(options: LocalProbeSourceOptions = {}): P
 
   const entryCache = new Map<string, MessageRead | undefined>();
 
+  // Les racines vérifiées : mémorisées tant qu'elles tiennent, elles se
+  // revérifient avant tout « n'existe pas » — seules réponses qui peuvent
+  // tuer une question.
+  const rootsHeld = new Set<string>();
+
+  /** La racine déclarée tient-elle : existe-t-elle, et est-ce un répertoire ? */
+  async function rootHolds(root: string, repo: string): Promise<boolean> {
+    if (rootsHeld.has(root)) return true;
+    const stats = await statBounded(stat, root, `racine ${repo}`);
+    if (stats === undefined || !stats.isDirectory()) return false;
+    rootsHeld.add(root);
+    return true;
+  }
+
   return {
     file: async (repo, probePath): Promise<FileRead | undefined> => {
       const root = roots.get(repo);
@@ -158,28 +212,22 @@ export function createLocalProbeSource(options: LocalProbeSourceOptions = {}): P
       const target = probePathUnderRoot(root, probePath);
       // Hors cadre (absolu, `..`, vide) : même silence — INDÉTERMINÉE.
       if (target === null) return undefined;
-      let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeout = new Promise<null>((resolve) => {
-        timer = setTimeout(() => { timedOut = true; resolve(null); }, FILE_STAT_TIMEOUT_MS);
-      });
-      try {
-        const stats = await Promise.race([stat(target), timeout]);
-        if (stats === null) {
-          if (timedOut) {
-            throw new Error(`stat dépassé (${FILE_STAT_TIMEOUT_MS} ms) : ${repo}:${probePath}`);
-          }
-          return undefined;
-        }
-        return { exists: true };
-      } catch (error) {
-        // « N'existe pas » est une réponse, pas une panne — c'est la sonde
-        // `absent` qui en fait sa condition de mort.
-        if (isNotFoundError(error)) return { exists: false };
-        throw error;
-      } finally {
-        if (timer) clearTimeout(timer);
+      // La racine avant toute lecture : absente ou pas un répertoire, source
+      // muette pour toute sonde sous elle — jamais VIVANTE ni CADUQUE.
+      const checkedHere = !rootsHeld.has(root);
+      if (!(await rootHolds(root, repo))) return undefined;
+      const stats = await statBounded(stat, target, `${repo}:${probePath}`);
+      if (stats !== undefined) return { exists: true };
+      // « N'existe pas » est une réponse, pas une panne — c'est la sonde
+      // `absent` qui en fait sa condition de mort. Mais seulement sous une
+      // racine qui tient ENCORE : une racine vérifiée à une sonde précédente a
+      // pu disparaître depuis (lecteur démonté, checkout déplacé), et son
+      // silence se lit alors « n'existe pas » sur tout chemin.
+      if (!checkedHere) {
+        rootsHeld.delete(root);
+        if (!(await rootHolds(root, repo))) return undefined;
       }
+      return { exists: false };
     },
     entry: async (entryId): Promise<MessageRead | undefined> => {
       if (entryCache.has(entryId)) return entryCache.get(entryId);
