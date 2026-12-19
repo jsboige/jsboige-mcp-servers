@@ -100,13 +100,34 @@ function isNotFoundError(error: unknown): boolean {
  * (`..`, disque différent). Le refus se lit comme une source muette
  * (INDÉTERMINÉE) : un chemin hors cadre ne se lit pas, il ne se refuse pas
  * en erreur non plus — la question reste à son arbitre.
+ *
+ * Le cadre ne dépend pas de la plateforme de l'hôte : une sonde s'écrit sur
+ * n'importe quel siège, et `\` y est un séparateur comme `/`, jamais un
+ * caractère d'un nom. Lu par le seul `path` de l'hôte, `..\x` est une
+ * remontée sur Windows et un nom de fichier sur POSIX (constaté le 19/12 sur
+ * le runner Linux de la CI : un chemin que Windows refuse y répond
+ * `{exists:false}`). La remontée se compte donc ici, segment par segment, sur
+ * la forme unifiée ; le `path` de l'hôte ne sert plus qu'à résoudre sous la
+ * racine et à contrôler le résultat.
  */
 function probePathUnderRoot(root: string, candidate: string): string | null {
   const trimmed = candidate.trim();
-  if (trimmed === '' || trimmed === '.' || trimmed.includes('\0')) return null;
-  if (path.isAbsolute(trimmed)) return null;
+  if (trimmed === '' || trimmed.includes('\0')) return null;
+  const unified = trimmed.replace(/\\/g, '/');
+  if (path.posix.isAbsolute(unified) || path.win32.isAbsolute(unified)) return null;
+  const segments: string[] = [];
+  for (const segment of unified.split('/')) {
+    if (segment === '' || segment === '.') continue;
+    if (segment === '..') {
+      if (segments.length === 0) return null;      // au-dessus de la racine : hors cadre
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  if (segments.length === 0) return null;          // la racine elle-même n'est pas une sonde
   const rootAbs = path.resolve(root);
-  const target = path.resolve(rootAbs, trimmed);
+  const target = path.resolve(rootAbs, segments.join('/'));
   const rel = path.relative(rootAbs, target);
   if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
   return target;

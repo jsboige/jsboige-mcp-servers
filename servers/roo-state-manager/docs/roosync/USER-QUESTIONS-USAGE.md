@@ -230,6 +230,9 @@ qui sert l'appel (`ROOSYNC_USER_QUESTIONS_FILE_ROOTS`,
 - un chemin **absolu**, vide, ou qui ressort de la racine (`..`, disque
   différent) n'est **pas lu** : la sonde rend `source-unreadable`
   (INDÉTERMINÉE) — le refus ne se déguise pas en « absent » ;
+- `/` et `\` sont l'un et l'autre des **séparateurs** de la sonde, sur tout
+  siège : un chemin refusé sur Windows (`..\x`) l'est aussi sur un hôte
+  POSIX, où le `path` de l'hôte le lirait comme un nom de fichier ;
 - un dépôt **sans racine déclarée** rend le même silence : `file:` reste
   INDÉTERMINÉE tant qu'aucun siège ne déclare la racine — déclarer les
   racines est un geste de config de siège (fichier `.env` du RSM), pas de

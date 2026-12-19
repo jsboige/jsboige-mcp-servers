@@ -8,7 +8,7 @@
 import { describe, test, expect, afterAll } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve as resolvePath } from 'node:path';
 import * as fsSync from 'node:fs';
 import {
   createLocalProbeSource,
@@ -46,18 +46,33 @@ function envWithRoots(repo: string, root: string): NodeJS.ProcessEnv {
 
 describe('parseFileRoots — les racines déclarées', () => {
   test('une entrée bien formée, séparateurs ; et retours à la ligne', () => {
+    // une racine est ABSOLUE SUR LE SIÈGE qui la lit : elle s'écrit dans la forme de l'hôte
+    const dev = resolvePath('/Dev/roo-extensions');
+    const servers = resolvePath('/Dev/roo-extensions/mcps/internal');
     const roots = parseFileRoots(
-      'jsboige/roo-extensions=D:/Dev/roo-extensions\njsboige/jsboige-mcp-servers=D:/Dev/roo-extensions/mcps/internal ; ;',
+      `jsboige/roo-extensions=${dev}\njsboige/jsboige-mcp-servers=${servers} ; ;`,
     );
-    expect(roots.get('jsboige/roo-extensions')).toBe('D:/Dev/roo-extensions');
-    expect(roots.get('jsboige/jsboige-mcp-servers')).toBe('D:/Dev/roo-extensions/mcps/internal');
+    expect(roots.get('jsboige/roo-extensions')).toBe(dev);
+    expect(roots.get('jsboige/jsboige-mcp-servers')).toBe(servers);
     expect(roots.size).toBe(2);
   });
 
+  test('une racine Windows écrite avec des `/` se lit sur Windows, et nulle part ailleurs', () => {
+    const roots = parseFileRoots('jsboige/roo-extensions=D:/Dev/roo-extensions');
+    if (process.platform === 'win32') {
+      expect(roots.get('jsboige/roo-extensions')).toBe('D:/Dev/roo-extensions');   // telle que déclarée
+    } else {
+      expect(roots.size).toBe(0);   // pas absolue sur un hôte POSIX : pas une racine
+    }
+  });
+
   test('une entrée mal formée est ignorée, pas une racine', () => {
-    const roots = parseFileRoots('repo-relatif=chemin/relatif;pas-un-dépôt=D:/x;=D:/y;jsboige/roo-extensions=D:/ok');
+    const ok = resolvePath('/ok');
+    const roots = parseFileRoots(
+      `repo-relatif=chemin/relatif;pas-un-dépôt=D:/x;=D:/y;jsboige/roo-extensions=${ok}`,
+    );
     expect(roots.size).toBe(1);
-    expect(roots.get('jsboige/roo-extensions')).toBe('D:/ok');
+    expect(roots.get('jsboige/roo-extensions')).toBe(ok);
   });
 
   test('absente ou vide : aucune racine', () => {
@@ -84,12 +99,25 @@ describe('lecteur file — existence seule, sous la racine', () => {
     expect(await source.file?.('jsboige/roo-extensions', 'sous/')).toEqual({ exists: true });
   });
 
-  test('un chemin hors cadre n\'est PAS lu : absolu, remontée, NUL, vide', async () => {
+  test('une sonde écrite avec des `\\` se lit comme avec des `/`', async () => {
+    const root = tmpRoot();
+    mkdirSync(join(root, 'sous'));
+    writeFileSync(join(root, 'sous', 'preuve.md'), 'x');
+    const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', root) });
+    expect(await source.file?.('jsboige/roo-extensions', 'sous\\preuve.md')).toEqual({ exists: true });
+    expect(await source.file?.('jsboige/roo-extensions', 'sous/preuve.md')).toEqual({ exists: true });
+    expect(await source.file?.('jsboige/roo-extensions', 'sous\\ailleurs.md')).toEqual({ exists: false });
+  });
+
+  test('un chemin hors cadre n\'est PAS lu, sur toute plateforme : absolu, remontée, NUL, vide', async () => {
     const root = tmpRoot();
     writeFileSync(join(root, 'cible.md'), 'x');
     const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', root) });
-    for (const bad of ['D:/ailleurs/x.md', '/etc/passwd', '..\\cible.md', '../../../../cible.md', 'a/../..\\x', '\0', '  ']) {
-      expect(await source.file?.('jsboige/roo-extensions', bad)).toBeUndefined();
+    // `\` est un séparateur de sonde sur tout siège : `..\cible.md` est une
+    // remontée sur POSIX aussi, où le `path` de l'hôte le lit comme un nom de fichier
+    for (const bad of ['D:/ailleurs/x.md', '\\\\partage\\x.md', '/etc/passwd', '\\sortie.md',
+                       '..\\cible.md', '../../../../cible.md', 'a/../..\\x', '.', '\0', '  ']) {
+      expect(await source.file?.('jsboige/roo-extensions', bad), bad).toBeUndefined();
     }
     // mais un chemin qui NORMALISE sous la racine se lit
     expect(await source.file?.('jsboige/roo-extensions', 'a/../cible.md')).toEqual({ exists: true });
@@ -97,7 +125,7 @@ describe('lecteur file — existence seule, sous la racine', () => {
 
   test('une erreur de stat autre que « n\'existe pas » lève (source-error au verdict)', async () => {
     const source = createLocalProbeSource({
-      env: envWithRoots('jsboige/roo-extensions', 'D:/racine'),
+      env: envWithRoots('jsboige/roo-extensions', resolvePath('/racine')),
       stat: async () => {
         const error = new Error('refusé') as NodeJS.ErrnoException;
         error.code = 'EACCES';
@@ -111,7 +139,7 @@ describe('lecteur file — existence seule, sous la racine', () => {
 
   test('un stat qui ne rend pas la main lève à sa borne — l\'appel ne reste pas ouvert', async () => {
     const source = createLocalProbeSource({
-      env: envWithRoots('jsboige/roo-extensions', 'D:/racine'),
+      env: envWithRoots('jsboige/roo-extensions', resolvePath('/racine')),
       stat: () => new Promise<fsSync.Stats>(() => { /* jamais */ }),
     });
     await expect(source.file?.('jsboige/roo-extensions', 'x.md')).rejects.toThrow('stat dépassé');
