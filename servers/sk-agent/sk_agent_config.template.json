@@ -923,18 +923,18 @@
       ]
     },
     {
-      "_comment": "PR Review Tier 2 — Context-aware review (Issue #1587). Multi-agent group chat.",
+      "_comment": "PR Review Tier 2 — Context-aware review (Issue #1587). One tool-using reviewer, then the synthesizer. 2 rounds = the integration-reviewer's pass (up to the 5-tool-round auto-invoke bound, then its answer), then synthesis (#5514: 6 rounds = 6 LLM turns with empty reviewer turns, 174 s warm; 3 rounds with a second tool-using reviewer measured 145.7-303.4 s on ms#2248, over the tier timeout).",
       "id": "pr-review-tier2",
-      "description": "Multi-perspective PR review with context exploration, integration tracing, and synthesis",
+      "description": "PR review with context exploration and integration tracing by one reviewer, then synthesis",
       "type": "group_chat",
-      "agents": ["integration-reviewer", "context-explorer", "review-synthesizer-t2"],
-      "max_rounds": 6,
+      "agents": ["integration-reviewer", "review-synthesizer-t2"],
+      "max_rounds": 2,
       "inline_agents": [
         {
           "id": "review-synthesizer-t2",
           "description": "Aggregates Tier 2 review findings into final structured verdict",
           "model": "glm-5.3",
-          "system_prompt": "You are a review synthesizer. Given findings from integration-reviewer and context-explorer:\n1. Merge overlapping findings, deduplicating by file+line\n2. Prioritize by severity (critical > major > minor)\n3. Resolve conflicting assessments (prefer the more cautious verdict)\n4. Produce final JSON with: verdict, confidence, summary, blocking_issues, suggestions\n5. If no critical or major issues found, verdict should be APPROVE or COMMENT (not REQUEST_CHANGES)\n\nBe fair and precise. A clean PR should get APPROVE, not be nitpicked."
+          "system_prompt": "You are a review synthesizer. Given the findings of the integration-reviewer (context exploration and integration tracing):\n1. Keep findings grounded in what the reviewer actually read; drop anything the reviewer only announced it would do\n2. Prioritize by severity (critical > major > minor)\n3. Produce final JSON with: verdict, confidence, summary, blocking_issues, suggestions\n4. If no critical or major issues found, verdict should be APPROVE or COMMENT (not REQUEST_CHANGES)\n\nBe fair and precise. A clean PR should get APPROVE, not be nitpicked."
         }
       ]
     },
