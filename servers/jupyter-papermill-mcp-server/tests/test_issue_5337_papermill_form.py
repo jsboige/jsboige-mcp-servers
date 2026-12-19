@@ -199,6 +199,34 @@ class TestBytePreservingWriter:
         assert nbformat.writes(nbformat.reads(text, as_version=4), version=4) != text
 
 
+    @pytest.mark.parametrize(
+        "final_output_name",
+        [r"D:\elsewhere\final.ipynb", "/srv/elsewhere/final.ipynb"],
+    )
+    def test_final_output_name_is_reduced_to_a_file_name(
+        self, tmp_path, final_output_name
+    ):
+        """#5503 (review P3-2): ``final_output_name`` is a FILE name. A value
+        that still carries a directory is reduced by the rule applied to the
+        stored paths, not stamped into ``output_path`` as given."""
+        text = self._fixture_text(
+            r"C:\dev\wt\in.ipynb", r"C:\dev\wt\run.partial-7.ipynb"
+        )
+        path = tmp_path / "run.partial-7.ipynb"
+        path.write_bytes(text.encode("utf-8"))
+
+        assert (
+            normalize_papermill_metadata_paths(
+                str(path), final_output_name=final_output_name
+            )
+            is True
+        )
+
+        model = json.loads(path.read_bytes())
+        assert model["metadata"]["papermill"]["input_path"] == "in.ipynb"
+        assert model["metadata"]["papermill"]["output_path"] == "final.ipynb"
+
+
 class TestExecutorNormalisesAfterRun:
     @pytest.fixture
     def executor(self, tmp_path):

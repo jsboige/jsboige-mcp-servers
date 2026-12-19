@@ -7,6 +7,13 @@ organ was extracted for (CoursIA #12722, defect #11155). The organ is the
 source of truth for the semantics: if it changes upstream, re-vendor it here
 rather than diverging locally (see also CoursIA #18305 for the per-cell part).
 
+One documented local divergence, since roo-extensions#5503:
+``normalize_papermill_metadata_paths`` writes through the byte-preserving
+``FileUtils.normalize_papermill_paths`` instead of ``nbformat.write`` (the
+note above its body says why). A re-vendor must keep that routing: upstream
+still writes with nbformat, and a verbatim copy would undo #5503 --
+``tests/test_issue_5337_papermill_form.py`` fails on it.
+
 Le raisonnement ne doit rien a .NET : il vaut pour TOUT executeur non-Papermill
 qui reecrit un notebook. Papermill reecrit son propre bloc a chaque passage ; un
 executeur de kernel (nbclient, jupyter-client, websocket QC) reecrit les sorties

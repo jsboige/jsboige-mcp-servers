@@ -631,7 +631,9 @@ class FileUtils:
             path: Notebook file to rewrite
             final_output_name: When given, ``output_path`` is reduced to
                 this name (the async partial flow); ``input_path`` still
-                reduces to its own file name
+                reduces to its own file name. The name is a file name: a
+                value that still carries a directory is reduced to its
+                last segment, as the stored paths are
 
         Returns:
             ``changed``: True when the file was rewritten. ``normalized``:
@@ -680,6 +682,14 @@ class FileUtils:
             if metadata_members is not None
             else None
         )
+
+        # #5503 (review): final_output_name is a FILE name. A value that
+        # still carries a directory would defeat the reduction it exists
+        # for, so it is reduced by the rule applied to the stored paths;
+        # what reduces to nothing falls back to the file's own name.
+        # str values only: anything else keeps the path it had.
+        if isinstance(final_output_name, str) and final_output_name:
+            final_output_name = final_output_name.replace("\\", "/").rsplit("/", 1)[-1]
 
         normalized: Dict[str, str] = {}
         skipped: Dict[str, str] = {}
