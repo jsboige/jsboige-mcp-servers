@@ -90,6 +90,12 @@ LABEL_WORD_RE = re.compile(r"^(?P<word>jumeau|twin|version)\s+(?P<lang>c#|python
                            re.IGNORECASE)
 TITLED_RE = re.compile(r"^(?P<title>.+?)\s+(?P<lang>C#|Python|Rust)$")
 BARE_LANG_RE = re.compile(r"^(C#|Python|Rust)$", re.IGNORECASE)
+# Direction arrows a nav-bar link label may carry (`[<< SW-2 C#]`,
+# `[SW-3 Python >>]`). They say where the SIBLING sits in the bar, not what the
+# twin is: a mirrored label never keeps them (CoursIA#33025, 19/12 -- the
+# generator wrote `[<< SW-2 Rust]`, which the reseal filter refuses by design,
+# and the approved grain stayed red on `twin-parity-changed`).
+LABEL_ARROWS_RE = re.compile(r"^(?:<<|«|←|‹)\s*|\s*(?:>>|»|→|›)$")
 
 # Nav vocabulary, MIRRORED from the repo's own guard
 # (scripts/notebook_tools/check_notebook_nav_chain.py). If the guard ever
@@ -452,10 +458,12 @@ def mirror_label(sibling_text: str, lang: str, in_plus_group: bool) -> str:
     `[Complexity-06 C#]` -> `Complexity-06 Rust`; a sibling inside a `(+ ...)`
     group takes the bare language (Part1-Foundations' `(+ [jumeau C#](...) ·
     [Rust](...))`). Default `jumeau <Lang>` (the repo's dominant twin word).
+    A direction arrow around the sibling's label is dropped (`[<< SW-2 C#]` ->
+    `SW-2 Rust`): it places the sibling in its bar, it does not name the twin.
     """
     if in_plus_group:
         return lang
-    text = sibling_text.strip()
+    text = LABEL_ARROWS_RE.sub("", sibling_text.strip()).strip()
     if BARE_LANG_RE.match(text):
         return lang
     m = LABEL_WORD_RE.match(text)
@@ -809,12 +817,23 @@ def _table_nav_row(bar_row: str, n_cols: int, label: str, stem: str,
     return "| " + " | ".join(out) + " |\n"
 
 
-def _nav_label(bar_line: str, cell_text_: str, lang: str) -> str:
+def _nav_label(bar_line: str, cell_text_: str, lang: str,
+               family: set[str] | None = None) -> str:
     """Twin segment of the nav bar, mirroring the bar's own twin link
     (`| [twin C#](...)` -> `twin Rust`, `[jumeau C#]` -> `jumeau Rust`);
-    default `jumeau <Lang>` (lot-1 cell-0 bars)."""
+    default `jumeau <Lang>` (lot-1 cell-0 bars).
+
+    ``family`` (the twin's family basenames, `twin_family_names`) restricts the
+    mirror to links that point INTO the family: a previous/next link to another
+    notebook (`[<< SW-03 Python](SW-03-…-Python.ipynb)` in SW-03b's bar) names
+    that other notebook, and its mirror would be a wrong label the reseal
+    filter can no longer tell apart once the arrows are dropped (19/12)."""
     for m in LINK_RE.finditer(bar_line):
-        text = m.group(1).strip()
+        if family is not None:
+            target = m.group(2).strip().split("#", 1)[0].rsplit("/", 1)[-1]
+            if target not in family:
+                continue
+        text = LABEL_ARROWS_RE.sub("", m.group(1).strip()).strip()
         if BARE_LANG_RE.match(text):
             return lang
         mm = LABEL_WORD_RE.match(text) or TITLED_RE.match(text)
@@ -959,7 +978,7 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
             text = cell_text(cells[i])
             lines = text.splitlines(keepends=True)
             bar = lines[j]
-            label = _nav_label(bar, text, lang)
+            label = _nav_label(bar, text, lang, twin_family_names(base_stem))
             if label == f"jumeau {lang}":
                 label = _family_label(cells, base_stem, lang) or label
             labels.append(label)
