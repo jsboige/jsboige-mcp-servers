@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+# --- provenance (roo-extensions #4781 harness mutualisation) -----------------
+# NEW in this tree (16/12): the failure class it pins (a build tranche that reasons to
+# BUILD_MAX_TOKENS and writes nothing, then pays a fresh retry that meets the same cap) was
+# measured on ai-01:vllm, CoursIA#32375, 4th pass (conveyor-20261203-reprise). This tree is
+# the source of truth; the vllm copy of the sibling tests stays frozen at
+# 7a09e1caec22441d9402ab25a222206c8905bfe1 — never re-copy it over this tree.
+# -----------------------------------------------------------------------------
+"""Offline tests for bisecting a build TRANCHE that came back EMPTY AT THE CAP.
+
+Measured 16/12 on ai-01:vllm (conveyor-20261203-reprise, CoursIA#32375, 4th pass, run
+record issue-32375-65e26ad8): tranche `2-build+8` returned `empty model response —
+agent.invoke produced no output` after 419.8 s, completion_tokens 32768 = BUILD_MAX_TOKENS,
+0 visible char; the one fresh retry (`2-build+8-retry`, same tranche, same prompt plus the
+RETRY_NOTE) ran 877.2 s, 65 919 completion tokens over its tool rounds, 0 char, and the
+grain died `stage2-call-failed: empty model response — agent.invoke produced no output:8`.
+Three of four passes ended so (about 2 h of engine, nothing delivered). Raising the cap is
+not a cure (it would meet the request timeout): the tranche is bisected instead, and the
+fresh retry of the same prompt at the same cap is not spent.
+
+Same contract for the two other bisect causes: test_nb_coder_create.py."""
+import asyncio
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+d = _load("nb_coder_driver")
+
+CAP = d.BUILD_MAX_TOKENS
+EMPTY_ERR = "empty model response — agent.invoke produced no output"
+
+
+def _empty_at(comp, **extra):
+    """The measured envelope of `2-build+8`: sk-agent's own empty-output error, usage at
+    32768 = BUILD_MAX_TOKENS, 0 visible char (no `steps`: the error path returns before
+    setting them)."""
+    env = {"response": "", "conversation_id": "cx", "error": EMPTY_ERR,
+           "usage": {"prompt_tokens": 85662, "completion_tokens": comp},
+           "model_used": "qwen3.6-35b-a3b-nbcoder", "agent_used": "notebook-coder"}
+    env.update(extra)
+    return env
+
+
+def _cells(cells):
+    return {"response": "```json\n" + json.dumps({"cells": [
+        {"idx": c["idx"], "cell_type": c["cell_type"], "source": f"s{c['idx']}"}
+        for c in cells]}) + "\n```", "conversation_id": "cx"}
+
+
+PLAN = [{"idx": i, "cell_type": "markdown", "titre": f"c{i}"} for i in range(16)]
+
+
+def _args():
+    return SimpleNamespace(agent="notebook-coder", timeout=600, max_tokens=4096,
+                           coder_model=None)
+
+
+def _script_sk(monkeypatch, envs, seen):
+    """Drive the REAL sk_call_retry (and create_segments) with a scripted model."""
+    monkeypatch.setattr(d, "engine_tokens", lambda: {})
+
+    async def fake_sk(session, args, prompt, conv, max_tokens=None, model=None, **kw):
+        seen.append({"prompt": prompt, "max_tokens": max_tokens, **kw})
+        return dict(envs.pop(0)), 1.0
+
+    monkeypatch.setattr(d, "sk_call", fake_sk)
+
+
+# ---- the predicate ---------------------------------------------------------------------
+def test_the_predicate_reads_sk_agents_error_and_the_usage_only():
+    assert d.empty_at_cap(_empty_at(CAP), CAP)
+    assert d.empty_at_cap(_empty_at(CAP + 1), CAP)                  # summed usage >= cap
+    assert not d.empty_at_cap(_empty_at(CAP - 1), CAP)
+    assert not d.empty_at_cap(_empty_at(CAP), None)                 # no budget, no reading
+    assert not d.empty_at_cap(_empty_at(CAP), 0)
+    assert not d.empty_at_cap(_empty_at(CAP, usage=None), CAP)      # no usage, no reading
+    assert not d.empty_at_cap({"response": "", "usage": {"completion_tokens": CAP}}, CAP)
+    assert not d.empty_at_cap({"error": "APITimeoutError: x", "response": "",
+                               "usage": {"completion_tokens": CAP}}, CAP)
+
+
+def test_the_predicate_reads_the_answer_itself_not_only_the_error_wording():
+    """Review 6376414103 (P3): the error says `produced no output`, and the predicate reads the
+    answer. An envelope that carries text (or a non-text `response`) with that error and a usage
+    at the cap is NOT read as empty: its retry is kept and its text is not dropped."""
+    assert d.empty_at_cap(_empty_at(CAP, response=""), CAP)
+    assert d.empty_at_cap(_empty_at(CAP, response=" \n\t"), CAP)            # blank = empty
+    assert d.empty_at_cap(_empty_at(CAP, response=None), CAP)               # absent = empty
+    assert not d.empty_at_cap(_empty_at(CAP, response='```json\n{"cells": []}\n```'), CAP)
+    assert not d.empty_at_cap(_empty_at(CAP, response=[{"type": "text", "text": "x"}]), CAP)
+
+
+def test_a_token_count_that_is_not_a_number_is_never_read_as_at_the_cap():
+    """Review 6376414103 (P3): a serialised, boolean, null or listed count is dropped by
+    `usage_fields` — the predicate says False, without exception; the retry is kept."""
+    for not_a_number in ("32768", True, None, [CAP]):
+        assert d.empty_at_cap(_empty_at(not_a_number), CAP) is False, not_a_number
+    assert d.empty_at_cap(_empty_at(3.5), CAP) is False                    # a number, under the cap
+    assert d.empty_at_cap(_empty_at(float(CAP)), CAP) is True              # 32768.0 = 32768
+
+
+def test_the_exhausted_loop_variant_is_not_read_as_at_the_cap():
+    """`error_code` auto_invoke_exhausted names its own rounds: the usage is a sum over a
+    full auto-invoke loop, not a completion cut at the cap — that one keeps its retry."""
+    env = _empty_at(CAP, error_code="auto_invoke_exhausted",
+                    error="empty model response — 128 tool rounds exhausted the auto-invoke "
+                          "limit, the final call without tools produced no output")
+    assert d.empty_at_cap(env, CAP) is False
+
+
+def test_an_empty_cut_error_is_not_read_as_at_the_cap():
+    """The empty cut is a rerouted call, deferred and never bisected: its error text is not
+    sk-agent's empty-output error, whatever the usage says."""
+    env = {"response": "", "conversation_id": "cx",
+           "error": "empty cut at max_tokens: completion_tokens=32768/32768, visible=2 chars, "
+                    "served=glm-5.3",
+           "usage": {"prompt_tokens": 50939, "completion_tokens": CAP}}
+    assert d.empty_at_cap(env, CAP) is False
+
+
+# ---- a: empty at the cap bisects ------------------------------------------------
+def test_an_empty_answer_at_the_cap_bisects_the_tranche_without_a_retry(monkeypatch):
+    """The measured failure: `2-build+8` empty at 32768. No `-retry` call is spent; the two
+    halves are asked and the cause is recorded as `capped`."""
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP),
+                             _cells(PLAN[8:12]), _cells(PLAN[12:16])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(16))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8",
+                                                  "2-build+8+h0", "2-build+8+h1"]
+    assert rec["bisected"] == [8] and rec["bisect_cause"] == {"8": "capped"}
+    assert "verdict" not in rec
+    # every build call kept the build cap (halving the tranche, never the cap)
+    assert [s["max_tokens"] for s in seen] == [CAP] * 4
+
+
+# ---- b: under the cap is unchanged ------------------------------------------------
+def test_an_empty_answer_under_the_cap_keeps_its_fresh_retry_and_never_bisects(monkeypatch):
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP - 1),
+                             _cells(PLAN[8:16])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(16))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8-retry"]
+    assert d.RETRY_NOTE in seen[2]["prompt"]            # the retry asked for shorter reasoning
+    assert "bisected" not in rec and "verdict" not in rec
+
+
+def test_an_empty_answer_under_the_cap_that_stays_empty_keeps_its_old_verdict(monkeypatch):
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP - 1), _empty_at(CAP - 1)], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert out == {}
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8-retry"]
+    assert rec["verdict"] == f"stage2-call-failed: {EMPTY_ERR}:8"
+    assert "bisected" not in rec
+
+
+# ---- c: the two existing causes are unchanged -----------------------------------------
+CUT = {"response": '```json\n{"cells":[{"idx":0,"source": "// coupé mid-vo',
+       "conversation_id": "cx",
+       "usage": {"prompt_tokens": 60000, "completion_tokens": CAP}}
+TIMEOUT = {"response": "", "error": "APITimeoutError('Request timed out.')",
+           "conversation_id": "cx"}
+
+
+def _fake_retry(monkeypatch, first, calls):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+        calls.append(stage)
+        if stage == "2-build+0":
+            return dict(first)
+        return _cells(PLAN[:4] if stage.endswith("h0") else PLAN[4:8])
+
+    monkeypatch.setattr(d, "sk_call_retry", fake)
+
+
+def test_a_cut_tranche_is_still_bisected_as_truncated_whatever_its_usage(monkeypatch):
+    calls = []
+    _fake_retry(monkeypatch, CUT, calls)
+    rec = {}
+    out = asyncio.run(d.create_segments(None, None, rec, None, PLAN[:8], 8, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(8))
+    assert calls == ["2-build+0", "2-build+0+h0", "2-build+0+h1"]
+    assert rec["bisected"] == [0] and rec["bisect_cause"] == {"0": "truncated"}
+
+
+def test_a_timed_out_tranche_is_still_bisected_as_timeout(monkeypatch):
+    calls = []
+    _fake_retry(monkeypatch, TIMEOUT, calls)
+    rec = {}
+    out = asyncio.run(d.create_segments(None, None, rec, None, PLAN[:8], 8, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(8))
+    assert calls == ["2-build+0", "2-build+0+h0", "2-build+0+h1"]
+    assert rec["bisected"] == [0] and rec["bisect_cause"] == {"0": "timeout"}
+
+
+def test_a_retry_that_meets_the_cap_is_bisected_as_capped(monkeypatch):
+    """The cause is read on the answer at hand: the first answer was under the cap, so its
+    retry was spent; the retry came back AT the cap — a smaller tranche is the cure."""
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP - 1), _empty_at(CAP),
+                             _cells(PLAN[8:12]), _cells(PLAN[12:16])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(16))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8",
+                                                  "2-build+8-retry", "2-build+8+h0",
+                                                  "2-build+8+h1"]
+    assert rec["bisected"] == [8] and rec["bisect_cause"] == {"8": "capped"}
+
+
+# ---- d: the fresh retry is not spent on a tranche at the cap --------------------------
+def _retry(monkeypatch, envs, stage, max_tokens=CAP):
+    seen = []
+    monkeypatch.setattr(d, "engine_tokens", lambda: {})
+
+    async def fake_sk(session, args, prompt, conv, max_tokens=None, model=None, **kw):
+        seen.append({"prompt": prompt, "tools": kw.get("tools")})
+        return dict(envs.pop(0)), 1.0
+
+    monkeypatch.setattr(d, "sk_call", fake_sk)
+    rec = {"calls": []}
+    args = SimpleNamespace(max_tokens=4096)
+    out = asyncio.run(d.sk_call_retry(None, args, rec, stage, "P", None, max_tokens=max_tokens))
+    return out, rec, seen
+
+
+def test_a_tranche_empty_at_the_cap_spends_one_call_and_returns_the_cap_error(monkeypatch):
+    out, rec, seen = _retry(monkeypatch, [_empty_at(CAP), {"response": "ok"}], "2-build+8")
+    assert len(seen) == 1 and seen[0]["prompt"] == "P"        # no RETRY_NOTE, no 2nd call
+    assert out["error"] == EMPTY_ERR and out["usage"]["completion_tokens"] == CAP
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+8"]
+    assert d.empty_at_cap(out, CAP) and not d.call_timed_out(out) and not d.gate_refusal(out)
+
+
+def test_a_bisected_half_empty_at_the_cap_spends_one_call_too(monkeypatch):
+    out, rec, seen = _retry(monkeypatch, [_empty_at(CAP), {"response": "ok"}], "2-build+8+h0")
+    assert len(seen) == 1 and [c["stage"] for c in rec["calls"]] == ["2-build+8+h0"]
+    assert out["error"] == EMPTY_ERR
+
+
+def test_an_error_envelope_that_carries_text_keeps_its_fresh_retry(monkeypatch):
+    """Review 6376414103 (P3): the wording of the error is not enough. An envelope that carries
+    text is not read as empty at the cap: its one fresh retry is spent as before."""
+    env = _empty_at(CAP, response='```json\n{"cells": []}\n```')
+    out, rec, seen = _retry(monkeypatch, [env, {"response": "ok"}], "2-build+8")
+    assert len(seen) == 2 and out == {"response": "ok"}
+    assert seen[1]["prompt"].endswith(d.RETRY_NOTE)
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+8", "2-build+8-retry"]
+
+
+def test_a_tranche_whose_error_envelope_carries_text_is_not_bisected(monkeypatch):
+    """Same reading on the build path: no bisect, the retry is asked, the grain goes on."""
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP, response="un texte"),
+                             _cells(PLAN[8:16])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(16))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8-retry"]
+    assert "bisected" not in rec and "verdict" not in rec
+
+
+@pytest.mark.parametrize("stage", ["2-build", "2-build+8+repair", "2-build+8+recover",
+                                   "2-build+8-format", "2-build+8+h0+recover", "1-plan",
+                                   "6-revise+0"])
+def test_every_other_stage_keeps_its_fresh_retry_at_the_cap(monkeypatch, stage):
+    out, rec, seen = _retry(monkeypatch, [_empty_at(CAP), {"response": "ok"}], stage)
+    assert len(seen) == 2 and out == {"response": "ok"}
+    assert seen[1]["prompt"].endswith(d.RETRY_NOTE) and d.RETRY_NOTE not in seen[0]["prompt"]
+    assert [c["stage"] for c in rec["calls"]] == [stage, f"{stage}-retry"]
+
+
+def test_the_exhausted_loop_variant_keeps_its_fresh_retry_on_a_tranche(monkeypatch):
+    env = _empty_at(CAP, error_code="auto_invoke_exhausted",
+                    error="empty model response — 128 tool rounds exhausted the auto-invoke "
+                          "limit, the final call without tools produced no output")
+    out, rec, seen = _retry(monkeypatch, [env, {"response": "ok"}], "2-build+8")
+    assert len(seen) == 2 and out == {"response": "ok"}
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+8", "2-build+8-retry"]
+
+
+# ---- one bisect, never two -------------------------------------------------------------
+def test_a_half_that_answers_empty_at_the_cap_fails_named_without_a_second_bisect(monkeypatch):
+    seen = []
+    _script_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP), _empty_at(CAP)], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN, 16, ""))
+    assert out == {}
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8+h0"]
+    assert rec["verdict"] == f"stage2-call-failed: {EMPTY_ERR}:8+h0"
+    assert "bisected" not in rec and rec["stage2_raw_tail"] == ""
