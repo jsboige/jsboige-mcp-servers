@@ -4795,6 +4795,12 @@ async def end_conversation(conversation_id: str) -> str:
     return f"Conversation '{conversation_id}' not found."
 
 
+# #5514: a tier >= 2 review carries its verdict as a field — the
+# synthesizer's JSON key (`"verdict": "APPROVE"`) or a `Verdict:` line —
+# never as the bare word: « no verdict can be issued » is a refusal.
+_REVIEW_VERDICT_FIELD = re.compile(r"\bverdict[\"'*\s]*[:=]", re.IGNORECASE)
+
+
 @mcp_server.tool()
 @track_usage
 async def review_pr(
@@ -5028,10 +5034,12 @@ async def review_pr(
             **diff_fields,
         }, indent=2, ensure_ascii=False)
 
-    if tier >= 2 and "verdict" not in str(response_text).lower():
+    if tier >= 2 and not _REVIEW_VERDICT_FIELD.search(str(response_text)):
         # #5514: a synthesizer handed the reviewers' announcements answers
         # with one ("I'll fetch the PR data...") — a failure, typed, its
-        # text kept, never a successful-looking review.
+        # text kept, never a successful-looking review. The verdict is a
+        # FIELD (the synthesizer's JSON key, or a `Verdict:` line): the bare
+        # word passes a refusal ("no verdict can be issued") for a review.
         return json.dumps({
             "error": f"review_pr tier {tier} conversation returned no verdict",
             "error_code": "no_verdict",

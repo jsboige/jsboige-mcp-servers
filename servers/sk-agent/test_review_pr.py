@@ -584,6 +584,31 @@ class TestTierRouting:
         assert out["conversation_used"] == "pr-review-tier2"
         assert out["tier"] == 2
 
+    def test_tier2_refusal_naming_the_word_verdict_is_no_verdict(self):
+        """#5514 (pre-review P2): the bare word is not a verdict — a refusal
+        that names it must not pass for a successful review."""
+        refusal = "I could not read the diff, so no verdict can be issued."
+        runner = self._runner_returning(response=refusal)
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, runner, manager)
+        assert "response" not in out
+        assert out["error_code"] == "no_verdict"
+        assert out["raw_response"] == refusal
+
+    def test_tier2_verdict_field_forms_are_reviews(self):
+        """#5514: the synthesizer's JSON key and a `Verdict:` line (any case,
+        Markdown emphasis allowed) are both a verdict field."""
+        for answer in ('{"verdict": "APPROVE"}', "{'verdict' : 'COMMENT'}",
+                       "VERDICT: CONCERNS", "**Verdict:** REQUEST_CHANGES",
+                       "verdict = APPROVE"):
+            runner = self._runner_returning(response=answer)
+            manager = MagicMock()
+            manager.call_agent = AsyncMock()
+            out = self._run(2, runner, manager)
+            assert "error_code" not in out, answer
+            assert out["response"] == answer
+
     def test_tier3_calls_conversation_runner_with_preset(self):
         manager = MagicMock()
         manager.call_agent = AsyncMock(return_value={"response": "mono", "model_used": "m"})
