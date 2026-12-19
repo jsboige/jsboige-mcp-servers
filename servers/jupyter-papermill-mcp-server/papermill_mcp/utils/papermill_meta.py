@@ -7,6 +7,13 @@ organ was extracted for (CoursIA #12722, defect #11155). The organ is the
 source of truth for the semantics: if it changes upstream, re-vendor it here
 rather than diverging locally (see also CoursIA #18305 for the per-cell part).
 
+One documented local divergence, since roo-extensions#5503:
+``normalize_papermill_metadata_paths`` writes through the byte-preserving
+``FileUtils.normalize_papermill_paths`` instead of ``nbformat.write`` (the
+note above its body says why). A re-vendor must keep that routing: upstream
+still writes with nbformat, and a verbatim copy would undo #5503 --
+``tests/test_issue_5337_papermill_form.py`` fails on it.
+
 Le raisonnement ne doit rien a .NET : il vaut pour TOUT executeur non-Papermill
 qui reecrit un notebook. Papermill reecrit son propre bloc a chaque passage ; un
 executeur de kernel (nbclient, jupyter-client, websocket QC) reecrit les sorties
@@ -88,43 +95,36 @@ def normalize_papermill_metadata_paths(
     Returns True when the file was rewritten, False otherwise (relative_paths
     disabled, no Papermill block, no path string, already file names, or an
     unreadable/invalid notebook). Best effort: never raises -- unless
-    ``strict=True`` (used by the async job, #5337 review): a read or WRITE
-    failure then re-raises, because the async caller refuses to let a partial
-    whose rewrite failed replace the target. ``nbformat.write`` truncates the
-    file before it may fail, so a swallowed write error would hand the caller
-    a truncated partial that still looks normal (True/False is not enough).
+    ``strict=True`` (used by the async job, #5337 review): any failure of
+    the writer then re-raises, because the async caller refuses to let a
+    partial whose rewrite failed replace the target. Since #5503 the writer
+    is the byte-preserving atomic splice of
+    ``FileUtils.normalize_papermill_paths`` (a failed swap leaves the
+    target intact, no truncated partial) -- the re-raise still matters: a
+    swallowed failure would replace the target with a stale or
+    non-normalised partial (True/False is not enough).
     """
     if not relative_paths:
         return False
-    try:
-        import nbformat
+    # #5503 (issue point 3, decided): ONE writer for the automatic path
+    # normalisation. The write goes through FileUtils.normalize_papermill_paths
+    # -- the byte-preserving splice (only the two string literals change;
+    # cells, outputs, formatting and line endings are written back as they
+    # were read; atomic sibling-temp + rename) -- instead of nbformat.write,
+    # which re-serialised the whole notebook next to the byte-preserving
+    # writer of #5433. LOCAL divergence from the vendored organ (upstream
+    # CoursIA still writes with nbformat): a re-vendor must keep this
+    # routing. strict=True keeps its meaning: any failure of the writer
+    # (read, splice refusal or swap) re-raises so the async caller refuses
+    # to replace the target with a partial whose normalisation failed.
+    from .file_utils import FileUtils
 
-        nb = nbformat.read(notebook_path, as_version=4)
-    except Exception:
-        if strict:
-            raise
-        return False
-    metadata = nb.get("metadata") or {}
-    pm_meta = metadata.get("papermill")
-    if not isinstance(pm_meta, dict):
-        return False
-    changed = False
-    for key in ("input_path", "output_path"):
-        value = pm_meta.get(key)
-        if not isinstance(value, str) or not value:
-            continue
-        name = value.replace("\\", "/").rsplit("/", 1)[-1]
-        if key == "output_path" and final_output_name:
-            name = final_output_name
-        if name and name != value:
-            pm_meta[key] = name
-            changed = True
-    if not changed:
-        return False
     try:
-        nbformat.write(nb, notebook_path)
+        result = FileUtils.normalize_papermill_paths(
+            notebook_path, final_output_name=final_output_name
+        )
     except Exception:
         if strict:
             raise
         return False
-    return True
+    return bool(result.get("changed"))
