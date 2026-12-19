@@ -31,9 +31,11 @@ The 6 Windows-only files need Windows PowerShell / APPDATA and are excluded on L
 `include` to that list and keeps only the hygiene exclusions (no declared exclusion is inherited). Run it locally on
 Windows with `npx vitest run --config vitest.config.ci.windows.ts`.
 
-**Not in the registry yet:** the two named exclusions of `vitest.config.unit.ts` (`FileLockManager.simple`,
-`PresenceManager.integration`) are merged into the CI config and have no row of their own (limit 1 of the census's
-"Limites mesurées de la garde").
+**Inherited from `vitest.config.unit.ts`:** its 3 declared exclusions (`**/_archives/**`, `FileLockManager.simple`,
+`PresenceManager.integration`) are merged into the CI config and audited with the CI entries — one registry row each
+(11 rows for 11 entries, since 2026-12-19, roo-extensions#5343). Measured on that date with the three lifted under
+`vitest.config.ci.ts`: 10 files, 109 tests, 103 green / 6 red. Trackers: `jsboige/jsboige-mcp-servers#2276`
+(archived tests) and `jsboige/jsboige-mcp-servers#2277` (the two named files).
 
 **Removed 2026-12-14 (roo-extensions#5343, no caller left, history preserved by git):**
 - `vitest.config.filelock.ts` — added by `757fffb8e` (2026-01-09). Referenced by no script, workflow or doc in either
