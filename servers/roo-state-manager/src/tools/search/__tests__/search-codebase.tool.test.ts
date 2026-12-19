@@ -3586,6 +3586,370 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(range).toEqual({ startIdx: 5, endIdx: 8 });
 		});
 
+		// Measured 2026-12-19 (banc #2609 scenario 3, garde-fou 1, VectorIndexer.ts:897): the balanced
+		// inline object type on the first parameter line set `opened` with the depth back at 0, so the
+		// block closed on that same line — 2 lines of a 26-line signature for a verified anchor.
+		const SIGNATURE_TS = [
+			'export async function collectExistingContentHashes(',                          // idx 0
+			'\tqdrant: { scroll: (collection: string, params: any) => Promise<any> },',     // idx 1 — inline object type
+			'\tbatch: string[],',
+			'\t/**',
+			'\t * Optional: callers that pass none keep the legacy filter (the exported',
+			'\t * regression contract).',
+			'\t */',
+			'\ttaskId?: string,',
+			'\texistingIds?: Set<string>,',
+			'): Promise<void> {',                                                          // idx 9
+			'\tconst filter: any = {};',
+			'',                                                                            // idx 11
+			'\tif (taskId !== undefined) {',
+			'\t\tfilter.must = [{ key: \'task_id\', match: { value: taskId } }];',          // idx 13
+			'\t}',
+			'}'                                                                             // idx 15
+		];
+		const SIGNATURE_PARAM_LINE = SIGNATURE_TS[1];
+
+		test('computeBlockRange: a brace inside the parameter list does not open the body (VectorIndexer live case)', () => {
+			// anchor on the parameter line itself: the whole declaration, not the 2-line head
+			expect(computeBlockRange(SIGNATURE_TS, 1)).toEqual({ startIdx: 0, endIdx: 15 });
+			// anchor in the body: the same declaration block, not the blank-line window below the blank
+			expect(computeBlockRange(SIGNATURE_TS, 13)).toEqual({ startIdx: 0, endIdx: 15 });
+		});
+
+		test('computeBlockRange: a multi-line object type in a parameter list does not open the body', () => {
+			const lines = [
+				'export function run(',              // idx 0
+				'\tdeps: {',                         // idx 1 — object type across lines
+				'\t\tqdrant: QdrantClient,',
+				'\t},',                              // idx 3
+				'\tdryRun?: boolean,',
+				'): Promise<void> {',                // idx 5
+				'\tawait step(deps);'
+			];
+			for (let i = 0; i < 20; i++) lines.push(`\tawait step${i}(deps);`);
+			lines.push('}');                          // idx 27
+			// Before: the block closed on the `},` of the type (idx 3) and the anchor fell to the ±15 window.
+			expect(computeBlockRange(lines, 20)).toEqual({ startIdx: 0, endIdx: 27 });
+		});
+
+		test('computeBlockRange: a body brace on the declaration line still opens the body beside an inline object type', () => {
+			const lines = [
+				'export function f(opts = { a: 1 }) {',   // idx 0
+				'\treturn opts.a;',                       // idx 1 — ANCHOR
+				'}',
+				'',
+				'export function g() {',
+				'\treturn 2;',
+				'}'
+			];
+			expect(computeBlockRange(lines, 1)).toEqual({ startIdx: 0, endIdx: 2 });
+		});
+
+		test('computeBlockRange: a braceless declaration with a multi-line signature closes on the body dedent', () => {
+			const py = [
+				'def run(',              // idx 0 — multi-line signature
+				'    a,',                // idx 1
+				'    b,',                // idx 2
+				'):',                    // idx 3 — the signature closes here and sets no body indent
+				'    step(a)',           // idx 4
+				'',                      // idx 5
+				'    total = a + b',     // idx 6 — ANCHOR
+				'    return total',      // idx 7
+				'',                      // idx 8
+				'x = 3'                  // idx 9
+			];
+			// Before: the parameter lines set the body indent (4) and `):` dedented below it — the block
+			// was the 3-line signature head, and a body anchor fell to the window below the blank.
+			expect(computeBlockRange(py, 6)).toEqual({ startIdx: 0, endIdx: 7 });
+			expect(computeBlockRange(py, 1)).toEqual({ startIdx: 0, endIdx: 7 });
+		});
+
+		test('computeBlockRange: a PowerShell param block is a signature — the block runs to the first brace group after it', () => {
+			const ps = [
+				'function Save-Config {',                   // idx 0
+				'\tparam(',                                 // idx 1 — the declaration the backward walk latches onto
+				'\t\t[string]$Path',                        // idx 2 — ANCHOR
+				'\t\t[object]$Configuration',
+				'\t)',                                     // idx 4
+				'\ttry {',                                 // idx 5
+				'\t\t$json = $Configuration | ConvertTo-Json -Depth 10',
+				'\t\tSet-Content -Path $Path -Value $json',
+				'\t}',                                     // idx 8
+				'\tcatch {',                               // idx 9
+				'\t\tthrow',
+				'\t}',
+				'}'                                        // idx 12
+			];
+			// Before: the parameter lines set the body indent (8) and `)` dedented below it — the block
+			// was the 3-line param block for a parameter anchor, and a window for a body anchor.
+			expect(computeBlockRange(ps, 2)).toEqual({ startIdx: 1, endIdx: 8 });
+			expect(computeBlockRange(ps, 6)).toEqual({ startIdx: 1, endIdx: 8 });
+		});
+
+		test('handler: a chunk anchored on a parameter line renders the whole declaration, not the signature head', async () => {
+			mockReadFileSync.mockReturnValue(SIGNATURE_TS.join('\n'));
+			mockQdrant.query.mockResolvedValue({
+				points: [{
+					score: 0.88,
+					payload: { filePath: 'src/services/task-indexer/VectorIndexer.ts', codeChunk: SIGNATURE_PARAM_LINE, startLine: 2, endLine: 2 }
+				}]
+			});
+
+			const result = await handleCodebaseSearch({ query: 'collect existing content hashes', workspace: '/ws' });
+			const parsed = JSON.parse(result.content[0].text);
+
+			expect(parsed.block_expansion_applied).toBe(1);
+			const hit = parsed.results[0];
+			// 1-based handle upgraded to the BLOCK range; the matched line stays visible
+			expect(hit.start_line).toBe(1);
+			expect(hit.end_line).toBe(16);
+			expect(hit.lines).toBe('1-16');
+			expect(hit.match_lines).toBe('2-2');
+			expect(hit.snippet).toContain('collectExistingContentHashes(');
+			expect(hit.snippet).toContain('filter.must');
+			// the banc's structural rule for a source-class hit: end > start, snippet >= 200 chars
+			expect(hit.snippet.length).toBeGreaterThanOrEqual(200);
+		});
+
+		test('computeBlockRange: an IIFE closes on the line that closes its wrapping parenthesis (unchanged behaviour)', () => {
+			// Live shape (webview-ui ChatRow.tsx, api_req_rate_limit_wait case): the declaration line leaves a
+			// parenthesis open — the IIFE's wrapping, not a parameter list. The brace group opened on it
+			// closes together with the parenthesis: that line ends the declaration, as before.
+			const iife = [
+				'case "api_req_rate_limit_wait": {',                   // idx 0
+				'\tconst isWaiting = message.partial === true',
+				'',
+				'\tconst waitSeconds = (() => {',                       // idx 3
+				'\t\tif (!message.text) return undefined',
+				'\t\ttry {',
+				'\t\t\treturn typeof data.seconds === "number" ? data.seconds : undefined',
+				'\t\t} catch {',
+				'\t\t\treturn undefined',
+				'\t\t}',
+				'\t})()',                                              // idx 10
+				'',
+				'\treturn isWaiting && waitSeconds !== undefined ? (',
+				'\t\t<div',
+				'\t\t\tclassName={`group text-sm transition-opacity opacity-100`}',
+				'\t\t</div>',
+				'\t) : null',
+				'}',
+				'',
+				'case "api_req_finished": {'
+			];
+			expect(computeBlockRange(iife, 4)).toEqual({ startIdx: 3, endIdx: 10 });
+			expect(computeBlockRange(iife, 10)).toEqual({ startIdx: 3, endIdx: 10 });
+		});
+
+		test('computeBlockRange: an arrow that returns an object literal closes on its own closing line (unchanged behaviour)', () => {
+			const arrow = [
+				'export const buildQuery = (filters: QueryFilters) => ({',   // idx 0
+				'\tquery: {',
+				'\t\tbool: {',
+				'\t\t\tmust: buildTerms(filters),',
+				'\t\t},',
+				'\t},',
+				'\tsize: 10,',
+				'})',                                                           // idx 7
+				'',
+				'export const DEFAULT_SIZE = 10'
+			];
+			expect(computeBlockRange(arrow, 3)).toEqual({ startIdx: 0, endIdx: 7 });
+			expect(computeBlockRange(arrow, 7)).toEqual({ startIdx: 0, endIdx: 7 });
+		});
+
+		test('computeBlockRange: a destructuring brace that closes with the parameter list does not end the declaration', () => {
+			// Live shape (webview-ui modal.tsx): the `{ className, ...props }` group opens and closes on the
+			// declaration line itself. Only a group opened on an EARLIER line can be the body that
+			// `closesBody` ends — here the declaration runs to the parenthesis that closes the JSX wrapper.
+			const lines = [
+				'const DialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (',  // idx 0
+				'\t<div className={cn("flex flex-col", className)} {...props}>'                 // idx 1 — ANCHOR
+			];
+			for (let i = 0; i < 24; i++) lines.push(`\t\t<span>{row${i}}</span>`);
+			lines.push('\t</div>', ')');                                                       // idx 27
+			// Before: the balanced destructuring braces set `opened` with the depth back at 0 — the block
+			// closed on the declaration line and the anchor fell to the ±15 window.
+			expect(computeBlockRange(lines, 1)).toEqual({ startIdx: 0, endIdx: 27 });
+		});
+
+		test('computeBlockRange: an arrow that returns a parenthesised body closes on its closing parenthesis', () => {
+			// Live shape (webview-ui App.tsx): `const AppWithProviders = () => (` holds no body brace — the
+			// JSX tree sits between parentheses opened after the arrow. Before: the block closed on the
+			// first wrapper line carrying a JSX expression (`client={queryClient}`).
+			const lines = [
+				'const AppWithProviders = () => (',                          // idx 0
+				'\t<QueryClientProvider client={queryClient}>',              // idx 1 — ANCHOR
+				'\t\t<TooltipProvider>',
+				'\t\t\t<App />',
+				'\t\t</TooltipProvider>',
+				'\t</QueryClientProvider>',                                 // idx 5 — ANCHOR
+				')',                                                         // idx 6
+				'',
+				'export default AppWithProviders'
+			];
+			for (const anchor of [1, 5]) {
+				expect(computeBlockRange(lines, anchor)).toEqual({ startIdx: 0, endIdx: 6 });
+			}
+		});
+
+		test('computeBlockRange: a body opened on the declaration line is walked as before, even when a call stays open on that line', () => {
+			// Regression witnesses of the first version (independent review, 2026-12-19): the declaration line
+			// left a parenthesis open, the signature walk took the line and lost its own body brace — the
+			// block ran past the closing brace ({0, 5}, {0, 6}, and {0, 2} for the third shape).
+			const oneLine = [
+				'function f() { return foo(',   // idx 0 — body brace BEFORE the open call parenthesis
+				'  1',                          // idx 1 — ANCHOR
+				');',
+				'}',                            // idx 3
+				'',
+				'function g() {',
+				'  return 2;',
+				'}'
+			];
+			expect(computeBlockRange(oneLine, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+			const method = [
+				'class A { m() { return foo(',  // idx 0 — class brace, parameter list closed, then the body brace
+				'  1',                          // idx 1 — ANCHOR
+				');',
+				'}',
+				'}',                            // idx 4
+				'',
+				'class B {',
+				'}'
+			];
+			expect(computeBlockRange(method, 1)).toEqual({ startIdx: 0, endIdx: 4 });
+			const objectArgument = [
+				'function f() { return call({', // idx 0 — brace opened between the parentheses of the body
+				'  a: 1',
+				'});',
+				'}'                             // idx 3
+			];
+			expect(computeBlockRange(objectArgument, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a destructured parameter closing with the signature does not end the declaration when the body opens on the next line', () => {
+			// Same defect as the VectorIndexer case, with the body brace on its own line: the brace group opened
+			// on an earlier parameter line closes on the line where the parentheses close. It is a
+			// parameter, not the body wrapper of an IIFE — the next code line opens the body.
+			const named = [
+				'function f(',                 // idx 0
+				'  { value',                   // idx 1 — destructured parameter across lines — ANCHOR
+				'  }: Options)',               // idx 2
+				'{',                           // idx 3 — body brace on its own line
+				'  return value;',             // idx 4
+				'}'                            // idx 5
+			];
+			expect(computeBlockRange(named, 1)).toEqual({ startIdx: 0, endIdx: 5 });
+			const anonymous = [
+				'export default function ({', // idx 0
+				'  value',                    // idx 1 — ANCHOR
+				'}: Props)',                  // idx 2
+				'{',                          // idx 3
+				'  return value;',            // idx 4
+				'}'                           // idx 5
+			];
+			expect(computeBlockRange(anonymous, 1)).toEqual({ startIdx: 0, endIdx: 5 });
+			// A comment between the closing parenthesis and the body brace: same declaration.
+			const commented = [...named.slice(0, 3), '// body', ...named.slice(3)];
+			expect(computeBlockRange(commented, 1)).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
+		test('computeBlockRange: a call closed inside a parameter list that stays open is still a multi-line signature', () => {
+			// Guard of `declarationOpensBody`: a parenthesis group closes on the declaration line, but no
+			// brace sits outside the parentheses — the parameter list is open, the line is a signature head.
+			// The blank line makes the fallback window differ from the block, so an over-firing guard fails.
+			const lines = [
+				'export function f<T>(a: T = make({ x: 1 }),',   // idx 0
+				'  b: T,',                                       // idx 1
+				'): void {',                                     // idx 2
+				'  run(a, b);',                                  // idx 3
+				'',                                              // idx 4
+				'  run(b, a);',                                  // idx 5 — ANCHOR
+				'}'                                              // idx 6
+			];
+			expect(computeBlockRange(lines, 5)).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
+		test('computeBlockRange: a Python def whose header closes on its own line is not a multi-line signature', () => {
+			// Live shape (sk-agent test_rate_limit.py, 2026-12-19, found by re-reading the blocks the signature
+			// walk lengthened): the header is closed by its colon, the one-line body opens a call. Read as a
+			// signature, the block ran to the forward bound, over the declarations that follow ({0, 8} here).
+			const py = [
+				'def _gated_agent(agent_id: str = "a-gated", max_calls: int = 3, window_s: int = 100):    return AgentConfig(',   // idx 0
+				'        id=agent_id,',                                                        // idx 1 — ANCHOR
+				'        model="m-x",',
+				'        rate_limit=RateLimitConfig(max_calls=max_calls, window_s=window_s),',
+				'    )',                                                                        // idx 4
+				'',
+				'',
+				'def _gate_manager(agent=None):',                                                 // idx 7
+				'    return build()'
+			];
+			// The walk of a braceless declaration closes on the dedent of the closing parenthesis: that line
+			// is left out, as before the signature walk existed — no regression is the goal, not a better cut.
+			expect(computeBlockRange(py, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a Python def whose parameter list stays open is still a multi-line signature', () => {
+			// Guard of `defHeaderClosedOnLine`: a colon met inside a bracket (a default value, a lambda) or
+			// after a comment marker does not close the header. The blank line makes the fallback window
+			// differ from the block, so an over-firing guard fails.
+			const py = [
+				'def build(config: dict = {"mode": "fast"}, factory=lambda value: value,  # noqa: C901',   // idx 0
+				'        fallback=None):',                                                     // idx 1
+				'    """Build."""',                                                            // idx 2
+				'    return config, factory, fallback',                                         // idx 3
+				'',                                                                            // idx 4
+				'    return fallback',                                                         // idx 5 — ANCHOR
+			];
+			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 0, endIdx: 5 });
+		});
+
+		test('computeBlockRange: a Python def whose body sits on the line that closes its signature ends there', () => {
+			// Live shape (anyio abc/_tasks.py, 2026-12-19, audit of the signature walk against the Python
+			// tokenizer): the stub of an overload carries its body on the closing line of its parameter list.
+			// Read as a signature whose body starts below, the block took the indent of the next declaration
+			// for its body indent and ran to the end of the enclosing class.
+			const py = [
+			'class TaskGroup:',                              // idx 0
+			'    @overload',                                 // idx 1
+			'    async def start(',                          // idx 2
+			'        self,',                                 // idx 3 — ANCHOR
+			'        func: Callable[..., T_co],',            // idx 4
+			'    ) -> TaskHandle[T_co, Any]: ...',           // idx 5
+			'',                                              // idx 6
+			'    @overload',                                 // idx 7
+			'    async def start(',                          // idx 8
+			'        self,',                                 // idx 9
+			'    ) -> TaskHandle[Any, Any]: ...',            // idx 10
+			'',                                              // idx 11
+			'    async def start(self, func):',              // idx 12
+			'        return await self._start(func)',        // idx 13
+			'',                                              // idx 14
+			'class Other:',                                  // idx 15
+			'    pass'                                       // idx 16
+			];
+			expect(computeBlockRange(py, 2)).toEqual({ startIdx: 2, endIdx: 5 });
+			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 2, endIdx: 5 });
+		});
+
+		test('computeBlockRange: a Python def whose signature closes with a trailing comment still walks its body', () => {
+			// Guard of `defBodyOnSignatureCloseLine`: what follows the header's colon is a comment, the body
+			// starts below. The blank line makes the fallback window differ from the block, so an over-firing
+			// guard fails.
+			const py = [
+			'def load(',                                  // idx 0
+			'    path: str,',                             // idx 1
+			') -> dict:  # noqa: C901',                   // idx 2
+			'    with open(path) as handle:',             // idx 3
+			'        return dict(line.split(":"))',       // idx 4
+			'',                                          // idx 5
+			'    return {}',                              // idx 6 — ANCHOR
+			];
+			expect(computeBlockRange(py, 6)).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
 		test('verifyAnchor: segment chunk (substring of a long line) verifies via containment', () => {
 			const lines = ['const config = {"qdrant": "localhost:6333", "pg": "postgres://user:pass@host/db", "retries": 3};'];
 			// A segment chunk of that line — not equal to the whole line, but contained in it
