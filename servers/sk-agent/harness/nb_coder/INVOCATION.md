@@ -128,7 +128,7 @@ admise sous 5 elle s'arrêterait à `verify-approved` en laissant `stages.pr_rev
 dans la trace, et toute reprise générique répondrait ensuite
 `refused-pr-revision-recovery-required`. Le driver recontrôle la PR, sa branche et son
 SHA avant d'appliquer les cellules, puis met à jour la PR existante. Le `--revise-rounds 0` est lui aussi exigé par le code : un `--revise-rounds N`
-explicite (N ≥ 1) est refusé à l'admission par `refused-pr-revision-revise-rounds:<N>`, sous la
+explicite (N ≠ 0, un négatif compris) est refusé à l'admission par `refused-pr-revision-revise-rounds:<N>`, sous la
 même forme — la charge opérateur est la réparation, un tour de modèle réécrirait les cellules
 qu'elle vient de restaurer (#30168).
 Pour le scheduler, retirer explicitement la ligne du grain `done`, puis reposer une ligne
@@ -140,6 +140,23 @@ une file vide. Le retrait/réajout conserve les compteurs ; vérifier qu'ils res
 `max_attempts` et `max_gate_refusals` avant de compter sur le lancement. Après un échec
 de révision, `refused-pr-revision-recovery-required` interdit les reprises génériques :
 la branche peut déjà être poussée, donc la lane doit d'abord inspecter la trace et la PR.
+
+**Tête qui a bougé après la livraison (ms#2271, 19/12).** Si la PR porte, après la tête
+livrée, un commit de la lane (typiquement la ligne README demandée en revue), l'admission
+l'accepte comme base seulement si `compare/<livrée>...<vivante>` est une avance rapide
+(`ahead`, `behind_by` 0, au plus 3 commits), que **tous** les commits ont pour auteur
+l'auteur de la PR et qu'aucun fichier touché n'est un carnet (`.ipynb`) ni une entrée de
+`rust_conformance.d/`. La trace l'enregistre (`pr_revision.head_rebased` : de, vers,
+commits, fichiers) et le corps de la PR le dit (ligne « Base : … »). Toute autre forme
+— illisible, en retard, réécrite, d'un autre auteur, touchant un carnet — garde
+`refused-pr-revision-head-moved:<sha>`, avec la raison dans `head_moved.reason`.
+Toujours à l'admission, la référence locale `refs/heads/<branche>` du dépôt du tapis doit
+valoir la tête retenue : une référence en retard (commit de la lane poussé depuis un autre
+clone) qui en est un ancêtre et qu'aucune worktree n'a extraite est avancée par
+`update-ref` gardé par l'ancienne valeur (`pr_revision.local_ref_ff`) ; une référence
+divergente, extraite ou illisible rend `refused-pr-revision-local-branch-mismatch`
+(raison dans `local_branch.reason`) avant tout appel modèle — ce refus tombait avant à
+l'étape 5, après le modèle et le vérificateur (726 s perdues sur CoursIA#32893).
 
 ### Une révision refusée n'est jamais une livraison (18/12)
 
