@@ -281,6 +281,33 @@ function validateArgs(args: ConversationBrowserArgs): void {
                 { action: args.action, rejectedParam: 'detailLevel', expectedParam: 'detail_level' }
             );
         }
+        // jsboige-mcp-servers#2235 — startIndex/endIndex (vocabulaire summarize) n'étaient
+        // transmis que par la branche summarize : sur view ils étaient ignorés en silence et
+        // l'appelant recevait le fil ENTIER depuis le premier message alors qu'il croyait
+        // avoir borné sa lecture (mesuré po-2026, build 784a77c9). Refus explicite plutôt
+        // que honorer la borne : les deux vocabulaires ne partagent pas la base — summarize
+        // est 1-based inclusif (ContentClassifier : rawStart - 1, slice jusqu'à rawEnd),
+        // view est 0-based exclusif.
+        const rejectedRangeParams = (['startIndex', 'endIndex'] as const).filter(
+            (name) => args[name] !== undefined
+        );
+        if (rejectedRangeParams.length > 0) {
+            const expectedRangeParams = rejectedRangeParams.map((name) =>
+                name === 'startIndex' ? 'messageStart' : 'messageEnd'
+            );
+            const plural = rejectedRangeParams.length > 1;
+            const list = (names: string[]) => names.map((name) => `"${name}"`).join(plural ? ' et ' : '');
+            throw new StateManagerError(
+                `${plural ? 'Les paramètres' : 'Le paramètre'} ${list(rejectedRangeParams)} (vocabulaire de summarize, 1-based) ${plural ? 'ne sont pas honorés' : 'n\'est pas honoré'} par l\'action "view" — utilisez ${list(expectedRangeParams)} (0-based). Un paramètre fourni doit être honoré, jamais ignoré silencieusement.`,
+                'VALIDATION_FAILED',
+                'ConversationBrowserTool',
+                {
+                    action: args.action,
+                    rejectedParam: rejectedRangeParams.join(','),
+                    expectedParam: expectedRangeParams.join(',')
+                }
+            );
+        }
     }
     if (args.action === 'tree' && args.task_id) {
         throw new StateManagerError(

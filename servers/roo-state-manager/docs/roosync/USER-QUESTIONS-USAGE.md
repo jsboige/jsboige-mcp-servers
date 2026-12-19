@@ -1,6 +1,6 @@
 # 📊 `roosync_dashboard(action: "user_questions")` — les questions posées au user
 
-**Version** : tranches 1–3 de roo-extensions#5295
+**Version** : tranches 1–3 de roo-extensions#5295, volet 1 de roo-extensions #5509
 **Serveur MCP** : roo-state-manager
 **Nature** : **lecture seule** — l'action n'écrit rien, ni sur un dashboard ni ailleurs.
 
@@ -37,7 +37,7 @@ de la flotte, des questions posées au user** : les entrées `ASK-USER` du regis
 | Registre des questions | entrées `ASK-USER` du dashboard `global` (vue vive, journal, bloc épinglé) |
 | Collecteur | `scripts/diagnostic/collect_open_user_questions.py`, chemin **dérivé de l'emplacement du serveur** (≤ 8 niveaux remontés) ; il doit désigner un **fichier**, pas un dossier |
 | Grammaire des entrées et des questions | celle du collecteur — l'action ne reparse rien |
-| Texte de chaque question (`question_text`) | rendu par le collecteur (roo-extensions #5295) ; l'action n'y lit que la **ligne de sonde**, et ne sert pas le texte |
+| Texte de chaque question (`question_text`) | rendu par le collecteur (roo-extensions #5295, arrêté au premier titre depuis #5509) ; l'action n'y lit que la **ligne de sonde**, et ne sert pas le texte |
 
 L'action **n'exécute aucun second parseur des entrées** : si le collecteur
 change de format, c'est lui qui fait foi. La seule grammaire parsée par le RSM
@@ -171,8 +171,9 @@ construction.
 
 **Où se lit la sonde.** Le collecteur rend, pour chaque question du `global`, son
 texte dans `question_text` : la ligne de la question et celles qui la suivent,
-jusqu'à la question suivante — bornées par le parseur de déclarations
-lui-même, sans balise nouvelle à écrire. Une question posée en tableau ne lit
+jusqu'à la question suivante ou au premier titre rencontré (roo-extensions
+#5509) — bornées par le parseur de déclarations lui-même, sans balise nouvelle
+à écrire. Une question posée en tableau ne lit
 **aucune** sonde : l'action ne donne à la grammaire que sa rangée. Le collecteur
 range pourtant sous la dernière rangée d'un tableau les lignes qui le suivent,
 et une rangée porte une question par issue — une sonde écrite dessous, ou dans
@@ -183,6 +184,11 @@ markdown devant la sonde (une puce `-` ou `*`, une citation `>`, chacune suivie
 d'une espace) sont tolérées, autant qu'écrites : une sonde imbriquée sous sa
 question se lit pareil — le raccord du 13/12 a mesuré qu'avec une seule marque
 tolérée, `- - pr:…` ressortait `probe-absent`, une sonde perdue en silence.
+
+**Règle d'écriture** (décision `myia-ai-01:roo-extensions` du 18/12,
+roo-extensions #5509) : une sonde s'écrit **directement sous sa question**,
+sans titre ni texte étranger entre les deux — et jamais sous un tableau ni
+dans une cellule : une question posée en tableau n'en lit aucune.
 
 **Pourquoi ce chemin** (mesuré le 13/12 sur `myia-po-2024`) : faire relire au
 RSM le journal `ASK-USER` par la primitive de census existante, pour y retrouver
@@ -349,22 +355,47 @@ l'issue et n'est pas contrôlé.
   non changée ici.
 - **Ce qu'une sonde dit de sa question dépend du découpage du collecteur**
   (reproduit le 13/12 sur trois `global` synthétiques, canal hors ligne —
-  aucune question réelle ne porte de sonde) :
-  - les lignes écrites **après la dernière question** d'une entrée font partie
-    de son texte, même sous une rubrique étrangère (« Pour info ») — une sonde
-    écrite là se lira comme la sienne ;
+  aucune question réelle ne porte de sonde). Repris dans le collecteur
+  (roo-extensions #5509, volet 1 — décision `myia-ai-01:roo-extensions` du
+  18/12) :
+  - les lignes écrites **après la dernière question** d'une entrée faisaient
+    partie de son texte, même sous une rubrique étrangère (« Pour info »), et
+    une sonde écrite là se lisait comme la sienne. **Resserré** : le texte
+    d'une question s'arrête au premier **titre** rencontré — un titre ATX
+    (`### Répondues`) ou une ligne tenue tout entière dans un seul gras
+    (`**Pour info**`). Une sonde écrite dessous est comptée `orphan`. Une
+    ligne étrangère **sans forme de titre** (une phrase, un libellé suivi de
+    deux points) ne coupe pas — les champs du mandat restent dans le texte de
+    leur question — et une sonde écrite dessous se lit encore comme celle de
+    la question qui précède ;
   - une question d'abord posée en puce avec sa sonde, puis reprise en rangée de
-    tableau, ne garde que sa rangée : la sonde de la puce est perdue, sans
-    signal ;
+    tableau, ne garde que sa rangée : la sonde de la puce n'est pas lue —
+    **comptée** `lost`, elle l'était sans signal ;
   - une sonde écrite **entre la ligne de déclaration de l'entrée et sa première
-    question** n'appartient à aucune question.
+    question** n'appartient à aucune question — **comptée** `orphan`.
 
-  **Bornes du branchement (volet 2, #5509)** : les lecteurs locaux
-  (`file:`, `msg:`) sont branchés ; ces trois cas restent bornés comme ai-01
-  l'a décidé le 18/12 et confirmé le 19/12 (cas (a) : la sonde sous un tableau
-  ou dans une cellule n'est ni lue ni comptée — direction sûre, 0 occurrence
-  mesurée sur tout le registre). Un lecteur ne sert `CADUQUE` que sur la
-  sonde que le collecteur a rattachée à sa question.
+  Le compte : `unattached_probes` sur la lane dans la sortie `--json` du
+  collecteur (`{"lost": n, "orphan": m}`, absente sans écart) et une ligne dans
+  `warnings`, que la vue relaie telle quelle — la vue ne reprend pas le détail.
+  Une entrée close ne compte rien. Mesure du 18/12 (774 déclarations,
+  2 241 questions) : 0 sonde rattachée à aucune question.
+
+  **Ce qui reste** : une sonde écrite **sous un tableau** ou dans une cellule
+  n'est ni lue ni comptée — elle entre dans le texte de la dernière rangée, et
+  l'action ne donne à la grammaire que la rangée (mesuré le 18/12 sur cas
+  synthétiques).
+
+  **Condition avant de brancher un lecteur** : le volet 1 est livré côté
+  collecteur — sans lui, un lecteur pouvait servir `CADUQUE` sur la sonde
+  d'une autre question. La règle d'écriture (« Les sondes de mort ») couvre ce
+  que le découpage ne tranche pas : un texte étranger sans forme de titre.
+
+  **Bornes du branchement (volet 2, #5509)** : les lecteurs locaux (`file:`,
+  `msg:`) sont branchés ; la condition ci-dessus est tenue depuis la fusion
+  du volet 1 côté collecteur (roo-extensions #5517, 19/12). Ce qui reste est
+  la borne dite ci-dessus — une sonde sous un tableau ou dans une cellule.
+  Un lecteur ne sert `CADUQUE` que sur la sonde que le collecteur a rattachée
+  à sa question.
 - **Les préfixes de sonde ne se lisent qu'en minuscules** : `PR:…` ne se lit
   pas comme une sonde mal formée, mais comme `probe-absent`.
 - **Pas de regroupement des appels simultanés** : un appel = un collecteur
@@ -393,3 +424,6 @@ l'issue et n'est pas contrôlé.
   — le même contrôle à l'append.
 - roo-extensions **#5341** (EPIC #5338) — cliquet de budget de schéma publié,
   descriptions compactes.
+- roo-extensions **#5509** (point 4 de ms#2170) — le texte d'une question
+  s'arrête au premier titre, une sonde rattachée à aucune question lue est
+  comptée ; décision `myia-ai-01:roo-extensions` du 18/12.
