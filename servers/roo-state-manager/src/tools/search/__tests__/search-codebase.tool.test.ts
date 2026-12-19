@@ -3906,6 +3906,50 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 0, endIdx: 5 });
 		});
 
+		test('computeBlockRange: a Python def whose body sits on the line that closes its signature ends there', () => {
+			// Live shape (anyio abc/_tasks.py, 2026-12-19, audit of the signature walk against the Python
+			// tokenizer): the stub of an overload carries its body on the closing line of its parameter list.
+			// Read as a signature whose body starts below, the block took the indent of the next declaration
+			// for its body indent and ran to the end of the enclosing class.
+			const py = [
+			'class TaskGroup:',                              // idx 0
+			'    @overload',                                 // idx 1
+			'    async def start(',                          // idx 2
+			'        self,',                                 // idx 3 — ANCHOR
+			'        func: Callable[..., T_co],',            // idx 4
+			'    ) -> TaskHandle[T_co, Any]: ...',           // idx 5
+			'',                                              // idx 6
+			'    @overload',                                 // idx 7
+			'    async def start(',                          // idx 8
+			'        self,',                                 // idx 9
+			'    ) -> TaskHandle[Any, Any]: ...',            // idx 10
+			'',                                              // idx 11
+			'    async def start(self, func):',              // idx 12
+			'        return await self._start(func)',        // idx 13
+			'',                                              // idx 14
+			'class Other:',                                  // idx 15
+			'    pass'                                       // idx 16
+			];
+			expect(computeBlockRange(py, 2)).toEqual({ startIdx: 2, endIdx: 5 });
+			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 2, endIdx: 5 });
+		});
+
+		test('computeBlockRange: a Python def whose signature closes with a trailing comment still walks its body', () => {
+			// Guard of `defBodyOnSignatureCloseLine`: what follows the header's colon is a comment, the body
+			// starts below. The blank line makes the fallback window differ from the block, so an over-firing
+			// guard fails.
+			const py = [
+			'def load(',                                  // idx 0
+			'    path: str,',                             // idx 1
+			') -> dict:  # noqa: C901',                   // idx 2
+			'    with open(path) as handle:',             // idx 3
+			'        return dict(line.split(":"))',       // idx 4
+			'',                                          // idx 5
+			'    return {}',                              // idx 6 — ANCHOR
+			];
+			expect(computeBlockRange(py, 6)).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
 		test('verifyAnchor: segment chunk (substring of a long line) verifies via containment', () => {
 			const lines = ['const config = {"qdrant": "localhost:6333", "pg": "postgres://user:pass@host/db", "retries": 3};'];
 			// A segment chunk of that line — not equal to the whole line, but contained in it

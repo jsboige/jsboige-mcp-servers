@@ -1096,7 +1096,7 @@ function declarationOpensBody(line: string): boolean {
  * — read as a signature, the block ran to the forward bound over the declarations that follow.
  */
 function defHeaderClosedOnLine(line: string): boolean {
-	if (!/^\s*(async\s+)?def\s+\w+/.test(line)) return false;
+	if (!DEF_LINE_RE.test(line)) return false;
 	let depth = 0;
 	let quote = '';
 	for (let k = 0; k < line.length; k++) {
@@ -1109,6 +1109,53 @@ function defHeaderClosedOnLine(line: string): boolean {
 		else if (ch === '(' || ch === '[' || ch === '{') depth++;
 		else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
 		else if (ch === ':' && depth === 0) return true;
+	}
+	return false;
+}
+
+/** The declaration line of a Python function — the braceless rules below are written for it. */
+const DEF_LINE_RE = /^\s*(async\s+)?def\s+\w+/;
+
+/** Code (not a blank, not a comment) from `from` to the end of the line — quotes honoured. */
+function hasCodeAfter(line: string, from: number): boolean {
+	let quote = '';
+	for (let k = from; k < line.length; k++) {
+		const ch = line[k];
+		if (quote) {
+			if (ch === '\\') k++;
+			else if (ch === quote) quote = '';
+		} else if (ch === '\'' || ch === '"') quote = ch;
+		else if (ch === '#') return false;
+		else if (ch !== ' ' && ch !== '\t') return true;
+	}
+	return false;
+}
+
+/**
+ * The line that closes the parameter list of a Python `def` also carries its body: `) -> int: ...`,
+ * the stub of an overload or of an abstract method. The declaration then ends on this line. Measured
+ * 2026-12-19 (audit of the signature walk against the Python tokenizer, anyio `abc/_tasks.py`): read
+ * as a signature whose body starts below, the block took the indent of the next declaration for its
+ * body indent and ran to the end of the enclosing class.
+ */
+function defBodyOnSignatureCloseLine(line: string): boolean {
+	let depth = 0;
+	let closed = false;
+	let quote = '';
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (quote) {
+			if (ch === '\\') k++;
+			else if (ch === quote) quote = '';
+		} else if (ch === '\'' || ch === '"') quote = ch;
+		else if (ch === '#') return false;
+		else if (ch === '(' || ch === '[' || ch === '{') depth++;
+		else if (ch === ')' || ch === ']' || ch === '}') {
+			if (depth > 0) depth--;
+			else if (ch === ')') closed = true;
+		} else if (ch === ':' && closed && depth === 0) {
+			return hasCodeAfter(line, k + 1);
+		}
 	}
 	return false;
 }
@@ -1252,6 +1299,8 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 				const sig = signatureBraceDelta(line, signature);
 				if (signature.paren > 0 && !sig.inWrapper) { inSignature = true; continue; }
 				inSignature = sig.inWrapper;
+				// The line that closes the signature of a Python `def` and carries its body ends the declaration.
+				if (!sig.inWrapper && DEF_LINE_RE.test(lines[startIdx]) && defBodyOnSignatureCloseLine(line)) { endIdx = i; break; }
 				depth += sig.delta;
 				if (sig.opens) opened = true;
 				if (sig.ends && !nextCodeLineOpensBrace(lines, i)) { endIdx = i; break; }
