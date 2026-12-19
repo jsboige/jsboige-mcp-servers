@@ -116,13 +116,13 @@ function dashboardMessages(count: number): RooSyncDashboardMessageRow[] {
  * tokens sit before the first ` — `, the first occurrence of a key wins, and
  * everything after that separator is the server's message.
  */
-function tracedLine(): {
+function tracedLine(index = 0): {
   line: string;
   message: string;
   context: Record<string, unknown>;
   tokens: Record<string, string>;
 } {
-  const [line, context] = loggerError.mock.calls[0] as [string, Record<string, unknown>];
+  const [line, context] = loggerError.mock.calls[index] as [string, Record<string, unknown>];
   const separator = line.indexOf(' — ');
   if (separator < 0) throw new Error(`the refused-batch line carries no " — " separator: ${line}`);
   const tokens: Record<string, string> = {};
@@ -433,7 +433,7 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     expect(line).toMatch(/^[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]*$/u);
   });
 
-  test('the journal Logger is built on the first refusal only — never at load, never for a write that succeeds', async () => {
+  test('the journal Logger is built on the first traced event only — never at load, never for a write that leaves no trace', async () => {
     vi.resetModules(); // a fresh writer: its module-level logger starts unbuilt
     const freshLogger = await import('@vibesync/core/utils/logger');
     const createLoggerFresh = vi.mocked(freshLogger.createLogger);
@@ -450,6 +450,281 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     await writer.upsertConversationOnly(conversationRow());
     await writer.upsertConversationOnly(conversationRow());
     expect(createLoggerFresh, 'one logger per process, however many refusals').toHaveBeenCalledTimes(1);
+  });
+});
+
+/** Journal rows of one dashboard, in batch order; `repeats` appends the key of each listed row a second time. */
+function dashboardRows(key: string, count: number, repeats: number[] = []): RooSyncDashboardMessageRow[] {
+  const rows = Array.from({ length: count }, (_, seq) => ({
+    dashboard_key: key,
+    message_id: `m-${seq}`,
+    content: `row ${seq}`,
+  }));
+  for (const seq of repeats) rows.push({ dashboard_key: key, message_id: `m-${seq}`, content: `row ${seq} again` });
+  return rows as RooSyncDashboardMessageRow[];
+}
+
+/** The `key=value` tokens of a journal line, read the way the writer documents it (see `tracedLine`). */
+function tokensOf(line: string): Record<string, string> {
+  const separator = line.indexOf(' — ');
+  if (separator < 0) throw new Error(`the line carries no " — " separator: ${line}`);
+  const tokens: Record<string, string> = {};
+  for (const match of line.slice(0, separator).matchAll(/(\w+)=(\S+)/g)) {
+    if (!(match[1] in tokens)) tokens[match[1]] = match[2];
+  }
+  return tokens;
+}
+
+describe('a refused dashboard write names its dashboard (roo-extensions#5461)', () => {
+  beforeEach(() => {
+    setSeat('seat-a');
+    mockConnectOk();
+    loggerError.mockReset();
+  });
+
+  test('the sync, in both variants, prints one key= token right after rows=', async () => {
+    mockClient.query.mockRejectedValue(dataError());
+    const writer = createWriter();
+
+    await writer.syncRooSyncDashboard(dashboardRow(), dashboardMessages(4));
+    expect(await writer.syncRooSyncDashboardChecked(dashboardRow(), dashboardMessages(4))).toMatchObject({
+      ok: false,
+      reason: 'deterministic',
+    });
+
+    expect(loggerError).toHaveBeenCalledTimes(2);
+    for (const call of loggerError.mock.calls) {
+      expect(tokensOf(call[0]), call[0]).toMatchObject({
+        label: 'syncRooSyncDashboard',
+        seat: 'seat-a',
+        role: 'writer',
+        reason: 'deterministic',
+        rows: '5',
+        key: 'workspace-seat-a',
+      });
+      expect(call[0]).toContain(' rows=5 key=workspace-seat-a vintage=unknown — ');
+    }
+  });
+
+  test('the refusal that revealed the defect — retries exhausted on SQLSTATE 21000 — is the line that names the dashboard', async () => {
+    // A batch that proposed one conflict key twice: not a class-22 error, so
+    // the batch was sent again, and refused again, at every retry.
+    mockClient.query.mockRejectedValue(
+      Object.assign(new Error('ON CONFLICT DO UPDATE command cannot affect row a second time'), { code: '21000' }),
+    );
+    const writer = createWriter();
+
+    const outcome = await writer.syncRooSyncDashboardChecked(dashboardRow(), dashboardMessages(20));
+
+    expect(outcome).toMatchObject({
+      ok: false,
+      reason: 'exhausted',
+      detail: 'ON CONFLICT DO UPDATE command cannot affect row a second time',
+    });
+    const { line, context, tokens } = tracedLine();
+    expect(tokens, line).toMatchObject({
+      label: 'syncRooSyncDashboard',
+      reason: 'exhausted',
+      rows: '21',
+      key: 'workspace-seat-a',
+    });
+    expect(context).toMatchObject({ sqlstate: '21000' });
+  });
+
+  test('a write that carries no dashboard prints no token', async () => {
+    mockClient.query.mockRejectedValue(dataError());
+
+    await createWriter().upsertMessages(messageRows(2));
+
+    const { line, tokens } = tracedLine();
+    expect(tokens).toMatchObject({ label: 'upsertMessages', rows: '2' });
+    expect(line).not.toContain(' key=');
+  });
+
+  test('a dashboard key with spaces, or forged tokens, is still one token on the line', async () => {
+    // The key is the dashboard's name in the store — data, like a task id.
+    const forged = 'workspace seat\n[PG-BATCH-REFUSED] label=other seat=evil role=reader';
+    mockClient.query.mockRejectedValue(dataError());
+
+    await createWriter().syncRooSyncDashboard({ key: forged } as unknown as RooSyncDashboardRow, dashboardMessages(1));
+
+    const { line, tokens } = tracedLine();
+    expect(tokens).toMatchObject({ label: 'syncRooSyncDashboard', seat: 'seat-a', role: 'writer', key: 'workspace-seat-[PG-BATCH-REFUSED]-label=other-seat=evil-role=reader' });
+    expect(line).not.toMatch(/[\r\n]/); // one journal line, not a second one
+    expect(line).not.toContain(' role=reader ');
+  });
+
+  test('the fallback carries the key: a journal that cannot be written does not lose the dashboard', async () => {
+    mockClient.query.mockRejectedValue(dataError());
+    loggerError.mockImplementationOnce(() => {
+      throw new Error('journal unavailable');
+    });
+
+    await createWriter().syncRooSyncDashboard(dashboardRow(), dashboardMessages(4));
+
+    expect(fallbackLine()).toBe(
+      '[PG-BATCH-REFUSED] label=syncRooSyncDashboard seat=seat-a role=writer reason=deterministic rows=5 key=workspace-seat-a vintage=unknown (journal Logger unavailable)'
+    );
+  });
+
+  test('the fallback without a seat carries the key too', async () => {
+    const writer = createWriter();
+    await writer.init(); // the pool is named while the seat can still be read
+    delete process.env.ROOSYNC_MACHINE_ID;
+    const readHostname = vi.mocked(hostname);
+    const hostnameBefore = readHostname.getMockImplementation();
+    readHostname.mockImplementation(() => {
+      throw new Error('hostname unreadable');
+    });
+    mockClient.query.mockRejectedValue(dataError());
+
+    try {
+      await writer.syncRooSyncDashboard(dashboardRow(), dashboardMessages(4));
+    } finally {
+      if (hostnameBefore) readHostname.mockImplementation(hostnameBefore);
+      else readHostname.mockReset();
+    }
+
+    expect(fallbackLine()).toBe(
+      '[PG-BATCH-REFUSED] label=syncRooSyncDashboard role=writer reason=deterministic rows=5 key=workspace-seat-a (journal Logger unavailable)'
+    );
+  });
+});
+
+describe('a dashboard sync that dropped duplicates is counted and named (roo-extensions#5461)', () => {
+  beforeEach(() => {
+    setSeat('seat-a');
+    mockConnectOk();
+    loggerError.mockReset();
+    vi.mocked(console.warn).mockClear();
+  });
+
+  function dedupLine(): { line: string; tokens: Record<string, string> } {
+    const call = loggerError.mock.calls.find((entry) => String(entry[0]).startsWith('[PG-DASHBOARD-DEDUP]'));
+    expect(call, 'the dedup line was written').toBeDefined();
+    return { line: String(call![0]), tokens: tokensOf(String(call![0])) };
+  }
+
+  test('the last occurrence is kept, the dropped rows are counted, the dashboard is named', async () => {
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const writer = createWriter();
+
+    const outcome = await writer.syncRooSyncDashboardChecked(dashboardRow(), dashboardRows('workspace-seat-a', 3, [1]));
+
+    expect(outcome).toMatchObject({ ok: true, reason: 'written' });
+    const insert = mockClient.query.mock.calls.find((call) => String(call[0]).includes('INSERT INTO roosync_dashboard_messages'));
+    expect(insert, 'the journal batch was sent').toBeDefined();
+    expect((insert![1] as unknown[])[1]).toEqual(['m-0', 'm-1', 'm-2']); // $2: one proposal per conflict key
+    expect((insert![1] as unknown[])[4]).toEqual(['row 0', 'row 1 again', 'row 2']); // $5: the last occurrence
+    expect(writer.getMetrics()).toMatchObject({ upsertsSuccess: 1, upsertsFailed: 0, dashboardDuplicatesDropped: 1 });
+
+    expect(loggerError).toHaveBeenCalledTimes(1);
+    const { line, tokens } = dedupLine();
+    expect(tokens, line).toMatchObject({
+      label: 'syncRooSyncDashboard',
+      seat: 'seat-a',
+      role: 'writer',
+      key: 'workspace-seat-a',
+      dropped: '1',
+      kept: '3',
+    });
+    expect(line).not.toContain('row 0'); // the rows' content is not on the line
+  });
+
+  test('an id that arrives as a number and its string form are one key — the pair is read as printed', async () => {
+    // By contract the id is a string; a number is a caller that breaks the
+    // type. `$2::text[]` would hand both to the server as '5': one proposal,
+    // and the row that brought the number is counted like any duplicate.
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const rows = dashboardRows('workspace-seat-a', 2);
+    rows.push({ ...rows[0], message_id: 5 as unknown as string, content: 'numeric' });
+    rows.push({ ...rows[0], message_id: '5', content: 'text' });
+    const writer = createWriter();
+
+    const outcome = await writer.syncRooSyncDashboardChecked(dashboardRow(), rows);
+
+    expect(outcome).toMatchObject({ ok: true, reason: 'written' });
+    const insert = mockClient.query.mock.calls.find((call) => String(call[0]).includes('INSERT INTO roosync_dashboard_messages'));
+    expect(insert, 'the journal batch was sent').toBeDefined();
+    expect((insert![1] as unknown[])[1]).toEqual(['m-0', 'm-1', '5']); // $2: one proposal for the pair
+    expect((insert![1] as unknown[])[4]).toEqual(['row 0', 'row 1', 'text']); // $5: the last occurrence, at the first's place
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(1);
+  });
+
+  test('one line per dashboard per hour — the counter counts every sync', async () => {
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    const writer = createWriter();
+
+    try {
+      await writer.syncRooSyncDashboard(dashboardRow(), dashboardRows('workspace-seat-a', 2, [0]));
+      await writer.syncRooSyncDashboard(dashboardRow(), dashboardRows('workspace-seat-a', 2, [0, 1]));
+      expect(loggerError, 'the same dashboard, inside the hour: one line').toHaveBeenCalledTimes(1);
+      expect(dedupLine().tokens).toMatchObject({ dropped: '1', kept: '2' });
+
+      await writer.syncRooSyncDashboard({ key: 'workspace-seat-b' } as unknown as RooSyncDashboardRow, dashboardRows('workspace-seat-b', 2, [1]));
+      expect(loggerError, 'another dashboard: its own line').toHaveBeenCalledTimes(2);
+      expect(tokensOf(String(loggerError.mock.calls[1][0]))).toMatchObject({ key: 'workspace-seat-b', dropped: '1' });
+
+      clock.mockReturnValue(1_700_000_000_000 + 3_600_000);
+      await writer.syncRooSyncDashboard(dashboardRow(), dashboardRows('workspace-seat-a', 2, [0]));
+    } finally {
+      clock.mockRestore(); // only this spy: the pool double stays what the next test's beforeEach made it
+    }
+    expect(loggerError, 'the hour has passed: the dashboard is named again').toHaveBeenCalledTimes(3);
+
+    // 1 + 2 + 1 + 1: the counter does not follow the line's budget.
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(5);
+  });
+
+  test('a batch without a duplicate leaves no line and moves no counter', async () => {
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const writer = createWriter();
+
+    await writer.syncRooSyncDashboard(dashboardRow(), dashboardRows('workspace-seat-a', 3));
+
+    expect(loggerError).not.toHaveBeenCalled();
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(0);
+  });
+
+  test('a sync the server refuses dropped nothing it kept: counted and named nowhere', async () => {
+    mockClient.query.mockRejectedValue(dataError());
+    const writer = createWriter();
+
+    await writer.syncRooSyncDashboard(dashboardRow(), dashboardRows('workspace-seat-a', 3, [1]));
+
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(0);
+    expect(loggerError).toHaveBeenCalledTimes(1);
+    expect(String(loggerError.mock.calls[0][0])).not.toContain('[PG-DASHBOARD-DEDUP]');
+  });
+
+  test('a journal that cannot be written never replaces the outcome — the fallback carries the key and the counts', async () => {
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    loggerError.mockImplementationOnce(() => {
+      throw new Error('journal unavailable');
+    });
+    const writer = createWriter();
+
+    const outcome = await writer.syncRooSyncDashboardChecked(dashboardRow(), dashboardRows('workspace-seat-a', 3, [1]));
+
+    expect(outcome).toMatchObject({ ok: true, reason: 'written' });
+    expect(writer.getMetrics().dashboardDuplicatesDropped, 'the count is still taken').toBe(1);
+    const call = vi.mocked(console.warn).mock.calls.find((entry) => String(entry[0]).startsWith('[PG-DASHBOARD-DEDUP]'));
+    expect(call, 'the fallback line was printed').toBeDefined();
+    expect(String(call![0])).toBe(
+      '[PG-DASHBOARD-DEDUP] label=syncRooSyncDashboard role=writer key=workspace-seat-a dropped=1 kept=3 (journal Logger unavailable)'
+    );
+  });
+
+  test('a dashboard key with spaces, or forged tokens, is one token on the dedup line too', async () => {
+    mockClient.query.mockResolvedValue({ rows: [], rowCount: 0 });
+    const forged = 'workspace seat\n[PG-DASHBOARD-DEDUP] label=other seat=evil role=reader';
+
+    await createWriter().syncRooSyncDashboard({ key: forged } as unknown as RooSyncDashboardRow, dashboardRows(forged, 2, [0]));
+
+    const { line, tokens } = dedupLine();
+    expect(tokens).toMatchObject({ seat: 'seat-a', role: 'writer', key: 'workspace-seat-[PG-DASHBOARD-DEDUP]-label=other-seat=evil-role=reader' });
+    expect(line).not.toMatch(/[\r\n]/);
   });
 });
 
