@@ -1069,6 +1069,51 @@ function countParens(line: string): number {
 }
 
 /**
+ * The declaration line opens its BODY and, further on the same line, a parenthesis it does not close —
+ * `function f() { return foo(`, `class A { m() { return call({`. The brace that matters sits before
+ * that parenthesis: the line is a body line, not the head of a multi-line signature, and is walked as
+ * before the signature walk existed. Measured 2026-12-19 (independent review of the first version): as
+ * a signature line it lost its own body brace and the block ran to the next declaration.
+ * A brace met before any parenthesis closed on the line is not a body — `function f<T extends {`
+ * opens a type, the line is still a signature head.
+ */
+function declarationOpensBody(line: string): boolean {
+	let paren = 0;
+	let closedGroup = false;
+	for (const ch of line) {
+		if (ch === '(') paren++;
+		else if (ch === ')') {
+			if (paren > 0 && --paren === 0) closedGroup = true;
+		} else if (ch === '{' && paren === 0 && closedGroup) return true;
+	}
+	return false;
+}
+
+/**
+ * A Python `def` header ends at its first colon outside any bracket. Code that follows on the same
+ * line is already the body, and a parenthesis it leaves open belongs to the body, not to the
+ * signature. Live shape (sk-agent `test_rate_limit.py`, 2026-12-19): `def _gated_agent(…):    return AgentConfig(`
+ * — read as a signature, the block ran to the forward bound over the declarations that follow.
+ */
+function defHeaderClosedOnLine(line: string): boolean {
+	if (!/^\s*(async\s+)?def\s+\w+/.test(line)) return false;
+	let depth = 0;
+	let quote = '';
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (quote) {
+			if (ch === '\\') k++;
+			else if (ch === quote) quote = '';
+		} else if (ch === '\'' || ch === '"') quote = ch;
+		else if (ch === '#') return false;
+		else if (ch === '(' || ch === '[' || ch === '{') depth++;
+		else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
+		else if (ch === ':' && depth === 0) return true;
+	}
+	return false;
+}
+
+/**
  * Comment-only line (line, block and JSDoc comment, `#` comment): it carries no signature syntax.
  * A `*args` / `**kwargs` parameter is not one — the `*` must be followed by a space or `/`.
  */
@@ -1087,7 +1132,9 @@ const COMMENT_LINE_RE = /^\s*(\/\/|\/\*|\*(?:\s|$|\/)|#)/;
  * `ends`: a brace group opened between the parentheses on an EARLIER line closes on the very line
  * where the parentheses close, and no brace opens after them. The parentheses were then not a
  * parameter list but the wrapping of a body — `const x = (() => { … })()`, `const y = () => ({ … })` —
- * and the declaration ends on this line, as it did before the signature walk existed.
+ * and the declaration ends on this line, as it did before the signature walk existed. Unless the body
+ * opens on the next code line (see `nextCodeLineOpensBrace`): the group was then a destructured
+ * parameter spanning lines, `function f(` / `{ value` / `}: Options)` / `{`.
  *
  * A parenthesis opened AFTER an arrow wraps the body the arrow returns — a JSX tree, an object
  * literal — it is not a parameter list. `inWrapper` marks a line of that body: it carries no depth,
@@ -1130,6 +1177,19 @@ function signatureBraceDelta(
 		inWrapper: state.paren > 0 && state.afterArrow,
 		closesWrapper: wrapperAtLineStart && state.paren === 0
 	};
+}
+
+/**
+ * The next line carrying code (blank and comment-only lines skipped) starts with a brace: the body of
+ * the declaration opens on a line of its own.
+ */
+function nextCodeLineOpensBrace(lines: string[], idx: number): boolean {
+	for (let j = idx + 1; j < lines.length; j++) {
+		const trimmed = lines[j].trim();
+		if (trimmed === '' || COMMENT_LINE_RE.test(lines[j])) continue;
+		return trimmed.startsWith('{');
+	}
+	return false;
 }
 
 function leadingWhitespace(line: string): number {
@@ -1180,7 +1240,11 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 		for (let i = startIdx; i <= endIdx; i++) {
 			const line = lines[i];
 			let closesSignature = false;
-			const opensSignature = i === startIdx && !COMMENT_LINE_RE.test(line) && countParens(line) > 0;
+			// The declaration line of a multi-line signature: it leaves a parenthesis open, and that parenthesis
+			// is not opened by a body already started on the line (brace language: `declarationOpensBody`;
+			// Python: the header is closed by its colon, `defHeaderClosedOnLine`).
+			const opensSignature = i === startIdx && !COMMENT_LINE_RE.test(line) && countParens(line) > 0
+				&& !declarationOpensBody(line) && !defHeaderClosedOnLine(line);
 			if (opensSignature || inSignature) {
 				// The declaration line of a multi-line signature, or a line of its parameter list:
 				// the braces between the parentheses are types, a comment-only line carries no syntax.
@@ -1190,7 +1254,7 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 				inSignature = sig.inWrapper;
 				depth += sig.delta;
 				if (sig.opens) opened = true;
-				if (sig.ends) { endIdx = i; break; }
+				if (sig.ends && !nextCodeLineOpensBrace(lines, i)) { endIdx = i; break; }
 				// The line that closes a body wrapper at the indent of its declaration ends the block with it.
 				if (sig.closesWrapper && bodyIndent !== null && leadingWhitespace(line) < bodyIndent) { endIdx = i; break; }
 				// The line that closes a parameter list sets no body indent: the body starts after it.

@@ -3793,6 +3793,119 @@ describe('#3344 transport resilience + hash convergence', () => {
 			}
 		});
 
+		test('computeBlockRange: a body opened on the declaration line is walked as before, even when a call stays open on that line', () => {
+			// Regression witnesses of the first version (independent review, 2026-12-19): the declaration line
+			// left a parenthesis open, the signature walk took the line and lost its own body brace — the
+			// block ran past the closing brace ({0, 5}, {0, 6}, and {0, 2} for the third shape).
+			const oneLine = [
+				'function f() { return foo(',   // idx 0 — body brace BEFORE the open call parenthesis
+				'  1',                          // idx 1 — ANCHOR
+				');',
+				'}',                            // idx 3
+				'',
+				'function g() {',
+				'  return 2;',
+				'}'
+			];
+			expect(computeBlockRange(oneLine, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+			const method = [
+				'class A { m() { return foo(',  // idx 0 — class brace, parameter list closed, then the body brace
+				'  1',                          // idx 1 — ANCHOR
+				');',
+				'}',
+				'}',                            // idx 4
+				'',
+				'class B {',
+				'}'
+			];
+			expect(computeBlockRange(method, 1)).toEqual({ startIdx: 0, endIdx: 4 });
+			const objectArgument = [
+				'function f() { return call({', // idx 0 — brace opened between the parentheses of the body
+				'  a: 1',
+				'});',
+				'}'                             // idx 3
+			];
+			expect(computeBlockRange(objectArgument, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a destructured parameter closing with the signature does not end the declaration when the body opens on the next line', () => {
+			// Same defect as the VectorIndexer case, with the body brace on its own line: the brace group opened
+			// on an earlier parameter line closes on the line where the parentheses close. It is a
+			// parameter, not the body wrapper of an IIFE — the next code line opens the body.
+			const named = [
+				'function f(',                 // idx 0
+				'  { value',                   // idx 1 — destructured parameter across lines — ANCHOR
+				'  }: Options)',               // idx 2
+				'{',                           // idx 3 — body brace on its own line
+				'  return value;',             // idx 4
+				'}'                            // idx 5
+			];
+			expect(computeBlockRange(named, 1)).toEqual({ startIdx: 0, endIdx: 5 });
+			const anonymous = [
+				'export default function ({', // idx 0
+				'  value',                    // idx 1 — ANCHOR
+				'}: Props)',                  // idx 2
+				'{',                          // idx 3
+				'  return value;',            // idx 4
+				'}'                           // idx 5
+			];
+			expect(computeBlockRange(anonymous, 1)).toEqual({ startIdx: 0, endIdx: 5 });
+			// A comment between the closing parenthesis and the body brace: same declaration.
+			const commented = [...named.slice(0, 3), '// body', ...named.slice(3)];
+			expect(computeBlockRange(commented, 1)).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
+		test('computeBlockRange: a call closed inside a parameter list that stays open is still a multi-line signature', () => {
+			// Guard of `declarationOpensBody`: a parenthesis group closes on the declaration line, but no
+			// brace sits outside the parentheses — the parameter list is open, the line is a signature head.
+			// The blank line makes the fallback window differ from the block, so an over-firing guard fails.
+			const lines = [
+				'export function f<T>(a: T = make({ x: 1 }),',   // idx 0
+				'  b: T,',                                       // idx 1
+				'): void {',                                     // idx 2
+				'  run(a, b);',                                  // idx 3
+				'',                                              // idx 4
+				'  run(b, a);',                                  // idx 5 — ANCHOR
+				'}'                                              // idx 6
+			];
+			expect(computeBlockRange(lines, 5)).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
+		test('computeBlockRange: a Python def whose header closes on its own line is not a multi-line signature', () => {
+			// Live shape (sk-agent test_rate_limit.py, 2026-12-19, found by re-reading the blocks the signature
+			// walk lengthened): the header is closed by its colon, the one-line body opens a call. Read as a
+			// signature, the block ran to the forward bound, over the declarations that follow ({0, 8} here).
+			const py = [
+				'def _gated_agent(agent_id: str = "a-gated", max_calls: int = 3, window_s: int = 100):    return AgentConfig(',   // idx 0
+				'        id=agent_id,',                                                        // idx 1 — ANCHOR
+				'        model="m-x",',
+				'        rate_limit=RateLimitConfig(max_calls=max_calls, window_s=window_s),',
+				'    )',                                                                        // idx 4
+				'',
+				'',
+				'def _gate_manager(agent=None):',                                                 // idx 7
+				'    return build()'
+			];
+			// The walk of a braceless declaration closes on the dedent of the closing parenthesis: that line
+			// is left out, as before the signature walk existed — no regression is the goal, not a better cut.
+			expect(computeBlockRange(py, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a Python def whose parameter list stays open is still a multi-line signature', () => {
+			// Guard of `defHeaderClosedOnLine`: a colon met inside a bracket (a default value, a lambda) or
+			// after a comment marker does not close the header. The blank line makes the fallback window
+			// differ from the block, so an over-firing guard fails.
+			const py = [
+				'def build(config: dict = {"mode": "fast"}, factory=lambda value: value,  # noqa: C901',   // idx 0
+				'        fallback=None):',                                                     // idx 1
+				'    """Build."""',                                                            // idx 2
+				'    return config, factory, fallback',                                         // idx 3
+				'',                                                                            // idx 4
+				'    return fallback',                                                         // idx 5 — ANCHOR
+			];
+			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 0, endIdx: 5 });
+		});
+
 		test('verifyAnchor: segment chunk (substring of a long line) verifies via containment', () => {
 			const lines = ['const config = {"qdrant": "localhost:6333", "pg": "postgres://user:pass@host/db", "retries": 3};'];
 			// A segment chunk of that line — not equal to the whole line, but contained in it
