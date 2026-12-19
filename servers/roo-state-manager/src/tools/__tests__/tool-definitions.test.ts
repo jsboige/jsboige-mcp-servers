@@ -591,6 +591,20 @@ describe('tool-definitions.ts — Schema Validation', () => {
         });
     });
 
+    // jsboige-mcp-servers#2235 — same class as #5208: the pitfall lives in the notes the
+    // served description points to (the published schema is under a size ratchet, so the
+    // parameter descriptions cannot carry it). A `view` paged with startIndex/endIndex
+    // used to render the whole thread; the handler test pins the refusal, this pins the
+    // note that tells the caller which parameters page a `view`.
+    describe('#2235 drift-guard — conversation_browser notes name the summarize-only range', () => {
+        it('served notes say startIndex/endIndex are summarize-only and name the view bounds', () => {
+            expect(conversationBrowserDefinition.description).toContain('docs/TOOL-CONTRACT-NOTES.md#conversation-browser');
+            const notes = readFileSync(new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url), 'utf-8');
+            expect(notes).toMatch(/`startIndex`\/`endIndex` are `summarize`-only/);
+            expect(notes).toMatch(/`view` refuses them[^]*?`messageStart`[^]*?`messageEnd`/);
+        });
+    });
+
     // #5208 — same class as #1038/#3254/#4352, on the DESCRIPTION: the #4769
     // (relay mode) and #5201 (per-request fallback) corrections were written
     // into the tool object's description, which tools/list never serves. The
