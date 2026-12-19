@@ -5480,44 +5480,102 @@ REVISION_VIEW_CAP = 90_000
 # ms#2118, decision (a) of 19/12: the window is SHARED between a cell's outputs. Cut as one
 # text, a long first output (a JSON display of 1 466 canonical characters, a 6 800-character
 # log stream) filled the 1 500 characters and hid the decisive stream after it (measured on
-# po-2028, 07/12). Beyond this many outputs, the first and last REVISION_OUT_EDGE share the
-# window and the middle ones are counted in one declared line: interleaved stdout/stderr
-# makes cells of hundreds of outputs, and one cut marker per output would outgrow the cap.
+# po-2028, 07/12). REVISION_OUT_EDGE outputs at each end of the cell are never hidden. An
+# output is shown cut only with REVISION_OUT_MIN characters or more -- below that a cut is
+# worth less than its marker -- except at the ends when the cap leaves no choice. Interleaved
+# stdout/stderr makes cells of hundreds of outputs: what the cap cannot show that way is
+# hidden, as few as it forces, and counted in one declared line. ms#2283 review, 19/12: a
+# fixed edge of 5 hid the middle whatever the budget -- 10 of 300 outputs of 18 characters
+# (180 of 1 500 characters), where the old cut showed 79; the window now shows 79 again.
 REVISION_OUT_EDGE = 5
+REVISION_OUT_MIN = 200
+
+
+def _water_shares(lens: list[int], budget: int) -> list[int]:
+    """`budget` characters shared between outputs of these lengths: the shortest served first,
+    each takes min(its length, an equal share of what is left). The sum never exceeds the
+    budget, so no output starves the ones after it and none is cut more than another."""
+    alloc = [0] * len(lens)
+    left = budget
+    for rank, j in enumerate(sorted(range(len(lens)), key=lambda k: (lens[k], k))):
+        alloc[j] = min(lens[j], max(0, left // (len(lens) - rank)))
+        left -= alloc[j]
+    return alloc
+
+
+def _window_kept(lens: list[int], cap: int) -> list[int]:
+    """The outputs the window shows, in output order. The first and last REVISION_OUT_EDGE are
+    never hidden. A shown output takes its length, or REVISION_OUT_MIN when it is longer (it
+    is not cut below that); the newlines between the shown outputs count too. As many of the
+    other outputs as fit that way are shown too, taken from the two ends inward and as evenly
+    as possible; the ones that do not fit are hidden, one run in the middle -- nothing is
+    hidden that the cap could still show beside the ones shown. When even the ends do not fit
+    they are shown alone, cut at what is left."""
+    n = len(lens)
+    e = REVISION_OUT_EDGE
+    if n <= 2 * e:
+        return list(range(n))
+    need = [min(l, REVISION_OUT_MIN) for l in lens]
+    middle = list(range(e, n - e))
+    m = len(middle)
+    head = [0]                              # head[a]: what the a middle outputs nearest the start take
+    for j in middle:
+        head.append(head[-1] + need[j])
+    tail = [0]                              # tail[b]: what the b middle outputs nearest the end take
+    for j in reversed(middle):
+        tail.append(tail[-1] + need[j])
+    ends = sum(need[:e]) + sum(need[n - e:])
+    room = cap - ends - (2 * e - 1)         # what the middle may take, its newlines included
+    best, best_ab = (-1, 0, 0), (0, 0)      # the most outputs shown, the ends balanced, the end first
+    b = m
+    for a in range(m + 1):
+        b = min(b, m - a)
+        while b >= 0 and head[a] + tail[b] + a + b > room:
+            b -= 1
+        if b < 0:
+            break                           # the a nearest the start alone do not fit: no larger a does
+        cand = (a + b, -abs(a - b), b)
+        if cand > best:
+            best, best_ab = cand, (a, b)
+    a, b = best_ab
+    return list(range(e)) + middle[:a] + middle[m - b:] + list(range(n - e, n))
 
 
 def _shared_window(texts: list[str], cap: int) -> str:
-    """The texts of a cell's outputs as the reviser sees them, within `cap` characters of
-    content. Under the cap: the plain join, exactly `_outputs_text`. Over it: the window is
-    shared by water-filling -- the short outputs are shown whole, the long ones split what is
-    left equally -- so every output keeps a share and none starves the ones after it. Each
-    cut is declared where it falls; a cell with a single output reads exactly as before."""
+    """The texts of a cell's outputs as the reviser sees them. Under the cap: the plain join,
+    exactly `_outputs_text`. Over it, a cell with a single output reads as it ever did: cut
+    at the cap, the cut declared. With several outputs the window is SHARED by water-filling
+    -- the short outputs whole, the long ones splitting what is left equally -- so none
+    starves the ones after it; the ends are never hidden; when the outputs are too many for
+    that, the middle is hidden, as few as the cap forces, and counted in one declared line.
+
+    THE CAP BOUNDS THE CONTENT, NOT THE RESULT. At most `cap` characters of the cell's own
+    text are shown -- its outputs and the newlines between them. The markers that declare the
+    cuts and the hidden run come on top, as they always did for a single output. They are
+    bounded by construction: a shown output is not cut below REVISION_OUT_MIN, so at
+    REVISION_OUT_CAP there are at most 10 cut markers (the 10 ends) and one count line. Measured
+    19/12 over 1 008 windows (2 to 5 000 outputs, lengths to 9 000, caps 10 to 5 000): the
+    longest result is REVISION_OUT_CAP + 670 characters, the 10 ends all cut."""
     whole = "\n".join(texts)
     if len(whole) <= cap:
         return whole
-    if len(texts) == 1:
-        return whole[:cap] + f"\n…[sortie tronquée : {len(whole) - cap} caractères non affichés]"
     n = len(texts)
-    idx = list(range(n))
-    middle: list[int] = []
-    if n > 2 * REVISION_OUT_EDGE:
-        middle = idx[REVISION_OUT_EDGE:n - REVISION_OUT_EDGE]
-        idx = idx[:REVISION_OUT_EDGE] + idx[n - REVISION_OUT_EDGE:]
-    alloc: dict[int, int] = {}
-    left = cap
-    for rank, k in enumerate(sorted(idx, key=lambda j: (len(texts[j]), j))):
-        alloc[k] = min(len(texts[k]), left // (len(idx) - rank))
-        left -= alloc[k]
+    if n == 1:
+        return whole[:cap] + f"\n…[sortie tronquée : {len(whole) - cap} caractères non affichés]"
+    lens = [len(t) for t in texts]
+    kept = _window_kept(lens, cap)
     shown: list[str] = []
-    for k in idx:
-        if middle and k == n - REVISION_OUT_EDGE:
-            hidden = sum(len(texts[j]) for j in middle)
-            shown.append(f"…[sorties {middle[0] + 1} à {middle[-1] + 1} sur {n} non affichées :"
-                         f" {hidden} caractères]")
-        t, a = texts[k], alloc[k]
-        shown.append(t if a >= len(t) else
-                     t[:a] + f"\n…[sortie tronquée ({k + 1}/{n}) : {len(t) - a} caractères"
-                             f" non affichés]")
+    prev = -1
+    for k, a in zip(kept, _water_shares([lens[k] for k in kept], cap - (len(kept) - 1))):
+        if k - prev > 1:                    # outputs hidden here, counted where they fall
+            hidden = sum(lens[prev + 1:k])
+            which = (f"sortie {prev + 2} sur {n} non affichée" if k - prev == 2 else
+                     f"sorties {prev + 2} à {k} sur {n} non affichées")
+            shown.append(f"…[{which} : {hidden} caractères]")
+        shown.append(texts[k] if a >= lens[k] else
+                     texts[k][:a] + f"\n…[sortie tronquée ({k + 1}/{n}) : {lens[k] - a}"
+                                    f" caractères non affichés]")
+        prev = k
     return "\n".join(shown)
 
 
