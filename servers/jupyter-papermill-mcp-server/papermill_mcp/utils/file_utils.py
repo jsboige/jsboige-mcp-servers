@@ -1087,7 +1087,10 @@ class FileUtils:
         included), cell ids, the other metadata, line endings -- is written
         back as it was read: the file is spliced, not re-serialized. A value
         already in place rewrites nothing. The object the member enters is
-        never re-laid out, so no layout is refused.
+        never re-laid out, so no layout is refused. A ``metadata`` key
+        written twice at the root of the notebook is not refused either:
+        the last block is the one ``json.loads`` reads, and the one that
+        receives the id; the earlier block is left as it was read.
 
         Args:
             path: Notebook file to rewrite

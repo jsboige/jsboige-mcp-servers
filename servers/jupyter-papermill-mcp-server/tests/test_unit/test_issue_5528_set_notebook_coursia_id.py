@@ -180,6 +180,11 @@ def _entries(tmp_path):
     return [entry.name for entry in tmp_path.iterdir()]
 
 
+def _with_an_earlier_metadata(text):
+    """The same notebook text, with a second ``metadata`` key written before it."""
+    return '{"metadata": {"foo": 1},' + text[1:]
+
+
 @pytest.fixture
 def service():
     return NotebookService(MCPConfig())
@@ -532,6 +537,56 @@ class TestIdInserted:
         assert path.read_bytes() == _swapped(
             text, '"metadata": {\n  "language_info"', '"metadata": {' + inserted
         )
+
+
+class TestDuplicatedRootMetadata:
+    # Inherited from the notebook walk and shared with set_kernelspec: a root
+    # key written twice is not refused. json.loads keeps the last block, and
+    # so does the splice; the earlier block is left as it was read.
+    @pytest.mark.asyncio
+    async def test_the_id_of_the_last_block_is_replaced(self, service, tmp_path):
+        path, text = _write(tmp_path, _notebook())
+        duplicated = _with_an_earlier_metadata(text)
+        path.write_bytes(duplicated.encode("utf-8"))
+
+        result = await service.set_coursia_id(str(path), NEW_ID)
+
+        assert (result["changed"], result["created"], result["before"]) == (
+            True,
+            False,
+            OTHER_ID,
+        )
+        after = path.read_bytes()
+        assert after == _swapped(duplicated, json.dumps(OTHER_ID), json.dumps(NEW_ID))
+        assert json.loads(after)["metadata"]["coursia"] == dict(HISTORICAL, id=NEW_ID)
+        assert "foo" not in json.loads(after)["metadata"]
+
+    @pytest.mark.asyncio
+    async def test_the_block_is_created_in_the_last_metadata(self, service, tmp_path):
+        path, text = _write(tmp_path, _notebook(coursia=None))
+        duplicated = _with_an_earlier_metadata(text)
+        path.write_bytes(duplicated.encode("utf-8"))
+
+        result = await service.set_coursia_id(str(path), NEW_ID)
+
+        assert (result["changed"], result["created"], result["before"]) == (
+            True,
+            True,
+            None,
+        )
+        newline = "\n"
+        pad, outdent = LAYOUTS["two-spaces"][1:]
+        # Inserted right after the last metadata object opens, before kernelspec.
+        anchor = '"metadata": {' + newline + outdent + '"kernelspec"'
+        inserted = (
+            newline + outdent + '"coursia": '
+            + _laid_out({"id": NEW_ID}, newline, pad, outdent)
+            + "," + newline + outdent + '"kernelspec"'
+        )
+        after = path.read_bytes()
+        assert after == _swapped(duplicated, anchor, '"metadata": {' + inserted)
+        assert json.loads(after)["metadata"]["coursia"] == {"id": NEW_ID}
+        assert "foo" not in json.loads(after)["metadata"]
 
 
 class TestDryRun:
