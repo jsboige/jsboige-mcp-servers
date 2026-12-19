@@ -789,7 +789,7 @@ def _builders_running(runner) -> bool:
     else:
         argv, images = ["ps", "-eo", "comm="], {name[:-4] for name in BUILDER_IMAGES}
     try:
-        proc = runner(argv, capture_output=True, text=True, errors="replace",
+        proc = runner(argv, capture_output=True, encoding="utf-8", errors="replace",
                       stdin=subprocess.DEVNULL)
     except OSError:
         return True

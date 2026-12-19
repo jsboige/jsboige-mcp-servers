@@ -10,7 +10,7 @@
 """Offline pins for the ``:dep`` page kit (nb_coder_dep_page.py).
 
 No cargo, no kernel, no network: ``build`` and ``run_reference`` get a fake runner that
-answers ``tasklist``, the ``--version`` calls, ``cargo build`` and the runs of the
+answers the host probe, the ``--version`` calls, ``cargo build`` and the runs of the
 "binary"; one test runs the test interpreter itself as the reference. The pins follow the
 kit's contract: an exact ``:dep`` requirement or a refusal; the head and the manifest
 agreeing on the same numbers; the frames compared byte for byte, the missing, duplicated,
@@ -523,14 +523,19 @@ def test_nothing_to_compare_is_an_instrument_error_never_a_pass(expected, runs):
 
 # ---- the reference program: build and run -----------------------------------------------
 
+# The kit probes the host with ``tasklist`` on Windows and ``ps`` elsewhere: the pins name
+# the probe of the host, so that they read the same on both.
+PROBE = "tasklist" if os.name == "nt" else "ps"
+
+
 class Proc:
     def __init__(self, returncode=0, stdout=b"", stderr=b""):
         self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
 
 
 class FakeRunner:
-    """Answers as the host would. ``tasklist``: busy for ``busy`` probes, then free. The
-    ``--version`` calls write into the log they are given. ``cargo build`` exits
+    """Answers as the host would. The probe (``PROBE``): busy for ``busy`` probes, then
+    free. The ``--version`` calls write into the log they are given. ``cargo build`` exits
     ``build_rc`` and lets ``on_build`` play the compiler. A run of the "binary" returns
     ``outputs`` in turn (the last one repeats) with ``run_rc`` and ``run_err``. ``calls``
     and ``envs`` record every argv and the environment it was given."""
@@ -547,11 +552,14 @@ class FakeRunner:
         self.envs.append(kw.get("env"))
         tool = os.path.basename(argv[0]).lower()
         log = kw.get("stdout")                       # the build log for cargo, None when captured
-        if tool == "tasklist":
+        if tool in ("tasklist", "ps"):
             busy, self.busy = self.busy > 0, max(self.busy - 1, 0)
-            row = (b'"cargo.exe","1234","Console","1","12 K"\r\n' if busy
-                   else b'"explorer.exe","4","Console","1","1 K"\r\n')
-            return Proc(0, row, b"")
+            if tool == "tasklist":                     # CSV rows: the image name first
+                rows = (b'"cargo.exe","1234","Console","1","12 K"\r\n',
+                        b'"explorer.exe","4","Console","1","1 K"\r\n')
+            else:                                      # ps -eo comm=: one name a line
+                rows = (b"cargo\n", b"explorer\n")
+            return Proc(0, rows[0] if busy else rows[1], b"")
         if tool in ("cargo", "cargo.exe") and "--version" in argv:
             log.write(b"cargo 1.100.0\n")
             return Proc(0)
@@ -578,7 +586,7 @@ def test_the_build_waits_for_the_other_build_then_builds_under_the_given_env(tmp
     fake, sleeps = FakeRunner(busy=2), []
     env = {"PATH": "C:\\cargo\\bin", "RUSTUP_TOOLCHAIN": "stable"}
     K.build(manifest, log, env, target_dir=target, runner=fake, sleep=sleeps.append, wait_seconds=5)
-    assert [call[0] for call in fake.calls] == ["tasklist"] * 3 + ["cargo", "rustc", "cargo"]
+    assert [call[0] for call in fake.calls] == [PROBE] * 3 + ["cargo", "rustc", "cargo"]
     assert sleeps == [5, 5]
     assert fake.calls[-1] == ["cargo", "build", "--release", "--manifest-path", str(manifest)]
     assert fake.envs[-1] == {"PATH": "C:\\cargo\\bin", "RUSTUP_TOOLCHAIN": "stable",
@@ -606,7 +614,7 @@ def test_without_the_wait_nothing_is_probed(tmp_path):
     fake = FakeRunner(busy=5)
     K.build(manifest, log, {"PATH": "x"}, target_dir=target, wait_for_other_builds=False,
             runner=fake, sleep=None)
-    assert not any(call[0] == "tasklist" for call in fake.calls)
+    assert not any(call[0] == PROBE for call in fake.calls)
 
 
 def test_a_probe_that_cannot_read_the_host_counts_as_busy(tmp_path):
@@ -614,7 +622,7 @@ def test_a_probe_that_cannot_read_the_host_counts_as_busy(tmp_path):
     sleeps = []
 
     def half_blind(argv, **kw):
-        return Proc(1, b"", b"") if argv[0] == "tasklist" else Proc(0)
+        return Proc(1, b"", b"") if argv[0] == PROBE else Proc(0)
     K.build(manifest, log, {"PATH": "x"}, target_dir=target, runner=half_blind,
             sleep=sleeps.append, max_waits=2, wait_seconds=0)
     assert len(sleeps) == 2
@@ -639,6 +647,23 @@ def test_the_posix_probe_reads_process_names(tmp_path, monkeypatch):
         return Proc(0, b"bash\nevcxr\nrust-analyzer\n", b"")
     assert K._builders_running(quiet) is False
     assert seen == [["ps", "-eo", "comm="]] * 3
+
+
+def test_the_windows_probe_reads_image_names(monkeypatch):
+    """The twin of the pin above, pinned to the other host: a POSIX seat reads it too."""
+    monkeypatch.setattr(K.os, "name", "nt")
+    seen = []
+
+    def probe(rows):
+        def run(argv, **kw):
+            seen.append(argv)
+            return Proc(0, rows, b"")
+        return run
+    quiet = b'"explorer.exe","4","Console","1","1 K"\r\n'
+    compiling = quiet + b'"Rustc.exe","77","Console","1","9 K"\r\n'
+    assert K._builders_running(probe(compiling)) is True     # the name matches whatever the case
+    assert K._builders_running(probe(quiet)) is False
+    assert seen == [["tasklist", "/FO", "CSV", "/NH"]] * 2
 
 
 def test_a_failed_build_is_an_instrument_error_and_no_earlier_binary_is_run(tmp_path):
@@ -792,7 +817,7 @@ def test_the_cli_builds_then_passes_with_exit_0_and_writes_the_json(tmp_path, ca
     assert f"notebook : {os.path.abspath(nb)}" in report
     assert "binary   : " + exe in report
     # the probe, the two versions, the build, then one call per run of the binary
-    assert [call[0] for call in runner.calls] == ["tasklist", "cargo", "rustc", "cargo"] + [exe] * 3
+    assert [call[0] for call in runner.calls] == [PROBE, "cargo", "rustc", "cargo"] + [exe] * 3
     recorded = json.loads(out.read_text(encoding="utf-8"))
     assert recorded["pass"] is True and (recorded["runs"], recorded["total"]) == (3, 3)
     assert recorded["head_check"]["applicable"] is False
@@ -935,7 +960,7 @@ def test_a_manifest_that_wraps_an_inline_table_is_still_read():
 
 def test_the_cli_stands_alone_in_isolated_mode():
     proc = subprocess.run([sys.executable, "-I", str(HERE / "nb_coder_dep_page.py"), "--help"],
-                          capture_output=True, text=True, errors="replace")
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
     assert proc.returncode == 0 and "--nb" in proc.stdout and "--no-build" in proc.stdout
 
 
