@@ -174,6 +174,46 @@ def test_bar_plus_pointer_same_notebook_accepted():
     assert r["ok"] and r["forms"] == ["added-final-pointer", "extended-nav-bar"], r
 
 
+SW02_TWIN = "MyIA.AI.Notebooks/SymbolicAI/SemanticWeb/SW-02-RDFBasics-Python.ipynb"
+SW02_BAR = ("**Navigation** : [Index](README.md) | [<< SW-2 C#](SW-02-RDFBasics-CSharp.ipynb)"
+            " | [SW-3 C#](SW-03-GraphOperations-CSharp.ipynb)"
+            " | [SW-3 Python >>](SW-03-GraphOperations-Python.ipynb)\n")
+
+
+def test_generated_extension_of_an_arrowed_bar_passes_the_filter(tmp_path):
+    """CoursIA#33025 (19/12, measured): the generator mirrored `[<< SW-2 C#]`
+    into `[<< SW-2 Rust]`, the filter refused the label (`<` is forbidden), the
+    reseal failed and the APPROVED grain stayed red on `twin-parity-changed`.
+    The generator's own output on the real SW-02 cell-0 bar must now be one
+    canonical shape the filter admits -- the two modules agree end to end."""
+    twin = tmp_path / "SW-02-RDFBasics-Python.ipynb"
+    base = _nb([_md("# SW-02-RDFBasics-Python\n\n" + SW02_BAR + "\n## RDF en Python\n", "md0"),
+                _code()])
+    twin.write_text(_text(base), encoding="utf-8", newline="")
+    base_text = twin.read_text(encoding="utf-8")
+    action = nbci.plan_nav_link(
+        twin, "MyIA.AI.Notebooks/SymbolicAI/SemanticWeb/SW-02-RDFBasics-Rust.ipynb")
+    assert action["todo"] and action["how"] == "extended-nav-bar", action
+    assert action["label"] == "SW-2 Rust", action
+    nbci.apply_nav_link(action)
+    head_text = twin.read_text(encoding="utf-8")
+    assert "| [SW-2 Rust](SW-02-RDFBasics-Rust.ipynb)\n" in head_text.replace("\\n", "\n")
+    r = navf.filter_nav_only_change(base_text, head_text, twin_rel=SW02_TWIN,
+                                    target_name="SW-02-RDFBasics-Rust.ipynb")
+    assert r["ok"] and r["forms"] == ["extended-nav-bar"] and r["cells"] == [0], r
+
+
+def test_arrowed_label_still_refused_by_the_filter():
+    """The filter stays strict: a label carrying `<<` is still not canonical
+    (the generator no longer writes one; a hand edit that does is refused)."""
+    base = _nb([_md(SW02_BAR, "md0")])
+    head = copy.deepcopy(base)
+    head["cells"][0]["source"] = [SW02_BAR.rstrip("\n")
+                                  + " | [<< SW-2 Rust](SW-02-RDFBasics-Rust.ipynb)\n"]
+    r = _run(base, head, target="SW-02-RDFBasics-Rust.ipynb", twin=SW02_TWIN)
+    assert not r["ok"], r
+
+
 def test_sister_names_and_label():
     assert navf.is_rust_sister(TWIN, TARGET)
     assert navf.is_rust_sister("X/Foo.ipynb", "Foo-Rust.ipynb")

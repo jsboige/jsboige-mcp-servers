@@ -129,6 +129,35 @@ def test_mirror_label_version_and_titled_shapes():
     assert nbci.mirror_label("jumeau C#", "Rust", True) == "Rust"  # (+ ...) group
 
 
+def test_mirror_label_drops_direction_arrows():
+    """CoursIA#33025 (19/12): SemanticWeb bars carry `[<< SW-2 C#]`; the mirror
+    is `SW-2 Rust`, never `<< SW-2 Rust` (the reseal filter refuses `<`/`>` in
+    a label by design, and the approved grain stayed red on twin parity)."""
+    assert nbci.mirror_label("<< SW-2 C#", "Rust", False) == "SW-2 Rust"
+    assert nbci.mirror_label("SW-3 Python >>", "Rust", False) == "SW-3 Rust"
+    assert nbci.mirror_label("« Version C# »", "Rust", False) == "Version Rust"
+    assert nbci.mirror_label("← jumeau C#", "Rust", False) == "jumeau Rust"
+    assert nbci.mirror_label("<<", "Rust", False) == "jumeau Rust"
+    assert nbci.mirror_label("Complexity-06 C#", "Rust", False) == "Complexity-06 Rust"
+
+
+def test_nav_label_mirrors_only_links_into_the_twin_family():
+    """A previous/next link to ANOTHER notebook is not the twin link: SW-03b's
+    `[<< SW-03 Python](SW-03-…)` would mirror to `SW-03 Rust`, a wrong label."""
+    fam = nbci.twin_family_names("SW-03b-Operations-Avancees")
+    bar = ("**Navigation** : [Index](README.md) | "
+           "[<< SW-03 Python](SW-03-GraphOperations-Python.ipynb) | "
+           "[SW-04 Python — SPARQL >>](SW-04-SPARQL-Python.ipynb)\n")
+    assert nbci._nav_label(bar, bar, "Rust", fam) == "jumeau Rust"
+    sw02 = ("**Navigation** : [Index](README.md) | "
+            "[<< SW-2 C#](SW-02-RDFBasics-CSharp.ipynb) | "
+            "[SW-3 Python >>](SW-03-GraphOperations-Python.ipynb)\n")
+    assert nbci._nav_label(sw02, sw02, "Rust",
+                           nbci.twin_family_names("SW-02-RDFBasics")) == "SW-2 Rust"
+    # no family given: the former reading (first titled link), arrows dropped
+    assert nbci._nav_label(bar, bar, "Rust") == "SW-03 Rust"
+
+
 def test_readme_row_idempotent_when_name_present():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
