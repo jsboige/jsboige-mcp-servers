@@ -5477,18 +5477,58 @@ async def repair_markdown_defects(sk, args, rec: dict, scratch: Path, src_cells:
 # closes that loop; --revise-from resumes it on an already-built, already-rejected grain.
 REVISION_OUT_CAP = 1_500
 REVISION_VIEW_CAP = 90_000
+# ms#2118, decision (a) of 19/12: the window is SHARED between a cell's outputs. Cut as one
+# text, a long first output (a JSON display of 1 466 canonical characters, a 6 800-character
+# log stream) filled the 1 500 characters and hid the decisive stream after it (measured on
+# po-2028, 07/12). Beyond this many outputs, the first and last REVISION_OUT_EDGE share the
+# window and the middle ones are counted in one declared line: interleaved stdout/stderr
+# makes cells of hundreds of outputs, and one cut marker per output would outgrow the cap.
+REVISION_OUT_EDGE = 5
+
+
+def _shared_window(texts: list[str], cap: int) -> str:
+    """The texts of a cell's outputs as the reviser sees them, within `cap` characters of
+    content. Under the cap: the plain join, exactly `_outputs_text`. Over it: the window is
+    shared by water-filling -- the short outputs are shown whole, the long ones split what is
+    left equally -- so every output keeps a share and none starves the ones after it. Each
+    cut is declared where it falls; a cell with a single output reads exactly as before."""
+    whole = "\n".join(texts)
+    if len(whole) <= cap:
+        return whole
+    if len(texts) == 1:
+        return whole[:cap] + f"\n…[sortie tronquée : {len(whole) - cap} caractères non affichés]"
+    n = len(texts)
+    idx = list(range(n))
+    middle: list[int] = []
+    if n > 2 * REVISION_OUT_EDGE:
+        middle = idx[REVISION_OUT_EDGE:n - REVISION_OUT_EDGE]
+        idx = idx[:REVISION_OUT_EDGE] + idx[n - REVISION_OUT_EDGE:]
+    alloc: dict[int, int] = {}
+    left = cap
+    for rank, k in enumerate(sorted(idx, key=lambda j: (len(texts[j]), j))):
+        alloc[k] = min(len(texts[k]), left // (len(idx) - rank))
+        left -= alloc[k]
+    shown: list[str] = []
+    for k in idx:
+        if middle and k == n - REVISION_OUT_EDGE:
+            hidden = sum(len(texts[j]) for j in middle)
+            shown.append(f"…[sorties {middle[0] + 1} à {middle[-1] + 1} sur {n} non affichées :"
+                         f" {hidden} caractères]")
+        t, a = texts[k], alloc[k]
+        shown.append(t if a >= len(t) else
+                     t[:a] + f"\n…[sortie tronquée ({k + 1}/{n}) : {len(t) - a} caractères"
+                             f" non affichés]")
+    return "\n".join(shown)
 
 
 def _revision_block(i: int, cell: dict, out_cap: int) -> str:
     """One cell as the reviser reads it: its whole source and, for code cells, the execution
-    count and the text really displayed (a per-cell output cut is declared)."""
+    count and the text really displayed, the output window shared between the cell's outputs
+    (every cut is declared, ms#2118)."""
     ct = cell.get("cell_type")
     block = f"=== cellule {i} | {ct} ===\n{_text(cell.get('source'))}"
     if ct == "code":
-        out = _outputs_text(cell)
-        shown = out[:out_cap]
-        if len(out) > out_cap:
-            shown += f"\n…[sortie tronquée : {len(out) - out_cap} caractères non affichés]"
+        shown = _shared_window(_output_texts(cell), out_cap)
         witness = nontext_witness(cell)   # outside the cut: a figure is never starved
         block += (f"\n--- sortie réelle (execution_count={cell.get('execution_count')}) ---\n"
                   f"{shown if (shown or witness) else '(aucune sortie)'}"
@@ -7000,8 +7040,17 @@ def _json_payload_text(payload) -> str:
 def _outputs_text(cell: dict) -> str:
     """What a cell DISPLAYS: streams, the text stubs of its rich data, its JSON values, and
     error tracebacks."""
-    parts: list[str] = []
+    return "\n".join(_output_texts(cell))
+
+
+def _output_texts(cell: dict) -> list[str]:
+    """`_outputs_text`, one entry per output, in output order, outputs with no text dropped.
+    Joined with "\\n" it IS `_outputs_text`, byte for byte: the reader's text is unchanged,
+    only split where one output ends and the next begins -- what the reviser's window needs
+    to share itself between outputs (ms#2118)."""
+    texts: list[str] = []
     for o in cell.get("outputs") or []:
+        parts: list[str] = []
         parts.append(_text(o.get("text")))
         data = o.get("data") or {}
         for mime in ("text/plain", "text/html", "text/markdown"):
@@ -7015,7 +7064,10 @@ def _outputs_text(cell: dict) -> str:
             parts.append(_json_payload_text(data["application/json"]))
         parts.append(_text(o.get("traceback")))
         parts.append(str(o.get("evalue") or ""))
-    return "\n".join(p for p in parts if p)
+        text = "\n".join(p for p in parts if p)
+        if text:
+            texts.append(text)
+    return texts
 
 
 # ---------------------------------------------------------- non-text payloads (24/11)
