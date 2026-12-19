@@ -100,18 +100,103 @@ class TestNormalizeMetadataPaths:
             )
 
     def test_write_failure_returns_false_by_default_and_raises_when_strict(self, tmp_path):
-        """The write is the harmful case: nbformat.write truncates the file
-        before it may fail. Best effort returns False (sync callers keep
+        """The write is the harmful case; since #5503 it happens in the
+        byte-preserving writer (FileUtils.normalize_papermill_paths), at the
+        final atomic swap. Best effort returns False (sync callers keep
         their pre-existing contract); strict=True lets the async caller see
-        the failure and refuse the atomic replace."""
+        the failure and refuse the atomic replace. The target survives the
+        failure byte for byte, and no temp sibling is left behind."""
         path = _write_run_notebook(
             tmp_path / "run.ipynb", r"C:\dev\wt\demo.ipynb", r"C:\dev\wt\demo.ipynb"
         )
-        with patch("nbformat.write", side_effect=OSError("disk full")):
+        before = path.read_bytes()
+        with patch(
+            "papermill_mcp.utils.file_utils.os.replace",
+            side_effect=OSError("disk full"),
+        ):
             assert normalize_papermill_metadata_paths(str(path)) is False
-        with patch("nbformat.write", side_effect=OSError("disk full")):
+        assert path.read_bytes() == before
+        assert [entry.name for entry in tmp_path.iterdir()] == ["run.ipynb"]
+        with patch(
+            "papermill_mcp.utils.file_utils.os.replace",
+            side_effect=OSError("disk full"),
+        ):
             with pytest.raises(OSError, match="disk full"):
                 normalize_papermill_metadata_paths(str(path), strict=True)
+        assert path.read_bytes() == before
+
+
+class TestBytePreservingWriter:
+    """#5503 (issue point 2, witness): the rewrite changes only the two path
+    literals, no other byte -- the helper writes through
+    FileUtils.normalize_papermill_paths (splice) instead of nbformat.write
+    (re-serialisation). The fixture is deliberately NOT in the form
+    nbformat.writes produces, so a re-serialisation could not pass the byte
+    comparison."""
+
+    PNG_1X1_B64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kg"
+        "AAAABJRU5ErkJggg=="
+    )
+
+    @staticmethod
+    def _fixture_text(input_path: str, output_path: str) -> str:
+        nb = {
+            "cells": [
+                {
+                    "cell_type": "code",
+                    "execution_count": 1,
+                    "id": "a1b2c3d4",
+                    "metadata": {"papermill": {"duration": 0.5}},
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {"image/png": TestBytePreservingWriter.PNG_1X1_B64},
+                            "metadata": {},
+                        }
+                    ],
+                    "source": ["print('caf\\u00e9')"],
+                }
+            ],
+            "metadata": {
+                "language_info": {"name": "python"},
+                "papermill": {
+                    "input_path": input_path,
+                    "output_path": output_path,
+                    "duration": 12.5,
+                    "exception": False,
+                },
+            },
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        return (json.dumps(nb, indent=2, ensure_ascii=True) + "\n").replace("\n", "\r\n")
+
+    def test_only_the_two_path_literals_change(self, tmp_path):
+        input_path = r"C:\dev\wt\in.ipynb"
+        output_path = "/srv/wt/out.ipynb"
+        text = self._fixture_text(input_path, output_path)
+        path = tmp_path / "run.ipynb"
+        path.write_bytes(text.encode("utf-8"))
+        before = path.read_bytes()
+
+        assert normalize_papermill_metadata_paths(str(path)) is True
+
+        after = path.read_bytes()
+        expected = text.replace(
+            json.dumps(input_path), json.dumps("in.ipynb")
+        ).replace(json.dumps(output_path), json.dumps("out.ipynb"))
+        assert after == expected.encode("utf-8")
+        assert after.count(b"\r\n") == before.count(b"\r\n")
+        assert after.count(b"\r") == after.count(b"\n")  # no lone CR appeared
+        model = json.loads(after)
+        assert model["metadata"]["papermill"]["input_path"] == "in.ipynb"
+        assert model["metadata"]["papermill"]["output_path"] == "out.ipynb"
+        assert model["cells"][0]["outputs"][0]["data"]["image/png"] == self.PNG_1X1_B64
+        nbformat.validate(nbformat.reads(after.decode("utf-8"), as_version=4))
+        # The fixture is not in nbformat's write form: a re-serialisation
+        # could not have produced these bytes.
+        assert nbformat.writes(nbformat.reads(text, as_version=4), version=4) != text
 
 
 class TestExecutorNormalisesAfterRun:
@@ -373,10 +458,11 @@ class TestAsyncNormalisesThePartialBeforeReplace:
         assert Path(job.partial_output_path).exists()
 
     def test_a_real_write_failure_keeps_the_partial_and_never_replaces(self, tmp_path):
-        """Revue 6341891821 : l'échec est injecté DANS le helper (nbformat.write
+        """Revue 6341891821 : l'échec est injecté DANS le helper, au site
+        d'écriture réel (#5503 : le swap final du writer byte-preserving
         lève), pas en patchant le helper lui-même. Sans strict=True il
         avalait l'échec, rendait False, et la cible était remplacée par un
-        partiel tronqué — la perte que la PR veut empêcher."""
+        partiel non normalisé -- la perte que la PR veut empêcher."""
         from papermill_mcp.services import async_job_service as ajs
 
         original = b'{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}'
@@ -414,7 +500,10 @@ class TestAsyncNormalisesThePartialBeforeReplace:
             proc.stderr.readline.return_value = ""
             return proc
 
-        with patch("nbformat.write", side_effect=OSError("disk full")), patch.object(
+        with patch(
+            "papermill_mcp.utils.file_utils.os.replace",
+            side_effect=OSError("disk full"),
+        ), patch.object(
             ajs.AsyncJobService, "_replace_with_retry", autospec=True
         ) as replace_mock, patch("subprocess.Popen", side_effect=fake_success):
             ajs.AsyncJobService()._execute_job(job, None, None)

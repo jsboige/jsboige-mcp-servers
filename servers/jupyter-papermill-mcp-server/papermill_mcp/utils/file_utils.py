@@ -602,10 +602,21 @@ class FileUtils:
         return members
 
     @staticmethod
-    def normalize_papermill_paths(path: Union[str, Path]) -> Dict[str, Any]:
+    def normalize_papermill_paths(
+        path: Union[str, Path], final_output_name: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Reduce the Papermill paths of a notebook to file names, changing no
         other byte of the file.
+
+        ``final_output_name`` (#5503, contract of the vendored
+        ``normalize_papermill_metadata_paths``): when given, ``output_path``
+        is reduced to this name instead of the file's own last segment --
+        the async flow normalises a partial whose name is not the
+        reader-facing one. Since #5503 this writer is the ONLY write channel
+        of the automatic path normalisation: ``nbformat.write`` would
+        re-serialise the cells, the outputs and the formatting, while this
+        splice changes the two string literals and no other byte.
 
         Papermill stamps ``metadata.papermill.input_path`` and ``output_path``
         with the absolute paths of the machine that ran it. Re-serializing the
@@ -618,6 +629,9 @@ class FileUtils:
 
         Args:
             path: Notebook file to rewrite
+            final_output_name: When given, ``output_path`` is reduced to
+                this name (the async partial flow); ``input_path`` still
+                reduces to its own file name
 
         Returns:
             ``changed``: True when the file was rewritten. ``normalized``:
@@ -684,6 +698,8 @@ class FileUtils:
                     continue
                 # The last segment, whichever separator the path was written with.
                 name = value.replace("\\", "/").rsplit("/", 1)[-1]
+                if key == "output_path" and final_output_name:
+                    name = final_output_name
                 if not value:
                     skipped[key] = "empty"
                 elif not name:
