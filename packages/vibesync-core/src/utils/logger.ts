@@ -11,7 +11,7 @@
  */
 
 import { existsSync, mkdirSync, appendFileSync, readdirSync, statSync, promises as fsp } from 'fs';
-import { join, dirname, resolve } from 'path';
+import { join, dirname, resolve, basename } from 'path';
 import { tmpdir } from 'os';
 
 // ANSI color codes for console output
@@ -412,25 +412,86 @@ export class Logger {
     }
 
     /**
+     * Rotation index of a file name for `basePattern`: 0 for the dated main
+     * file (`prefix-YYYYMMDD.log`), N for `prefix-YYYYMMDD-N.log`, null otherwise.
+     */
+    private logFileIndex(fileName: string, basePattern: string): number | null {
+        if (fileName === `${basePattern}.log`) return 0;
+        const prefix = `${basePattern}-`;
+        if (!fileName.startsWith(prefix) || !fileName.endsWith('.log')) return null;
+        const suffix = fileName.slice(prefix.length, -'.log'.length);
+        return /^\d+$/.test(suffix) ? Number(suffix) : null;
+    }
+
+    /**
+     * Pick the file today's writers share when the current file is full: the
+     * highest-index file still under the cap, or the next index once every
+     * file is full.
+     *
+     * Refs roo-extensions#5460: rotation used to pick `existingFiles.length + 1`
+     * while every new Logger started on the (already full) dated main file, so
+     * every instance opened its own numbered file (600-2250 one-line files a
+     * day once the main file passed the cap). Resolving from the directory
+     * makes every instance/process join the active file; files fill to the cap
+     * in order. Called from rotateLog only — never at construction, which must
+     * not scan a directory that may hold thousands of files.
+     */
+    private resolveActiveLogFile(): string {
+        const dateStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
+        const basePattern = `${this.filePrefix}-${dateStr}`;
+        const basePath = join(this.logDir, `${basePattern}.log`);
+
+        if (!existsSync(this.logDir)) return basePath;
+
+        const indexByName = new Map<string, number>();
+        for (const name of readdirSync(this.logDir)) {
+            const index = this.logFileIndex(name, basePattern);
+            if (index !== null) indexByName.set(name, index);
+        }
+
+        if (indexByName.size === 0) {
+            // Directory has no file for today: the current file (if today's)
+            // rolls to the next index, otherwise a new day starts at base.
+            const currentIndex = this.logFileIndex(basename(this.currentLogFile), basePattern);
+            return currentIndex === null
+                ? basePath
+                : join(this.logDir, `${basePattern}-${currentIndex + 1}.log`);
+        }
+
+        const descending = [...indexByName.keys()].sort(
+            (a, b) => indexByName.get(b)! - indexByName.get(a)!
+        );
+        for (const name of descending) {
+            const filePath = join(this.logDir, name);
+            try {
+                if (statSync(filePath).size < this.maxFileSize) return filePath;
+            } catch {
+                // Vanished between readdir and stat: appending re-creates it.
+                return filePath;
+            }
+        }
+
+        // Every existing file of the day is at/over the cap: open highest + 1
+        // (not the file count, which collides or regresses once files are purged).
+        let highest = Math.max(...indexByName.values());
+        const currentIndex = this.logFileIndex(basename(this.currentLogFile), basePattern);
+        if (currentIndex !== null) highest = Math.max(highest, currentIndex);
+        return join(this.logDir, `${basePattern}-${highest + 1}.log`);
+    }
+
+    /**
      * Rotate current log file
      */
     private rotateLog(): void {
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const rotatedPath = this.currentLogFile.replace('.log', `-${timestamp}.log`);
-
         try {
-            // Note: On Windows, we can't rename a file that's being written to
-            // So we just start a new file with incremented suffix
-            const dateStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
-            const basePattern = `${this.filePrefix}-${dateStr}`;
-
-            // Find next available number
-            const existingFiles = readdirSync(this.logDir).filter(f => f.startsWith(basePattern));
-            const nextNum = existingFiles.length + 1;
-
-            this.currentLogFile = join(this.logDir, `${basePattern}-${nextNum}.log`);
-
-            console.error(`[Logger] Log rotated to: ${this.currentLogFile}`);
+            // Note: On Windows we don't rename a file that's being written to;
+            // we move to the next numbered file. The chooser shares the active
+            // (non-full) file with every other writer of the same directory.
+            const nextFile = this.resolveActiveLogFile();
+            if (nextFile !== this.currentLogFile) {
+                this.currentLogFile = nextFile;
+                console.error(`[Logger] Log rotated to: ${this.currentLogFile}`);
+            }
         } catch (error) {
             console.error('[Logger] Failed to rotate log:', error);
         }
