@@ -2842,6 +2842,15 @@ PORT_CONTENT_RULES = (
 # keep it). `pub(crate)`, `async`/`unsafe`/`const`/`extern "C"` qualifiers and `static mut`
 # are read; an inherent `impl Type` is not an item (it may legally be split across cells),
 # its METHODS are (rust_methods); a trait `impl Trait for Type` is an item.
+# What evcxr does with a redeclaration, measured 19/12 on ai-01's kernel (ms#2284 review):
+# a fn, struct, enum, const, type alias or static declared again COMPILES -- the rule below
+# (RUST_KEEP_DEFS_RULE) serves cleanliness and output size, never a compilation error. A
+# `use` of an earlier cell is visible in the next, and a repeated `use` compiles too: the rule
+# does not ask for `use` and the inventory does not list them (0-1.7 % of the already-seen
+# lines on the five notebooks). What evcxr REFUSES is a trait impl, or an inherent method,
+# declared again for a type that is not itself declared again (conflicting implementations,
+# duplicate definitions) -- the two kinds the inventory lists apart. In our probe an earlier
+# fn accepted a value of a struct declared again: the cascade of ms#2279 is not established.
 RUST_ITEM_RE = re.compile(
     r'^(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*'
     r"(fn|struct|enum|trait|type|const|static|mod|union)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)")
@@ -2849,6 +2858,7 @@ RUST_IMPL_RE = re.compile(r"^(?:unsafe\s+)?impl\b(.*)$")
 RUST_MACRO_RE = re.compile(r"^macro_rules!\s*([A-Za-z_][A-Za-z0-9_]*)")
 RUST_DECL_CHARS = 160            # one inventory line never exceeds this
 RUST_INVENTORY_MAX_LINES = 150   # the inventory's cut is declared
+RUST_IMPL_HEADER_MAX_LINES = 8   # an `impl` header spread over more lines is read as its first
 _HAS_WORD_RE = re.compile(r"[A-Za-z0-9_]")
 
 
@@ -2866,8 +2876,9 @@ def _impl_target(rest: str) -> str:
 
 def _impl_head(rest: str) -> str:
     """What follows `impl` on its line -- `Trait for Type` or the inherent `Type` --, generic
-    list dropped (balanced, `->` inside a bound is not a closing bracket), cut before `{` or
-    `where`, whitespace collapsed; '' when the generic list does not close on the line."""
+    list dropped (balanced, `->` inside a bound is not a closing bracket), cut before `{`,
+    `where` or the `;` of an `impl Trait for Type;`, whitespace collapsed; '' when the
+    generic list does not close in the header."""
     rest = rest.strip()
     if rest.startswith("<"):
         depth = 0
@@ -2881,8 +2892,50 @@ def _impl_head(rest: str) -> str:
                     break
         else:
             return ""
-    rest = re.split(r"\{|\bwhere\b", rest, maxsplit=1)[0]
+    rest = re.split(r"\{|\bwhere\b|;", rest, maxsplit=1)[0]
     return " ".join(rest.split())
+
+
+def _rust_lines(source: str) -> list[str]:
+    """The cell's lines, an `impl` header spread over several lines JOINED into one -- the
+    type or the generic list on the next line, a `where` clause on its own line, the brace on
+    its own line --, so rust_items and rust_methods read the block (ms#2284 review: the trait
+    impl and the inherent impl's methods were lost). The join runs to the line that opens the
+    block; a header whose brace sits past a blank line or past RUST_IMPL_HEADER_MAX_LINES
+    lines is left as it was, and an `impl …;` needs no brace and is never joined. A header
+    read over several lines drops its `//` comments: they are no part of a type's name."""
+    out: list[str] = []
+    lines = (source or "").splitlines()
+    k = 0
+    while k < len(lines):
+        line = lines[k]
+        if (line[:1].isspace() or "{" in line or line.rstrip().endswith(";")
+                or not RUST_IMPL_RE.match(line)):
+            out.append(line)
+            k += 1
+            continue
+        parts = [_strip_comment(line)]
+        j = k
+        while (j + 1 < len(lines) and j + 1 - k < RUST_IMPL_HEADER_MAX_LINES
+               and lines[j + 1].strip() and "{" not in lines[j + 1]):
+            j += 1
+            parts.append(_strip_comment(lines[j]))
+        if not (j + 1 < len(lines) and "{" in lines[j + 1] and lines[j + 1].strip()):
+            out.append(line)       # no brace within the bound: the line alone, as before
+            k += 1
+            continue
+        j += 1
+        # the brace line's own text (a `> Type` closing a generic list), then the brace
+        parts.append(_strip_comment(lines[j]).split("{", 1)[0])
+        parts.append("{")
+        out.append(" ".join(p for p in parts if p))
+        k = j + 1
+    return out
+
+
+def _strip_comment(line: str) -> str:
+    """A header line without its trailing `//` comment (a `://` is no comment)."""
+    return re.split(r"(?<!:)//", line, maxsplit=1)[0].strip()
 
 
 def rust_methods(source: str) -> list[tuple[str, str]]:
@@ -2893,7 +2946,7 @@ def rust_methods(source: str) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
     key: str | None = None
     level: int | None = None
-    for line in (source or "").splitlines():
+    for line in _rust_lines(source):
         if not line.strip():
             continue
         if not line[0].isspace():
@@ -2919,9 +2972,10 @@ def rust_methods(source: str) -> list[tuple[str, str]]:
 
 def rust_items(source: str) -> list[tuple[str, str, str]]:
     """Top-level items a Rust cell declares, in order: `(kind, name, declaration line)`.
-    The line is the cell's own, its opening brace dropped, cut at RUST_DECL_CHARS."""
+    The line is the cell's own, its opening brace dropped, cut at RUST_DECL_CHARS; an `impl`
+    header read over several lines is the joined one (_rust_lines)."""
     rows: list[tuple[str, str, str]] = []
-    for line in (source or "").splitlines():
+    for line in _rust_lines(source):
         if not line or line[0].isspace():
             continue
         decl = line.rstrip().rstrip("{").rstrip()[:RUST_DECL_CHARS]
@@ -2943,7 +2997,13 @@ def rust_items(source: str) -> list[tuple[str, str, str]]:
 
 def rust_inventory(cells: list, max_lines: int = RUST_INVENTORY_MAX_LINES) -> str:
     """One line per item the given code cells already define, first declaration only:
-    the declaration line and the cell that holds it. A cut is declared, never silent."""
+    the declaration line and the cell that holds it; then one line per inherent impl (its
+    methods, the cells that hold them). A cut is declared, never silent.
+
+    The budget is shared so that a cut never drops the impl lines first (ms#2284 review:
+    they came after the items, so above the cap ALL of them went). The impl lines are
+    reserved -- one per type, each bounded --, the items take what is left; items and impl
+    lines are cut from the end, the dropped count is declared."""
     rows: list[str] = []
     seen: set[tuple[str, str]] = set()
     methods: dict[str, list[str]] = {}       # inherent impls: Type -> methods, first order
@@ -2964,14 +3024,21 @@ def rust_inventory(cells: list, max_lines: int = RUST_INVENTORY_MAX_LINES) -> st
                 cells_of = where.setdefault(typ, [])
                 if c.get("idx") not in cells_of:
                     cells_of.append(c.get("idx"))
+    impl_rows: list[str] = []
     for typ, names in methods.items():
         line = f"- impl {typ} : méthodes {', '.join(names)}"
         if len(line) > RUST_METHODS_LINE_CHARS:
             line = line[:RUST_METHODS_LINE_CHARS - 1] + "…"
         cells_txt = ", ".join(str(i) for i in where[typ])
-        rows.append(f"{line} ({'cellule' if len(where[typ]) == 1 else 'cellules'} {cells_txt})")
-    if len(rows) > max_lines:
-        rows = rows[:max_lines] + [f"- …[{len(rows) - max_lines} élément(s) de plus non listés]"]
+        where_txt = "cellule" if len(where[typ]) == 1 else "cellules"
+        impl_rows.append(f"{line} ({where_txt} {cells_txt})")
+    kept_impl = impl_rows[:max(0, max_lines)]
+    room = max(0, max_lines - len(kept_impl))
+    dropped = (len(rows) - room if len(rows) > room else 0) + len(impl_rows) - len(kept_impl)
+    if dropped:
+        rows = rows[:room] + kept_impl + [f"- …[{dropped} élément(s) de plus non listés]"]
+    else:
+        rows += kept_impl
     return "\n".join(rows)
 
 
@@ -3022,15 +3089,25 @@ def rust_redeclaration(cells: list) -> dict:
             "worst_cell": worst}
 
 
+def _cell_idx(c) -> int | None:
+    """A built cell's plan index as an int, None when it carries no usable one (the same
+    reading as segment_keep_valid: such a cell never reaches the inventory)."""
+    try:
+        return int(c.get("idx")) if isinstance(c, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+
 RUST_KEEP_DEFS_RULE = (
     "DÉFINITIONS DÉJÀ EN PLACE (Rust, noyau evcxr) : evcxr GARDE d'une cellule à l'autre tout "
-    "élément défini plus haut — fn, struct, enum, trait, impl, const, type, use. Ne redéclare "
+    "élément défini plus haut — fn, struct, enum, trait, impl, const, type. Ne redéclare "
     "AUCUN élément déjà défini dans une cellule précédente, de cette tranche ou de l'inventaire "
     "ci-dessous : appelle-le directement. « Source COMPLÈTE » veut dire la cellule entière, "
     "pas une cellule autonome qui recopie le code des cellules d'avant. Seule exception : le "
     "jumeau Python redéfinit lui-même cet élément dans la cellule correspondante (redéfinition "
     "voulue par la leçon) — garde-la alors. Une cellule d'exercice ne contient que le squelette "
-    "à compléter et les éléments NOUVEAUX dont il a besoin.\n")
+    "à compléter et les éléments NOUVEAUX dont il a besoin. Les `use` ne sont pas dans "
+    "l'inventaire : en répéter un ne gêne pas evcxr, écris ceux dont ta cellule a besoin.\n")
 
 
 def rust_defs_block(rust_inventory_text: str | None) -> str:
@@ -3060,7 +3137,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
     Code cells derive from the plan, with the twin's code AND real outputs shown as the
     reference to reproduce (22/11: values reinvented without it, 25/105 reject findings).
     rust_inventory_text: None off Rust; otherwise the build carries the evcxr rule and the
-    inventory of items the kept cells already define (ms#2279, see rust_defs_block)."""
+    inventory of items the cells kept BEFORE this tranche define (ms#2279, see
+    rust_defs_block)."""
     prose = ""
     comments = ""
     refs = ""
@@ -3564,8 +3642,22 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     rust = ((getattr(args, "kernel_override", None)
              or tag_kernel(getattr(args, "notebook", None) or "") or "") == "rust")
 
-    def inventory(extra=()) -> str | None:
-        return rust_inventory([*all_cells, *extra]) if rust else None
+    def inventory(tranche: list, extra=()) -> str | None:
+        """The inventory a tour carries (ms#2279): the items of the cells BEFORE the first
+        cell of the tranche it asks for -- the segments already kept, plus the cells kept
+        earlier in the same segment (`extra`). Filtered by POSITION, never by what an answer
+        kept (ms#2284 review): the repair of cell 9 used to receive every cell the first
+        answer kept, cell 12 included; a later cell that redeclares `fn dfs` then made the
+        inventory say it is in place, and the rule made the repair omit a definition no
+        earlier cell holds."""
+        if not rust:
+            return None
+        asked = [i for i in (_cell_idx(c) for c in tranche) if i is not None]
+        first = min(asked) if asked else None
+        before = [c for c in [*all_cells, *extra]
+                  if _cell_idx(c) is not None and (first is None or _cell_idx(c) < first)]
+        before.sort(key=_cell_idx)
+        return rust_inventory(before)
 
     if creation_plan_seq_fill(plan_cells, n_src_cells):
         # A count-exact, order-only plan (the agent system prompt's own schema,
@@ -3613,11 +3705,11 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     async def ask_tranche(tranche: list, stage: str, extra=()):
         """One build tour; returns (kept, missing, parsed, env). Raises nothing — an
         unparsed/empty answer returns parsed=None and the caller decides."""
-        env = await sk_call_retry(session, args, rec, stage,
-                                  creation_json_prompt(tranche, n_src_cells, conventions,
-                                                       src_cells, cs_cells, modules=mods,
-                                                       rust_inventory_text=inventory(extra)),
-                                  conv, max_tokens=BUILD_MAX_TOKENS)
+        prompt = creation_json_prompt(tranche, n_src_cells, conventions, src_cells,
+                                      cs_cells, modules=mods,
+                                      rust_inventory_text=inventory(tranche, extra))
+        env = await sk_call_retry(session, args, rec, stage, prompt, conv,
+                                  max_tokens=BUILD_MAX_TOKENS)
         part, env = await parse_or_repair(session, args, rec, stage, env, conv,
                                           max_tokens=BUILD_MAX_TOKENS)
         kept, missing = segment_keep_valid((part or {}).get("cells") or [], tranche)
@@ -3647,7 +3739,8 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             empty_build_reask_prompt(cls, part, env.get("response") or "", tranche,
                                      n_src_cells, conventions,
                                      None if c else src_cells, None if c else cs_cells,
-                                     modules=mods, rust_inventory_text=inventory(extra)),
+                                     modules=mods,
+                                     rust_inventory_text=inventory(tranche, extra)),
             c, max_tokens=BUILD_MAX_TOKENS)
         part2, env2 = await parse_or_repair(session, args, rec, stage, env2,
                                             env2.get("conversation_id") or c,
@@ -3782,11 +3875,11 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
                 return {}
             # one repair round for EXACTLY the omitted cells — same prompt shape,
             # smaller tranche, so the omissions cannot hide in a long answer again
+            repair_prompt = creation_json_prompt(missing, n_src_cells, conventions,
+                                                 modules=mods,
+                                                 rust_inventory_text=inventory(missing, kept))
             env = await sk_call_retry(session, args, rec, f"2-build+{si}+repair",
-                                      creation_json_prompt(missing, n_src_cells,
-                                                           conventions, modules=mods,
-                                                           rust_inventory_text=inventory(kept)),
-                                      conv, max_tokens=BUILD_MAX_TOKENS)
+                                      repair_prompt, conv, max_tokens=BUILD_MAX_TOKENS)
             conv = env.get("conversation_id") or conv
             part2, env = await parse_or_repair(session, args, rec, f"2-build+{si}+repair",
                                                env, conv, max_tokens=BUILD_MAX_TOKENS)

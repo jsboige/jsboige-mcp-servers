@@ -1,0 +1,78 @@
+TOUR 2 — CRÉATION, TRANCHE COURANTE : rends les sources COMPLÈTES des cellules listées ci-dessous, et rien d'autre. Le harnais assemble lui-même le fichier (squelette + metadata de série déjà posés) ; tu n'écris aucun fichier et tu n'appelles aucun outil d'écriture.
+
+Cellules de cette tranche (index du PLAN, ordre du carnet) :
+[{"idx": 0, "cell_type": "markdown", "titre": "Titre"}, {"idx": 1, "cell_type": "code", "titre": "bfs"}, {"idx": 3, "cell_type": "markdown", "titre": "Complexité"}]
+
+
+PROSE DU JUMEAU PYTHON — AUTORITÉ pour les cellules MARKDOWN de cette tranche : recopie cette prose TELLE QUELLE en n'adaptant QUE les termes propres au langage cible (noms d'API, en-têtes d'implémentation). N'invente, ne traduis et ne reformule AUCUNE phrase — la prose réinventée arrive corrompue (mesuré 17/11) :
+<cellule 0 — prose à recopier>
+# Graphes — parcours en largeur
+
+Le parcours explore le graphe par niveaux.
+
+<cellule 3 — prose à recopier>
+> Carnet issu de l'EPIC #27100.
+(1 ligne(s) du jumeau portant une référence de coordination — Epic, lane, « voir #N » — ont été retirées de cette prose : ne les rétablis pas. La provenance ne vit qu'en note de pied de la dernière cellule, sous la forme `> Carnet issu de l'EPIC #N.`)
+
+
+COMMENTAIRES DE LECTURE DU JUMEAU — pour les cellules de CODE de cette tranche : reporte chacun d'eux, dans le même ordre et au même endroit logique, dans la syntaxe de commentaire du langage cible (`//` en Rust et en C#). Un portage qui les perd est refusé par la garde `Uncommented code` du dépôt (mesuré 21/11) :
+<cellule 1 — commentaires du jumeau>
+- file d'attente des sommets à visiter
+
+
+COMMENTAIRES DU JUMEAU C# (portage antérieur du même carnet) — choix de traduction notés par le porteur précédent, pour les cellules CODE de cette tranche. Ils éclairent ton port (structures, API, bibliothèques) ; le jumeau PYTHON reste l'autorité pour la prose et les valeurs :
+<cellule 1 — commentaires du porteur C#>
+- file d'attente des sommets à visiter
+
+
+CODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de cette tranche : porte ce code, et fais en sorte que ton exécution affiche les MÊMES valeurs que la sortie réelle ci-dessous (1er motif de rejet mesuré 22/11 : valeurs réinventées faute d'avoir vu la référence) :
+<cellule 1 — code du jumeau>
+from collections import deque
+
+# file d'attente des sommets à visiter
+def bfs(g, start):
+    seen = {start}
+    q = deque([start])
+    while q:
+        u = q.popleft()
+        for v in g[u]:
+            if v not in seen:
+                seen.add(v)
+                q.append(v)
+    return seen
+
+<cellule 1 — SORTIE RÉELLE du jumeau (référence)>
+{'A', 'B', 'C'}
+
+- VALEURS : chaque valeur DÉTERMINISTE affichée par le jumeau (nombre, tableau, verdict, booléen) doit sortir À L'IDENTIQUE de ton exécution — mêmes instances, mêmes paramètres, même précision d'affichage. Une valeur qui dépend d'un TIRAGE aléatoire n'est pas reproductible à l'identique : porte le protocole (même graine déclarée, RNG cible seedé) et affiche TON résultat réel, l'écart nommé en prose. Un écart sur une valeur déterministe est un rejet garanti ; une cellule « indisponible » à la place d'un calcul l'est tout autant.
+- TIRAGES : une valeur que la source obtient par un tirage (`random.seed`, `random.Random(graine)`, `random.choice`, `np.random.default_rng`) n'est pas une donnée à recopier, et son absence ne dispense d'AUCUNE comparaison. Deux voies, et la comparaison est EXÉCUTÉE dans les deux : (a) RECONSTRUIS le générateur de la source dans le langage cible (`random.Random(graine)` se rejoue : MT19937, `getrandbits`, rejet jusqu'à un indice valide) puis compare à tolérance déclarée ; (b) générateur non reconstructible à coût raisonnable (PCG64 de NumPy, module local) : compare les valeurs que tu recalculeras à celles que la source AFFICHE, citées comme telles et NON VIDES, sous tolérance déclarée, ou asserte un invariant (régime, ordre, signe). INTERDIT : garder la comparaison derrière un test qui n'est jamais pris parce que la collection de valeurs citées est VIDE, et afficher sinon « non mesuré » / « non attesté » — la cellule tourne, la comparaison n'a jamais eu lieu, le vérificateur rejette à chaque tour. Un fait réellement hors de portée du jumeau (HTTP réel, tokens Python, durée) se dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.
+
+Règles de livraison vérifiées par les gardes du dépôt :
+- LIENS : aucun lien vers un fichier qui n'existe pas. Ne translittère JAMAIS le suffixe d'un voisin (`…-Python.ipynb` → `…-Rust.ipynb`) : un voisin n'existe dans le langage cible que si le dépôt le contient. En cas de doute, garde la cible du jumeau.
+- COMPTAGES : la garde du dépôt refuse en markdown tout chiffre suivi de « lignes », « cellules », « modules », « fichiers » ou « notebooks » (règle #9377). Si la phrase recopiée mesure un artefact ou une durée (« ~80 lignes », « ~20 min »), retire la mesure et garde le prédicat. Si le chiffre compte des DONNÉES du calcul (les cellules d'une matrice ou d'une grille), garde le chiffre et change le nom : « 10 cellules sur 24 » devient « 10 cases sur 24 ». Ce sont les SEULES retouches permises de la prose du jumeau.
+- COMMENTAIRES : une cellule de code longue (8 lignes ou plus) porte des commentaires de lecture ; reporte ceux du jumeau quand ils sont fournis.
+- VITESSE (carnet Rust) : ce que Rust apporte se dit en RAPPORT mesuré (« x14 », ou « rien de net à gagner » quand les plages se recouvrent), avec la méthode en une phrase (ce qui est chronométré, combien de répétitions, quelle statistique). Aucune durée absolue (ns, µs, ms, s) dans le markdown du carnet, ni en prose ni en tableau : elle dépend de la machine et du jour. Les sorties des cellules de code impriment leurs mesures comme elles veulent.
+
+Règles de contenu vérifiées par le relecteur indépendant :
+- EXERCICES : une cellule d'exercice ne contient JAMAIS sa solution, ni active, ni désactivée par un commutateur, ni rangée dans un bloc de « résultats attendus » qui la calcule. Le stub rend une valeur neutre ; un contrôle éventuel compare à des valeurs de référence FIGÉES (littéraux), jamais à un calcul qui implémente la réponse.
+- CALCULS ≠ EXERCICES : toutes les mesures, comparaisons et verdicts que le jumeau Python affiche doivent être CALCULÉS ET EXÉCUTÉS par les cellules ORDINAIRES de ton carnet, avec leurs sorties réelles. Une cellule d'exercice est un AJOUT pédagogique (stub // TODO étudiant) : jamais le remplacement d'un calcul de la source. Un carnet dont les cellules principales rendent des zéros neutres, des TODO, ou renvoient à l'exercice pour obtenir le résultat est rejeté (mesuré 23/11, fournée o13 : 2 carnets rejetés sur 4 tours à ce seul motif). De même, TOUS les régimes et étapes que la source calcule doivent être calculés — jamais « R0/R1 restent à compléter ».
+- EXERCICES DE LA SOURCE, RIEN DE PLUS : les cellules d'exercice de ton carnet reproduisent les exercices que le jumeau Python pose LUI-MÊME, et seulement ceux-là. Une cellule de DÉFINITION de la source — une fonction qu'elle donne toute faite, `centre_m`, `predire_recolle`, `session_bookmaker` — se reproduit à l'identique comme cellule ORDINAIRE, jamais convertie en stub. Ne dédouble jamais une fonction de la source en un stub `<nom>` plus une cellule `<nom>_calcule` qui en donne la réponse : le stub n'est alors pas sans solution et le calcul est un doublon (mesuré 23/11, fournée o14, CoursIA#27741 : 2 findings majeurs « solution révélée », les stubs `centre_m`/`predire_recolle` doublés par `centre_calcule`/`predire_calcule`). Si la source ne pose pas d'exercice sur un point, tu n'en inventes pas. Le tableau « Cellules à porter » de l'issue est INDICATIF (archetype = « classification voltron heuristique », équivalents .NET « indicatifs à affiner par le producteur ») : une cellule que le jumeau EXÉCUTE et dont il affiche les sorties reste une cellule ordinaire même si la colonne dit « exercice » — la stubber casse la clause de parité numérique. Le quota d'exercices se satisfait sur les cellules d'exercice RÉELLES du jumeau (« Exercice N » en markdown, `# TODO etudiant`).
+- AUCUNE CELLULE OMISE : rendre un segment partiel (des cellules absentes de ta réponse) tue la génération ENTIÈRE — le harnais s'arrête sur le premier segment incomplet (mesuré 23/11, fournée o14 : « cellules 12 et 14 non fournies » = stage2-short-segment:8, zéro tour de vérification). Une dépendance absente des cellules précédentes ne justifie ni une cellule vide, ni une cellule retirée : le jumeau Python porte le code de référence, écris-le toi-même dans la cellule. Chaque cellule du segment demandé est livrée, entière.
+- RECETTE À L'IDENTIQUE : si la source obtient une mesure par un appel de bibliothèque (`SP.spectral_summary`, `SE.sensitivity_distribution`, `SM.make_strategies`…), appelle l'équivalent C# de CETTE bibliothèque. Ne lui substitue jamais un proxy, une approximation ou une implémentation maison qui mesure AUTRE CHOSE (mesuré 23/11, fournée o13 : proxys de graphe à la place du spectre, simulation manuelle à la place de l'évolution de population). Réimplémenter est légitime quand l'équivalent C# n'existe pas, à condition de reproduire l'ALGORITHME de la source à l'identique — mêmes définitions, mêmes paramètres, même quantité mesurée.
+- BIBLIOTHÈQUE PYTHON SANS ÉQUIVALENT C# (gudhi, networkx, scipy.stats…) : ce n'est ni un motif de refus, ni une raison de cellule vide. Réimplémente l'ALGORITHME de la bibliothèque sur les structures C# standard (union-find, tri, BFS, tableau), borné à la taille que le carnet utilise réellement (un nuage de 30 points → filtration de Rips complète, triviale à cette taille), vérifie-le sur un cas jouet à réponse connue et atteste-le en prose. Un refus de génération invoquant une simulation, un proxy ou une bibliothèque « impossibles à porter » est un ÉCHEC du carnet : le port est toujours faisable en découpant le calcul en étapes DANS la cellule et en bornant les tailles (grilles, pas de temps, itérations, tous déjà fixés par le jumeau). Mesuré 23/11, fournée o15, CoursIA#27740 : « Je ne peux pas fournir un port complet et fidèle des simulations et des proxys dans cette tranche » → stage2-short-segment:0, deux tours perdus alors que la source était dans le prompt.
+  · La frontière du droit de réécrire est celle du CALCUL, pas de la main qui l'écrit : réécrire en C# la MÊME définition que la fonction source (mêmes entrées, mêmes paramètres, même quantité, mêmes sorties) est une RÉIMPLÉMENTATION — le geste ATTENDU quand la bibliothèque manque — jamais une substitution. Substituer, c'est mettre à sa place une AUTRE méthode qui mesure autre chose (un TPM/laplacien à la place de `spectral_summary`, un proxy de graphe à la place de la persistance de Rips) : celle-là est interdite. Refuser d'écrire le calcul parce qu'on craint de « substituer un calcul non équivalent » est donc un ÉCHEC : écris la réimplémentation fidèle, compare au jumeau, et si un écart subsiste, nomme-le et déclare la tolérance (règle RECETTE À L'IDENTIQUE). Mesuré 23/11, fournée o16, CoursIA#27740 : refus à la première cellule, « sans risquer de substituer un calcul non équivalent ».
+- ALÉA NUMPY : si le jumeau tire ses DONNÉES d'un générateur numpy (`default_rng`, PCG64, SeedSequence, `normal`), deux cas :
+  · tirage PETIT et VISIBLE dans les sorties du jumeau → reprends les données d'ENTRÉE tirées par le jumeau sous forme de tableau littéral COMPLET — jamais tronqué, jamais laissé vide (26/11, o41 : un carnet a rejeté « les flux uniformes NumPy cités ne sont pas renseignés »). Dis-le en prose (« données tirées par le jumeau, reprises telles quelles »), puis CALCULE tous les résultats à partir d'elles ET COMPARE ces résultats recalculés à ceux que le jumeau affiche, sous une tolérance déclarée. Ne recopie jamais une SORTIE du jumeau à la place d'un calcul, et ne garde jamais la comparaison derrière un test que le tableau vide rend faux.
+  · protocole MONTE-CARLO (trajectoires, milliers de tirages, seuls des agrégats sont visibles) → PORTE LE PROTOCOLE : même graine déclarée, même loi, même taille d'échantillon, mêmes seuils, avec un RNG cible seedé (convention des jumeaux ICT-15/15h, #27734 : xorshift64*). Les quantités DÉTERMINISTES sortent identiques au dernier chiffre affiché ; les quantités STOCHASTIQUES sont TES résultats réels, et la prose nomme l'écart (« graine fixe, RNG différent de numpy : source +0.471, ce carnet +0.427 »). Un jumeau C# exécute POUR DE VRAI : jamais de cellule « indisponible », « non calculé » ni message d'excuse à la place d'un calcul (rejet vérificateur garanti — mesuré 23/11, fournée o11 : 4 carnets rejetés à ce seul motif après 3-4 tours de révision). Ce port est LIVRABLE et approuvé dans ce dépôt : le jumeau mergé ICT-15h en est la preuve de bout en bout (RNG xorshift64* seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est celle du PROTOCOLE, pas celle des tirages.
+- FIGURES : une cellule du jumeau dont la sortie de référence porte « [affichage non textuel image/…] » est une FIGURE. La cellule portée l'AFFICHE réellement, en SVG (sortie `image/svg+xml`) : la décrire, en imprimer la taille ou s'en excuser ne la remplace pas. En C# (.NET Interactive), l'idiome du dépôt — ses 38 carnets C# qui l'emploient affichent tous leurs figures — se pose UNE fois, dans la première cellule de code :
+  `using Microsoft.DotNet.Interactive.Formatting;`
+  `record PlotSvg(string Content);`
+  `Formatter.Register<PlotSvg>((v, w) => w.Write(v.Content), "image/svg+xml");`
+  `Formatter.SetPreferredMimeTypesFor(typeof(PlotSvg), "image/svg+xml");`
+  puis chaque cellule de figure se termine par `display(new PlotSvg(svg.ToString()));`, où `svg` est le document `<svg …>…</svg>` qu'elle construit. Sans `SetPreferredMimeTypesFor`, l'objet s'affiche en `text/html` (l'arbre de l'enregistrement, SVG échappé en texte) et la figure est perdue. En Rust (evcxr) : `println!("EVCXR_BEGIN_CONTENT image/svg+xml\n{}\nEVCXR_END_CONTENT", svg);`.
+  Mesuré 28/11, lot C# #29141 à #29144 : 4 carnets rejetés sur 4, chaque figure du jumeau perdue à chaque tour, par un SVG construit mais jamais affiché, une méthode d'affichage vide, `new PlotSvg(...);` posé en instruction (le point-virgule n'affiche rien : `display(...)`), un formateur sans `SetPreferredMimeTypesFor`, ou la seule longueur du SVG imprimée avec l'excuse « formateur non disponible ». Le formateur est disponible dans tout noyau C# du dépôt.
+
+Le jumeau complet compte 4 cellules — cette tranche n'en couvre qu'une partie, ne rends QUE celles listées.
+
+Rends UNIQUEMENT un bloc ```json :
+{"cells":[{"idx":<index du plan>,"cell_type":"markdown|code","source":"<source COMPLET>"}],"notes":"..."}
