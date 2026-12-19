@@ -622,6 +622,22 @@ class TestRefusals:
 
         assert path.read_bytes() == text.encode("utf-8")
 
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.asyncio
+    async def test_an_id_that_no_file_can_carry_is_refused_by_the_dry_run_too(
+        self, service, tmp_path, dry_run
+    ):
+        # A lone surrogate passes the whitespace test, and no UTF-8 file can
+        # carry it: the dry run must not announce a write the real call
+        # cannot make.
+        path, text = _write(tmp_path, _notebook())
+
+        with pytest.raises(ValueError, match="Not a coursia id"):
+            await service.set_coursia_id(str(path), "nb-\ud800", dry_run=dry_run)
+
+        assert path.read_bytes() == text.encode("utf-8")
+        assert _entries(tmp_path) == [NAME]
+
     @pytest.mark.parametrize(
         "payload",
         [

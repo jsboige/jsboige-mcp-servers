@@ -1092,7 +1092,8 @@ class FileUtils:
         Args:
             path: Notebook file to rewrite
             id: Value of ``metadata.coursia.id``: a non-empty string without
-                whitespace; its format is the caller's to keep
+                whitespace, that UTF-8 can encode; its format is the caller's
+                to keep
             dry_run: Report what a real call would write, and write nothing
 
         Returns:
@@ -1113,6 +1114,12 @@ class FileUtils:
         """
         if not isinstance(id, str) or not id or id.split() != [id]:
             raise ValueError(f"Not a coursia id: {id!r}")
+        try:
+            id.encode("utf-8")
+        except UnicodeEncodeError as e:
+            # A lone surrogate passes the test above and no file can carry it:
+            # refused here, so that a dry run does not announce that write.
+            raise ValueError(f"Not a coursia id: {id!r}") from e
         path = Path(path)
         data = path.read_bytes()
         try:
