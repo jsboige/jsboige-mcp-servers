@@ -290,12 +290,13 @@ def test_pr_revision_admits_max_stage_five_as_before(monkeypatch, tmp_path):
     assert calls["push"]
 
 
-@pytest.mark.parametrize("rounds", [1, 2])
+@pytest.mark.parametrize("rounds", [1, 2, -1])
 def test_pr_revision_refuses_explicit_model_rounds(monkeypatch, tmp_path, rounds):
     """c0377 follow-up: the operator payload is the repair, and a model round rewrites
     the cells it restored verbatim (#30168). `--revise-rounds 0` was required by the doc
-    alone; an explicit N >= 1 on a post-delivery revision is refused at admission, before
-    any git, gh or kernel work, under a named verdict."""
+    alone; an explicit N != 0 on a post-delivery revision is refused at admission, before
+    any git, gh or kernel work, under a named verdict. A negative N used to be admitted
+    and behave as 0 (NanoClaw P3.1 on ms#2270)."""
     args, calls = setup_revision(monkeypatch, tmp_path, revise_rounds=rounds)
     assert _resume(args)["verdict"] == f"refused-pr-revision-revise-rounds:{rounds}"
     assert calls["git"] == [] and calls["gh"] == [] and not calls["push"]

@@ -11482,7 +11482,9 @@ async def run_revision(args, rec: dict) -> dict:
             rec["verdict"] = f"refused-pr-revision-max-stage:{args.max_stage}"
             return rec
         rounds = revise_rounds_of(args)
-        if rounds > 0:
+        if rounds != 0:
+            # A negative value is refused too (NanoClaw P3.1 on ms#2270, c0380): it used to
+            # be admitted and behave as 0, which left the gate open to a typo.
             # c0377 follow-up (coordinator, 19/12): the operator payload is the repair, and
             # a model round rewrites the very cells it restored verbatim (03/12, #30168).
             # `--revise-rounds 0` was required by INVOCATION.md alone; a launcher that never
