@@ -1058,6 +1058,80 @@ function countBraces(line: string): number {
 	return depth;
 }
 
+/** Naive per-line parenthesis delta — a declaration line that leaves it positive opens a multi-line signature. */
+function countParens(line: string): number {
+	let depth = 0;
+	for (const ch of line) {
+		if (ch === '(') depth++;
+		else if (ch === ')') depth--;
+	}
+	return depth;
+}
+
+/**
+ * Comment-only line (line, block and JSDoc comment, `#` comment): it carries no signature syntax.
+ * A `*args` / `**kwargs` parameter is not one — the `*` must be followed by a space or `/`.
+ */
+const COMMENT_LINE_RE = /^\s*(\/\/|\/\*|\*(?:\s|$|\/)|#)/;
+
+/**
+ * One line of a multi-line signature: the brace delta of the braces that sit OUTSIDE the still-open
+ * parameter parentheses, and whether one opened on this line. A brace between the parentheses is a
+ * type — inline object type, destructuring, dict literal — never the body. Measured 2026-12-19
+ * (banc #2609 scenario 3, garde-fou 1): the balanced `{ scroll: … }` on the first parameter line of
+ * VectorIndexer.ts `collectExistingContentHashes` set `opened`, and the block closed on that same
+ * line — two lines served for a 26-line signature. `state` after the line: `paren` the parentheses
+ * not closed yet, `inner` the brace groups opened between them and not closed yet, `afterArrow`
+ * whether an arrow was met outside them.
+ *
+ * `ends`: a brace group opened between the parentheses on an EARLIER line closes on the very line
+ * where the parentheses close, and no brace opens after them. The parentheses were then not a
+ * parameter list but the wrapping of a body — `const x = (() => { … })()`, `const y = () => ({ … })` —
+ * and the declaration ends on this line, as it did before the signature walk existed.
+ *
+ * A parenthesis opened AFTER an arrow wraps the body the arrow returns — a JSX tree, an object
+ * literal — it is not a parameter list. `inWrapper` marks a line of that body: it carries no depth,
+ * the indent rule ends it. `closesWrapper` marks the line that closes the wrapper. Without this
+ * (measured 2026-12-19, differential scan of the local tree) `const App = () => (` ran past its
+ * closing parenthesis to the next balanced-brace line.
+ */
+function signatureBraceDelta(
+	line: string,
+	state: { paren: number; inner: number; afterArrow: boolean }
+): { delta: number; opens: boolean; ends: boolean; inWrapper: boolean; closesWrapper: boolean } {
+	let delta = 0;
+	let opens = false;
+	let ends = false;
+	let closedGroup = false;
+	const groupOpenAtLineStart = state.inner > 0;
+	const wrapperAtLineStart = state.paren > 0 && state.afterArrow;
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (ch === '(') state.paren++;
+		else if (ch === ')') {
+			if (state.paren > 0) state.paren--;
+			if (state.paren === 0 && closedGroup && state.inner === 0) ends = true;
+		} else if (ch === '=' && line[k + 1] === '>' && state.paren === 0) {
+			state.afterArrow = true;
+			k++;
+		} else if (state.paren === 0) {
+			if (ch === '{') { delta++; opens = true; ends = false; }
+			else if (ch === '}') delta--;
+		} else if (ch === '{') state.inner++;
+		else if (ch === '}') {
+			if (state.inner > 0) state.inner--;
+			if (groupOpenAtLineStart && state.inner === 0) closedGroup = true;
+		}
+	}
+	return {
+		delta,
+		opens,
+		ends,
+		inWrapper: state.paren > 0 && state.afterArrow,
+		closesWrapper: wrapperAtLineStart && state.paren === 0
+	};
+}
+
 function leadingWhitespace(line: string): number {
 	const m = line.match(/^[ \t]*/);
 	return m ? m[0].length : 0;
@@ -1079,9 +1153,11 @@ function trimTrailingBlanks(lines: string[], idx: number): number {
 
 /**
  * Expand the anchor line (0-based index) to its enclosing declaration block.
- * Brace languages: walk forward from the declaration until depth closes.
+ * Brace languages: walk forward from the declaration until depth closes. A multi-line
+ * signature is walked first — a brace between its parentheses is a type, not the body.
  * Braceless languages (python): end when indentation drops below the FIRST BODY
- * line's indent (the declaration itself may sit at column 0).
+ * line's indent (the declaration itself may sit at column 0; a multi-line signature
+ * sets no indent — the body starts after it).
  * No declaration found in bounded walk → blank-line window fallback (still a
  * passage, not a fragment).
  */
@@ -1099,12 +1175,33 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 		let depth = 0;
 		let opened = false;
 		let bodyIndent: number | null = null;
+		const signature = { paren: 0, inner: 0, afterArrow: false };
+		let inSignature = false;
 		for (let i = startIdx; i <= endIdx; i++) {
 			const line = lines[i];
-			depth += countBraces(line);
-			if (line.includes('{')) opened = true;
+			let closesSignature = false;
+			const opensSignature = i === startIdx && !COMMENT_LINE_RE.test(line) && countParens(line) > 0;
+			if (opensSignature || inSignature) {
+				// The declaration line of a multi-line signature, or a line of its parameter list:
+				// the braces between the parentheses are types, a comment-only line carries no syntax.
+				if (COMMENT_LINE_RE.test(line)) continue;
+				const sig = signatureBraceDelta(line, signature);
+				if (signature.paren > 0 && !sig.inWrapper) { inSignature = true; continue; }
+				inSignature = sig.inWrapper;
+				depth += sig.delta;
+				if (sig.opens) opened = true;
+				if (sig.ends) { endIdx = i; break; }
+				// The line that closes a body wrapper at the indent of its declaration ends the block with it.
+				if (sig.closesWrapper && bodyIndent !== null && leadingWhitespace(line) < bodyIndent) { endIdx = i; break; }
+				// The line that closes a parameter list sets no body indent: the body starts after it.
+				closesSignature = !(sig.inWrapper || sig.closesWrapper);
+			} else {
+				depth += countBraces(line);
+				if (line.includes('{')) opened = true;
+			}
 			if (opened && depth <= 0) { endIdx = i; break; }
-			if (!opened && i > startIdx && line.trim() !== '') {
+			// The line that closes a braceless signature sets no body indent: the body starts after it.
+			if (!opened && !closesSignature && i > startIdx && line.trim() !== '') {
 				if (bodyIndent === null) {
 					bodyIndent = leadingWhitespace(line);
 				} else if (leadingWhitespace(line) < bodyIndent) {
