@@ -302,10 +302,11 @@ export interface ArchivedDashboardBatchWindow {
  * `found: false` = the journal of the asked key holds no row carrying that
  * `message_id` (unknown id, or a key the seat cannot read): the probe stays
  * INDÉTERMINÉE (`source-unreadable`), never VIVANTE. `found: true` carries
- * `replied` — whether a LATER row of the SAME lane answers the entry, by its
- * `reply_to` or by naming the entry's id in its body (the `MessageRead`
- * contract of the death probes, `services/roosync/user-question-death-probe`).
- * The read is decided in SQL: no body crosses the wire.
+ * `replied` — whether a LATER row of the SAME lane answers the entry by its
+ * `reply_to` (the `MessageRead` contract of the death probes,
+ * `services/roosync/user-question-death-probe`; a body that only cites the
+ * entry's id is not a reply). The read is decided in SQL: no body crosses
+ * the wire.
  */
 export type DashboardEntryRead =
   | { found: false }

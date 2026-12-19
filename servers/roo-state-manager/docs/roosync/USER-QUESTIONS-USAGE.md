@@ -1,6 +1,6 @@
 # 📊 `roosync_dashboard(action: "user_questions")` — les questions posées au user
 
-**Version** : tranches 1–3 de roo-extensions#5295, volet 1 de roo-extensions #5509
+**Version** : tranches 1–3 de roo-extensions#5295, volets 1 et 2 de roo-extensions #5509
 **Serveur MCP** : roo-state-manager
 **Nature** : **lecture seule** — l'action n'écrit rien, ni sur un dashboard ni ailleurs.
 
@@ -225,6 +225,8 @@ qui sert l'appel (`ROOSYNC_USER_QUESTIONS_FILE_ROOTS`,
 `owner/name=<chemin absolu>`, `;` entre entrées) :
 
 - **le contenu n'est jamais lu** : un `stat` borné (1,5 s) décide, point ;
+- `stat` **suit les liens symboliques** : un lien sous la racine répond pour
+  sa cible, hors racine compris — l'oracle reste l'existence seule ;
 - un chemin **absolu**, vide, ou qui ressort de la racine (`..`, disque
   différent) n'est **pas lu** : la sonde rend `source-unreadable`
   (INDÉTERMINÉE) — le refus ne se déguise pas en « absent » ;
@@ -245,18 +247,18 @@ des ids de messages RooSync) :
   `(dashboard_key, message_id)`) ; introuvable → `source-unreadable`
   (INDÉTERMINÉE) ;
 - la **réponse** est un message **ultérieur de la même lane** (même machine
-  ET même workspace que l'auteur de l'entrée) dont le `reply_to` vaut l'id,
-  **ou** dont le corps le porte — la définition de la tranche 1, à la lettre.
-  Une re-poste de l'entrée `ASK-USER` qui cite l'ancien id compte donc comme
-  une réponse (borne connue, signalée à ai-01) ;
+  ET même workspace que l'auteur de l'entrée) dont le `reply_to` vaut l'id —
+  la colonne que pose l'`append` quand ses `mentions` portent ce
+  `messageId` (la forme d'un `[REPLY]` qui cite l'entrée) ;
+- **un message qui cite seulement l'id dans son corps ne compte pas** : une
+  re-poste de l'entrée `ASK-USER` nomme l'id qu'elle remplace sans répondre
+  à aucune de ses questions — la faire compter servait `CADUQUE` sur des
+  questions encore ouvertes (resserré le 19/12 sur la revue de ms#2268) ;
 - les lignes archivées comptent : le journal est l'enregistrement permanent,
   une réponse condensée répond toujours ;
 - la lecture est **décidée en SQL** (aucun corps ne traverse le réseau), sur
-  le lecteur dédié du journal (1 connexion, 2,5 s par requête, course 3 s) ;
-  la jambe « le corps porte l'id » n'a pas d'index : une entrée sans réponse
-  scanne les lignes de la clé (~250 ms à chaud sur le `global` réel, mesuré
-  15/12 sur des scans de corps filtrés par clé) — chaque id lu est mémoïsé
-  pour l'appel.
+  le lecteur dédié du journal (1 connexion, 2,5 s par requête, course 3 s) —
+  chaque id lu est mémoïsé pour l'appel.
 
 Mesuré le 13/12 sur le vrai `global` : 177 questions listées, **177
 `probe-absent`**, 0 `probe-malformed` — aucune question de la flotte ne porte
@@ -411,7 +413,7 @@ l'issue et n'est pas contrôlé.
   12/12 (commentaire `7654538963`, message RooSync
   `ai01-decision-5295-t2-20261212T1540Z`).
 - `src/tools/roosync/user-questions.ts` — l'implémentation et ses types.
-- `src/tools/roosync/__tests__/user-questions.test.ts` — 66 tests ; le collecteur
+- `src/tools/roosync/__tests__/user-questions.test.ts` — 69 tests ; le collecteur
   n'y est **jamais** lancé, le lanceur est injecté. Sa sortie réelle sur un
   dashboard synthétique y est rejouée :
   `__tests__/fixtures/user-questions-question-text.json`.
@@ -427,3 +429,7 @@ l'issue et n'est pas contrôlé.
 - roo-extensions **#5509** (point 4 de ms#2170) — le texte d'une question
   s'arrête au premier titre, une sonde rattachée à aucune question lue est
   comptée ; décision `myia-ai-01:roo-extensions` du 18/12.
+- roo-extensions **#5509** (volet 2) — les lecteurs locaux `file:` et `msg:` :
+  `src/services/roosync/local-probe-source.ts` et ses 16 tests, le prédicat
+  `reply_to` du journal dans `__tests__/roosync-dashboard-entry-read.test.ts`
+  (4) ; décision `myia-ai-01:roo-extensions` du 19/12.

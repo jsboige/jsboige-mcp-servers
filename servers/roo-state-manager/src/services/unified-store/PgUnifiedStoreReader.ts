@@ -1092,12 +1092,14 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
    *
    * Two statements. The entry row is served by the unique
    * `(dashboard_key, message_id)` index. The reply is an `EXISTS` over the
-   * key's LATER rows of the same lane, by `reply_to` or by the body naming
-   * the id: the body leg is a `position()` filter with no index behind it, so
-   * a not-yet-answered entry scans the key's rows — same shape as the
-   * key-filtered census measured 15/12 on the live store (~250 ms warm for
-   * `global`). The caller bounds it (the dedicated archive reader's statement
-   * timeout); nothing is decided in JS, and no body crosses the wire.
+   * key's LATER rows of the same lane whose `reply_to` names the entry — the
+   * column the dashboard `append` sets when its `mentions` carry a
+   * `messageId`. A row that only NAMES the id in its body does not count
+   * (structural review of ms#2268): a re-post of the entry names the id it
+   * replaces without answering any of its questions, and a false `CADUQUE` is
+   * the unsafe direction. The caller bounds both statements (the dedicated
+   * archive reader's statement timeout); nothing is decided in JS, and no
+   * body crosses the wire.
    */
   async getRooSyncDashboardEntryRead(key: string, entryId: string): Promise<DashboardEntryRead> {
     if (!this.pool) await this.init();
@@ -1120,7 +1122,7 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
            AND author_machine = $2
            AND author_workspace = $3
            AND (created_at, id) > ($4::timestamptz, $5::bigint)
-           AND (reply_to = $6 OR position($6 in content) > 0)
+           AND reply_to = $6
        ) AS replied`,
       [key, row.author_machine, row.author_workspace, row.created_at, row.id, entryId],
     );

@@ -374,7 +374,8 @@ export interface IUnifiedStoreReader {
   /**
    * #5295 volet 2 — the `msg:` death probe's entry read: does the journal of
    * `key` hold a row with `message_id = entryId`, and does a later row of the
-   * same lane reply to it (by `reply_to` or by naming the id in its body)?
+   * same lane reply to it (`reply_to` names the entry — a body that only
+   * cites the id is not a reply)?
    * Light read — the reply is decided in SQL, no body crosses the wire. An
    * unreachable store THROWS (the probe then stays INDÉTERMINÉE — the caller
    * decides, never VIVANTE); an unknown entry answers `{ found: false }`.

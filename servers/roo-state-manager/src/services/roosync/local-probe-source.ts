@@ -8,7 +8,8 @@
  * - `file:<owner>/<name>:<path> exists|absent` — **existence seule** d'un
  *   chemin sous une **racine déclarée** pour ce dépôt
  *   (`ROOSYNC_USER_QUESTIONS_FILE_ROOTS`). Le contenu n'est jamais lu : un
- *   `stat` borné décide, point. Un registre partagé par toute la flotte porte
+ *   `stat` borné décide, point — il suit un lien symbolique et répond pour
+ *   sa cible. Un registre partagé par toute la flotte porte
  *   ce chemin — la lecture est cadrée avant d'exister (rejet des chemins
  *   absolus, des remontées `..`, du NUL ; résolution puis contrôle « sous la
  *   racine »). Un dépôt sans racine déclarée sur le siège rend `undefined` :
