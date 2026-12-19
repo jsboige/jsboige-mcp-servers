@@ -5024,8 +5024,11 @@ async def review_pr(
     response_text = result.get("response", "") if isinstance(result, dict) else str(result)
     if not str(response_text).strip():
         # #1587: never return a successful-looking review with an empty body.
+        # #5531: typed, as the docstring promises — an empty answer (e.g. the
+        # tier >= 2 recovery answering empty again) must be branchable.
         return json.dumps({
             "error": "empty model response — agent produced no output",
+            "error_code": "empty_model_response",
             "agent_used": agent_id,
             "tier": tier,
             "duration_seconds": elapsed,
