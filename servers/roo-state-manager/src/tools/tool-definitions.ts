@@ -252,7 +252,7 @@ export const roosyncIndexingDefinition = {
 // ============================================================
 export const codebaseSearchDefinition = {
     name: 'codebase_search',
-    description: 'Recherche sémantique dans le code par concept. ALWAYS pass workspace explicitly — auto-detection hard-fails if MCP roots/WORKSPACE_PATH unavailable (#1861). Use English keywords matching code vocabulary, not natural language. Validated usability criterion (#3174 AC4): results are navigable — a real file:line pointing at the source, not a data/config copy (source ranks above data/config copies since #1180 and fixtures since #3172).',
+    description: 'Recherche sémantique dans le code par concept. workspace is REQUIRED: pass it explicitly as an absolute path (auto-detection can fail). Use English keywords matching the code vocabulary, not natural language. Results are navigable: a real file:line pointing at the source (source ranks above data/config copies and fixtures). Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#codebase-search',
     inputSchema: {
         type: 'object',
         properties: {
@@ -424,7 +424,7 @@ export const roosyncInitDefinition = {
 
 export const roosyncCompareConfigDefinition = {
     name: 'roosync_compare_config',
-    description: 'Compare configs between machines. Levels: Config (CRITICAL), Environment (CRITICAL/WARNING), Hardware (IMPORTANT), Software (WARNING), System (INFO). #3044: default detail=values surfaces source_value/target_value per diff (secrets masked, ~200 chars truncated) plus harmonization_candidates grouping present/absent vs divergent values for direct arbitration. #3545: granularity "claude-settings" compares ~/.claude/settings.json (picker CC) live-vs-published with coverage statuses (missing/empty/invalid/stale → "non couvert", never phantom diffs) and campaign exemptions honored. #3975: granularity "boot-resilience" compares Docker autostart (service StartType, Desktop sign-in, scheduled tasks with LastRunTime/LastTaskResult), autologon and Windows Update reboot policy — detects a machine that will not survive its next reboot.',
+    description: 'Compare configs between machines. Levels config, environment, hardware, software, system; severities CRITICAL/IMPORTANT/WARNING/INFO. granularity claude-settings: ~/.claude/settings.json live vs published, no phantom diffs. granularity boot-resilience: Docker autostart, autologon, Windows Update reboot policy. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-compare-config',
     inputSchema: {
         type: 'object',
         properties: {
@@ -572,7 +572,7 @@ export const roosyncClaudishCascadeDefinition = {
 
 export const roosyncInventoryDefinition = {
     name: 'roosync_inventory',
-    description: 'Machine inventory, heartbeat status, system snapshot, cluster health (drift/score/capabilities). type="status" for compact RooSync status. type="health" for unified CLUSTER health with score (#2224) — distinct from the skeleton-cache health of roosync_diagnose action "health". Gotcha: use includeDetails:true for full metrics including tool usage stats.',
+    description: 'Machine inventory, heartbeat status, system snapshot, cluster health. type="status": compact RooSync status; includeDetails:true adds full metrics incl. tool usage stats. type="health": unified CLUSTER health with a score, NOT the skeleton-cache health of roosync_diagnose action "health". Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-inventory',
     inputSchema: {
         type: 'object',
         properties: {
