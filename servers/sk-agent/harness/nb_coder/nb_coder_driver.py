@@ -2828,10 +2828,229 @@ PORT_CONTENT_RULES = (
     "disponible dans tout noyau C# du dépôt.\n")
 
 
+# ---------------------------------------------------------------- Rust redeclaration (ms#2279)
+# 19/12: delivered Rust twins repeated, in each code cell, most of the code of the earlier
+# cells -- 56-85 % of the code lines per notebook already seen in an earlier cell, 73 to 247
+# top-level items declared again (SL-10, 01b, 06, 07b, SL-02 at their PR heads). evcxr keeps
+# definitions from one cell to the next; nothing in the build prompt said so, it carried no
+# inventory of what earlier tranches defined, and "sources COMPLÈTES" can read as
+# "self-contained". Every redeclared line is output tokens on the one engine, where build
+# tranches already hit the output cap (4 of 19 came back empty on 17/12). Below: the
+# extractor of top-level items, the inventory the build prompt carries, and the ratio the
+# run record keeps -- measured before any gate is decided.
+# A top-level item starts at column 0 (an item nested in a fn body is local, evcxr does not
+# keep it). `pub(crate)`, `async`/`unsafe`/`const`/`extern "C"` qualifiers and `static mut`
+# are read; an inherent `impl Type` is not an item (it may legally be split across cells),
+# its METHODS are (rust_methods); a trait `impl Trait for Type` is an item.
+RUST_ITEM_RE = re.compile(
+    r'^(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*'
+    r"(fn|struct|enum|trait|type|const|static|mod|union)\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)")
+RUST_IMPL_RE = re.compile(r"^(?:unsafe\s+)?impl\b(.*)$")
+RUST_MACRO_RE = re.compile(r"^macro_rules!\s*([A-Za-z_][A-Za-z0-9_]*)")
+RUST_DECL_CHARS = 160            # one inventory line never exceeds this
+RUST_INVENTORY_MAX_LINES = 150   # the inventory's cut is declared
+_HAS_WORD_RE = re.compile(r"[A-Za-z0-9_]")
+
+
+RUST_METHOD_RE = re.compile(
+    r'^(\s+)(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*'
+    r"fn\s+([A-Za-z_][A-Za-z0-9_]*)")
+RUST_METHODS_LINE_CHARS = 300    # one inventory line of methods never exceeds this
+
+
+def _impl_target(rest: str) -> str:
+    """`Trait for Type` of an `impl<...> Trait for Type {` line; '' for an inherent impl."""
+    head = _impl_head(rest)
+    return head if re.search(r"\sfor\s", f" {head} ") else ""
+
+
+def _impl_head(rest: str) -> str:
+    """What follows `impl` on its line -- `Trait for Type` or the inherent `Type` --, generic
+    list dropped (balanced, `->` inside a bound is not a closing bracket), cut before `{` or
+    `where`, whitespace collapsed; '' when the generic list does not close on the line."""
+    rest = rest.strip()
+    if rest.startswith("<"):
+        depth = 0
+        for k, ch in enumerate(rest):
+            if ch == "<":
+                depth += 1
+            elif ch == ">" and (k == 0 or rest[k - 1] != "-"):
+                depth -= 1
+                if depth == 0:
+                    rest = rest[k + 1:]
+                    break
+        else:
+            return ""
+    rest = re.split(r"\{|\bwhere\b", rest, maxsplit=1)[0]
+    return " ".join(rest.split())
+
+
+def rust_methods(source: str) -> list[tuple[str, str]]:
+    """Methods of the INHERENT impl blocks a Rust cell declares, in order: `(Type, method)`.
+    A method is a `fn` at the block's first indentation level (a fn nested in a method body
+    sits deeper and is not one). A trait impl's methods are fixed by the trait: the impl
+    itself is the item (rust_items)."""
+    rows: list[tuple[str, str]] = []
+    key: str | None = None
+    level: int | None = None
+    for line in (source or "").splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            m = RUST_IMPL_RE.match(line)
+            if m:
+                head = _impl_head(m.group(1))
+                key = head if head and not _impl_target(m.group(1)) else None
+                level = None
+            elif not line.startswith("{"):
+                key = None
+            continue
+        if key is None:
+            continue
+        m = RUST_METHOD_RE.match(line)
+        if m:
+            indent = len(m.group(1).expandtabs(4))
+            if level is None:
+                level = indent
+            if indent == level:
+                rows.append((key, m.group(2)))
+    return rows
+
+
+def rust_items(source: str) -> list[tuple[str, str, str]]:
+    """Top-level items a Rust cell declares, in order: `(kind, name, declaration line)`.
+    The line is the cell's own, its opening brace dropped, cut at RUST_DECL_CHARS."""
+    rows: list[tuple[str, str, str]] = []
+    for line in (source or "").splitlines():
+        if not line or line[0].isspace():
+            continue
+        decl = line.rstrip().rstrip("{").rstrip()[:RUST_DECL_CHARS]
+        m = RUST_ITEM_RE.match(line)
+        if m:
+            rows.append((m.group(1), m.group(2), decl))
+            continue
+        m = RUST_MACRO_RE.match(line)
+        if m:
+            rows.append(("macro", m.group(1), decl))
+            continue
+        m = RUST_IMPL_RE.match(line)
+        if m:
+            target = _impl_target(m.group(1))
+            if target:
+                rows.append(("impl", target, decl))
+    return rows
+
+
+def rust_inventory(cells: list, max_lines: int = RUST_INVENTORY_MAX_LINES) -> str:
+    """One line per item the given code cells already define, first declaration only:
+    the declaration line and the cell that holds it. A cut is declared, never silent."""
+    rows: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    methods: dict[str, list[str]] = {}       # inherent impls: Type -> methods, first order
+    where: dict[str, list] = {}              # Type -> cells that hold its methods
+    for c in cells or []:
+        if not isinstance(c, dict) or c.get("cell_type") != "code":
+            continue
+        src = _text(c.get("source"))
+        for kind, name, decl in rust_items(src):
+            if (kind, name) in seen:
+                continue
+            seen.add((kind, name))
+            rows.append(f"- {decl} (cellule {c.get('idx')})")
+        for typ, meth in rust_methods(src):
+            names = methods.setdefault(typ, [])
+            if meth not in names:
+                names.append(meth)
+                cells_of = where.setdefault(typ, [])
+                if c.get("idx") not in cells_of:
+                    cells_of.append(c.get("idx"))
+    for typ, names in methods.items():
+        line = f"- impl {typ} : méthodes {', '.join(names)}"
+        if len(line) > RUST_METHODS_LINE_CHARS:
+            line = line[:RUST_METHODS_LINE_CHARS - 1] + "…"
+        cells_txt = ", ".join(str(i) for i in where[typ])
+        rows.append(f"{line} ({'cellule' if len(where[typ]) == 1 else 'cellules'} {cells_txt})")
+    if len(rows) > max_lines:
+        rows = rows[:max_lines] + [f"- …[{len(rows) - max_lines} élément(s) de plus non listés]"]
+    return "\n".join(rows)
+
+
+def rust_redeclaration(cells: list) -> dict:
+    """How much of a Rust notebook repeats its earlier cells (ms#2279), for the run record.
+    `lines_seen`: non-blank code lines -- comments and bracket-only lines (`}`, `};`)
+    excluded -- already present verbatim, stripped, in an EARLIER code cell.
+    `items_redeclared`: top-level items (rust_items) declared again after a first
+    declaration in an earlier cell; `items_redeclared_distinct`: how many distinct ones.
+    `methods_redeclared` / `_distinct`: the same for the methods of inherent impl blocks
+    (rust_methods) -- a block split across cells adds methods, it does not repeat them.
+    `worst_cell`: the code cell with the most already-seen lines."""
+    seen_lines: set[str] = set()
+    seen_items: set[tuple[str, str]] = set()
+    seen_methods: set[tuple[str, str]] = set()
+    code_lines = lines_seen = redeclared = methods_redeclared = 0
+    distinct: set[tuple[str, str]] = set()
+    methods_distinct: set[tuple[str, str]] = set()
+    worst: dict | None = None
+    for pos, c in enumerate(cells or []):
+        if not isinstance(c, dict) or c.get("cell_type") != "code":
+            continue
+        src = _text(c.get("source"))
+        lines = [s for s in (raw.strip() for raw in src.splitlines())
+                 if s and not s.startswith("//") and _HAS_WORD_RE.search(s)]
+        here = sum(1 for s in lines if s in seen_lines)
+        code_lines += len(lines)
+        lines_seen += here
+        if here and (worst is None or here > worst["seen"]):
+            worst = {"cell": c.get("idx", pos), "lines": len(lines), "seen": here,
+                     "seen_pct": round(100 * here / len(lines), 1)}
+        seen_lines.update(lines)
+        items = {(k, n) for k, n, _ in rust_items(src)}
+        for it in items & seen_items:
+            redeclared += 1
+            distinct.add(it)
+        seen_items |= items
+        meths = set(rust_methods(src))
+        for it in meths & seen_methods:
+            methods_redeclared += 1
+            methods_distinct.add(it)
+        seen_methods |= meths
+    return {"code_lines": code_lines, "lines_seen": lines_seen,
+            "lines_seen_pct": round(100 * lines_seen / code_lines, 1) if code_lines else 0.0,
+            "items_redeclared": redeclared, "items_redeclared_distinct": len(distinct),
+            "methods_redeclared": methods_redeclared,
+            "methods_redeclared_distinct": len(methods_distinct),
+            "worst_cell": worst}
+
+
+RUST_KEEP_DEFS_RULE = (
+    "DÉFINITIONS DÉJÀ EN PLACE (Rust, noyau evcxr) : evcxr GARDE d'une cellule à l'autre tout "
+    "élément défini plus haut — fn, struct, enum, trait, impl, const, type, use. Ne redéclare "
+    "AUCUN élément déjà défini dans une cellule précédente, de cette tranche ou de l'inventaire "
+    "ci-dessous : appelle-le directement. « Source COMPLÈTE » veut dire la cellule entière, "
+    "pas une cellule autonome qui recopie le code des cellules d'avant. Seule exception : le "
+    "jumeau Python redéfinit lui-même cet élément dans la cellule correspondante (redéfinition "
+    "voulue par la leçon) — garde-la alors. Une cellule d'exercice ne contient que le squelette "
+    "à compléter et les éléments NOUVEAUX dont il a besoin.\n")
+
+
+def rust_defs_block(rust_inventory_text: str | None) -> str:
+    """The build prompt's Rust block: '' off Rust (None), the rule alone before anything is
+    kept (''), the rule and the inventory afterwards."""
+    if rust_inventory_text is None:
+        return ""
+    block = "\n" + RUST_KEEP_DEFS_RULE
+    if rust_inventory_text:
+        block += ("INVENTAIRE des éléments déjà définis par les cellules gardées (une ligne "
+                  "par élément, sa déclaration et sa cellule, puis les méthodes de chaque "
+                  "`impl Type`) :\n" + rust_inventory_text + "\n")
+    return block
+
+
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
                          src_cells: list | None = None,
                          cs_cells: list | None = None,
-                         modules: list | None = None) -> str:
+                         modules: list | None = None,
+                         rust_inventory_text: str | None = None) -> str:
     """Stage 2 in creation mode, ONE SEGMENT at a time: the model returns the sources of
     the plan's cells i..j only. Measured 17/11: the whole-notebook single-shot answer
     does not survive the output budget. The harness assembles every segment.
@@ -2839,7 +3058,9 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
     MARKDOWN cell of this segment is injected verbatim (17/11 #27104: prose REGENERATED
     from memory came back corrupted — «случай», CJK — the model must COPY, not reinvent).
     Code cells derive from the plan, with the twin's code AND real outputs shown as the
-    reference to reproduce (22/11: values reinvented without it, 25/105 reject findings)."""
+    reference to reproduce (22/11: values reinvented without it, 25/105 reject findings).
+    rust_inventory_text: None off Rust; otherwise the build carries the evcxr rule and the
+    inventory of items the kept cells already define (ms#2279, see rust_defs_block)."""
     prose = ""
     comments = ""
     refs = ""
@@ -2925,7 +3146,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
         "n'appelles aucun outil d'écriture.\n\n"
         f"Cellules de cette tranche (index du PLAN, ordre du carnet) :\n"
         + json.dumps(segment_cells, ensure_ascii=False)[:9000] + "\n"
-        + prose + comments + refs + local_module_block(modules) + "\n"
+        + prose + comments + refs + local_module_block(modules)
+        + rust_defs_block(rust_inventory_text) + "\n"
         + CREATION_LINK_COUNT_RULES + "\n"
         + PORT_CONTENT_RULES + "\n"
         + (f"Conventions de livraison (imposées) :\n{conventions}\n\n" if conventions else "")
@@ -3165,7 +3387,8 @@ def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
                              n_src_cells: int, conventions: str = "",
                              src_cells: list | None = None,
                              cs_cells: list | None = None,
-                             modules: list | None = None) -> str:
+                             modules: list | None = None,
+                             rust_inventory_text: str | None = None) -> str:
     """The corrective re-ask for an empty build answer. It quotes what the model answered,
     names the rule it broke, and asks again for the SAME tranche in the same build
     contract. The twin material is re-sent only when the caller passes it, i.e. when no
@@ -3194,7 +3417,7 @@ def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
     return (head + f"Rends maintenant les {len(idxs)} cellules de la tranche (idx "
             + ", ".join(idxs) + "), chacune entière.\n\n"
             + creation_json_prompt(tranche, n_src_cells, conventions, src_cells, cs_cells,
-                                   modules=modules))
+                                   modules=modules, rust_inventory_text=rust_inventory_text))
 
 
 def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
@@ -3336,6 +3559,14 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     # 23/11: the source notebook's local .py modules are part of the material a port must
     # reproduce — computed once, injected into every segment prompt (CoursIA#28208)
     mods = local_modules(getattr(args, "source_nb", None)) if src_cells else []
+    # ms#2279: a Rust build carries the evcxr rule and the inventory of what the cells kept
+    # so far define; `extra` = cells kept earlier in the SAME segment (a bisect's first half)
+    rust = ((getattr(args, "kernel_override", None)
+             or tag_kernel(getattr(args, "notebook", None) or "") or "") == "rust")
+
+    def inventory(extra=()) -> str | None:
+        return rust_inventory([*all_cells, *extra]) if rust else None
+
     if creation_plan_seq_fill(plan_cells, n_src_cells):
         # A count-exact, order-only plan (the agent system prompt's own schema,
         # CoursIA#28079) is addressable as-is — recorded, then validated below
@@ -3379,13 +3610,14 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         rec["creation_plan_addressing_errors"] = addressing_errors
         return {}
 
-    async def ask_tranche(tranche: list, stage: str):
+    async def ask_tranche(tranche: list, stage: str, extra=()):
         """One build tour; returns (kept, missing, parsed, env). Raises nothing — an
         unparsed/empty answer returns parsed=None and the caller decides."""
         env = await sk_call_retry(session, args, rec, stage,
                                   creation_json_prompt(tranche, n_src_cells, conventions,
-                                                       src_cells, cs_cells, modules=mods), conv,
-                                  max_tokens=BUILD_MAX_TOKENS)
+                                                       src_cells, cs_cells, modules=mods,
+                                                       rust_inventory_text=inventory(extra)),
+                                  conv, max_tokens=BUILD_MAX_TOKENS)
         part, env = await parse_or_repair(session, args, rec, stage, env, conv,
                                           max_tokens=BUILD_MAX_TOKENS)
         kept, missing = segment_keep_valid((part or {}).get("cells") or [], tranche)
@@ -3402,7 +3634,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         return "timeout" if call_timed_out(env) else ""
 
     async def recover_empty(tranche: list, stage: str, cls: str, part: dict, env: dict,
-                            where: str):
+                            where: str, extra=()):
         """ONE corrective re-ask for a build answer that PARSED with no cell (29/11, see
         empty_build_class). Returns (kept, missing, env, verdict). verdict is '' when cells
         came back, and the caller then goes on as for a first answer (a short one still
@@ -3415,7 +3647,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             empty_build_reask_prompt(cls, part, env.get("response") or "", tranche,
                                      n_src_cells, conventions,
                                      None if c else src_cells, None if c else cs_cells,
-                                     modules=mods),
+                                     modules=mods, rust_inventory_text=inventory(extra)),
             c, max_tokens=BUILD_MAX_TOKENS)
         part2, env2 = await parse_or_repair(session, args, rec, stage, env2,
                                             env2.get("conversation_id") or c,
@@ -3479,7 +3711,8 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             for hi, half in enumerate(h for h in halves if h):
                 if claim_stop(f"build+{si}+h{hi}"):
                     return {}
-                hkept, hmiss, hpart, henv = await ask_tranche(half, f"2-build+{si}+h{hi}")
+                hkept, hmiss, hpart, henv = await ask_tranche(half, f"2-build+{si}+h{hi}",
+                                                              extra=kept)
                 conv = henv.get("conversation_id") or conv
                 chars_first += len(henv.get("response") or "")
                 hcls = ("" if gate_refusal(henv)
@@ -3490,7 +3723,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
                         return {}
                     hkept, hmiss, renv, verdict = await recover_empty(
                         half, f"2-build+{si}+h{hi}+recover", hcls, hpart, henv,
-                        f"{si}+h{hi}")
+                        f"{si}+h{hi}", extra=kept)
                     conv = renv.get("conversation_id") or conv
                     chars_first += len(renv.get("response") or "")
                     if verdict:
@@ -3551,8 +3784,9 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             # smaller tranche, so the omissions cannot hide in a long answer again
             env = await sk_call_retry(session, args, rec, f"2-build+{si}+repair",
                                       creation_json_prompt(missing, n_src_cells,
-                                                           conventions, modules=mods), conv,
-                                      max_tokens=BUILD_MAX_TOKENS)
+                                                           conventions, modules=mods,
+                                                           rust_inventory_text=inventory(kept)),
+                                      conv, max_tokens=BUILD_MAX_TOKENS)
             conv = env.get("conversation_id") or conv
             part2, env = await parse_or_repair(session, args, rec, f"2-build+{si}+repair",
                                                env, conv, max_tokens=BUILD_MAX_TOKENS)
@@ -3581,6 +3815,9 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         seg_reports.append({"from": si, "asked": len(seg), "got": len(kept),
                             "chars": chars_first, "repair": repair})
     rec["segments"] = seg_reports
+    if rust:
+        # ms#2279: measured before any gate -- the distribution decides whether one is worth it
+        rec["rust_redeclaration"] = {"at": "build", **rust_redeclaration(all_cells)}
     return {"cells": all_cells, "notes": f"assembled from {len(seg_reports)} segments"}
 
 
