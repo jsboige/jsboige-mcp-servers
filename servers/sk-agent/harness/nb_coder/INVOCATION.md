@@ -127,7 +127,10 @@ frappe GitHub) — la révision se termine par le push de la PR ouverte, un acte
 admise sous 5 elle s'arrêterait à `verify-approved` en laissant `stages.pr_revision`
 dans la trace, et toute reprise générique répondrait ensuite
 `refused-pr-revision-recovery-required`. Le driver recontrôle la PR, sa branche et son
-SHA avant d'appliquer les cellules, puis met à jour la PR existante.
+SHA avant d'appliquer les cellules, puis met à jour la PR existante. Le `--revise-rounds 0` est lui aussi exigé par le code : un `--revise-rounds N`
+explicite (N ≥ 1) est refusé à l'admission par `refused-pr-revision-revise-rounds:<N>`, sous la
+même forme — la charge opérateur est la réparation, un tour de modèle réécrirait les cellules
+qu'elle vient de restaurer (#30168).
 Pour le scheduler, retirer explicitement la ligne du grain `done`, puis reposer une ligne
 avec `revise_from`, `operator_cells`, `revise_rounds: 0`, `max_stage: 5` après validation
 avec le `load_queue` de production sur une copie. Le scheduler ne relance jamais un grain

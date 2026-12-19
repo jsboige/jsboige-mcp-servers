@@ -16,8 +16,9 @@ REAL_PUSH = D._push_branch
 
 
 def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch_ok=True,
-                   pr=None, payload=True, push_rc=0, max_stage=5, compare=None,
-                   pr_user="owner", fetched=None, refs=None, wt_head=HEAD, worktrees=""):
+                   pr=None, payload=True, push_rc=0, max_stage=5, revise_rounds=0,
+                   compare=None, pr_user="owner", fetched=None, refs=None, wt_head=HEAD,
+                   worktrees=""):
     calls = _harness(monkeypatch, verdicts=[("approve", [])])
     trace = _trace(tmp_path, verdict="pr-created", last_content_verdict="verify-approved",
                    pr=pr if pr is not None else {"number": 123, "branch": BRANCH,
@@ -80,7 +81,7 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
     monkeypatch.setattr(D, "gh_app_configured", lambda: False)
     monkeypatch.setattr(D, "stage5_pr", REAL_STAGE5)
     args = _args(tmp_path, trace, _payload(tmp_path, OP) if payload else None,
-                 revise_rounds=0, pr_repo="owner/repo", pr_branch=None, agent="builder",
+                 revise_rounds=revise_rounds, pr_repo="owner/repo", pr_branch=None, agent="builder",
                  verifier_agent="critic", grain_tier="MED", pr_base="main",
                  max_stage=max_stage)
     return args, calls
@@ -285,6 +286,28 @@ def test_pr_revision_refuses_a_max_stage_below_five(monkeypatch, tmp_path, max_s
 def test_pr_revision_admits_max_stage_five_as_before(monkeypatch, tmp_path):
     """The boundary: 5 is the stage the revision needs, and it is admitted as before."""
     args, calls = setup_revision(monkeypatch, tmp_path)          # max_stage 5 by default
+    assert _resume(args)["verdict"] == "pr-created"
+    assert calls["push"]
+
+
+@pytest.mark.parametrize("rounds", [1, 2])
+def test_pr_revision_refuses_explicit_model_rounds(monkeypatch, tmp_path, rounds):
+    """c0377 follow-up: the operator payload is the repair, and a model round rewrites
+    the cells it restored verbatim (#30168). `--revise-rounds 0` was required by the doc
+    alone; an explicit N >= 1 on a post-delivery revision is refused at admission, before
+    any git, gh or kernel work, under a named verdict."""
+    args, calls = setup_revision(monkeypatch, tmp_path, revise_rounds=rounds)
+    assert _resume(args)["verdict"] == f"refused-pr-revision-revise-rounds:{rounds}"
+    assert calls["git"] == [] and calls["gh"] == [] and not calls["push"]
+    assert calls["kernels"] == 0
+
+
+def test_pr_revision_admits_the_default_zero_rounds(monkeypatch, tmp_path):
+    """The boundary: with --operator-cells and no explicit flag, main() resolves the
+    rounds to 0 (default_revise_rounds) and the revision is admitted as before."""
+    args, calls = setup_revision(monkeypatch, tmp_path, revise_rounds=None)
+    args.revise_rounds = D.default_revise_rounds(args)
+    assert args.revise_rounds == 0
     assert _resume(args)["verdict"] == "pr-created"
     assert calls["push"]
 
