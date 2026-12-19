@@ -105,8 +105,12 @@ def test_real_driver_prints_the_start_line_first(tmp_path):
     assert done.returncode == 0, done.stderr
     assert re.search(r"\d+\.\d+\.\d+", done.stdout), done.stdout
     lines = done.stderr.splitlines()
-    assert lines and START_LINE.search(lines[0]), done.stderr
-    assert lines[0] == (
+    # The stacked launch-context change (#5490) puts the "up" line before the
+    # filter; the start line is now the second one.
+    assert len(lines) >= 2, done.stderr
+    assert lines[0] == f"[papermill-driver] interpreter {version} up", done.stderr
+    assert START_LINE.search(lines[1]), done.stderr
+    assert lines[1] == (
         f"[papermill-driver] interpreter {version} started, importing papermill"
     )
 
@@ -124,8 +128,11 @@ def test_async_job_logs_the_start_line_then_papermill(tmp_path):
         job = service.jobs[result["job_id"]]
         _wait_for_end(job)
         assert job.status == JobStatus.SUCCEEDED, "\n".join(job.stderr_buffer)
-        assert START_LINE.search(job.stderr_buffer[0]), job.stderr_buffer
-        assert any("Input Notebook" in line for line in job.stderr_buffer[1:])
+        # The stacked launch-context change (#5490): "up" line first, then the
+        # start line, then papermill's own lines.
+        assert job.stderr_buffer[0].endswith(" up"), job.stderr_buffer
+        assert START_LINE.search(job.stderr_buffer[1]), job.stderr_buffer
+        assert any("Input Notebook" in line for line in job.stderr_buffer[2:])
     finally:
         service.executor.shutdown(wait=True)
 
