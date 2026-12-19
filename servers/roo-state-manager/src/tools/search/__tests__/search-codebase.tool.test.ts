@@ -91,7 +91,10 @@ import {
 	clearCoverageCache,
 	getServedBuildId,
 	dropOverlappingWindows,
-	dropIdenticalChunks
+	dropIdenticalChunks,
+	// #5493: directory_prefix is enforced by a filePath post-filter (ws-* points carry no pathSegments)
+	directoryPrefixSegments,
+	filePathMatchesDirectoryPrefix
 } from '../search-codebase.tool.js';
 
 describe('search-codebase.tool', () => {
@@ -635,7 +638,7 @@ describe('search-codebase.tool', () => {
 			expect(parsed.results[0].file_path).toBe('src/valid.ts');
 		});
 
-		test('applies directory_prefix filter', async () => {
+		test('#5493: directory_prefix is NOT a pathSegments ANN filter — query is over-sampled and filePath post-filtered', async () => {
 			mockQdrant.query.mockResolvedValue({ points: [] });
 
 			const result = await handleCodebaseSearch({
@@ -647,13 +650,19 @@ describe('search-codebase.tool', () => {
 			const parsed = JSON.parse(result.content[0].text);
 			expect(parsed.status).toBe('success');
 			expect(parsed.results_count).toBe(0);
-			// Verify qdrant.query was called (directory filter applied)
-			expect(mockQdrant.query).toHaveBeenCalledWith(
-				expect.any(String),
-				expect.objectContaining({
-					filter: expect.objectContaining({ must: expect.any(Array) })
-				})
-			);
+			// ws-* points written by runWsIndexWriter carry NO `pathSegments` (Zoo parity
+			// payload): a Qdrant `must: pathSegments.*` filter matches only the residual
+			// legacy points and empties the result. The query goes out prefix-free and
+			// over-sampled; the prefix is applied to filePath after retrieval.
+			const [, opts] = mockQdrant.query.mock.calls[0];
+			expect(opts.filter.must).toBeUndefined();
+			expect(opts.filter.must_not).toEqual(expect.any(Array));
+			expect(opts.limit).toBeGreaterThan(15 * 3);
+			expect(parsed.directory_prefix_filter).toMatchObject({
+				prefix: 'src/tools',
+				segments: ['src', 'tools'],
+				applied: 'filePath',
+			});
 		});
 
 		// ============================================================
@@ -3216,16 +3225,16 @@ describe('#3344 transport resilience + hash convergence', () => {
 		expect(doubleEscaped).toContain(canonicalHash);
 	});
 
-	test('filtered search on a CoursIA-2 workspace applies pathSegments filter and returns results', async () => {
+	test('#5493: filtered search on a CoursIA-2 workspace drops hits outside directory_prefix (filePath post-filter, no pathSegments must)', async () => {
 		process.env.EMBEDDING_API_KEY = 'test-key';
 		try {
 			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 42 });
 			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
 			mockQdrant.query.mockResolvedValue({
-				points: [{
-					score: 0.75,
-					payload: { filePath: 'scripts/deploy.ps1', codeChunk: 'param($Workspace)', startLine: 1, endLine: 3 }
-				}]
+				points: [
+					{ score: 0.75, payload: { filePath: 'scripts\\deploy.ps1', codeChunk: 'param($Workspace)', startLine: 1, endLine: 3 } },
+					{ score: 0.74, payload: { filePath: 'src\\deploy.ts', codeChunk: 'export function deploy() {}', startLine: 1, endLine: 3 } }
+				]
 			});
 
 			const result = await handleCodebaseSearch({
@@ -3236,18 +3245,173 @@ describe('#3344 transport resilience + hash convergence', () => {
 			const parsed = JSON.parse(result.content[0].text);
 			expect(parsed.status).toBe('success');
 			expect(parsed.results_count).toBe(1);
-			// The directory filter must be translated into indexed pathSegments keys
-			expect(mockQdrant.query).toHaveBeenCalledWith(
-				expect.any(String),
-				expect.objectContaining({
-					filter: expect.objectContaining({
-						must: [{ key: 'pathSegments.0', match: { value: 'scripts' } }]
-					})
-				})
-			);
+			expect(parsed.results[0].file_path).toBe('scripts\\deploy.ps1');
+			expect(parsed.directory_prefix_filter).toMatchObject({
+				prefix: 'scripts',
+				applied: 'filePath',
+				candidates_matched: 1,
+				candidates_filtered_out: 1,
+			});
+			// ws-* points carry no pathSegments: the filter must not be pushed to Qdrant.
+			const [, opts] = mockQdrant.query.mock.calls[0];
+			expect(opts.filter.must).toBeUndefined();
 		} finally {
 			delete process.env.EMBEDDING_API_KEY;
 		}
+	});
+
+	// ============================================================
+	// #5493 — directory_prefix on ws-* collections (payload without pathSegments)
+	// ============================================================
+	describe('handleCodebaseSearch - directory_prefix on ws-* points without pathSegments (#5493)', () => {
+		beforeEach(() => {
+			process.env.EMBEDDING_API_KEY = 'test-key';
+			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 1000 });
+			mockEmbeddingCreate.mockResolvedValue({ data: [{ embedding: new Array(8).fill(0.1) }] });
+			resetCodebaseEmbeddingBreaker();
+			resetCodebaseEmbeddingClient();
+		});
+
+		afterEach(() => {
+			delete process.env.EMBEDDING_API_KEY;
+			resetCodebaseEmbeddingBreaker();
+		});
+
+		// Payload EXACTLY as runWsIndexWriter writes it today (toZooPointPayload):
+		// filePath, codeChunk, startLine, endLine, segmentHash — NO pathSegments.
+		const wsPoint = (filePath: string, score = 0.8) => ({
+			score,
+			payload: { filePath, codeChunk: `chunk of ${filePath}`, startLine: 1, endLine: 2 }
+		});
+
+		test('returns only hits under the prefix when ws-* points carry no pathSegments (measured scenario)', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [
+					wsPoint('argumentation_analysis/agents/core/context/strategist.py', 0.81),
+					wsPoint('argumentation_analysis/agents/core/context_extra/other.py', 0.80),
+					wsPoint('argumentation_analysis/agents/core/analysis/foo.py', 0.79),
+				]
+			});
+
+			const result = await handleCodebaseSearch({
+				query: 'strategist selection',
+				workspace: '/ws',
+				directory_prefix: 'argumentation_analysis/agents/core/context',
+			});
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual([
+				'argumentation_analysis/agents/core/context/strategist.py'
+			]);
+			expect(parsed.directory_prefix_filter).toMatchObject({
+				prefix: 'argumentation_analysis/agents/core/context',
+				applied: 'filePath',
+				candidates_matched: 1,
+				candidates_filtered_out: 2,
+			});
+			// `context_extra` is NOT under `context`: the boundary is segment-wise.
+			const [, opts] = mockQdrant.query.mock.calls[0];
+			expect(opts.filter.must).toBeUndefined();
+		});
+
+		test('normalizes backslash/forward-slash on both prefix and payload filePath', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [
+					wsPoint('argumentation_analysis\\agents\\core\\context\\strategist.py', 0.81),
+					wsPoint('argumentation_analysis\\agents\\core\\contextual\\other.py', 0.80),
+				]
+			});
+			const result = await handleCodebaseSearch({
+				query: 'strategist selection',
+				workspace: 'D:\\dev\\CoursIA-2',
+				directory_prefix: 'argumentation_analysis\\agents\\core\\context\\',
+			});
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual([
+				'argumentation_analysis\\agents\\core\\context\\strategist.py'
+			]);
+			expect(parsed.directory_prefix_filter.segments).toEqual([
+				'argumentation_analysis', 'agents', 'core', 'context'
+			]);
+		});
+
+		test('prefixes deeper than the old 5-segment cap filter on the FULL segment list', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [
+					wsPoint('a/b/c/d/e/f/g/target.ts', 0.9),
+					wsPoint('a/b/c/d/e/f/h/sibling.ts', 0.89), // shares the first 6, differs on segment 7
+					wsPoint('a/b/c/d/e/f/gx/other.ts', 0.88),
+				]
+			});
+			const result = await handleCodebaseSearch({ query: 'target', workspace: '/ws', directory_prefix: 'a/b/c/d/e/f/g' });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.results.map((r: any) => r.file_path)).toEqual(['a/b/c/d/e/f/g/target.ts']);
+			expect(parsed.directory_prefix_filter.candidates_filtered_out).toBe(2);
+		});
+
+		test('all candidates outside the prefix → explicit directory_prefix_warning instead of a silent empty list', async () => {
+			mockQdrant.query.mockResolvedValue({
+				points: [wsPoint('src/a.ts'), wsPoint('src/b.ts')]
+			});
+			const result = await handleCodebaseSearch({ query: 'thing', workspace: '/ws', directory_prefix: 'docs/harness' });
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.status).toBe('success');
+			expect(parsed.results_count).toBe(0);
+			expect(parsed.directory_prefix_filter).toMatchObject({
+				prefix: 'docs/harness',
+				applied: 'filePath',
+				candidates_matched: 0,
+				candidates_filtered_out: 2,
+			});
+			expect(parsed.directory_prefix_warning).toMatch(/docs\/harness/);
+			expect(parsed.directory_prefix_warning).toMatch(/excluded all 2 candidate/);
+		});
+
+		test('text fallback (#3279) also filters by filePath — no pathSegments must on scroll', async () => {
+			mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 10 });
+			mockEmbeddingCreate.mockRejectedValue(new Error('fetch failed: connection refused'));
+			mockQdrant.scroll.mockImplementation((_coll: string, opts: any) => {
+				const include = opts?.with_payload?.include;
+				if (Array.isArray(include) && include.includes('codeChunk')) {
+					return Promise.resolve({
+						points: [
+							{ payload: { filePath: 'src/tools/in.ts', codeChunk: 'export function needle() {}', startLine: 1, endLine: 1 } },
+							{ payload: { filePath: 'src/other/out.ts', codeChunk: 'export function needle() {}', startLine: 1, endLine: 1 } },
+						]
+					});
+				}
+				return Promise.resolve({ points: [] });
+			});
+
+			const result = await handleCodebaseSearch({ query: 'needle', workspace: '/ws', directory_prefix: 'src/tools' });
+			expect((result as any).isError).toBe(false);
+			const parsed = JSON.parse(result.content[0].text);
+			expect(parsed.fallback_used).toBe(true);
+			expect(parsed.results_count).toBe(1);
+			expect(parsed.results[0].file_path).toBe('src/tools/in.ts');
+			expect(parsed.directory_prefix_filter).toMatchObject({ prefix: 'src/tools', applied: 'filePath' });
+			const scrollCall = mockQdrant.scroll.mock.calls.find((c: any[]) => c[1]?.with_payload?.include?.includes('codeChunk'));
+			expect(scrollCall).toBeTruthy();
+			expect(scrollCall![1].filter.must).toBeUndefined();
+			expect(scrollCall![1].filter.must_not).toEqual(expect.any(Array));
+		});
+	});
+
+	describe('#5493 directory_prefix helpers', () => {
+		test('directoryPrefixSegments normalizes separators/leading ./ and lowercases', () => {
+			expect(directoryPrefixSegments('.\\src\\Tools/')).toEqual(['src', 'tools']);
+			expect(directoryPrefixSegments('./src/tools')).toEqual(['src', 'tools']);
+			expect(directoryPrefixSegments('///')).toEqual([]);
+		});
+
+		test('filePathMatchesDirectoryPrefix is segment-wise (not string-prefix), tolerant to separators/case', () => {
+			const segs = directoryPrefixSegments('src/tools');
+			expect(filePathMatchesDirectoryPrefix('src/tools/a.ts', segs)).toBe(true);
+			expect(filePathMatchesDirectoryPrefix('SRC\\Tools\\sub\\a.ts', segs)).toBe(true);
+			expect(filePathMatchesDirectoryPrefix('src/tools-old/a.ts', segs)).toBe(false);
+			expect(filePathMatchesDirectoryPrefix('src/a.ts', segs)).toBe(false);
+			expect(filePathMatchesDirectoryPrefix('anything', [])).toBe(true);
+		});
 	});
 
 	// ============================================================
