@@ -36,6 +36,10 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
   - Le bloc devient exactement `display_name`, `language`, `name` (comme `create_notebook`) ; bloc absent : créé en tête de `metadata`
   - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté ou de mise en forme non reproductible
   - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le bloc avant et après sans rien écrire (roo-extensions#5462)
+- `set_notebook_coursia_id` - Remplacer le seul membre `metadata.coursia.id` d'un notebook existant
+  - Le membre devient exactement `id` ; bloc `metadata.coursia` absent : créé en tête de `metadata` avec ce seul membre ; bloc présent sans `id` : `id` ajouté en tête du bloc. L'identifiant ne se tire pas ici
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté
+  - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le membre avant et après sans rien écrire (roo-extensions#5528)
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)
 - `read_cell` ⚠️ DEPRECATED - Utiliser `read_cells(mode="single")` à la place
