@@ -297,6 +297,21 @@ export interface ArchivedDashboardBatchWindow {
 }
 
 /**
+ * #5295 volet 2 — what the `msg:` death probe reads for ONE dashboard entry.
+ *
+ * `found: false` = the journal of the asked key holds no row carrying that
+ * `message_id` (unknown id, or a key the seat cannot read): the probe stays
+ * INDÉTERMINÉE (`source-unreadable`), never VIVANTE. `found: true` carries
+ * `replied` — whether a LATER row of the SAME lane answers the entry, by its
+ * `reply_to` or by naming the entry's id in its body (the `MessageRead`
+ * contract of the death probes, `services/roosync/user-question-death-probe`).
+ * The read is decided in SQL: no body crosses the wire.
+ */
+export type DashboardEntryRead =
+  | { found: false }
+  | { found: true; replied: boolean };
+
+/**
  * #5148 — the reserved journal tag of pinned dashboard blocks. `append`
  * refuses it (a condensed intercom message must never become a phantom
  * block); only the pinned writer sets it, and it is always the row's ONLY

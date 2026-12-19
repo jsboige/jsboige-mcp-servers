@@ -1,0 +1,204 @@
+/**
+ * Lecteurs locaux des sondes de mort (#5509 volet 2) — la source que le RSM
+ * branche en production : `file` (existence sous racine déclarée) et `entry`
+ * (journal du `global`). Les deux lectures sont bornées, mémoïsées, et tout
+ * silence rend `undefined` (INDÉTERMINÉE) — jamais VIVANTE.
+ */
+
+import { describe, test, expect, afterAll } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as fsSync from 'node:fs';
+import {
+  createLocalProbeSource,
+  parseFileRoots,
+  FILE_ROOTS_ENV_VAR,
+  ENTRY_JOURNAL_KEY,
+} from '../local-probe-source.js';
+import {
+  evaluateDeathProbe,
+  parseDeathProbe,
+  type ProbeSource,
+} from '../user-question-death-probe.js';
+import type { DashboardEntryRead } from '../../unified-store/types.js';
+
+async function verdict(text: string, source?: ProbeSource) {
+  return evaluateDeathProbe(parseDeathProbe(text), source);
+}
+
+const tmpRoots: string[] = [];
+afterAll(() => {
+  for (const dir of tmpRoots) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* nettoyage au mieux */ }
+  }
+});
+
+function tmpRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'probe-roots-'));
+  tmpRoots.push(dir);
+  return dir;
+}
+
+function envWithRoots(repo: string, root: string): NodeJS.ProcessEnv {
+  return { [FILE_ROOTS_ENV_VAR]: `${repo}=${root}` };
+}
+
+describe('parseFileRoots — les racines déclarées', () => {
+  test('une entrée bien formée, séparateurs ; et retours à la ligne', () => {
+    const roots = parseFileRoots(
+      'jsboige/roo-extensions=D:/Dev/roo-extensions\njsboige/jsboige-mcp-servers=D:/Dev/roo-extensions/mcps/internal ; ;',
+    );
+    expect(roots.get('jsboige/roo-extensions')).toBe('D:/Dev/roo-extensions');
+    expect(roots.get('jsboige/jsboige-mcp-servers')).toBe('D:/Dev/roo-extensions/mcps/internal');
+    expect(roots.size).toBe(2);
+  });
+
+  test('une entrée mal formée est ignorée, pas une racine', () => {
+    const roots = parseFileRoots('repo-relatif=chemin/relatif;pas-un-dépôt=D:/x;=D:/y;jsboige/roo-extensions=D:/ok');
+    expect(roots.size).toBe(1);
+    expect(roots.get('jsboige/roo-extensions')).toBe('D:/ok');
+  });
+
+  test('absente ou vide : aucune racine', () => {
+    expect(parseFileRoots(undefined).size).toBe(0);
+    expect(parseFileRoots('').size).toBe(0);
+  });
+});
+
+describe('lecteur file — existence seule, sous la racine', () => {
+  test('un dépôt sans racine déclarée : source muette (undefined), pas une erreur', async () => {
+    const source = createLocalProbeSource({ env: {} });
+    expect(await source.file?.('jsboige/roo-extensions', 'docs/a.md')).toBeUndefined();
+  });
+
+  test('un chemin qui existe : {exists:true} ; un chemin absent : {exists:false}', async () => {
+    const root = tmpRoot();
+    writeFileSync(join(root, 'present.md'), 'x');
+    const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', root) });
+    expect(await source.file?.('jsboige/roo-extensions', 'present.md')).toEqual({ exists: true });
+    expect(await source.file?.('jsboige/roo-extensions', 'absent.md')).toEqual({ exists: false });
+    // un sous-dossier compte aussi : existence, pas contenu
+    mkdirSync(join(root, 'sous'));
+    expect(await source.file?.('jsboige/roo-extensions', 'sous')).toEqual({ exists: true });
+    expect(await source.file?.('jsboige/roo-extensions', 'sous/')).toEqual({ exists: true });
+  });
+
+  test('un chemin hors cadre n\'est PAS lu : absolu, remontée, NUL, vide', async () => {
+    const root = tmpRoot();
+    writeFileSync(join(root, 'cible.md'), 'x');
+    const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', root) });
+    for (const bad of ['D:/ailleurs/x.md', '/etc/passwd', '..\\cible.md', '../../../../cible.md', 'a/../..\\x', '\0', '  ']) {
+      expect(await source.file?.('jsboige/roo-extensions', bad)).toBeUndefined();
+    }
+    // mais un chemin qui NORMALISE sous la racine se lit
+    expect(await source.file?.('jsboige/roo-extensions', 'a/../cible.md')).toEqual({ exists: true });
+  });
+
+  test('une erreur de stat autre que « n\'existe pas » lève (source-error au verdict)', async () => {
+    const source = createLocalProbeSource({
+      env: envWithRoots('jsboige/roo-extensions', 'D:/racine'),
+      stat: async () => {
+        const error = new Error('refusé') as NodeJS.ErrnoException;
+        error.code = 'EACCES';
+        throw error;
+      },
+    });
+    await expect(source.file?.('jsboige/roo-extensions', 'x.md')).rejects.toThrow('refusé');
+    const evaluation = await verdict('file:jsboige/roo-extensions:x.md exists', source);
+    expect(evaluation).toMatchObject({ state: 'INDÉTERMINÉE', cause: 'source-error' });
+  });
+
+  test('un stat qui ne rend pas la main lève à sa borne — l\'appel ne reste pas ouvert', async () => {
+    const source = createLocalProbeSource({
+      env: envWithRoots('jsboige/roo-extensions', 'D:/racine'),
+      stat: () => new Promise<fsSync.Stats>(() => { /* jamais */ }),
+    });
+    await expect(source.file?.('jsboige/roo-extensions', 'x.md')).rejects.toThrow('stat dépassé');
+  });
+});
+
+describe('lecteur entry — le journal du global, mémoïsé', () => {
+  function sourceOver(reads: DashboardEntryRead[], calls: string[] = []): ProbeSource {
+    return createLocalProbeSource({
+      env: {},
+      entryRead: async (key, entryId) => {
+        calls.push(`${key}:${entryId}`);
+        return reads.shift() ?? null;
+      },
+    });
+  }
+
+  test('lit la clé du registre (global), une fois par id — succès comme silence', async () => {
+    const calls: string[] = [];
+    const source = sourceOver([{ found: true, replied: true }], calls);
+    expect(await source.entry?.('mon-id')).toEqual({ replied: true });
+    // mémoïsé : le même id ne relit pas
+    expect(await source.entry?.('mon-id')).toEqual({ replied: true });
+    // le silence aussi est mémoïsé : une panne PG ne paie qu'une course
+    expect(await source.entry?.('autre-id')).toBeUndefined();
+    expect(await source.entry?.('autre-id')).toBeUndefined();
+    expect(calls).toEqual(['global:mon-id', 'global:autre-id']);
+  });
+
+  test('entrée introuvable (found:false) ou journal muet (null) : undefined — jamais VIVANTE', async () => {
+    expect(await sourceOver([{ found: false }]).entry?.('x')).toBeUndefined();
+    expect(await sourceOver([null]).entry?.('x')).toBeUndefined();
+  });
+
+  test('replied false se sert tel quel — VIVANTE, pas INDÉTERMINÉE', async () => {
+    const source = sourceOver([{ found: true, replied: false }]);
+    expect(await source.entry?.('x')).toEqual({ replied: false });
+    const evaluation = await verdict('msg:x replied', source);
+    expect(evaluation).toMatchObject({ state: 'VIVANTE', cause: 'condition-not-met' });
+  });
+
+  test('une lecture qui lève devient source-error au verdict', async () => {
+    const source = createLocalProbeSource({
+      env: {},
+      entryRead: async () => { throw new Error('journal cassé'); },
+    });
+    const evaluation = await verdict('msg:x replied', source);
+    expect(evaluation).toMatchObject({ state: 'INDÉTERMINÉE', cause: 'source-error' });
+  });
+
+  test('la clé lue est le global du registre', async () => {
+    const keys: string[] = [];
+    const source = createLocalProbeSource({
+      env: {},
+      entryRead: async (key) => { keys.push(key); return { found: false }; },
+    });
+    await source.entry?.('x');
+    expect(keys).toEqual([ENTRY_JOURNAL_KEY]);
+  });
+});
+
+describe('la source locale ne branche AUCUN lecteur GitHub', () => {
+  test('pr:, issue: et label: restent reader-absent', async () => {
+    const source = createLocalProbeSource({ env: {} });
+    expect('pullRequest' in source).toBe(false);
+    expect('issue' in source).toBe(false);
+    expect((await verdict('pr:jsboige/roo-extensions#12 merged', source)).cause).toBe('reader-absent');
+    expect((await verdict('issue:jsboige/roo-extensions#12 closed', source)).cause).toBe('reader-absent');
+    expect((await verdict('label:jsboige/roo-extensions#12 claude-only', source)).cause).toBe('reader-absent');
+  });
+});
+
+describe('verdicts de bout en bout sur des fichiers réels', () => {
+  test('file: exists rend CADUQUE sur un fichier présent, VIVANTE sur un absent', async () => {
+    const root = tmpRoot();
+    writeFileSync(join(root, 'preuve.md'), 'x');
+    const source = createLocalProbeSource({ env: envWithRoots('jsboige/roo-extensions', root) });
+    expect(await verdict('file:jsboige/roo-extensions:preuve.md exists', source)).toMatchObject({ state: 'CADUQUE' });
+    expect(await verdict('file:jsboige/roo-extensions:ailleurs.md exists', source)).toMatchObject({ state: 'VIVANTE' });
+    expect(await verdict('file:jsboige/roo-extensions:preuve.md absent', source)).toMatchObject({ state: 'VIVANTE' });
+  });
+
+  test('msg: rend CADUQUE quand l\'entrée a une réponse', async () => {
+    const source = createLocalProbeSource({
+      env: {},
+      entryRead: async () => ({ found: true, replied: true }),
+    });
+    expect(await verdict('msg:ask-user-po-2024-20261215 replied', source)).toMatchObject({ state: 'CADUQUE' });
+  });
+});

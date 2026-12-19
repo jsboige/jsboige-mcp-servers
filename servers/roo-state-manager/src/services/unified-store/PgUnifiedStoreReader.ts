@@ -28,6 +28,7 @@ import type {
   DashboardTagCensusRow,
   RooSyncPinnedHeadRow,
   DashboardRetirementMark,
+  DashboardEntryRead,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
@@ -1082,6 +1083,48 @@ export class PgUnifiedStoreReader implements IUnifiedStoreReader {
         ? row.created_at.toISOString()
         : String(row.created_at),
     }));
+  }
+
+  /**
+   * #5295 volet 2 — the `msg:` death probe's entry read on the journal of ONE
+   * key, archived rows included (the journal is the permanent record: a reply
+   * since condensed still answers).
+   *
+   * Two statements. The entry row is served by the unique
+   * `(dashboard_key, message_id)` index. The reply is an `EXISTS` over the
+   * key's LATER rows of the same lane, by `reply_to` or by the body naming
+   * the id: the body leg is a `position()` filter with no index behind it, so
+   * a not-yet-answered entry scans the key's rows — same shape as the
+   * key-filtered census measured 15/12 on the live store (~250 ms warm for
+   * `global`). The caller bounds it (the dedicated archive reader's statement
+   * timeout); nothing is decided in JS, and no body crosses the wire.
+   */
+  async getRooSyncDashboardEntryRead(key: string, entryId: string): Promise<DashboardEntryRead> {
+    if (!this.pool) await this.init();
+    if (!this.pool) throw new Error('Pool not initialized');
+
+    const entry = await this.pool.query(
+      `SELECT id, author_machine, author_workspace, created_at
+       FROM roosync_dashboard_messages
+       WHERE dashboard_key = $1 AND message_id = $2
+       LIMIT 1`,
+      [key, entryId],
+    );
+    const row = entry.rows[0];
+    if (!row) return { found: false };
+    const reply = await this.pool.query(
+      `SELECT EXISTS (
+         SELECT 1
+         FROM roosync_dashboard_messages
+         WHERE dashboard_key = $1
+           AND author_machine = $2
+           AND author_workspace = $3
+           AND (created_at, id) > ($4::timestamptz, $5::bigint)
+           AND (reply_to = $6 OR position($6 in content) > 0)
+       ) AS replied`,
+      [key, row.author_machine, row.author_workspace, row.created_at, row.id, entryId],
+    );
+    return { found: true, replied: reply.rows[0]?.replied === true };
   }
 
   async getRooSyncDashboardRetirement(key: string): Promise<DashboardRetirementMark | null> {
