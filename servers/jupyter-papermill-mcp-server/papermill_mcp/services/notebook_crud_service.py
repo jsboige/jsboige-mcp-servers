@@ -1071,3 +1071,55 @@ class NotebookCRUDService:
         except Exception as e:
             logger.error(f"Error setting kernelspec of notebook {path}: {e}")
             raise
+
+    async def set_coursia_id(
+        self,
+        path: Union[str, Path],
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.coursia.id`` of a notebook, changing no other byte.
+
+        Only that member changes: the cells, the outputs and every other byte
+        of the file are written back as they were read (roo-extensions#5528).
+        A ``dry_run`` reports the member a real call would write, and rewrites
+        nothing.
+
+        Args:
+            path: Path to the notebook file
+            id: Value of ``metadata.coursia.id``
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``would_change``, ``created`` (the member was absent
+            and is added), ``dry_run``, ``before`` and ``after`` (the member
+            as it was and as written)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If ``id`` is not a coursia id or the member cannot be
+                spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Setting coursia id of notebook: {path} -> {resolved_path} "
+                f"(id={id!r}, dry_run={dry_run})"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.set_coursia_id(resolved_path, id, dry_run=dry_run)
+
+            logger.info(
+                f"Coursia id of {path}: changed={result['changed']} "
+                f"created={result['created']} after={result['after']}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error setting coursia id of notebook {path}: {e}")
+            raise
