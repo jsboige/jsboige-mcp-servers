@@ -81,7 +81,7 @@ describe.each(CROSS_CONVERSATION_QUERIES)('roosync_search — Epic #2609 scenari
     const latencyMs = Date.now() - startMs;
 
     const parsed = (result.content ?? []).reduce<any>((payload, item) => {
-      if (payload || !('text' in item)) return payload;
+      if (payload || !('text' in item) || typeof item.text !== 'string') return payload;
       try { return JSON.parse(item.text); } catch { return null; }
     }, null) ?? {};
     const checks: CheckResult[] = [];
