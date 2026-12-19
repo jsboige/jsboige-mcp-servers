@@ -8,6 +8,7 @@ import difflib
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple, Union
@@ -892,7 +893,9 @@ class FileUtils:
         survive. A field left None keeps the value of the block being
         replaced when that block names the same kernel, and is derived from
         ``name`` otherwise. A notebook without a kernelspec block gets one,
-        as the first member of ``metadata``. Every other byte -- cells,
+        as the first member of ``metadata``, in the layout of that object: on
+        one line when its first member sits on its opening brace's line.
+        Every other byte -- cells,
         outputs (base64 included), cell ids, the other metadata, line
         endings -- is written back as it was read: the file is spliced, not
         re-serialized. The block is written in the layout of the one it
@@ -935,8 +938,14 @@ class FileUtils:
         except UnicodeDecodeError as e:
             raise ValueError(f"Notebook file is not UTF-8: {path}") from e
 
+        # The whole document is parsed before any answer, the "already this
+        # kernelspec" one included: text after the notebook object is refused.
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Not a notebook JSON object: {path}") from e
         scan = FileUtils._scan_raw_notebook(text)
-        if scan is None:
+        if scan is None or not isinstance(parsed, dict):
             raise ValueError(f"Not a notebook JSON object: {path}")
         span = scan["members"].get("metadata")
         if span is None or text[span[0]] != "{":
@@ -991,9 +1000,12 @@ class FileUtils:
             block_span = metadata["kernelspec"]
             layout = FileUtils._member_layout(text, block_span)
             old_block = text[slice(*block_span)]
-            if layout is None and ("\n" in old_block or "\r" in old_block):
+            multiline = "\n" in old_block or "\r" in old_block
+            # A raw CR can only be whitespace here (a JSON string escapes it).
+            if multiline and (layout is None or re.search(r"\r(?!\n)", old_block)):
                 # Written over several lines, but not one member per line under
-                # the opening brace: no layout to reproduce, so nothing is written.
+                # the opening brace, or with a line that ends with a lone CR: no
+                # layout to reproduce, so nothing is written.
                 raise ValueError(
                     "The kernelspec block is written in a layout this operation "
                     "does not reproduce (a member on the opening brace's line, "
@@ -1011,7 +1023,7 @@ class FileUtils:
 
         # Proven on the parsed model before anything is written: the result is
         # the original notebook with the kernelspec block replaced, nothing else.
-        expected = json.loads(text)
+        expected = parsed
         expected["metadata"]["kernelspec"] = block
         if json.loads(spliced) != expected:
             raise ValueError(

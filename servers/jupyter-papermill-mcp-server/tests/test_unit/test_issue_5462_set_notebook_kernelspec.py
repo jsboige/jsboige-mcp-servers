@@ -744,6 +744,8 @@ class TestRefusals:
             '{"display_name": "a",\n      "language": "python",\n      "name": "a"\n    }',
             # Lines that end with a lone CR.
             '{\r      "display_name": "a",\r      "language": "python",\r      "name": "a"\r    }',
+            # CRLF members, the last line alone ending with a lone CR.
+            '{\r\n      "display_name": "a",\r\n      "language": "python",\r\n      "name": "a"\r    }',
         ],
     )
     @pytest.mark.parametrize("dry_run", [False, True])
@@ -762,6 +764,54 @@ class TestRefusals:
 
         assert path.read_bytes() == text.encode("utf-8")
         assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
+
+    @pytest.mark.parametrize("kernelspec", [PORTABLE, SEAT_KERNEL])
+    @pytest.mark.parametrize("trailer", ["}", "x", "{}"])
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_text_after_the_notebook_object_is_refused(
+        self, tmp_path, kernelspec, trailer, dry_run
+    ):
+        # The block already asked for (PORTABLE) must not short-circuit the
+        # validation of the whole document into "already this kernelspec".
+        text = _text(_notebook(kernelspec=kernelspec)) + trailer
+        path = tmp_path / NAME
+        path.write_bytes(text.encode("utf-8"))
+
+        with pytest.raises(ValueError, match="Not a notebook JSON object"):
+            FileUtils.set_kernelspec(path, "python3", dry_run=dry_run)
+
+        assert path.read_bytes() == text.encode("utf-8")
+        assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
+
+    def test_a_splice_that_changes_another_byte_is_refused(self, tmp_path, monkeypatch):
+        # The last defence of the contract: a literal that does not give back
+        # the notebook with only the block replaced is never written.
+        path, text = _write(tmp_path, _notebook())
+        monkeypatch.setattr(
+            FileUtils,
+            "_pretty_object",
+            staticmethod(lambda *args, **kwargs: '{"name": "another-kernel"}'),
+        )
+
+        with pytest.raises(ValueError, match="would not match"):
+            FileUtils.set_kernelspec(path, "python3")
+
+        assert path.read_bytes() == text.encode("utf-8")
+        assert [entry.name for entry in tmp_path.iterdir()] == [NAME]
+
+
+class TestFileMode:
+    def test_a_rewritten_notebook_keeps_its_mode(self, tmp_path):
+        # mkstemp creates the temp file 0600 on POSIX: the mode of the notebook
+        # must be given back to it before the swap.
+        path, _ = _write(tmp_path, _notebook())
+        path.chmod(0o640)
+        mode_before = path.stat().st_mode & 0o777
+
+        result = FileUtils.set_kernelspec(path, "python3")
+
+        assert result["changed"] is True
+        assert path.stat().st_mode & 0o777 == mode_before
 
 
 class TestWriteLock:
