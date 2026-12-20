@@ -13,8 +13,9 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as path from 'path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'url';
 import { EventEmitter } from 'events';
 import {
@@ -31,6 +32,7 @@ import {
   summarizeUserQuestionsView,
   type CollectorRunner,
 } from '../user-questions.js';
+import { FILE_ROOTS_ENV_VAR } from '../../../services/roosync/local-probe-source.js';
 import type { ProbeSource } from '../../../services/roosync/user-question-death-probe.js';
 // Import par espace de noms : les exports ajoutés par la revue (borne du
 // délai, lanceur `spawn`) sont lus ICI, pour qu'un test rouge sur la source
@@ -599,6 +601,43 @@ describe('sondes typées — une source injectée décide la sonde', () => {
     const view = await collectWith(JSON.stringify(raw), { pullRequest: async () => ({ state: 'merged' }) });
     expect(view.totals).toMatchObject({ caduque: 1, indeterminee: 3, unparsed_lanes: 1 });
     expect(view.warnings).toContain('2 question(s) illisible(s) ignorée(s)');
+  });
+});
+
+describe('sondes typées — la source LOCALE est le défaut (volet 2, roo-extensions #5509)', () => {
+  it('sans injection, file: rend source-unreadable (dépôt sans racine déclarée) — le lecteur existe et répond', async () => {
+    const view = await collectWith(probeJson('file:owner/repo:docs/a.md exists'));
+    expect(probesOf(view)['Q-S2']).toMatchObject({ verdict: 'INDÉTERMINÉE', cause: 'source-unreadable' });
+    expect(probesOf(view)['Q-S2']?.raw).toBe('file:owner/repo:docs/a.md exists');
+    expect(view.totals.vivante).toBe(0);
+  });
+
+  it('sans injection, pr: reste reader-absent — la source locale n\'a aucun lecteur GitHub', async () => {
+    const view = await collectWith(probeJson(PROBE_LINE));
+    expect(probesOf(view)['Q-S2']?.cause).toBe('reader-absent');
+  });
+
+  it('une racine déclarée dans l\'environnement est lue : CADUQUE sur un fichier présent', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'uq-roots-'));
+    writeFileSync(path.join(root, 'preuve.md'), 'x');
+    try {
+      const runner: CollectorRunner = async () => ({ ok: true, stdout: probeJson('file:owner/repo:preuve.md exists') });
+      const outcome = await collectUserQuestions({
+        env: {
+          [COLLECTOR_ENV_VAR]: path.join('D:', 'checkout', 'scripts', 'diagnostic', 'collect_open_user_questions.py'),
+          [FILE_ROOTS_ENV_VAR]: `owner/repo=${root}`,
+        },
+        packageRoot: PKG_ROOT,
+        exists: () => true,
+        isFile,
+        runner,
+      });
+      if (outcome.kind !== 'served') throw new Error(outcome.degraded.detail);
+      expect(probesOf(outcome.view)['Q-S2']).toMatchObject({ verdict: 'CADUQUE', cause: 'condition-met' });
+      expect(outcome.view.totals.caduque).toBe(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
