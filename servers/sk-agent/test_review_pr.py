@@ -660,6 +660,17 @@ class TestTierRouting:
         assert "error" in out
         assert "empty model response" in out["error"]
 
+    def test_tier2_empty_runner_response_is_a_typed_error(self):
+        """#5531: the empty-answer branch carried no error_code, against the
+        docstring contract (empty_model_response). A tier >= 2 recovery that
+        answers empty again lands here; callers must be able to branch on it."""
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, self._runner_returning(response="   "), manager)
+        assert "error" in out
+        assert out["error_code"] == "empty_model_response"
+        assert "response" not in out
+
     @staticmethod
     def _slow_runner(delay_s: float):
         async def slow_run(**kwargs):
@@ -703,6 +714,51 @@ class TestTierRouting:
         out = self._run_with_timeout(2, self._slow_runner(0.2), timeout=0)
         assert out["response"] == '{"verdict": "APPROVE"}'
         assert "error" not in out
+
+
+class TestTierTimeoutPinnedAgainstProduction:
+    """#5531: the tier-2 default timeout is pinned on the REAL review_pr.
+
+    TestResolveEffectiveTimeout above asserts a test-local copy of the
+    mapping: reverting sk_agent.py to `{2: 180}` (measured 19/12 on ms#2266)
+    left this file at 87/87 passed. Here review_pr itself runs and the timeout
+    it hands asyncio.wait_for is read back."""
+
+    @staticmethod
+    def _wait_for_timeout(tier, **kwargs):
+        seen = {}
+
+        class _FakeAsyncio:
+            TimeoutError = sk_agent.asyncio.TimeoutError
+
+            @staticmethod
+            async def wait_for(coro, timeout=None):
+                seen["timeout"] = timeout
+                coro.close()
+                return {"response": '{"verdict": "APPROVE"}', "agents_used": [],
+                        "conversation_type": "group_chat", "steps": []}
+
+        runner = MagicMock()
+        runner.run = AsyncMock(return_value={})
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        with patch("sk_agent._get_manager", AsyncMock(return_value=manager)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)), \
+             patch("sk_agent.asyncio", _FakeAsyncio):
+            out = json.loads(asyncio.run(
+                review_pr(repo="x", pr_number=7, tier=tier, **kwargs)
+            ))
+        return seen["timeout"], out
+
+    @pytest.mark.parametrize("tier", [2, 3])
+    def test_default_timeout_is_300(self, tier):
+        timeout, out = self._wait_for_timeout(tier)
+        assert timeout == 300
+        assert out["response"] == '{"verdict": "APPROVE"}'
+
+    def test_explicit_timeout_is_respected(self):
+        timeout, _ = self._wait_for_timeout(2, timeout=45)
+        assert timeout == 45
 
 
 # --- roo-extensions#5335: tier 1 reviews a diff the server fetches -----------
