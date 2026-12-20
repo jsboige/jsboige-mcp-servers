@@ -4,28 +4,55 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_nb_coder_operator_cells import D, OP, _args, _harness, _payload, _resume, _trace
+from test_nb_coder_operator_cells import NB_REL, OP, D, _args, _harness, _nb, _payload
+from test_nb_coder_operator_cells import OP_CODE, _resume, _trace
 
 HEAD = "a" * 40
 NEW = "b" * 40
 LIVE = "c" * 40
 OLD = "d" * 40
 BRANCH = "nbcoder/existing"
+STABLE_ID = "nb-82b3eaf691"
+TWIN_LINK = "[jumeau Python](New-08-Python.ipynb)"
 HEAD_REF = "refs/nb_coder/pr-123/head"      # where a revision's PR head is fetched (20/12)
 REAL_STAGE5 = D.stage5_pr
 REAL_PUSH = D._push_branch
 
 
+def _base(tmp_path):
+    """The build before anything: the four cells of the operator-cell harness."""
+    return json.loads(_nb(tmp_path, "base.ipynb").read_text(encoding="utf-8"))
+
+
+def _delivered(tmp_path):
+    """The notebook the first delivery pushed: the build before the operator cells with
+    what its integration left on it (the twin link on the cell-0 nav bar, the stable id),
+    in the repo's own serialisation (indent 1, keys sorted, no ASCII escape)."""
+    nb = _base(tmp_path)
+    nb["cells"][0]["source"] = ["# Titre", "", "[Retour](../README.md) · " + TWIN_LINK]
+    nb["metadata"]["coursia"] = {"id": STABLE_ID}
+    return json.dumps(nb, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+
 def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch_ok=True,
                    pr=None, payload=True, push_rc=0, max_stage=5, revise_rounds=0,
                    compare=None, pr_user="owner", fetched=None, refs=None, wt_head=HEAD,
-                   worktrees="", fetch_head=None):
+                   worktrees="", delivered="default", fetch_head=None):
     calls = _harness(monkeypatch, verdicts=[("approve", [])])
     trace = _trace(tmp_path, verdict="pr-created", last_content_verdict="verify-approved",
                    pr=pr if pr is not None else {"number": 123, "branch": BRANCH,
                                                    "head_sha": HEAD},
                    verify={"verdict": "approve", "findings": []})
-    calls.update({"gh": [], "git": [], "push": [], "committed": False})
+    calls.update({"gh": [], "git": [], "push": [], "committed": False, "blobs": []})
+    # The notebook the PR's head holds (20/12): the build before the operator cells with
+    # what the first delivery's integration left on it -- a nav bar carrying the twin link,
+    # the stable id -- read by the revision where git holds it, at `head_sha`.
+    held = (_delivered(tmp_path) if delivered == "default" else delivered)
+    calls["delivered"] = held
+
+    def blob(wt, spec, **kw):
+        calls["blobs"].append(spec)
+        return held if spec.endswith(":" + NB_REL) and held is not None else None
+    monkeypatch.setattr(D, "_git_blob", blob, raising=False)
     def git(wt, *argv, **kw):
         calls["git"].append(argv)
         if argv == ("remote", "get-url", "origin"):
@@ -151,13 +178,30 @@ def test_pr_revision_end_to_end_and_countertests(monkeypatch, tmp_path):
 # `refused-pr-revision-recovery-required` next. The resume is admitted again like a first
 # revision (open PR, head, remote, local branch), re-gates and re-verifies the paid build.
 
-def _crashed_revision(tmp_path, args):
+def _crashed_revision(tmp_path, args, pre_backup=True):
+    """The trace a revision leaves when its verifier crashed, and what its round left on
+    disk: the operator cell applied to the build and executed, and the build BEFORE the
+    operator cells kept as the round's own backup (`operator_revisions[-1].draft_backup`,
+    which the pushed notebook is composed from, ms#2294)."""
+    import shutil
     from pathlib import Path
     path = Path(args.revise_from)
     prior = json.loads(path.read_text(encoding="utf-8"))
+    built = Path(prior["built_notebook"]["path"])
+    backup = built.with_name(f"{built.stem}.op0{built.suffix}")
+    if pre_backup:
+        shutil.copy2(built, backup)
+    nb = json.loads(built.read_text(encoding="utf-8"))
+    nb["cells"][1].update({"source": [OP_CODE], "execution_count": 1, "outputs": [
+        {"output_type": "stream", "name": "stdout", "text": ["0.5\n"]}]})
+    built.write_text(json.dumps(nb, ensure_ascii=False), encoding="utf-8")
     prior.update({"verdict": "verify-error", "last_content_verdict": "built-executed-ok",
                   "verify": {"verdict": "error", "error": "429 rate limit"},
-                  "revised_from": {"mode": "pr"}})
+                  "revised_from": {"mode": "pr"},
+                  "operator_revisions": [{"path": str(path.with_name("op.json")),
+                                          "sha256": "0" * 64, "cells": [1], "note": "",
+                                          "draft_backup": str(backup), "addressed": [],
+                                          "contested": [], "applied": "2026-11-29T15:30:00Z"}]})
     prior["stages"]["pr_revision"] = {
         "number": 123, "branch": BRANCH, "head_sha": HEAD, "repo": "owner/repo",
         "cells": [{"idx": 1, "cell_type": "code"}], "main_blob": None}
@@ -180,6 +224,13 @@ def test_the_verify_resume_of_a_revision_whose_verifier_crashed_is_delivered(mon
     assert ("checkout", "-B", BRANCH) in calls["git"]
     assert ("fetch", "-q", "--no-write-fetch-head", "origin",
             f"+refs/heads/{BRANCH}:{HEAD_REF}") in calls["git"]
+    # what lands on the PR is the DELIVERED notebook with the revised cell alone
+    pushed = json.loads((tmp_path / "wt" / NB_REL).read_text(encoding="utf-8"))
+    delivered = json.loads(calls["delivered"])
+    assert pushed["cells"][1]["source"] == [OP_CODE]
+    assert pushed["cells"][0] == delivered["cells"][0]              # its nav link stays
+    assert pushed["metadata"]["coursia"]["id"] == STABLE_ID         # its stable id stays
+    assert result["pr"]["revision_notebook"]["revised"] == [1]
 
 
 @pytest.mark.parametrize("options,expected", [
@@ -188,11 +239,16 @@ def test_the_verify_resume_of_a_revision_whose_verifier_crashed_is_delivered(mon
     ({"fetch_ok": False}, "refused-pr-revision-head-absent"),
     ({"max_stage": 4}, "refused-pr-revision-max-stage:4"),
     ({"revise_rounds": 2}, "refused-pr-revision-revise-rounds:2"),
+    # the composition's own inputs, refused BEFORE the verifier is paid again
+    ({"pre_backup": False}, "refused-pr-revision-pre-revision-build-missing"),
+    ({"delivered": None}, "refused-pr-revision-delivered-unreadable"),
 ])
 def test_the_readmitted_resume_keeps_every_revision_refusal(monkeypatch, tmp_path, options,
                                                            expected):
+    options = dict(options)
+    pre_backup = options.pop("pre_backup", True)
     args, calls = setup_revision(monkeypatch, tmp_path, **options)
-    _crashed_revision(tmp_path, args)
+    _crashed_revision(tmp_path, args, pre_backup=pre_backup)
     assert _resume(args)["verdict"] == expected
     assert calls["kernels"] == 0 and not calls["push"]
 
@@ -716,3 +772,180 @@ def test_a_revision_whose_drift_fetch_keeps_losing_the_lock_is_refused_unmeasure
     finally:
         mp.undo()
     assert drift["fetch_error"] and drift["drift"] == "unmeasured"
+
+
+# ----------------------------------------------------------- 20/12, CoursIA PR #33101
+# A post-delivery revision pushed its BUILD over the delivered notebook. The twin link the
+# first delivery's integration had put on the cell-0 nav bar vanished, and the stable id
+# was minted a second time, under a revision that meant to change cell 32 alone. The
+# pushed notebook is the delivered one with the revised cells alone.
+
+def _three(tmp_path):
+    """Coherent inputs of a composition: the delivered notebook, the revision run's build
+    (cell 1 revised, cell 3 re-executed with the same source) and the build before the
+    operator cells."""
+    import copy
+    pre = _base(tmp_path)
+    built = copy.deepcopy(pre)
+    built["cells"][1]["source"] = ["print(round(1 - 0.5, 3))"]
+    built["cells"][3]["outputs"] = [{"output_type": "stream", "name": "stdout",
+                                     "text": ["0.5\n"]}]
+    delivered = json.loads(_delivered(tmp_path))
+    for nb in (delivered, built, pre):            # nbformat 4.5: every cell carries an id
+        for k, c in enumerate(nb["cells"]):
+            c["id"] = f"cell-{k:03d}"
+    return delivered, built, pre
+
+
+def _compose(delivered, built, pre, revised=(1,), inserted=()):
+    return D.compose_pr_revision_notebook(json.dumps(delivered).encode(),
+                                          json.dumps(built).encode(),
+                                          json.dumps(pre).encode(), revised, inserted)
+
+
+def test_revision_pushes_the_delivered_notebook_with_the_revised_cells_alone(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    delivered = json.loads(calls["delivered"])
+    pushed = json.loads((tmp_path / "wt" / NB_REL).read_text(encoding="utf-8"))
+    assert pushed["cells"][0] == delivered["cells"][0]              # the nav link stays
+    assert pushed["cells"][1]["source"] == ["print(round(1 - 0.5, 3))"]
+    assert pushed["cells"][1]["outputs"][0]["text"] == ["0.5\n"]
+    assert pushed["cells"][2] == delivered["cells"][2]
+    assert pushed["metadata"] == delivered["metadata"]              # the id stays
+    assert pushed["metadata"]["coursia"]["id"] == STABLE_ID
+    moved = [i for i, (a, b) in enumerate(zip(delivered["cells"], pushed["cells"])) if a != b]
+    assert moved == [1, 3]       # the revised cell; cell 3 by its re-executed outputs only
+    strip = lambda c: {k: v for k, v in c.items() if k not in D.EXECUTION_KEYS}
+    assert strip(pushed["cells"][3]) == strip(delivered["cells"][3])
+    summary = result["pr"]["revision_notebook"]
+    assert summary["revised"] == [1] and summary["kept_delivered"] == [0, 2]
+    assert summary["reexecuted"] == [3] and summary["stable_id"] == STABLE_ID
+    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"]
+    assert "id stable" in calls["patched_body"]
+    assert ("checkout", "-B", BRANCH) in calls["git"] and calls["push"][0][1]["lease"] is None
+
+
+def test_revision_keeps_the_delivered_serialisation_and_line_endings(monkeypatch, tmp_path):
+    nb = json.loads(_delivered(tmp_path))
+    text = "\r\n".join(json.dumps(nb, indent=2, ensure_ascii=False).splitlines()) + "\r\n"
+    args, calls = setup_revision(monkeypatch, tmp_path,
+                                 delivered=b"\xef\xbb\xbf" + text.encode("utf-8"))
+    assert _resume(args)["verdict"] == "pr-created"
+    raw = (tmp_path / "wt" / NB_REL).read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf") and b"\n" not in raw.replace(b"\r\n", b"")
+    out = raw[3:].decode("utf-8").replace("\r\n", "\n")
+    assert out == json.dumps(json.loads(out), indent=2, ensure_ascii=False) + "\n"
+    pushed = json.loads(out)
+    assert TWIN_LINK in "".join(pushed["cells"][0]["source"])
+    assert pushed["cells"][1]["source"] == ["print(round(1 - 0.5, 3))"]
+
+
+def test_revision_refusal_pushes_nothing_and_leaves_the_worktree_alone(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path, delivered=b"{not json")
+    result = _resume(args)
+    assert result["verdict"] == "pr-revision-refused:delivered-unreadable", result
+    assert result["pr"]["error"].endswith("nothing is pushed")
+    assert not (tmp_path / "wt" / NB_REL).exists()
+    assert not calls["push"] and not any("PATCH" in cmd for cmd in calls["gh"])
+    assert not any(cmd[:2] == ("checkout", "-B") for cmd in calls["git"])
+    assert calls["kernels"] == 1 and calls["executed"]     # the round ran; stage 5 refused
+
+
+@pytest.mark.parametrize("mutate,reason", [
+    (lambda d, b, p: d.clear(), "delivered-unreadable"),
+    (lambda d, b, p: b.clear(), "build-unreadable"),
+    (lambda d, b, p: p.clear(), "pre-revision-build-unreadable"),
+    (lambda d, b, p: d["cells"].append(dict(d["cells"][2])),
+     "cell-count:delivered=5,pre-revision=4"),
+    (lambda d, b, p: b["cells"].append(dict(b["cells"][2])),
+     "cell-count:build=5,pre-revision=4,grafted=0"),
+    (lambda d, b, p: d.__setitem__("nbformat_minor", 4), "nbformat-changed"),
+    (lambda d, b, p: b["metadata"].__setitem__("language_info", {"name": "python"}),
+     "notebook-metadata-changed:language_info"),
+    (lambda d, b, p: b["cells"][2].__setitem__("source", ["édité hors charge"]),
+     "undeclared-change:cells=2"),
+    (lambda d, b, p: b["cells"][3].__setitem__("source", ["x = 3"]),
+     "undeclared-change:cells=3"),
+    (lambda d, b, p: d["cells"][3].__setitem__("source", ["x = 3"]),
+     "delivered-code-differs:cells=3"),
+])
+def test_composition_refuses_every_undeclared_move(tmp_path, mutate, reason):
+    delivered, built, pre = _three(tmp_path)
+    mutate(delivered, built, pre)
+    assert _compose(delivered, built, pre) == {"ok": False, "reason": reason}
+
+
+def test_composition_refuses_unreadable_indices_and_misaligned_grafts(tmp_path):
+    delivered, built, pre = _three(tmp_path)
+    raw = lambda nb: json.dumps(nb).encode()
+    assert D.compose_pr_revision_notebook(b"not json", raw(built), raw(pre), [1]) == \
+        {"ok": False, "reason": "delivered-unreadable"}
+    assert _compose(delivered, built, pre, revised=[9]) == \
+        {"ok": False, "reason": "revised-cell-out-of-range:9"}
+    assert _compose(delivered, built, pre, revised=[None]) == \
+        {"ok": False, "reason": "indices-unreadable"}
+    built["cells"].append(dict(built["cells"][2]))            # a graft at 2, declared at 9
+    assert _compose(delivered, built, pre, inserted=[9]) == \
+        {"ok": False, "reason": "graft-misaligned:indices=9"}
+
+
+def test_composition_keeps_a_reexecuted_cell_and_a_graft_in_place(tmp_path):
+    delivered, built, pre = _three(tmp_path)
+    grafted = {"cell_type": "markdown", "metadata": {}, "source": ["greffé"], "id": "x"}
+    built["cells"].insert(2, grafted)
+    out = _compose(delivered, built, pre, inserted=[2])
+    assert out["ok"], out
+    nb = out["nb"]
+    assert [c["source"] for c in nb["cells"]] == [nb["cells"][0]["source"],
+                                                  ["print(round(1 - 0.5, 3))"],
+                                                  ["greffé"], ["Synthèse."], ["x = 2"]]
+    assert nb["cells"][2]["source"] == ["greffé"]
+    assert nb["cells"][0]["source"][-1].endswith(TWIN_LINK)
+    assert [c["id"] for c in nb["cells"]] == [f"cell-{k:03d}" for k in range(5)]
+    assert nb["metadata"] == delivered["metadata"]
+    assert (out["kept_delivered"], out["reexecuted"], out["revised"], out["grafted"]) == \
+        ([0, 2], [3], [1], [2])
+
+
+def test_composition_refuses_duplicate_cell_ids(tmp_path):
+    delivered, built, pre = _three(tmp_path)
+    for nb in (delivered, built, pre):
+        for c in nb["cells"]:
+            c["id"] = "same"
+    assert _compose(delivered, built, pre) == {"ok": False, "reason": "duplicate-cell-ids"}
+
+
+def test_composition_inputs_come_from_the_trace_and_the_repository(monkeypatch, tmp_path):
+    delivered, built, pre = _three(tmp_path)
+    build = tmp_path / "nb_8_built.ipynb"
+    build.write_bytes(json.dumps(built).encode())
+    backup = tmp_path / "nb_8_built.op0.ipynb"
+    backup.write_bytes(json.dumps(pre).encode())
+    pr_revision = {"head_sha": HEAD, "cells": [{"idx": 1, "cell_type": "code"}]}
+    rec = {"operator_revisions": [{"draft_backup": str(backup)}]}
+    held, blobs = json.loads(_delivered(tmp_path)), []
+    for k, c in enumerate(held["cells"]):
+        c["id"] = f"cell-{k:03d}"                # as the three inputs above
+    held_bytes = json.dumps(held, indent=1, sort_keys=True,
+                            ensure_ascii=False).encode("utf-8") + b"\n"
+    monkeypatch.setattr(D, "_git_blob", lambda wt, spec, **kw: blobs.append(spec) or held_bytes)
+    ok = D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL, build)
+    assert "data" in ok and "reason" not in ok, ok
+    assert blobs == [f"{HEAD}:{NB_REL}"]
+    pushed = json.loads(ok["data"])
+    assert pushed["metadata"]["coursia"]["id"] == STABLE_ID
+    assert pushed["cells"][1]["source"] == ["print(round(1 - 0.5, 3))"]
+    assert ok["summary"]["revised"] == [1] and len(ok["sha256"]) == 64
+    monkeypatch.setattr(D, "_git_blob", lambda *a, **k: None)
+    assert D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL,
+                               build)["reason"] == "delivered-unreadable"
+    monkeypatch.setattr(D, "_git_blob", lambda *a, **k: json.dumps(delivered).encode())
+    assert D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL,
+                               build)["reason"] == "delivered-format"
+    monkeypatch.setattr(D, "_git_blob", lambda *a, **k: held_bytes)
+    assert D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL,
+                               tmp_path / "absent.ipynb")["reason"] == "build-unreadable"
+    assert D.revision_notebook(pr_revision, {}, tmp_path / "wt", NB_REL,
+                               build)["reason"] == "pre-revision-build-missing"
