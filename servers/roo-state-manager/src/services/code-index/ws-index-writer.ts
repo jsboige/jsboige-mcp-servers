@@ -175,6 +175,9 @@ export function describeErrorWithCause(error: unknown, depth = 0): string {
  * transport wrapper whatever its cause, so a connect timeout
  * (`UND_ERR_CONNECT_TIMEOUT`) gets the same single retry: at most one extra
  * request, 250 ms later.
+ *
+ * roo-extensions#5443 (ai-01, 17/12): the stale-purge read of step 9 shares the
+ * single retry — it is the first Qdrant request after the synchronous parse phase.
  */
 export const CACHE_CONTENT_CHECK_FETCH_RETRIES = 1;
 
@@ -581,6 +584,19 @@ export interface WsIndexWriterReport {
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
+ * One event-loop turn between the synchronous parse phase (step 8b) and the
+ * first Qdrant request that follows it (step 9). Measured on ai-01 (17/12,
+ * roo-extensions#5443): Qdrant closes a kept-alive connection after ~5 s idle;
+ * a parse phase longer than that holds the event loop past the close, the pooled
+ * socket is reused before the close is processed, and the read dies on
+ * `UND_ERR_SOCKET other side closed` — the `fetch failed` the ws-refresh loop
+ * served 99 times in a row. The turn lets the close land before the reuse
+ * (0/6 answered without it, 6/6 with it); a close landing during the turn is
+ * covered by the single fetch-failed retry of the read.
+ */
+const yieldToEventLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
  * Points carried by a Qdrant response, whatever the endpoint's shape.
  *
  * The pinned SDK (`@qdrant/js-client-rest` 1.16.2, ms#1789 review) UNWRAPS the
@@ -604,33 +620,46 @@ export function responsePoints(res: any): any[] {
 }
 
 /** Existing content-point ids under one filePath (native separators), metadata excluded, paged. */
-async function contentPointIdsForFile(client: QdrantLike, collection: string, relNative: string): Promise<string[]> {
+async function contentPointIdsForFile(
+	client: QdrantLike,
+	collection: string,
+	relNative: string,
+	sleep: (ms: number) => Promise<void> = defaultSleep,
+): Promise<string[]> {
 	if (typeof client.scroll !== 'function') return [];
 	const ids: string[] = [];
 	let offset: any;
 	for (let page = 0; page < 20; page++) {
 		let res: any;
-		try {
-			res = await client.scroll(collection, {
-				limit: 1000,
-				...(offset !== undefined && offset !== null ? { offset } : {}),
-				filter: {
-					must: [{ key: 'filePath', match: { value: relNative } }],
-					must_not: [{ key: 'type', match: { value: 'metadata' } }],
-				},
-				with_payload: false,
-				with_vector: false,
-			});
-		} catch (error) {
-			// Same class as the prefix guard (#4736 P3 review): an empty id list
-			// would silently skip the stale purge and the upsert would then ADD a
-			// new generation beside the old one — the exact P2 duplication this
-			// writer exists to prevent. Refuse instead.
-			throw new Error(
-				`cannot read existing points of ${relNative} in ${collection} ` +
-				`(${describeErrorWithCause(error)}) — refusing to skip the stale purge.`,
-				{ cause: error }
-			);
+		for (let attempt = 0; ; attempt++) {
+			try {
+				res = await client.scroll(collection, {
+					limit: 1000,
+					...(offset !== undefined && offset !== null ? { offset } : {}),
+					filter: {
+						must: [{ key: 'filePath', match: { value: relNative } }],
+						must_not: [{ key: 'type', match: { value: 'metadata' } }],
+					},
+					with_payload: false,
+					with_vector: false,
+				});
+				break;
+			} catch (error) {
+				// A page that failed was not advanced: the retry asks the same page again.
+				if (attempt < CACHE_CONTENT_CHECK_FETCH_RETRIES && isFetchFailedError(error)) {
+					await sleep(CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS);
+					continue;
+				}
+				// Same class as the prefix guard (#4736 P3 review): an empty id list
+				// would silently skip the stale purge and the upsert would then ADD a
+				// new generation beside the old one — the exact P2 duplication this
+				// writer exists to prevent. Refuse instead.
+				throw new Error(
+					`cannot read existing points of ${relNative} in ${collection} ` +
+					`(${describeErrorWithCause(error)}) — refusing to skip the stale purge.`,
+					{ cause: error }
+				);
+			}
 		}
 		for (const p of res?.points ?? res?.result?.points ?? []) ids.push(String(p.id));
 		offset = res?.next_page_offset ?? res?.result?.next_page_offset;
@@ -1242,13 +1271,14 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// replacement lands, the old generation is the file's only content.
 	// A read that cannot answer still refuses (same class as the prefix guard):
 	// an empty id list would leave the old generation beside the new one.
+	await yieldToEventLoop();
 	const oldIdsByFile = new Map<string, string[]>();
 	for (const { item } of planned) {
-		oldIdsByFile.set(item.relPath, await contentPointIdsForFile(deps.client, collection, item.relNative));
+		oldIdsByFile.set(item.relPath, await contentPointIdsForFile(deps.client, collection, item.relNative, sleep));
 	}
 	const oldIdsByRemoved = new Map<string, string[]>();
 	for (const filePath of removed) {
-		oldIdsByRemoved.set(filePath, await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath)));
+		oldIdsByRemoved.set(filePath, await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath), sleep));
 	}
 	let pointsDeleted = 0;
 

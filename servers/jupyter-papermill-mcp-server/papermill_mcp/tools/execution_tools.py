@@ -96,6 +96,7 @@ def register_execution_tools(app: FastMCP) -> None:
         log_output: bool = True,
         progress_bar: bool = False,
         report_mode: str = "summary",
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         🆕 OUTIL CONSOLIDÉ - Exécution de notebook avec Papermill.
@@ -105,7 +106,14 @@ def register_execution_tools(app: FastMCP) -> None:
 
         Args:
             input_path: Chemin du notebook source
-            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None)
+            output_path: Chemin du notebook de sortie. MODES (#5337) :
+                - output_path == input_path : exécution EN PLACE — les sorties
+                  remplacent le notebook d'entrée (mode documenté, utilisé pour
+                  construire les carnets du dépôt) ;
+                - output_path omis (None) : un fichier séparé
+                  <nom>_output_<horodatage>.ipynb est créé à côté de l'entrée ;
+                - autre chemin : fichier séparé — la réponse porte in_place=false
+                  et un avertissement (warnings) nommant le fichier écrit.
             parameters: Paramètres à injecter dans le notebook (dict clé-valeur)
             mode: Mode d'exécution
                 - "sync": Exécution synchrone (bloquant, pour notebooks courts)
@@ -118,6 +126,10 @@ def register_execution_tools(app: FastMCP) -> None:
                 - "full": Toutes les cellules avec outputs
                 - "summary": Statistiques + erreurs
                 - "minimal": Status uniquement
+            relative_paths: Réécrire metadata.papermill.input_path et
+                output_path de Papermill en noms de fichiers (défaut True) pour
+                que le carnet exécuté en place ne porte pas le chemin du poste
+                (#5337) ; False conserve les chemins absolus de Papermill.
 
         Returns:
             Mode "sync":
@@ -126,6 +138,8 @@ def register_execution_tools(app: FastMCP) -> None:
                 "mode": "sync",
                 "input_path": str,
                 "output_path": str,
+                "in_place": bool,
+                "warnings": [str],
                 "execution_time": float,
                 "cells_executed": int,
                 "cells_succeeded": int,
@@ -143,6 +157,8 @@ def register_execution_tools(app: FastMCP) -> None:
                 "job_id": str,
                 "input_path": str,
                 "output_path": str,
+                "in_place": bool,
+                "warnings": [str],
                 "parameters_injected": Dict[str, Any],
                 "kernel_name": str,
                 "submitted_at": str,
@@ -164,6 +180,7 @@ def register_execution_tools(app: FastMCP) -> None:
                 log_output=log_output,
                 progress_bar=progress_bar,
                 report_mode=report_mode,
+                relative_paths=relative_paths,
             )
 
             logger.info(f"✅ Execute notebook completed (status={result.get('status')})")

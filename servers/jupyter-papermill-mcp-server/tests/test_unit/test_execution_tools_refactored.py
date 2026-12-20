@@ -74,7 +74,21 @@ class TestExecutionToolsRefactored:
             log_output=True,
             progress_bar=False,
             report_mode="summary",
+            # #5337 — le schéma expose relative_paths (défaut True) : le test
+            # d'interface doit le voir passer au service consolidé.
+            relative_paths=True,
         )
+
+    @pytest.mark.asyncio
+    async def test_execute_notebook_relative_paths_false(self, tools, mock_services):
+        nb_service, _ = mock_services
+        nb_service.execute_notebook_consolidated.return_value = {"status": "success"}
+
+        execute_notebook = tools["execute_notebook"]
+        result = await execute_notebook(input_path="test.ipynb", relative_paths=False)
+
+        assert result["status"] == "success"
+        assert nb_service.execute_notebook_consolidated.call_args.kwargs["relative_paths"] is False
 
     @pytest.mark.asyncio
     async def test_execute_notebook_error(self, tools, mock_services):

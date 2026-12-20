@@ -427,7 +427,7 @@ MCP caller (client-side tool timeout)          ← governs the WHOLE tool call
    request budget — a black-holed connect (unreachable hub) fails fast
    instead of holding the whole scalar window.
 2. **`call_agent` wait_for (tiers)** — the `timeout` parameter (default
-   120 s, `0` = no limit); `review_pr` raises it per tier (60/180/300 s).
+   120 s, `0` = no limit); `review_pr` raises it per tier (60/300/300 s).
    **Coupling (#3797):** when the resolved model DECLARES
    `request_timeout_s`, the ceiling becomes
    `max(caller timeout, request_timeout_s + 30 s)` — the 30 s margin covers

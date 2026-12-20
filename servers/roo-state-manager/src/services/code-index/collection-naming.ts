@@ -25,7 +25,7 @@
  */
 import { createHash } from 'crypto';
 import { existsSync, readdirSync } from 'fs';
-import { resolve, sep } from 'path';
+import { basename, resolve, sep } from 'path';
 import { v5 as uuidv5 } from 'uuid';
 import { ZOO_CODE_BLOCK_NAMESPACE } from './zoo-parity.js';
 
@@ -537,6 +537,16 @@ export interface ContentMatchProbeStats {
 }
 
 /**
+ * Whether a writer sentinel (`<machine>:<workspace basename>`, the identity
+ * resolveWsWriterIdentity mints) names the given workspace basename (already
+ * lowercased) — the condition of the writer second chance below.
+ */
+function writerNamesWorkspace(signal: WsWriterSignal, workspaceName: string): boolean {
+	const separator = signal.writer.indexOf(':');
+	return separator >= 0 && signal.writer.slice(separator + 1).toLowerCase() === workspaceName;
+}
+
+/**
  * Find the ws-* collection whose indexed top-level directories best match the workspace's
  * actual directory structure. Content-based fallback when hash resolution fails.
  *
@@ -555,6 +565,15 @@ export interface ContentMatchProbeStats {
  * (CONTENT_MATCH_SIGNATURE_TIMEOUT_MS, default 3000). A candidate that exceeds the
  * bound is SKIPPED — treated like an unreadable one — and COUNTED. The thresholds and
  * the selection logic are untouched; only the time one cold candidate may cost changes.
+ *
+ * roo-extensions#5443: a candidate that FAILS the strict gate but still shares
+ * ≥ 2 discriminant dirs gets one second chance — its ws-writer sentinel. When the
+ * sentinel names THIS workspace (`<machine>:<workspace basename>`), the candidate
+ * is accepted like the others (`accepted_via: 'writer'`) and the usual selection
+ * decides. Measured live (ai-01, 17/12): the collection a writer refreshed missed
+ * the overlap gate by a hair on a 200-point sample (0.571 against 0.6, liveness
+ * 0.86) while a frozen twin passed at exactly 0.6 (liveness 0.40, writer-less) —
+ * and the reader served the frozen twin.
  *
  * @param qdrant - Qdrant client
  * @param candidates - ws-* collection names to probe (pre-sorted by points_count desc)
@@ -575,6 +594,8 @@ export async function findCollectionByContent(
 	jaccard: number;
 	overlap: number;
 	sharedDiscriminants: number;
+	/** The gate that accepted the winner: a threshold, or the writer second chance (#5443). */
+	accepted_via: 'jaccard' | 'overlap' | 'writer';
 	liveness?: { ratio: number; checked: number };
 	selection_basis: 'score' | 'liveness' | 'writer';
 	liveness_flipped_selection?: boolean;
@@ -602,8 +623,11 @@ export async function findCollectionByContent(
 		paths: string[];
 		liveness: { ratio: number; checked: number } | null;
 		writer: WsWriterSignal | null | undefined;
+		acceptedVia: 'jaccard' | 'overlap' | 'writer';
 	};
 	const accepted: Accepted[] = [];
+	/** Gate failures that still share ≥ 2 discriminant dirs — eligible for the writer second chance. */
+	const nearMisses: Omit<Accepted, 'acceptedVia'>[] = [];
 	let unprobedCandidates = 0;
 
 	for (let i = 0; i < scanned; i++) {
@@ -648,12 +672,37 @@ export async function findCollectionByContent(
 				paths: sig.paths,
 				liveness: null,
 				writer: undefined,
+				acceptedVia: jaccard >= CONTENT_MATCH_MIN_JACCARD ? 'jaccard' : 'overlap',
+			});
+		} else if (sharedDiscriminantCount >= 2) {
+			nearMisses.push({
+				name,
+				jaccard,
+				overlap,
+				sharedDiscriminants: sharedDiscriminantCount,
+				score: Math.max(jaccard, overlap),
+				paths: sig.paths,
+				liveness: null,
+				writer: undefined,
 			});
 		}
 	}
 	// #4880: the counters are published even on a MISS — a miss caused by cold
 	// candidates must be distinguishable from a miss caused by no match.
 	if (stats) stats.unprobed_candidates = unprobedCandidates;
+	if (accepted.length === 0 && nearMisses.length === 0) return null;
+
+	// roo-extensions#5443: the writer second chance — a near miss whose sentinel
+	// names this workspace is accepted; its liveness and its writer then weigh
+	// like any other candidate's.
+	if (nearMisses.length > 0 && workspaceRoot && isWriterSignalEnabled()) {
+		const boundMs = resolveWriterProbeTimeout(process.env.WRITER_SENTINEL_PROBE_TIMEOUT_MS);
+		const workspaceName = basename(workspaceRoot).toLowerCase();
+		await Promise.all(nearMisses.map(async (c) => {
+			const writer = await probeWsWriterSentinel(qdrant, c.name, { timeoutMs: boundMs });
+			if (writer && writerNamesWorkspace(writer, workspaceName)) accepted.push({ ...c, writer, acceptedVia: 'writer' });
+		}));
+	}
 	if (accepted.length === 0) return null;
 
 	// Liveness for every accepted candidate — paths already sampled by the signature
@@ -671,7 +720,8 @@ export async function findCollectionByContent(
 	if (isWriterSignalEnabled()) {
 		const boundMs = resolveWriterProbeTimeout(process.env.WRITER_SENTINEL_PROBE_TIMEOUT_MS);
 		await Promise.all(accepted.map(async c => {
-			c.writer = await probeWsWriterSentinel(qdrant, c.name, { timeoutMs: boundMs });
+			// A promoted near miss already carries the signal its second chance read.
+			if (c.writer === undefined) c.writer = await probeWsWriterSentinel(qdrant, c.name, { timeoutMs: boundMs });
 		}));
 	}
 
@@ -707,6 +757,7 @@ export async function findCollectionByContent(
 		jaccard: winner.jaccard,
 		overlap: winner.overlap,
 		sharedDiscriminants: winner.sharedDiscriminants,
+		accepted_via: winner.acceptedVia,
 		...(winner.liveness ? { liveness: winner.liveness } : {}),
 		selection_basis: selectionBasis,
 		...(flipped ? { liveness_flipped_selection: true } : {}),
@@ -771,7 +822,7 @@ export interface WorkspaceCollectionProbe {
 			jaccard: number;
 			overlap: number;
 			shared_discriminant_dirs: number;
-			accepted_via: 'jaccard' | 'overlap';
+			accepted_via: 'jaccard' | 'overlap' | 'writer';
 			selection_basis: 'score' | 'liveness' | 'writer';
 			liveness_ratio?: number;
 			/** #4863: the content-matched collection's writer, when its sentinel names one. */
@@ -950,7 +1001,7 @@ export async function probeWorkspaceCollections(
 						jaccard: match.jaccard,
 						overlap: match.overlap,
 						shared_discriminant_dirs: match.sharedDiscriminants,
-						accepted_via: match.jaccard >= CONTENT_MATCH_MIN_JACCARD ? 'jaccard' : 'overlap',
+						accepted_via: match.accepted_via,
 						selection_basis: match.selection_basis,
 						...(match.liveness ? { liveness_ratio: Math.round(match.liveness.ratio * 1000) / 1000 } : {}),
 						writer: match.writer,

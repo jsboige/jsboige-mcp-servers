@@ -32,6 +32,10 @@ Un serveur MCP (Model Context Protocol) Python pour les opérations Jupyter Note
 - `normalize_papermill_paths` - Réduire `metadata.papermill.input_path` / `output_path` au nom du fichier
   - Seuls ces deux littéraux JSON sont remplacés : cellules, sorties (base64 compris) et fins de ligne sont réécrits à l'octet près
   - Résultat : `changed`, `normalized` (clé -> nom), `skipped` (clé -> raison), `reason` quand rien n'a été réécrit
+- `set_notebook_kernelspec` - Remplacer le seul bloc `metadata.kernelspec` d'un notebook existant
+  - Le bloc devient exactement `display_name`, `language`, `name` (comme `create_notebook`) ; bloc absent : créé en tête de `metadata`
+  - Cellules, sorties (base64 compris), `id` de cellules, autres métadonnées et fins de ligne sont réécrits à l'octet près ; refus sans écriture en cas d'ambiguïté ou de mise en forme non reproductible
+  - Résultat : `changed`, `would_change`, `created`, `before`, `after`, `reason` ; `dry_run=True` rend le bloc avant et après sans rien écrire (roo-extensions#5462)
 
 ##### 🔄 Outils Dépréciés (Compatibilité Maintenue)
 - `read_cell` ⚠️ DEPRECATED - Utiliser `read_cells(mode="single")` à la place
@@ -208,6 +212,28 @@ export JUPYTER_MCP_EXECUTION_TIMEOUT=120
 export JUPYTER_MCP_LOG_LEVEL=DEBUG
 export JUPYTER_MCP_MAX_KERNELS=5
 ```
+
+#### Démarrage d'un noyau lent
+
+`manage_kernel(action="start")` attend par défaut **30 s** que le noyau réponde (un noyau Rust
+`evcxr` à froid a été mesuré à 39,6 s). Cette attente se règle, par ordre de priorité :
+
+1. métadonnées du kernelspec (`kernel.json`) : `"metadata": {"kernel_start_timeout": 90}` — en
+   secondes, pour ce noyau seulement ;
+2. variable d'environnement du serveur : `PAPERMILL_MCP_KERNEL_START_TIMEOUT=90` — pour tous les noyaux ;
+3. sinon 30 s.
+
+Une valeur qui n'est pas un nombre de secondes positif et fini est ignorée (avertissement dans les
+journaux). Le plafond de durée de l'outil suit la valeur retenue : 120 s avec le réglage par défaut
+(30 s + 90 s de marge pour le lancement du processus et le nettoyage d'un démarrage échoué), la valeur
+retenue + 90 s au-delà.
+
+Allonger l'attente ne sert à rien si le noyau ne peut pas joindre son client : un noyau lancé dans
+une VM WSL en mode réseau `nat` n'atteint pas les ports de bouclage de l'hôte et ne répond jamais.
+
+Les variables `PAPERMILL_MCP_KERNEL_*` règlent le noyau, en dehors du préfixe `JUPYTER_MCP_` :
+`PAPERMILL_MCP_KERNEL_REDIRECT=0` désactive la redirection de la console du noyau vers des fichiers
+(activée par défaut), `PAPERMILL_MCP_KERNEL_LOG_DIR` choisit leur dossier.
 
 ### Utilisation avec un client MCP
 

@@ -73,6 +73,14 @@ jobs:
     - name: Build roo-state-manager
       run: npm run build --workspace roo-state-manager
 
+    # #2264: the eval-harness tests (*.eval.test.ts) are compiled by no other
+    # job. tests/tsconfig.json (build:tests) reports 241 errors on main:
+    # 178 tests/unit, 20 tests/e2e, 18 tests/integration, 7 tests/performance,
+    # 5 tests/mock-parity, 9 in vitest configs/setup, 2 src/_archives, 2 in
+    # tests/eval-harness (fixed here). The step is scoped to eval-harness.
+    - name: Type-check the eval-harness tests
+      run: npm run typecheck:eval-harness --workspace roo-state-manager
+
     - name: Run tests (CI config - excludes platform-dependent tests)
       run: npm run test:run --workspace roo-state-manager -- --config vitest.config.ci.ts
 

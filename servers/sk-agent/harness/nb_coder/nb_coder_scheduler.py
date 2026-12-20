@@ -177,6 +177,12 @@ ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
 # flicker, each relaunch paying a guard enumeration on the shared REST bucket), and the
 # loop is bounded by --max-gate-refusals instead of --max-attempts.
 CAPACITY_GATE_PREWORK_VERDICT = "deferred-by-capacity-gate"
+# Gate verdicts that mean "start" (#2280). `not-applicable` is the probe's answer on a seat
+# that DECLARES no local engine (SWIFT_GATE_ENGINE=none, exit 0): its contract reads "both
+# mean start", and the driver already starts on it (it decides on the exit code). The
+# scheduler used to hold it as `gate-not-applicable`, so a seat without an engine never
+# launched a grain unless the operator switched the gate off altogether.
+GATE_START_VERDICTS = frozenset({"green", "not-applicable"})
 EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
 # deferred-by-revise-timeout (02/12): a revision call that died on its time budget answered
 # nothing; it used to fall through to the reject it was meant to answer (`verify-reject`,
@@ -1655,7 +1661,7 @@ class Scheduler:
         ramp = self.state["ramp"]
         verdict = gate.get("verdict")
         ramp["samples"] += 1
-        if verdict == "green":
+        if verdict in GATE_START_VERDICTS:
             ramp["green_samples"] += 1
             if ramp["first_green_ts"] is None:
                 ramp["first_green_ts"] = now
@@ -2498,7 +2504,7 @@ class Scheduler:
             # pending grain is consumed at the old step and the promotion is
             # deferred one full poll cycle for no reason.
             self._maybe_promote(len(pending), now)
-            if gate.get("verdict") != "green":
+            if gate.get("verdict") not in GATE_START_VERDICTS:
                 held = f"gate-{gate.get('verdict')}"
             elif self.args.max_launch and self.session_launches >= self.args.max_launch:
                 held = "session-max-launch"

@@ -268,6 +268,10 @@ describe('#4992 q4 rubric (a): an agent report is not a human decision passage',
 describe('#4992 q2 rubric (a): the best passage must not be an agent report', () => {
 	afterEach(() => {
 		delete process.env.SEMANTIC_AGENT_REPORT_MALUS;
+		// decision (a)/(iii) and (iv): the rule reads the author too, so the
+		// rollback test below turns those classes off, like the q4 block above.
+		delete process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE;
+		delete process.env.SEMANTIC_AUTHORSHIP_BINS;
 	});
 
 	test('an agent report is reported under its own kind, not as prose', () => {
@@ -288,19 +292,32 @@ describe('#4992 q2 rubric (a): the best passage must not be an agent report', ()
 	});
 
 	test('the negative witness: a human decision sentence quoting "[DONE]" stays prose', () => {
-		const verdict = classifyQ2HumanPassage({ snippet: HUMAN_QUOTING_DONE, chunk_type: 'message_exchange', role: 'user' });
+		// decision (iv): the sentence is human-authored, so the engine binned it
+		// `human_passages` — a chunk with no bin is not a human passage.
+		const verdict = classifyQ2HumanPassage({ snippet: HUMAN_QUOTING_DONE, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' });
 		expect(verdict.ok).toBe(true);
 		expect(verdict.observed).toBe('prose');
 	});
 
-	test('a keeper stays prose', () => {
-		const verdict = classifyQ2HumanPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant' });
+	test('a keeper is spared by its FORM; its AUTHOR is what the rule reads (decision (a))', () => {
+		// The measured keeper is `role: assistant`: authorship supersedes form,
+		// so q2 excludes it under its own kind, exactly like q4 above. The same
+		// text under the human author is still prose — the form spares it.
+		const verdict = classifyQ2HumanPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'user', authorship_bin: 'human_passages' });
 		expect(verdict.ok).toBe(true);
 		expect(verdict.observed).toBe('prose');
+		const asAssistant = classifyQ2HumanPassage({ snippet: KEEPER_ARBITRAGES, chunk_type: 'message_exchange', role: 'assistant', authorship_bin: 'human_passages' });
+		expect(asAssistant.ok).toBe(false);
+		expect(asAssistant.observed).toBe('assistant_turn');
 	});
 
 	test('rollback: the switch covers the whole handling', () => {
+		// The chunk is `role: assistant`, so the report policy's rollback is only
+		// observable with the authorship classes off too (one class, one
+		// exclusion) — the same interaction as the q4 rollbacks above.
 		process.env.SEMANTIC_AGENT_REPORT_MALUS = '0';
+		process.env.SEMANTIC_ASSISTANT_TURN_PROVENANCE = '0';
+		process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
 		const verdict = classifyQ2HumanPassage({ snippet: QUERY_ECHO, chunk_type: 'message_exchange', role: 'assistant' });
 		expect(verdict.ok).toBe(true);
 		expect(verdict.observed).toBe('prose');

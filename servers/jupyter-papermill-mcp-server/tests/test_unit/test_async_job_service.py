@@ -101,8 +101,12 @@ class TestAsyncJobService:
             timeout_seconds=10,
         )
 
-        # Create dummy output file to simulate success
-        Path(job.output_path).touch()
+        # Create a minimal valid notebook to simulate success: strict metadata
+        # normalisation reads it (#5337), an empty file is not a notebook.
+        Path(job.output_path).write_text(
+            '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}',
+            encoding="utf-8",
+        )
 
         manager._execute_job(job, None, None)
 

@@ -6,6 +6,7 @@ l'isolation des processus et la r�cup�ration apr�s erreurs.
 """
 
 import pytest
+import subprocess
 import time
 import threading
 from datetime import datetime, timedelta
@@ -414,69 +415,74 @@ class TestThreadSafetyRobustness:
     """Tests de robustesse de thread safety sous stress."""
 
     def test_high_concurrency_stress(self, sample_notebook_simple):
-        """Test sous forte charge concurrentielle."""
+        """Test sous forte charge concurrentielle.
+
+        Les patches (~Popen, Path, open) sont poses UNE seule fois autour de
+        tout le stress (#5376) : entres puis sortis depuis 20 threads, ils se
+        restauraient dans un ordre arbitraire et pouvaient laisser un MagicMock
+        dans ``subprocess.Popen`` pour le reste de la session (defaut #4481 W2).
+        Le faux Popen rend EOF sur les deux flux et un code retour non nul :
+        les threads de capture se terminent.
+        """
+        real_popen = subprocess.Popen
         manager = ExecutionManager(max_concurrent_jobs=2)
 
         results = []
         errors = []
 
+        def fake_path(value):
+            page = Path(str(value))
+            instance = MagicMock()
+            instance.resolve.return_value = Path(f"/mock/{page.name}")
+            instance.exists.return_value = True
+            instance.parent = Path("/mock")
+            instance.stem = page.stem
+            instance.name = page.name
+            return instance
+
         def stress_operations(thread_id):
-            """Effectue diverses op�rations de stress."""
+            """Effectue diverses operations de stress."""
             try:
                 for i in range(10):
-                    # Tenter de cr�er un job
-                    with patch("subprocess.Popen"), patch(
-                        "papermill_mcp.services.notebook_service.Path"
-                    ) as mock_path, patch(
-                        "builtins.open", mock_open(read_data='{"cells": []}')
-                    ):
-                        mock_path_instance = MagicMock()
-                        mock_path_instance.resolve.return_value = Path(
-                            f"/mock/notebook_{thread_id}_{i}.ipynb"
-                        )
-                        mock_path_instance.exists.return_value = True
-                        mock_path_instance.parent = Path("/mock")
-                        mock_path_instance.stem = f"notebook_{thread_id}_{i}"
-                        mock_path_instance.name = f"notebook_{thread_id}_{i}.ipynb"
-                        mock_path.return_value = mock_path_instance
+                    result = manager.start_notebook_async(
+                        f"{sample_notebook_simple}_{thread_id}_{i}", wait_seconds=0
+                    )
+                    results.append(result)
 
-                        result = manager.start_notebook_async(
-                            f"{sample_notebook_simple}_{thread_id}_{i}", wait_seconds=0
-                        )
-                        results.append(result)
+                    if result.get("success"):
+                        job_id = result["job_id"]
+                        manager.get_execution_status(job_id)
+                        manager.get_job_logs(job_id)
 
-                        # Op�rations sur jobs existants
-                        if result.get("success"):
-                            job_id = result["job_id"]
-                            manager.get_execution_status(job_id)
-                            manager.get_job_logs(job_id)
-
-                        # Lister les jobs
-                        manager.list_jobs()
-
-                        # Petit d�lai pour �viter la sur-sollicitation
-                        time.sleep(0.001)
+                    manager.list_jobs()
+                    time.sleep(0.001)
 
             except Exception as e:
                 errors.append((thread_id, str(e)))
 
-        # Cr�er 20 threads qui font chacun 10 op�rations
-        threads = []
-        for thread_id in range(20):
-            thread = threading.Thread(target=stress_operations, args=(thread_id,))
-            threads.append(thread)
-            thread.start()
+        with patch("subprocess.Popen") as mock_popen, patch(
+            "papermill_mcp.services.notebook_service.Path", side_effect=fake_path
+        ), patch("builtins.open", mock_open(read_data='{"cells": []}')):
+            mock_popen.return_value.stdout.readline.return_value = ""
+            mock_popen.return_value.stderr.readline.return_value = ""
+            mock_popen.return_value.wait.return_value = 1
 
-        # Attendre tous les threads
-        for thread in threads:
-            thread.join()
+            threads = []
+            for thread_id in range(20):
+                thread = threading.Thread(target=stress_operations, args=(thread_id,))
+                threads.append(thread)
+                thread.start()
 
-        # V�rifications
-        assert (
-            len(errors) == 0
-        ), f"Concurrency errors: {errors[:5]}..."  # Montrer seulement les 5 premi�res erreurs
+            for thread in threads:
+                thread.join()
 
-        # V�rifier que le manager est dans un �tat coh�rent
+            # Les jobs encore en file s'executent sous le patch, pas apres.
+            manager.executor.shutdown(wait=True)
+
+        # Le defaut d'origine : aucun mock ne survit dans les globals.
+        assert subprocess.Popen is real_popen
+        assert len(errors) == 0, f"Concurrency errors: {errors[:5]}..."
+
         jobs_list = manager.list_jobs()
         assert jobs_list["success"] is True
         assert jobs_list["total_jobs"] >= 0
