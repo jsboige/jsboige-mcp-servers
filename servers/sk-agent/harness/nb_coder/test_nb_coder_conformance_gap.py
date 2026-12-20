@@ -1,5 +1,8 @@
 # --- provenance (roo-extensions #4781 harness mutualisation) -----------------
-# Born in THIS tree (20/12, ai01-vllm): not a copy of any frozen file.
+# Born in THIS tree (20/12, ai01-vllm): not a copy of any frozen file, and it has no
+# counterpart under jsboige/vllm (that copy is frozen at the cutover SHA below).
+# Cutover SHA carried as every file of this tree does (test_harness_portable):
+# 7a09e1caec22441d9402ab25a222206c8905bfe1
 # -----------------------------------------------------------------------------
 """Kind of a rust-conformance gap, said to the coder (CoursIA#33073, 20/12).
 
@@ -113,6 +116,19 @@ def test_label_blank_order_or_line_count_is_text():
                        ("a 1\n", "a 1 \n"),                       # a trailing blank
                        ("x = -1.5\n", "x = 1.5\n"),               # a sign
                        ("a 1\n", "")]:                            # nothing printed
+        assert nbcd.conformance_gap_kind(twin, port) == "text", (twin, port)
+
+
+def test_a_line_more_or_fewer_is_text_even_where_a_common_line_moves_a_number():
+    """The line-count guard on its own. The `a line count` case above passes without
+    it too: `zip` then reads only the common line, which is identical. Here the port
+    adds a line AND moves a number on a common one -- without the guard the kinds read
+    on the zipped lines are {same, numbers}, and the coder would be sent "recompute"
+    where the line in excess is a println! affair. Same guard, one line fewer."""
+    nbcd = _driver()
+    for twin, port in [("a 1\nb 2\n", "a 1\nb 3\nc 4\n"),
+                       ("a 1\nb 2\nc 4\n", "a 1\nb 3\n"),
+                       ("a 1\n", "a 1\nb 2\nc 3\n")]:
         assert nbcd.conformance_gap_kind(twin, port) == "text", (twin, port)
 
 
