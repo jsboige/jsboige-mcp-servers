@@ -1857,6 +1857,43 @@ export function isPassageSlotsEnabled(): boolean {
 }
 
 /**
+ * #5572 (roo-extensions, split from #4992 q4): how many of the window slots are
+ * reserved for groups whose representative chunk the engine binned
+ * `human_passages` — the authorship class rule (a) asks for. The passage
+ * reservation above composes BY FORM only, so an agent-written passage (no bin:
+ * a deterministic envelope, or `agent_syntheses`) can hold a reserved slot while
+ * a human passage sits just under the window. `SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN`
+ * overrides the count for A-B measurement (clamped to the window); the issue's
+ * design is ONE slot.
+ */
+export const HUMAN_PASSAGE_SLOT_MIN = 1;
+
+/** #5572: rollback / A-B flag — read at call time so tests can toggle it post-import. */
+export function isHumanPassageSlotsEnabled(): boolean {
+    return process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS !== '0';
+}
+
+/** #5572: the reservation count in force (env override, clamped to [0, window]). */
+export function humanPassageSlotMin(): number {
+    const rawText = (process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN ?? '').trim();
+    if (rawText === '') return HUMAN_PASSAGE_SLOT_MIN;
+    const raw = Number(rawText);
+    if (!Number.isFinite(raw) || raw < 0) return HUMAN_PASSAGE_SLOT_MIN;
+    return Math.min(PASSAGE_SLOT_WINDOW, Math.floor(raw));
+}
+
+/**
+ * #5572: a passage group whose representative the engine binned `human_passages`.
+ * The bin is read from the carried field only (never re-derived from the
+ * snippet, which is cut around the query), and the form rule of the passage
+ * reservation still applies: a human bin on a fragment, a machine output or a
+ * harness turn occupies nothing. No vocabulary — same reason as isPassageChunk.
+ */
+export function isHumanPassageGroup(group: GroupedTask): boolean {
+    return isPassageGroup(group) && group?.chunks?.[0]?.authorship_bin === 'human_passages';
+}
+
+/**
  * #2609 q4: a group's representative chunk is a passage BY FORM — long
  * enough, human-authored, certified provenance. Deliberately weaker than
  * the eval rubric (no decision vocabulary): the engine reserves slots for
@@ -1928,40 +1965,70 @@ export function composePassageSlots(groups: GroupedTask[], window: number = PASS
     groups_demoted: number;
     promoted_groups: GroupedTask[];
 } {
-    const empty = { enabled: false, groups_promoted: 0, groups_promoted_from_pool: 0, groups_promoted_adjacent: 0, groups_demoted: 0, promoted_groups: [] };
     if (!isPassageSlotsEnabled()) {
-        return empty;
+        return { enabled: false, groups_promoted: 0, groups_promoted_from_pool: 0, groups_promoted_adjacent: 0, groups_demoted: 0, promoted_groups: [] };
     }
+    // #2609 q4 (B): a group whose representative is under the floor but which
+    // carries a qualifying adjacent turn (pre-fetched into `adjacent`) is
+    // slot-eligible — the caller swaps its representative after composition.
+    const stats = composeReservedSlots(groups, window, min, pool, g => isPassageGroup(g) || (adjacent?.has(g) ?? false));
+    // The public shape of this lever is unchanged (no new key).
+    return {
+        enabled: stats.enabled,
+        groups_promoted: stats.groups_promoted,
+        groups_promoted_from_pool: stats.groups_promoted_from_pool,
+        groups_promoted_adjacent: stats.groups_promoted_adjacent,
+        groups_demoted: stats.groups_demoted,
+        promoted_groups: stats.promoted_groups,
+    };
+}
+
+/** What a reserved-slot pass observed; `candidates_available` counts the eligible groups offered below the window and in the pool. */
+interface ReservedSlotStats {
+    enabled: boolean;
+    groups_promoted: number;
+    groups_promoted_from_pool: number;
+    groups_promoted_adjacent: number;
+    groups_demoted: number;
+    candidates_available: number;
+    promoted_groups: GroupedTask[];
+}
+
+/**
+ * The reservation mechanics shared by the two slot levers (#2609 q4 passages
+ * by form, #5572 human-authored passages): the docblock of composePassageSlots
+ * is the contract. `eligible` decides which groups may occupy a reserved slot.
+ */
+function composeReservedSlots(
+    groups: GroupedTask[],
+    window: number,
+    min: number,
+    pool: GroupedTask[],
+    eligible: (g: GroupedTask) => boolean,
+): ReservedSlotStats {
+    const quiet: ReservedSlotStats = { enabled: true, groups_promoted: 0, groups_promoted_from_pool: 0, groups_promoted_adjacent: 0, groups_demoted: 0, candidates_available: 0, promoted_groups: [] };
     // A page no longer than the window with no pool either has nothing to
     // promote from — small drill-down pages are left alone. With a pool,
     // even a short page gets its window composed (the PG join may have
     // shrunk a synthesis page below the cut).
     if (groups.length <= window && pool.length === 0) {
-        return { ...empty, enabled: true };
+        return { ...quiet };
     }
-
-    // #2609 q4 (B): a group whose representative is under the floor but which
-    // carries a qualifying adjacent turn (pre-fetched into `adjacent`) is
-    // slot-eligible — the caller swaps its representative after composition.
-    const eligible = (g: GroupedTask) => isPassageGroup(g) || (adjacent?.has(g) ?? false);
 
     const top = groups.slice(0, window);
     const rest = groups.slice(window);
     const passagesInTop = top.filter(eligible).length;
     const need = min - passagesInTop;
-    if (need <= 0) {
-        return { ...empty, enabled: true };
-    }
 
     // groups and pool arrive score-ordered; filter preserves that order.
     // Page candidates outrank pool candidates: they already survived every
     // page-level filter and re-ordering.
     const fromPage = rest.filter(eligible);
     const fromPool = pool.filter(g => eligible(g) && !groups.includes(g));
-    const candidates = [...fromPage, ...fromPool].slice(0, need);
-    if (candidates.length === 0) {
-        return { ...empty, enabled: true };
+    if (need <= 0 || fromPage.length + fromPool.length === 0) {
+        return { ...quiet, candidates_available: fromPage.length + fromPool.length };
     }
+    const candidates = [...fromPage, ...fromPool].slice(0, need);
 
     const demotable = top.filter(g => !eligible(g));
     const demoted = demotable.slice(demotable.length - candidates.length);
@@ -1982,7 +2049,45 @@ export function composePassageSlots(groups: GroupedTask[], window: number = PASS
         groups_promoted_from_pool: candidates.filter(c => fromPool.includes(c)).length,
         groups_promoted_adjacent: candidates.filter(c => !isPassageGroup(c)).length,
         groups_demoted: demoted.length,
+        candidates_available: fromPage.length + fromPool.length,
         promoted_groups: candidates,
+    };
+}
+
+export interface HumanPassageSlotStats {
+    enabled: boolean;
+    groups_promoted: number;
+    groups_promoted_from_pool: number;
+    groups_demoted: number;
+    candidates_available: number;
+    promoted_groups: GroupedTask[];
+}
+
+/**
+ * #5572: compose the window so it holds >= min groups whose representative is
+ * a passage the engine binned `human_passages`. Same mechanics as the passage
+ * reservation — it runs AFTER that one, on the page it composed, so the window
+ * keeps its passages by form and gains the human-authored one(s): the
+ * lowest-scored window groups that are not human passages give way to the
+ * highest-scored human passage groups (page below the window first, then
+ * pool). No-op when the window already holds enough or when nothing
+ * qualifies; nothing is deleted, no score is rewritten, both sides of the
+ * window boundary stay score-ordered. Rollback: SEMANTIC_HUMAN_PASSAGE_SLOTS=0.
+ * With SEMANTIC_AUTHORSHIP_BINS=0 no chunk carries a bin, so the lever
+ * reports itself disabled (nothing to reserve on).
+ */
+export function composeHumanPassageSlots(groups: GroupedTask[], window: number = PASSAGE_SLOT_WINDOW, min: number = humanPassageSlotMin(), pool: GroupedTask[] = []): HumanPassageSlotStats {
+    if (!isHumanPassageSlotsEnabled() || !isAuthorshipBinsEnabled()) {
+        return { enabled: false, groups_promoted: 0, groups_promoted_from_pool: 0, groups_demoted: 0, candidates_available: 0, promoted_groups: [] };
+    }
+    const stats = composeReservedSlots(groups, window, min, pool, isHumanPassageGroup);
+    return {
+        enabled: stats.enabled,
+        groups_promoted: stats.groups_promoted,
+        groups_promoted_from_pool: stats.groups_promoted_from_pool,
+        groups_demoted: stats.groups_demoted,
+        candidates_available: stats.candidates_available,
+        promoted_groups: stats.promoted_groups,
     };
 }
 
@@ -3003,8 +3108,9 @@ export const searchTasksByContentTool = {
             // registre case buries its passages UNDER the page cut). Captured
             // only when the lever is on so the disabled arm is byte-identical
             // to legacy, and BEFORE the slice so the pool is the full ranked
-            // tail, diversify cap already applied.
-            const passageSlotPool: GroupedTask[] | undefined = isPassageSlotsEnabled() && groupedResults.length > effectiveMaxResults
+            // tail, diversify cap already applied. #5572: the human-passage
+            // reservation shares the pool, so either lever captures it.
+            const passageSlotPool: GroupedTask[] | undefined = (isPassageSlotsEnabled() || (isHumanPassageSlotsEnabled() && isAuthorshipBinsEnabled())) && groupedResults.length > effectiveMaxResults
                 ? groupedResults.slice(effectiveMaxResults)
                 : undefined;
             if (groupedResults.length > effectiveMaxResults) {
@@ -3137,7 +3243,14 @@ export const searchTasksByContentTool = {
                     adjacentRepresentatives++;
                 }
             }
-            if (passageSlotStats.groups_promoted > 0 || adjacentRepresentatives > 0) {
+            // #5572: reserve window slot(s) for human-authored passages, on the
+            // page the passage reservation just composed and after the adjacent
+            // swap (a swapped representative counts for what it is). Same pool,
+            // same Postgres join semantics; no-op when the window already holds
+            // enough or when nothing qualifies. Rollback: SEMANTIC_HUMAN_PASSAGE_SLOTS=0.
+            const humanSlotMin = humanPassageSlotMin();
+            const humanSlotStats = composeHumanPassageSlots(groupedResults, PASSAGE_SLOT_WINDOW, humanSlotMin, poolForSlots);
+            if (passageSlotStats.groups_promoted > 0 || adjacentRepresentatives > 0 || humanSlotStats.groups_promoted > 0) {
                 // A promoted group never went through the stats/dedup stages
                 // (they ran on the pre-composition page): complete its
                 // enrichment, re-check the WHOLE composed page for cross-task
@@ -3358,6 +3471,19 @@ export const searchTasksByContentTool = {
                             groups_promoted_adjacent: passageSlotStats.groups_promoted_adjacent,
                             adjacent_representatives: adjacentRepresentatives,
                             groups_demoted: passageSlotStats.groups_demoted,
+                        }
+                    } : {}),
+                    // #5572: human-passage slot observability, same quiet convention
+                    // (emitted when the lever composed the page OR is disabled).
+                    ...(humanSlotStats.groups_promoted > 0 || !humanSlotStats.enabled ? {
+                        human_passage_slots: {
+                            enabled: humanSlotStats.enabled,
+                            window: PASSAGE_SLOT_WINDOW,
+                            min_human_groups: humanSlotMin,
+                            groups_promoted: humanSlotStats.groups_promoted,
+                            groups_promoted_from_pool: humanSlotStats.groups_promoted_from_pool,
+                            groups_demoted: humanSlotStats.groups_demoted,
+                            candidates_available: humanSlotStats.candidates_available,
                         }
                     } : {})
                 },

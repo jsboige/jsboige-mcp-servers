@@ -83,7 +83,7 @@ vi.mock('../../../services/unified-store/reader-factory.js', () => ({
 	getUnifiedStoreReader: () => mockUnifiedStoreReader
 }));
 
-import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
+import { searchTasksByContentTool, SearchTasksByContentArgs, _resetEmbeddingCircuitBreaker, dedupGroupedChunksByContent, applyDiversifyCap, classifyMachineOutput, classifyHarnessTurn, effectiveHarnessTurnKindOf, classifyAgentReport, classifyAssistantTurn, effectiveAssistantTurnKind, effectiveAssistantTurnKindOf, isAssistantTurnProvenanceEnabled, classifyHumanPassageExclusion, classifyAuthorshipBin, effectiveAuthorshipBin, isAuthorshipBinsEnabled, passageQualityFactor, requestFormFactor, composePassageSlots, isPassageGroup, composeHumanPassageSlots, isHumanPassageGroup, humanPassageSlotMin, HUMAN_PASSAGE_SLOT_MIN, collectAdjacentPassageCandidates, PASSAGE_SLOT_FLOOR_CHARS } from '../search-semantic.tool.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 import { splitChunkId } from '../../../services/task-indexer/ChunkExtractor.js';
 
@@ -1540,6 +1540,229 @@ describe('helper functions (indirect via handler)', () => {
 			expect(isPassageGroup(mkPSGroup('short', SHORT, 0.9))).toBe(false);
 			expect(isPassageGroup(mkPSGroup('machine', longToolJson, 0.9, { machine_output_kind: 'json' }))).toBe(false);
 			expect(isPassageGroup(mkPSGroup('unverified', PASSAGE, 0.9, { tool_continuation_status: 'unknown' }))).toBe(false);
+		});
+	});
+
+	// ============================================================
+	// #5572 (roo-extensions, split from #4992 q4): reserve a window slot for a
+	// group whose representative the engine binned `human_passages`. The passage
+	// reservation above composes BY FORM; this one composes BY AUTHOR, on the page
+	// the first one composed. Nothing is deleted and no score is rewritten.
+	// ============================================================
+
+	describe('#5572 human-passage slot reservation', () => {
+		const PASSAGE = 'Décision arbitrage encore ouverte cette semaine, contexte complet de la lane et du registre des questions.';
+		type Bin = 'human_passages' | 'agent_syntheses' | 'indeterminate';
+		const mkBinChunk = (snippet: string, score: number, bin?: Bin | null) => ({
+			score, relevance: 'good', snippet,
+			chunk_type: 'message_exchange' as any,
+			role: 'user' as const, relative_time: 'now', message_position: undefined,
+			tool_name: undefined, has_error: undefined,
+			...(bin !== undefined ? { authorship_bin: bin } : {}),
+		});
+		const mkBinGroup = (taskId: string, snippet: string, score: number, bin?: Bin | null) => ({
+			taskId, task_title: taskId, workspace: undefined, host_os: 'h1',
+			best_score: score, relevance: 'good', source: undefined, model: undefined,
+			chunks: [mkBinChunk(snippet, score, bin)],
+		} as any);
+
+		afterEach(() => {
+			delete process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS;
+			delete process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN;
+			delete process.env.SEMANTIC_AUTHORSHIP_BINS;
+		});
+
+		test('default is ONE slot: a human passage under the window replaces the lowest-scored non-human window group; both sides stay score-ordered', () => {
+			// Measured shape (#4992 closing bench): three window representatives
+			// with no bin, the human passage just under the window.
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80),
+				mkBinGroup('h1', PASSAGE, 0.75, 'human_passages'), mkBinGroup('n4', PASSAGE, 0.70),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.enabled).toBe(true);
+			expect(stats.groups_promoted).toBe(1);
+			expect(stats.groups_promoted_from_pool).toBe(0);
+			expect(stats.groups_demoted).toBe(1);
+			expect(stats.candidates_available).toBe(1);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'h1', 'n3', 'n4']);
+			// Reorder only: same members, same count, scores untouched.
+			expect(groups).toHaveLength(5);
+			expect(groups.find(g => g.taskId === 'h1')!.best_score).toBe(0.75);
+		});
+
+		test('an agent synthesis and a chunk with no bin are not human passages: both give way when two slots are asked', () => {
+			process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN = '2';
+			const groups = [
+				mkBinGroup('a1', PASSAGE, 0.90, 'agent_syntheses'), mkBinGroup('n1', PASSAGE, 0.85), mkBinGroup('n2', PASSAGE, 0.80),
+				mkBinGroup('h1', PASSAGE, 0.75, 'human_passages'), mkBinGroup('h2', PASSAGE, 0.70, 'human_passages'), mkBinGroup('n3', PASSAGE, 0.65),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.groups_promoted).toBe(2);
+			expect(stats.groups_demoted).toBe(2);
+			expect(groups.slice(0, 3).map(g => g.taskId)).toEqual(['a1', 'h1', 'h2']);
+			expect(groups.slice(3).map(g => g.taskId)).toEqual(['n1', 'n2', 'n3']);
+			expect(groups).toHaveLength(6);
+		});
+
+		test('isHumanPassageGroup reads the carried bin and keeps the form rule: a human bin on a fragment, an indeterminate bin and no bin occupy nothing', () => {
+			expect(isHumanPassageGroup(mkBinGroup('human', PASSAGE, 0.9, 'human_passages'))).toBe(true);
+			expect(isHumanPassageGroup(mkBinGroup('frag', '_cond-20261101 artifact', 0.9, 'human_passages'))).toBe(false);
+			expect(isHumanPassageGroup(mkBinGroup('roo', PASSAGE, 0.9, 'indeterminate'))).toBe(false);
+			expect(isHumanPassageGroup(mkBinGroup('agent', PASSAGE, 0.9, 'agent_syntheses'))).toBe(false);
+			expect(isHumanPassageGroup(mkBinGroup('none', PASSAGE, 0.9))).toBe(false);
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80),
+				mkBinGroup('frag', '_cond-20261101 artifact', 0.75, 'human_passages'), mkBinGroup('roo', PASSAGE, 0.70, 'indeterminate'),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.enabled).toBe(true);
+			expect(stats.groups_promoted).toBe(0);
+			expect(stats.candidates_available).toBe(0);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'n3', 'frag', 'roo']);
+		});
+
+		test('pool: a human passage under the max_results cut is promoted from it (the pool is not consumed)', () => {
+			const groups = [mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80)];
+			const pool = [mkBinGroup('n4', PASSAGE, 0.75), mkBinGroup('h1', PASSAGE, 0.70, 'human_passages')];
+			const stats = composeHumanPassageSlots(groups, 3, 1, pool);
+			expect(stats.groups_promoted).toBe(1);
+			expect(stats.groups_promoted_from_pool).toBe(1);
+			expect(stats.groups_demoted).toBe(1);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'h1', 'n3']);
+			expect(pool.map(g => g.taskId)).toEqual(['n4', 'h1']);
+		});
+
+		test('page candidates outrank pool candidates and a short page is composed when a pool exists', () => {
+			const groups = [mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('h-page', PASSAGE, 0.60, 'human_passages')];
+			const pool = [mkBinGroup('h-pool', PASSAGE, 0.95, 'human_passages')];
+			const stats = composeHumanPassageSlots(groups, 3, 1, pool);
+			// The window already holds a human passage → no-op, whatever the pool offers.
+			expect(stats.groups_promoted).toBe(0);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'h-page']);
+		});
+
+		test('window already composed → no-op, order untouched', () => {
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('h1', PASSAGE, 0.85, 'human_passages'), mkBinGroup('n2', PASSAGE, 0.80),
+				mkBinGroup('h2', PASSAGE, 0.75, 'human_passages'),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.enabled).toBe(true);
+			expect(stats.groups_promoted).toBe(0);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'h1', 'n2', 'h2']);
+		});
+
+		test('shortage: fewer candidates than slots → partial promotion, never fabrication', () => {
+			process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN = '3';
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80),
+				mkBinGroup('h1', PASSAGE, 0.75, 'human_passages'),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.groups_promoted).toBe(1);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'h1', 'n3']);
+		});
+
+		test('SEMANTIC_HUMAN_PASSAGE_SLOTS=0 → disabled: order untouched, enabled:false (rollback restores the page the passage reservation composed)', () => {
+			process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS = '0';
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80),
+				mkBinGroup('h1', PASSAGE, 0.75, 'human_passages'),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.enabled).toBe(false);
+			expect(stats.groups_promoted).toBe(0);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'n3', 'h1']);
+		});
+
+		test('SEMANTIC_AUTHORSHIP_BINS=0 → no bin to reserve on: the lever reports itself disabled and leaves the page alone', () => {
+			process.env.SEMANTIC_AUTHORSHIP_BINS = '0';
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80),
+				mkBinGroup('h1', PASSAGE, 0.75, 'human_passages'),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.enabled).toBe(false);
+			expect(stats.groups_promoted).toBe(0);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'n3', 'h1']);
+		});
+
+		test('SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN: clamped to the window; blank, negative and junk fall back to the default; 0 reserves nothing', () => {
+			expect(humanPassageSlotMin()).toBe(HUMAN_PASSAGE_SLOT_MIN);
+			expect(HUMAN_PASSAGE_SLOT_MIN).toBe(1);
+			const cases: Array<[string, number]> = [['0', 0], ['2', 2], ['9', 3], ['1.9', 1], ['', 1], ['-1', 1], ['deux', 1]];
+			for (const [raw, expected] of cases) {
+				process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN = raw;
+				expect(humanPassageSlotMin()).toBe(expected);
+			}
+			process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS_MIN = '0';
+			const groups = [
+				mkBinGroup('n1', PASSAGE, 0.90), mkBinGroup('n2', PASSAGE, 0.85), mkBinGroup('n3', PASSAGE, 0.80),
+				mkBinGroup('h1', PASSAGE, 0.75, 'human_passages'),
+			];
+			const stats = composeHumanPassageSlots(groups);
+			expect(stats.enabled).toBe(true);
+			expect(stats.groups_promoted).toBe(0);
+			expect(stats.candidates_available).toBe(1);
+			expect(groups.map(g => g.taskId)).toEqual(['n1', 'n2', 'n3', 'h1']);
+		});
+
+		test('the passage lever keeps its public shape (the shared mechanics add no key to it)', () => {
+			const groups = [
+				mkBinGroup('f1', '_cond-20261101 artifact', 0.90), mkBinGroup('f2', '_cond-20261101 artifact', 0.85), mkBinGroup('f3', '_cond-20261101 artifact', 0.80),
+				mkBinGroup('p1', PASSAGE, 0.75, 'human_passages'),
+			];
+			const stats = composePassageSlots(groups);
+			expect(Object.keys(stats).sort()).toEqual(['enabled', 'groups_demoted', 'groups_promoted', 'groups_promoted_adjacent', 'groups_promoted_from_pool', 'promoted_groups']);
+			expect(stats.groups_promoted).toBe(1);
+			expect(groups.map(g => g.taskId)).toEqual(['f1', 'f2', 'p1', 'f3']);
+		});
+
+		test('the handler composes the window and renders human_passage_slots; the switch restores the page of the passage reservation', async () => {
+			mockOpenAIClient.embeddings.create.mockResolvedValue({ data: [{ embedding: [0.1] }] });
+			const AGENT_1 = 'Je relis les arbitrages ouverts et je prépare la synthèse des décisions de la semaine pour le rapport de la lane.';
+			const AGENT_2 = 'Le registre des questions en attente a été relu : deux décisions restent ouvertes, je les liste dans le bilan.';
+			const AGENT_3 = 'Je rassemble les arbitrages encore ouverts et je vérifie chaque référence avant de répondre à la demande.';
+			const hit = (score: number, task_id: string, role: string, content: string) => ({
+				score, payload: { task_id, chunk_type: 'message_exchange', role, source: 'claude-code', content, host_os: 'h1' },
+			});
+			mockQdrantClient.query.mockResolvedValue([
+				hit(0.9, 'task-a1', 'assistant', AGENT_1),
+				hit(0.85, 'task-a2', 'assistant', AGENT_2),
+				hit(0.8, 'task-a3', 'assistant', AGENT_3),
+				hit(0.75, 'task-human', 'user', PASSAGE),
+			]);
+
+			const result = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+
+			const parsed = JSON.parse(getTextContent(result));
+			expect(parsed.results.map((r: any) => r.taskId)).toEqual(['task-a1', 'task-a2', 'task-human', 'task-a3']);
+			expect(parsed.current_machine.human_passage_slots).toEqual({
+				enabled: true,
+				window: 3,
+				min_human_groups: 1,
+				groups_promoted: 1,
+				groups_promoted_from_pool: 0,
+				groups_demoted: 1,
+				candidates_available: 1,
+			});
+
+			process.env.SEMANTIC_HUMAN_PASSAGE_SLOTS = '0';
+			const off = await searchTasksByContentTool.handler(
+				{ search_query: 'arbitrage' },
+				makeCache(),
+				mockEnsureCache,
+				defaultFallback
+			);
+			const parsedOff = JSON.parse(getTextContent(off));
+			expect(parsedOff.results.map((r: any) => r.taskId)).toEqual(['task-a1', 'task-a2', 'task-a3', 'task-human']);
+			expect(parsedOff.current_machine.human_passage_slots.enabled).toBe(false);
 		});
 	});
 
