@@ -143,6 +143,76 @@ def test_pr_revision_end_to_end_and_countertests(monkeypatch, tmp_path):
     assert not any(cmd[1:2] == ["repos/owner/repo/pulls"] for cmd in calls["gh"])
 
 
+# ------------------------------------------------ 20/12, grain #32884 (CoursIA PR #32892)
+# A post-delivery revision whose verifier call was refused by a provider rate limit ends
+# `verify-error`. The scheduler relaunched it with `--verify-from` on its own trace and the
+# driver refused it before any model call: the held-branch preflight read the PR's pushed
+# branch as a first pass's leftover, and run_revision would have answered
+# `refused-pr-revision-recovery-required` next. The resume is admitted again like a first
+# revision (open PR, head, remote, local branch), re-gates and re-verifies the paid build.
+
+def _crashed_revision(tmp_path, args):
+    from pathlib import Path
+    path = Path(args.revise_from)
+    prior = json.loads(path.read_text(encoding="utf-8"))
+    prior.update({"verdict": "verify-error", "last_content_verdict": "built-executed-ok",
+                  "verify": {"verdict": "error", "error": "429 rate limit"},
+                  "revised_from": {"mode": "pr"}})
+    prior["stages"]["pr_revision"] = {
+        "number": 123, "branch": BRANCH, "head_sha": HEAD, "repo": "owner/repo",
+        "cells": [{"idx": 1, "cell_type": "code"}], "main_blob": None}
+    path.write_text(json.dumps(prior), encoding="utf-8")
+    args.verify_from, args.revise_from, args.operator_cells = str(path), None, None
+    return path
+
+
+def test_the_verify_resume_of_a_revision_whose_verifier_crashed_is_delivered(monkeypatch,
+                                                                           tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    _crashed_revision(tmp_path, args)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert result["revised_from"]["mode"] == "pr"
+    assert result["pr_revision"]["pushed_sha"] == NEW
+    assert result["stages"]["pr_revision"]["cells"] == [{"idx": 1, "cell_type": "code"}]
+    assert calls["kernels"] == 0 and len(calls["push"]) == 1     # the paid build, re-verified
+    assert calls["push"][0][1]["lease"] is None
+    assert ("checkout", "-B", BRANCH) in calls["git"]
+    assert ("fetch", "-q", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{BRANCH}:{HEAD_REF}") in calls["git"]
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({"live_head": LIVE}, "refused-pr-revision-head-moved:" + LIVE),
+    ({"state": "closed"}, "refused-pr-revision-pr-closed:closed"),
+    ({"fetch_ok": False}, "refused-pr-revision-head-absent"),
+    ({"max_stage": 4}, "refused-pr-revision-max-stage:4"),
+    ({"revise_rounds": 2}, "refused-pr-revision-revise-rounds:2"),
+])
+def test_the_readmitted_resume_keeps_every_revision_refusal(monkeypatch, tmp_path, options,
+                                                           expected):
+    args, calls = setup_revision(monkeypatch, tmp_path, **options)
+    _crashed_revision(tmp_path, args)
+    assert _resume(args)["verdict"] == expected
+    assert calls["kernels"] == 0 and not calls["push"]
+
+
+@pytest.mark.parametrize("verdict", ["verify-reject", "pr-revision-push-failed",
+                                     "pr-revision-read-failed", "refused-pr-revision-drift-unmeasured"])
+def test_a_revision_trace_that_was_judged_is_still_never_recovered(monkeypatch, tmp_path,
+                                                                  verdict):
+    from pathlib import Path
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    path = Path(args.revise_from)
+    prior = json.loads(path.read_text(encoding="utf-8"))
+    prior.update({"verdict": verdict, "revised_from": {"mode": "pr"}})
+    prior["stages"]["pr_revision"] = {"number": 123, "branch": BRANCH, "head_sha": HEAD}
+    path.write_text(json.dumps(prior), encoding="utf-8")
+    args.verify_from, args.revise_from, args.operator_cells = str(path), None, None
+    assert _resume(args)["verdict"] == "refused-pr-revision-recovery-required"
+    assert calls["kernels"] == 0 and not calls["push"] and not calls["gh"]
+
+
 def test_revision_non_fast_forward_does_not_patch(monkeypatch, tmp_path):
     args, calls = setup_revision(monkeypatch, tmp_path, push_rc=1)
     result = _resume(args)
