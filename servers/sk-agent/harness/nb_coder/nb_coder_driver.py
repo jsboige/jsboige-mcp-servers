@@ -7910,6 +7910,125 @@ def _spec_ref(args, issue: dict | None = None) -> str | None:
     return f"#{num}" if num else None
 
 
+# Kind of the gap between a Python twin's cell output and the Rust port's same-index cell
+# (20/12, CoursIA#33073). The rust-conformance finding told the coder to "align the
+# println!" while the two outputs shared their labels, their order and their line count
+# and differed only in COMPUTED numbers (an incomplete OWL-RL closure: 158 triplets against
+# the twin's 270). The coder rightly contested that advice and sent the cell back unchanged:
+# two revision rounds of model time bought nothing. Census of the conveyor's 163 run traces
+# the same day: 84 rust-conformance findings, 25 of them numbers alone, spread over 15 of
+# the 24 traces that failed the gate. The kind is read from the two COMPLETE texts the gate
+# compared, line by line -- never from the finding's excerpts, which are windows:
+#   ""        -- the two texts are identical (nothing to say)
+#   "numbers" -- every differing line keeps the twin's own text, and a number changes VALUE
+#   "format"  -- every differing line keeps the twin's own text, and the numbers keep their
+#                values ("1.50" against "1.5"): only the writing differs
+#   "text"    -- anything else: a label, a blank, an order, a line count, a number more or
+#                fewer -- and that IS the println! business
+# Conservative on purpose: a gap read "text" keeps today's advice, which is never wrong;
+# a gap read "numbers" wrongly would send the coder to rewrite a sound computation.
+_CONF_TOKEN_RE = r"\d+(?:[.,]\d+)*(?:[eE][+-]?\d+)?"
+_CONF_SPLIT_RE = re.compile(rf"({_CONF_TOKEN_RE})")
+_CONF_EXP_RE = re.compile(r"[eE][+-]?\d+\Z")
+_CONF_NON_DIGIT_RE = re.compile(r"\D")
+_CONF_THOUSANDS_RE = re.compile(r"\d{1,3}(?:[.,]\d{3})+(?:[.,]\d+)?\Z")
+
+
+def _conf_value(token: str):
+    """A number as a value; anything else (a version "1.2.3", an infinity) as text."""
+    flat = token.replace(",", ".")
+    try:
+        v = float(flat)
+    except ValueError:
+        return flat
+    return v if v == v and abs(v) != float("inf") else flat
+
+
+def _conf_same_number(a: str, b: str) -> bool:
+    """Two writings of ONE number: same value ("1.50"/"1.5", "1e3"/"1000.0"), or the
+    same digits cut by a thousands separator ("1,000"/"1000": read as thousands on one
+    side, as decimals on the other). "12" against "1.2" is not: same digits, another
+    value."""
+    if _conf_value(a) == _conf_value(b):
+        return True
+    if _CONF_THOUSANDS_RE.match(a) or _CONF_THOUSANDS_RE.match(b):
+        return (_CONF_NON_DIGIT_RE.sub("", _CONF_EXP_RE.sub("", a))
+                == _CONF_NON_DIGIT_RE.sub("", _CONF_EXP_RE.sub("", b)))
+    return False
+
+
+def _conf_line_kind(python: str, rust: str) -> str:
+    """"same", "format", "numbers" or "text" for two lines of equal rank. The text
+    between and around the numbers must be the twin's, character for character."""
+    if python == rust:
+        return "same"
+    a, b = _CONF_SPLIT_RE.split(python), _CONF_SPLIT_RE.split(rust)
+    if len(a) != len(b):
+        return "text"                 # a number more, or fewer
+    for i in range(0, len(a), 2):
+        if a[i] != b[i]:
+            return "text"
+    for i in range(1, len(a), 2):
+        if a[i] != b[i] and not _conf_same_number(a[i], b[i]):
+            return "numbers"
+    return "format"                   # the lines differ: a number does, by its writing
+
+
+def conformance_gap_kind(python: str, rust: str) -> str:
+    """The kind of the gap between two complete cell outputs (the contract above)."""
+    a, b = (python or "").splitlines(), (rust or "").splitlines()
+    if a == b:
+        return ""
+    if not a or not b or len(a) != len(b):
+        return "text"
+    kinds = {_conf_line_kind(x, y) for x, y in zip(a, b)}
+    for kind in ("text", "numbers", "format"):
+        if kind in kinds:
+            return kind
+    return "text"
+
+
+_CONF_SEGMENT_RE = re.compile(r"c(\d+)_(?:text|seg(\d+))\Z")
+_CONF_KIND_RANK = {"": 0, "format": 1, "numbers": 2, "text": 3}
+
+
+def _conformance_gap_kinds(nbci, src_nb: Path, built_nb: Path, divs: list,
+                           spec_body: str | None) -> dict:
+    """`{cell: kind}` for the diverging cells, read from the two texts the gate itself
+    compared: the Python segment and what its own pattern reads on the Rust side (the
+    integrate module's readers -- a duration value, which the gate never compares, is
+    never counted here either). A divergence written under a spec mask (a value the spec
+    declares non-compared: what differs may be that one) gets no kind, and neither does
+    one whose texts cannot be read back: their finding keeps the generic advice. Never
+    raises: the gate measures, a note is a bonus."""
+    try:
+        py_out, rs_out = nbci.notebook_outputs(src_nb), nbci.notebook_outputs(built_nb)
+        masked = {i for i, rows in (nbci.parse_spec_tolerance_rows(spec_body) or {}).items()
+                  if any(str(nbci._spec_one_row_kind(r)) in tuple(nbci._MASK_KINDS)
+                         for r in rows)}
+    except Exception:
+        return {}
+    out: dict = {}
+    for d in divs or []:
+        if not isinstance(d, dict):
+            continue
+        i = d.get("cell")
+        m = _CONF_SEGMENT_RE.match(str(d.get("id") or ""))
+        if (not m or isinstance(i, bool) or not isinstance(i, int) or int(m.group(1)) != i
+                or i in masked):
+            continue
+        try:
+            segs = nbci._segments(py_out.get(i) or "")
+            k = 0 if m.group(2) is None else int(m.group(2)) - 1
+            got = nbci._extract(rs_out.get(i), segs[k]["pattern"]) if rs_out.get(i) else None
+            kind = "text" if got is None else conformance_gap_kind(segs[k]["text"], got)
+        except Exception:
+            continue
+        if _CONF_KIND_RANK[kind] > _CONF_KIND_RANK.get(out.get(i, ""), 0):
+            out[i] = kind
+    return out
+
+
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
                           spec_ref: str | None = None) -> dict | None:
     """Stage-3 gate for a Rust port of a Python twin (CoursIA c0018, 21/11): the
@@ -7940,10 +8059,11 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
     except Exception:  # unknown is recorded as unknown, never read as 0
         spec_tolerances = None
+    gaps = _conformance_gap_kinds(nbci, src_nb, built_nb, divs, spec_body)
     detail = {"measured": True,
               "spec_tolerances": spec_tolerances,
               "cells": sorted({d["cell"] for d in divs})[:10],
-                       "findings": [{"cell": d["cell"],
+                       "findings": [{"cell": d["cell"], "gap": gaps.get(d["cell"]),
                                      "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
                                     for d in divs][:REPO_GUARD_FINDINGS_MAX]}
     if divs and spec_tolerances == 0:
@@ -10095,6 +10215,21 @@ _GATE_FIX_TEXT = {
 # model (never `secrets`: its detail holds indices only, and must stay that way).
 _GATE_EXCERPT_GATES = {"coord-refs", "foreign-script"}
 
+# Added to a rust-conformance finding by the KIND of its gap (conformance_gap_kind): the
+# generic advice names the println!; these two say what the gap is instead. Unkinded and
+# "text" gaps add nothing (labels, order, line counts ARE the println! business).
+_CONF_GAP_NOTES = {
+    "numbers": (" ; écart de NOMBRES seuls : libellés, ordre et nombre de lignes sont ceux du "
+                "jumeau, seuls des nombres diffèrent — réaligner les `println!` ne peut rien y "
+                "faire. Si ce sont des valeurs calculées, l'algorithme de la cellule (ou d'une "
+                "cellule antérieure) n'est pas celui du jumeau : reprends le calcul de la même "
+                "cellule du jumeau Python pas à pas et réécris le code (même ordre des "
+                "opérations, même type de flottant) ; ne recopie jamais un nombre attendu en dur"),
+    "format": (" ; écart de FORMAT : les nombres ont les mêmes valeurs des deux côtés, seule "
+               "leur écriture diffère (décimales, séparateur, exposant) : reprends l'écriture "
+               "du jumeau, la valeur calculée inchangée"),
+}
+
 
 def _failing_on_an_empty_tolerance_table(gates: list) -> bool:
     """True when the rust-conformance gate failed and its own record says the spec
@@ -10125,9 +10260,16 @@ def gate_repair_findings(rec: dict) -> list[dict]:
             if g.get("gate") == "rust-conformance"                     and isinstance(g.get("detail"), dict) and g["detail"].get("spec_tolerances") == 0:
                 tail = f" ; {EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
             for e in entries:
+                # (20/12, CoursIA#33073) a conformance gap that is numbers alone is said
+                # here: the generic advice ("align the println!") sent that coder into a
+                # contest and an unchanged cell. Other gates, and a gap left unkinded,
+                # keep their finding byte for byte.
+                note = (_CONF_GAP_NOTES.get(str(e.get("gap") or ""), "")
+                        if g.get("gate") == "rust-conformance" and isinstance(e, dict)
+                        else "")
                 out.append({"cell": e.get("cell"), "severity": "major",
                             "detail": (f"porte {g.get('gate')} en échec — {fix} ; "
-                                       f"{e.get('text')}{tail}")})
+                                       f"{e.get('text')}{tail}{note}")})
             continue
         hits = (g.get("detail") or {}).get("hits") \
             if isinstance(g.get("detail"), dict) and g.get("gate") in _GATE_EXCERPT_GATES else None
