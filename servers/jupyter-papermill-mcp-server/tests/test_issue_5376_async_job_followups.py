@@ -28,6 +28,19 @@ the defect lived there):
 CI selection: ``.github/workflows/ci-papermill.yml`` collects this file,
 ``tests/test_manage_async_job_consolidation.py``, ``tests/test_robustness.py``
 and the #5364 guards.
+
+Review ms#2176 follow-ups, (2)-(5) (ai-01, 2026-12-15):
+
+- (2) the sweep's archived list reaches the job (``archived_partials``) and
+  the ``status`` result; the ``manage_async_job`` description names
+  ``.partials-archive/``;
+- (3) hard-linked input A / output B: the promotion breaks the link — pinned
+  in the hard-link test as the decided behaviour (A is never rewritten);
+- (4) a naive LOCAL start is read as UTC by the single-naive-bound branch:
+  the duration shifts by minus the local UTC offset; the docstring is
+  corrected and the shift pinned as the pre-existing convention;
+- (5) ``total_lines`` counts the lines retained after the bound; the real
+  total is ``total_lines + log_state.dropped_lines``.
 """
 
 import logging
@@ -196,6 +209,15 @@ def test_hard_linked_output_is_treated_as_an_in_place_run(tmp_path):
     assert run_output != alias
     assert ".partial-job-hardlink.ipynb" in run_output.name
     assert job.partial_output_path == str(run_output)
+
+    # Follow-up (3), decided: the promotion breaks the hard link — B gets the
+    # new notebook, A keeps the old bytes; the input is never rewritten.
+    new_bytes = NOTEBOOK_BYTES + b"\n"
+    Path(run_output).write_bytes(new_bytes)
+    os.replace(run_output, alias)
+    assert alias.read_bytes() == new_bytes
+    assert notebook.read_bytes() == NOTEBOOK_BYTES
+    assert not os.path.samefile(notebook, alias)
 
 
 # ---------------------------------------------------------------------------
@@ -640,3 +662,113 @@ async def test_consolidated_cleanup_accepts_a_naive_end_time():
 
     assert result["jobs_removed"] == 1
     assert "old" not in service.jobs
+
+
+# ---------------------------------------------------------------------------
+# Review ms#2176 follow-ups (2)-(5) — ai-01, 2026-12-15
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_archived_partials_reach_the_job_and_the_status_result(tmp_path):
+    """Follow-up (2): the sweep's archived list is kept on the job and rendered.
+
+    It used to stop inside ``_sweep_stale_partials``: nothing reached the job
+    nor the ``status`` result, and no tool description named
+    ``.partials-archive/``.
+    """
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    stale = tmp_path / "nb.partial-dead0002.ipynb"
+    fresh = tmp_path / "nb.partial-fresh0002.ipynb"
+    stale.write_bytes(NOTEBOOK_BYTES)
+    fresh.write_bytes(NOTEBOOK_BYTES)
+    old = time.time() - 25 * 3600
+    os.utime(stale, (old, old))
+
+    service = AsyncJobService(partial_output_ttl_hours=24)
+    job = _job(
+        job_id="run2",
+        input_path=str(notebook),
+        output_path=str(notebook),
+    )
+    service.jobs[job.job_id] = job
+
+    run_output = service._run_output_path(job, notebook)
+
+    kept = str(tmp_path / ".partials-archive" / stale.name)
+    assert job.archived_partials == [kept]
+    assert not stale.exists()
+    assert fresh.exists()
+    assert run_output.name == "nb.partial-run2.ipynb"
+
+    status = await service.manage_async_job_consolidated(
+        action="status", job_id="run2"
+    )
+    assert status["archived_partials"] == [kept]
+
+
+def test_not_in_place_run_archives_nothing_and_lists_nothing(tmp_path):
+    """A run whose output is not the input never sweeps the input's folder."""
+    notebook = tmp_path / "nb.ipynb"
+    notebook.write_bytes(NOTEBOOK_BYTES)
+    stale = tmp_path / "nb.partial-dead0003.ipynb"
+    stale.write_bytes(NOTEBOOK_BYTES)
+    old = time.time() - 25 * 3600
+    os.utime(stale, (old, old))
+
+    service = AsyncJobService(partial_output_ttl_hours=24)
+    job = _job(
+        job_id="run3",
+        input_path=str(notebook),
+        output_path=str(tmp_path / "out.ipynb"),
+    )
+
+    run_output = service._run_output_path(job, tmp_path / "out.ipynb")
+
+    assert run_output == tmp_path / "out.ipynb"
+    assert job.archived_partials == []
+    assert stale.exists()
+
+
+def test_a_naive_local_start_is_read_as_utc_and_shifts_the_duration():
+    """Follow-up (4): the docstring overstated 'never a negative duration'.
+
+    A naive LOCAL start is read as UTC by the single-naive-bound branch
+    (convention predating #5376): the duration is shifted by minus the local
+    UTC offset. Pinned as the documented behaviour, not fixed.
+    """
+    offset = datetime.now().astimezone().utcoffset().total_seconds()
+    job = _job(job_id="naive-local")
+    job.started_at = datetime.now()  # naive local, like callers do
+    job.ended_at = datetime.now(timezone.utc)
+
+    assert abs(job.duration_seconds + offset) < 5
+
+
+@pytest.mark.asyncio
+async def test_logs_total_lines_counts_the_retained_lines_only():
+    """Follow-up (5): ``total_lines`` predates the bound — it counts retained lines.
+
+    The real total is ``total_lines + log_state.dropped_lines``; the key keeps
+    its name for clients.
+    """
+    service = AsyncJobService(max_log_lines=10)
+    job = _job(job_id="chatty", status=JobStatus.SUCCEEDED)
+    for i in range(25):
+        service._record_line(job, "stdout", f"line {i}")
+    service.jobs["chatty"] = job
+
+    result = await service.manage_async_job_consolidated(
+        action="logs", job_id="chatty"
+    )
+    assert result["total_lines"] == 10
+    assert result["returned_lines"] == 10
+    assert result["log_state"]["dropped_lines"] == 15
+    assert result["total_lines"] + result["log_state"]["dropped_lines"] == 25
+
+    tail = await service.manage_async_job_consolidated(
+        action="logs", job_id="chatty", log_tail=3
+    )
+    assert tail["total_lines"] == 10
+    assert tail["returned_lines"] == 3
