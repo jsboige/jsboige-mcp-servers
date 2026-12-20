@@ -14,6 +14,7 @@ OLD = "d" * 40
 BRANCH = "nbcoder/existing"
 STABLE_ID = "nb-82b3eaf691"
 TWIN_LINK = "[jumeau Python](New-08-Python.ipynb)"
+HEAD_REF = "refs/nb_coder/pr-123/head"      # where a revision's PR head is fetched (20/12)
 REAL_STAGE5 = D.stage5_pr
 REAL_PUSH = D._push_branch
 
@@ -35,7 +36,7 @@ def _delivered(tmp_path):
 def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch_ok=True,
                    pr=None, payload=True, push_rc=0, max_stage=5, revise_rounds=0,
                    compare=None, pr_user="owner", fetched=None, refs=None, wt_head=HEAD,
-                   worktrees="", delivered="default"):
+                   worktrees="", delivered="default", fetch_head=None):
     calls = _harness(monkeypatch, verdicts=[("approve", [])])
     trace = _trace(tmp_path, verdict="pr-created", last_content_verdict="verify-approved",
                    pr=pr if pr is not None else {"number": 123, "branch": BRANCH,
@@ -59,11 +60,16 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
         if argv[:1] == ("fetch",):
             return (0, "") if fetch_ok else (1, "not found")
         if argv[:2] == ("rev-parse", "--verify"):
-            if fetched is not None and argv[-1] == "FETCH_HEAD^{commit}":
+            if fetched is not None and argv[-1] in (f"{HEAD_REF}^{{commit}}",
+                                                  "FETCH_HEAD^{commit}"):
                 return 0, fetched
+            if fetch_head is not None and argv[-1] == "FETCH_HEAD^{commit}":
+                return 0, fetch_head        # what a concurrent fetch left there
             if refs is not None and argv[-1].startswith("refs/heads/"):
                 return (0, refs[argv[-1]]) if refs.get(argv[-1]) else (1, "")
             return 0, HEAD
+        if argv[:2] == ("update-ref", "-d"):
+            return 0, ""
         if refs is not None and argv[:1] == ("update-ref",):
             ref, new, old = argv[-3:]
             if refs.get(ref) != old:
@@ -253,7 +259,8 @@ def test_divergent_local_branch_is_not_reset(monkeypatch, tmp_path):
     # ms#2271: refused at admission, before any kernel or model call (was stage 5)
     assert result["local_branch"]["reason"] == "diverged" and calls["kernels"] == 0
     assert not calls["push"] and ("checkout", "-B", BRANCH) not in calls["git"]
-    assert not any(cmd[:1] == ("update-ref",) for cmd in calls["git"])
+    # (the preflight deletes its own temporary ref with `update-ref -d`: not a move)
+    assert not any(cmd[:1] == ("update-ref",) and "-d" not in cmd for cmd in calls["git"])
     assert refs[f"refs/heads/{BRANCH}"] == "e" * 40
 
 
@@ -472,8 +479,9 @@ def test_lane_fast_forward_is_taken_as_the_base_and_disclosed(monkeypatch, tmp_p
     assert rebased["ok"] and rebased["from"] == HEAD and rebased["to"] == LIVE
     assert rebased["commits"] == [LIVE] and rebased["files"] == ["Series/README.md"]
     assert result["pr_revision"]["head_sha"] == LIVE
-    # the stale local ref was fast-forwarded with its old value as the guard
-    upd = [cmd for cmd in calls["git"] if cmd[:1] == ("update-ref",)]
+    # the stale local ref was fast-forwarded with its old value as the guard (the
+    # preflight's deletion of its own temporary ref is not an update)
+    upd = [cmd for cmd in calls["git"] if cmd[:1] == ("update-ref",) and "-d" not in cmd]
     assert len(upd) == 1 and upd[0][-3:] == (f"refs/heads/{BRANCH}", LIVE, HEAD)
     assert result["pr_revision"]["local_ref_ff"] == {"from": HEAD, "to": LIVE}
     assert f"`{LIVE[:12]}`" in calls["patched_body"] and f"`{HEAD[:12]}`" in calls["patched_body"]
@@ -537,7 +545,8 @@ def test_absent_local_ref_needs_no_move(monkeypatch, tmp_path):
     result = _resume(args)
     assert result["verdict"] == "pr-created", result
     assert "local_ref_ff" not in result["pr_revision"]
-    assert not any(cmd[:1] == ("update-ref",) for cmd in calls["git"])
+    # (the preflight deletes its own temporary ref with `update-ref -d`: not a move)
+    assert not any(cmd[:1] == ("update-ref",) and "-d" not in cmd for cmd in calls["git"])
 
 
 def test_checked_out_stale_branch_is_refused_at_admission(monkeypatch, tmp_path):
@@ -549,6 +558,121 @@ def test_checked_out_stale_branch_is_refused_at_admission(monkeypatch, tmp_path)
     assert result["local_branch"]["reason"] == "checked-out"
     assert calls["kernels"] == 0 and not calls["push"]
     assert refs[f"refs/heads/{BRANCH}"] == OLD
+
+
+# ---------------------------------------------------- 20/12, grain #33070 (CoursIA#33087)
+# `.git/FETCH_HEAD` is written by ANY fetch of the shared repository. A foreign fetch that
+# finished between the revision preflight's own fetch and its read of FETCH_HEAD made the
+# preflight read the tip of main for the PR branch's and refuse a revision whose head had
+# not moved (`refused-pr-revision-head-moved:1d90b098...`). The PR head is now fetched
+# into a ref the driver owns, and a fetch that loses a ref lock is made again.
+
+def test_revision_preflight_reads_its_own_ref_never_fetch_head(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path, fetch_head="1d90b098" + "0" * 32)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    refspec = f"+refs/heads/{BRANCH}:{HEAD_REF}"
+    assert ("fetch", "-q", "--no-write-fetch-head", "origin", refspec) in calls["git"]
+    assert ("rev-parse", "--verify", f"{HEAD_REF}^{{commit}}") in calls["git"]
+    assert ("update-ref", "-d", HEAD_REF) in calls["git"]     # read once, then gone
+    assert not any("FETCH_HEAD" in " ".join(cmd) for cmd in calls["git"])
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({"fetched": "c" * 40}, "refused-pr-revision-head-moved:" + "c" * 40),
+    ({"fetch_ok": False}, "refused-pr-revision-head-absent"),
+])
+def test_revision_preflight_still_refuses_on_its_own_ref(monkeypatch, tmp_path, options,
+                                                         expected):
+    args, calls = setup_revision(monkeypatch, tmp_path, **options)
+    assert _resume(args)["verdict"] == expected
+    assert calls["kernels"] == 0 and not calls["push"]
+
+
+def test_a_git_without_no_write_fetch_head_fetches_as_before(monkeypatch, tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    installed = D._git
+    seen = []
+
+    def git(wt, *argv, **kw):
+        seen.append(argv)
+        if "--no-write-fetch-head" in argv:
+            return 1, "error: unknown option `no-write-fetch-head'"
+        return installed(wt, *argv, **kw)
+    monkeypatch.setattr(D, "_git", git)
+    assert _resume(args)["verdict"] == "pr-created"
+    refspec = f"+refs/heads/{BRANCH}:{HEAD_REF}"
+    assert [a for a in seen if a[:1] == ("fetch",)] == [
+        ("fetch", "-q", "--no-write-fetch-head", "origin", refspec),
+        ("fetch", "-q", "origin", refspec)]
+
+
+@pytest.mark.parametrize("answers,rc,attempts,sleeps", [
+    # the two measured messages, then the same fetch succeeding
+    ([(1, "error: cannot lock ref 'refs/remotes/origin/main': is at 134fe0059eaef but "
+         "expected 2426daccbcb8"),
+      (1, "fatal: cannot lock ref 'refs/remotes/origin/main': Unable to create "
+          "'D:/CoursIA/.git/refs/remotes/origin/main.lock': File exists."),
+      (0, "")], 0, 3, [2.0, 4.0]),
+    # a race that lasts: the fetch is given up, as a fetch failure, after three attempts
+    ([(1, "error: cannot lock ref 'refs/remotes/origin/main': is at 134fe0059eaef but "
+         "expected 2426daccbcb8")] * 3, 1, 3, [2.0, 4.0]),
+    # any other failure is final: one attempt, no sleep
+    ([(1, "fatal: unable to access 'https://github.com/': Could not resolve host")], 1, 1, []),
+])
+def test_a_fetch_that_loses_a_lock_race_is_made_again(monkeypatch, answers, rc, attempts,
+                                                      sleeps):
+    from pathlib import Path
+    slept, calls = [], []
+    monkeypatch.setattr(D.time, "sleep", slept.append)
+
+    def git(wt, *argv, **kw):
+        calls.append(argv)
+        return answers[min(len(calls) - 1, len(answers) - 1)]
+    monkeypatch.setattr(D, "_git", git)
+    out_rc, out = D._git_fetch(Path("r"), "-q", "origin", "main")
+    assert out_rc == rc and len(calls) == attempts and slept == sleeps
+    assert all(a == ("fetch", "-q", "origin", "main") for a in calls)
+    assert ("[fetch attempts:" in out) == (attempts > 1)
+
+
+def test_a_revision_drift_is_measured_against_the_harness_own_main_ref(tmp_path):
+    """A first run reads origin/main; a revision, whose branch is the PR head, fetches main
+    into `refs/nb_coder/main` and measures against that: the remote-tracking ref is
+    rewritten by every fetch of the shared repository (20/12, 07:09:52Z: a lock race on it
+    left an approved build `refused-pr-revision-drift-unmeasured`)."""
+    fetches, measured = [], []
+    mod = SimpleNamespace(source_drift=lambda repo, base, src, main_rev="origin/main",
+                                               old_blob=None: measured.append(main_rev)
+                          or {"drift": "none"})
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(D, "_load_drift_module", lambda: mod)
+        mp.setattr(D, "_git_fetch", lambda wt, *a, **kw: fetches.append(a) or (0, ""))
+        first = D.stage5_source_drift(tmp_path, "S/T.ipynb", rebase=False)
+        revision = D.stage5_source_drift(tmp_path, "S/T.ipynb", rebase=False,
+                                         main_rev=D.NB_MAIN_REF)
+    finally:
+        mp.undo()
+    assert first == {"drift": "none", "main_rev": "origin/main"}
+    assert revision == {"drift": "none", "main_rev": D.NB_MAIN_REF}
+    assert fetches == [("-q", "origin", "main"),
+                       ("-q", "origin", "+refs/heads/main:refs/nb_coder/main")]
+    assert measured == ["origin/main", "refs/nb_coder/main"]
+
+
+def test_a_revision_whose_drift_fetch_keeps_losing_the_lock_is_refused_unmeasured(tmp_path):
+    mod = SimpleNamespace(source_drift=lambda repo, base, src, main_rev="origin/main",
+                                               old_blob=None: {"drift": "unmeasured"})
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(D, "_load_drift_module", lambda: mod)
+        mp.setattr(D, "_git_fetch", lambda wt, *a, **kw: (1, "error: cannot lock ref"))
+        drift = D.stage5_source_drift(tmp_path, "S/T.ipynb", rebase=False,
+                                      main_rev=D.NB_MAIN_REF)
+    finally:
+        mp.undo()
+    assert drift["fetch_error"] and drift["drift"] == "unmeasured"
 
 
 # ----------------------------------------------------------- 20/12, CoursIA PR #33101

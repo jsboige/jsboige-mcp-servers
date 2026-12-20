@@ -1350,8 +1350,7 @@ def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
     with two files). Clean-but-elsewhere is rebuilt (the branch itself survives
     in the repo — only the scratch checkout is discarded); dirty is REFUSED,
     because rebuilding would discard uncommitted work."""
-    subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    _git_fetch(repo, "-q", "origin", "main", timeout=300)
     origin_main = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
                                  capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     if dest.exists() and (dest / ".git").exists() and not fresh:
@@ -8610,6 +8609,52 @@ def _git_both(wt: Path, *git_args: str, timeout: int = 300,
     return p.returncode, (p.stdout + "\n" + p.stderr).strip()
 
 
+# ------------------------------------------------ fetches in a repository others fetch too
+# Measured 20/12 on grain #33070 (CoursIA#33087), twice in one morning. The repo's `.git`
+# is shared by every driver worktree, the feeder, the drift sweep and other lanes, which
+# fetch it every 2-8 min:
+#   - 06:33:49Z a foreign `fetch origin main` finished between the revision preflight's own
+#     fetch and its read of FETCH_HEAD: the preflight read the tip of main for the PR
+#     branch's and refused a revision whose head had not moved
+#     (`refused-pr-revision-head-moved:1d90b098...`, 30 s, no spend);
+#   - 07:09:52Z another one held `refs/remotes/origin/main` when stage 5 fetched it
+#     ("cannot lock ref ... is at 134fe005 but expected 2426dacc"): the drift of an
+#     APPROVED build read `unmeasured` (`refused-pr-revision-drift-unmeasured`) after
+#     10 min 43 s of kernel, gates and verifier.
+# FETCH_HEAD is never read again (a revision's PR head is fetched into a ref this driver
+# owns); a revision's drift is measured against `refs/nb_coder/main`, the harness's own
+# copy of main; a fetch that loses a lock race is made again, seconds later.
+FETCH_LOCK_MARKERS = ("cannot lock ref", ".lock", "file exists")
+FETCH_ATTEMPTS = 3
+FETCH_PAUSE_S = 2.0
+NB_MAIN_REF = "refs/nb_coder/main"
+
+
+def fetch_is_lock_contention(out: str) -> bool:
+    """`git fetch`'s output when ANOTHER process held a ref it had to write."""
+    low = (out or "").lower()
+    return any(marker in low for marker in FETCH_LOCK_MARKERS)
+
+
+def _git_fetch(wt: Path, *git_args: str, timeout: int = 300, env: dict | None = None,
+               attempts: int = FETCH_ATTEMPTS, pause: float = FETCH_PAUSE_S) -> tuple[int, str]:
+    """`git fetch` through `_git`, made again while it loses a lock race: `attempts` in
+    all, `pause` seconds before the second, doubling. Any other failure is final. The
+    output of a fetch that needed more than one says how many it took."""
+    rc, out = _git(wt, "fetch", *git_args, timeout=timeout, **_env_kw(env))
+    tried, wait = 1, pause
+    while rc != 0 and fetch_is_lock_contention(out) and tried < attempts:
+        time.sleep(wait)
+        tried, wait = tried + 1, wait * 2
+        rc, out = _git(wt, "fetch", *git_args, timeout=timeout, **_env_kw(env))
+    return rc, f"{out} [fetch attempts: {tried}]" if tried > 1 else out
+
+
+def pr_head_ref(number) -> str:
+    """The ref a revision's PR head is fetched into: this driver's own, one per PR."""
+    return f"refs/nb_coder/pr-{int(number)}/head"
+
+
 def _git_blob(wt: Path, spec: str, timeout: int = 120,
               env: dict | None = None) -> bytes | None:
     """The raw bytes of `<rev>:<path>` in the worktree's repository, None when git cannot
@@ -9219,7 +9264,7 @@ def stage5_base_rev(wt_path: Path, rec: dict) -> str:
 
 def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
                         base_rev: str = "HEAD", old_blob: str | None = None,
-                        env: dict | None = None) -> dict:
+                        env: dict | None = None, main_rev: str = "origin/main") -> dict:
     """Did the port's source twin move on origin/main since the port was built?
 
     22/11, CoursIA main red for every open PR: #27805 ported Sudoku-07-Norvig while
@@ -9243,11 +9288,20 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     24/11: a source twin that did NOT move no longer pins the branch to the
     build base -- `none` starts it on the fetched origin/main too
     (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
-    makes that same move itself, after the measure, on a first run."""
-    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main", **_env_kw(env))
+    makes that same move itself, after the measure, on a first run.
+    ``main_rev`` is the ref main is fetched into and measured against: a post-delivery
+    revision, whose branch is the PR head and never origin/main, reads the harness's own
+    `NB_MAIN_REF` -- `refs/remotes/origin/main` is rewritten by every fetch of the shared
+    repository, and a lock race on it cost an approved build its measure (20/12)."""
+    if main_rev == "origin/main":
+        rc_f, out_f = _git_fetch(wt_path, "-q", "origin", "main", env=env)
+    else:
+        rc_f, out_f = _git_fetch(wt_path, "-q", "origin", f"+refs/heads/main:{main_rev}",
+                                 env=env)
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
-                                                  old_blob=old_blob)
+                                                  main_rev=main_rev, old_blob=old_blob)
+        drift["main_rev"] = main_rev
     except Exception as e:  # never a blocker on an instrument failure
         return {"drift": "unmeasured", "error": f"{type(e).__name__}: {e}"[:300]}
     if rc_f != 0:
@@ -9309,7 +9363,7 @@ def _nb_style(text: str, nb: dict) -> dict:
 
 def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
                           built_nb: Path, base_rev: str = "HEAD",
-                          old_blob: str | None = None) -> dict:
+                          old_blob: str | None = None, main_rev: str = "origin/main") -> dict:
     """Copy into the built port the markdown cells its source twin gained on origin/main.
 
     Admitted only by `graft_markdown` (the port is cell-aligned with the source it was
@@ -9327,8 +9381,9 @@ def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
         port = json.loads(text)
         old_nb = ((mod.blob_notebook(wt_path, old_blob) if old_blob else None)
                   or mod.notebook_at(wt_path, base_rev, src_twin))
+        # the fresh source is read where `stage5_source_drift` measured it
         res = mod.graft_markdown(port, old_nb,
-                                 mod.notebook_at(wt_path, "origin/main", src_twin))
+                                 mod.notebook_at(wt_path, main_rev, src_twin))
         if res.get("error"):
             return {"ok": False, "error": res["error"]}
         cells, already = res.pop("cells"), res.pop("already")
@@ -9556,8 +9611,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         # trace recorded (stage5_base_rev).
         base_rev = stage5_base_rev(wt_path, rec)
         old_blob = (pr_revision or ((rec.get("stages") or {}).get("pr_resume") or {})).get("main_blob")
+        main_rev = NB_MAIN_REF if pr_revision else "origin/main"
         drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
-                                    old_blob=old_blob, **_env_kw(git_env))
+                                    old_blob=old_blob, main_rev=main_rev, **_env_kw(git_env))
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
         if pr_revision and (drift.get("fetch_error") or drift.get("drift") not in
@@ -9578,7 +9634,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             # port at the index they hold in the fresh source (deterministic, no model
             # turn), and the approval stays true for everything it judged.
             grafted = stage5_graft_markdown(wt_path, str(src0), drift, built_nb,
-                                            base_rev=base_rev, old_blob=old_blob)
+                                            base_rev=base_rev, old_blob=old_blob,
+                                            main_rev=main_rev)
             entry["graft"] = {k: v for k, v in grafted.items() if k != "cells"}
             if not grafted.get("ok"):
                 entry["error"] = f"markdown-added drift, graft refused: {grafted.get('error')}"
@@ -11836,8 +11893,20 @@ async def run_revision(args, rec: dict) -> dict:
                 rec["verdict"] = f"refused-pr-revision-head-moved:{live_head}"
                 return rec
             head = live_head
-        rc, _ = _git(repo, "fetch", "origin", branch, **_env_kw(admission_env))
-        rc_head, fetched = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
+        # The PR head is fetched into a ref this driver owns and THAT ref is read: never
+        # FETCH_HEAD, which any fetch of the shared repository overwrites (20/12,
+        # 06:33:49Z: a foreign fetch landed between these two steps and the preflight
+        # read the tip of main for the PR branch's). `--no-write-fetch-head` keeps ours
+        # from overwriting it for others; a git without the option fetches as before.
+        head_ref = pr_head_ref(number)
+        rc, out = _git_fetch(repo, "-q", "--no-write-fetch-head", "origin",
+                             f"+refs/heads/{branch}:{head_ref}", env=admission_env)
+        if rc != 0 and "no-write-fetch-head" in out.lower():
+            rc, _ = _git_fetch(repo, "-q", "origin", f"+refs/heads/{branch}:{head_ref}",
+                               env=admission_env)
+        rc_head, fetched = _git(repo, "rev-parse", "--verify", f"{head_ref}^{{commit}}")
+        if rc == 0:
+            _git(repo, "update-ref", "-d", head_ref)     # read once, the temporary ref goes
         if rc != 0 or rc_head != 0:
             rec["verdict"] = "refused-pr-revision-head-absent"
             return rec
@@ -12890,11 +12959,9 @@ def _launch_target_gap(args) -> dict | None:
     def norm(s) -> str:
         return str(s).replace("\\", "/")
     try:
-        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
-                                 capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                                 timeout=120)
-        if fetched.returncode != 0:
+        rc_f, _ = _git_fetch(repo, "-q", "origin", "main", timeout=120,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if rc_f != 0:
             return None                # an unreadable or stale ref is never an answer
         rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
                               "origin/main^{commit}"], capture_output=True, text=True,
