@@ -23,6 +23,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -150,6 +152,97 @@ def test_without_a_reset_the_ordinary_backoff_applies(tmp_path):
     g = sched.state["grains"]["#1:Dir/N1.ipynb"]
     assert g["status"] == "deferred"
     assert g["not_before"] == 1010.0 + sched.args.backoff_s
+
+
+# 20/12, grain #33070: a --claim-late run whose late reservation was deferred by GitHub's
+# rate limit ends `late-claim-refused:deferred-by-github-rate-limit:reset=<epoch>` (the
+# driver wraps the guard's verdict in LATE_CLAIM_REFUSED). The scheduler matched the
+# deferral prefixes at the START of the verdict, read the wrapper as a refusal, and the
+# grain ended `failed` until a manual `retry`. The deferral is read through the wrapper.
+LATE = "late-claim-refused:"
+MEASURED = LATE + "deferred-by-github-rate-limit:reset=1797742487"
+
+
+def test_a_late_claim_deferred_by_the_rate_limit_waits_for_the_reset_like_the_bare_one(tmp_path):
+    clock = {"t": 1000.0}
+    verdict = LATE + "deferred-by-github-rate-limit:reset=1500"
+    sched = _sched(tmp_path, verdict, clock)
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and g["last_verdict"] == verdict
+    assert g["not_before"] == 1010.0 + (1500 - 1010) + S.GITHUB_RESET_MARGIN_S
+    ramp = sched.state["ramp"]
+    assert ramp["failed"] == 0 and ramp.get("content_failed", 0) == 0 and ramp["deferred"] == 1
+    clock["t"] = g["not_before"] + 1
+    assert sched.tick()["launched"] == 1          # offered again once the bucket refills
+
+
+def test_the_measured_verdict_of_grain_33070_is_a_deferral(tmp_path):
+    clock = {"t": 1000.0}
+    sched = _sched(tmp_path, MEASURED, clock)
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and sched.state["ramp"]["failed"] == 0
+    assert g["not_before"] == 1010.0 + S.GITHUB_RESET_MAX_S     # an hour at most
+
+
+def test_a_late_claim_deferred_without_a_reset_takes_the_ordinary_backoff(tmp_path):
+    clock = {"t": 1000.0}
+    sched = _sched(tmp_path, LATE + "deferred-by-claim-guard-transient", clock)
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and sched.state["ramp"]["failed"] == 0
+    assert g["not_before"] == 1010.0 + sched.args.backoff_s
+
+
+def test_a_late_implicit_occupation_is_parked_like_the_bare_one(tmp_path):
+    clock = {"t": 1000.0}
+    verdict = LATE + "deferred-by-claim-implicit-occupation:#42"
+    sched = _sched(tmp_path, verdict, clock)
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "deferred" and g["occupation_wait"] is True
+    assert g["occupation_prs"] == [42] and g["attempts"] == 0
+    assert sched.state["ramp"]["failed"] == 0
+    assert [e for e in _journal(sched, "occupation-parked")][0]["verdict"] == verdict
+
+
+@pytest.mark.parametrize("verdict", [
+    LATE + "refused-claim-held-by-another-lane",
+    LATE + "refused-claim-implicit-occupation:#5",
+    LATE + "refused-branch-held:pushed",
+    "refused-claim-held-by-another-lane",
+])
+def test_a_late_claim_that_is_refused_stays_a_failure(tmp_path, verdict):
+    clock = {"t": 1000.0}
+    sched = _sched(tmp_path, verdict, clock)
+    released = []
+    sched._release_claim = lambda *a, **k: released.append(a)
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    g = sched.state["grains"]["#1:Dir/N1.ipynb"]
+    assert g["status"] == "failed" and sched.state["ramp"]["deferred"] == 0
+    assert S.deferred_verdict(verdict) is None
+
+
+def test_the_deferral_and_its_reset_are_read_through_the_late_claim_wrapper():
+    assert S.deferred_verdict(MEASURED) == "deferred-by-github-rate-limit:reset=1797742487"
+    assert S.deferred_verdict("deferred-by-capacity-gate") == "deferred-by-capacity-gate"
+    assert S.deferred_verdict("pr-created") is None and S.deferred_verdict("") is None
+    assert S.deferred_verdict(None) is None
+    assert S.github_reset_wait(LATE + "deferred-by-github-rate-limit:reset=1500", 1000.0) \
+        == 500.0 + S.GITHUB_RESET_MARGIN_S
+    assert S.github_reset_wait(LATE + "refused-claim-held-by-another-lane", 0.0) is None
+    assert S.github_reset_wait(LATE + "deferred-by-capacity-gate", 0.0) is None
 
 
 def test_an_absurd_reset_is_capped_and_a_past_one_is_not_negative():
