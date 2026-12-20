@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -406,6 +407,68 @@ def test_a_driver_alone_keeps_its_reading():
     assert snapshot["reading"].endswith("the process was waiting, not running Python code")
 
 
+def test_a_descendant_that_cannot_be_read_is_counted_not_hidden(monkeypatch):
+    """An access-denied descendant is said missing from the totals (#5490).
+
+    The tree sum then covers the processes that could be read only; the
+    reading says how many were not read instead of letting the total pass
+    for the whole tree.
+    """
+    fake_psutil = MagicMock()
+
+    class FakeNoSuchProcess(Exception):
+        pass
+
+    class FakeAccessDenied(Exception):
+        pass
+
+    fake_psutil.NoSuchProcess = FakeNoSuchProcess
+    fake_psutil.AccessDenied = FakeAccessDenied
+
+    def fake_times(user, system):
+        return SimpleNamespace(user=user, system=system)
+
+    driver = MagicMock()
+    driver.cpu_times.return_value = fake_times(0.01, 0.01)
+    driver.num_threads.return_value = 1
+    driver.status.return_value = "running"
+
+    waiting = MagicMock()
+    waiting.pid = 501
+    waiting.ppid.return_value = 4242
+    waiting.name.return_value = "python.exe"
+    waiting.cpu_times.return_value = fake_times(0.0, 0.0)
+    waiting.num_threads.return_value = 1
+    waiting.status.return_value = "stopped"
+
+    hidden = MagicMock()
+    hidden.pid = 502
+    hidden.cpu_times.side_effect = FakeAccessDenied()
+
+    driver.children.return_value = [waiting, hidden]
+    fake_psutil.Process.return_value = driver
+    monkeypatch.setattr(service_module, "psutil", fake_psutil)
+    process = MagicMock()
+    process.pid = 4242
+    job = ExecutionJob(
+        job_id="job-hidden",
+        input_path="in.ipynb",
+        output_path="out.ipynb",
+        status=JobStatus.RUNNING,
+        started_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+    )
+    job.process = process
+    service = AsyncJobService()
+    try:
+        snapshot = service._process_snapshot(job)
+    finally:
+        service.executor.shutdown(wait=True)
+    assert [entry["pid"] for entry in snapshot["tree"]] == [501]
+    assert snapshot["tree_not_read"] == 1
+    assert "2 processes read, 1 not read" in snapshot["reading"]
+    assert "the tree was waiting, not running code" in snapshot["reading"]
+
+
 def _kill_tree(process):
     import psutil
 
@@ -474,6 +537,102 @@ def test_an_interpreter_that_does_not_start_is_named(tmp_path, monkeypatch):
         assert "timed_out" not in witnesses["shell"]
     assert "the job's interpreter running pass did not end within 1 s" in witnesses["reading"]
     assert "look at the interpreter's own start, before papermill" in witnesses["reading"]
+
+
+def test_a_timed_out_witness_is_killed_with_its_children(tmp_path, monkeypatch):
+    """The witness that does not start is stopped as a tree, like a job (#5364).
+
+    On a Windows venv ``python.exe`` is a launcher and the interpreter that
+    works is its child: ``kill()`` on the launcher leaves the child alive.
+    Here the witness's interpreter launches a child of its own and sleeps on
+    the site step; once the bound is passed, the child must be gone too.
+    """
+    psutil = service_module.psutil
+    if psutil is None:
+        pytest.skip("psutil is not installed")
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os, subprocess, sys, time\n"
+        "here = os.path.dirname(os.path.abspath(__file__))\n"
+        "env = dict(os.environ)\n"
+        "env.pop('PYTHONPATH', None)  # the child must not run this file again\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], env=env)\n"
+        "with open(os.path.join(here, 'child.pid'), 'w') as handle:\n"
+        "    handle.write(str(child.pid))\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(service_module, "WITNESS_TIMEOUT_S", 3)
+    service = AsyncJobService()
+    job = ExecutionJob(job_id="job-children", input_path="in.ipynb", output_path="out.ipynb")
+    job.launch = {"interpreter": sys.executable, "cwd": str(tmp_path)}
+    job.launch_env = dict(
+        os.environ, PYTHONPATH=str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    )
+    try:
+        witnesses = service._stop_witnesses(job)
+        pid_file = tmp_path / "child.pid"
+        assert pid_file.is_file(), "the witness never reached its site step within the bound"
+        child_pid = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and psutil.pid_exists(child_pid):
+            time.sleep(0.1)
+        survived = psutil.pid_exists(child_pid)
+    finally:
+        # A stop that leaves the child alive must not leave it here either.
+        if "child_pid" in locals() and psutil.pid_exists(child_pid):
+            psutil.Process(child_pid).kill()
+        service.executor.shutdown(wait=True)
+
+    assert witnesses["interpreter"]["timed_out"] is True
+    assert "killed with its children" in witnesses["reading"]
+    assert not survived, "the witness's child outlived the stop"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_timeout_stop_is_refused(tmp_path, monkeypatch):
+    """One stop, one status: a cancel that arrives during the stop is told so.
+
+    The timeout thread runs the witnesses before it publishes ``TIMEOUT`` --
+    up to ten seconds on a seat that cannot start a process. A cancel
+    arriving meanwhile saw ``RUNNING``, found the driver dead, answered
+    "cancelled" -- and was overwritten by ``TIMEOUT``.
+    """
+    notebook_dir = tmp_path / "notebook"
+    notebook_dir.mkdir()
+    input_path, output_path = _one_cell_notebook(notebook_dir)
+    monkeypatch.setattr(service_module, "DRIVER_BOOTSTRAP", "import time; time.sleep(30)")
+    service = AsyncJobService()
+    entered = threading.Event()
+    release = threading.Event()
+    original = service._record_stop_witnesses
+
+    def slow_witnesses(job):
+        entered.set()
+        release.wait(timeout=15)
+        original(job)
+
+    monkeypatch.setattr(service, "_record_stop_witnesses", slow_witnesses)
+    try:
+        result = service.start_notebook_async(
+            str(input_path), str(output_path), timeout_seconds=1
+        )
+        job = service.jobs[result["job_id"]]
+        assert entered.wait(timeout=20), "the timeout stop never reached the witnesses"
+        # The stop is in progress: status still RUNNING, the driver already dead.
+        assert job.status == JobStatus.RUNNING and job.terminating is True
+        with pytest.raises(ValueError, match="a stop is already in progress"):
+            await service.manage_async_job_consolidated(action="cancel", job_id=job.job_id)
+        refused = service.cancel_job(job.job_id)
+        assert refused["success"] is False
+        assert "already being stopped" in refused["error"]
+        release.set()
+        _wait_for_end(job, deadline_s=30)
+    finally:
+        release.set()
+        service.executor.shutdown(wait=True)
+
+    assert job.status == JobStatus.TIMEOUT
+    assert "witnesses" in job.stop_snapshot
 
 
 def test_a_witness_that_cannot_be_launched_is_said_not_launched(tmp_path):

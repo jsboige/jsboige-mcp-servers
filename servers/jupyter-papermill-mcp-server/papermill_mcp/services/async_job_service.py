@@ -296,6 +296,12 @@ class ExecutionJob:
     #: lu ni rendu par un statut : il porte des clés. ``None`` pour un job
     #: construit à la main.
     launch_env: Optional[Dict[str, str]] = field(default=None, repr=False, compare=False)
+    #: #5490 : un arrêt de ce job est en cours (expiration ou annulation).
+    #: Un arrêt peut durer -- le temps des deux témoins, cinq secondes chacun
+    #: au plus -- ; pendant ce temps le statut est encore ``RUNNING``. Un
+    #: second appelant (une annulation pendant l'expiration) lit ce drapeau au
+    #: lieu de publier son propre statut par-dessus le premier.
+    terminating: bool = field(default=False, repr=False, compare=False)
     #: #5490 : temps CPU et threads du pilote relevés juste avant son arrêt
     #: (expiration ou annulation) -- un processus bloqué sur une
     #: entrée/sortie attend sans consommer de CPU ; ce relevé le dit. Il
@@ -778,9 +784,13 @@ class AsyncJobService:
         # 0,047 s de CPU, fils à 2 094 s). Le pilote seul peut donc lire « il
         # attendait » pendant que l'interpréteur calcule : le relevé lit aussi
         # les descendants vivants, et la lecture suit l'arbre entier.
-        tree = self._tree_reading(job, child)
+        tree_reading = self._tree_reading(job, child)
+        tree = tree_reading[0] if tree_reading is not None else None
+        not_read = tree_reading[1] if tree_reading is not None else 0
         if tree is not None:
             snapshot["tree"] = tree
+            if not_read:
+                snapshot["tree_not_read"] = not_read
         if elapsed:
             total_s = user_s + system_s
             snapshot["cpu_share"] = round(total_s / elapsed, 4)
@@ -792,7 +802,8 @@ class AsyncJobService:
                 snapshot["tree_cpu_share"] = round(tree_s / elapsed, 4)
                 snapshot["reading"] = (
                     f"{tree_s:.3f} s of CPU over {elapsed:.1f} s in the driver's "
-                    f"process tree ({len(tree) + 1} processes; the driver pid "
+                    f"process tree ({len(tree) + 1} processes read"
+                    f"{f', {not_read} not read' if not_read else ''}; the driver pid "
                     f"itself {total_s:.3f} s): "
                     + (
                         "the tree was waiting, not running code"
@@ -813,18 +824,22 @@ class AsyncJobService:
 
     def _tree_reading(
         self, job: ExecutionJob, child: Any
-    ) -> Optional[List[Dict[str, Any]]]:
+    ) -> Optional[Tuple[List[Dict[str, Any]], int]]:
         """Temps CPU et threads des descendants vivants du pilote (#5490).
 
         Le pilote lui-même reste le relevé de ``_process_snapshot`` ; ici ses
-        fils, petits-fils... tels qu'ils sont à l'instant de l'arrêt. Une
-        liste vide : lu, aucun descendant. ``None`` : l'arbre n'a pas pu être
-        lu -- rien n'est inventé. Un descendant disparu entre le listage et
-        la lecture est sauté. Ne lève jamais.
+        fils, petits-fils... tels qu'ils sont à l'instant de l'arrêt. Rend
+        ``(descendants lus, refusés)`` : une liste vide, aucun descendant lu ;
+        ``refusés`` compte les descendants qu'un refus d'accès a empêchés de
+        lire -- ils manquent aux totaux, et le relevé le dit plutôt que de
+        laisser croire qu'ils étaient absents. ``None`` : l'arbre n'a pas pu
+        être lu -- rien n'est inventé. Un descendant disparu entre le listage
+        et la lecture a simplement fini. Ne lève jamais.
         """
         if psutil is None:
             return None
         entries: List[Dict[str, Any]] = []
+        denied = 0
         try:
             for proc in child.children(recursive=True):
                 try:
@@ -839,13 +854,16 @@ class AsyncJobService:
                             "threads": int(proc.num_threads()),
                             "status": proc.status(),
                         }
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                except psutil.NoSuchProcess:
+                    continue
+                except psutil.AccessDenied:
+                    denied += 1
                     continue
                 entries.append(entry)
         except Exception as e:  # pragma: no cover - plateforme
             logger.warning(f"Cannot read the process tree of job {job.job_id}: {e}")
             return None
-        return entries
+        return entries, denied
 
     def _driver_phase(self, job: ExecutionJob) -> Optional[str]:
         """Où le pilote s'est arrêté, lu dans ses propres marques (#5490).
@@ -1249,6 +1267,13 @@ class AsyncJobService:
             error_message: Message d'erreur
         """
         try:
+            # #5490 : un seul arrêt à la fois par job. Le second (une
+            # annulation qui arrive pendant que l'expiration relève le
+            # contexte et lance les témoins) ne publie pas son statut.
+            with self.lock:
+                if job.terminating:
+                    return
+                job.terminating = True
             # #5490 : le processus est ouvert une fois, avant son arrêt -- temps
             # CPU et threads pour le relevé, arbre pour les descendants. Un
             # relevé qui ne se fait pas rend None : il n'empêche jamais l'arrêt.
@@ -1285,6 +1310,10 @@ class AsyncJobService:
 
         except Exception as e:
             logger.error(f"Error terminating job {job.job_id}: {e}")
+            with self.lock:
+                # L'arrêt n'a pas abouti : un nouvel essai (annulation) reste
+                # possible, le drapeau ne doit pas le refuser.
+                job.terminating = False
 
     def _witness_shell(self) -> Optional[List[str]]:
         """La commande la plus courte du siège : ``cmd /d /c exit`` (un shell POSIX ailleurs).
@@ -1305,10 +1334,13 @@ class AsyncJobService:
         """Lance un témoin et le chronomètre, borné par ``WITNESS_TIMEOUT_S``.
 
         Ne lève jamais. ``timed_out`` : le témoin n'a pas fini dans la borne,
-        il a été tué -- c'est une mesure, pas un échec du relevé. Un
-        lancement qui échoue, ou un processus qui ne rend pas un code de
-        sortie entier (banc : ``Popen`` remplacé), rend ``{"error": <type>}``
-        -- la lecture dit alors que le témoin n'a pas été lancé.
+        il a été tué avec ses descendants -- c'est une mesure, pas un échec
+        du relevé. Un lancement qui échoue rend ``{"error": <type>}`` : la
+        lecture dit que le témoin n'a pas été lancé. Une erreur après le
+        lancement rend ``{"error": <type>, "launched": True}`` : lancé, puis
+        pas lu -- les deux cas ne se lisent pas pareil. Un processus qui ne
+        rend pas un code de sortie entier (banc : ``Popen`` remplacé) rend
+        ``{"error": "NotAProcess"}``.
         """
         start = time.monotonic()
         try:
@@ -1320,29 +1352,58 @@ class AsyncJobService:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            try:
-                witness.wait(timeout=WITNESS_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                witness.kill()
-                witness.wait()
-                return {"timed_out": True, "elapsed_s": round(time.monotonic() - start, 2)}
-            if not isinstance(witness.returncode, int):
-                return {"error": "NotAProcess"}
-            return {
-                "returncode": witness.returncode,
-                "elapsed_s": round(time.monotonic() - start, 3),
-            }
         except Exception as e:  # le relevé ne casse jamais l'arrêt
             return {"error": type(e).__name__}
+        try:
+            witness.wait(timeout=WITNESS_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            elapsed_s = round(time.monotonic() - start, 2)
+            self._kill_witness(witness)
+            return {"timed_out": True, "elapsed_s": elapsed_s}
+        except Exception as e:
+            self._kill_witness(witness)
+            return {"error": type(e).__name__, "launched": True}
+        if not isinstance(witness.returncode, int):
+            return {"error": "NotAProcess"}
+        return {
+            "returncode": witness.returncode,
+            "elapsed_s": round(time.monotonic() - start, 3),
+        }
+
+    def _kill_witness(self, witness: Any) -> None:
+        """Tue un témoin et ses descendants ; ne lève jamais.
+
+        Sous un venv de Windows ``python.exe`` est un lanceur : ``kill()``
+        ne tue que lui, et l'interpréteur -- son fils -- reste vivant, avec
+        ce qu'il a lancé. Les descendants sont tués avant le père, comme
+        pour l'arbre d'un job (#5364). Sans ``psutil``, ou sur un faux
+        processus (banc) : ``kill()`` seul.
+        """
+        if psutil is not None and isinstance(getattr(witness, "pid", None), int):
+            try:
+                for child in psutil.Process(witness.pid).children(recursive=True):
+                    try:
+                        child.kill()
+                    except psutil.Error:
+                        continue
+            except psutil.Error:
+                pass
+        try:
+            witness.kill()
+            witness.poll()  # le témoin est récupéré s'il est déjà mort
+        except Exception:
+            pass
 
     @staticmethod
     def _witness_text(entry: Optional[Dict[str, Any]]) -> str:
         if entry is None:
             return "not launched on this platform"
         if "error" in entry:
+            if entry.get("launched"):
+                return f"launched, then not read ({entry['error']})"
             return f"not launched ({entry['error']})"
         if entry.get("timed_out"):
-            return f"did not end within {WITNESS_TIMEOUT_S} s"
+            return f"did not end within {WITNESS_TIMEOUT_S} s (killed with its children)"
         return f"ended in {entry['elapsed_s']:.2f} s (return code {entry['returncode']})"
 
     def _stop_witnesses(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
@@ -1367,10 +1428,11 @@ class AsyncJobService:
         dans cet environnement est à regarder, avant papermill. Les témoins
         tournent après l'arrêt du processus du job (ses descendants sont tués
         au mieux ; le texte ne promet pas qu'ils ont disparu), sans lire son
-        entrée standard
-        : c'est le contexte de lancement qui est testé, pas ``stdin`` (écarté
-        en banc, c.74). ``None`` quand le job n'a pas de contexte de
-        lancement (construit à la main, antérieur) : rien n'est inventé.
+        entrée standard : c'est le contexte de lancement qui est testé, pas
+        ``stdin`` (écarté en banc, c.74). Un témoin qui dépasse sa borne est
+        tué avec ses descendants (``_kill_witness``). ``None`` quand le job
+        n'a pas de contexte de lancement (construit à la main, antérieur) :
+        rien n'est inventé.
         """
         launch = job.launch
         cwd = launch.get("cwd")
@@ -1544,6 +1606,18 @@ class AsyncJobService:
                 return {
                     "success": False,
                     "error": f"Job {job_id} is not cancelable (status: {job.status.value})",
+                    "job_id": job_id,
+                    "status": job.status.value,
+                }
+
+            if job.terminating:
+                # #5490 : l'expiration arrête déjà ce job (témoins en cours) ;
+                # son statut va être publié. Un « annulé » rendu ici serait
+                # démenti par ce statut.
+                return {
+                    "success": False,
+                    "error": f"Job {job_id} is already being stopped "
+                    "(timeout or cancellation in progress)",
                     "job_id": job_id,
                     "status": job.status.value,
                 }
@@ -2236,6 +2310,13 @@ class AsyncJobService:
             if job.status not in [JobStatus.PENDING, JobStatus.RUNNING]:
                 raise ValueError(
                     f"Cannot cancel job '{job_id}' with status '{job.status.value}'"
+                )
+
+            if job.terminating:
+                # #5490 : un arrêt est déjà en cours (expiration) ; il publiera
+                # son propre statut.
+                raise ValueError(
+                    f"Cannot cancel job '{job_id}': a stop is already in progress"
                 )
 
             # Terminer le job
