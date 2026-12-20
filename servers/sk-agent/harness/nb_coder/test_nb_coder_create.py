@@ -1391,11 +1391,63 @@ def test_a_plan_line_whose_role_says_it_does_not_exist_is_void(monkeypatch):
              "role": VOID_ROLE},
             {"idx": 2, "cell_type": "code", "titre": "c"}]
     out, rec, seen = _built_plan(monkeypatch, plan, [_answer([plan[0], plan[2]])])
-    assert [c["idx"] for c in out["cells"]] == [0, 2]
     assert len(seen) == 1 and "verdict" not in rec      # never asked, so never "missing"
+    # Review 6427171479 P1: never ASKED, but still WRITTEN — one source cell = one twin
+    # cell is what the structure gate proves; the harness writes the void line's twin itself.
+    assert [c["idx"] for c in out["cells"]] == [0, 1, 2]
+    assert out["cells"][1]["cell_type"] == "markdown"
+    assert "(réordonnancement — voir remarque)" in out["cells"][1]["source"]
+    assert "cette ligne n'existe pas" in out["cells"][1]["source"]
     assert rec["plan_void"] == [{"idx": 1, "titre": "(réordonnancement — voir remarque)",
                                  "role": VOID_ROLE}]
     assert [c["idx"] for c in plan] == [0, 1, 2]        # the plan itself is not rewritten
+
+
+def test_a_void_plan_line_is_written_as_a_twin_cell_the_structure_gate_counts(tmp_path,
+                                                                            monkeypatch,
+                                                                            capsys):
+    """Review 6427171479 P1 (probe on cells [0, 1 (void), 2]): filtered out, the void line
+    left the twin with 2 cells for 3 (`src_cells=3 built_cells=2 counts_ok=False`) and the
+    grain of #32577 died `built-structure-mismatch` one gate later, before execution. The
+    line's twin cell is written by the harness (markdown: the plan's title and remark), the
+    count stays equal, and the run record and stderr say what was not asked."""
+    plan = [{"idx": 0, "cell_type": "markdown", "titre": "a"},
+            {"idx": 1, "cell_type": "markdown", "titre": "(réordonnancement — voir remarque)",
+             "role": VOID_ROLE},
+            {"idx": 2, "cell_type": "code", "titre": "c"}]
+    out, rec, seen = _built_plan(monkeypatch, plan, [_answer([plan[0], plan[2]])])
+    assert len(seen) == 1 and "verdict" not in rec and [c["idx"] for c in out["cells"]] == [0, 1, 2]
+    assert rec["segments"][0]["asked"] == 2 and rec["segments"][0]["got"] == 2
+    assert rec["segments"][0]["void"] == [1] and len(rec["plan_void"]) == 1
+    err = capsys.readouterr().err                       # the reader review 6427171479 P3 asked
+    assert "void plan line" in err and "idx 1" in err
+    src = write_nb(tmp_path / "T-Python.ipynb", [
+        {"cell_type": "markdown", "source": "# a", "metadata": {}},
+        {"cell_type": "markdown", "source": "(réordonnancement — voir remarque)", "metadata": {}},
+        {"cell_type": "code", "source": "print(1)", "metadata": {},
+         "execution_count": None, "outputs": []}])
+    built = write_nb(tmp_path / "built.ipynb", [])
+    rep = D.apply_create(built, out, [c["cell_type"] for c in D._cells(src)])
+    assert rep["cells_written"] == 3 and not rep["errors"] and not rep["empty_sources"]
+    gate = D.verify_structure_create(src, built)
+    assert gate["counts_ok"] and gate["type_signature_ok"] and gate["ok"], gate
+
+
+def test_an_all_void_tranche_is_never_asked_and_still_written_in_full(monkeypatch):
+    """Review 6402197274 P3-2: the skip of an entirely void tranche, pinned — eight void
+    lines head the plan: the first tranche costs no model call, the second is asked alone,
+    and sixteen cells come back, eight of them written by the harness."""
+    plan = [{"idx": i, "cell_type": "markdown", "titre": f"(ligne {i})", "role": VOID_ROLE}
+            for i in range(8)]
+    plan += [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8, 16)]
+    out, rec, seen = _built_plan(monkeypatch, plan, [_answer(plan[8:])])
+    assert len(seen) == 1 and "verdict" not in rec
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+8"]     # the void tranche: no call
+    assert len(rec["plan_void"]) == 8
+    assert rec["segments"][0] == {"from": 0, "asked": 0, "got": 0, "chars": 0,
+                                  "repair": None, "void": list(range(8))}
+    assert [c["idx"] for c in out["cells"]] == list(range(16))
+    assert [c["idx"] for c in out["cells"] if "n'existe pas" in c["source"]] == list(range(8))
 
 
 def test_without_a_void_line_the_record_carries_no_plan_void(monkeypatch):
@@ -1409,9 +1461,25 @@ def test_without_a_void_line_the_record_carries_no_plan_void(monkeypatch):
     "Calcule l'équilibre ; la cellule 4 n'existe pas encore",
     "Aucune : réutilise la cellule précédente",
     "None: the plain-text twin of cell 7",
+    # Review 6402197274 P3-3 / 6422485994 P2 / 6427171479 P2: « pas encore » / « yet »
+    # names a cell TO CREATE, never a line that does not exist.
+    "Aucune : cette cellule n'existe pas encore dans le jumeau C#",
+    "None: this cell does not exist yet; implement it",
+    "Aucune : cette ligne n'existe pas ENCORE",
+    "No cell: this line does not exist Yet; see the remark",
     ""])
 def test_a_real_cell_is_never_void_whatever_it_says_about_other_cells(role):
     assert not D.plan_cell_void({"idx": 3, "role": role})
+
+
+def test_the_void_declaration_still_reads_the_plain_wording():
+    """The look-ahead closes « pas encore » / « exist yet » only: the plain declaration —
+    with its punctuation, its case, a curly apostrophe, a line break — stays void."""
+    for role in ("Aucune : cette ligne n'existe pas.",
+                 "None: this line does not exist in the twin",
+                 "Aucune cellule : cette entrée n’existe pas\n",
+                 "No cell: THIS CELL DOES NOT EXIST; rien à porter"):
+        assert D.plan_cell_void({"idx": 13, "role": role}), role
 
 
 def test_only_the_role_declares_a_void_line():

@@ -492,3 +492,124 @@ def test_on_the_build_path_the_whole_tranche_keeps_its_bisect_first(monkeypatch)
     assert [c["stage"] for c in rec["calls"]] == [
         "2-build+0", "2-build+8", "2-build+8+h0", "2-build+8+h0-nothink", "2-build+8+h1"]
     assert rec["bisected"] == [8] and "verdict" not in rec
+
+
+# ---- f: a WHOLE tranche keeps its bisect, the attempt never replaces its envelope --------
+# Review 6422485994 P2 / 6427171479 P2: the attempt was taken as soon as `attempt` was
+# true, i.e. also on a WHOLE tranche whose fresh retry came back at the cap. It then handed
+# back its OWN envelope: empty under the cap, `why_bisect` read no cause — no bisect, the
+# grain died `stage2-call-failed…:0` where the same input bisects without --nothink-model.
+def _models_sk(monkeypatch, envs, seen):
+    """The scripted model, recording the model entry of every call."""
+    monkeypatch.setattr(d, "engine_tokens", lambda: {})
+
+    async def fake_sk(session, args, prompt, conv, max_tokens=None, model=None, **kw):
+        seen.append(model)
+        return dict(envs.pop(0)), 1.0
+
+    monkeypatch.setattr(d, "sk_call", fake_sk)
+
+
+def _nothink_args():
+    return SimpleNamespace(agent="notebook-coder", timeout=600, max_tokens=4096,
+                           coder_model=None, nothink_model=NOTHINK)
+
+
+def test_a_whole_tranche_whose_retry_meets_the_cap_is_bisected_never_replaced_by_the_attempt(
+        monkeypatch):
+    """First answer empty UNDER the cap (its fresh retry is spent), retry empty AT the cap:
+    the caller reads that capped envelope and bisects. No thinking-off call is spent on a
+    whole tranche."""
+    seen = []
+    _models_sk(monkeypatch, [_empty_at(CAP - 1), _empty_at(CAP),
+                             _cells(PLAN[:4]), _cells(PLAN[4:8])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _nothink_args(), rec, None, PLAN[:8], 8, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(8))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0-retry",
+                                                  "2-build+0+h0", "2-build+0+h1"]
+    assert seen == [None, None, None, None]            # the thinking-off entry is never used
+    assert rec["bisected"] == [0] and rec["bisect_cause"] == {"0": "capped"}
+
+
+def test_a_whole_tranche_never_takes_the_attempt_even_after_its_fresh_retry(monkeypatch):
+    """Same reading at the call: the capped envelope of the retry is what goes back — the
+    caller's bisect cause — instead of a third call's envelope."""
+    out, rec, seen = _retry_with(monkeypatch, [_empty_at(CAP - 1), _empty_at(CAP)], "2-build+0")
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0-retry"]
+    assert [s["model"] for s in seen] == [None, None]
+    assert d.empty_at_cap(out, CAP) and out["error"] == EMPTY_ERR
+
+
+def test_a_one_cell_tranche_takes_the_attempt_only_after_its_noted_retry(monkeypatch):
+    """The one tranche that cannot be bisected (ms#2227 review): its thinking cure is the
+    noted retry; the attempt comes after it, as on any other non-bisectable call."""
+    seen = []
+    _models_sk(monkeypatch, [_empty_at(CAP), _empty_at(CAP), _cells(PLAN[:1])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _nothink_args(), rec, None, PLAN[:1], 1, ""))
+    assert [c["idx"] for c in out["cells"]] == [0]
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0-retry",
+                                                  "2-build+0-nothink"]
+    assert seen == [None, None, NOTHINK] and "bisected" not in rec
+
+
+# ---- g: the guards the reviews found unpinned (6402197274 P3-1, P3-2; 6427171479 P3) -------
+def test_the_attempt_is_spent_once_even_when_it_is_empty_at_the_cap(monkeypatch):
+    """The `not nothink` guard, pinned on the case that meets it: an attempt empty AT the
+    cap is where the loop would start again. Three empty answers, one attempt, one verdict."""
+    seen = []
+    _models_sk(monkeypatch, [_cells(PLAN[:8]), _empty_at(CAP), _empty_at(CAP), _empty_at(CAP)],
+                seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _nothink_args(), rec, None, PLAN, 16, ""))
+    assert out == {} and seen == [None, None, None, NOTHINK]
+    assert [c["stage"] for c in rec["calls"]] == [
+        "2-build+0", "2-build+8", "2-build+8+h0", "2-build+8+h0-nothink"]
+    assert rec["verdict"] == f"stage2-call-failed: {EMPTY_ERR}:8+h0"
+
+
+def test_the_attempt_is_spent_once_on_another_stage_too(monkeypatch):
+    """`6-revise+0`, three answers empty at its cap: the fresh retry, the attempt, the
+    error — never a second attempt."""
+    cap = 12288
+    out, rec, seen = _retry_with(monkeypatch, [_empty_at(cap)] * 3, "6-revise+0", max_tokens=cap)
+    assert out["error"] == EMPTY_ERR
+    assert [c["stage"] for c in rec["calls"]] == ["6-revise+0", "6-revise+0-retry",
+                                                  "6-revise+0-nothink"]
+    assert [s["model"] for s in seen] == [None, None, NOTHINK]
+
+
+def test_the_attempt_starts_from_a_fresh_prompt_never_as_a_continue(monkeypatch):
+    """`resume = False` of the attempt: the call it follows was a continue on a paused
+    epoch; the attempt is a fresh prompt of the same text."""
+    seen = []
+    monkeypatch.setattr(d, "engine_tokens", lambda: {})
+    paused = {"status": "paused", "paused": True, "resumable": True, "round_index": 3,
+              "conversation_id": "conv-p", "pause": {"reason": "round_budget",
+                                                     "round_index": 3},
+              "response": "[paused: round_budget] resume with options.continue on 'conv-p'"}
+    envs = [paused, _empty_at(CAP), {"response": "ok"}]
+
+    async def fake_sk(session, args, prompt, conv, max_tokens=None, model=None, **kw):
+        seen.append({"model": model, "resume": kw.get("resume")})
+        return dict(envs.pop(0)), 1.0
+
+    monkeypatch.setattr(d, "sk_call", fake_sk)
+    rec = {"calls": []}
+    args = SimpleNamespace(max_tokens=4096, nothink_model=NOTHINK)
+    out = asyncio.run(d.sk_call_retry(None, args, rec, "2-build+8+h0", "P", None, max_tokens=CAP))
+    assert out == {"response": "ok"}
+    assert seen == [{"model": None, "resume": False}, {"model": None, "resume": True},
+                    {"model": NOTHINK, "resume": False}]
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+8+h0", "2-build+8+h0-continue",
+                                                  "2-build+8+h0-nothink"]
+
+
+def test_the_nothink_model_option_defaults_to_the_seat_environment(monkeypatch):
+    """`NBCODER_NOTHINK_MODEL` is the default of `--nothink-model`; unset, no attempt."""
+    monkeypatch.delenv("NBCODER_NOTHINK_MODEL", raising=False)
+    assert d.build_parser().get_default("nothink_model") is None
+    monkeypatch.setenv("NBCODER_NOTHINK_MODEL", NOTHINK)
+    assert d.build_parser().get_default("nothink_model") == NOTHINK
+    assert d.nothink_model(SimpleNamespace(nothink_model="  ")) == ""

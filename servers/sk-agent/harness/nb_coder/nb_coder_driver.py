@@ -3151,9 +3151,12 @@ def segment_keep_valid(got: list, seg: list) -> tuple[list, list]:
 # coverage rule itself is untouched: it is what makes the planner write the line.
 _PLAN_NONE_ROLE_RE = re.compile(
     r"^\W*(?:aucune(?:\s+(?:cellule|sortie|action|fonction))?|rien\b|none\b|no\s+cell\b)", re.I)
+# « n'existe pas encore » / « does not exist yet » name a cell TO CREATE, not a line that
+# does not exist (review 6402197274 P3-3, then 6422485994 P2 / 6427171479 P2, measured on
+# both wordings): the look-aheads close that door without touching the plain declaration.
 _PLAN_NOT_EXIST_RE = re.compile(
     r"\b(?:cette\s+(?:ligne|cellule|entr[ée]e)|this\s+(?:line|cell|entry))\s+"
-    r"(?:n['’]?\s*existe\s+pas|does\s+n[o']t\s+exist)\b", re.I)
+    r"(?:n['’]?\s*existe\s+pas(?!\s+encore\b)|does\s+n[o']t\s+exist(?!\s+yet\b))\b", re.I)
 
 
 def plan_cell_void(cell) -> bool:
@@ -3164,6 +3167,22 @@ def plan_cell_void(cell) -> bool:
         return False
     role = str(cell.get("role") or "")
     return bool(_PLAN_NONE_ROLE_RE.match(role) and _PLAN_NOT_EXIST_RE.search(role))
+
+
+def void_twin_cell(cell: dict) -> dict:
+    """The twin cell a VOID plan line still gets, written by the harness without a model
+    call (review 6427171479 P1): `verify_structure_create` proves one source cell = one
+    twin cell, so a line that is never ASKED is still WRITTEN — a markdown cell carrying
+    the line's own title and remark. It leaves only the lot of cells asked to the model;
+    the line is never counted missing, and the record lists it (rec["plan_void"])."""
+    titre = " ".join(str(cell.get("titre") or "").split())
+    role = " ".join(str(cell.get("role") or "").split())
+    try:
+        idx = int(cell.get("idx"))
+    except (TypeError, ValueError):
+        idx = cell.get("idx")
+    return {"idx": idx, "cell_type": "markdown",
+            "source": "\n\n".join(p for p in (titre, role) if p) or "(ligne void du plan)"}
 
 
 # 29/11 (myia-po-2028:claudish): census of the stage-2 build failures kept on disk. Four
@@ -3501,15 +3520,29 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     for si in range(0, len(plan_cells), CREATE_SEGMENT):
         seg = plan_cells[si:si + CREATE_SEGMENT]
         # 17/12 (CoursIA#32577, see plan_cell_void): the plan's own VOID lines are never
-        # asked and never counted missing — each one is listed on the run record.
-        live = [c for c in seg if not plan_cell_void(c)]
-        if len(live) != len(seg):
+        # ASKED and never counted missing — each one is listed on the run record (and said
+        # on stderr) and STILL WRITTEN as its twin cell by the harness (void_twin_cell):
+        # the review of this PR (6427171479 P1) measured the line filtered only — the grain
+        # of #32577 then died one gate later, `built-structure-mismatch`, because
+        # `verify_structure_create` proves one source cell = one twin cell. The void line
+        # leaves only the lot of cells asked to the model, never its own count.
+        void = [c for c in seg if plan_cell_void(c)]
+        if void:
             rec.setdefault("plan_void", []).extend(
                 {"idx": c.get("idx"), "titre": str(c.get("titre") or "")[:120],
-                 "role": str(c.get("role") or "")[:240]}
-                for c in seg if plan_cell_void(c))
-        seg = live
+                 "role": str(c.get("role") or "")[:240]} for c in void)
+            for c in void:
+                print(f"[stage2] void plan line idx {c.get('idx')} "
+                      f"({str(c.get('titre') or '')[:80]}): never asked, written by the "
+                      "harness as a markdown cell (plan_cell_void)",
+                      file=sys.stderr, flush=True)
+        void_cells = [void_twin_cell(c) for c in void]
+        seg = [c for c in seg if not plan_cell_void(c)]
         if not seg:
+            seg_reports.append({"from": si, "asked": 0, "got": 0, "chars": 0,
+                                "repair": None,
+                                "void": [c.get("idx") for c in void_cells]})
+            all_cells.extend(void_cells)
             continue
         if claim_stop(f"build+{si}"):
             return {}
@@ -3646,9 +3679,15 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             rec["stage2_raw_tail"] = (env.get("response") or "")[-3000:]
             rec["stage2_missing_idx"] = [c.get("idx") for c in missing]
             return {}
+        report = {"from": si, "asked": len(seg), "got": len(kept),
+                  "chars": chars_first, "repair": repair}
+        if void_cells:
+            # the twin cells of the void lines of this tranche, kept in plan order with the
+            # cells the model produced (review 6427171479 P1: the count must add up).
+            report["void"] = [c.get("idx") for c in void_cells]
+            kept = sorted(kept + void_cells, key=lambda c: int(c["idx"]))
         all_cells.extend(kept)                # plan order, by construction of the helper
-        seg_reports.append({"from": si, "asked": len(seg), "got": len(kept),
-                            "chars": chars_first, "repair": repair})
+        seg_reports.append(report)
     rec["segments"] = seg_reports
     return {"cells": all_cells, "notes": f"assembled from {len(seg_reports)} segments"}
 
@@ -6069,7 +6108,16 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
         # an empty answer under the cap is not this defect. Off when no model is declared:
         # nothing changes for a seat that does not set it. An attempt that is empty too
         # returns as any dead call: the verdict is the caller's, unchanged.
+        # 19/12 (reviews 6422485994 P2 / 6427171479 P2): "keeps its bisect" is enforced
+        # here, not only stated — the attempt was spent on a whole bisectable tranche as
+        # soon as `attempt` was true (right after its fresh retry) and the attempt's OWN
+        # envelope then hid the capped answer `why_bisect` reads. A WHOLE tranche never
+        # takes the attempt; a bisected half (`+h<k>`) and any non-bisectable call do — a
+        # ONE-CELL whole tranche cannot be bisected (ms#2227): it takes the attempt, like
+        # any non-bisectable call, after its noted retry.
         if (nothink_model(args) and not nothink and empty_at_cap(env, cap)
+                and not (BUILD_TRANCHE_RE.match(stage) and "+h" not in stage
+                         and not single_cell)
                 and (attempt or (BUILD_TRANCHE_RE.match(stage) and "+h" in stage))):
             nothink = True
             resume = False
