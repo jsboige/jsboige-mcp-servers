@@ -17,6 +17,7 @@ agreeing on the same numbers; the frames compared byte for byte, the missing, du
 out-of-order and unknown ones reported; a difference anywhere is a FAIL — never a silent
 PASS — and an instrument error is never a verdict.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -600,6 +601,39 @@ def test_the_build_waits_for_the_other_build_then_builds_under_the_given_env(tmp
     assert b"waited the full" not in text                   # the host freed before the bound
 
 
+def test_a_lock_beside_the_manifest_freezes_the_build_and_is_fingerprinted(tmp_path):
+    manifest, target, log = _project(tmp_path)
+    lock = tmp_path / "Cargo.lock"
+    lock.write_bytes(b"version = 3\n\n[[package]]\nname = \"oxrdf\"\n")
+    fake = FakeRunner()
+    K.build(manifest, log, {"PATH": "x"}, target_dir=target, runner=fake, sleep=None)
+    assert fake.calls[-1] == ["cargo", "build", "--release", "--locked",
+                             "--manifest-path", str(manifest)]
+    expected = hashlib.sha256(lock.read_bytes()).hexdigest()[:12]
+    assert f"LOCK_SHA256_12={expected}\n".encode() in log.read_bytes()
+
+
+def test_without_a_lock_the_first_build_resolves_and_the_log_says_none(tmp_path):
+    manifest, target, log = _project(tmp_path)            # no Cargo.lock in the project
+    fake = FakeRunner()
+    K.build(manifest, log, {"PATH": "x"}, target_dir=target, runner=fake, sleep=None)
+    assert fake.calls[-1] == ["cargo", "build", "--release", "--manifest-path", str(manifest)]
+    assert b"LOCK_SHA256_12=<none>\n" in log.read_bytes()
+
+
+def test_a_lock_written_by_the_build_is_fingerprinted_afterwards(tmp_path):
+    manifest, target, log = _project(tmp_path)
+    body = b"version = 3\n\n[[package]]\nname = \"ref\"\n"
+
+    def resolves(argv):                                   # cargo resolves and writes the lock
+        (tmp_path / "Cargo.lock").write_bytes(body)
+    fake = FakeRunner(on_build=resolves)
+    K.build(manifest, log, {"PATH": "x"}, target_dir=target, runner=fake, sleep=None)
+    assert fake.calls[-1] == ["cargo", "build", "--release", "--manifest-path", str(manifest)]
+    expected = hashlib.sha256(body).hexdigest()[:12]
+    assert f"LOCK_SHA256_12={expected}\n".encode() in log.read_bytes()
+
+
 def test_the_wait_is_bounded_and_the_build_goes_on(tmp_path):
     manifest, target, log = _project(tmp_path)
     fake, sleeps = FakeRunner(busy=10 ** 6), []
@@ -823,6 +857,35 @@ def test_the_cli_builds_then_passes_with_exit_0_and_writes_the_json(tmp_path, ca
     assert recorded["head_check"]["applicable"] is False
     assert recorded["binary"] == exe
     assert (tmp_path / "target" / "nb_coder_dep_page.build.log").is_file()
+
+
+def test_the_cli_records_the_resolved_lock_in_the_json_and_the_report(tmp_path, capsys):
+    lock_body = b"version = 3\n\n[[package]]\nname = \"oxrdf\"\n"
+
+    def compile_and_lock(argv):               # cargo builds AND resolves the transitive set
+        exe = tmp_path / "target" / "release" / ("ref.exe" if os.name == "nt" else "ref")
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ not a real binary: the fake runner answers for it")
+        (tmp_path / "Cargo.lock").write_bytes(lock_body)
+    runner, argv, _ = _page(tmp_path, on_build=compile_and_lock)
+    out = tmp_path / "out.json"
+    assert K.main(argv + ["--json", str(out)], runner=runner, sleep=None) == 0
+    expected = hashlib.sha256(lock_body).hexdigest()[:12]
+    recorded = json.loads(out.read_text(encoding="utf-8"))
+    assert recorded["lock_path"] == str(tmp_path / "Cargo.lock")
+    assert recorded["lock_sha256_12"] == expected
+    assert ("lock     : sha256[:12] %s (resolved transitive set)" % expected
+            in capsys.readouterr().out)
+
+
+def test_the_cli_without_a_lock_records_none_not_a_missing_file(tmp_path, capsys):
+    runner, argv, _ = _page(tmp_path)
+    out = tmp_path / "out.json"
+    assert K.main(argv + ["--json", str(out)], runner=runner, sleep=None) == 0
+    recorded = json.loads(out.read_text(encoding="utf-8"))
+    assert recorded["lock_sha256_12"] is None
+    assert recorded["lock_path"] == str(tmp_path / "Cargo.lock")
+    assert "lock     :" not in capsys.readouterr().out
 
 
 def test_the_cli_fails_with_exit_1_on_one_differing_cell(tmp_path, capsys):

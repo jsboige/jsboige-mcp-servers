@@ -29,10 +29,16 @@ Facts it rests on (triage of 19/12/2026, measured):
   5. stderr stays empty: the conformance gate compares every output stream.
   6. Budget: about 35 s cold for the oxigraph family; 300 s per cell for the reference run.
 
-What it does NOT do: run evcxr, write a twin, fetch crates, or touch the driver and the
-conveyor. It is a set of pure functions plus one CLI; ``build`` and ``run_reference`` take
-their ``runner`` (``subprocess.run`` by default), so the tests need neither cargo, nor a
-network, nor a kernel.
+What it does NOT do: run evcxr, write a twin, or touch the driver and the conveyor. It is a
+set of pure functions plus one CLI; ``build`` and ``run_reference`` take their ``runner``
+(``subprocess.run`` by default), so the tests need neither cargo, nor a network, nor a kernel.
+The CLI itself does build: ``build`` runs ``cargo build --release`` under the kernelspec
+environment, and on a cold cache cargo fetches and compiles the crates — only the direct
+requirements are exact (``=x.y.z``); the transitive set is resolved by the first build. When a
+``Cargo.lock`` sits beside the manifest the build passes ``--locked`` (a lock that disagrees
+with the manifest is an error, never a silent re-resolve), and the resolved set is recorded
+either way: ``LOCK_SHA256_12=<12 hex>`` in the build log, ``lock_sha256_12`` in the JSON
+report (``None`` when no lock was written).
 
     python -I nb_coder_dep_page.py --nb src.ipynb --manifest Cargo.toml --binary auto \
         [--runs 20] [--arg data/animals.ttl] [--kernelspec kernel.json] [--no-build] \
@@ -824,8 +830,13 @@ def build(manifest_path: Any, log_path: Any, env: dict, target_dir: Any = None,
     environment), one build at a time: while a cargo or rustc process runs on the host
     the build waits ``wait_seconds``, at most ``max_waits`` times, then builds anyway —
     the probe's build.sh. ``target_dir`` becomes ``CARGO_TARGET_DIR`` (a shared directory
-    keeps the crates warm). Everything cargo prints is appended to ``log_path``, closed by
-    ``BUILD_EXIT=<code> BUILD_SECONDS=<n> TARGET_DIR=<dir>``. Returns cargo's result; a
+    keeps the crates warm). When a ``Cargo.lock`` exists beside the manifest the build
+    passes ``--locked``, so the resolved transitive set of an earlier build is frozen
+    rather than re-resolved; without a lock the first build resolves it (fetching crates
+    on a cold cache — only the direct requirements are pinned by the manifest). Everything
+    cargo prints is appended to ``log_path``, closed by ``BUILD_EXIT=<code>
+    BUILD_SECONDS=<n> TARGET_DIR=<dir>`` then ``LOCK_SHA256_12=<12 hex>`` (or ``<none>``
+    when no ``Cargo.lock`` exists after the build). Returns cargo's result; a
     non-zero code raises BuildError, so the binary of an earlier build is never compared
     in place of this one."""
     manifest = os.fspath(manifest_path)
@@ -849,11 +860,18 @@ def build(manifest_path: Any, log_path: Any, env: dict, target_dir: Any = None,
         for tool in (cargo, rustc):
             _run_logged(runner, [tool, "--version"], env, log)
         started = time.perf_counter()
-        proc = _run_logged(runner, [cargo, "build", "--release", "--manifest-path", manifest],
-                           env, log)
+        lock = os.path.join(os.path.dirname(os.path.abspath(manifest)), "Cargo.lock")
+        argv = [cargo, "build", "--release"]
+        if os.path.isfile(lock):
+            argv.append("--locked")
+        argv.append("--manifest-path")
+        argv.append(manifest)
+        proc = _run_logged(runner, argv, env, log)
         elapsed = time.perf_counter() - started
         log.write(f"BUILD_EXIT={proc.returncode} BUILD_SECONDS={elapsed:.0f} "
                   f"TARGET_DIR={target or '<cargo default>'}\n".encode("utf-8"))
+        log.write(f"LOCK_SHA256_12={_sha256_12(lock) if os.path.isfile(lock) else '<none>'}\n"
+                  .encode("utf-8"))
     if proc.returncode != 0:
         raise BuildError(proc.returncode, log_file)
     return proc
@@ -932,6 +950,9 @@ def render_report(result: dict) -> str:
         lines.append(f"binary   : {result['binary']}" + (
             f" (mtime {result['binary_mtime_utc']}, sha256[:12] {fingerprint})"
             if fingerprint else ""))
+    lock = result.get("lock_sha256_12")
+    if lock is not None:
+        lines.append(f"lock     : sha256[:12] {lock} (resolved transitive set)")
     head = result.get("head_check")
     if head is not None:
         if not head["applicable"]:
@@ -1090,10 +1111,13 @@ def main(argv: list[str] | None = None, *, runner=subprocess.run, sleep=time.sle
             result["problems"].insert(0, "head and manifest do not carry the same pins: "
                                        + "; ".join(head_check["differences"]))
         mtime = os.path.getmtime(binary)
+        lock_path = os.path.join(manifest_dir, "Cargo.lock")
         result.update(
             notebook=os.path.abspath(args.nb), binary=binary,
             binary_mtime_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
-            binary_sha256_12=_sha256_12(binary), generated_utc=utc_now())
+            binary_sha256_12=_sha256_12(binary), generated_utc=utc_now(),
+            lock_path=lock_path,
+            lock_sha256_12=_sha256_12(lock_path) if os.path.isfile(lock_path) else None)
         if args.json_path:
             with open(args.json_path, "w", encoding="utf-8", newline="\n") as handle:
                 json.dump(result, handle, ensure_ascii=False, indent=1)
