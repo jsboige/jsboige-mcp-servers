@@ -310,6 +310,28 @@ class NotebookService:
             path, name, display_name=display_name, language=language, dry_run=dry_run
         )
 
+    async def set_coursia_id(
+        self,
+        path: Union[str, Path],
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.coursia.id`` of a notebook.
+
+        Only that member changes; the cells, the outputs and every other byte
+        of the file are kept (roo-extensions#5528).
+
+        Args:
+            path: Path to the notebook file
+            id: Value of ``metadata.coursia.id``
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.set_coursia_id(path, id, dry_run=dry_run)
+
     async def execute_notebook(
         self,
         path: Union[str, Path],
