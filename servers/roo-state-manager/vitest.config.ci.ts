@@ -16,6 +16,10 @@
  * exclusion without its row turns CI red (ci-exclusion-justification.test.ts).
  * Every entry needs its row — a test file, a glob or a directory alike; only
  * the hygiene entries (node_modules, build, dist, backups) are exempt.
+ * The same holds for the exclude array of vitest.config.unit.ts: its declared
+ * entries are inherited here and are audited with the ones below (since
+ * 2026-12-19); they get their row in the same registry, and the header counts
+ * below do not change.
  *
  * Only list entries that exclude something: a file outside `include` needs no
  * entry (lifting an exclusion alone never collects it — see the include note
@@ -25,8 +29,10 @@
  * (canonical measure, script-extracted — per-entry reasons and effective
  * delta vs local run: docs/CI-EXCLUSIONS-CENSUS.md).
  *
- * Last audit: 2026-12-12 (#5343) — each of the 17 declared entries measured:
- * 9 no-op removed, 8 justified (one registry row each) — roo-extensions#5343
+ * Last audit: 2026-12-19 (#5343) — 2026-12-12: each of the 17 declared entries
+ * measured, 9 no-op removed, 8 justified (one registry row each); 2026-12-19:
+ * the unit config's 3 declared entries (inherited here through mergeConfig)
+ * measured and registered too — roo-extensions#5343
  * (drift-guard: tests/unit/ci-exclusion-drift-guard.test.ts)
  */
 import { defineConfig, mergeConfig } from 'vitest/config';
