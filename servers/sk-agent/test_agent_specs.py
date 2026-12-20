@@ -42,6 +42,7 @@ sys.path.insert(0, str(HERE))
 
 from sk_agent_config import (  # noqa: E402
     AgentConfig,
+    ConversationConfig,
     McpConfig,
     ModelConfig,
     SKAgentConfig,
@@ -922,6 +923,19 @@ class TestResolveConversationSpec:
         assert conv.max_rounds == base.max_rounds
         # preset inline agents preserved
         assert {a.id for a in conv.inline_agents} >= {"optimist", "mediator"}
+
+    def test_extends_preset_inherits_the_auto_invoke_budget(self):
+        """roo-extensions#5514: a spec built on a capped preset stays capped."""
+        base = ConversationConfig(
+            id="base",
+            type="group_chat",
+            agents=["analyst"],
+            max_rounds=2,
+            max_auto_invoke_attempts=2,
+        )
+        spec = parse_conversation_spec({"extends": "base"})
+        conv = resolve_conversation_spec(self.config, spec, base)
+        assert conv.max_auto_invoke_attempts == 2
 
     def test_replace_agents_and_type(self):
         spec = parse_conversation_spec(

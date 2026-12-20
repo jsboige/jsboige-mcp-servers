@@ -755,6 +755,7 @@ class ConversationPreset(_StrictModel):
     type: ConversationType = "sequential"
     agents: list[RefId] = Field(default_factory=list, max_length=64)
     max_rounds: int = Field(default=10, ge=1, le=10_000)
+    max_auto_invoke_attempts: int | None = Field(default=None, ge=0, le=10_000)
     inline_agents: list[AgentPreset] = Field(default_factory=list, max_length=64)
 
 

@@ -516,7 +516,18 @@ class TestDataclasses:
         c = ConversationConfig(id="test")
         assert c.type == "sequential"
         assert c.max_rounds == 10
+        assert c.max_auto_invoke_attempts is None
         assert c.inline_agents == []
+
+    def test_conversation_config_auto_invoke_budget_round_trips(self):
+        """roo-extensions#5514: a preset declares its per-turn tool-round cap."""
+        c = ConversationConfig.from_dict(
+            {"id": "t2", "max_rounds": 2, "max_auto_invoke_attempts": 2}
+        )
+        assert c.max_auto_invoke_attempts == 2
+        assert c.to_dict()["max_auto_invoke_attempts"] == 2
+        # absent stays absent: a preset without a cap changes nothing
+        assert "max_auto_invoke_attempts" not in ConversationConfig(id="t").to_dict()
 
     def test_qdrant_config_defaults(self):
         q = QdrantConfig()

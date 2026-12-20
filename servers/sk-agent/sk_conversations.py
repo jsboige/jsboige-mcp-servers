@@ -103,15 +103,16 @@ def _auto_invoke_limit(agent: Any, settings: dict) -> int:
     return int(getattr(behavior, "maximum_auto_invoke_attempts", 0) or 0)
 
 
-async def _invoke_turn(agent: ChatCompletionAgent, message: ChatMessageContent) -> str:
+async def _invoke_turn(
+    agent: ChatCompletionAgent,
+    message: ChatMessageContent,
+    max_auto_invoke_attempts: int | None = None,
+) -> str:
     """Run one agent turn and return its text, recovering a non-answer (#5514)."""
     from semantic_kernel.agents import ChatHistoryAgentThread
 
     thread = ChatHistoryAgentThread()
     text = ""
-    async for response in agent.invoke(messages=message, thread=thread):
-        text = str(response) if response else ""
-
     # An agent built with a per-model budget (#3797) carries its own
     # execution settings keyed by service_id. An argument override under
     # another key is not the one the kernel selects (Agent._merge_arguments
@@ -121,7 +122,39 @@ async def _invoke_turn(agent: ChatCompletionAgent, message: ChatMessageContent) 
     existing = (
         getattr(getattr(agent, "arguments", None), "execution_settings", None) or {}
     )
-    spent = await _tool_rounds(thread) >= _auto_invoke_limit(agent, existing) > 0
+    first_agent = agent
+    first_arguments: KernelArguments | None = None
+    if max_auto_invoke_attempts is not None:
+        # #5514: a conversation-scoped auto-invoke budget — SK's default of
+        # 5 tool rounds (plus one final call without tools) does not fit the
+        # 300 s tier-2 timeout at the measured 42-109 s per completion.
+        capped = FunctionChoiceBehavior.Auto(
+            maximum_auto_invoke_attempts=max_auto_invoke_attempts
+        )
+        if existing:
+            settings = copy.deepcopy(next(iter(existing.values())))
+            settings.function_choice_behavior = capped
+            first_agent = agent.model_copy(
+                update={"arguments": KernelArguments(settings=settings)}
+            )
+        else:
+            first_arguments = KernelArguments(
+                settings=OpenAIChatPromptExecutionSettings(
+                    function_choice_behavior=capped
+                )
+            )
+    invoke_kwargs: dict[str, Any] = {"messages": message, "thread": thread}
+    if first_arguments is not None:
+        invoke_kwargs["arguments"] = first_arguments
+    async for response in first_agent.invoke(**invoke_kwargs):
+        text = str(response) if response else ""
+
+    limit = (
+        max_auto_invoke_attempts
+        if max_auto_invoke_attempts is not None
+        else _auto_invoke_limit(agent, existing)
+    )
+    spent = await _tool_rounds(thread) >= limit > 0
     if text.strip() and not (spent and len(text.strip()) < _EXHAUSTED_ANSWER_MIN_CHARS):
         return text
 
@@ -337,6 +370,7 @@ class ConversationRunner:
             "type": conv.type,
             "agents": conv.agents,
             "max_rounds": conv.max_rounds,
+            "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
         }
 
     async def run(
@@ -810,7 +844,11 @@ class ConversationRunner:
                     f"[{name}] {text}" for name, text in transcript
                 )
             message = ChatMessageContent(role=AuthorRole.USER, content=content)
-            text = await _invoke_turn(agent, message)
+            text = await _invoke_turn(
+                agent,
+                message,
+                max_auto_invoke_attempts=conv_config.max_auto_invoke_attempts,
+            )
             steps.append({"agent": agent.name, "content": text})
             transcript.append((agent.name, text))
             if agent is synthesizer:
@@ -837,7 +875,11 @@ class ConversationRunner:
             message = ChatMessageContent(role=AuthorRole.USER, content=prompt)
             return {
                 "agent": agent.name,
-                "response": await _invoke_turn(agent, message),
+                "response": await _invoke_turn(
+                    agent,
+                    message,
+                    max_auto_invoke_attempts=conv_config.max_auto_invoke_attempts,
+                ),
             }
 
         results = await asyncio.gather(

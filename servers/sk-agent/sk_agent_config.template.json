@@ -923,12 +923,13 @@
       ]
     },
     {
-      "_comment": "PR Review Tier 2 — Context-aware review (Issue #1587). One tool-using reviewer, then the synthesizer. 2 rounds = the integration-reviewer's pass (up to the 5-tool-round auto-invoke bound, then its answer), then synthesis (#5514: 6 rounds = 6 LLM turns with empty reviewer turns, 174 s warm; 3 rounds with a second tool-using reviewer measured 145.7-303.4 s on ms#2248, over the tier timeout).",
+      "_comment": "PR Review Tier 2 — Context-aware review (Issue #1587). One tool-using reviewer, then the synthesizer. 2 rounds = the integration-reviewer's pass, then synthesis. #5514: the reviewer turn is capped at 2 auto-invoke rounds (max_auto_invoke_attempts) and review_pr injects the server-fetched diff into its prompt — 42-109 s per glm-5.3 completion at the 19/12 measurement, so the kernel's 5-round default plus a diff fetch blew the 300 s timeout (3/3 timeouts, 19/12 20:19-20:34Z).",
       "id": "pr-review-tier2",
       "description": "PR review with context exploration and integration tracing by one reviewer, then synthesis",
       "type": "group_chat",
       "agents": ["integration-reviewer", "review-synthesizer-t2"],
       "max_rounds": 2,
+      "max_auto_invoke_attempts": 2,
       "inline_agents": [
         {
           "id": "review-synthesizer-t2",

@@ -777,9 +777,40 @@ class TestTier1InjectedDiff:
         assert "Use the GitHub tools to fetch the PR diff" not in prompt
         assert "response" in out and "error" not in out
 
-    def test_tier2_keeps_the_tool_fetching_prompt(self, _tier1_diff):
-        """Tiers >= 2 legitimately explore with tools: unchanged."""
-        out, mgr, runner = self._run(tier=2)
+    def test_tier2_prompt_carries_the_fetched_diff(self, _tier1_diff):
+        """#5514: tier 2 reviews the server-fetched diff and keeps its capped
+        tool rounds for the surrounding context (19/12: the reviewer never
+        answered inside 300 s, 3/3)."""
+        out, _mgr, runner = self._run(tier=2)
+        prompt = runner.run.await_args.kwargs["prompt"]
+        _tier1_diff.assert_awaited_once_with("o/r", 5335)
+        assert "<pr_diff>" in prompt and DIFF_5335 in prompt
+        assert "Do not fetch it again" in prompt
+        assert (
+            "Use the GitHub tools to fetch the PR diff, files, and metadata."
+            not in prompt
+        )
+        assert out["response"] == '{"verdict": "APPROVE"}'
+        assert out["diff_chars"] == len(DIFF_5335)
+        assert out["diff_truncated"] is False
+
+    def test_tier2_failed_diff_fetch_is_a_typed_error(self, monkeypatch):
+        """#5514: no silent fall back to the tool-fetching prompt — the
+        conversation is not started."""
+        monkeypatch.setattr(sk_agent, "_fetch_review_diff", AsyncMock(return_value={
+            "error": "diff fetch failed — HTTP 404",
+            "error_code": "diff_fetch_failed",
+            "detail": "HTTP 404",
+        }))
+        out, _mgr, runner = self._run(tier=2)
+        assert out["error_code"] == "diff_fetch_failed"
+        assert out["tier"] == 2
+        assert "response" not in out
+        runner.run.assert_not_awaited()
+
+    def test_tier3_keeps_the_tool_fetching_prompt(self, _tier1_diff):
+        """Tier 3 (deep review) still fetches everything through tools."""
+        out, _mgr, runner = self._run(tier=3)
         prompt = runner.run.await_args.kwargs["prompt"]
         assert "Use the GitHub tools to fetch the PR diff, files, and metadata." in prompt
         assert "<pr_diff>" not in prompt and DIFF_5335 not in prompt

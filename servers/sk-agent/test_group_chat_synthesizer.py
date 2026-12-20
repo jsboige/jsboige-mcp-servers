@@ -430,3 +430,180 @@ class TestSpentBudgetTurnRecovery:
         """The model stopped by itself: its short answer is its answer."""
         _result, agent = self._run("LGTM", rounds=1)
         assert not agent.retried
+
+
+class _BudgetRecordingAgent:
+    """Records the execution settings each invoke runs under."""
+
+    def __init__(self, name: str, reply: str, with_arguments: bool = True):
+        self.name = name
+        self.kernel = MagicMock()
+        self.reply = reply
+        self.arguments = (
+            KernelArguments(
+                settings=OpenAIChatPromptExecutionSettings(
+                    service_id="glm-5.3", max_tokens=4321
+                )
+            )
+            if with_arguments
+            else None
+        )
+        self.seen: list = []
+
+    def model_copy(self, update=None):
+        clone = copy.copy(self)
+        if update and "arguments" in update:
+            clone.arguments = update["arguments"]
+        return clone
+
+    def invoke(self, messages=None, thread=None, **kwargs):
+        if kwargs.get("arguments") is not None:
+            settings = next(iter(kwargs["arguments"].execution_settings.values()))
+        else:
+            settings = next(iter(self.arguments.execution_settings.values()))
+        self.seen.append(settings)
+        reply = self.reply
+
+        class _Response:
+            def __str__(self) -> str:
+                return reply
+
+        async def _gen():
+            yield _Response()
+
+        return _gen()
+
+
+def _budget_config(max_auto_invoke_attempts=None):
+    conv = {
+        "id": "conv",
+        "description": "test",
+        "type": "group_chat",
+        "agents": ["integration-reviewer"],
+        "max_rounds": 1,
+    }
+    if max_auto_invoke_attempts is not None:
+        conv["max_auto_invoke_attempts"] = max_auto_invoke_attempts
+    return _parse_config(
+        {
+            "config_version": 2,
+            "models": [{"id": "glm-5.3", "base_url": "http://test", "model_id": "v1"}],
+            "agents": [{"id": "integration-reviewer", "model": "glm-5.3"}],
+            "conversations": [conv],
+            "default_agent": "integration-reviewer",
+        }
+    )
+
+
+class TestConversationAutoInvokeBudget:
+    """roo-extensions#5514: a conversation caps its turns' auto-invoke loop."""
+
+    def test_budget_caps_the_turn_on_a_copy(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(_budget_config(2), {"integration-reviewer": agent})
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert len(agent.seen) == 1
+        behavior = agent.seen[0].function_choice_behavior
+        assert behavior.type_ is FunctionChoiceType.AUTO
+        assert behavior.maximum_auto_invoke_attempts == 2
+        assert agent.seen[0].max_tokens == 4321  # the agent's own budget kept
+        own = agent.arguments.execution_settings["glm-5.3"]
+        assert own.function_choice_behavior is None  # shared agent untouched
+
+    def test_budget_applies_without_agent_settings(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}', with_arguments=False
+        )
+        runner = ConversationRunner(_budget_config(2), {"integration-reviewer": agent})
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        behavior = agent.seen[0].function_choice_behavior
+        assert behavior.type_ is FunctionChoiceType.AUTO
+        assert behavior.maximum_auto_invoke_attempts == 2
+
+    def test_no_budget_leaves_the_turn_unchanged(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(_budget_config(), {"integration-reviewer": agent})
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.seen[0].function_choice_behavior is None
+
+
+class _CapSpentAgent:
+    """Writes `rounds` tool-call messages on the first invoke, then a short final.
+
+    Recovery is recognised by its NONE function choice behavior: a capped first
+    call carries `arguments` too, so the presence of that kwarg is not a signal.
+    """
+
+    def __init__(self, name: str, final: str, recovery_reply: str, rounds: int = 2):
+        self.name = name
+        self.kernel = MagicMock()
+        self.function_choice_behavior = FunctionChoiceBehavior.Auto()  # kernel: 5
+        self.final = final
+        self.recovery_reply = recovery_reply
+        self.rounds = rounds
+        self.retried = False
+
+    def invoke(self, messages=None, thread=None, **kwargs):
+        settings = (
+            next(iter(kwargs["arguments"].execution_settings.values()))
+            if kwargs.get("arguments") is not None
+            else None
+        )
+        behavior = getattr(settings, "function_choice_behavior", None)
+        recovery = behavior is not None and behavior.type_ is FunctionChoiceType.NONE
+        reply = self.recovery_reply if recovery else self.final
+
+        async def _gen():
+            if recovery:
+                self.retried = True
+            else:
+                for _ in range(self.rounds):
+                    await thread.on_new_message(
+                        ChatMessageContent(
+                            role=AuthorRole.ASSISTANT,
+                            content="",
+                            items=[FunctionCallContent(name="GitHubPlugin-read_file")],
+                        )
+                    )
+
+            class _Response:
+                def __str__(self) -> str:
+                    return reply
+
+            yield _Response()
+
+        return _gen()
+
+
+class TestConversationBudgetSpentRecovery:
+    """The spent-budget recovery reads the conversation cap, not the kernel's 5."""
+
+    @staticmethod
+    def _run(final: str, max_auto_invoke_attempts, rounds: int = 2):
+        agent = _CapSpentAgent(
+            "integration-reviewer", final, '{"verdict": "COMMENT"}', rounds=rounds
+        )
+        runner = ConversationRunner(
+            _budget_config(max_auto_invoke_attempts),
+            {"integration-reviewer": agent},
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        return result, agent
+
+    def test_short_final_after_the_capped_budget_is_retried(self):
+        result, agent = self._run(
+            "I'll fetch the PR data to synthesize the review.", 2, rounds=2
+        )
+        assert agent.retried
+        assert result["response"] == '{"verdict": "COMMENT"}'
+
+    def test_same_rounds_within_the_kernel_budget_are_not_retried(self):
+        result, agent = self._run(
+            "I'll fetch the PR data to synthesize the review.", None, rounds=2
+        )
+        assert not agent.retried
+        assert result["response"] == "I'll fetch the PR data to synthesize the review."

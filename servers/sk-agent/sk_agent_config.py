@@ -880,6 +880,11 @@ class ConversationConfig:
     type: ConversationType = "sequential"
     agents: list[str] = field(default_factory=list)  # Agent IDs
     max_rounds: int = 10
+    # roo-extensions#5514: cap on the kernel auto-invoke loop of each turn
+    # (N requests with tools, then one final without). None keeps the kernel
+    # default (5), which no longer fits a 300 s tier-2 budget at the measured
+    # 42-109 s per completion.
+    max_auto_invoke_attempts: int | None = None
     inline_agents: list[AgentConfig] = field(default_factory=list)
 
     @classmethod
@@ -891,6 +896,7 @@ class ConversationConfig:
             type=data.get("type", "sequential"),
             agents=data.get("agents", []),
             max_rounds=data.get("max_rounds", 10),
+            max_auto_invoke_attempts=data.get("max_auto_invoke_attempts"),
             inline_agents=inline,
         )
 
@@ -902,6 +908,8 @@ class ConversationConfig:
             "agents": self.agents,
             "max_rounds": self.max_rounds,
         }
+        if self.max_auto_invoke_attempts is not None:
+            d["max_auto_invoke_attempts"] = self.max_auto_invoke_attempts
         if self.inline_agents:
             d["inline_agents"] = [a.to_dict() for a in self.inline_agents]
         return d
