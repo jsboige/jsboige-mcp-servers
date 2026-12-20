@@ -7,10 +7,10 @@ schema fields, and the issue numbers that explain them — is kept here.
 
 Written for the description-compaction campaign (roo-extensions#5341, EPIC #5338 volet A).
 Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` and
-`roosync_messages` (lot 1), and by `claudish_traffic`, `roosync_claudish_cascade`,
-`roosync_config` and `roosync_harmonization` (lot 2). Issue numbers are roo-extensions
-issues unless prefixed with `ms#`; `RX` and `CONS` labels are historical labels of the same
-tracker.
+`roosync_messages` (lot 1), by `claudish_traffic`, `roosync_claudish_cascade`,
+`roosync_config` and `roosync_harmonization` (lot 2), and by `export_data` and
+`roosync_diagnose` (lot 3). Issue numbers are roo-extensions issues unless prefixed with
+`ms#`; `RX` and `CONS` labels are historical labels of the same tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
 
@@ -44,6 +44,9 @@ Paths are relative to `servers/roo-state-manager/`.
 - `per_page` (#1245): integers 1-9 are floored to 10 at runtime; the schema accepts 1-100.
 - `per_page`, `messageStart`, `messageEnd` (#4002): bounded — NaN, 0 or floats are
   rejected loudly at runtime, and NaN can no longer bypass the `start > end` guard.
+- `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
+  loudly (#2235) instead of rendering the whole thread: page a `view` with
+  `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to
   45 s. Default false renders local results immediately; the response then carries the
   real `tier3.status`: `ready`, `loading`, `deferred` or `failed`. A PG-first seat
@@ -435,3 +438,69 @@ Paths are relative to `servers/roo-state-manager/`.
   `modelMap.{opus,sonnet,haiku,fable}`.
 - `env.ANTHROPIC_BASE_URL` is OBSERVE-ONLY (#4347): reported per seat by compare/snapshot,
   never allowed in `canon.keys` or `exceptions`.
+
+---
+
+<a id="export-data"></a>
+
+## export_data
+
+### Actions
+
+| action / target+format | does |
+|---|---|
+| `task` + `xml` / `debug` | export one task (XML, or debug parsing) — takes `taskId` |
+| `conversation` + `xml` / `markdown` | export a conversation (or its task tree) — takes `conversationId` |
+| `conversation` + `json` / `csv` | export a conversation skeleton (JSON or CSV) — takes `taskId` |
+| `project` + `xml` | export a project — takes `projectPath` |
+
+### Notes and pitfalls
+
+- Supported combinations: `task` (xml, debug), `conversation` (xml, json, csv, markdown),
+  `project` (xml); any other pair is refused as unsupported. Required IDs per combination:
+  conversation json/csv take `taskId`; conversation xml/markdown take `conversationId`;
+  task xml/debug take `taskId`; project takes `projectPath`. (`debug` is accepted for `task`
+  only — it is not a conversation format.)
+- `#2307`: conversation json/csv with an empty sequence (oversized session above the
+  discovery cap, or Tier-3 stub) fails with `EMPTY_CONVERSATION_SEQUENCE` instead of an
+  empty "successful" document.
+- `filePath` (`#2307`): output file path — RELATIVE, resolved against the MCP server process
+  CWD (the submodule tree), NOT the agent workspace. Absolute Windows paths are rejected by
+  the path guard (drive letter ":"). If omitted, returns content inline.
+- Gotcha: large exports (full conversations/projects) can time out — prefer `filePath`
+  output and/or `jsonVariant:light` + `truncationChars` for big targets.
+
+---
+
+<a id="roosync-diagnose"></a>
+
+## roosync_diagnose
+
+### Actions
+
+| action | does |
+|---|---|
+| `env` | environment and system diagnostics |
+| `debug` | reset the instance and load the dashboard (`verbose`) |
+| `reset` | reset the service instance (`confirm` required; `clearCache`) |
+| `test` | minimal test message round-trip |
+| `health` | skeleton cache Tier1/2/3 stats (the measured source is named in the message) plus the PostgreSQL conversation tier state/count that `list` serves — NOT cluster health; for cluster use `roosync_inventory` type="health" |
+| `lifecycle` | agent state machine (`#1320`) |
+| `recovery` | recovery-before-escalation decision (`#1320` — Recovery-Before-Escalation): classify an error, get the auto-heal action to execute once before escalating |
+| `analyze` | roadmap analysis (fused from `analyze_roosync_problems`) |
+| `best-practices` | MCP guide (`mcp_name`) |
+| `reload` | re-read `.env` credentials/endpoints into THIS live process |
+
+### Notes and pitfalls
+
+- `health`: skeleton cache Tier1/2/3 stats — the measured source is named in the message —
+  plus the PostgreSQL conversation tier state/count that `list` serves; NOT cluster health,
+  for cluster use `roosync_inventory` type="health".
+- `lifecycle` (#1320): the agent state machine.
+- `recovery` (#1320 — Recovery-Before-Escalation): classify an error, get the auto-heal
+  action to execute once before escalating.
+- `reload`: re-read `.env` credentials/endpoints into THIS live process — use after a fleet
+  key rotation instead of restarting the session; only lazily-read keys are reloadable,
+  everything else still needs a restart.
+- Gotcha: `analyze` auto-detects the roadmap path via `getSharedStatePath()` — pass
+  `roadmapPath` only if non-standard.

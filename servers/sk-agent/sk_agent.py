@@ -2675,7 +2675,7 @@ class SKAgentManager:
         """#3797: couple the call_agent wait_for ceiling to the model's client
         budget — the effective timeout is ``min`` of the chain, so a model
         granted ``request_timeout_s=600`` must not be cancelled by a lower
-        tool ceiling (default 120, review_pr tiers 60/180/300).
+        tool ceiling (default 120, review_pr tiers 60/300/300).
 
         Rule: ``ceiling = max(caller timeout, request_timeout_s + margin)``
         when the resolved model DECLARES ``request_timeout_s`` (None = not
@@ -4350,8 +4350,30 @@ def log_usage(
         pass
 
 
+def _payload_failure(payload: dict) -> str:
+    """Error text carried by a tool payload that reports a failure, else "".
+
+    sk-agent tools report most failures as DATA, not exceptions: a call_agent
+    timeout, a typed refusal (#4741/#4755/#4814) and an empty model response all
+    return ``{"error": ..., "status": "error"}``. Same rule as the turn envelope
+    (``"error" in result`` -> status error): a payload carrying an error, or the
+    error status, is a failed call (roo-extensions#4085, step 2 — the journal
+    wrote ``ok: true`` on 3 timeouts out of 3 on 30/11).
+    """
+    error = payload.get("error")
+    if error not in (None, ""):
+        return str(error)
+    if payload.get("status") == "error":
+        return "status=error"
+    return ""
+
+
 def track_usage(fn):
     """Log one usage record per call of an MCP tool, then return or re-raise.
+
+    A tool that returns an error payload (see ``_payload_failure``) is logged
+    ``ok: false`` with that error; its model and token usage stay on the record,
+    since a failed call still cost its completions.
 
     ``functools.wraps`` keeps ``__wrapped__``, so FastMCP still derives the
     tool schema from the original signature.
@@ -4373,6 +4395,7 @@ def track_usage(fn):
         # every completion of this call).
         model = None
         usage = None
+        failure = ""
         try:
             payload = json.loads(result) if isinstance(result, str) else result
             if isinstance(payload, dict):
@@ -4380,10 +4403,15 @@ def track_usage(fn):
                 usage = payload.get("usage")
                 if not isinstance(usage, dict):
                     usage = None
+                failure = _payload_failure(payload)
         except Exception:
             model = None
             usage = None
-        log_usage(fn.__name__, True, started, agent=agent, model=model, usage=usage)
+            failure = ""
+        log_usage(
+            fn.__name__, not failure, started, failure,
+            agent=agent, model=model, usage=usage,
+        )
         return result
 
     return wrapper
@@ -4767,6 +4795,12 @@ async def end_conversation(conversation_id: str) -> str:
     return f"Conversation '{conversation_id}' not found."
 
 
+# #5514: a tier >= 2 review carries its verdict as a field — the
+# synthesizer's JSON key (`"verdict": "APPROVE"`) or a `Verdict:` line —
+# never as the bare word: « no verdict can be issued » is a refusal.
+_REVIEW_VERDICT_FIELD = re.compile(r"\bverdict[\"'*\s]*[:=]", re.IGNORECASE)
+
+
 @mcp_server.tool()
 @track_usage
 async def review_pr(
@@ -4795,15 +4829,20 @@ async def review_pr(
         conversation: Override conversation ID. Uses tier default if empty.
         options: JSON string with overrides (model, max_rounds).
         timeout: Max seconds to wait, for every tier (0 = no limit). Default:
-            120, replaced by 60/180/300 by tier when left at 120.
+            120, replaced by 60/300/300 by tier when left at 120.
 
     Returns:
         JSON string with: response, agent_used, model_used, tier, duration_seconds.
         Tiers >= 2 add: conversation_used, conversation_type, agents_used (they
-        run the tier's multi-agent conversation preset, not a single agent).
+        run the tier's multi-agent conversation preset, not a single agent);
+        their model_used is the comma-joined models of the conversation's
+        agents.
         Errors carry an error_code: diff_fetch_failed (the diff could not be
-        fetched server-side), auto_invoke_exhausted or empty_model_response
-        (no output; with tool_rounds, auto_invoke_limit, round_index, usage).
+        fetched server-side), timeout (a tier >= 2 conversation outlived its
+        timeout), no_verdict (a tier >= 2 conversation answered without one;
+        raw_response keeps its text), auto_invoke_exhausted or
+        empty_model_response (no output; with tool_rounds,
+        auto_invoke_limit, round_index, usage).
         Tier 1 adds: diff_chars, diff_truncated.
     """
     import time
@@ -4909,7 +4948,10 @@ async def review_pr(
     # Tier-adaptive timeout: thinking models + tool calls need more time
     effective_timeout = timeout
     if timeout == 120:  # default value — override with tier-appropriate timeout
-        effective_timeout = {1: 60, 2: 180, 3: 300}.get(tier, 120)
+        # #5514: tier 2 raised 180 -> 300 s to match its documented 2-5 min
+        # window; a fixed tier-2 run measured 177.7 s (the first reviewer's
+        # tool rounds + recovery alone took 122 s).
+        effective_timeout = {1: 60, 2: 300, 3: 300}.get(tier, 120)
 
     # #1587 (tier routing): tiers >= 2 are multi-agent conversation presets —
     # they must run through the ConversationRunner. The previous code passed
@@ -4934,6 +4976,8 @@ async def review_pr(
         except asyncio.TimeoutError:
             result = {
                 "error": f"review_pr tier {tier} conversation timed out after {effective_timeout}s",
+                # #5514: typed — a timeout is branchable, its message is not.
+                "error_code": "timeout",
                 "timeout": effective_timeout,
             }
     else:
@@ -4990,10 +5034,34 @@ async def review_pr(
             **diff_fields,
         }, indent=2, ensure_ascii=False)
 
+    if tier >= 2 and not _REVIEW_VERDICT_FIELD.search(str(response_text)):
+        # #5514: a synthesizer handed the reviewers' announcements answers
+        # with one ("I'll fetch the PR data...") — a failure, typed, its
+        # text kept, never a successful-looking review. The verdict is a
+        # FIELD (the synthesizer's JSON key, or a `Verdict:` line): the bare
+        # word passes a refusal ("no verdict can be issued") for a review.
+        return json.dumps({
+            "error": f"review_pr tier {tier} conversation returned no verdict",
+            "error_code": "no_verdict",
+            "agent_used": agent_id,
+            "tier": tier,
+            "duration_seconds": elapsed,
+            "timeout_used": effective_timeout,
+            "conversation_used": conv_id,
+            "raw_response": str(response_text)[:2000],
+            **forwarded,
+            **diff_fields,
+        }, indent=2, ensure_ascii=False)
+
+    # #5514: a tier >= 2 conversation has no single model_used — its
+    # ConversationRunner reports models_used (distinct ids, agent order).
+    model_used = result.get("model_used", "") if isinstance(result, dict) else ""
+    if not model_used and isinstance(result, dict):
+        model_used = ", ".join(result.get("models_used") or [])
     payload = {
         "response": response_text,
         "agent_used": agent_id,
-        "model_used": result.get("model_used", "") if isinstance(result, dict) else "",
+        "model_used": model_used,
         "tier": tier,
         "duration_seconds": elapsed,
     }

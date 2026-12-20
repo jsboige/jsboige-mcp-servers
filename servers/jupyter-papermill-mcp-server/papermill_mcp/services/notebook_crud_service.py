@@ -1009,3 +1009,65 @@ class NotebookCRUDService:
         except Exception as e:
             logger.error(f"Error normalizing papermill paths in notebook {path}: {e}")
             raise
+
+    async def set_kernelspec(
+        self,
+        path: Union[str, Path],
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.kernelspec`` of a notebook, changing no other byte.
+
+        Only the kernelspec block changes: the cells, the outputs and every
+        other byte of the file are written back as they were read (#5462).
+        A ``dry_run`` reports the block a real call would write, and rewrites
+        nothing.
+
+        Args:
+            path: Path to the notebook file
+            name: Name of the kernel
+            display_name: Display name of the kernel; None keeps or derives it
+            language: Language of the kernel; None keeps or derives it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with the operation result: ``changed`` (the file was
+            rewritten), ``would_change``, ``created`` (the block was absent
+            and is added), ``dry_run``, ``before`` and ``after`` (the block as
+            it was and as written)
+
+        Raises:
+            FileNotFoundError: If notebook file doesn't exist
+            ValueError: If ``name`` is not a kernel name or the block cannot
+                be spliced without ambiguity
+        """
+        try:
+            # Resolve path against workspace
+            resolved_path = Path(self.resolve_path(path))
+            logger.info(
+                f"Setting kernelspec of notebook: {path} -> {resolved_path} "
+                f"(name={name!r}, dry_run={dry_run})"
+            )
+
+            # One writer at a time on this notebook (#4716)
+            with self._lock_for(resolved_path):
+                result = FileUtils.set_kernelspec(
+                    resolved_path,
+                    name,
+                    display_name=display_name,
+                    language=language,
+                    dry_run=dry_run,
+                )
+
+            logger.info(
+                f"Kernelspec of {path}: changed={result['changed']} "
+                f"created={result['created']} after={result['after']}"
+            )
+            return {"path": str(path), "success": True, **result}
+
+        except Exception as e:
+            logger.error(f"Error setting kernelspec of notebook {path}: {e}")
+            raise

@@ -254,7 +254,7 @@ def test_a_walled_build_defers_bare_with_one_call_spent(monkeypatch):
     plan_cells = [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8)]
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         return {"response": "", "error": WALL, "conversation_id": "cx"}
 
@@ -271,7 +271,7 @@ def test_a_walled_format_repair_hands_the_refusal_back(monkeypatch):
     caller must see the REFUSAL: handed the original error-less answer, it would name the
     grain `unparsed` and fail it."""
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         return {"response": "", "error": WALL, "conversation_id": "cx"}
 
     monkeypatch.setattr(d, "sk_call_retry", fake)

@@ -406,3 +406,38 @@ class TestTool:
         assert result["error_type"] == "FileNotFoundError"
         assert result["path"] == missing
         assert result["error"]
+
+
+class TestWriteLock:
+    """#4716 pinned on normalize_papermill_paths (ms#2217 follow-up).
+
+    The rewrite must run under the notebook's per-path write lock. No other
+    test fails if the ``with self._lock_for(resolved_path)`` line disappears:
+    this spy runs inside FileUtils.normalize_papermill_paths and reads the
+    service's own lock for that file -- held during the rewrite, free again
+    once the call returns.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_rewrite_runs_under_the_per_path_write_lock(
+        self, service, tmp_path, monkeypatch
+    ):
+        path, _ = _write(tmp_path, _notebook(WINDOWS_INPUT, POSIX_OUTPUT))
+        crud = service.crud_service
+        lock = crud._lock_for(str(path))
+        real = FileUtils.normalize_papermill_paths
+        held_during_rewrite = []
+
+        def spy(p):
+            held_during_rewrite.append(lock.locked())
+            return real(p)
+
+        monkeypatch.setattr(FileUtils, "normalize_papermill_paths", staticmethod(spy))
+
+        result = await service.normalize_papermill_paths(str(path))
+
+        assert result["changed"] is True
+        assert held_during_rewrite == [True], (
+            "the rewrite ran outside the notebook's per-path lock (#4716)"
+        )
+        assert not lock.locked(), "the per-path lock must be released after the rewrite"

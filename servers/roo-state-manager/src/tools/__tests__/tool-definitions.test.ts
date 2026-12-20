@@ -591,6 +591,20 @@ describe('tool-definitions.ts — Schema Validation', () => {
         });
     });
 
+    // jsboige-mcp-servers#2235 — same class as #5208: the pitfall lives in the notes the
+    // served description points to (the published schema is under a size ratchet, so the
+    // parameter descriptions cannot carry it). A `view` paged with startIndex/endIndex
+    // used to render the whole thread; the handler test pins the refusal, this pins the
+    // note that tells the caller which parameters page a `view`.
+    describe('#2235 drift-guard — conversation_browser notes name the summarize-only range', () => {
+        it('served notes say startIndex/endIndex are summarize-only and name the view bounds', () => {
+            expect(conversationBrowserDefinition.description).toContain('docs/TOOL-CONTRACT-NOTES.md#conversation-browser');
+            const notes = readFileSync(new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url), 'utf-8');
+            expect(notes).toMatch(/`startIndex`\/`endIndex` are `summarize`-only/);
+            expect(notes).toMatch(/`view` refuses them[^]*?`messageStart`[^]*?`messageEnd`/);
+        });
+    });
+
     // #5208 — same class as #1038/#3254/#4352, on the DESCRIPTION: the #4769
     // (relay mode) and #5201 (per-request fallback) corrections were written
     // into the tool object's description, which tools/list never serves. The
@@ -746,5 +760,147 @@ describe('tool-definitions.ts — Schema Validation', () => {
             expect(props.dry_run?.description).toMatch(/INVERTED default for index_code_supplement/i);
             expect(props.dry_run?.description).toMatch(/dry_run=TRUE/);
         });
+    });
+});
+
+// #5341 lot 3 — the published descriptions of export_data and roosync_diagnose carry no
+// issue number and point to the notes; what they no longer carry must live in the notes.
+// Review of #2200 (NanoClaw 17/12, web1 18/12): the wire is pinned by its facts, not by
+// its shape, and the notes are read section by section, one fact per assertion.
+describe('#5341 lot 3 — export_data and roosync_diagnose compacted descriptions', () => {
+    // CRLF in a Windows checkout, LF in CI: one line holds one fact in both.
+    const notes = readFileSync(new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url), 'utf-8').replace(/\r\n/g, '\n');
+    const exportAnchor = notes.indexOf('<a id="export-data"></a>');
+    const diagnoseAnchor = notes.indexOf('<a id="roosync-diagnose"></a>');
+
+    /** The notes of one tool: from its anchor to the next anchor (to the end of the file for the last one). */
+    const notesOf = (anchor: number, until: number): string => notes.slice(anchor, until);
+    /** The same text on one line: a fact may wrap, its tokens must not depend on where. */
+    const unwrapped = (text: string): string => text.replace(/\n\s*/g, ' ');
+    const actionEnum = ((roosyncDiagnoseDefinition.inputSchema.properties as Record<string, { enum?: string[] }>).action?.enum ?? []);
+
+    it('export_data description is compact, issue-free and points to its notes section', () => {
+        const d = exportDataDefinition.description;
+        expect(d.length).toBeLessThanOrEqual(400);
+        expect(d).not.toMatch(/#\d{2,}/);
+        expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#export-data');
+        expect(d).toContain('jsonVariant:light');
+    });
+
+    it('roosync_diagnose description is compact, issue-free and points to its notes section', () => {
+        const d = roosyncDiagnoseDefinition.description;
+        expect(d.length).toBeLessThanOrEqual(400);
+        expect(d).not.toMatch(/#\d{2,}/);
+        expect(d).toContain('docs/TOOL-CONTRACT-NOTES.md#roosync-diagnose');
+    });
+
+    it('export_data filePath parameter description carries no issue reference', () => {
+        const props = exportDataDefinition.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.filePath?.description).not.toMatch(/#\d{2,}/);
+    });
+
+    it('export_data taskId parameter description does not claim a conversation debug format', () => {
+        const props = exportDataDefinition.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.taskId?.description).not.toMatch(/debug/);
+    });
+
+    // The wire — the facts a model reads without opening the notes.
+    it('export_data description states which ID each target/format combination takes', () => {
+        // Same facts as validateTargetFormat and validateRequiredParams (src/tools/export/export-data.ts).
+        const d = exportDataDefinition.description;
+        expect(d).toContain('Targets: task (xml, debug), conversation (xml/json/csv/markdown), project (xml).');
+        expect(d).toContain('IDs: task xml/debug and conversation json/csv -> taskId;');
+        expect(d).toContain('conversation xml/markdown -> conversationId;');
+        expect(d).toContain('project -> projectPath.');
+    });
+
+    it('export_data parameter descriptions name the same required IDs as the description', () => {
+        const props = exportDataDefinition.inputSchema.properties as Record<string, { description?: string }>;
+        expect(props.taskId?.description).toBe('Required for task target, or conversation with json/csv');
+        expect(props.conversationId?.description).toBe('Required for conversation with xml/markdown');
+        expect(props.projectPath?.description).toBe('Required for project');
+    });
+
+    it('export_data description keeps the large-export pitfall on the wire', () => {
+        expect(exportDataDefinition.description).toContain('Big exports may time out: prefer filePath and/or jsonVariant:light + truncationChars.');
+    });
+
+    it('roosync_diagnose description names exactly the actions its schema publishes', () => {
+        const d = roosyncDiagnoseDefinition.description;
+        const listed = d
+            .slice(d.indexOf('Actions: ') + 'Actions: '.length, d.indexOf('. Notes & pitfalls:'))
+            .replace(/\([^()]*\)/g, '')
+            .split(',')
+            .map((item) => item.trim());
+        expect(listed).toEqual(actionEnum);
+    });
+
+    it('roosync_diagnose description keeps cluster health and the reload limit on the wire', () => {
+        const d = roosyncDiagnoseDefinition.description;
+        expect(d).toContain('PostgreSQL conversation tier - NOT cluster health: use roosync_inventory type="health"');
+        // The pointer must name a type that roosync_inventory really serves.
+        const inventoryTypes = (roosyncInventoryDefinition.inputSchema.properties as Record<string, { enum?: string[] }>).type?.enum;
+        expect(inventoryTypes).toContain('health');
+        expect(d).toContain('re-read .env credentials/endpoints into THIS live process; only lazily-read keys');
+    });
+
+    // The notes — read section by section, so a token of one tool cannot be served by another.
+    it('the notes carry one section per tool, export_data first', () => {
+        expect(exportAnchor).toBeGreaterThan(-1);
+        expect(diagnoseAnchor).toBeGreaterThan(exportAnchor);
+    });
+
+    it('export_data notes keep the supported combinations', () => {
+        const section = unwrapped(notesOf(exportAnchor, diagnoseAnchor));
+        expect(section).toContain('`task` (xml, debug), `conversation` (xml, json, csv, markdown), `project` (xml); any other pair is refused as unsupported.');
+        expect(section).toContain('(`debug` is accepted for `task` only — it is not a conversation format.)');
+    });
+
+    it('export_data notes keep the ID each combination requires, in the table and in the note', () => {
+        const section = notesOf(exportAnchor, diagnoseAnchor);
+        // The table: one line per combination.
+        expect(section).toMatch(/^\| `task` \+ `xml` \/ `debug` \|.*takes `taskId` \|$/m);
+        expect(section).toMatch(/^\| `conversation` \+ `xml` \/ `markdown` \|.*takes `conversationId` \|$/m);
+        expect(section).toMatch(/^\| `conversation` \+ `json` \/ `csv` \|.*takes `taskId` \|$/m);
+        expect(section).toMatch(/^\| `project` \+ `xml` \|.*takes `projectPath` \|$/m);
+        // The note below says the same in prose.
+        expect(section).toContain('conversation json/csv take `taskId`; conversation xml/markdown take `conversationId`;');
+        expect(section).toContain('task xml/debug take `taskId`; project takes `projectPath`.');
+    });
+
+    it('export_data notes keep its three pitfalls', () => {
+        const section = unwrapped(notesOf(exportAnchor, diagnoseAnchor));
+        // #2307: no empty "successful" document
+        expect(section).toContain('fails with `EMPTY_CONVERSATION_SEQUENCE` instead of an empty "successful" document');
+        // #2307: where filePath lands, and what the path guard refuses
+        expect(section).toContain('output file path — RELATIVE, resolved against the MCP server process CWD (the submodule tree), NOT the agent workspace.');
+        expect(section).toContain('Absolute Windows paths are rejected by the path guard (drive letter ":"). If omitted, returns content inline.');
+        // Large exports
+        expect(section).toContain('large exports (full conversations/projects) can time out — prefer `filePath` output and/or `jsonVariant:light` + `truncationChars` for big targets.');
+    });
+
+    it('roosync_diagnose notes keep one line per published action', () => {
+        const section = notesOf(diagnoseAnchor, notes.length);
+        expect(actionEnum).toHaveLength(10);
+        for (const action of actionEnum) {
+            expect(section, `no table line for action "${action}"`).toMatch(new RegExp(`^\\| \`${action}\` \\| .+ \\|$`, 'm'));
+        }
+    });
+
+    it('roosync_diagnose notes keep what the description no longer carries', () => {
+        const section = unwrapped(notesOf(diagnoseAnchor, notes.length));
+        // health: what it measures, and where cluster health lives
+        expect(section).toContain('the measured source is named in the message');
+        expect(section).toContain('PostgreSQL conversation tier state/count that `list` serves');
+        expect(section).toContain('NOT cluster health, for cluster use `roosync_inventory` type="health".');
+        // reset: the confirmation and the cache flag
+        expect(section).toContain('(`confirm` required; `clearCache`)');
+        // recovery: one auto-heal attempt before an escalation
+        expect(section).toContain('get the auto-heal action to execute once before escalating');
+        // reload: when to use it, and what it cannot reload
+        expect(section).toContain('use after a fleet key rotation instead of restarting the session');
+        expect(section).toContain('only lazily-read keys are reloadable, everything else still needs a restart.');
+        // analyze: the roadmap path is detected unless the caller passes one
+        expect(section).toContain('auto-detects the roadmap path via `getSharedStatePath()` — pass `roadmapPath` only if non-standard.');
     });
 });

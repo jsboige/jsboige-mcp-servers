@@ -193,7 +193,7 @@ export function contentMatchCacheKey(workspace: string): string {
 export interface ContentMatchDetails {
 	jaccard: number; jaccard_threshold: number;
 	overlap?: number; overlap_threshold?: number;
-	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap';
+	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap' | 'writer';
 	selection_basis?: 'score' | 'liveness' | 'writer';
 	liveness_ratio?: number; liveness_checked_paths?: number;
 	liveness_flipped_selection?: boolean;
@@ -771,16 +771,9 @@ async function tryTextFallback(
 			],
 		};
 
-		if (directoryPrefix) {
-			const normalizedPrefix = directoryPrefix.replace(/\\/g, '/').replace(/^\.\//, '');
-			const segments = normalizedPrefix.split('/').filter(Boolean).slice(0, 5);
-			if (segments.length > 0) {
-				filter.must = segments.map((segment, index) => ({
-					key: `pathSegments.${index}`,
-					match: { value: segment }
-				}));
-			}
-		}
+		// #5493: NO `pathSegments` must here — ws-* points carry none (see
+		// directoryPrefixSegments). The prefix is post-filtered on filePath below.
+		const prefixSegments = directoryPrefix ? directoryPrefixSegments(directoryPrefix) : [];
 
 		// Over-fetch so token-matching has headroom
 		const overFetch = Math.min(limit * 4, 200);
@@ -795,7 +788,12 @@ async function tryTextFallback(
 
 		// Score by token-match count (case-insensitive, whole-word-ish)
 		const scored: { point: any; score: number; matchedTokens: string[] }[] = [];
+		let prefixFilteredOut = 0;
 		for (const p of points) {
+			if (prefixSegments.length > 0 && !filePathMatchesDirectoryPrefix(String(p.payload?.filePath || ''), prefixSegments)) {
+				prefixFilteredOut++;
+				continue;
+			}
 			const codeChunk = String(p.payload?.codeChunk || '');
 			const lowerChunk = codeChunk.toLowerCase();
 			const matched: string[] = [];
@@ -839,6 +837,18 @@ async function tryTextFallback(
 					original_search_mode: 'semantic',
 					actual_search_mode: 'text',
 					results_count: results.length,
+					// #5493: report what the directory_prefix filter did on this fallback.
+					...(prefixSegments.length > 0 ? {
+						directory_prefix_filter: {
+							prefix: directoryPrefix,
+							segments: prefixSegments,
+							applied: 'filePath',
+							candidates_filtered_out: prefixFilteredOut,
+							...(prefixFilteredOut > 0 && results.length === 0 ? {
+								directory_prefix_warning: `directory_prefix '${directoryPrefix}' excluded all ${prefixFilteredOut} candidate(s) returned by scroll: none carries a filePath under that prefix.`
+							} : {}),
+						},
+					} : {}),
 					results,
 					warning: 'Embedding service unreachable. This is a token-match fallback, NOT a semantic search. Results are ranked by substring match count, not by concept similarity.',
 				}, null, 2)
@@ -875,6 +885,46 @@ export interface CodebaseSearchArgs {
 const DEFAULT_LIMIT = 15;
 const MAX_LIMIT = 50;
 const DEFAULT_MIN_SCORE = 0.5;
+
+// #5493 — directory_prefix on ws-* collections.
+// Points written by runWsIndexWriter (toZooPointPayload, Zoo parity #4736) carry
+// filePath, codeChunk, startLine, endLine, segmentHash — NO `pathSegments`.
+// A Qdrant `must: pathSegments.N` filter therefore matched only the residue of an
+// older indexer and returned 0 on the live corpus. The query now goes out
+// prefix-free and over-sampled; the prefix is enforced after retrieval on the
+// normalized `filePath` of every candidate (segment-wise — `context` never
+// matches `context_extra`), and the response reports what the filter did.
+const PREFIX_OVERFETCH_FACTOR = 10;
+const PREFIX_OVERFETCH_CAP = 500;
+
+/** #5493: normalize a directory_prefix into comparable lowercase path segments. */
+export function directoryPrefixSegments(prefix: string): string[] {
+	return prefix
+		.replace(/\\/g, '/')
+		.replace(/^\.\//, '')
+		.split('/')
+		.filter(Boolean)
+		.map((segment) => segment.toLowerCase());
+}
+
+/**
+ * #5493: true when `filePath` lives under the prefix. Segment-wise, never a bare
+ * string prefix; separators and case are normalized (Windows corpora store
+ * native `\` relative paths). Empty prefix segments = no filter.
+ */
+export function filePathMatchesDirectoryPrefix(filePath: string, prefixSegments: string[]): boolean {
+	if (prefixSegments.length === 0) return true;
+	const parts = filePath
+		.replace(/\\/g, '/')
+		.replace(/^\.\//, '')
+		.split('/')
+		.filter(Boolean);
+	if (parts.length < prefixSegments.length) return false;
+	for (let i = 0; i < prefixSegments.length; i++) {
+		if (parts[i].toLowerCase() !== prefixSegments[i].toLowerCase()) return false;
+	}
+	return true;
+}
 
 /**
  * Définition de l'outil MCP codebase_search
@@ -1470,6 +1520,12 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 	// no lower-ranked hits from other files to backfill the freed slots. 3× the requested limit
 	// (capped at MAX_LIMIT) is enough cross-file headroom; the HNSW cost (hnsw_ef) is unchanged.
 	const fetchLimit = Math.min(effectiveLimit * 3, MAX_LIMIT);
+	// #5493: directory_prefix is a post-filter on filePath (ws-* points have no
+	// pathSegments), so the Qdrant candidate pool is over-sampled when it is set.
+	const prefixSegments = directory_prefix ? directoryPrefixSegments(directory_prefix) : [];
+	const queryLimit = prefixSegments.length > 0
+		? Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP)
+		: fetchLimit;
 
 	// #4880: the cache entry THIS call served its resolution from (null when the
 	// resolution was fresh). If the collection turns out to be gone (404), the entry
@@ -1654,14 +1710,15 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// A live probe read `jaccard: 0.167 < threshold 0.6` alongside
 				// resolved_by=content-match as self-contradictory — it isn't (the
 				// overlap/containment path accepted), but the reader had to re-derive the
-				// gate from source to know that. accepted_via says it in one field.
+				// gate from source to know that. accepted_via says it in one field — as
+				// the service computes it, a writer second chance included (#5443).
 				contentMatchDetails = {
 					jaccard: contentMatch.jaccard,
 					jaccard_threshold: CONTENT_MATCH_MIN_JACCARD,
 					overlap: contentMatch.overlap,
 					overlap_threshold: CONTENT_MATCH_MIN_OVERLAP,
 					shared_discriminant_dirs: contentMatch.sharedDiscriminants,
-					accepted_via: contentMatch.jaccard >= CONTENT_MATCH_MIN_JACCARD ? 'jaccard' : 'overlap',
+					accepted_via: contentMatch.accepted_via,
 					// #2609 grain 3: what selected the served collection among accepted
 					// candidates — liveness (share of sampled paths alive under this
 					// workspace) or structural score — plus the winner's liveness numbers.
@@ -1842,8 +1899,14 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			throw tagged;
 		}
 
-		// 4. Construire le filtre si directory_prefix fourni
-		let filter: any = {
+		// 4. Filtre de base. #5493 : directory_prefix n'est PLUS traduit en
+		// `pathSegments.N` ici — les points ws-* écrits par runWsIndexWriter
+		// (toZooPointPayload, parité Zoo #4736) n'ont PAS de `pathSegments` : le
+		// filtre ANN ne matchait que le résidu d'un indexeur antérieur et la
+		// réponse sortait vide sans le dire. Le préfixe est appliqué plus bas sur
+		// le `filePath` normalisé de chaque candidat (segment par segment), la
+		// requête étant sur-échantillonnée (queryLimit).
+		const filter: any = {
 			must_not: [
 				{ key: 'type', match: { value: 'metadata' } },
 				// #1178: Exclude roo-code/ submodule (reference only)
@@ -1852,25 +1915,6 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				{ key: 'pathSegments.0', match: { value: 'i18n' } },
 			]
 		};
-
-		if (directory_prefix) {
-			// Normaliser le préfixe de répertoire
-			const normalizedPrefix = directory_prefix.replace(/\\/g, '/').replace(/^\.\//, '');
-			const segments = normalizedPrefix.split('/').filter(Boolean);
-
-			if (segments.length > 0) {
-				// Qdrant only indexes pathSegments.0 through pathSegments.4 (5 levels).
-				// Filtering on unindexed levels with HNSW approximate search returns 0 results
-				// because post-filter on ANN candidates eliminates everything.
-				// Cap at 5 segments to match the indexed depth. (#797)
-				const MAX_INDEXED_DEPTH = 5;
-				const cappedSegments = segments.slice(0, MAX_INDEXED_DEPTH);
-				filter.must = cappedSegments.map((segment, index) => ({
-					key: `pathSegments.${index}`,
-					match: { value: segment }
-				}));
-			}
-		}
 
 		// 5. Effectuer la recherche
 		// #2267: Use native Qdrant timeout (seconds) to prevent indefinite hangs.
@@ -1893,7 +1937,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			query: queryVector,
 			filter: filter,
 			score_threshold: effectiveMinScore,
-			limit: fetchLimit,
+			limit: queryLimit,
 			params: {
 				hnsw_ef: 256,
 				exact: false
@@ -1943,7 +1987,20 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const supplementPoints: any[] = (supplement.points || [])
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
 			.map((p: any) => ({ ...p, __supplement: true }));
-		const pooledHits: any[] = [...rawHits, ...supplementPoints];
+		const candidateHits: any[] = [...rawHits, ...supplementPoints];
+		// #5493: directory_prefix is enforced HERE, on the normalized filePath of
+		// every candidate (main + supplement) — never as a pathSegments ANN filter,
+		// since ws-* points carry no pathSegments. Counts feed
+		// directory_prefix_filter below so an emptied response says why.
+		let directoryPrefixFiltered = 0;
+		let pooledHits: any[] = candidateHits;
+		if (prefixSegments.length > 0) {
+			pooledHits = candidateHits.filter((p: any) => {
+				if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
+				directoryPrefixFiltered++;
+				return false;
+			});
+		}
 
 		const liveHits: any[] = [];
 		let deadPathsFiltered = 0;
@@ -2424,6 +2481,23 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			results_count: results.length,
 			min_score_used: effectiveMinScore,
+			// #5493: what directory_prefix did — applied on filePath after retrieval
+			// (ws-* points carry no pathSegments), how many candidates it matched or
+			// eliminated, and an explicit warning when it eliminated EVERYTHING
+			// (an empty list must never be silent about a filter that emptied it).
+			...(prefixSegments.length > 0 ? {
+				directory_prefix_filter: {
+					prefix: directory_prefix,
+					segments: prefixSegments,
+					applied: 'filePath',
+					query_limit: queryLimit,
+					candidates_matched: pooledHits.length,
+					candidates_filtered_out: directoryPrefixFiltered,
+				},
+				...(directoryPrefixFiltered > 0 && pooledHits.length === 0 ? {
+					directory_prefix_warning: `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${queryLimit} candidate(s)). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`
+				} : {}),
+			} : {}),
 			// #2609/#2554: dead-path filtering observability
 			...(deadPathsFiltered > 0 ? { dead_paths_filtered: deadPathsFiltered } : {}),
 			// tests-rank-reranking: test-file re-ranking observability — how many returned hits had the

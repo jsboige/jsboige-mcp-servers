@@ -258,7 +258,7 @@ def test_create_segments_assembles_and_reports(monkeypatch):
               for i in range(0, 10, D.CREATE_SEGMENT)]
     calls = []
 
-    async def fake_retry(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake_retry(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         return {"response": "```json\n" + json.dumps(canned.pop(0)) + "\n```",
                 "conversation_id": "cx"}
@@ -271,7 +271,7 @@ def test_create_segments_assembles_and_reports(monkeypatch):
     assert [s["got"] for s in rec["segments"]] == [8, 2]
     assert out["notes"] == "assembled from 2 segments"
 
-    async def fake_dead(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake_dead(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         # ends with a closed fence and no JSON inside: an UNPARSABLE answer, not a
         # truncated one — the bisect path must NOT fire for this
         return {"response": "voilà le code\n```\n{ incomplet\n```", "conversation_id": "cx"}
@@ -297,7 +297,7 @@ def test_count_exact_idx_less_plan_is_sequentially_addressable(monkeypatch):
               for _ in range(0, 1)]
     # answer every asked idx back from the tranche actually sent (the schema literal
     # at the end of the prompt carries "<index du plan>", not digits — safe to grep all)
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         import re as _re
         asked = sorted(int(m) for m in _re.findall(r'"idx":\s*(\d+)', prompt))
         return {"response": "```json\n" + json.dumps(
@@ -343,7 +343,7 @@ def test_create_segments_short_segment_repaired(monkeypatch):
     ]}
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         return {"response": "```json\n" + json.dumps(first if not calls[1:] else repair)
                 + "\n```", "conversation_id": "cx"}
@@ -369,7 +369,7 @@ def test_create_segments_short_segment_fails_fast(monkeypatch):
     half = {"cells": [{"idx": 6, "cell_type": "markdown", "source": "s6"}]}
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         return {"response": "```json\n" + json.dumps(first if not calls[1:] else half)
                 + "\n```", "conversation_id": "cx"}
@@ -391,7 +391,7 @@ def test_create_segments_failed_repair_call_is_not_a_short_segment(monkeypatch):
                        for c in plan_cells if c["idx"] not in (6, 7)]}
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         if stage.endswith("+repair"):
             return {"error": ("Error code: 400 - {'error': {'message': \"invalid params, "
@@ -426,7 +426,7 @@ def test_create_segments_truncated_bisects_once(monkeypatch):
                     for c in plan_cells[4:]]}
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append((stage, max_tokens))
         if stage == "2-build+0":
             # truncated: no closing fence, ends mid-string — exactly the 18/11 shape
@@ -450,7 +450,7 @@ def test_create_segments_truncated_half_fails_named(monkeypatch):
     never silently."""
     plan_cells = [{"idx": i, "cell_type": "markdown", "titre": f"c{i}"} for i in range(8)]
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         return {"response": '```json\n{"cells":[{"idx":2,"source": "coupé',
                 "conversation_id": "cx"}
 
@@ -491,7 +491,7 @@ def test_create_segments_timeout_bisects_once(monkeypatch):
               for h, cells in (("h0", plan_cells[:4]), ("h1", plan_cells[4:]))}
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         if stage == "2-build+0":
             return {"response": "", "error": MGS28_TIMEOUT, "conversation_id": "cx"}
@@ -510,7 +510,7 @@ def test_create_segments_timeout_bisects_once(monkeypatch):
 def test_create_segments_truncation_cause_recorded(monkeypatch):
     plan_cells = [{"idx": i, "cell_type": "markdown", "titre": f"c{i}"} for i in range(4)]
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         if stage == "2-build+0":
             return {"response": '```json\n{"cells":[{"idx":0,"source": "coupé',
                     "conversation_id": "cx"}
@@ -530,7 +530,7 @@ def test_create_segments_timed_out_half_fails_named(monkeypatch):
     operator reads 'too slow for the budget', not 'the wiring broke'."""
     plan_cells = [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8)]
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         return {"response": "", "error": MGS28_TIMEOUT, "conversation_id": "cx"}
 
     monkeypatch.setattr(D, "sk_call_retry", fake)
@@ -548,7 +548,7 @@ def test_create_segments_other_call_failure_never_bisects(monkeypatch):
                           "retry after 3600s", "deferred-by-capacity-gate")):
         calls = []
 
-        async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, _e=err):
+        async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, _e=err, **kw):
             calls.append(stage)
             return {"response": "", "error": _e, "conversation_id": "cx"}
 

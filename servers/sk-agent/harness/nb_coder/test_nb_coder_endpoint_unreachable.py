@@ -181,7 +181,7 @@ def test_a_cut_build_defers_bare_with_one_call_spent(monkeypatch):
     plan_cells = [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8)]
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         return {"response": "", "error": CUT, "conversation_id": "cx"}
 
@@ -199,7 +199,7 @@ def test_a_cut_half_of_a_bisected_build_defers_bare(monkeypatch):
     plan_cells = [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8)]
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         if stage == "2-build+0":
             return {"response": '```json\n{"cells":[{"idx":0,"source": "coupé',
@@ -212,8 +212,10 @@ def test_a_cut_half_of_a_bisected_build_defers_bare(monkeypatch):
     assert calls == ["2-build+0", "2-build+0+h0"]
     assert rec["verdict"].startswith("deferred-by-endpoint-unreachable: ")
     # the truncated first answer was BISECTED, not format-repaired (it would be cut again),
-    # and the half that met the cut ended the segment: no bisect bookkeeping is written
-    assert "format_repairs" not in rec and "bisected" not in rec
+    # and the half that met the cut ended the segment. Review 6427171421 P3: the bisect
+    # bookkeeping is written when the bisect is entered, so this dead grain still records it.
+    assert "format_repairs" not in rec
+    assert rec["bisected"] == [0] and rec["bisect_cause"] == {"0": "truncated"}
 
 
 def test_a_time_budget_keeps_its_own_verdict_next_to_the_cut(monkeypatch):
@@ -221,7 +223,7 @@ def test_a_time_budget_keeps_its_own_verdict_next_to_the_cut(monkeypatch):
     timeout, because a smaller tranche cures it — pinned since 20/11 (MGS-28)."""
     plan_cells = [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8)]
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         return {"response": "", "error": TIMEOUT, "conversation_id": "cx"}
 
     monkeypatch.setattr(d, "sk_call_retry", fake)
@@ -235,7 +237,7 @@ def test_a_cut_format_repair_hands_the_refusal_back(monkeypatch):
     caller must see the REFUSAL: handed the original error-less answer, it would name the
     grain `unparsed` and fail it."""
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         return {"response": "", "error": CUT, "conversation_id": "cx"}
 
     monkeypatch.setattr(d, "sk_call_retry", fake)
@@ -255,7 +257,7 @@ def test_the_spec_turn_defers_bare(monkeypatch, tmp_path, err, verdict):
     there came out `spec-call-failed: …` — a failure for a refusal that says retry."""
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, model=None, **kw):
         calls.append(stage)
         return {"response": "", "error": err, "conversation_id": "cx"}
 
@@ -294,7 +296,7 @@ def test_a_cut_revision_round_defers_the_run_and_keeps_the_reject(monkeypatch, t
     async def fake_sessions(out_dir):
         yield "SK", "PM"
 
-    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None, **kw):
         calls.append(stage)
         return {"response": "", "error": CUT, "conversation_id": "cx"}
 

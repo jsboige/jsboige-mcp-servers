@@ -182,7 +182,7 @@ TIMEOUT = {"response": "", "error": "APITimeoutError('Request timed out.')",
 
 
 def _fake_retry(monkeypatch, first, calls):
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         if stage == "2-build+0":
             return dict(first)
@@ -297,6 +297,69 @@ def test_the_exhausted_loop_variant_keeps_its_fresh_retry_on_a_tranche(monkeypat
     assert [c["stage"] for c in rec["calls"]] == ["2-build+8", "2-build+8-retry"]
 
 
+# ---- e: a ONE-CELL tranche is never bisected — the noted retry is its cure -------------
+# Review 6422478474 P2 (po-2024) / 6427171421 P2 (owner): len(seg) == 1 gave halves
+# [[seg[0]], []], so the only half asked was the tranche itself — same prompt, same
+# conversation, same cap — and the fresh retry with RETRY_NOTE was skipped. Scope measured
+# by the review: the last tranche whenever n ≡ 1 (mod 8), and a one-cell half of a two-cell
+# tranche. The remedy: len(seg) == 1 -> no bisect (no smaller tranche exists); the fresh
+# retry with the note — a DIFFERENT prompt — is the cure.
+def test_a_one_cell_tranche_empty_at_the_cap_takes_the_noted_retry_never_a_same_prompt_reask(monkeypatch):
+    seen = []
+    one = PLAN[:1]
+    _script_sk(monkeypatch, [_empty_at(CAP), _cells(one)], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, one, 1, ""))
+    assert [c["idx"] for c in out["cells"]] == [0]
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0-retry"]
+    assert d.RETRY_NOTE in seen[1]["prompt"] and d.RETRY_NOTE not in seen[0]["prompt"]
+    assert [s["max_tokens"] for s in seen] == [CAP, CAP]
+    assert "bisected" not in rec and "verdict" not in rec
+
+
+def test_the_last_tranche_when_n_is_one_mod_eight_takes_the_noted_retry(monkeypatch):
+    """n = 9: tranches of 8 then 1 (`2-build+8`). The one-cell tranche is retried with the
+    note, never re-asked identically as `+h0`."""
+    seen = []
+    plan9 = [{"idx": i, "cell_type": "markdown", "titre": f"c{i}"} for i in range(9)]
+    _script_sk(monkeypatch, [_cells(plan9[:8]), _empty_at(CAP), _cells(plan9[8:])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, plan9, 9, ""))
+    assert [c["idx"] for c in out["cells"]] == list(range(9))
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8-retry"]
+    assert d.RETRY_NOTE in seen[2]["prompt"]
+    assert "bisected" not in rec and "verdict" not in rec
+
+
+def test_a_one_cell_tranche_still_empty_at_the_cap_fails_named_without_bisect(monkeypatch):
+    seen = []
+    one = PLAN[:1]
+    _script_sk(monkeypatch, [_empty_at(CAP), _empty_at(CAP)], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, one, 1, ""))
+    assert out == {}
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0-retry"]
+    assert rec["verdict"] == f"stage2-call-failed: {EMPTY_ERR}:0"
+    assert "bisected" not in rec
+
+
+def test_a_one_cell_half_of_a_two_cell_tranche_takes_the_noted_retry_too(monkeypatch):
+    """A tranche of 2 bisected into two one-cell halves: a half empty at the cap cannot be
+    halved again — the noted retry is its cure (the prompt gains the note)."""
+    seen = []
+    two = PLAN[:2]
+    _script_sk(monkeypatch, [_empty_at(CAP), _empty_at(CAP), _cells(two[:1]),
+                             _cells(two[1:])], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, two, 2, ""))
+    assert [c["idx"] for c in out["cells"]] == [0, 1]
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0+h0",
+                                                  "2-build+0+h0-retry", "2-build+0+h1"]
+    assert d.RETRY_NOTE in seen[2]["prompt"] and d.RETRY_NOTE not in seen[1]["prompt"]
+    assert rec["bisected"] == [0] and rec["bisect_cause"] == {"0": "capped"}
+    assert "verdict" not in rec
+
+
 # ---- one bisect, never two -------------------------------------------------------------
 def test_a_half_that_answers_empty_at_the_cap_fails_named_without_a_second_bisect(monkeypatch):
     seen = []
@@ -306,7 +369,25 @@ def test_a_half_that_answers_empty_at_the_cap_fails_named_without_a_second_bisec
     assert out == {}
     assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+8", "2-build+8+h0"]
     assert rec["verdict"] == f"stage2-call-failed: {EMPTY_ERR}:8+h0"
-    assert "bisected" not in rec and rec["stage2_raw_tail"] == ""
+    # Review 6422478474 P3 / 6427171421 P3: a grain that dies in the bisect still records
+    # that it was bisected, and why.
+    assert rec["bisected"] == [8] and rec["bisect_cause"] == {"8": "capped"}
+    assert rec["stage2_raw_tail"] == ""
+
+
+def test_a_grain_that_dies_in_the_bisect_records_the_cause_whatever_it_is(monkeypatch):
+    """Review 6427171421 P3: the bookkeeping is written when the bisect is entered, not
+    after the halves come back — a half that fails keeps the cause."""
+    seen = []
+    _script_sk(monkeypatch, [CUT, TIMEOUT], seen)
+    rec = {"calls": []}
+    out = asyncio.run(d.create_segments(None, _args(), rec, None, PLAN[:8], 8, ""))
+    assert out == {}
+    assert [c["stage"] for c in rec["calls"]] == ["2-build+0", "2-build+0+h0"]
+    assert rec["verdict"] == "stage2-timeout:0+h0"
+    assert rec["bisected"] == [0] and rec["bisect_cause"] == {"0": "truncated"}
+
+
 
 
 # ---- e: ONE thinking-off attempt after the thinking cures --------------------------------
@@ -385,7 +466,7 @@ def test_the_attempt_is_spent_once_and_an_empty_one_keeps_the_honest_verdict(mon
     assert [c["stage"] for c in rec["calls"]] == [
         "2-build+0", "2-build+8", "2-build+8+h0", "2-build+8+h0-nothink"]
     assert rec["verdict"] == f"stage2-call-failed: {EMPTY_ERR}:8+h0"
-    assert "bisected" not in rec
+    assert rec["bisected"] == [8] and rec["bisect_cause"] == {"8": "capped"}
 
 
 def test_on_the_build_path_the_whole_tranche_keeps_its_bisect_first(monkeypatch):

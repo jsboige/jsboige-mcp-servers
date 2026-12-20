@@ -374,7 +374,7 @@ def test_an_overrunning_plan_gets_one_bounded_repair_then_the_verdict(monkeypatc
     args = SimpleNamespace(max_tokens=100)
     seen = []
 
-    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None, **kw):
         seen.append(stage)
         return {"response": '```json\n{"cells": [{"idx": 1}, {"idx": 21}, {"idx": 40}]}\n```',
                 "conversation_id": "conv-1"}
@@ -406,7 +406,7 @@ def test_a_repaired_plan_is_the_one_that_gets_built(monkeypatch):
     args = SimpleNamespace(max_tokens=100)
     stages = []
 
-    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None, **kw):
         stages.append(stage)
         if stage.startswith("2-build"):
             raise BuildReached()
@@ -437,7 +437,7 @@ def test_a_repair_tour_that_never_answered_is_named_as_such(monkeypatch):
     args = SimpleNamespace(max_tokens=100)
     seen = []
 
-    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None, **kw):
         seen.append(stage)
         return {"error": "APITimeoutError: Request timed out after 1401 ms",
                 "conversation_id": "conv-1"}
@@ -471,7 +471,7 @@ def test_a_dead_repair_tour_names_its_class_through_call_failure(monkeypatch, er
     from types import SimpleNamespace
     rec = {}
 
-    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None, **kw):
         return {"error": error, "conversation_id": "conv-1"}
 
     monkeypatch.setattr(d, "sk_call_retry", fake_call)
@@ -498,7 +498,7 @@ def test_a_refused_repair_tour_defers_and_judges_nothing(monkeypatch, error, pre
     from types import SimpleNamespace
     rec = {}
 
-    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None, **kw):
         return {"error": error, "conversation_id": "conv-1"}
 
     monkeypatch.setattr(d, "sk_call_retry", fake_call)
@@ -525,7 +525,7 @@ def test_an_unreadable_repair_answer_keeps_the_original_defect(monkeypatch, answ
     from types import SimpleNamespace
     rec = {}
 
-    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None):
+    async def fake_call(session, args_, rec_, stage, prompt, conv, max_tokens=None, **kw):
         return {"response": answer, "conversation_id": "conv-1"}
 
     monkeypatch.setattr(d, "sk_call_retry", fake_call)

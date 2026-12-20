@@ -7,10 +7,12 @@ Provides low-level kernel lifecycle management and interactive code execution.
 import asyncio
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Any, IO, Tuple, Union
@@ -84,6 +86,32 @@ def _close_kernel_redirect_handles(km: "KernelManager") -> None:
                 h.close()
             except Exception:
                 pass
+
+
+# #5458: the kernel handshake wait was a fixed 30 s. A cold Rust (evcxr)
+# kernel measured 39.6 s on ai-01 (vllm lane, 16/12) and lost its grain. The
+# wait is now configurable per kernel -- kernelspec metadata first, then the
+# server-wide environment variable, then this unchanged default.
+DEFAULT_KERNEL_START_TIMEOUT = 30.0
+KERNEL_START_TIMEOUT_METADATA_KEY = "kernel_start_timeout"
+KERNEL_START_TIMEOUT_ENV = "PAPERMILL_MCP_KERNEL_START_TIMEOUT"
+
+
+def _positive_seconds(value: Any) -> Optional[float]:
+    """Parse a positive, finite number of seconds; None when unusable (#5458).
+
+    ``float()`` raises OverflowError on a JSON integer of 309 digits or more:
+    that value is unusable like any other, not an error to escape with.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
 
 
 @dataclass
@@ -291,6 +319,99 @@ class JupyterManager:
             self.logger.error(f"Failed to list active kernels: {e}")
             return []
 
+    def _kernel_start_timeout(self, kernel_name: str) -> float:
+        """Handshake wait for this kernel, in seconds (#5458).
+
+        Precedence: kernelspec metadata ``kernel_start_timeout`` (kernel.json,
+        per kernel), then the server environment variable
+        PAPERMILL_MCP_KERNEL_START_TIMEOUT, then the 30 s default. An unusable
+        value (not a positive number) is reported and skipped.
+        """
+        declared = None
+        try:
+            spec = self._kernel_spec_manager.get_kernel_spec(kernel_name)
+            declared = (getattr(spec, "metadata", None) or {}).get(
+                KERNEL_START_TIMEOUT_METADATA_KEY
+            )
+        except Exception as e:
+            # Unknown or unreadable kernelspec: KernelManager will report the
+            # real error; the env/default timeout still applies here.
+            self.logger.debug(
+                f"#5458 no kernelspec metadata for '{kernel_name}': {e}"
+            )
+        if declared is not None:
+            seconds = _positive_seconds(declared)
+            if seconds is not None:
+                return seconds
+            self.logger.warning(
+                f"#5458 ignoring kernelspec metadata "
+                f"{KERNEL_START_TIMEOUT_METADATA_KEY}={declared!r} for "
+                f"'{kernel_name}': expected a positive number of seconds"
+            )
+        raw = os.environ.get(KERNEL_START_TIMEOUT_ENV)
+        if raw is not None:
+            seconds = _positive_seconds(raw)
+            if seconds is not None:
+                return seconds
+            self.logger.warning(
+                f"#5458 ignoring {KERNEL_START_TIMEOUT_ENV}={raw!r}: "
+                f"expected a positive number of seconds"
+            )
+        return DEFAULT_KERNEL_START_TIMEOUT
+
+    async def _cleanup_failed_start(
+        self, km: Optional[KernelManager], kc: Any, kernel_name: str
+    ) -> None:
+        """
+        #3346: tear down a kernel whose start failed or was cancelled.
+
+        km.start_kernel() may have spawned the kernel process before the
+        failure (e.g. IOException during the wait_for_ready handshake on
+        slow-starting .NET kernels). The kernel is not registered yet, so
+        nothing would ever shut it down -- kill it boundedly or the process
+        leaks with no registry entry.
+
+        ``kc`` is None when the handshake client does not exist, or is still
+        owned by its worker thread (#5458): its channels are then not touched.
+        """
+        try:
+            # #4481: the handshake client may exist with live channels even
+            # when wait_for_ready failed -- close it or it leaks a context.
+            if km is not None and kc is not None:
+                kc.stop_channels()
+        except Exception:
+            pass
+        if km is not None:
+            # Tree-kill before the direct-child kill: a .NET kernelspec
+            # wrapper (dotnet.exe) has the real kernel as a grandchild.
+            tree_kill = await self._kill_process_tree(km)
+            if tree_kill and not tree_kill.get("killed"):
+                self.logger.warning(
+                    f"#3346 process-tree kill after failed start of "
+                    f"'{kernel_name}': {tree_kill}"
+                )
+            try:
+                await asyncio.wait_for(
+                    asyncio.get_event_loop().run_in_executor(
+                        None, lambda: km.shutdown_kernel(now=True)
+                    ),
+                    timeout=15.0,
+                )
+                self.logger.info(
+                    f"Cleaned up spawned kernel process after failed start "
+                    f"of '{kernel_name}'"
+                )
+            except Exception as cleanup_err:
+                self.logger.error(
+                    f"#3346 failed to clean up spawned kernel after start "
+                    f"failure of '{kernel_name}' "
+                    f"(connection file: {getattr(km, 'connection_file', 'unknown')}): "
+                    f"{cleanup_err}"
+                )
+            # #1819: close the redirect handles only after every shutdown
+            # attempt -- they are not in any registry.
+            _close_kernel_redirect_handles(km)
+
     async def start_kernel(
         self, kernel_name: str = "python3", working_dir: Optional[str] = None
     ) -> str:
@@ -325,6 +446,11 @@ class JupyterManager:
                         f"working_dir does not exist or is not a directory: {working_dir}"
                     )
 
+            # #5458: the handshake wait is resolved before anything spawns, so
+            # an unusable setting is reported here -- it never starts a
+            # process that would then have to be killed.
+            start_timeout = self._kernel_start_timeout(kernel_name)
+
             # Create kernel manager
             km = KernelManager(kernel_name=kernel_name)
 
@@ -349,9 +475,38 @@ class JupyterManager:
                     f"{_kernel_log_dir()}/kernel-{kernel_id}.(out|err).log"
                 )
 
-            # Wait for kernel to be ready
+            # Wait for kernel to be ready (#5458: configurable wait, default 30 s)
             kc = km.client()
-            await asyncio.get_event_loop().run_in_executor(None, kc.wait_for_ready, 30)
+            handshake_done = threading.Event()
+            handshake_abandoned = threading.Event()
+
+            def _wait_for_ready() -> None:
+                # Runs in a worker thread, the only user of the client's ZMQ
+                # sockets (not thread-safe). If the awaiting coroutine was
+                # cancelled meanwhile, the channels are closed HERE once the
+                # wait is over -- never from the event loop thread.
+                try:
+                    kc.wait_for_ready(start_timeout)
+                finally:
+                    handshake_done.set()
+                    if handshake_abandoned.is_set():
+                        kc.stop_channels()
+
+            try:
+                await asyncio.get_event_loop().run_in_executor(None, _wait_for_ready)
+            except asyncio.CancelledError:
+                # A caller-side cap (asyncio.wait_for in manage_kernel, #2206)
+                # cancelled the handshake. CancelledError is not an Exception:
+                # the #3346 cleanup would be skipped and the spawned kernel
+                # left alive with no registry entry.
+                handshake_abandoned.set()
+                await self._cleanup_failed_start(
+                    km,
+                    # Worker still running: it closes the channels itself.
+                    kc if handshake_done.is_set() else None,
+                    kernel_name,
+                )
+                raise
 
             # Store kernel info
             now = datetime.now()
@@ -376,48 +531,7 @@ class JupyterManager:
             return kernel_id
 
         except Exception as e:
-            # #3346: km.start_kernel() may have spawned the kernel process before
-            # the failure (e.g. IOException during the wait_for_ready handshake on
-            # slow-starting .NET kernels). The kernel is not registered yet, so
-            # nothing would ever shut it down -- kill it boundedly or the process
-            # leaks with no registry entry.
-            try:
-                # #4481: the handshake client may exist with live channels even
-                # when wait_for_ready failed -- close it or it leaks a context.
-                if km is not None and kc is not None:
-                    kc.stop_channels()
-            except Exception:
-                pass
-            if km is not None:
-                # Tree-kill before the direct-child kill: a .NET kernelspec
-                # wrapper (dotnet.exe) has the real kernel as a grandchild.
-                tree_kill = await self._kill_process_tree(km)
-                if tree_kill and not tree_kill.get("killed"):
-                    self.logger.warning(
-                        f"#3346 process-tree kill after failed start of "
-                        f"'{kernel_name}': {tree_kill}"
-                    )
-                try:
-                    await asyncio.wait_for(
-                        asyncio.get_event_loop().run_in_executor(
-                            None, lambda: km.shutdown_kernel(now=True)
-                        ),
-                        timeout=15.0,
-                    )
-                    self.logger.info(
-                        f"Cleaned up spawned kernel process after failed start "
-                        f"of '{kernel_name}'"
-                    )
-                except Exception as cleanup_err:
-                    self.logger.error(
-                        f"#3346 failed to clean up spawned kernel after start "
-                        f"failure of '{kernel_name}' "
-                        f"(connection file: {getattr(km, 'connection_file', 'unknown')}): "
-                        f"{cleanup_err}"
-                    )
-                # #1819: close the redirect handles only after every shutdown
-                # attempt -- they are not in any registry.
-                _close_kernel_redirect_handles(km)
+            await self._cleanup_failed_start(km, kc, kernel_name)
             error_msg = f"Failed to start kernel '{kernel_name}': {e}"
             self.logger.error(error_msg)
             raise RuntimeError(error_msg)

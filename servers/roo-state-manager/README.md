@@ -53,6 +53,33 @@ measured through `createVitest()`. Those excludes name `tests/unit/services/roos
 **Dangling:** `tests/e2e/run-real-machines-tests.ps1` invokes `./vitest.config.real-machines.ts`, a file no commit of
 this repository has ever tracked (`git log --all -- <file>`: empty).
 
+**Real services in CI: no test runs against one (measured 2026-12-15, roo-extensions#5343 step 4).** No workflow of
+either repository starts a PostgreSQL or a Qdrant container, and none names an address for one (`services:`,
+`container:`, `docker run`, `ROOSYNC_E2E_PG`, `QDRANT_URL`, `EMBEDDING_API`, `LLM_LIVE_INTEGRATION`: 0 hit under
+`.github/` of both). `main` is green without them (run 49537309584 on `8f936af38`). Of the 1,032 test files the
+Linux CI config selects (at `d6d8a0362`), the share that runs against a real PostgreSQL or a real Qdrant is **0**:
+
+- **Needs a real PostgreSQL — 3 files, 13 tests, collected then skipped.** All under
+  `src/services/unified-store/__tests__/`: `dashboard-lock-store.e2e.test.ts` (6),
+  `roosync-dashboard-pinned.e2e.test.ts` (5) and `pg-list-conversations-date.e2e.test.ts` (2). They match the CI
+  include; the gate is `ROOSYNC_E2E_PG=1` **and** `ROOSYNC_E2E_PG_URL`, which no workflow sets. Measured with
+  `vitest.config.ci.ts` and neither set: `Test Files  3 skipped (3)`, `Tests  13 skipped (13)`.
+- **Needs a real Qdrant and embedding service, or a live LLM — 2 files, declared CI exclusions:**
+  `search-live.integration.test.ts` (6 tests) and `dashboard-llm-live.integration.test.ts`. Manual opt-in only
+  (roo-extensions#5349) — see "Live integration tests" below.
+- **Named `e2e` but needing no server:** `pg-connection-timeout.e2e.test.ts` (2 tests) runs in CI with the real driver
+  against an unreachable address. In the other test files of that directory the `pg` module is mocked (27 files) or
+  built without a connection (`pg-application-name.driver.test.ts`), and the CI config empties the seat's connection
+  variables (`pinnedTestEnvEmpty()`).
+- **Outside CI:** `vitest.config.integration.ts` (7 files, local only) and `vitest.config.eval-harness.ts` (7 files,
+  live services) — see the table above.
+
+**Nightly.** The 13 gated tests are the only ones that exercise a real PostgreSQL, so they belong to a seat rather
+than to CI. Proposal — roo-extensions#5274, whose pull request roo-extensions#5419 (open on 2026-12-15) runs the
+three PostgreSQL suites daily against a throwaway container. The Qdrant, embedding and live-LLM files have no
+nightly yet: the return condition of their two registry rows is a nightly on a seat that hosts the services, along
+the same lines (a scheduled run, a recorded verdict), the live-LLM file staying opt-in until a token budget is set.
+
 ### CI failure notifications
 
 When CI fails on `main`, an issue is auto-created with the `ci-failure` label. Fix the issue and close the notification — or let it close itself: the next green run of `main`'s head closes it automatically, with the run URL as evidence (job `close-on-success` in `/.github/workflows/ci-notify.yml`).
@@ -1099,7 +1126,8 @@ NODE_OPTIONS="--max-old-space-size=4096" npm test
 
 Two test files talk to real services. No workflow or scheduled-job script of the two repositories runs them
 (grep, 2026-12-13): the CI config excludes both. Decision of 2026-12-13, roo-extensions#5349, option (b):
-**manual opt-in only**. From `servers/roo-state-manager`, with the service credentials in its `.env`:
+**manual opt-in only**. Three opt-in suites also talk to a real PostgreSQL (13 tests, skipped in CI — see "Real
+services in CI" under "Vitest configs"). From `servers/roo-state-manager`, with the service credentials in its `.env`:
 
 ```bash
 # Qdrant + embedding service: QDRANT_URL, EMBEDDING_API_BASE_URL, EMBEDDING_API_KEY.

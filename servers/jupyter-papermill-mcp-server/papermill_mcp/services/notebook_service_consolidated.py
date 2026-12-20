@@ -7,6 +7,7 @@ that replaces 5 redundant Papermill execution tools.
 
 import asyncio
 import logging
+import os
 import time
 import traceback
 from datetime import datetime, timezone
@@ -52,6 +53,7 @@ class ExecuteNotebookConsolidated:
         log_output: bool = True,
         progress_bar: bool = False,
         report_mode: Literal["full", "summary", "minimal"] = "summary",
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         🆕 OUTIL CONSOLIDÉ - Exécution de notebook avec Papermill.
@@ -61,7 +63,10 @@ class ExecuteNotebookConsolidated:
 
         Args:
             input_path: Chemin du notebook source
-            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None)
+            output_path: Chemin du notebook de sortie (optionnel, auto-généré si None).
+                output_path == input_path = exécution EN PLACE (#5337) : les sorties
+                remplacent le notebook d'entrée. Un chemin différent écrit un fichier
+                séparé ; la réponse porte alors in_place=false et un avertissement.
             parameters: Paramètres à injecter dans le notebook (dict clé-valeur)
             mode: Mode d'exécution
                 - "sync": Exécution synchrone (bloquant, pour notebooks courts)
@@ -74,6 +79,9 @@ class ExecuteNotebookConsolidated:
                 - "full": Toutes les cellules avec outputs
                 - "summary": Statistiques + erreurs
                 - "minimal": Status uniquement
+            relative_paths: Réécrire metadata.papermill.input_path et output_path en
+                noms de fichiers (défaut True) au lieu des chemins absolus du poste
+                (#5337) ; False conserve les valeurs absolues de Papermill.
 
         Returns:
             Mode "sync":
@@ -82,6 +90,8 @@ class ExecuteNotebookConsolidated:
                 "mode": "sync",
                 "input_path": str,
                 "output_path": str,
+                "in_place": bool,
+                "warnings": [str],
                 "execution_time": float,
                 "cells_executed": int,
                 "cells_succeeded": int,
@@ -151,9 +161,11 @@ class ExecuteNotebookConsolidated:
                 f"Execute notebook (mode={mode}): {input_path} -> {output_path}"
             )
 
+            in_place = os.path.normcase(os.path.abspath(str(resolved_input_path))) == os.path.normcase(os.path.abspath(str(output_path)))
+
             # Dispatcher selon le mode
             if mode == "sync":
-                return await self._execute_sync(
+                result = await self._execute_sync(
                     input_path=str(resolved_input_path),
                     output_path=output_path,
                     parameters=parameters,
@@ -163,9 +175,10 @@ class ExecuteNotebookConsolidated:
                     progress_bar=progress_bar,
                     report_mode=report_mode,
                     start_time=start_time,
+                    relative_paths=relative_paths,
                 )
             elif mode == "async":
-                return await self._execute_async(
+                result = await self._execute_async(
                     input_path=str(resolved_input_path),
                     output_path=output_path,
                     parameters=parameters,
@@ -173,9 +186,11 @@ class ExecuteNotebookConsolidated:
                     timeout=timeout,
                     log_output=log_output,
                     start_time=start_time,
+                    relative_paths=relative_paths,
                 )
             else:
                 raise ValueError(f"Invalid mode: {mode}. Must be 'sync' or 'async'")
+            return self._annotate_output_mode(result, in_place, str(output_path))
 
         except Exception as e:
             execution_time = time.time() - start_time
@@ -264,6 +279,7 @@ class ExecuteNotebookConsolidated:
         progress_bar: bool,
         report_mode: str,
         start_time: float,
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         Exécution synchrone avec architecture hybride.
@@ -280,6 +296,10 @@ class ExecuteNotebookConsolidated:
                 parameters=parameters or {},
                 kernel=kernel_name,
                 timeout=timeout,
+                relative_paths=relative_paths,
+                # #5376 : le drapeau était accepté ici puis jeté — le chemin
+                # sync forçait log_output=True dans papermill.
+                log_output=log_output,
             )
 
             execution_time = time.time() - start_time
@@ -348,6 +368,7 @@ class ExecuteNotebookConsolidated:
         timeout: Optional[int],
         log_output: bool,
         start_time: float,
+        relative_paths: bool = True,
     ) -> Dict[str, Any]:
         """
         Exécution asynchrone via ExecutionManager.
@@ -368,6 +389,7 @@ class ExecuteNotebookConsolidated:
                 # seulement ; en async, papermill ne relayait aucune sortie
                 # de cellule.
                 log_output=log_output,
+                relative_paths=relative_paths,
             )
 
             if not result.get("success"):
@@ -416,6 +438,32 @@ class ExecuteNotebookConsolidated:
                 },
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
+
+    def _annotate_output_mode(
+        self, result: Any, in_place: bool, output_path: str
+    ) -> Any:
+        """Signal whether the run updated the input notebook in place (#5337).
+
+        Papermill writes a sibling file when output_path differs from
+        input_path, and the run still reports success: the input notebook is
+        left untouched, which goes unnoticed. The response carries
+        ``in_place`` and, when the outputs went to a separate file, a
+        ``warnings`` entry naming that file.
+        """
+        if not isinstance(result, dict):
+            return result
+        result["in_place"] = bool(in_place)
+        if not in_place:
+            warnings = result.get("warnings")
+            if not isinstance(warnings, list):
+                warnings = []
+                result["warnings"] = warnings
+            warnings.append(
+                f"output_path differs from input_path: outputs were written to "
+                f"'{output_path}'; the input notebook was left unchanged. "
+                f"Pass output_path=input_path to execute in place."
+            )
+        return result
 
     def _analyze_notebook_output(self, output_path: str) -> Dict[str, Any]:
         """Analyse le notebook de sortie pour extraire les statistiques."""

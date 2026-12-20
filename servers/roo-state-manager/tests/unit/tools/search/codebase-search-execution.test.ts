@@ -270,33 +270,26 @@ describe('codebase_search - handleCodebaseSearch - Directory filter', () => {
 		process.env = { ...originalEnv };
 	});
 
-	it('devrait construire un filtre pour directory_prefix', async () => {
+	it('ne pousse plus le préfixe en filtre pathSegments : sur-échantillonne puis post-filtre sur filePath (#5493)', async () => {
 		await hcs({ query: 'test', workspace: '/test', directory_prefix: 'src/services' });
-		expect(mockQuery).toHaveBeenCalledWith(
-			expect.anything(),
-			expect.objectContaining({
-				filter: expect.objectContaining({
-					must: expect.arrayContaining([
-						expect.objectContaining({ key: 'pathSegments.0', match: { value: 'src' } }),
-						expect.objectContaining({ key: 'pathSegments.1', match: { value: 'services' } })
-					])
-				})
-			})
-		);
+		// ws-* points carry no pathSegments: a `must: pathSegments.*` filter matches only
+		// residual legacy points and empties the result. The query goes out prefix-free
+		// and over-sampled; the prefix is enforced on filePath after retrieval.
+		const [, opts] = mockQuery.mock.calls[0];
+		expect(opts.filter.must).toBeUndefined();
+		expect(opts.filter.must_not).toEqual(expect.any(Array));
+		expect(opts.limit).toBeGreaterThan(15 * 3);
 	});
 
 	it('devrait normaliser les séparateurs', async () => {
-		await hcs({ query: 'test', workspace: '/test', directory_prefix: 'src\\services' });
-		expect(mockQuery).toHaveBeenCalledWith(
-			expect.anything(),
-			expect.objectContaining({
-				filter: expect.objectContaining({
-					must: expect.arrayContaining([
-						expect.objectContaining({ key: 'pathSegments.0', match: { value: 'src' } })
-					])
-				})
-			})
-		);
+		const result = await hcs({ query: 'test', workspace: '/test', directory_prefix: 'src\\services' });
+		const response = JSON.parse(result.content[0].text);
+		expect(response.directory_prefix_filter).toMatchObject({
+			prefix: 'src\\services',
+			segments: ['src', 'services'],
+			applied: 'filePath'
+		});
+		expect(mockQuery.mock.calls[0][1].filter.must).toBeUndefined();
 	});
 
 	it('devrait ignorer les segments vides', async () => {
