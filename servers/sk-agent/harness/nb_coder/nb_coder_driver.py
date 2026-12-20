@@ -8589,6 +8589,20 @@ _GIT_IDENTITY = ("-c", "user.name=nb-coder",
                  "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
+def _lane_trailers(lane: str) -> str:
+    """The trailers of every commit the driver writes, in this order: the lane
+    signature (`Lane: <machine[:workspace]>`, the fleet convention -- the CoursIA
+    reviewer reads a branch commit by commit), then the assistant attribution.
+    20/12, measured on five delivered PRs (CoursIA#32892, #33101, #33087, #33163,
+    #32833): the notebook commit of a first delivery and the commit of a
+    post-delivery revision ended with the lone `Co-Authored-By`, while the reseal
+    commit of the same branch carried both. A published commit is never amended
+    (no force-push on a shared branch): the signature has to be there at the
+    first write."""
+    return (f"Lane: {lane}\n"
+            "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+
+
 def _git(wt: Path, *git_args: str, timeout: int = 300,
          env: dict | None = None) -> tuple[int, str]:
     p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
@@ -9683,7 +9697,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         + f"\nExécution : kernel {executed_as}{kernel_note}, "
         f"{len(rec.get('execution') or [])} cellules exécutées, C.2 "
         f"{'séquentiel' if (rec.get('c2') or {}).get('sequential') else 'BROKEN'}."
-        + "\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+        + "\n\n" + _lane_trailers(args.lane))
     msg_file = built_nb.parent / f"commit-msg-{args.issue}.txt"
     msg_file.write_text(commit_body, encoding="utf-8")
     rc, out = _git(wt_path, *_GIT_IDENTITY, "commit", "--file", str(msg_file))
@@ -9736,9 +9750,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                          "Le jumeau Python ne change qu'en markdown. "
                          "Attestation écrite en DERNIÈRE opération, après carnet, "
                          f"ligne README et {nav_word}.\n\n"
-                         f"Lane: {args.lane}\n"
-                         "Co-Authored-By: Claude Sonnet 5.5 "
-                         "<noreply@anthropic.com>\n")
+                         f"{_lane_trailers(args.lane)}\n")
                 integ["reseal"] = reseal
             else:
                 integ["reseal"] = {"why": "source twin not in a registered pair"}

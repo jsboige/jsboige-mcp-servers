@@ -975,6 +975,27 @@ def test_stage5_keeps_the_branch_unpushed_on_a_measured_red_guard(tmp_path, monk
     assert pr["integration"]["guards"] == _RED_GUARDS      # the tails stay in the trace
 
 
+def test_stage5_notebook_commit_carries_the_lane_trailer(tmp_path, monkeypatch):
+    """20/12 (CoursIA#33101 review, point 4): measured on five delivered PRs --
+    the notebook commit of a first delivery (#33101 fecf31ce57, #33087 c8550813e4,
+    #32892 5fe804af88) and the commit of a post-delivery revision (#32892 8767065945,
+    #33101 4bee083edd) ended with the lone `Co-Authored-By`, while the reseal commit
+    of the same branch carried `Lane:`. The lane signature rule reads a branch
+    commit by commit, and a published commit is never amended (no force-push on a
+    shared branch): the trailer has to be written with the commit. Both commit
+    sites share `_lane_trailers`, so the mutant that drops one trailer drops it
+    in the unit pin below and in the real commit read here."""
+    assert d._lane_trailers("myia-ai-01:vllm") == (
+        "Lane: myia-ai-01:vllm\n"
+        "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+    sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
+                                   create_mode=True, guards=_RED_GUARDS,
+                                   expect="pr-integration-red:check-nav-chain")
+    assert sent["commit"].rstrip().endswith(
+        "Lane: myia-po-2028:claudish\n"
+        "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"), sent["commit"]
+
+
 # ---- two launches of the same grain (ms#1912 review, 24/11) ---------------------
 
 def _sh(*cmd):
