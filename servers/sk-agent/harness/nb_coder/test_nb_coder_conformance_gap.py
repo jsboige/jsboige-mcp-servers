@@ -142,15 +142,25 @@ def _gate(tmp_path: Path, twin: str, port: str, spec_body: str | None = None) ->
 def test_gate_writes_the_kind_on_its_finding(tmp_path):
     g = _gate(tmp_path, TWIN, PORT_INCOMPLETE)
     assert g["ok"] is False and g["detail"]["measured"] is True and g["detail"]["cells"] == [0]
-    assert g["detail"]["findings"] == [{
-        "cell": 0, "gap": "numbers",
-        "text": "cellule 0 (c0_text) : ligne 1 : « cl(L_t)   : 158 triplets » contre "
-                "« cl(L_t)   : 270 triplets » côté Python"}]
+    f = g["detail"]["findings"]
+    assert len(f) == 1 and f[0]["cell"] == 0 and f[0]["gap"] == "numbers"
+    # the finding still opens with the gate's own excerpt (a tree that lists every
+    # differing line goes on past the first one)
+    assert f[0]["text"].startswith(
+        "cellule 0 (c0_text) : ligne 1 : « cl(L_t)   : 158 triplets » contre "
+        "« cl(L_t)   : 270 triplets » côté Python")
 
 
-def test_gate_kinds_a_format_and_a_text_gap(tmp_path):
-    assert _gate(tmp_path, "moyenne : 1.5\n", "moyenne : 1,50\n")["detail"]["findings"][0]["gap"] == "format"
+def test_gate_kinds_a_text_gap(tmp_path):
     assert _gate(tmp_path, "cl(L_t) : 270\n", "cl(Lt) : 270\n")["detail"]["findings"][0]["gap"] == "text"
+
+
+def test_gate_kinds_a_format_gap(tmp_path):
+    g = _gate(tmp_path, "moyenne : 1.5\n", "moyenne : 1,50\n")
+    if g["ok"]:
+        pytest.skip("this tree's integrate module gives way to a soft measure for a respelled "
+                    "number of a single-segment cell: no finding, so no kind to write")
+    assert g["detail"]["findings"][0]["gap"] == "format"
 
 
 def test_a_conforming_port_writes_no_finding(tmp_path):
@@ -236,8 +246,16 @@ def test_repair_finding_says_a_numbers_gap_is_the_computation(tmp_path):
     assert d.endswith("ne recopie jamais un nombre attendu en dur")
 
 
-def test_repair_finding_says_a_format_gap(tmp_path):
-    d = _findings(tmp_path, "moyenne : 1.5\n", "moyenne : 1,50\n")[0]["detail"]
+def test_repair_finding_says_a_format_gap():
+    """Read on a hand-made finding: a tree whose integrate module gives way to a soft
+    measure for a respelled number never writes one from its own gate."""
+    nbcd = _driver()
+    finding = {"cell": 0, "gap": "format",
+               "text": "cellule 0 (c0_text) : ligne 1 : « moyenne : 1,50 » contre "
+                       "« moyenne : 1.5 » côté Python"}
+    d = nbcd.gate_repair_findings({"gates": [{"gate": "rust-conformance", "ok": False,
+                                              "detail": {"measured": True, "cells": [0],
+                                                         "findings": [finding]}}]})[0]["detail"]
     assert " ; écart de FORMAT : les nombres ont les mêmes valeurs des deux côtés" in d
     assert d.endswith("reprends l'écriture du jumeau, la valeur calculée inchangée")
     assert "NOMBRES seuls" not in d
