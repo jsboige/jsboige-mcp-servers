@@ -3385,7 +3385,8 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         env = await sk_call_retry(session, args, rec, stage,
                                   creation_json_prompt(tranche, n_src_cells, conventions,
                                                        src_cells, cs_cells, modules=mods), conv,
-                                  max_tokens=BUILD_MAX_TOKENS)
+                                  max_tokens=BUILD_MAX_TOKENS,
+                                  single_cell=len(tranche) == 1)
         part, env = await parse_or_repair(session, args, rec, stage, env, conv,
                                           max_tokens=BUILD_MAX_TOKENS)
         kept, missing = segment_keep_valid((part or {}).get("cells") or [], tranche)
@@ -3468,7 +3469,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         conv = env.get("conversation_id") or conv
         chars_first = len(env.get("response") or "")
         cause = "" if part else why_bisect(env)
-        if cause:
+        if cause and len(seg) > 1:
             # 18/11 wave-1c: two grains died here — the JSON was CUT mid-cell (raw
             # tails end inside a "source" string) because thinking counts toward
             # max_tokens. Bisect ONCE: halves the output AND the thinking a tour
@@ -3480,11 +3481,22 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             # 16/12 (ai-01:vllm, CoursIA#32375): the third shape, EMPTY AT THE CAP — the tour
             # reasoned to max_tokens and wrote nothing (empty_at_cap); the fresh retry of the
             # same tranche met the same cap. Half the tranche is half the thinking.
+            # Review 6422478474 P2 / 6427171421 P2: a ONE-CELL tranche has no smaller
+            # tranche to halve — `halves` would be [[seg[0]], []] and the only call would
+            # re-ask the same prompt, conversation and cap. len(seg) == 1 never bisects:
+            # it keeps the fresh retry with RETRY_NOTE (a different prompt), and a still
+            # empty answer fails named below with its own cause.
             halves = [seg[:max(1, len(seg) // 2)], seg[max(1, len(seg) // 2):]]
             kept, missing, chars_first = [], [], 0
             for hi, half in enumerate(h for h in halves if h):
                 if claim_stop(f"build+{si}+h{hi}"):
                     return {}
+                if hi == 0:
+                    # Review 6427171421 P3: the bookkeeping is written as the bisect is
+                    # entered, so a grain that dies in it still records `bisected` and
+                    # `bisect_cause` (the claim stop just above still precedes it).
+                    rec.setdefault("bisected", []).append(si)
+                    rec.setdefault("bisect_cause", {})[str(si)] = cause
                 hkept, hmiss, hpart, henv = await ask_tranche(half, f"2-build+{si}+h{hi}")
                 conv = henv.get("conversation_id") or conv
                 chars_first += len(henv.get("response") or "")
@@ -3521,13 +3533,16 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
                 missing += hmiss
             kept.sort(key=lambda c: int(c["idx"]))
             missing.sort(key=lambda c: int(c["idx"]))
-            rec.setdefault("bisected", []).append(si)
-            rec.setdefault("bisect_cause", {})[str(si)] = cause
         elif not part or not (part.get("cells") or []):
             cls = "" if gate_refusal(env) else empty_build_class(part, env.get("response") or "")
             if not cls:
                 if gate_refusal(env):
                     rec["verdict"] = gate_refusal(env)   # scheduler defer contract
+                elif truncated(env):
+                    # a one-cell tranche is not bisectable: it fails named, as a half would
+                    rec["verdict"] = f"stage2-truncated:{si}"
+                elif call_timed_out(env):
+                    rec["verdict"] = f"stage2-timeout:{si}"
                 else:
                     # scheduler defer contract: a 429 or a cut transport stays unprefixed
                     # (23/11: four builds walled mid-flight were failed and released as
@@ -5828,7 +5843,9 @@ def stage_uses_tools(stage: str) -> bool:
 # A build TRANCHE — the whole of it (`2-build+<si>`) or one bisected half (`+h<k>`) — is the
 # one model call whose owner cures an EMPTY answer that spent the whole output budget:
 # create_segments halves it. For that call alone `sk_call_retry` skips its fresh retry (see
-# empty_at_cap). The repair, recover and format tours keep theirs.
+# empty_at_cap) — unless it is a ONE-CELL tranche (`single_cell`): nothing smaller exists
+# to halve, so the fresh retry with RETRY_NOTE (a different prompt) stays its cure. The
+# repair, recover and format tours keep theirs.
 BUILD_TRANCHE_RE = re.compile(r"^2-build\+\d+(?:\+h\d+)?$")
 
 
@@ -5909,7 +5926,7 @@ def resumable_pause(env: dict) -> str:
 
 async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, prompt: str,
                         conv: str | None, max_tokens: int | None = None,
-                        model: str | None = None) -> dict:
+                        model: str | None = None, single_cell: bool = False) -> dict:
     tools = stage_uses_tools(stage)
     cap = max_tokens or getattr(args, "max_tokens", None)   # what sk_call asks for
     attempt = 0
@@ -5967,9 +5984,12 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             continue        # same call: a refused fresh turn committed nothing, a refused
             #                 continue keeps its paused epoch (resume stays set)
         if (attempt == 0 and (env.get("error") or "").startswith("empty model response")
-                and not (BUILD_TRANCHE_RE.match(stage) and empty_at_cap(env, cap))):
+                and not (BUILD_TRANCHE_RE.match(stage) and empty_at_cap(env, cap)
+                         and not single_cell)):
             # a build tranche empty AT THE CAP is not retried: same prompt, same cap
-            # (877 s measured, see empty_at_cap) — its caller bisects it instead
+            # (877 s measured, see empty_at_cap) — its caller bisects it instead. A
+            # ONE-CELL tranche cannot be halved (review 6422478474 P2) and keeps the fresh
+            # retry with RETRY_NOTE, whose prompt is not the same.
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
             continue

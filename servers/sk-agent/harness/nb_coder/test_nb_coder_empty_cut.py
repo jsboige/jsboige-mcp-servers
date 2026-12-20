@@ -207,7 +207,7 @@ def test_a_cut_build_defers_bare_neither_bisected_nor_repaired(monkeypatch):
     plan_cells = [{"idx": i, "cell_type": "code", "titre": f"c{i}"} for i in range(8)]
     calls = []
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         return _cut_env()
 
@@ -221,7 +221,7 @@ def test_a_cut_build_defers_bare_neither_bisected_nor_repaired(monkeypatch):
 
 
 def test_a_cut_format_repair_hands_the_refusal_back(monkeypatch):
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         return _cut_env()
 
     monkeypatch.setattr(d, "sk_call_retry", fake)
@@ -255,7 +255,7 @@ def test_a_cut_revision_round_defers_the_run_and_keeps_the_reject(monkeypatch, t
     async def fake_sessions(out_dir):
         yield "SK", "PM"
 
-    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None):
+    async def fake_sk(sk, args, rec, stage, prompt, conv, max_tokens=None, model=None, **kw):
         calls.append(stage)
         return {"response": "", "conversation_id": "cx",
                 "error": d.empty_cut(_glm("Ré"), CAP, tools=False)}

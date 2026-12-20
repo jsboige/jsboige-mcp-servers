@@ -75,7 +75,7 @@ def run(monkeypatch, plan_cells, script, src_cells=None):
     """Drive create_segments with a scripted model: script(stage, prompt) -> env."""
     calls, prompts = [], {}
 
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         prompts[stage] = prompt
         return script(stage, prompt)

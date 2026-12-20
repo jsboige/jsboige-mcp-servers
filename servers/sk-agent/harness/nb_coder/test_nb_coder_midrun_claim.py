@@ -162,7 +162,7 @@ def _build_rec():
 
 def _quiet_model(monkeypatch, calls, omit_one=False):
     """Answers every asked idx back; records each model call in `calls`."""
-    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def fake(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         calls.append(stage)
         asked = sorted(int(m) for m in re.findall(r'"idx":\s*(\d+)', prompt))
         if omit_one and asked:
@@ -250,7 +250,7 @@ def test_the_repair_call_is_probed_too(monkeypatch):
 def test_a_bisect_half_is_probed_too(monkeypatch):
     calls = []
 
-    async def one_truncated_tour(session, args, rec, stage, prompt, conv, max_tokens=None):
+    async def one_truncated_tour(session, args, rec, stage, prompt, conv, max_tokens=None, **kw):
         assert not calls, f"{stage} asked after a confirmed foreign claim"
         calls.append(stage)
         return {"response": '```json\n{"cells": [{"idx": 0,', "conversation_id": "cx"}
