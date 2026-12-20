@@ -997,6 +997,15 @@ class TestResolveConversationSpec:
         assert "api_key" not in blob
         assert eff["inline_agents"][0]["mcps"] == ["searxng"]
 
+    def test_effective_conversation_reports_the_auto_invoke_budget(self):
+        """roo-extensions#5514: the response says which cap the turns ran under."""
+        conv = ConversationConfig(
+            id="c", type="group_chat", agents=["analyst"], max_auto_invoke_attempts=2
+        )
+        assert effective_conversation_config(conv)["max_auto_invoke_attempts"] == 2
+        uncapped = ConversationConfig(id="c", agents=["analyst"])
+        assert effective_conversation_config(uncapped)["max_auto_invoke_attempts"] is None
+
 
 class TestConversationRunnerSpec:
     def _runner(self, monkeypatch, captured: dict):

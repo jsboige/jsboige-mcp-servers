@@ -896,7 +896,13 @@ class ConversationConfig:
             type=data.get("type", "sequential"),
             agents=data.get("agents", []),
             max_rounds=data.get("max_rounds", 10),
-            max_auto_invoke_attempts=data.get("max_auto_invoke_attempts"),
+            # The schema coerces a quoted "2"; the loader must too, or the
+            # first capped turn raises on `rounds >= limit` (int vs str).
+            max_auto_invoke_attempts=(
+                None
+                if data.get("max_auto_invoke_attempts") is None
+                else int(data["max_auto_invoke_attempts"])
+            ),
             inline_agents=inline,
         )
 

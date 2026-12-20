@@ -529,6 +529,13 @@ class TestDataclasses:
         # absent stays absent: a preset without a cap changes nothing
         assert "max_auto_invoke_attempts" not in ConversationConfig(id="t").to_dict()
 
+    def test_conversation_config_auto_invoke_budget_quoted_is_an_int(self):
+        """A quoted cap passes the schema (coerced); the loader must keep an
+        int too, or the first capped turn raises on `rounds >= limit`."""
+        c = ConversationConfig.from_dict({"id": "t2", "max_auto_invoke_attempts": "2"})
+        assert c.max_auto_invoke_attempts == 2
+        assert isinstance(c.max_auto_invoke_attempts, int)
+
     def test_qdrant_config_defaults(self):
         q = QdrantConfig()
         assert q.url == "http://localhost"

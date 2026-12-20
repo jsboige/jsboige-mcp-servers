@@ -474,11 +474,11 @@ class _BudgetRecordingAgent:
         return _gen()
 
 
-def _budget_config(max_auto_invoke_attempts=None):
+def _budget_config(max_auto_invoke_attempts=None, conv_type="group_chat"):
     conv = {
         "id": "conv",
         "description": "test",
-        "type": "group_chat",
+        "type": conv_type,
         "agents": ["integration-reviewer"],
         "max_rounds": 1,
     }
@@ -518,6 +518,21 @@ class TestConversationAutoInvokeBudget:
         )
         runner = ConversationRunner(_budget_config(2), {"integration-reviewer": agent})
         asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        behavior = agent.seen[0].function_choice_behavior
+        assert behavior.type_ is FunctionChoiceType.AUTO
+        assert behavior.maximum_auto_invoke_attempts == 2
+
+    def test_budget_reaches_the_concurrent_call_site(self):
+        """`_run_concurrent` passes the cap too (its own call site)."""
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(
+            _budget_config(2, conv_type="concurrent"), {"integration-reviewer": agent}
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert result["conversation_type"] == "concurrent"
+        assert len(agent.seen) == 1
         behavior = agent.seen[0].function_choice_behavior
         assert behavior.type_ is FunctionChoiceType.AUTO
         assert behavior.maximum_auto_invoke_attempts == 2

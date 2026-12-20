@@ -214,7 +214,7 @@ class GitHubPlugin:
             # roo-extensions#5514: a 404 on a path/ref is final for the model —
             # the tier-2 measurement (19/12) spent two full completions
             # retrying one. Say so in the payload it reads.
-            if "404" in output or "Not Found" in output:
+            if "(HTTP 404)" in output:
                 return json.dumps({
                     "error": (
                         f"file not found: '{path}' at ref '{ref}' — the path "
