@@ -155,19 +155,24 @@ def _where(frame):
 def _beat_thread():
     while True:
         time.sleep(5)
-        stack = _beat["stack"]
-        if not stack:
+        # One slice: the main thread may pop its last entry at any moment,
+        # so the stack is never indexed after a separate emptiness check.
+        tail = _beat["stack"][-1:]
+        if not tail:
             _beat["key"] = None
             continue
-        now = time.monotonic()
-        frame = sys._current_frames().get(_beat["main"])
-        where = _where(frame) if frame is not None else "no frame"
-        key = (stack[-1][0], where)
-        if key == _beat["key"] and now - _beat["printed"] < 15:
+        try:
+            now = time.monotonic()
+            frame = sys._current_frames().get(_beat["main"])
+            where = _where(frame) if frame is not None else "no frame"
+            key = (tail[0][0], where)
+            if key == _beat["key"] and now - _beat["printed"] < 15:
+                continue
+        except Exception:
             continue
         line = "[papermill-driver] still importing: %s entered %.0f s ago, " \
                "%.0f s after the start line; now %s\n" % (
-                   stack[-1][0], now - stack[-1][1], now - _beat["t0"], where)
+                   tail[0][0], now - tail[0][1], now - _beat["t0"], where)
         try:
             sys.stderr.write(line.encode("ascii", "replace").decode("ascii"))
             sys.stderr.flush()
@@ -1360,8 +1365,9 @@ class AsyncJobService:
         shell qui ne finit pas : ce n'est pas papermill. Un shell qui finit
         et un interpréteur qui ne finit pas : le démarrage de l'interpréteur
         dans cet environnement est à regarder, avant papermill. Les témoins
-        tournent après l'arrêt de l'arbre du job (ils ne le retardent pas
-        et n'en partagent pas les ressources), sans lire son entrée standard
+        tournent après l'arrêt du processus du job (ses descendants sont tués
+        au mieux ; le texte ne promet pas qu'ils ont disparu), sans lire son
+        entrée standard
         : c'est le contexte de lancement qui est testé, pas ``stdin`` (écarté
         en banc, c.74). ``None`` quand le job n'a pas de contexte de
         lancement (construit à la main, antérieur) : rien n'est inventé.
@@ -1384,10 +1390,7 @@ class AsyncJobService:
     def _witness_reading(self, result: Dict[str, Any]) -> str:
         shell = result.get("shell")
         interpreter = result.get("interpreter")
-        text = (
-            "measured after the stop, without the job's processes, in the job's "
-            "folder and environment: "
-        )
+        text = "measured after the stop, in the job's folder and environment: "
         if shell is not None:
             text += f"the shell command {self._witness_text(shell)}; "
         text += f"the job's interpreter running pass {self._witness_text(interpreter)}"

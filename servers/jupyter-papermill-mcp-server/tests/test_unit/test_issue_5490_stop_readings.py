@@ -29,6 +29,8 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Any, Dict
 from unittest.mock import MagicMock, patch
 
 import nbformat
@@ -192,6 +194,69 @@ def test_a_beat_repeats_while_the_same_import_holds(tmp_path):
     assert all("slowmod entered" in line and "slowmod.py:2 <module>" in line for line in beats), (
         done.stderr
     )
+
+
+def _beat_definitions():
+    """The driver's beat definitions, run without installing them.
+
+    Only the part before the installation line is executed: ``__import__`` of
+    the test process stays the real one, and no thread is started.
+    """
+    source = service_module._DRIVER_HEARTBEAT_CODE.split("builtins.__import__ =")[0]
+    namespace: Dict[str, Any] = {}
+    exec(compile(source, "<beat>", "exec"), namespace)
+    return namespace
+
+
+class _StopLoop(Exception):
+    """Raised by the scripted clock: the beat loop ends here."""
+
+
+def test_the_beat_thread_survives_an_import_that_ends_between_two_ticks():
+    """An empty stack at a tick writes nothing and does not end the thread.
+
+    The main thread pops the stack when an import ends -- at any moment of
+    the beat thread's tick. A look at the stack that reads its last entry
+    after a separate emptiness check raises ``IndexError`` there, and the
+    thread dies without a word: no beat would ever come again.
+    """
+    namespace = _beat_definitions()
+    written: list = []
+    clock = SimpleNamespace(now=1000.0, tick=0)
+    namespace["_beat"]["t0"] = clock.now  # definitions read the real clock
+
+    def sleep(_seconds):
+        clock.tick += 1
+        clock.now += 5
+        # Tick 1: an import began a second ago -- and ends while the tick
+        # runs. Tick 2: the stack is empty before the tick reads it. Tick 3:
+        # another import. Tick 4: the loop is stopped from inside the clock.
+        if clock.tick == 4:
+            raise _StopLoop
+        stack = namespace["_beat"]["stack"]
+        stack[:] = {1: [("slowmod", clock.now - 1.0)], 3: [("other", clock.now - 2.0)]}.get(
+            clock.tick, []
+        )
+
+    def monotonic():
+        # The main thread pops its last entry after the beat thread has
+        # looked at the stack of the first tick.
+        if clock.tick == 1:
+            namespace["_beat"]["stack"][:] = []
+        return clock.now
+
+    namespace["time"] = SimpleNamespace(sleep=sleep, monotonic=monotonic)
+    namespace["sys"] = SimpleNamespace(
+        _current_frames=sys._current_frames,
+        stderr=SimpleNamespace(write=written.append, flush=lambda: None),
+    )
+
+    with pytest.raises(_StopLoop):
+        namespace["_beat_thread"]()
+
+    assert len(written) == 2, written
+    assert "still importing: slowmod entered 1 s ago, 5 s after the start line; now " in written[0]
+    assert "still importing: other entered 2 s ago, 15 s after the start line; now " in written[1]
 
 
 def test_the_record_reads_the_last_beat():
@@ -378,8 +443,7 @@ def test_witnesses_run_in_the_job_folder_and_environment(tmp_path):
     }
     assert witnesses["interpreter"]["elapsed_s"] < service_module.WITNESS_TIMEOUT_S
     assert witnesses["reading"].startswith(
-        "measured after the stop, without the job's processes, in the job's folder and "
-        "environment: "
+        "measured after the stop, in the job's folder and environment: "
     )
     assert "did not end within" not in witnesses["reading"]
 
