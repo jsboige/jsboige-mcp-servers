@@ -9059,6 +9059,81 @@ def _env_kw(env: dict | None) -> dict:
 
 
 PUSH_TIMEOUT_S = 900
+PUSH_KEEP_HOOK_ENV = "NBCODER_PUSH_KEEP_HOOK"
+LFS_HOOK_GUARD = "command -v git-lfs >/dev/null 2>&1 || {"
+LFS_HOOK_CALL = 'git lfs pre-push "$@"'
+
+
+def _push_git(wt: Path, *args: str, timeout: int = 120, input_text: str | None = None) -> str:
+    """One LOCAL git reading for the pre-push hook decision (never reaches origin).
+    It does not go through `_git`: the tests of `_push_branch` patch that one to count
+    the calls that reach origin. Raises on any non-zero rc: the caller fails closed."""
+    p = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout,
+                       input=input_text)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout or "").strip()[:200])
+    return p.stdout
+
+
+def _is_stock_lfs_hook(text: str) -> bool:
+    """True for the hook `git lfs install` writes and nothing else: two significant
+    lines, the look-up of git-lfs and the call to `git lfs pre-push`. Any other
+    pre-push hook is left to run."""
+    lines = [l.strip() for l in text.splitlines()
+             if l.strip() and not l.strip().startswith("#")]
+    return (len(lines) == 2 and lines[0].startswith(LFS_HOOK_GUARD)
+            and lines[1] == LFS_HOOK_CALL)
+
+
+def _push_skips_lfs_hook(wt: Path, branch: str) -> tuple[bool, str]:
+    """Whether `git push` may carry `--no-verify` (ms#2312, measured 21/12 on CoursIA).
+
+    CoursIA's `pre-push` is the stock Git-LFS hook, `.gitattributes` routes `*.pt` and
+    `*.pkl` to LFS, and a lane branch holds neither. The hook still ran on an object
+    store of 34 260 packs (#33320: two `pr-push-failed`, `push timed out after 900 s`,
+    at 09:23Z and 09:45Z; #32903: the revision's driver push spent ~15 min in the hook
+    and its update was then rejected). With nothing to upload the hook has nothing to
+    do, and it is skipped only then: (1) the hook file is the stock one, (2) no path
+    of any commit the push carries is `filter=lfs`.
+    Anything unreadable, any other hook, any LFS path: the hook runs, as before.
+    `NBCODER_PUSH_KEEP_HOOK` (any non-empty value) keeps it unconditionally."""
+    if os.environ.get(PUSH_KEEP_HOOK_ENV):
+        return False, f"{PUSH_KEEP_HOOK_ENV} set"
+    try:
+        hooks = _push_git(wt, "rev-parse", "--git-path", "hooks").strip()
+        hooks_dir = Path(hooks) if hooks and os.path.isabs(hooks) else (wt / hooks)
+        hook = hooks_dir / "pre-push"
+        if not hooks or not hook.is_file():
+            return False, "no pre-push hook"
+        if not _is_stock_lfs_hook(hook.read_text(encoding="utf-8", errors="replace")):
+            return False, "the pre-push hook is not the stock Git-LFS one"
+        hex40 = re.compile(r"^[0-9a-f]{40}$")
+        try:
+            base = _push_git(wt, "rev-parse", "--verify", "-q",
+                             f"refs/remotes/origin/{branch}^{{commit}}").strip()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            base = ""
+        if not hex40.match(base):
+            main = _push_git(wt, "rev-parse", "--verify", "-q",
+                             "refs/remotes/origin/main^{commit}").strip()
+            base = _push_git(wt, "merge-base", "HEAD", main).strip()
+        if not hex40.match(base):
+            return False, "push range unreadable"
+        out = _push_git(wt, "log", "--format=", "--name-only", "--no-renames",
+                        f"{base}..HEAD")
+        paths = sorted({l.strip() for l in out.splitlines() if l.strip()})
+        if not paths:
+            return True, "no path changed in the commits pushed"
+        attrs = _push_git(wt, "check-attr", "-z", "filter", "--stdin",
+                          input_text="\0".join(paths) + "\0")
+        fields = attrs.split("\0")
+        lfs = [fields[i] for i in range(0, len(fields) - 2, 3) if fields[i + 2] == "lfs"]
+        if lfs:
+            return False, f"LFS-filtered path in the push: {lfs[0]}"
+        return True, f"{len(paths)} changed path(s), none LFS-filtered"
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"hook decision unreadable: {exc}"
 
 
 def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
@@ -9070,6 +9145,8 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
     grain whose notebook was built AND approved. A timed-out push is judged by the remote,
     not the timer: if origin's branch already points at HEAD the push landed and stage 5
     goes on; otherwise it is a plain push failure, recorded, never a crash.
+    When the hook is the stock Git-LFS one and the pushed commits carry no LFS-filtered
+    path, the push runs `--no-verify`: the hook has nothing to upload (ms#2312, 21/12).
 
     `lease` is the full sha of the commit a PREVIOUS attempt of the same grain pushed
     (a resume from `pr-create-failed`, #1885 review). The push then carries
@@ -9079,10 +9156,15 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
 
     `env` (29/11, ``git_auth_env``) is the environment of the two calls that reach origin:
     the push, and the ls-remote that judges a timed-out one. None inherits the driver's."""
+    skip, why = _push_skips_lfs_hook(wt, branch)
+    note = f"[push] pre-push hook skipped (--no-verify): {why}" if skip else ""
     extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
+    if skip:
+        extra.append("--no-verify")
     try:
-        return _git_both(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
-                         **_env_kw(env))
+        rc, out = _git_both(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
+                            **_env_kw(env))
+        return rc, (out + ("\n" + note if note else ""))
     except subprocess.TimeoutExpired:
         pass
     try:
