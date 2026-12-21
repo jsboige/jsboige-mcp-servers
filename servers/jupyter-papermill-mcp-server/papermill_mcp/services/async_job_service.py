@@ -310,6 +310,9 @@ class ExecutionJob:
     stop_snapshot: Optional[Dict[str, Any]] = None
     #: Résultat partiel d'un run interrompu quand input == output (None sinon).
     partial_output_path: Optional[str] = None
+    #: #5376 (suivi 2) : partiels abandonnés que le balayage au démarrage de CE
+    #: run a rangés dans ``.partials-archive/``, à côté du notebook cible.
+    archived_partials: List[str] = field(default_factory=list)
     #: Lignes écartées par les bornes de journal (#5376) — visible, jamais tu.
     dropped_log_lines: int = 0
     #: Lignes écartées en tête de chaque flux (#5376) : ``stdout_buffer[0]``
@@ -326,8 +329,11 @@ class ExecutionJob:
         Les deux bornes se lisent dans la même horloge (#5376). Toutes deux
         naïves : ``datetime.now()``, le même ``now`` que celui qui les a
         produites. Une seule naïve : elle est lue comme UTC, convention de ce
-        service qui écrit ses propres dates en UTC aware. Jamais de comparaison
-        naïf/aware telle quelle (``TypeError``) ni de durée négative.
+        service qui écrit ses propres dates en UTC aware — une date naïve
+        LOCALE lue ainsi glisse de l'écart avec UTC (négative en début de job
+        à l'est de UTC, ex. −3300 s à UTC+1) ; convention antérieure à #5376,
+        gardée telle quelle et attestée par un test. Jamais de comparaison
+        naïf/aware telle quelle (``TypeError``).
         """
         if not self.started_at:
             return None
@@ -944,17 +950,25 @@ class AsyncJobService:
 
         ``input == output`` couvre le même fichier atteint par un autre nom :
         un lien physique (``os.link``) a deux chemins résolus distincts mais
-        une seule cible sur disque (#5376).
+        une seule cible sur disque (#5376). Entrée A, sortie B liée à A : à la
+        promotion, B reçoit le nouveau notebook et A garde l'ancien — le lien
+        est rompu, décidé ainsi (l'entrée n'est jamais réécrite ; suivi 3 de
+        la revue ms#2176).
+
+        Le balayage des partiels abandonnés rend les chemins archivés : ils
+        restent sur le job (``archived_partials``) et l'action ``status`` les
+        rend (suivi 2 de la revue ms#2176).
         """
         same_file = self._same_file(final_output, Path(job.input_path))
         if same_file:
-            self._sweep_stale_partials(final_output)
+            job.archived_partials = self._sweep_stale_partials(final_output)
             partial = final_output.with_name(
                 f"{final_output.stem}.partial-{job.job_id}.ipynb"
             )
             job.partial_output_path = str(partial)
             return partial
         job.partial_output_path = None
+        job.archived_partials = []
         return final_output
 
     @staticmethod
@@ -2217,6 +2231,8 @@ class AsyncJobService:
                 # #5364 : résultat partiel (run interrompu avec input == output)
                 # et état de capture — un journal vide y trouve son explication.
                 "partial_output_path": self._existing_partial_output(job),
+                # #5376 (suivi 2) : partiels abandonnés archivés au démarrage.
+                "archived_partials": list(job.archived_partials),
                 # #5490 : contexte de lancement et relevé du processus à
                 # l'arrêt (None : job antérieur, construit à la main, ou
                 # processus jamais démarré).
@@ -2263,7 +2279,10 @@ class AsyncJobService:
             log_tail: Nombre de lignes à retourner (None = toutes)
 
         Returns:
-            Dictionary au format Phase 4
+            Dictionary au format Phase 4. ``total_lines`` compte les lignes
+            RETENUES après la borne de journal (#5376) ; le total réel est
+            ``total_lines + log_state.dropped_lines``. Le nom précède la
+            borne, gardé pour les clients (suivi 5 de la revue ms#2176).
         """
         with self.lock:
             if job_id not in self.jobs:
