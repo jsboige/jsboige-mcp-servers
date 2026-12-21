@@ -29,7 +29,12 @@ from semantic_kernel.agents.strategies import (
     DefaultTerminationStrategy,
     SequentialSelectionStrategy,
 )
-from semantic_kernel.contents import ChatMessageContent, AuthorRole, FunctionCallContent
+from semantic_kernel.contents import (
+    AuthorRole,
+    ChatMessageContent,
+    FinishReason,
+    FunctionCallContent,
+)
 from semantic_kernel.connectors.ai.chat_completion_client_base import ChatCompletionClientBase
 from semantic_kernel.connectors.ai.function_choice_behavior import FunctionChoiceBehavior
 from semantic_kernel.connectors.ai.open_ai import OpenAIChatPromptExecutionSettings
@@ -103,10 +108,88 @@ def _auto_invoke_limit(agent: Any, settings: dict) -> int:
     return int(getattr(behavior, "maximum_auto_invoke_attempts", 0) or 0)
 
 
+def _completion_usage(response: Any) -> dict[str, int] | None:
+    """{prompt_tokens, completion_tokens} of one completion, or None (#5514).
+
+    Same shape as sk_agent._usage_of (inlined: sk_agent is __main__ when it is
+    the entry point). SK attaches metadata["usage"] to every completion
+    (CompletionUsage); a dict-shaped usage is read too.
+    """
+    meta = getattr(response, "metadata", None)
+    usage = meta.get("usage") if isinstance(meta, dict) else None
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    else:
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+    if prompt is None and completion is None:
+        return None
+    return {"prompt_tokens": int(prompt or 0), "completion_tokens": int(completion or 0)}
+
+
+class CompletionTruncated(RuntimeError):
+    """A turn's completion stopped at its output cap (#5514).
+
+    Measured after ms#2292 (1/3 verdicts): every remaining failure had a
+    completion that ran to the model's 16000-token cap (~90 s each) and left
+    the 300 s budget spent with no verdict. In a conversation that declares
+    `max_tokens` or `max_auto_invoke_attempts`, a completion at the cap is a
+    failed round: typed and returned when its turn ends instead of being
+    waited out to the timeout. Other conversations keep the truncated text.
+    """
+
+    def __init__(
+        self,
+        agent: str,
+        usage: dict[str, int] | None = None,
+        max_tokens: int | None = None,
+    ):
+        self.agent = agent
+        self.usage = usage
+        self.max_tokens = max_tokens
+        details = []
+        if usage is not None and usage.get("completion_tokens") is not None:
+            details.append(f"completion_tokens={usage['completion_tokens']}")
+        if max_tokens is not None:
+            details.append(f"max_tokens={max_tokens}")
+        super().__init__(
+            f"agent '{agent}' completion stopped at its output cap "
+            f"(finish_reason=length{', ' + ', '.join(details) if details else ''})"
+        )
+
+
+def _truncated(
+    response: Any, fallback_agent: str, max_tokens: int | None
+) -> CompletionTruncated | None:
+    """The typed error for a completion that stopped at its cap, else None."""
+    if getattr(response, "finish_reason", None) != FinishReason.LENGTH:
+        return None
+    name = getattr(response, "name", None) or fallback_agent
+    return CompletionTruncated(str(name), _completion_usage(response), max_tokens)
+
+
+def _apply_max_tokens(settings: Any, max_tokens: int | None) -> int | None:
+    """Bound a turn's output budget by the conversation's ceiling (#5514).
+
+    Returns the effective budget. A ceiling lowers the model's declared
+    budget and never raises it; with no declared budget (None) the ceiling
+    is the bound the conversation declares.
+    """
+    own = getattr(settings, "max_tokens", None)
+    if max_tokens is None:
+        return own
+    effective = int(max_tokens) if own is None else min(int(own), int(max_tokens))
+    settings.max_tokens = effective
+    return effective
+
+
 async def _invoke_turn(
     agent: ChatCompletionAgent,
     message: ChatMessageContent,
     max_auto_invoke_attempts: int | None = None,
+    max_tokens: int | None = None,
 ) -> str:
     """Run one agent turn and return its text, recovering a non-answer (#5514)."""
     from semantic_kernel.agents import ChatHistoryAgentThread
@@ -124,30 +207,54 @@ async def _invoke_turn(
     )
     first_agent = agent
     first_arguments: KernelArguments | None = None
-    if max_auto_invoke_attempts is not None:
+    effective_max_tokens = (
+        getattr(next(iter(existing.values())), "max_tokens", None) if existing else None
+    )
+    if max_auto_invoke_attempts is not None or max_tokens is not None:
         # #5514: a conversation-scoped auto-invoke budget — SK's default of
         # 5 tool rounds (plus one final call without tools) does not fit the
-        # 300 s tier-2 timeout at the measured 42-109 s per completion.
-        capped = FunctionChoiceBehavior.Auto(
-            maximum_auto_invoke_attempts=max_auto_invoke_attempts
+        # 300 s tier-2 timeout at the measured 42-109 s per completion — and
+        # an output ceiling for its completions (ms#2292 residual: a
+        # completion ran to the model's 16000-token cap, ~90 s each, with no
+        # verdict).
+        capped = (
+            FunctionChoiceBehavior.Auto(
+                maximum_auto_invoke_attempts=max_auto_invoke_attempts
+            )
+            if max_auto_invoke_attempts is not None
+            else None
         )
         if existing:
             settings = copy.deepcopy(next(iter(existing.values())))
-            settings.function_choice_behavior = capped
+            if capped is not None:
+                settings.function_choice_behavior = capped
+            effective_max_tokens = _apply_max_tokens(settings, max_tokens)
             first_agent = agent.model_copy(
                 update={"arguments": KernelArguments(settings=settings)}
             )
         else:
-            first_arguments = KernelArguments(
-                settings=OpenAIChatPromptExecutionSettings(
-                    function_choice_behavior=capped
-                )
+            first_settings = OpenAIChatPromptExecutionSettings(
+                function_choice_behavior=capped
             )
+            effective_max_tokens = _apply_max_tokens(first_settings, max_tokens)
+            first_arguments = KernelArguments(settings=first_settings)
     invoke_kwargs: dict[str, Any] = {"messages": message, "thread": thread}
     if first_arguments is not None:
         invoke_kwargs["arguments"] = first_arguments
+    # A truncated completion fails the round only for a conversation that
+    # declares a ceiling or a budget (NanoClaw P2-1 on ms#2311): those are
+    # bounded to answer within the timeout. Any other conversation keeps its
+    # historical behaviour — the truncated text is its answer.
+    fail_fast = max_auto_invoke_attempts is not None or max_tokens is not None
+    last_response: Any = None
     async for response in first_agent.invoke(**invoke_kwargs):
+        last_response = response
         text = str(response) if response else ""
+    truncation = _truncated(
+        last_response, getattr(agent, "name", "") or "", effective_max_tokens
+    )
+    if fail_fast and truncation is not None:
+        raise truncation
 
     limit = (
         max_auto_invoke_attempts
@@ -161,6 +268,7 @@ async def _invoke_turn(
     if existing:
         settings = copy.deepcopy(next(iter(existing.values())))
         settings.function_choice_behavior = FunctionChoiceBehavior.NoneInvoke()
+        recovery_max_tokens = _apply_max_tokens(settings, max_tokens)
         recovery_agent = agent.model_copy(
             update={"arguments": KernelArguments(settings=settings)}
         )
@@ -169,6 +277,7 @@ async def _invoke_turn(
         settings = OpenAIChatPromptExecutionSettings(
             function_choice_behavior=FunctionChoiceBehavior.NoneInvoke()
         )
+        recovery_max_tokens = _apply_max_tokens(settings, max_tokens)
         recovery_agent = agent
         arguments = KernelArguments(settings=settings)
 
@@ -176,8 +285,15 @@ async def _invoke_turn(
     invoke_kwargs: dict[str, Any] = {"messages": recovery, "thread": thread}
     if arguments is not None:
         invoke_kwargs["arguments"] = arguments
+    last_response = None
     async for response in recovery_agent.invoke(**invoke_kwargs):
+        last_response = response
         text = str(response) if response else ""
+    truncation = _truncated(
+        last_response, getattr(agent, "name", "") or "", recovery_max_tokens
+    )
+    if fail_fast and truncation is not None:
+        raise truncation
     return text
 
 
@@ -371,6 +487,7 @@ class ConversationRunner:
             "agents": conv.agents,
             "max_rounds": conv.max_rounds,
             "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
+            "max_tokens": conv.max_tokens,
         }
 
     async def run(
@@ -481,6 +598,22 @@ class ConversationRunner:
                 result = await self._run_round_robin(
                     prompt, agents, conv_config, max_rounds
                 )
+        except CompletionTruncated as e:
+            # #5514: in a conversation that declares a ceiling or a budget, a
+            # completion that stopped at its output cap is a failed round —
+            # typed and branchable, returned when its turn ends (a concurrent
+            # conversation: once all its agents settle) instead of being
+            # waited out until the 300 s timeout.
+            payload: dict[str, Any] = {
+                "error": str(e),
+                "error_code": "truncated",
+                "truncated_agent": e.agent,
+            }
+            if e.usage is not None:
+                payload["usage"] = e.usage
+            if e.max_tokens is not None:
+                payload["max_tokens"] = e.max_tokens
+            return payload
         except Exception as e:
             log.exception("Conversation '%s' failed", conv_config.id)
             return {"error": str(e)}
@@ -848,6 +981,7 @@ class ConversationRunner:
                 agent,
                 message,
                 max_auto_invoke_attempts=conv_config.max_auto_invoke_attempts,
+                max_tokens=conv_config.max_tokens,
             )
             steps.append({"agent": agent.name, "content": text})
             transcript.append((agent.name, text))
@@ -879,6 +1013,7 @@ class ConversationRunner:
                     agent,
                     message,
                     max_auto_invoke_attempts=conv_config.max_auto_invoke_attempts,
+                    max_tokens=conv_config.max_tokens,
                 ),
             }
 
@@ -889,6 +1024,8 @@ class ConversationRunner:
 
         steps = []
         for r in results:
+            if isinstance(r, CompletionTruncated):
+                raise r  # a truncated completion fails the conversation (#5514)
             if isinstance(r, Exception):
                 steps.append({"agent": "error", "response": str(r)})
             else:

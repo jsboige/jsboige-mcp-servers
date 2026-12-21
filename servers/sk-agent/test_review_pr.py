@@ -850,6 +850,34 @@ class TestTier1InjectedDiff:
         assert out["diff_chars"] == len(DIFF_5335)
         assert out["diff_truncated"] is False
 
+    def test_tier2_truncated_completion_is_a_typed_error(self, _tier1_diff):
+        """#5514: a completion that stopped at its output cap reaches the
+        caller as error_code=truncated, with its agent, ceiling and usage."""
+        mgr = MagicMock()
+        mgr.call_agent = AsyncMock()
+        runner = MagicMock()
+        runner.run = AsyncMock(return_value={
+            "error": "agent 'integration-reviewer' completion stopped at its "
+            "output cap (finish_reason=length, completion_tokens=8000, "
+            "max_tokens=8000)",
+            "error_code": "truncated",
+            "truncated_agent": "integration-reviewer",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 8000},
+            "max_tokens": 8000,
+        })
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)):
+            out = json.loads(asyncio.run(
+                review_pr(repo="o/r", pr_number=5335, tier=2)
+            ))
+        assert out["error_code"] == "truncated"
+        assert out["truncated_agent"] == "integration-reviewer"
+        assert out["max_tokens"] == 8000
+        assert out["usage"] == {"prompt_tokens": 100, "completion_tokens": 8000}
+        assert "response" not in out
+        assert out["tier"] == 2
+        assert mgr.call_agent.assert_not_awaited() is None
+
     def test_tier2_failed_diff_fetch_is_a_typed_error(self, monkeypatch):
         """#5514: no silent fall back to the tool-fetching prompt — the
         conversation is not started."""
