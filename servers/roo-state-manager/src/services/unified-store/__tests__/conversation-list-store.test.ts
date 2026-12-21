@@ -585,6 +585,34 @@ describe('loadPgConversationBody', () => {
       { role: 'user', content: 'abcd', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: false },
     ]);
   });
+
+  // Revue ai-01 c0374 — le budget de contenu borne aussi les feuilles texte des
+  // `tool_calls.parameters` dépliés (même coupe tête...queue que
+  // ClaudeStorageDetector.boundToolInput) ; `view`, sans budget, reste intact.
+  test('bounds unfolded tool_calls parameters with the same budget; unbounded without one (#5233 review)', async () => {
+    mockGetConversation.mockResolvedValue(convRow());
+    const long = 'x'.repeat(20);
+    mockGetMessages.mockResolvedValue([
+      msg(1, {
+        content: 'ok',
+        tool_calls: [
+          {
+            type: 'tool', name: 'Write', status: 'success', timestamp: '2026-09-05T12:15:01.000Z',
+            parameters: { file_path: '/a', content: long, nested: { text: long }, list: [long] },
+          },
+        ] as unknown as NonNullable<MessageRow['tool_calls']>,
+      }),
+    ]);
+
+    const bounded = await loadPgConversationBody('t', { maxContentLength: 4 });
+    const action = bounded!.sequence.find((s: any) => s.type === 'tool') as any;
+    // budget 4 → 2 + '...' + 2 ; clés, structure et feuilles courtes conservées.
+    expect(action.parameters).toEqual({ file_path: '/a', content: 'xx...xx', nested: { text: 'xx...xx' }, list: ['xx...xx'] });
+
+    const full = await loadPgConversationBody('t');
+    const fullAction = full!.sequence.find((s: any) => s.type === 'tool') as any;
+    expect(fullAction.parameters.content).toBe(long);
+  });
 });
 
 // ─── SQL shape (mock-backed: shape, NOT acceptance) ─────────────────

@@ -13,7 +13,8 @@
  * Contrat verrouillé ici, chemin réel CallTool handler → registry →
  * conversation-browser → roosync-summarize :
  *   - source implicite (défaut roo) sur id claude-* : local miss → palier PG
- *     (step 4 du résolveur registry) → résumé rendu, squelette mis en cache ;
+ *     (step 4 du résolveur registry) → résumé rendu, squelette budgété rendu
+ *     à l'appelant SANS entrer dans le cache partagé (revue ai-01 c0374) ;
  *   - source=claude explicite : scan local miss → palier PG (createConversationGetter) ;
  *   - PG miss ou PG en panne → comportement d'avant : « introuvable », jamais
  *     une exception non gérée ;
@@ -156,7 +157,7 @@ describe('#5233 — summarize: palier PG quand la source locale ne porte pas la 
         handler = mockServer.setRequestHandler.mock.calls[0][1];
     });
 
-    test('source implicite (roo) sur un id claude-* : local miss → palier PG → résumé rendu, squelette en cache', async () => {
+    test('source implicite (roo) sur un id claude-* : local miss → palier PG → résumé rendu, squelette budgété NON mis en cache', async () => {
         mockLoadPgBody.mockResolvedValue(makePgSkeleton(CLAUDE_ID));
 
         const result = await handler(summarizeRequest(CLAUDE_ID));
@@ -174,10 +175,12 @@ describe('#5233 — summarize: palier PG quand la source locale ne porte pas la 
         expect(text).not.toContain('introuvable');
         expect(text.length).toBeGreaterThan(0);
 
-        // Le squelette PG est mis en cache (comme le fait déjà l'étape 2/3).
-        const cached = mockState.conversationCache.get(CLAUDE_ID) as any;
-        expect(Array.isArray(cached?.sequence)).toBe(true);
-        expect(cached.sequence.length).toBe(2);
+        // Revue ai-01 c0374 : le squelette PG budgété (2000 car.) n'entre PAS
+        // dans le cache partagé. Sinon `view` le lirait tel quel — contenu
+        // coupé, sans la ligne de provenance PG — au lieu de son chargement PG
+        // non coupé (renderFromUnifiedStore), et saveSkeletonIndex pourrait
+        // le persister. Le cache reste donc sans entrée pour cet id.
+        expect(mockState.conversationCache.has(CLAUDE_ID)).toBe(false);
     }, 60_000);
 
     test('source=claude explicite sur un id absent du disque : scan local miss → palier PG → résumé rendu', async () => {

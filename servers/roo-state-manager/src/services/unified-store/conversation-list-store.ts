@@ -313,13 +313,41 @@ function isActionMetadata(value: unknown): value is ActionMetadata {
     && (v.status === 'success' || v.status === 'failure' || v.status === 'in_progress');
 }
 
+/**
+ * #5233 review (ai-01 c0374) — bound every string leaf of a tool_calls input
+ * with the same head...tail cut as ClaudeStorageDetector.boundToolInput,
+ * keeping keys and structure: a Write/Edit input is a whole file, and the
+ * local Claude path bounds it the same way.
+ */
+function boundToolParameters(value: unknown, maxLength: number): unknown {
+  if (typeof value === 'string') {
+    if (value.length <= maxLength) return value;
+    const half = Math.floor(maxLength / 2);
+    return `${value.substring(0, half)}...${value.substring(value.length - half)}`;
+  }
+  if (Array.isArray(value)) {
+    return value.map(v => boundToolParameters(v, maxLength));
+  }
+  if (value && typeof value === 'object') {
+    const bounded: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      bounded[k] = boundToolParameters(v, maxLength);
+    }
+    return bounded;
+  }
+  return value;
+}
+
 /** Options for `loadPgConversationBody` (#5233). */
 export interface LoadPgConversationBodyOptions {
   /**
-   * Cap each message's content at this many characters. `summarize` passes the
-   * same budget ClaudeStorageDetector.analyzeConversation applies for the
-   * claude source (trace/cluster 2000, synthesis 5000); omitted by `view`,
-   * whose rendering never clipped content here.
+   * Cap each message's content at this many characters, and bound the string
+   * leaves of unfolded `tool_calls.parameters` with the same budget (`view`
+   * passes no option; its rendering never clipped content here). `summarize`
+   * passes the same budget ClaudeStorageDetector.analyzeConversation applies
+   * for the claude source (trace/cluster 2000, synthesis 5000). The budget
+   * bounds the RETURNED skeleton, not the PG read: every page is read so
+   * counts and the timeline stay exact.
    */
   maxContentLength?: number;
 }
@@ -367,13 +395,15 @@ export async function loadPgConversationBody(
 
     const firstUserMessage = messages.find(m => m.role === 'user')?.content ?? null;
 
-    const cap = options?.maxContentLength;
+    const cap = typeof options?.maxContentLength === 'number' && options.maxContentLength > 0
+      ? options.maxContentLength
+      : undefined;
     const sequence: StoredConversation['sequence'] = [];
     let actionsUnfolded = 0;
     for (const m of messages) {
       if (m.role !== 'user' && m.role !== 'assistant') continue;
       const content = m.content ?? '';
-      const clipped = typeof cap === 'number' && cap > 0 && content.length > cap;
+      const clipped = cap !== undefined && content.length > cap;
       sequence.push({
         role: m.role,
         content: clipped ? content.slice(0, cap) : content,
@@ -384,7 +414,9 @@ export async function loadPgConversationBody(
       // unfold them back after their message, mirroring mapSequenceToMessageRows.
       for (const call of m.tool_calls ?? []) {
         if (!isActionMetadata(call)) continue;
-        sequence.push(call);
+        sequence.push(cap !== undefined
+          ? { ...call, parameters: boundToolParameters(call.parameters, cap) as Record<string, any> }
+          : call);
         actionsUnfolded++;
       }
     }
