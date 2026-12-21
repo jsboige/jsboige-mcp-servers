@@ -234,9 +234,11 @@ async def _fetch_review_diff(repo: str, pr_number: int) -> dict[str, Any]:
 
     Uses the server's existing GitHub access (the ``gh`` CLI behind
     GitHubPlugin — no credential is read here). Returns
-    ``{"diff", "diff_chars", "diff_truncated"}`` on success, or the typed
-    error ``diff_fetch_failed`` naming the cause. There is no fall back to
-    the tool-fetching prompt: the caller returns the error.
+    ``{"diff", "diff_chars", "diff_truncated"}`` on success — ``diff_chars``
+    is the size ``gh`` returned, counted before the marker rewrite and
+    before the cut — or the typed error ``diff_fetch_failed`` naming the
+    cause. There is no fall back to the tool-fetching prompt: the caller
+    returns the error.
     """
     if not HAS_GITHUB_PLUGIN:
         return _diff_fetch_error("the GitHub plugin is not importable on this server")
@@ -261,12 +263,13 @@ async def _fetch_review_diff(repo: str, pr_number: int) -> dict[str, Any]:
     # let a lone `<pr_diff>` line forge a second opening). The match ignores
     # case and spacing (coordinator review 13/12: `</PR_DIFF>` or
     # `</pr_diff >` reads as the same closing tag to a model). diff_chars is
-    # the size before any cut: above the bound the result still says how large
-    # the PR's diff is.
+    # the size `gh` returned — counted before the rewrite (which adds one
+    # character per marker, ms#2164 review) and before any cut: above the
+    # bound the result still says how large the PR's diff is.
+    total = len(raw)
     diff = re.sub(
         r"<(\s*/?\s*)pr_diff(\s*)>", r"<\1pr_diff_\2>", raw, flags=re.IGNORECASE
     )
-    total = len(diff)
     truncated = total > TIER1_DIFF_MAX_CHARS
     if truncated:
         cut = diff.rfind("\n", 0, TIER1_DIFF_MAX_CHARS)
@@ -4800,6 +4803,22 @@ async def end_conversation(conversation_id: str) -> str:
 # never as the bare word: « no verdict can be issued » is a refusal.
 _REVIEW_VERDICT_FIELD = re.compile(r"\bverdict[\"'*\s]*[:=]", re.IGNORECASE)
 
+# roo-extensions#5335: the VALUE of that field, to refuse an APPROVE on a
+# truncated diff. The JSON key first — a `verdict:` quoted inside another
+# string is not the key — else a `Verdict: APPROVE` line's first word.
+_REVIEW_VERDICT_JSON = re.compile(r'"verdict"\s*:\s*"([^"]*)"', re.IGNORECASE)
+_REVIEW_VERDICT_LINE = re.compile(
+    r"(?<![A-Za-z])verdict[\"'*\s]*[:=][^\w\n]*([A-Za-z]+)", re.IGNORECASE
+)
+
+
+def _review_verdict(text: str) -> str:
+    """The verdict a review answer carries, upper-cased; "" when none."""
+    found = (
+        _REVIEW_VERDICT_JSON.search(text) or _REVIEW_VERDICT_LINE.search(text)
+    )
+    return found.group(1).strip().upper() if found else ""
+
 
 @mcp_server.tool()
 @track_usage
@@ -4842,10 +4861,12 @@ async def review_pr(
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
         timeout), no_verdict (a tier >= 2 conversation answered without one;
-        raw_response keeps its text), auto_invoke_exhausted or
-        empty_model_response (no output; with tool_rounds,
-        auto_invoke_limit, round_index, usage).
-        Tiers 1-2 add: diff_chars, diff_truncated.
+        raw_response keeps its text), approve_on_truncated_diff (the verdict
+        field reads APPROVE on a cut diff — raw_response keeps its text),
+        auto_invoke_exhausted or empty_model_response (no output; with
+        tool_rounds, auto_invoke_limit, round_index, usage).
+        Tiers 1-2 add: diff_chars (the size `gh` returned, before the marker
+        rewrite and the cut), diff_truncated.
     """
     import time
 
@@ -5053,6 +5074,31 @@ async def review_pr(
             **forwarded,
             **diff_fields,
         }, indent=2, ensure_ascii=False)
+
+    if diff_fields.get("diff_truncated") and _review_verdict(
+        str(response_text)
+    ).startswith("APPROV"):
+        # roo-extensions#5335 (ms#2164 review): the prompt asks the model not
+        # to approve a cut diff; the server enforces it. The bare word is not
+        # a verdict (#5514): only the verdict field decides.
+        payload = {
+            "error": (
+                f"review_pr tier {tier} answered APPROVE on a truncated diff "
+                f"({diff_fields['diff_chars']} characters) — a partial "
+                "review cannot approve"
+            ),
+            "error_code": "approve_on_truncated_diff",
+            "agent_used": agent_id,
+            "tier": tier,
+            "duration_seconds": elapsed,
+            "timeout_used": effective_timeout,
+            "raw_response": str(response_text)[:2000],
+            **forwarded,
+            **diff_fields,
+        }
+        if tier >= 2:
+            payload["conversation_used"] = conv_id
+        return json.dumps(payload, indent=2, ensure_ascii=False)
 
     if tier >= 2 and not _REVIEW_VERDICT_FIELD.search(str(response_text)):
         # #5514: a synthesizer handed the reviewers' announcements answers
