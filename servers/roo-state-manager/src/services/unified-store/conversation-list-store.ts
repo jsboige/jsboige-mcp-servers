@@ -313,13 +313,26 @@ function isActionMetadata(value: unknown): value is ActionMetadata {
     && (v.status === 'success' || v.status === 'failure' || v.status === 'in_progress');
 }
 
+/** Options for `loadPgConversationBody` (#5233). */
+export interface LoadPgConversationBodyOptions {
+  /**
+   * Cap each message's content at this many characters. `summarize` passes the
+   * same budget ClaudeStorageDetector.analyzeConversation applies for the
+   * claude source (trace/cluster 2000, synthesis 5000); omitted by `view`,
+   * whose rendering never clipped content here.
+   */
+  maxContentLength?: number;
+}
+
 /**
- * Load one conversation's body from the unified store, for `view` (#2191).
+ * Load one conversation's body from the unified store, for `view` (#2191) and
+ * `summarize` (#5233).
  *
- * `view` resolves a task from local files only, so a conversation listed by the
- * PG tier — or one whose local source is gone — rendered "skeleton only" or
- * "not found" while the store held its messages. Same gate as the list tier:
- * with it off this returns null before any query, and `view` behaves as before.
+ * `view` and `summarize` resolve a task from local files only, so a
+ * conversation listed by the PG tier — or one whose local source is gone —
+ * rendered "skeleton only" or "not found" while the store held its messages.
+ * Same gate as the list tier: with it off this returns null before any query,
+ * and the callers behave as before.
  *
  * Returns null — never throws — when the gate is off, the row is absent, the
  * store holds no message rows for it (a header-only row adds nothing over the
@@ -331,7 +344,10 @@ function isActionMetadata(value: unknown): value is ActionMetadata {
  * same way a local load does. Rows written before ms#1396 carry null
  * tool_calls and keep rendering messages-only, unchanged.
  */
-export async function loadPgConversationBody(taskId: string): Promise<StoredConversation | null> {
+export async function loadPgConversationBody(
+  taskId: string,
+  options?: LoadPgConversationBodyOptions
+): Promise<StoredConversation | null> {
   const reader = getConversationListPgReader();
   if (!reader) return null;
 
@@ -351,11 +367,19 @@ export async function loadPgConversationBody(taskId: string): Promise<StoredConv
 
     const firstUserMessage = messages.find(m => m.role === 'user')?.content ?? null;
 
+    const cap = options?.maxContentLength;
     const sequence: StoredConversation['sequence'] = [];
     let actionsUnfolded = 0;
     for (const m of messages) {
       if (m.role !== 'user' && m.role !== 'assistant') continue;
-      sequence.push({ role: m.role, content: m.content ?? '', timestamp: toIso(m.ts) ?? '', isTruncated: false });
+      const content = m.content ?? '';
+      const clipped = typeof cap === 'number' && cap > 0 && content.length > cap;
+      sequence.push({
+        role: m.role,
+        content: clipped ? content.slice(0, cap) : content,
+        timestamp: toIso(m.ts) ?? '',
+        isTruncated: clipped,
+      });
       // ms#1396 folds each action into the tool_calls of the row it follows —
       // unfold them back after their message, mirroring mapSequenceToMessageRows.
       for (const call of m.tool_calls ?? []) {

@@ -556,6 +556,35 @@ describe('loadPgConversationBody', () => {
     expect(await loadPgConversationBody('t')).toBeNull();
     expect(mockLoggerWarn).toHaveBeenCalled();
   });
+
+  // #5233 — summarize lit le corps PG avec un budget de contenu (2000/5000,
+  // le même que la source claude locale) pour ne pas charger une session de
+  // 5 Mo en entier dans le résumé.
+  test('clips message content to maxContentLength and flags isTruncated (#5233)', async () => {
+    mockGetConversation.mockResolvedValue(convRow());
+    mockGetMessages.mockResolvedValue([
+      msg(0, { content: 'abcdefghij' }),
+      msg(1, { content: 'ok' }),
+    ]);
+
+    const skeleton = await loadPgConversationBody('t', { maxContentLength: 4 });
+
+    expect(skeleton!.sequence).toEqual([
+      { role: 'user', content: 'abcd', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: true },
+      { role: 'assistant', content: 'ok', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: false },
+    ]);
+  });
+
+  test('content at or under the budget is left untouched (#5233)', async () => {
+    mockGetConversation.mockResolvedValue(convRow());
+    mockGetMessages.mockResolvedValue([msg(0, { content: 'abcd' })]);
+
+    const skeleton = await loadPgConversationBody('t', { maxContentLength: 4 });
+
+    expect(skeleton!.sequence).toEqual([
+      { role: 'user', content: 'abcd', timestamp: '2026-09-05T12:14:55.368Z', isTruncated: false },
+    ]);
+  });
 });
 
 // ─── SQL shape (mock-backed: shape, NOT acceptance) ─────────────────
