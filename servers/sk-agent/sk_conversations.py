@@ -364,7 +364,7 @@ class ConversationRunner:
         return result
 
     def _describe_conversation(self, conv: ConversationConfig) -> dict:
-        return {
+        info = {
             "id": conv.id,
             "description": conv.description,
             "type": conv.type,
@@ -372,6 +372,10 @@ class ConversationRunner:
             "max_rounds": conv.max_rounds,
             "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
         }
+        err = getattr(conv, "config_error", None)
+        if isinstance(err, str) and err:
+            info["config_error"] = err
+        return info
 
     async def run(
         self,
@@ -418,6 +422,9 @@ class ConversationRunner:
                         "error": f"conversation_spec base '{base_id}' not found",
                         "details": [f"available conversations: {available}"],
                     }
+                rejected = self._config_error_gate(base_conv)
+                if rejected is not None:
+                    return rejected
             try:
                 conv_config = resolve_conversation_spec(self.config, spec, base_conv)
             except SpecError as exc:
@@ -434,6 +441,9 @@ class ConversationRunner:
                 return {
                     "error": f"Conversation '{conversation_id}' not found. Available: {available}"
                 }
+            rejected = self._config_error_gate(conv_config)
+            if rejected is not None:
+                return rejected
 
         max_rounds = options.get("max_rounds", conv_config.max_rounds)
         if spec_applied:
@@ -533,6 +543,28 @@ class ConversationRunner:
 
         # Check built-in presets
         return PRESETS.get(cid)
+
+    def _config_error_gate(
+        self, conv_config: ConversationConfig
+    ) -> dict[str, Any] | None:
+        """Refuse a conversation whose config entry was rejected at parse (#5577).
+
+        ``_parse_config`` isolates a malformed conversation instead of failing
+        the whole load (same pattern as agents, #1748), so the entry stays in
+        the list — and must never run. Naming the rejected conversation keeps
+        the blast radius at "this conversation".
+        """
+        err = getattr(conv_config, "config_error", None)
+        if not isinstance(err, str) or not err:
+            return None
+        return {
+            "error": (
+                f"conversation '{conv_config.id}' is not runnable: its "
+                f"configuration entry was rejected ({err})"
+            ),
+            "config_error": True,
+            "conversation_id": conv_config.id,
+        }
 
     async def _resolve_conversation_agents(
         self,
@@ -925,7 +957,10 @@ def build_run_conversation_description(config: SKAgentConfig) -> str:
     # Config conversations
     for conv in config.conversations:
         agent_list = ", ".join(conv.agents)
-        lines.append(f"  - {conv.id}: {conv.description} ({agent_list}) [{conv.type}]")
+        line = f"  - {conv.id}: {conv.description} ({agent_list}) [{conv.type}]"
+        if getattr(conv, "config_error", None):
+            line += " [rejected at load]"
+        lines.append(line)
 
     # Built-in presets not overridden
     config_ids = {c.id for c in config.conversations}
