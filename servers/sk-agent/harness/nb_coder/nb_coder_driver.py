@@ -515,9 +515,15 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None,
         c = comments[chosen]
         info.update({"comment_id": c.get("id"), "created_at": c.get("created_at"),
                      "chars": len(c.get("body") or ""), "versions": len(mine)})
-        issue["body"] = (f"{issue.get('body') or ''}\n\n"
-                         f"## Spécification de ce carnet (commentaire {SPEC_DRAFT_TAG} "
-                         f"{c.get('id')} du {c.get('created_at')})\n\n{c.get('body') or ''}")
+        spec, tag = c.get("body") or "", (
+            f"\n\n## Spécification de ce carnet (commentaire {SPEC_DRAFT_TAG} "
+            f"{c.get('id')} du {c.get('created_at')})\n\n")
+        # The spec comment goes WHOLE, as its thread entry announces; when the two do not fit
+        # the cap, the LOT body is what is cut (declared), never the end of the spec (review
+        # NanoClaw P3-3 on #2287, 20/12: a direct-format spec is 45 784-63 839 chars long).
+        issue["body"] = (_cut_to_fit(issue.get("body") or "",
+                                     ISSUE_BODY_CAP - len(tag) - len(spec), "corps du lot")
+                        + tag + spec)
     return info
 
 
@@ -1826,6 +1832,27 @@ def _cut(text: str, limit: int, label: str, tail: bool = False) -> str:
     where = f"les {limit} derniers" if tail else f"les {limit} premiers"
     return (f"{body}\n\n[ATTENTION — {label} TRONQUÉ : {len(text)} caractères au total, "
             f"{where} seulement sont affichés.]")
+
+
+def _cut_to_fit(text: str, room: int, label: str) -> str:
+    """`_cut(text, limit, label)` whose WHOLE result, marker included, fits in ``room`` chars --
+    for a text that something must follow (a lot issue body with the target's spec comment
+    appended after it). ``text`` whole when it already fits; ``""`` when the room cannot hold
+    both a prefix and its marker."""
+    if len(text) <= room:
+        return text
+    if room <= 0:
+        return ""
+    limit = room
+    for _ in range(8):
+        out = _cut(text, limit, label)
+        over = len(out) - room
+        if over <= 0:
+            return out
+        limit -= over
+        if limit <= 0:
+            break
+    return ""
 
 
 # The issue body as every model prompt shows it (plan, spec, creation, spec creation,
