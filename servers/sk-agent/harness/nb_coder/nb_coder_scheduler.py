@@ -518,6 +518,13 @@ ADMISSION_FAILURE_PREFIXES = (
     # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
     # spec's, never the engine's, so it judges nothing about the capacity either.
     "refused-revise-spec-without-tolerances",
+    # ms#2294 (21/12, review NanoClaw P2): the notebook refusals of a post-delivery
+    # revision. What no round can change -- an unreadable delivered notebook, a cell count
+    # that does not line up, a revised index out of range -- is refused by the driver at
+    # admission, before any kernel or model call, with the reason stage 5 used to give
+    # after the round. The engine was never asked: like the refusals above, that judges
+    # nothing about the capacity and must not hold the ramp.
+    "refused-pr-revision-notebook",
 ) + SEAT_REFUSAL_VERDICTS
 
 
