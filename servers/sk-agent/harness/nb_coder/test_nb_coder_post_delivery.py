@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_nb_coder_operator_cells import NB_REL, OP, D, _args, _harness, _nb, _payload
-from test_nb_coder_operator_cells import _resume, _trace
+from test_nb_coder_operator_cells import OP_CODE, _resume, _trace
 
 HEAD = "a" * 40
 NEW = "b" * 40
@@ -173,6 +173,139 @@ def test_pr_revision_end_to_end_and_countertests(monkeypatch, tmp_path):
     assert ("checkout", "-B", BRANCH) in calls["git"]
     assert not any("origin/main" in cmd for cmd in calls["git"])
     assert not any(cmd[1:2] == ["repos/owner/repo/pulls"] for cmd in calls["gh"])
+
+
+# ------------------------------------------------ 20/12, grain #32884 (CoursIA PR #32892)
+# A post-delivery revision whose verifier call was refused by a provider rate limit ends
+# `verify-error`. The scheduler relaunched it with `--verify-from` on its own trace and the
+# driver refused it before any model call: the held-branch preflight read the PR's pushed
+# branch as a first pass's leftover, and run_revision would have answered
+# `refused-pr-revision-recovery-required` next. The resume is admitted again like a first
+# revision (open PR, head, remote, local branch), re-gates and re-verifies the paid build.
+
+def _crashed_revision(tmp_path, args, pre_backup=True):
+    """The trace a revision leaves when its verifier crashed, and what its round left on
+    disk: the operator cell applied to the build and executed, and the build BEFORE the
+    operator cells kept as the round's own backup (`operator_revisions[-1].draft_backup`,
+    which the pushed notebook is composed from, ms#2294)."""
+    import shutil
+    from pathlib import Path
+    path = Path(args.revise_from)
+    prior = json.loads(path.read_text(encoding="utf-8"))
+    built = Path(prior["built_notebook"]["path"])
+    backup = built.with_name(f"{built.stem}.op0{built.suffix}")
+    if pre_backup:
+        shutil.copy2(built, backup)
+    nb = json.loads(built.read_text(encoding="utf-8"))
+    nb["cells"][1].update({"source": [OP_CODE], "execution_count": 1, "outputs": [
+        {"output_type": "stream", "name": "stdout", "text": ["0.5\n"]}]})
+    built.write_text(json.dumps(nb, ensure_ascii=False), encoding="utf-8")
+    prior.update({"verdict": "verify-error", "last_content_verdict": "built-executed-ok",
+                  "verify": {"verdict": "error", "error": "429 rate limit"},
+                  "revised_from": {"mode": "pr"},
+                  "operator_revisions": [{"path": str(path.with_name("op.json")),
+                                          "sha256": "0" * 64, "cells": [1], "note": "",
+                                          "draft_backup": str(backup), "addressed": [],
+                                          "contested": [], "applied": "2026-11-29T15:30:00Z"}]})
+    prior["stages"]["pr_revision"] = {
+        "number": 123, "branch": BRANCH, "head_sha": HEAD, "repo": "owner/repo",
+        "cells": [{"idx": 1, "cell_type": "code"}], "main_blob": None}
+    path.write_text(json.dumps(prior), encoding="utf-8")
+    args.verify_from, args.revise_from, args.operator_cells = str(path), None, None
+    return path
+
+
+def test_the_verify_resume_of_a_revision_whose_verifier_crashed_is_delivered(monkeypatch,
+                                                                           tmp_path):
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    _crashed_revision(tmp_path, args)
+    result = _resume(args)
+    assert result["verdict"] == "pr-created", result
+    assert result["revised_from"]["mode"] == "pr"
+    assert result["pr_revision"]["pushed_sha"] == NEW
+    assert result["stages"]["pr_revision"]["cells"] == [{"idx": 1, "cell_type": "code"}]
+    assert calls["kernels"] == 0 and len(calls["push"]) == 1     # the paid build, re-verified
+    assert calls["push"][0][1]["lease"] is None
+    assert ("checkout", "-B", BRANCH) in calls["git"]
+    assert ("fetch", "-q", "--no-write-fetch-head", "origin",
+            f"+refs/heads/{BRANCH}:{HEAD_REF}") in calls["git"]
+    # what lands on the PR is the DELIVERED notebook with the revised cell alone
+    pushed = json.loads((tmp_path / "wt" / NB_REL).read_text(encoding="utf-8"))
+    delivered = json.loads(calls["delivered"])
+    assert pushed["cells"][1]["source"] == [OP_CODE]
+    assert pushed["cells"][0] == delivered["cells"][0]              # its nav link stays
+    assert pushed["metadata"]["coursia"]["id"] == STABLE_ID         # its stable id stays
+    assert result["pr"]["revision_notebook"]["revised"] == [1]
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({"live_head": LIVE}, "refused-pr-revision-head-moved:" + LIVE),
+    ({"state": "closed"}, "refused-pr-revision-pr-closed:closed"),
+    ({"fetch_ok": False}, "refused-pr-revision-head-absent"),
+    ({"max_stage": 4}, "refused-pr-revision-max-stage:4"),
+    ({"revise_rounds": 2}, "refused-pr-revision-revise-rounds:2"),
+    # the composition's own inputs, refused BEFORE the verifier is paid again -- at
+    # admission, with a first revision's own names since ms#2294's review answer (21/12)
+    ({"pre_backup": False}, "refused-pr-revision-notebook:pre-revision-build-missing"),
+    ({"delivered": None}, "refused-pr-revision-notebook:delivered-unreadable"),
+])
+def test_the_readmitted_resume_keeps_every_revision_refusal(monkeypatch, tmp_path, options,
+                                                           expected):
+    options = dict(options)
+    pre_backup = options.pop("pre_backup", True)
+    args, calls = setup_revision(monkeypatch, tmp_path, **options)
+    _crashed_revision(tmp_path, args, pre_backup=pre_backup)
+    assert _resume(args)["verdict"] == expected
+    assert calls["kernels"] == 0 and not calls["push"]
+
+
+def test_the_recovery_refuses_a_notebook_no_round_can_change_like_a_first_revision(
+        monkeypatch, tmp_path):
+    """ms#2294's review answer (NanoClaw P2), merged 21/12: the recovery of a crashed
+    revision used to refuse its two notebook inputs under names of its own; they are its
+    first revision's refusals now -- same organ, same reasons, same prefix, so the
+    scheduler reads an admission failure, never a failed run -- and the recovery gains
+    every reason that organ decides before a round (here: the cell count)."""
+    from pathlib import Path
+    import nb_coder_scheduler as S
+    def refused(**options):
+        pre_backup = options.pop("pre_backup", True)
+        args, calls = setup_revision(monkeypatch, tmp_path, **options)
+        _crashed_revision(tmp_path, args, pre_backup=pre_backup)
+        result = _resume(args)
+        assert calls["kernels"] == 0 and not calls["push"], result
+        return result, calls
+    result, _ = refused(pre_backup=False)
+    assert result["verdict"] == "refused-pr-revision-notebook:pre-revision-build-missing"
+    assert result["stages"]["pr_revision_precheck"]["reason"] == "pre-revision-build-missing"
+    result, calls = refused(delivered=None)
+    assert result["verdict"] == "refused-pr-revision-notebook:delivered-unreadable"
+    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"]       # read once, at admission
+    assert "pr_revision" not in result["stages"]        # nothing to recover from
+    result, _ = refused(delivered=json.dumps({"cells": []}).encode("utf-8"))
+    assert result["verdict"].startswith("refused-pr-revision-notebook:cell-count:"), result
+    for reason in ("pre-revision-build-missing", "delivered-unreadable", "cell-count:a,b"):
+        assert S.failure_class(f"refused-pr-revision-notebook:{reason}") == "admission"
+    src = Path(D.__file__).read_text(encoding="utf-8")
+    for old in ("refused-pr-revision-pre-revision-build-missing",
+                "refused-pr-revision-delivered-unreadable"):
+        assert old not in src, old
+
+
+@pytest.mark.parametrize("verdict", ["verify-reject", "pr-revision-push-failed",
+                                     "pr-revision-read-failed", "refused-pr-revision-drift-unmeasured"])
+def test_a_revision_trace_that_was_judged_is_still_never_recovered(monkeypatch, tmp_path,
+                                                                  verdict):
+    from pathlib import Path
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    path = Path(args.revise_from)
+    prior = json.loads(path.read_text(encoding="utf-8"))
+    prior.update({"verdict": verdict, "revised_from": {"mode": "pr"}})
+    prior["stages"]["pr_revision"] = {"number": 123, "branch": BRANCH, "head_sha": HEAD}
+    path.write_text(json.dumps(prior), encoding="utf-8")
+    args.verify_from, args.revise_from, args.operator_cells = str(path), None, None
+    assert _resume(args)["verdict"] == "refused-pr-revision-recovery-required"
+    assert calls["kernels"] == 0 and not calls["push"] and not calls["gh"]
 
 
 def test_revision_non_fast_forward_does_not_patch(monkeypatch, tmp_path):

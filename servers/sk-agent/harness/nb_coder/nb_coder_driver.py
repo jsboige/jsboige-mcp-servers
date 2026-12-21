@@ -11917,6 +11917,133 @@ def revision_notebook(pr_revision: dict, rec: dict, wt_path: Path, nb_rel: str,
                         "delivered_sha256": hashlib.sha256(raw).hexdigest()[:16]}}
 
 
+def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
+                       prior: dict, main_blob: str | None = None,
+                       slug_hint: str | None = None) -> dict | None:
+    """Prove, before any spend, that a post-delivery revision may land on ITS PR: the
+    delivered PR is open on the expected branch and repository, its live head is the one
+    the trace recorded (or a small fast-forward of the lane's own commits, ms#2271), the
+    remote holds that head (fetched into a ref this driver owns), the local branch is that
+    head or fast-forwarded to it. Writes the refusal on `rec` and returns None; else the
+    `pr_revision` stage. Shared by a first revision (from the delivery's `pr` entry) and
+    by the recovery of a revision whose verifier crashed (from its own stage, 20/12).
+
+    Once the PR is admitted, what no round can change of the notebook the revision
+    pushes is decided here, read-only (`precheck_pr_revision`, review NanoClaw on
+    ms#2294): the delivered notebook at the head just anchored, the payload, and the
+    build before the operator cells -- `prior` is the trace whose `built_notebook.path`
+    is that build (a recovery hands the crashed round's own `draft_backup`). Refused
+    with the reason stage 5 would have given after the whole round."""
+    if not isinstance(delivered, dict):
+        rec["verdict"] = "refused-pr-revision-no-pr"
+        return None
+    number, branch, head = (delivered.get("number"), delivered.get("branch"),
+                            delivered.get("head_sha"))
+    if (not isinstance(number, int) or isinstance(number, bool) or number <= 0
+            or not isinstance(branch, str) or not branch
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        rec["verdict"] = "refused-pr-revision-no-pr"
+        return None
+    repo = Path(args.repo)
+    rc_origin, origin_url = _git(repo, "remote", "get-url", "origin")
+    if (rc_origin != 0 or ("jsboige/CoursIA" not in origin_url
+                           and not args.allow_foreign_origin)):
+        rec["verdict"] = "refused-foreign-origin:untrusted-or-unreadable"
+        return None
+    slug = slug_hint or getattr(args, "pr_repo", None) or _repo_slug(repo)
+    if (not slug or _repo_slug(repo) != slug
+            or _git(repo, "check-ref-format", "--branch", branch)[0] != 0):
+        rec["verdict"] = "refused-pr-revision-no-pr"
+        return None
+    admission_token = refresh_gh_token(repo)
+    rec["token_mint"] = token_mint_record()
+    if not admission_token and (os.environ.get("NBCODER_GH_APP_ID")
+                                or os.environ.get("NBCODER_GH_KEY")):
+        rec["verdict"] = "refused-gh-token-refresh"
+        return None
+    admission_env = git_auth_env(admission_token)
+    auth, sources = git_auth_state(repo, admission_token, admission_env)
+    if auth == "shadowed":
+        rec["stages"]["pr_revision_auth"] = {"state": auth, "sources": sources}
+        rec["verdict"] = "pr-auth-shadowed"
+        return None
+    rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], admission_token)
+    try:
+        live = json.loads(output) if rc == 0 else {}
+        state = live.get("state")
+        live_head = (live.get("head") or {}).get("sha")
+        live_branch = (live.get("head") or {}).get("ref")
+        live_repo = ((live.get("head") or {}).get("repo") or {}).get("full_name")
+    except (ValueError, AttributeError, TypeError):
+        state, live_head, live_branch, live_repo = None, None, None, None
+    if state != "open":
+        rec["verdict"] = f"refused-pr-revision-pr-closed:{state or 'unreadable'}"
+        return None
+    if (live_branch != branch or live_repo != slug or not isinstance(live_head, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", live_head)):
+        rec["verdict"] = f"refused-pr-revision-head-moved:{live_head or 'unreadable'}"
+        return None
+    head_rebased = None
+    if live_head != head:
+        # ms#2271 (19/12, CoursIA#32881/#32888/#32893): the owning lane answered a
+        # review with a README commit after delivery, and every revision was refused.
+        # A small fast-forward of the PR author's own commits that touches no
+        # notebook and no conformance registry is taken as the new base, and said so.
+        head_rebased = _lane_fast_forward(slug, head, live_head, live, admission_token)
+        if not head_rebased.get("ok"):
+            rec["head_moved"] = head_rebased
+            rec["verdict"] = f"refused-pr-revision-head-moved:{live_head}"
+            return None
+        head = live_head
+    # The PR head is fetched into a ref this driver owns and THAT ref is read: never
+    # FETCH_HEAD, which any fetch of the shared repository overwrites (20/12,
+    # 06:33:49Z: a foreign fetch landed between these two steps and the preflight
+    # read the tip of main for the PR branch's). `--no-write-fetch-head` keeps ours
+    # from overwriting it for others; a git without the option fetches as before.
+    head_ref = pr_head_ref(number)
+    rc, out = _git_fetch(repo, "-q", "--no-write-fetch-head", "origin",
+                         f"+refs/heads/{branch}:{head_ref}", env=admission_env)
+    if rc != 0 and "no-write-fetch-head" in out.lower():
+        rc, _ = _git_fetch(repo, "-q", "origin", f"+refs/heads/{branch}:{head_ref}",
+                           env=admission_env)
+    rc_head, fetched = _git(repo, "rev-parse", "--verify", f"{head_ref}^{{commit}}")
+    if rc == 0:
+        _git(repo, "update-ref", "-d", head_ref)     # read once, the temporary ref goes
+    if rc != 0 or rc_head != 0:
+        rec["verdict"] = "refused-pr-revision-head-absent"
+        return None
+    if fetched.strip() != head:
+        rec["verdict"] = f"refused-pr-revision-head-moved:{fetched.strip() or 'unreadable'}"
+        return None
+    local_ff = _fast_forward_local_branch(repo, branch, head, number)
+    if not local_ff.get("ok"):
+        # ms#2271 facet 2 (#32893, 19/12): stage 5 refused this after 726 s of model
+        # and verifier time; the same check now runs before any of it.
+        rec["local_branch"] = local_ff
+        rec["verdict"] = "refused-pr-revision-local-branch-mismatch"
+        return None
+    pr_revision = {"number": number, "branch": branch, "head_sha": head,
+                   "repo": slug, "url": delivered.get("url"), "cells": list(cells or []),
+                   "main_blob": main_blob if main_blob is not None
+                   else ((delivered.get("source_drift") or {}).get("main_blob"))}
+    if head_rebased:
+        pr_revision["head_rebased"] = head_rebased
+    if local_ff.get("from"):
+        pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
+    rec["revised_from"]["mode"] = "pr"
+    # Review NanoClaw on ms#2294 (21/12): what no round can change is refused here,
+    # before the operator cells are applied and the notebook executed, gated and
+    # verified -- with the reason stage 5 would have given after all of it.
+    precheck = precheck_pr_revision(pr_revision, prior, repo,
+                                    args.notebook.replace("\\", "/"), env=admission_env)
+    if not precheck.get("ok"):
+        rec["stages"]["pr_revision_precheck"] = {
+            k: v for k, v in precheck.items() if k != "ok"}
+        rec["verdict"] = f"refused-pr-revision-notebook:{precheck['reason']}"
+        return None
+    return pr_revision
+
+
 async def run_revision(args, rec: dict) -> dict:
     """--revise-from <issue-N.json> / --verify-from <issue-N.json>: resume a grain without
     re-paying plan and build (IT08 #27460: 22.9 min and 4 calls already spent). Fail-closed
@@ -11967,10 +12094,20 @@ async def run_revision(args, rec: dict) -> dict:
     # The content field, when present, is what this gate decides on; old traces fall back
     # to the top-level verdict unchanged.
     content_prior = prior.get("last_content_verdict") or prior.get("verdict")
+    revision_recovery = False
     if ((prior.get("stages") or {}).get("pr_revision")
             and (resume_from or prior.get("verdict") != "pr-created")):
-        rec["verdict"] = "refused-pr-revision-recovery-required"
-        return rec
+        if resume_from and prior.get("verdict") == "verify-error":
+            # 20/12 (grain #32884 -> CoursIA#32892): the revision's verifier call was
+            # refused by a provider rate limit -- `verify-error` judges nothing. The paid
+            # round (worktree, operator cells, kernel execution, gates) is on disk; the
+            # resume re-gates and re-verifies THAT build and runs the revision's own stage
+            # 5. Admitted again below exactly like a first revision: nothing is trusted
+            # from the crashed trace but its own `pr_revision` stage.
+            revision_recovery = True
+        else:
+            rec["verdict"] = "refused-pr-revision-recovery-required"
+            return rec
     stage5_only = False
     pr_revision = None
     if (not resume_from and op_payload is not None and content_prior == "verify-approved"
@@ -11998,110 +12135,38 @@ async def run_revision(args, rec: dict) -> dict:
         if not isinstance(delivered, dict):
             rec["verdict"] = "refused-pr-revision-no-pr"
             return rec
-        number, branch, head = (delivered.get("number"), delivered.get("branch"),
-                                delivered.get("head_sha"))
-        if (not isinstance(number, int) or isinstance(number, bool) or number <= 0
-                or not isinstance(branch, str) or not branch
-                or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
-            rec["verdict"] = "refused-pr-revision-no-pr"
+        pr_revision = _admit_pr_revision(
+            args, rec, delivered, prior=prior,
+            cells=[{"idx": c["idx"], "cell_type": c["cell_type"]} for c in op_payload["cells"]])
+        if pr_revision is None:
             return rec
-        repo = Path(args.repo)
-        rc_origin, origin_url = _git(repo, "remote", "get-url", "origin")
-        if (rc_origin != 0 or ("jsboige/CoursIA" not in origin_url
-                               and not args.allow_foreign_origin)):
-            rec["verdict"] = "refused-foreign-origin:untrusted-or-unreadable"
+    if revision_recovery:
+        if args.max_stage < 5:
+            # a post-delivery revision ENDS on the push of the open PR (review c0377)
+            rec["verdict"] = f"refused-pr-revision-max-stage:{args.max_stage}"
             return rec
-        slug = getattr(args, "pr_repo", None) or _repo_slug(repo)
-        if (not slug or _repo_slug(repo) != slug
-                or _git(repo, "check-ref-format", "--branch", branch)[0] != 0):
-            rec["verdict"] = "refused-pr-revision-no-pr"
+        rounds = revise_rounds_of(args)
+        if rounds != 0:
+            # a model round would rewrite the cells the operator restored verbatim
+            rec["verdict"] = f"refused-pr-revision-revise-rounds:{rounds}"
             return rec
-        admission_token = refresh_gh_token(repo)
-        rec["token_mint"] = token_mint_record()
-        if not admission_token and (os.environ.get("NBCODER_GH_APP_ID")
-                                    or os.environ.get("NBCODER_GH_KEY")):
-            rec["verdict"] = "refused-gh-token-refresh"
-            return rec
-        admission_env = git_auth_env(admission_token)
-        auth, sources = git_auth_state(repo, admission_token, admission_env)
-        if auth == "shadowed":
-            rec["stages"]["pr_revision_auth"] = {"state": auth, "sources": sources}
-            rec["verdict"] = "pr-auth-shadowed"
-            return rec
-        rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], admission_token)
-        try:
-            live = json.loads(output) if rc == 0 else {}
-            state = live.get("state")
-            live_head = (live.get("head") or {}).get("sha")
-            live_branch = (live.get("head") or {}).get("ref")
-            live_repo = ((live.get("head") or {}).get("repo") or {}).get("full_name")
-        except (ValueError, AttributeError, TypeError):
-            state, live_head, live_branch, live_repo = None, None, None, None
-        if state != "open":
-            rec["verdict"] = f"refused-pr-revision-pr-closed:{state or 'unreadable'}"
-            return rec
-        if (live_branch != branch or live_repo != slug or not isinstance(live_head, str)
-                or not re.fullmatch(r"[0-9a-f]{40}", live_head)):
-            rec["verdict"] = f"refused-pr-revision-head-moved:{live_head or 'unreadable'}"
-            return rec
-        head_rebased = None
-        if live_head != head:
-            # ms#2271 (19/12, CoursIA#32881/#32888/#32893): the owning lane answered a
-            # review with a README commit after delivery, and every revision was refused.
-            # A small fast-forward of the PR author's own commits that touches no
-            # notebook and no conformance registry is taken as the new base, and said so.
-            head_rebased = _lane_fast_forward(slug, head, live_head, live, admission_token)
-            if not head_rebased.get("ok"):
-                rec["head_moved"] = head_rebased
-                rec["verdict"] = f"refused-pr-revision-head-moved:{live_head}"
-                return rec
-            head = live_head
-        # The PR head is fetched into a ref this driver owns and THAT ref is read: never
-        # FETCH_HEAD, which any fetch of the shared repository overwrites (20/12,
-        # 06:33:49Z: a foreign fetch landed between these two steps and the preflight
-        # read the tip of main for the PR branch's). `--no-write-fetch-head` keeps ours
-        # from overwriting it for others; a git without the option fetches as before.
-        head_ref = pr_head_ref(number)
-        rc, out = _git_fetch(repo, "-q", "--no-write-fetch-head", "origin",
-                             f"+refs/heads/{branch}:{head_ref}", env=admission_env)
-        if rc != 0 and "no-write-fetch-head" in out.lower():
-            rc, _ = _git_fetch(repo, "-q", "origin", f"+refs/heads/{branch}:{head_ref}",
-                               env=admission_env)
-        rc_head, fetched = _git(repo, "rev-parse", "--verify", f"{head_ref}^{{commit}}")
-        if rc == 0:
-            _git(repo, "update-ref", "-d", head_ref)     # read once, the temporary ref goes
-        if rc != 0 or rc_head != 0:
-            rec["verdict"] = "refused-pr-revision-head-absent"
-            return rec
-        if fetched.strip() != head:
-            rec["verdict"] = f"refused-pr-revision-head-moved:{fetched.strip() or 'unreadable'}"
-            return rec
-        local_ff = _fast_forward_local_branch(repo, branch, head, number)
-        if not local_ff.get("ok"):
-            # ms#2271 facet 2 (#32893, 19/12): stage 5 refused this after 726 s of model
-            # and verifier time; the same check now runs before any of it.
-            rec["local_branch"] = local_ff
-            rec["verdict"] = "refused-pr-revision-local-branch-mismatch"
-            return rec
-        pr_revision = {"number": number, "branch": branch, "head_sha": head,
-                       "repo": slug, "url": delivered.get("url"),
-                       "cells": [{"idx": c["idx"], "cell_type": c["cell_type"]}
-                                 for c in op_payload["cells"]],
-                       "main_blob": ((delivered.get("source_drift") or {}).get("main_blob"))}
-        if head_rebased:
-            pr_revision["head_rebased"] = head_rebased
-        if local_ff.get("from"):
-            pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
-        rec["revised_from"]["mode"] = "pr"
-        # Review NanoClaw on ms#2294 (21/12): what no round can change is refused here,
-        # before the operator cells are applied and the notebook executed, gated and
-        # verified -- with the reason stage 5 would have given after all of it.
-        precheck = precheck_pr_revision(pr_revision, prior, repo,
-                                        args.notebook.replace("\\", "/"), env=admission_env)
-        if not precheck.get("ok"):
-            rec["stages"]["pr_revision_precheck"] = {
-                k: v for k, v in precheck.items() if k != "ok"}
-            rec["verdict"] = f"refused-pr-revision-notebook:{precheck['reason']}"
+        # The notebook a revision pushes is the DELIVERED one with the revised cells
+        # alone (`revision_notebook`, ms#2294), composed from the build the crashed round
+        # left and from the build BEFORE its operator cells -- read from the trace's own
+        # `operator_revisions`, since this resume applies none. Unreadable, stage 5 would
+        # refuse AFTER the verifier was paid again: refused at admission, with the
+        # delivered notebook and for the reasons a first revision is
+        # (`precheck_pr_revision`, review NanoClaw on ms#2294). On this resume the build
+        # before the operator cells is the crashed round's own backup, not the trace's
+        # `built_notebook` -- that one already carries the operator cells.
+        entries = [e for e in (prior.get("operator_revisions") or []) if isinstance(e, dict)]
+        kept = (prior.get("stages") or {}).get("pr_revision") or {}
+        pr_revision = _admit_pr_revision(
+            args, rec, kept, cells=kept.get("cells") or [], main_blob=kept.get("main_blob"),
+            slug_hint=kept.get("repo"),
+            prior={"built_notebook": {
+                "path": str((entries[-1] if entries else {}).get("draft_backup") or "")}})
+        if pr_revision is None:
             return rec
     if resume_from:
         # a late-claim refusal is resumable once the holder RELEASED the notebook: the
@@ -13272,6 +13337,16 @@ def _preflight(ap, args) -> None:
     ap.error(detail)
 
 
+def is_revision_trace(trace) -> bool:
+    """A post-delivery revision's trace: it carried a `pr_revision` stage (set once its
+    admission proved the open PR and the worktree) and says its mode is `pr`. A first
+    pass, a model revision or an operator revision of an undelivered grain carries neither."""
+    if not isinstance(trace, dict):
+        return False
+    return (isinstance((trace.get("stages") or {}).get("pr_revision"), dict)
+            and (trace.get("revised_from") or {}).get("mode") == "pr")
+
+
 def _refuse_held_branch(ap, args) -> None:
     """Refuse a stage-5 launch whose delivery branch is already there, before any spend.
 
@@ -13304,11 +13379,18 @@ def _refuse_held_branch(ap, args) -> None:
             pass
     if getattr(args, "verify_from", None):
         try:
-            prior_v = str((json.loads(Path(args.verify_from).read_text(encoding="utf-8"))
-                           or {}).get("verdict") or "")
+            prior = json.loads(Path(args.verify_from).read_text(encoding="utf-8")) or {}
         except (OSError, ValueError, AttributeError):
-            prior_v = ""      # unreadable: run_revision refuses it, nothing is spent here
+            prior = {}        # unreadable: run_revision refuses it, nothing is spent here
+        prior_v = str(prior.get("verdict") or "")
         if prior_v.startswith(PR_REFUSED_VERDICTS):
+            return
+        if is_revision_trace(prior):
+            # 20/12 (grain #32884 -> CoursIA#32892): a revision whose verifier crashed is
+            # relaunched with `--verify-from` on its own trace. Its PR branch is pushed BY
+            # DESIGN (it is the delivered PR's): read as a first pass's leftover, it
+            # refused the resume before any model call. run_revision admits it again only
+            # for a `verify-error` trace, and proves trace, PR, remote head and worktree.
             return
     held = held_branch(Path(args.repo), delivery_branch(args))
     if not held:

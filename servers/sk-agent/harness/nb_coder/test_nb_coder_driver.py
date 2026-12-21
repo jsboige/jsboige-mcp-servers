@@ -1137,6 +1137,46 @@ def test_a_stage5_only_resume_passes_the_held_branch_gate(tmp_path, monkeypatch,
     assert "--verify-from" in rec["recovery"]
 
 
+def test_the_verify_resume_of_a_post_delivery_revision_passes_the_held_branch_gate(tmp_path,
+                                                                                 monkeypatch):
+    """20/12 (grain #32884 -> CoursIA#32892): a revision whose verifier call was refused
+    by a provider rate limit ends `verify-error`; the scheduler relaunches it with
+    `--verify-from` on its own trace. Its PR branch IS pushed (it is the delivered PR's):
+    read as a first pass's leftover, the gate refused the resume before any model call.
+    run_revision proves the trace, the open PR, the remote head and the worktree."""
+    wt, _ = _push_repo(tmp_path)
+    branch = d.default_pr_branch(27947, "Series/Planners-05c-Rust.ipynb")
+    _sh("git", "-C", str(wt), "checkout", "-q", "-b", branch)
+    (wt / "b.txt").write_text("b", encoding="utf-8")
+    _sh("git", "-C", str(wt), "add", "b.txt")
+    _sh("git", "-C", str(wt), "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-q", "-m", "b")
+    _sh("git", "-C", str(wt), "push", "-q", "-u", "origin", branch)
+    assert d.held_branch(wt, branch)["pushed"] is True
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    revision = {"issue": 27947, "verdict": "verify-error", "revised_from": {"mode": "pr"},
+                "stages": {"pr_revision": {"number": 1, "branch": branch,
+                                           "head_sha": "a" * 40}}}
+    path = tmp_path / "revision.json"
+    path.write_text(json.dumps(revision), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*_RELUNCH_ARGV, "--repo", str(wt),
+                                      "--out-dir", str(out_dir), "--verify-from", str(path)])
+    d._refuse_held_branch(d.build_parser(), d.build_parser().parse_args())   # no refusal
+    assert not (out_dir / "issue-27947.json").exists()
+    # the same held branch, a FIRST-pass trace that crashed the same way: still refused
+    path.write_text(json.dumps(revision | {"revised_from": {"mode": "verify"},
+                                           "stages": {}}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*_RELUNCH_ARGV, "--repo", str(wt),
+                                      "--out-dir", str(out_dir), "--verify-from", str(path)])
+    with pytest.raises(SystemExit):
+        d._refuse_held_branch(d.build_parser(), d.build_parser().parse_args())
+    rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-branch-held:pushed"
+    assert d.is_revision_trace(revision) and not d.is_revision_trace({}) \
+        and not d.is_revision_trace({"stages": {"pr_revision": {}}})
+
+
 def test_a_landed_push_without_upstream_reads_as_pushed(tmp_path):
     """`_push_branch` judges a timed-out push by the remote; the reading does the same.
     A push that landed without `-u` left no upstream: it must not be mistaken for a
