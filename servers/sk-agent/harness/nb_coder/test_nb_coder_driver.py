@@ -1294,6 +1294,25 @@ def test_stage5_reseal_commit_names_the_link_that_was_added(tmp_path, monkeypatc
         assert other not in last
 
 
+def test_stage5_reseal_commit_carries_the_lane_trailer(tmp_path, monkeypatch):
+    """ms#2303 review 6433476573 (21/12): the one non-equivalent surviving
+    mutant of the series emptied the RESEAL site of its `Lane:` trailer while
+    the helper stayed intact at the notebook site -- and the suite stayed
+    green, because no test read the trailers of the reseal commit. Read here on
+    the real commits of the branch (git log, newest first): the reseal commit
+    and the notebook commit both end with the two trailers, lane signature
+    first."""
+    sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
+                                   create_mode=True, nav_form={"form": "marked"},
+                                   reseal=True)
+    reseal, notebook = sent["messages"][0], sent["messages"][1]
+    assert reseal.startswith("Chore(twin-parity,#27947): rescelle"), reseal
+    trailers = ("Lane: myia-po-2028:claudish\n"
+                "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+    assert reseal.rstrip().endswith(trailers), reseal
+    assert notebook.rstrip().endswith(trailers), notebook
+
+
 
 def test_stage5_hands_the_port_path_to_the_reseal(tmp_path, monkeypatch):
     """17/12 (CoursIA#32623, measured): called without the port's own path,
