@@ -336,6 +336,182 @@ def test_malformed_notebook_refused_not_raised():
     assert not r["ok"] and "illisible" in r["why"]
 
 
+# ------------------------------------------------- shape 3: added-nav-table-row
+
+TWEETY_TWIN = "MyIA.AI.Notebooks/SymbolicAI/Tweety/Tweety-11-Causal-Python.ipynb"
+TWEETY_TARGET = "Tweety-11-Causal-Rust.ipynb"
+TWEETY_STEM = "Tweety-11-Causal-Rust"
+TWEETY_CELL = (
+    "# Tweety-11 — Raisonnement Causal : du do-calculus aux contrefactuels\n\n"
+    "| | |\n"
+    "|---|---|\n"
+    "| **Série** | [TweetyProject](README.md) — Notebook 11 (Synthèse) |\n"
+    "| **Précédent** | [Tweety-10-MLN-Python](Tweety-10-MLN-Python.ipynb) (Markov Logic Networks) |\n"
+    "| **Suivant** | [Tweety-12-Grounded-Python](Tweety-12-Grounded-Python.ipynb) (pont) |\n"
+    "| **Module Tweety** | `org.tweetyproject.causal` (causal-1.30.jar) |\n"
+    "| **Jumeau C#** | [Tweety-11-Causal-CSharp](Tweety-11-Causal-CSharp.ipynb) — twin C#/.NET |\n"
+    "\n## Objectifs d'apprentissage\n"
+)
+TWEETY_ROW = f"| → Twin Rust | [{TWEETY_STEM}]({TWEETY_TARGET}) |\n"
+TWEETY_LAST_ROW = "| **Jumeau C#** | [Tweety-11-Causal-CSharp](Tweety-11-Causal-CSharp.ipynb) — twin C#/.NET |\n"
+
+
+def _tweety_base():
+    return _nb([_md(TWEETY_CELL, "md0"), _code("x = 1\n", ident="code1"), _md("Fin.\n", "md2")])
+
+
+def _tweety_row_added(row=TWEETY_ROW):
+    head = copy.deepcopy(_tweety_base())
+    src = "".join(head["cells"][0]["source"])
+    assert TWEETY_LAST_ROW in src
+    head["cells"][0]["source"] = src.replace(TWEETY_LAST_ROW, TWEETY_LAST_ROW + row).splitlines(keepends=True)
+    return head
+
+
+def _tweety_run(base_nb, head_nb):
+    return navf.filter_nav_only_change(_text(base_nb), _text(head_nb),
+                                       twin_rel=TWEETY_TWIN, target_name=TWEETY_TARGET)
+
+
+def test_added_nav_table_row_accepted():
+    """Tweety-11-Causal-Python shape (measured 21/12): the nav bar is a row of a
+    2-column table; the generator inserts `| → Twin Rust | [stem](target) |` after
+    the table's last row."""
+    r = _tweety_run(_tweety_base(), _tweety_row_added())
+    assert r["ok"], r
+    assert r["forms"] == ["added-nav-table-row"]
+    assert r["cells"] == [0]
+    assert r["labels"] == ["twin Rust"]
+
+
+def test_added_nav_table_row_generator_round_trip(tmp_path):
+    """The generator's own output for that shape passes the filter (generator ⊆ filter)."""
+    twin = tmp_path / "Tweety-11-Causal-Python.ipynb"
+    twin.write_text(_text(_tweety_base()), encoding="utf-8")
+    base_text = twin.read_text(encoding="utf-8")
+    action = nbci.plan_nav_link(twin, TWEETY_TARGET)
+    assert action["todo"] and action["how"] == "added-nav-table-row", action
+    assert nbci.apply_nav_link(action)
+    head_text = twin.read_text(encoding="utf-8")
+    r = navf.filter_nav_only_change(base_text, head_text, twin_rel=TWEETY_TWIN, target_name=TWEETY_TARGET)
+    assert r["ok"] and r["forms"] == ["added-nav-table-row"] and r["labels"] == ["twin Rust"], r
+
+
+def test_added_nav_table_row_three_columns_with_relation(tmp_path):
+    """Search-03c shape: a 3-column table whose nav row carries a marker column;
+    the relation goes in the last free column."""
+    cell = ("## Ponts\n\n| Direction | Lien | Relation |\n|-----------|------|----------|\n"
+            "| ← Fondations | [Search-3 — Informed](../P1/Search-03-Informed.ipynb) | A\\*, heuristiques |\n"
+            "| ↔ Search-03b | [Search-03b — PDB](Search-03b-PatternDatabases.ipynb) | Autre voie |\n"
+            "| → Partie 4 | [Métaheuristiques](../P4/README.md) | abandon de l'optimalité |\n")
+    twin_rel = "MyIA.AI.Notebooks/Search/Search-03c-LDS-Python.ipynb"
+    target = "Search-03c-LDS-Rust.ipynb"
+    nb = _nb([_md(cell, "md0"), _code(ident="code1")])
+    twin = tmp_path / "Search-03c-LDS-Python.ipynb"
+    twin.write_text(_text(nb), encoding="utf-8")
+    base_text = twin.read_text(encoding="utf-8")
+    action = nbci.plan_nav_link(twin, target)
+    assert action["todo"] and action["how"] == "added-nav-table-row", action
+    assert nbci.apply_nav_link(action)
+    head_text = twin.read_text(encoding="utf-8")
+    assert "| → Jumeau Rust | [Search-03c-LDS-Rust](Search-03c-LDS-Rust.ipynb) | même carnet, porté en Rust |" in head_text
+    r = navf.filter_nav_only_change(base_text, head_text, twin_rel=twin_rel, target_name=target)
+    assert r["ok"] and r["forms"] == ["added-nav-table-row"] and r["labels"] == ["jumeau Rust"], r
+
+
+def test_added_nav_table_row_at_cell_end_without_newline_accepted():
+    """Table closing the cell (no trailing newline): the generator adds the newline
+    to the last row and the inserted row ends the cell."""
+    base = _tweety_base()
+    src = "".join(base["cells"][0]["source"])
+    tail = "\n\n## Objectifs d'apprentissage\n"
+    assert src.endswith(tail)
+    base["cells"][0]["source"] = src[:-len(tail)].splitlines(keepends=True)
+    head = copy.deepcopy(base)
+    hs = "".join(head["cells"][0]["source"])
+    assert hs.endswith(TWEETY_LAST_ROW.rstrip("\n"))
+    head["cells"][0]["source"] = (hs + "\n" + TWEETY_ROW.rstrip("\n")).splitlines(keepends=True)
+    r = _tweety_run(base, head)
+    assert r["ok"] and r["forms"] == ["added-nav-table-row"], r
+
+
+def test_added_nav_table_row_markerless_form_accepted():
+    """`_table_nav_row` without a marker column: `[→ stem](target)` in the link cell."""
+    row = nbci._table_nav_row("| x | [prev](Prev.ipynb) |", 2, "jumeau Rust", STEM, TARGET, "Rust")
+    assert row.startswith("| même carnet, porté en Rust | [") or "[→ " in row, row
+    base = _nb([_md("Intro.\n\n| a | b |\n|---|---|\n| x | [prev](Prev.ipynb) |\n\nFin.\n", "md0")])
+    head = copy.deepcopy(base)
+    src = "".join(head["cells"][0]["source"])
+    head["cells"][0]["source"] = src.replace(
+        "| x | [prev](Prev.ipynb) |\n", "| x | [prev](Prev.ipynb) |\n" + row).splitlines(keepends=True)
+    r = _run(base, head)
+    assert r["ok"] and r["forms"] == ["added-nav-table-row"], r
+
+
+def test_reject_nav_table_row_before_the_table():
+    head = copy.deepcopy(_tweety_base())
+    src = "".join(head["cells"][0]["source"])
+    head["cells"][0]["source"] = src.replace("\n\n| | |\n", "\n\n" + TWEETY_ROW + "| | |\n").splitlines(keepends=True)
+    assert not _tweety_run(_tweety_base(), head)["ok"]
+
+
+def test_reject_nav_table_row_inside_the_table():
+    """Inserted before more pipe rows: not after the table's LAST row."""
+    head = copy.deepcopy(_tweety_base())
+    src = "".join(head["cells"][0]["source"])
+    head["cells"][0]["source"] = src.replace(
+        "| **Suivant** | [Tweety-12-Grounded-Python](Tweety-12-Grounded-Python.ipynb) (pont) |\n",
+        "| **Suivant** | [Tweety-12-Grounded-Python](Tweety-12-Grounded-Python.ipynb) (pont) |\n" + TWEETY_ROW
+    ).splitlines(keepends=True)
+    assert not _tweety_run(_tweety_base(), head)["ok"]
+
+
+def test_reject_nav_table_row_wrong_label_language():
+    row = f"| → Twin C# | [{TWEETY_STEM}]({TWEETY_TARGET}) |\n"
+    assert not _tweety_run(_tweety_base(), _tweety_row_added(row))["ok"]
+
+
+def test_reject_nav_table_row_other_target():
+    row = f"| → Twin Rust | [{TWEETY_STEM}](Tweety-12-Causal-Rust.ipynb) |\n"
+    assert not _tweety_run(_tweety_base(), _tweety_row_added(row))["ok"]
+
+
+def test_reject_nav_table_row_unknown_relation():
+    row = f"| → Twin Rust | [{TWEETY_STEM}]({TWEETY_TARGET}) | porté en Rust |\n"
+    assert not _tweety_run(_tweety_base(), _tweety_row_added(row))["ok"]
+
+
+def test_reject_nav_table_row_extra_filled_cell():
+    row = f"| → Twin Rust | [{TWEETY_STEM}]({TWEETY_TARGET}) | même carnet, porté en Rust | extra |\n"
+    assert not _tweety_run(_tweety_base(), _tweety_row_added(row))["ok"]
+
+
+def test_reject_nav_table_row_columns_not_mirroring_the_nav_row():
+    """Link in column 0 when the table's nav row puts its link in column 1."""
+    row = f"| [{TWEETY_STEM}]({TWEETY_TARGET}) | → Twin Rust |\n"
+    assert not _tweety_run(_tweety_base(), _tweety_row_added(row))["ok"]
+
+
+def test_reject_nav_table_row_wider_than_the_header():
+    """Three cells under a 2-column separator (the widening shape, refused)."""
+    row = f"| → Twin Rust | [{TWEETY_STEM}]({TWEETY_TARGET}) |  |\n"
+    assert not _tweety_run(_tweety_base(), _tweety_row_added(row))["ok"]
+
+
+def test_reject_nav_table_row_after_a_pipe_bar_without_separator():
+    """A lone pipe-delimited nav bar is not a table (`_table_block` -> None): the
+    generator extends the bar, it never inserts a row under it."""
+    cell = "Intro.\n\n| [<< Prev](Prev.ipynb) | [Next >>](Next.ipynb) |\n\nFin.\n"
+    base = _nb([_md(cell, "md0")])
+    head = copy.deepcopy(base)
+    src = "".join(head["cells"][0]["source"])
+    row = f"| → Twin Rust | [{STEM}]({TARGET}) |\n"
+    head["cells"][0]["source"] = src.replace(
+        "| [<< Prev](Prev.ipynb) | [Next >>](Next.ipynb) |\n",
+        "| [<< Prev](Prev.ipynb) | [Next >>](Next.ipynb) |\n" + row).splitlines(keepends=True)
+    assert not _run(base, head)["ok"]
+
+
 # ---------------------------------------------------------------- provenance / wiring
 
 def test_build_reason_is_explicit_automatic_provenance():
