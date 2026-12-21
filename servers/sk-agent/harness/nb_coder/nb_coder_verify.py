@@ -514,7 +514,7 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
            "ta référence est la SOURCE (carnet d'origine) et les critères d'acceptation de "
            "l'issue.\n\n")
         + f"## Issue — critères d'acceptation\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{nbcd._cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{nbcd._cut(issue['body'], nbcd.ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         # The build prompts have carried the thread tail all along; this prompt did not, and
         # an acceptance amendment lives in the THREAD (24/11, CoursIA#28079: the 11:52Z
         # amendment struck the "arithmetic parity" ground the 12:29Z and 00:33Z rejects rested

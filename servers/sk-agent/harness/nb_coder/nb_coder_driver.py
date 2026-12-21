@@ -515,9 +515,15 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None,
         c = comments[chosen]
         info.update({"comment_id": c.get("id"), "created_at": c.get("created_at"),
                      "chars": len(c.get("body") or ""), "versions": len(mine)})
-        issue["body"] = (f"{issue.get('body') or ''}\n\n"
-                         f"## Spécification de ce carnet (commentaire {SPEC_DRAFT_TAG} "
-                         f"{c.get('id')} du {c.get('created_at')})\n\n{c.get('body') or ''}")
+        spec, tag = c.get("body") or "", (
+            f"\n\n## Spécification de ce carnet (commentaire {SPEC_DRAFT_TAG} "
+            f"{c.get('id')} du {c.get('created_at')})\n\n")
+        # The spec comment goes WHOLE, as its thread entry announces; when the two do not fit
+        # the cap, the LOT body is what is cut (declared), never the end of the spec (review
+        # NanoClaw P3-3 on #2287, 20/12: a direct-format spec is 45 784-63 839 chars long).
+        issue["body"] = (_cut_to_fit(issue.get("body") or "",
+                                     ISSUE_BODY_CAP - len(tag) - len(spec), "corps du lot")
+                        + tag + spec)
     return info
 
 
@@ -1827,6 +1833,40 @@ def _cut(text: str, limit: int, label: str, tail: bool = False) -> str:
             f"{where} seulement sont affichés.]")
 
 
+def _cut_to_fit(text: str, room: int, label: str) -> str:
+    """`_cut(text, limit, label)` whose WHOLE result, marker included, fits in ``room`` chars --
+    for a text that something must follow (a lot issue body with the target's spec comment
+    appended after it). ``text`` whole when it already fits; ``""`` when the room cannot hold
+    both a prefix and its marker."""
+    if len(text) <= room:
+        return text
+    if room <= 0:
+        return ""
+    limit = room
+    for _ in range(8):
+        out = _cut(text, limit, label)
+        over = len(out) - room
+        if over <= 0:
+            return out
+        limit -= over
+        if limit <= 0:
+            break
+    return ""
+
+
+# The issue body as every model prompt shows it (plan, spec, creation, spec creation,
+# revision, and the verifier's). GitHub caps an issue body at 65 536 chars, so this
+# shows a whole body; only a lot issue's body with its spec comment appended (by
+# select_target_spec) can still be cut, and then the cut is declared. It was 30 000
+# until 19/12, measured on the 16 station-4 Rust specs (45 784-63 839 chars): the
+# producer AND the verifier saw 49-100 % of the reference kernel (median ~65 %), and
+# the 14-24 k chars after it (Attendus, Tolerances, Ecueils, Interdits, Livraison)
+# never reached either model -- the verifier judged without the declared tolerances.
+# Headroom measured on CoursIA#33025 (SW-02): stage 1 = 46 563 prompt tokens, the
+# longest build conversation 199 207, window 262 144; +35 k chars is ~+10 k tokens.
+ISSUE_BODY_CAP = 65_536
+
+
 def read_conventions(path: str | None) -> str:
     """The conventions as the prompts carry them. A leading HTML comment is dropped: it is the
     provenance header the harness tree requires of every file, written for the reader."""
@@ -1847,7 +1887,7 @@ def plan_prompt(issue_n: int, issue: dict, rel: str, kernel: dict, ctx: str, vie
         f"MODE CONSTRUCTION — tu n'audites pas, tu prépares une modification de carnet pour l'issue "
         f"jsboige/CoursIA#{issue_n}.\n\n"
         f"## Issue\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet cible : {rel} (branche origin/main)\n"
@@ -1877,7 +1917,7 @@ def spec_prompt(issue_n: int, issue: dict, rel: str, kernel: dict, ctx: str, vie
         f"donnée telle quelle au codeur. Tu la pré mâches : tu réécris l'issue en une issue "
         f"HYPER-DÉTAILLÉE, prête pour le codeur.\n\n"
         f"## Issue brute\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet cible : {rel} (branche origin/main)\n"
@@ -1902,7 +1942,7 @@ def spec_prompt(issue_n: int, issue: dict, rel: str, kernel: dict, ctx: str, vie
         "perdue pour la livraison."
     )
 
-SPEC_BODY_CAP = 30_000   # the spec becomes stage 1's issue body: same cap as plan_prompt's
+SPEC_BODY_CAP = ISSUE_BODY_CAP   # the spec becomes stage 1's issue body: same cap as plan_prompt's
 
 
 def spec_skip_trace(issue_body_chars: int) -> dict:
@@ -2616,7 +2656,7 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
         f"MODE CRÉATION — tu n'édites pas un carnet existant : tu prépares la CRÉATION COMPLÈTE "
         f"du jumeau C# pour l'issue jsboige/CoursIA#{issue_n}.\n\n"
         f"## Issue\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet à CRÉER : {rel} (absent d'origin/main — sa création EST la livraison)\n"
@@ -3082,7 +3122,7 @@ def spec_creation_prompt(issue_n: int, issue: dict, rel: str, kernel: dict,
         f"pour l'issue jsboige/CoursIA#{issue_n}. Il n'existe AUCUN carnet source : la spec "
         "de l'issue est la seule référence.\n\n"
         f"## Issue — la spec\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet à CRÉER : {rel} (absent d'origin/main — sa création EST la livraison)\n"
@@ -5844,7 +5884,7 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         "être traité ; un `minor` l'est s'il ne coûte qu'une retouche locale.\n\n"
         + ("## Issue — spec (plan des cellules, attendus, interdits)\n" if spec
            else "## Issue — critères d'acceptation\n")
-        + f"TITRE : {issue['title']}\n\nCORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        + f"TITRE : {issue['title']}\n\nCORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         # the build prompts have carried the thread tail since the lot workflow; the reviser
         # did not (24/11, CoursIA#28079: an acceptance amendment lived in the thread only, and
         # a reviser that cannot read it bends the notebook to a finding the thread struck).
