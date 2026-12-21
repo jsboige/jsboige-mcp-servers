@@ -8655,18 +8655,45 @@ def pr_head_ref(number) -> str:
     return f"refs/nb_coder/pr-{int(number)}/head"
 
 
-def _git_blob(wt: Path, spec: str, timeout: int = 120,
-              env: dict | None = None) -> bytes | None:
-    """The raw bytes of `<rev>:<path>` in the worktree's repository, None when git cannot
-    read it. Bytes, never `_git`'s text: a notebook's line endings are part of its bytes,
-    and the text mode translates them. `env` is the fetch's environment (`git_auth_env`):
-    a partial clone fetches a missing blob on demand."""
+_CREDENTIALS_IN_URL_RE = re.compile(r"(://)[^/\s@]+@")
+
+
+def _git_blob_detail(wt: Path, spec: str, timeout: int = 120,
+                     env: dict | None = None) -> tuple[bytes | None, str]:
+    """The raw bytes of `<rev>:<path>` in the worktree's repository, and why git could not
+    read them: `(bytes, "")`, or `(None, <state>)`. Three states, never one blank
+    (review NanoClaw on ms#2294, 21/12): `absent:<git's first line>` -- the path is not in
+    that revision, nothing to relaunch, something to correct; `git-error:<git's first
+    line>` -- anything else git said (a promisor remote it could not reach, a directory
+    that is no repository); `timeout` -- no answer in `timeout` seconds (a partial clone
+    fetches a missing blob on demand): the one to relaunch. The operator reads the detail
+    in the refusal to know which. Bytes, never `_git`'s text: a notebook's line endings
+    are part of its bytes, and the text mode translates them. `env` is the fetch's
+    environment (`git_auth_env`)."""
     try:
         p = subprocess.run(["git", "-C", str(wt), "cat-file", "blob", spec],
                            capture_output=True, timeout=timeout, env=env)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    return p.stdout if p.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        return None, f"timeout:git cat-file gave no answer in {timeout} s"
+    except OSError as e:
+        return None, f"git-error:{type(e).__name__}"
+    if p.returncode == 0:
+        return p.stdout, ""
+    err = (p.stderr or b"").decode("utf-8", "replace")
+    first = _CREDENTIALS_IN_URL_RE.sub(
+        r"\1***@", next((ln.strip() for ln in err.splitlines() if ln.strip()), ""))[:200]
+    low = err.lower()
+    state = ("absent" if any(k in low for k in ("does not exist", "not a valid object name",
+                                                "exists on disk, but not in"))
+             else "git-error")
+    return None, f"{state}:{first}" if first else state
+
+
+def _git_blob(wt: Path, spec: str, timeout: int = 120,
+              env: dict | None = None) -> bytes | None:
+    """The raw bytes of `<rev>:<path>`, None when git cannot read them -- `_git_blob_detail`
+    says why."""
+    return _git_blob_detail(wt, spec, timeout, env)[0]
 
 
 # Measured 29/11 on CoursIA#29186: a revision round was built, re-executed and APPROVED in
@@ -9344,20 +9371,32 @@ def _stage5_base_refresh(wt_path: Path) -> dict:
     return rec
 
 
+def _serialisation_forms():
+    """The serialisations the harness writes a notebook with, in the order they are tried:
+    `json.dumps` keywords for each indent (1, 2, compact) x keys sorted or not x ASCII
+    escapes or not -- twelve. One list for `_nb_style` and `_cells_span`, so the style a
+    build is rewritten in and the styles a delivered file is read in cannot drift apart.
+    `json.dumps(nb)`'s own default separators (", ", ": ") are NOT among them: a delivered
+    file written that way is refused by `_cells_span` (`delivered-format`, fail-closed),
+    it never was a file the harness reproduces."""
+    for indent in (1, 2, None):
+        for sort_keys in (True, False):
+            for ascii_ in (False, True):
+                kw = {"indent": indent, "sort_keys": sort_keys, "ensure_ascii": ascii_}
+                if indent is None:
+                    kw["separators"] = (",", ":")
+                yield kw
+
+
 def _nb_style(text: str, nb: dict) -> dict:
     """How a notebook file was serialised, found by round-trip: the style whose
     re-serialisation of the parsed notebook gives back its own text. A rewrite then
     differs from the file only by what was changed in it, never by indent, key order,
     escapes or a trailing newline. Falls back to nbformat's own style."""
-    for indent in (1, 2, None):
-        for sort_keys in (True, False):
-            for ascii_ in (False, True):
-                for tail in ("\n", ""):
-                    kw = {"indent": indent, "sort_keys": sort_keys, "ensure_ascii": ascii_}
-                    if indent is None:
-                        kw["separators"] = (",", ":")
-                    if json.dumps(nb, **kw) + tail == text:
-                        return {"kw": kw, "tail": tail}
+    for kw in _serialisation_forms():
+        for tail in ("\n", ""):
+            if json.dumps(nb, **kw) + tail == text:
+                return {"kw": kw, "tail": tail}
     return {"kw": {"indent": 1, "sort_keys": True, "ensure_ascii": False}, "tail": "\n"}
 
 
@@ -9682,12 +9721,14 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             return
         # A revision pushes the DELIVERED notebook with the revised cells alone (20/12,
         # `compose_pr_revision_notebook`), never the build: composed and checked BEFORE
-        # any git gesture, so a refusal leaves the worktree and the PR as they are.
+        # any git gesture, so a refusal leaves the worktree and the PR as they are. What
+        # no round can change was already refused at admission (`precheck_pr_revision`);
+        # what depends on the state after execution is decided here.
         revision_nb = revision_notebook(pr_revision, rec, wt_path, nb_rel, built_nb,
                                         graft=entry.get("graft"), env=git_env)
         if revision_nb.get("error"):
             entry["error"] = revision_nb["error"]
-            rec["verdict"], rec["pr"] = f"pr-revision-refused:{revision_nb['reason']}", entry
+            rec["verdict"], rec["pr"] = f"refused-pr-revision-notebook:{revision_nb['reason']}", entry
             return
     else:
         revision_nb = None
@@ -11660,9 +11701,11 @@ def _render_cells(cells: list, kw: dict, pad: str) -> str:
 def _cells_span(text: str, cells: list):
     """Where the root `cells` array lies in a notebook file's text, and the serialisation
     that reproduces it byte for byte: `(start, end, kw, pad)`, or None when none of the
-    harness's serialisations does. Read on the FILE: the repo's id organ writes
-    `metadata.coursia.id` at text level with an indent of its own, so a whole-file
-    round-trip is not what a delivered notebook offers -- its cells are."""
+    harness's serialisations (`_serialisation_forms`) does. Read on the FILE as it stands,
+    CRLF included -- the comparison sets line endings aside, the indexes are the file's
+    own: the repo's id organ writes `metadata.coursia.id` at text level with an indent of
+    its own, so a whole-file round-trip is not what a delivered notebook offers -- its
+    cells are."""
     decoder = json.JSONDecoder()
     for m in re.finditer(r'"cells"\s*:\s*\[', text):
         start = m.end() - 1
@@ -11672,17 +11715,133 @@ def _cells_span(text: str, cells: list):
             continue
         if found != cells:
             continue
-        for indent in (1, 2, None):
-            for sort_keys in (True, False):
-                for ascii_ in (False, True):
-                    kw = {"indent": indent, "sort_keys": sort_keys, "ensure_ascii": ascii_}
-                    if indent is None:
-                        kw["separators"] = (",", ":")
-                    pad = " " * (indent or 0)
-                    if _render_cells(cells, kw, pad) == text[start:end]:
-                        return start, end, kw, pad
+        held = text[start:end].replace("\r\n", "\n")
+        for kw in _serialisation_forms():
+            pad = " " * (kw["indent"] or 0)
+            if _render_cells(cells, kw, pad) == held:
+                return start, end, kw, pad
         return None
     return None
+
+
+# ------------------------------------------------ refused before the round (21/12)
+# Review NanoClaw on ms#2294: a post-delivery revision has no model pass
+# (`--revise-rounds 0`), yet an unreadable delivered notebook still cost the whole round
+# that precedes stage 5 -- operator cells applied, notebook executed, gates, verifier -- to
+# end in a refusal that needed none of it. What no round can change is now decided at
+# admission (`precheck_pr_revision`), on the build the operator cells will be applied to:
+# outside the revised cells nothing in it has moved yet.
+# The reasons that DO depend on the state after execution (a graft, `language_info`, a
+# cell the run edited) stay with stage 5:
+PR_REVISION_POST_ROUND_REASONS = ("undeclared-change", "delivered-code-differs",
+                                  "notebook-metadata-changed", "graft-misaligned")
+
+
+def _indices(items, key: str) -> list | None:
+    """The `key` of every item of a list, None when an item is not an object: the caller
+    refuses `indices-unreadable` where an unchecked `.get` raised AttributeError."""
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            return None
+        out.append(item.get(key))
+    return out
+
+
+def _refuse_pr_revision(reason: str, detail: str) -> dict:
+    return {"error": f"{detail} -- nothing is pushed", "reason": reason}
+
+
+def read_delivered_notebook(raw: bytes, where: str) -> dict:
+    """The delivered notebook as the repository holds it: `text` (decoded, a BOM removed,
+    line endings AS THEY ARE -- the bytes outside its cells array are pushed back
+    untouched), `nb` (parsed) and `span` (where `_cells_span` found the root `cells`
+    array), or `reason` and `detail` naming the refusal. Never raises."""
+    try:
+        text = (raw.encode("utf-8") if isinstance(raw, str) else raw).decode("utf-8-sig")
+    except (UnicodeDecodeError, UnicodeEncodeError, AttributeError):
+        return {"reason": "delivered-unreadable",
+                "detail": f"the delivered notebook at {where} is not UTF-8"}
+    try:
+        nb = json.loads(text)
+    except ValueError:
+        return {"reason": "delivered-unreadable",
+                "detail": f"the delivered notebook at {where} is not JSON"}
+    if (not isinstance(nb, dict) or not isinstance(nb.get("cells"), list)
+            or not all(isinstance(c, dict) for c in nb["cells"])):
+        return {"reason": "delivered-unreadable",
+                "detail": f"the delivered notebook at {where} has no array of cell objects"}
+    span = _cells_span(text, nb["cells"])
+    if span is None:
+        return {"reason": "delivered-format",
+                "detail": "the delivered notebook's cells are not in a serialisation the "
+                          "harness reproduces byte for byte: writing them would reformat "
+                          "the whole file"}
+    return {"text": text, "nb": nb, "span": span}
+
+
+def read_pre_revision_build(prior: dict) -> tuple[bytes, str] | dict:
+    """The build the operator cells will be applied to -- the trace's own
+    `built_notebook.path`, which `apply_operator_cells` copies into the `draft_backup`
+    stage 5 composes from: `(bytes, path)`, or `reason` and `detail`."""
+    built = prior.get("built_notebook") if isinstance(prior, dict) else None
+    path = str(built.get("path") or "") if isinstance(built, dict) else ""
+    try:
+        return Path(path).read_bytes(), path
+    except OSError as e:
+        return {"reason": "pre-revision-build-missing",
+                "detail": "the build before the operator cells is unreadable "
+                          f"({path or 'no built_notebook in the trace'}): {type(e).__name__}"}
+
+
+def precheck_pr_revision(pr_revision: dict, prior: dict, repo: Path, nb_rel: str,
+                         env: dict | None = None) -> dict:
+    """Decide at admission what no round can change of the notebook a revision pushes.
+
+    Right after the PR head is checked and the local branch fast-forwarded, the delivered
+    notebook (read at `head_sha`), the build the operator cells will be applied to and
+    the payload are all in hand. The payload comes first, before any read
+    (`indices-unreadable`); then, read-only -- one `git cat-file`, one file read -- the
+    refusals are decided with the reasons stage 5 would have given after the operator
+    cells were applied and the notebook executed, gated and verified:
+    `delivered-unreadable`, `pre-revision-build-missing`, `build-unreadable`,
+    `cell-count:...`, `revised-cell-out-of-range:...`, `nbformat-changed`,
+    `notebook-metadata-unreadable`, `duplicate-cell-ids`, `delivered-format`. The build
+    before the operator cells stands for the revision build: outside the revised cells
+    nothing in it has moved yet. The reasons that depend on the state after execution
+    (`PR_REVISION_POST_ROUND_REASONS`) are left to stage 5.
+
+    `{"ok": True}`, or `{"ok": False, "reason", "detail"}`."""
+    revised = _indices(pr_revision.get("cells"), "idx")
+    if revised is None:                  # the payload is in hand: refused before any read
+        return {"ok": False, "reason": "indices-unreadable",
+                "detail": "the revised cells are not a list of objects (indices-unreadable)"}
+    where = f"{pr_revision['head_sha'][:12]}:{nb_rel}"
+    raw, why = _git_blob_detail(repo, f"{pr_revision['head_sha']}:{nb_rel}", env=env)
+    if raw is None:
+        return {"ok": False, "reason": "delivered-unreadable",
+                "detail": "the delivered notebook is unreadable in the repository at "
+                          f"{where} ({why})"}
+    pre = read_pre_revision_build(prior)
+    if not isinstance(pre, tuple):
+        return {"ok": False} | pre
+    comp = compose_pr_revision_notebook(raw, pre[0], pre[0], revised)
+    if (not comp.get("ok")
+            and comp["reason"].split(":")[0] not in PR_REVISION_POST_ROUND_REASONS):
+        return {"ok": False, "reason": comp["reason"],
+                "detail": "the pushed notebook would not be the delivered one with the "
+                          f"revised cells alone ({comp['reason']})"}
+    read = read_delivered_notebook(raw, where)
+    return {"ok": True} if "reason" not in read else {"ok": False} | read
+
+
+def _mostly_crlf(segment: str) -> bool:
+    """Whether most of a text's line endings are CRLF: the ending given to the cells
+    written back in its place. A delivered file that mixes both keeps its own bytes
+    everywhere outside its cells array; inside it, the minority endings follow the
+    majority."""
+    crlf = segment.count("\r\n")
+    return crlf > segment.count("\n") - crlf
 
 
 def revision_notebook(pr_revision: dict, rec: dict, wt_path: Path, nb_rel: str,
@@ -11695,57 +11854,61 @@ def revision_notebook(pr_revision: dict, rec: dict, wt_path: Path, nb_rel: str,
     file the round left, the pre-revision build is the trace's own `draft_backup`
     (`operator_revisions[-1]`). On success: `data` (the bytes to write: the delivered
     FILE with its root `cells` array alone replaced -- everything outside it, the stable
-    id's block as the repo's organ wrote it, is the delivered file's own bytes), `sha256`,
-    and `summary` for the trace and the PR body. `error` and `reason` name a refusal:
-    nothing is written and nothing is pushed. Never raises."""
-    def refuse(reason: str, detail: str) -> dict:
-        return {"error": f"{detail} -- nothing is pushed", "reason": reason}
-
+    id's block as the repo's organ wrote it, is the delivered file's own bytes, its line
+    endings included; inside the array the new cells take the ending most of its lines
+    use, `_mostly_crlf`), `sha256`, and `summary` for the trace and the PR body. `error`
+    and `reason` name a refusal: nothing is written and nothing is pushed. Every
+    unreadable input is a refusal -- revised or grafted indices that are not lists of
+    objects included, where an unchecked `.get` used to raise (review NanoClaw on
+    ms#2294) -- and the detail of an unreadable delivered notebook says which of
+    `_git_blob_detail`'s three states it is. What is left to a caller is a `pr_revision`
+    without `head_sha`."""
+    revised = _indices(pr_revision.get("cells"), "idx")
+    # a graft that is not an object is no graft; one that is not a list of objects is refused
+    inserted = ([] if graft is None else None if not isinstance(graft, dict)
+                else _indices(graft.get("inserted"), "index"))
+    if revised is None or inserted is None:
+        return _refuse_pr_revision(
+            "indices-unreadable",
+            "the revised cells or the grafted cells are not lists of objects "
+            "(indices-unreadable)")
     where = f"{pr_revision['head_sha'][:12]}:{nb_rel}"
-    raw = _git_blob(wt_path, f"{pr_revision['head_sha']}:{nb_rel}", env=env)
+    raw, why = _git_blob_detail(wt_path, f"{pr_revision['head_sha']}:{nb_rel}", env=env)
     if raw is None:
-        return refuse("delivered-unreadable",
-                      f"the delivered notebook is unreadable in the repository at {where}")
+        return _refuse_pr_revision(
+            "delivered-unreadable",
+            f"the delivered notebook is unreadable in the repository at {where} ({why})")
     try:
         built_raw = built_nb.read_bytes()
     except OSError as e:
-        return refuse("build-unreadable",
-                      f"the revision build is unreadable ({built_nb}): {type(e).__name__}")
+        return _refuse_pr_revision(
+            "build-unreadable",
+            f"the revision build is unreadable ({built_nb}): {type(e).__name__}")
     entries = [e for e in (rec.get("operator_revisions") or []) if isinstance(e, dict)]
     backup = str((entries[-1] if entries else {}).get("draft_backup") or "")
     try:
         pre_raw = Path(backup).read_bytes()
     except OSError as e:
-        return refuse("pre-revision-build-missing",
-                      f"the build before the operator cells is unreadable "
-                      f"({backup or 'no draft_backup in the trace'}): {type(e).__name__}")
-    comp = compose_pr_revision_notebook(
-        raw, built_raw, pre_raw,
-        [c.get("idx") for c in pr_revision.get("cells") or []],
-        inserted=[g.get("index") for g in ((graft or {}).get("inserted") or [])])
+        return _refuse_pr_revision(
+            "pre-revision-build-missing",
+            "the build before the operator cells is unreadable "
+            f"({backup or 'no draft_backup in the trace'}): {type(e).__name__}")
+    comp = compose_pr_revision_notebook(raw, built_raw, pre_raw, revised, inserted=inserted)
     if not comp.get("ok"):
-        return refuse(comp["reason"],
-                      "the pushed notebook would not be the delivered one with the revised "
-                      f"cells alone ({comp['reason']})")
-    bom = raw.startswith(b"\xef\xbb\xbf")
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return refuse("delivered-unreadable", f"the delivered notebook at {where} is not UTF-8")
-    crlf = "\r\n" in text
-    text = text.replace("\r\n", "\n")
-    delivered_nb = json.loads(text)
-    span = _cells_span(text, delivered_nb["cells"])
-    if span is None:
-        return refuse("delivered-format",
-                      "the delivered notebook's cells are not in a serialisation the harness "
-                      "reproduces byte for byte: writing them would reformat the whole file")
-    start, end, kw, pad = span
-    out = text[:start] + _render_cells(comp["nb"]["cells"], kw, pad) + text[end:]
-    if crlf:
-        out = out.replace("\n", "\r\n")
-    data = (b"\xef\xbb\xbf" if bom else b"") + out.encode("utf-8")
-    coursia = (delivered_nb.get("metadata") or {}).get("coursia")
+        return _refuse_pr_revision(
+            comp["reason"],
+            "the pushed notebook would not be the delivered one with the revised "
+            f"cells alone ({comp['reason']})")
+    read = read_delivered_notebook(raw, where)
+    if "reason" in read:
+        return _refuse_pr_revision(read["reason"], read["detail"])
+    text, (start, end, kw, pad) = read["text"], read["span"]
+    rendered = _render_cells(comp["nb"]["cells"], kw, pad)
+    if _mostly_crlf(text[start:end]):
+        rendered = rendered.replace("\n", "\r\n")
+    out = text[:start] + rendered + text[end:]
+    data = (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8")
+    coursia = (read["nb"].get("metadata") or {}).get("coursia")
     return {"data": data, "sha256": hashlib.sha256(data).hexdigest(),
             "summary": {"kept_delivered": comp["kept_delivered"],
                         "reexecuted": comp["reexecuted"], "revised": comp["revised"],
@@ -11930,6 +12093,16 @@ async def run_revision(args, rec: dict) -> dict:
         if local_ff.get("from"):
             pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
         rec["revised_from"]["mode"] = "pr"
+        # Review NanoClaw on ms#2294 (21/12): what no round can change is refused here,
+        # before the operator cells are applied and the notebook executed, gated and
+        # verified -- with the reason stage 5 would have given after all of it.
+        precheck = precheck_pr_revision(pr_revision, prior, repo,
+                                        args.notebook.replace("\\", "/"), env=admission_env)
+        if not precheck.get("ok"):
+            rec["stages"]["pr_revision_precheck"] = {
+                k: v for k, v in precheck.items() if k != "ok"}
+            rec["verdict"] = f"refused-pr-revision-notebook:{precheck['reason']}"
+            return rec
     if resume_from:
         # a late-claim refusal is resumable once the holder RELEASED the notebook: the
         # build was approved and only the reservation failed (21/11, #27851). The live

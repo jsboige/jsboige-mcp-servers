@@ -45,14 +45,19 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
     calls.update({"gh": [], "git": [], "push": [], "committed": False, "blobs": []})
     # The notebook the PR's head holds (20/12): the build before the operator cells with
     # what the first delivery's integration left on it -- a nav bar carrying the twin link,
-    # the stable id -- read by the revision where git holds it, at `head_sha`.
+    # the stable id -- read where git holds it, at `head_sha`: once at admission
+    # (`precheck_pr_revision`, ms#2294) and once at stage 5. `_git_blob` is a wrapper over
+    # the reader faked here.
     held = (_delivered(tmp_path) if delivered == "default" else delivered)
     calls["delivered"] = held
 
     def blob(wt, spec, **kw):
         calls["blobs"].append(spec)
-        return held if spec.endswith(":" + NB_REL) and held is not None else None
-    monkeypatch.setattr(D, "_git_blob", blob, raising=False)
+        if spec.endswith(":" + NB_REL) and held is not None:
+            return held, ""
+        rev, _, path = spec.partition(":")          # what git says of an absent path
+        return None, f"absent:fatal: path '{path}' does not exist in '{rev}'"
+    monkeypatch.setattr(D, "_git_blob_detail", blob, raising=False)
     def git(wt, *argv, **kw):
         calls["git"].append(argv)
         if argv == ("remote", "get-url", "origin"):
@@ -723,7 +728,7 @@ def test_revision_pushes_the_delivered_notebook_with_the_revised_cells_alone(mon
     summary = result["pr"]["revision_notebook"]
     assert summary["revised"] == [1] and summary["kept_delivered"] == [0, 2]
     assert summary["reexecuted"] == [3] and summary["stable_id"] == STABLE_ID
-    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"]
+    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"] * 2     # the admission, then stage 5
     assert "id stable" in calls["patched_body"]
     assert ("checkout", "-B", BRANCH) in calls["git"] and calls["push"][0][1]["lease"] is None
 
@@ -743,15 +748,10 @@ def test_revision_keeps_the_delivered_serialisation_and_line_endings(monkeypatch
     assert pushed["cells"][1]["source"] == ["print(round(1 - 0.5, 3))"]
 
 
-def test_revision_refusal_pushes_nothing_and_leaves_the_worktree_alone(monkeypatch, tmp_path):
-    args, calls = setup_revision(monkeypatch, tmp_path, delivered=b"{not json")
-    result = _resume(args)
-    assert result["verdict"] == "pr-revision-refused:delivered-unreadable", result
-    assert result["pr"]["error"].endswith("nothing is pushed")
-    assert not (tmp_path / "wt" / NB_REL).exists()
-    assert not calls["push"] and not any("PATCH" in cmd for cmd in calls["gh"])
-    assert not any(cmd[:2] == ("checkout", "-B") for cmd in calls["git"])
-    assert calls["kernels"] == 1 and calls["executed"]     # the round ran; stage 5 refused
+# A refusal of a revision's notebook pushes nothing and leaves the worktree alone. Since
+# review NanoClaw on ms#2294 it has two places, both pinned at the end of this file: what
+# no round can change is refused at admission (before any git gesture on the worktree),
+# what the round decides at stage 5 (after the round, before any git gesture).
 
 
 @pytest.mark.parametrize("mutate,reason", [
@@ -831,7 +831,8 @@ def test_composition_inputs_come_from_the_trace_and_the_repository(monkeypatch, 
         c["id"] = f"cell-{k:03d}"                # as the three inputs above
     held_bytes = json.dumps(held, indent=1, sort_keys=True,
                             ensure_ascii=False).encode("utf-8") + b"\n"
-    monkeypatch.setattr(D, "_git_blob", lambda wt, spec, **kw: blobs.append(spec) or held_bytes)
+    monkeypatch.setattr(D, "_git_blob_detail",
+                        lambda wt, spec, **kw: blobs.append(spec) or (held_bytes, ""))
     ok = D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL, build)
     assert "data" in ok and "reason" not in ok, ok
     assert blobs == [f"{HEAD}:{NB_REL}"]
@@ -839,14 +840,386 @@ def test_composition_inputs_come_from_the_trace_and_the_repository(monkeypatch, 
     assert pushed["metadata"]["coursia"]["id"] == STABLE_ID
     assert pushed["cells"][1]["source"] == ["print(round(1 - 0.5, 3))"]
     assert ok["summary"]["revised"] == [1] and len(ok["sha256"]) == 64
-    monkeypatch.setattr(D, "_git_blob", lambda *a, **k: None)
-    assert D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL,
-                               build)["reason"] == "delivered-unreadable"
-    monkeypatch.setattr(D, "_git_blob", lambda *a, **k: json.dumps(delivered).encode())
+    monkeypatch.setattr(D, "_git_blob_detail", lambda *a, **k: (None, "absent:fatal: no path"))
+    refused = D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL, build)
+    assert refused["reason"] == "delivered-unreadable"
+    assert "(absent:fatal: no path)" in refused["error"]     # the state is in the detail
+    monkeypatch.setattr(D, "_git_blob_detail",
+                        lambda *a, **k: (json.dumps(delivered).encode(), ""))
     assert D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL,
                                build)["reason"] == "delivered-format"
-    monkeypatch.setattr(D, "_git_blob", lambda *a, **k: held_bytes)
+    monkeypatch.setattr(D, "_git_blob_detail", lambda *a, **k: (held_bytes, ""))
     assert D.revision_notebook(pr_revision, rec, tmp_path / "wt", NB_REL,
                                tmp_path / "absent.ipynb")["reason"] == "build-unreadable"
     assert D.revision_notebook(pr_revision, {}, tmp_path / "wt", NB_REL,
                                build)["reason"] == "pre-revision-build-missing"
+
+
+# ------------------------------------------ 21/12, review NanoClaw on ms#2294 (P2, P3-1 .. P3-6)
+# A post-delivery revision has no model pass (`--revise-rounds 0`), yet an unreadable
+# delivered notebook still cost the round that precedes stage 5 -- operator cells applied,
+# notebook executed, gates, verifier -- to end in a refusal that needed none of it. What no
+# round can change is refused at admission (`precheck_pr_revision`), read-only; what depends
+# on the state after execution is left to stage 5.
+
+def _mutate(tmp_path, change):
+    """The delivered notebook with `change` made on it, in the repo's own serialisation."""
+    nb = json.loads(_delivered(tmp_path))
+    change(nb)
+    return json.dumps(nb, indent=1, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+
+
+def _drop_build(tmp_path):
+    (tmp_path / "nb_8_built.ipynb").unlink()
+
+
+def _spoil_build(tmp_path):
+    (tmp_path / "nb_8_built.ipynb").write_bytes(b"not json")
+
+
+def _index_out_of_range(tmp_path):
+    _payload(tmp_path, {"cells": [dict(OP["cells"][0], idx=9)], "addressed": OP["addressed"]})
+
+
+# (id, setup_revision options, what is made incoherent once the harness stands, the reason)
+BEFORE_THE_ROUND = [
+    ("not-utf8", lambda tp: {"delivered": b"\xff\xfe du latin-1"}, None, "delivered-unreadable"),
+    ("no-cells", lambda tp: {"delivered": b"[]"}, None, "delivered-unreadable"),
+    ("default-separators",
+     lambda tp: {"delivered": json.dumps(json.loads(_delivered(tp))).encode("utf-8")},
+     None, "delivered-format"),
+    ("cell-count", lambda tp: {"delivered": _mutate(
+        tp, lambda nb: nb["cells"].append(dict(nb["cells"][2])))}, None,
+     "cell-count:delivered=5,pre-revision=4"),
+    ("nbformat", lambda tp: {"delivered": _mutate(
+        tp, lambda nb: nb.__setitem__("nbformat_minor", 4))}, None, "nbformat-changed"),
+    ("metadata-unreadable", lambda tp: {"delivered": _mutate(
+        tp, lambda nb: nb.__setitem__("metadata", "x"))}, None, "notebook-metadata-unreadable"),
+    ("build-gone", lambda tp: {}, _drop_build, "pre-revision-build-missing"),
+    ("build-unreadable", lambda tp: {}, _spoil_build, "build-unreadable"),
+    ("index-out-of-range", lambda tp: {}, _index_out_of_range, "revised-cell-out-of-range:9"),
+]
+
+
+@pytest.mark.parametrize("name, options, after, reason", BEFORE_THE_ROUND,
+                         ids=[case[0] for case in BEFORE_THE_ROUND])
+def test_what_no_round_can_change_is_refused_before_the_round(monkeypatch, tmp_path, name,
+                                                              options, after, reason):
+    """P2: each of these refusals was decided at stage 5, after the operator cells were
+    applied and the notebook executed, gated and verified. They come from the admission
+    now, with the reason stage 5 would have given after all of it."""
+    args, calls = setup_revision(monkeypatch, tmp_path, **options(tmp_path))
+    if after:
+        after(tmp_path)
+    result = _resume(args)
+    assert result["verdict"] == f"refused-pr-revision-notebook:{reason}", result
+    precheck = result["stages"]["pr_revision_precheck"]
+    assert precheck["reason"] == reason and precheck["detail"], precheck
+    assert result.get("pr") is None
+    assert calls["kernels"] == 0 and not calls["executed"]       # none of the round ran
+    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"]                # the precheck's single read
+    assert not calls["push"] and not any("PATCH" in cmd for cmd in calls["gh"])
+    assert not any(cmd[:1] in (("checkout",), ("commit",), ("push",), ("add",))
+                   for cmd in calls["git"])
+    assert not (tmp_path / "wt" / NB_REL).exists()
+
+
+def test_the_precheck_is_read_only(monkeypatch, tmp_path):
+    """P2, the path: right after the PR head is checked and the local branch
+    fast-forwarded -- one `git cat-file`, one file read. The worktree is not restored, the
+    operator cells are not applied, no kernel starts."""
+    args, calls = setup_revision(monkeypatch, tmp_path, delivered=b"{not json")
+    monkeypatch.setattr(D, "restore_worktree", lambda *a, **k: pytest.fail("worktree restored"))
+    monkeypatch.setattr(D, "apply_operator_cells",
+                        lambda *a, **k: pytest.fail("operator cells applied"))
+    result = _resume(args)
+    assert result["verdict"] == "refused-pr-revision-notebook:delivered-unreadable", result
+    precheck = result["stages"]["pr_revision_precheck"]
+    assert set(precheck) == {"reason", "detail"} and "delivered-unreadable" in precheck["detail"]
+    assert result.get("pr") is None and not (tmp_path / "wt" / NB_REL).exists()
+    assert not calls["push"] and not any("PATCH" in cmd for cmd in calls["gh"])
+    assert not any(cmd[:2] == ("checkout", "-B") for cmd in calls["git"])
+    assert calls["kernels"] == 0 and not calls["executed"]
+    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"]
+
+
+def test_an_absent_delivered_notebook_names_its_state_at_admission(monkeypatch, tmp_path):
+    """P3-3 end to end: the refusal says which of the reader's three states it is."""
+    args, calls = setup_revision(monkeypatch, tmp_path, delivered=None)
+    result = _resume(args)
+    assert result["verdict"] == "refused-pr-revision-notebook:delivered-unreadable", result
+    detail = result["stages"]["pr_revision_precheck"]["detail"]
+    assert f"at {HEAD[:12]}:{NB_REL} (absent:" in detail
+    assert calls["kernels"] == 0 and not calls["push"]
+
+
+def test_what_the_round_decides_is_still_refused_at_stage_five(monkeypatch, tmp_path):
+    """The other half of P2: a reason that depends on the state AFTER execution
+    (`PR_REVISION_POST_ROUND_REASONS`) is left to stage 5. Here the round's execution wrote
+    `language_info` into the build: the round ran, and nothing is pushed."""
+    args, calls = setup_revision(monkeypatch, tmp_path)
+    real = D.apply_operator_cells
+
+    async def apply(rec, payload, info, *, built, **kw):
+        out = await real(rec, payload, info, built=built, **kw)
+        nb = json.loads(built.read_text(encoding="utf-8"))
+        nb["metadata"]["language_info"] = {"name": "python"}
+        built.write_text(json.dumps(nb), encoding="utf-8")
+        return out
+    monkeypatch.setattr(D, "apply_operator_cells", apply)
+    result = _resume(args)
+    wanted = "refused-pr-revision-notebook:notebook-metadata-changed:language_info"
+    assert result["verdict"] == wanted, result
+    assert result["pr"]["error"].endswith("nothing is pushed")
+    assert "pr_revision_precheck" not in result["stages"]
+    assert calls["kernels"] == 1 and calls["executed"]
+    assert calls["blobs"] == [f"{HEAD}:{NB_REL}"] * 2      # the admission, then stage 5
+    assert not calls["push"] and not (tmp_path / "wt" / NB_REL).exists()
+    assert not any("PATCH" in cmd for cmd in calls["gh"])
+    assert not any(cmd[:2] == ("checkout", "-B") for cmd in calls["git"])   # no git gesture
+
+
+def test_the_precheck_leaves_to_stage_five_what_only_the_round_can_decide(monkeypatch, tmp_path):
+    """The build before the operator cells stands for the revision build at admission: a
+    difference the round may well create (`notebook-metadata-changed`,
+    `delivered-code-differs`, `undeclared-change`) is not decided there."""
+    from pathlib import Path
+    args, _ = setup_revision(monkeypatch, tmp_path)
+    prior = json.loads(Path(args.revise_from).read_text(encoding="utf-8"))
+    delivered = _mutate(tmp_path, lambda nb: nb["metadata"].__setitem__(
+        "language_info", {"name": "python"}))
+    monkeypatch.setattr(D, "_git_blob_detail", lambda *a, **k: (delivered, ""))
+    pr_revision = {"head_sha": HEAD, "cells": [{"idx": 1, "cell_type": "code"}]}
+    assert D.precheck_pr_revision(pr_revision, prior, Path(args.repo), NB_REL) == {"ok": True}
+
+
+@pytest.mark.parametrize("raw, detail", [
+    (b"\xff\xfe", "not UTF-8"),
+    (b"{not json", "not JSON"),
+    (b"[]", "no array of cell objects"),
+    (b'{"cells": [1]}', "no array of cell objects"),
+    (b'{"cells": {}}', "no array of cell objects"),
+])
+def test_an_unreadable_delivered_notebook_is_a_refusal_never_an_exception(tmp_path, raw, detail):
+    out = D.read_delivered_notebook(raw, "aaaa:Series/New-08.ipynb")
+    assert out["reason"] == "delivered-unreadable" and detail in out["detail"]
+    assert "Series/New-08.ipynb" in out["detail"]
+
+
+def test_an_unreadable_blob_says_which_of_three_states_it_is(tmp_path, monkeypatch):
+    """P3-3: an absent path, a git error and a timeout were one blank `None` -- the operator
+    could not tell a notebook that is not in that revision (something to correct) from a
+    promisor remote that did not answer (something to relaunch)."""
+    import subprocess
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sh = lambda *argv: subprocess.run(["git", "-C", str(repo), *argv], capture_output=True)
+    sh("init", "-q")
+    (repo / "nb.ipynb").write_bytes(b'{"cells": []}')
+    sh("add", "nb.ipynb")
+    sh("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init")
+    assert D._git_blob_detail(repo, "HEAD:nb.ipynb") == (b'{"cells": []}', "")
+    assert D._git_blob(repo, "HEAD:nb.ipynb") == b'{"cells": []}'    # the wrapper, as before
+    raw, why = D._git_blob_detail(repo, "HEAD:absent.ipynb")
+    assert raw is None and why.startswith("absent:fatal:"), why
+    assert "does not exist" in why
+    nowhere = tmp_path / "nowhere"               # a directory that is no repository
+    nowhere.mkdir()
+    raw, why = D._git_blob_detail(nowhere, "HEAD:nb.ipynb")
+    assert raw is None and why.startswith("git-error:") and "not a git repository" in why, why
+
+    def expire(*a, **kw):
+        raise subprocess.TimeoutExpired(["git", "cat-file"], 7)
+    monkeypatch.setattr(D.subprocess, "run", expire)
+    assert D._git_blob_detail(repo, "HEAD:nb.ipynb", timeout=7) == \
+        (None, "timeout:git cat-file gave no answer in 7 s")
+
+    def no_git(*a, **kw):
+        raise FileNotFoundError("git")
+    monkeypatch.setattr(D.subprocess, "run", no_git)
+    assert D._git_blob_detail(repo, "HEAD:nb.ipynb") == (None, "git-error:FileNotFoundError")
+
+    def remote(*a, **kw):
+        return SimpleNamespace(returncode=128, stdout=b"", stderr=(
+            b"fatal: unable to access 'https://user:s3cret-token@github.com/o/r.git/': "
+            b"Could not resolve host: github.com\na second line is not read"))
+    monkeypatch.setattr(D.subprocess, "run", remote)
+    assert D._git_blob_detail(repo, "HEAD:nb.ipynb") == (
+        None, "git-error:fatal: unable to access 'https://***@github.com/o/r.git/': "
+              "Could not resolve host: github.com")
+    monkeypatch.setattr(D.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout=b"", stderr=b""))
+    assert D._git_blob_detail(repo, "HEAD:nb.ipynb") == (None, "git-error")
+    monkeypatch.setattr(D.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=128, stdout=b"", stderr=b"fatal: Not a valid object name HEAD\n"))
+    assert D._git_blob_detail(repo, "HEAD:nb.ipynb") == \
+        (None, "absent:fatal: Not a valid object name HEAD")
+
+
+def test_composition_refuses_a_negative_index_and_an_unreadable_metadata(tmp_path):
+    """P3-1: two guards no test had reached."""
+    delivered, built, pre = _three(tmp_path)
+    assert _compose(delivered, built, pre, revised=[-1]) == \
+        {"ok": False, "reason": "revised-cell-out-of-range:-1"}
+    assert _compose(delivered, built, pre, revised=[1, -3, 9]) == \
+        {"ok": False, "reason": "revised-cell-out-of-range:-3,1,9"}
+    for side in (delivered, built):
+        kept = side["metadata"]
+        side["metadata"] = ["not", "an", "object"]
+        assert _compose(delivered, built, pre) == \
+            {"ok": False, "reason": "notebook-metadata-unreadable"}
+        side["metadata"] = None
+        assert _compose(delivered, built, pre) == \
+            {"ok": False, "reason": "notebook-metadata-unreadable"}
+        side["metadata"] = kept
+
+
+# The twelve serialisations, written out longhand on purpose -- not by the comprehension
+# `_serialisation_forms` uses: a loop narrowed there (`for indent in (1,)`, one of the
+# review's surviving mutants) fails here, not by construction.
+FORMS = [
+    {"indent": 1, "sort_keys": True, "ensure_ascii": False},
+    {"indent": 1, "sort_keys": True, "ensure_ascii": True},
+    {"indent": 1, "sort_keys": False, "ensure_ascii": False},
+    {"indent": 1, "sort_keys": False, "ensure_ascii": True},
+    {"indent": 2, "sort_keys": True, "ensure_ascii": False},
+    {"indent": 2, "sort_keys": True, "ensure_ascii": True},
+    {"indent": 2, "sort_keys": False, "ensure_ascii": False},
+    {"indent": 2, "sort_keys": False, "ensure_ascii": True},
+    {"indent": None, "sort_keys": True, "ensure_ascii": False, "separators": (",", ":")},
+    {"indent": None, "sort_keys": True, "ensure_ascii": True, "separators": (",", ":")},
+    {"indent": None, "sort_keys": False, "ensure_ascii": False, "separators": (",", ":")},
+    {"indent": None, "sort_keys": False, "ensure_ascii": True, "separators": (",", ":")},
+]
+
+
+def _cells_at(text):
+    """Where the root `cells` array of a text starts and ends, read without the driver."""
+    start = text.index("[", text.index('"cells"'))
+    cells, end = json.JSONDecoder().raw_decode(text, idx=start)
+    return start, end, cells
+
+
+def _unsorted(obj):
+    """The same object with every object's keys in an order that is not the sorted one.
+    `_cells_span` reads the CELLS array: on a notebook whose cell keys already are in
+    sorted order it cannot tell `sort_keys` apart -- and need not, both forms rewrite such
+    an array byte for byte."""
+    if isinstance(obj, dict):
+        return dict((k, _unsorted(v)) for k, v in reversed(list(obj.items())))
+    return [_unsorted(v) for v in obj] if isinstance(obj, list) else obj
+
+
+@pytest.mark.parametrize("tail", ["\n", ""], ids=["newline", "no-newline"])
+@pytest.mark.parametrize("kw", FORMS, ids=lambda kw: f"i{kw['indent']}-sorted{int(kw['sort_keys'])}"
+                                                   f"-ascii{int(kw['ensure_ascii'])}")
+def test_each_of_the_twelve_serialisations_is_found_and_kept(tmp_path, kw, tail):
+    """P3-2: the tests pinned two of the twelve serialisations `_cells_span` tries; three
+    narrowed loops survived the review's mutants."""
+    nb = _unsorted(json.loads(_delivered(tmp_path)))     # "Synthèse." is not ASCII
+    text = json.dumps(nb, **kw) + tail
+    start, end, cells = _cells_at(text)
+    assert cells == nb["cells"]
+    pad = " " * (kw["indent"] or 0)
+    assert D._cells_span(text, nb["cells"]) == (start, end, kw, pad)
+    assert D._nb_style(text, nb) == {"kw": kw, "tail": tail}
+    crlf = text.replace("\n", "\r\n")         # the same file with CRLF line endings
+    assert D._cells_span(crlf, nb["cells"]) == (
+        start + text[:start].count("\n"), end + text[:end].count("\n"), kw, pad)
+
+
+def test_the_default_separators_are_refused_on_purpose(tmp_path):
+    """The decision the review asked for: `json.dumps(nb)`'s own separators are NOT one of
+    the twelve, and a delivered file written that way is refused `delivered-format` -- at
+    admission, by name -- never rewritten. Measured on the CoursIA checkout on 21/12 (2756
+    notebooks, read-only): 2702 hold their cells array in one of the twelve (2501 in
+    nbformat's own form, 201 unsorted), none in the default separators, 53 in another
+    serialisation altogether -- 49 .NET Interactive notebooks (C#, F#, PowerShell), one
+    Lean, three Python SOURCE notebooks; no Rust twin."""
+    assert list(D._serialisation_forms()) == FORMS
+    nb = json.loads(_delivered(tmp_path))
+    text = json.dumps(nb)                     # separators (", ", ": "), no indent
+    start, end, cells = _cells_at(text)
+    assert cells == nb["cells"]                       # it IS the notebook's cells array…
+    assert D._cells_span(text, nb["cells"]) is None   # …in a form the harness never writes
+    assert D._nb_style(text, nb) == {
+        "kw": {"indent": 1, "sort_keys": True, "ensure_ascii": False}, "tail": "\n"}
+
+
+def _mostly(segment):
+    return D._mostly_crlf(segment)
+
+
+@pytest.mark.parametrize("segment, mostly", [
+    ("a\nb\n", False), ("a\r\nb\r\n", True), ("a\r\nb\n", False), ("a\nb\r\n\r\n", True),
+    ("", False), ("no line ending at all", False)])
+def test_the_cells_take_the_ending_most_of_their_own_lines_use(segment, mostly):
+    """P3-4, the rule: counted on the array ALONE -- not `any CRLF writes CRLF` (the old
+    rule, which one foreign line was enough to trigger), not on the whole file either."""
+    assert _mostly(segment) is mostly
+
+
+def _mixed(tmp_path, array):
+    """A delivered file whose root cells array and its surroundings do not share a line
+    ending: `(bytes, prefix, suffix)` -- the bytes outside the array, as delivered.
+    `array`: "lf" (an LF array in a CRLF file), "crlf" (a CRLF array in an LF file),
+    "one-crlf-line" (an LF array where one line only ends in CRLF, in a CRLF file)."""
+    nb = json.loads(_delivered(tmp_path))
+    text = json.dumps(nb, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    start, end, _, _ = D._cells_span(text, nb["cells"])
+    head, cells, tail = text[:start], text[start:end], text[end:]
+    if array == "crlf":
+        cells = cells.replace("\n", "\r\n")
+    else:
+        head, tail = head.replace("\n", "\r\n"), tail.replace("\n", "\r\n")
+    if array == "one-crlf-line":
+        cells = cells.replace("\n", "\r\n", 1)
+    enc = lambda s: s.encode("utf-8")
+    return b"\xef\xbb\xbf" + enc(head + cells + tail), enc(head), enc(tail)
+
+
+@pytest.mark.parametrize("array", ["lf", "one-crlf-line", "crlf"])
+def test_mixed_line_endings_stay_where_the_delivery_put_them(monkeypatch, tmp_path, array):
+    """P3-4: one CRLF anywhere rewrote the WHOLE file to CRLF -- what the delivery had
+    written with LF outside the cells array was lost. Outside the array the delivered
+    bytes are pushed back as they are; inside, the new cells take the ending most of the
+    array's own lines use."""
+    raw, head, tail = _mixed(tmp_path, array)
+    args, calls = setup_revision(monkeypatch, tmp_path, delivered=raw)
+    assert _resume(args)["verdict"] == "pr-created", calls
+    pushed = (tmp_path / "wt" / NB_REL).read_bytes()
+    assert pushed.startswith(b"\xef\xbb\xbf" + head) and pushed.endswith(tail)
+    body = pushed[3 + len(head):len(pushed) - len(tail)].decode("utf-8")
+    rendered = D._render_cells(json.loads(body), {"indent": 1, "sort_keys": True,
+                                                  "ensure_ascii": False}, " ")
+    assert body == rendered.replace("\n", "\r\n" if array == "crlf" else "\n")
+
+
+def test_indices_that_are_not_lists_of_objects_are_a_refusal_not_a_crash(monkeypatch, tmp_path):
+    """P3-5: "never raises" was overstated -- `cells: [1]` and `inserted: [2]` raised
+    AttributeError out of two unchecked `.get`. Refused before anything is read."""
+    from pathlib import Path
+    args, _ = setup_revision(monkeypatch, tmp_path)
+    monkeypatch.setattr(D, "_git_blob_detail", lambda *a, **k: pytest.fail("blob was read"))
+    build = tmp_path / "nb_8_built.ipynb"
+    for pr_revision, graft in [({"head_sha": HEAD, "cells": [1]}, None),
+                               ({"head_sha": HEAD, "cells": [None, {"idx": 1}]}, None),
+                               ({"head_sha": HEAD, "cells": [{"idx": 1}]}, {"inserted": [2]}),
+                               ({"head_sha": HEAD, "cells": [{"idx": 1}]}, ["a graft"]),
+                               ({"head_sha": HEAD, "cells": [{"idx": 1}]}, "graft")]:
+        out = D.revision_notebook(pr_revision, {}, tmp_path, NB_REL, build, graft=graft)
+        assert out["reason"] == "indices-unreadable" and "nothing is pushed" in out["error"], out
+    prior = json.loads(Path(args.revise_from).read_text(encoding="utf-8"))
+    out = D.precheck_pr_revision({"head_sha": HEAD, "cells": [1]}, prior, Path(args.repo), NB_REL)
+    assert out["ok"] is False and out["reason"] == "indices-unreadable"
+
+
+def test_the_notebook_refusals_of_a_revision_share_their_siblings_prefix():
+    """P3-6: `pr-revision-refused:` was the only refusal of a revision that did not start
+    with `refused-pr-revision-`. Source pin: the old name is gone; the new one is written
+    in the two places that refuse a revision's notebook -- the admission and stage 5 -- on
+    one line each (`test_nb_coder_revise.py` reads the stage-5 one there)."""
+    from pathlib import Path
+    src = Path(D.__file__).read_text(encoding="utf-8")
+    assert "pr-revision-refused" not in src
+    assert src.count('f"refused-pr-revision-notebook:') == 2
