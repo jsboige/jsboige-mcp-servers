@@ -1477,11 +1477,12 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     assert "source-drifted:" in prefixes          # the gate of every source-drifted:<class>
     assert all(n in prefixes or any(n.startswith(p) for p in prefixes) for n in names)
     # …and the f-string ones (source-drifted:<class>, pr-integration-red:<guards>) are
-    # covered by their prefix. `pr-revision-refused:<reason>` (20/12) is a revision's own
-    # refusal -- the delivered notebook could not be recomposed -- and, like every
-    # revision failure above, never a creation-gate verdict.
+    # covered by their prefix. `refused-pr-revision-notebook:<reason>` (20/12; named
+    # `pr-revision-refused:` before ms#2294) is a revision's own refusal -- the delivered
+    # notebook could not be recomposed -- and, like every revision failure above, never a
+    # creation-gate verdict.
     assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:',
-                             'f"pr-revision-refused:'))
+                             'f"refused-pr-revision-notebook:'))
                for w in written if w.startswith("f"))
     assert "pr-integration-red:" in prefixes      # a red-guard delivery is recyclable (ms#1912)
 
