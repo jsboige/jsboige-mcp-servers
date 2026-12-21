@@ -466,7 +466,10 @@ def test_input_notebook_preserved_when_in_place_job_times_out(temp_dir):
     assert job.partial_output_path is not None
     assert Path(job.partial_output_path) != notebook
     assert Path(job.partial_output_path).exists()
-    assert Path(mock_popen.call_args[0][0][4]) != Path(notebook.name)
+    # The job's command is the first Popen call: the stop witnesses of
+    # #5490 go through the same patched Popen after the stop, and the
+    # stand-in above does not know their argv.
+    assert Path(mock_popen.call_args_list[0][0][0][4]) != Path(notebook.name)
 
 
 def test_in_place_success_still_replaces_the_target(temp_dir):
