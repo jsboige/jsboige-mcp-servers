@@ -134,8 +134,10 @@ class CompletionTruncated(RuntimeError):
 
     Measured after ms#2292 (1/3 verdicts): every remaining failure had a
     completion that ran to the model's 16000-token cap (~90 s each) and left
-    the 300 s budget spent with no verdict. A completion at the cap is a
-    failed round: typed and returned at once, not waited out to the timeout.
+    the 300 s budget spent with no verdict. In a conversation that declares
+    `max_tokens` or `max_auto_invoke_attempts`, a completion at the cap is a
+    failed round: typed and returned when its turn ends instead of being
+    waited out to the timeout. Other conversations keep the truncated text.
     """
 
     def __init__(
@@ -239,6 +241,11 @@ async def _invoke_turn(
     invoke_kwargs: dict[str, Any] = {"messages": message, "thread": thread}
     if first_arguments is not None:
         invoke_kwargs["arguments"] = first_arguments
+    # A truncated completion fails the round only for a conversation that
+    # declares a ceiling or a budget (NanoClaw P2-1 on ms#2311): those are
+    # bounded to answer within the timeout. Any other conversation keeps its
+    # historical behaviour — the truncated text is its answer.
+    fail_fast = max_auto_invoke_attempts is not None or max_tokens is not None
     last_response: Any = None
     async for response in first_agent.invoke(**invoke_kwargs):
         last_response = response
@@ -246,7 +253,7 @@ async def _invoke_turn(
     truncation = _truncated(
         last_response, getattr(agent, "name", "") or "", effective_max_tokens
     )
-    if truncation is not None:
+    if fail_fast and truncation is not None:
         raise truncation
 
     limit = (
@@ -285,7 +292,7 @@ async def _invoke_turn(
     truncation = _truncated(
         last_response, getattr(agent, "name", "") or "", recovery_max_tokens
     )
-    if truncation is not None:
+    if fail_fast and truncation is not None:
         raise truncation
     return text
 
@@ -592,8 +599,10 @@ class ConversationRunner:
                     prompt, agents, conv_config, max_rounds
                 )
         except CompletionTruncated as e:
-            # #5514: a completion that stopped at its output cap is a failed
-            # round — typed and branchable, returned at once instead of being
+            # #5514: in a conversation that declares a ceiling or a budget, a
+            # completion that stopped at its output cap is a failed round —
+            # typed and branchable, returned when its turn ends (a concurrent
+            # conversation: once all its agents settle) instead of being
             # waited out until the 300 s timeout.
             payload: dict[str, Any] = {
                 "error": str(e),

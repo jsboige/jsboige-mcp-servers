@@ -624,6 +624,25 @@ class TestConversationMaxTokensCap:
         assert agent.retried
         assert [s.max_tokens for s in agent.seen] == [2000, 2000]
 
+    def test_cap_reaches_the_recovery_call_on_the_agents_own_settings(self):
+        """An agent with its own budget (#3797) recovers under the ceiling too."""
+        agent = _BudgetRecordingAgent("integration-reviewer", "")  # no text: recovery
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=2000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert [s.max_tokens for s in agent.seen] == [2000, 2000]
+        recovery = agent.seen[1].function_choice_behavior
+        assert recovery.type_ is FunctionChoiceType.NONE
+        own = agent.arguments.execution_settings["glm-5.3"]
+        assert own.max_tokens == 4321  # shared agent untouched
+
+    def test_listed_conversation_reports_its_ceiling(self):
+        runner = ConversationRunner(_budget_config(2, max_tokens=2000), {})
+        listed = {c["id"]: c for c in runner.list_conversations()}
+        assert listed["conv"]["max_tokens"] == 2000
+        assert listed["conv"]["max_auto_invoke_attempts"] == 2
+
 
 class _CapSpentAgent:
     """Writes `rounds` tool-call messages on the first invoke, then a short final.
@@ -807,3 +826,59 @@ class TestConversationCompletionTruncated:
         )
         result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
         assert result["error_code"] == "truncated"
+    def test_without_ceiling_or_budget_a_truncated_answer_is_kept(self):
+        """NanoClaw P2-1 (ms#2311): only a bounded conversation fails fast.
+
+        A conversation that declares neither `max_tokens` nor
+        `max_auto_invoke_attempts` keeps its historical behaviour: the text of
+        a completion that stopped at the model's cap is its answer.
+        """
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            "partial review text",
+            '{"verdict": "COMMENT"}',
+            rounds=0,
+            first_finish_reason="length",
+        )
+        runner = ConversationRunner(
+            _budget_config(), {"integration-reviewer": agent}
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert "error_code" not in result
+        assert result["response"] == "partial review text"
+        assert not agent.retried
+
+    def test_without_ceiling_or_budget_a_truncated_recovery_is_kept(self):
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            "",
+            "partial recovery text",
+            rounds=0,
+            first_finish_reason="length",
+            recovery_finish_reason="length",
+        )
+        runner = ConversationRunner(
+            _budget_config(), {"integration-reviewer": agent}
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.retried
+        assert "error_code" not in result
+        assert result["response"] == "partial recovery text"
+
+
+def test_template_pins_the_tier2_output_ceiling():
+    """#5514: pr-review-tier2 bounds its completions; no other conversation does."""
+    import json
+
+    template = json.loads(
+        (Path(__file__).parent / "sk_agent_config.template.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    ceilings = {
+        c["id"]: c.get("max_tokens") for c in template["conversations"]
+    }
+    assert ceilings["pr-review-tier2"] == 8000
+    assert {k: v for k, v in ceilings.items() if v is not None} == {
+        "pr-review-tier2": 8000
+    }
