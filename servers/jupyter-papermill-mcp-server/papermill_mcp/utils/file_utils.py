@@ -603,10 +603,21 @@ class FileUtils:
         return members
 
     @staticmethod
-    def normalize_papermill_paths(path: Union[str, Path]) -> Dict[str, Any]:
+    def normalize_papermill_paths(
+        path: Union[str, Path], final_output_name: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Reduce the Papermill paths of a notebook to file names, changing no
         other byte of the file.
+
+        ``final_output_name`` (#5503, contract of the vendored
+        ``normalize_papermill_metadata_paths``): when given, ``output_path``
+        is reduced to this name instead of the file's own last segment --
+        the async flow normalises a partial whose name is not the
+        reader-facing one. Since #5503 this writer is the ONLY write channel
+        of the automatic path normalisation: ``nbformat.write`` would
+        re-serialise the cells, the outputs and the formatting, while this
+        splice changes the two string literals and no other byte.
 
         Papermill stamps ``metadata.papermill.input_path`` and ``output_path``
         with the absolute paths of the machine that ran it. Re-serializing the
@@ -619,6 +630,11 @@ class FileUtils:
 
         Args:
             path: Notebook file to rewrite
+            final_output_name: When given, ``output_path`` is reduced to
+                this name (the async partial flow); ``input_path`` still
+                reduces to its own file name. The name is a file name: a
+                value that still carries a directory is reduced to its
+                last segment, as the stored paths are
 
         Returns:
             ``changed``: True when the file was rewritten. ``normalized``:
@@ -668,6 +684,14 @@ class FileUtils:
             else None
         )
 
+        # #5503 (review): final_output_name is a FILE name. A value that
+        # still carries a directory would defeat the reduction it exists
+        # for, so it is reduced by the rule applied to the stored paths;
+        # what reduces to nothing falls back to the file's own name.
+        # str values only: anything else keeps the path it had.
+        if isinstance(final_output_name, str) and final_output_name:
+            final_output_name = final_output_name.replace("\\", "/").rsplit("/", 1)[-1]
+
         normalized: Dict[str, str] = {}
         skipped: Dict[str, str] = {}
         edits: List[Tuple[int, int, str]] = []
@@ -685,6 +709,8 @@ class FileUtils:
                     continue
                 # The last segment, whichever separator the path was written with.
                 name = value.replace("\\", "/").rsplit("/", 1)[-1]
+                if key == "output_path" and final_output_name:
+                    name = final_output_name
                 if not value:
                     skipped[key] = "empty"
                 elif not name:
@@ -817,21 +843,29 @@ class FileUtils:
         return "{" + newline + ("," + newline).join(members) + closing + "}"
 
     @staticmethod
+    def _pretty_value(value: Any, newline: str, pad: str, closing: str) -> str:
+        """``value`` as a member: an object one member per line, the rest on one line."""
+        if isinstance(value, dict):
+            return FileUtils._pretty_object(value, newline, pad, closing)
+        return json.dumps(value, ensure_ascii=False)
+
+    @staticmethod
     def _prepend_member(
         text: str,
         span: Tuple[int, int],
         key: str,
-        obj: Dict[str, Any],
+        value: Any,
         empty: bool,
     ) -> str:
         """
-        ``key: obj`` inserted as the first member of the object at ``span``,
+        ``key: value`` inserted as the first member of the object at ``span``,
         laid out like the object it enters (or, for an empty one, like the
-        document, every byte that stood between its braces kept).
+        document, every byte that stood between its braces kept): an object
+        one member per line, any other value on one line.
         """
         start, end = span
         member = json.dumps(key, ensure_ascii=False) + ": "
-        compact = json.dumps(obj, ensure_ascii=False)
+        compact = json.dumps(value, ensure_ascii=False)
         layout = FileUtils._member_layout(text, span)
         if layout is not None and not empty:
             pad, newline = layout["pad"], layout["newline"]
@@ -841,7 +875,7 @@ class FileUtils:
                 if pad.startswith(own) and len(pad) > len(own)
                 else FileUtils._indent_step(text)
             )
-            member += FileUtils._pretty_object(obj, newline, pad + step, newline + pad)
+            member += FileUtils._pretty_value(value, newline, pad + step, newline + pad)
             return text[: start + 1] + newline + pad + member + "," + text[start + 1 :]
 
         if not empty:
@@ -869,7 +903,7 @@ class FileUtils:
             + newline
             + pad
             + member
-            + FileUtils._pretty_object(obj, newline, pad + step, newline + pad)
+            + FileUtils._pretty_value(value, newline, pad + step, newline + pad)
             + (inner or newline + own)
             + "}"
             + text[end:]
@@ -1035,6 +1069,169 @@ class FileUtils:
             return result
 
         # Same atomic swap as normalize_papermill_paths: sibling temp file, then rename.
+        mode = path.stat().st_mode & 0o777
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(spliced.encode("utf-8"))
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_name, mode)
+            os.replace(tmp_name, path)
+        except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+        result["changed"] = True
+        return result
+
+    @staticmethod
+    def set_coursia_id(
+        path: Union[str, Path], id: str, dry_run: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Set ``metadata.coursia.id`` of a notebook, changing no other byte of
+        the file.
+
+        The member becomes exactly ``id``. A ``metadata.coursia`` object
+        without an ``id`` gets one as its first member; a notebook without a
+        ``metadata.coursia`` object gets one, holding that ``id`` only, as the
+        first member of ``metadata`` -- the two forms the CoursIA organ
+        ``notebook_ids.py`` writes, which mints ``nb-`` followed by ten
+        hexadecimal digits. Every other byte -- cells, outputs (base64
+        included), cell ids, the other metadata, line endings -- is written
+        back as it was read: the file is spliced, not re-serialized. A value
+        already in place rewrites nothing. The object the member enters is
+        never re-laid out, so no layout is refused. A ``metadata`` key
+        written twice at the root of the notebook is not refused either:
+        the last block is the one ``json.loads`` reads, and the one that
+        receives the id; the earlier block is left as it was read.
+
+        Args:
+            path: Notebook file to rewrite
+            id: Value of ``metadata.coursia.id``: a non-empty string without
+                whitespace, that UTF-8 can encode; its format is the caller's
+                to keep
+            dry_run: Report what a real call would write, and write nothing
+
+        Returns:
+            ``changed``: the file was rewritten. ``would_change``: a call
+            without ``dry_run`` rewrites it. ``created``: the member was
+            absent, so one is -- or, on a dry run, would be -- added.
+            ``dry_run``. ``before``: the member as it was (None when absent).
+            ``after``: the member written, or that a real call would write.
+            ``reason`` when nothing would be rewritten.
+
+        Raises:
+            FileNotFoundError: The file does not exist
+            ValueError: ``id`` is not a coursia id, the file is not UTF-8,
+                is not a notebook JSON object, holds no ``metadata`` object,
+                its ``coursia`` member is not an object, or a block cannot be
+                spliced without ambiguity -- the file is then left untouched
+            OSError: The write failed
+        """
+        if not isinstance(id, str) or not id or id.split() != [id]:
+            raise ValueError(f"Not a coursia id: {id!r}")
+        try:
+            id.encode("utf-8")
+        except UnicodeEncodeError as e:
+            # A lone surrogate passes the test above and no file can carry it:
+            # refused here, so that a dry run does not announce that write.
+            raise ValueError(f"Not a coursia id: {id!r}") from e
+        path = Path(path)
+        data = path.read_bytes()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"Notebook file is not UTF-8: {path}") from e
+
+        # The whole document is parsed before any answer, the "already this
+        # id" one included: text after the notebook object is refused.
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"Not a notebook JSON object: {path}") from e
+        scan = FileUtils._scan_raw_notebook(text)
+        if scan is None or not isinstance(parsed, dict):
+            raise ValueError(f"Not a notebook JSON object: {path}")
+        span = scan["members"].get("metadata")
+        if span is None or text[span[0]] != "{":
+            raise ValueError(
+                f"The notebook has no metadata object to hold a coursia id: {path}"
+            )
+        metadata = FileUtils._scan_raw_members(text, span[0], span[1])
+        if metadata is None:
+            raise ValueError(
+                "The metadata object cannot be spliced without ambiguity "
+                f"(a key appears twice): {path}"
+            )
+
+        block = None
+        present = False
+        before = None
+        if "coursia" in metadata:
+            block_span = metadata["coursia"]
+            if text[block_span[0]] != "{":
+                raise ValueError(f"metadata.coursia is not an object: {path}")
+            block = FileUtils._scan_raw_members(text, block_span[0], block_span[1])
+            if block is None:
+                raise ValueError(
+                    "The metadata.coursia object cannot be spliced without ambiguity "
+                    f"(a key appears twice): {path}"
+                )
+            present = "id" in block
+            if present:
+                before = json.loads(text[slice(*block["id"])])
+
+        result: Dict[str, Any] = {
+            "changed": False,
+            "created": False,
+            "dry_run": dry_run,
+            "before": before,
+            "after": id,
+        }
+        if before == id:
+            return {**result, "would_change": False, "reason": "already this coursia id"}
+
+        if not present:
+            if block is None:
+                # No coursia object: one is created, holding the id only, as
+                # the first member of metadata.
+                insertion = (span, "coursia", {"id": id}, not metadata)
+            else:
+                # A coursia object without an id: the id becomes its first member.
+                insertion = (metadata["coursia"], "id", id, not block)
+            spliced = FileUtils._prepend_member(text, *insertion)
+            result["created"] = True
+        else:
+            start, end = block["id"]
+            spliced = text[:start] + json.dumps(id, ensure_ascii=False) + text[end:]
+
+        # Proven on the parsed model before anything is written: the result is
+        # the original notebook with the id member set, nothing else.
+        expected = parsed
+        expected["metadata"].setdefault("coursia", {})["id"] = id
+        if json.loads(spliced) != expected:
+            raise ValueError(
+                f"The rewritten notebook would not match the original: {path}"
+            )
+
+        result["would_change"] = True
+        if dry_run:
+            return result
+
+        # Same atomic swap as set_kernelspec: sibling temp file, then rename.
         mode = path.stat().st_mode & 0o777
         fd, tmp_name = tempfile.mkstemp(
             dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"

@@ -211,6 +211,18 @@ class GitHubPlugin:
             return json.dumps({"error": "repo is required for read_file"})
         output = self._run_gh(args, timeout=15)
         if output.startswith('{"error"'):
+            # roo-extensions#5514: a 404 on a path/ref is final for the model —
+            # the tier-2 measurement (19/12) spent two full completions
+            # retrying one. Say so in the payload it reads.
+            if "(HTTP 404)" in output:
+                return json.dumps({
+                    "error": (
+                        f"file not found: '{path}' at ref '{ref}' — the path "
+                        "or ref does not exist in this repository. Do not "
+                        "retry this call; continue with the context you have."
+                    ),
+                    "not_found": True,
+                })
             return output
         import base64
         try:

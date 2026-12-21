@@ -34,6 +34,7 @@ import type {
   DashboardTagCensusRow,
   RooSyncPinnedHeadRow,
   DashboardRetirementMark,
+  DashboardEntryRead,
   HarmonizationCampaignRow,
   HarmonizationConfirmationRow,
 } from './types.js';
@@ -371,6 +372,17 @@ export interface IUnifiedStoreReader {
   getRooSyncDashboardTagCensusRows(tags: string[], sinceIso: string | null, key: string | null): Promise<DashboardTagCensusRow[]>;
 
   /**
+   * #5295 volet 2 — the `msg:` death probe's entry read: does the journal of
+   * `key` hold a row with `message_id = entryId`, and does a later row of the
+   * same lane reply to it (`reply_to` names the entry — a body that only
+   * cites the id is not a reply)?
+   * Light read — the reply is decided in SQL, no body crosses the wire. An
+   * unreachable store THROWS (the probe then stays INDÉTERMINÉE — the caller
+   * decides, never VIVANTE); an unknown entry answers `{ found: false }`.
+   */
+  getRooSyncDashboardEntryRead(key: string, entryId: string): Promise<DashboardEntryRead>;
+
+  /**
    * #5148 — the newest pinned trace row of EVERY lane on a key, one row per
    * `(author_machine, author_workspace)`, ordered by lane. Pinned rows are
    * born archived, so they only ever live on this archived predicate; the
@@ -473,6 +485,7 @@ export class NullUnifiedStoreReader implements IUnifiedStoreReader {
   async getArchivedRooSyncDashboardBatch(_key: string, _batchSecondIso: string): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardMessagesByTags(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<RooSyncDashboardMessageRow[]> { return []; }
   async getRooSyncDashboardTagCensusRows(_tags: string[], _sinceIso: string | null, _key: string | null): Promise<DashboardTagCensusRow[]> { return []; }
+  async getRooSyncDashboardEntryRead(_key: string, _entryId: string): Promise<DashboardEntryRead> { return { found: false }; }
   async getRooSyncPinnedHeads(_key: string): Promise<RooSyncPinnedHeadRow[]> { return []; }
   async getRooSyncAttachmentById(_id: string): Promise<(RooSyncAttachmentMetadataRow & { payload: Buffer }) | null> { return null; }
   async listRooSyncAttachmentMetadata(_uuids: string[]): Promise<RooSyncAttachmentMetadataRow[]> { return []; }

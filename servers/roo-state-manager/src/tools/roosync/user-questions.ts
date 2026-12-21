@@ -27,11 +27,14 @@
  * depuis roo-extensions #5295. Un parseur par grammaire : celle des ENTRÉES
  * reste au collecteur, celle des SONDES au module
  * `user-question-death-probe`. Un collecteur qui ne rend pas `question_text`
- * donne `probe-not-exposed`, comme avant. Le RSM ne branche aucun lecteur de
- * source (aucun accès GitHub interne, mesuré 12/12) : une sonde qui se lit est
- * donc `INDÉTERMINÉE` de cause `reader-absent`, et une question n'est jamais
- * présentée `VIVANTE` — seule une source injectée (`probeSource`), qui n'a
- * aujourd'hui que les tests pour appelant, peut la décider.
+ * donne `probe-not-exposed`, comme avant. Le RSM branche les lecteurs LOCAUX
+ * (volet 2 de #5509, décision ai-01 19/12) : `file:` sous une racine déclarée
+ * et `msg:` dans le journal PG du `global` — module
+ * `local-probe-source`, construit par défaut par `collectUserQuestions`.
+ * `pr:`, `issue:` et `label:` restent sans lecteur (aucun accès GitHub
+ * interne, mesuré 12/12) : `INDÉTERMINÉE` de cause `reader-absent`. Une
+ * question n'est jamais présentée `VIVANTE` sur un silence ou une panne de
+ * source : `source-unreadable` et `source-error` rendent INDÉTERMINÉE.
  *
  * @module tools/roosync/user-questions
  */
@@ -52,6 +55,7 @@ import {
   type ProbeSource,
   type ProbeVerdict,
 } from '../../services/roosync/user-question-death-probe.js';
+import { createLocalProbeSource } from '../../services/roosync/local-probe-source.js';
 
 // ---------------------------------------------------------------------------
 // Réglages
@@ -686,8 +690,9 @@ function parseCollectorProbe(question: Record<string, unknown>): ProbeParseResul
 
 /**
  * État de sonde d'une question telle que la sortie du collecteur la sert,
- * décidé sans aucun lecteur de source — l'état final tant que le RSM n'en
- * branche pas (aucun accès GitHub interne, mesuré 12/12) :
+ * décidé sans aucun lecteur de source — l'état SANS source (tests ; formes
+ * sans lecteur local : `pr:`, `issue:`, `label:`, aucun accès GitHub interne,
+ * mesuré 12/12) :
  *
  * - `probe-not-exposed` : le collecteur ne rend pas `question_text` ;
  * - `probe-absent` : la question ne porte pas de ligne de sonde — ou elle est
@@ -1025,15 +1030,21 @@ export async function collectUserQuestions(
     runner?: CollectorRunner;
     now?: () => number;
     /**
-     * Source des sondes de mort (roo-extensions #5295) — injectée, jamais lue
-     * de l'environnement : le RSM n'a pas d'accès GitHub interne et n'en
-     * branche aucune en production. Sans source, l'état de sonde de chaque
-     * question vient de `collectorQuestionProbeState`.
+     * Source des sondes de mort (roo-extensions #5295) — injectée par les
+     * tests. Le DÉFAUT branche la source locale (volet 2 de #5509) :
+     * lecteurs `file` (racines déclarées) et `entry` (journal PG du
+     * `global`), lus de l'environnement par `createLocalProbeSource` ; les
+     * lecteurs GitHub (`pr:`, `issue:`, `label:`) n'existent pas — aucun
+     * accès interne, mesuré 12/12.
      */
     probeSource?: ProbeSource;
   } = {},
 ): Promise<UserQuestionsOutcome> {
   const env = options.env ?? process.env;
+  // Volet 2 de #5509 : la source locale est le DÉFAUT — lecteurs `file` et
+  // `entry` seulement (aucune entrée/sortie à la construction, chaque lecture
+  // est bornée et mémoïsée dans la source). Les tests injectent la leur.
+  const probeSource = options.probeSource ?? createLocalProbeSource({ env });
   const startedAt = (options.now ?? Date.now)();
   const elapsed = () => (options.now ?? Date.now)() - startedAt;
   const python = resolvePython(env);
@@ -1093,7 +1104,7 @@ export async function collectUserQuestions(
   for (const candidate of python.candidates) {
     const result = await runner({ python: candidate, scriptPath: collector.scriptPath, timeoutMs });
     if (result.ok) {
-      return parseCollectorOutput(result.stdout, elapsed(), degraded, options.probeSource);
+      return parseCollectorOutput(result.stdout, elapsed(), degraded, probeSource);
     }
     lastFailure = result;
     if (result.kind !== 'python-missing') break;

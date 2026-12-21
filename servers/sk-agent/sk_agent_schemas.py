@@ -755,6 +755,9 @@ class ConversationPreset(_StrictModel):
     type: ConversationType = "sequential"
     agents: list[RefId] = Field(default_factory=list, max_length=64)
     max_rounds: int = Field(default=10, ge=1, le=10_000)
+    # roo-extensions#5514: at least one tool round. 0 would run no tool round and
+    # switch off the spent-budget recovery (`limit > 0`).
+    max_auto_invoke_attempts: int | None = Field(default=None, ge=1, le=10_000)
     inline_agents: list[AgentPreset] = Field(default_factory=list, max_length=64)
 
 

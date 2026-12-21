@@ -35,6 +35,7 @@ import type {
   RooSyncDashboardMessageRow,
   DashboardTagCensusRow,
   DashboardRetirementMark,
+  DashboardEntryRead,
 } from './types.js';
 import type { IUnifiedStoreReader } from './UnifiedStoreReader.js';
 import type { RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
@@ -660,6 +661,60 @@ export async function fetchTaggedDashboardMessages(
   );
   if (gap !== null) return { messages: null, gap };
   return { messages: (value ?? []).map(mapRowToIntercomMessage), gap: null };
+}
+
+/**
+ * #5295 volet 2 — the `msg:` death probe's entry read on the journal of one
+ * key, through the dedicated archive reader (same bounds and gap vocabulary
+ * as the census: one connection, 2.5 s statement and connect, 3 s race).
+ *
+ * Ungated like the #3782 tombstones: a probe verdict is a decision input,
+ * and the read is light (the reply is decided in SQL, no body crosses the
+ * wire). `null` = no PG story (gap) — the probe then stays INDÉTERMINÉE
+ * (`source-unreadable`), never VIVANTE; an entry the journal does not hold
+ * answers `{ found: false }`, which the caller reads the same way. Never
+ * throws.
+ */
+export async function fetchDashboardEntryRead(
+  key: string,
+  entryId: string,
+): Promise<DashboardEntryRead | null> {
+  const pgUrl = process.env.UNIFIED_STORE_PG_URL;
+  if (!pgUrl) return null;
+  const reader = getArchiveReader(pgUrl);
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, ARCHIVE_BATCH_TIMEOUT_MS);
+  });
+  try {
+    const result = await Promise.race([
+      reader.getRooSyncDashboardEntryRead(key, entryId),
+      timeout,
+    ]);
+    if (result === null && timedOut) {
+      logger.warn('[probe-entry-pg] entry read timed out — probe stays INDÉTERMINÉE', { key, entryId });
+      return null;
+    }
+    return result ?? { found: false };
+  } catch (error) {
+    if (isPgConnectionTimeout(error) || isPgStatementTimeout(error)) {
+      logger.warn('[probe-entry-pg] entry read timed out (connection or statement) — probe stays INDÉTERMINÉE', {
+        key,
+        entryId,
+        error: String(error),
+      });
+      return null;
+    }
+    logger.warn('[probe-entry-pg] entry read failed — probe stays INDÉTERMINÉE', {
+      key,
+      entryId,
+      error: String(error),
+    });
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**
