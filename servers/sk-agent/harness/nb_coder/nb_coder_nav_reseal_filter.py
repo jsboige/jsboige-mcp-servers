@@ -20,7 +20,7 @@ is never written, the commit has nothing to seal, and the guard
 
 This module decides — purely on bytes, no model, no write — whether the ONLY
 difference between the twin at HEAD and the blob of the pair's latest
-attestation is one of the two canonical shapes the generator itself produces
+attestation is one of the three canonical shapes the generator itself produces
 for a Rust port, and nothing else:
 
   1. ``extended-nav-bar`` — one existing nav-bar line of a markdown cell has
@@ -30,7 +30,21 @@ for a Rust port, and nothing else:
      ``- **<Cap(label)>** → [<stem>](<target>.ipynb) — le même carnet, porté en
      Rust.``, or the sibling paragraph with an optional blockquote prefix, as
      ``_insert_list_item`` / ``_insert_sibling_line`` write it), at most
-     preceded by the blockquote-only blank line the sibling form inserts.
+     preceded by the blockquote-only blank line the sibling form inserts;
+  3. ``added-nav-table-row`` — one table row inserted right after the LAST row
+     of a real Markdown table (a pipe block holding a ``|---|`` separator),
+     where the nav bar is a row of that table (Tweety-11-Causal-Python shape,
+     measured 2026-12-21: the generator's ``_table_nav_row`` wrote
+     ``| → Twin Rust | [Tweety-11-Causal-Rust](Tweety-11-Causal-Rust.ipynb) |``
+     — or the marker-less ``| [→ <stem>](<target>.ipynb) | … |`` — and this
+     filter refused it as non-canonical, leaving an approved grain red on
+     ``twin-parity-changed``). The row must carry the exact generator layout:
+     the ``.ipynb`` link in the column where the table's nav row has its own
+     link, the ``→ <Cap(label)>`` marker (when the nav row has a marker
+     column: ``Précédent``, ``Suivant``, …) in that row's marker column, the
+     optional generator relation (``même carnet, porté en Rust`` /
+     ``carnet d'origine, en Rust``) in the last free column, nothing else,
+     and ``max(separator column count, link column + 1)`` cells.
 
 Bounds that make the filter narrower than the question "does the diff look
 like a link?":
@@ -92,6 +106,13 @@ POINTER_RE = re.compile(
     r"^\*\*(?P<cap>[^*]+)\*\* → \[(?P<stem>[^\]]+)\]\((?P<tgt>[^)]+)\) "
     r"— le même carnet, porté en Rust\.$")
 FORBIDDEN_LABEL_RE = re.compile(r"[\[\]()|*`<>\n\r]")
+
+# The nav-table-row shape (3): mirrored from nb_coder_integrate's _table_block /
+# _table_nav_row (`TABLE_SEP_RE`, `UNESCAPED_PIPE_RE`, `_split_row`), and the two
+# relation strings the generator writes in the last free column.
+TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
+TABLE_RELATIONS = ("même carnet, porté en Rust", "carnet d'origine, en Rust")
 
 
 # ------------------------------------------------------------------ names
@@ -216,8 +237,119 @@ def _blank_quote_line_ok(line: str) -> bool:
     return bool(re.fullmatch(r"[ \t>]*\r?\n?", line))
 
 
+# ------------------------------------------------- shape 3: added-nav-table-row
+
+def _is_pipe_row(line: str) -> bool:
+    return line.lstrip().startswith("|")
+
+
+def _split_row(line: str) -> list[str]:
+    """Cells of a pipe row, same split as nb_coder_integrate._split_row."""
+    body = line.strip()
+    if body.startswith("|"):
+        body = body[1:]
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    return [c.strip() for c in UNESCAPED_PIPE_RE.split(body)]
+
+
+def _table_row_shape(row: str, target_name: str) -> dict | None:
+    """Generator layout of ONE inserted nav-table row, or None.
+
+    ``_table_nav_row`` writes ``| `` + `` | ``.join(out) + `` |\\n`` with the link
+    ``[<stem>](<target>)`` in the nav row's link column; with a marker column
+    (``→ <Cap(label)>``, label a Rust label); without one, the link label itself
+    carries ``→ <stem>`` and no marker cell exists; the relation, when written,
+    sits in the last free column (no other free column is filled)."""
+    body = row.rstrip("\r\n")
+    if not (body.startswith("| ") and body.endswith(" |")):
+        return None
+    cells = _split_row(body)
+    if len(cells) < 1:
+        return None
+    stem = target_name[:-len(".ipynb")] if target_name.endswith(".ipynb") else target_name
+    esc_s, esc_t = re.escape(stem), re.escape(target_name)
+    plain = [k for k, c in enumerate(cells) if re.fullmatch(rf"\[{esc_s}\]\({esc_t}\)", c)]
+    arrowed = [k for k, c in enumerate(cells) if re.fullmatch(rf"\[→ {esc_s}\]\({esc_t}\)", c)]
+    if len(plain) == 1 and not arrowed:
+        link_col = plain[0]
+        markers = [k for k, c in enumerate(cells)
+                   if k != link_col and re.fullmatch(r"→ [^|\[\]]+", c)]
+        if len(markers) != 1:
+            return None
+        marker_col = markers[0]
+        cap = cells[marker_col][len("→ "):]
+        label = cap[:1].lower() + cap[1:]
+        if not label_ok(label) or label[:1].upper() + label[1:] != cap:
+            return None
+    elif len(arrowed) == 1 and not plain:
+        link_col, marker_col, label = arrowed[0], None, None
+    else:
+        return None
+    # every other cell empty, except one generator relation in the LAST free column
+    free = [k for k in range(len(cells)) if k not in (link_col, marker_col)]
+    filled = [k for k in free if cells[k]]
+    if filled:
+        if len(filled) != 1 or filled[0] != free[-1] or cells[filled[0]] not in TABLE_RELATIONS:
+            return None
+    return {"form": "added-nav-table-row", "label": label, "link_col": link_col,
+            "marker_col": marker_col, "n_cells": len(cells)}
+
+
+def _table_context_ok(new_lines: list[str], j_prev: int, shape: dict) -> bool:
+    """The row sits right after the last row of a REAL table (pipe block with a
+    separator), with the generator's column count, and that table holds a nav row
+    whose own link (and marker, when the row has one) sits in the columns the
+    inserted row mirrors."""
+    if j_prev < 0 or j_prev >= len(new_lines) or not _is_pipe_row(new_lines[j_prev]):
+        return False
+    start = j_prev
+    while start > 0 and _is_pipe_row(new_lines[start - 1]):
+        start -= 1
+    block = new_lines[start:j_prev + 1]
+    seps = [k for k, l in enumerate(block) if TABLE_SEP_RE.match(l.rstrip("\r\n"))]
+    if not seps:
+        return False
+    n_cols = len(_split_row(block[seps[0]].rstrip("\r\n")))
+    if shape["n_cells"] != max(n_cols, shape["link_col"] + 1):
+        return False
+    for l in block:
+        cells = _split_row(l.rstrip("\r\n"))
+        links = [k for k, c in enumerate(cells)
+                 if any(m.group(2).lower().endswith(".ipynb") for m in LINK_RE.finditer(c))]
+        if not links or links[0] != shape["link_col"]:
+            continue
+        link_col = links[0]
+        markers = [k for k, c in enumerate(cells)
+                   if k != link_col and any(mk in LINK_RE.sub("", c).lower()
+                                            for mk in NAV_LINE_MARKERS)]
+        if shape["marker_col"] is None:
+            if not markers:
+                return True
+        elif markers[:1] == [shape["marker_col"]]:
+            return True
+    return False
+
+
+def _table_row_region(new_lines, j_prev: int, j_row: int, new: list[str],
+                      target_name: str) -> dict | None:
+    """Shape 3 decision for one inserted row (new[-1]); j_prev = index in
+    new_lines of the line just BEFORE the inserted row, j_row = index of the
+    inserted row itself."""
+    if new_lines is None:
+        return None
+    shape = _table_row_shape(new[-1], target_name)
+    if shape is None or not _table_context_ok(new_lines, j_prev, shape):
+        return None
+    after = j_row + 1
+    if after < len(new_lines) and _is_pipe_row(new_lines[after]):
+        return None  # the row was inserted inside the table, not after its last row
+    return {"form": "added-nav-table-row", "label": shape["label"]}
+
+
 def _classify_region(old: list[str], new: list[str],
-                     target_name: str) -> dict | None:
+                     target_name: str, new_lines: list[str] | None = None,
+                     j1: int = 0) -> dict | None:
     """Classify one diff region; None when it is not a canonical shape."""
     # A — one bar line rewritten: `<old> | [label](target)`
     if len(old) == 1 and len(new) == 1:
@@ -230,7 +362,8 @@ def _classify_region(old: list[str], new: list[str],
             lab = _pointer_line_ok(new[0], target_name)
             if lab is not None:
                 return {"form": "added-final-pointer", "label": lab}
-            return None
+            # C — one nav table row inserted right after a real table's last row
+            return _table_row_region(new_lines, j1 - 1, j1, new, target_name)
         # B — blank blockquote line + pointer paragraph (sibling line; the
         # observed 32559 shape is pointer then blank: both orders admitted)
         if len(new) == 2:
@@ -242,13 +375,15 @@ def _classify_region(old: list[str], new: list[str],
                     return {"form": "added-final-pointer", "label": lab}
         return None
     # generator quirk: host line lacking its trailing newline gets one added
-    # before the insertion (``_insert_list_item`` / ``_insert_sibling_line``)
+    # before the insertion (``_insert_list_item`` / ``_insert_sibling_line``,
+    # and ``plan_nav_link`` before a table row)
     if len(old) == 1 and len(new) >= 2 and new[0] == old[0] + "\n":
         rest = new[1:]
         if len(rest) == 1:
             lab = _pointer_line_ok(rest[0], target_name)
             if lab is not None:
                 return {"form": "added-final-pointer", "label": lab}
+            return _table_row_region(new_lines, j1, j1 + 1, new, target_name)
         if len(rest) == 2:
             for blank, ptr in ((rest[0], rest[1]), (rest[1], rest[0])):
                 if not _blank_quote_line_ok(blank):
@@ -264,12 +399,13 @@ def _src_text(cell: dict) -> str:
     return "".join(s) if isinstance(s, list) else (s or "")
 
 
-def _regions(old_lines: list[str], new_lines: list[str]) -> list[tuple[list[str], list[str]]]:
+def _regions(old_lines: list[str], new_lines: list[str]) -> list[tuple[list[str], list[str], int]]:
+    """(old lines, new lines, start index of the new lines in new_lines)."""
     sm = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
     out = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag != "equal":
-            out.append((old_lines[i1:i2], new_lines[j1:j2]))
+            out.append((old_lines[i1:i2], new_lines[j1:j2], j1))
     return out
 
 
@@ -323,11 +459,12 @@ def filter_nav_only_change(base_text: str, head_text: str, *,
             continue
         if b.get("cell_type") != "markdown":
             return no(f"cellule {i} ({b.get('cell_type')}) : source modifiée")
-        regions = _regions(bt.splitlines(keepends=True), ht.splitlines(keepends=True))
+        ht_lines = ht.splitlines(keepends=True)
+        regions = _regions(bt.splitlines(keepends=True), ht_lines)
         if not regions:
             return no(f"cellule {i} : différence de source non localisée")
-        for old, new in regions:
-            got = _classify_region(old, new, target_name)
+        for old, new, j1 in regions:
+            got = _classify_region(old, new, target_name, ht_lines, j1)
             if got is None:
                 return no(f"cellule {i} : différence non canonique "
                           f"(ancien {len(old)} ligne(s) -> nouveau {len(new)})")
@@ -342,7 +479,7 @@ def filter_nav_only_change(base_text: str, head_text: str, *,
         cells.append(i)
     if not cells:
         return no("aucune cellule modifiée")
-    res |= {"ok": True, "why": "changement canonique unique (2 formes bornées)",
+    res |= {"ok": True, "why": "changement canonique unique (3 formes bornées)",
             "forms": sorted(forms), "cells": cells, "labels": sorted(labels)}
     return res
 
