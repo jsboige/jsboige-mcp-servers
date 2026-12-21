@@ -26,6 +26,7 @@ import { normalizePath } from '../../utils/path-normalizer.js';
 import { handleExportTaskTreeMarkdown, ExportTaskTreeMarkdownArgs } from '../task/export-tree-md.tool.js';
 import { handleDebugTaskParsing, DebugTaskParsingArgs } from '../task/debug-parsing.tool.js';
 import { handleGetTaskTree } from '../task/get-tree.tool.js';
+import { exportDataDefinition } from '../tool-definitions.js';
 import { validateExportFilePath } from '../../utils/export-file-path.js';
 import fs from 'fs/promises';
 import path from 'path';
@@ -163,10 +164,17 @@ export interface ExportDataArgs {
 
 /**
  * Définition du tool MCP consolidé
+ *
+ * #5535 : nom et description viennent de la définition SERVIE
+ * (exportDataDefinition, src/tools/tool-definitions.ts). Une description écrite
+ * ici est une seconde copie qui dérive : celle-ci offrait encore debug comme
+ * format de conversation et demandait taskId pour cette paire, que
+ * validateTargetFormat refuse. Les notes vivent dans
+ * docs/TOOL-CONTRACT-NOTES.md#export-data.
  */
 export const exportDataTool: Tool = {
-    name: 'export_data',
-    description: 'Export data as XML, JSON, CSV, or Markdown. Debug task parsing. Targets: task (XML, debug), conversation (all formats), project (XML). CONS-10 + CONS-14 (absorbs task_export). Required IDs per combination: conversation json/csv/debug take taskId; conversation xml/markdown take conversationId (root of tree); task xml/debug take taskId; project takes projectPath. #2307: conversation json/csv with an empty sequence (oversized session above the discovery cap, or Tier-3 stub) fails with EMPTY_CONVERSATION_SEQUENCE instead of an empty "successful" document.',
+    name: exportDataDefinition.name,
+    description: exportDataDefinition.description,
     inputSchema: {
         type: 'object',
         properties: {
@@ -182,15 +190,16 @@ export const exportDataTool: Tool = {
             },
             taskId: {
                 type: 'string',
-                description: 'Task ID (required for target=task, or conversation with json/csv/debug)'
+                // #5535 : même texte que la définition servie (épinglé par le test de parité).
+                description: 'Required for task target, or conversation with json/csv'
             },
             conversationId: {
                 type: 'string',
-                description: 'Root conversation ID (required for target=conversation with xml/markdown)'
+                description: 'Required for conversation with xml/markdown'
             },
             projectPath: {
                 type: 'string',
-                description: 'Project path (required for target=project)'
+                description: 'Required for project'
             },
             filePath: {
                 type: 'string',
