@@ -4820,7 +4820,7 @@ async def review_pr(
     cut and the result says so (diff_truncated).
     Tier 2: Diff + context exploration (glm-5.3, 2-5min). Default. The
     server injects the diff too (roo-extensions#5514); the preset's reviewer
-    turn runs under its declared max_auto_invoke_attempts (2).
+    turn runs under its declared max_auto_invoke_attempts (2) and max_tokens.
     Tier 3: Diff + context + execution (deep review, 5-15min). Future.
 
     Args:
@@ -4842,7 +4842,9 @@ async def review_pr(
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
         timeout), no_verdict (a tier >= 2 conversation answered without one;
-        raw_response keeps its text), auto_invoke_exhausted or
+        raw_response keeps its text), truncated (a tier >= 2 completion
+        stopped at its output cap; with truncated_agent, max_tokens and the
+        usage of that completion), auto_invoke_exhausted or
         empty_model_response (no output; with tool_rounds,
         auto_invoke_limit, round_index, usage).
         Tiers 1-2 add: diff_chars, diff_truncated.
@@ -5018,7 +5020,16 @@ async def review_pr(
             forwarded["usage"] = result["usage"]
         # roo-extensions#5335: the typed cause of an empty response must
         # reach the caller together with its message.
-        for key in ("error_code", "tool_rounds", "auto_invoke_limit", "round_index"):
+        for key in (
+            "error_code",
+            "tool_rounds",
+            "auto_invoke_limit",
+            "round_index",
+            # #5514: a completion stopped at its output cap says which agent
+            # and under which ceiling.
+            "truncated_agent",
+            "max_tokens",
+        ):
             if key in result:
                 forwarded[key] = result[key]
 
