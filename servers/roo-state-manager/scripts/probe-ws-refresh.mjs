@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /** Independent, read-only ws-refresh liveness and progress probe (#5524). */
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
