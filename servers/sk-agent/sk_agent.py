@@ -4467,6 +4467,27 @@ def _config_file_mtime_utc(config_path: Path) -> str | None:
         return None
 
 
+def _open_conversation_capture() -> tuple[ClaudishHeaderCapture, Any]:
+    """Conversation-wide capture scope (#5514), the counterpart of the
+    per-call scope call_agent sets. Returns (capture, token).
+
+    Under an active scope (review_pr holds one around asyncio.wait_for so a
+    timed-out conversation still reports who was answering) the active
+    capture is reused with a None token — the owner resets it — instead of
+    shadowing it with a capture that would never see the completions.
+    """
+    outer = _claudish_capture_ctx.get()
+    if outer is not None:
+        return outer, None
+    cap = ClaudishHeaderCapture()
+    return cap, _claudish_capture_ctx.set(cap)
+
+
+def _close_conversation_capture(token: Any) -> None:
+    if token is not None:
+        _claudish_capture_ctx.reset(token)
+
+
 async def _get_manager() -> SKAgentManager:
     """Get or create the global manager instance.
 
@@ -4497,6 +4518,11 @@ async def _get_manager() -> SKAgentManager:
                 _manager._get_or_create_agent,
                 spec_agent_builder=_spec_agent_builder,
                 pre_flight=_manager.conversation_pre_flight,
+                header_capture=(
+                    _open_conversation_capture,
+                    lambda cap, res: cap.fold_into_envelope(res),
+                    _close_conversation_capture,
+                ),
             )
             # Update tool descriptions dynamically
             _update_tool_descriptions(_config)
@@ -4829,7 +4855,12 @@ async def review_pr(
         tier: Review tier (1=fast, 2=context, 3=deep). Default: 2.
         agent: Override agent ID. Uses tier default if empty.
         conversation: Override conversation ID. Uses tier default if empty.
-        options: JSON string with overrides (model, max_rounds).
+        options: JSON string with overrides (model, max_rounds). `model`
+            pins the review on that configured entry at every tier (e.g. a
+            no-thinking twin): tier 1 through call_agent's model_override,
+            tiers >= 2 on every agent of the conversation. An unknown id is
+            an error, never a silent fallback, and the result carries
+            model_override. `max_rounds` bounds the turns (tiers >= 2).
         timeout: Max seconds to wait, for every tier (0 = no limit). Default:
             120, replaced by 60/300/300 by tier when left at 120.
 
@@ -4838,7 +4869,10 @@ async def review_pr(
         Tiers >= 2 add: conversation_used, conversation_type, agents_used (they
         run the tier's multi-agent conversation preset, not a single agent);
         their model_used is the comma-joined models of the conversation's
-        agents.
+        agents. When the fleet hub answered through a failover, served_model
+        (and served_model_variants when the completions disagreed) names the
+        concrete that produced the review — model_used alone names only the
+        alias that was asked for. Absent header, absent field.
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
         timeout), no_verdict (a tier >= 2 conversation answered without one;
@@ -4983,6 +5017,13 @@ async def review_pr(
         # tier 1 and run_conversation (0 = no limit). Without it the group chat
         # ran unbounded (754 s and 816 s measured against 180 s and 300 s).
         # The timeout error goes through the error branch below.
+        # #5514: the capture scope is held HERE, around wait_for — the runner
+        # reuses an active scope. Its own scope would be reset by the
+        # cancellation before any fold, and a timed-out review would not say
+        # which concrete was answering (measured 22/12: 3 of 3 timeouts were
+        # Kimi failovers labelled glm-5.3-flash).
+        review_capture = ClaudishHeaderCapture()
+        review_capture_token = _claudish_capture_ctx.set(review_capture)
         try:
             result = await asyncio.wait_for(
                 runner.run(
@@ -4996,14 +5037,23 @@ async def review_pr(
             result = {
                 "error": f"review_pr tier {tier} conversation timed out after {effective_timeout}s",
                 # #5514: typed — a timeout is branchable, its message is not.
-                "error_code": "timeout",
                 "timeout": effective_timeout,
+                "error_code": "timeout",
             }
+        finally:
+            _claudish_capture_ctx.reset(review_capture_token)
+        if isinstance(result, dict):
+            # Idempotent with the runner's own fold on a completed run; the
+            # only fold on a timed-out one.
+            review_capture.fold_into_envelope(result)
     else:
+        # #5514: options.model reaches the mono-agent path too — call_agent
+        # validates the id and reports model_override in its envelope.
         result = await manager.call_agent(
             prompt=prompt,
             agent_id=agent_id,
             timeout=effective_timeout,
+            model_override=opts.get("model") or None,
         )
 
     elapsed = round(time.time() - start, 1)
@@ -5018,6 +5068,18 @@ async def review_pr(
             forwarded["model_used"] = result["model_used"]
         if isinstance(result.get("usage"), dict):
             forwarded["usage"] = result["usage"]
+        # #5514: a review must name the concrete that answered, not only the
+        # alias it asked for — a tier-2 verdict served by a failover read as
+        # glm-5.3-flash misleads its reader. Absent in, absent out: no header
+        # captured means the field is omitted, never substituted.
+        for key in (
+            "served_model",
+            "served_model_variants",
+            "failover_notice",
+            "failover_notice_variants",
+        ):
+            if key in result:
+                forwarded[key] = result[key]
         # roo-extensions#5335: the typed cause of an empty response must
         # reach the caller together with its message.
         for key in (
@@ -5096,6 +5158,16 @@ async def review_pr(
         "tier": tier,
         "duration_seconds": elapsed,
     }
+    for key in (
+        "served_model",
+        "served_model_variants",
+        "failover_notice",
+        "failover_notice_variants",
+    ):
+        if key in forwarded:
+            payload[key] = forwarded[key]
+    if isinstance(result, dict) and "model_override" in result:
+        payload["model_override"] = result["model_override"]
     if "usage" in forwarded:
         payload["usage"] = forwarded["usage"]
     payload.update(diff_fields)

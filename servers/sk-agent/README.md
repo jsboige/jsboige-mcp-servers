@@ -70,7 +70,7 @@ Run a multi-agent conversation (DeepSearch, DeepThink, or custom).
 
 - `prompt`: Research question or topic
 - `conversation`: Conversation preset ID (default: `deep-search`)
-- `options`: JSON string with overrides (`max_rounds`)
+- `options`: JSON string with overrides (`max_rounds`; `model` pins every agent of the run on that configured id — an unknown id is refused with `error_code: invalid_options_model`, the shared agents keep their model)
 - `conversation_spec`: JSON string composing a conversation à la carte (#3407) — agents + coordination + prompts, optionally specializing a preset via `extends`. Agent references must resolve to configured agents or `inline_agents`; `max_rounds` is capped at 50 and the cap holds even through `options`. `handoff` executes through the same round-robin group-chat path as preset-defined handoff conversations. The response carries `effective_conversation` (no secrets).
 
 ```json
