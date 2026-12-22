@@ -6,7 +6,7 @@
 
   "models": [
     {
-      "_comment": "=== GLM cloud models via the fleet hub (claudish, #3574) === Do NOT route vision through the hub: it strips image_url parts before they reach z.ai (VERIFIED ai-01 22/09, roo-extensions#794) — vision routes local (role alias local-vision since #3401 étape 5 — DIRECT route: the relay refuses images on the local route, measured from web2 22/12). Both ids probed HTTP 200 from po-2025 on 22/09; note glm-5.3-flash is not yet declared in hub /v1/models (claudish lane to declare). The endpoint ships as ${HUB_BASE_URL} (including /v1) — set it in each seat's sk-agent server environment; there is deliberately no default (#4814).",
+      "_comment": "=== GLM cloud models via the fleet hub (claudish, #3574) === Do NOT route vision through the hub: it strips image_url parts before they reach z.ai (VERIFIED ai-01 22/09, roo-extensions#794) — vision routes by the role alias local-vision since #3401 étape 5 — DISABLED since 22/12 while no local route accepts images: the relay refuses images on the local route (measured from web2 22/12) and the direct medium engine is text-only since 21/12 (reported by ai-01 22/12; ms#2327 review). Reported the same day by ai-01, not a routing decision: two cloud hub ids accept an image today (deepseek-v4-flash-vision-exp, glm-4.6v). Both ids probed HTTP 200 from po-2025 on 22/09; note glm-5.3-flash is not yet declared in hub /v1/models (claudish lane to declare). The endpoint ships as ${HUB_BASE_URL} (including /v1) — set it in each seat's sk-agent server environment; there is deliberately no default (#4814).",
       "id": "glm-5.3",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
@@ -66,7 +66,7 @@
     },
 
     {
-      "_comment": "=== Local medium by ROLE ALIAS (#3401 étape 5, GO ai-01 05/12) — the template names the ROLE, the hub routing names the engine: when the local model changes, one hub line moves local-coding/local-fast and this file is untouched (arbitrage 04/09: référentiel d'alias = rôle, pas version). Both ids are announced by the hub /v1/models (probed from web2 22/12, 43 ids) — the 04/09 precondition. Route = same ${HUB_BASE_URL} and same ZAI_API_KEY client key as the glm-* entries — never a seat's direct endpoint or transport key. The direct fallback stays declared below (swift-1.5-27b / swift-1.5-27b-no-thinking); no preset references it since étape 5. MEASURED FROM web2 22/12, one call per alias: local-coding 200 (served swift-1.5-27b, reasoning on), local-fast 200 — but an image on local-coding (and on the raw id swift-1.5-27b) is REFUSED by the relay, HTTP 400 « This step accepts at most 0 image(s) per prompt », where the web1/web2 witness calls of 01-02/12 carried images through it; and local-fast answered with reasoning on despite enable_thinking=false. Hence vision=false here (truthful gate: sk-agent refuses an image locally on a non-vision model instead of failing on an opaque 400) and the vision arm on its own entry local-vision, served DIRECT. Both gaps are relay-side (ai-01:claudish) and reported there; when the relay passes images again, local-vision moves onto the hub (two leaves) and vision returns to true here. ===",
+      "_comment": "=== Local medium by ROLE ALIAS (#3401 étape 5, GO ai-01 05/12) — the template names the ROLE, the hub routing names the engine: when the local model changes, one hub line moves local-coding/local-fast and this file is untouched (arbitrage 04/09: référentiel d'alias = rôle, pas version). Both ids are announced by the hub /v1/models (probed from web2 22/12, 43 ids) — the 04/09 precondition. Route = same ${HUB_BASE_URL} and same ZAI_API_KEY client key as the glm-* entries — never a seat's direct endpoint or transport key. The direct fallback stays declared below (swift-1.5-27b / swift-1.5-27b-no-thinking); no preset references it since étape 5. MEASURED FROM web2 22/12, one call per alias: local-coding 200 (served swift-1.5-27b, reasoning on), local-fast 200 — but an image on local-coding (and on the raw id swift-1.5-27b) is REFUSED by the relay, HTTP 400 « This step accepts at most 0 image(s) per prompt », where the web1/web2 witness calls of 01-02/12 carried images through it; and local-fast answered with reasoning on despite enable_thinking=false. Hence vision=false here (truthful gate: sk-agent refuses an image locally on a non-vision model instead of failing on an opaque 400). The vision arm is its own entry local-vision — DISABLED since 22/12 while no local route accepts images (ms#2327 review): the direct medium engine is text-only since 21/12 02:30Z (reported by ai-01 22/12), so no route serves the vision role today. The image gap on the relay is relay-side (ai-01:claudish) and reported there; it takes BOTH a relay that passes images and an engine that accepts them before local-vision is re-enabled. ===",
       "id": "local-coding",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
@@ -75,7 +75,7 @@
       "model_id": "local-coding",
       "vision": false,
       "thinking": true,
-      "description": "Fleet local medium — ROLE ALIAS, thinking arm (hub case local-coding, currently the Swift-1.5-27B vLLM engine). 262K ctx, thinking. vision=false as measured 22/12: the relay refuses images on this route — vision presets run on local-vision. Presets cite this role, not the engine: a model swap is a hub routing change, invisible here (#3401).",
+      "description": "Fleet local medium — ROLE ALIAS, thinking arm (hub case local-coding; the engine behind it is the hub's to name — it changed on 21/12, reported by ai-01 22/12). 262K ctx, thinking. vision=false as measured 22/12: the relay refuses images on this route; the vision presets cite local-vision, disabled while no local route accepts images. Presets cite this role, not the engine: a model swap is a hub routing change, invisible here (#3401).",
       "context_window": 262144,
       "max_tokens": 16000
     },
@@ -99,31 +99,32 @@
     },
 
     {
-      "_comment": "=== Local medium by ROLE ALIAS, vision arm (#3401 étape 5) — served DIRECT, not through the hub: the relay refuses images on the local route (measured from web2 22/12, HTTP 400 « This step accepts at most 0 image(s) per prompt » on local-coding and on the raw id swift-1.5-27b; the web1/web2 witness calls of 01-02/12 carried images through it). A vision entry whose route refuses images would pass sk-agent's own vision gate and fail on an opaque 400, so the vision presets name THIS role and the route that serves it today. Wire model = the engine id on the direct endpoint (the hub announces no vision alias). When the relay passes images again: base_url -> ${HUB_BASE_URL}, api_key_env ZAI_API_KEY, model_id local-coding — leaves of this entry only, nothing in the presets. succeeds: on a seat whose medium endpoint diverges from the template, the entry inherits the key and endpoint of the local swift-1.5-27b entry — unless that entry serves another model (an option-B seat keeps the id for its hub-aliased entry): then nothing is inherited and the sync reports the placeholder. ===",
+      "_comment": "=== Local medium by ROLE ALIAS, vision arm (#3401 étape 5) — DISABLED since 22/12 (ms#2327 review, option b): there is NO local route measured to accept images. REPORTED BY ai-01, measured 22/12 04:00-04:28Z (review 6453099379): since 21/12 02:30Z the direct medium engine is text-only (--limit-mm-per-prompt image:0, video:0; profile myia_vllm/configs/docker/profiles/medium-muse-glimmer-15.yml); a PNG on this very route as swift-1.5-27b returns HTTP 400 « At most 0 image(s) may be provided in one prompt. (parameter=image) », exactly the refusal the relay already returned on local-coding (measured from web2 22/12). NOT re-measured from web2: this seat holds no medium credential. Hence enabled=false + vision=false + disabled_reason: a call naming this entry — and an image call resolving to the default vision agent vision-analyst — gets a typed model_disabled refusal that says WHY, instead of falling through to the default text agent and dying on an opaque 400. Route leaves (base_url, model_id, succeeds, placeholder key) stay declared: this entry is the single place to change. Re-enable = enabled: true + vision: true, and remove disabled_reason, once a local route is MEASURED to accept images; if that route is the hub relay, also set base_url ${HUB_BASE_URL}, api_key_env ZAI_API_KEY, model_id local-coding — leaves of this entry only, the four vision presets do not move. succeeds: on a seat whose medium endpoint diverges from the template, the entry inherits the key and endpoint of the local swift-1.5-27b entry — unless that entry serves another model (an option-B seat keeps the id for its hub-aliased entry): then nothing is inherited and the sync reports the placeholder (the missing-keys banner counts this disabled entry, unchanged). ===",
       "id": "local-vision",
-      "enabled": true,
+      "enabled": false,
+      "disabled_reason": "No local vision while the medium engine is text-only: since 2026-12-21 02:30Z the direct medium route refuses images (REPORTED BY ai-01, 22/12: HTTP 400 'At most 0 image(s) may be provided in one prompt' on this route; the hub relay refuses them on the local route too). To re-enable, measure a local route that accepts images, then set enabled=true, vision=true and remove disabled_reason on this entry.",
       "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
       "api_key": "YOUR_MEDIUM_API_KEY_HERE",
       "succeeds": "swift-1.5-27b",
       "model_id": "swift-1.5-27b",
-      "vision": true,
+      "vision": false,
       "thinking": true,
-      "description": "Fleet local medium — ROLE ALIAS, vision arm, served DIRECT (the relay refuses images on the local route, measured 22/12). 262K ctx, vision+thinking. The vision presets (vision-analyst, the default vision agent) cite this role; the entry moves onto the hub when the relay passes images.",
+      "description": "Fleet local medium — ROLE ALIAS, vision arm: DISABLED, no local vision while the medium engine is text-only (since 21/12 02:30Z, reported by ai-01 22/12; the direct route and the relay both refuse images with HTTP 400). disabled_reason carries the cause: a call naming this role — and an image call resolving to the default vision agent — gets a typed model_disabled refusal that says why, instead of falling through to the text default. The four vision presets (vision-analyst is the default vision agent) cite this role; re-enable it here, on a route measured to accept images, and they do not move.",
       "context_window": 262144,
       "max_tokens": 16000
     },
 
     {
-      "_comment": "=== vLLM local models — DIRECT FALLBACK (cible de repli, #3401 étape 5: presets run on the role aliases above — local-coding / local-fast on the hub, local-vision on this same direct endpoint; these two entries stay declared and no preset references them) === Direct endpoint, fleet-hosted on ai-01 — measured N=16 ≈ 760-870 tok/s aggregate, <3% util on 22/09; purged: omnicoder-9b, GPU 2 freed 30/04) === Per-model budget overrides (#3797, ALL optional, absent = current behaviour): \"request_timeout_s\": 600 (OpenAI client budget, default 300; declaring it ALSO raises the coupled call_agent wait_for ceiling to max(caller timeout, request_timeout_s + 30) — use case: notebook-auditor under parallel load bumps into 300 s), \"max_tokens\": 8000 (default output budget; precedence per-call/agent_spec > model > global sampling; use case: a thinking model burning the global 4096 on reasoning before answering), \"extra_body\": {\"chat_template_kwargs\": {\"thinking_budget\": 2048}} (generic vLLM passthrough; model keys override sampling-derived top_k/min_p/repetition_penalty; chat_template_kwargs deep-merged with the enable_thinking injection). Deployment of real values is a separate, per-model decision — activated for this entry and glm-5.3 only (max_tokens 16000, roo-extensions#5335: measured 12/12 on this model, 4096 -> empty response with completion_tokens 4096 on a 55 439-char diff, 16000 -> full reviews in 5 603 and 7 090 tokens). Timeout chain doc: README 'Timeout chain'.",
+      "_comment": "=== vLLM local models — DIRECT FALLBACK (cible de repli, #3401 étape 5: presets run on the role aliases above — local-coding / local-fast on the hub, local-vision on this same direct endpoint — disabled since 22/12 while no local route accepts images; these two entries stay declared and no preset references them) === Direct endpoint, fleet-hosted on ai-01 — measured N=16 ≈ 760-870 tok/s aggregate, <3% util on 22/09; purged: omnicoder-9b, GPU 2 freed 30/04) === Per-model budget overrides (#3797, ALL optional, absent = current behaviour): \"request_timeout_s\": 600 (OpenAI client budget, default 300; declaring it ALSO raises the coupled call_agent wait_for ceiling to max(caller timeout, request_timeout_s + 30) — use case: notebook-auditor under parallel load bumps into 300 s), \"max_tokens\": 8000 (default output budget; precedence per-call/agent_spec > model > global sampling; use case: a thinking model burning the global 4096 on reasoning before answering), \"extra_body\": {\"chat_template_kwargs\": {\"thinking_budget\": 2048}} (generic vLLM passthrough; model keys override sampling-derived top_k/min_p/repetition_penalty; chat_template_kwargs deep-merged with the enable_thinking injection). Deployment of real values is a separate, per-model decision — activated for this entry and glm-5.3 only (max_tokens 16000, roo-extensions#5335: measured 12/12 on this model, 4096 -> empty response with completion_tokens 4096 on a 55 439-char diff, 16000 -> full reviews in 5 603 and 7 090 tokens). Timeout chain doc: README 'Timeout chain'.",
       "id": "swift-1.5-27b",
       "enabled": true,
       "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
       "api_key": "YOUR_MEDIUM_API_KEY_HERE",
       "succeeds": "qwen3.6-35b-a3b",
       "model_id": "swift-1.5-27b",
-      "vision": true,
+      "vision": false,
       "thinking": true,
-      "description": "Swift-1.5-27B (Qwen3.8 base, AWQ W4A16) — fleet vLLM medium (ai-01), 262K ctx, vision+thinking. Canonical id since 11/10 (fleet audit #3411, option A): the served engine name, so list_agents states what actually runs. Supersedes a pre-rename alias id (template alias retired 2026-11-15, #3401) — the succeeds field lets a not-yet-synced seat inherit its local pre-rename entry's key and endpoint. Direct FALLBACK target since #3401 étape 5: no preset references this entry — the presets run on the role aliases (local-coding / local-fast on the hub, local-vision on this same direct endpoint); keep it for a direct call when the hub route is down.",
+      "description": "Fleet vLLM medium (ai-01) by its served id swift-1.5-27b — 262K ctx, thinking, NO vision: since 21/12 02:30Z the served engine is text-only (REPORTED BY ai-01, 22/12: the route answers model qwen4-35b-a3b and refuses images with HTTP 400; profile myia_vllm/configs/docker/profiles/medium-muse-glimmer-15.yml), so this entry no longer declares vision=true. The served name swift-1.5-27b is kept as an alias across engine swaps; the engine name lives in the hub/compose routing, not here (#3401). Canonical id since 11/10 (fleet audit #3411, option A); the succeeds field lets a not-yet-synced seat inherit its local pre-rename entry's key and endpoint. Direct FALLBACK target since #3401 étape 5: no preset references this entry — the presets run on the role aliases (local-coding / local-fast on the hub, local-vision on this same direct endpoint, disabled while no local route accepts images); keep it for a direct call when the hub route is down.",
       "context_window": 262144,
       "max_tokens": 16000
     },
@@ -138,14 +139,15 @@
       "thinking": false,
       "extra_body": {
         "chat_template_kwargs": {
-          "enable_thinking": false
+          "enable_thinking": false,
+          "reasoning_effort": "low"
         }
       },
-      "description": "Swift-1.5-27B (fleet vLLM medium, ai-01) — no-thinking mode. Faster inference for short/cheap tasks (summaries, classification, formatting). Same hardware as swift-1.5-27b. enable_thinking=false also declared via extra_body (#3797) so the profile holds on the conversation path, not just call_agent (#2002). Direct FALLBACK since #3401 étape 5: the no-thinking presets run on the hub role alias local-fast.",
+      "description": "Fleet vLLM medium (ai-01), served id swift-1.5-27b — low-reasoning mode for short/cheap tasks (summaries, classification, formatting); same route as swift-1.5-27b. Since the 21/12 engine swap the served chat template reads reasoning_effort, not enable_thinking (REPORTED BY ai-01, 22/12): reasoning_effort low cuts the direct-route output by ~60% (median 316 -> 117 completion tokens, 11.7 s -> 4.7 s), while enable_thinking=false shows no clear effect; both are declared here so the profile holds on the conversation path too (#3797/#2002). Through the hub relay NEITHER switch has an effect (claudish drops the field) — that belongs on the hub's local-fast routing line, not here. Direct FALLBACK since #3401 étape 5: the no-thinking presets run on the hub role alias local-fast.",
       "context_window": 262144
     },
     {
-      "_comment": "=== Former OWUI proxy entries — re-pointed onto the hub ROLE ALIAS local-coding (#3401 étape 5 / option B, ai-01 decision 02/12: « OWUI entries: (b) re-point onto the relay role aliases » — shrink the surface behind claudish; no OWUI key per seat). Entry IDS are kept so the presets and the seats that cite them stay valid. Route = ${HUB_BASE_URL} + ZAI_API_KEY, like the glm-* entries; the OWUI key family and the succeeds lineage to the retired owui-qwen3.6-35b are gone — that lineage would graft an OWUI endpoint onto a hub entry at sync. The OWUI-side personas are NOT reproduced here: a persona that matters to an agent is carried in the sk-agent agent definition (same decision). Vision: the relay refuses images on the local route (measured from web2 22/12, 400), so the two re-pointed entries that used to declare vision declare vision=false — truthfully — and the vision presets moved to the role alias local-vision (direct); owui-vision-expert, a vision entry no preset cites, follows local-vision's direct route instead of the relay (the one measured exception to decision 1(b)). History: validated 2026-04-19 with OpenAI SDK >=1.109 + base_url ending /openai — SDK does NOT append /v1. Purged: owui-glm-4.7-flash-* (GLM local archivé), owui-omnicoder-9b (GPU 2 libérée 30/04) ===",
+      "_comment": "=== Former OWUI proxy entries — re-pointed onto the hub ROLE ALIAS local-coding (#3401 étape 5 / option B, ai-01 decision 02/12: « OWUI entries: (b) re-point onto the relay role aliases » — shrink the surface behind claudish; no OWUI key per seat). Entry IDS are kept so the presets and the seats that cite them stay valid. Route = ${HUB_BASE_URL} + ZAI_API_KEY, like the glm-* entries; the OWUI key family and the succeeds lineage to the retired owui-qwen3.6-35b are gone — that lineage would graft an OWUI endpoint onto a hub entry at sync. The OWUI-side personas are NOT reproduced here: a persona that matters to an agent is carried in the sk-agent agent definition (same decision). Vision: the relay refuses images on the local route (measured from web2 22/12, 400), so the two re-pointed entries that used to declare vision declare vision=false — truthfully — and the vision presets cite the role alias local-vision, disabled since 22/12 while no local route accepts images (the direct medium engine is text-only since 21/12, reported by ai-01 22/12: ms#2327 review); owui-vision-expert, a vision entry no preset cites, follows local-vision: it stays off the relay and is disabled with the same reason. History: validated 2026-04-19 with OpenAI SDK >=1.109 + base_url ending /openai — SDK does NOT append /v1. Purged: owui-glm-4.7-flash-* (GLM local archivé), owui-omnicoder-9b (GPU 2 libérée 30/04) ===",
       "id": "owui-swift-1.5-27b",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
@@ -154,12 +156,12 @@
       "model_id": "local-coding",
       "vision": false,
       "thinking": true,
-      "description": "Fleet local medium by ROLE ALIAS local-coding (hub route, thinking) — entry kept under its former OWUI id (#3401 option B, 02/12: the OWUI entries are re-pointed onto the relay role aliases). vision=false as measured 22/12 (the relay refuses images on this route): the vision presets run on local-vision. History: entry renamed owui-qwen3.6-35b -> owui-swift-1.5-27b (#3401), model_id audité Local.swift-1.5-27b : vérifié chat-level 200 par ai-01 15/11 12:10Z (contrôle nom-inconnu -> 404, pas de fallback ; Local.* ids servis par la connexion OWUI->vLLM, invisibles dans la table custom — d'où les lectures divergentes du 15/11 matin). Le champ succeeds vers l'id pré-renommage est retiré : il grefferait un endpoint OWUI sur une entrée du hub. Repli direct vLLM via id swift-1.5-27b.",
+      "description": "Fleet local medium by ROLE ALIAS local-coding (hub route, thinking) — entry kept under its former OWUI id (#3401 option B, 02/12: the OWUI entries are re-pointed onto the relay role aliases). vision=false as measured 22/12 (the relay refuses images on this route): the vision presets cite local-vision, disabled while no local route accepts images. History: entry renamed owui-qwen3.6-35b -> owui-swift-1.5-27b (#3401), model_id audité Local.swift-1.5-27b : vérifié chat-level 200 par ai-01 15/11 12:10Z (contrôle nom-inconnu -> 404, pas de fallback ; Local.* ids servis par la connexion OWUI->vLLM, invisibles dans la table custom — d'où les lectures divergentes du 15/11 matin). Le champ succeeds vers l'id pré-renommage est retiré : il grefferait un endpoint OWUI sur une entrée du hub. Repli direct vLLM via id swift-1.5-27b.",
       "context_window": 262144
     },
 
     {
-      "_comment": "=== Former OWUI custom models — re-pointed onto the hub ROLE ALIAS local-coding (#3401 option B, 02/12: the four OWUI entries move onto the relay role aliases — three of them do; owui-vision-expert, a vision entry, stays on the direct route the relay cannot serve today (see its comment); entry ids kept so the owui-* agents keep resolving). The custom-model persona lived in OWUI and is NOT reproduced here — the owui-* agents keep their prompts verbatim; carry a persona that matters in the agent definition. Original note: validated present 2026-04-19 via GET /api/models, thin wrappers over the OWUI-proxied Swift engine with system prompts spécialisés. ===",
+      "_comment": "=== Former OWUI custom models — re-pointed onto the hub ROLE ALIAS local-coding (#3401 option B, 02/12: the four OWUI entries move onto the relay role aliases — three of them do; owui-vision-expert, a vision entry, stays off the relay and is disabled since 22/12 while no local route accepts images (see its comment); entry ids kept so the owui-* agents keep resolving). The custom-model persona lived in OWUI and is NOT reproduced here — the owui-* agents keep their prompts verbatim; carry a persona that matters in the agent definition. Original note: validated present 2026-04-19 via GET /api/models, thin wrappers over the OWUI-proxied Swift engine with system prompts spécialisés. ===",
       "id": "owui-expert-analyste",
       "enabled": true,
       "base_url": "${HUB_BASE_URL}",
@@ -184,16 +186,17 @@
       "context_window": 131072
     },
     {
-      "_comment": "=== The one OWUI entry that stays OFF the relay (#3401 option B, measured exception): a vision entry cannot be served by a route that refuses images (relay, HTTP 400 « at most 0 image(s) », measured from web2 22/12). It follows the role alias local-vision — same direct medium endpoint, same wire engine — until the relay passes images; no preset cites it. succeeds: same rule as local-vision (key and endpoint inherited from the local swift-1.5-27b entry only when that entry serves the same engine). ===",
+      "_comment": "=== The one OWUI entry that stays OFF the relay (#3401 option B) — DISABLED since 22/12 (ms#2327 review, option b): it follows the role alias local-vision. The direct medium route refuses images since 21/12 02:30Z (REPORTED BY ai-01, 22/12, HTTP 400), exactly like the relay, so a vision=true entry here would pass sk-agent's own gate and fail on every image. enabled=false + vision=false + disabled_reason instead: a call naming it gets a typed model_disabled refusal that says why. Route leaves stay declared; no preset cites this entry. Re-enable together with local-vision, on a route measured to accept images. succeeds: same rule as local-vision (key and endpoint inherited from the local swift-1.5-27b entry only when that entry serves the same engine). ===",
       "id": "owui-vision-expert",
-      "enabled": true,
+      "enabled": false,
+      "disabled_reason": "Follows local-vision: no local vision while the medium engine is text-only (since 2026-12-21 02:30Z, REPORTED BY ai-01 22/12: the direct medium route refuses images with HTTP 400, and the hub relay refuses them on the local route too). Re-enable with local-vision, on a route measured to accept images.",
       "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
       "api_key": "YOUR_MEDIUM_API_KEY_HERE",
       "succeeds": "swift-1.5-27b",
       "model_id": "swift-1.5-27b",
-      "vision": true,
+      "vision": false,
       "thinking": true,
-      "description": "Former OWUI Expert Vision entry — served DIRECT like the role alias local-vision (the relay refuses images, measured 22/12; #3401 option B, persona not carried in the entry). No preset cites it.",
+      "description": "Former OWUI Expert Vision entry — DISABLED with the role alias local-vision: no local route accepts images while the medium engine is text-only (since 21/12 02:30Z, reported by ai-01 22/12). disabled_reason carries the cause, so a call naming this entry is refused typed instead of failing on an opaque 400. No preset cites it; re-enable with local-vision.",
       "context_window": 131072
     },
     {
@@ -341,7 +344,7 @@
     {
       "_comment": "=== Core utility agents === Capability lists (issue #3408) follow the ``mcps`` they cover — adding a tool without expanding ``capabilities`` is rejected at schema validation time.",
       "id": "analyst",
-      "description": "General analyst with web search, document conversion, and memory — FLEET DEFAULT, fleet local medium through the hub role alias local-coding (262K ctx, thinking arm; #3401) since user mandate 22/09. No vision on the relay route as measured 22/12: an image or a visual document goes to the vision presets, vision-analyst by default. Cloud twin for heavy tasks: analyst-glm5 (GLM-5.3 via hub).",
+      "description": "General analyst with web search, document conversion, and memory — FLEET DEFAULT, fleet local medium through the hub role alias local-coding (262K ctx, thinking arm; #3401) since user mandate 22/09. No vision on the relay route as measured 22/12: an image or a visual document goes to the default vision agent vision-analyst, which today REFUSES TYPED with the cause (no local vision while the medium engine is text-only) — no silent answer by this text agent. Cloud twin for heavy tasks: analyst-glm5 (GLM-5.3 via hub).",
       "model": "local-coding",
       "system_prompt": "You are a helpful analyst with web search, browsing, and document conversion capabilities. Use markitdown to convert PDF, DOCX, XLSX, and PPTX documents to markdown when analyzing documents. Always respond in the same language as the user.",
       "mcps": ["searxng", "playwright", "markitdown"],
@@ -353,7 +356,7 @@
     },
     {
       "id": "vision-analyst",
-      "description": "Image and document analysis specialist with web context and document conversion — LOCAL vision since 22/09, the fleet's default vision agent. Runs on the role alias local-vision, served DIRECT: the hub strips image_url parts before they reach z.ai (VERIFIED #794) and the relay refuses images on the local route too (measured 22/12, HTTP 400). Can browse web, search context, and convert PDF/DOCX/XLSX to markdown.",
+      "description": "Image and document analysis specialist with web context and document conversion — the fleet's default vision agent, currently REFUSED TYPED: its role alias local-vision is disabled because no local route accepts images while the medium engine is text-only (since 21/12 02:30Z, reported by ai-01 22/12). A call here returns model_disabled with the reason instead of silently answering with the text default. Can browse web, search context, and convert PDF/DOCX/XLSX to markdown once a vision route is measured again.",
       "model": "local-vision",
       "system_prompt": "You are a vision analysis specialist with web search, browsing, and document conversion capabilities. Describe images in detail, focusing on relevant visual elements. Use web search to find context about what you see in images when helpful. Use markitdown to convert PDF, DOCX, XLSX, and PPTX documents to markdown for analysis. Be precise and thorough.",
       "mcps": ["searxng", "playwright", "markitdown"],
@@ -362,7 +365,7 @@
     },
     {
       "id": "vision-local",
-      "description": "Fast local vision+thinking with web context and document conversion (fleet local medium — role alias local-vision, served direct, 262K ctx, vision+thinking). Best for OCR, spatial reasoning, detailed analysis",
+      "description": "Local vision+thinking with web context and document conversion — role alias local-vision, DISABLED while the medium engine is text-only (21/12 02:30Z, reported by ai-01 22/12): calls are refused typed (model_disabled) with the cause. Best for OCR, spatial reasoning, detailed analysis once a local route accepts images again",
       "model": "local-vision",
       "system_prompt": "You are a vision analysis assistant with web search, browsing, and document conversion capabilities. Analyze images carefully, describe what you see, and search for context when needed. Use markitdown to convert PDF, DOCX, XLSX, and PPTX documents to markdown when analyzing documents. Be concise but thorough.",
       "mcps": ["searxng", "playwright", "markitdown"],
@@ -475,7 +478,7 @@
     },
     {
       "id": "vision-local-owui",
-      "description": "Local vision+thinking on the role alias local-vision, served direct (the entry owui-swift-1.5-27b this preset used to cite is re-pointed onto the relay, which refuses images as measured 22/12 — #3401 option B; id kept)",
+      "description": "Local vision+thinking on the role alias local-vision — DISABLED with it (no local route accepts images since 21/12 02:30Z, reported by ai-01 22/12): calls are refused typed with the cause (the entry owui-swift-1.5-27b this preset used to cite is re-pointed onto the relay, which refuses images as measured 22/12 — #3401 option B; id kept)",
       "model": "local-vision",
       "system_prompt": "You are a vision analysis assistant with advanced reasoning capabilities. Analyze images carefully, describe what you see, and provide detailed insights. Be concise but thorough.",
       "mcps": [],
@@ -493,7 +496,7 @@
     {
       "_comment": "=== Deep Search conversation agents (also usable standalone) ===",
       "id": "researcher",
-      "description": "Investigative researcher with web search, terminal access, document conversion, and memory. Cloud: GLM-5.3 via fleet hub (supersedes glm-5.1, user mandate 22/09). Local alternative: Swift-1.5-27B (262K ctx).",
+      "description": "Investigative researcher with web search, terminal access, document conversion, and memory. Cloud: GLM-5.3 via fleet hub (supersedes glm-5.1, user mandate 22/09). Local alternative: the hub role alias local-coding (preset qwen-local, 262K ctx) — the engine behind it is the hub's to name.",
       "model": "glm-5.3",
       "system_prompt": "You are a meticulous investigative researcher with terminal access and document conversion capabilities. Your methodology: decompose queries into precise sub-questions, search each independently, cross-reference multiple sources. You prioritize primary sources, official documentation, and peer-reviewed publications over blog posts and opinions. Use terminal commands to inspect files, run scripts, or verify facts when needed. Use markitdown to convert PDF, DOCX, XLSX, and PPTX documents to markdown for analysis. When sources conflict, you report the disagreement explicitly and assess each source's authority. Always provide complete citations with URLs. You have a knack for finding the one authoritative but overlooked source that changes the picture. Never fabricate sources — if you cannot find something, say so clearly and suggest where to look next.",
       "mcps": ["searxng", "playwright", "open_terminal", "markitdown"],
@@ -592,7 +595,7 @@
     },
 
     {
-      "_comment": "=== Former OWUI-backed agents (entries re-pointed, #3401 option B: owui-expert-analyste and owui-redacteur-technique onto the hub role alias local-coding; owui-vision onto the role alias local-vision, served direct; prompts kept verbatim — the OWUI custom-model persona is not reproduced) ===",
+      "_comment": "=== Former OWUI-backed agents (entries re-pointed, #3401 option B: owui-expert-analyste and owui-redacteur-technique onto the hub role alias local-coding; owui-vision onto the role alias local-vision, disabled since 22/12 while no local route accepts images; prompts kept verbatim — the OWUI custom-model persona is not reproduced) ===",
       "id": "owui-analyst",
       "description": "Expert analyst through the entry owui-expert-analyste (hub role alias local-coding, #3401 option B; former OWUI entry, structured French output)",
       "model": "owui-expert-analyste",
@@ -614,7 +617,7 @@
     },
     {
       "id": "owui-vision",
-      "description": "Vision analysis on the role alias local-vision, served direct (former OWUI entry, #3401 option B: it does not follow owui-swift-1.5-27b onto the relay, which refuses images as measured 22/12)",
+      "description": "Vision analysis on the role alias local-vision — DISABLED with it (no local route accepts images since 21/12 02:30Z, reported by ai-01 22/12): calls are refused typed with the cause (former OWUI entry, #3401 option B: it does not follow owui-swift-1.5-27b onto the relay, which refuses images as measured 22/12)",
       "model": "local-vision",
       "system_prompt": "[OWUI enriched model: vision-expert] Delegate to the OWUI custom model's built-in methodology for expert image and document analysis.",
       "mcps": [],

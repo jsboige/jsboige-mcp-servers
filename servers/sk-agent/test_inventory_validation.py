@@ -115,12 +115,18 @@ def test_template_counts_match_expected_baseline():
     13->16 models (16/16 enabled, #3401 point 1, 2026-12-22): the local medium
     is declared by ROLE ALIAS — `local-coding` (thinking arm) and `local-fast`
     (no-thinking arm) on the hub, `local-vision` (vision arm) on the direct
-    route, because the relay refuses images (HTTP 400, measured from web2
-    22/12). The local-medium presets and the pool-verify verifier run on
+    route. The local-medium presets and the pool-verify verifier run on
     them; the direct `swift-1.5-27b` pair stays declared as the direct
     fallback, referenced by no preset; three `owui-*` entries are re-pointed
-    onto `local-coding` (option B, 02/12) and `owui-vision-expert`, a vision
-    entry, stays direct.
+    onto `local-coding` (option B, 02/12).
+    16/16 -> 14/16 enabled (ms#2327 review, 2026-12-22, option b): NO local
+    vision while the medium engine is text-only. Since 21/12 02:30Z the
+    direct medium route refuses images (REPORTED BY ai-01, 22/12: HTTP 400
+    on the direct route as on the relay), so `local-vision` and
+    `owui-vision-expert` are disabled with a `disabled_reason` — an image
+    call gets a typed model_disabled refusal that says why, not a silent
+    answer by the text default. The entries keep their route leaves and
+    their presets: re-enabling a measured vision route is a two-leaf edit.
     """
     cfg = load_config(str(TEMPLATE_PATH))
     assert len(cfg.models) == 16, f"models: {len(cfg.models)}"
@@ -132,7 +138,7 @@ def test_template_counts_match_expected_baseline():
     assert inline_total == 18, f"inline agents: {inline_total}"
 
     enabled = sum(1 for m in cfg.models if m.enabled)
-    assert enabled == 16, f"enabled models: {enabled}"
+    assert enabled == 14, f"enabled models: {enabled}"
 
     mem_agents = sum(1 for a in cfg.agents if a.memory.enabled)
     assert mem_agents == 5, f"memory-enabled agents: {mem_agents}"
@@ -324,8 +330,11 @@ RE_POINTED_OWUI_ENTRIES = {
     "owui-redacteur-technique",
 }
 
-#: the vision entry of that family: stays DIRECT (the measured exception)
+#: the vision entry of that family: stays DIRECT, disabled with local-vision
 DIRECT_VISION_OWUI_ENTRY = "owui-vision-expert"
+
+#: entries disabled because NO local route accepts images (ms#2327, option b)
+DISABLED_VISION_ENTRIES = {"local-vision", "owui-vision-expert"}
 
 #: the presets an image goes to — vision-analyst is the default vision agent
 VISION_PRESETS = {"vision-analyst", "vision-local", "vision-local-owui", "owui-vision"}
@@ -393,33 +402,56 @@ def test_template_declares_the_local_medium_as_hub_role_aliases():
     ) is False, "#2002: the no-thinking alias must declare enable_thinking=false"
 
 
-def test_template_declares_the_vision_role_alias_on_the_direct_route():
-    """`local-vision` is the vision arm of the local medium, served DIRECT.
+def test_template_declares_the_vision_role_alias_disabled_with_a_reason():
+    """`local-vision` states the gap: NO local vision while the engine is
+    text-only (ms#2327 review, option b — not "the direct route serves
+    images", false since 21/12 02:30Z, REPORTED BY ai-01 22/12).
 
-    Its wire id is the engine id: the direct endpoint has no alias layer. The
-    entry is still the single place to change — moving it onto the hub is
-    three leaf edits here (base_url, api_key_env/api_key, model_id), and the
-    four vision presets do not move.
+    Disabled with a `disabled_reason`: a call naming it — and an image call
+    resolving to the default vision agent — gets a typed model_disabled
+    refusal instead of a silent fallback to the text agent. Its wire id and
+    route leaves stay declared: the entry is still the single place to
+    change, and re-enabling is two leaves (enabled, vision) plus the reason.
     """
     raw = _template_raw()
     model = {m["id"]: m for m in raw["models"]}.get("local-vision")
     assert model is not None, "role alias 'local-vision' missing from the pool"
-    assert model["enabled"] is True
+    assert model["enabled"] is False, (
+        "no local route is measured to accept images — enabled=true here "
+        "would claim a servable vision path"
+    )
+    reason = model.get("disabled_reason", "")
+    assert "text-only" in reason and "images" in reason, (
+        "the refusal must say WHY: the engine is text-only and refuses images"
+    )
+    assert "enabled=true" in reason and "vision=true" in reason, (
+        "the reason must carry the re-enable condition"
+    )
+    assert model["vision"] is False, "disabled vision entry: vision stays false"
     assert model["base_url"] == MEDIUM_DIRECT_URL, (
-        "the vision alias keeps the direct route until the relay passes images"
+        "route leaves stay declared: this entry is the single place to change"
     )
     assert model["api_key"] == "YOUR_MEDIUM_API_KEY_HERE"
     assert not model.get("api_key_env"), (
         "a hub env binding on the direct route would override the seat's key"
     )
     assert model["model_id"] == "swift-1.5-27b"
-    assert model["vision"] is True
     assert model["thinking"] is True
     assert model["context_window"] == 262144
     assert model["succeeds"] == "swift-1.5-27b", (
         "the direct route inherits key and endpoint from the seat's own "
         "swift-1.5-27b entry at sync (ms#1421)"
     )
+    # No entry claims a vision capability no route can serve: vision=true on
+    # the direct medium route is exactly the false premise this closes.
+    for m in raw["models"]:
+        if m["base_url"] == MEDIUM_DIRECT_URL:
+            assert m.get("vision") is not True, (
+                f"{m['id']!r}: the direct medium engine is text-only since "
+                "21/12 (REPORTED BY ai-01, 22/12) — vision=true is a false name"
+            )
+        if m["id"] in DISABLED_VISION_ENTRIES:
+            assert m["enabled"] is False and m.get("disabled_reason"), m["id"]
 
 
 def test_template_local_medium_presets_name_the_role_not_the_engine():
@@ -457,15 +489,17 @@ def test_template_local_medium_presets_name_the_role_not_the_engine():
     assert verifier["model"] == "local-coding"
 
 
-def test_template_vision_path_never_takes_the_relay():
-    """The default vision path must be servable as declared.
+def test_template_vision_path_refuses_typed_instead_of_claiming_a_route():
+    """The default vision path states the gap, not a servable route.
 
     sk-agent's `_validate_vision` only reads the entry's `vision` flag: a
-    vision=true entry on the hub relay passes that gate and returns an opaque
-    HTTP 400 on every image (measured from web2 22/12, on `local-coding` and
-    on the raw engine id alike). Pinned: no hub entry behind a `local-*`
-    alias declares vision, every vision preset cites a direct entry, and the
-    default vision agent is one of them.
+    vision=true entry on a route that refuses images passes that gate and
+    returns an opaque HTTP 400 on every image — true of the relay (measured
+    from web2 22/12) AND of the direct medium route since 21/12 02:30Z
+    (REPORTED BY ai-01, 22/12). Pinned: no entry on those routes declares
+    vision; vision presets cite the role alias, disabled with a reason, so
+    an image call gets the typed refusal; the default vision agent is one
+    of them (so the refusal names the declared default).
     """
     raw = _template_raw()
     models = {m["id"]: m for m in raw["models"]}
@@ -475,14 +509,26 @@ def test_template_vision_path_never_takes_the_relay():
                 f"{model['id']!r}: vision=true behind the hub relay — the relay "
                 "refuses images on the local route (#3401)"
             )
+        assert not (model.get("vision") is True and not model["enabled"]), (
+            f"{model['id']!r}: vision=true on a disabled entry is a false name"
+        )
     agents = {a["id"]: a for a in raw["agents"]}
     for preset_id in sorted(VISION_PRESETS):
         preset = agents.get(preset_id)
         assert preset is not None, f"vision preset {preset_id!r} missing"
         served = models[preset["model"]]
-        assert served.get("vision") is True, f"{preset_id}: its model declares no vision"
+        assert served["id"] == "local-vision", (
+            f"{preset_id}: the vision presets cite the role alias, not an engine"
+        )
+        assert served["enabled"] is False and served.get("disabled_reason"), (
+            f"{preset_id}: its model must state WHY no image can be served"
+        )
         assert served["base_url"] != "${HUB_BASE_URL}", (
             f"{preset_id}: routed through the hub relay, which refuses images"
+        )
+        # The preset's own description must not claim a working vision path.
+        assert "REFUSED" in preset["description"] or "DISABLED" in preset["description"], (
+            f"{preset_id}: its description must state the gap, not a servable route"
         )
     default_vision = raw.get("default_vision_agent")
     assert default_vision in VISION_PRESETS, (
@@ -531,9 +577,10 @@ def test_template_owui_entries_are_re_pointed_onto_the_hub_role_alias():
     Entry ids are kept, so the presets that cite them keep resolving. The
     route is the hub's; the OWUI key family and the lineage to the retired
     OWUI id are gone — that lineage would graft an OWUI endpoint onto a hub
-    entry at sync. `owui-vision-expert` is the measured exception: a vision
-    entry cannot be served by a route that refuses images, so it keeps the
-    direct route of the medium, like the role alias `local-vision`.
+    entry at sync. `owui-vision-expert` stays off the relay and is disabled
+    with `local-vision` (ms#2327 option b): no local route accepts images
+    while the medium engine is text-only, so a vision=true entry here would
+    pass sk-agent's gate and fail on every image.
     """
     raw = _template_raw()
     models = {m["id"]: m for m in raw["models"]}
@@ -558,7 +605,11 @@ def test_template_owui_entries_are_re_pointed_onto_the_hub_role_alias():
     vision = models[DIRECT_VISION_OWUI_ENTRY]
     assert vision["base_url"] == MEDIUM_DIRECT_URL, DIRECT_VISION_OWUI_ENTRY
     assert vision["model_id"] == "swift-1.5-27b", DIRECT_VISION_OWUI_ENTRY
-    assert vision["vision"] is True, DIRECT_VISION_OWUI_ENTRY
+    assert vision["enabled"] is False, DIRECT_VISION_OWUI_ENTRY
+    assert vision["vision"] is False, DIRECT_VISION_OWUI_ENTRY
+    assert vision.get("disabled_reason"), (
+        f"{DIRECT_VISION_OWUI_ENTRY}: the refusal must say why (ms#2327)"
+    )
     assert vision["succeeds"] == "swift-1.5-27b", DIRECT_VISION_OWUI_ENTRY
     assert vision["api_key"] == "YOUR_MEDIUM_API_KEY_HERE", DIRECT_VISION_OWUI_ENTRY
     assert not vision.get("api_key_env"), DIRECT_VISION_OWUI_ENTRY

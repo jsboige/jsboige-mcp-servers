@@ -2546,6 +2546,28 @@ class TestComplementaryLocalProfiles2002:
                 f"enable_thinking=false must be declared on {model_id}"
             )
 
+    def test_no_thinking_model_declares_reasoning_effort_low(self):
+        """ms#2327 review: the served chat template reads reasoning_effort,
+        not enable_thinking (REPORTED BY ai-01, 22/12: low cuts the direct
+        route's output by ~60%; enable_thinking shows no clear effect).
+        Declared on the DIRECT fallback only — through the hub relay neither
+        switch has an effect (claudish drops the field), so adding it to the
+        hub alias would be dead config that reads as a working no-thinking arm.
+        """
+        raw = self._load_template()
+        ctk = self._get_model(raw, "swift-1.5-27b-no-thinking").get(
+            "extra_body", {}
+        ).get("chat_template_kwargs", {})
+        assert ctk.get("reasoning_effort") == "low"
+        assert ctk.get("enable_thinking") is False, (
+            "kept beside it: the 'both' row is what works on the direct route"
+        )
+        assert self._get_model(raw, "local-fast").get("extra_body", {}).get(
+            "chat_template_kwargs", {}
+        ).get("reasoning_effort") is None, (
+            "the relay drops the field: declaring it there would be dead config"
+        )
+
     def test_thinking_pair_on_same_local_model(self):
         raw = self._load_template()
         thinking = self._get_model(raw, "swift-1.5-27b")
@@ -2573,12 +2595,21 @@ class TestComplementaryLocalProfiles2002:
         # this flag, so vision=true here would fail on every image.
         assert thinking["vision"] is False and no_thinking["vision"] is False
 
-    def test_vision_role_alias_is_served_direct(self):
-        """#3401 point 1: the vision arm of the local medium is a role alias
-        too, on the direct route the relay cannot serve today."""
+    def test_vision_role_alias_states_the_gap_not_a_servable_route(self):
+        """#3401 point 1 + ms#2327 option b: the vision arm of the local
+        medium is a role alias, DISABLED while no local route accepts images.
+
+        Since 21/12 02:30Z the direct medium engine is text-only (REPORTED BY
+        ai-01, 22/12), so `enabled: true` + `vision: true` here was a false
+        premise: the call passed the vision gate and got an HTTP 400 on every
+        image. The entry now carries the reason; the four vision presets keep
+        citing the role, never the engine, so re-enabling is local to it.
+        """
         raw = self._load_template()
         vision = self._get_model(raw, "local-vision")
-        assert vision["vision"] is True and vision["thinking"] is True
+        assert vision["enabled"] is False
+        assert vision["vision"] is False and vision["thinking"] is True
+        assert "text-only" in vision.get("disabled_reason", "")
         assert vision["base_url"] != "${HUB_BASE_URL}"
         assert "medium.text-generation-webui" in vision["base_url"]
         assert vision["model_id"] == "swift-1.5-27b", "the engine lives in ONE leaf"

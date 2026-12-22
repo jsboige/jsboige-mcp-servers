@@ -744,14 +744,58 @@ def _resolution(cfg) -> dict[str, bool]:
     return out
 
 
+def _declared_off(raw: dict) -> list[str]:
+    """Agents the DECLARED document turns off on purpose (ms#2327).
+
+    Read from the raw file, never from the parse: the expectation must not
+    come from the code under test.
+    """
+    off_models = {
+        model.get("id")
+        for model in raw.get("models", [])
+        if model.get("enabled", True) is False and model.get("disabled_reason")
+    }
+    return sorted(
+        agent["id"]
+        for agent in raw.get("agents", [])
+        if agent.get("model") in off_models
+    )
+
+
+def _intentionally_disabled(cfg) -> set[str]:
+    """Agents whose model is disabled **with a declared reason** (ms#2327).
+
+    Such a model is off on purpose: the agent stays declared, and a call is
+    refused with that reason instead of resolving to an LLM. A model that is
+    disabled WITHOUT a reason is not in this set — it stays an ordinary
+    ``unresolved`` agent, so a silent disable still fails the criteria.
+    """
+    out = set()
+    for agent in cfg.agents:
+        model = cfg.get_model(agent.model) if agent.model else None
+        if model is not None and not model.enabled and model.disabled_reason:
+            out.add(agent.id)
+    return out
+
+
 def _publication_report(cfg, declared_ids) -> dict[str, list[str]]:
-    """The criteria a published config must satisfy, all read from the parse."""
+    """The criteria a published config must satisfy, all read from the parse.
+
+    ``unresolved`` excludes the intentionally-disabled agents (ms#2327); they
+    are reported separately so the caller must assert their exact set.
+    """
     parsed = [agent.id for agent in cfg.agents]
     resolved = _resolution(cfg)
+    intentional = _intentionally_disabled(cfg)
     return {
         "missing": sorted(set(declared_ids) - set(parsed)),
         "duplicates": _duplicates(parsed),
-        "unresolved": sorted(agent_id for agent_id, ok in resolved.items() if not ok),
+        "unresolved": sorted(
+            agent_id
+            for agent_id, ok in resolved.items()
+            if not ok and agent_id not in intentional
+        ),
+        "intentionally_disabled": sorted(intentional),
     }
 
 
@@ -832,19 +876,38 @@ class TestLoaderContractOnParsedConfig:
         ``test_inventory_validation`` guards it at the VALIDATION level; this
         asserts the PARSE — no entry dropped, none rejected, every agent
         reaching an enabled model without a base_url error.
+
+        One declared exception (ms#2327): the vision presets cite a model that
+        is off ON PURPOSE, its reason written in the file. They are reported
+        as ``intentionally_disabled`` and asserted as an exact set — a fifth
+        agent going off, or a disable without a reason, still fails here.
         """
         import sk_agent_config  # noqa: PLC0415
 
         _set_placeholder_env(monkeypatch)
         raw = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
         declared = [agent["id"] for agent in raw.get("agents", [])]
+        expected_off = _declared_off(raw)
 
         cfg = sk_agent_config.load_config(str(TEMPLATE_PATH))
 
         assert [agent.id for agent in cfg.agents] == declared
         assert all(agent.config_error is None for agent in cfg.agents)
         report = _publication_report(cfg, declared)
-        assert report == {"missing": [], "duplicates": [], "unresolved": []}
+        assert report == {
+            "missing": [],
+            "duplicates": [],
+            "unresolved": [],
+            "intentionally_disabled": expected_off,
+        }
+        # Pinned, not only derived: the set of agents a call will refuse is
+        # reviewed here, never grown by a quiet edit to the template.
+        assert expected_off == [
+            "owui-vision",
+            "vision-analyst",
+            "vision-local",
+            "vision-local-owui",
+        ]
 
     def test_additive_publication_keeps_every_template_agent_intact(
         self, monkeypatch, tmp_path
@@ -855,11 +918,16 @@ class TestLoaderContractOnParsedConfig:
         Every template agent must come back identical — same model, same MCP
         list, same memory flag, same prompt — and the presets must resolve.
         This is the positive control: the criteria above can PASS.
+
+        The agents the base turns off on purpose (ms#2327) stay off — the
+        publication must neither revive nor lose them.
         """
         import sk_agent_config  # noqa: PLC0415
 
         _set_placeholder_env(monkeypatch)
         base_raw = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
+        expected_off = _declared_off(base_raw)
+        assert expected_off  # the control carries the disabled case too
         base = sk_agent_config.load_config(str(TEMPLATE_PATH))
         declared = [agent["id"] for agent in base_raw.get("agents", [])]
         # Test-owned ids. The scenario is "one model + four presets the base
@@ -910,7 +978,12 @@ class TestLoaderContractOnParsedConfig:
             assert grown.memory.enabled == agent.memory.enabled
             assert grown.system_prompt == agent.system_prompt
         report = _publication_report(cfg, declared + preset_ids)
-        assert report == {"missing": [], "duplicates": [], "unresolved": []}
+        assert report == {
+            "missing": [],
+            "duplicates": [],
+            "unresolved": [],
+            "intentionally_disabled": expected_off,
+        }
 
     def test_block_fusion_last_id_wins_and_amputates_the_parse(self, tmp_path):
         """The trap: fusing two files by appending the second one's lists.

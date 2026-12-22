@@ -898,6 +898,77 @@ def test_same_id_entry_serving_the_same_model_still_lends_its_endpoint():
         assert "PRESERVED LOCAL ENDPOINTS" in proc.stderr
 
 
+def test_template_disable_with_reason_beats_local_enabled_true():
+    """ms#2327: a template entry disabled WITH a ``disabled_reason`` states a
+    fleet fact (the engine behind the route serves text only) — a same-id
+    local entry that still carries enabled=true does not re-enable it. The
+    local key and endpoint are still taken; the ignored flag is named on
+    stderr. Control: without the reason, the local flag still wins."""
+    template = {
+        "models": [
+            {
+                "id": "vision-arm",
+                "enabled": False,
+                "disabled_reason": "no local route accepts images (engine text-only)",
+                "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+                "api_key": "YOUR_MEDIUM_API_KEY_HERE",
+                "model_id": "swift-1.5-27b",
+                "vision": False,
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    local = {
+        "models": [
+            {
+                "id": "vision-arm",
+                "enabled": True,
+                "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+                "api_key": "sk-medium-real-key",
+                "model_id": "swift-1.5-27b",
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(Path(td), local, template=template)
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        entry = next(m for m in written["models"] if m["id"] == "vision-arm")
+        assert entry["enabled"] is False, (
+            f"local enabled=true re-enabled a template-disabled entry: {entry!r}"
+        )
+        assert entry["disabled_reason"] == (
+            "no local route accepts images (engine text-only)"
+        )
+        assert entry["api_key"] == "sk-medium-real-key"
+        assert "TEMPLATE-DISABLED ENTRIES" in proc.stderr, proc.stderr
+        assert "vision-arm" in proc.stderr
+
+        # Control: no disabled_reason -> the local enabled flag still wins.
+        template_no_reason = json.loads(json.dumps(template))
+        template_no_reason["models"][0]["enabled"] = False
+        del template_no_reason["models"][0]["disabled_reason"]
+        with tempfile.TemporaryDirectory() as td2:
+            proc2, config_path2 = _run_sync(
+                Path(td2), local, template=template_no_reason
+            )
+            assert proc2.returncode == 0, f"stderr={proc2.stderr!r}"
+            entry2 = next(
+                m
+                for m in json.loads(config_path2.read_text(encoding="utf-8"))["models"]
+                if m["id"] == "vision-arm"
+            )
+            assert entry2["enabled"] is True, (
+                f"local enabled flag must still win without a reason: {entry2!r}"
+            )
+            assert "TEMPLATE-DISABLED ENTRIES" not in proc2.stderr
+
+
 def test_entry_declaring_no_model_id_cannot_disagree_with_local():
     """An entry without model_id sends its own id: the guard must not turn a
     missing field into a mismatch (the pre-#3411 fixtures have no model_id)."""
@@ -1403,9 +1474,10 @@ def test_template_url_fields_publish_no_internal_topology():
                 f"{model['id']}: hub base_url must be the runtime placeholder"
             )
 
-    # The vision entries stay DIRECT: the relay refuses images on the local
-    # route (measured from web2 22/12, HTTP 400), so a vision=true entry on
-    # the hub would pass sk-agent's own gate and fail on every image.
+    # The vision entries stay DIRECT and DISABLED with a reason (ms#2327,
+    # option b): no local route accepts images while the medium engine is
+    # text-only (since 21/12, REPORTED BY ai-01 22/12) — vision=true here,
+    # on either route, would pass sk-agent's own gate and fail on every image.
     direct_vision = {"local-vision", "owui-vision-expert"}
     by_id = {m.get("id"): m for m in template["models"]}
     for model_id in direct_vision:
@@ -1413,7 +1485,13 @@ def test_template_url_fields_publish_no_internal_topology():
         assert model["base_url"] == (
             "https://api.medium.text-generation-webui.myia.io/v1"
         ), f"{model_id}: vision entries keep the direct route"
-        assert model.get("vision") is True, f"{model_id}: vision must be true"
+        assert model.get("enabled") is False, (
+            f"{model_id}: no local route is measured to accept images"
+        )
+        assert model.get("vision") is False, f"{model_id}: vision must be false"
+        assert model.get("disabled_reason"), (
+            f"{model_id}: the typed refusal must say WHY the entry is off"
+        )
         assert model.get("succeeds") == "swift-1.5-27b", (
             f"{model_id}: direct route inherits key+endpoint from the seat's "
             "swift-1.5-27b entry (ms#1421), never from the hub"

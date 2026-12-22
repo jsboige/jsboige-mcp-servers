@@ -174,15 +174,18 @@ def inject_keys_into_template(
 ) -> tuple[dict, list[str]]:
     """Inject API keys from local config into template structure.
 
-    Returns (config, preserved_endpoint_notes, restored_placeholder_notes) —
-    endpoint notes name a model whose local base_url was kept over the
-    template's (same-id off-LAN seats, #3411 web2; or a declared successor
-    inheriting its alias's endpoint, ms#1421); placeholder notes name an MCP
-    env entry whose template `${VAR:-default}` was kept over a local literal
-    (#4758).
+    Returns (config, preserved_endpoint_notes, restored_placeholder_notes,
+    template_disable_notes) — endpoint notes name a model whose local
+    base_url was kept over the template's (same-id off-LAN seats, #3411
+    web2; or a declared successor inheriting its alias's endpoint,
+    ms#1421); placeholder notes name an MCP env entry whose template
+    `${VAR:-default}` was kept over a local literal (#4758); disable notes
+    name a template entry disabled WITH a ``disabled_reason`` whose local
+    enabled=true was ignored (ms#2327).
     """
     result = deepcopy(template)
     preserved_endpoint_notes: list[str] = []
+    template_disable_notes: list[str] = []
 
     # Build a local model lookup by base_url pattern for better matching
     local_models_by_url = {}
@@ -274,7 +277,17 @@ def inject_keys_into_template(
                     f"{mid}: base_url kept from local (diverges from template)"
                 )
             if "enabled" in local_same_id:
-                model["enabled"] = local_same_id["enabled"]
+                if model.get("disabled_reason") and local_same_id["enabled"]:
+                    # ms#2327: a template disable WITH a reason states a fleet
+                    # fact (the engine behind the route), not this seat's
+                    # network reality — a local enabled=true does not
+                    # re-enable it. Reported below, never silent.
+                    template_disable_notes.append(
+                        f"{mid}: disabled by template (reason declared), "
+                        "local enabled=true ignored"
+                    )
+                else:
+                    model["enabled"] = local_same_id["enabled"]
             continue
 
         # Try exact base_url match first
@@ -384,7 +397,12 @@ def inject_keys_into_template(
             if mcp_key in local_keys:
                 env[env_key] = local_keys[mcp_key]
 
-    return result, preserved_endpoint_notes, restored_placeholder_notes
+    return (
+        result,
+        preserved_endpoint_notes,
+        restored_placeholder_notes,
+        template_disable_notes,
+    )
 
 
 def add_oracle_additions(config: dict, local_config: dict) -> dict:
@@ -614,6 +632,7 @@ def main():
         new_config,
         preserved_endpoint_notes,
         restored_placeholder_notes,
+        template_disable_notes,
     ) = inject_keys_into_template(template, local_keys, local)
 
     # Local-only agents survive the sync (#3411): preserve them and their
@@ -660,6 +679,17 @@ def main():
             file=sys.stderr,
         )
         for note in restored_placeholder_notes:
+            print(f"  - {note}", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
+
+    # ms#2327: a template disable WITH a reason is a fleet fact (the engine
+    # behind the route) — the seat's enabled=true does not re-enable it, and
+    # the operator sees that the local flag was ignored.
+    if template_disable_notes:
+        print("", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
+        print("TEMPLATE-DISABLED ENTRIES (disabled_reason declared; local enabled=true ignored):", file=sys.stderr)
+        for note in template_disable_notes:
             print(f"  - {note}", file=sys.stderr)
         print("=" * 62, file=sys.stderr)
 

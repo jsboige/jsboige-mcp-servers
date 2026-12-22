@@ -541,6 +541,39 @@ class ModelBaseUrlUnresolvedError(Exception):
         }
 
 
+class ModelDisabledError(Exception):
+    """An agent's model is disabled AND declares why (ms#2327 review).
+
+    An entry disabled with a ``disabled_reason`` states a measured gap —
+    e.g. the medium engine serves text only, so ``local-vision`` cannot
+    answer an image. Without this refusal, agent resolution would fall
+    through to the default TEXT agent: the caller would be answered under
+    the vision agent's name, or the image would die on an opaque upstream
+    400. Same typed-refusal contract as ModelBaseUrlUnresolvedError (#4814)
+    — raised before any LLM call, so there is nothing to roll back. A model
+    disabled WITHOUT a reason keeps the legacy warn-and-fall-through
+    behaviour: the reason is the opt-in.
+    """
+
+    def __init__(self, agent_id: str, model_id: str, reason: str):
+        self.agent_id = agent_id
+        self.model_id = model_id
+        self.reason = reason
+        super().__init__(
+            f"agent '{agent_id}' uses model '{model_id}' which is disabled: "
+            f"{reason}"
+        )
+
+    def to_payload(self) -> dict[str, Any]:
+        """Typed refusal payload for the tool-call surface (ms#2327)."""
+        return {
+            "error": "model_disabled",
+            "agent_id": self.agent_id,
+            "model_id": self.model_id,
+            "reason": self.reason,
+        }
+
+
 def _sanitize_agent_name(name: str) -> str:
     sanitized = _INVALID_NAME_CHARS.sub("-", name)
     return sanitized.strip("-")
@@ -1954,6 +1987,21 @@ class SKAgentManager:
             log.warning(
                 "Agent '%s': model '%s' not available", agent_id, agent_cfg.model
             )
+            # ms#2327: a disabled model that DECLARES why refuses, typed —
+            # falling through would let the default text agent answer under
+            # the requested name (an image call would reach the hub and die
+            # on an opaque 400). No reason declared = legacy fall-through.
+            if model is not None and model.disabled_reason:
+                log.error(
+                    "Agent '%s': refusing creation (ms#2327): model '%s' "
+                    "disabled: %s",
+                    agent_id,
+                    model.id,
+                    model.disabled_reason,
+                )
+                raise ModelDisabledError(
+                    agent_id, model.id, model.disabled_reason
+                )
             return None
         # #4814: refuse, typed, when the model's base_url is an unresolved
         # placeholder (seat rebuilt from the template before provisioning)
@@ -3299,6 +3347,13 @@ class SKAgentManager:
                 # nothing to roll back; the payload names the variable to
                 # set in the sk-agent server environment.
                 log.warning("call_agent refused (#4814): %s", e)
+                return self._apply_turn_envelope(e.to_payload(), conv_id)
+            except ModelDisabledError as e:
+                # ms#2327: same typed-refusal contract — a model disabled
+                # with a declared reason. No LLM call was made (agent
+                # resolution raised before the turn began), nothing to roll
+                # back; the payload names the model and WHY it is off.
+                log.warning("call_agent refused (ms#2327): %s", e)
                 return self._apply_turn_envelope(e.to_payload(), conv_id)
             except Exception as e:
                 # #4107 guard 3 (volet C of #4085): a failing model call — the mini
@@ -5419,6 +5474,12 @@ async def run_conversation(
         # #4814: same contract for a model whose base_url placeholder did
         # not resolve — the payload names the variable to set.
         log.warning("run_conversation refused (#4814): %s", e)
+        payload = e.to_payload()
+        payload["conversation_id"] = conversation_id or conversation or None
+        return json.dumps(payload, ensure_ascii=False)
+    except ModelDisabledError as e:
+        # ms#2327: same contract for a model disabled with a declared reason.
+        log.warning("run_conversation refused (ms#2327): %s", e)
         payload = e.to_payload()
         payload["conversation_id"] = conversation_id or conversation or None
         return json.dumps(payload, ensure_ascii=False)
