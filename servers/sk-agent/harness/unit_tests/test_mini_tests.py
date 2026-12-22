@@ -6,6 +6,7 @@ import collections
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -164,11 +165,13 @@ RUNNER_MODULE = "def f(n):\n    while n > 3:\n        n -= 1\n    return n\n"
 
 
 def sandboxed(tests, mutants=(), **extra):
-    """One job of the runner, without the container."""
+    """One job of the runner, without the container but in its own process: it bounds its memory."""
     pytest.importorskip("resource", reason="the sandbox runs on Linux")
     job = {"path": "/repo/a.py", "name": "a", "source": RUNNER_MODULE, "tests": tests,
            "mutants": [{"id": i, "source": m} for i, m in enumerate(mutants)]}
-    return load("sandbox_runner").handle({**job, **extra})
+    done = subprocess.run([sys.executable, str(HERE / "sandbox_runner.py")], input=json.dumps({**job, **extra}) + "\n",
+                          capture_output=True, text=True, encoding="utf-8", timeout=120, check=True)
+    return json.loads(done.stdout)
 
 
 def test_an_endless_mutant_is_credited_to_the_test_that_runs_it():
@@ -505,6 +508,18 @@ def test_render_carries_helpers_and_separates_namesakes():
     assert "assert _run_bis([2]) == [5]" in text
     same = assemble.render("s/a.py", [record(**helped), record(function="z", **helped)], "a.py")
     assert same.count("def _run(x)") == 1 and "def test_a_bis():\n    assert _run([1])" in same
+
+
+def test_delivered_questions_group_small_functions(tmp_path):
+    (tmp_path / "s").mkdir()
+    (tmp_path / "s" / "a.py").write_text(SOURCE, "utf-8")
+    tests = {"test_%s" % c: "def test_%s():\n    assert mod.pick([1]) == [4]" % c for c in "abcd"}
+    text = assemble.render("s/a.py", [record(tests=tests), record(tests={"test_z": tests["test_a"].replace("_a", "_z")})], "a.py")
+    assert [(n, t) for n, _, t in triage.delivered(text)] == [("pick", list(tests)), ("pick", ["test_z"])]
+    (one,) = triage.delivered_questions(tmp_path, "s/a.py", text)
+    assert one["tests"] == [*tests, "test_z"] and one["prompt"].count("def pick(") == 2
+    assert [q["tests"] for q in triage.delivered_questions(tmp_path, "s/a.py", text, tests=4)] == [list(tests), ["test_z"]]
+    assert triage.delivered_questions(tmp_path, "s/a.py", "") == []
 
 
 def test_tests_that_create_a_symbolic_link_say_so(tmp_path):

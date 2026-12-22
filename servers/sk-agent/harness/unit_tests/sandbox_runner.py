@@ -232,7 +232,7 @@ def handle(job):
         again = subprocess.run(
             [sys.executable, os.path.abspath(__file__), "--once", directory],
             env={**os.environ, **env, "PYTHONHASHSEED": "4242", "TZ": "IST-5:30"},
-            capture_output=True, text=True, timeout=timeout * 3, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout * 3, check=False,
         )
         try:
             second = json.loads(again.stdout.strip().splitlines()[-1])["outcomes"]

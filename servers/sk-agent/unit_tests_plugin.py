@@ -4,10 +4,10 @@ Runner behind the ``unit_tests_workflow`` MCP tool.
 A lane that has just committed a Python script asks for its missing unit tests.
 A small self-hosted model writes them; execution decides what is kept: a test is
 delivered when it passes on the real code and fails on at least one modified
-version of the function. No model judges what is delivered, so a 9B is enough.
-A test that fails on the real code is another matter: the model is wrong most of
-the time, the code sometimes. ``review_answer`` has an agent of a higher tier read
-those, so the caller only receives the probable defects.
+version of the function, so a 9B is enough. Execution leaves two things unread, and
+``review_answer`` gives them to an agent of a higher tier: the tests that failed on
+the real code (the model is wrong most of the time, the code sometimes), and those
+that pass while their name is false or while they record a wrong behaviour.
 
 The harness (``ask.py`` and its modules, standard library only) is
 ``harness/unit_tests``. This module only locates it, hands it the engine declared
@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -112,6 +113,7 @@ async def run_unit_tests_workflow(
 
 
 VERDICTS = ("TEST-WRONG", "DEFECT", "UNSPECIFIED")
+DELIVERED_VERDICTS = ("OK", "NAME", "BUG")
 READERS = 3  # questions asked at the same time
 
 
@@ -120,17 +122,21 @@ async def review_answer(
     ask: Callable[[str], Awaitable[dict[str, Any]]],
     producer: str = "",
 ) -> dict[str, Any]:
-    """Has the tests that failed on the real code read by a model of a higher tier.
+    """Has a model of a higher tier read what execution cannot judge.
 
-    ``ask`` takes a prompt and returns a ``call_agent`` payload. The tests read as
-    wrong leave ``to_review``; the others stay, with a ``verdict`` and a ``reason``.
-    A test the reader did not answer for stays without a verdict: silence is not
-    an acquittal. The producer never reads its own work. Each question is about one
-    function: two functions may well have a test of the same name.
+    ``ask`` takes a prompt and returns a ``call_agent`` payload. Tests that failed on
+    the real code: those read as wrong leave ``to_review``, the others stay, with a
+    ``verdict`` and a ``reason``. A test the reader did not answer for stays without a
+    verdict: silence is not an acquittal. Delivered tests: a false name is replaced in
+    ``text``, a test that records a wrong behaviour joins ``to_review`` (verdict BUG).
+    The producer never reads its own work. A question on failed tests is about one
+    function: two functions may well have a failed test of the same name.
     """
-    prompts = answer.pop("review_prompts", [])
     doubts = answer.get("to_review") or []
-    if not prompts or not doubts:
+    prompts = answer.pop("review_prompts", []) if doubts else []
+    answer.pop("review_prompts", None)
+    about_text = answer.pop("delivered_prompts", [])
+    if not prompts and not about_text:
         return answer
     gate = asyncio.Semaphore(READERS)
 
@@ -141,10 +147,10 @@ async def review_answer(
             except Exception as exc:  # the tests are already paid for: never lose them here
                 return {"error": repr(exc)}
 
-    replies = await asyncio.gather(*(one(asked["prompt"]) for asked in prompts))
+    replies = await asyncio.gather(*(one(asked["prompt"]) for asked in prompts + about_text))
     read: dict[tuple[str, str], tuple[str, str]] = {}
     models, errors = set(), []
-    for asked, reply in zip(prompts, replies, strict=True):
+    for asked, reply in zip(prompts + about_text, replies, strict=True):
         model = str(reply.get("model_used") or "")
         if reply.get("error"):
             errors.append(str(reply["error"])[:200])
@@ -155,15 +161,26 @@ async def review_answer(
         models.add(model)
         for line in str(reply.get("response") or "").splitlines():
             parts = [part.strip(" `*") for part in line.split("|", 2)]
-            if len(parts) >= 2 and parts[1] in VERDICTS:
-                read[asked["function"], parts[0]] = parts[1], parts[2] if len(parts) == 3 else ""
+            if len(parts) >= 2 and parts[1] in (VERDICTS if "function" in asked else DELIVERED_VERDICTS):
+                read[asked.get("function", ""), parts[0]] = parts[1], parts[2] if len(parts) == 3 else ""
     kept = []
     for item in doubts:
         verdict, reason = read.get((item["function"], item["test"]), ("", ""))
         if verdict != "TEST-WRONG":
             kept.append({**item, "verdict": verdict or None, "reason": reason})
-    answer["to_review"] = sorted(kept, key=lambda item: item["verdict"] != "DEFECT")
-    answer["review"] = {"models": sorted(models), "failed_tests": len(doubts), "set_aside": len(doubts) - len(kept)}
+    passed = {test: read.get(("", test), ("", "")) for asked in about_text for test in asked["tests"]}
+    kept += [{"test": test, "kind": "delivered", "verdict": "BUG", "reason": reason}
+             for test, (verdict, reason) in passed.items() if verdict == "BUG"]
+    renamed = 0
+    for test, (verdict, name) in passed.items():
+        text = answer["text"]
+        if verdict == "NAME" and re.fullmatch(r"test_\w{3,96}", name) and not re.search(rf"\b{name}\b", text):
+            answer["text"] = re.sub(rf"^def {test}\(", f"def {name}(", text, flags=re.M)
+            renamed += 1
+    answer["to_review"] = sorted(kept, key=lambda item: item["verdict"] not in ("DEFECT", "BUG"))
+    answer["review"] = {"models": sorted(models), "failed_tests": len(doubts),
+                        "set_aside": len(doubts) + sum(v == "BUG" for v, _ in passed.values()) - len(kept),
+                        "delivered_tests": sum(bool(v) for v, _ in passed.values()), "renamed": renamed}
     if errors:
         answer["review"]["errors"] = errors
     return answer

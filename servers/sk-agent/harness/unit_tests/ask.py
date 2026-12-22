@@ -12,13 +12,14 @@ The last line printed is the answer:
     {"ok": true, "repo": ..., "sha": ..., "path": ..., "test_file": "scripts/test_gen_tool.py",
      "text": "...", "functions": [{"function", "status", "killed", "mutants", "tests", "survivors"}],
      "to_review": [{"function", "test", "kind", "error", "code"}],
-     "review_prompts": [{"function", "prompt"}],
+     "review_prompts": [{"function", "prompt"}], "delivered_prompts": [{"tests", "prompt"}],
      "tokens_out": 0, "seconds": 0}
 
 `ok` is true when `text` holds tests that pass on the code of this commit, replayed
 as a whole file. `to_review` lists tests that failed on the real code: an error of
 the small model most of the time, a defect of the code sometimes. `review_prompts` are
-the ready questions for a model of a higher tier that tells one from the other.
+the ready questions for a model of a higher tier that tells one from the other;
+`delivered_prompts` are its questions on the tests of `text`: exact name, wrong behaviour recorded.
 Engine options go after `--`, as for driver.py: `-- --base-url ... --model ...`.
 """
 
@@ -79,6 +80,7 @@ def answer_for(rows, path, sha, copy, out_dir=None, replay=assemble.replay, repo
                        "code": item["code"]}
                       for (_, name), items in doubts.items() for what, item in items],
         "review_prompts": triage.questions(copy, doubts) if doubts else [],
+        "delivered_prompts": triage.delivered_questions(copy, path, text) if text else [],
         "tokens_out": sum(r.get("tokens_out", 0) for r in rows),
     }
 

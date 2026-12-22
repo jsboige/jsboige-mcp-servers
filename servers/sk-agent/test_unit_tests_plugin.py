@@ -145,7 +145,7 @@ def test_review_sets_wrong_tests_aside_and_puts_defects_first():
     assert [(i["test"], i["verdict"]) for i in out["to_review"]] == [
         ("test_c", "DEFECT"), ("test_b", "UNSPECIFIED"), ("test_d", None)]
     assert out["to_review"][1]["reason"] == "nothing | says"
-    assert out["review"] == {"models": ["big"], "failed_tests": 4, "set_aside": 1}
+    assert out["review"] == {"models": ["big"], "failed_tests": 4, "set_aside": 1, "delivered_tests": 0, "renamed": 0}
     assert "review_prompts" not in out
 
 
@@ -155,6 +155,29 @@ def test_two_functions_may_have_a_test_of_the_same_name():
     out = review(answer, {"model_used": "big", "response": "test_empty | TEST-WRONG"},
                  {"model_used": "big", "response": "test_empty | DEFECT | h([]) raises"})
     assert [(i["function"], i["verdict"]) for i in out["to_review"]] == [("h", "DEFECT")]
+
+
+def delivered(text, *tests):
+    return {"ok": True, "text": text, "to_review": [], "review_prompts": [],
+            "delivered_prompts": [{"tests": list(tests), "prompt": "read"}]}
+
+
+def test_false_names_are_corrected_and_recorded_bugs_are_reported():
+    text = "def test_a():\n    pass\n\n\ndef test_ab(x):\n    pass\n\n\ndef test_c():\n    test_ab\n"
+    out = review(delivered(text, "test_a", "test_ab", "test_c"), {
+        "model_used": "big",
+        "response": "test_a | NAME | `test_empty_input_returns_none`\ntest_ab | OK\ntest_c | BUG | f(0) returns 1"})
+    assert out["text"] == text.replace("def test_a(", "def test_empty_input_returns_none(")
+    assert out["to_review"] == [{"test": "test_c", "kind": "delivered", "verdict": "BUG", "reason": "f(0) returns 1"}]
+    assert out["review"] == {"models": ["big"], "failed_tests": 0, "set_aside": 0, "delivered_tests": 3, "renamed": 1}
+    assert "delivered_prompts" not in out
+
+
+@pytest.mark.parametrize("name", ["test_b", "check_a", "test_a b", "test_", ""])
+def test_a_name_that_is_taken_or_not_a_name_is_ignored(name):
+    text = "def test_a():\n    pass\n\n\ndef test_b():\n    pass\n"
+    out = review(delivered(text, "test_a", "test_b"), {"model_used": "big", "response": f"test_a | NAME | {name}"})
+    assert out["text"] == text and out["review"]["renamed"] == 0
 
 
 def test_questions_are_asked_together_within_a_limit():

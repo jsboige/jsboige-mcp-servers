@@ -5214,7 +5214,8 @@ async def unit_tests_workflow(
         ref: Commit to read. Uncommitted changes are not seen.
         model: Model entry of this server's configuration that writes the tests.
         reviewer: Agent that reads the tests that failed on the real code and keeps
-            the probable defects. Empty = return them all, unread.
+            the probable defects, then corrects the false names of the delivered
+            tests. Empty = return them all, unread.
         timeout: Wall-clock cap in seconds for writing the tests. 0 = 3600. Count 20 s to
             1 min per function; the reviewer adds a few minutes.
         test_dir: Directory of the test file, relative to the repository. Empty = next
@@ -5225,10 +5226,11 @@ async def unit_tests_workflow(
         JSON string: {ok, sha, path, test_file, text, functions: [{function,
         status, killed, mutants, tests, survivors}], to_review: [{function, test,
         kind, error, code, verdict, reason}], review: {models, failed_tests,
-        set_aside}, tokens_out, seconds}. `to_review` holds the tests that failed
-        on the real code and that the reviewer did not set aside: DEFECT = the
-        function probably has a bug, reproduce it before reporting it. The
-        reviewer misses some. Or a typed error: unit_tests_*.
+        set_aside, delivered_tests, renamed}, tokens_out, seconds}. `to_review`
+        holds the tests that failed on the real code and that the reviewer did not
+        set aside (DEFECT = the function probably has a bug), and the delivered
+        tests that record a wrong behaviour (BUG). Reproduce either before
+        reporting it. The reviewer misses some. Or a typed error: unit_tests_*.
     """
     if not HAS_UNIT_TESTS_PLUGIN:
         return json.dumps({

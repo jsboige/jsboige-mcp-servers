@@ -271,7 +271,7 @@ def host_ready(args):
     try:
         temp = int(subprocess.run(
             ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=20, check=True,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.split()[0])
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return True, "temperature unreadable"
@@ -430,7 +430,7 @@ def work(target, args, model, sandboxes):
 def freeze(args):
     """Tracked files only, at one commit: no secret of the clone reaches the sandbox."""
     sha = subprocess.run(["git", "-C", args.repo, "rev-parse", args.ref], capture_output=True,
-                         text=True, check=True).stdout.strip()
+                         text=True, encoding="utf-8", errors="replace", check=True).stdout.strip()
     # Another set of directories is another copy; two runs may ask for the same one at the same time.
     scope = hashlib.sha1("\0".join(sorted(set(args.subdirs))).encode("utf-8")).hexdigest()[:6]
     copy = Path(args.work) / ("%s-%s-%s" % (args.repo_name, sha[:12], scope))
@@ -474,7 +474,7 @@ def container_key(spec):
     """NAME:VARIABLE -> value in the container's environment; never printed."""
     container, variable = spec.split(":", 1)
     text = subprocess.run(["docker", "inspect", container, "--format", "{{json .Config.Env}}"],
-                          capture_output=True, text=True, check=True).stdout
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
     for item in json.loads(text):
         if item.startswith(variable + "="):
             return item.split("=", 1)[1]

@@ -32,6 +32,21 @@ expected value is a slip, or the input breaks the contract of the function. UNSP
 source tells which one is right.
 """
 
+# The tests that pass. Execution says that they detect something, not that they say what they check.
+DELIVERED = """\
+Below: functions that run in production, each followed by unit tests that PASS on it. A small model wrote
+them by looking at the code: a name may announce something else than what the test asserts, and a test may
+record a wrong behaviour. Answer with one line per test, nothing else:
+
+<test name> | OK
+<test name> | NAME | <a name that is exact: test_ then at most 10 words in snake_case>
+<test name> | BUG | <the input, what the code returns, what it should return, the line of the source that decides>
+
+NAME: only when the name is false or misleading, not when it could be better. BUG: the asserted result
+contradicts the docstring, comments, labels or names of the source, for an input that can happen.
+When in doubt, answer OK.
+"""
+
 
 def kind(error):
     """harness: says nothing about the code; raised: exception from the module; value: another result."""
@@ -80,6 +95,34 @@ def questions(copy, found, size=6):
         {"function": name, "prompt": "\n".join([QUESTION, question(copy, path, name, items[start:start + size])])}
         for (path, name), items in found.items() for start in range(0, len(items), size)
     ]
+
+
+def delivered(text):
+    """(function, its part of the file, its test names), from an assembled test file."""
+    for part in re.split(r"^(?=# \w+: \d+ of \d+ modified versions detected$)", text, flags=re.M)[1:]:
+        yield re.match(r"# (\w+):", part).group(1), part, re.findall(r"^def (test\w*)\(", part, flags=re.M)
+
+
+def delivered_questions(copy, path, text, tests=10, size=16000):
+    """Complete prompts on the delivered tests, several small functions together."""
+    source, prompts = target_list.read_source(copy, path), []
+    shown, names = [], []
+
+    def close():
+        if names:
+            prompts.append({"tests": list(names), "prompt": "\n".join([DELIVERED, *shown])})
+        shown.clear()
+        names.clear()
+
+    for name, part, found in delivered(text):
+        code = "\n\n".join(p for p in target_list.context(source, name) if p)
+        block = "=== %s::%s\n```python\n%s\n```\n--- tests\n```python\n%s\n```\n" % (path, name, code, part.strip())
+        if len(names) + len(found) > tests or sum(map(len, shown)) + len(block) > size:
+            close()
+        shown.append(block)
+        names.extend(found)
+    close()
+    return prompts
 
 
 def main(argv=None):

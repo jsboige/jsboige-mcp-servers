@@ -38,7 +38,8 @@ python servers/sk-agent/harness/unit_tests/ask.py --repo D:/dev/some-repo --path
 
 It prints one JSON answer: the test file, where to put it, what each function got, and
 the tests that failed on the real code (`to_review`), with the questions to put to a
-reader of a higher tier (`review_prompts`). Nothing is written in the repository. Count
+reader of a higher tier (`review_prompts`), and its questions on the delivered tests
+(`delivered_prompts`). Nothing is written in the repository. Count
 20 seconds to one minute per function on a 16 GB card.
 
 ## A whole repository
@@ -66,6 +67,14 @@ A generated test that fails on the real code is dropped, but written in the ledg
 they need a reader of a higher tier, never the model itself. `triage.py --ledger <ledger>
 --copy <copy>` prints one question per function, ready for that reader. A defect counts
 once it has been reproduced by hand.
+
+## What a passing test may hide
+
+Execution proves that a delivered test detects something, not that it says what it checks.
+Two slips remain: a false name (the model corrected the expected value and kept the name),
+and a wrong behaviour recorded as expected. `triage.delivered_questions` asks a reader of a
+higher tier about both, several small functions per question. The MCP tool applies the
+names and reports the second kind in `to_review` (verdict `BUG`).
 
 ## Compare models or settings
 
