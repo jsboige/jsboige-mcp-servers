@@ -1420,6 +1420,7 @@ def test_stage5_declares_and_seals_with_the_port_path(tmp_path, monkeypatch):
                                    create_mode=True, nav_form={"form": "marked"},
                                    reseal=True)
     assert sent["seal_args"][1] == "x.yaml" and sent["seal_args"][4] == "myia-po-2028:claudish"
+    assert sent["seal_args"][5] == []                      # no operator payload: nothing to add
     assert sent["seal_args"][2] == "Series/Planners-05c-Rust.ipynb"
     assert sent["seal_args"][3].endswith("Planners-05c-Python.ipynb")
     integ = sent["rec"]["pr"]["integration"]

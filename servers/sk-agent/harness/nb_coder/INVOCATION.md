@@ -141,6 +141,10 @@ une file vide. Le retrait/réajout conserve les compteurs ; vérifier qu'ils res
 de révision, `refused-pr-revision-recovery-required` interdit les reprises génériques :
 la branche peut déjà être poussée, donc la lane doit d'abord inspecter la trace et la PR.
 
+Le fichier `--operator-cells` accepte aussi `known_differences`, une liste de phrases d'une
+ligne : l'étape 5 les ajoute à la fiche `twin_pairs.d/` de la paire, sous la ligne mesurée par
+le harnais, dans le même push. Une phrase déjà présente n'est pas répétée.
+
 **Tête qui a bougé après la livraison (ms#2271, 19/12).** Si la PR porte, après la tête
 livrée, un commit de la lane (typiquement la ligne README demandée en revue), l'admission
 l'accepte comme base seulement si `compare/<livrée>...<vivante>` est une avance rapide
