@@ -16,7 +16,11 @@ silent degradation detectable by callers).
 
 Strategy:
 - Models: Take from template, inject api_key from local (same id first, then
-  base_url patterns); local-only agents carry their template-absent models over
+  base_url patterns, then a local entry bound to the same api_key_env); a
+  same-id local entry that serves another model_id never lends its endpoint
+  or its env binding (#3401), nor does a re-pointed alias lend its route to a
+  declared successor; local-only agents carry their template-absent
+  models over
 - Agents: Take from template, plus every local-only agent (dropped only via
   --prune-local, together with their template-absent dependencies)
 - Conversations: Take from template
@@ -146,6 +150,25 @@ def match_api_key(model_id: str, model_config: dict, local_keys: dict) -> str:
     return "REPLACE_ME"
 
 
+def _same_wire_model(template_model: dict, local_model: dict) -> bool:
+    """True when the template entry and the local entry of the same id talk
+    to the SAME served model.
+
+    ``model_id`` is what goes on the wire (sk_agent_config.py defaults it to
+    the entry id). Since #3401 option B a seat may keep the template entry id
+    — ``swift-1.5-27b`` — while re-pointing ``model_id`` to the hub role
+    alias ``local-coding``: same id, another served model. The local endpoint,
+    key and env binding are then that OTHER route's, not the template
+    entry's. An entry that declares no ``model_id`` sends its own id and
+    cannot disagree.
+    """
+    template_wire = template_model.get("model_id")
+    local_wire = local_model.get("model_id")
+    if not template_wire or not local_wire:
+        return True
+    return template_wire == local_wire
+
+
 def inject_keys_into_template(
     template: dict, local_keys: dict, local_config: dict
 ) -> tuple[dict, list[str]]:
@@ -182,6 +205,35 @@ def inject_keys_into_template(
         if mid and api_key and not api_key.startswith("YOUR_"):
             local_models_by_id[mid] = model
 
+    # Every local entry by id, with or without a real key: the wire-model
+    # comparison below must also see env-first entries (placeholder literal).
+    local_models_any_id = {
+        m["id"]: m for m in local_config.get("models", []) if m.get("id")
+    }
+
+    def _serves_another_model(model: dict) -> bool:
+        """True when the seat's entry of the same id serves another
+        model_id than the template entry (#3401 option B)."""
+        local_model = local_models_any_id.get(model.get("id", ""))
+        return local_model is not None and not _same_wire_model(
+            model, local_model
+        )
+
+    # api_key_env donors (#3401): a local entry bound to an env var WITH a
+    # real literal key holds that credential by the seat's own declaration.
+    local_models_by_env: dict[str, dict] = {}
+    for model in local_config.get("models", []):
+        env_var = model.get("api_key_env", "")
+        api_key = model.get("api_key", "")
+        if env_var and api_key and not api_key.startswith("YOUR_"):
+            local_models_by_env.setdefault(env_var, model)
+
+    # The template's own entries by id: step 4 compares what the TEMPLATE
+    # says an alias serves with what the seat's entry of that id serves.
+    template_models_by_id = {
+        m["id"]: m for m in template.get("models", []) if m.get("id")
+    }
+
     # Seat-local api_key_env bindings survive the template rebuild (#1748,
     # po-2028, 10/11 14:49Z): the template does not declare api_key_env on
     # every id, and env-first seats (ms#1723) carry their ONLY key material
@@ -199,7 +251,9 @@ def inject_keys_into_template(
     }
     for model in result.get("models", []):
         env_binding = local_env_bindings.get(model.get("id", ""))
-        if env_binding:
+        # #3401: a binding that belongs to another served model is another
+        # route's credential — the template entry is never pointed at it.
+        if env_binding and not _serves_another_model(model):
             model["api_key_env"] = env_binding
 
     # Inject model API keys
@@ -207,9 +261,12 @@ def inject_keys_into_template(
         mid = model.get("id", "")
         base_url = model.get("base_url", "")
 
-        # 0. Same model id with a real local key: local endpoint wins
+        # 0. Same model id with a real local key: local endpoint wins —
+        # unless the seat's entry of that id serves ANOTHER model_id
+        # (#3401 option B). Then it is another route: the template entry
+        # keeps its own endpoint and takes a key from the steps below.
         local_same_id = local_models_by_id.get(mid)
-        if local_same_id is not None:
+        if local_same_id is not None and not _serves_another_model(model):
             model["api_key"] = local_same_id["api_key"]
             if local_same_id.get("base_url") and local_same_id["base_url"] != base_url:
                 model["base_url"] = local_same_id["base_url"]
@@ -254,6 +311,19 @@ def inject_keys_into_template(
         succeeds = model.get("succeeds", "")
         if succeeds and model.get("api_key", "").startswith("YOUR_"):
             alias_local = local_models_by_id.get(succeeds)
+            # #3401: the seat may have RE-POINTED the alias entry onto another
+            # served model (option-B seat: the id swift-1.5-27b serves the hub
+            # alias local-coding). That route is not the one the successor
+            # declares — nothing is inherited from it, and the missing-key
+            # guard below says so. An alias the template no longer declares
+            # (a retired id) has nothing to compare and lends as before.
+            alias_template = template_models_by_id.get(succeeds)
+            if (
+                alias_local is not None
+                and alias_template is not None
+                and not _same_wire_model(alias_template, alias_local)
+            ):
+                alias_local = None
             if alias_local is not None:
                 model["api_key"] = alias_local["api_key"]
                 if alias_local.get("base_url") and alias_local["base_url"] != base_url:
@@ -262,6 +332,21 @@ def inject_keys_into_template(
                         f"{mid}: key+base_url inherited from local alias "
                         f"'{succeeds}' (diverges from template)"
                     )
+
+        # 5. Shared key binding (template field "api_key_env"): the entry
+        # names the env var of its credential, so a local entry bound to the
+        # SAME var with a real key is that credential on this seat (#3401).
+        # Reached when steps 0-4 all missed — a hub-route entry the seat
+        # does not carry yet (role alias, mini twin, new seat model) while
+        # the same hub client key sits on its glm-* entries. Same-var
+        # equality is the whole rule: no key value is compared and no
+        # endpoint is touched. At runtime the env var still wins over the
+        # literal (sk_agent_config.py: os.environ.get(api_key_env, api_key)).
+        env_var = model.get("api_key_env", "")
+        if env_var and model.get("api_key", "").startswith("YOUR_"):
+            donor = local_models_by_env.get(env_var)
+            if donor is not None:
+                model["api_key"] = donor["api_key"]
 
     # Inject embeddings key
     if "embeddings" in result and "embeddings" in local_keys:

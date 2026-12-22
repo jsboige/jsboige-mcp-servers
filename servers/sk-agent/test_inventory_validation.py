@@ -112,9 +112,18 @@ def test_template_counts_match_expected_baseline():
     po-2026 seat model — mellum-2.1-12b (131 072 ctx, thinking on) and its
     no-thinking twin on the same hub route (the context/latency arm, not a
     quality arm) — plus the toolless `mellum-reader` producer preset.
+    13->16 models (16/16 enabled, #3401 point 1, 2026-12-22): the local medium
+    is declared by ROLE ALIAS — `local-coding` (thinking arm) and `local-fast`
+    (no-thinking arm) on the hub, `local-vision` (vision arm) on the direct
+    route, because the relay refuses images (HTTP 400, measured from web2
+    22/12). The local-medium presets and the pool-verify verifier run on
+    them; the direct `swift-1.5-27b` pair stays declared as the direct
+    fallback, referenced by no preset; three `owui-*` entries are re-pointed
+    onto `local-coding` (option B, 02/12) and `owui-vision-expert`, a vision
+    entry, stays direct.
     """
     cfg = load_config(str(TEMPLATE_PATH))
-    assert len(cfg.models) == 13, f"models: {len(cfg.models)}"
+    assert len(cfg.models) == 16, f"models: {len(cfg.models)}"
     assert len(cfg.agents) == 49, f"agents: {len(cfg.agents)}"
     assert len(cfg.mcps) == 6, f"mcps: {len(cfg.mcps)}"
     assert len(cfg.conversations) == 12, f"conversations: {len(cfg.conversations)}"
@@ -123,7 +132,7 @@ def test_template_counts_match_expected_baseline():
     assert inline_total == 18, f"inline agents: {inline_total}"
 
     enabled = sum(1 for m in cfg.models if m.enabled)
-    assert enabled == 13, f"enabled models: {enabled}"
+    assert enabled == 16, f"enabled models: {enabled}"
 
     mem_agents = sum(1 for a in cfg.agents if a.memory.enabled)
     assert mem_agents == 5, f"memory-enabled agents: {mem_agents}"
@@ -151,10 +160,11 @@ def test_template_lot_e_entries():
     assert ca is not None, "coordination-agent preset missing"
     assert ca.mcps == ["roo_state_manager", "searxng"]
     assert set(ca.capabilities) == {"coordination", "web"}
-    # Both presets run the local fleet model, memory off (vllm dossier §4).
-    # Re-pointed to the canonical id swift-1.5-27b (#3411 option A).
+    # Both presets run the local fleet medium, memory off (vllm dossier §4).
+    # Canonical id swift-1.5-27b since #3411 option A; the hub ROLE ALIAS
+    # local-coding since #3401 étape 5 (the template names the role).
     for preset in (ta, ca):
-        assert preset.model == "swift-1.5-27b"
+        assert preset.model == "local-coding"
         assert preset.memory.enabled is False
 
 
@@ -281,6 +291,285 @@ def test_template_voltron_model_takes_the_hub_route_of_the_mini_tier():
     assert model.base_url == mini.base_url
     assert model.api_key_env == mini.api_key_env
     assert model.vision is False and model.thinking is False
+
+
+# ---------------------------------------------------------------------------
+# #3401 point 1 — the template names a ROLE, not a model
+#
+# Dispatch 22/12: "Le gabarit sk-agent doit nommer un rôle, pas un modèle : un
+# seul endroit à changer quand le modèle local change." GO ai-01 05/12:
+# "déclarer les modèles d'usage courant par alias de rôle dans le template
+# sk-agent, repli direct conservé". Arbitrage user 04/09: "le swap devient 1
+# ligne routeur". Routing fields are read from the RAW template — the loader
+# expands `${HUB_BASE_URL}` from the environment, and routing is what the
+# file declares.
+# ---------------------------------------------------------------------------
+
+#: the public direct route of the fleet medium (a myia host — #4814 hygiene)
+MEDIUM_DIRECT_URL = "https://api.medium.text-generation-webui.myia.io/v1"
+
+#: role alias -> thinking arm?
+ROLE_ALIASES = {"local-coding": True, "local-fast": False, "local-vision": True}
+
+#: the role aliases served through the hub relay
+HUB_ROLE_ALIASES = {"local-coding", "local-fast"}
+
+#: engine-named entries kept as the direct fallback, referenced by no preset
+DIRECT_FALLBACK_ENTRIES = {"swift-1.5-27b", "swift-1.5-27b-no-thinking"}
+
+#: former OWUI entries re-pointed onto the hub role alias (option B, 02/12)
+RE_POINTED_OWUI_ENTRIES = {
+    "owui-swift-1.5-27b",
+    "owui-expert-analyste",
+    "owui-redacteur-technique",
+}
+
+#: the vision entry of that family: stays DIRECT (the measured exception)
+DIRECT_VISION_OWUI_ENTRY = "owui-vision-expert"
+
+#: the presets an image goes to — vision-analyst is the default vision agent
+VISION_PRESETS = {"vision-analyst", "vision-local", "vision-local-owui", "owui-vision"}
+
+#: retired model identifiers (#3401 item 3, 15/11 — never a routing target
+#: again). Substring match: covers `qwen3.6-35b-a3b`, `qwen3.6-35b-no-thinking`,
+#: `owui-qwen3.6-35b`, `Local.qwen3.6-35b-a3b`.
+RETIRED_MODEL_IDENTIFIERS = ("qwen3.6-35b", "Local.qwen3.6")
+
+#: the fields that route a call: an entry id a preset cites, the wire id sent
+#: upstream, the endpoint, a preset's model reference
+ROUTING_FIELDS = {"id", "model", "model_id", "base_url"}
+
+
+def _template_raw() -> dict:
+    with open(TEMPLATE_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _preset_model_refs(raw: dict) -> list[tuple[str, str]]:
+    """(where, model) for every top-level and inline agent of the template."""
+    refs = [(f"agents[{a.get('id')}]", a.get("model", "")) for a in raw.get("agents", [])]
+    for conv in raw.get("conversations", []):
+        for inline in conv.get("inline_agents") or []:
+            refs.append(
+                (f"conversations[{conv.get('id')}].inline_agents[{inline.get('id')}]",
+                 inline.get("model", ""))
+            )
+    return refs
+
+
+def test_template_declares_the_local_medium_as_hub_role_aliases():
+    """#3401: the two text arms of the local medium are hub ROLE ALIASES.
+
+    `local-coding` is the thinking arm, `local-fast` the no-thinking arm with
+    enable_thinking=false declared (the #2002 conversation path only applies
+    what the entry declares). Both take the hub route and the hub client key
+    binding, like the glm-* entries: moving the engine behind an alias is one
+    hub routing line, and this template does not move.
+    """
+    models = {m["id"]: m for m in _template_raw()["models"]}
+    for alias in sorted(HUB_ROLE_ALIASES):
+        model = models.get(alias)
+        assert model is not None, f"role alias {alias!r} missing from the pool"
+        assert model["enabled"] is True
+        assert model["model_id"] == alias, (
+            f"{alias!r}: the wire id must be the alias itself — an engine name "
+            "here would name the model again"
+        )
+        assert model["base_url"] == "${HUB_BASE_URL}", (
+            f"{alias!r} must take the hub route placeholder (#4814)"
+        )
+        assert model["api_key_env"] == "ZAI_API_KEY"
+        assert model["api_key"] == "YOUR_HUB_CLIENT_KEY_HERE"
+        assert model["thinking"] is ROLE_ALIASES[alias]
+        assert model["context_window"] == 262144
+        assert model["vision"] is False, (
+            f"{alias!r}: the relay refuses images on the local route (HTTP 400, "
+            "measured from web2 22/12) — vision=true here would pass sk-agent's "
+            "own gate and fail on every image"
+        )
+    fast = models["local-fast"]
+    assert fast.get("extra_body", {}).get("chat_template_kwargs", {}).get(
+        "enable_thinking"
+    ) is False, "#2002: the no-thinking alias must declare enable_thinking=false"
+
+
+def test_template_declares_the_vision_role_alias_on_the_direct_route():
+    """`local-vision` is the vision arm of the local medium, served DIRECT.
+
+    Its wire id is the engine id: the direct endpoint has no alias layer. The
+    entry is still the single place to change — moving it onto the hub is
+    three leaf edits here (base_url, api_key_env/api_key, model_id), and the
+    four vision presets do not move.
+    """
+    raw = _template_raw()
+    model = {m["id"]: m for m in raw["models"]}.get("local-vision")
+    assert model is not None, "role alias 'local-vision' missing from the pool"
+    assert model["enabled"] is True
+    assert model["base_url"] == MEDIUM_DIRECT_URL, (
+        "the vision alias keeps the direct route until the relay passes images"
+    )
+    assert model["api_key"] == "YOUR_MEDIUM_API_KEY_HERE"
+    assert not model.get("api_key_env"), (
+        "a hub env binding on the direct route would override the seat's key"
+    )
+    assert model["model_id"] == "swift-1.5-27b"
+    assert model["vision"] is True
+    assert model["thinking"] is True
+    assert model["context_window"] == 262144
+    assert model["succeeds"] == "swift-1.5-27b", (
+        "the direct route inherits key and endpoint from the seat's own "
+        "swift-1.5-27b entry at sync (ms#1421)"
+    )
+
+
+def test_template_local_medium_presets_name_the_role_not_the_engine():
+    """#3401: no preset routes by engine name any more.
+
+    The direct `swift-1.5-27b` pair stays declared — the direct fallback is
+    conserved — but no top-level agent and no inline agent references it: the
+    local-medium presets run on `local-coding` / `local-fast` / `local-vision`.
+    """
+    raw = _template_raw()
+    models = {m["id"]: m for m in raw["models"]}
+    for entry_id in DIRECT_FALLBACK_ENTRIES:
+        assert entry_id in models, f"direct fallback {entry_id!r} must stay declared"
+        assert "medium.text-generation-webui" in models[entry_id]["base_url"], (
+            f"{entry_id!r}: the fallback must stay DIRECT"
+        )
+    refs = _preset_model_refs(raw)
+    assert refs, "template carries no preset model reference"
+    offenders = [f"{where}: {model}" for where, model in refs if model in DIRECT_FALLBACK_ENTRIES]
+    assert not offenders, (
+        "a preset still routes by engine name — point it at the role aliases "
+        "(local-coding / local-fast / local-vision), the direct entries are the "
+        "fallback only (#3401): " + ", ".join(offenders)
+    )
+    # The re-pointed set is the local-medium presets: 15 top-level agents
+    # (6 coding, 5 fast, 4 vision) plus the pool-verify verifier.
+    on_aliases = sorted(
+        where for where, model in refs if model in ROLE_ALIASES
+    )
+    assert len(on_aliases) == 16, (
+        f"local-medium presets on the role aliases: {len(on_aliases)} — {on_aliases}"
+    )
+    pool = next(c for c in raw["conversations"] if c["id"] == "pool-verify")
+    verifier = next(ia for ia in pool["inline_agents"] if ia["id"] == "pool-verifier")
+    assert verifier["model"] == "local-coding"
+
+
+def test_template_vision_path_never_takes_the_relay():
+    """The default vision path must be servable as declared.
+
+    sk-agent's `_validate_vision` only reads the entry's `vision` flag: a
+    vision=true entry on the hub relay passes that gate and returns an opaque
+    HTTP 400 on every image (measured from web2 22/12, on `local-coding` and
+    on the raw engine id alike). Pinned: no hub entry behind a `local-*`
+    alias declares vision, every vision preset cites a direct entry, and the
+    default vision agent is one of them.
+    """
+    raw = _template_raw()
+    models = {m["id"]: m for m in raw["models"]}
+    for model in raw["models"]:
+        if model.get("model_id") in HUB_ROLE_ALIASES:
+            assert model.get("vision") is not True, (
+                f"{model['id']!r}: vision=true behind the hub relay — the relay "
+                "refuses images on the local route (#3401)"
+            )
+    agents = {a["id"]: a for a in raw["agents"]}
+    for preset_id in sorted(VISION_PRESETS):
+        preset = agents.get(preset_id)
+        assert preset is not None, f"vision preset {preset_id!r} missing"
+        served = models[preset["model"]]
+        assert served.get("vision") is True, f"{preset_id}: its model declares no vision"
+        assert served["base_url"] != "${HUB_BASE_URL}", (
+            f"{preset_id}: routed through the hub relay, which refuses images"
+        )
+    default_vision = raw.get("default_vision_agent")
+    assert default_vision in VISION_PRESETS, (
+        f"default_vision_agent {default_vision!r} is not one of the vision presets"
+    )
+    assert agents[default_vision]["model"] in ROLE_ALIASES, (
+        "the default vision agent must cite the role alias local-vision"
+    )
+
+
+def test_template_routing_never_names_a_retired_model_identifier():
+    """#3401 (dispatch 22/12): a retired model identifier must not come back.
+
+    Scanned: every routing field of the template — `id` (the entry a preset
+    cites), `model` (a preset's reference), `model_id` (the id sent upstream),
+    `base_url`. Exempt by design: `succeeds`, the sync-only rename lineage
+    (sk_agent_config.py never reads it), and the free-text `_comment` /
+    `description` fields, which carry the history.
+    """
+    raw = _template_raw()
+    offenders: list[str] = []
+
+    def walk(node: object, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                child = f"{path}.{key}" if path else key
+                if key in ROUTING_FIELDS and isinstance(value, str):
+                    if any(token in value for token in RETIRED_MODEL_IDENTIFIERS):
+                        offenders.append(f"{child}={value!r}")
+                else:
+                    walk(value, child)
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                walk(value, f"{path}[{index}]")
+
+    walk(raw, "")
+    assert not offenders, (
+        "retired model identifier in a routing field (#3401): " + ", ".join(offenders)
+    )
+
+
+def test_template_owui_entries_are_re_pointed_onto_the_hub_role_alias():
+    """#3401 option B (ai-01 decision 02/12): the former OWUI entries are
+    re-pointed onto the relay role alias — three of the four.
+
+    Entry ids are kept, so the presets that cite them keep resolving. The
+    route is the hub's; the OWUI key family and the lineage to the retired
+    OWUI id are gone — that lineage would graft an OWUI endpoint onto a hub
+    entry at sync. `owui-vision-expert` is the measured exception: a vision
+    entry cannot be served by a route that refuses images, so it keeps the
+    direct route of the medium, like the role alias `local-vision`.
+    """
+    raw = _template_raw()
+    models = {m["id"]: m for m in raw["models"]}
+    for entry_id in sorted(RE_POINTED_OWUI_ENTRIES):
+        model = models.get(entry_id)
+        assert model is not None, f"former OWUI entry {entry_id!r} must keep its id"
+        assert model["base_url"] == "${HUB_BASE_URL}", entry_id
+        assert model["model_id"] == "local-coding", entry_id
+        assert model["api_key_env"] == "ZAI_API_KEY", entry_id
+        assert model["api_key"] == "YOUR_HUB_CLIENT_KEY_HERE", entry_id
+        assert model["vision"] is False, (
+            f"{entry_id}: vision=true behind the hub relay (#3401)"
+        )
+        assert "succeeds" not in model, (
+            f"{entry_id!r}: a lineage to the retired OWUI id would graft an "
+            "OWUI endpoint onto a hub entry at sync"
+        )
+    for entry in raw["models"]:
+        assert "open-webui" not in json.dumps(entry.get("base_url", "")), (
+            f"{entry['id']!r} still routes through OWUI"
+        )
+    vision = models[DIRECT_VISION_OWUI_ENTRY]
+    assert vision["base_url"] == MEDIUM_DIRECT_URL, DIRECT_VISION_OWUI_ENTRY
+    assert vision["model_id"] == "swift-1.5-27b", DIRECT_VISION_OWUI_ENTRY
+    assert vision["vision"] is True, DIRECT_VISION_OWUI_ENTRY
+    assert vision["succeeds"] == "swift-1.5-27b", DIRECT_VISION_OWUI_ENTRY
+    assert vision["api_key"] == "YOUR_MEDIUM_API_KEY_HERE", DIRECT_VISION_OWUI_ENTRY
+    assert not vision.get("api_key_env"), DIRECT_VISION_OWUI_ENTRY
+    # Every preset that cites one of the re-pointed entries still resolves.
+    refs = _preset_model_refs(raw)
+    citers = [where for where, model in refs if model in RE_POINTED_OWUI_ENTRIES]
+    assert len(citers) == 3, f"presets on the re-pointed OWUI entries: {citers}"
+    assert not [w for w, m in refs if m == DIRECT_VISION_OWUI_ENTRY], (
+        "a preset cites owui-vision-expert — the vision presets cite the role "
+        "alias local-vision (#3401)"
+    )
 
 
 def test_template_all_agent_model_refs_resolve():
@@ -427,7 +716,7 @@ def test_deployment_doc_check_detects_drift():
     good = (
         "# Deployment\n\n"
         "| Metric | Count | Notes |\n|---|---|---|\n"
-        "| **Models** | 13 | notes |\n"
+        "| **Models** | 16 | notes |\n"
         "| **Top-level agents** | 49 | notes |\n"
         "| **Inline agents** (conversation-scoped) | 18 | notes |\n"
         "| **Memory-enabled agents** | 5 | notes |\n"

@@ -384,21 +384,23 @@ the machine, so the entry carries its own attribution.
 ### Complementary local profiles (#2002)
 
 The same local vLLM model (Swift-1.5-27B, fleet vLLM on ai-01) is exposed
-as a thinking / non-thinking pair under the canonical ids (`swift-1.5-27b`,
-`swift-1.5-27b-no-thinking` since 11/10, #3411 option A — the pre-rename
-alias entries were retired from the template on 2026-11-15, #3401):
+as a thinking / non-thinking pair, and since #3401 point 1 the presets cite
+the **role aliases** (`local-coding` / `local-fast`; `local-vision` for the
+vision arm) — the canonical `swift-1.5-27b` / `swift-1.5-27b-no-thinking`
+entries stay declared as the direct fallback:
 
-| Profile | Model entry | Use |
-|---------|-------------|-----|
-| Thinking | `swift-1.5-27b` | analysis and review — chain-of-thought (`analyst`, `qwen-local`, `fast-local-thinking`) |
-| Non-thinking | `swift-1.5-27b-no-thinking` | short, cheap tasks: classification, formatting (`classifier-local`, `formatter-local`, `fast`, `fast-local`, `coder`) |
+| Profile | Model entry (preset) | Direct fallback | Use |
+|---------|----------------------|-----------------|-----|
+| Thinking | `local-coding` | `swift-1.5-27b` | analysis and review — chain-of-thought (`analyst`, `qwen-local`, `fast-local-thinking`) |
+| Non-thinking | `local-fast` | `swift-1.5-27b-no-thinking` | short, cheap tasks: classification, formatting (`classifier-local`, `formatter-local`, `fast`, `fast-local`, `coder`) |
+| Vision + thinking | `local-vision` | `swift-1.5-27b` | images and visual documents (`vision-analyst`, `vision-local`, `vision-local-owui`, `owui-vision`) — the relay refuses images on the local route (measured 22/12) |
 
 Since the #1748 casting (11/10), `summarizer-local` runs on `frognano-4b`
 (fastest measured on concise_summary: 2.5 s median vs 29.8 s on the
 non-thinking pair, no oracle gap on the task); `classifier-local` and
 `formatter-local` stay on the non-thinking entry.
 
-The non-thinking entry declares `extra_body.chat_template_kwargs.enable_thinking = false`
+The non-thinking entries declare `extra_body.chat_template_kwargs.enable_thinking = false`
 via the #3797 passthrough. `call_agent` already injects that flag from
 `thinking: false`, but `run_conversation` agents only receive what the model
 entry declares — without this key, a non-thinking profile used in a
@@ -560,8 +562,8 @@ Each agent has its own collection: `{prefix}-{collection}` (e.g., `sk-agent-anal
 | `SK_AGENT_CONFIG` | Path to config file | `sk_agent_config.json` |
 | `SK_AGENT_DEPTH` | Current recursion depth (internal) | `0` |
 | `SK_AGENT_CONVERSATION_DIR` | Opt-in durable conversation store (#4742): directory where conversations and turn journals survive restarts | disabled |
-| `HUB_BASE_URL` | OpenAI-compatible **fleet hub endpoint, including `/v1`** — resolves the `${HUB_BASE_URL}` model `base_url` placeholder (`glm-*`, `frognano-4b`) | none (#4814) |
-| `ZAI_API_KEY` | z.ai API key (if using `api_key_env`) — also the **cluster hub client key** the mini lane rides on (`frognano-4b`), like the `glm-*` entries | - |
+| `HUB_BASE_URL` | OpenAI-compatible **fleet hub endpoint, including `/v1`** — resolves the `${HUB_BASE_URL}` model `base_url` placeholder (`glm-*`, `frognano-4b`, `local-coding`, `local-fast`, the hub `owui-*` entries) | none (#4814) |
+| `ZAI_API_KEY` | z.ai API key (if using `api_key_env`) — also the **cluster hub client key** the mini lane and the local-medium role aliases ride on (`frognano-4b`, `local-coding`, `local-fast`, the hub `owui-*` entries), like the `glm-*` entries | - |
 | `EMBEDDINGS_API_KEY` | Embeddings endpoint key | - |
 | `OPEN_TERMINAL_URL` | Open Terminal API URL handed to the `open_terminal` MCP (stdio seats only — the plugin is `runtimes: ["stdio"]` and its launcher is absent from the container image, #4758). Set it in the **seat environment** (e.g. `http://localhost:8000`, the open-terminal container's published port) | none (#4758/#4814) |
 
@@ -610,7 +612,7 @@ cd mcps/internal/servers/sk-agent
 python -m pytest test_sk_agent.py test_config.py -v
 ```
 
-## Available Models (9)
+## Available Models (16)
 
 ### GLM via fleet hub (2) — claudish `${HUB_BASE_URL}` (incl. `/v1`, set per seat — #4814), key = hub client key (#3574)
 
@@ -619,7 +621,7 @@ python -m pytest test_sk_agent.py test_config.py -v
 | `glm-5.3` | GLM-5.3 | ❌ | ✅ | 200K |
 | `glm-5.3-flash` | GLM-5.3-Flash | ❌ | ❌ | 131K |
 
-Vision is **not** served through the hub: it strips `image_url` parts before they reach z.ai (VERIFIED, roo-extensions#794) — vision routes local (`swift-1.5-27b`) until the claudish passthrough fix.
+Vision is **not** served through the hub: it strips `image_url` parts before they reach z.ai (VERIFIED, roo-extensions#794) — vision routes local (`local-vision`, direct) until the claudish passthrough fix.
 
 ### Mini tier — SenseNova-Loop-9B-AWQ, two profiles (`frognano-4b`) — economy routing (#4107, volet C of #4085)
 
@@ -638,7 +640,25 @@ One deployment, two profiles (the `swift-1.5-27b` pair pattern). The **no-thinki
 
 Key: `ZAI_API_KEY` (`api_key_env`) — the **cluster hub client key**, the same env var as the `glm-*` entries; **never** the MINI key, which is the hub→vLLM transport credential and must not leave the hub. The template ships a placeholder only.
 
-### vLLM Local Direct (2)
+### Local medium by ROLE ALIAS (3) — `local-coding` / `local-fast` on the fleet hub, `local-vision` direct (#3401 point 1)
+
+The template names the **role**; the routing names the engine. When the local model changes, **one hub routing line** moves and this template does not (user arbitration 04/09: « le swap devient 1 ligne routeur »).
+
+| ID | Role | Route | Vision | Thinking | Context |
+|----|------|-------|--------|----------|---------|
+| `local-coding` | Local medium, thinking arm | hub `${HUB_BASE_URL}`, wire `local-coding` | ❌ | ✅ | 262K |
+| `local-fast` | Local medium, no-thinking arm — `enable_thinking=false` also declared via `extra_body` (#2002) | hub `${HUB_BASE_URL}`, wire `local-fast` | ❌ | ❌ | 262K |
+| `local-vision` | Local medium, vision arm | **direct** `https://api.medium.text-generation-webui.myia.io/v1`, wire `swift-1.5-27b` | ✅ | ✅ | 262K |
+
+**The hub arms declare `vision: false` — measured 2026-12-22 (web2)**: the relay answers HTTP 400 `"This step accepts at most 0 image(s) per prompt"` on `local-coding` and on the raw engine id alike. `_validate_vision` only reads the entry's flag, so a `vision: true` relay entry would pass the gate and fail on every image. The vision presets therefore run on `local-vision`, the same role pattern on the **direct** route (the direct endpoint has no alias layer: its wire id is the engine id). When the relay passes images again, `local-vision` moves onto the hub — three leaves of one entry (`base_url`, `api_key_env`/`api_key`, `model_id`) — and the four vision presets do not move. Measured the same day: the relay also ignores `enable_thinking=false` (`local-fast` thinks with and without the flag) — reported to the hub owner (`ai-01:claudish`).
+
+Every local-medium preset runs on these three ids — `analyst` (fleet default), `vision-analyst` (default vision agent), `coder`, `fast`, the LOT E presets, `swift-delegator`, the `pool-verify` verifier — and the three former OWUI entries below resolve to `local-coding`. Precondition (04/09): **nobody points an alias before the hub's `/v1/models` announces it** — both hub ids measured present (web2, 22/12).
+
+At sync (`sync_from_template.py`): an alias that is new to a seat takes the hub client key from any local entry bound to the same `api_key_env` (step 5) — a seat that already holds `ZAI_API_KEY` on `glm-5.3` does not ship the alias keyless. A same-id local entry that serves **another** `model_id` (an option-B seat keeps `swift-1.5-27b` as the id of its hub-aliased entry) never lends its endpoint, key or env binding to the template entry of that id, and a re-pointed alias lends nothing to its declared successor (step 4): on such a seat `local-vision` keeps its placeholder and the sync exits 1 instead of grafting the hub route under `vision: true`.
+
+### vLLM Local Direct (2) — the direct fallback
+
+Since #3401 point 1 these two entries are the **direct fallback** (« la cible de repli reste directe »): no preset references them — the presets run on the role aliases above (`local-vision` is served on this same direct endpoint until the relay passes images). They are what a caller names for a direct call when the hub route is down.
 
 Since 25/09 the fleet medium model is **Swift-1.5-27B** (`ukisai/Swift-1.5-Qwen3.8-27b-W4A16-AWQ`), served on ai-01 as `swift-1.5-27b`. Qwen3.6 35B MoE is retired. Since 11/10 (#3411 option A) the template's canonical ids are the served engine names; the pre-rename alias entries were **retired from the template on 2026-11-15 (#3401)** — a live config that still cites an old id renames the reference to the canonical id (same engine, same endpoint). The canonical entries declare `"succeeds": "<pre-rename id>"` — on a seat that has not synced since the rename and whose local medium `base_url` diverges from the template, the sync inherits the old entry's local key AND endpoint, so a renamed id never deploys keyless (ms#1421 review).
 
@@ -647,19 +667,18 @@ Since 25/09 the fleet medium model is **Swift-1.5-27B** (`ukisai/Swift-1.5-Qwen3
 | `swift-1.5-27b` | Swift-1.5-27B (canonical id) | ✅ | ✅ | 262K |
 | `swift-1.5-27b-no-thinking` | Swift-1.5-27B, no-thinking | ❌ | ❌ | 262K |
 
-### OWUI Proxy (1)
+### Former OWUI entries (4) — re-pointed onto `local-coding` (#3401 option B, 02/12), one measured exception
 
-| ID | Model | Vision | Thinking | Context |
-|----|-------|--------|----------|---------|
-| `owui-swift-1.5-27b` | Swift-1.5-27B via OWUI (model_id `Local.swift-1.5-27b`, chat-level 200 by ai-01 15/11 with unknown-name 404 control; both `Local.*` ids resolve to the same vLLM backend) | ✅ | ✅ | 262K |
+The entries that used to route through the OWUI proxy (OWUI key family, never provisioned on most seats) now take the hub role alias `local-coding` — three of the four. **Entry ids are kept**, so the presets that cite them keep resolving. The OWUI-side persona is **not** carried: the `owui-*` agents keep their prompts verbatim — carry a persona that matters in the agent definition, not through OWUI (ai-01 decision 02/12).
 
-### OWUI Custom Models (3)
+| ID | Serves | Vision | Thinking | Context |
+|----|--------|--------|----------|---------|
+| `owui-swift-1.5-27b` | `local-coding` (hub) — `coder-local` | ❌ | ✅ | 262K |
+| `owui-expert-analyste` | `local-coding` (hub) — `owui-analyst` | ❌ | ✅ | 131K |
+| `owui-redacteur-technique` | `local-coding` (hub) — `owui-writer` | ❌ | ✅ | 131K |
+| `owui-vision-expert` | **direct** medium route, wire `swift-1.5-27b` — no preset cites it | ✅ | ✅ | 131K |
 
-| ID | Model | Vision | Thinking | Context |
-|----|-------|--------|----------|---------|
-| `owui-expert-analyste` | Expert Analyste | ❌ | ✅ | 131K |
-| `owui-redacteur-technique` | Rédacteur Technique | ❌ | ✅ | 131K |
-| `owui-vision-expert` | Vision Expert | ✅ | ✅ | 131K |
+`owui-vision-expert` is the measured exception to option B: a vision entry cannot be served by a route that refuses images (HTTP 400, measured 22/12), so it stays on the direct route like the role alias `local-vision`. `coder-local`, which cites `owui-swift-1.5-27b`, had its prompt corrected: the entry serves `local-coding` without vision.
 
 Purged (dead): `omnicoder-9b` + `owui-omnicoder-9b` (GPU 2 freed 30/04), `owui-glm-4.7-flash-*` (local GLM archived), `glm-5.1`/`glm-5`/`glm-4.6v`/`glm-4.7-flash` direct z.ai entries (superseded by glm-5.3/glm-5.3-flash via hub, user mandate 22/09).
 
@@ -669,19 +688,19 @@ Purged (dead): `omnicoder-9b` + `owui-omnicoder-9b` (GPU 2 freed 30/04), `owui-g
 
 | ID | Model | Vision | Thinking | Tools | Memory | Description |
 |----|-------|--------|----------|-------|--------|-------------|
-| `analyst` | swift-1.5-27b | ✅ | ✅ | searxng, playwright, markitdown | ✅ | General analyst — **fleet default, local** (user mandate 22/09) |
+| `analyst` | local-coding | ❌ | ✅ | searxng, playwright, markitdown | ✅ | General analyst — **fleet default, local** (user mandate 22/09; role alias since #3401). No vision on the relay route (22/12): an image goes to `vision-analyst` (the default vision agent) |
 | `analyst-glm5` | glm-5.3 | ❌ | ✅ | searxng, playwright, markitdown | ✅ | Cloud twin of analyst (heavy tasks, local-down fallback) |
 | `analyst-fast` | glm-5.3-flash | ❌ | ❌ | searxng | ❌ | Fast analyst (hub) |
 | `fast-responder` | glm-5.3-flash | ❌ | ❌ | — | ❌ | Quick answers / triage (hub) |
-| `vision-analyst` | swift-1.5-27b | ✅ | ✅ | searxng, playwright, markitdown | ❌ | Vision specialist — **local** (hub strips images, #794) |
-| `vision-local` | swift-1.5-27b | ✅ | ✅ | searxng, playwright, markitdown | ❌ | Local vision+thinking |
-| `vision-local-owui` | owui-swift-1.5-27b | ✅ | ✅ | — | ❌ | OWUI Swift-1.5-27B vision |
-| `coder` | swift-1.5-27b-no-thinking | ❌ | ❌ | open_terminal, searxng | ❌ | Local coding (vLLM direct) |
-| `coder-local` | owui-swift-1.5-27b | ✅ | ✅ | — | ❌ | Local coding (OWUI proxy) |
-| `fast` | swift-1.5-27b-no-thinking | ❌ | ❌ | — | ❌ | Fastest reliable (local no-thinking) |
-| `fast-local` | swift-1.5-27b-no-thinking | ❌ | ❌ | — | ❌ | Fast local (direct vLLM) |
-| `fast-local-thinking` | swift-1.5-27b | ✅ | ✅ | — | ❌ | Local with thinking |
-| `qwen-local` | swift-1.5-27b | ✅ | ✅ | — | ❌ | Direct vLLM Swift-1.5-27B |
+| `vision-analyst` | local-vision | ✅ | ✅ | searxng, playwright, markitdown | ❌ | Vision specialist — **local, direct** (hub strips images #794; relay refuses images on the local route, 22/12) — default vision agent |
+| `vision-local` | local-vision | ✅ | ✅ | searxng, playwright, markitdown | ❌ | Local vision+thinking (role alias local-vision, direct) |
+| `vision-local-owui` | local-vision | ✅ | ✅ | — | ❌ | Local vision (role alias local-vision, #3401) |
+| `coder` | local-fast | ❌ | ❌ | open_terminal, searxng | ❌ | Local coding (hub role alias local-fast) |
+| `coder-local` | owui-swift-1.5-27b | ❌ | ✅ | — | ❌ | Local coding, thinking (hub role alias local-coding via the former OWUI entry — no vision on the relay, 22/12) |
+| `fast` | local-fast | ❌ | ❌ | — | ❌ | Fastest reliable (local no-thinking) |
+| `fast-local` | local-fast | ❌ | ❌ | — | ❌ | Fast local (hub role alias local-fast) |
+| `fast-local-thinking` | local-coding | ❌ | ✅ | — | ❌ | Local with thinking (hub role alias local-coding) |
+| `qwen-local` | local-coding | ❌ | ✅ | — | ❌ | Local medium (hub role alias local-coding; id kept; no vision on the relay route) |
 
 ### Operational Agents (4)
 
@@ -723,9 +742,9 @@ Purged (dead): `omnicoder-9b` + `owui-omnicoder-9b` (GPU 2 freed 30/04), `owui-g
 
 | ID | Model | Role |
 |----|-------|------|
-| `owui-analyst` | owui-expert-analyste | Structured French analysis |
-| `owui-writer` | owui-redacteur-technique | Technical documentation |
-| `owui-vision` | owui-swift-1.5-27b | Vision analysis |
+| `owui-analyst` | owui-expert-analyste (hub role alias local-coding) | Structured French analysis |
+| `owui-writer` | owui-redacteur-technique (hub role alias local-coding) | Technical documentation |
+| `owui-vision` | local-vision (direct — the relay refuses images) | Vision analysis |
 
 ### Mini tier presets (4) — delegate the mechanical work
 
@@ -742,7 +761,7 @@ Each preset states in its own `description` what the calling agent may hand over
 
 | ID | Model | Tools | Description |
 |----|-------|-------|-------------|
-| `swift-delegator` | swift-1.5-27b | sk_agent | Fleet medium (Swift-1.5-27B) that keeps the judgement and delegates short, tooled, verifiable sub-tasks to the mini presets through the self-inclusion plugin. A child failure is reported and finished by the medium — never a silent gap. |
+| `swift-delegator` | local-coding | sk_agent | Fleet medium (hub role alias local-coding) that keeps the judgement and delegates short, tooled, verifiable sub-tasks to the mini presets through the self-inclusion plugin. A child failure is reported and finished by the medium — never a silent gap. |
 
 ## Usage Guide — which agent for what (#4085 volet D)
 
@@ -754,10 +773,10 @@ Short guide for callers. Defaults are right most of the time: `call_agent` witho
 | General analysis | `analyst` (default) | Local Swift-1.5-27B, searxng + playwright + markitdown |
 | Heavy analysis while local is down | `analyst-glm5` | Cloud twin, same tool belt |
 | Quick triage, cheap | `fast-responder`, `analyst-fast` | Hub flash models, minimal tools |
-| Images / screenshots | `vision-analyst` (vision default) or `vision-local` | Hub strips images (#794) — vision runs local |
+| Images / screenshots | `vision-analyst` (vision default) or `vision-local` | Vision runs local, direct (`local-vision`): hub strips images (#794), relay refuses them (22/12) |
 | Code edit or verify on this machine | `coder` | Carries `open_terminal` |
 | PR review | `review_pr` | Picks its review tier itself — three tiers (#1587) |
-| Structured French deliverable | `owui-analyst`, `owui-writer` | OWUI expert presets |
+| Structured French deliverable | `owui-analyst`, `owui-writer` | Expert presets — persona in the agent prompt, served on hub role alias `local-coding` |
 | Multi-perspective deliberation | `run_conversation` + `deep-think` | 4-agent group chat |
 | Sourced research | `run_conversation` + `deep-search` | researcher → synthesizer → critic |
 | Cheap mechanical sub-tasks | via `swift-delegator` | Delegates to `frognano-4b` mini presets (#4107) |
@@ -773,13 +792,22 @@ debugging plugin wiring, not for a per-agent inventory.
 
 **Known limits.**
 
-- **Vision is local-only** — the hub strips images (#794).
+- **Vision is local-only and direct** — the hub strips images (#794) and the relay refuses them on the local route (HTTP 400, 22/12); vision runs on `local-vision`.
 - **Attachments accept office/media only** — `.py`/`.ps1` are refused as attachments; text corpora go through the `source_file` channel (verbatim prompt injection, capped) or inline in the prompt (the mini presets enforce this).
 - **Thinking doubles latency** on Swift models — prefer the `-no-thinking` variants (`coder`, `fast`, `fast-local`) unless reasoning is needed.
 - **Timeouts and budgets** follow the timeout chain (#3797) and per-model budget overrides; the mini-tier budget floor is 4096 tokens (#4107).
 - **Usage telemetry** (`usage.jsonl`) records tool, duration, agent, model and token usage (prompt/completion, summed over every completion of a call — `call_agent` only; `run_conversation`/group chat are not instrumented) — never content (ms#1387, ms#1612, ms#1790).
 
 ## Changelog
+
+### v2.7 (2026-12-22) — the template names a ROLE, not a model (#3401 point 1)
+
+- **Local medium by role alias**: `local-coding` (thinking) and `local-fast` (no-thinking) on the fleet hub; `local-vision` (vision) on the direct route. Every local-medium preset cites a role alias — a model swap is one hub routing line and the template does not move
+- **Vision split, measured**: the hub relay refuses images on the local route (HTTP 400, measured from web2 22/12) and ignores `enable_thinking=false` — the hub arms declare `vision: false`, the vision presets run on `local-vision` (direct, wire `swift-1.5-27b`, `succeeds: swift-1.5-27b`), and `owui-vision-expert` stays direct (measured exception to option B)
+- **OWUI entries re-pointed** (option B, 02/12): `owui-swift-1.5-27b`, `owui-expert-analyste`, `owui-redacteur-technique` → `local-coding` on the hub, ids kept; `coder-local` prompt corrected (no vision on the relay route)
+- **Direct fallback kept**: `swift-1.5-27b` / `swift-1.5-27b-no-thinking` stay declared, referenced by no preset
+- **Sync** (`sync_from_template.py`): step 5 — an entry naming `api_key_env` inherits the key from a local entry bound to the same env var; step 4 — a re-pointed alias (local `model_id` differs from the template's) lends nothing to its declared successor; same-id entries serving another `model_id` lend neither endpoint nor env binding
+- **Tests**: retired-identifier scan on every routing field (`qwen3.6-35b`, `Local.qwen3.6`), role-alias and vision-path assertions, sync guards — 16 models / 49 agents
 
 ### v2.6 (2026-12-05) — mini tier: engine identity, 64K context, twin budget (#4085, #4107)
 
