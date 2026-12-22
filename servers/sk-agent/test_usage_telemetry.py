@@ -315,6 +315,7 @@ EXPECTED_TOOLS = {
     "list_conversations",
     "diagnostics",
     "nb_coder_workflow",
+    "unit_tests_workflow",
 }
 
 

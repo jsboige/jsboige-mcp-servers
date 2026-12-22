@@ -281,6 +281,14 @@ try:
 except ImportError:
     HAS_NB_CODER_PLUGIN = False
 
+# Unit tests written by a small model and kept only when they detect a change.
+try:
+    from unit_tests_plugin import review_answer, run_unit_tests_workflow
+
+    HAS_UNIT_TESTS_PLUGIN = True
+except ImportError:
+    HAS_UNIT_TESTS_PLUGIN = False
+
 # Optional: vector memory support
 try:
     from semantic_kernel.memory import SemanticTextMemory, VolatileMemoryStore
@@ -5173,6 +5181,79 @@ async def nb_coder_workflow(
 
     envelope = await run_nb_coder_workflow(step, merged, timeout)
     return json.dumps(envelope, indent=2, ensure_ascii=False)
+
+
+@mcp_server.tool()
+@track_usage
+async def unit_tests_workflow(
+    repo: str,
+    path: str,
+    functions: str = "",
+    ref: str = "HEAD",
+    model: str = "frognano-4b",
+    reviewer: str = "analyst",
+    timeout: int = 0,
+    test_dir: str = "",
+) -> str:
+    """Write the missing unit tests of one Python file, on a small self-hosted model.
+
+    Call it right after committing a script that has no test. The code is read at
+    a commit of a local clone and nothing is written in the repository: the answer
+    carries the test file and where to put it. Every delivered test passes on the
+    real code, twice, in a sandbox without network, and fails on at least one
+    modified version of the function; what the model writes and execution refuses
+    is not delivered. No token of the calling lane is spent on writing the tests.
+
+    Suited to functions that compute or parse. Functions that mostly drive a
+    network, a subprocess or a third-party library are skipped.
+
+    Args:
+        repo: Local clone on this host.
+        path: Python file, relative to the repository.
+        functions: Comma-separated names. Empty = every function that no test names.
+        ref: Commit to read. Uncommitted changes are not seen.
+        model: Model entry of this server's configuration that writes the tests.
+        reviewer: Agent that reads the tests that failed on the real code and keeps
+            the probable defects. Empty = return them all, unread.
+        timeout: Wall-clock cap in seconds for writing the tests. 0 = 3600. Count 20 s to
+            1 min per function; the reviewer adds a few minutes.
+        test_dir: Directory of the test file, relative to the repository. Empty = next
+            to the module. The file finds the module by its own path: do not move it.
+            It needs pytest; `unittest discover` finds nothing in it.
+
+    Returns:
+        JSON string: {ok, sha, path, test_file, text, functions: [{function,
+        status, killed, mutants, tests, survivors}], to_review: [{function, test,
+        kind, error, code, verdict, reason}], review: {models, failed_tests,
+        set_aside}, tokens_out, seconds}. `to_review` holds the tests that failed
+        on the real code and that the reviewer did not set aside: DEFECT = the
+        function probably has a bug, reproduce it before reporting it. The
+        reviewer misses some. Or a typed error: unit_tests_*.
+    """
+    if not HAS_UNIT_TESTS_PLUGIN:
+        return json.dumps({
+            "error": "unit_tests_plugin_absent",
+            "detail": "the unit tests module is not importable on this server",
+        }, indent=2, ensure_ascii=False)
+    await _get_manager()
+    entry = _config.get_model(model) if _config else None
+    if entry is None or not entry.enabled or entry.base_url_error:
+        return json.dumps({
+            "error": "unit_tests_model_unavailable",
+            "detail": (entry.base_url_error if entry else "")
+                      or f"no enabled model entry {model!r} in this configuration",
+        }, indent=2, ensure_ascii=False)
+    answer = await run_unit_tests_workflow(
+        repo, path, [n.strip() for n in functions.split(",") if n.strip()], ref,
+        {"base_url": entry.base_url, "model": entry.model_id, "api_key": entry.resolve_api_key()},
+        timeout=timeout, test_dir=test_dir)
+    if reviewer:
+        async def ask(prompt: str) -> dict:
+            return json.loads(await call_agent(
+                prompt=prompt, agent=reviewer, mcp_overrides='{"replace": []}', timeout=600))
+
+        answer = await review_answer(answer, ask, producer=entry.model_id)
+    return json.dumps(answer, indent=2, ensure_ascii=False)
 
 
 @mcp_server.tool()

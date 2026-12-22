@@ -181,7 +181,10 @@ def test_machine_path_gate_judges_outputs_only_and_on_the_delta(tmp_path):
 
 # ------------------------------------------------------------------ copy provenance
 def test_every_copied_file_carries_the_provenance_header():
-    files = [p for ext in ("*.py", "*.ps1", "*.md") for p in HARNESS.rglob(ext)]
+    # unit_tests was copied later, from another commit: its README carries that one.
+    assert "jsboige/vllm @ " in (HARNESS / "unit_tests" / "README.md").read_text(encoding="utf-8")
+    files = [p for ext in ("*.py", "*.ps1", "*.md") for p in HARNESS.rglob(ext)
+             if HARNESS / "unit_tests" not in p.parents]
     assert files, "harness copy is missing"
     missing = [str(p.relative_to(HERE)) for p in files if SHA not in p.read_text(encoding="utf-8")]
     assert missing == []

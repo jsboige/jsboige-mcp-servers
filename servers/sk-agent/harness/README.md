@@ -4,7 +4,7 @@
      Source of truth is THIS tree since the 22/11 cutover (#4781): fix bugs here. The
      jsboige/vllm copy is frozen at the SHA above: never re-copy it over this tree. -->
 
-# Harness — nb_coder + nb_audit
+# Harness — nb_coder + nb_audit + unit_tests
 
 Deterministic harnesses that extend sk-agent: they drive the local model through
 `call_agent` (stdio MCP) over a **fresh conversation per grain**, so a work unit can never
@@ -45,6 +45,7 @@ of one harness was the mistake this cutover ends.
 | `nb_audit/register_hourly.ps1` | registers the hourly task, **generates** the invisible VBS launcher outside the tree |
 | `nb_audit/auditor_system_prompt.md` | system prompt of the `notebook-auditor` agent |
 | `nb_audit/agent_entry.example.json` | sanitized example of the sk-agent config entries these tools need |
+| `unit_tests/` | unit tests written by a small model and kept by execution, behind the `unit_tests_workflow` tool — see [`unit_tests/README.md`](unit_tests/README.md) |
 
 ## Notebook enumeration
 
