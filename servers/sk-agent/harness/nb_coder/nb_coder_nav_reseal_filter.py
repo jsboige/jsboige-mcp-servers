@@ -224,7 +224,10 @@ def _pointer_line_ok(line: str, target_name: str) -> str | None:
     if pm.group("stem") != stem:
         return None
     cap = pm.group("cap")
-    label = cap[:1].lower() + cap[1:]
+    # The generator capitalizes the first letter of its label: undone here, except when the
+    # label is the language alone. « **Rust** » read back as `rust` was refused, so the twin
+    # the harness had just linked could not be sealed (22/12, CoursIA#33574).
+    label = cap if cap == RUST_LANG else cap[:1].lower() + cap[1:]
     if not label_ok(label):
         return None
     if label[:1].upper() + label[1:] != cap:

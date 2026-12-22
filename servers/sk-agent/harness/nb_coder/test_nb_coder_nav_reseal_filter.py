@@ -133,6 +133,30 @@ def test_final_pointer_list_item_accepted():
     assert r["ok"] and r["forms"] == ["added-final-pointer"] and r["labels"] == ["jumeau Rust"], r
 
 
+def test_final_pointer_label_rust_alone_accepted():
+    """CoursIA#33574 (22/12): the series calls its twins « Python », « C# », « Rust ». The generator
+    wrote « **Rust** → … », the filter read the label back as `rust` and refused the seal, so the
+    grain ended `pr-integration-red:twin-parity-changed+rust-side` after an approved build."""
+    host = "- [Voisin](Voisin.ipynb) -- le palier précédent.\n"
+    lines = [host]
+    nbci._insert_list_item(lines, 0, "Rust", STEM, TARGET, "Rust")
+    assert lines[1].startswith("- **Rust** → "), lines
+    base = _nb([_md("**Carnets voisins.**\n\n" + host)])
+    head = copy.deepcopy(base)
+    head["cells"][0]["source"] = ["**Carnets voisins.**\n", "\n", *lines]
+    r = _run(base, head)
+    assert r["ok"] and r["forms"] == ["added-final-pointer"] and r["labels"] == ["Rust"], r
+
+
+def test_reject_pointer_label_rust_lowercase():
+    """The generator always capitalizes: a lowercase « **rust** » was not written by it."""
+    host = "- [Voisin](Voisin.ipynb)\n"
+    base = _nb([_md(host)])
+    head = copy.deepcopy(base)
+    head["cells"][0]["source"] = [host, f"- **rust** → [{STEM}]({TARGET}) — le même carnet, porté en Rust.\n"]
+    assert not _run(base, head)["ok"]
+
+
 def test_final_pointer_sibling_paragraph_with_blank_accepted():
     base = _nb([_md(BODY + "**Carnet suivant** : [Next](Next.ipynb) — la suite.\n")])
     head = copy.deepcopy(base)
