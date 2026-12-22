@@ -1345,6 +1345,90 @@ def midrun_claim_abort(args, rec: dict, stage: str) -> bool:
     return False
 
 
+# `git worktree add` / `remove` on a repository somebody repacks. Measured 22/12 on ai-01:
+# CoursIA's shared clone holds 34 685 packs, a `repack -a -d` of it ran for hours, and an
+# `add` that takes 60-120 s otherwise passed its 300 s timer: the TimeoutExpired escaped as
+# `crashed:` (CoursIA#33485, claim released), the killed git left a half-written tree, and
+# the relaunches read that tree as `worktree-refused:dirty` or `worktree-refused:
+# rebuild-failed` (CoursIA#33489, #33490). Nothing in the grain was wrong: the launch is
+# deferred, and what an interrupted git left never blocks the next one.
+WORKTREE_TIMEOUT_S = float(os.environ.get("NBCODER_WORKTREE_TIMEOUT_S") or 1800)
+WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
+
+
+def worktree_partial_mark(dest: Path) -> Path:
+    """The file that says a `worktree add` of `dest` started and never came back.
+
+    A sibling, never inside: the tree does not exist yet. Written before the add, removed
+    once the add succeeded, so it also outlives a driver killed mid-checkout."""
+    return dest.with_name(dest.name + ".partial")
+
+
+def _worktree_git(repo: Path, *git_args: str) -> tuple[int | None, str]:
+    """(returncode, stderr) of a `git worktree` command; None when its budget ran out."""
+    try:
+        p = subprocess.run(["git", "-C", str(repo), "worktree", *git_args],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=WORKTREE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None, f"git worktree {git_args[0]} passed its {WORKTREE_TIMEOUT_S:.0f} s budget"
+    return getattr(p, "returncode", 1), (getattr(p, "stderr", "") or "").strip()[-500:]
+
+
+def only_missing_files(porcelain: str) -> bool:
+    """True when every entry of a `status --porcelain` is a tracked file gone from disk.
+
+    That is what a killed `worktree remove` leaves. HEAD carries every one of those files,
+    so rebuilding the tree discards nothing; one edited or untracked file answers False."""
+    lines = [ln for ln in porcelain.splitlines() if ln.strip()]
+    return bool(lines) and all(ln[:2] == " D" for ln in lines)
+
+
+def _free_worktree_path(repo: Path, dest: Path) -> dict | None:
+    """Free `dest` for a `worktree add`; None when it is free, else the refusal to return.
+
+    A folder without `.git` is what an interrupted removal leaves behind. git refuses both
+    to remove it ("not a working tree") and to add over it ("already exists"), so the grain
+    failed at every relaunch. It is set ASIDE under a dated name, never deleted: nothing
+    here proves what it holds."""
+    if not dest.exists():
+        return None
+    if (dest / ".git").exists():
+        rc, err = _worktree_git(repo, "remove", "--force", str(dest))
+        if rc is None:
+            return {"ok": False, "refused": "remove-timeout", "timed_out": True, "err": err}
+        if not dest.exists():
+            return None
+        if (dest / ".git").exists():
+            return {"ok": False, "refused": "rebuild-failed", "err": err}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    aside = dest.with_name(f"{dest.name}.stale-{stamp}")
+    try:
+        dest.rename(aside)
+    except OSError as exc:
+        return {"ok": False, "refused": "leftover-locked",
+                "err": f"{dest} holds no .git and could not be set aside: {exc}"}
+    # The registration of the tree that sat there, if any: the folder is gone, so this
+    # touches .git/worktrees/<id> only. A path git never knew answers non-zero, unread.
+    _worktree_git(repo, "remove", "--force", str(dest))
+    print(f"[worktree] {dest} held no .git (an interrupted removal): set aside as {aside}",
+          file=sys.stderr, flush=True)
+    return None
+
+
+def _add_worktree(repo: Path, dest: Path, *add_args: str) -> dict:
+    """`git worktree add` under the partial mark; {"ok", "err"[, "timed_out"]}."""
+    mark = worktree_partial_mark(dest)
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text(f"{utcnow()} worktree add {' '.join(add_args)}\n", encoding="utf-8")
+    rc, err = _worktree_git(repo, "add", *add_args)
+    if rc is None:
+        return {"ok": False, "refused": "add-timeout", "timed_out": True, "err": err}
+    if rc == 0 or not dest.exists():
+        mark.unlink(missing_ok=True)
+    return {"ok": rc == 0, "err": err}
+
+
 def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
     """Detached worktree of origin/main: the dirty checkout is never read or touched.
 
@@ -1355,33 +1439,38 @@ def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
     ride into the next PR as a stowaway (measured 16/11: CoursIA#26986 was born
     with two files). Clean-but-elsewhere is rebuilt (the branch itself survives
     in the repo — only the scratch checkout is discarded); dirty is REFUSED,
-    because rebuilding would discard uncommitted work."""
+    because rebuilding would discard uncommitted work.
+
+    Two dirty trees hold no work and are rebuilt (22/12): the one whose own `worktree add`
+    never finished (worktree_partial_mark), and the one that only misses files HEAD carries
+    (only_missing_files)."""
     _git_fetch(repo, "-q", "origin", "main", timeout=300)
     origin_main = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
                                  capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    if dest.exists() and (dest / ".git").exists() and not fresh:
+    if (dest.exists() and (dest / ".git").exists() and not fresh
+            and not worktree_partial_mark(dest).exists()):
         head_full = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
                                    capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
         dirty = subprocess.run(["git", "-C", str(dest), "status", "--porcelain"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+                               capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.rstrip()
         if head_full == origin_main and not dirty:
             return {"path": str(dest), "reused": True, "head": head_full[:9], "ok": True}
-        if dirty:
+        if dirty and not only_missing_files(dirty):
             return {"path": str(dest), "refused": "dirty", "head": head_full[:9],
                     "origin_main": origin_main[:9], "ok": False,
                     "err": ("shared worktree holds uncommitted changes; refusing to rebuild "
                             "-- commit or stash them, or use --fresh-worktree / another "
                             "--worktree")}
         # clean but not at origin/main: previous run's branch or stale base -> rebuild
-    if dest.exists():
-        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(dest)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-    p = subprocess.run(["git", "-C", str(repo), "worktree", "add", str(dest), "--detach", "origin/main"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    refusal = _free_worktree_path(repo, dest)
+    if refusal:
+        return {"path": str(dest), "reused": False} | refusal
+    added = _add_worktree(repo, dest, str(dest), "--detach", "origin/main")
+    if not added["ok"]:
+        return {"path": str(dest), "reused": False} | added
     head = subprocess.run(["git", "-C", str(dest), "rev-parse", "--short", "HEAD"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    return {"path": str(dest), "reused": False, "head": head,
-            "ok": p.returncode == 0, "err": (p.stderr or "").strip()[:500]}
+    return {"path": str(dest), "reused": False, "head": head, "ok": True, "err": added["err"]}
 
 
 def restore_worktree(repo: Path, dest: Path, head: str | None) -> dict:
@@ -1395,14 +1484,12 @@ def restore_worktree(repo: Path, dest: Path, head: str | None) -> dict:
     A missing head refuses (never a silent re-base on today's origin/main)."""
     if not head:
         return {"ok": False, "err": "no worktree head in the trace"}
-    subprocess.run(["git", "-C", str(repo), "worktree", "prune"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-    p = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(dest), head],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=600)
-    rc = getattr(p, "returncode", 1)
-    return {"ok": rc == 0 and dest.exists(), "head": head, "path": str(dest),
-            "err": (getattr(p, "stderr", "") or "").strip()[-300:]}
+    _worktree_git(repo, "prune")
+    refusal = _free_worktree_path(repo, dest)     # the tree of an add that never finished
+    if refusal:
+        return {"head": head, "path": str(dest)} | refusal
+    added = _add_worktree(repo, dest, "--detach", str(dest), head)
+    return {"head": head, "path": str(dest)} | added | {"ok": added["ok"] and dest.exists()}
 
 
 def engine_tokens() -> dict:
@@ -12444,11 +12531,15 @@ async def run_revision(args, rec: dict) -> dict:
     if pr_revision and (wt_path == Path("") or not wt_path.is_absolute()):
         rec["verdict"] = "refused-pr-revision-worktree-mismatch"
         return rec
-    if str(wt_path) and wt_path != Path("") and not wt_path.exists() and built.is_file():
+    if (str(wt_path) and wt_path != Path("") and built.is_file()
+            and (not wt_path.exists() or worktree_partial_mark(wt_path).exists())):
         rec["stages"]["worktree_restored"] = restore_worktree(
             Path(args.repo), wt_path,
             pr_revision["head_sha"] if pr_revision else
             ((prior.get("stages") or {}).get("worktree") or {}).get("head"))
+        if rec["stages"]["worktree_restored"].get("timed_out"):
+            rec["verdict"] = WORKTREE_TIMEOUT_VERDICT
+            return rec
     if pr_revision:
         if wt_path.exists():
             rc, actual = _git(wt_path, "rev-parse", "HEAD")
@@ -12694,7 +12785,9 @@ async def run(args, rec: dict) -> dict:
     if not wt.get("ok", True):
         # #460: a refused/broken worktree must stop the run BEFORE any stage pays a
         # token -- and a rebuild failure must not fall through to stage 1 either.
-        rec["verdict"] = f"worktree-refused:{wt.get('refused', 'rebuild-failed')}"
+        # A git that ran out of its budget judged nothing: the scheduler waits (22/12).
+        rec["verdict"] = (WORKTREE_TIMEOUT_VERDICT if wt.get("timed_out") else
+                          f"worktree-refused:{wt.get('refused', 'rebuild-failed')}")
         return rec
     rec["stage0_s"] = round(time.time() - t0, 1)
     if args.max_stage < 1:

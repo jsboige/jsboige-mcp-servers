@@ -70,7 +70,8 @@ import nb_coder_unfold as unfold_mod  # noqa: E402
 
 LIVE = ("running", "pending", "deferred")          # watched until terminal
 SLOT = ("running", "pending")                      # holds a CAP slot (trap 3: deferred does not)
-REOFFERABLE = ("failed", "withdrawn")              # a raised retry generation re-offers these
+SUPERSEDED = "superseded"                          # its target already sits on origin/main
+REOFFERABLE = ("failed", "withdrawn", SUPERSEDED)  # a raised retry generation re-offers these
 FOREIGN_VERDICTS = ("late-claim-refused", "refused-claim-held-by-another-lane")
 # Failures that judged nothing (verifier crash, driver crash, unreadable stage output, source
 # twin moved on main) are re-offered ONCE by the feeder itself instead of waking the operator.
@@ -465,6 +466,12 @@ class Feeder:
             if v and v.get("status") in REOFFERABLE and \
                     (v.get("finished") or "")[:19] > self.started.get(k, ""):
                 lv = str(v.get("last_verdict") or "")
+                if v.get("status") == SUPERSEDED:
+                    # Delivered on main, by us or by another lane: neither a content failure
+                    # (the streak) nor a transient one (the auto-retry).
+                    self.log(f"superseded {k[0]} {lv}")
+                    self.fed.discard(k)
+                    continue
                 if lv.startswith(QUALIFICATION_VERDICT):
                     # A guard qualification (RELACHEE/GEL/LABEL/HORSFLOTTE) is not a foreign
                     # collision and not a content verdict. Never auto-retry it: RELACHEE's

@@ -109,6 +109,9 @@ ITEM_FIELDS = {
                                # cells the operator rewrote, applied before any model turn
     "retry": int,              # retry generation: raise it to re-offer a FAILED grain once
                                # (scheduler-only, never passed to the driver)
+    "create_anyway": bool,     # scheduler-only: the operator read the notebook of the same
+                               # name found at ANOTHER path of origin/main and wants this
+                               # creation all the same (see SUPERSEDED_STATUS)
 }
 # Verdicts the driver itself treats as success (its own exit-0 list, kept in
 # sync so a rc!=0 wrapper around a successful verdict is still classified done).
@@ -190,6 +193,10 @@ REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
 # (CoursIA#29799, #29803, #29808, #29805), two of them [RELEASED] for a GitHub outage.
 # The grain did nothing wrong: it waits, and the next launch re-reads the claim.
 CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
+# deferred-by-worktree-timeout (22/12): `git worktree add` / `remove` ran out of its budget
+# because the shared clone was being repacked. Used to surface as `crashed:TimeoutExpired`
+# (claim released, CoursIA#33485). Ordinary backoff; the launch is NOT refunded.
+WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -200,6 +207,7 @@ DEFERRED_VERDICT_PREFIXES = (
     ENDPOINT_UNREACHABLE_VERDICT,
     EMPTY_CUT_VERDICT,
     REVISE_TIMEOUT_VERDICT,
+    WORKTREE_TIMEOUT_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
@@ -1006,6 +1014,21 @@ def _reset_step_counters(ramp: dict, now: float) -> None:
                  "preempt_max": 0.0})
 
 
+# A creation whose target already sits on origin/main has nothing left to do (ms#2316).
+# Measured 21/12 on ai-01: 49 of the 62 grains counted `failed` were delivered on main, 9 of
+# them under another path after a folder reorganisation, and each re-offer paid a spawn and
+# 91-92 s to be told so by the driver's preflight. The state is terminal and is decided
+# BEFORE the spawn, on the creation lines only (`source_nb` / `from_spec`):
+#   - `same-path`: the target exists. A raised `retry` re-reads main and lands here again.
+#   - `moved`: a notebook of the same name exists at ANOTHER path. Another lane's delivery
+#     or a homonym: the grain is put on hold and the event names the path found (decision
+#     CoursIA c0396, 22/12). `create_anyway` on the re-offered line lifts the hold.
+# Fail-open: a git that does not answer launches, and the driver's own preflight decides.
+# The ref read is the shared clone's origin/main, which every launched driver fetches.
+SUPERSEDED_STATUS = "superseded"
+MAIN_TREE_TIMEOUT_S = 60
+
+
 def git_run(argv: list[str], timeout: float = 300) -> tuple[int, str]:
     """(returncode, stdout+stderr) of a git command; -1 when it could not run."""
     try:
@@ -1224,6 +1247,7 @@ class Scheduler:
                  git=None, claims=None, relay_get=None, seat=None):
         self.args = args
         self.git = git or git_run
+        self._main_tree: tuple[str, dict[str, list[str]]] | None = None
         # main() wires GuardClaims; left None, nothing is released (offline tests never
         # reach GitHub through a failed claimed grain).
         self.claims = claims
@@ -1329,7 +1353,9 @@ class Scheduler:
         20/11 on CoursIA#27314: the harness defect that failed the grain was fixed and merged
         (#509) while the scheduler kept it terminal for want of a gesture.
 
-        Only `failed` is re-offered. `done` delivered a PR, so running it again is a new grain
+        `failed` is re-offered, and `superseded` too: origin/main is then read again, so the
+        grain launches only if its target left it (or, for a notebook found at another path,
+        if the line says `create_anyway`). Nothing else is. `done` delivered a PR, so running it again is a new grain
         and not a retry. `orphaned` may still have a live driver, and its recovery is the
         reconciliation gesture. A generation raised on any other status is absorbed, so it
         can never fire later on a failure it was not written for. Attempts restart at 0
@@ -1340,7 +1366,7 @@ class Scheduler:
         """
         status = g.get("status")
         g["retry"] = retry
-        if status != "failed":
+        if status not in ("failed", SUPERSEDED_STATUS):
             # Say what was absorbed and what holds the grain, so the operator does not read
             # a silent event as "the park was released" (#1987).
             self._event("retry-ignored", key=key, retry=retry, status=status,
@@ -1351,6 +1377,7 @@ class Scheduler:
                     previous_verdict=g.get("last_verdict"))
         g.update({"status": "pending", "not_before": None, "attempts": 0,
                   "requeued": utcnow()})
+        g.pop("superseded_by", None)
         # A retry is a decision on a FAILED grain, usually after its spec or the harness
         # changed: it builds afresh, never from the trace of the run it replaces.
         g.pop("resume_from", None)
@@ -2372,6 +2399,11 @@ class Scheduler:
             self._event("worktree-kept", key=key, worktree=str(wt), reason=reason,
                         detail=detail.strip()[:300])
 
+        # A timed-out removal can leave a folder without .git. Git would otherwise
+        # walk up to the parent repository and report its status instead.
+        if not (wt / ".git").exists():
+            return kept("not-a-worktree")
+
         rc, out = self.git(["git", "-C", str(wt), "status", "--porcelain"])
         if rc != 0:
             return kept("status-failed", out)
@@ -2553,6 +2585,48 @@ class Scheduler:
         cap = int(getattr(self.args, "max_gate_refusals", 0) or 0)
         return cap > 0 and g.get("gate_refusals", 0) >= cap
 
+    def _main_notebooks(self) -> dict[str, list[str]] | None:
+        """{file name: [paths]} of the notebooks on origin/main, listed once per commit.
+
+        None = unmeasured (git failed or timed out, no such ref)."""
+        repo = str(self.args.repo)
+        rc, out = self.git(["git", "-C", repo, "rev-parse", "--verify", "origin/main"],
+                           timeout=MAIN_TREE_TIMEOUT_S)
+        sha = out.strip()
+        if rc != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            return None
+        if self._main_tree and self._main_tree[0] == sha:
+            return self._main_tree[1]
+        # -z: no quoting of the accented paths; the listing of the commit just read, not of
+        # a ref a concurrent fetch may have moved in between
+        rc, out = self.git(["git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", sha],
+                           timeout=MAIN_TREE_TIMEOUT_S)
+        if rc != 0:
+            return None
+        names: dict[str, list[str]] = {}
+        for path in out.split("\0"):
+            if path.endswith(".ipynb"):
+                names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+        self._main_tree = (sha, names)
+        return names
+
+    def _superseded_by(self, item: dict, g: dict) -> dict | None:
+        """What already delivers this creation on origin/main, or None to launch."""
+        if not (item.get("from_spec") or item.get("source_nb", self.args.source_nb)):
+            return None                 # a correction needs its target there
+        if g.get("resume_from") or g.get("deliver_from"):
+            return None                 # a build of ours waits on disk: its resume decides
+        names = self._main_notebooks()
+        if names is None:
+            return None
+        target = item["notebook"].replace("\\", "/")
+        found = names.get(target.rsplit("/", 1)[-1], [])
+        if target in found:
+            return {"where": "same-path", "paths": [target]}
+        if found and not item.get("create_anyway"):
+            return {"where": "moved", "paths": found[:5]}
+        return None
+
     def _launch(self, key: str, item: dict, cmd: list[str], now: float) -> None:
         proc = self.spawn(cmd)
         g = self.state["grains"][key]
@@ -2666,6 +2740,17 @@ class Scheduler:
                             held = "launch-gap"
                             held_extra["next_launch_in_s"] = round(wait, 1)
                             break
+                    grain = self.state["grains"][key]
+                    by = self._superseded_by(item, grain)
+                    if by:
+                        self._event(SUPERSEDED_STATUS, key=key, dry_run=self.args.dry_run, **by)
+                        if not self.args.dry_run:
+                            grain.update({
+                                "status": SUPERSEDED_STATUS, "finished": utcnow(),
+                                "superseded_by": by,
+                                "last_verdict": f"{SUPERSEDED_STATUS}:{by['where']}:"
+                                                f"{by['paths'][0]}"})
+                        continue
                     # The seat's semaphore (28/11): a slot is taken BEFORE the launch,
                     # and a seat that is full waits this tick (nothing is launched, the
                     # grain's state is untouched).
@@ -2731,6 +2816,8 @@ class Scheduler:
                                                 for g in self.state["grains"].values()),
                             failed=sum(g.get("status") == "failed"
                                        for g in self.state["grains"].values()),
+                            superseded=sum(g.get("status") == SUPERSEDED_STATUS
+                                           for g in self.state["grains"].values()),
                             parked=parked, ramp=self.state["ramp"])
                 return 0
             if self.args.watch:

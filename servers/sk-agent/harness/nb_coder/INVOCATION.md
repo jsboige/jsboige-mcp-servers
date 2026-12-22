@@ -299,7 +299,8 @@ Le même chemin par MCP depuis n'importe quel agent du siège :
 
 Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_ENGINE_METRICS`, `NBCODER_KERNEL_MAP`, `SK_AGENT_NB_CODER_HOME`,
-`NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3) :
+`NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3 ;
+`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —
@@ -313,6 +314,21 @@ un `origin/main` fraîchement récupéré (`refused-target-unresolved`), identif
 le claim, et sert l'agent par défaut sur un id vide). Trace + ligne de
 journal, sortie 2, remède sur stderr ; `NBCODER_PREFLIGHT_CREDENTIALS=0` désarme le seul
 contrôle de crédit. Détail : `harness/README.md` §Preflight refusals.
+
+**Worktree interrompu (22/12)** : un `git worktree add`/`remove` qui dépasse son budget (clone
+partagé en cours de `repack`) diffère le grain (`deferred-by-worktree-timeout`), il ne le tue
+plus (`crashed:TimeoutExpired`). Au lancement suivant, l'arbre à moitié écrit (témoin
+`<worktree>.partial`) et celui auquel il ne manque que des fichiers suivis par `HEAD` sont
+refaits ; un dossier **sans `.git`** est mis de côté sous `<worktree>.stale-<UTC>`, **jamais
+supprimé** — au siège de le relire puis de le retirer. Un arbre qui porte un fichier modifié
+ou non suivi reste refusé (`worktree-refused:dirty`).
+
+**Cible déjà sur `main` (22/12, ms#2316)** : une ligne de **création** (`source_nb` ou
+`from_spec`) dont la cible existe déjà sur `origin/main` finit `superseded`, sans lancement et
+hors du compte `failed`. `same-path` = livrée au même chemin. `moved` = un carnet du même nom
+existe à **un autre** chemin : grain mis en attente, chemin nommé dans l'événement et dans
+`last_verdict` ; si c'est un homonyme, reposer la ligne avec `"retry": N+1` et
+`"create_anyway": true`. `origin/main` illisible : le grain part, le prévol du pilote tranche.
 
 ## 5. Schedulé vs à-la-demande — un seul état
 
@@ -403,6 +419,7 @@ du driver, donc une valeur non entière ou < 1 refuse **tout** point d'entrée q
 - un `retry` **rajoute** la ligne si elle a quitté la file et la retient dans
   `fed_lines.json` ;
 - un grain `deferred` ne compte pas contre `CAP` ;
+- un grain `superseded` sort du suivi sans compter dans la série d'échecs ni être ré-offert ;
 - aucune ligne que le chargeur fermé du scheduler refuserait n'entre dans la file : c'est
   **son propre chargeur** (`nb_coder_scheduler.load_queue`) qui la juge, pas une seconde liste
   de règles tenue à la main — champ inconnu, type faux, mais aussi `issue` ou `notebook`
