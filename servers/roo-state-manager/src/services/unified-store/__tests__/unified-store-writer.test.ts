@@ -503,6 +503,24 @@ describe('PgUnifiedStoreWriter', () => {
       warn.mockRestore();
     });
 
+    test('a `__proto__` key of the payload survives the renaming of its neighbours', async () => {
+      const writer = createWriter();
+      await writer.init();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      // JSON.parse makes `__proto__` an own key; a plain `{}` copy would drop it.
+      const parameters = JSON.parse('{"__proto__":{"x":1},"\\u0000p":2}');
+      await writer.upsertMessages([createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', parameters }] })]);
+
+      const unnestCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('UNNEST')
+      );
+      expect((unnestCall![1][5] as string[])[0]).toBe(
+        '[{"name":"bash","parameters":{"__proto__":{"x":1},"\uFFFDp":2}}]'
+      );
+      warn.mockRestore();
+    });
+
     test('an object whose keys are clean is serialized unchanged, key order included', async () => {
       const writer = createWriter();
       await writer.init();
