@@ -374,11 +374,12 @@ def work(target, args, model, sandboxes):
             outcomes = base_run.get("outcomes", {})
             good = [t for t in tests if outcomes.get(t) == "passed" and t not in result.get("unstable", [])]
             failures = [(t, tests[t], base_run.get("details", {}).get(t, "")) for t in tests if outcomes.get(t) == "failed"]
-            if not base_run.get("errors") and not result.get("fatal"):
+            broken = no_run(result)
+            if not broken:
                 imports = merged
             else:
-                refused.append("the block does not load: %s" % str(base_run.get("errors") or result.get("fatal"))[-300:])
-                info["load_error"] = refused[-1][-200:]
+                refused.append(broken)
+                info["load_error"] = broken[-200:]
             info.update(passed=len(good), failed=len(failures), unstable=len(result.get("unstable", [])))
             before = sum(1 for k in kills.values() if k)
             for test in good:
@@ -423,8 +424,21 @@ def work(target, args, model, sandboxes):
     record["tests"] = {t: accepted[t] for t in accepted if t in chosen}
     record["helpers"] = {n: helpers[n] for t in record["tests"] for n in needs[t]}
     record["status"] = "ok" if deliverable(killed, len(mutants), len(chosen)) else "weak"
+    if not any(r["passed"] + r["failed"] + r.get("unstable", 0) for r in record["rounds"]):
+        # Nothing was executed: this says nothing about the function, nor about tests that found nothing.
+        record.update(status="no-run", reason=("; ".join(refused) or "the answer holds no test")[-300:])
     record["seconds"] = round(time.monotonic() - started, 1)
     return record
+
+
+def no_run(result):
+    """Why a block of tests gave no result; "" when it ran."""
+    base = result.get("base", {})
+    if result.get("fatal") or base.get("errors"):
+        return "the block does not load: %s" % str(base.get("errors") or result.get("fatal"))[-300:]
+    if base.get("timeout"):
+        return "the block never ends: one of its tests waits, or loops, on the real code"
+    return ""
 
 
 def freeze(args):

@@ -5,6 +5,7 @@ import ast
 import collections
 import importlib.util
 import json
+import queue
 import shutil
 import subprocess
 import sys
@@ -688,9 +689,42 @@ def test_ask_drops_a_test_that_fails_in_the_assembled_file(frozen):
     assert asked["function"] == ask_rows()[0]["function"] and "def test_c" in asked["prompt"]
 
 
+GOOD_ANSWER = "```python\ndef test_a():\n    assert mod.pick([1]) == [4]\n```"
+
+
+@pytest.mark.parametrize("answer, base, status, reason", [
+    (GOOD_ANSWER, {"outcomes": {}, "errors": ["SystemError: error return without exception set"]}, "no-run", "SystemError"),
+    (GOOD_ANSWER, {"outcomes": {}, "errors": [], "timeout": True}, "no-run", "never ends"),
+    ("I cannot help with that.", {}, "no-run", ""),
+    (GOOD_ANSWER, {"outcomes": {"test_a": "passed"}, "errors": []}, "weak", ""),
+    (GOOD_ANSWER, {"outcomes": {"test_a": "failed"}, "errors": []}, "weak", ""),
+])
+def test_a_function_whose_tests_never_ran_is_not_a_weak_one(tmp_path, answer, base, status, reason):
+    class Box:
+        def run(self, job):
+            if job.get("import_only"):
+                return {"outcomes": {"test_import": "passed"}}
+            return {"base": base, "unstable": [], "kills": {}}
+
+    class Model:
+        def ask(self, prompt, mode):
+            return {"text": answer, "finish": "stop", "in": 1, "out": 1, "seconds": 0.1}
+
+    (tmp_path / "a.py").write_text(SOURCE, "utf-8")
+    boxes = queue.Queue()
+    boxes.put(Box())
+    args = argparse.Namespace(repo_name="r", sha="abc", model="m", arm="", copy=tmp_path, mutants=30,
+                              modes=["off", "off"], enough=0.9)
+    row = driver.work({"path": "a.py", "function": "pick", "fingerprint": "f"}, args, Model(), boxes)
+    assert (row["status"], bool(row.get("reason"))) == (status, status == "no-run")
+    assert reason in row.get("reason", "")
+    shown, = ask.answer_for([row], "a.py", "abc", tmp_path, replay=lambda c, f: (set(), [], ""))["functions"]
+    assert shown.get("reason") == row.get("reason")
+
+
 def test_ask_gives_no_text_when_the_file_does_not_load(frozen):
     answer = ask.answer_for(ask_rows(), ask_rows()[0]["path"], "abc", frozen, replay=lambda c, f: (set(), ["x"], "boom"))
-    assert (answer["ok"], answer["text"], answer["replay"]) == (False, "", "boom")
+    assert (answer["ok"], answer["text"], answer["replay"]) == (False, "", "x; boom")
 
 
 def test_ask_engine_options_give_way_to_the_caller():

@@ -26,6 +26,9 @@ judges its own work: every decision is computed.
    again as a whole, and writes one file per module. It never writes over a file.
 
 A function is delivered when its tests detect at least 60 % of the modified versions.
+Otherwise its status says why: `weak` (tests ran, and detect too little), `no-run` (no test
+could be executed, so nothing was measured; `reason` gives the error), `unloadable` or
+`too-few-mutants`.
 
 ## One file, on demand
 

@@ -16,7 +16,9 @@ The last line printed is the answer:
      "tokens_out": 0, "seconds": 0}
 
 `ok` is true when `text` holds tests that pass on the code of this commit, replayed
-as a whole file. `to_review` lists tests that failed on the real code: an error of
+as a whole file. The status of a function is `ok`, `weak` (its tests detect too little),
+`too-few-mutants`, or, with a `reason`, `no-run` (no test could be executed: nothing was
+measured) and `unloadable` (the module does not load in the sandbox). `to_review` lists tests that failed on the real code: an error of
 the small model most of the time, a defect of the code sometimes. `review_prompts` are
 the ready questions for a model of a higher tier that tells one from the other;
 `delivered_prompts` are its questions on the tests of `text`: exact name, wrong behaviour recorded.
@@ -60,7 +62,7 @@ def answer_for(rows, path, sha, copy, out_dir=None, replay=assemble.replay, repo
     best = [r for (p, _), r in assemble.best_records(rows).items() if p == path]
     target = assemble.free_name(assemble.destination(path, out_dir), copy, repo or copy)
     relative = os.path.relpath(path, os.path.dirname(target) or ".").replace("\\", "/")
-    text, note = "", ""
+    text, note, errors = "", "", []
     dropped = set()
     for _ in range(2 if best else 0):
         text = assemble.render(path, best, relative, dropped, sha)
@@ -72,10 +74,11 @@ def answer_for(rows, path, sha, copy, out_dir=None, replay=assemble.replay, repo
     doubts = {key: items[:PER_FUNCTION] for key, items in triage.collect(rows).items()}
     return {
         "ok": bool(text), "sha": sha, "path": path, "test_file": target if text else "", "text": text,
-        "replay": note,
+        "replay": "; ".join([*errors, note]),
         "functions": [{"function": r["function"], "status": r["status"], "killed": r.get("killed", 0),
                        "mutants": r.get("mutants", 0), "tests": r.get("delivered", 0),
-                       "survivors": r.get("survivors", [])[:8]} for r in rows],
+                       "survivors": r.get("survivors", [])[:8],
+                       **({"reason": r["reason"]} if r.get("reason") else {})} for r in rows],
         "to_review": [{"function": name, "test": item["test"], "kind": what, "error": item["error"],
                        "code": item["code"]}
                       for (_, name), items in doubts.items() for what, item in items],
