@@ -37,7 +37,7 @@ cycle (~1 h) for remedies a deterministic pass applies itself:
      attestation(s) of the same pair that this branch added under the same
      lane (CoursIA#27855 review: an intermediate seal is not registry history).
   4. C# ports additionally REGISTER the new pair at delivery
-     (``twin_pairs.d/<slug>.yaml``, parity_level semantic, schema python/
+     (in ``twin_pairs.d/``, parity_level semantic, schema python/
      csharp -- a Rust notebook is not a schema member and lot 1 measured no
      Rust registration: Rust ports only re-seal the twin's existing pair).
      `semantic`, never `native-both`: the registry schema reserves
@@ -291,6 +291,11 @@ GUARDS = (
 )
 
 TWIN_PAIRS_DIR = Path("scripts/notebook_tools/twin_pairs.d")
+# The registry has two layouts (CoursIA#31742): flat (`<slug>.yaml` + `<slug>/`) and filed by
+# family (`<family>/<slug>.yaml` + `<family>/<slug>/`). In the second a folder can hold both the
+# attestations of one pair and the fiches of others: only the file NAME tells them apart.
+# Same rule as CoursIA `twin_pairs_layout.AUDIT_NAME_RE`.
+ATTESTATION_NAME_RE = re.compile(r"^\d{1,4}-20\d{2}-.*\.yaml$")
 
 # Differential conformance registry of the Rust ports (CoursIA Epic Origami
 # #26510, Pli 3): one YAML per triplet, read by the repo's own organ.
@@ -1162,17 +1167,25 @@ def _slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
 
 
+def registry_fiches(worktree: Path) -> list[Path]:
+    """The pair files of the registry at any depth, attestations and `_*` files left out."""
+    return sorted(f for f in (Path(worktree) / TWIN_PAIRS_DIR).rglob("*.yaml")
+                  if not f.name.startswith("_") and not ATTESTATION_NAME_RE.match(f.name))
+
+
+def attestation_dirs(worktree: Path, pair_name: str) -> list[Path]:
+    """Folders that may hold the attestations of a pair: beside its pair file, and the flat
+    place, where a pull request opened before the move still adds its own."""
+    root, slug = Path(worktree) / TWIN_PAIRS_DIR, _slug(pair_name)
+    return sorted({f.with_suffix("") for f in root.rglob(f"{slug}.yaml")} | {root / slug})
+
+
 def pair_member(worktree: Path, rel_path: str, key: str) -> str | None:
     """Value of `key:` of the registry pair whose PYTHON member is `rel_path`.
-    Flat scan, no yaml import (pair files are flat mappings; the name line is
+    Line scan, no yaml import (pair files are flat mappings; the name line is
     the list dash form `- name:`)."""
     rel_path = rel_path.replace("\\", "/")
-    d = worktree / TWIN_PAIRS_DIR
-    if not d.is_dir():
-        return None
-    for f in sorted(d.glob("*.yaml")):
-        if f.name.startswith("_"):
-            continue
+    for f in registry_fiches(worktree):
         text = f.read_text(encoding="utf-8", errors="replace")
         m_py = re.search(r"^\s+python:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
                          text, re.MULTILINE)
@@ -1196,12 +1209,7 @@ def find_twin_pair(worktree: Path, source_rel: str) -> str | None:
 def _csharp_member_exists(worktree: Path, nb_rel: str) -> bool:
     """True when `nb_rel` is already the csharp member of some registered pair."""
     nb_rel = nb_rel.replace("\\", "/")
-    d = worktree / TWIN_PAIRS_DIR
-    if not d.is_dir():
-        return False
-    for f in sorted(d.glob("*.yaml")):
-        if f.name.startswith("_"):
-            continue
+    for f in registry_fiches(worktree):
         text = f.read_text(encoding="utf-8", errors="replace")
         m = re.search(r"^\s+csharp:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
                       text, re.MULTILINE)
@@ -1271,12 +1279,17 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
         f"Parite semantic : portage ecrit a la main des deux cotes, sans moteur "
         f"externe nommable (le niveau natif des deux cotes en exige un par cote). "
         f"Aucun verdict de pont porte : jugement de premiere main, laisse a la review.\"\n")
-    dest = worktree / TWIN_PAIRS_DIR / f"{_slug(name)}.yaml"
-    if dest.exists():
-        return {"registered": False, "why": f"{dest.name} already exists"}
+    root, fiches = worktree / TWIN_PAIRS_DIR, registry_fiches(worktree)
+    file_name = f"{_slug(name)}.yaml"
+    if any(f.name == file_name for f in fiches):
+        return {"registered": False, "why": f"{file_name} already exists"}
+    # Once the registry is filed by family, a pair file at its root is a finding of the
+    # flat-directory guard. `family` is the folder of the notebook, a real one.
+    filed = any(f.parent != root for f in fiches)
+    dest = (root / family if filed else root) / file_name
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(entry, encoding="utf-8", newline="")
-    return {"registered": True, "file": (TWIN_PAIRS_DIR / dest.name).as_posix(),
+    return {"registered": True, "file": dest.relative_to(worktree).as_posix(),
             "pair": name}
 
 
@@ -1575,13 +1588,8 @@ def _nav_filter():
 
 def _pair_intent_fields(worktree: Path, pair_name: str) -> dict | None:
     """`python:` member (and siblings) of the registered pair `pair_name`,
-    read flat from `twin_pairs.d/*.yaml` intent files (no yaml import)."""
-    d = worktree / TWIN_PAIRS_DIR
-    if not d.is_dir():
-        return None
-    for f in sorted(d.glob("*.yaml")):
-        if f.name.startswith("_"):
-            continue
+    read line by line from the pair files (no yaml import)."""
+    for f in registry_fiches(worktree):
         text = f.read_text(encoding="utf-8", errors="replace")
         m = re.search(r"^(?:-\s+)?name:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text, re.MULTILINE)
         if not m or m.group(1).strip() != pair_name:
@@ -1598,8 +1606,8 @@ def _pair_intent_fields(worktree: Path, pair_name: str) -> dict | None:
 
 def _latest_attestation(worktree: Path, pair_name: str) -> dict | None:
     """The pair's last attestation (highest zero-padded index file)."""
-    d = worktree / TWIN_PAIRS_DIR / _slug(pair_name)
-    files = sorted(p for p in d.glob("*.yaml")) if d.is_dir() else []
+    files = sorted((p for d in attestation_dirs(worktree, pair_name) for p in d.glob("*.yaml")
+                    if ATTESTATION_NAME_RE.match(p.name)), key=lambda p: (p.name, p.as_posix()))
     if not files:
         return None
     out = {"file": files[-1].relative_to(worktree).as_posix()}
@@ -1908,13 +1916,13 @@ def branch_attestations(worktree: Path, pair_name: str, lane: str) -> list[str]:
     rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
     if rc != 0 or not base.strip():
         return []
-    pair_dir = (TWIN_PAIRS_DIR / _slug(pair_name)).as_posix() + "/"
-    rc, out = _git(worktree, "diff", "--name-only", "--diff-filter=A",
-                   base.strip(), "HEAD", "--", pair_dir)
+    rc, out = _git(worktree, "diff", "--name-only", "--diff-filter=A", base.strip(), "HEAD", "--",
+                   *(d.relative_to(worktree).as_posix() + "/"
+                     for d in attestation_dirs(worktree, pair_name)))
     if rc != 0:
         return []
     return [rel for rel in (ln.strip() for ln in out.splitlines())
-            if rel.endswith(".yaml") and (worktree / rel).is_file()
+            if ATTESTATION_NAME_RE.match(Path(rel).name) and (worktree / rel).is_file()
             and _attestation_by((worktree / rel).read_text(encoding="utf-8", errors="replace")) == lane]
 
 
@@ -1923,12 +1931,13 @@ def _attested(worktree: Path, pair_name: str) -> list[str]:
     itself (registering a side modifies it) nor the attestations a reseal removes."""
     proc = subprocess.run(
         ["git", "-C", str(worktree), "status", "--porcelain=v1", "-z", "--no-renames",
-         "--untracked-files=all", "--", (TWIN_PAIRS_DIR / _slug(pair_name)).as_posix()],
+         "--untracked-files=all", "--",
+         *(d.relative_to(worktree).as_posix() for d in attestation_dirs(worktree, pair_name))],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
     if proc.returncode != 0:
         return []
     return [entry[3:] for entry in proc.stdout.split("\0")
-            if entry.endswith(".yaml") and "D" not in entry[:2]]
+            if ATTESTATION_NAME_RE.match(entry.rsplit("/", 1)[-1]) and "D" not in entry[:2]]
 
 
 def _status(worktree: Path, path: str) -> list[str]:
