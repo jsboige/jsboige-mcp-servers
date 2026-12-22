@@ -568,12 +568,16 @@ class AsyncJobService:
             logger.info(f"Job {job.job_id} working directory: {work_dir}")
 
             # Démarrer le processus avec subprocess.Popen pour capture non-bloquante.
-            # #5490 : pas de ``stdin`` passé -> l'enfant hérite du handle
-            # d'entrée standard de l'hôte (le tube JSON-RPC du serveur MCP) ;
-            # aucun drapeau de création. Les deux sont consignés dans
-            # ``job.launch`` ci-dessous.
+            # #5490 : l'entrée standard est fermée. Sans ``stdin``, l'enfant
+            # hérite du tube JSON-RPC du serveur, qu'un fil de l'hôte lit en
+            # permanence ; sous Windows cette lecture en cours bloque toute
+            # opération de l'enfant sur le même tube, dès le démarrage de
+            # l'interpréteur ou pendant ``import papermill``, jusqu'au
+            # message suivant reçu par l'hôte. Aucun drapeau de création.
+            # Les deux sont consignés dans ``job.launch`` ci-dessous.
             process = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -589,7 +593,7 @@ class AsyncJobService:
                 )
             logger.info(
                 f"Job {job.job_id} launched: interpreter={conda_python} "
-                f"cwd={work_dir} pid={process.pid} stdin=inherited creationflags=0"
+                f"cwd={work_dir} pid={process.pid} stdin=devnull creationflags=0"
             )
 
             # Capturer stdout/stderr en continu
@@ -689,9 +693,8 @@ class AsyncJobService:
         arguments (le code du pilote et la valeur des paramètres sont
         masqués), le nombre de variables d'environnement -- leurs valeurs ne
         sont jamais recopiées, l'environnement porte des clés ; ``PYTHONPATH``
-        est gardé, c'est un chemin --, l'entrée standard et les drapeaux de
-        création (``Popen`` n'en passe aucun : l'enfant hérite du handle
-        d'entrée standard de l'hôte).
+        est gardé, c'est un chemin --, l'entrée standard (fermée, #5490) et
+        les drapeaux de création (``Popen`` n'en passe aucun).
         """
         masked: List[str] = []
         index = 0
@@ -712,10 +715,7 @@ class AsyncJobService:
             "cwd": str(work_dir),
             "pid": pid,
             "argv": masked,
-            "stdin": (
-                "inherited: Popen was called without stdin, the child got "
-                "the host process's stdin handle"
-            ),
+            "stdin": "devnull",
             "creationflags": 0,
             "env_var_count": len(env),
             "pythonpath": env.get("PYTHONPATH"),
@@ -1442,8 +1442,8 @@ class AsyncJobService:
         dans cet environnement est à regarder, avant papermill. Les témoins
         tournent après l'arrêt du processus du job (ses descendants sont tués
         au mieux ; le texte ne promet pas qu'ils ont disparu), sans lire son
-        entrée standard : c'est le contexte de lancement qui est testé, pas
-        ``stdin`` (écarté en banc, c.74). Un témoin qui dépasse sa borne est
+        entrée standard, fermée pour eux comme pour le job (#5490). Un
+        témoin qui dépasse sa borne est
         tué avec ses descendants (``_kill_witness``). ``None`` quand le job
         n'a pas de contexte de lancement (construit à la main, antérieur) :
         rien n'est inventé.

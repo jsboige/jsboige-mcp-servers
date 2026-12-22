@@ -251,6 +251,24 @@ function extractClaudeProjectName(taskId: string): string {
 }
 
 /**
+ * #5233 — relit depuis le store PG le corps d'une conversation que la source
+ * locale ne porte pas (session d'une autre machine), avec le budget de contenu
+ * du type de résumé. Même chargeur et même gate que `view` (#2191). Ne lève
+ * jamais : gate off, ligne absente ou PG injoignable → null (chemin local).
+ */
+async function loadPgBodyForSummarize(
+    taskId: string,
+    maxContentLength?: number
+): Promise<StoredConversation | null> {
+    try {
+        const { loadPgConversationBody } = await import('../../services/unified-store/conversation-list-store.js');
+        return await loadPgConversationBody(taskId, { maxContentLength });
+    } catch {
+        return null;
+    }
+}
+
+/**
  * Crée le bon getter de conversation selon la source
  * @param source 'roo' ou 'claude'
  * @param options Options de parsing (maxContentLength pour contrôler la troncature)
@@ -288,6 +306,15 @@ export function createConversationGetter(
                     requestCache.set(taskId, skeleton);
                     return skeleton;
                 }
+            }
+            // #5233 — conversation listée par le palier PG (session d'une autre
+            // machine) : aucun fichier local, mais `view` la sert depuis le
+            // unified store (#2191). Un miss ou une panne PG garde le
+            // comportement historique : null, puis « introuvable ».
+            const pgSkeleton = await loadPgBodyForSummarize(taskId, options?.maxContentLength);
+            if (pgSkeleton) {
+                requestCache.set(taskId, pgSkeleton);
+                return pgSkeleton;
             }
             requestCache.set(taskId, null);
             return null;

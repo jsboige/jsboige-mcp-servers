@@ -180,6 +180,12 @@ class FileUtils:
             os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -546,6 +552,12 @@ class FileUtils:
             os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -763,6 +775,12 @@ class FileUtils:
             os.chmod(tmp_name, mode)
             os.replace(tmp_name, path)
         except BaseException:
+            # A temp file that received a read-only mode cannot be unlinked on
+            # Windows: its write bit comes back first.
+            try:
+                os.chmod(tmp_name, mode | 0o200)
+            except OSError:
+                pass
             try:
                 os.unlink(tmp_name)
             except OSError:
