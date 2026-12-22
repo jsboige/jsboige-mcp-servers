@@ -1,8 +1,10 @@
 """Required failed MCPs must fail closed without leaking spawn details (#5309)."""
 import asyncio
 import ctypes
+import inspect
 import json
 import os
+import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -373,6 +375,24 @@ def child(tmp_path, monkeypatch):
         if _pid_alive(pid):
             import signal
             os.kill(pid, signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
+
+
+def test_mcp_sdk_private_launcher_contract():
+    """sk_agent keeps the child's handle through two private SDK functions.
+
+    The real-child tests below exercise them; this one names the cause when an SDK
+    upgrade inside ``mcp>=1.26,<2`` moves them or changes what they accept.
+    """
+    launcher = sk_agent._create_platform_compatible_process
+    assert inspect.iscoroutinefunction(launcher)
+    inspect.signature(launcher).bind(
+        "cmd", ["arg"], env={"A": "b"}, cwd=None, errlog=sys.stderr)
+    assert isinstance(sk_agent._get_executable_command(sys.executable), str)
+    # A native Windows process keeps its job here; its absence only skips the tree kill.
+    assert inspect.iscoroutinefunction(sk_agent.terminate_windows_process_tree)
+    with subprocess.Popen([sys.executable, "-c", ""], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as popen:
+        assert sk_agent.FallbackProcess(popen).popen is popen
 
 
 @pytest.mark.parametrize("cancel_first", [False, True])

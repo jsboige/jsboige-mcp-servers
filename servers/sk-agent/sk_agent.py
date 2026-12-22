@@ -4364,6 +4364,11 @@ class SKAgentManager:
     async def stop(self):
         """Clean up all resources.
 
+        Not bounded as a whole: ``_MCP_CLOSE_TIMEOUT_S`` covers the exit stack only.
+        The wait for the MCP owners before it has no timeout of its own. Each owner
+        stops its child in up to three steps of that budget, but a spawn already
+        under way is never cancelled, so its duration adds to the wait.
+
         The exit-stack close is guarded exactly like the forced plugin close
         (#4854): anyio raises RuntimeError when a cancel scope is exited from
         a different task than the one that entered it — at server shutdown
