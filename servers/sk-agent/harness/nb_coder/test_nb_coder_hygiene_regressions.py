@@ -46,3 +46,22 @@ def test_literal_advisory_does_not_block(tmp_path):
     assert any(f["rule"] == "twin-literal" for f in H.read_findings(src, dst))
     gate = D.rust_hygiene_gate(src, dst)
     assert gate["ok"] and gate["detail"]["measured"]
+
+
+def test_a_macro_the_contract_refuses_is_named_before_the_push():
+    """22/12, CoursIA#33745 cell 19: `panic!` on an incoherent transition passed every gate;
+    the consuming repo's contract C.1 refuses it. The reading is the contract's: a comment
+    does not count, a string does."""
+    def code(src):
+        return {"cell_type": "code", "source": src, "outputs": []}
+    rs = {"cells": [
+        {"cell_type": "markdown", "source": "`panic!` en prose"},
+        code("if tau > n { panic!(\"transition incohérente\"); }"),
+        code("// jamais de todo!() ici\n/* ni\nunimplemented!() */\nassert!(tau <= n, \"x\");"),
+        code("fn f(k: u8) -> u8 { match k { 0 => 1, _ => unreachable!() } }\ntodo!()"),
+        code("let s = std::panic::catch_unwind(|| 1);"),
+    ]}
+    found = H.hygiene_findings({"cells": []}, rs, rules={"failing-macro"})
+    assert [(f["cell"], f["rule"]) for f in found] == [(1, "failing-macro"), (3, "failing-macro")]
+    assert "assert!(condition" in found[0]["text"]
+    assert "`todo!`, `unreachable!`" in found[1]["text"]

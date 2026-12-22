@@ -8247,16 +8247,19 @@ def repo_guard_gates(repo: Path, rel: str, built_nb: Path, scratch: Path) -> lis
 
 
 def _shows_unit_result(cell: dict) -> bool:
-    """True when the cell's only displayed value is the unit `()` — an execute_result whose
-    data is text/plain `()` and nothing else. evcxr emits it whenever a cell ENDS with a
-    block (`for`/`while`/`if`/`{…}`) without a trailing `;` (measured 21/11)."""
+    """True when the cell displays the unit `()` — an execute_result whose text/plain is `()`,
+    alone or beside a figure. evcxr emits it whenever a cell ENDS with a block
+    (`for`/`while`/`if`/`{…}`) without a trailing `;` (measured 21/11). Beside a figure it is
+    the same defect: 14 cells drew an SVG and `()`, 53 drew an SVG alone (22/12), and the
+    verifier refused two ports for it while this gate read green."""
     if cell.get("cell_type") != "code":
         return False
     for o in cell.get("outputs") or []:
         if not isinstance(o, dict) or o.get("output_type") != "execute_result":
             continue
         data = o.get("data") or {}
-        if set(data) <= {"text/plain"} and _text(data.get("text/plain")).strip() == "()":
+        if (all(k == "text/plain" or k.startswith("image/") for k in data)
+                and _text(data.get("text/plain")).strip() == "()"):
             return True
     return False
 
@@ -8538,16 +8541,46 @@ def _spec_ref(args, issue: dict | None = None) -> str | None:
     return f"#{num}" if num else None
 
 
+def _rust_hygiene():
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def seal_rust_tails(nb_path: Path, rec: dict, stage: str) -> list[int]:
+    """Before an execution of a port in creation mode: `;` after the last block of a Rust cell
+    when that block is worth `()`. The gate `unit-result` asked the model for that one
+    character, a paid round at a time, and grains still died on it (22/12: #33659 after its
+    repair rounds; #33656, #33658 and #33660 at the verifier, the `()` beside a figure).
+    An edited notebook is left alone: its other cells are not ours to touch."""
+    if not rec.get("create_mode"):
+        return []
+    try:
+        if (_kernel_language(nb_path) or "").lower() != "rust":
+            return []
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cells = _rust_hygiene().seal_unit_tails(nb)
+        if cells:
+            nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
+                               encoding="utf-8")
+            rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
+        return cells
+    except (OSError, ValueError) as e:
+        rec.setdefault("unit_tails", []).append(
+            {"stage": stage, "error": f"{type(e).__name__}: {e}"[:200]})
+        return []
+
+
 def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
-    import importlib.util
     try:
-        path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
-        spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _rust_hygiene()
         # Literal matches include legitimate budgets and arithmetic constants.
-        blocking = mod.read_findings(src_nb, built_nb, rules={"python-banner"})
+        blocking = mod.read_findings(src_nb, built_nb,
+                                     rules={"python-banner", "failing-macro"})
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -10884,6 +10917,7 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
         if kid is None:
             rec["verdict"] = "kernel-start-failed"
             break
+        seal_rust_tails(scratch, rec, f"{stage}+{rnd}")
         rec["execution"] = await execute_cells(pm, scratch, kid, exec_targets)
         rnd += 1
         after = sum(1 for e in rec["execution"] if not e.get("ok"))
@@ -11014,8 +11048,9 @@ EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Toleranc
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
-    "rust-hygiene": "affiche l'environnement Rust réel et vérifie des invariants ou des "
-                    "résultats recalculés indépendamment, sans recopier les sorties Python",
+    "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
+                    "résultats recalculés indépendamment (sans recopier les sorties Python) et "
+                    "n'appelle aucune macro qui fait échouer le carnet",
     "machine-path": "un chemin local de machine (absolu) figure dans la cellule : remplace-le "
                     "par un chemin relatif au dépôt ou par un littéral de données",
     "svg-display": "la cellule doit AFFICHER une figure vectorielle SVG (sortie réelle), pas "
@@ -11658,6 +11693,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                         else:
                             code_idx = [i for i, c in enumerate(_cells(built_path))
                                         if c.get("cell_type") == "code"]
+                            seal_rust_tails(built_path, rec, f"6-revise+{rnd}")
                             rec["execution"] = await execute_cells(pm, built_path, kid, code_idx)
                             if code_idx and rec.get("execution") and args.repair_rounds > 0:
                                 await repair_kernel_errors(
@@ -11888,6 +11924,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
             rec["verdict"] = "kernel-start-failed"
         else:
             code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+            seal_rust_tails(built, rec, "operator-cells")
             rec["execution"] = await execute_cells(pm, built, kid, code_idx)
             rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
                                                {"action": "stop", "kernel_id": kid})
@@ -13337,6 +13374,8 @@ async def run(args, rec: dict) -> dict:
                             exec_targets = code_idx
                         elif mode == "plan":
                             exec_targets = [int(i) for i in exec_idx if int(i) in code_idx]
+                        if exec_targets:
+                            seal_rust_tails(scratch, rec, "3-execute")
                         rec["execution"] = (await execute_cells(pm, scratch, kid, exec_targets)
                                             if exec_targets else [])
                         # ---- repair loop on REAL kernel errors (repair_kernel_errors)

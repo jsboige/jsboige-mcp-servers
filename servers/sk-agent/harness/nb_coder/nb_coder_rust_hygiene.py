@@ -6,6 +6,10 @@ sometimes rewards -- the defects below:
 
 - `python-banner`     a Rust cell prints the version of a Python library, or « Imports OK :
                       numpy, matplotlib »;
+- `failing-macro`     `panic!`, `todo!`, `unimplemented!` or `unreachable!` in a code cell: the
+                      consuming repo's contract C.1 (`check_rust_notebook_contract.py`), which
+                      its CI enforces and no gate read before the push (22/12, CoursIA#33745
+                      cell 19: every gate was green on it);
 - `twin-literal`      advisory: an assertion may carry a number read in the twin's OUTPUTS;
                       legitimate budgets and arithmetic constants can match too;
 - `assert-no-abs`     `a - b < 1e-9` without `.abs()` holds for every b above a;
@@ -164,6 +168,110 @@ def _balanced(code: str, start: int) -> int:
         depth += (code[i] in "([{") - (code[i] in ")]}")
         i += 1
     return i
+
+
+# A cell whose last expression is a block displays the block's value, and evcxr displays the
+# unit value too: `()` under the output, or beside the figure. Measured on 22/12 over the 77
+# Rust runs of one conveyor: 24 cells, all ending with an unsealed `}`, none sealed.
+_BLOCK_HEAD = re.compile(r"(?:'\w+\s*:\s*)?(for|while|if|else|match|unsafe)?(?!\w)")
+_DIVERGES = re.compile(r"(?:^|[;}{])\s*(?:(?:panic|unreachable|todo|unimplemented)!|"
+                       r"(?:return|break|continue)\b|(?:std::)?(?:process::)?exit\b)")
+
+
+def _last_block(code: str) -> tuple[str, str] | None:
+    """`(head, body)` of the block that ends `code`: `if x > 0` and what is between its braces."""
+    code = code.rstrip()
+    if not code.endswith("}"):
+        return None
+    depth, start, opening = 0, 0, -1
+    for i, c in enumerate(code):
+        if c in "([{":
+            if not depth and c == "{":
+                opening = i
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if not depth and c == "}" and i < len(code) - 1:
+                start = i + 1
+        elif c == ";" and not depth:
+            start = i + 1
+    if depth or opening < start:
+        return None
+    head = re.sub(r"(?m)^\s*(?::.*|#!?\[[^\n]*\])$", " ", code[start:opening]).strip()
+    return head, code[opening + 1:-1].strip()
+
+
+def _is_unit_block(code: str) -> bool:
+    """The block that ends `code` is worth `()`. Says no whenever the text does not prove it."""
+    found = _last_block(code)
+    if found is None:
+        return False
+    head, body = found
+    m = _BLOCK_HEAD.match(head)
+    word = m.group(1) if m else None
+    if word is None and head:                      # `fn f()`, `struct S`, `Point`, `loop`
+        return False
+    if word in ("for", "while"):
+        return True
+    if _DIVERGES.search(_top_level(body)):         # `!` coerces to the type of the other arms
+        return False
+    if word == "match":
+        if any(_DIVERGES.search("{" + part.lstrip(" {"))
+               for part in re.split(r"=>", body)[1:]):
+            return False
+        body = body.rstrip(",").rstrip()
+        arrow = body.rfind("=>")
+        if re.match(r"=>\s*e?print(?:ln)?!\s*\(", body[arrow:] if arrow >= 0 else ""):
+            return True
+        return body.endswith("}") and _is_unit_block(re.sub(r"^.*=>", "", _last_arm(body), flags=re.S))
+    return not body or body.endswith(";") or _is_unit_block(body)
+
+
+def _top_level(body: str) -> str:
+    """The body without what its own brackets hold: a `return` inside a closure or a `break`
+    inside a loop says nothing of the block."""
+    out, depth = [], 0
+    for c in body:
+        depth -= c in ")]}"
+        if not depth:
+            out.append(c)
+        depth += c in "([{"
+    return "".join(out)
+
+
+def _last_arm(body: str) -> str:
+    """The last `pattern => { … }` of a `match` body."""
+    depth, start = 0, 0
+    for i, c in enumerate(body[:-1]):
+        depth += (c in "([{") - (c in ")]}")
+        if not depth and (c == "," or (c == "}" and "=>" in body[start:i])):
+            start = i + 1
+    return body[start:]
+
+
+def seal_unit_tail(src: str) -> str:
+    """The cell with `;` after its last block when that block is worth `()`: the same program,
+    without the stray `()`. A block whose value may be the display is left alone."""
+    code = split_rust(src)[0]
+    if not _is_unit_block(code):
+        return src
+    end = len(code.rstrip())
+    return src[:end] + ";" + src[end:]
+
+
+def seal_unit_tails(nb: dict) -> list[int]:
+    """Seal the code cells of a parsed notebook in place; the indexes that changed."""
+    done = []
+    for i, cell in enumerate(nb.get("cells") or []):
+        if cell.get("cell_type") != "code":
+            continue
+        src = _source(cell)
+        sealed = seal_unit_tail(src)
+        if sealed != src:
+            cell["source"] = (sealed.splitlines(keepends=True)
+                              if isinstance(cell.get("source"), list) else sealed)
+            done.append(i)
+    return done
 
 
 def _number(token: str) -> float | None:
@@ -492,6 +600,29 @@ def figures_out_of_frame(rs_cells: list) -> list[dict]:
     return out
 
 
+_FAILING_MACRO_RE = re.compile(r"\b(panic|unimplemented|todo|unreachable)!")
+
+
+def failing_macros(rs_cells: list) -> list[dict]:
+    """The contract's own reading (comments out, strings in), so that what passes here
+    passes there."""
+    out = []
+    for i, c in enumerate(rs_cells):
+        if c.get("cell_type") != "code":
+            continue
+        src = re.sub(r"/\*.*?\*/", " ", _source(c), flags=re.DOTALL)
+        src = "\n".join(line.split("//", 1)[0] for line in src.splitlines())
+        names = sorted({m.group(1) for m in _FAILING_MACRO_RE.finditer(src)})
+        if names:
+            said = ", ".join(f"`{n}!`" for n in names)
+            out.append({"cell": i, "rule": "failing-macro", "text": (
+                f"cellule {i} : {said} est refusé par le contrat des carnets Rust (C.1) ; pour "
+                "une incohérence, écris `assert!(condition, \"message\")` ; pour un exercice à "
+                "compléter ou un cas sans réponse, rends un `Option` (`None`) ou un `Result` ; "
+                "pour un bras de `match` impossible, rends une valeur neutre")})
+    return out
+
+
 def tracker_lines(rs_cells: list) -> list[dict]:
     return [{"cell": i, "rule": "tracker-line",
              "text": f"cellule {i} : supprime la ligne « Carnet issu de l'EPIC… », sans objet pour le lecteur"}
@@ -535,6 +666,7 @@ def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) ->
     py, rs = py_nb.get("cells") or [], rs_nb.get("cells") or []
     checks = {
         "python-banner": lambda: python_banners(rs),
+        "failing-macro": lambda: failing_macros(rs),
         "twin-literal": lambda: twin_literals(rs, py),
         "assert-no-abs": lambda: asserts_without_abs(rs),
         "parity-talk": lambda: parity_talk(rs, py),
