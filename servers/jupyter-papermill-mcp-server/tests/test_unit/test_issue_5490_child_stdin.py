@@ -22,7 +22,10 @@ import pytest
 import papermill_mcp
 
 SERVER_ROOT = Path(papermill_mcp.__file__).resolve().parents[1]
-LAUNCHERS = {"Popen", "run", "call", "check_call", "check_output", "create_subprocess_exec"}
+LAUNCHERS = {
+    "subprocess": {"Popen", "run", "call", "check_call", "check_output"},
+    "asyncio": {"create_subprocess_exec", "create_subprocess_shell"},
+}
 
 #: A host like the real one: a thread blocked on a read of its stdin, which
 #: the test keeps open and silent.  The driver is replaced by one print: the
@@ -78,7 +81,7 @@ def _launches(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
         owner = ast.unparse(node.func.value)
-        if node.func.attr in LAUNCHERS and owner in ("subprocess", "asyncio"):
+        if node.func.attr in LAUNCHERS.get(owner, ()):
             yield node
 
 
@@ -98,6 +101,7 @@ def test_every_launch_names_its_stdin(path):
 
 def test_the_scan_sees_the_known_launches():
     """The guard above is worth nothing if it finds no launch at all."""
+    assert [n.func.attr for n in _launches(ast.parse("import asyncio\nasyncio.run(main())\n"))] == []
     found = sum(
         1
         for p in (SERVER_ROOT / "papermill_mcp").rglob("*.py")
