@@ -1864,6 +1864,58 @@ def _loads_answer(s: str):
             raise exc from None
 
 
+# A tool call written as TEXT (22/12, ai-01, first day under Muse Glimmer 1.5). The model's
+# native tool markup reaches the driver raw when the request declared no tool: the engine
+# then runs no tool parser, and its reasoning parser hands the markup back as the answer.
+# Two grains of the ten launched that day died on it, each named after something else:
+#   CoursIA#33493 `stage2-truncated:0+h0`: both build answers were COMPLETE (21 646 and
+#     10 953 chars) and carried the cells as a call PARAMETER. An answer ending on
+#     `</atem:function_calls>` ends on neither a fence nor a brace, so it read as cut by
+#     max_tokens: bisected, then failed, with the format repair skipped;
+#   CoursIA#32531 `stage1-unparsed`: a genuine read request (`read_file`) on the closing
+#     round, where the tools are withdrawn. It holds no answer: the model is asked again.
+_ATEM_BLOCK_RE = re.compile(
+    r"<atem:function_calls>.*?</atem:function_calls>|<atem:invoke\b.*?</atem:invoke>", re.S)
+_ATEM_INVOKE_RE = re.compile(r"<atem:invoke\b[^<>]*>(.*?)</atem:invoke>", re.S)
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*>(.*?)</atem:parameter>', re.S)
+_ATEM_CLOSED_RE = re.compile(
+    r"</atem:(?:function_calls|invoke)>\s*(?:<\|(?:eom|eot)\|>\s*)*$")
+ATEM_CALL_ERROR = "appel d'outil écrit en texte, alors que ce tour n'a aucun outil"
+
+
+def text_tool_call(text: str) -> bool:
+    """The answer carries at least one CLOSED tool call written as text."""
+    return bool(_ATEM_BLOCK_RE.search(text or ""))
+
+
+def _cell_list(value) -> bool:
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(c, dict) and "idx" in c for c in value))
+
+
+def atem_answer(text: str) -> dict | None:
+    """The `{"cells": [...]}` answer a text tool call carries as a parameter, or None.
+
+    Only the cells contract is recognised: a list of objects that each carry an `idx`,
+    under whatever parameter name, or an object holding such a list. A genuine call (a path,
+    a repo, a cell's bare source) has none of these and is never mistaken for an answer. The
+    last call that qualifies wins, like the last fenced block."""
+    for body in reversed(_ATEM_INVOKE_RE.findall(text or "")):
+        for _name, raw in _ATEM_PARAM_RE.findall(body):
+            if raw.strip()[:1] not in ("{", "["):
+                continue
+            try:
+                value = _loads_answer(raw.strip())
+            except json.JSONDecodeError:
+                continue
+            if _cell_list(value):
+                return {"cells": value}
+            if isinstance(value, dict) and _cell_list(value.get("cells")):
+                return value
+    return None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -1887,6 +1939,18 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
             if isinstance(obj, dict):
                 return obj, ""
             return None, f"la réponse est un JSON {type(obj).__name__}, pas un objet"
+    call, fence = _ATEM_BLOCK_RE.search(text), text.find("```json")
+    if call and not 0 <= fence < call.start():
+        # The answer is what the model wrote OUTSIDE the call, else what the call carries.
+        # The brace slice never runs over the markup: on a one-cell parameter it would read
+        # the cell itself as the answer, an object without cells. A fence opened BEFORE the
+        # markup is the answer, and the markup may be the text of one of its cells: that
+        # case is read as any fenced answer, below.
+        outside, err = parse_json_report(_ATEM_BLOCK_RE.sub("", text))
+        if outside is not None:
+            return outside, ""
+        obj = atem_answer(text)
+        return (obj, "") if obj is not None else (None, ATEM_CALL_ERROR)
     err = ""
     for cand in _json_candidates(text):
         try:
@@ -3603,9 +3667,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         kept, missing = segment_keep_valid((part or {}).get("cells") or [], tranche)
         return kept, missing, part, env
 
-    def truncated(env: dict) -> bool:
-        r = (env.get("response") or "").rstrip()
-        return bool(r) and not (r.endswith("```") or r.endswith("}"))
+    truncated = looks_truncated
 
     def why_bisect(env: dict) -> str:
         """'truncated', 'timeout', 'capped' or '' — the three failures a smaller tranche can
@@ -6774,9 +6836,10 @@ def revise_timeout_refusal(env: dict, stage: str) -> str:
 def looks_truncated(env: dict) -> bool:
     """An answer cut by max_tokens ends inside the JSON, not on its fence or brace. Asking
     the model to re-emit it under the same budget would cut it again: that case is the
-    bisect's (create segments), never the format repair's."""
+    bisect's (create segments), never the format repair's. An answer that ends on a CLOSED
+    text tool call was not cut either (see `text_tool_call`)."""
     r = (env.get("response") or "").rstrip()
-    return bool(r) and not (r.endswith("```") or r.endswith("}"))
+    return bool(r) and not (r.endswith("```") or r.endswith("}") or _ATEM_CLOSED_RE.search(r))
 
 
 # A revision answer cut at its token cap WITH readable text (29/11, measured). CoursIA#29148,
@@ -7070,6 +7133,14 @@ FORMAT_REPAIR_PROMPT = (
     "de fond) dans un seul bloc ```json valide, sans texte autour. Dans les chaînes JSON : "
     "guillemet = \\\", retour à la ligne = \\n, tabulation = \\t, antislash = \\\\.{prev}")
 
+# The answer was a tool call written as text (ATEM_CALL_ERROR): there is no content to
+# re-emit, the model still owes the answer itself.
+TOOL_CALL_REPAIR_PROMPT = (
+    "Ta réponse précédente est un appel d'outil écrit en texte. Ce tour n'a AUCUN outil : "
+    "l'appel n'a pas été exécuté et ne le sera pas.\n\n"
+    "N'appelle plus d'outil. Rends maintenant la réponse demandée au message précédent, avec "
+    "ce que tu sais déjà, dans un seul bloc ```json valide, sans texte autour.{prev}")
+
 
 async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, env: dict,
                           conv: str | None, max_tokens: int | None = None,
@@ -7093,8 +7164,9 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     rconv = env.get("conversation_id") or conv
     # No conversation to continue: the model would not see the answer it must re-emit.
     prev = "" if rconv else f"\n\nRéponse à reprendre :\n{text}"
-    env2 = await sk_call_retry(session, args, rec, f"{stage}-format",
-                               FORMAT_REPAIR_PROMPT.format(err=err, prev=prev), rconv,
+    prompt = (TOOL_CALL_REPAIR_PROMPT.format(prev=prev) if err == ATEM_CALL_ERROR
+              else FORMAT_REPAIR_PROMPT.format(err=err, prev=prev))
+    env2 = await sk_call_retry(session, args, rec, f"{stage}-format", prompt, rconv,
                                max_tokens=max_tokens)
     obj2, err2 = parse_json_report(env2.get("response") or "")
     rec.setdefault("format_repairs", []).append(
