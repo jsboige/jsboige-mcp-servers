@@ -3776,9 +3776,12 @@ export class MessageManager {
           messagesRoot: this.messagesPath,
           lookbackDays,
           // #4131 B16 — do not open the undated pool while this process's
-          // inbox cache is still hydrating (or absent: under PG_PRIMARY the
-          // G: cache never builds, so undated healing is a non-primary job).
-          inboxHydrated: this.inboxCache !== null && !this.inboxCachePartial,
+          // inbox cache is still hydrating: the opens would compete with that
+          // rebuild. Under PG_PRIMARY (the default) the G: cache is not built,
+          // so there is nothing to wait for: waiting anyway left every message
+          // sent during a PG outage with an undated id as a file its recipient
+          // never saw (roo-extensions#5639).
+          inboxHydrated: isChannelPgPrimary() || (this.inboxCache !== null && !this.inboxCachePartial),
         });
         this.channelReconcileLastRun = { at, result };
         if (result.status === 'ok' && result.reconciled > 0) {
