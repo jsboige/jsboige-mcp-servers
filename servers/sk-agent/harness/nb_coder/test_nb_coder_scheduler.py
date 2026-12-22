@@ -736,6 +736,7 @@ def _sched_with_tree(tmp_path, git, verdict="built-executed-ok", rc=0, **over):
     sched.git = git
     wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
     wt.mkdir(parents=True)
+    (wt / ".git").touch()
     return sched, wt
 
 
@@ -770,6 +771,24 @@ def test_a_tree_holding_something_unique_is_kept(tmp_path, git, reason):
     assert not _events(sched, "worktree-released")
     if reason != "remove-failed":
         assert not _removes(git)
+
+
+def test_orphan_folder_does_not_inspect_parent_repo(tmp_path):
+    import subprocess
+
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    git = FakeGit()
+    sched = make_sched(tmp_path, [item(1)])
+    sched.git = git
+    wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
+    wt.mkdir(parents=True)
+    parent = subprocess.run(["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
+                            check=True, capture_output=True, text=True)
+    assert Path(parent.stdout.strip()).resolve() == tmp_path.resolve()
+    sched._release_worktree("#1:Dir/N1.ipynb", item(1))
+    assert _events(sched, "worktree-kept")[-1]["reason"] == "not-a-worktree"
+    assert git.calls == []
+    assert wt.exists()
 
 
 def test_keep_worktrees_flag_never_touches_the_tree(tmp_path):
