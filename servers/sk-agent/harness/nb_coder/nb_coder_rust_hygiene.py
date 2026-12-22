@@ -6,8 +6,8 @@ sometimes rewards -- the defects below:
 
 - `python-banner`     a Rust cell prints the version of a Python library, or « Imports OK :
                       numpy, matplotlib »;
-- `twin-literal`      an assertion carries a number read in the twin's OUTPUTS: the cell panics
-                      as soon as the learner changes a seed or a budget;
+- `twin-literal`      advisory: an assertion may carry a number read in the twin's OUTPUTS;
+                      legitimate budgets and arithmetic constants can match too;
 - `assert-no-abs`     `a - b < 1e-9` without `.abs()` holds for every b above a;
 - `parity-talk`       the notebook speaks of its own conformance check, or cites a cell number
                       of the source;
@@ -33,9 +33,42 @@ from pathlib import Path
 
 PY_LIBS = (r"numpy|matplotlib|networkx|scipy|pandas|pulp|nashpy|seaborn|scikit-learn|sklearn|"
            r"sympy|ortools|statsmodels|torch|tqdm|numba|plotly|pyspiel|open_spiel")
-_LIB_VERSION_RE = re.compile(rf"(?i)\b(?:{PY_LIBS})\b\s*(?:[:=v]|version)?\s*v?\d+\.\d+")
-_IMPORTS_OK_RE = re.compile(rf"(?i)\bimports?\b[^\n]{{0,20}}\b(?:ok|r[ée]ussis?|charg[ée]s?)\b[^\n]*?\b(?:{PY_LIBS})\b"
-                            rf"|\b(?:{PY_LIBS})\b[^\n]*?\b(?:charg[ée]e?s?|import[ée]e?s?|loaded)\b")
+
+# A line that ONLY announces an environment. One grammar for two gates: `rust-conformance`
+# drops these lines from both sides, `python-banner` refuses the Python ones in a Rust cell.
+# With a grammar each, copying `Imports OK : numpy` satisfied the first and failed the
+# second, and `Rust, bibliothèque standard seule` did the reverse (review of #2331, 22/12).
+# The WHOLE line has to be made of the words below: `numpy 2.4.4 : score=123` is a result.
+_W = r"[^\S\r\n]"
+_SEP = rf"(?:[,;|:=/()+&·•—–.!✓✔✅*-]|{_W})"
+_SEED = rf"(?:graine|seed){_W}*[:=]?{_W}*\d+"
+_VERSION = r"v?\d+\.\d+(?:\.\d+)?(?:[a-z]+\d*)?(?!\w|\.\d)"
+_ANNOUNCE = (r"imports?|import[ée]e?s?|loaded|ok|r[ée]ussis?|charg[ée]e?s?|pr[êe]te?s?|versions?|"
+             r"configuration|termin[ée]e?s?|environne?ment|et|and")
+
+
+def _env_line(names: str, others: str, needs: str) -> str:
+    """Pattern source of a line made of `names`, `others`, versions and a seed, and nothing
+    else; one of `names` and one of `needs` must be on it."""
+    token = rf"(?:(?:{names}|{others}|{_ANNOUNCE})(?!\w)|{_SEED}|{_VERSION})"
+    return (rf"(?im:^(?=[^\n]*\b(?:{names})\b)(?=[^\n]*(?:{needs}))"
+            rf"{_SEP}*{token}(?:{_SEP}+{token})*{_SEP}*\r?$)")
+
+
+# A bare list of libraries, or `numpy 12.34` in a timing table, announces nothing: a
+# three-part version, an import or a configuration has to be there.
+PY_ENV_LINE_SRC = _env_line(
+    PY_LIBS + r"|python",
+    r"itertools|dataclasses|collections|functools|typing|random|math|json|time|heapq|copy|abc|"
+    r"statistics|fractions|pathlib|stdlib|only|np|plt|nx|pd",
+    rf"\d\.\d+\.\d|\bimport|\bcharg|\bversion|\bloaded|\bconfiguration|\bpython{_W}*[:=]?{_W}*3\.")
+RUST_ENV_LINE_SRC = _env_line(
+    r"rust|rustc|evcxr",
+    r"std|stdlib|only|seule?s?|seulement|biblioth[èe]que|library|standard|sans|aucune?|crates?|externes?|"
+    r"[ée]dition|20\d\d",
+    r"")
+_PY_ENV_LINE_RE = re.compile(PY_ENV_LINE_SRC)
+_RUST_ENV_LINE_RE = re.compile(RUST_ENV_LINE_SRC)
 _NUM_RE = re.compile(r"(?<![\w.])\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?")
 _OUT_NUM_RE = re.compile(r"(?<![\w.])\d+(?:[ ,\u202f\u00a0]\d{3})+(?:\.\d+)?|(?<![\w.])\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _ASSERT_RE = re.compile(r"\b(?:debug_)?assert(?:_eq|_ne)?!\s*\(")
@@ -219,13 +252,28 @@ def asserts_without_abs(rs_cells: list) -> list[dict]:
     return out
 
 
+def _env_lines(cell: dict) -> list[str]:
+    """The Python environment lines this gate may refuse: those `rust-conformance` does not
+    compare. Everywhere in a figure cell, at the head of any other: further down the line is
+    compared with the twin's, and refusing it would ask for two outputs at once."""
+    lines = [ln.strip() for ln in stream_text(cell).splitlines() if ln.strip()]
+    if any("image/svg+xml" in (o.get("data") or {}) for o in cell.get("outputs") or []):
+        return [ln for ln in lines if _PY_ENV_LINE_RE.search(ln)]
+    head = []
+    for ln in lines:
+        if _PY_ENV_LINE_RE.search(ln):
+            head.append(ln)
+        elif not _RUST_ENV_LINE_RE.search(ln):
+            break
+    return head
+
+
 def python_banners(rs_cells: list) -> list[dict]:
     out = []
     for i, c in enumerate(rs_cells):
         if c.get("cell_type") != "code":
             continue
-        hit = next((ln.strip() for ln in stream_text(c).splitlines()
-                    if _LIB_VERSION_RE.search(ln) or _IMPORTS_OK_RE.search(ln)), None)
+        hit = next(iter(_env_lines(c)), None)
         if hit:
             out.append({"cell": i, "rule": "python-banner", "text": (
                 f"cellule {i} : la sortie Rust annonce « {hit[:90]} » ; imprime l'environnement de CE "
@@ -378,7 +426,10 @@ def _frame(svg: str) -> tuple[float, float, float, float] | None:
     head = svg[:svg.find(">") + 1]
     m = re.search(r"viewBox\s*=\s*[\"']([^\"']+)[\"']", head)
     if m:
-        parts = [float(x) for x in re.split(r"[\s,]+", m.group(1).strip()) if x]
+        try:
+            parts = [float(x) for x in re.split(r"[\s,]+", m.group(1).strip()) if x]
+        except ValueError:
+            return None
         return (parts[0], parts[1], parts[0] + parts[2], parts[1] + parts[3]) if len(parts) == 4 else None
     w, h = _num(head, "width"), _num(head, "height")
     return (0.0, 0.0, w, h) if w and h else None
@@ -480,17 +531,27 @@ def lost_paragraphs(rs_cells: list, py_cells: list) -> list[dict]:
         "rétablis-le (sans son renvoi à un ticket)")} for i, head in lost]
 
 
-def hygiene_findings(py_nb: dict, rs_nb: dict) -> list[dict]:
+def hygiene_findings(py_nb: dict, rs_nb: dict, rules: set[str] | None = None) -> list[dict]:
     py, rs = py_nb.get("cells") or [], rs_nb.get("cells") or []
-    found = (python_banners(rs) + twin_literals(rs, py) + asserts_without_abs(rs) + parity_talk(rs, py)
-             + redefined_functions(rs) + python_names(rs, py) + lost_docstrings(rs, py)
-             + figures_out_of_frame(rs) + tracker_lines(rs) + lost_paragraphs(rs, py))
+    checks = {
+        "python-banner": lambda: python_banners(rs),
+        "twin-literal": lambda: twin_literals(rs, py),
+        "assert-no-abs": lambda: asserts_without_abs(rs),
+        "parity-talk": lambda: parity_talk(rs, py),
+        "fn-redefined": lambda: redefined_functions(rs),
+        "python-name": lambda: python_names(rs, py),
+        "docstring-lost": lambda: lost_docstrings(rs, py),
+        "svg-out-of-frame": lambda: figures_out_of_frame(rs),
+        "tracker-line": lambda: tracker_lines(rs),
+        "paragraph-lost": lambda: lost_paragraphs(rs, py),
+    }
+    found = [f for name, check in checks.items() if rules is None or name in rules for f in check()]
     return sorted(found, key=lambda f: (f["cell"], f["rule"]))
 
 
-def read_findings(py_path: Path, rs_path: Path) -> list[dict]:
+def read_findings(py_path: Path, rs_path: Path, rules: set[str] | None = None) -> list[dict]:
     return hygiene_findings(json.loads(Path(py_path).read_text(encoding="utf-8")),
-                            json.loads(Path(rs_path).read_text(encoding="utf-8")))
+                            json.loads(Path(rs_path).read_text(encoding="utf-8")), rules)
 
 
 def main(argv: list[str] | None = None) -> int:

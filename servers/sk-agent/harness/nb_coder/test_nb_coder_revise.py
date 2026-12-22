@@ -624,6 +624,20 @@ def test_contested_only_is_a_verifiable_reply_not_an_unparsed_one(monkeypatch, t
         {"cell": 1, "why": "Les corpus Ciqual et RecipeML sont absents."}]
 
 
+def test_contested_gate_without_patch_remains_red(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    answer = '```json\n{"cells":[],"contested":[{"cell":1,"why":"acceptable"}]}\n```'
+    calls = _fake_engine(monkeypatch, [answer], [("approve", [])])
+    rec = _rejected_rec()
+    rec["verify"]["source"] = "gates"
+    rec["gate_repair"] = {"from": "gates-failed:rust-hygiene"}
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert rec["verdict"] == "gates-failed:rust-hygiene"
+    assert built.read_bytes() == before and not calls["verify"]
+    assert rec["revisions"][0]["contested"]
+
+
 @pytest.mark.parametrize("contested, findings, want", [
     ([{"cell": 2}], [{"cell": 10}], False),                # lifted: the reject moved
     ([{"cell": 2}], [{"cell": 10}, {"cell": 2}], True),      # still rejected on the contest

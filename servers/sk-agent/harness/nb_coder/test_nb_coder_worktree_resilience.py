@@ -222,6 +222,28 @@ def test_a_tree_git_cannot_read_is_never_rebuilt(monkeypatch, repo, tmp_path):
     assert (wt / "A.txt").read_text(encoding="utf-8") == "work\n"
 
 
+@pytest.mark.parametrize("folder_left", [True, False])
+def test_the_lock_a_killed_add_leaves_is_released(repo, tmp_path, folder_left):
+    wt = tmp_path / "wt"
+    assert D.prepare_worktree(repo, wt, False)["ok"] is True
+    git(repo, "worktree", "lock", "--reason", "initializing", str(wt))
+    D.worktree_partial_mark(wt).write_text("x", encoding="utf-8")
+    if not folder_left:
+        wt.rename(tmp_path / "preserved-wt")
+    got = D.prepare_worktree(repo, wt, False)
+    assert got["ok"] is True, got
+    assert (wt / "A.txt").is_file() and not D.worktree_partial_mark(wt).exists()
+
+
+def test_a_lock_that_is_not_ours_is_kept(repo, tmp_path):
+    wt = tmp_path / "wt"
+    assert D.prepare_worktree(repo, wt, False)["ok"] is True
+    git(repo, "worktree", "lock", "--reason", "kept by hand", str(wt))
+    got = D.prepare_worktree(repo, wt, True)
+    assert got["ok"] is False and got["refused"] == "rebuild-failed"
+    assert (wt / "A.txt").is_file()
+
+
 # ---------------------------------------------------------------- superseded (ms#2316)
 def _sched(tmp_path, items, repo, spawn=None, **over):
     queue = tmp_path / "queue.jsonl"

@@ -1336,43 +1336,125 @@ def _notebook_cells(path: Path) -> list[dict]:
     return json.loads(Path(path).read_text(encoding="utf-8")).get("cells") or []
 
 
+def _strict_yaml(text: str):
+    """The document, duplicate keys refused (PyYAML keeps the last one without a word); None
+    when it does not parse, or without PyYAML. Lazy: the rest of the module needs no YAML."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+
+    class Strict(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            keys = [self.construct_object(k, deep=True) for k, _ in node.value]
+            if len(keys) != len(set(map(str, keys))):
+                raise yaml.YAMLError("duplicate key")
+            return super().construct_mapping(node, deep=deep)
+    try:
+        return yaml.load(text, Loader=Strict)
+    except (yaml.YAMLError, ValueError, TypeError):
+        return None
+
+
+def _pair_mapping(doc) -> dict | None:
+    """The one pair of a file, written bare or as a one-item list."""
+    if isinstance(doc, list) and len(doc) == 1:
+        doc = doc[0]
+    return doc if isinstance(doc, dict) else None
+
+
+def _pair_nodes(text: str) -> dict | None:
+    """`{key: (key node, value node)}` of the pair, with the marks of its source text."""
+    import yaml
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    if isinstance(root, yaml.SequenceNode) and len(root.value) == 1:
+        root = root.value[0]
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        return None
+    return {k.value: (k, v) for k, v in root.value}
+
+
+def _insert_below(text: str, pos: int, line: str) -> str:
+    """`text` with `line` on its own row right after the row where a value ends at `pos`
+    (a multi-line scalar may close alone at column 0; the last row may have no newline)."""
+    row = text.rfind("\n", 0, pos) + 1
+    if row and not text[row:pos].strip():       # a block scalar ends at the start of the next row
+        at = row
+    else:
+        nl = text.find("\n", pos)
+        at = len(text) if nl < 0 else nl + 1
+    eol = "\r\n" if "\r\n" in text else "\n"
+    if at and text[at - 1] != "\n":
+        return text + eol + line
+    return text[:at] + line + eol + text[at:]
+
+
 def with_rust_side(text: str, nb_rel: str, note: str) -> str | None:
-    """The pair file with `rust:` declared and `note` appended to `known_differences`; None
-    when its shape is not one this function can extend without touching another line."""
-    lines = text.split("\n")
-    anchor = None
-    for key in ("csharp", "python"):
-        anchor = next((k for k, ln in enumerate(lines) if re.match(rf"^\s*{key}:\s*\S", ln)), None)
-        if anchor is not None:
-            break
-    if anchor is None:
+    """The pair file with `rust:` declared and `note` appended to `known_differences`, every
+    other byte kept; None when the result does not read back as exactly that.
+
+    Placed by the YAML marks, not by line shapes (22/12, 551 real files: a quoted item wrapped
+    at the dash column, or closed alone at column 0, took the note INSIDE its text)."""
+    old = _pair_mapping(_strict_yaml(text))
+    if old is None or "rust" in old:
         return None
-    pad = re.match(r"^\s*", lines[anchor]).group(0)
-    eol = "\r" if lines[anchor].endswith("\r") else ""
-    lines.insert(anchor + 1, f"{pad}rust: {nb_rel}{eol}")
-    item = f'"{note}"'
-    head = next((k for k, ln in enumerate(lines) if ln.rstrip() == f"{pad}known_differences:"), None)
-    if head is None:
-        if any(re.match(r"^\s*known_differences:", ln) for ln in lines):
-            return None                 # an inline list: not extended blindly
-        end = len(lines)
-        while end and not lines[end - 1].strip():
-            end -= 1
-        lines[end:end] = [f"{pad}known_differences:{eol}", f"{pad}  - {item}{eol}"]
-        return "\n".join(lines)
-    first = head + 1
-    m = re.match(r"^(\s*)- ", lines[first]) if first < len(lines) else None
-    if not m:
+    nodes = _pair_nodes(text)
+    anchor = nodes and next((nodes[k] for k in ("csharp", "python") if k in nodes), None)
+    if not anchor:
         return None
-    inner = m.group(1)
-    end = first
-    while end < len(lines) and (not lines[end].strip() or lines[end].startswith(f"{inner}- ")
-                                or lines[end].startswith(inner + " ")):
-        end += 1
-    while not lines[end - 1].strip():
-        end -= 1
-    lines.insert(end, f"{inner}- {item}{eol}")
-    return "\n".join(lines)
+    pad = " " * anchor[0].start_mark.column
+    value = nb_rel if re.fullmatch(r"[\w./-]+", nb_rel) else json.dumps(nb_rel, ensure_ascii=False)
+    item = json.dumps(note, ensure_ascii=False)
+    key, known = nodes.get("known_differences", (None, None))
+    new, rows = text, []
+    if key is None:
+        last = max((v for _, v in nodes.values()), key=lambda v: v.end_mark.index)
+        rows = [(last.end_mark.index, f"{pad}known_differences:"),
+                (last.end_mark.index, f"{pad}  - {item}")]
+    elif known.tag.endswith(":null"):
+        rows = [(key.end_mark.index, f"{pad}  - {item}")]
+    elif not known.tag.endswith(":seq"):
+        return None
+    elif known.flow_style:
+        at = known.end_mark.index - 1
+        new = text[:at] + (", " if known.value else "") + item + text[at:]
+    else:
+        rows = [(known.value[-1].end_mark.index, " " * known.start_mark.column + f"- {item}")]
+    for at, row in reversed(rows):              # same place twice: the second row goes first
+        new = _insert_below(new, at, row)
+    # The anchor sits above or below what was just written: read its mark again.
+    again = _pair_nodes(new) if _strict_yaml(new) is not None else None
+    if not again:
+        return None
+    new = _insert_below(new, again[anchor[0].value][1].end_mark.index, f"{pad}rust: {value}")
+    want = old | {"rust": nb_rel, "known_differences": [*(old.get("known_differences") or []), note]}
+    return new if _pair_mapping(_strict_yaml(new)) == want else None
+
+
+_HARNESS_NOTE = r"\d{4}-\d{2}-\d{2} \([^)]*, harnais nb_coder\) : côté Rust ajouté, "
+
+
+def with_fresh_note(text: str, nb_name: str, note: str) -> str:
+    """The pair file with the note THIS HARNESS wrote for `nb_name` rewritten from today's
+    measures: a revision that changes the cells left the first delivery's counts behind. A
+    note written or reworded by hand never matches, and a note that says the same thing keeps
+    its date: the file comes back byte-identical."""
+    pair = _pair_mapping(_strict_yaml(text)) or {}
+    known = pair.get("known_differences")
+    if not isinstance(known, list):
+        return text
+    mine = [k for k, item in enumerate(known) if isinstance(item, str)
+            and re.match(_HARNESS_NOTE + re.escape(nb_name) + ",", item)]
+    if not mine or known[mine[-1]][10:] == note[10:]:
+        return text
+    node = _pair_nodes(text)["known_differences"][1].value[mine[-1]]
+    if node.style in ("|", ">"):
+        return text
+    new = (text[:node.start_mark.index] + json.dumps(note, ensure_ascii=False)
+           + text[node.end_mark.index:])
+    want = pair | {"known_differences": [note if k == mine[-1] else item
+                                         for k, item in enumerate(known)]}
+    return new if _pair_mapping(_strict_yaml(new)) == want else text
 
 
 def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
@@ -1383,25 +1465,95 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
 
     Every issue of the Rust lots asks for it, and six PRs of six came back on 22/12 because
     the integration resealed Python and C# alone. Idempotent; a pair that already declares
-    another Rust notebook is left alone and said."""
+    another Rust notebook is left alone and said. `held`: the pair file on disk declares this
+    notebook. `file`: the pair file, only when it was written."""
     worktree = Path(worktree)
     nb_rel = nb_rel.replace("\\", "/")
+    out = {"declared": False, "held": False}
     if not is_rust_port(nb_rel):
-        return {"declared": False, "why": "not a Rust port"}
+        return out | {"why": "not a Rust port"}
     intent = _pair_intent_fields(worktree, pair_name)
     if not intent:
-        return {"declared": False, "why": "pair file not found"}
-    held = (intent.get("rust") or "").replace("\\", "/")
-    if held:
-        return {"declared": False, "why": "already declared" if held == nb_rel
-                else f"the pair declares another Rust notebook: {held}"}
+        return out | {"why": "pair file not found"}
     path = worktree / intent["file"]
     text = path.read_bytes().decode("utf-8")
-    new = with_rust_side(text, nb_rel, rust_side_note(worktree, nb_rel, source_rel, lane))
+    pair = _pair_mapping(_strict_yaml(text))
+    if pair is None:
+        return out | {"why": f"unreadable pair file: {intent['file']}"
+                      if importlib.util.find_spec("yaml")
+                      else "PyYAML is missing from this interpreter: the pair file cannot be extended"}
+    held = str(pair.get("rust") or "").replace("\\", "/")
+    if held and held != nb_rel:
+        return out | {"why": f"the pair declares another Rust notebook: {held}"}
+    note = rust_side_note(worktree, nb_rel, source_rel, lane)
+    if held:
+        new = with_fresh_note(text, Path(nb_rel).name, note)
+        if new == text:
+            return out | {"held": True, "why": "already declared"}
+        path.write_bytes(new.encode("utf-8"))
+        return out | {"held": True, "file": intent["file"], "why": "already declared, note refreshed"}
+    new = with_rust_side(text, nb_rel, note)
     if new is None:
-        return {"declared": False, "why": f"unknown shape: {intent['file']}"}
+        return out | {"why": f"unknown shape: {intent['file']}"}
     path.write_bytes(new.encode("utf-8"))
-    return {"declared": True, "file": intent["file"]}
+    return {"declared": True, "held": True, "file": intent["file"]}
+
+
+def declare_and_seal(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
+                     lane: str) -> dict:
+    """The end of an integration, shared by the driver's stage 5 and `_reseal_after`: declare
+    the Rust side, then seal. (22/12: stage 5 called the reseal alone, so every first
+    delivery left the pair without its Rust side.)
+
+    A refused seal takes the declaration back, byte for byte: a declared side without its
+    fingerprints is a red guard on main. `wrote` = the registry has something to commit;
+    `rust_held` = None outside a Rust port, else True when the pair declares this notebook
+    AND its last attestation carries it."""
+    worktree = Path(worktree)
+    intent = _pair_intent_fields(worktree, pair_name) or {}
+    path = worktree / intent["file"] if intent.get("file") else None
+    before = path.read_bytes() if path else None
+    side = register_rust_side(worktree, pair_name, nb_rel, source_rel, lane)
+    reseal = reseal_pair(worktree, pair_name, lane, nb_rel)
+    if side.get("file") and not reseal.get("ok"):
+        path.write_bytes(before)
+        side = {"declared": False, "held": side["held"] and not side["declared"],
+                "why": "reseal refused, the pair file was put back"}
+    held = None
+    if is_rust_port(nb_rel):
+        held = bool(side.get("held") and _rust_side_sealed(worktree, pair_name))
+    return {"rust_side": side, "reseal": reseal, "rust_held": held,
+            "wrote": bool(side.get("file") or reseal.get("audit_files"))}
+
+
+def rust_side_guard(sealed: dict) -> list[dict]:
+    """One red guard when the pair of a Rust port ends without that port: the branch is kept,
+    unpushed, instead of a PR that comes back for it."""
+    if sealed.get("rust_held") is not False:
+        return []
+    side, reseal = sealed.get("rust_side") or {}, sealed.get("reseal") or {}
+    why = side.get("why") or "the last attestation does not carry the Rust side"
+    if not reseal.get("ok"):
+        why += f" ; reseal: {reseal.get('why') or (reseal.get('tail') or '')[-200:]}"
+    return [{"guard": "rust-side", "cmd": "declare_and_seal", "rc": 1, "tail": why,
+             "timed_out": False}]
+
+
+def commit_registry(worktree: Path, message: str) -> dict:
+    """Commit what a seal wrote, so the guards read it at HEAD; `{"ok", "tail"}`."""
+    rc, out = _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
+    if rc == 0:
+        rc, out = _git(worktree, *GIT_IDENTITY, "commit", "-m", message)
+    return {"ok": rc == 0, "tail": out[-300:] if rc else ""}
+
+
+def registry_commit_guard(done: dict | None) -> list[dict]:
+    """A registry commit that failed is red too: the guards replayed on the working tree would
+    say green on a branch whose push carries no attestation."""
+    if not done or done.get("ok"):
+        return []
+    return [{"guard": "registry-commit", "cmd": "git commit", "rc": 1,
+             "tail": done.get("tail") or "", "timed_out": False}]
 
 
 _NAV_FILTER = None
@@ -1435,7 +1587,7 @@ def _pair_intent_fields(worktree: Path, pair_name: str) -> dict | None:
             continue
         fields = {"name": pair_name, "file": f.relative_to(worktree).as_posix()}
         for key in ("python", "csharp", "rust"):
-            mk = re.search(rf"^\s*{key}:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text,
+            mk = re.search(rf"^\s*{key}:\s*['\"]?([^'\"\n]+?)['\"]?(?:\s+#.*)?\s*$", text,
                            re.MULTILINE)
             if mk:
                 fields[key] = mk.group(1).strip()
@@ -1688,7 +1840,9 @@ def reseal_pair_from(worktree: Path, pair_name: str, lane: str, notebook: str | 
                       "superseded": dropped,
                       "tail": (proc.stdout or proc.stderr or "")[-400:]}
     chk = _run("--check")
-    if chk.returncode == 0:  # pair already sealed at HEAD: nothing to attest
+    # Already sealed at HEAD: nothing to attest -- unless the pair declares a Rust side that
+    # no attestation carries, which `--check` does not see.
+    if chk.returncode == 0 and _rust_side_sealed(worktree, pair_name):
         return out | {"ok": True, "rc": proc.returncode, "audit_files": [],
                       "skipped": "already sealed at HEAD",
                       "tail": (chk.stdout or chk.stderr or "")[-400:]}
@@ -1832,6 +1986,19 @@ ENV_BANNER_MAX_LINES = 6
 # on the FULL outputs, so a pattern that ignored the banner would make the checker
 # compare exactly what the gate had not measured.
 _IN_LINE_WS = r"[^\S\r\n]"      # a space or a tab INSIDE a line (never a line break)
+
+
+def _hygiene():
+    """The module of the hygiene gate (same folder): the grammar of an environment line is
+    its own, so that the two gates cannot ask for opposite outputs."""
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_rust_hygiene", Path(__file__).resolve().with_name("nb_coder_rust_hygiene.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_HYGIENE = _hygiene()
 # `name x.y.z`: a library or a crate followed by its three-part version. Three parts
 # on purpose: `x = 1.5, y = 2.5` is a result line, `numpy 2.5.2, matplotlib 3.10.8` is
 # not -- two named decimals must never read as a banner.
@@ -1839,8 +2006,9 @@ _VERSION_PAIR_SRC = (r"[A-Za-z_][\w.-]*(?:" + _IN_LINE_WS + r"*[:=]+" + _IN_LINE
                      + _IN_LINE_WS + r"+)v?\d+\.\d+\.\d+")
 # A line that announces the environment: the four shapes of ENV_BANNER_RE, read on ONE
 # line (`(?m:…)` keeps `^`/`$` line-scoped once the source sits inside a larger
-# pattern), and a line naming at least two `name x.y.z` anywhere on it (`Tete
-# compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`).
+# pattern), a line naming at least two `name x.y.z` anywhere on it (`Tete
+# compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`), and a line made of
+# nothing but an environment (`Imports OK : numpy`, `Rust, bibliothèque standard seule`).
 ENV_BANNER_LINE_SRC = (
     r"\bPython" + _IN_LINE_WS + r"+3\.\d+"
     r"|\bversion\b" + _IN_LINE_WS + r"*[:=]?" + _IN_LINE_WS + r"*v?\d+\.\d+"
@@ -1848,7 +2016,8 @@ ENV_BANNER_LINE_SRC = (
     r"v?\d+\.\d+\.\d+" + _IN_LINE_WS + r"*\r?$)"
     r"|(?m:^" + _IN_LINE_WS + r"*configuration" + _IN_LINE_WS + r"+"
     r"(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b)"
-    r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC)
+    r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC
+    + r"|" + _HYGIENE.PY_ENV_LINE_SRC + r"|" + _HYGIENE.RUST_ENV_LINE_SRC)
 ENV_BANNER_LINE_RE = re.compile(ENV_BANNER_LINE_SRC)
 # The skip every measure of a cell with a leading banner carries, right after `\A`:
 # leading blank lines, then at most ENV_BANNER_MAX_LINES banner lines (the rest of each
@@ -4368,9 +4537,9 @@ def sync_main(worktree: Path, notebook: str, source_nb: str, lane: str,
         return {"merge": merge, "integration": result,
                 "commit_error": out_c[-300:] if rc_c != 0 else None,
                 "guards": replay_guards(worktree, notebook)}
-    return {"merge": merge, "integration": result,
-            "reseal": _reseal_after(worktree, notebook, source_nb, lane, facts),
-            "guards": replay_guards(worktree, notebook)}
+    sealed = _reseal_after(worktree, notebook, source_nb, lane, facts) or {}
+    return {"merge": merge, "integration": result, "reseal": sealed,
+            "guards": replay_guards(worktree, notebook) + sealed.get("red", [])}
 
 
 def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
@@ -4381,23 +4550,21 @@ def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
     pair = find_twin_pair(worktree, source_nb)
     if not pair:
         return {"registered": reg, "why": "no pair to seal"}
-    side = register_rust_side(worktree, pair, notebook, source_nb, lane)
-    reseal = reseal_pair(worktree, pair, lane, notebook)
-    if side.get("declared") and not reseal.get("ok"):
-        # A declared side without its fingerprints is a red guard: nothing half-written.
-        _git(worktree, "restore", "--source=HEAD", "--staged", "--worktree", "--", side["file"])
-        side = {"declared": False, "why": "reseal refused, declaration withdrawn"}
-    if reg.get("registered") or side.get("declared") or reseal.get("audit_files"):
-        _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
-        msg = (f"Chore(twin-parity): rescelle « {pair} » après intégration "
-               f"({Path(notebook).stem})\n\nAttestation écrite en DERNIÈRE "
-               "opération, après carnet, ligne README et lien de navigation."
-               + (" Le côté `rust:` de la paire est déclaré, avec ses écarts connus."
-                  if side.get("declared") else "") + "\n\n"
-               f"Lane: {lane}\n"
-               "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n")
-        _git(worktree, *GIT_IDENTITY, "commit", "-m", msg)
-    return {"registered": reg, "rust_side": side, "reseal": reseal}
+    sealed = declare_and_seal(worktree, pair, notebook, source_nb, lane)
+    done = None
+    if reg.get("registered") or sealed["wrote"]:
+        done = commit_registry(worktree, (
+            f"Chore(twin-parity): rescelle « {pair} » après intégration "
+            f"({Path(notebook).stem})\n\nAttestation écrite en DERNIÈRE "
+            "opération, après carnet, ligne README et lien de navigation."
+            + RUST_SIDE_SENTENCE * bool(sealed["rust_side"].get("declared")) + "\n\n"
+            f"Lane: {lane}\n"
+            "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n"))
+    return {"registered": reg, "rust_side": sealed["rust_side"], "reseal": sealed["reseal"],
+            "red": rust_side_guard(sealed) + registry_commit_guard(done)}
+
+
+RUST_SIDE_SENTENCE = " Le côté `rust:` de la paire est déclaré, avec ses écarts connus."
 
 
 # ------------------------------------------------------------------ cli
@@ -4452,7 +4619,7 @@ def main(argv: list[str] | None = None) -> int:
         _git(wt, *GIT_IDENTITY, "commit", "-m", integration_commit_message(result, args.by))
     result["reseal"] = _reseal_after(wt, args.notebook, args.source_nb,
                                      args.by, facts)
-    result["guards"] = replay_guards(wt, args.notebook)
+    result["guards"] = replay_guards(wt, args.notebook) + (result["reseal"] or {}).get("red", [])
     print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
     return 0 if all(g["rc"] == 0 for g in result["guards"]) else 1
 

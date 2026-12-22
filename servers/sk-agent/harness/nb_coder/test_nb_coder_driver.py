@@ -678,12 +678,13 @@ def test_stage5_commit_carries_its_own_identity(tmp_path, monkeypatch):
     assert author.strip() == "nb-coder <nb-coder@nb-coder.invalid>"
     # <login>@users.noreply.github.com is attributed by GitHub to the REAL account
     # NB-Coder (id 54853046) — .invalid (RFC 2606) can never collide (vllm-a9).
-    # All three commit attempts (primary + the pre-commit auto-fix retry + the
-    # twin-parity reseal commit of the 21/11 repo integration) carry it: a
-    # source pin, because the retry path only runs when a hook rewrites.
+    # Both commit attempts (primary + the pre-commit auto-fix retry) carry it: a
+    # source pin, because the retry path only runs when a hook rewrites. The
+    # twin-parity commit is `nb_coder_integrate.commit_registry`'s, same identity.
     src = Path(d.__file__).read_text(encoding="utf-8")
     fn = src.split("def stage5_pr", 1)[1].split("\ndef ", 1)[0]
-    assert fn.count("*_GIT_IDENTITY") == 3, "a commit site lost its identity"
+    assert fn.count("*_GIT_IDENTITY") == 2, "a commit site lost its identity"
+    assert d._load_integrate_module().GIT_IDENTITY == d._GIT_IDENTITY
 
 
 # ---- stage5 commit retry after a pre-commit auto-fixer (CoursIA #27113 + #27102) ----
@@ -870,7 +871,7 @@ def test_the_published_kernel_prefers_the_execution_record_to_carried_metadata()
 def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards=None,
                             expect="pr-created", flags=None, drift=None,
                             nav_form=None, reseal=False, pr_branch="nbcoder/kernel-27947",
-                            refresh=None):
+                            refresh=None, rust_side=None):
     """Real branch, real commit, real push to a bare origin; gh and the repo
     integration are fakes that return what the caller wants to read back.
     `guards` is what the fake integration replayed; `drift` replaces the
@@ -930,8 +931,14 @@ def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards
             integrate=lambda *a, **k: integ,
             register_pair=register_pair,
             find_twin_pair=lambda *a: ("x.yaml" if reseal else None),
-            reseal_pair=lambda *a, **k: (sent.__setitem__("reseal_args", a),
-                                         {"audit_files": ["x.yaml"]})[1],
+            declare_and_seal=lambda *a: (sent.__setitem__("seal_args", a), {
+                "rust_side": dict(rust_side or {"declared": True, "held": True}),
+                "reseal": {"ok": True, "audit_files": ["x.yaml"]}, "wrote": True,
+                "rust_held": (rust_side or {}).get("held", True)})[1],
+            commit_registry=real.commit_registry,
+            registry_commit_guard=real.registry_commit_guard,
+            rust_side_guard=real.rust_side_guard,
+            RUST_SIDE_SENTENCE=real.RUST_SIDE_SENTENCE,
             replay_guards=lambda *a: list(guards or []),
             red_guards=real.red_guards))
     d.stage5_pr(args, rec, wt, built, {"issue": 27947}, None)
@@ -1314,16 +1321,34 @@ def test_stage5_reseal_commit_carries_the_lane_trailer(tmp_path, monkeypatch):
 
 
 
-def test_stage5_hands_the_port_path_to_the_reseal(tmp_path, monkeypatch):
-    """17/12 (CoursIA#32623, measured): called without the port's own path,
-    `reseal_pair` never tried its bounded nav-insertion filter
-    (`nb_coder_integrate.nav_filter_reseal`) -- every Rust port stayed red on
-    `twin-parity-changed` and the reseal was done by hand."""
+def test_stage5_declares_and_seals_with_the_port_path(tmp_path, monkeypatch):
+    """17/12 (CoursIA#32623, measured): called without the port's own path, the reseal never
+    tried its bounded nav-insertion filter, and every Rust port stayed red on
+    `twin-parity-changed`. 22/12: it was called alone, so every first delivery left the pair
+    without its `rust:` side. One shared call does both."""
     sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
                                    create_mode=True, nav_form={"form": "marked"},
                                    reseal=True)
-    assert sent["reseal_args"][1:] == ("x.yaml", "myia-po-2028:claudish",
-                                       "Series/Planners-05c-Rust.ipynb")
+    assert sent["seal_args"][1] == "x.yaml" and sent["seal_args"][4] == "myia-po-2028:claudish"
+    assert sent["seal_args"][2] == "Series/Planners-05c-Rust.ipynb"
+    assert sent["seal_args"][3].endswith("Planners-05c-Python.ipynb")
+    integ = sent["rec"]["pr"]["integration"]
+    assert integ["rust_side"]["declared"] and integ["reseal"]["ok"]
+    assert "Le côté `rust:` de la paire est déclaré" in sent["messages"][0]
+
+
+def test_stage5_holds_a_port_whose_pair_ends_without_its_rust_side(tmp_path, monkeypatch):
+    """Six PRs of six came back for it on 22/12. The repo's own guards are green on such a
+    pair: the harness says red itself, keeps the branch and pushes nothing."""
+    sent = _stage5_kernel_delivery(
+        tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE), create_mode=True, reseal=True,
+        nav_form={"form": "marked"}, expect="pr-integration-red:rust-side",
+        rust_side={"declared": False, "held": False, "why": "unknown shape: x.yaml"})
+    assert sent["remote_heads"] == "" and "body" not in sent
+    (guard,) = [g for g in sent["rec"]["pr"]["integration"]["guards"] if g["guard"] == "rust-side"]
+    assert "unknown shape: x.yaml" in guard["tail"]
+    assert "Le côté `rust:`" not in sent["messages"][0]
+
 
 _STALE_KERNEL_TRACE = {
     "plan": {"plan": []},

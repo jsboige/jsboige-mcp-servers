@@ -856,7 +856,9 @@ BANNER_NOTE = ("c0: lignes d'environnement (versions) en tête, non mesurées "
     ("Python 3.13.16, stdlib only", True),
     ("Z3 version : 4.16.0", True),
     ("Environnement pret : .NET=10.0.16, SDK 17.0.0", True),
-    ("numpy 1.26.4", False),                       # ONE version pair: a datum, not a banner
+    ("demo 1.26.4", False),                        # ONE version pair: a datum, not a banner
+    ("numpy 1.26.4", True),                        # a KNOWN library alone on its line is one
+    ("numpy 1.26.4 : score=123", False),           # ... and only alone: the rest is a result
     ("Tete compilee : myia_nb 0.1.0", False),
     ("Utilité finale: -0.0556", False),
     ("x = 1.5, y = 2.5", False),                   # two decimals, no name: a result
@@ -916,7 +918,7 @@ def test_rust_printing_only_its_banner_under_a_result_still_fails(tmp_path):
 
 def test_a_result_line_is_never_a_leading_banner():
     for first in ("Utilité finale: -0.0556", "Tete compilee : myia_nb 0.1.0",
-                  "numpy 1.26.4", "Monte-Carlo 0.94337  (10494 tirages autour de x)"):
+                  "demo 1.26.4", "Monte-Carlo 0.94337  (10494 tirages autour de x)"):
         text = first + "\nTotal : 3\n"
         assert nbci.drop_leading_env_banner(text) == (text, 0, 0), first
     assert nbci.drop_leading_env_banner(PY_BANNER + "x = 1\n") == ("x = 1\n", 1, 1)

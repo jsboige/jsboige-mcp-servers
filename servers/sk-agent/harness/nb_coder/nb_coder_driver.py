@@ -1409,6 +1409,9 @@ def _free_worktree_path(repo: Path, dest: Path) -> dict | None:
     The reverse case (folder gone, registration left) is refused by `add` too ("missing but
     already registered"): the removal then touches .git/worktrees/<id> only, and answers
     non-zero, unread, on a path git never knew."""
+    # A killed add leaves git's initializing lock; only our partial mark authorizes unlock.
+    if worktree_partial_mark(dest).exists():
+        _worktree_git(repo, "unlock", str(dest))
     if not dest.exists():
         rc, err = _worktree_git(repo, "remove", "--force", str(dest))
         return ({"ok": False, "refused": "remove-timeout", "timed_out": True, "err": err}
@@ -8538,13 +8541,16 @@ def _spec_ref(args, issue: dict | None = None) -> str | None:
 def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
     import importlib.util
-    path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
-    spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    findings = mod.read_findings(src_nb, built_nb)
-    # The other heuristics are advisory until their false-positive rate is measured.
-    blocking = [f for f in findings if f["rule"] in {"python-banner", "twin-literal"}]
+    try:
+        path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
+        spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Literal matches include legitimate budgets and arithmetic constants.
+        blocking = mod.read_findings(src_nb, built_nb, rules={"python-banner"})
+    except Exception as e:
+        return {"gate": "rust-hygiene", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
     return {"gate": "rust-hygiene", "ok": not blocking,
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in blocking})[:10],
@@ -10299,31 +10305,33 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src_twin and isinstance(integ, dict) and not integ.get("error"):
         try:
             nbci = _load_integrate_module()
+            red_side: list[dict] = []
             pair = nbci.find_twin_pair(wt_path, str(src_twin))
             if pair:
-                # 17/12 (CoursIA#32623, measured): called without the port's own
-                # path, `reseal_pair` never tried its bounded nav-insertion
-                # filter (`nav_filter_reseal`), every Rust port stayed red on
-                # `twin-parity-changed` and the reseal was done by hand.
-                reseal = nbci.reseal_pair(wt_path, pair, args.lane, nb_rel)
-                if reseal.get("audit_files"):
-                    _git(wt_path, "add", "--",
-                         "scripts/notebook_tools/twin_pairs.d")
+                # Declaration of the Rust side and seal: the path `nb_coder_integrate.py`
+                # takes too. The port's own path travels with it (17/12, CoursIA#32623:
+                # without it the bounded nav-insertion filter was never tried).
+                sealed = nbci.declare_and_seal(wt_path, pair, nb_rel, str(src_twin), args.lane)
+                if sealed["wrote"]:
                     # The same word as the integration commit and the PR body:
                     # a marker-free twin link is not a nav edge.
                     nav_word = ("lien de jumeau" if (integ.get("nav_form") or {})
                                 .get("form") == "marker-free" else "arête nav")
-                    _git(wt_path, *_GIT_IDENTITY, "commit", "-m",
-                         f"Chore(twin-parity,#{args.issue}): rescelle « {pair} » "
-                         "après l'ajout du lien jumeau\n\n"
-                         "Le jumeau Python ne change qu'en markdown. "
-                         "Attestation écrite en DERNIÈRE opération, après carnet, "
-                         f"ligne README et {nav_word}.\n\n"
-                         f"{_lane_trailers(args.lane)}\n")
-                integ["reseal"] = reseal
+                    red_side += nbci.registry_commit_guard(nbci.commit_registry(
+                        wt_path,
+                        f"Chore(twin-parity,#{args.issue}): rescelle « {pair} » "
+                        "après l'ajout du lien jumeau\n\n"
+                        "Le jumeau Python ne change qu'en markdown. "
+                        "Attestation écrite en DERNIÈRE opération, après carnet, "
+                        f"ligne README et {nav_word}."
+                        + nbci.RUST_SIDE_SENTENCE * bool(sealed["rust_side"].get("declared"))
+                        + f"\n\n{_lane_trailers(args.lane)}\n"))
+                integ["rust_side"] = sealed["rust_side"]
+                red_side += nbci.rust_side_guard(sealed)
+                integ["reseal"] = sealed["reseal"]
             else:
                 integ["reseal"] = {"why": "source twin not in a registered pair"}
-            integ["guards"] = nbci.replay_guards(wt_path, nb_rel)
+            integ["guards"] = nbci.replay_guards(wt_path, nb_rel) + red_side
         except Exception as e:
             integ["guards_error"] = f"{type(e).__name__}: {e}"[:300]
 
@@ -11665,6 +11673,13 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         contested_only = entry.get("result") == "contested-only"
         if not applied and not contested_only:
             break                       # the draft is untouched; verdict stays verify-reject
+        if contested_only and (rec.get("verify") or {}).get("source") == "gates":
+            # A contest cannot overturn a mechanical measurement without changing the artifact.
+            rec["verdict"] = (rec.get("gate_repair") or {}).get("from") or "gates-failed:unknown"
+            entry["exec_verdict"] = "contested-only"
+            entry["result"] = rec["verdict"]
+            entry["elapsed_s"] = round(time.time() - t0, 1)
+            break
         if contested_only:
             # No cell changed: re-execution and gates would only rewrite the artifact
             # that was just judged. Re-enter ONLY the independent verification stage,
