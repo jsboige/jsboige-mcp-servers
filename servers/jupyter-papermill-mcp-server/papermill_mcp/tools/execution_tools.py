@@ -346,7 +346,10 @@ def register_execution_tools(app: FastMCP) -> None:
 
             # Use asyncio to start the process
             process = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
             )
 
             # Give it a moment to start
@@ -400,13 +403,17 @@ def register_execution_tools(app: FastMCP) -> None:
                 # Kill jupyter-lab processes on Windows
                 subprocess.run(
                     ["taskkill", "/f", "/im", "jupyter-lab.exe"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     check=False,
                 )
             else:
                 # Kill jupyter-lab processes on Unix-like systems
                 subprocess.run(
-                    ["pkill", "-f", "jupyter-lab"], capture_output=True, check=False
+                    ["pkill", "-f", "jupyter-lab"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
                 )
 
             result = {"status": "stopped", "success": True}
