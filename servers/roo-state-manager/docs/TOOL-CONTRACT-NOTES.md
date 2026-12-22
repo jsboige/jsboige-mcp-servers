@@ -12,9 +12,13 @@ Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` an
 `roosync_diagnose` (lot 3), and by `codebase_search`, `roosync_compare_config` and
 `roosync_inventory` (lot 4). Lot 5 compacted the PARAMETER descriptions of
 `roosync_indexing`, `roosync_dashboard`, `conversation_browser` and `roosync_messages`
-(the bullets below carry what those descriptions used to state). Issue numbers are
-roo-extensions issues unless prefixed with
-`ms#`; `RX` and `CONS` labels are historical labels of the same tracker.
+(the bullets below carry what those descriptions used to state). Lot 6 (2026-12-22)
+removed the last issue references carried by published *parameter* descriptions,
+without touching the surrounding sentence: `roosync_search`, `read_vscode_logs`,
+`roosync_baseline`, `roosync_inventory`, `roosync_mcp_management` and
+`roosync_storage_management` — their sections below keep the numbers. Issue numbers
+are roo-extensions issues unless prefixed with `ms#`; `RX` and `CONS` labels are
+historical labels of the same tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
 
@@ -631,3 +635,69 @@ runs instead.
   `type="status"` for cross-machine presence.
 - `type="machines"`: `unknown` means absence of signal, not a confirmed outage; the
   `idle*` fields are vestigial and always empty.
+
+---
+
+<a id="roosync-search"></a>
+
+## roosync_search
+
+### Notes and pitfalls
+
+- `workspace`: NO default is applied — omitting it searches across ALL workspaces
+  (#3999; use `"*"` or `"all"` for an explicit cross-workspace search). This parameter
+  description carried the last of the published issue references removed in lot 6.
+- `reset_circuit_breaker`: resets the embeddings circuit breaker if armed — `diagnose`
+  action only (#2634); the reset reports the previous state (see
+  `services/task-indexer/VectorIndexer.ts`).
+
+---
+
+<a id="read-vscode-logs"></a>
+
+## read_vscode_logs
+
+### Notes and pitfalls
+
+- `lines` and `maxSessions` are bounded (#4002): `slice(-NaN)` and unbounded loops are
+  rejected; the bounds are schema fields (`lines` 1–10000 default 100, `maxSessions`
+  1–100 default 1), not conventions. Use 3–5 sessions for MCP startup errors.
+
+---
+
+<a id="roosync-baseline"></a>
+
+## roosync_baseline
+
+### Notes and pitfalls
+
+- `createChangelog`: updates `CHANGELOG-baseline.md`; the entry is dated `YYYY-MM-DD` in
+  the machine's LOCAL time (#4001), not UTC.
+- `source`: a backup file path (`sync-config.ref.backup.*` under `.rollback/`). Git tag
+  sources (`baseline-v*`) are rejected — restore-from-tag is unsupported
+  (#2983/#4001); the schema pattern `^(?!baseline-v)` enforces it.
+
+---
+
+<a id="roosync-mcp-management"></a>
+
+## roosync_mcp_management
+
+### Notes and pitfalls
+
+- `targetExtension` (read AND write path resolution): `"roo"` =
+  `RooVeterinaryInc.roo-cline`, `"zoo"` = `ZooCodeOrganization.zoo-code`. When omitted,
+  auto-detected via a filesystem probe (#2766 S2, #3006) — resolution happens at
+  construction time (env > filesystem probe > `roo` fallback), not frozen at module load
+  (#2766 W1, `services/RooSettingsService.ts`).
+
+---
+
+<a id="roosync-storage-management"></a>
+
+## roosync_storage_management
+
+### Notes and pitfalls
+
+- `dry_run`: applies to maintenance (`repair_bom`, `cache_rebuild`, `rebuild_index`).
+  Default `true` = simulation; pass `dry_run=false` to execute (#3984).
