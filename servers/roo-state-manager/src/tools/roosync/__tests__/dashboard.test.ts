@@ -2909,6 +2909,20 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     }
   };
 
+  // #2293 : attendre, SANS minuterie, qu'un appel SUT bloqué sur un verrou détenu
+  // par un tiers ait au moins échoué à le prendre. Preuve : la branche « détenu »
+  // d'acquireAppendLock lit le fichier de verrou après son EEXIST — or readFile
+  // est un vi.fn au niveau de la suite (mock module-level en tête de fichier).
+  // On laisse la boucle d'événements tourner (I/O réel) jusqu'à lire la preuve.
+  const waitForLockAttempt = async (lockPath: string, maxTurns = 2000): Promise<boolean> => {
+    const calls = vi.mocked(fsp.readFile).mock.calls;
+    const seen = () => calls.some(call => call[0] === lockPath);
+    for (let turns = 0; turns < maxTurns && !seen(); turns++) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return seen();
+  };
+
   it('status-write : verrou pris puis relâché, status persisté, aucun résiduel', async () => {
     const result = await roosyncDashboard({ action: 'write', type: 'global', content: '# Status v1' });
     expect(result.success).toBe(true);
@@ -2969,19 +2983,35 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     });
 
     // Un autre process détient le verrou : le read (et SON ack write-back)
-    // attend. Pendant l'attente, une "autre machine" append au fichier.
+    // attend. #2293 : plus de minuteries (150/250 ms) — sous charge du coureur,
+    // la re-lecture fraîche du read tombait dans la fenêtre « tronqué → écrit »
+    // de l'écriture concurrente et servait un état sans acquittement.
+    const lockPath = lockPathFor('global');
     const foreign = mkHolder('lock-holder');
-    await fsp.writeFile(lockPathFor('global'), JSON.stringify(foreign), 'utf8');
+    await fsp.writeFile(lockPath, JSON.stringify(foreign), 'utf8');
 
-    pendingTimers.push(setTimeout(() => { void injectMessageBlock('global', 'concurrent-m2', 'concurrent-machine', 'M2 append concurrent').catch(() => {}); }, 150));
-    pendingTimers.push(setTimeout(() => { void releaseAppendLock('global', foreign).catch(() => {}); }, 250));
+    vi.mocked(fsp.readFile).mockClear(); // les seeds ont lu ce verrou en le relâchant
+    let settled = false;
+    const pendingRead = roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' })
+      .then(result => { settled = true; return result; });
+    void pendingRead.catch(() => {}); // un rejet est lu par le await ci-dessous, jamais « unhandled »
+    try {
+      // Le read n'a pas rendu la main ET il a déjà échoué à prendre le verrou :
+      // il attend, il n'est pas passé sans verrou.
+      expect(await waitForLockAttempt(lockPath)).toBe(true);
+      expect(settled).toBe(false);
 
-    const start = Date.now();
-    const result = await roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' });
-    const waited = Date.now() - start;
+      // Pendant l'attente, une « autre machine » append au fichier. L'écriture
+      // est POSÉE EN ENTIER (await) avant de relâcher le verrou : la re-lecture
+      // fraîche ne peut plus tomber dans la fenêtre d'une écriture en cours.
+      await injectMessageBlock('global', 'concurrent-m2', 'concurrent-machine', 'M2 append concurrent');
+    } finally {
+      await releaseAppendLock('global', foreign).catch(() => {});
+    }
+
+    const result = await pendingRead;
 
     expect(result.success).toBe(true);
-    expect(waited).toBeGreaterThanOrEqual(200); // le read a attendu le verrou, pas fail-open immédiat
 
     // L'ack est posé (le but de l'auto-ACK)…
     const r1 = result.data?.intercom?.messages.find(m => m.id === 'r1-seed');

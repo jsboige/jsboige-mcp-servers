@@ -85,7 +85,7 @@ def resolve_effective_timeout(timeout: int, tier: int) -> int:
     When explicitly set by the caller, respect it.
     """
     if timeout == DEFAULT_TIMEOUT:
-        return {1: 60, 2: 180, 3: 300}.get(tier, DEFAULT_TIMEOUT)
+        return {1: 60, 2: 300, 3: 300}.get(tier, DEFAULT_TIMEOUT)
     return timeout
 
 
@@ -245,8 +245,9 @@ class TestResolveEffectiveTimeout:
     def test_tier1_default_gets_60(self):
         assert resolve_effective_timeout(120, 1) == 60
 
-    def test_tier2_default_gets_180(self):
-        assert resolve_effective_timeout(120, 2) == 180
+    def test_tier2_default_gets_300(self):
+        """#5514: 180 s cut a fixed tier-2 run (177.7 s measured) too close."""
+        assert resolve_effective_timeout(120, 2) == 300
 
     def test_tier3_default_gets_300(self):
         assert resolve_effective_timeout(120, 3) == 300
@@ -525,9 +526,10 @@ class TestTierRouting:
     def _runner_returning(self, response=None):
         runner = MagicMock()
         runner.run = AsyncMock(return_value={
-            "response": response or "review ok",
+            "response": response or '{"verdict": "APPROVE"}',
             "agents_used": ["integration-reviewer", "review-synthesizer-t2"],
             "conversation_type": "group_chat",
+            "models_used": ["glm-5.3"],
             "steps": [],
         })
         return runner
@@ -546,10 +548,66 @@ class TestTierRouting:
         runner.run.assert_awaited_once()
         assert runner.run.await_args.kwargs["conversation_id"] == "pr-review-tier2"
         manager.call_agent.assert_not_awaited()
-        assert out["response"] == "review ok"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert out["conversation_used"] == "pr-review-tier2"
         assert out["conversation_type"] == "group_chat"
         assert out["agents_used"] == ["integration-reviewer", "review-synthesizer-t2"]
+        # #5514: the conversation's models stand for the single model_used
+        assert out["model_used"] == "glm-5.3"
+
+    def test_tier2_model_used_joins_distinct_models(self):
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        runner = self._runner_returning()
+        runner.run = AsyncMock(return_value={
+            "response": '{"verdict": "APPROVE"}',
+            "agents_used": ["a", "b", "c"],
+            "conversation_type": "group_chat",
+            "models_used": ["glm-5.3", "glm-5.3-flash"],
+            "steps": [],
+        })
+        out = self._run(2, runner, manager)
+        assert out["model_used"] == "glm-5.3, glm-5.3-flash"
+
+    def test_tier2_answer_without_verdict_is_a_typed_error(self):
+        """#5514: measured on ms#2248 — both reviewers' final tool-less call
+        announced tool calls instead of reviewing, and the synthesizer
+        echoed them; that text left as `response` reads as a review."""
+        preamble = "I'll fetch PR #2248 data to synthesize the review."
+        runner = self._runner_returning(response=preamble)
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, runner, manager)
+        assert "response" not in out
+        assert out["error_code"] == "no_verdict"
+        assert out["raw_response"] == preamble
+        assert out["conversation_used"] == "pr-review-tier2"
+        assert out["tier"] == 2
+
+    def test_tier2_refusal_naming_the_word_verdict_is_no_verdict(self):
+        """#5514 (pre-review P2): the bare word is not a verdict — a refusal
+        that names it must not pass for a successful review."""
+        refusal = "I could not read the diff, so no verdict can be issued."
+        runner = self._runner_returning(response=refusal)
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, runner, manager)
+        assert "response" not in out
+        assert out["error_code"] == "no_verdict"
+        assert out["raw_response"] == refusal
+
+    def test_tier2_verdict_field_forms_are_reviews(self):
+        """#5514: the synthesizer's JSON key and a `Verdict:` line (any case,
+        Markdown emphasis allowed) are both a verdict field."""
+        for answer in ('{"verdict": "APPROVE"}', "{'verdict' : 'COMMENT'}",
+                       "VERDICT: CONCERNS", "**Verdict:** REQUEST_CHANGES",
+                       "verdict = APPROVE"):
+            runner = self._runner_returning(response=answer)
+            manager = MagicMock()
+            manager.call_agent = AsyncMock()
+            out = self._run(2, runner, manager)
+            assert "error_code" not in out, answer
+            assert out["response"] == answer
 
     def test_tier3_calls_conversation_runner_with_preset(self):
         manager = MagicMock()
@@ -602,11 +660,22 @@ class TestTierRouting:
         assert "error" in out
         assert "empty model response" in out["error"]
 
+    def test_tier2_empty_runner_response_is_a_typed_error(self):
+        """#5531: the empty-answer branch carried no error_code, against the
+        docstring contract (empty_model_response). A tier >= 2 recovery that
+        answers empty again lands here; callers must be able to branch on it."""
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, self._runner_returning(response="   "), manager)
+        assert "error" in out
+        assert out["error_code"] == "empty_model_response"
+        assert "response" not in out
+
     @staticmethod
     def _slow_runner(delay_s: float):
         async def slow_run(**kwargs):
             await asyncio.sleep(delay_s)
-            return {"response": "late review", "agents_used": [],
+            return {"response": '{"verdict": "APPROVE"}', "agents_used": [],
                     "conversation_type": "group_chat", "steps": []}
         runner = MagicMock()
         runner.run = slow_run
@@ -629,6 +698,7 @@ class TestTierRouting:
         out = self._run_with_timeout(tier, self._slow_runner(5), timeout=1)
         assert "error" in out
         assert "timed out after 1s" in out["error"]
+        assert out["error_code"] == "timeout"
         assert "response" not in out
         assert out["tier"] == tier
         assert out["timeout_used"] == 1
@@ -636,14 +706,59 @@ class TestTierRouting:
 
     def test_runner_within_timeout_is_served(self):
         out = self._run_with_timeout(2, self._slow_runner(0.05), timeout=5)
-        assert out["response"] == "late review"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert "error" not in out
 
     def test_zero_timeout_does_not_bound_the_runner(self):
         """0 = no limit, as for run_conversation."""
         out = self._run_with_timeout(2, self._slow_runner(0.2), timeout=0)
-        assert out["response"] == "late review"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert "error" not in out
+
+
+class TestTierTimeoutPinnedAgainstProduction:
+    """#5531: the tier-2 default timeout is pinned on the REAL review_pr.
+
+    TestResolveEffectiveTimeout above asserts a test-local copy of the
+    mapping: reverting sk_agent.py to `{2: 180}` (measured 19/12 on ms#2266)
+    left this file at 87/87 passed. Here review_pr itself runs and the timeout
+    it hands asyncio.wait_for is read back."""
+
+    @staticmethod
+    def _wait_for_timeout(tier, **kwargs):
+        seen = {}
+
+        class _FakeAsyncio:
+            TimeoutError = sk_agent.asyncio.TimeoutError
+
+            @staticmethod
+            async def wait_for(coro, timeout=None):
+                seen["timeout"] = timeout
+                coro.close()
+                return {"response": '{"verdict": "APPROVE"}', "agents_used": [],
+                        "conversation_type": "group_chat", "steps": []}
+
+        runner = MagicMock()
+        runner.run = AsyncMock(return_value={})
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        with patch("sk_agent._get_manager", AsyncMock(return_value=manager)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)), \
+             patch("sk_agent.asyncio", _FakeAsyncio):
+            out = json.loads(asyncio.run(
+                review_pr(repo="x", pr_number=7, tier=tier, **kwargs)
+            ))
+        return seen["timeout"], out
+
+    @pytest.mark.parametrize("tier", [2, 3])
+    def test_default_timeout_is_300(self, tier):
+        timeout, out = self._wait_for_timeout(tier)
+        assert timeout == 300
+        assert out["response"] == '{"verdict": "APPROVE"}'
+
+    def test_explicit_timeout_is_respected(self):
+        timeout, _ = self._wait_for_timeout(2, timeout=45)
+        assert timeout == 45
 
 
 # --- roo-extensions#5335: tier 1 reviews a diff the server fetches -----------
@@ -698,7 +813,7 @@ class TestTier1InjectedDiff:
         )
         runner = MagicMock()
         runner.run = AsyncMock(return_value={
-            "response": "review ok",
+            "response": '{"verdict": "APPROVE"}',
             "agents_used": [],
             "conversation_type": "group_chat",
         })
@@ -718,14 +833,73 @@ class TestTier1InjectedDiff:
         assert "Use the GitHub tools to fetch the PR diff" not in prompt
         assert "response" in out and "error" not in out
 
-    def test_tier2_keeps_the_tool_fetching_prompt(self, _tier1_diff):
-        """Tiers >= 2 legitimately explore with tools: unchanged."""
-        out, mgr, runner = self._run(tier=2)
+    def test_tier2_prompt_carries_the_fetched_diff(self, _tier1_diff):
+        """#5514: tier 2 reviews the server-fetched diff and keeps its capped
+        tool rounds for the surrounding context (19/12: the reviewer never
+        answered inside 300 s, 3/3)."""
+        out, _mgr, runner = self._run(tier=2)
+        prompt = runner.run.await_args.kwargs["prompt"]
+        _tier1_diff.assert_awaited_once_with("o/r", 5335)
+        assert "<pr_diff>" in prompt and DIFF_5335 in prompt
+        assert "Do not fetch it again" in prompt
+        assert (
+            "Use the GitHub tools to fetch the PR diff, files, and metadata."
+            not in prompt
+        )
+        assert out["response"] == '{"verdict": "APPROVE"}'
+        assert out["diff_chars"] == len(DIFF_5335)
+        assert out["diff_truncated"] is False
+
+    def test_tier2_truncated_completion_is_a_typed_error(self, _tier1_diff):
+        """#5514: a completion that stopped at its output cap reaches the
+        caller as error_code=truncated, with its agent, ceiling and usage."""
+        mgr = MagicMock()
+        mgr.call_agent = AsyncMock()
+        runner = MagicMock()
+        runner.run = AsyncMock(return_value={
+            "error": "agent 'integration-reviewer' completion stopped at its "
+            "output cap (finish_reason=length, completion_tokens=8000, "
+            "max_tokens=8000)",
+            "error_code": "truncated",
+            "truncated_agent": "integration-reviewer",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 8000},
+            "max_tokens": 8000,
+        })
+        with patch("sk_agent._get_manager", AsyncMock(return_value=mgr)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)):
+            out = json.loads(asyncio.run(
+                review_pr(repo="o/r", pr_number=5335, tier=2)
+            ))
+        assert out["error_code"] == "truncated"
+        assert out["truncated_agent"] == "integration-reviewer"
+        assert out["max_tokens"] == 8000
+        assert out["usage"] == {"prompt_tokens": 100, "completion_tokens": 8000}
+        assert "response" not in out
+        assert out["tier"] == 2
+        assert mgr.call_agent.assert_not_awaited() is None
+
+    def test_tier2_failed_diff_fetch_is_a_typed_error(self, monkeypatch):
+        """#5514: no silent fall back to the tool-fetching prompt — the
+        conversation is not started."""
+        monkeypatch.setattr(sk_agent, "_fetch_review_diff", AsyncMock(return_value={
+            "error": "diff fetch failed — HTTP 404",
+            "error_code": "diff_fetch_failed",
+            "detail": "HTTP 404",
+        }))
+        out, _mgr, runner = self._run(tier=2)
+        assert out["error_code"] == "diff_fetch_failed"
+        assert out["tier"] == 2
+        assert "response" not in out
+        runner.run.assert_not_awaited()
+
+    def test_tier3_keeps_the_tool_fetching_prompt(self, _tier1_diff):
+        """Tier 3 (deep review) still fetches everything through tools."""
+        out, _mgr, runner = self._run(tier=3)
         prompt = runner.run.await_args.kwargs["prompt"]
         assert "Use the GitHub tools to fetch the PR diff, files, and metadata." in prompt
         assert "<pr_diff>" not in prompt and DIFF_5335 not in prompt
         _tier1_diff.assert_not_awaited()
-        assert out["response"] == "review ok"
+        assert out["response"] == '{"verdict": "APPROVE"}'
         assert "diff_truncated" not in out and "diff_chars" not in out
 
     def test_tier1_first_call_answer_is_a_verdict(self, _tier1_diff):

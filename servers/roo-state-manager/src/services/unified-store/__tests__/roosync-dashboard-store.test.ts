@@ -488,6 +488,101 @@ describe('PgUnifiedStoreWriter.syncRooSyncDashboard SQL shape', () => {
     expect(String(journalCall![0])).toContain('tags = EXCLUDED.tags');
   });
 
+  // ─── #5461 — ONE row per conflict key before the UNNEST ────────────
+
+  const DUP_ID = 'myia-po-2025:roo-extensions:ic-20260821T0900-a1b2';
+  const OTHER_ID = 'myia-po-2026:roo-extensions:ic-20260821T0930-e5f6';
+
+  function journalCall(): (string | unknown[])[] | undefined {
+    return mockQuery.mock.calls.find(c => String(c[0]).includes('INSERT INTO roosync_dashboard_messages'));
+  }
+
+  test('#5461: a message_id the batch carries twice reaches UNNEST once — the LAST occurrence, on the live path', async () => {
+    const droppedBefore = writer.getMetrics().dashboardDuplicatesDropped;
+    const outcome = await writer.syncRooSyncDashboardChecked(sampleDashboardRow(), [
+      sampleMessageRow({ content: '[CLAIMED] first occurrence' }),
+      sampleMessageRow({ id: 2, message_id: OTHER_ID, content: '[REPLY] ack', acknowledged_at: null }),
+      sampleMessageRow({ id: 3, content: '[CLAIMED] last occurrence', acknowledged_at: { 'myia-ai-01': '2026-08-21T10:00:00.000Z' } }),
+    ]);
+
+    // The live path: written, not swallowed — PostgreSQL would have refused the batch.
+    expect(outcome).toMatchObject({ ok: true, reason: 'written' });
+    const call = journalCall();
+    expect(call).toBeDefined();
+    expect(String(call![0])).toContain('ON CONFLICT (dashboard_key, message_id) DO UPDATE SET');
+    // Every array the statement UNNESTs has the width of the deduplicated batch…
+    const params = call![1] as unknown[];
+    expect(params).toHaveLength(10);
+    for (const [index, param] of params.entries()) {
+      expect(param, `$${index + 1}`).toHaveLength(2);
+    }
+    // …so each conflict key is proposed exactly once, in the order of first appearance…
+    expect(params[0]).toEqual(['workspace-roo-extensions', 'workspace-roo-extensions']);
+    expect(params[1]).toEqual([DUP_ID, OTHER_ID]);
+    // …and the row kept is the last one: the newest state of the message.
+    expect(params[4]).toEqual(['[CLAIMED] last occurrence', '[REPLY] ack']);
+    expect(params[8]).toEqual([JSON.stringify({ 'myia-ai-01': '2026-08-21T10:00:00.000Z' }), null]);
+    // The dashboard row was written in the same transaction, before the journal batch.
+    const sql = queries();
+    const begin = sql.indexOf('BEGIN');
+    const dashboardAt = sql.findIndex(q => q.includes('INSERT INTO roosync_dashboards'));
+    const messagesAt = sql.findIndex(q => q.includes('INSERT INTO roosync_dashboard_messages'));
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(dashboardAt).toBeGreaterThan(begin);
+    expect(messagesAt).toBeGreaterThan(dashboardAt);
+    expect(sql.lastIndexOf('COMMIT')).toBeGreaterThan(messagesAt);
+    expect(sql).not.toContain('ROLLBACK');
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(droppedBefore + 1);
+  });
+
+  test('#5461: a condensation stamps against the deduplicated ids', async () => {
+    await writer.syncRooSyncDashboard(sampleDashboardRow(), [
+      sampleMessageRow(),
+      sampleMessageRow({ id: 2, message_id: null }),
+      sampleMessageRow({ id: 3 }),
+    ], { condensed: true });
+
+    expect((journalCall()![1][1] as string[])).toEqual([DUP_ID]);
+    const stampCall = mockQuery.mock.calls.find(c => String(c[0]).includes('SET archived_at'));
+    expect(stampCall![1][1]).toEqual([DUP_ID]);
+  });
+
+  test('#5461: the backfill write deduplicates the same way', async () => {
+    await writer.syncRooSyncDashboard(sampleDashboardRow(), [
+      sampleMessageRow(),
+      sampleMessageRow({ id: 2, message_id: OTHER_ID }),
+      sampleMessageRow({ id: 3, content: 'last' }),
+    ], { backfill: true });
+
+    const call = journalCall();
+    expect(String(call![0])).toContain('ON CONFLICT (dashboard_key, message_id) DO NOTHING');
+    expect((call![1] as unknown[])[1]).toEqual([DUP_ID, OTHER_ID]);
+    expect((call![1] as unknown[])[4]).toEqual(['last', '[CLAIMED] starting work']);
+  });
+
+  test('#5461: the conflict key is the pair — the same message_id under another dashboard key is another row', async () => {
+    const droppedBefore = writer.getMetrics().dashboardDuplicatesDropped;
+    await writer.syncRooSyncDashboard(sampleDashboardRow(), [
+      sampleMessageRow(),
+      sampleMessageRow({ id: 2, dashboard_key: 'workspace-seat-b' }),
+    ]);
+
+    expect((journalCall()![1] as unknown[])[1]).toEqual([DUP_ID, DUP_ID]);
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(droppedBefore);
+  });
+
+  test('#5461: a batch without a duplicate drops nothing and counts nothing', async () => {
+    const droppedBefore = writer.getMetrics().dashboardDuplicatesDropped;
+    await writer.syncRooSyncDashboard(sampleDashboardRow(), [
+      sampleMessageRow(),
+      sampleMessageRow({ id: 2, message_id: OTHER_ID }),
+      sampleMessageRow({ id: 3, message_id: null }),
+    ]);
+
+    expect((journalCall()![1] as unknown[])[1]).toEqual([DUP_ID, OTHER_ID]);
+    expect(writer.getMetrics().dashboardDuplicatesDropped).toBe(droppedBefore);
+  });
+
   test('backfill mode: DO NOTHING everywhere, NO archive stamp', async () => {
     await writer.syncRooSyncDashboard(sampleDashboardRow(), [sampleMessageRow()], { backfill: true });
     const sql = queries().join('\n---\n');

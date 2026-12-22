@@ -29,8 +29,14 @@ from semantic_kernel.agents.strategies import (
     DefaultTerminationStrategy,
     SequentialSelectionStrategy,
 )
-from semantic_kernel.contents import ChatMessageContent, AuthorRole
+from semantic_kernel.contents import (
+    AuthorRole,
+    ChatMessageContent,
+    FinishReason,
+    FunctionCallContent,
+)
 from semantic_kernel.connectors.ai.chat_completion_client_base import ChatCompletionClientBase
+from semantic_kernel.connectors.ai.function_choice_behavior import FunctionChoiceBehavior
 from semantic_kernel.connectors.ai.open_ai import OpenAIChatPromptExecutionSettings
 from semantic_kernel.functions import KernelArguments
 
@@ -59,6 +65,236 @@ _INVALID_NAME_CHARS = _re.compile(r"[^0-9A-Za-z_-]")
 def _sanitize_agent_name(name: str) -> str:
     sanitized = _INVALID_NAME_CHARS.sub("-", name)
     return sanitized.strip("-")
+
+
+# roo-extensions#5514: a turn that spent the kernel's auto-invoke budget ends
+# on SK's tool-less final call, which on glm-5.3 through the fleet hub came
+# back as a bare tool_calls message or as a short announcement ("I'll fetch
+# the PR data...") instead of the answer. One more user turn on the same
+# thread with tool_choice="none" makes the model answer from the tool
+# results it already gathered.
+_NO_TEXT_RECOVERY_PROMPT = (
+    "No tools are available in this turn: stop announcing or requesting "
+    "tool calls. Using the context already gathered above, output your "
+    "complete final answer now, in the format the task asked for."
+)
+# A spent budget plus a final message shorter than this is an announcement,
+# not an answer; a longer one is kept as is (a full review runs to kilobytes).
+_EXHAUSTED_ANSWER_MIN_CHARS = 600
+
+
+async def _tool_rounds(thread: Any) -> int:
+    """Auto-invoke rounds a turn used: one assistant tool-call message each."""
+    get_messages = getattr(thread, "get_messages", None)
+    if get_messages is None:
+        return 0
+    rounds = 0
+    async for message in get_messages():
+        if any(isinstance(item, FunctionCallContent) for item in message.items):
+            rounds += 1
+    return rounds
+
+
+def _auto_invoke_limit(agent: Any, settings: dict) -> int:
+    """The agent's auto-invoke budget: its settings', else its own behavior."""
+    behavior = next(
+        (
+            s.function_choice_behavior
+            for s in settings.values()
+            if s.function_choice_behavior is not None
+        ),
+        None,
+    ) or getattr(agent, "function_choice_behavior", None)
+    return int(getattr(behavior, "maximum_auto_invoke_attempts", 0) or 0)
+
+
+def _completion_usage(response: Any) -> dict[str, int] | None:
+    """{prompt_tokens, completion_tokens} of one completion, or None (#5514).
+
+    Same shape as sk_agent._usage_of (inlined: sk_agent is __main__ when it is
+    the entry point). SK attaches metadata["usage"] to every completion
+    (CompletionUsage); a dict-shaped usage is read too.
+    """
+    meta = getattr(response, "metadata", None)
+    usage = meta.get("usage") if isinstance(meta, dict) else None
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    else:
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+    if prompt is None and completion is None:
+        return None
+    return {"prompt_tokens": int(prompt or 0), "completion_tokens": int(completion or 0)}
+
+
+class CompletionTruncated(RuntimeError):
+    """A turn's completion stopped at its output cap (#5514).
+
+    Measured after ms#2292 (1/3 verdicts): every remaining failure had a
+    completion that ran to the model's 16000-token cap (~90 s each) and left
+    the 300 s budget spent with no verdict. In a conversation that declares
+    `max_tokens` or `max_auto_invoke_attempts`, a completion at the cap is a
+    failed round: typed and returned when its turn ends instead of being
+    waited out to the timeout. Other conversations keep the truncated text.
+    """
+
+    def __init__(
+        self,
+        agent: str,
+        usage: dict[str, int] | None = None,
+        max_tokens: int | None = None,
+    ):
+        self.agent = agent
+        self.usage = usage
+        self.max_tokens = max_tokens
+        details = []
+        if usage is not None and usage.get("completion_tokens") is not None:
+            details.append(f"completion_tokens={usage['completion_tokens']}")
+        if max_tokens is not None:
+            details.append(f"max_tokens={max_tokens}")
+        super().__init__(
+            f"agent '{agent}' completion stopped at its output cap "
+            f"(finish_reason=length{', ' + ', '.join(details) if details else ''})"
+        )
+
+
+def _truncated(
+    response: Any, fallback_agent: str, max_tokens: int | None
+) -> CompletionTruncated | None:
+    """The typed error for a completion that stopped at its cap, else None."""
+    if getattr(response, "finish_reason", None) != FinishReason.LENGTH:
+        return None
+    name = getattr(response, "name", None) or fallback_agent
+    return CompletionTruncated(str(name), _completion_usage(response), max_tokens)
+
+
+def _apply_max_tokens(settings: Any, max_tokens: int | None) -> int | None:
+    """Bound a turn's output budget by the conversation's ceiling (#5514).
+
+    Returns the effective budget. A ceiling lowers the model's declared
+    budget and never raises it; with no declared budget (None) the ceiling
+    is the bound the conversation declares.
+    """
+    own = getattr(settings, "max_tokens", None)
+    if max_tokens is None:
+        return own
+    effective = int(max_tokens) if own is None else min(int(own), int(max_tokens))
+    settings.max_tokens = effective
+    return effective
+
+
+async def _invoke_turn(
+    agent: ChatCompletionAgent,
+    message: ChatMessageContent,
+    max_auto_invoke_attempts: int | None = None,
+    max_tokens: int | None = None,
+) -> str:
+    """Run one agent turn and return its text, recovering a non-answer (#5514)."""
+    from semantic_kernel.agents import ChatHistoryAgentThread
+
+    thread = ChatHistoryAgentThread()
+    text = ""
+    # An agent built with a per-model budget (#3797) carries its own
+    # execution settings keyed by service_id. An argument override under
+    # another key is not the one the kernel selects (Agent._merge_arguments
+    # keeps the agent's entry), so start from the agent's settings, flip
+    # the tool choice, and invoke a copy: SK's merge updates the agent's
+    # execution_settings dict in place and would strip the next turn's tools.
+    existing = (
+        getattr(getattr(agent, "arguments", None), "execution_settings", None) or {}
+    )
+    first_agent = agent
+    first_arguments: KernelArguments | None = None
+    effective_max_tokens = (
+        getattr(next(iter(existing.values())), "max_tokens", None) if existing else None
+    )
+    if max_auto_invoke_attempts is not None or max_tokens is not None:
+        # #5514: a conversation-scoped auto-invoke budget — SK's default of
+        # 5 tool rounds (plus one final call without tools) does not fit the
+        # 300 s tier-2 timeout at the measured 42-109 s per completion — and
+        # an output ceiling for its completions (ms#2292 residual: a
+        # completion ran to the model's 16000-token cap, ~90 s each, with no
+        # verdict).
+        capped = (
+            FunctionChoiceBehavior.Auto(
+                maximum_auto_invoke_attempts=max_auto_invoke_attempts
+            )
+            if max_auto_invoke_attempts is not None
+            else None
+        )
+        if existing:
+            settings = copy.deepcopy(next(iter(existing.values())))
+            if capped is not None:
+                settings.function_choice_behavior = capped
+            effective_max_tokens = _apply_max_tokens(settings, max_tokens)
+            first_agent = agent.model_copy(
+                update={"arguments": KernelArguments(settings=settings)}
+            )
+        else:
+            first_settings = OpenAIChatPromptExecutionSettings(
+                function_choice_behavior=capped
+            )
+            effective_max_tokens = _apply_max_tokens(first_settings, max_tokens)
+            first_arguments = KernelArguments(settings=first_settings)
+    invoke_kwargs: dict[str, Any] = {"messages": message, "thread": thread}
+    if first_arguments is not None:
+        invoke_kwargs["arguments"] = first_arguments
+    # A truncated completion fails the round only for a conversation that
+    # declares a ceiling or a budget (NanoClaw P2-1 on ms#2311): those are
+    # bounded to answer within the timeout. Any other conversation keeps its
+    # historical behaviour — the truncated text is its answer.
+    fail_fast = max_auto_invoke_attempts is not None or max_tokens is not None
+    last_response: Any = None
+    async for response in first_agent.invoke(**invoke_kwargs):
+        last_response = response
+        text = str(response) if response else ""
+    truncation = _truncated(
+        last_response, getattr(agent, "name", "") or "", effective_max_tokens
+    )
+    if fail_fast and truncation is not None:
+        raise truncation
+
+    limit = (
+        max_auto_invoke_attempts
+        if max_auto_invoke_attempts is not None
+        else _auto_invoke_limit(agent, existing)
+    )
+    spent = await _tool_rounds(thread) >= limit > 0
+    if text.strip() and not (spent and len(text.strip()) < _EXHAUSTED_ANSWER_MIN_CHARS):
+        return text
+
+    if existing:
+        settings = copy.deepcopy(next(iter(existing.values())))
+        settings.function_choice_behavior = FunctionChoiceBehavior.NoneInvoke()
+        recovery_max_tokens = _apply_max_tokens(settings, max_tokens)
+        recovery_agent = agent.model_copy(
+            update={"arguments": KernelArguments(settings=settings)}
+        )
+        arguments = None
+    else:
+        settings = OpenAIChatPromptExecutionSettings(
+            function_choice_behavior=FunctionChoiceBehavior.NoneInvoke()
+        )
+        recovery_max_tokens = _apply_max_tokens(settings, max_tokens)
+        recovery_agent = agent
+        arguments = KernelArguments(settings=settings)
+
+    recovery = ChatMessageContent(role=AuthorRole.USER, content=_NO_TEXT_RECOVERY_PROMPT)
+    invoke_kwargs: dict[str, Any] = {"messages": recovery, "thread": thread}
+    if arguments is not None:
+        invoke_kwargs["arguments"] = arguments
+    last_response = None
+    async for response in recovery_agent.invoke(**invoke_kwargs):
+        last_response = response
+        text = str(response) if response else ""
+    truncation = _truncated(
+        last_response, getattr(agent, "name", "") or "", recovery_max_tokens
+    )
+    if fail_fast and truncation is not None:
+        raise truncation
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +486,8 @@ class ConversationRunner:
             "type": conv.type,
             "agents": conv.agents,
             "max_rounds": conv.max_rounds,
+            "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
+            "max_tokens": conv.max_tokens,
         }
 
     async def run(
@@ -360,6 +598,22 @@ class ConversationRunner:
                 result = await self._run_round_robin(
                     prompt, agents, conv_config, max_rounds
                 )
+        except CompletionTruncated as e:
+            # #5514: in a conversation that declares a ceiling or a budget, a
+            # completion that stopped at its output cap is a failed round —
+            # typed and branchable, returned when its turn ends (a concurrent
+            # conversation: once all its agents settle) instead of being
+            # waited out until the 300 s timeout.
+            payload: dict[str, Any] = {
+                "error": str(e),
+                "error_code": "truncated",
+                "truncated_agent": e.agent,
+            }
+            if e.usage is not None:
+                payload["usage"] = e.usage
+            if e.max_tokens is not None:
+                payload["max_tokens"] = e.max_tokens
+            return payload
         except Exception as e:
             log.exception("Conversation '%s' failed", conv_config.id)
             return {"error": str(e)}
@@ -369,7 +623,35 @@ class ConversationRunner:
             result["effective_conversation"] = effective_conversation_config(
                 conv_config
             )
+        if isinstance(result, dict) and "error" not in result:
+            # #5514: the conversation's models, in declared agent order —
+            # the conversation counterpart of call_agent's model_used.
+            result["models_used"] = self._conversation_models(conv_config)
         return result
+
+    def _conversation_models(self, conv_config: ConversationConfig) -> list[str]:
+        """Distinct model ids of a conversation's agents, in declared order.
+
+        Mirrors `_resolve_conversation_agents`: a config agent wins over its
+        inline namesake; an inline agent without a model runs on the default
+        agent's model (see `_create_inline_agent`).
+        """
+        inline_map = {a.id: a for a in conv_config.inline_agents}
+        default_cfg = self.config.get_default_agent()
+        default_model = default_cfg.model if default_cfg else ""
+        models: list[str] = []
+        for agent_id in conv_config.agents:
+            cfg = self.config.get_agent(agent_id)
+            inline_cfg = inline_map.get(agent_id)
+            if cfg is not None and cfg.model:
+                model = cfg.model
+            elif inline_cfg is not None and inline_cfg.model:
+                model = inline_cfg.model
+            else:
+                model = default_model
+            if model and model not in models:
+                models.append(model)
+        return models
 
     def _resolve_conversation(
         self, conversation_id: str | None
@@ -396,20 +678,6 @@ class ConversationRunner:
         2. Lazy creation via agent_factory (triggers on-demand initialization)
         3. Inline agent definitions (conversation-scoped fallback)
         """
-        # Bootstrap: if no agents exist yet and inline agents are needed,
-        # create the default agent to seed a kernel for inline agent creation (#2130).
-        # Inline agents borrow a kernel from self.sk_agents, which is empty on
-        # a fresh MCP session where no call_agent has been triggered yet.
-        if not self.sk_agents and conv_config.inline_agents and self._agent_factory:
-            default_cfg = self.config.get_default_agent()
-            if default_cfg:
-                log.info(
-                    "Bootstrapping default agent '%s' for inline conversation '%s'",
-                    default_cfg.id,
-                    conv_config.id,
-                )
-                await self._agent_factory(default_cfg.id)
-
         agents = []
         inline_map = {a.id: a for a in conv_config.inline_agents}
 
@@ -443,6 +711,22 @@ class ConversationRunner:
                     # wrong model (PR #1091 review, concern 5).
                     agent = await self._spec_agent_builder(inline_cfg)
                 else:
+                    # #2130: _create_inline_agent borrows a kernel from
+                    # self.sk_agents, which is empty on a fresh MCP session.
+                    # Seed the default agent on this legacy path only: an
+                    # inline agent that pins a model or MCPs is built above
+                    # with its own kernel, and bootstrapping for it made the
+                    # conversation pay for the default agent's MCPs (#5514:
+                    # analyst's three MCPs, 104 s measured on ai-01).
+                    if not self.sk_agents and self._agent_factory:
+                        default_cfg = self.config.get_default_agent()
+                        if default_cfg:
+                            log.info(
+                                "Bootstrapping default agent '%s' for inline conversation '%s'",
+                                default_cfg.id,
+                                conv_config.id,
+                            )
+                            await self._agent_factory(default_cfg.id)
                     agent = self._create_inline_agent(inline_cfg)
                 if agent:
                     agents.append(agent)
@@ -669,8 +953,6 @@ class ConversationRunner:
         agent of the conversation — its synthesizer by convention — speaks
         last and is what gets returned.
         """
-        from semantic_kernel.agents import ChatHistoryAgentThread
-
         synthesizer = agents[-1]
         if conv_config.type == "sequential":
             turns = list(agents)  # each agent speaks exactly once, in order
@@ -695,10 +977,12 @@ class ConversationRunner:
                     f"[{name}] {text}" for name, text in transcript
                 )
             message = ChatMessageContent(role=AuthorRole.USER, content=content)
-            thread = ChatHistoryAgentThread()
-            text = ""
-            async for response in agent.invoke(messages=message, thread=thread):
-                text = str(response) if response else ""
+            text = await _invoke_turn(
+                agent,
+                message,
+                max_auto_invoke_attempts=conv_config.max_auto_invoke_attempts,
+                max_tokens=conv_config.max_tokens,
+            )
             steps.append({"agent": agent.name, "content": text})
             transcript.append((agent.name, text))
             if agent is synthesizer:
@@ -720,17 +1004,17 @@ class ConversationRunner:
         conv_config: ConversationConfig,
     ) -> dict[str, Any]:
         """Run all agents concurrently on the same prompt."""
-        from semantic_kernel.agents import ChatHistoryAgentThread
 
         async def run_single(agent: ChatCompletionAgent) -> dict:
-            thread = ChatHistoryAgentThread()
             message = ChatMessageContent(role=AuthorRole.USER, content=prompt)
-            final = None
-            async for response in agent.invoke(messages=message, thread=thread):
-                final = response
             return {
                 "agent": agent.name,
-                "response": str(final) if final else "",
+                "response": await _invoke_turn(
+                    agent,
+                    message,
+                    max_auto_invoke_attempts=conv_config.max_auto_invoke_attempts,
+                    max_tokens=conv_config.max_tokens,
+                ),
             }
 
         results = await asyncio.gather(
@@ -740,6 +1024,8 @@ class ConversationRunner:
 
         steps = []
         for r in results:
+            if isinstance(r, CompletionTruncated):
+                raise r  # a truncated completion fails the conversation (#5514)
             if isinstance(r, Exception):
                 steps.append({"agent": "error", "response": str(r)})
             else:

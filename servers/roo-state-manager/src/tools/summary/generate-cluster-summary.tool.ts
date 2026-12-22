@@ -184,7 +184,7 @@ export async function handleGenerateClusterSummary(
         const rootTask = await getConversationSkeleton(args.rootTaskId);
         if (!rootTask) {
             throw new StateManagerError(
-                `Tâche racine avec taskId ${args.rootTaskId} introuvable`,
+                `Tâche racine avec taskId ${args.rootTaskId} introuvable — aucun squelette local ni copie dans le store PG (vérifier l'identifiant et la source)`,
                 'ROOT_TASK_NOT_FOUND',
                 'GenerateClusterSummaryTool',
                 { rootTaskId: args.rootTaskId }

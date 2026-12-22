@@ -7,10 +7,11 @@ schema fields, and the issue numbers that explain them — is kept here.
 
 Written for the description-compaction campaign (roo-extensions#5341, EPIC #5338 volet A).
 Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` and
-`roosync_messages` (lot 1), and by `claudish_traffic`, `roosync_claudish_cascade`,
-`roosync_config` and `roosync_harmonization` (lot 2). Issue numbers are roo-extensions
-issues unless prefixed with `ms#`; `RX` and `CONS` labels are historical labels of the same
-tracker.
+`roosync_messages` (lot 1), by `claudish_traffic`, `roosync_claudish_cascade`,
+`roosync_config` and `roosync_harmonization` (lot 2), by `export_data` and
+`roosync_diagnose` (lot 3), and by `codebase_search`, `roosync_compare_config` and
+`roosync_inventory` (lot 4). Issue numbers are roo-extensions issues unless prefixed with
+`ms#`; `RX` and `CONS` labels are historical labels of the same tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
 
@@ -44,6 +45,9 @@ Paths are relative to `servers/roo-state-manager/`.
 - `per_page` (#1245): integers 1-9 are floored to 10 at runtime; the schema accepts 1-100.
 - `per_page`, `messageStart`, `messageEnd` (#4002): bounded — NaN, 0 or floats are
   rejected loudly at runtime, and NaN can no longer bypass the `start > end` guard.
+- `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
+  loudly (#2235) instead of rendering the whole thread: page a `view` with
+  `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to
   45 s. Default false renders local results immediately; the response then carries the
   real `tier3.status`: `ready`, `loading`, `deferred` or `failed`. A PG-first seat
@@ -435,3 +439,187 @@ Paths are relative to `servers/roo-state-manager/`.
   `modelMap.{opus,sonnet,haiku,fable}`.
 - `env.ANTHROPIC_BASE_URL` is OBSERVE-ONLY (#4347): reported per seat by compare/snapshot,
   never allowed in `canon.keys` or `exceptions`.
+
+---
+
+<a id="export-data"></a>
+
+## export_data
+
+### Actions
+
+| action / target+format | does |
+|---|---|
+| `task` + `xml` / `debug` | export one task (XML, or debug parsing) — takes `taskId` |
+| `conversation` + `xml` / `markdown` | export a conversation (or its task tree) — takes `conversationId` |
+| `conversation` + `json` / `csv` | export a conversation skeleton (JSON or CSV) — takes `taskId` |
+| `project` + `xml` | export a project — takes `projectPath` |
+
+### Notes and pitfalls
+
+- Supported combinations: `task` (xml, debug), `conversation` (xml, json, csv, markdown),
+  `project` (xml); any other pair is refused as unsupported. Required IDs per combination:
+  conversation json/csv take `taskId`; conversation xml/markdown take `conversationId`;
+  task xml/debug take `taskId`; project takes `projectPath`. (`debug` is accepted for `task`
+  only — it is not a conversation format.)
+- `#2307`: conversation json/csv with an empty sequence (oversized session above the
+  discovery cap, or Tier-3 stub) fails with `EMPTY_CONVERSATION_SEQUENCE` instead of an
+  empty "successful" document.
+- `filePath` (`#2307`): output file path — RELATIVE, resolved against the MCP server process
+  CWD (the submodule tree), NOT the agent workspace. Absolute Windows paths are rejected by
+  the path guard (drive letter ":"). If omitted, returns content inline.
+- Gotcha: large exports (full conversations/projects) can time out — prefer `filePath`
+  output and/or `jsonVariant:light` + `truncationChars` for big targets.
+
+---
+
+<a id="roosync-diagnose"></a>
+
+## roosync_diagnose
+
+### Actions
+
+| action | does |
+|---|---|
+| `env` | environment and system diagnostics |
+| `debug` | reset the instance and load the dashboard (`verbose`) |
+| `reset` | reset the service instance (`confirm` required; `clearCache`) |
+| `test` | minimal test message round-trip |
+| `health` | skeleton cache Tier1/2/3 stats (the measured source is named in the message) plus the PostgreSQL conversation tier state/count that `list` serves — NOT cluster health; for cluster use `roosync_inventory` type="health" |
+| `lifecycle` | agent state machine (`#1320`) |
+| `recovery` | recovery-before-escalation decision (`#1320` — Recovery-Before-Escalation): classify an error, get the auto-heal action to execute once before escalating |
+| `analyze` | roadmap analysis (fused from `analyze_roosync_problems`) |
+| `best-practices` | MCP guide (`mcp_name`) |
+| `reload` | re-read `.env` credentials/endpoints into THIS live process |
+
+### Notes and pitfalls
+
+- `health`: skeleton cache Tier1/2/3 stats — the measured source is named in the message —
+  plus the PostgreSQL conversation tier state/count that `list` serves; NOT cluster health,
+  for cluster use `roosync_inventory` type="health".
+- `lifecycle` (#1320): the agent state machine.
+- `recovery` (#1320 — Recovery-Before-Escalation): classify an error, get the auto-heal
+  action to execute once before escalating.
+- `reload`: re-read `.env` credentials/endpoints into THIS live process — use after a fleet
+  key rotation instead of restarting the session; only lazily-read keys are reloadable,
+  everything else still needs a restart.
+- `reload` and the keys the host set (#4004, #2719): with no readable `.env` — the
+  nominal state under `mcp-wrapper.cjs`, where the host serves the keys — nothing is
+  reloaded, and `hostOnlyCount` says how many reloadable keys the process holds from the
+  host: their rotation is invisible to `reload` and needs a process re-spawn. With a
+  readable `.env`, a key the host set at startup outranks `.env` on reload too: it is
+  left untouched and named in `hostOwnedKeys`.
+- Gotcha: `analyze` auto-detects the roadmap path via `getSharedStatePath()` — pass
+  `roadmapPath` only if non-standard.
+
+---
+
+<a id="codebase-search"></a>
+
+## codebase_search
+
+Semantic search by concept in the indexed code of one workspace (`query`, `workspace`).
+
+### Notes and pitfalls
+
+- `workspace` is REQUIRED on the wire (#3999) and is an absolute path. Pass it explicitly,
+  always: auto-detection (#1861) resolves the MCP roots, then `WORKSPACE_PATH`, and
+  hard-fails when neither is available. The old silent fallback to the process cwd —
+  almost always the MCP server directory, not the agent's workspace — is disabled because
+  it returned wrong results (#2307 Phase 4).
+- Use English keywords matching the code vocabulary, not natural language.
+- Usability criterion, validated (#3174 AC4): results are navigable — a real `file:line`
+  pointing at the source, not a data/config copy.
+- Source ranks above the copies that quote the query vocabulary verbatim: data/config
+  files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under
+  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95). `score` reports the
+  demoted score and `min_score` filters on it, so a demoted hit can fall under the
+  threshold.
+- A fixture hit carries no line fields: its stored lines point at the JSON container, not
+  at the embedded code, so the tool omits them rather than render numbers that lead
+  nowhere (#3172).
+
+---
+
+<a id="roosync-compare-config"></a>
+
+## roosync_compare_config
+
+Compares the configuration of two machines (`source`, `target`). Without `granularity`,
+each machine is compared with the baseline; with `granularity` (`mcp`, `mode`, `settings`,
+`claude-settings`, `claude`, `modes-yaml`, `boot-resilience`, `full`) the named comparison
+runs instead.
+
+### Notes and pitfalls
+
+- Levels and severities: `config`, `environment`, `hardware`, `software` and `system`
+  diffs, each CRITICAL, IMPORTANT, WARNING or INFO — the summary counts the four. The
+  severity is not one per level. In the baseline comparison a `config` diff is CRITICAL
+  (Roo config paths, active model profile), IMPORTANT (a different value), WARNING (a key
+  the machine lacks) or INFO (an extra key); `software` is WARNING for PowerShell and INFO
+  for Node/Python; `system` (os, architecture, hostname) is INFO; `hardware` is scored
+  IMPORTANT, WARNING or INFO and then, like the other machine-specific fields, downgraded
+  to INFO `[EXPECTED]` — a physical fact of each machine is not config drift (#2307,
+  #752, #2963).
+- `environment` is not a cross-machine diff: it lists the critical variables missing from
+  the process that runs the tool — `QDRANT_URL` and `QDRANT_API_KEY` as CRITICAL, the
+  `EMBEDDING_*` ones as WARNING (#495).
+- `detail` (#3044): the default `values` renders `source_value`/`target_value` on each
+  diff — secrets masked as `<set:len=N:sha256=hash8>` digests, long values truncated in
+  the middle to about 200 chars — plus a `harmonization_candidates` section that groups
+  the value-bearing diffs as `present_absent` (one side has the value) or
+  `divergent_value` (both have one and they differ), for direct arbitration; diffs without
+  a value (env diagnostics, roster checks) are not candidates. `paths` is the historical
+  lightweight render (paths + description only). Values and candidates come with a
+  `granularity`; the baseline comparison taken when `granularity` is omitted carries
+  paths and descriptions only.
+- `granularity: "claude-settings"` (#3545) compares `~/.claude/settings.json` (picker
+  CC): the local side is read live, a remote side from its published snapshot. Coverage
+  guard: a side with no snapshot, an unreadable or invalid file, or a snapshot older than
+  the hard-stale threshold (30 days) yields ONE "non couvert" status diff (CRITICAL when
+  invalid, WARNING otherwise) instead of phantom diffs. `missing` and `empty` are
+  measured states, not coverage failures: they add an INFO diff and the key-by-key diffs
+  are real; a snapshot older than 7 days adds an INFO staleness diff. Only the
+  allow-listed key paths are compared, with secrets masked; a path exempted by an active
+  harmonization campaign is skipped, and a path exempted by one campaign but required by
+  another is exposed as a WARNING `exemption-conflict` diff, never silently dropped.
+- `granularity: "boot-resilience"` (#3975) compares the `bootResilience` block of the two
+  inventories: the Docker service `startType` (IMPORTANT — without it the machine will
+  not relaunch Docker at reboot), Docker Desktop start-at-sign-in, autologon and the
+  Windows Update `NoAutoRebootWithLoggedOnUsers` policy (WARNING each), and the Docker
+  scheduled tasks key by name (present on one side only, or a different state: WARNING).
+  Runtime fields (service status, task `lastTaskResult`) are INFO noise; a block older
+  than 48 h is flagged WARNING; a machine whose inventory carries no `bootResilience`
+  block yields a single WARNING `coverage` diff, not a diff list. Detects a machine that
+  will not survive its next reboot.
+
+---
+
+<a id="roosync-inventory"></a>
+
+## roosync_inventory
+
+### Types
+
+| type | does |
+|---|---|
+| `machine` | inventory of the local machine, or of `machineId` |
+| `heartbeat` | heartbeat state of the local MCP process only |
+| `all` | inventory + heartbeat |
+| `machines` | fleet presence, derived from dashboard message timestamps |
+| `status` | compact RooSync status with actionable flags |
+| `health` | unified cluster health with a score |
+
+### Notes and pitfalls
+
+- `type="health"` (#2224): unified CLUSTER health — inventory, config drift, critical env
+  vars and capability checks (drift/score/capabilities), scored out of 100 — distinct from
+  the skeleton-cache health of `roosync_diagnose` action `health`.
+- `type="status"`: `includeDetails:true` adds the full metrics, including the tool usage
+  stats (`toolUsage`). On `type="machines"` the same flag adds each machine's `lastSeen`;
+  the other types do not read it.
+- `heartbeat` and `all` return in-memory heartbeat data that reflects only the local MCP
+  process: other machines appear UNKNOWN whatever their real activity (#2318) — use
+  `type="status"` for cross-machine presence.
+- `type="machines"`: `unknown` means absence of signal, not a confirmed outage; the
+  `idle*` fields are vestigial and always empty.

@@ -416,6 +416,24 @@ def test_conversation_type_literal_enforced(v2_payload):
     assert any("type" in e for e in errors), errors
 
 
+def test_conversation_auto_invoke_budget_bounds():
+    """roo-extensions#5514: the per-turn tool-round cap is at least 1."""
+    assert ConversationPreset(id="c1", max_auto_invoke_attempts=2).max_auto_invoke_attempts == 2
+    assert ConversationPreset(id="c1").max_auto_invoke_attempts is None
+    for bad in (0, -1, 10_001):
+        with pytest.raises(ValidationError):
+            ConversationPreset(id="c1", max_auto_invoke_attempts=bad)
+
+
+def test_conversation_max_tokens_bounds():
+    """roo-extensions#5514: the conversation's output ceiling is a positive int."""
+    assert ConversationPreset(id="c1", max_tokens=8000).max_tokens == 8000
+    assert ConversationPreset(id="c1").max_tokens is None
+    for bad in (0, -1, 1_000_001):
+        with pytest.raises(ValidationError):
+            ConversationPreset(id="c1", max_tokens=bad)
+
+
 def test_conversation_type_accepts_all_documented_values():
     for t in ("sequential", "concurrent", "group_chat", "handoff", "magentic"):
         ConversationPreset(id="c1", type=t)  # type: ignore[arg-type]

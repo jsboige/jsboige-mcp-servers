@@ -525,6 +525,8 @@ def resolve_conversation_spec(
         type=conv_type,
         agents=agents,
         max_rounds=max_rounds,
+        max_auto_invoke_attempts=base.max_auto_invoke_attempts,
+        max_tokens=base.max_tokens,
         inline_agents=inline_agents,
     )
 
@@ -536,6 +538,8 @@ def effective_conversation_config(conv: ConversationConfig) -> dict[str, Any]:
         "type": conv.type,
         "agents": list(conv.agents),
         "max_rounds": conv.max_rounds,
+        "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
+        "max_tokens": conv.max_tokens,
         "inline_agents": [
             {
                 "id": a.id,

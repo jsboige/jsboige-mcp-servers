@@ -1077,6 +1077,120 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 	});
 });
 
+describe('runWsIndexWriter (roo-extensions#5443) — the stale-purge read after the parse phase', () => {
+	/** Step 9's read: the only scroll keyed on filePath that asks no payload. */
+	const isPurgeRead = (body: any) => body?.filter?.must?.[0]?.key === 'filePath' && body?.with_payload === false;
+	const cutSocket = () =>
+		Object.assign(new TypeError('fetch failed'), {
+			cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
+		});
+
+	/** A first run indexes the file, then the file changes: the next run has one purge read to do. */
+	async function indexedThenChanged() {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		await runWsIndexWriter({ ...first, dryRun: false });
+		writeFileSync(join(ws.root, 'docs/a.md'), DOC_V2);
+		return { fake, ws };
+	}
+
+	test('THE FIRST QDRANT READ AFTER THE PARSE PHASE WAITS ONE EVENT-LOOP TURN — a socket Qdrant closed during the phase is not reused', async () => {
+		const { fake, ws } = await indexedThenChanged();
+		let turnTaken = false;
+		const originalUpsert = fake.upsert.bind(fake);
+		(fake as any).upsert = async (name: string, body: any) => {
+			setImmediate(() => { turnTaken = true; });
+			return originalUpsert(name, body);
+		};
+		let turnAtPurgeRead: boolean | undefined;
+		const originalScroll = fake.scroll.bind(fake);
+		(fake as any).scroll = async (name: string, body: any) => {
+			if (isPurgeRead(body) && turnAtPurgeRead === undefined) turnAtPurgeRead = turnTaken;
+			return originalScroll(name, body);
+		};
+
+		await runWsIndexWriter({ ...baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles }), dryRun: false });
+
+		// The sentinel claim (step 8) schedules the marker; the parse phase that
+		// follows is synchronous, so only the deliberate turn can have run it.
+		expect(turnAtPurgeRead).toBe(true);
+	});
+
+	test('A FETCH FAILED ON THE STALE-PURGE READ IS RETRIED ONCE — a close landing during the turn answers on the next try', async () => {
+		const { fake, ws } = await indexedThenChanged();
+		let attempts = 0;
+		const originalScroll = fake.scroll.bind(fake);
+		(fake as any).scroll = async (name: string, body: any) => {
+			if (isPurgeRead(body)) {
+				attempts++;
+				if (attempts === 1) throw cutSocket();
+			}
+			return originalScroll(name, body);
+		};
+		const sleeps: number[] = [];
+
+		const report = await runWsIndexWriter({
+			...baseDeps({
+				client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles,
+				sleep: async (ms) => { sleeps.push(ms); },
+			}),
+			dryRun: false,
+		});
+
+		expect(report.files_indexed).toBe(1);
+		expect(attempts).toBe(1 + CACHE_CONTENT_CHECK_FETCH_RETRIES);
+		expect(sleeps).toEqual([CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS]);
+	});
+
+	test('A SECOND FETCH FAILED ON THE STALE-PURGE READ REFUSES THE RUN AND NAMES THE CAUSE — the old generation stays', async () => {
+		const { fake, ws } = await indexedThenChanged();
+		const pointsBefore = fake.collections.get(COLLECTION)!.points.size;
+		const deletesBefore = fake.deleteCalls.length;
+		let attempts = 0;
+		const originalScroll = fake.scroll.bind(fake);
+		(fake as any).scroll = async (name: string, body: any) => {
+			if (isPurgeRead(body)) { attempts++; throw cutSocket(); }
+			return originalScroll(name, body);
+		};
+		let caught: unknown;
+		try {
+			await runWsIndexWriter({ ...baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles }), dryRun: false });
+		} catch (err) {
+			caught = err;
+		}
+
+		expect(caught).toBeInstanceOf(Error);
+		expect((caught as Error).message).toMatch(/cannot read existing points of .*refusing to skip the stale purge/);
+		expect((caught as Error).message).toMatch(/fetch failed — cause: other side closed \[UND_ERR_SOCKET\]/);
+		expect(attempts).toBe(1 + CACHE_CONTENT_CHECK_FETCH_RETRIES);
+		// nothing of the new generation written, nothing of the old one deleted
+		expect(fake.collections.get(COLLECTION)!.points.size).toBe(pointsBefore);
+		expect(fake.deleteCalls).toHaveLength(deletesBefore);
+	});
+
+	test('A NON-TRANSPORT ERROR ON THE STALE-PURGE READ IS NOT RETRIED', async () => {
+		const { fake, ws } = await indexedThenChanged();
+		let attempts = 0;
+		const sleeps: number[] = [];
+		const originalScroll = fake.scroll.bind(fake);
+		(fake as any).scroll = async (name: string, body: any) => {
+			if (isPurgeRead(body)) { attempts++; throw new Error('Request Timeout'); }
+			return originalScroll(name, body);
+		};
+
+		await expect(runWsIndexWriter({
+			...baseDeps({
+				client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles,
+				sleep: async (ms) => { sleeps.push(ms); },
+			}),
+			dryRun: false,
+		})).rejects.toThrow(/Request Timeout[\s\S]*refusing to skip the stale purge/);
+		expect(attempts).toBe(1);
+		expect(sleeps).toEqual([]);
+	});
+});
+
 describe('describeErrorWithCause / isFetchFailedError — the transport reason under `cause`', () => {
 	test('renders the code, the cause chain and an AggregateError members', () => {
 		const agg = new AggregateError(

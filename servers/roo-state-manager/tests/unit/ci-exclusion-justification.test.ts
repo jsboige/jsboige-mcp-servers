@@ -14,10 +14,12 @@
  * A declared exclusion is every entry of the exclude array that is not
  * hygiene: a test file, a glob or a directory, under `tests/` as well as
  * under `src/`. Only the hygiene allowlist (node_modules, build, dist,
- * backups…) is out of scope, as in the canonical count.
+ * backups…) is out of scope, as in the canonical count. The exclude array of
+ * vitest.config.unit.ts counts too: the CI config extends it (mergeConfig),
+ * so its exclusions run on the Linux job.
  *
  * FAILS when:
- *  - an active entry of vitest.config.ci.ts has no row,
+ *  - an active entry of vitest.config.ci.ts — or of vitest.config.unit.ts — has no row,
  *  - a row's issue cell carries no repo-qualified reference (a bare `#N` names
  *    different objects in roo-extensions and jsboige-mcp-servers),
  *  - a row's return condition is missing, states nothing, or defers without
@@ -40,6 +42,7 @@ import {
   parseCiExclusions,
   parseExcludeSrc,
   parseJustificationRegistry,
+  parseUnitExclusions,
 } from '../../scripts/count-ci-exclusions.mjs';
 import { WINDOWS_ONLY_TESTS } from '../../scripts/windows-only-tests.mjs';
 import windowsConfig from '../../vitest.config.ci.windows.js';
@@ -56,6 +59,22 @@ describe('CI exclusion justification-guard (roo-extensions#5343)', () => {
       audit.missingRow,
       'exclusions without a justification — add one row per entry in the registry: `entry` | roo-extensions#N | condition de retour'
     ).toEqual([]);
+  });
+
+  it('the exclusions the unit config hands to the CI config are declared and justified too', () => {
+    // vitest.config.ci.ts extends vitest.config.unit.ts (mergeConfig): the
+    // unit config's non-hygiene excludes run on the Linux job without a line
+    // of their own in the CI config's array.
+    const { inheritedEntries, testFileEntries, dirGlobEntries } = parseCiExclusions();
+    expect(inheritedEntries).toEqual([
+      'tests/unit/services/roosync/FileLockManager.simple.test.ts',
+      'tests/unit/services/roosync/PresenceManager.integration.test.ts',
+      '**/_archives/**',
+    ]);
+    const own = [...testFileEntries, ...dirGlobEntries];
+    expect(inheritedEntries.filter((entry) => own.includes(entry))).toEqual([]);
+    expect(audit.declared).toEqual([...own, ...inheritedEntries]);
+    expect(audit.justified).toEqual(audit.declared);
   });
 
   it('every row names a repo-qualified tracking issue', () => {
@@ -218,6 +237,66 @@ describe('justification registry parser — behaviour on a synthetic census', ()
     );
     expect(audit.registryFound).toBe(false);
     expect(audit.missingRow).toEqual(['a.test.ts', 'tests/x/**']);
+  });
+});
+
+describe('unit config exclusions — inherited by the CI config (roo-extensions#5343)', () => {
+  const CONDITION =
+    "Le fichier passe vert sous vitest.config.ci.ts ; l'entrée quitte alors le config unit avec cette ligne.";
+  const registryOf = (entries: string[]) =>
+    parseJustificationRegistry(
+      [
+        '## Registre des justifications',
+        '',
+        '| Entrée | Issue de traqueur | Condition de retour |',
+        '|---|---|---|',
+        ...entries.map((entry) => `| \`${entry}\` | mcp-servers#2276 | ${CONDITION} |`),
+      ].join('\n')
+    );
+
+  it('reads the declared entries of an exclude array — files, then globs and directories — and leaves hygiene out', () => {
+    const src = [
+      'test: {',
+      '  exclude: [',
+      "    'node_modules',",
+      "    '**/build/**',",
+      "    '**/_archives/**',",
+      "    // a commented 'dropped.test.ts',",
+      "    'tests/unit/x.test.ts',",
+      '  ],',
+      '}',
+    ].join('\n');
+    expect(parseUnitExclusions(src)).toEqual(['tests/unit/x.test.ts', '**/_archives/**']);
+  });
+
+  it('refuses a spread element like the CI array: the census cannot see what it adds', () => {
+    expect(() => parseUnitExclusions('test: { exclude: [ ...MORE ] }')).toThrow(/spread/i);
+  });
+
+  it('an inherited entry without a row is reported missing', () => {
+    const audit = auditJustifications(
+      { testFileEntries: ['a.test.ts'], dirGlobEntries: [], inheritedEntries: ['u.test.ts', 'tests/u/**'] },
+      registryOf(['a.test.ts'])
+    );
+    expect(audit.justified).toEqual(['a.test.ts']);
+    expect(audit.missingRow).toEqual(['u.test.ts', 'tests/u/**']);
+  });
+
+  it('an entry declared by both configs is counted once', () => {
+    const audit = auditJustifications(
+      { testFileEntries: ['a.test.ts'], dirGlobEntries: [], inheritedEntries: ['a.test.ts'] },
+      registryOf(['a.test.ts'])
+    );
+    expect(audit.declared).toEqual(['a.test.ts']);
+    expect(audit.justified).toEqual(['a.test.ts']);
+  });
+
+  it('a row is stale as soon as its entry left the unit config', () => {
+    const audit = auditJustifications(
+      { testFileEntries: [], dirGlobEntries: [], inheritedEntries: [] },
+      registryOf(['u.test.ts'])
+    );
+    expect(audit.staleRow.map(({ entry }) => entry)).toEqual(['u.test.ts']);
   });
 });
 

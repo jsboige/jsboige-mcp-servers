@@ -1923,7 +1923,7 @@ export async function handleRooSyncIndexing(
             // #4736 P4 — read-only observability of the post-commit refresh
             // loop: what THIS host runs, what it indexed, and the announced
             // delay. Never writes anywhere.
-            const { isWsRefreshLoopRunning, readWsRefreshState, defaultWsRefreshStatePath } = await import(
+            const { isWsRefreshLoopRunning, readWsRefreshState, defaultWsRefreshStatePath, WS_REFRESH_DEGRADED_AFTER_FAILURES } = await import(
                 '../../services/code-index/ws-refresh-loop.js'
             );
             const statePath = defaultWsRefreshStatePath();
@@ -1954,6 +1954,10 @@ export async function handleRooSyncIndexing(
                             'run: poll_seconds + ceil(last successful run seconds). Check it against ' +
                             'last_refresh_ms, which measures detection→served.',
                         state,
+                        degraded_after_failures: WS_REFRESH_DEGRADED_AFTER_FAILURES,
+                        degraded_meaning:
+                            'from this many consecutive_failures on, the loop posts [DEGRADED] on the dashboard of ' +
+                            'its writer lane (state.degraded_escalation) and closes it with a scoped [REPAIRED] on its first full success.',
                         ...(loopRunning ? {} : {
                             hint: state
                                 ? 'the loop is NOT running in this host (a restart since the last run?) — the state file survives and the next armed host resumes from indexed_head'

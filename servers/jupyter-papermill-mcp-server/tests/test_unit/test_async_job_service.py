@@ -101,8 +101,12 @@ class TestAsyncJobService:
             timeout_seconds=10,
         )
 
-        # Create dummy output file to simulate success
-        Path(job.output_path).touch()
+        # Create a minimal valid notebook to simulate success: strict metadata
+        # normalisation reads it (#5337), an empty file is not a notebook.
+        Path(job.output_path).write_text(
+            '{"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}',
+            encoding="utf-8",
+        )
 
         manager._execute_job(job, None, None)
 
@@ -438,10 +442,16 @@ class TestAsyncJobService:
         # l'enfant async ne voyait plus que le kernel de l'env (21 → 1 mesurés).
         assert "JUPYTER_DATA_DIR" not in env
         assert "JUPYTER_CONFIG_DIR" not in env
-        # Littéraux morts d'origine, formes précises : le nom d'org "jsboige"
-        # contient "jsboi" en sous-chaîne — une garde nue faux-positiverait sur
-        # tout chemin de checkout CI sous l'org (vu en CI run 42724807735).
-        assert "C:/Users/jsboi" not in env["CONDA_PREFIX"]
+        # Littéral mort d'origine, forme exacte : la source pré-#1716 posait
+        # "CONDA_PREFIX": "C:/Users/jsboi/.conda/envs/mcp-jupyter-py310". Une
+        # garde par sous-chaîne ("C:/Users/jsboi" not in ...) faux-positivait
+        # sur tout interpréteur per-user du même user (roo-extensions #5532,
+        # mesuré sur myia-po-2024 : install
+        # C:/Users/jsboi/AppData/Local/Programs/Python, garde rouge alors que
+        # la valeur dérive correctement de l'interpréteur résolu — l'égalité
+        # ci-dessus est l'invariant indépendant du siège). Le nom d'org
+        # "jsboige" contient aussi "jsboi" en sous-chaîne (CI run 42724807735).
+        assert env["CONDA_PREFIX"] != "C:/Users/jsboi/.conda/envs/mcp-jupyter-py310"
         assert "Users/jsboi" not in env["PYTHONPATH"]
         assert ".conda/envs" not in env["PYTHONPATH"]
         assert env["PYTHONPATH"].endswith("jupyter-papermill-mcp-server")

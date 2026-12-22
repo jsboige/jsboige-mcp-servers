@@ -503,6 +503,128 @@ def register_notebook_tools(app: FastMCP) -> None:
                 "success": False,
             }
 
+    @app.tool()
+    async def set_notebook_kernelspec(
+        path: str,
+        name: str,
+        display_name: Optional[str] = None,
+        language: Optional[str] = None,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Remplace le bloc metadata.kernelspec d'un notebook, et rien d'autre.
+
+        Le bloc devient exactement ``display_name``, ``language`` et ``name``
+        (comme ``create_notebook`` l'écrit) : un nom de kernel propre au siège
+        ou une clé ajoutée par le siège ne survit pas. ``display_name`` et
+        ``language`` omis sont gardés du bloc remplacé s'il nomme le même
+        kernel, et déduits de ``name`` sinon. Un notebook sans bloc
+        ``kernelspec`` en reçoit un, en tête de ``metadata``. Les cellules,
+        les sorties (base64 compris), les ``id`` de cellules, les autres
+        métadonnées et les fins de ligne sont réécrits à l'octet près. Le
+        fichier n'est réécrit que si le bloc diffère de celui demandé.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            name: Nom du kernel (``jupyter kernelspec list``), par exemple python3
+            display_name: Nom affiché du kernel (optionnel : gardé ou déduit)
+            language: Langage du kernel (optionnel : gardé ou déduit)
+            dry_run: Rendre le bloc avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (le bloc était absent : il est ajouté, ou le serait sans dry_run),
+            ``dry_run``, ``before`` et ``after`` (le bloc avant et après),
+            ``reason`` (pourquoi rien n'est réécrit : ``already this kernelspec``)
+
+        Examples:
+            # Rendre un carnet portable : kernel python3
+            set_notebook_kernelspec("nb.ipynb", name="python3")
+
+            # Voir le changement sans écrire
+            set_notebook_kernelspec("nb.ipynb", name="python3", dry_run=True)
+        """
+        try:
+            logger.info(f"Setting kernelspec in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_kernelspec(
+                    path,
+                    name,
+                    display_name=display_name,
+                    language=language,
+                    dry_run=dry_run,
+                ),
+                "set_notebook_kernelspec",
+            )
+            logger.info(f"Successfully set kernelspec in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting kernelspec in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
+    @app.tool()
+    async def set_notebook_coursia_id(
+        path: str,
+        id: str,
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Remplace le seul membre metadata.coursia.id d'un notebook, et rien d'autre.
+
+        Le membre devient exactement ``id``. Un bloc ``metadata.coursia`` sans
+        ``id`` en reçoit un en tête ; un notebook sans bloc ``metadata.coursia``
+        en reçoit un, tenant seulement ``id``, en tête de ``metadata`` -- les
+        deux formes que frappe ``notebook_ids.py`` (CoursIA), qui tire
+        ``nb-`` suivi de dix chiffres hexadécimaux ; l'identifiant ne se tire
+        pas ici. Les cellules, les sorties (base64 compris), les ``id`` de
+        cellules, les autres métadonnées et les fins de ligne sont réécrits à
+        l'octet près. Le fichier n'est réécrit que si le membre diffère de
+        celui demandé.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            id: Valeur de metadata.coursia.id (chaîne non vide, sans blanc)
+            dry_run: Rendre le membre avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (le membre était absent : il est ajouté, ou le serait sans dry_run),
+            ``dry_run``, ``before`` et ``after`` (le membre avant et après),
+            ``reason`` (pourquoi rien n'est réécrit : ``already this coursia id``)
+
+        Examples:
+            # Frapper l'identifiant stable d'un carnet
+            set_notebook_coursia_id("nb.ipynb", id="nb-0123456789")
+
+            # Voir le changement sans écrire
+            set_notebook_coursia_id("nb.ipynb", id="nb-0123456789", dry_run=True)
+        """
+        try:
+            logger.info(f"Setting coursia id in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_coursia_id(path, id, dry_run=dry_run),
+                "set_notebook_coursia_id",
+            )
+            logger.info(f"Successfully set coursia id in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting coursia id in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
     # ============================================================================
     # DEPRECATED WRAPPERS - Commentés Phase 6c (2025-10-10)
     # Ces wrappers ont été remplacés par les outils consolidés (Phase 1A + 1B).

@@ -115,6 +115,35 @@ def test_yellow_red_unknown_hold_new_launches(tmp_path):
     assert spawn.calls == []
 
 
+# The probe's answer on a seat that declares no local engine (swift_capacity_gate.py,
+# SWIFT_GATE_ENGINE=none): exit 0, every gauge None. Its contract says it means "start".
+NOT_APPLICABLE = {"verdict": "not-applicable", "engine": "none", "running": None,
+                  "waiting": None, "preemptions": None}
+
+
+def test_not_applicable_gate_launches_like_green(tmp_path):
+    """#2280: a seat without a local engine used to loop on `held gate-not-applicable`."""
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(1), item(2), item(3)], spawn=spawn,
+                       gate=lambda: dict(NOT_APPLICABLE), max_active=2)
+    r = sched.tick()
+    # running=None counts as 0 in the budget: the target alone bounds the launches
+    assert r["launched"] == 2 and len(spawn.calls) == 2
+    assert r["held"] == "capacity-target"
+
+
+def test_not_applicable_counts_as_a_green_sample_for_the_ramp(tmp_path):
+    sched = make_sched(tmp_path, [item(1)], spawn=SpawnRecorder(done_after=99),
+                       gate=lambda: dict(NOT_APPLICABLE), ramp=[1, 2])
+    sched._observe_gate(dict(NOT_APPLICABLE), 1000.0)
+    ramp = sched.state["ramp"]
+    assert ramp["green_samples"] == ramp["samples"] == 1
+    assert ramp["first_green_ts"] == 1000.0
+    assert not ramp.get("dirty")
+    # None gauges never become a running/waiting maximum
+    assert ramp["running_max"] == 0 and ramp["waiting_max"] == 0
+
+
 def test_hung_gate_probe_reads_unknown_instead_of_killing_the_scheduler(tmp_path, monkeypatch):
     """A probe slower than its budget is a failed READ, not a crash (#2137).
 

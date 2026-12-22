@@ -595,7 +595,9 @@ class RooStateManagerServer {
      * the qdrant/embedding chains) and is the SAME runWsIndexWriter the
      * index_code_ws tool action runs — guards included: a foreign writer, a
      * wrong prefix or an embedding-model switch refuses the run, the loop
-     * records it, backs off and retries; it never writes past a guard.
+     * records it, backs off and retries; it never writes past a guard. From
+     * WS_REFRESH_DEGRADED_AFTER_FAILURES failed runs on, it escalates on the
+     * dashboard of the lane that owns the index (roo-extensions#5443).
      */
     private async initializeWsRefreshLoop(): Promise<void> {
         try {
@@ -621,12 +623,14 @@ class RooStateManagerServer {
                 { getQdrantClient },
                 { embedCodebaseTexts, getCodebaseEmbeddingModel, getCodebaseEmbeddingEndpoint },
                 { resolveWsMachineId, resolveWsWriterIdentity },
+                { createWsRefreshDashboardSignal },
             ] = await Promise.all([
                 import('./services/code-index/ws-refresh-loop.js'),
                 import('./services/code-index/ws-index-writer.js'),
                 import('./services/qdrant.js'),
                 import('./services/code-index/embedding-client.js'),
                 import('./services/code-index/ws-writer-identity.js'),
+                import('./services/code-index/ws-refresh-signal.js'),
             ]);
             // Review ms#1782, B1: ONE writer identity for both paths. The loop
             // used to derive it from raw COMPUTERNAME (UPPERCASE on Windows)
@@ -660,6 +664,7 @@ class RooStateManagerServer {
                     embeddingEndpoint: getCodebaseEmbeddingEndpoint(),
                     embed: embedCodebaseTexts,
                 }),
+                signal: createWsRefreshDashboardSignal(writer),
                 log: (message) => logger.info(message),
             });
             logger.info(

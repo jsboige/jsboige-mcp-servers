@@ -73,10 +73,15 @@ SLOT = ("running", "pending")                      # holds a CAP slot (trap 3: d
 SUPERSEDED = "superseded"                          # its target already sits on origin/main
 REOFFERABLE = ("failed", "withdrawn", SUPERSEDED)  # a raised retry generation re-offers these
 FOREIGN_VERDICTS = ("late-claim-refused", "refused-claim-held-by-another-lane")
+# 20/12 (grain #33070): a late claim DEFERRED (the claim guard met GitHub's rate limit) is
+# wrapped like a late refusal -- `late-claim-refused:deferred-by-...` -- and is not one: the
+# scheduler defers the grain. Should its launches be exhausted and it end failed, the line
+# is re-offered once like any transient failure, never dropped as a foreign collision.
+LATE_CLAIM_DEFERRAL_PREFIX = "late-claim-refused:deferred-by-"
 # Failures that judged nothing (verifier crash, driver crash, unreadable stage output, source
 # twin moved on main) are re-offered ONCE by the feeder itself instead of waking the operator.
 TRANSIENT_VERDICTS = ("verify-error", "crashed:", "source-drifted", "stage1-unparsed",
-                      "stage2-unparsed", "kernel-start-failed")
+                      "stage2-unparsed", "kernel-start-failed", LATE_CLAIM_DEFERRAL_PREFIX)
 QUALIFICATION_VERDICT = "refused-claim-not-qualified:"
 FEEDER_ONLY_FIELDS = ("not_before", "unfold", "published")   # never handed to the scheduler
 FED_LOG_RE = re.compile(r"^(\S+)Z (fed|retried) (\d+)")
@@ -523,8 +528,11 @@ class Feeder:
                     self.log(f"QUALIFICATION-PAUSED {k[0]} {lv}")
                     return 4
                 # a grain another lane took while we built it is expected, not a defect
-                holder = None if lv.startswith(FOREIGN_VERDICTS) else self.foreign_claim(k[0])
-                if lv.startswith(FOREIGN_VERDICTS) or holder:
+                # (a late claim DEFERRED is wrapped like one and is not one)
+                foreign = lv.startswith(FOREIGN_VERDICTS) and not lv.startswith(
+                    LATE_CLAIM_DEFERRAL_PREFIX)
+                holder = None if foreign else self.foreign_claim(k[0])
+                if foreign or holder:
                     self.log(f"foreign-ended {k[0]} {lv or 'no-verdict'} holder={holder}")
                     self.fed.discard(k)
                     continue

@@ -180,6 +180,12 @@ ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
 # flicker, each relaunch paying a guard enumeration on the shared REST bucket), and the
 # loop is bounded by --max-gate-refusals instead of --max-attempts.
 CAPACITY_GATE_PREWORK_VERDICT = "deferred-by-capacity-gate"
+# Gate verdicts that mean "start" (#2280). `not-applicable` is the probe's answer on a seat
+# that DECLARES no local engine (SWIFT_GATE_ENGINE=none, exit 0): its contract reads "both
+# mean start", and the driver already starts on it (it decides on the exit code). The
+# scheduler used to hold it as `gate-not-applicable`, so a seat without an engine never
+# launched a grain unless the operator switched the gate off altogether.
+GATE_START_VERDICTS = frozenset({"green", "not-applicable"})
 EMPTY_CUT_VERDICT = "deferred-by-empty-cut"
 # deferred-by-revise-timeout (02/12): a revision call that died on its time budget answered
 # nothing; it used to fall through to the reject it was meant to answer (`verify-reject`,
@@ -359,8 +365,35 @@ def implicit_occupation_prs(verdict: str) -> list[int]:
     return [int(n) for n in re.findall(r"#(\d+)", verdict[len(IMPLICIT_OCCUPATION_VERDICT):])]
 
 
+# 20/12 (grain #33070, 04:1xZ): a --claim-late run whose late reservation was DEFERRED
+# -- the claim guard met GitHub's rate limit -- ends
+# `late-claim-refused:deferred-by-github-rate-limit:reset=<epoch>`: the driver wraps the
+# guard's verdict in LATE_CLAIM_REFUSED (ms#1859, so that what follows a served run is
+# never a ramp blocker). The scheduler matched the deferral prefixes at the START of the
+# verdict, read the wrapped deferral as a plain refusal, and the grain ended `failed`
+# until a manual `retry`. A deferral is now read through the wrapper; a real refusal
+# (held by another lane, an occupation refused mid-run, a branch held) names no deferral
+# and stays a failure.
+LATE_CLAIM_REFUSED_PREFIX = "late-claim-refused:"
+
+
+def _strip_late_claim(verdict: str) -> str:
+    v = (verdict or "").strip()
+    return v[len(LATE_CLAIM_REFUSED_PREFIX):] if v.startswith(LATE_CLAIM_REFUSED_PREFIX) else v
+
+
+def deferred_verdict(verdict: str) -> str | None:
+    """The deferral a verdict names: the verdict itself when it starts with a deferral
+    prefix, the unwrapped reason when it is `late-claim-refused:<deferred-by-...>`, and
+    None when it names none (a refusal, a failure, a delivered grain)."""
+    v = _strip_late_claim(verdict)
+    return v if v.startswith(DEFERRED_VERDICT_PREFIXES) else None
+
+
 def github_reset_wait(verdict: str, now: float) -> float | None:
-    """Seconds until the GitHub bucket named by a rate-limit deferral refills, or None."""
+    """Seconds until the GitHub bucket named by a rate-limit deferral refills, or None.
+    Read through the late-claim wrapper too (`deferred_verdict`)."""
+    verdict = _strip_late_claim(verdict)
     if not verdict.startswith("deferred-by-github-rate-limit"):
         return None
     for part in verdict.split(":")[1:]:
@@ -1723,7 +1756,7 @@ class Scheduler:
         ramp = self.state["ramp"]
         verdict = gate.get("verdict")
         ramp["samples"] += 1
-        if verdict == "green":
+        if verdict in GATE_START_VERDICTS:
             ramp["green_samples"] += 1
             if ramp["first_green_ts"] is None:
                 ramp["first_green_ts"] = now
@@ -1913,13 +1946,12 @@ class Scheduler:
                             verdict=verdict, qualification="RELACHEE",
                             retry_in_s=wait, retry_at=datetime.fromtimestamp(
                                 g["not_before"], timezone.utc).isoformat(timespec="seconds"))
-            elif (verdict.startswith(IMPLICIT_OCCUPATION_VERDICT)
-                  and implicit_occupation_prs(verdict)):
+            elif implicit_occupation_prs(deferred_verdict(verdict) or ""):
                 # PARKED, not deferred: another lane's open PR holds the issue, its files
                 # are disjoint from this notebook, and the wait ends when that PR closes.
                 # The launch is refunded (it judged nothing) and the grain leaves the
                 # launch loop: _occupation_probe re-offers it when the PRs close.
-                prs = implicit_occupation_prs(verdict)
+                prs = implicit_occupation_prs(deferred_verdict(verdict) or "")
                 g["status"] = "deferred"
                 g["occupation_wait"] = True
                 g["occupation_prs"] = prs
@@ -1964,18 +1996,19 @@ class Scheduler:
                             verdict=verdict, role=self._relay.get("last_role"),
                             roles=self._relay_roles(now),
                             refunds=g["relay_refunds"], retry_in_s=wait)
-            elif verdict.startswith(DEFERRED_VERDICT_PREFIXES):
+            elif (dverdict := deferred_verdict(verdict)):
+                # the bare deferral, or one the driver wrapped in a refused late claim
                 g["status"] = "deferred"
                 # attempts counts LAUNCHES; the backoff grows with each refusal.
                 wait = min(self.args.backoff_s * max(1, g["attempts"]),
                            self.args.backoff_max_s)
-                reset_wait = github_reset_wait(verdict, self.clock())
+                reset_wait = github_reset_wait(dverdict, self.clock())
                 if reset_wait is not None:
                     wait = max(wait, reset_wait)
-                wall_wait = provider_wall_wait(verdict, self.clock())
+                wall_wait = provider_wall_wait(dverdict, self.clock())
                 if wall_wait is not None:
                     wait = max(wait, wall_wait)
-                cut_wait = empty_cut_wait(verdict)
+                cut_wait = empty_cut_wait(dverdict)
                 if cut_wait is not None:
                     wait = max(wait, cut_wait)
                 g["not_before"] = self.clock() + wait
@@ -2716,7 +2749,7 @@ class Scheduler:
             # pending grain is consumed at the old step and the promotion is
             # deferred one full poll cycle for no reason.
             self._maybe_promote(len(pending), now)
-            if gate.get("verdict") != "green":
+            if gate.get("verdict") not in GATE_START_VERDICTS:
                 held = f"gate-{gate.get('verdict')}"
             elif self.args.max_launch and self.session_launches >= self.args.max_launch:
                 held = "session-max-launch"

@@ -44,6 +44,11 @@
  *    A leader lock #3661/#4352) closes that: the first starter holds it, the
  *    others refuse to start, a dead holder is stolen by PID probe, and a loop
  *    that loses the lease mid-flight self-disarms instead of writing alongside.
+ *  - DEGRADED SIGNAL (roo-extensions#5443): from WS_REFRESH_DEGRADED_AFTER_FAILURES
+ *    failed runs on, the loop escalates through an injected `signal` sink (the
+ *    host wires it to the dashboard) and closes the escalation itself on the
+ *    first full success. Before this, 99 consecutive failures stayed in the
+ *    state file and nobody read them.
  */
 import { execFile } from 'child_process';
 import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync, statSync, unlinkSync } from 'fs';
@@ -84,6 +89,16 @@ export interface WsRefreshState {
 	/** detection→served of the last successful refresh, in ms. */
 	last_refresh_ms: number | null;
 	updated_at: string;
+	/** The open `[DEGRADED]` escalation of the current failure episode; null/absent = none. */
+	degraded_escalation?: WsRefreshEscalation | null;
+}
+
+export interface WsRefreshEscalation {
+	/** messageId of the `[DEGRADED]` post — the `scope:` of the `[REPAIRED]` that closes it. */
+	message_id: string;
+	/** null until the `[DEGRADED]` post landed (retried every tick until it does). */
+	degraded_posted_at: string | null;
+	repaired_posted_at: string | null;
 }
 
 export function defaultWsRefreshStatePath(): string {
@@ -120,6 +135,21 @@ export function wsRefreshBackoffSeconds(consecutiveFailures: number, pollSeconds
 	if (consecutiveFailures <= 0) return 0;
 	const exp = Math.min(consecutiveFailures, 4);
 	return Math.min(pollSeconds * 2 ** exp, 3600);
+}
+
+// ── Degraded signal (roo-extensions#5443) ─────────────────────────────────────
+
+/**
+ * Consecutive failed runs after which the loop escalates. A single failure is
+ * already retried in-run (ms#2222) and backs off for hours: at poll 120 s the
+ * backoff before the 12th failure alone sums to 4 h 44 min.
+ */
+export const WS_REFRESH_DEGRADED_AFTER_FAILURES = 12;
+
+/** Dashboard-messageId safe ([A-Za-z0-9._:-], ≤128 chars), unique per failure episode. */
+export function wsRefreshDegradedMessageId(writer: string, openedIso: string): string {
+	const slug = writer.toLowerCase().replace(/[^a-z0-9._:-]+/g, '-').slice(-64);
+	return `ws-refresh-degraded-${slug}-${openedIso.slice(0, 19).replace(/[-:]/g, '')}Z`;
 }
 
 // ── Host lease (review ms#1782, blocker B2) ──────────────────────────────────
@@ -272,10 +302,22 @@ export interface WsRefreshCheckDeps {
 	 * dashboard reconcile daemon, which cannot import the tool module either).
 	 */
 	runWriter: () => Promise<WsIndexWriterReport>;
+	/**
+	 * Posts the degraded signal (injected like runWriter: the loop module stays
+	 * free of the dashboard chain). Absent = the loop never escalates.
+	 */
+	signal?: (signal: WsRefreshSignal) => Promise<void>;
 	statePath?: string;
 	readHead?: (workspaceRoot: string) => Promise<string | null>;
 	now?: () => { iso: string; ms: number };
 	log?: (message: string) => void;
+}
+
+export interface WsRefreshSignal {
+	kind: 'degraded' | 'repaired';
+	/** The escalation's messageId — the `scope:` a `[REPAIRED]` must carry. */
+	messageId: string;
+	state: Readonly<WsRefreshState>;
 }
 
 export interface WsRefreshCheckResult {
@@ -283,6 +325,56 @@ export interface WsRefreshCheckResult {
 	reason: 'no-head' | 'unchanged' | 'backoff' | 'refreshed' | 'run-failed';
 	head: string | null;
 	state: WsRefreshState;
+}
+
+/**
+ * At-least-once on purpose: the escalation id is persisted BEFORE its first
+ * post (a crash never re-opens one episode under a second id), every post is
+ * retried on the next tick until it lands, and only a full success closes it.
+ * A signal that throws never breaks the loop's own bookkeeping.
+ */
+async function settleDegradedEscalation(
+	deps: WsRefreshCheckDeps,
+	statePath: string,
+	state: WsRefreshState,
+	now: () => { iso: string; ms: number },
+	log: (message: string) => void,
+): Promise<void> {
+	if (!deps.signal) return;
+	const persist = () => writeWsRefreshState(statePath, state);
+	if (state.consecutive_failures >= WS_REFRESH_DEGRADED_AFTER_FAILURES && !state.degraded_escalation) {
+		state.degraded_escalation = {
+			message_id: wsRefreshDegradedMessageId(state.writer, now().iso),
+			degraded_posted_at: null,
+			repaired_posted_at: null,
+		};
+		persist();
+	}
+	const escalation = state.degraded_escalation;
+	if (!escalation) return;
+	try {
+		if (!escalation.degraded_posted_at) {
+			if (state.consecutive_failures < WS_REFRESH_DEGRADED_AFTER_FAILURES) {
+				// Recovered before the post landed: nothing is open, nothing to close.
+				state.degraded_escalation = null;
+				persist();
+				return;
+			}
+			await deps.signal({ kind: 'degraded', messageId: escalation.message_id, state });
+			escalation.degraded_posted_at = now().iso;
+			persist();
+		}
+		if (state.consecutive_failures === 0) {
+			await deps.signal({ kind: 'repaired', messageId: escalation.message_id, state });
+			state.degraded_escalation = null;
+			persist();
+		}
+	} catch (error) {
+		log(
+			`[WsRefresh] ${escalation.degraded_posted_at ? 'repaired' : 'degraded'} signal not posted, retry next tick: ` +
+			`${error instanceof Error ? error.message : String(error)}`
+		);
+	}
 }
 
 export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRefreshCheckResult> {
@@ -304,6 +396,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		announced_delay_s: null,
 		last_refresh_ms: null,
 		updated_at: now().iso,
+		degraded_escalation: null,
 	};
 	// Config drift (poll cadence) must not outlive the file it was written with.
 	state.workspace_root = deps.workspaceRoot;
@@ -323,11 +416,13 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 	}
 
 	if (state.indexed_head === head) {
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: false, reason: 'unchanged', head, state };
 	}
 
 	const nowMs = now().ms;
 	if (state.retry_not_before_ms > nowMs) {
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: false, reason: 'backoff', head, state };
 	}
 
@@ -369,6 +464,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 				`(${run.files_indexed} file(s) indexed, ${run.points_deleted} stale point(s) purged) — ` +
 				`announced delay now ${state.announced_delay_s} s`
 			);
+			await settleDegradedEscalation(deps, statePath, state, now, log);
 			return { ran: true, reason: 'refreshed', head, state };
 		}
 		// 'partial' or 'failed' — do NOT advance indexed_head.
@@ -378,6 +474,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
 		log(`[WsRefresh] run ${report.status} on ${head.slice(0, 10)} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	} catch (error) {
 		const finished = now();
@@ -388,6 +485,7 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 		state.updated_at = finished.iso;
 		writeWsRefreshState(statePath, state);
 		log(`[WsRefresh] run refused/failed on ${head.slice(0, 10)}: ${message} — retry in ${wsRefreshBackoffSeconds(state.consecutive_failures, deps.pollSeconds)} s`);
+		await settleDegradedEscalation(deps, statePath, state, now, log);
 		return { ran: true, reason: 'run-failed', head, state };
 	}
 }

@@ -195,6 +195,35 @@ class TestReadFile:
         assert "error" in data
 
     @patch("github_plugin.subprocess.run")
+    def test_not_found_tells_the_model_not_to_retry(self, mock_run, plugin):
+        """roo-extensions#5514: a 404 on a path/ref is a final answer; the
+        tier-2 measurement spent two full completions retrying one."""
+        mock_run.return_value = MagicMock(
+            returncode=1, stderr="gh: Not Found (HTTP 404)"
+        )
+        result = plugin.read_file("src/missing.py", ref="HEAD", repo="owner/repo")
+        data = json.loads(result)
+        assert data["not_found"] is True
+        assert "missing.py" in data["error"] and "HEAD" in data["error"]
+        assert "Do not retry" in data["error"]
+
+    @patch("github_plugin.subprocess.run")
+    def test_other_errors_stay_retryable(self, mock_run, plugin):
+        """Only gh's 404 status is final: a 403, or a path that merely
+        contains 404, keeps the raw error without `not_found`."""
+        for stderr in (
+            "gh: Resource not accessible by integration (HTTP 403)",
+            "gh: Bad credentials for docs/404.md (HTTP 401)",
+        ):
+            mock_run.return_value = MagicMock(returncode=1, stderr=stderr)
+            data = json.loads(
+                plugin.read_file("docs/404.md", ref="HEAD", repo="owner/repo")
+            )
+            assert "not_found" not in data
+            assert "Do not retry" not in data["error"]
+            assert data["error"] == stderr
+
+    @patch("github_plugin.subprocess.run")
     def test_handles_decode_error(self, mock_run, plugin):
         mock_run.return_value = MagicMock(returncode=0, stdout="not-valid-base64!!!\n")
         result = plugin.read_file("binary.bin", repo="owner/repo")

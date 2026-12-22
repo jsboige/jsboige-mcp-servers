@@ -83,8 +83,10 @@ export interface FileRead {
  * What a source can report about an intercom entry.
  *
  * `replied` is true when a reply to that entry exists — for a dashboard
- * entry, a reply is a later intercom message of the same lane carrying the
- * entry's id (or a `REPLY`/`[REPLY]` marker naming it). The RSM's `msg:`
+ * entry, a reply is a later intercom message of the same lane whose
+ * `reply_to` names the entry (the dashboard `append` sets it when its
+ * `mentions` carry that `messageId`; a message that only cites the id in its
+ * body is not a reply — tightened in roo-extensions #5509 volet 2). The RSM's `msg:`
  * probe therefore reads the DASHBOARD JOURNAL, not the RooSync message
  * store: the ids the question corpus cites (`ask-user-<lane>-<stamp>`) are
  * dashboard entry ids, not RooSync message ids — measured on 12/12, both

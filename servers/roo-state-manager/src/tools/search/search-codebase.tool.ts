@@ -193,7 +193,7 @@ export function contentMatchCacheKey(workspace: string): string {
 export interface ContentMatchDetails {
 	jaccard: number; jaccard_threshold: number;
 	overlap?: number; overlap_threshold?: number;
-	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap';
+	shared_discriminant_dirs?: number; accepted_via?: 'jaccard' | 'overlap' | 'writer';
 	selection_basis?: 'score' | 'liveness' | 'writer';
 	liveness_ratio?: number; liveness_checked_paths?: number;
 	liveness_flipped_selection?: boolean;
@@ -771,16 +771,9 @@ async function tryTextFallback(
 			],
 		};
 
-		if (directoryPrefix) {
-			const normalizedPrefix = directoryPrefix.replace(/\\/g, '/').replace(/^\.\//, '');
-			const segments = normalizedPrefix.split('/').filter(Boolean).slice(0, 5);
-			if (segments.length > 0) {
-				filter.must = segments.map((segment, index) => ({
-					key: `pathSegments.${index}`,
-					match: { value: segment }
-				}));
-			}
-		}
+		// #5493: NO `pathSegments` must here — ws-* points carry none (see
+		// directoryPrefixSegments). The prefix is post-filtered on filePath below.
+		const prefixSegments = directoryPrefix ? directoryPrefixSegments(directoryPrefix) : [];
 
 		// Over-fetch so token-matching has headroom
 		const overFetch = Math.min(limit * 4, 200);
@@ -795,7 +788,12 @@ async function tryTextFallback(
 
 		// Score by token-match count (case-insensitive, whole-word-ish)
 		const scored: { point: any; score: number; matchedTokens: string[] }[] = [];
+		let prefixFilteredOut = 0;
 		for (const p of points) {
+			if (prefixSegments.length > 0 && !filePathMatchesDirectoryPrefix(String(p.payload?.filePath || ''), prefixSegments)) {
+				prefixFilteredOut++;
+				continue;
+			}
 			const codeChunk = String(p.payload?.codeChunk || '');
 			const lowerChunk = codeChunk.toLowerCase();
 			const matched: string[] = [];
@@ -839,6 +837,18 @@ async function tryTextFallback(
 					original_search_mode: 'semantic',
 					actual_search_mode: 'text',
 					results_count: results.length,
+					// #5493: report what the directory_prefix filter did on this fallback.
+					...(prefixSegments.length > 0 ? {
+						directory_prefix_filter: {
+							prefix: directoryPrefix,
+							segments: prefixSegments,
+							applied: 'filePath',
+							candidates_filtered_out: prefixFilteredOut,
+							...(prefixFilteredOut > 0 && results.length === 0 ? {
+								directory_prefix_warning: `directory_prefix '${directoryPrefix}' excluded all ${prefixFilteredOut} candidate(s) returned by scroll: none carries a filePath under that prefix.`
+							} : {}),
+						},
+					} : {}),
 					results,
 					warning: 'Embedding service unreachable. This is a token-match fallback, NOT a semantic search. Results are ranked by substring match count, not by concept similarity.',
 				}, null, 2)
@@ -875,6 +885,46 @@ export interface CodebaseSearchArgs {
 const DEFAULT_LIMIT = 15;
 const MAX_LIMIT = 50;
 const DEFAULT_MIN_SCORE = 0.5;
+
+// #5493 — directory_prefix on ws-* collections.
+// Points written by runWsIndexWriter (toZooPointPayload, Zoo parity #4736) carry
+// filePath, codeChunk, startLine, endLine, segmentHash — NO `pathSegments`.
+// A Qdrant `must: pathSegments.N` filter therefore matched only the residue of an
+// older indexer and returned 0 on the live corpus. The query now goes out
+// prefix-free and over-sampled; the prefix is enforced after retrieval on the
+// normalized `filePath` of every candidate (segment-wise — `context` never
+// matches `context_extra`), and the response reports what the filter did.
+const PREFIX_OVERFETCH_FACTOR = 10;
+const PREFIX_OVERFETCH_CAP = 500;
+
+/** #5493: normalize a directory_prefix into comparable lowercase path segments. */
+export function directoryPrefixSegments(prefix: string): string[] {
+	return prefix
+		.replace(/\\/g, '/')
+		.replace(/^\.\//, '')
+		.split('/')
+		.filter(Boolean)
+		.map((segment) => segment.toLowerCase());
+}
+
+/**
+ * #5493: true when `filePath` lives under the prefix. Segment-wise, never a bare
+ * string prefix; separators and case are normalized (Windows corpora store
+ * native `\` relative paths). Empty prefix segments = no filter.
+ */
+export function filePathMatchesDirectoryPrefix(filePath: string, prefixSegments: string[]): boolean {
+	if (prefixSegments.length === 0) return true;
+	const parts = filePath
+		.replace(/\\/g, '/')
+		.replace(/^\.\//, '')
+		.split('/')
+		.filter(Boolean);
+	if (parts.length < prefixSegments.length) return false;
+	for (let i = 0; i < prefixSegments.length; i++) {
+		if (parts[i].toLowerCase() !== prefixSegments[i].toLowerCase()) return false;
+	}
+	return true;
+}
 
 /**
  * Définition de l'outil MCP codebase_search
@@ -1008,6 +1058,187 @@ function countBraces(line: string): number {
 	return depth;
 }
 
+/** Naive per-line parenthesis delta — a declaration line that leaves it positive opens a multi-line signature. */
+function countParens(line: string): number {
+	let depth = 0;
+	for (const ch of line) {
+		if (ch === '(') depth++;
+		else if (ch === ')') depth--;
+	}
+	return depth;
+}
+
+/**
+ * The declaration line opens its BODY and, further on the same line, a parenthesis it does not close —
+ * `function f() { return foo(`, `class A { m() { return call({`. The brace that matters sits before
+ * that parenthesis: the line is a body line, not the head of a multi-line signature, and is walked as
+ * before the signature walk existed. Measured 2026-12-19 (independent review of the first version): as
+ * a signature line it lost its own body brace and the block ran to the next declaration.
+ * A brace met before any parenthesis closed on the line is not a body — `function f<T extends {`
+ * opens a type, the line is still a signature head.
+ */
+function declarationOpensBody(line: string): boolean {
+	let paren = 0;
+	let closedGroup = false;
+	for (const ch of line) {
+		if (ch === '(') paren++;
+		else if (ch === ')') {
+			if (paren > 0 && --paren === 0) closedGroup = true;
+		} else if (ch === '{' && paren === 0 && closedGroup) return true;
+	}
+	return false;
+}
+
+/**
+ * A Python `def` header ends at its first colon outside any bracket. Code that follows on the same
+ * line is already the body, and a parenthesis it leaves open belongs to the body, not to the
+ * signature. Live shape (sk-agent `test_rate_limit.py`, 2026-12-19): `def _gated_agent(…):    return AgentConfig(`
+ * — read as a signature, the block ran to the forward bound over the declarations that follow.
+ */
+function defHeaderClosedOnLine(line: string): boolean {
+	if (!DEF_LINE_RE.test(line)) return false;
+	let depth = 0;
+	let quote = '';
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (quote) {
+			if (ch === '\\') k++;
+			else if (ch === quote) quote = '';
+		} else if (ch === '\'' || ch === '"') quote = ch;
+		else if (ch === '#') return false;
+		else if (ch === '(' || ch === '[' || ch === '{') depth++;
+		else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
+		else if (ch === ':' && depth === 0) return true;
+	}
+	return false;
+}
+
+/** The declaration line of a Python function — the braceless rules below are written for it. */
+const DEF_LINE_RE = /^\s*(async\s+)?def\s+\w+/;
+
+/** Code (not a blank, not a comment) from `from` to the end of the line — quotes honoured. */
+function hasCodeAfter(line: string, from: number): boolean {
+	let quote = '';
+	for (let k = from; k < line.length; k++) {
+		const ch = line[k];
+		if (quote) {
+			if (ch === '\\') k++;
+			else if (ch === quote) quote = '';
+		} else if (ch === '\'' || ch === '"') quote = ch;
+		else if (ch === '#') return false;
+		else if (ch !== ' ' && ch !== '\t') return true;
+	}
+	return false;
+}
+
+/**
+ * The line that closes the parameter list of a Python `def` also carries its body: `) -> int: ...`,
+ * the stub of an overload or of an abstract method. The declaration then ends on this line. Measured
+ * 2026-12-19 (audit of the signature walk against the Python tokenizer, anyio `abc/_tasks.py`): read
+ * as a signature whose body starts below, the block took the indent of the next declaration for its
+ * body indent and ran to the end of the enclosing class.
+ */
+function defBodyOnSignatureCloseLine(line: string): boolean {
+	let depth = 0;
+	let closed = false;
+	let quote = '';
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (quote) {
+			if (ch === '\\') k++;
+			else if (ch === quote) quote = '';
+		} else if (ch === '\'' || ch === '"') quote = ch;
+		else if (ch === '#') return false;
+		else if (ch === '(' || ch === '[' || ch === '{') depth++;
+		else if (ch === ')' || ch === ']' || ch === '}') {
+			if (depth > 0) depth--;
+			else if (ch === ')') closed = true;
+		} else if (ch === ':' && closed && depth === 0) {
+			return hasCodeAfter(line, k + 1);
+		}
+	}
+	return false;
+}
+
+/**
+ * Comment-only line (line, block and JSDoc comment, `#` comment): it carries no signature syntax.
+ * A `*args` / `**kwargs` parameter is not one — the `*` must be followed by a space or `/`.
+ */
+const COMMENT_LINE_RE = /^\s*(\/\/|\/\*|\*(?:\s|$|\/)|#)/;
+
+/**
+ * One line of a multi-line signature: the brace delta of the braces that sit OUTSIDE the still-open
+ * parameter parentheses, and whether one opened on this line. A brace between the parentheses is a
+ * type — inline object type, destructuring, dict literal — never the body. Measured 2026-12-19
+ * (banc #2609 scenario 3, garde-fou 1): the balanced `{ scroll: … }` on the first parameter line of
+ * VectorIndexer.ts `collectExistingContentHashes` set `opened`, and the block closed on that same
+ * line — two lines served for a 26-line signature. `state` after the line: `paren` the parentheses
+ * not closed yet, `inner` the brace groups opened between them and not closed yet, `afterArrow`
+ * whether an arrow was met outside them.
+ *
+ * `ends`: a brace group opened between the parentheses on an EARLIER line closes on the very line
+ * where the parentheses close, and no brace opens after them. The parentheses were then not a
+ * parameter list but the wrapping of a body — `const x = (() => { … })()`, `const y = () => ({ … })` —
+ * and the declaration ends on this line, as it did before the signature walk existed. Unless the body
+ * opens on the next code line (see `nextCodeLineOpensBrace`): the group was then a destructured
+ * parameter spanning lines, `function f(` / `{ value` / `}: Options)` / `{`.
+ *
+ * A parenthesis opened AFTER an arrow wraps the body the arrow returns — a JSX tree, an object
+ * literal — it is not a parameter list. `inWrapper` marks a line of that body: it carries no depth,
+ * the indent rule ends it. `closesWrapper` marks the line that closes the wrapper. Without this
+ * (measured 2026-12-19, differential scan of the local tree) `const App = () => (` ran past its
+ * closing parenthesis to the next balanced-brace line.
+ */
+function signatureBraceDelta(
+	line: string,
+	state: { paren: number; inner: number; afterArrow: boolean }
+): { delta: number; opens: boolean; ends: boolean; inWrapper: boolean; closesWrapper: boolean } {
+	let delta = 0;
+	let opens = false;
+	let ends = false;
+	let closedGroup = false;
+	const groupOpenAtLineStart = state.inner > 0;
+	const wrapperAtLineStart = state.paren > 0 && state.afterArrow;
+	for (let k = 0; k < line.length; k++) {
+		const ch = line[k];
+		if (ch === '(') state.paren++;
+		else if (ch === ')') {
+			if (state.paren > 0) state.paren--;
+			if (state.paren === 0 && closedGroup && state.inner === 0) ends = true;
+		} else if (ch === '=' && line[k + 1] === '>' && state.paren === 0) {
+			state.afterArrow = true;
+			k++;
+		} else if (state.paren === 0) {
+			if (ch === '{') { delta++; opens = true; ends = false; }
+			else if (ch === '}') delta--;
+		} else if (ch === '{') state.inner++;
+		else if (ch === '}') {
+			if (state.inner > 0) state.inner--;
+			if (groupOpenAtLineStart && state.inner === 0) closedGroup = true;
+		}
+	}
+	return {
+		delta,
+		opens,
+		ends,
+		inWrapper: state.paren > 0 && state.afterArrow,
+		closesWrapper: wrapperAtLineStart && state.paren === 0
+	};
+}
+
+/**
+ * The next line carrying code (blank and comment-only lines skipped) starts with a brace: the body of
+ * the declaration opens on a line of its own.
+ */
+function nextCodeLineOpensBrace(lines: string[], idx: number): boolean {
+	for (let j = idx + 1; j < lines.length; j++) {
+		const trimmed = lines[j].trim();
+		if (trimmed === '' || COMMENT_LINE_RE.test(lines[j])) continue;
+		return trimmed.startsWith('{');
+	}
+	return false;
+}
+
 function leadingWhitespace(line: string): number {
 	const m = line.match(/^[ \t]*/);
 	return m ? m[0].length : 0;
@@ -1029,9 +1260,11 @@ function trimTrailingBlanks(lines: string[], idx: number): number {
 
 /**
  * Expand the anchor line (0-based index) to its enclosing declaration block.
- * Brace languages: walk forward from the declaration until depth closes.
+ * Brace languages: walk forward from the declaration until depth closes. A multi-line
+ * signature is walked first — a brace between its parentheses is a type, not the body.
  * Braceless languages (python): end when indentation drops below the FIRST BODY
- * line's indent (the declaration itself may sit at column 0).
+ * line's indent (the declaration itself may sit at column 0; a multi-line signature
+ * sets no indent — the body starts after it).
  * No declaration found in bounded walk → blank-line window fallback (still a
  * passage, not a fragment).
  */
@@ -1049,12 +1282,39 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 		let depth = 0;
 		let opened = false;
 		let bodyIndent: number | null = null;
+		const signature = { paren: 0, inner: 0, afterArrow: false };
+		let inSignature = false;
 		for (let i = startIdx; i <= endIdx; i++) {
 			const line = lines[i];
-			depth += countBraces(line);
-			if (line.includes('{')) opened = true;
+			let closesSignature = false;
+			// The declaration line of a multi-line signature: it leaves a parenthesis open, and that parenthesis
+			// is not opened by a body already started on the line (brace language: `declarationOpensBody`;
+			// Python: the header is closed by its colon, `defHeaderClosedOnLine`).
+			const opensSignature = i === startIdx && !COMMENT_LINE_RE.test(line) && countParens(line) > 0
+				&& !declarationOpensBody(line) && !defHeaderClosedOnLine(line);
+			if (opensSignature || inSignature) {
+				// The declaration line of a multi-line signature, or a line of its parameter list:
+				// the braces between the parentheses are types, a comment-only line carries no syntax.
+				if (COMMENT_LINE_RE.test(line)) continue;
+				const sig = signatureBraceDelta(line, signature);
+				if (signature.paren > 0 && !sig.inWrapper) { inSignature = true; continue; }
+				inSignature = sig.inWrapper;
+				// The line that closes the signature of a Python `def` and carries its body ends the declaration.
+				if (!sig.inWrapper && DEF_LINE_RE.test(lines[startIdx]) && defBodyOnSignatureCloseLine(line)) { endIdx = i; break; }
+				depth += sig.delta;
+				if (sig.opens) opened = true;
+				if (sig.ends && !nextCodeLineOpensBrace(lines, i)) { endIdx = i; break; }
+				// The line that closes a body wrapper at the indent of its declaration ends the block with it.
+				if (sig.closesWrapper && bodyIndent !== null && leadingWhitespace(line) < bodyIndent) { endIdx = i; break; }
+				// The line that closes a parameter list sets no body indent: the body starts after it.
+				closesSignature = !(sig.inWrapper || sig.closesWrapper);
+			} else {
+				depth += countBraces(line);
+				if (line.includes('{')) opened = true;
+			}
 			if (opened && depth <= 0) { endIdx = i; break; }
-			if (!opened && i > startIdx && line.trim() !== '') {
+			// The line that closes a braceless signature sets no body indent: the body starts after it.
+			if (!opened && !closesSignature && i > startIdx && line.trim() !== '') {
 				if (bodyIndent === null) {
 					bodyIndent = leadingWhitespace(line);
 				} else if (leadingWhitespace(line) < bodyIndent) {
@@ -1470,6 +1730,12 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 	// no lower-ranked hits from other files to backfill the freed slots. 3× the requested limit
 	// (capped at MAX_LIMIT) is enough cross-file headroom; the HNSW cost (hnsw_ef) is unchanged.
 	const fetchLimit = Math.min(effectiveLimit * 3, MAX_LIMIT);
+	// #5493: directory_prefix is a post-filter on filePath (ws-* points have no
+	// pathSegments), so the Qdrant candidate pool is over-sampled when it is set.
+	const prefixSegments = directory_prefix ? directoryPrefixSegments(directory_prefix) : [];
+	const queryLimit = prefixSegments.length > 0
+		? Math.min(Math.max(fetchLimit, effectiveLimit * PREFIX_OVERFETCH_FACTOR), PREFIX_OVERFETCH_CAP)
+		: fetchLimit;
 
 	// #4880: the cache entry THIS call served its resolution from (null when the
 	// resolution was fresh). If the collection turns out to be gone (404), the entry
@@ -1654,14 +1920,15 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				// A live probe read `jaccard: 0.167 < threshold 0.6` alongside
 				// resolved_by=content-match as self-contradictory — it isn't (the
 				// overlap/containment path accepted), but the reader had to re-derive the
-				// gate from source to know that. accepted_via says it in one field.
+				// gate from source to know that. accepted_via says it in one field — as
+				// the service computes it, a writer second chance included (#5443).
 				contentMatchDetails = {
 					jaccard: contentMatch.jaccard,
 					jaccard_threshold: CONTENT_MATCH_MIN_JACCARD,
 					overlap: contentMatch.overlap,
 					overlap_threshold: CONTENT_MATCH_MIN_OVERLAP,
 					shared_discriminant_dirs: contentMatch.sharedDiscriminants,
-					accepted_via: contentMatch.jaccard >= CONTENT_MATCH_MIN_JACCARD ? 'jaccard' : 'overlap',
+					accepted_via: contentMatch.accepted_via,
 					// #2609 grain 3: what selected the served collection among accepted
 					// candidates — liveness (share of sampled paths alive under this
 					// workspace) or structural score — plus the winner's liveness numbers.
@@ -1842,8 +2109,14 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			throw tagged;
 		}
 
-		// 4. Construire le filtre si directory_prefix fourni
-		let filter: any = {
+		// 4. Filtre de base. #5493 : directory_prefix n'est PLUS traduit en
+		// `pathSegments.N` ici — les points ws-* écrits par runWsIndexWriter
+		// (toZooPointPayload, parité Zoo #4736) n'ont PAS de `pathSegments` : le
+		// filtre ANN ne matchait que le résidu d'un indexeur antérieur et la
+		// réponse sortait vide sans le dire. Le préfixe est appliqué plus bas sur
+		// le `filePath` normalisé de chaque candidat (segment par segment), la
+		// requête étant sur-échantillonnée (queryLimit).
+		const filter: any = {
 			must_not: [
 				{ key: 'type', match: { value: 'metadata' } },
 				// #1178: Exclude roo-code/ submodule (reference only)
@@ -1852,25 +2125,6 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				{ key: 'pathSegments.0', match: { value: 'i18n' } },
 			]
 		};
-
-		if (directory_prefix) {
-			// Normaliser le préfixe de répertoire
-			const normalizedPrefix = directory_prefix.replace(/\\/g, '/').replace(/^\.\//, '');
-			const segments = normalizedPrefix.split('/').filter(Boolean);
-
-			if (segments.length > 0) {
-				// Qdrant only indexes pathSegments.0 through pathSegments.4 (5 levels).
-				// Filtering on unindexed levels with HNSW approximate search returns 0 results
-				// because post-filter on ANN candidates eliminates everything.
-				// Cap at 5 segments to match the indexed depth. (#797)
-				const MAX_INDEXED_DEPTH = 5;
-				const cappedSegments = segments.slice(0, MAX_INDEXED_DEPTH);
-				filter.must = cappedSegments.map((segment, index) => ({
-					key: `pathSegments.${index}`,
-					match: { value: segment }
-				}));
-			}
-		}
 
 		// 5. Effectuer la recherche
 		// #2267: Use native Qdrant timeout (seconds) to prevent indefinite hangs.
@@ -1893,7 +2147,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			query: queryVector,
 			filter: filter,
 			score_threshold: effectiveMinScore,
-			limit: fetchLimit,
+			limit: queryLimit,
 			params: {
 				hnsw_ef: 256,
 				exact: false
@@ -1943,7 +2197,20 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		const supplementPoints: any[] = (supplement.points || [])
 			.filter((p: any) => p.payload?.filePath && p.payload?.codeChunk)
 			.map((p: any) => ({ ...p, __supplement: true }));
-		const pooledHits: any[] = [...rawHits, ...supplementPoints];
+		const candidateHits: any[] = [...rawHits, ...supplementPoints];
+		// #5493: directory_prefix is enforced HERE, on the normalized filePath of
+		// every candidate (main + supplement) — never as a pathSegments ANN filter,
+		// since ws-* points carry no pathSegments. Counts feed
+		// directory_prefix_filter below so an emptied response says why.
+		let directoryPrefixFiltered = 0;
+		let pooledHits: any[] = candidateHits;
+		if (prefixSegments.length > 0) {
+			pooledHits = candidateHits.filter((p: any) => {
+				if (filePathMatchesDirectoryPrefix(String(p.payload.filePath), prefixSegments)) return true;
+				directoryPrefixFiltered++;
+				return false;
+			});
+		}
 
 		const liveHits: any[] = [];
 		let deadPathsFiltered = 0;
@@ -2424,6 +2691,23 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			results_count: results.length,
 			min_score_used: effectiveMinScore,
+			// #5493: what directory_prefix did — applied on filePath after retrieval
+			// (ws-* points carry no pathSegments), how many candidates it matched or
+			// eliminated, and an explicit warning when it eliminated EVERYTHING
+			// (an empty list must never be silent about a filter that emptied it).
+			...(prefixSegments.length > 0 ? {
+				directory_prefix_filter: {
+					prefix: directory_prefix,
+					segments: prefixSegments,
+					applied: 'filePath',
+					query_limit: queryLimit,
+					candidates_matched: pooledHits.length,
+					candidates_filtered_out: directoryPrefixFiltered,
+				},
+				...(directoryPrefixFiltered > 0 && pooledHits.length === 0 ? {
+					directory_prefix_warning: `directory_prefix '${directory_prefix}' excluded all ${directoryPrefixFiltered} candidate(s) returned by Qdrant: none carries a filePath under that prefix (filePath post-filter over ${queryLimit} candidate(s)). An empty result does not mean absence of match — widen the prefix, raise limit, or drop directory_prefix.`
+				} : {}),
+			} : {}),
 			// #2609/#2554: dead-path filtering observability
 			...(deadPathsFiltered > 0 ? { dead_paths_filtered: deadPathsFiltered } : {}),
 			// tests-rank-reranking: test-file re-ranking observability — how many returned hits had the

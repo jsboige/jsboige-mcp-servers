@@ -252,7 +252,7 @@ export const roosyncIndexingDefinition = {
 // ============================================================
 export const codebaseSearchDefinition = {
     name: 'codebase_search',
-    description: 'Recherche sémantique dans le code par concept. ALWAYS pass workspace explicitly — auto-detection hard-fails if MCP roots/WORKSPACE_PATH unavailable (#1861). Use English keywords matching code vocabulary, not natural language. Validated usability criterion (#3174 AC4): results are navigable — a real file:line pointing at the source, not a data/config copy (source ranks above data/config copies since #1180 and fixtures since #3172).',
+    description: 'Recherche sémantique dans le code par concept. workspace is REQUIRED: pass it explicitly as an absolute path (auto-detection can fail). Use English keywords matching the code vocabulary, not natural language. Results are navigable: a real file:line pointing at the source (source ranks above data/config copies and fixtures). Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#codebase-search',
     inputSchema: {
         type: 'object',
         properties: {
@@ -318,16 +318,16 @@ export const claudishTrafficDefinition = {
 // ============================================================
 export const exportDataDefinition = {
     name: 'export_data',
-    description: 'Export data as XML, JSON, CSV, Markdown, or debug parsing. Targets: task (XML, debug), conversation (all formats), project (XML). Required IDs per combination: conversation json/csv/debug take taskId; conversation xml/markdown take conversationId; task xml/debug take taskId; project takes projectPath. #2307: conversation json/csv with an empty sequence (oversized session above the discovery cap, or Tier-3 stub) fails with EMPTY_CONVERSATION_SEQUENCE instead of an empty "successful" document. Gotcha: large exports (full conversations/projects) can timeout — prefer filePath output and/or jsonVariant:light + truncationChars for big targets.',
+    description: 'Export data as XML, JSON, CSV, Markdown or debug. Targets: task (xml, debug), conversation (xml/json/csv/markdown), project (xml). IDs: task xml/debug and conversation json/csv -> taskId; conversation xml/markdown -> conversationId; project -> projectPath. Big exports may time out: prefer filePath and/or jsonVariant:light + truncationChars. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#export-data',
     inputSchema: {
         type: 'object',
         properties: {
             target: { type: 'string', enum: ['task', 'conversation', 'project'] },
             format: { type: 'string', enum: ['xml', 'json', 'csv', 'markdown', 'debug'] },
-            taskId: { type: 'string', description: 'Required for task target, or conversation with json/csv/debug' },
+            taskId: { type: 'string', description: 'Required for task target, or conversation with json/csv' },
             conversationId: { type: 'string', description: 'Required for conversation with xml/markdown' },
             projectPath: { type: 'string', description: 'Required for project' },
-            filePath: { type: 'string', description: '#2307: Output file path — RELATIVE, resolved against the MCP server process CWD (the submodule tree), NOT the agent workspace. Absolute Windows paths are rejected by the path guard (drive letter ":"). If omitted, returns content inline.' },
+            filePath: { type: 'string', description: 'Output file path — RELATIVE, resolved against the MCP server process CWD (the submodule tree), NOT the agent workspace. Absolute Windows paths are rejected by the path guard (drive letter ":"). If omitted, returns content inline.' },
             includeContent: { type: 'boolean', description: 'XML only' },
             prettyPrint: { type: 'boolean', default: true },
             maxDepth: { type: 'integer', description: 'XML/markdown' },
@@ -424,7 +424,7 @@ export const roosyncInitDefinition = {
 
 export const roosyncCompareConfigDefinition = {
     name: 'roosync_compare_config',
-    description: 'Compare configs between machines. Levels: Config (CRITICAL), Environment (CRITICAL/WARNING), Hardware (IMPORTANT), Software (WARNING), System (INFO). #3044: default detail=values surfaces source_value/target_value per diff (secrets masked, ~200 chars truncated) plus harmonization_candidates grouping present/absent vs divergent values for direct arbitration. #3545: granularity "claude-settings" compares ~/.claude/settings.json (picker CC) live-vs-published with coverage statuses (missing/empty/invalid/stale → "non couvert", never phantom diffs) and campaign exemptions honored. #3975: granularity "boot-resilience" compares Docker autostart (service StartType, Desktop sign-in, scheduled tasks with LastRunTime/LastTaskResult), autologon and Windows Update reboot policy — detects a machine that will not survive its next reboot.',
+    description: 'Compare configs between machines. Levels config, environment, hardware, software, system; severities CRITICAL/IMPORTANT/WARNING/INFO. granularity claude-settings: ~/.claude/settings.json live vs published, no phantom diffs. granularity boot-resilience: Docker autostart, autologon, Windows Update reboot policy. Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-compare-config',
     inputSchema: {
         type: 'object',
         properties: {
@@ -572,7 +572,7 @@ export const roosyncClaudishCascadeDefinition = {
 
 export const roosyncInventoryDefinition = {
     name: 'roosync_inventory',
-    description: 'Machine inventory, heartbeat status, system snapshot, cluster health (drift/score/capabilities). type="status" for compact RooSync status. type="health" for unified CLUSTER health with score (#2224) — distinct from the skeleton-cache health of roosync_diagnose action "health". Gotcha: use includeDetails:true for full metrics including tool usage stats.',
+    description: 'Machine inventory, heartbeat status, system snapshot, cluster health. type="status": compact RooSync status; includeDetails:true adds full metrics incl. tool usage stats. type="health": unified CLUSTER health with a score, NOT the skeleton-cache health of roosync_diagnose action "health". Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-inventory',
     inputSchema: {
         type: 'object',
         properties: {
@@ -642,7 +642,7 @@ export const roosyncStorageManagementDefinition = {
 
 export const roosyncDiagnoseDefinition = {
     name: 'roosync_diagnose',
-    description: 'RooSync diagnostics and debug. Actions: env, debug, reset, test, health (skeleton cache Tier1/2/3 stats — the measured source is named in the message — plus the PostgreSQL conversation tier state/count that `list` serves; NOT cluster health, for cluster use roosync_inventory type="health"), lifecycle (agent state machine #1320), recovery (recovery-before-escalation decision #1320 — classify an error, get the auto-heal action to execute once before escalating), analyze (roadmap), best-practices (MCP guide), reload (re-read .env credentials/endpoints into THIS live process — use after a fleet key rotation instead of restarting the session; only lazily-read keys are reloadable, everything else still needs a restart). Gotcha: analyze auto-detects roadmap path via getSharedStatePath() — pass roadmapPath only if non-standard.',
+    description: 'RooSync diagnostics and debug. Actions: env, debug, reset, test, health (skeleton cache tiers + PostgreSQL conversation tier - NOT cluster health: use roosync_inventory type="health"), lifecycle, recovery, analyze, best-practices, reload (re-read .env credentials/endpoints into THIS live process; only lazily-read keys). Notes & pitfalls: docs/TOOL-CONTRACT-NOTES.md#roosync-diagnose',
     inputSchema: {
         type: 'object',
         properties: {

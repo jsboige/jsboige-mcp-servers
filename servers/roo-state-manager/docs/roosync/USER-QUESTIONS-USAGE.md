@@ -1,6 +1,6 @@
 # 📊 `roosync_dashboard(action: "user_questions")` — les questions posées au user
 
-**Version** : tranches 1–3 de roo-extensions#5295
+**Version** : tranches 1–3 de roo-extensions#5295, volets 1 et 2 de roo-extensions #5509
 **Serveur MCP** : roo-state-manager
 **Nature** : **lecture seule** — l'action n'écrit rien, ni sur un dashboard ni ailleurs.
 
@@ -37,7 +37,7 @@ de la flotte, des questions posées au user** : les entrées `ASK-USER` du regis
 | Registre des questions | entrées `ASK-USER` du dashboard `global` (vue vive, journal, bloc épinglé) |
 | Collecteur | `scripts/diagnostic/collect_open_user_questions.py`, chemin **dérivé de l'emplacement du serveur** (≤ 8 niveaux remontés) ; il doit désigner un **fichier**, pas un dossier |
 | Grammaire des entrées et des questions | celle du collecteur — l'action ne reparse rien |
-| Texte de chaque question (`question_text`) | rendu par le collecteur (roo-extensions #5295) ; l'action n'y lit que la **ligne de sonde**, et ne sert pas le texte |
+| Texte de chaque question (`question_text`) | rendu par le collecteur (roo-extensions #5295, arrêté au premier titre depuis #5509) ; l'action n'y lit que la **ligne de sonde**, et ne sert pas le texte |
 
 L'action **n'exécute aucun second parseur des entrées** : si le collecteur
 change de format, c'est lui qui fait foi. La seule grammaire parsée par le RSM
@@ -120,6 +120,7 @@ borne serrée sur la seule mesure rapide coupait un collecteur sain (`cause:
 | `ROOSYNC_USER_QUESTIONS_COLLECTOR` | chemin **absolu** du script `collect_open_user_questions.py` (sinon : dérivé de l'emplacement du serveur) |
 | `ROOSYNC_USER_QUESTIONS_PYTHON` | interpréteur python à employer (sinon : candidats par défaut, essayés dans l'ordre) |
 | `ROOSYNC_USER_QUESTIONS_TIMEOUT_MS` | délai borné (voir plus haut) |
+| `ROOSYNC_USER_QUESTIONS_FILE_ROOTS` | racines locales des sondes `file:` — entrées `owner/name=<chemin absolu>`, séparées par `;` (détail : « Les sondes de mort ») |
 
 ---
 
@@ -170,8 +171,9 @@ construction.
 
 **Où se lit la sonde.** Le collecteur rend, pour chaque question du `global`, son
 texte dans `question_text` : la ligne de la question et celles qui la suivent,
-jusqu'à la question suivante — bornées par le parseur de déclarations
-lui-même, sans balise nouvelle à écrire. Une question posée en tableau ne lit
+jusqu'à la question suivante ou au premier titre rencontré (roo-extensions
+#5509) — bornées par le parseur de déclarations lui-même, sans balise nouvelle
+à écrire. Une question posée en tableau ne lit
 **aucune** sonde : l'action ne donne à la grammaire que sa rangée. Le collecteur
 range pourtant sous la dernière rangée d'un tableau les lignes qui le suivent,
 et une rangée porte une question par issue — une sonde écrite dessous, ou dans
@@ -182,6 +184,11 @@ markdown devant la sonde (une puce `-` ou `*`, une citation `>`, chacune suivie
 d'une espace) sont tolérées, autant qu'écrites : une sonde imbriquée sous sa
 question se lit pareil — le raccord du 13/12 a mesuré qu'avec une seule marque
 tolérée, `- - pr:…` ressortait `probe-absent`, une sonde perdue en silence.
+
+**Règle d'écriture** (décision `myia-ai-01:roo-extensions` du 18/12,
+roo-extensions #5509) : une sonde s'écrit **directement sous sa question**,
+sans titre ni texte étranger entre les deux — et jamais sous un tableau ni
+dans une cellule : une question posée en tableau n'en lit aucune.
 
 **Pourquoi ce chemin** (mesuré le 13/12 sur `myia-po-2024`) : faire relire au
 RSM le journal `ASK-USER` par la primitive de census existante, pour y retrouver
@@ -195,15 +202,74 @@ en mémoire.
 | `probe-not-exposed` | le collecteur ne rend pas `question_text` (version antérieure à roo-extensions #5295) | absent |
 | `probe-absent` | la question ne porte pas de ligne de sonde — ou elle est posée en tableau | absent |
 | `probe-malformed` | la ligne de sonde ne respecte pas la grammaire | absent |
-| `reader-absent` | la sonde se lit, mais aucun lecteur de source n'est branché | la ligne de sonde, sans ses marques de liste ou de citation |
-| `source-unreadable` · `read-malformed` · `read-ambiguous` · `source-error` | source injectée : lecteur muet, mal formé, ambigu, ou qui lève | idem |
-| `condition-met` (`CADUQUE`) · `condition-not-met` (`VIVANTE`) | source injectée : la condition de mort est vraie / fausse | idem |
+| `reader-absent` | la sonde se lit, mais sa forme n'a pas de lecteur branché : `pr:`, `issue:`, `label:` (aucun accès GitHub interne, mesuré le 12/12) | la ligne de sonde, sans ses marques de liste ou de citation |
+| `source-unreadable` · `read-malformed` · `read-ambiguous` · `source-error` | source branchée : lecteur muet, mal formé, ambigu, ou qui lève | idem |
+| `condition-met` (`CADUQUE`) · `condition-not-met` (`VIVANTE`) | source branchée : la condition de mort est vraie / fausse | idem |
 
-**Aucun lecteur n'est branché en production** (le RSM n'a pas d'accès GitHub
-interne, mesuré le 12/12) : une question qui porte une sonde est
-`INDÉTERMINÉE`, cause `reader-absent`, et `probe.raw` rend sa ligne — un
-appelant sait **quoi vérifier lui-même**. `probeSource` est une injection des
-tests, jamais lue de l'environnement.
+**Les lecteurs locaux sont branchés en production** (volet 2 de
+roo-extensions #5509, décision ai-01 du 19/12 : `file:` et `msg:` d'abord —
+ils ne demandent aucun accès nouveau) : `file:` et `msg:` rendent donc
+`VIVANTE` ou `CADUQUE` quand leur source répond, et `INDÉTERMINÉE` sinon
+(dépôt sans racine déclarée, journal muet, lecture hors cadre). `pr:`,
+`issue:` et `label:` restent `reader-absent` : une question qui porte l'une
+de ces sondes reste `INDÉTERMINÉE` et `probe.raw` rend sa ligne — un appelant
+sait **quoi vérifier lui-même**. `probeSource` reste l'injection des tests ;
+la production construit la source locale (`createLocalProbeSource`) depuis
+l'environnement.
+
+### `file:` — existence seule, sous une racine déclarée
+
+`file:<owner>/<name>:<path> exists|absent` lit l'**existence** du chemin
+`<path>` **sous la racine déclarée** du dépôt `<owner>/<name>` sur le siège
+qui sert l'appel (`ROOSYNC_USER_QUESTIONS_FILE_ROOTS`,
+`owner/name=<chemin absolu>`, `;` entre entrées) :
+
+- **le contenu n'est jamais lu** : un `stat` borné (1,5 s) décide, point ;
+- `stat` **suit les liens symboliques** : un lien sous la racine répond pour
+  sa cible, hors racine compris — l'oracle reste l'existence seule ;
+- un chemin **absolu**, vide, ou qui ressort de la racine (`..`, disque
+  différent) n'est **pas lu** : la sonde rend `source-unreadable`
+  (INDÉTERMINÉE) — le refus ne se déguise pas en « absent » ;
+- `/` et `\` sont l'un et l'autre des **séparateurs** de la sonde, sur tout
+  siège : un chemin refusé sur Windows (`..\x`) l'est aussi sur un hôte
+  POSIX, où le `path` de l'hôte le lirait comme un nom de fichier ;
+- un dépôt **sans racine déclarée** rend le même silence : `file:` reste
+  INDÉTERMINÉE tant qu'aucun siège ne déclare la racine — déclarer les
+  racines est un geste de config de siège (fichier `.env` du RSM), pas de
+  registre ;
+- la **racine déclarée doit tenir** — exister et être un répertoire. Elle est
+  vérifiée avant toute lecture : une fois tant qu'elle tient, et de nouveau
+  avant chaque « n'existe pas ». Une racine absente (faute de frappe, lecteur
+  non monté, checkout déplacé) ou qui n'est pas un répertoire rend le même
+  silence pour **toute** sonde sous elle — sous une racine disparue tout
+  chemin « n'existe pas », et une sonde `absent` y lisait CADUQUE sur une
+  question encore ouverte (revue de ms#2268, 19/12) ;
+- « n'existe pas » (`ENOENT`/`ENOTDIR`) est une réponse **sous une racine qui
+  tient** : `{exists:false}` — c'est la sonde `absent` qui en fait sa
+  condition de mort.
+
+### `msg:` — le journal du `global`
+
+`msg:<id> replied` lit le **journal PG du dashboard `global`** (les ids que
+cite le corpus sont des ids d'**entrée** de dashboard, mesuré le 12/12 — pas
+des ids de messages RooSync) :
+
+- l'entrée `<id>` est cherchée par son `message_id` (index unique
+  `(dashboard_key, message_id)`) ; introuvable → `source-unreadable`
+  (INDÉTERMINÉE) ;
+- la **réponse** est un message **ultérieur de la même lane** (même machine
+  ET même workspace que l'auteur de l'entrée) dont le `reply_to` vaut l'id —
+  la colonne que pose l'`append` quand ses `mentions` portent ce
+  `messageId` (la forme d'un `[REPLY]` qui cite l'entrée) ;
+- **un message qui cite seulement l'id dans son corps ne compte pas** : une
+  re-poste de l'entrée `ASK-USER` nomme l'id qu'elle remplace sans répondre
+  à aucune de ses questions — la faire compter servait `CADUQUE` sur des
+  questions encore ouvertes (resserré le 19/12 sur la revue de ms#2268) ;
+- les lignes archivées comptent : le journal est l'enregistrement permanent,
+  une réponse condensée répond toujours ;
+- la lecture est **décidée en SQL** (aucun corps ne traverse le réseau), sur
+  le lecteur dédié du journal (1 connexion, 2,5 s par requête, course 3 s) —
+  chaque id lu est mémoïsé pour l'appel.
 
 Mesuré le 13/12 sur le vrai `global` : 177 questions listées, **177
 `probe-absent`**, 0 `probe-malformed` — aucune question de la flotte ne porte
@@ -278,13 +344,23 @@ l'issue et n'est pas contrôlé.
 
 ## 🚧 Limites connues (mesurées ou dites comme supposées)
 
-- **Aucun lecteur de sonde n'est branché** : une question qui porte une sonde
-  est `INDÉTERMINÉE` (`reader-absent`) — **jamais** `VIVANTE` présenté comme tel.
+- **Les sondes `pr:`, `issue:` et `label:` n'ont pas de lecteur** (aucun
+  accès GitHub interne au RSM, mesuré le 12/12) : une question qui porte l'une
+  d'elles est `INDÉTERMINÉE` (`reader-absent`) — **jamais** `VIVANTE` présenté
+  comme tel. `file:` et `msg:` ont leurs lecteurs locaux (volet 2, #5509).
   Un appelant branche sur `probe.cause`, jamais sur la phrase `probe.reason`
   (détail : « Les sondes de mort »).
-- **Un lecteur injecté qui ne rend jamais la main retient l'appel** : une source
-  branchée en production devra borner ses lectures (aucune ne l'est
-  aujourd'hui).
+- **Les lecteurs locaux sont bornés et mémoïsés** : `stat` 1,5 s (`file:`),
+  requêtes journal 2,5 s / course 3 s (`msg:`), un id lu une fois par appel.
+  Une panne de PG ne paie qu'une course (mémoïsation du silence), et le
+  silence se lit `source-unreadable` (INDÉTERMINÉE), jamais VIVANTE. Une
+  sonde `file:` paie au plus deux `stat` bornés — la racine, puis la cible,
+  la racine étant revérifiée avant un « n'existe pas » — et son résultat
+  n'est pas mémoïsé.
+- **Aucun siège ne déclare encore de racine `file:`** : la variable existe,
+  aucun `.env` de la flotte ne la porte — `file:` rend donc `source-unreadable`
+  partout jusqu'à la première déclaration (geste de config de siège, à
+  coordonner avec le propriétaire du RSM).
 - **HTTP : l'action est classée comme une écriture, pas comme une lecture** —
   `user_questions` n'est **pas** dans `READ_ONLY_ACTIONS.roosync_dashboard`
   (`src/transport/http-transport.ts`, lu dans le code le 13/12, non joué sur un
@@ -295,19 +371,47 @@ l'issue et n'est pas contrôlé.
   non changée ici.
 - **Ce qu'une sonde dit de sa question dépend du découpage du collecteur**
   (reproduit le 13/12 sur trois `global` synthétiques, canal hors ligne —
-  aucune question réelle ne porte de sonde) :
-  - les lignes écrites **après la dernière question** d'une entrée font partie
-    de son texte, même sous une rubrique étrangère (« Pour info ») — une sonde
-    écrite là se lira comme la sienne ;
+  aucune question réelle ne porte de sonde). Repris dans le collecteur
+  (roo-extensions #5509, volet 1 — décision `myia-ai-01:roo-extensions` du
+  18/12) :
+  - les lignes écrites **après la dernière question** d'une entrée faisaient
+    partie de son texte, même sous une rubrique étrangère (« Pour info »), et
+    une sonde écrite là se lisait comme la sienne. **Resserré** : le texte
+    d'une question s'arrête au premier **titre** rencontré — un titre ATX
+    (`### Répondues`) ou une ligne tenue tout entière dans un seul gras
+    (`**Pour info**`). Une sonde écrite dessous est comptée `orphan`. Une
+    ligne étrangère **sans forme de titre** (une phrase, un libellé suivi de
+    deux points) ne coupe pas — les champs du mandat restent dans le texte de
+    leur question — et une sonde écrite dessous se lit encore comme celle de
+    la question qui précède ;
   - une question d'abord posée en puce avec sa sonde, puis reprise en rangée de
-    tableau, ne garde que sa rangée : la sonde de la puce est perdue, sans
-    signal ;
+    tableau, ne garde que sa rangée : la sonde de la puce n'est pas lue —
+    **comptée** `lost`, elle l'était sans signal ;
   - une sonde écrite **entre la ligne de déclaration de l'entrée et sa première
-    question** n'appartient à aucune question.
+    question** n'appartient à aucune question — **comptée** `orphan`.
 
-  **Condition avant de brancher un lecteur** : trancher ces trois cas dans le
-  collecteur, sinon un lecteur peut servir `CADUQUE` sur la sonde d'une autre
-  question.
+  Le compte : `unattached_probes` sur la lane dans la sortie `--json` du
+  collecteur (`{"lost": n, "orphan": m}`, absente sans écart) et une ligne dans
+  `warnings`, que la vue relaie telle quelle — la vue ne reprend pas le détail.
+  Une entrée close ne compte rien. Mesure du 18/12 (774 déclarations,
+  2 241 questions) : 0 sonde rattachée à aucune question.
+
+  **Ce qui reste** : une sonde écrite **sous un tableau** ou dans une cellule
+  n'est ni lue ni comptée — elle entre dans le texte de la dernière rangée, et
+  l'action ne donne à la grammaire que la rangée (mesuré le 18/12 sur cas
+  synthétiques).
+
+  **Condition avant de brancher un lecteur** : le volet 1 est livré côté
+  collecteur — sans lui, un lecteur pouvait servir `CADUQUE` sur la sonde
+  d'une autre question. La règle d'écriture (« Les sondes de mort ») couvre ce
+  que le découpage ne tranche pas : un texte étranger sans forme de titre.
+
+  **Bornes du branchement (volet 2, #5509)** : les lecteurs locaux (`file:`,
+  `msg:`) sont branchés ; la condition ci-dessus est tenue depuis la fusion
+  du volet 1 côté collecteur (roo-extensions #5517, 19/12). Ce qui reste est
+  la borne dite ci-dessus — une sonde sous un tableau ou dans une cellule.
+  Un lecteur ne sert `CADUQUE` que sur la sonde que le collecteur a rattachée
+  à sa question.
 - **Les préfixes de sonde ne se lisent qu'en minuscules** : `PR:…` ne se lit
   pas comme une sonde mal formée, mais comme `probe-absent`.
 - **Pas de regroupement des appels simultanés** : un appel = un collecteur
@@ -323,7 +427,7 @@ l'issue et n'est pas contrôlé.
   12/12 (commentaire `7654538963`, message RooSync
   `ai01-decision-5295-t2-20261212T1540Z`).
 - `src/tools/roosync/user-questions.ts` — l'implémentation et ses types.
-- `src/tools/roosync/__tests__/user-questions.test.ts` — 66 tests ; le collecteur
+- `src/tools/roosync/__tests__/user-questions.test.ts` — 69 tests ; le collecteur
   n'y est **jamais** lancé, le lanceur est injecté. Sa sortie réelle sur un
   dashboard synthétique y est rejouée :
   `__tests__/fixtures/user-questions-question-text.json`.
@@ -336,3 +440,10 @@ l'issue et n'est pas contrôlé.
   — le même contrôle à l'append.
 - roo-extensions **#5341** (EPIC #5338) — cliquet de budget de schéma publié,
   descriptions compactes.
+- roo-extensions **#5509** (point 4 de ms#2170) — le texte d'une question
+  s'arrête au premier titre, une sonde rattachée à aucune question lue est
+  comptée ; décision `myia-ai-01:roo-extensions` du 18/12.
+- roo-extensions **#5509** (volet 2) — les lecteurs locaux `file:` et `msg:` :
+  `src/services/roosync/local-probe-source.ts` et ses 21 tests, le prédicat
+  `reply_to` du journal dans `__tests__/roosync-dashboard-entry-read.test.ts`
+  (4) ; décision `myia-ai-01:roo-extensions` du 19/12.

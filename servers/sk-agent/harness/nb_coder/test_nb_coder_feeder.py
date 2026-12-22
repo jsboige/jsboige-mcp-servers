@@ -360,6 +360,23 @@ def test_a_foreign_ended_grain_is_not_a_defect(tmp_path):
     assert "foreign-ended 1" in log_text(tmp_path)
 
 
+def test_a_late_claim_deferral_that_outlasted_its_launches_is_not_a_foreign_collision(tmp_path):
+    """20/12 (grain #33070): `late-claim-refused:deferred-by-...` is wrapped like a late
+    refusal and is not one. The scheduler defers such a grain; should its launches be
+    exhausted, the line is re-offered once like any transient failure, never dropped."""
+    verdict = "late-claim-refused:deferred-by-github-rate-limit:reset=1797742487"
+    feeder, q, p, _ = make(tmp_path)
+    k = (1, "Dir/N1.ipynb")
+    feeder.fed = {k}
+    feeder.started = {k: OLD}
+    retried = []
+    feeder.auto_retry = lambda key, v, lv: retried.append(lv) or "retried"
+    st = {k: grain(1, status="failed", finished=LATE, verdict=verdict)}
+    assert feeder.end_of_grain_scan(st) is None
+    assert retried == [verdict]
+    assert "foreign-ended" not in log_text(tmp_path) and feeder.streak == 0
+
+
 def test_scheduler_line_strips_feeder_only_fields_and_refuses_unknown():
     assert "not_before" not in F.scheduler_line({"issue": 1, "notebook": "Dir/N1.ipynb",
                                                  "not_before": "x"})
