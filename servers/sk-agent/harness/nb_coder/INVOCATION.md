@@ -376,6 +376,16 @@ dans son ordre. Il vit dans ce dossier depuis le portage #1913 ; aucune copie lo
 (`feeder.py`, `unfold.py`, `live_reserve.py`, `check_leaf.py`) ne doit tourner hors de
 l'arbre.
 
+**Un clone du dépôt cible réservé au tapis** (22/12). Sur un clone que toutes les lanes
+partagent, un repack ou des dizaines de milliers de packs font sortir `git worktree add` et la
+garde de claim de leurs budgets (mesuré : > 300 s, contre 41 s sur un clone neuf). Le tapis
+peut avoir le sien : `git clone --filter=blob:none --no-tags`, HEAD détachée sur
+`origin/main`, `git config nbcoder.dedicated true`, et le hook `pre-commit` du clone d'origine
+(le driver commite sans `--no-verify`). Il se passe en `--repo` au scheduler et en
+`--checkout` au feeder. Les scripts du dépôt cible (garde de claim, portes) se lisent depuis
+ses FICHIERS : `NBCODER_FEEDER_SYNC_CHECKOUT_S=600` les ramène à `origin/main` toutes les dix
+minutes. Un clone sans la marque n'est jamais déplacé ; un fichier modifié n'est jamais écrasé.
+
 ### 7.1 Ordre : feeder, puis scheduler
 
 1. **Arrêter l'ancienne paire.** `TaskStop` tue **l'arbre** du processus : vérifier que
