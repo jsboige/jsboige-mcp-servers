@@ -13,12 +13,14 @@ Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` an
 `roosync_inventory` (lot 4). Lot 5 compacted the PARAMETER descriptions of
 `roosync_indexing`, `roosync_dashboard`, `conversation_browser` and `roosync_messages`
 (the bullets below carry what those descriptions used to state). Lot 6 (2026-12-22)
-removed the last issue references carried by published *parameter* descriptions,
-without touching the surrounding sentence: `roosync_search`, `read_vscode_logs`,
-`roosync_baseline`, `roosync_inventory`, `roosync_mcp_management` and
-`roosync_storage_management` — their sections below keep the numbers. Issue numbers
-are roo-extensions issues unless prefixed with `ms#`; `RX` and `CONS` labels are
-historical labels of the same tracker.
+removed the last issue references carried by *published* parameter descriptions
+(descriptions served by `tools/list`), without touching the surrounding sentence:
+`roosync_search`, `read_vscode_logs`, `roosync_baseline`, `roosync_inventory`,
+`roosync_mcp_management` and `roosync_storage_management` — their sections below keep
+the numbers. Legacy tool objects no longer served (e.g. `roosyncReadDefinition`) still
+cite their issues in source; those strings reach no client. Issue numbers are
+roo-extensions issues unless prefixed with `ms#`; `RX` and `CONS` labels are historical
+labels of the same tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
 

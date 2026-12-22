@@ -1260,9 +1260,9 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
 // reset_circuit_breaker #2634), read_vscode_logs (lines, maxSessions #4002),
 // roosync_baseline (createChangelog #4001, source #2983/#4001), roosync_inventory
 // (type #2224), roosync_mcp_management (targetExtension #2766 S2, #3006),
-// roosync_storage_management (dry_run #3984). roosync_messages.deep (#3292) belongs to
-// lot 5's file scope (ms#2333) and is left to that lot's merge, so this lot never
-// collides with it.
+// roosync_storage_management (dry_run #3984). The sweep below reads allToolDefinitions
+// only: legacy objects that tools/list no longer serves (e.g. roosyncReadDefinition,
+// which still cites #3292 on its `deep` parameter) are outside the wire criterion.
 describe('#5341 lot 6 — no issue reference left in any served description (tool or parameter)', () => {
     const notesPath = new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
     const notes = readFileSync(notesPath, 'utf-8').replace(/\r\n/g, '\n');
@@ -1300,6 +1300,14 @@ describe('#5341 lot 6 — no issue reference left in any served description (too
         const descriptions: string[] = [];
         collectDescriptions({ properties: { p: { type: 'string', description: 'bounded (#4002)' } } }, 'probe', descriptions);
         expect(descriptions.filter((entry) => /#\d{2,}/.test(entry))).toHaveLength(1);
+    });
+
+    it('legacy tool objects that still cite an issue are not what tools/list serves', () => {
+        // The closure criterion is about the wire, not about every string in the source:
+        // roosyncReadDefinition still cites #3292 on `deep`; tools/list does not serve it.
+        const served = new Set(allToolDefinitions.map((definition) => definition.name));
+        expect(allToolDefinitions).not.toContain(roosyncReadDefinition);
+        expect(served.has(roosyncReadDefinition.name)).toBe(false);
     });
 
     it('a nested description (items, oneOf) is walked too', () => {
