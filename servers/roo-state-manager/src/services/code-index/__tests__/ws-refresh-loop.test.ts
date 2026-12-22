@@ -25,7 +25,7 @@
  *  - the LEASE stays fresh through a pass longer than the steal window
  *    (mid-run renewal), and a mid-run steal disarms the loop at pass settle.
  */
-import { describe, test, expect, afterAll, afterEach } from 'vitest';
+import { describe, test, expect, afterAll, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
@@ -37,12 +37,14 @@ import {
 	readWsRefreshState,
 	readGitHead,
 	startWsRefreshLoop,
+	startWsRefreshLoopWithRetry,
 	stopWsRefreshLoop,
 	isWsRefreshLoopRunning,
 	wsRefreshBackoffSeconds,
 	wsRefreshDegradedMessageId,
 	WS_REFRESH_DEGRADED_AFTER_FAILURES,
 	tryAcquireWsRefreshLease,
+	tryTakeOverWsRefreshLease,
 	releaseWsRefreshLeaseIfOurs,
 	type WsRefreshCheckDeps,
 	type WsRefreshSignal,
@@ -730,12 +732,106 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
 	});
 
-	test('a DEAD holder is stolen before the stale threshold (PID probe accelerator)', () => {
+	test('retry waits with bounded jitter and stop cancels the pending retry', async () => {
 		const leasePath = tempLeasePath();
-		// 4194303 = pid_max-ish, nobody alive holds it; if the platform ever
-		// recycles it, the stale path below still covers the case.
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 42);
+		const retryCancel = vi.fn();
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), retrySchedule, retryCancel,
+		});
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
+		const delay = retrySchedule.mock.calls[0][1];
+		expect(delay).toBeGreaterThanOrEqual(15_000);
+		expect(delay).toBeLessThanOrEqual(30_000);
+		expect(isWsRefreshLoopRunning()).toBe(false);
+		expect(() => startWsRefreshLoop({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, runWriter: async () => syntheticReport(),
+		})).toThrow(/already active/);
+		controller.stop();
+		expect(retryCancel).toHaveBeenCalledWith(42);
+		retrySchedule.mock.calls[0][0](); // cancelled callback arriving late
+		await Promise.resolve();
+		expect(isWsRefreshLoopRunning()).toBe(false);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	test('retry starts exactly one loop when the foreign holder leaves', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 42);
+		const pollSchedule = vi.fn(() => 1);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), retrySchedule, schedule: pollSchedule,
+		});
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
 		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
+		retrySchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(isWsRefreshLoopRunning()).toBe(true));
+		expect(pollSchedule).toHaveBeenCalledOnce();
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
+		controller.stop();
+		expect(existsSync(leasePath)).toBe(false);
+	});
+
+	test('an armed loop retries after losing its lease', async () => {
+		const leasePath = tempLeasePath();
+		const pollSchedule = vi.fn((_fn: () => void, _ms: number) => 1);
+		const retrySchedule = vi.fn((_fn: () => void, _ms: number) => 2);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), schedule: pollSchedule, retrySchedule,
+		});
+		expect(isWsRefreshLoopRunning()).toBe(true);
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
+		pollSchedule.mock.calls[0][0]();
+		await vi.waitFor(() => expect(retrySchedule).toHaveBeenCalledOnce());
+		expect(isWsRefreshLoopRunning()).toBe(false);
+		controller.stop();
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+	});
+
+	test('stopping during takeover leaves no late loop or lease', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
+		const pollSchedule = vi.fn(() => 1);
+		const controller = startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, statePath: join(dirname(leasePath), 'state.json'),
+			runWriter: async () => syntheticReport(), schedule: pollSchedule,
+		});
+		controller.stop();
+		expect(() => startWsRefreshLoopWithRetry({
+			workspaceRoot: 'C:\\fake', writer: 'web1:x', hashPathPrefix: PREFIX,
+			pollSeconds: 120, leasePath, runWriter: async () => syntheticReport(),
+		})).toThrow(/already active/);
+		await vi.waitFor(() => expect(existsSync(leasePath)).toBe(false));
+		expect(pollSchedule).not.toHaveBeenCalled();
+		expect(isWsRefreshLoopRunning()).toBe(false);
+	});
+
+	test('a dead holder is only taken over via the serialized path', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
+		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
+		expect(await tryTakeOverWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
+		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
+	});
+
+	test('serialized takeover rechecks dead and living holders', async () => {
+		const leasePath = tempLeasePath();
+		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
+		expect(await tryTakeOverWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
+		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
+		expect(await tryTakeOverWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
+		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
 	});
 
@@ -747,7 +843,7 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(holder.pid).toBe(foreignLivePid());
 	});
 
-	test('an unparseable lease is abandoned only past the threshold (fail-closed under it)', () => {
+	test('an unparseable lease is never stolen without proof the creator is dead', async () => {
 		const freshPath = tempLeasePath();
 		writeLease(freshPath, 'not json');
 		expect(tryAcquireWsRefreshLease({ leasePath: freshPath, staleMs: 60_000 })).toBe(false);
@@ -755,7 +851,8 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		const oldPath = tempLeasePath();
 		writeLease(oldPath, '');
 		utimesSync(oldPath, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
-		expect(tryAcquireWsRefreshLease({ leasePath: oldPath, staleMs: 60_000 })).toBe(true);
+		expect(tryAcquireWsRefreshLease({ leasePath: oldPath, staleMs: 60_000 })).toBe(false);
+		expect(await tryTakeOverWsRefreshLease({ leasePath: oldPath, staleMs: 60_000 })).toBe(false);
 	});
 
 	test('TWO LOOP INSTANCES sharing one lease: first runs, second PROCESS refused, release→third runs', () => {

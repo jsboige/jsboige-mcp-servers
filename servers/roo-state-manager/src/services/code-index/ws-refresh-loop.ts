@@ -51,10 +51,11 @@
  *    state file and nobody read them.
  */
 import { execFile } from 'child_process';
-import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync, statSync, unlinkSync } from 'fs';
+import { existsSync, readFileSync, renameSync, writeFileSync, mkdirSync, unlinkSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, join } from 'path';
 import { isProcessAlive } from '../pid-liveness.js';
+import { withWsRefreshMutex } from './ws-refresh-mutex.js';
 import type { WsIndexWriterReport } from './ws-index-writer.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -162,8 +163,8 @@ export function wsRefreshDegradedMessageId(writer: string, openedIso: string): s
  * duration of a pass — a pass can exceed the stale threshold: measured 19 min
  * catch-up on web1 vs a 15 min steal window, which is exactly the "second host
  * steals mid-pass" window the ms#1782 review flagged), fail-closed on any
- * unexpected error, dead-holder steal by PID probe (accelerator) and
- * stale-threshold steal (the net — a recycled PID never proves identity).
+ * unexpected error, and serialized dead-holder takeover after a PID probe.
+ * An old heartbeat alone never proves that a living holder is dead.
  *
  * SYNC fs on purpose: the whole loop module writes its state synchronously,
  * and `stop()` must release the lease before process.exit() in the shutdown
@@ -180,32 +181,21 @@ interface WsRefreshLeaseFile {
 	timestamp: number;
 }
 
-/** Sync twin of lock-atomicity's readLockForAtomicity (#4352 W1 semantics). */
-function readLeaseForAtomicity(leasePath: string): { pid: number } | null {
-	try {
-		const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
-		return typeof parsed?.pid === 'number' ? parsed : null;
-	} catch {
-		return null;
-	}
-}
-
 export interface WsRefreshLeaseOptions {
 	/** Default `~/.roo-state-manager/ws-refresh-loop.lock`. */
 	leasePath?: string;
 	/** Tests tighten it; production uses WS_REFRESH_LEASE_STALE_MS. */
 	staleMs?: number;
+	/** Optional takeover diagnostic, emitted only after the new lease is created. */
+	log?: (message: string) => void;
 }
 
 /**
- * Acquire-or-renew the host lease. Returns false WITHOUT taking over when the
- * file names a live foreign holder; steals a dead or stale holder, then
- * re-reads — whoever's pid the file carries after the overwrite wins (the
- * steal is not atomic; two contenders can both overwrite, #4352 W1).
+ * Acquire a new host lease or renew our own. Foreign or malformed leases are
+ * never overwritten here; dead-holder takeover uses the serialized path.
  */
 export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): boolean {
 	const leasePath = options.leasePath ?? defaultWsRefreshLeasePath();
-	const staleMs = options.staleMs ?? WS_REFRESH_LEASE_STALE_MS;
 	const payload: WsRefreshLeaseFile = { pid: process.pid, timestamp: Date.now() };
 	const write = JSON.stringify(payload);
 	try {
@@ -233,32 +223,46 @@ export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): b
 				return false;
 			}
 		}
-		const holderDead = !isProcessAlive(existing.pid);
-		if (!holderDead) return false; // Never steal from a living holder, even when stale.
-		// Dead holder (steal before the threshold — ai-01's #4352 fix) or stale
-		// one (the net for recycled PIDs). Steal + read-back arbitration.
-		try {
-			writeFileSync(leasePath, write);
-		} catch {
-			return false;
-		}
-		const stolen = readLeaseForAtomicity(leasePath);
-		return stolen === null || stolen.pid === process.pid;
+		// Foreign leases are never overwritten here, even when the holder is
+		// dead. A contender must use the serialized asynchronous takeover path.
+		return false;
 	}
-	// Unparseable content: either a holder between its O_EXCL and its write, or
-	// an abandoned file. Only an old-enough file is treated as abandoned — the
-	// same deliberate one-stale-window self-heal as worker-a-lock.
-	try {
-		const stat = existsSync(leasePath) ? statSync(leasePath) : null;
-		if (stat && Date.now() - stat.mtimeMs > staleMs) {
-			writeFileSync(leasePath, write);
-			const stolen = readLeaseForAtomicity(leasePath);
-			return stolen === null || stolen.pid === process.pid;
-		}
-	} catch {
-		/* fall through, fail-closed */
-	}
+	// Malformed leases also require serialized takeover.
 	return false;
+}
+
+/**
+ * Attempt a dead-holder takeover under the process-owned mutex. The existing
+ * holder is re-read inside the critical section; no living PID is displaced.
+ * The retry controller calls this after synchronous acquisition fails.
+ */
+export async function tryTakeOverWsRefreshLease(options: WsRefreshLeaseOptions = {}): Promise<boolean> {
+	const leasePath = options.leasePath ?? defaultWsRefreshLeasePath();
+	try {
+		const acquired = await withWsRefreshMutex(leasePath, () => {
+			let existing: WsRefreshLeaseFile | null = null;
+			try {
+				const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
+				if (typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0) existing = parsed;
+			} catch { /* An absent or malformed file is handled below. */ }
+			if (existing) {
+				if (existing.pid === process.pid || isProcessAlive(existing.pid)) return false;
+			} else if (existsSync(leasePath)) {
+				// No trustworthy PID: age cannot prove that the creator is dead.
+				return false;
+			}
+			if (existsSync(leasePath)) unlinkSync(leasePath);
+			writeFileSync(leasePath, JSON.stringify({ pid: process.pid, timestamp: Date.now() }), { flag: 'wx' });
+			if (existing) {
+				const age = Number.isFinite(existing.timestamp) ? `${Math.max(0, Date.now() - existing.timestamp)}ms` : 'unknown';
+				try { options.log?.(`[WsRefresh] took over dead holder pid=${existing.pid} age=${age}`); } catch { /* Logging must not invalidate ownership. */ }
+			}
+			return true;
+		});
+		return acquired === true;
+	} catch {
+		return false; // fail closed on errors or competing exclusive creation
+	}
 }
 
 /** Release on clean stop, only if the lease carries OUR pid — never throws. */
@@ -492,6 +496,8 @@ export async function checkWsRefreshOnce(deps: WsRefreshCheckDeps): Promise<WsRe
 // ── The loop ──────────────────────────────────────────────────────────────────
 
 let activeLoop: { stop: () => void } | null = null;
+let retryingLoop: { stop: () => void } | null = null;
+let startingRetryLoop = false;
 
 /** Whether a refresh loop runs in this host — surfaced by ws_refresh_status. */
 export function isWsRefreshLoopRunning(): boolean {
@@ -516,6 +522,9 @@ export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
 	 */
 	renewalSchedule?: (fn: () => void, ms: number) => any;
 	renewalCancel?: (handle: any) => void;
+	/** Test seams for host lease acquisition retries. */
+	retrySchedule?: (fn: () => void, ms: number) => any;
+	retryCancel?: (handle: any) => void;
 }
 
 /**
@@ -536,8 +545,8 @@ export interface WsRefreshLoopConfig extends WsRefreshCheckDeps {
  * shared endpoint. The next poll is armed only after the previous check — run
  * included — has settled.
  */
-export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => void } {
-	if (activeLoop !== null) {
+export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: () => void): { stop: () => void } {
+	if (activeLoop !== null || (retryingLoop !== null && !startingRetryLoop)) {
 		throw new Error('a ws refresh loop is already active in this host — one loop per host (#4736 P4)');
 	}
 	const leaseOptions: WsRefreshLeaseOptions = { leasePath: config.leasePath, staleMs: config.leaseStaleMs };
@@ -601,6 +610,7 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 			stopped = true;
 			if (handle !== null) cancel(handle);
 			if (activeLoop === loop) activeLoop = null;
+			onLeaseLost?.();
 			return;
 		}
 		leaseLostMidRun = false;
@@ -632,6 +642,7 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 			stopped = true;
 			if (handle !== null) cancel(handle);
 			if (activeLoop === loop) activeLoop = null;
+			onLeaseLost?.();
 			return;
 		}
 		if (!stopped) handle = schedule(tick, pollMs);
@@ -641,9 +652,71 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 	return loop;
 }
 
+/** Start an armed host and retry lease contention with bounded jitter. */
+export function startWsRefreshLoopWithRetry(config: WsRefreshLoopConfig): { stop: () => void } {
+	if (retryingLoop || activeLoop) throw new Error('a ws refresh loop is already active in this host');
+	let stopped = false;
+	let acquiring = false;
+	let timer: any = null;
+	const scheduleRetry = config.retrySchedule ?? ((fn: () => void, ms: number) => {
+		const handle = setTimeout(fn, ms);
+		handle.unref?.();
+		return handle;
+	});
+	const cancelRetry = config.retryCancel ?? ((handle: any) => clearTimeout(handle));
+	let running: { stop: () => void } | null = null;
+	const leaseOptions = { leasePath: config.leasePath, staleMs: config.leaseStaleMs, log: config.log };
+	const retry = () => {
+		if (stopped) return;
+		// Bounded 15–30 s per round; no unbounded retry rate or synchronized herd.
+		timer = scheduleRetry(() => { timer = null; void attempt(); }, 15_000 + Math.floor(Math.random() * 15_001));
+	};
+	const attempt = async () => {
+		if (stopped) return;
+		if (!tryAcquireWsRefreshLease(leaseOptions)) {
+			acquiring = true;
+			const acquired = await tryTakeOverWsRefreshLease(leaseOptions);
+			acquiring = false;
+			if (stopped) {
+				if (acquired) releaseWsRefreshLeaseIfOurs(leaseOptions);
+				if (retryingLoop === controller) retryingLoop = null;
+				return;
+			}
+			if (!acquired) { retry(); return; }
+		}
+		if (stopped) {
+			releaseWsRefreshLeaseIfOurs(leaseOptions);
+			return;
+		}
+		try {
+			startingRetryLoop = true;
+			running = startWsRefreshLoop(config, () => { running = null; retry(); });
+		} catch (error) {
+			releaseWsRefreshLeaseIfOurs(leaseOptions);
+			config.log?.(`[WsRefresh] start failed: ${error instanceof Error ? error.message : String(error)}`);
+			retry();
+		} finally {
+			startingRetryLoop = false;
+		}
+	};
+	const controller = {
+		stop: () => {
+			stopped = true;
+			if (timer !== null) {
+				cancelRetry(timer);
+				timer = null;
+			}
+			running?.stop();
+			if (!acquiring && retryingLoop === controller) retryingLoop = null;
+		},
+	};
+	retryingLoop = controller;
+	void attempt();
+	return controller;
+}
+
 /** Stops the loop (host shutdown). Safe when not running. */
 export function stopWsRefreshLoop(): void {
-	if (activeLoop) {
-		activeLoop.stop();
-	}
+	if (retryingLoop) retryingLoop.stop();
+	if (activeLoop) activeLoop.stop();
 }
