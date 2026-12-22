@@ -9846,6 +9846,70 @@ def held_branch(repo: Path, branch: str) -> dict | None:
             "commits_ahead": ahead}
 
 
+def set_aside_own_commits(repo: Path, branch: str, since: str) -> dict:
+    """Rename a local delivery branch out of the way of an operator's repair, commits kept.
+
+    A red integration keeps its commits on the local delivery branch, unpushed. The repair
+    that follows (`--revise-from` + `--operator-cells`) rebuilds that delivery whole, and
+    was refused before any call because the branch was still there: `refused-branch-held:local`
+    on a first delivery, `refused-pr-revision-local-branch-mismatch` on a delivered PR
+    (22/12, CoursIA#33574 and #33570, both moved by hand). The gesture the refusal told the
+    operator to make is made here: `git branch -m <branch> <branch>-kept-<head>`.
+
+    Only when every commit past `since` (and past origin/main) carries the harness's own
+    author and no remote-tracking ref holds the tip; anything else, and anything git cannot
+    answer, is left where it is with the reason. Nothing is deleted."""
+    ref = f"refs/heads/{branch}"
+    rc, head = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+    head = head.strip()
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return {"ok": False, "reason": "local-ref-unreadable"}
+    rc, out = _git(repo, "log", "--format=%an", ref, "--not", since, "origin/main")
+    authors = [a.strip() for a in out.splitlines() if a.strip()]
+    if rc != 0:
+        return {"ok": False, "reason": "commits-unreadable", "head": head}
+    foreign = sorted(set(authors) - {_load_integrate_module().HARNESS_AUTHOR})
+    if foreign:
+        return {"ok": False, "reason": "foreign-commits", "head": head, "authors": foreign[:5]}
+    rc, out = _git(repo, "for-each-ref", "--contains", head, "--format=%(refname)",
+                   "refs/remotes")
+    if rc != 0 or (out.strip() and authors):
+        return {"ok": False, "reason": "on-a-remote" if rc == 0 else "remotes-unreadable",
+                "head": head}
+    kept = f"{branch}-kept-{head[:10]}"
+    rc, out = _git(repo, "branch", "-m", branch, kept)
+    if rc != 0:
+        return {"ok": False, "reason": f"rename-failed:{out.strip()[:120]}", "head": head}
+    _git(repo, "branch", "--unset-upstream", kept)      # its upstream is the live branch's
+    return {"ok": True, "branch": branch, "kept": kept, "head": head, "commits": len(authors)}
+
+
+def leave_kept_branch(wt_path: Path, branch: str, head: str) -> dict | None:
+    """Detach the grain's worktree at `head` when it stands on commits set aside.
+
+    `set_aside_own_commits` renames the branch, and a worktree that has it checked out
+    follows the rename: it still stands on the commits of the red integration, and the
+    revision was refused one step later (`refused-pr-revision-worktree-mismatch`, 22/12,
+    CoursIA#33570). Only a clean worktree whose HEAD is exactly the tip of
+    `<branch>-kept-<head>` is moved: that branch keeps every commit the move leaves.
+    None = not that case, nothing done."""
+    rc, actual = _git(wt_path, "rev-parse", "HEAD")
+    actual = actual.strip()
+    if rc != 0 or actual == head or not re.fullmatch(r"[0-9a-f]{40}", actual):
+        return None
+    kept = f"{branch}-kept-{actual[:10]}"
+    rc, tip = _git(wt_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{kept}")
+    if rc != 0 or tip.strip() != actual:
+        return None
+    rc, dirty = _git(wt_path, "status", "--porcelain")
+    if rc != 0 or dirty.strip():
+        return {"ok": False, "kept": kept, "reason": "dirty" if rc == 0 else "status-unreadable"}
+    rc, out = _git(wt_path, "checkout", "-q", "--detach", head)
+    if rc != 0:
+        return {"ok": False, "kept": kept, "reason": f"checkout-failed:{out.strip()[:120]}"}
+    return {"ok": True, "kept": kept, "from": actual, "to": head}
+
+
 def pr_title(issue_n: int, desc: str, create_mode) -> str:
     """House form. A creation (port or spec twin) ADDS a notebook: `Add(notebooks,…)`.
     Titling a port `Fix(notebooks,…) — portage` was a maintainer Concern on CoursIA#27598."""
@@ -12168,6 +12232,12 @@ def _fast_forward_local_branch(repo: Path, branch: str, head: str, number: int) 
         return out | {"reason": "local-ref-unreadable"}
     rc_anc, _ = _git(repo, "merge-base", "--is-ancestor", local, head)
     if rc_anc != 0:
+        if rc_anc == 1 and _git(repo, "merge-base", "--is-ancestor", head, local)[0] == 0:
+            # the PR head plus commits of an earlier revision that was never pushed
+            aside = set_aside_own_commits(repo, branch, head)
+            if aside["ok"]:
+                return {"ok": True, "set_aside": aside}
+            out["set_aside"] = aside
         return out | {"reason": "diverged" if rc_anc == 1 else "ancestry-unreadable"}
     rc_wt, listing = _git(repo, "worktree", "list", "--porcelain")
     if rc_wt != 0 or f"branch {ref}" in listing.splitlines():
@@ -12662,6 +12732,8 @@ def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
         pr_revision["head_rebased"] = head_rebased
     if local_ff.get("from"):
         pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
+    if local_ff.get("set_aside"):
+        pr_revision["local_ref_set_aside"] = local_ff["set_aside"]
     rec["revised_from"]["mode"] = "pr"
     # Review NanoClaw on ms#2294 (21/12): what no round can change is refused here,
     # before the operator cells are applied and the notebook executed, gated and
@@ -12708,6 +12780,8 @@ async def run_revision(args, rec: dict) -> dict:
     rec["revised_from"] = {"trace": str(trace_p), "verdict": prior.get("verdict"),
                            "started": prior.get("started"),
                            "mode": "verify" if resume_from else "revise"}
+    if getattr(args, "held_branch_set_aside", None):
+        rec["revised_from"]["held_branch_set_aside"] = args.held_branch_set_aside
     if (prior.get("issue") != args.issue
             or _norm_rel(prior.get("notebook") or "") != _norm_rel(args.notebook)):
         rec["verdict"] = "refused-revise-trace-mismatch"
@@ -12959,6 +13033,9 @@ async def run_revision(args, rec: dict) -> dict:
             return rec
     if pr_revision:
         if wt_path.exists():
+            left = leave_kept_branch(wt_path, pr_revision["branch"], pr_revision["head_sha"])
+            if left:
+                pr_revision["worktree_set_back"] = left
             rc, actual = _git(wt_path, "rev-parse", "HEAD")
             st_rc, dirty = _git(wt_path, "status", "--porcelain")
             if rc != 0 or actual.strip() != pr_revision["head_sha"] or st_rc != 0 or dirty.strip():
@@ -14044,6 +14121,17 @@ def _refuse_held_branch(ap, args) -> None:
     held = held_branch(Path(args.repo), delivery_branch(args))
     if not held:
         return
+    if (not held["pushed"] and getattr(args, "revise_from", None)
+            and getattr(args, "operator_cells", None)):
+        # 22/12 (CoursIA#33574): the operator's repair of a build whose integration was red
+        # delivers again from the start; the branch of the red integration is renamed.
+        aside = set_aside_own_commits(Path(args.repo), held["branch"], "origin/main")
+        if aside["ok"]:
+            args.held_branch_set_aside = aside
+            print(f"[stage5] held branch renamed: {aside['kept']} "
+                  f"({aside['commits']} commit(s) kept)", flush=True)
+            return
+        held["set_aside"] = aside
     # The first pass's own trace sits where this refusal is about to be written: read
     # its verdict first (it names the guard that was red), then let the recorder keep it.
     prior = Path(args.out_dir) / f"issue-{args.issue}.json"

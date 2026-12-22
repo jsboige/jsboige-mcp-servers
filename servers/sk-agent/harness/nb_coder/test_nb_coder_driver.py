@@ -1205,6 +1205,91 @@ def test_the_verify_resume_of_a_post_delivery_revision_passes_the_held_branch_ga
         and not d.is_revision_trace({"stages": {"pr_revision": {}}})
 
 
+def _held_repo(tmp_path, branch, author="nb-coder"):
+    """A readable origin/main and a local branch one commit ahead of it."""
+    wt, _ = _push_repo(tmp_path)
+    _sh("git", "-C", str(wt), "push", "-q", "-u", "origin", "main")
+    _sh("git", "-C", str(wt), "checkout", "-q", "-b", branch)
+    (wt / "b.txt").write_text("b", encoding="utf-8")
+    _sh("git", "-C", str(wt), "add", "b.txt")
+    _sh("git", "-C", str(wt), "-c", "user.email=t@t", "-c", f"user.name={author}",
+        "commit", "-q", "-m", "b")
+    return wt, _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.parametrize("operator,author,passes", [
+    (True, "nb-coder", True), (True, "someone", False), (False, "nb-coder", False)])
+def test_an_operator_repair_renames_the_branch_of_a_red_integration(tmp_path, monkeypatch,
+                                                                    operator, author, passes):
+    """22/12 (CoursIA#33574): the repair of a build whose integration was red was refused
+    (`refused-branch-held:local`) until the operator renamed the branch by hand. Same
+    gesture, made by the driver, for that launch only and on the harness's own commits."""
+    branch = d.default_pr_branch(27947, "Series/Planners-05c-Rust.ipynb")
+    wt, head = _held_repo(tmp_path, branch, author)
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps({"issue": 27947, "verdict": "verify-reject"}), encoding="utf-8")
+    ops = tmp_path / "ops.json"
+    ops.write_text("{}", encoding="utf-8")
+    out_dir = tmp_path / "run"
+    monkeypatch.setattr(sys, "argv", [
+        *_RELUNCH_ARGV, "--repo", str(wt), "--out-dir", str(out_dir),
+        "--revise-from", str(prior), *(["--operator-cells", str(ops)] if operator else [])])
+    args = d.build_parser().parse_args()
+    if not passes:
+        with pytest.raises(SystemExit):
+            d._refuse_held_branch(d.build_parser(), args)
+        assert d.held_branch(wt, branch)["head"] == head            # left where it was
+        rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
+        assert rec["verdict"] == "refused-branch-held:local"
+        if operator:
+            assert rec["held_branch"]["set_aside"] == {
+                "ok": False, "reason": "foreign-commits", "head": head, "authors": ["someone"]}
+        return
+    d._refuse_held_branch(d.build_parser(), args)
+    kept = f"{branch}-kept-{head[:10]}"
+    assert args.held_branch_set_aside == {"ok": True, "branch": branch, "kept": kept,
+                                          "head": head, "commits": 1}
+    assert d.held_branch(wt, branch) is None
+    assert _sh("git", "-C", str(wt), "rev-parse", f"refs/heads/{kept}").strip() == head
+
+
+def test_the_unpushed_commits_of_a_red_revision_leave_the_pr_branch(tmp_path):
+    """22/12 (CoursIA#33570): a post-delivery revision whose integration was red left two
+    commits past the PR head on the local branch; the next revision was refused
+    (`refused-pr-revision-local-branch-mismatch`). They are renamed away, checked out or not,
+    and stay readable; a commit another hand made keeps the refusal."""
+    branch = "nbcoder/auto-1-nb-abcdef"
+    wt, pr_head = _held_repo(tmp_path, branch)
+    _sh("git", "-C", str(wt), "push", "-q", "-u", "origin", branch)
+    for author in ("nb-coder", "someone"):
+        (wt / "b.txt").write_text(author, encoding="utf-8")
+        _sh("git", "-C", str(wt), "-c", "user.email=t@t", "-c", f"user.name={author}",
+            "commit", "-q", "-a", "-m", author)
+        tip = _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip()
+        out = d._fast_forward_local_branch(wt, branch, pr_head, 1)
+        if author == "someone":
+            assert out["ok"] is False and out["reason"] == "diverged"
+            assert out["set_aside"]["reason"] == "foreign-commits"
+            assert d.held_branch(wt, branch)["head"] == tip
+            continue
+        kept = f"{branch}-kept-{tip[:10]}"
+        assert out == {"ok": True, "set_aside": {"ok": True, "branch": branch, "kept": kept,
+                                                 "head": tip, "commits": 1}}
+        assert d.held_branch(wt, kept)["upstream"] is None
+        # the worktree followed the rename: a clean one is set back on the PR head
+        assert _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip() == tip
+        (wt / "b.txt").write_text("unsaved", encoding="utf-8")
+        assert d.leave_kept_branch(wt, branch, pr_head) == {"ok": False, "kept": kept,
+                                                            "reason": "dirty"}
+        (wt / "b.txt").write_text(author, encoding="utf-8")
+        assert d.leave_kept_branch(wt, branch, pr_head) == {"ok": True, "kept": kept,
+                                                            "from": tip, "to": pr_head}
+        assert _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip() == pr_head
+        assert _sh("git", "-C", str(wt), "rev-parse", kept).strip() == tip
+        assert d.leave_kept_branch(wt, branch, pr_head) is None
+        _sh("git", "-C", str(wt), "checkout", "-q", "-b", branch, pr_head)
+
+
 def test_a_landed_push_without_upstream_reads_as_pushed(tmp_path):
     """`_push_branch` judges a timed-out push by the remote; the reading does the same.
     A push that landed without `-u` left no upstream: it must not be mistaken for a
