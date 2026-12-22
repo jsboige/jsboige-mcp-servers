@@ -739,13 +739,12 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
 	});
 
-	test('a STALE holder (alive but silent past the threshold) is stolen, with read-back', () => {
+	test('a stale but living foreign holder is never stolen', () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
-		// The steal re-wrote the holder — it is ours now.
+		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
 		const holder = JSON.parse(readFileSync(leasePath, 'utf8'));
-		expect(holder.pid).toBe(process.pid);
+		expect(holder.pid).toBe(foreignLivePid());
 	});
 
 	test('an unparseable lease is abandoned only past the threshold (fail-closed under it)', () => {
@@ -946,7 +945,7 @@ describe('host lease — mid-run renewal (ms#1782 review follow-up: a pass can o
 		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
 	});
 
-	test('stop() during a pass: a late-fired renewal never re-takes the released lease', async () => {
+	test('stop() during a pass keeps the lease and singleton until the writer settles', async () => {
 		const leasePath = tempLeasePath();
 		const pollQ: Array<() => void> = [];
 		const renewQ: Array<() => void> = [];
@@ -971,12 +970,15 @@ describe('host lease — mid-run renewal (ms#1782 review follow-up: a pass can o
 		pollQ.shift()!(); // pass in flight, renewal armed
 		await new Promise((r) => setTimeout(r, 10));
 		loop.stop();
-		expect(existsSync(leasePath)).toBe(false); // released by stop
-		renewQ.shift()!(); // fires AFTER stop — must stay a no-op
+		expect(existsSync(leasePath)).toBe(true);
+		expect(isWsRefreshLoopRunning()).toBe(true);
+		renewQ.shift()!(); // heartbeat continues until the writer settles
 		await new Promise((r) => setTimeout(r, 5));
-		expect(existsSync(leasePath)).toBe(false); // NOT re-taken by a dead loop's ghost
+		expect(existsSync(leasePath)).toBe(true);
 		resolveWriter!();
 		await new Promise((r) => setTimeout(r, 5));
+		expect(existsSync(leasePath)).toBe(false);
+		expect(isWsRefreshLoopRunning()).toBe(false);
 	});
 });
 

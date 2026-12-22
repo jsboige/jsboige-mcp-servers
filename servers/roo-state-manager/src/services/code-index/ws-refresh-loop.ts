@@ -233,9 +233,8 @@ export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): b
 				return false;
 			}
 		}
-		const age = Date.now() - existing.timestamp;
 		const holderDead = !isProcessAlive(existing.pid);
-		if (!holderDead && age <= staleMs) return false; // a live, fresh foreign loop
+		if (!holderDead) return false; // Never steal from a living holder, even when stale.
 		// Dead holder (steal before the threshold — ai-01's #4352 fix) or stale
 		// one (the net for recycled PIDs). Steal + read-back arbitration.
 		try {
@@ -565,10 +564,9 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 	const armRenewal = () => {
 		renewalHandle = renewSchedule(() => {
 			renewalHandle = null;
-			// Outside a pass (or after a stop) the top-of-tick renewal on the
-			// next tick owns the heartbeat — a late-fired renewal must stay
-			// inert, or it would re-take a lease that stop() just released.
-			if (stopped || !passInFlight) return;
+			// Renew through a pending stop while the uncancellable pass runs;
+			// a late callback after settlement must not re-acquire the lease.
+			if (!passInFlight) return;
 			if (!tryAcquireWsRefreshLease(leaseOptions)) {
 				leaseLostMidRun = true;
 				config.log?.('[WsRefresh] host lease lost mid-run — this loop will disarm when the pass settles');
@@ -581,14 +579,16 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 		stop: () => {
 			stopped = true;
 			if (handle !== null) cancel(handle);
-			if (renewalHandle !== null) {
-				renewCancel(renewalHandle);
-				renewalHandle = null;
+			// An in-flight writer cannot be cancelled. Keep its lease and singleton
+			// until it settles; renewal continues while stop is pending.
+			if (!passInFlight) {
+				if (renewalHandle !== null) {
+					renewCancel(renewalHandle);
+					renewalHandle = null;
+				}
+				releaseWsRefreshLeaseIfOurs(leaseOptions);
+				if (activeLoop === loop) activeLoop = null;
 			}
-			releaseWsRefreshLeaseIfOurs(leaseOptions);
-			// Stopping through the returned handle clears the singleton too —
-			// a later start must not be refused by a dead loop's ghost.
-			if (activeLoop === loop) activeLoop = null;
 		},
 	};
 	const tick = async () => {
@@ -618,6 +618,10 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 				renewCancel(renewalHandle);
 				renewalHandle = null;
 			}
+			if (stopped) {
+				releaseWsRefreshLeaseIfOurs(leaseOptions);
+				if (activeLoop === loop) activeLoop = null;
+			}
 		}
 		// The lease was stolen WHILE the pass ran: the pass result stands (the
 		// writer's own guards bounded it), but this loop disarms instead of
@@ -641,6 +645,5 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig): { stop: () => v
 export function stopWsRefreshLoop(): void {
 	if (activeLoop) {
 		activeLoop.stop();
-		activeLoop = null;
 	}
 }
