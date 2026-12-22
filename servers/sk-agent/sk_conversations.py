@@ -880,28 +880,43 @@ class ConversationRunner:
         return [self._with_model_budget(a) for a in agents]
 
     def _with_model_budget(self, agent: ChatCompletionAgent) -> ChatCompletionAgent:
-        """Conversation-scoped copy carrying the model's declared budget (#3797).
+        """Conversation-scoped copy carrying the model's declared settings (#3797).
 
         Conversation agents are invoked without execution settings, so a
         model's max_tokens / extra_body never reached them. The copy is
         scoped to this conversation on purpose: SK's Agent._merge_arguments
         updates the agent-level execution_settings dict in place, so arguments
         set on the shared agents that call_agent reuses would absorb call-time
-        overrides and leak them into later conversations. A model declaring
-        neither field gets the same agent object back (non-regression).
+        overrides and leak them into later conversations.
+
+        `thinking: false` travels too (roo-extensions#5514), as it does on the
+        call_agent path (SKAgentManager._get_invoke_kwargs): without
+        `enable_thinking: false` in the request, a reasoning model spends the
+        whole output ceiling reasoning and the turn comes back empty. A
+        thinking model declaring neither field gets the same agent object back
+        (non-regression).
         """
         try:
             service = agent.kernel.get_service(type=ChatCompletionClientBase)
         except Exception:
             return agent
         model_cfg = self.config.get_model(getattr(service, "service_id", "") or "")
-        if not model_cfg or (model_cfg.max_tokens is None and not model_cfg.extra_body):
+        if not model_cfg:
+            return agent
+        extra_body = copy.deepcopy(model_cfg.extra_body or {})
+        if not model_cfg.thinking:
+            kwargs = extra_body.get("chat_template_kwargs")
+            extra_body["chat_template_kwargs"] = {
+                **(kwargs if isinstance(kwargs, dict) else {}),
+                "enable_thinking": False,
+            }
+        if model_cfg.max_tokens is None and not extra_body:
             return agent
         settings = OpenAIChatPromptExecutionSettings(service_id=model_cfg.id)
         if model_cfg.max_tokens is not None:
             settings.max_tokens = model_cfg.max_tokens
-        if model_cfg.extra_body:
-            settings.extra_body = copy.deepcopy(model_cfg.extra_body)
+        if extra_body:
+            settings.extra_body = extra_body
         return agent.model_copy(update={"arguments": KernelArguments(settings=settings)})
 
     def _create_inline_agent(
