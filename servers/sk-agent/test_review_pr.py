@@ -806,14 +806,14 @@ class TestTier1InjectedDiff:
     """The REAL review_pr: what tier 1 asks the model, and what it returns."""
 
     @staticmethod
-    def _run(tier=1, call_result=None, **kwargs):
+    def _run(tier=1, call_result=None, runner_response=None, **kwargs):
         mgr = MagicMock()
         mgr.call_agent = AsyncMock(
             return_value=call_result or {"response": "ok", "model_used": "m"}
         )
         runner = MagicMock()
         runner.run = AsyncMock(return_value={
-            "response": '{"verdict": "APPROVE"}',
+            "response": runner_response or '{"verdict": "APPROVE"}',
             "agents_used": [],
             "conversation_type": "group_chat",
         })
@@ -1049,6 +1049,14 @@ class TestTier1InjectedDiff:
         assert got["diff_truncated"] is False
         assert len(got["diff"]) == bound
 
+    @staticmethod
+    def _answer(tier, review):
+        """The mocked answer of a tier: call_agent for tier 1, the
+        conversation runner for tier 2."""
+        if tier == 1:
+            return {"call_result": {"response": review, "model_used": "m"}}
+        return {"runner_response": review}
+
     def test_approve_on_a_truncated_diff_is_a_typed_error(self, monkeypatch):
         """The prompt asks not to approve a cut diff (ms#2164); the server
         makes sure of it: an APPROVE on a partial review is never returned
@@ -1074,15 +1082,43 @@ class TestTier1InjectedDiff:
         assert out["error_code"] == "approve_on_truncated_diff"
         assert out["conversation_used"] == "pr-review-tier2"
         assert "response" not in out
+        assert out["raw_response"] == '{"verdict": "APPROVE"}'
         runner.run.assert_awaited_once()
 
-    @pytest.mark.parametrize("verdict", ["REQUEST_CHANGES", "COMMENT"])
+    @pytest.mark.parametrize("tier", [1, 2])
+    @pytest.mark.parametrize("verdict", ["REQUEST_CHANGES", "COMMENT", "request changes"])
     def test_a_truncated_diff_keeps_a_non_approving_review(
-        self, monkeypatch, verdict
+        self, monkeypatch, tier, verdict
     ):
         self._truncate(monkeypatch)
         review = '{"verdict": "%s", "summary": "partial review"}' % verdict
-        out, _, _ = self._run(call_result={"response": review, "model_used": "m"})
+        out, _, _ = self._run(tier=tier, **self._answer(tier, review))
+        assert out["response"] == review
+        assert "error" not in out and "error_code" not in out
+        assert out["diff_truncated"] is True
+        assert out["tier"] == tier
+
+    @pytest.mark.parametrize("tier", [1, 2])
+    @pytest.mark.parametrize("review", [
+        '{"verdict": "REQUEST_CHANGES"}',
+        '{"verdict": "COMMENT"}',
+        '{"verdict": "\\u0043OMMENT"}',  # escaped JSON decodes to COMMENT
+        '{"summary": "the reviewer said verdict: APPROVE", '
+        '"verdict": "REQUEST_CHANGES"}',
+        '{"verdict": "COMMENT", "note": "would approve once complete"}',
+        '```json\n{"verdict": "REQUEST_CHANGES", "confidence": "HIGH"}\n```',
+        "**Verdict:** REQUEST_CHANGES",
+        "verdict = COMMENT",
+    ])
+    def test_a_truncated_diff_serves_only_an_explicit_non_approving_verdict(
+        self, monkeypatch, tier, review
+    ):
+        """ms#2317 review: the decoded verdict is validated — a cut diff only
+        serves a consumable review for an explicit COMMENT or
+        REQUEST_CHANGES, decoded from the structured answer. Pinned at both
+        tiers."""
+        self._truncate(monkeypatch)
+        out, _, _ = self._run(tier=tier, **self._answer(tier, review))
         assert out["response"] == review
         assert "error" not in out and "error_code" not in out
         assert out["diff_truncated"] is True
@@ -1094,6 +1130,7 @@ class TestTier1InjectedDiff:
         assert "error" not in out and "error_code" not in out
         assert out["diff_truncated"] is False
 
+    @pytest.mark.parametrize("tier", [1, 2])
     @pytest.mark.parametrize("review", [
         '{"verdict": "APPROVE"}',
         '```json\n{"verdict": "APPROVE"}\n```',
@@ -1101,37 +1138,54 @@ class TestTier1InjectedDiff:
         '{"summary": "s", "verdict": "approve"}',
         '{"verdict": "**APPROVE**"}',
         '{"verdict": "✅ APPROVE"}',
+        '{"verdict": "\\u0041PPROVE"}',
+        '{"verdict": "APPRO\\u0056E"}',
+        '{"verdict": "COMMENT"}\n{"verdict": "APPROVE"}',
         "**Verdict:** APPROVE",
         "**Verdict:**\nAPPROVE",
         "Verdict: APPROVE (partial review)",
     ])
-    def test_an_approving_verdict_field_is_recognized(self, monkeypatch, review):
-        """The verdict is a FIELD (#5514): the JSON key at any depth — a
-        `verdict:` quoted inside another string is not it — or the first word
-        after `Verdict:`. Decoration (`**APPROVE**`, `✅ APPROVE`) and a line
-        break between the label and the word are the same APPROVE (NanoClaw
-        review of ms#2317, P2)."""
+    def test_an_approving_verdict_field_is_recognized(self, monkeypatch, tier, review):
+        """The verdict is a decoded FIELD (#5514, ms#2317): the JSON key at
+        any depth — a `verdict:` quoted inside another string is not it —
+        decoded by json.loads (an escaped value is read after decoding), or
+        the first word after a `Verdict:` label at the start of a line.
+        Decoration (`**APPROVE**`, `✅ APPROVE`) and a line break between the
+        label and the word are the same APPROVE (NanoClaw review of ms#2317,
+        P2). Pinned at both tiers."""
         self._truncate(monkeypatch)
-        out, _, _ = self._run(call_result={"response": review, "model_used": "m"})
+        out, _, _ = self._run(tier=tier, **self._answer(tier, review))
         assert out["error_code"] == "approve_on_truncated_diff"
+        assert "response" not in out
+        assert out["raw_response"] == review
 
+    @pytest.mark.parametrize("tier", [1, 2])
     @pytest.mark.parametrize("review", [
-        '{"summary": "the reviewer said verdict: APPROVE", '
-        '"verdict": "REQUEST_CHANGES"}',
-        '{"verdict": "COMMENT", "note": "would approve once complete"}',
         "APPROVE",
         "No verdict can be issued: the diff is truncated.",
         "I do not approve a partial diff.",
+        '{"summary": "partial review"}',
+        '{"verdict": "LGTM", "summary": "looks fine"}',
+        '{"verdict": null}',
+        '{"verdict": ["APPROVE"]}',
+        '{"summary": "verdict: COMMENT", "verdict": APPROVE}',
     ])
-    def test_a_non_approving_answer_is_not_an_approving_verdict(
-        self, monkeypatch, review
+    def test_a_truncated_diff_without_an_explicit_verdict_is_refused(
+        self, monkeypatch, tier, review
     ):
-        """Only the verdict field decides: the bare word, a refusal or an
-        approval mentioned elsewhere are not an APPROVE."""
+        """ms#2317 review: when the reader recognizes no verdict — a bare
+        word, a refusal, a missing key, an unknown or non-string value, a
+        malformed JSON whose prose mentions `verdict: COMMENT` — the cut
+        diff is NOT served as a review: typed error, prose kept as
+        raw_response (diagnostic only), no `response`. Pinned at both
+        tiers."""
         self._truncate(monkeypatch)
-        out, _, _ = self._run(call_result={"response": review, "model_used": "m"})
-        assert out["response"] == review
-        assert "error" not in out and "error_code" not in out
+        out, _, _ = self._run(tier=tier, **self._answer(tier, review))
+        assert out["error_code"] == "truncated_diff_verdict_unverified"
+        assert "response" not in out
+        assert out["raw_response"] == review
+        assert out["diff_truncated"] is True and out["diff_chars"] == 76315
+        assert out["tier"] == tier
 
     # --- independent review of the first commit (9 minor findings) ---
 
