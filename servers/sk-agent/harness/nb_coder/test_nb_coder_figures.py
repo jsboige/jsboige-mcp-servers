@@ -55,6 +55,17 @@ def test_overlapping_panels():
     assert 'panneaux-superposes' in kinds(frames + bars)
 
 
+def test_heatmap_panels_that_share_a_palette_are_not_overlapping():
+    panels = ''
+    for left in (10, 160, 310):
+        panels += f'<rect x="{left}" y="20" width="120" height="100" fill="none" stroke="black"/>'
+        panels += ''.join(f'<rect x="{left + 20*k}" y="{20 + 50*r}" width="20" height="50" fill="{("red", "blue")[(k + r) % 2]}"/>'
+                          for k in range(6) for r in range(2))
+        panels += f'<text x="{left - 4}" y="50" font-size="8" text-anchor="end">0</text>'
+    svg = f'<svg viewBox="0 0 450 150">{panels}</svg>'
+    assert not [f for f in fig.svg_findings(svg, 0) if f['rule'] in ('panneaux-superposes', 'graduations-identiques')]
+
+
 def test_lessons():
     nb = {'cells': [
         {'cell_type':'code', 'source':'assert_eq!(x + 1, x+1); assert!(y == y); assert_eq!(v.len(), 3); assert_eq!(LIMIT, 4); // hint: use range(n)'},

@@ -115,6 +115,20 @@ def svg_findings(svg, cell):
                 small = min((b[2]-b[0])*(b[3]-b[1]), (d[2]-d[0])*(d[3]-d[1]))
                 ratio = ox*oy/small if small else 0
                 out.append(_finding(cell, 'textes-superposes', f"les textes « {u['s'][:40]} » et « {t['s'][:40]} » se chevauchent ; espace-les", ratio >= .4))
+    frames = []
+    for tag, e, m in shapes:
+        if tag == 'rect' and _style(e, 'fill', 'black') == 'none' and _style(e, 'stroke', 'none') != 'none':
+            x, y = _number(e.get('x')), _number(e.get('y')); w, h = _number(e.get('width')), _number(e.get('height'))
+            a, b = _point(m, x, y), _point(m, x+w, y+h)
+            if w >= 80 and h >= 50 and m[:4] == (1,0,0,1):
+                frames.append((a[0], a[1], b[0], b[1]))
+
+    def panel(t):
+        """Index of the frame nearest to a label; -1 without a frame."""
+        x, y = t['pos']
+        gap = lambda f: max(f[0]-x, 0, x-f[2]) + max(f[1]-y, 0, y-f[3])
+        return min(range(len(frames)), key=lambda n: gap(frames[n]), default=-1)
+
     # Require at least three equally spaced numbers to avoid mistaking data labels for ticks.
     for axis in (0, 1):
         groups = defaultdict(list)
@@ -131,15 +145,10 @@ def svg_findings(svg, cell):
             if any(abs(g-avg) > max(2, avg*.12) for g in gaps):
                 continue
             labels = [t['s'] for t in group]
+            if len(set(labels)) == 1 and len(set(panel(t) for t in group)) == len(group):
+                continue    # the same tick of several panels, not the ticks of one axis
             if len(set(labels)) < len(labels) or any(re.fullmatch(r'-0(?:[.,]0+)?', s) for s in labels):
                 out.append(_finding(cell, 'graduations-identiques', f"graduations numériques répétées ou « -0 » : {', '.join(labels[:8])} ; augmente la précision", False))
-    frames = []
-    for tag, e, m in shapes:
-        if tag == 'rect' and _style(e, 'fill', 'black') == 'none' and _style(e, 'stroke', 'none') != 'none':
-            x, y = _number(e.get('x')), _number(e.get('y')); w, h = _number(e.get('width')), _number(e.get('height'))
-            a, b = _point(m, x, y), _point(m, x+w, y+h)
-            if w >= 80 and h >= 50 and m[:4] == (1,0,0,1):
-                frames.append((a[0], a[1], b[0], b[1]))
     # A data polyline outside an explicit plot frame is unambiguous. Ignore short legend samples.
     for tag, e, m in shapes:
         if tag != 'polyline':
@@ -204,6 +213,9 @@ def svg_findings(svg, cell):
             if left[2] > right[0] or abs(left[1]-right[1]) > 30: continue
             for color, group in bars.items():
                 if len(group) < 5: continue
+                # Panels that share a palette (heatmaps) have the same colours on both sides and
+                # nothing between them: a series that runs over also draws in the gap.
+                if not any(b[2] > left[2]+1 and b[0] < right[0]-1 for b in group): continue
                 starts = sum(left[0] <= b[0] < left[2] for b in group)
                 intrude = sum(b[2] > right[0]+10 and b[0] < right[2] for b in group)
                 other = any(c != color and len(g) >= 5 and sum(right[0] <= b[0] < right[2] for b in g) >= 5 for c,g in bars.items())
