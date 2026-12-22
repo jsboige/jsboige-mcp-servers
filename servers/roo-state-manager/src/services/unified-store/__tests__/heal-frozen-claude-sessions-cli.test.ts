@@ -448,7 +448,7 @@ describe('heal-frozen-claude-sessions.mjs — a transport drop reaches the resul
 
     expect(run.stdout).toContain('=== Result ===');
     expect(run.stdout).toContain('stopped by:         Connection terminated unexpectedly');
-    expect(run.stdout).toContain('sessions finished:  0');
+    expect(run.stdout).toContain('sessions reported:  0');
     expect(run.stdout).toContain('DRY RUN STOPPED before its end (exit 1)');
     expect(run.stdout).not.toContain('DRY RUN complete');
     expect(run.status, run.stdout).toBe(1);

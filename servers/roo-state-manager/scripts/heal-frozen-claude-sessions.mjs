@@ -318,7 +318,10 @@ const stopRun = (err) => {
   }
   console.log('=== Result ===');
   console.log(`  stopped by:         ${reason instanceof Error ? reason.message : String(reason)}`);
-  console.log(`  sessions finished:  ${finished.length} — the sessions the run never reached are unknown`);
+  // Not "sessions processed": that count in the normal block is the heal loop's
+  // own. Here it is every report emitted so far — healed, failed to measure, or
+  // left out with a reason under --task — and the sessions never reached are unknown.
+  console.log(`  sessions reported:  ${finished.length} — every session the run gave a result for (healed or with a reason); the sessions it never reached are unknown`);
   for (const [status, count] of Object.entries(byStatus)) {
     if (count > 0) console.log(`    ${status.padEnd(17)} ${count}`);
   }
@@ -331,7 +334,7 @@ const stopRun = (err) => {
     for (const report of finished) console.log(sessionLine(report));
   }
   console.log('');
-  console.log(`${APPLY ? 'LIVE heal' : 'DRY RUN'} STOPPED before its end (exit 1) — what the run finished is above; a re-run continues from the new stored top.`);
+  console.log(`${APPLY ? 'LIVE heal' : 'DRY RUN'} STOPPED before its end (exit 1) — what the run processed is above; a re-run continues from the new stored top.`);
   // The stack stays on stderr: the block says what the run did, not where it was thrown.
   console.error(reason instanceof Error ? (reason.stack ?? reason.message) : String(reason));
   process.exit(1);

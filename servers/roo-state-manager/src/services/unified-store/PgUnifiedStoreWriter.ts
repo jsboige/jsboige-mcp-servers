@@ -37,6 +37,7 @@ import type {
 import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome, UpsertMessagesOptions } from './UnifiedStoreWriter.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
+import { guardCheckedOutClients } from './pg-loan-error-guard.js';
 
 /** Terminal failure states the shared retry engine produces (#5148 generic). */
 type RetryFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
@@ -327,8 +328,6 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * is still connecting must wait for it, or it would leak the session.
    */
   private readonly lockBeacons = new Map<string, Promise<pg.PoolClient | null>>();
-  /** #5611: one error observer per active loan; pg-pool only listens while idle. */
-  private readonly checkedOutClientErrors = new WeakMap<pg.PoolClient, (err: Error) => void>();
   private readonly config: UnifiedStoreWriterConfig;
   private breaker: CircuitBreaker;
   private metrics: WriterMetrics;
@@ -435,7 +434,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     this.pool.on('error', err => {
       console.warn('[PgUnifiedStoreWriter] Idle pool client error — pool stays usable', err?.message ?? err);
     });
-    this.guardCheckedOutClients(this.pool);
+    // #5611 — the checked-out half of the same protection (shared helper with
+    // the reader). The beacon pool must not use it: armBeacon already holds a
+    // session-lost listener for the whole of its long-lived, checked-out
+    // session (#5359).
+    guardCheckedOutClients(this.pool, 'PgUnifiedStoreWriter');
 
     // Verify connectivity
     const client = await this.pool.connect();
@@ -447,35 +450,6 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
 
     this.initialized = true;
     console.error('[PgUnifiedStoreWriter] Pool initialized and connected');
-  }
-
-  /**
-   * #5611 — pg-pool removes its idle error listener on acquire and restores it
-   * on release. During the loan, a dropped socket therefore emits an unlistened
-   * client `error`: the running query is rejected, but Node kills the process
-   * before withRetry can handle that rejection. Listen for exactly the loan.
-   *
-   * The pool's `acquire` event precedes removal of the idle listener, and its
-   * `release` event follows restoration, so an idle client has exactly one
-   * listener. The WeakMap keys keep no closed client alive. The beacon pool
-   * must not use this helper: armBeacon already holds a session-lost listener
-   * for the whole of its long-lived, checked-out session (#5359).
-   */
-  private guardCheckedOutClients(pool: pg.Pool): void {
-    pool.on('acquire', (client: pg.PoolClient) => {
-      if (this.checkedOutClientErrors.has(client)) return;
-      const onError = (err: Error): void => {
-        console.warn('[PgUnifiedStoreWriter] Checked-out client error — query rejects and the caller handles it', err?.message ?? err);
-      };
-      this.checkedOutClientErrors.set(client, onError);
-      client.on('error', onError);
-    });
-    pool.on('release', (_err: Error | undefined, client: pg.PoolClient) => {
-      const onError = this.checkedOutClientErrors.get(client);
-      if (!onError) return;
-      client.off('error', onError);
-      this.checkedOutClientErrors.delete(client);
-    });
   }
 
   async close(): Promise<void> {
