@@ -39,6 +39,19 @@ def test_duplicate_ticks():
     assert 'graduations-identiques' in kinds(''.join(f'<text x="{x}" y="180" text-anchor="middle">{s}</text>' for x,s in [(40,'1'),(80,'1'),(120,'0'),(160,'-0')]))
 
 
+def test_a_named_vertical_axis_needs_ticks():
+    curve = '<polyline points="50,130 120,80 200,50" stroke="red" fill="none"/>'
+    label = '<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Gain</text>'
+    ticks = lambda values: ''.join(f'<text x="{40 + 60 * i}" y="180">{v}</text>' for i, v in enumerate(values))
+    assert 'axes-sans-graduations' in kinds(curve + label)                      # CoursIA#33701, cells 15 and 17
+    assert 'axes-sans-graduations' in kinds(curve + label + ticks(['p* = 0.571', 'Valeur du jeu = 0.714']))
+    for values in (['0', '0.5', '1'], ['10', '10\u00b2', '10\u00b3'], ['0 %', '50 %'], ['-1.5', '2e3']):
+        assert 'axes-sans-graduations' not in kinds(curve + label + ticks(values)), values
+    assert not kinds(curve)                                                     # a sketch that names no axis
+    # a payoff table with a rotated row title is not a plot (GameTheory-02, cell 24)
+    assert not kinds('<rect x="60" y="40" width="60" height="50" fill="#eee"/>' + label)
+
+
 def test_missing_curves():
     frame = '<rect x="40" y="20" width="200" height="120" fill="none" stroke="black"/>'
     legend = '<line x1="50" y1="35" x2="70" y2="35" stroke="red"/><text x="75" y="39">A</text><line x1="50" y1="55" x2="70" y2="55" stroke="blue"/><text x="75" y="59">B</text>'
