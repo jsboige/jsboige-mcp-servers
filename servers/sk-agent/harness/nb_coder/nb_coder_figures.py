@@ -307,6 +307,125 @@ def _compared(equality, body, full):
     return (left, right) if left and right else None
 
 
+_NAME = r'[A-Za-z_]\w*'
+_LET = re.compile(rf'\blet\s+({_NAME})\s*(?::[^=;]*)?=(?!=)')
+# What may be recomputed without a second look: numbers, their methods, sizes. Any other call
+# runs the function of the lesson again: often as vain, sometimes the point (a signature that
+# must come out the same twice), so it is said and does not block.
+_ARITHMETIC = {'abs', 'sqrt', 'cbrt', 'ln', 'ln_1p', 'log', 'log2', 'log10', 'exp', 'exp2', 'exp_m1',
+               'powi', 'powf', 'pow', 'sin', 'cos', 'tan', 'floor', 'ceil', 'round', 'trunc', 'min',
+               'max', 'len', 'sum', 'product', 'iter', 'copied', 'cloned', 'clone', 'recip', 'hypot',
+               'mul_add', 'sum_f64', 'to_owned', 'from', 'signum'}
+
+
+def _bindings(code, full, upto):
+    """`{name: expression}` of the plain `let` still in sight at `upto`, each name bound once in
+    the cell and never as `mut`, a loop variable or a parameter: the value it had is its
+    expression. `let` with a block or a closure is left out."""
+    seen = {}
+    for m in _LET.finditer(code, 0, upto):
+        name, depth, end = m.group(1), 0, None
+        for k in range(m.end(), upto):
+            c = code[k]
+            if c in '([{': depth += 1
+            elif c in ')]}': depth -= 1
+            elif c == ';' and depth == 0:
+                end = k; break
+            if depth < 0: break
+        if end is None: continue
+        expr = full[m.end():end].strip()
+        level = 0                                   # the block of the `let` must still be open
+        for c in code[end:upto]:
+            level += c == '{'; level -= c == '}'
+            if level < 0: break
+        if level < 0 or re.search(r'[{}|]', code[m.end():end]): continue
+        # A name of the expression bound again since then is another value.
+        if any(re.search(rf'\b(?:let|for)\s*\(?[^=;{{}}]*\b{used}\b[^=;{{}}]*(?:=|\bin\b)', code[end:upto])
+               for used in set(re.findall(_NAME, code[m.end():end]))): continue
+        seen[name] = expr
+    for name in list(seen):
+        bound = len(re.findall(rf'\b(?:let|for|mut|ref)\s+(?:mut\s+)?{name}\b', code))
+        inner = re.search(rf'(?:[(,|]|\blet\s*\()\s*(?:mut\s+|&\s*)?{name}\s*(?::(?!:)|\|)', code) \
+            or re.search(rf'\b(?:let|for)\s*\(?[^=;{{}}]*[(,]\s*(?:mut\s+)?{name}\s*[,)][^=;{{}}]*(?:=|\bin\b)', code)
+        if bound != 1 or inner: del seen[name]
+    return seen
+
+
+def _expanded(expr, names, depth=4):
+    """`expr` with every known name replaced by what it was bound to, spaces out."""
+    text = expr.strip()
+    for _ in range(depth):
+        if re.fullmatch(_NAME, text) and text in names:
+            text = names[text].strip(); continue
+        new = re.sub(rf'(?<![\w.:])({_NAME})\b(?!\s*(?:\(|::|!|:))',
+                     lambda m: f'({names[m.group(1)]})' if m.group(1) in names else m.group(0), text)
+        if new == text: break
+        text = new
+    text = re.sub(r'\s+', '', text)
+    while True:                                     # one pair of brackets around the whole
+        if not (text.startswith('(') and text.endswith(')')): break
+        level = 0
+        for k, c in enumerate(text):
+            level += c == '('; level -= c == ')'
+            if level == 0: break
+        if k != len(text) - 1: break
+        text = text[1:-1]
+    # `(a)` around a lone name, number or call adds nothing: `(x)*2` is `x*2`.
+    return re.sub(r'(?<![\w)\]!>])\(([\w.]+)\)', r'\1', text)
+
+
+def _near(body, full):
+    """The two sides of `(A - B).abs() < eps`, or None."""
+    spans = _arguments(body)
+    if not spans: return None
+    a, b = spans[0]
+    code, text = body[a:b], full[a:b]
+    if re.search(r'&&|\|\||\|', code): return None
+    start = re.match(r'\s*\(', code)
+    if not start: return None
+    level, close = 0, None
+    for k in range(start.end() - 1, len(code)):
+        level += code[k] in '([{'; level -= code[k] in ')]}'
+        if level == 0:
+            close = k; break
+    if close is None or not re.match(r'\s*\.\s*abs\s*\(\s*\)\s*<=?(?!<)', code[close + 1:]): return None
+    level, cut = 0, []
+    for k in range(start.end(), close):
+        c = code[k]
+        level += c in '([{'; level -= c in ')]}'
+        # a sign after an operator, or inside `1e-9`, is not the subtraction
+        if level == 0 and c in '+-' and re.search(r'[\w)\]]\s*$', code[start.end():k]) \
+                and not re.search(r'(?<![\w.])\d[\d_.]*[eE]$', code[start.end():k]):
+            cut.append((k, c))
+    if not cut or cut[-1][1] != '-': return None
+    k = cut[-1][0]
+    left, right = text[start.end():k].strip(), text[k + 1:close].strip()
+    return (left, right) if left and right else None
+
+
+def _recomputed(code, full, start, sides):
+    """None, or whether what an assertion computes twice is arithmetic alone.
+
+    Only a COMPUTATION is reported: a field or a size read before and after a call
+    (`let avant = jeu.r; ...; assert_eq!(jeu.r, avant)`) is a real check of a state, and so is
+    a name declared or lent `mut`, a clock, a random draw."""
+    names = _bindings(code, full, start)
+    if not any(n in names for side in sides for n in re.findall(rf'(?<![\w.]){_NAME}', side)): return None
+    # The least unfolding under which both sides read the same: a call behind a name that
+    # both sides share was made once, it is not made again.
+    forms = [[_expanded(x, names, d) for d in range(5)] for x in sides]
+    same = [forms[0][a] for a, b in sorted(((a, b) for a in range(5) for b in range(5)), key=sum)
+            if forms[0][a] == forms[1][b]]
+    if not same: return None
+    text = same[0]
+    calls = set(re.findall(rf'({_NAME})(?=\()', text))
+    signs = re.search(r'[\w)\]][-+*/%]', re.sub(r'(?<![\w.])\d[\d_.]*[eE][-+]', '', text))
+    if not signs and not calls - {'len', 'lock', 'unwrap', 'borrow', 'get', 'clone', 'copied', 'cloned', 'iter'}: return None
+    moving = set(re.findall(rf'\bmut\s+({_NAME})', code))
+    if set(re.findall(_NAME, text)) & moving or '&mut' in text or re.search(r'(?i)rng|rand|now|elapsed|next', text): return None
+    return calls <= _ARITHMETIC
+
+
 def lesson_findings(source, nb):
     hygiene = _hygiene(); out = []
     source_cells = source.get('cells', [])
@@ -322,7 +441,15 @@ def lesson_findings(source, nb):
             full = ''.join(s if c == ' ' else c for c, s in zip(code, strings))
             for m in re.finditer(r'\bassert(?:_eq)?!\s*\(', code):
                 end = hygiene._balanced(code, m.end()) - 1
-                pair = _compared('assert_eq' in m.group(), code[m.end():end], full[m.end():end])
+                inside = code[m.end():end], full[m.end():end]
+                pair = _compared('assert_eq' in m.group(), *inside)
+                near = None if pair or 'assert_eq' in m.group() else _near(*inside)
+                if near and re.sub(r'\s+', '', near[0]) == re.sub(r'\s+', '', near[1]):
+                    pair = near                     # `(x - x).abs() < eps` is `x == x`
+                sides = pair or near
+                sure = _recomputed(code, full, m.start(), sides) if sides else None
+                if sure is not None:
+                    out.append(_finding(i,'assertion-recalcul', f"l'assertion refait le calcul qu'elle vérifie (« {sides[0][:60]} » et « {sides[1][:60]} » sont la même expression) : elle ne peut pas échouer ; compare à une valeur obtenue par un autre chemin (forme close, cas connu, propriété) ou retire-la", sure))
                 if not pair: continue
                 a,b = pair
                 if re.sub(r'\s+', '', a) == re.sub(r'\s+', '', b):

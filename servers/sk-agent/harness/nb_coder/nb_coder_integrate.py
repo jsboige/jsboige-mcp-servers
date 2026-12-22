@@ -1305,8 +1305,7 @@ def rust_side_note(worktree: Path, nb_rel: str, source_rel: str, lane: str,
     notebooks and in the conformance entry it wrote, nothing else -- no verdict, no
     adjective. One line, no quote and no backslash (it sits in a YAML double-quoted scalar)."""
     worktree = Path(worktree)
-    nb = json.loads((worktree / nb_rel).read_text(encoding="utf-8"))
-    cells = nb.get("cells") or []
+    cells = _notebook_cells(worktree / nb_rel)
     code = [c for c in cells if c.get("cell_type") == "code"]
     ran = bool(code) and all(c.get("execution_count") for c in code) and not any(
         o.get("output_type") == "error" for c in code for o in c.get("outputs") or [])
@@ -1319,10 +1318,7 @@ def rust_side_note(worktree: Path, nb_rel: str, source_rel: str, lane: str,
     if figures:
         parts.append("figures : matplotlib côté Python, SVG écrit à la main côté Rust (cellules "
                      + ", ".join(map(str, figures)) + ")")
-    libs = sorted({m.group(1) for c in _notebook_cells(worktree / source_rel)
-                   if c.get("cell_type") == "code"
-                   for m in re.finditer(r"(?m)^\s*(?:import|from)\s+(\w+)", _join(c.get("source")))
-                   if m.group(1) in _NO_RUST_STD})
+    libs = _python_libs(worktree / source_rel)
     if libs:
         parts.append("bibliothèques Python remplacées par un calcul en bibliothèque standard Rust : "
                      + ", ".join(libs))
@@ -1354,7 +1350,31 @@ def _join(value) -> str:
 
 
 def _notebook_cells(path: Path) -> list[dict]:
-    return json.loads(Path(path).read_text(encoding="utf-8")).get("cells") or []
+    """The cells as the harness numbers them: without a Quarto front-matter cell."""
+    nb = json.loads(Path(path).read_text(encoding="utf-8"))
+    return (_FRONT.without_front_matter(nb) or {}).get("cells") or []
+
+
+def _python_libs(source: Path) -> list[str]:
+    """The libraries the Python twin imports and Rust's standard library does not have."""
+    return sorted({m.group(1) for c in _notebook_cells(source) if c.get("cell_type") == "code"
+                   for m in re.finditer(r"(?m)^\s*(?:import|from)\s+(\w+)", _join(c.get("source")))
+                   if m.group(1) in _NO_RUST_STD})
+
+
+def rust_engine_sentence(worktree: Path, nb_rel: str, source_rel: str) -> str:
+    """What the Rust side computes with, MEASURED on the two notebooks: the crates its cells
+    load, or the standard library alone and the Python libraries it goes without."""
+    worktree = Path(worktree)
+    crates = sorted({m.group(1) for c in _notebook_cells(worktree / nb_rel)
+                     if c.get("cell_type") == "code"
+                     for m in re.finditer(r"(?m)^\s*:dep\s+([\w-]+)", _join(c.get("source")))})
+    if crates:
+        return f"Côté Rust (evcxr) : crates {', '.join(crates)}."
+    libs = _python_libs(worktree / source_rel)
+    return ("Côté Rust (evcxr) : bibliothèque standard seule"
+            + (f", sans les bibliothèques importées par le jumeau Python ({', '.join(libs)})"
+               if libs else "") + ".")
 
 
 def _strict_yaml(text: str):
@@ -1502,6 +1522,45 @@ def with_known_differences(text: str, items: list[str] | tuple[str, ...]) -> str
     return text
 
 
+_TWO_SIDES = re.compile(r"\b([LlDd]es)\s+(?:deux|DEUX)\s+"
+                        r"(c[oô]t[eé]s|carnets|notebooks|jumeaux|twins|versions|impl[eé]mentations)\b")
+
+
+def with_rust_in_reason(text: str, sentence: str) -> str:
+    """The pair file whose `bridge_verdict_reason` counts the Rust side: "les deux carnets" of
+    a Python and C# pair becomes "les carnets Python et C#", and `sentence` closes the text.
+
+    The reviews of 22/12 found it in nearly every port: the pair had three notebooks and its
+    reason still spoke of two. A reason that already names Rust was written with it in mind and
+    is left alone, as is a pair without a C# side ("les deux" is then Python and Rust). The
+    text comes back unchanged when the result does not read back as exactly that."""
+    pair = _pair_mapping(_strict_yaml(text)) or {}
+    old = pair.get("bridge_verdict_reason")
+    if (not isinstance(old, str) or not old.strip() or re.search(r"\bRust\b", old)
+            or not all(pair.get(side) for side in ("python", "csharp", "rust"))):
+        return text
+
+    def three(value: str) -> str:
+        return _TWO_SIDES.sub(r"\1 \2 Python et C#", value)
+    end = "" if re.search(r"[.!?…]\W*$", old.strip()) else "."
+    want = f"{three(old).rstrip()}{end} {sentence}"
+    node = _pair_nodes(text)["bridge_verdict_reason"][1]
+    at, stop = node.start_mark.index, node.end_mark.index
+    if node.style in ("|", ">"):
+        # The block keeps its rows, the sentence is one more of them.
+        body = three(text[at:stop].rstrip())
+        row = body.rfind("\n") + 1
+        pad = body[row:len(body) - len(body[row:].lstrip())]
+        eol = "\r\n" if "\r\n" in text else "\n"
+        new = text[:at] + body + end + eol + pad + sentence + text[at + len(text[at:stop].rstrip()):]
+    else:
+        new = text[:at] + json.dumps(want, ensure_ascii=False) + text[stop:]
+    got = _pair_mapping(_strict_yaml(new)) or {}
+    said = got.get("bridge_verdict_reason")
+    same = isinstance(said, str) and said.split() == want.split()
+    return new if same and got == pair | {"bridge_verdict_reason": said} else text
+
+
 def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
                        lane: str, notes: list[str] | tuple[str, ...] = ()) -> dict:
     """Declare the Rust port in the pair of its twins (CoursIA#27098 schema: `rust:` beside
@@ -1535,8 +1594,9 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
     if held and held != nb_rel:
         return out | {"why": f"the pair declares another Rust notebook: {held}"}
     note = rust_side_note(worktree, nb_rel, source_rel, lane)
+    engine = rust_engine_sentence(worktree, nb_rel, source_rel)
     if held:
-        fresh = with_fresh_note(text, Path(nb_rel).name, note)
+        fresh = with_rust_in_reason(with_fresh_note(text, Path(nb_rel).name, note), engine)
         new = with_known_differences(fresh, notes)
         if new is None:
             return out | {"held": True, "why": f"unknown shape, operator notes not written: {intent['file']}"}
@@ -1548,7 +1608,7 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
     new = new and with_known_differences(new, notes)
     if new is None:
         return out | {"why": f"unknown shape: {intent['file']}"}
-    path.write_bytes(new.encode("utf-8"))
+    path.write_bytes(with_rust_in_reason(new, engine).encode("utf-8"))
     return {"declared": True, "held": True, "file": intent["file"]}
 
 
@@ -1995,9 +2055,11 @@ def _rel(repo: Path, path: Path) -> str:
 
 # A wall-clock duration inside an output line (`Resolu en 1.72 ms`, `Temps
 # total: 22.33 ms`): its VALUE is never compared (the specs say "présence
-# seule"), the line around it is an anchor that must exist on both sides.
+# seule"), the line around it is an anchor that must exist on both sides. A throughput
+# (`0.10 Mo/s`) is the same clock read the other way (22/12, CoursIA PRs 33707 and 33720:
+# the entry froze it, and the next run of the Python twin would have broken the guard).
 DURATION_RE = re.compile(
-    r"(?<![\w.,])\d+(?:[.,]\d+)?\s*(?:ms|µs|us|ns|s|sec|secondes?)(?![A-Za-zÀ-ÿ])")
+    r"(?<![\w.,])\d+(?:[.,]\d+)?\s*(?:ms|µs|us|ns|s|sec|secondes?|[kKMGT]?i?[oB]/s)(?![A-Za-zÀ-ÿ])")
 DURATION_NUM = r"\d+(?:[.,]\d+)?"
 # `label : value` / `label ? value` / `label = value` -- the label is the anchor
 # of a three-sided line measure, the value what is compared.
@@ -2048,6 +2110,18 @@ def _hygiene():
 
 
 _HYGIENE = _hygiene()
+
+
+def _front_matter():
+    """nb_coder_front_matter.py (same folder): one reading of the Quarto head cell."""
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_front_matter", Path(__file__).resolve().with_name("nb_coder_front_matter.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_FRONT = _front_matter()
 # `name x.y.z`: a library or a crate followed by its three-part version. Three parts
 # on purpose: `x = 1.5, y = 2.5` is a result line, `numpy 2.5.2, matplotlib 3.10.8` is
 # not -- two named decimals must never read as a banner.
@@ -2105,10 +2179,11 @@ def notebook_outputs(path: Path) -> dict[int, str]:
     """{code-cell index: output text} -- MIRROR of the repo checker's
     `read_notebook_outputs` (stream `text` + `text/plain` of execute_result /
     display_data, concatenated). A different reading would generate patterns
-    the checker does not see."""
-    nb = json.loads(path.read_text(encoding="utf-8"))
+    the checker does not see. Indices are the harness's (`_notebook_cells`); the shift of
+    a side whose notebook opens on a front-matter cell is added back where the registry
+    entry is written (`_conformance_core`)."""
     out: dict[int, str] = {}
-    for i, cell in enumerate(nb.get("cells", [])):
+    for i, cell in enumerate(_notebook_cells(path)):
         if cell.get("cell_type") != "code":
             continue
         chunks: list[str] = []
@@ -2126,10 +2201,13 @@ def notebook_outputs(path: Path) -> dict[int, str]:
 
 def _duration_template(line: str) -> str:
     """Regex for one output line whose duration values float: the text is
-    escaped verbatim, each duration number becomes `\\d+(?:[.,]\\d+)?`."""
+    escaped verbatim, each duration number becomes `\\d+(?:[.,]\\d+)?`. The spaces that align
+    a column on the right (`:   0.10 Mo/s`, `:  17.61 Mo/s`) follow the width of the number."""
     parts, pos = [], 0
     for m in DURATION_RE.finditer(line):
-        parts.append(re.escape(line[pos:m.start()]))
+        before = line[pos:m.start()]
+        text = before.rstrip(" ")
+        parts.append(re.escape(text) + r"\ +" if len(before) - len(text) > 1 else re.escape(before))
         unit = re.sub(r"^" + DURATION_NUM, "", m.group(0))
         parts.append(DURATION_NUM + re.escape(unit))
         pos = m.end()
@@ -2414,8 +2492,7 @@ def rich_output_cells(path: Path) -> set[int]:
     """Code cells with a rich display (figure, HTML table). Their `text/plain`
     is a language-specific repr (`<Figure size 640x480 with 1 Axes>`, a pandas
     frame) that a Rust port can never print verbatim: never measured here."""
-    nb = json.loads(Path(path).read_text(encoding="utf-8"))
-    return {i for i, c in enumerate(nb.get("cells", []))
+    return {i for i, c in enumerate(_notebook_cells(path))
             if c.get("cell_type") == "code"
             and any(set((o.get("data") or {})) & set(RICH_MIMES) for o in c.get("outputs") or [])}
 
@@ -4126,9 +4203,33 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                     "tolerance": 0, "reference": "python",
                     "sides": {s: {"cell": i, "pattern": pat, "transform": "text"}
                               for s in ("python", "csharp", "rust")}})
+    # Cells where a Rust output was actually read against the twin's: a skipped cell (no
+    # Python output, a banner, a side the spec declares absent) is not one of them.
+    compared = {m["sides"]["rust"]["cell"] for m in measures
+                if "cell" in (m["sides"].get("rust") or {})}
+    compared |= {d["cell"] for d in divergences}
+    # The registry holds RAW indices. A side that opens on a front-matter cell is one
+    # further than the numbering used above (22/12, CoursIA#33150: the Python twins).
+    shift = {side: _FRONT.front_matter_count(json.loads(Path(p).read_text(encoding="utf-8")))
+             for side, p in (("python", py_path), ("rust", rs_path),
+                             ("csharp", cs_path if cs_out is not None else None)) if p}
+    for m in measures:
+        for side, spec in m["sides"].items():
+            if "cell" in spec and shift.get(side):
+                m["sides"][side] = {**spec, "cell": spec["cell"] + shift[side]}
     return {"measures": measures, "divergences": divergences, "skipped": skipped,
             "spec_absent": spec_absent, "spec_masked": spec_masked,
-            "has_csharp": cs_out is not None}
+            "compared": len(compared), "has_csharp": cs_out is not None,
+            "shift": {side: n for side, n in shift.items() if n}}
+
+
+def conformance_reading(py_path: Path, rs_path: Path, spec_body: str | None = None,
+                        spec_ref: str | None = None) -> dict:
+    """`divergences` (see `conformance_divergences`) and `compared`: in how many cells a
+    Rust output was read against the twin's. Zero compared cells and zero divergences is
+    an absence of measure, not an agreement (review of ms#2349, 22/12)."""
+    core = _conformance_core(py_path, rs_path, None, spec_body=spec_body, spec_ref=spec_ref)
+    return {"divergences": core["divergences"], "compared": core["compared"]}
 
 
 def conformance_divergences(py_path: Path, rs_path: Path,
@@ -4189,7 +4290,8 @@ def build_conformance_entry(worktree: Path, nb_rel: str, source_rel: str,
             "measures": len(measures), "three_sided": three,
             "csharp": cs_rel if core["has_csharp"] else None,
             "divergences": core["divergences"], "skipped": core["skipped"],
-            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"]}
+            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"],
+            "shift": core["shift"]}
 
 
 def _yq(s) -> str:
@@ -4215,22 +4317,38 @@ def render_conformance_yaml(built: dict) -> str:
         "# n'est jamais réécrite par l'outil (celle qu'il a écrite sur la branche",
         "# d'une PR suit les révisions du carnet).",
     ]
+    names = {"python": "Python", "rust": "Rust", "csharp": "C#"}
+    for side, n in (built.get("shift") or {}).items():
+        head += ["#", f"# Le carnet {names[side]} s'ouvre sur {n} cellule(s) `raw` de vignette : son `cell:`",
+                 f"# est l'index brut, soit le numéro de cellule plus {n}. Les identifiants, les",
+                 "# descriptions et les notes ci-dessous numérotent les cellules sans elle."]
     # The cells the generator chose NOT to measure, with the measured reason
     # (CoursIA#27818 review, 22/11: a PR comment said « motif écrit dans
     # l'entrée » and the entry carried none -- the generator knew it and
     # dropped it). Comments, not keys: the registry schema has no field for a
     # cell that is not a measure, and the repo's hand-written entries already
     # carry such motives as header comments (gametheory-04h-routing-poa).
-    skipped = [" ".join(str(s).split()) for s in built.get("skipped") or []]
+    # A cell with a masked value IS measured: it is said once, under the values, with its
+    # number of pieces (CoursIA#32833 review, 22/12: three cells written in both lists).
+    spec_masked = built.get("spec_masked") or []
+    said = {str(m.get("id")): "" for m in spec_masked}
+    skipped = []
+    for s in (" ".join(str(s).split()) for s in built.get("skipped") or []):
+        mid, _, why = s.partition(": ")
+        if mid in said:
+            said[mid] = why
+        else:
+            skipped.append(s)
     if skipped:
         head += ["#", "# Cellules non mesurées (motif relevé à la génération) :"]
         head += [f"#   - {s}" for s in skipped]
-    masked = [" ".join(str(m.get("reason") or "").split()) for m in built.get("spec_masked") or []]
-    if masked:
+    if spec_masked:
         head += ["#", "# Valeurs non comparées (lignes de tolérance de la spec, appliquées",
                  "# comme un MASQUE : la mesure reste écrite, un morceau par jeton, la valeur",
                  "# nommée seule est masquée) :"]
-        head += [f"#   - {m.get('id')} : {why}" for m, why in zip(built["spec_masked"], masked)]
+        head += [f"#   - {m.get('id')} : "
+                 f"{said[str(m.get('id'))] or ' '.join(str(m.get('reason') or '').split())}"
+                 for m in spec_masked]
     lines = head + [f"- name: {_yq(e['name'])}", f"  family: {_yq(e['family'])}",
                     f"  python: {e['python']}"]
     if e.get("csharp"):

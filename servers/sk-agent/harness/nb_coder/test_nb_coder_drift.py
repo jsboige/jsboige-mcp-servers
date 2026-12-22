@@ -130,6 +130,38 @@ def test_modified_notebooks_lists_only_modified_ipynb(tmp_path):
     assert nbdr.modified_notebooks(r, base, head) == [SRC]
 
 
+def test_an_unreadable_base_is_not_an_absence_of_drift():
+    """Review of ms#2349 (22/12): nothing was compared, so nothing is said to be equal."""
+    assert nbdr.classify_drift(None, BASE) == "unmeasured"
+    assert nbdr.classify_drift(None, None) == "deleted"
+
+
+def test_a_twin_main_holds_but_nobody_can_parse_is_unmeasured(tmp_path):
+    r = _repo(tmp_path)
+    base = _commit(r, SRC, BASE, "base")
+    (r / SRC).write_text("{ pas un carnet", encoding="utf-8")
+    _sh("git", "commit", "-qam", "broken", cwd=r)
+    _sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=r)
+    assert nbdr.source_drift(r, base, SRC)["drift"] == "unmeasured"
+
+
+def test_modified_notebooks_raises_when_git_diff_fails(tmp_path):
+    r = _repo(tmp_path)
+    base = _commit(r, SRC, BASE, "base")
+    with pytest.raises(RuntimeError, match="git diff unreadable"):
+        nbdr.modified_notebooks(r, base, "refs/nbdrift/pr999")
+
+
+def test_the_sweep_reports_a_failed_diff_as_an_error(monkeypatch, tmp_path):
+    """An empty list read as « no source twin touched » hid a drift: the PR is reported."""
+    pr = {"number": 7, "head": {"ref": "nbcoder/x", "repo": {"full_name": "o/r"}}, "body": ""}
+    monkeypatch.setattr(nbdr, "_gh_json", lambda argv: [pr])
+    monkeypatch.setattr(nbdr, "_git", lambda repo, *argv, **kw: (
+        (128, "fatal: bad object") if argv[0] == "diff" else (0, "abc")))
+    rc, report = nbdr.sweep(tmp_path, "o/r", "nbcoder/", comment=False)
+    assert rc == 0 and report == [{"pr": 7, "error": "diff unreadable"}]
+
+
 def test_flag_is_idempotent_per_main_blob():
     body = nbdr.drift_comment([{"source": SRC, "drift": "structure", "base_blob": "aaa",
                                 "main_blob": "bbb", "commits": ["abc Add bench"]}])

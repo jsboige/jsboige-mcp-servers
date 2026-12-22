@@ -680,7 +680,7 @@ def test_an_unreadable_table_is_recorded_as_unknown_never_as_zero(monkeypatch, t
 
     real = nbcd._load_integrate_module()
     monkeypatch.setattr(nbcd, "_load_integrate_module", lambda: SimpleNamespace(
-        conformance_divergences=real.conformance_divergences, parse_spec_tolerances=boom))
+        conformance_reading=real.conformance_reading, parse_spec_tolerances=boom))
     got = nbcd.rust_conformance_gate(src, built, spec_body="## Tolerances\n")
     assert got["ok"] is False and got["detail"]["spec_tolerances"] is None
     assert "cause" not in got["detail"]
@@ -1119,6 +1119,11 @@ def test_declared_reconciliation_sets_empty_lines_aside(tmp_path, position):
     # what is compared is counted: the 3 non-blank lines common to both sides
     assert "3 ligne(s) commune(s) identique(s) à l'octet près" in \
         b["spec_masked"][0]["reason"]
+    # a cell with a masked value is measured: the header says it once (CoursIA#32833, 22/12)
+    head = nbci.render_conformance_yaml(b).split("\n- name:")[0]
+    assert head.count("c1_text") == 1 and "Cellules non mesurées" not in head
+    assert "#   - c1_text : " in head.split("# Valeurs non comparées")[1]
+    assert "mesure de séquence" in head
     _assert_checker_reads_back(wt, b)
     assert nbci.conformance_divergences(wt / PY, wt / RS, spec_body=spec,
                                         spec_ref="#32644") == []

@@ -2965,7 +2965,11 @@ RUST_NOTEBOOK_RULES = (
     "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
     "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
     "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
-    "`.abs()`, jamais une expression contre elle-même.\n"
+    "`.abs()`, jamais une expression contre elle-même ni un résultat contre son propre calcul réécrit "
+    "(`let r = a / b; assert!((r - a / b).abs() < 1e-12)` ne peut pas échouer).\n"
+    "- Prose : tout nombre mesuré que le texte cite se lit dans une sortie de CE carnet. Un nombre que le "
+    "jumeau Python a mesuré et que ce carnet n'affiche pas se remplace par la valeur affichée ici, ou la "
+    "phrase s'écrit sans lui. Un paramètre ou un ordre de grandeur théorique reste.\n"
     "- Parité : les sorties Python sont un matériel de référence, pas un échafaudage à recopier. Le carnet "
     "ne parle pas de sa vérification : ni registre de conformité, ni numéro de cellule de la source, ni "
     "commentaire « comme en Python ». Une seule phrase sur la fidélité au jumeau, dans la conclusion.\n")
@@ -8450,6 +8454,11 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
                                         if f["cell"] is not None})[:10],
                        "flagged": len(findings), "source_flagged": len(src),
                        "anchored_by_section": len(held),
+                       # Unproven in the twin too: its stock, so nothing blocks, but a port
+                       # that keeps the twin's measure states what it never printed.
+                       "inherited": [f"cellule {f.get('markdown_cell')} : « {str(f.get('raw')).strip()} »"
+                                     for f in built if f not in new and f not in held]
+                       [:REPO_GUARD_FINDINGS_MAX],
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
@@ -8868,8 +8877,9 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         return None
     try:
         nbci = _load_integrate_module()
-        divs = nbci.conformance_divergences(src_nb, built_nb, spec_body=spec_body,
-                                            spec_ref=spec_ref)
+        reading = nbci.conformance_reading(src_nb, built_nb, spec_body=spec_body,
+                                           spec_ref=spec_ref)
+        divs, compared = reading["divergences"], reading["compared"]
     except Exception as e:  # the gate measures, it never crashes a build
         return {"gate": "rust-conformance", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -8877,12 +8887,16 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
     except Exception:  # unknown is recorded as unknown, never read as 0
         spec_tolerances = None
-    detail = {"measured": True,
+    detail = {"measured": compared > 0,      # nothing compared is not an agreement
+              "compared": compared,
               "spec_tolerances": spec_tolerances,
               "cells": sorted({d["cell"] for d in divs})[:10],
               "findings": [{"cell": d["cell"],
                             "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
                                     for d in divs][:REPO_GUARD_FINDINGS_MAX]}
+    if not compared:
+        detail["note"] = ("aucune cellule comparée : le jumeau Python n'a pas de sortie "
+                          "de texte à comparer")
     if divs and spec_tolerances == 0:
         detail["cause"] = EMPTY_TOLERANCES_CAUSE
         detail["remedy"] = EMPTY_TOLERANCES_REMEDY
@@ -10137,6 +10151,16 @@ def _load_drift_module():
     return mod
 
 
+def _load_front_matter_module():
+    """nb_coder_front_matter.py, loaded by path like the drift module."""
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_front_matter.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_front_matter", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def stage5_base_rev(wt_path: Path, rec: dict) -> str:
     """The revision the port was BUILT on: the worktree head its trace recorded.
 
@@ -10332,6 +10356,45 @@ def operator_revision_pr_lines(entries) -> str:
     return "".join(out)
 
 
+def conformance_pr_lines(conf: dict | None) -> list[str]:
+    """The lines of a PR body about the conformance entry of a Rust port."""
+    conf, lines = conf or {}, []
+    if conf.get("todo") and conf.get("file"):
+        cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
+              "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
+            else ", pas de jumeau C#"
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` "
+                     f"{'régénérée depuis les sorties révisées' if conf.get('regenerated') else 'écrite'} : "
+                     f"{conf.get('measures', 0)} mesures, dont "
+                     f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
+        for d in (conf.get("spec_absent") or [])[:8]:
+            lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
+        for d in (conf.get("spec_masked") or [])[:8]:
+            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
+                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
+        for d in (conf.get("divergences") or [])[:5]:
+            lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
+    elif conf.get("file") and conf.get("why"):
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` : {conf['why']}.")
+    return lines
+
+
+def with_fresh_conformance(body: str, integ: dict | None) -> str:
+    """The body of a delivered PR with the lines of its conformance entry rewritten from what
+    the revision just measured. The first delivery's count stayed there while the registry
+    moved (22/12: 8 measures announced for 17 written, 23 for 38), and a reviewer reads the
+    body first. Unchanged when the revision wrote no entry, or when the body has no such line."""
+    conf = (integ or {}).get("conformance") if isinstance(integ, dict) else None
+    lines = conformance_pr_lines(conf) if (conf or {}).get("todo") else []
+    if not lines:
+        return body
+    name = re.escape(conf["file"])
+    # A body edited on the web comes back with CRLF: the end of a row stays where it is.
+    found = re.compile(rf"(?m)^- Entrée de conformité Rust `{name}` (?:écrite|régénérée[^:\r\n]*) :"
+                       r"[^\r\n]*(?:\r?\n  - [^\r\n]*)*")
+    return found.sub(lambda m: "\n".join(lines), body, count=1)
+
+
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
@@ -10361,24 +10424,7 @@ def integration_pr_lines(integ: dict | None) -> str:
     if integ.get("back"):
         lines.append(f"- Lien retour vers le jumeau d'origine ajouté au nouveau carnet "
                      f"(`{integ['back']}`, markdown seul).")
-    conf = integ.get("conformance") or {}
-    if conf.get("todo") and conf.get("file"):
-        cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
-              "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
-            else ", pas de jumeau C#"
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` "
-                     f"{'régénérée depuis les sorties révisées' if conf.get('regenerated') else 'écrite'} : "
-                     f"{conf.get('measures', 0)} mesures, dont "
-                     f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
-        for d in (conf.get("spec_absent") or [])[:8]:
-            lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
-        for d in (conf.get("spec_masked") or [])[:8]:
-            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
-                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
-        for d in (conf.get("divergences") or [])[:5]:
-            lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
-    elif conf.get("file") and conf.get("why"):
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` : {conf['why']}.")
+    lines += conformance_pr_lines(integ.get("conformance"))
     reg = integ.get("registered") or {}
     if reg.get("registered"):
         lines.append(f"- Paire « {reg['pair']} » enregistrée à la livraison "
@@ -10858,7 +10904,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                         f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
                         f"{', '.join(rebased.get('files') or [])}).\n")
         body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
-        body_file.write_text(body + section, encoding="utf-8")
+        body_file.write_text(with_fresh_conformance(body, entry.get("integration")) + section,
+                             encoding="utf-8")
         rc, output = gh(["api", "--method", "PATCH", f"repos/{slug}/pulls/{number}",
                          "-F", f"body=@{body_file}"], token, timeout=120)
         body_file.unlink(missing_ok=True)
@@ -11965,7 +12012,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                                       entry)
             twin = (twin_reference_view(src_nb)
                     if src_nb and Path(src_nb) != Path(built_path) else "")
-            mods = (local_modules(src_nb)
+            mods = (local_modules(source_origin(rec, wt_path, src_nb))
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
             answer_cap = revise_cap(args)  # every revision call of this loop, halves included
@@ -12185,6 +12232,28 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             and rec.get("verdict") != "kernel-start-failed"):
         origin = rec.get("gate_repair" if src == "gates" else "exec_repair") or {}
         rec["verdict"] = origin.get("from") or rec["verdict"]
+
+
+def source_view(src_nb: Path, view: Path) -> Path:
+    """The source as the port numbers it: `src_nb` itself, or a copy at `view` without the
+    Quarto front-matter cell some Python notebooks open with (22/12, CoursIA#33150). The
+    twins do not carry that cell: a build that reads it would port it, and every gate that
+    pairs cells by index would compare each cell with its neighbour."""
+    front = _load_front_matter_module()
+    nb = json.loads(Path(src_nb).read_text(encoding="utf-8"))
+    if not front.front_matter_count(nb):
+        return src_nb
+    view.write_text(json.dumps(front.without_front_matter(nb), ensure_ascii=False, indent=1)
+                    + "\n", encoding="utf-8")
+    return view
+
+
+def source_origin(rec: dict, wt_path: Path, src_nb: Path) -> Path:
+    """Where the source LIVES: `src_nb` may be a view in the run folder (`source_view`),
+    the C# twin and the local modules sit beside the notebook of the worktree."""
+    cm = rec.get("create_mode")
+    rel = cm.get("source") if isinstance(cm, dict) else None
+    return wt_path / rel if rel and (wt_path / rel).is_file() else Path(src_nb)
 
 
 def _prior_src_nb(prior: dict, wt_path: Path, notebook: str) -> Path:
@@ -13559,6 +13628,7 @@ async def run(args, rec: dict) -> dict:
                 return rec
             create_mode = True
             rec["create_mode"] = {"source": args.source_nb, "target": args.notebook}
+            src_nb = source_view(src_nb, out_dir / f"src-view-{args.issue}.ipynb")
             if meta_rel:
                 rec["create_mode"]["meta_from"] = meta_rel
         else:
@@ -13610,7 +13680,8 @@ async def run(args, rec: dict) -> dict:
     rec["src_nb"] = str(src_nb)
     # The kernel runs where the DELIVERABLE will live: a from-spec twin sits in the out
     # dir, so its parent would make every relative path resolve outside the series.
-    exec_dir = target_nb.parent if from_spec else src_nb.parent
+    origin_nb = source_origin(rec, wt_path, src_nb)
+    exec_dir = target_nb.parent if from_spec else origin_nb.parent
     if from_spec:
         exec_dir.mkdir(parents=True, exist_ok=True)
     gate = gate_call(args.gate_mode, getattr(args, "gate", None))
@@ -13644,7 +13715,7 @@ async def run(args, rec: dict) -> dict:
                     "child's logging — see the wave-1b post-mortem 18/11)") from None
             view = build_view(src_nb)
             # user 22/11: a port reads the Python AND the C# twin when one exists
-            cs_nb = csharp_sibling(src_nb) if (create_mode and not from_spec) else None
+            cs_nb = csharp_sibling(origin_nb) if (create_mode and not from_spec) else None
             cs_view = build_view(cs_nb, CS_VIEW_MAX) if cs_nb else ""
             if cs_nb:
                 rec["csharp_twin"] = cs_nb.name
@@ -13662,7 +13733,7 @@ async def run(args, rec: dict) -> dict:
             elif create_mode:
                 prompt = creation_prompt(args.issue, issue_eff, args.notebook, args.source_nb,
                                          kernel, ctx, view, conventions, cs_view,
-                                         modules=local_modules(src_nb))
+                                         modules=local_modules(origin_nb))
             else:
                 prompt = plan_prompt(args.issue, issue_eff, args.notebook, kernel,
                                      ctx, view, conventions)

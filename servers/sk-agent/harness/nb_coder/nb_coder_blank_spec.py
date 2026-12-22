@@ -606,6 +606,16 @@ class GitTree:
             proc.wait()
 
 
+def _front_matter():
+    """nb_coder_front_matter.py, loaded by path (same folder)."""
+    import importlib.util
+    module_spec = importlib.util.spec_from_file_location(
+        "nb_coder_front_matter", Path(__file__).resolve().with_name("nb_coder_front_matter.py"))
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return module
+
+
 def measure(tree, spec: dict) -> Measure:
     sha, raw = tree.blob(spec["source"])
     try:
@@ -614,6 +624,8 @@ def measure(tree, spec: dict) -> Measure:
         raise SpecError(f"{spec['file']}: source {spec['source']} is not notebook JSON on the ref ({exc})") from None
     if not isinstance(nb, dict) or not isinstance(nb.get("cells", []), list):
         raise SpecError(f"{spec['file']}: source {spec['source']} is JSON but not a notebook (no cell list)")
+    # Cells are numbered as the port numbers them: without a Quarto front-matter cell.
+    nb = _front_matter().without_front_matter(nb)
     return Measure(sha=sha, nb=nb, target_on_ref=tree.exists(spec["target"]),
                    rust_on_ref=tree.exists(twin_of(spec["source"], "rust")),
                    csharp_on_ref=tree.exists(twin_of(spec["source"], "csharp")),
