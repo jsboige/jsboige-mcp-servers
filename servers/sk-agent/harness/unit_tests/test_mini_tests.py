@@ -689,6 +689,33 @@ def test_ask_drops_a_test_that_fails_in_the_assembled_file(frozen):
     assert asked["function"] == ask_rows()[0]["function"] and "def test_c" in asked["prompt"]
 
 
+def test_the_file_imports_what_it_uses_and_nothing_else():
+    lines = {"import datetime", "from datetime import datetime, timezone", "import json", "import os.path",
+             "from unittest.mock import MagicMock, patch", "from unittest.mock import patch", *assemble.HEADER_IMPORTS}
+    code = "def test_a():\n    with patch('json.loads'):\n        assert os.sep and datetime.now(timezone.utc)\n"
+    assert assemble.tidy_imports(lines, code) == [
+        "import importlib.util", "import os.path", "import pytest", "import sys",
+        "from datetime import datetime, timezone", "from pathlib import Path", "from unittest.mock import patch"]
+
+
+def test_a_local_variable_does_not_bring_the_fixture_of_the_same_name():
+    fixture = "@pytest.fixture\ndef holder():\n    return SEAT\n"
+    nodes = {"holder": ast.parse(fixture).body[0], "SEAT": ast.parse("SEAT = 1").body[0]}
+    local = ast.parse("def test_a():\n    holder = {}\n    assert mod.pick(holder)").body[0]
+    fixed = ast.parse("def test_b(holder):\n    assert mod.pick(holder)").body[0]
+    nested = ast.parse("def test_c():\n    assert [SEAT for _ in range(2)] == list(map(lambda x: x + SEAT, []))").body[0]
+    assert [blocks.closure(n, nodes) for n in (local, fixed, nested)] == [set(), {"holder", "SEAT"}, {"SEAT"}]
+
+
+def test_a_test_that_was_renamed_can_still_be_dropped():
+    first = record(tests={"test_Same": "def test_Same():\n    assert mod.pick([1]) == [4]"})
+    second = record(function="other", tests={"test_same": "def test_same():\n    assert mod.other(1)"})
+    text = assemble.render("a.py", [first, second], "../a.py")
+    assert "def test_same():\n    assert mod.other(1)" in text and "def test_same_bis():\n    assert mod.pick" in text
+    text = assemble.render("a.py", [first, second], "../a.py", {"test_same_bis"})
+    assert "test_same_bis" not in text and "def test_same():\n    assert mod.other(1)" in text
+
+
 GOOD_ANSWER = "```python\ndef test_a():\n    assert mod.pick([1]) == [4]\n```"
 
 
@@ -731,3 +758,42 @@ def test_ask_engine_options_give_way_to_the_caller():
     options = ask.engine_options(["--model", "other", "--key-env", "K"])
     assert options.count("--model") == 1 and options[-4:] == ["--model", "other", "--key-env", "K"]
     assert "--key-container" not in options and "--base-url" in options
+
+
+@pytest.mark.parametrize(("temperature", "free", "load", "reason"), [
+    (60, 12.0, 30.0, ""),
+    (80, 12.0, 30.0, "card at 80 C"),
+    (60, 3.9, 30.0, "free RAM 3.9 GiB"),
+    (60, 12.0, 81.0, "processors at 81 %"),
+    (None, 3.9, 30.0, "free RAM 3.9 GiB"),  # no card to read: the memory still counts
+    (None, None, 95.0, "processors at 95 %"),
+    (None, None, None, ""),
+])
+def test_the_conveyor_gives_way_to_the_host(monkeypatch, temperature, free, load, reason):
+    monkeypatch.setattr(driver, "card_temperature", lambda: temperature)
+    monkeypatch.setattr(driver, "free_memory", lambda: free)
+    monkeypatch.setattr(driver, "processor_load", lambda: load)
+    args = argparse.Namespace(guard=True, max_temp=80, min_free_gb=4.0, max_load=80)
+    assert driver.host_ready(args) == (not reason, reason)
+    args.guard = False
+    assert driver.host_ready(args) == (True, "")
+
+
+def test_the_host_can_be_read_here():
+    assert driver.free_memory() > 0
+    idle, total = driver.processor_ticks()
+    assert 0 < idle < total
+    load = driver.processor_load(0.2)
+    assert load is None or 0 <= load <= 100
+
+
+@pytest.mark.parametrize(("printed", "expected"), [
+    ("61\n", 61.0),
+    ("37.69\r\n", 37.69),  # driver 621: an integer was expected, and every guard was off
+    ("55\n72\n", 72.0),
+    ("[N/A]\n", None),
+    ("", None),
+])
+def test_the_temperature_is_read_as_the_driver_prints_it(monkeypatch, printed, expected):
+    monkeypatch.setattr(driver.subprocess, "run", lambda *a, **k: argparse.Namespace(stdout=printed))
+    assert driver.card_temperature() == expected

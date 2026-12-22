@@ -120,6 +120,24 @@ def covered(repo, target, path):
         r"^# (\w+): \d+ of \d+ modified versions detected", text, flags=re.M)}
 
 
+def tidy_imports(imports, code):
+    """The import lines that `code` uses, one per module: the rest would only be noise in the review."""
+    used = {n.id for n in blocks.ast.walk(blocks.ast.parse(code)) if isinstance(n, blocks.ast.Name)}
+    plain, parts = {}, collections.defaultdict(set)
+    for node in blocks.ast.parse("\n".join(sorted(imports))).body:
+        for alias in node.names:
+            bound = alias.asname or alias.name.split(".")[0]
+            written = alias.name + (" as " + alias.asname if alias.asname else "")
+            needed = bound in used or blocks.ast.unparse(node) in HEADER_IMPORTS
+            if needed and isinstance(node, blocks.ast.ImportFrom):
+                parts[node.module].add((bound, written))
+            elif needed:
+                plain[written] = bound
+    hidden = {bound for names in parts.values() for bound, _ in names}
+    return ["import " + w for w, bound in sorted(plain.items()) if bound not in hidden] + [
+        "from %s import %s" % (module, ", ".join(sorted(w for _, w in names))) for module, names in sorted(parts.items())]
+
+
 def render(path, records, relative, dropped=(), sha=""):
     """The text of one test file; `dropped`: test names left out; `sha`: commit of the replay."""
     imports = set(HEADER_IMPORTS)
@@ -134,7 +152,8 @@ def render(path, records, relative, dropped=(), sha=""):
         return fresh
 
     for record in sorted(records, key=lambda r: r["function"]):
-        kept = {n: c for n, c in record["tests"].items() if n not in dropped}
+        final = {n: free(n.lower(), c) for n, c in record["tests"].items()}
+        kept = {n: c for n, c in record["tests"].items() if final[n] not in dropped}
         helpers = record.get("helpers") or {}
         nodes = {n: blocks.ast.parse(c).body[0] for n, c in helpers.items()}
         wanted = set()
@@ -146,12 +165,11 @@ def render(path, records, relative, dropped=(), sha=""):
         fresh_helpers = {mapping[n]: blocks.rename(helpers[n], mapping) for n in mapping if mapping[n] not in known}
         parts = blocks.ordered(fresh_helpers) if kept else []
         for name, code in kept.items():
-            names = {**mapping, name: free(name, code)}
+            names = {**mapping, name: final[name]}
             text = blocks.rename(code, names).strip("\n")
             reached = blocks.closure(blocks.ast.parse(code).body[0], nodes) | {n for n in mapping if "autouse" in helpers[n]}
             if any("symlink_to" in c for c in [code] + [helpers[n] for n in reached]):
                 text = "@needs_symlinks\n" + text
-                imports.add("import tempfile")
             parts.append(text)
         if parts:
             imports.update(record["imports"])
@@ -159,20 +177,12 @@ def render(path, records, relative, dropped=(), sha=""):
                 record["function"], record["killed"], record["mutants"])
             sections.append(title + "\n" + "\n\n\n".join(parts))
     body = "\n\n\n".join(sections)
-    # An import that no test uses would only be noise in the review.
-    lines = []
-    for item in sorted(imports, key=lambda i: (i.startswith("from"), i)):
-        bound = [w.split(" as ")[-1].strip().split(".")[0] for w in item.split("import ", 1)[1].split(",")]
-        if item in HEADER_IMPORTS or any(
-            re.search(r"\b%s\b" % re.escape(b), body) for b in bound
-        ) or (item == "import tempfile" and "@needs_symlinks\n" in body):
-            lines.append(item)
+    symlinks = SYMLINKS if "@needs_symlinks\n" in body else ""
     header = HEADER.format(
-        path=path, sha=(sha or records[0]["sha"])[:10], relative=relative, imports="\n".join(lines),
+        path=path, sha=(sha or records[0]["sha"])[:10], relative=relative,
+        imports="\n".join(tidy_imports(imports | {"import tempfile"}, symlinks + "\n" + body)),
         module="gen_" + re.sub(r"\W", "_", Path(path).stem),
-    )
-    if "@needs_symlinks\n" in body:
-        header += SYMLINKS
+    ) + symlinks
     return header + "\n\n" + body + "\n" if sections else ""
 
 
@@ -201,7 +211,7 @@ def replay(copy, files):
             "'%s'" % n for n in files) + "\ncode=$?\nfind . -newer /tmp/mark -type f | sed 's/^/LEFT /'\nexit $code\n"
         command = ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
                    "--tmpfs", "/tmp:rw,exec,size=1g",
-                   "--memory", "2g", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                   "--memory", "2g", "--cpus", "2", "--cpu-shares", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                    "-e", "HOME=/tmp", "-e", "TZ=IST-5:30", "-v", "%s:/repo:ro" % Path(copy).resolve()]
         for mount in mounts:
             command += ["-v", mount]

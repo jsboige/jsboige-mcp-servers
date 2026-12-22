@@ -141,6 +141,9 @@ def ensure_image():
         raise SystemExit("no sandbox image, and it cannot be built: %s" % done.stderr.decode("utf-8", "replace")[-300:])
 
 
+LOW_SHARES = "128"  # of 1024: an engine or a proxy on the same Docker is served first
+
+
 class Sandbox:
     """One long-lived container that runs jobs in sequence."""
 
@@ -152,7 +155,7 @@ class Sandbox:
         self.process = subprocess.Popen(
             [
                 "docker", "run", "-i", "--rm", "--pull", "never", "--network", "none", "--read-only",
-                "--tmpfs", "/tmp:rw,size=256m", "--memory", "1g", "--cpus", "2",
+                "--tmpfs", "/tmp:rw,size=256m", "--memory", "1g", "--cpus", "2", "--cpu-shares", LOW_SHARES,
                 "--pids-limit", "128", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--label", "myia=mini-tests",
                 "-v", "%s:/repo:ro" % self.repo, "-v", "%s:/tool:ro" % HERE,
@@ -264,19 +267,20 @@ def next_round(modes, index, stuck):
     return None
 
 
-def host_ready(args):
-    """The conveyor gives way: hot card, or memory close to the end."""
-    if not args.guard:
-        return True, ""
+def card_temperature():
+    """Degrees of the hottest card, or None when no card can be read."""
     try:
-        temp = int(subprocess.run(
+        done = subprocess.run(
             ["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.split()[0])
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
-        return True, "temperature unreadable"
-    if temp >= args.max_temp:
-        return False, "gpu %d C" % temp
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return max(float(line) for line in done.stdout.split())  # some drivers give decimals
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def free_memory():
+    """GiB that a new process can use, or None when the host does not say."""
     if sys.platform == "win32":
         import ctypes
 
@@ -286,9 +290,58 @@ def host_ready(args):
 
         status = Status()
         status.length = ctypes.sizeof(Status)
-        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
-        if status.ap < args.min_free_gb * 2**30:
-            return False, "free RAM %.1f GiB" % (status.ap / 2**30)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+        return status.ap / 2**30
+    try:
+        found = re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text("ascii"), re.M)
+    except OSError:
+        return None
+    return int(found.group(1)) / 2**20 if found else None
+
+
+def processor_ticks():
+    """(idle, total) since the host started, or None when it does not say."""
+    if sys.platform == "win32":
+        import ctypes
+
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(*map(ctypes.byref, (idle, kernel, user))):
+            return None
+        return idle.value, kernel.value + user.value  # the kernel time includes the idle time
+    try:
+        ticks = [int(n) for n in Path("/proc/stat").read_text("ascii").split("\n", 1)[0].split()[1:9]]
+    except (OSError, ValueError):
+        return None
+    return ticks[3] + ticks[4], sum(ticks)
+
+
+def processor_load(seconds=2.0):
+    """Percent of the processors in use now, or None when the host does not say."""
+    before = processor_ticks()
+    time.sleep(seconds)
+    after = processor_ticks()
+    if not before or not after or after[1] <= before[1]:
+        return None
+    return 100 * (1 - (after[0] - before[0]) / (after[1] - before[1]))
+
+
+def host_ready(args):
+    """The conveyor gives way: hot card, memory close to the end, or busy processors.
+
+    A value that cannot be read stops nothing, and hides none of the others.
+    """
+    if not args.guard:
+        return True, ""
+    temperature = card_temperature()
+    if temperature is not None and temperature >= args.max_temp:
+        return False, "card at %.0f C" % temperature
+    free = free_memory()
+    if free is not None and free < args.min_free_gb:
+        return False, "free RAM %.1f GiB" % free
+    load = processor_load()
+    if load is not None and load > args.max_load:
+        return False, "processors at %.0f %%" % load
     return True, ""
 
 
@@ -556,6 +609,7 @@ def main(argv=None):
     parser.add_argument("--ledger", help="default: <work>/ledger.jsonl")
     parser.add_argument("--max-temp", type=int, default=80)
     parser.add_argument("--min-free-gb", type=float, default=4.0)
+    parser.add_argument("--max-load", type=float, default=85, help="percent of the processors in use")
     parser.add_argument("--no-guard", dest="guard", action="store_false")
     args = parser.parse_args(argv)
     args.modes = [m.strip() for m in args.modes.split(",")]

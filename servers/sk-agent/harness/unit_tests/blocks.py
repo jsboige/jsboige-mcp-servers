@@ -13,6 +13,7 @@ import ast
 import io
 import keyword
 import re
+import symtable
 import tokenize
 
 ALLOWED_IMPORTS = {
@@ -185,11 +186,24 @@ def checks(node):
     return any(isinstance(n, ast.Assert) for n in ast.walk(node)) or "raises" in names_in(node)
 
 
+def free_names(node):
+    """Names a definition takes from its file: not its own variables, but its parameters, that may be fixtures."""
+    found, scopes = set(), [symtable.symtable(ast.unparse(node), "tests", "exec")]
+    if isinstance(node, FUNCTIONS):
+        found = {a.arg for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]}
+    while scopes:
+        scope = scopes.pop()
+        scopes += scope.get_children()
+        top = scope.get_type() == "module"
+        found |= {s.get_name() for s in scope.get_symbols() if (s.is_referenced() if top else s.is_global())}
+    return found
+
+
 def closure(node, helpers):
     """Names of the helpers a definition needs, directly or not."""
     needed, queue = set(), [node]
     while queue:
-        for used in names_in(queue.pop()) & set(helpers) - needed:
+        for used in free_names(queue.pop()) & set(helpers) - needed:
             needed.add(used)
             queue.append(helpers[used])
     return needed

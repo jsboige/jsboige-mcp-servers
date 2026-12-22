@@ -98,4 +98,8 @@ tokens; it is off by default.
 - Sandbox: no network, read-only, no capability, 1 GiB. It sees the tracked files of one
   commit, never the working copy (which may hold secrets).
 - Outside requests come first: with one in flight, the driver keeps at most two.
-- It waits when the local card reaches 80 °C or when free memory drops below 4 GiB.
+- It waits when the local card reaches 80 °C, when free memory drops below 4 GiB, or when
+  more than 85 % of the processors are in use. A value that cannot be read hides none of
+  the others.
+- Its containers have a low processor weight: an engine or a proxy on the same Docker is
+  served first.
