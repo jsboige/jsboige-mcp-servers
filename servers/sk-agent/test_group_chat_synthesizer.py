@@ -474,7 +474,7 @@ class _BudgetRecordingAgent:
         return _gen()
 
 
-def _budget_config(max_auto_invoke_attempts=None, conv_type="group_chat"):
+def _budget_config(max_auto_invoke_attempts=None, conv_type="group_chat", max_tokens=None):
     conv = {
         "id": "conv",
         "description": "test",
@@ -484,6 +484,8 @@ def _budget_config(max_auto_invoke_attempts=None, conv_type="group_chat"):
     }
     if max_auto_invoke_attempts is not None:
         conv["max_auto_invoke_attempts"] = max_auto_invoke_attempts
+    if max_tokens is not None:
+        conv["max_tokens"] = max_tokens
     return _parse_config(
         {
             "config_version": 2,
@@ -546,6 +548,102 @@ class TestConversationAutoInvokeBudget:
         assert agent.seen[0].function_choice_behavior is None
 
 
+class TestConversationMaxTokensCap:
+    """roo-extensions#5514: a conversation bounds its turns' output budget.
+
+    Measured on ai-01 after ms#2292 (21/12, 1/3 verdicts): both timeouts had
+    completions that ran to glm-5.3's 16000-token cap (~90 s each); the
+    successful run's longest completion was 5295 tokens.
+    """
+
+    def test_cap_lowers_the_models_budget_on_a_copy(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=2000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.seen[0].max_tokens == 2000  # 4321 lowered to the ceiling
+        own = agent.arguments.execution_settings["glm-5.3"]
+        assert own.max_tokens == 4321  # shared agent untouched
+
+    def test_cap_never_raises_the_models_budget(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=9000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.seen[0].max_tokens == 4321
+
+    def test_cap_applies_without_agent_settings(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}', with_arguments=False
+        )
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=2000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.seen[0].max_tokens == 2000
+
+    def test_cap_alone_without_auto_invoke_budget(self):
+        """A conversation may bound the output without capping tool rounds."""
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(
+            _budget_config(None, max_tokens=2000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.seen[0].max_tokens == 2000
+
+    def test_cap_reaches_the_concurrent_call_site(self):
+        agent = _BudgetRecordingAgent(
+            "integration-reviewer", '{"verdict": "COMMENT"}'
+        )
+        runner = ConversationRunner(
+            _budget_config(2, conv_type="concurrent", max_tokens=2000),
+            {"integration-reviewer": agent},
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.seen[0].max_tokens == 2000
+
+    def test_cap_reaches_the_recovery_call(self):
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            "I'll fetch the PR data to synthesize the review.",
+            '{"verdict": "COMMENT"}',
+            rounds=2,
+        )
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=2000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.retried
+        assert [s.max_tokens for s in agent.seen] == [2000, 2000]
+
+    def test_cap_reaches_the_recovery_call_on_the_agents_own_settings(self):
+        """An agent with its own budget (#3797) recovers under the ceiling too."""
+        agent = _BudgetRecordingAgent("integration-reviewer", "")  # no text: recovery
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=2000), {"integration-reviewer": agent}
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert [s.max_tokens for s in agent.seen] == [2000, 2000]
+        recovery = agent.seen[1].function_choice_behavior
+        assert recovery.type_ is FunctionChoiceType.NONE
+        own = agent.arguments.execution_settings["glm-5.3"]
+        assert own.max_tokens == 4321  # shared agent untouched
+
+    def test_listed_conversation_reports_its_ceiling(self):
+        runner = ConversationRunner(_budget_config(2, max_tokens=2000), {})
+        listed = {c["id"]: c for c in runner.list_conversations()}
+        assert listed["conv"]["max_tokens"] == 2000
+        assert listed["conv"]["max_auto_invoke_attempts"] == 2
+
+
 class _CapSpentAgent:
     """Writes `rounds` tool-call messages on the first invoke, then a short final.
 
@@ -553,14 +651,27 @@ class _CapSpentAgent:
     call carries `arguments` too, so the presence of that kwarg is not a signal.
     """
 
-    def __init__(self, name: str, final: str, recovery_reply: str, rounds: int = 2):
+    def __init__(
+        self,
+        name: str,
+        final: str,
+        recovery_reply: str,
+        rounds: int = 2,
+        first_finish_reason: str | None = None,
+        recovery_finish_reason: str | None = None,
+        completion_tokens: int | None = None,
+    ):
         self.name = name
         self.kernel = MagicMock()
         self.function_choice_behavior = FunctionChoiceBehavior.Auto()  # kernel: 5
         self.final = final
         self.recovery_reply = recovery_reply
         self.rounds = rounds
+        self.finish_reason = first_finish_reason
+        self.recovery_finish_reason = recovery_finish_reason
+        self.completion_tokens = completion_tokens
         self.retried = False
+        self.seen: list = []
 
     def invoke(self, messages=None, thread=None, **kwargs):
         settings = (
@@ -571,6 +682,13 @@ class _CapSpentAgent:
         behavior = getattr(settings, "function_choice_behavior", None)
         recovery = behavior is not None and behavior.type_ is FunctionChoiceType.NONE
         reply = self.recovery_reply if recovery else self.final
+        self.seen.append(settings)
+        fr = self.recovery_finish_reason if recovery else self.finish_reason
+        meta = (
+            {"usage": {"prompt_tokens": 100, "completion_tokens": self.completion_tokens}}
+            if self.completion_tokens is not None
+            else {}
+        )
 
         async def _gen():
             if recovery:
@@ -586,6 +704,9 @@ class _CapSpentAgent:
                     )
 
             class _Response:
+                finish_reason = fr
+                metadata = meta
+
                 def __str__(self) -> str:
                     return reply
 
@@ -622,3 +743,142 @@ class TestConversationBudgetSpentRecovery:
         )
         assert not agent.retried
         assert result["response"] == "I'll fetch the PR data to synthesize the review."
+
+
+class TestConversationCompletionTruncated:
+    """roo-extensions#5514: a completion that stops at its cap is a failed round.
+
+    Measured on ai-01 after ms#2292: both timeouts had completions that
+    stopped at glm-5.3's 16000-token cap (finish_reason=length, ~90 s each).
+    Waiting them out spent the 300 s budget for no verdict; the typed error
+    returns at once, carrying the usage of the completion that stopped.
+    """
+
+    @staticmethod
+    def _run(
+        final,
+        recovery_reply,
+        rounds=2,
+        first_finish_reason=None,
+        recovery_finish_reason=None,
+        completion_tokens=None,
+        max_tokens=None,
+    ):
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            final,
+            recovery_reply,
+            rounds=rounds,
+            first_finish_reason=first_finish_reason,
+            recovery_finish_reason=recovery_finish_reason,
+            completion_tokens=completion_tokens,
+        )
+        runner = ConversationRunner(
+            _budget_config(2, max_tokens=max_tokens),
+            {"integration-reviewer": agent},
+        )
+        return asyncio.run(runner.run(PROMPT, conversation_id="conv")), agent
+
+    def test_final_completion_at_the_cap_is_a_typed_truncated_error(self):
+        result, agent = self._run(
+            "",
+            '{"verdict": "COMMENT"}',
+            first_finish_reason="length",
+            completion_tokens=8000,
+            max_tokens=8000,
+        )
+        assert result["error_code"] == "truncated"
+        assert result["truncated_agent"] == "integration-reviewer"
+        assert result["usage"] == {"prompt_tokens": 100, "completion_tokens": 8000}
+        assert result["max_tokens"] == 8000
+        assert "finish_reason=length" in result["error"]
+        assert "response" not in result
+        assert not agent.retried  # the cap ended the turn: no recovery call
+
+    def test_truncated_recovery_completion_is_typed_too(self):
+        result, agent = self._run(
+            "I'll fetch the PR data to synthesize the review.",
+            '{"verdict": "COMMENT"}',
+            recovery_finish_reason="length",
+            completion_tokens=8000,
+        )
+        assert agent.retried
+        assert result["error_code"] == "truncated"
+        assert "response" not in result
+
+    def test_a_stopped_completion_is_not_truncated(self):
+        result, _ = self._run(
+            "",
+            '{"verdict": "COMMENT"}',
+            first_finish_reason="stop",
+            recovery_finish_reason="stop",
+        )
+        assert "error_code" not in result
+        assert result["response"] == '{"verdict": "COMMENT"}'
+
+    def test_concurrent_truncation_fails_the_conversation(self):
+        agent = _CapSpentAgent(
+            "integration-reviewer", "", "", rounds=0, first_finish_reason="length"
+        )
+        runner = ConversationRunner(
+            _budget_config(2, conv_type="concurrent"),
+            {"integration-reviewer": agent},
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert result["error_code"] == "truncated"
+    def test_without_ceiling_or_budget_a_truncated_answer_is_kept(self):
+        """NanoClaw P2-1 (ms#2311): only a bounded conversation fails fast.
+
+        A conversation that declares neither `max_tokens` nor
+        `max_auto_invoke_attempts` keeps its historical behaviour: the text of
+        a completion that stopped at the model's cap is its answer.
+        """
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            "partial review text",
+            '{"verdict": "COMMENT"}',
+            rounds=0,
+            first_finish_reason="length",
+        )
+        runner = ConversationRunner(
+            _budget_config(), {"integration-reviewer": agent}
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert "error_code" not in result
+        assert result["response"] == "partial review text"
+        assert not agent.retried
+
+    def test_without_ceiling_or_budget_a_truncated_recovery_is_kept(self):
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            "",
+            "partial recovery text",
+            rounds=0,
+            first_finish_reason="length",
+            recovery_finish_reason="length",
+        )
+        runner = ConversationRunner(
+            _budget_config(), {"integration-reviewer": agent}
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert agent.retried
+        assert "error_code" not in result
+        assert result["response"] == "partial recovery text"
+
+
+def test_template_pins_the_tier2_output_ceiling():
+    """#5514: pr-review-tier2 bounds its completions; no other conversation does."""
+    import json
+
+    template = json.loads(
+        (Path(__file__).parent / "sk_agent_config.template.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    ceilings = {
+        c["id"]: c.get("max_tokens") for c in template["conversations"]
+    }
+    assert ceilings["pr-review-tier2"] == 8000
+    assert {k: v for k, v in ceilings.items() if v is not None} == {
+        "pr-review-tier2": 8000
+    }

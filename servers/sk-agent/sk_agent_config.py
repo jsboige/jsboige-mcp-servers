@@ -899,6 +899,11 @@ class ConversationConfig:
     # default (5), which no longer fits a 300 s tier-2 budget at the measured
     # 42-109 s per completion.
     max_auto_invoke_attempts: int | None = None
+    # roo-extensions#5514: output ceiling for the completions of this
+    # conversation's turns (None = the model's own budget). It lowers the
+    # model's budget, never raises it; a completion that stops at it is a
+    # typed `truncated` error, not a turn waited out to the timeout.
+    max_tokens: int | None = None
     inline_agents: list[AgentConfig] = field(default_factory=list)
     # Set when this entry was REJECTED at parse time (#5577, same isolation
     # as agents #1748): the conversation stays in the list so ``run`` can
@@ -922,6 +927,9 @@ class ConversationConfig:
             max_auto_invoke_attempts=_parse_auto_invoke_attempts(
                 data.get("max_auto_invoke_attempts")
             ),
+            max_tokens=(
+                None if data.get("max_tokens") is None else int(data["max_tokens"])
+            ),
             inline_agents=inline,
         )
 
@@ -935,6 +943,8 @@ class ConversationConfig:
         }
         if self.max_auto_invoke_attempts is not None:
             d["max_auto_invoke_attempts"] = self.max_auto_invoke_attempts
+        if self.max_tokens is not None:
+            d["max_tokens"] = self.max_tokens
         if self.inline_agents:
             d["inline_agents"] = [a.to_dict() for a in self.inline_agents]
         return d

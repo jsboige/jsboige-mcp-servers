@@ -1,0 +1,4 @@
+# #5540: npm's bin-links (fix-bin.js) strips the CR of a CRLF shebang line at install time,
+# leaving a mixed-EOL file that git reports as modified on core.autocrlf=true seats.
+# Keep package bin scripts LF in every working tree.
+servers/roo-state-manager/bin/*.mjs text eol=lf

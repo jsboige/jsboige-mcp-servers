@@ -298,6 +298,24 @@ export function registerCallToolHandler(
                                 }
                             } catch { /* disk fallback failed */ }
                         }
+                        // 4. #5233 — palier PG (session d'une autre machine) : le
+                        //    même chargeur que `view` (#2191), même gate. Budget
+                        //    de contenu 2000 = celui de la source claude pour
+                        //    trace/cluster. Un miss ou une panne PG rend null,
+                        //    comportement d'avant.
+                        //    Revue ai-01 c0374 : ce squelette BUDGÉTÉ n'entre PAS
+                        //    dans le cache partagé — `view` le lirait tel quel
+                        //    (contenu coupé, sans la ligne de provenance PG) au
+                        //    lieu de son chargement PG non coupé
+                        //    (renderFromUnifiedStore), et saveSkeletonIndex
+                        //    pourrait le persister. Rendu à l'appelant seul.
+                        try {
+                            const { loadPgConversationBody } = await import('../services/unified-store/conversation-list-store.js');
+                            const pgSkeleton = await loadPgConversationBody(id, { maxContentLength: 2000 });
+                            if (pgSkeleton) {
+                                return pgSkeleton;
+                            }
+                        } catch { /* PG unavailable — historical miss */ }
                         return null;
                     },
                     async (rootId: string) => {
