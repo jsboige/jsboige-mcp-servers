@@ -9850,6 +9850,21 @@ def grain_tag(tier: str, lane: str, genre: str = "notebook-python",
     return f"{head} — prev: {prev}"
 
 
+def replayed_cells(rec: dict) -> str:
+    """How much of the notebook the kernel ran, for the PR body. « code réexécuté : 0 » (the
+    number of UNREVISED cells whose output moved) read as « nothing was run » (review of
+    CoursIA#33101 and #33087, 22/12)."""
+    last = (rec.get("operator_revisions") or [{}])[-1]
+    if last.get("exec") == "kept-markdown-only":
+        return "aucun, seule la prose change ; les sorties sont celles de l'exécution précédente"
+    runs = [e for e in rec.get("execution") or [] if isinstance(e, dict)]
+    if not runs:
+        return "non mesuré"
+    bad = sum(not e.get("ok") for e in runs)
+    return (f"{len(runs)} cellules de code exécutées dans l'ordre sur un noyau neuf, "
+            f"{bad} en erreur")
+
+
 def default_pr_branch(issue_n: int, notebook: str) -> str:
     """`nbcoder/auto-<issue>-<notebook stem>-<6 hex>`: one branch per GRAIN.
 
@@ -10715,9 +10730,10 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                    f"- Cellules opérateur : {cell_text}.\n"
                    f"- Carnet poussé : la tête livrée `{pr_revision['head_sha'][:12]}` avec les "
                    f"seules cellules révisées remplacées (markdown tenu de la livraison : "
-                   f"{len(composed.get('kept_delivered') or [])} ; code réexécuté : "
-                   f"{len(composed.get('reexecuted') or [])} ; id stable : "
+                   f"{len(composed.get('kept_delivered') or [])} ; cellules de code non révisées "
+                   f"dont la sortie a changé : {len(composed.get('reexecuted') or [])} ; id stable : "
                    f"`{composed.get('stable_id')}`).\n"
+                   f"- Rejeu : {replayed_cells(rec)}.\n"
                    f"- Vérificateur : {(rec.get('verify') or {}).get('verdict')} ; modèle "
                    f"{(rec.get('verify') or {}).get('model_used')}.\n"
                    f"- Gates : {', '.join(gates_ok) or 'aucune'} OK ; "

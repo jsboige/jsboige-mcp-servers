@@ -864,7 +864,20 @@ def test_revision_pushes_the_delivered_notebook_with_the_revised_cells_alone(mon
     assert summary["reexecuted"] == [3] and summary["stable_id"] == STABLE_ID
     assert calls["blobs"] == [f"{HEAD}:{NB_REL}"] * 2     # the admission, then stage 5
     assert "id stable" in calls["patched_body"]
+    assert "cellules de code non révisées dont la sortie a changé : 1" in calls["patched_body"]
+    assert "2 cellules de code exécutées dans l'ordre sur un noyau neuf, 0 en erreur" in calls["patched_body"]
+    assert "code réexécuté" not in calls["patched_body"]
     assert ("checkout", "-B", BRANCH) in calls["git"] and calls["push"][0][1]["lease"] is None
+
+
+def test_the_replay_line_says_what_the_kernel_ran():
+    """« code réexécuté : 0 » was read as « nothing was run » (CoursIA#33101 and #33087, 22/12)."""
+    runs = [{"cell": 1, "ok": True}, {"cell": 3, "ok": False}]
+    assert D.replayed_cells({"execution": runs}).startswith("2 cellules de code exécutées")
+    assert D.replayed_cells({"execution": runs}).endswith("1 en erreur")
+    assert D.replayed_cells({}) == "non mesuré"
+    kept = [{"exec": "kept-markdown-only"}]
+    assert D.replayed_cells({"execution": runs, "operator_revisions": kept}).startswith("aucun, seule la prose")
 
 
 def test_revision_keeps_the_delivered_serialisation_and_line_endings(monkeypatch, tmp_path):
