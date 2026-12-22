@@ -314,12 +314,53 @@ function isActionMetadata(value: unknown): value is ActionMetadata {
 }
 
 /**
- * Load one conversation's body from the unified store, for `view` (#2191).
+ * #5233 review (ai-01 c0374) — bound every string leaf of a tool_calls input
+ * with the same head...tail cut as ClaudeStorageDetector.boundToolInput,
+ * keeping keys and structure: a Write/Edit input is a whole file, and the
+ * local Claude path bounds it the same way.
+ */
+function boundToolParameters(value: unknown, maxLength: number): unknown {
+  if (typeof value === 'string') {
+    if (value.length <= maxLength) return value;
+    const half = Math.floor(maxLength / 2);
+    return `${value.substring(0, half)}...${value.substring(value.length - half)}`;
+  }
+  if (Array.isArray(value)) {
+    return value.map(v => boundToolParameters(v, maxLength));
+  }
+  if (value && typeof value === 'object') {
+    const bounded: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      bounded[k] = boundToolParameters(v, maxLength);
+    }
+    return bounded;
+  }
+  return value;
+}
+
+/** Options for `loadPgConversationBody` (#5233). */
+export interface LoadPgConversationBodyOptions {
+  /**
+   * Cap each message's content at this many characters, and bound the string
+   * leaves of unfolded `tool_calls.parameters` with the same budget (`view`
+   * passes no option; its rendering never clipped content here). `summarize`
+   * passes the same budget ClaudeStorageDetector.analyzeConversation applies
+   * for the claude source (trace/cluster 2000, synthesis 5000). The budget
+   * bounds the RETURNED skeleton, not the PG read: every page is read so
+   * counts and the timeline stay exact.
+   */
+  maxContentLength?: number;
+}
+
+/**
+ * Load one conversation's body from the unified store, for `view` (#2191) and
+ * `summarize` (#5233).
  *
- * `view` resolves a task from local files only, so a conversation listed by the
- * PG tier — or one whose local source is gone — rendered "skeleton only" or
- * "not found" while the store held its messages. Same gate as the list tier:
- * with it off this returns null before any query, and `view` behaves as before.
+ * `view` and `summarize` resolve a task from local files only, so a
+ * conversation listed by the PG tier — or one whose local source is gone —
+ * rendered "skeleton only" or "not found" while the store held its messages.
+ * Same gate as the list tier: with it off this returns null before any query,
+ * and the callers behave as before.
  *
  * Returns null — never throws — when the gate is off, the row is absent, the
  * store holds no message rows for it (a header-only row adds nothing over the
@@ -331,7 +372,10 @@ function isActionMetadata(value: unknown): value is ActionMetadata {
  * same way a local load does. Rows written before ms#1396 carry null
  * tool_calls and keep rendering messages-only, unchanged.
  */
-export async function loadPgConversationBody(taskId: string): Promise<StoredConversation | null> {
+export async function loadPgConversationBody(
+  taskId: string,
+  options?: LoadPgConversationBodyOptions
+): Promise<StoredConversation | null> {
   const reader = getConversationListPgReader();
   if (!reader) return null;
 
@@ -351,16 +395,28 @@ export async function loadPgConversationBody(taskId: string): Promise<StoredConv
 
     const firstUserMessage = messages.find(m => m.role === 'user')?.content ?? null;
 
+    const cap = typeof options?.maxContentLength === 'number' && options.maxContentLength > 0
+      ? options.maxContentLength
+      : undefined;
     const sequence: StoredConversation['sequence'] = [];
     let actionsUnfolded = 0;
     for (const m of messages) {
       if (m.role !== 'user' && m.role !== 'assistant') continue;
-      sequence.push({ role: m.role, content: m.content ?? '', timestamp: toIso(m.ts) ?? '', isTruncated: false });
+      const content = m.content ?? '';
+      const clipped = cap !== undefined && content.length > cap;
+      sequence.push({
+        role: m.role,
+        content: clipped ? content.slice(0, cap) : content,
+        timestamp: toIso(m.ts) ?? '',
+        isTruncated: clipped,
+      });
       // ms#1396 folds each action into the tool_calls of the row it follows —
       // unfold them back after their message, mirroring mapSequenceToMessageRows.
       for (const call of m.tool_calls ?? []) {
         if (!isActionMetadata(call)) continue;
-        sequence.push(call);
+        sequence.push(cap !== undefined
+          ? { ...call, parameters: boundToolParameters(call.parameters, cap) as Record<string, any> }
+          : call);
         actionsUnfolded++;
       }
     }
