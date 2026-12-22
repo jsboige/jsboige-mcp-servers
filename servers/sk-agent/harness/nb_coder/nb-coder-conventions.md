@@ -37,7 +37,8 @@ de l'issue, il fixe la forme attendue quand le corps de l'issue est long.
 
 - Figures : axes lisibles, graduations assez précises, légende conforme aux courbes, éléments dans l'image et panneaux séparés.
 - Ne fige pas un paramètre d'entrée dans une assertion : compare au paramètre ou retire l'assertion.
-- Ne compare jamais une expression à elle-même dans une assertion.
+- Ne compare jamais une expression à elle-même dans une assertion, ni un résultat à son propre calcul réécrit : un contrôle doit pouvoir échouer. Compare à un cas connu, à une forme close ou à une propriété.
+- Tout nombre mesuré que la prose cite se lit dans une sortie de ce carnet, pas dans celles du jumeau.
 - N'affirme que ce qui est toujours vrai : un intervalle de bootstrap par percentiles peut ne pas contenir l'estimation, un score avec pénalité peut être négatif.
 - Compare deux méthodes sur les mêmes graines et le même effectif : un écart-type sur 5 graines ne se compare pas à un écart-type sur 20.
 - Chaque figure imprime ce qu'elle trace : un échantillon régulier de chaque courbe et ses extrêmes, dont une partie recalculée par un second chemin. Une ligne par courbe suffit.

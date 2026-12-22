@@ -680,7 +680,7 @@ def test_an_unreadable_table_is_recorded_as_unknown_never_as_zero(monkeypatch, t
 
     real = nbcd._load_integrate_module()
     monkeypatch.setattr(nbcd, "_load_integrate_module", lambda: SimpleNamespace(
-        conformance_divergences=real.conformance_divergences, parse_spec_tolerances=boom))
+        conformance_reading=real.conformance_reading, parse_spec_tolerances=boom))
     got = nbcd.rust_conformance_gate(src, built, spec_body="## Tolerances\n")
     assert got["ok"] is False and got["detail"]["spec_tolerances"] is None
     assert "cause" not in got["detail"]

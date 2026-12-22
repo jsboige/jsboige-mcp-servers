@@ -2965,7 +2965,11 @@ RUST_NOTEBOOK_RULES = (
     "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
     "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
     "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
-    "`.abs()`, jamais une expression contre elle-même.\n"
+    "`.abs()`, jamais une expression contre elle-même ni un résultat contre son propre calcul réécrit "
+    "(`let r = a / b; assert!((r - a / b).abs() < 1e-12)` ne peut pas échouer).\n"
+    "- Prose : tout nombre mesuré que le texte cite se lit dans une sortie de CE carnet. Un nombre que le "
+    "jumeau Python a mesuré et que ce carnet n'affiche pas se remplace par la valeur affichée ici, ou la "
+    "phrase s'écrit sans lui. Un paramètre ou un ordre de grandeur théorique reste.\n"
     "- Parité : les sorties Python sont un matériel de référence, pas un échafaudage à recopier. Le carnet "
     "ne parle pas de sa vérification : ni registre de conformité, ni numéro de cellule de la source, ni "
     "commentaire « comme en Python ». Une seule phrase sur la fidélité au jumeau, dans la conclusion.\n")
@@ -8450,6 +8454,11 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
                                         if f["cell"] is not None})[:10],
                        "flagged": len(findings), "source_flagged": len(src),
                        "anchored_by_section": len(held),
+                       # Unproven in the twin too: its stock, so nothing blocks, but a port
+                       # that keeps the twin's measure states what it never printed.
+                       "inherited": [f"cellule {f.get('markdown_cell')} : « {str(f.get('raw')).strip()} »"
+                                     for f in built if f not in new and f not in held]
+                       [:REPO_GUARD_FINDINGS_MAX],
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
@@ -8868,8 +8877,9 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         return None
     try:
         nbci = _load_integrate_module()
-        divs = nbci.conformance_divergences(src_nb, built_nb, spec_body=spec_body,
-                                            spec_ref=spec_ref)
+        reading = nbci.conformance_reading(src_nb, built_nb, spec_body=spec_body,
+                                           spec_ref=spec_ref)
+        divs, compared = reading["divergences"], reading["compared"]
     except Exception as e:  # the gate measures, it never crashes a build
         return {"gate": "rust-conformance", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -8877,12 +8887,16 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
     except Exception:  # unknown is recorded as unknown, never read as 0
         spec_tolerances = None
-    detail = {"measured": True,
+    detail = {"measured": compared > 0,      # nothing compared is not an agreement
+              "compared": compared,
               "spec_tolerances": spec_tolerances,
               "cells": sorted({d["cell"] for d in divs})[:10],
               "findings": [{"cell": d["cell"],
                             "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
                                     for d in divs][:REPO_GUARD_FINDINGS_MAX]}
+    if not compared:
+        detail["note"] = ("aucune cellule comparée : le jumeau Python n'a pas de sortie "
+                          "de texte à comparer")
     if divs and spec_tolerances == 0:
         detail["cause"] = EMPTY_TOLERANCES_CAUSE
         detail["remedy"] = EMPTY_TOLERANCES_REMEDY
@@ -10332,6 +10346,45 @@ def operator_revision_pr_lines(entries) -> str:
     return "".join(out)
 
 
+def conformance_pr_lines(conf: dict | None) -> list[str]:
+    """The lines of a PR body about the conformance entry of a Rust port."""
+    conf, lines = conf or {}, []
+    if conf.get("todo") and conf.get("file"):
+        cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
+              "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
+            else ", pas de jumeau C#"
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` "
+                     f"{'régénérée depuis les sorties révisées' if conf.get('regenerated') else 'écrite'} : "
+                     f"{conf.get('measures', 0)} mesures, dont "
+                     f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
+        for d in (conf.get("spec_absent") or [])[:8]:
+            lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
+        for d in (conf.get("spec_masked") or [])[:8]:
+            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
+                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
+        for d in (conf.get("divergences") or [])[:5]:
+            lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
+    elif conf.get("file") and conf.get("why"):
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` : {conf['why']}.")
+    return lines
+
+
+def with_fresh_conformance(body: str, integ: dict | None) -> str:
+    """The body of a delivered PR with the lines of its conformance entry rewritten from what
+    the revision just measured. The first delivery's count stayed there while the registry
+    moved (22/12: 8 measures announced for 17 written, 23 for 38), and a reviewer reads the
+    body first. Unchanged when the revision wrote no entry, or when the body has no such line."""
+    conf = (integ or {}).get("conformance") if isinstance(integ, dict) else None
+    lines = conformance_pr_lines(conf) if (conf or {}).get("todo") else []
+    if not lines:
+        return body
+    name = re.escape(conf["file"])
+    # A body edited on the web comes back with CRLF: the end of a row stays where it is.
+    found = re.compile(rf"(?m)^- Entrée de conformité Rust `{name}` (?:écrite|régénérée[^:\r\n]*) :"
+                       r"[^\r\n]*(?:\r?\n  - [^\r\n]*)*")
+    return found.sub(lambda m: "\n".join(lines), body, count=1)
+
+
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
@@ -10361,24 +10414,7 @@ def integration_pr_lines(integ: dict | None) -> str:
     if integ.get("back"):
         lines.append(f"- Lien retour vers le jumeau d'origine ajouté au nouveau carnet "
                      f"(`{integ['back']}`, markdown seul).")
-    conf = integ.get("conformance") or {}
-    if conf.get("todo") and conf.get("file"):
-        cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
-              "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
-            else ", pas de jumeau C#"
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` "
-                     f"{'régénérée depuis les sorties révisées' if conf.get('regenerated') else 'écrite'} : "
-                     f"{conf.get('measures', 0)} mesures, dont "
-                     f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
-        for d in (conf.get("spec_absent") or [])[:8]:
-            lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
-        for d in (conf.get("spec_masked") or [])[:8]:
-            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
-                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
-        for d in (conf.get("divergences") or [])[:5]:
-            lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
-    elif conf.get("file") and conf.get("why"):
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` : {conf['why']}.")
+    lines += conformance_pr_lines(integ.get("conformance"))
     reg = integ.get("registered") or {}
     if reg.get("registered"):
         lines.append(f"- Paire « {reg['pair']} » enregistrée à la livraison "
@@ -10858,7 +10894,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                         f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
                         f"{', '.join(rebased.get('files') or [])}).\n")
         body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
-        body_file.write_text(body + section, encoding="utf-8")
+        body_file.write_text(with_fresh_conformance(body, entry.get("integration")) + section,
+                             encoding="utf-8")
         rc, output = gh(["api", "--method", "PATCH", f"repos/{slug}/pulls/{number}",
                          "-F", f"body=@{body_file}"], token, timeout=120)
         body_file.unlink(missing_ok=True)
