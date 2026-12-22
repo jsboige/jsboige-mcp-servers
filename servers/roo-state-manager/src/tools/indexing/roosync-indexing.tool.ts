@@ -197,6 +197,14 @@ interface ToolUsageCacheFile {
      * only while no complete scan has finished since.
      */
     last_scan_at?: string | null;
+    /**
+     * jsboige-mcp-servers#2092: when the last UNBOUNDED pass ended, whatever it
+     * covered. It spaces two background passes: a cache that cannot complete
+     * (a live transcript, a file that cannot be read) would otherwise re-arm a
+     * full pass on every call, the moment the previous one ends. Optional so a
+     * cache written before this field still loads: no stamp, no cooldown.
+     */
+    last_refresh_at?: string | null;
 }
 
 /**
@@ -359,14 +367,26 @@ function mergeFileAggregates(
     }
 }
 
-/** #753: parse a Roo api_conversation_history.json into per-file aggregates. Throws on unreadable/invalid JSON. */
-async function parseRooFileAggregates(apiPath: string): Promise<FileAggregates> {
+/**
+ * #753: parse a Roo api_conversation_history.json into per-file aggregates. Throws on unreadable/invalid JSON.
+ *
+ * jsboige-mcp-servers#2092: the deadline is read after the read. The whole
+ * file is read, then parsed in one synchronous call that cannot be
+ * interrupted — so this bounds the pass at one file: once the read has used
+ * up the budget, the parse is skipped and the file is left to the background
+ * pass, instead of adding its whole parse time to an answer that is already
+ * late.
+ */
+async function parseRooFileAggregates(apiPath: string, deadline = Infinity): Promise<FileAggregates> {
     const fs = await import('fs/promises');
     let content: string;
     try {
         content = await fs.readFile(apiPath, 'utf-8');
     } catch {
         throw new Error(`unreadable Roo file: ${apiPath}`);
+    }
+    if (Date.now() > deadline) {
+        throw new ToolUsageBudgetExceeded(`tool_usage_stats budget expired reading ${apiPath}`);
     }
     if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
     let messages: any[];
@@ -511,14 +531,20 @@ async function parseClaudeFileAggregates(jsonlPath: string, deadline: number = I
     try {
         const { createReadStream } = await import('fs');
         const readline = await import('readline');
-        const rl = readline.createInterface({ input: createReadStream(jsonlPath, 'utf-8'), crlfDelay: Infinity });
+        const fileStream = createReadStream(jsonlPath, 'utf-8');
+        const rl = readline.createInterface({ input: fileStream, crlfDelay: Infinity });
 
         let linesRead = 0;
         for await (const line of rl) {
             // #5108: one 6 GB transcript can outlast the whole client budget, so
             // the deadline is checked inside the file too, not only between files.
             if ((++linesRead & 0xfff) === 0 && Date.now() > deadline) {
+                // jsboige-mcp-servers#2092: `close()` releases the readline
+                // side only — the file stream stayed open until a GC nobody
+                // schedules, once per aborted file per pass. Same shape as
+                // services/task-indexer/ChunkExtractor.ts.
                 rl.close();
+                fileStream.destroy();
                 throw new ToolUsageBudgetExceeded(`tool_usage_stats budget expired inside ${jsonlPath}`);
             }
             const trimmed = line.trim();
@@ -726,6 +752,18 @@ function getToolUsageSyncBudgetMs(): number {
     return Number.isFinite(value) && value >= 0 ? value : TOOL_USAGE_SYNC_BUDGET_MS_DEFAULT;
 }
 
+/**
+ * jsboige-mcp-servers#2092: minimum interval between two unbounded passes.
+ * The single-flight guard makes two passes mutually exclusive, never spaced:
+ * a cache that cannot complete re-armed a full pass on every call the moment
+ * the previous one ended (measured ~284 s over 6.3 GB, ai-01 06/12) — the
+ * tool was a continuous full scan of the disk. Five minutes keeps a seat's
+ * cache minutes old at most, for a handful of passes an hour instead of one
+ * per call. It is a constant on purpose: not a seat tuning, the scan's own
+ * contract.
+ */
+const TOOL_USAGE_RESCAN_COOLDOWN_MS = 5 * 60_000;
+
 interface ToolUsageSourceFile {
     path: string;
     source: 'roo' | 'claude';
@@ -793,7 +831,9 @@ interface ToolUsageScanOutcome {
     state: 'fresh' | 'stale' | 'partial' | 'computing';
     /** When the last COMPLETE scan finished; null if none has since this field existed. */
     asOf: string | null;
-    rescan: 'none' | 'started' | 'in_progress';
+    /** `deferred` (#2092): a background pass was due, and the last one ended
+     *  inside the cooldown — the next call past it starts one. */
+    rescan: 'none' | 'started' | 'in_progress' | 'deferred';
 }
 
 /** #5108: single-flight guard — one background rescan per process at a time. */
@@ -834,6 +874,11 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
     const rescanRunning = toolUsageRefresh !== null;
     const budgetMs = opts.complete ? Infinity : (rescanRunning ? 0 : getToolUsageSyncBudgetMs());
     const deadline = budgetMs === Infinity ? Infinity : Date.now() + budgetMs;
+    // jsboige-mcp-servers#2092: the cooldown is read from the cache file, not
+    // from a variable, so it also spaces the passes of the several host
+    // processes a seat runs — each one sees when the last pass ended.
+    const lastRefreshMs = typeof usageCache.last_refresh_at === 'string' ? Date.parse(usageCache.last_refresh_at) : NaN;
+    const withinCooldown = Number.isFinite(lastRefreshMs) && Date.now() - lastRefreshMs < TOOL_USAGE_RESCAN_COOLDOWN_MS;
 
     const mergedPerDay: Record<string, DayBucket> = {};
     const absorbEntry = (fileAgg: FileAggregates): void => {
@@ -867,7 +912,7 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
 
         try {
             const fileAgg = file.source === 'roo'
-                ? await parseRooFileAggregates(file.path)
+                ? await parseRooFileAggregates(file.path, deadline)
                 : await parseClaudeFileAggregates(file.path, deadline);
             usageCache.files[file.path] = { mtimeMs: file.mtimeMs, size: file.size, source: file.source, perDay: fileAgg.perDay };
             cacheDirty = true;
@@ -931,6 +976,14 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
         usageCache.last_scan_at = new Date().toISOString();
         cacheDirty = true;
     }
+    // jsboige-mcp-servers#2092: an unbounded pass stamps its own end, complete
+    // or not — a pass that ends incomplete is the very case the cooldown is
+    // for. Stamped even when nothing else changed, and saved: the stamp is the
+    // cooldown.
+    if (opts.complete) {
+        usageCache.last_refresh_at = new Date().toISOString();
+        cacheDirty = true;
+    }
     // The refresh owns the cache while it runs; a concurrent FOREGROUND writer
     // would drop the entries it has just parsed (atomic rename, last writer wins).
     // The refresh itself (`complete`) and save_snapshot must write.
@@ -948,7 +1001,9 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
 
     let rescan: ToolUsageScanOutcome['rescan'] = 'none';
     if (!complete && !opts.complete) {
-        rescan = rescanRunning ? 'in_progress' : startToolUsageRefresh();
+        if (rescanRunning) rescan = 'in_progress';
+        else if (withinCooldown) rescan = 'deferred';
+        else rescan = startToolUsageRefresh();
     }
 
     return { mergedPerDay, filesScanned, cacheHits, cacheMisses, filesPending, filesMissing, filesUnreadable, state, asOf, rescan };
@@ -3184,7 +3239,7 @@ export async function handleRooSyncIndexing(
                             summary: `${totalCalls} tool calls across ${Object.keys(toolCounts).length} tools, ${sortedWeeks.length} weeks (${startDate.toISOString().slice(0, 10)} → ${endDate.toISOString().slice(0, 10)}). Errors: ${Object.values(errorCounts).reduce((s, c) => s + c, 0)}, Retries: ${Object.values(retryCounts).reduce((s, c) => s + c, 0)}, Downstream actions: ${Object.values(downstreamActionCounts).reduce((s, c) => s + c, 0)}, Unknown server tools: ${unknownServerToolsTotal}` +
                                 (scan.state === 'fresh'
                                     ? ''
-                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan}]`) +
+                                    : ` [${scan.state}: ${scan.filesPending} file(s) pending, ${scan.filesMissing} never scanned; as of ${scan.asOf ?? 'never'}; a background rescan ${scan.rescan === 'none' ? 'was not started' : scan.rescan === 'deferred' ? 'is deferred: the last one ended under 5 min ago' : scan.rescan}]`) +
                                 // #5292: `fresh` describes what CAN be read; a file
                                 // whose content is absent by construction still
                                 // undercounts the totals, and the text says so.
