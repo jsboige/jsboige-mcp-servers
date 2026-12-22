@@ -357,8 +357,12 @@ def test_revision_still_refuses_source_drift(monkeypatch, tmp_path, drift):
     path.write_text(json.dumps(prior), encoding="utf-8")
     monkeypatch.setattr(D, "_prior_src_nb", lambda *a: tmp_path / "twin.ipynb")
     monkeypatch.setattr(D, "stage5_source_drift", lambda *a, **k: {"drift": drift})
-    assert _resume(args)["verdict"] == f"source-drifted:{drift}"
+    result = _resume(args)
+    assert result["verdict"] == f"source-drifted:{drift}"
     assert not calls["push"]
+    # 22/12 (CoursIA#33813): refused before the kernel run and the verifier call are paid
+    assert calls["kernels"] == 0 and calls["verify"] == []
+    assert result["resume_source_drift"]["source"] == "Series/Source.ipynb"
 
 
 @pytest.mark.parametrize("drift, expected", [
@@ -798,6 +802,20 @@ def test_a_revision_drift_is_measured_against_the_harness_own_main_ref(tmp_path)
     assert fetches == [("-q", "origin", "main"),
                        ("-q", "origin", "+refs/heads/main:refs/nb_coder/main")]
     assert measured == ["origin/main", "refs/nb_coder/main"]
+
+
+def test_a_resume_that_stops_before_stage_5_measures_no_drift(monkeypatch, tmp_path):
+    """--max-stage 4 delivers nothing: the source's drift is not its question."""
+    from pathlib import Path
+    from test_nb_coder_operator_cells import _args as args_of, _trace as trace_of
+    _harness(monkeypatch, verdicts=[("approve", [])])
+    trace = Path(trace_of(tmp_path, create_mode={"source": "Series/Source.ipynb"}))
+    monkeypatch.setattr(D, "_prior_src_nb", lambda *a: tmp_path / "twin.ipynb")
+    monkeypatch.setattr(D, "stage5_source_drift", lambda *a, **k: pytest.fail("measured"))
+    args = args_of(tmp_path, trace, _payload(tmp_path, OP), revise_rounds=0, max_stage=4)
+    result = _resume(args)
+    assert result["verdict"] == "verify-approved", result
+    assert "resume_source_drift" not in result
 
 
 def test_a_revision_whose_drift_fetch_keeps_losing_the_lock_is_refused_unmeasured(tmp_path):
