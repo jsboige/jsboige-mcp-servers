@@ -700,14 +700,20 @@ describe('the lines of a split batch', () => {
     expect(journal('[PG-ROW-REFUSED]')[0].tokens.task).toBe('t'.repeat(128));
   });
 
-  test('a journal that cannot be written never replaces the outcome: stderr carries the outcome and the key, never the message', async () => {
+  test('#5616: a refused row answers deterministic, not written; a journal that cannot be written never replaces the outcome', async () => {
     startServer({ refused: [`${TASK}#5`] });
     loggerError.mockImplementation(() => {
       throw new Error('journal unavailable');
     });
     const writer = createWriter();
 
-    await expect(writer.upsertMessages(messageRows(8))).resolves.toBeUndefined();
+    // #5616: one row was NOT written — the batch answers `deterministic` (the
+    // session is named, the cursor is not frozen), with the row's own error.
+    await expect(writer.upsertMessages(messageRows(8))).resolves.toEqual({
+      ok: false,
+      reason: 'deterministic',
+      detail: expect.stringContaining('invalid input syntax for type jsonb'),
+    });
 
     expect(writer.getMetrics()).toMatchObject({ upsertsSuccess: 1, messageRowsRefused: 1 });
     expect(stderrFallbackLines()).toEqual([

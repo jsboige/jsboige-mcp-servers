@@ -24,11 +24,21 @@
  * dual-write must never block the local cache path. Fire-and-forget call sites that attach
  * `.catch(() => {})` keep working unchanged (the result is simply ignored there); callers
  * that await it read `result.ok`.
+ *
+ * #5616: `ok:false` now really is reported. Both writer calls returned void and swallowed
+ * the outcome (withRetry discarded withRetryResult's failure), so a batch the store refused
+ * answered `{ ok: true }` and the Worker A tick, which freezes its Claude cursor on
+ * `ok:false`, never froze — the session was never rescanned. The result now carries the
+ * writer's own `reason` (breaker-skip | deterministic | exhausted) so the tick can tell the
+ * two cases apart: a store that is away (freeze, retry next tick) and a row PostgreSQL
+ * refuses for good (do not freeze — see background-services.ts). A writer with no PG half
+ * (NullUnifiedStoreWriter, reason 'disabled') is not a failure: there was nothing to lose.
  */
 
 import { createPublicationMasker } from '@vibesync/core/utils/secret-redaction';
 import type { ActionMetadata, MessageSkeleton } from '../../types/conversation.js';
 import type { ConversationRow, Harness, MessageRow, StoredConversation } from './types.js';
+import type { UnifiedStoreWriteOutcome } from './UnifiedStoreWriter.js';
 import { getUnifiedStoreWriter } from './writer-factory.js';
 
 /**
@@ -140,12 +150,33 @@ export function mapConversationSliceToRows(
   return mapSequenceToMessageRows(taskId, sequence, createPublicationMasker(), seqOffset);
 }
 
+/**
+ * #5616: why a dual-write is not stored — the writer's own terminal state.
+ * - `breaker-skip`: the circuit breaker was OPEN, nothing was attempted;
+ * - `exhausted`: every retry failed (the store is away);
+ * - `deterministic`: PostgreSQL refused the payload itself (SQLSTATE class 22):
+ *   the same rows will be refused every time.
+ */
+export type DualWriteFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
+
 /** Outcome of a dual-write. The function never rejects — it reports failure via `ok: false`. */
 export interface DualWriteResult {
   /** true when both the conversation row and (if present) message rows persisted. */
   ok: boolean;
+  /** #5616: the writer's terminal state when `ok` is false (absent on an unexpected throw). */
+  reason?: DualWriteFailureReason;
   /** Short diagnostic when `ok` is false (never a secret; writer message only). */
   error?: string;
+}
+
+/**
+ * #5616: `disabled` is the Null writer (no PG half on this host): nothing was
+ * expected and nothing was lost. Every other `ok:false` is a real failure and
+ * is carried out with the writer's `reason`.
+ */
+function failureOf(outcome: UnifiedStoreWriteOutcome): DualWriteResult | null {
+  if (!outcome || outcome.ok !== false || outcome.reason === 'disabled') return null;
+  return { ok: false, reason: outcome.reason, error: outcome.detail };
 }
 
 /**
@@ -197,15 +228,18 @@ export async function dualWriteConversationToStore(
         : null,
     };
 
-    await writer.upsertConversationOnly(conversationRow);
+    // #5616: a header the store did not take stops the write here — messages
+    // follow their conversation (FK), and each call would only burn retries.
+    const headerFailure = failureOf(await writer.upsertConversationOnly(conversationRow));
+    if (headerFailure) return headerFailure;
 
     // #2957 défaut 1: also dual-write the message-level rows. The writer HAS
     // upsertMessages (PgUnifiedStoreWriter.ts:199) but production never called
     // it → the `messages` table stayed empty while conversations declared
     // sum(msg_count) in the millions (signature #692: writer method with zero
     // call site). Wired here at the single converging point, same fire-and-forget
-    // contract. Conversation-first satisfies any FK; both writes fall through
-    // the catch on failure (best-effort, like the conversation write above).
+    // contract. Conversation-first satisfies any FK; a refusal of either call is
+    // reported via ok:false (#5616) instead of vanishing.
     // Single-point guard (audit reco #1): skip when the sequence is empty or
     // missing — covers header-only toHeader() partials (which drop sequence)
     // AND legitimately empty conversations, so the 9 call sites + future
@@ -214,7 +248,8 @@ export async function dualWriteConversationToStore(
     const sequence = skeleton.sequence ?? [];
     const messageRows = mapSequenceToMessageRows(taskId, sequence, mask);
     if (messageRows.length > 0) {
-      await writer.upsertMessages(messageRows);
+      const messagesFailure = failureOf(await writer.upsertMessages(messageRows));
+      if (messagesFailure) return messagesFailure;
     }
     return { ok: true };
   } catch (err) {
