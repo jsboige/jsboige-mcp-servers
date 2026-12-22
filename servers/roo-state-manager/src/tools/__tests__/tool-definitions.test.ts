@@ -1108,3 +1108,148 @@ describe('#5341 lot 4 — codebase_search, roosync_compare_config, roosync_inven
         expect(section).toContain('a key the host set at startup outranks `.env` on reload too: it is left untouched and named in `hostOwnedKeys`.');
     });
 });
+
+// #5341 lot 5 — the PARAMETER descriptions of the four largest published tools
+// (roosync_indexing, roosync_dashboard, conversation_browser, roosync_messages) were
+// compacted to the same wire contract: bare action scope as a prefix (`archive: …`),
+// defaults the schema already carries dropped from the prose, the moved facts in the
+// notes section named by the tool description. What the wire must keep — facts no
+// other field carries — is pinned here, one assertion per fact.
+describe('#5341 lot 5 — parameter descriptions of the four largest tools compacted', () => {
+    // CRLF in a Windows checkout, LF in CI: one line holds one fact in both.
+    const notesPath = new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+    const notes = readFileSync(notesPath, 'utf-8').replace(/\r\n/g, '\n');
+
+    type Props = Record<string, { description?: string }>;
+    const propsOf = (definition: { inputSchema: { properties?: unknown } }): Props =>
+        (definition.inputSchema.properties ?? {}) as Props;
+
+    /** The notes of one tool: from its anchor to the next anchor (to the end of the file for the last one). */
+    const notesOf = (anchor: string): string => {
+        const start = notes.indexOf(`<a id="${anchor}"></a>`);
+        expect(start, `no anchor "${anchor}" in the notes`).toBeGreaterThan(-1);
+        const next = notes.indexOf('<a id="', start + 1);
+        return notes.slice(start, next === -1 ? undefined : next);
+    };
+    /** The same text on one line: a fact may wrap, its tokens must not depend on where. */
+    const unwrapped = (text: string): string => text.replace(/\n\s*/g, ' ');
+
+    // The contract: the lot moves text, it adds, renames and reorders no property.
+    it('the four inputSchema property lists are unchanged (names and order)', () => {
+        expect(Object.keys(propsOf(roosyncIndexingDefinition))).toEqual([
+            'action', 'task_id', 'repair', 'confirm', 'force', 'workspace_filter', 'workspace', 'hash_path_prefix',
+            'bootstrap', 'takeover', 'max_files', 'batch_size', 'max_tasks', 'dry_run', 'machine_id',
+            'claude_code_sessions', 'max_sessions', 'source', 'max_age_days', 'workspace_name_filter', 'deep',
+            'sample_size', 'top_n_workspaces', 'garbage_category', 'min_messages', 'max_results', 'remove_skeletons',
+            'remove_vectors', 'confirm_orphan_cleanup', 'max_repair_tasks', 'max_scan_points', 'max_repair_points',
+            'error_class', 'max_cleanup_tasks', 'confirm_auth_failed_reset', 'start_date', 'end_date', 'fleet',
+            'error_texts', 'tool_name',
+        ]);
+        expect(Object.keys(propsOf(roosyncDashboardDefinition))).toEqual([
+            'action', 'type', 'machineId', 'workspace', 'section', 'intercomLimit', 'mentionsOnly', 'format',
+            'content', 'author', 'createIfNotExists', 'messageId', 'tags', 'since', 'aggregate', 'teamStage',
+            'teamStageData', 'mentions', 'crossPost', 'archiveFile', 'sourceKey', 'deleteSource', 'baseline',
+            'outputDir', 'mode',
+        ]);
+        expect(Object.keys(propsOf(conversationBrowserDefinition))).toEqual([
+            'action', 'limit', 'page', 'per_page', 'sortBy', 'sortOrder', 'pendingSubtaskOnly', 'contentPattern',
+            'workspacePathMatch', 'startDate', 'endDate', 'machineId', 'includeArchives', 'waitForArchives',
+            'conversation_id', 'max_depth', 'include_siblings', 'output_format', 'current_task_id',
+            'truncate_instruction', 'show_metadata', 'workspace', 'task_id', 'view_mode', 'detail_level', 'truncate',
+            'max_output_length', 'smart_truncation', 'smart_truncation_config', 'messageStart', 'messageEnd',
+            'output_file', 'summarize_type', 'taskId', 'source', 'filePath', 'summarize_output_format', 'detailLevel',
+            'truncationChars', 'compactStats', 'includeCss', 'generateToc', 'startIndex', 'endIndex', 'childTaskIds',
+            'clusterMode', 'includeClusterStats', 'crossTaskAnalysis', 'maxClusterDepth', 'clusterSortBy',
+            'includeClusterTimeline', 'clusterTruncationChars', 'showTaskRelationships', 'force_rebuild', 'task_ids',
+            'sources', 'reindex',
+        ]);
+        expect(Object.keys(propsOf(roosyncMessagesDefinition))).toEqual([
+            'action', 'to', 'subject', 'body', 'priority', 'tags', 'thread_id', 'reply_to', 'message_id', 'messageId',
+            'new_content', 'reason', 'auto_destruct', 'destruct_after_read_by', 'destruct_after', 'attachments',
+            'status', 'limit', 'page', 'per_page', 'mark_as_read', 'deep', 'workspace', 'to_machine', 'from',
+            'before_date', 'subject_contains', 'tag', 'uuid', 'filename', 'targetPath', 'as', 'format',
+        ]);
+    });
+
+    it('no parameter description of the four tools carries an issue number', () => {
+        const tools = {
+            roosync_indexing: roosyncIndexingDefinition,
+            roosync_dashboard: roosyncDashboardDefinition,
+            conversation_browser: conversationBrowserDefinition,
+            roosync_messages: roosyncMessagesDefinition,
+        };
+        for (const [name, def] of Object.entries(tools)) {
+            for (const [prop, schema] of Object.entries(propsOf(def))) {
+                expect(String(schema.description ?? ''), `${name}.${prop}`).not.toMatch(/#\d{2,}/);
+            }
+        }
+    });
+
+    // The wire — defaults that only the description states (Zod .optional() carries no
+    // `default` on the wire; the compact prose must still name them).
+    it('roosync_dashboard parameter descriptions keep the defaults the schema does not carry', () => {
+        const p = propsOf(roosyncDashboardDefinition);
+        expect(p.section?.description).toContain('default status');
+        expect(p.format?.description).toContain('default markdown');
+        expect(p.createIfNotExists?.description).toContain('default: true');
+        expect(p.deleteSource?.description).toContain('default true');
+        expect(p.baseline?.description).toContain('default: myia-ai-01');
+        expect(p.intercomLimit?.description).toContain('default: all');
+        expect(p.outputDir?.description).toContain('<repo>/outputs');
+        expect(p.mode?.description).toContain('default replace');
+        expect(p.aggregate?.description).toContain('no bodies');
+    });
+
+    it('roosync_dashboard still states which actions require type and which may omit it', () => {
+        expect(propsOf(roosyncDashboardDefinition).type?.description).toBe(
+            'REQUIRED except for list, read_overview, refresh, census, user_questions.'
+        );
+    });
+
+    it('roosync_indexing parameter descriptions keep the defaults the schema does not carry', () => {
+        const p = propsOf(roosyncIndexingDefinition);
+        expect(p.garbage_category?.description).toContain('default all');
+        expect(p.error_class?.description).toContain('default all');
+        expect(p.source?.description).toContain("default 'roo'");
+        expect(p.start_date?.description).toContain('default 4 weeks ago');
+        expect(p.end_date?.description).toContain('default now');
+    });
+
+    it('roosync_indexing keeps the wire-stated REQUIRED / INVERTED facts and the index_code_* action scope', () => {
+        const p = propsOf(roosyncIndexingDefinition);
+        expect(p.dry_run?.description).toContain('INVERTED default for index_code_supplement');
+        expect(p.dry_run?.description).toContain('dry_run=TRUE');
+        expect(p.hash_path_prefix?.description).toContain('REQUIRED');
+        for (const prop of ['takeover', 'max_files', 'batch_size']) {
+            expect(p[prop]?.description, prop).toMatch(/^index_code_\*:/);
+        }
+        expect(p.workspace?.description).toContain('probe_code_index');
+    });
+
+    it('conversation_browser parameter descriptions keep the defaults the schema does not carry', () => {
+        const p = propsOf(conversationBrowserDefinition);
+        expect(p.page?.description).toContain('default 1');
+        expect(p.per_page?.description).toContain('default 10');
+        expect(p.waitForArchives?.description).toContain('default false');
+        expect(p.includeCss?.description).toContain('default false');
+    });
+
+    it('roosync_messages parameter descriptions keep the inbox/bulk filters and the gateway identity env name', () => {
+        const p = propsOf(roosyncMessagesDefinition);
+        expect(p.from?.description).toContain('inbox/bulk');
+        expect(p.subject_contains?.description).toContain('inbox/bulk');
+        expect(p.tag?.description).toContain('bulk only');
+        expect(p.as?.description).toContain('ROOSYNC_TRUSTED_CALLER_IDS');
+        expect(p.format?.description).toContain('default markdown');
+    });
+
+    // The notes — read section by section, so a token of one tool cannot be served by another.
+    it('the notes keep what the compacted parameter descriptions used to state', () => {
+        const dashboard = unwrapped(notesOf('roosync-dashboard'));
+        expect(dashboard).toContain('the canonical action tags — INFO, TASK, DONE, WARN, ERROR, ASK, REPLY, ACK, PROPOSAL, BLOCKED, CLAIMED, IDLE —');
+        const cb = unwrapped(notesOf('conversation-browser'));
+        expect(cb).toContain('`includeArchives`: includes the cross-machine GDrive archives (Tier 3)');
+        const indexing = unwrapped(notesOf('roosync-indexing'));
+        expect(indexing).toContain('`diagnose` with `deep=true`: `sample_size` caps at 5000 (default 1000) and `top_n_workspaces` at 100 (default 20).');
+    });
+});
