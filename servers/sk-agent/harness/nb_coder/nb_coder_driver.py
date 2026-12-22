@@ -10151,6 +10151,16 @@ def _load_drift_module():
     return mod
 
 
+def _load_front_matter_module():
+    """nb_coder_front_matter.py, loaded by path like the drift module."""
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_front_matter.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_front_matter", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def stage5_base_rev(wt_path: Path, rec: dict) -> str:
     """The revision the port was BUILT on: the worktree head its trace recorded.
 
@@ -12002,7 +12012,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                                       entry)
             twin = (twin_reference_view(src_nb)
                     if src_nb and Path(src_nb) != Path(built_path) else "")
-            mods = (local_modules(src_nb)
+            mods = (local_modules(source_origin(rec, wt_path, src_nb))
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
             answer_cap = revise_cap(args)  # every revision call of this loop, halves included
@@ -12222,6 +12232,28 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             and rec.get("verdict") != "kernel-start-failed"):
         origin = rec.get("gate_repair" if src == "gates" else "exec_repair") or {}
         rec["verdict"] = origin.get("from") or rec["verdict"]
+
+
+def source_view(src_nb: Path, view: Path) -> Path:
+    """The source as the port numbers it: `src_nb` itself, or a copy at `view` without the
+    Quarto front-matter cell some Python notebooks open with (22/12, CoursIA#33150). The
+    twins do not carry that cell: a build that reads it would port it, and every gate that
+    pairs cells by index would compare each cell with its neighbour."""
+    front = _load_front_matter_module()
+    nb = json.loads(Path(src_nb).read_text(encoding="utf-8"))
+    if not front.front_matter_count(nb):
+        return src_nb
+    view.write_text(json.dumps(front.without_front_matter(nb), ensure_ascii=False, indent=1)
+                    + "\n", encoding="utf-8")
+    return view
+
+
+def source_origin(rec: dict, wt_path: Path, src_nb: Path) -> Path:
+    """Where the source LIVES: `src_nb` may be a view in the run folder (`source_view`),
+    the C# twin and the local modules sit beside the notebook of the worktree."""
+    cm = rec.get("create_mode")
+    rel = cm.get("source") if isinstance(cm, dict) else None
+    return wt_path / rel if rel and (wt_path / rel).is_file() else Path(src_nb)
 
 
 def _prior_src_nb(prior: dict, wt_path: Path, notebook: str) -> Path:
@@ -13596,6 +13628,7 @@ async def run(args, rec: dict) -> dict:
                 return rec
             create_mode = True
             rec["create_mode"] = {"source": args.source_nb, "target": args.notebook}
+            src_nb = source_view(src_nb, out_dir / f"src-view-{args.issue}.ipynb")
             if meta_rel:
                 rec["create_mode"]["meta_from"] = meta_rel
         else:
@@ -13647,7 +13680,8 @@ async def run(args, rec: dict) -> dict:
     rec["src_nb"] = str(src_nb)
     # The kernel runs where the DELIVERABLE will live: a from-spec twin sits in the out
     # dir, so its parent would make every relative path resolve outside the series.
-    exec_dir = target_nb.parent if from_spec else src_nb.parent
+    origin_nb = source_origin(rec, wt_path, src_nb)
+    exec_dir = target_nb.parent if from_spec else origin_nb.parent
     if from_spec:
         exec_dir.mkdir(parents=True, exist_ok=True)
     gate = gate_call(args.gate_mode, getattr(args, "gate", None))
@@ -13681,7 +13715,7 @@ async def run(args, rec: dict) -> dict:
                     "child's logging — see the wave-1b post-mortem 18/11)") from None
             view = build_view(src_nb)
             # user 22/11: a port reads the Python AND the C# twin when one exists
-            cs_nb = csharp_sibling(src_nb) if (create_mode and not from_spec) else None
+            cs_nb = csharp_sibling(origin_nb) if (create_mode and not from_spec) else None
             cs_view = build_view(cs_nb, CS_VIEW_MAX) if cs_nb else ""
             if cs_nb:
                 rec["csharp_twin"] = cs_nb.name
@@ -13699,7 +13733,7 @@ async def run(args, rec: dict) -> dict:
             elif create_mode:
                 prompt = creation_prompt(args.issue, issue_eff, args.notebook, args.source_nb,
                                          kernel, ctx, view, conventions, cs_view,
-                                         modules=local_modules(src_nb))
+                                         modules=local_modules(origin_nb))
             else:
                 prompt = plan_prompt(args.issue, issue_eff, args.notebook, kernel,
                                      ctx, view, conventions)

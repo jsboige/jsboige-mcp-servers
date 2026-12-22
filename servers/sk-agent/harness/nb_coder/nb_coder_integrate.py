@@ -1305,8 +1305,7 @@ def rust_side_note(worktree: Path, nb_rel: str, source_rel: str, lane: str,
     notebooks and in the conformance entry it wrote, nothing else -- no verdict, no
     adjective. One line, no quote and no backslash (it sits in a YAML double-quoted scalar)."""
     worktree = Path(worktree)
-    nb = json.loads((worktree / nb_rel).read_text(encoding="utf-8"))
-    cells = nb.get("cells") or []
+    cells = _notebook_cells(worktree / nb_rel)
     code = [c for c in cells if c.get("cell_type") == "code"]
     ran = bool(code) and all(c.get("execution_count") for c in code) and not any(
         o.get("output_type") == "error" for c in code for o in c.get("outputs") or [])
@@ -1351,7 +1350,9 @@ def _join(value) -> str:
 
 
 def _notebook_cells(path: Path) -> list[dict]:
-    return json.loads(Path(path).read_text(encoding="utf-8")).get("cells") or []
+    """The cells as the harness numbers them: without a Quarto front-matter cell."""
+    nb = json.loads(Path(path).read_text(encoding="utf-8"))
+    return (_FRONT.without_front_matter(nb) or {}).get("cells") or []
 
 
 def _python_libs(source: Path) -> list[str]:
@@ -2109,6 +2110,18 @@ def _hygiene():
 
 
 _HYGIENE = _hygiene()
+
+
+def _front_matter():
+    """nb_coder_front_matter.py (same folder): one reading of the Quarto head cell."""
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_front_matter", Path(__file__).resolve().with_name("nb_coder_front_matter.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_FRONT = _front_matter()
 # `name x.y.z`: a library or a crate followed by its three-part version. Three parts
 # on purpose: `x = 1.5, y = 2.5` is a result line, `numpy 2.5.2, matplotlib 3.10.8` is
 # not -- two named decimals must never read as a banner.
@@ -2166,10 +2179,11 @@ def notebook_outputs(path: Path) -> dict[int, str]:
     """{code-cell index: output text} -- MIRROR of the repo checker's
     `read_notebook_outputs` (stream `text` + `text/plain` of execute_result /
     display_data, concatenated). A different reading would generate patterns
-    the checker does not see."""
-    nb = json.loads(path.read_text(encoding="utf-8"))
+    the checker does not see. Indices are the harness's (`_notebook_cells`); the shift of
+    a side whose notebook opens on a front-matter cell is added back where the registry
+    entry is written (`_conformance_core`)."""
     out: dict[int, str] = {}
-    for i, cell in enumerate(nb.get("cells", [])):
+    for i, cell in enumerate(_notebook_cells(path)):
         if cell.get("cell_type") != "code":
             continue
         chunks: list[str] = []
@@ -2478,8 +2492,7 @@ def rich_output_cells(path: Path) -> set[int]:
     """Code cells with a rich display (figure, HTML table). Their `text/plain`
     is a language-specific repr (`<Figure size 640x480 with 1 Axes>`, a pandas
     frame) that a Rust port can never print verbatim: never measured here."""
-    nb = json.loads(Path(path).read_text(encoding="utf-8"))
-    return {i for i, c in enumerate(nb.get("cells", []))
+    return {i for i, c in enumerate(_notebook_cells(path))
             if c.get("cell_type") == "code"
             and any(set((o.get("data") or {})) & set(RICH_MIMES) for o in c.get("outputs") or [])}
 
@@ -4195,9 +4208,19 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     compared = {m["sides"]["rust"]["cell"] for m in measures
                 if "cell" in (m["sides"].get("rust") or {})}
     compared |= {d["cell"] for d in divergences}
+    # The registry holds RAW indices. A side that opens on a front-matter cell is one
+    # further than the numbering used above (22/12, CoursIA#33150: the Python twins).
+    shift = {side: _FRONT.front_matter_count(json.loads(Path(p).read_text(encoding="utf-8")))
+             for side, p in (("python", py_path), ("rust", rs_path),
+                             ("csharp", cs_path if cs_out is not None else None)) if p}
+    for m in measures:
+        for side, spec in m["sides"].items():
+            if "cell" in spec and shift.get(side):
+                m["sides"][side] = {**spec, "cell": spec["cell"] + shift[side]}
     return {"measures": measures, "divergences": divergences, "skipped": skipped,
             "spec_absent": spec_absent, "spec_masked": spec_masked,
-            "compared": len(compared), "has_csharp": cs_out is not None}
+            "compared": len(compared), "has_csharp": cs_out is not None,
+            "shift": {side: n for side, n in shift.items() if n}}
 
 
 def conformance_reading(py_path: Path, rs_path: Path, spec_body: str | None = None,
@@ -4267,7 +4290,8 @@ def build_conformance_entry(worktree: Path, nb_rel: str, source_rel: str,
             "measures": len(measures), "three_sided": three,
             "csharp": cs_rel if core["has_csharp"] else None,
             "divergences": core["divergences"], "skipped": core["skipped"],
-            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"]}
+            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"],
+            "shift": core["shift"]}
 
 
 def _yq(s) -> str:
@@ -4293,6 +4317,11 @@ def render_conformance_yaml(built: dict) -> str:
         "# n'est jamais réécrite par l'outil (celle qu'il a écrite sur la branche",
         "# d'une PR suit les révisions du carnet).",
     ]
+    names = {"python": "Python", "rust": "Rust", "csharp": "C#"}
+    for side, n in (built.get("shift") or {}).items():
+        head += ["#", f"# Le carnet {names[side]} s'ouvre sur {n} cellule(s) `raw` de vignette : son `cell:`",
+                 f"# est l'index brut, soit le numéro de cellule plus {n}. Les identifiants, les",
+                 "# descriptions et les notes ci-dessous numérotent les cellules sans elle."]
     # The cells the generator chose NOT to measure, with the measured reason
     # (CoursIA#27818 review, 22/11: a PR comment said « motif écrit dans
     # l'entrée » and the entry carried none -- the generator knew it and
