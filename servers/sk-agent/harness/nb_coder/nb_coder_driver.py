@@ -10330,6 +10330,15 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     row + inbound nav link + C# pair registration), twin-parity reseal LAST, REST
     PR create, delivery comment on the issue."""
     t0 = time.time()
+    step_started = time.monotonic()
+    steps = rec["stage5_steps"] = []
+
+    def step(name: str) -> None:
+        nonlocal step_started
+        now = time.monotonic()
+        steps.append({"name": name, "elapsed_s": round(now - step_started, 1)})
+        step_started = now
+
     # 29/11 (CoursIA#29186, see git_auth_env): the token handed to this stage was minted at
     # run start, and git authenticates with what the launch baked. An App token lives 1 h:
     # it is re-minted here, before the first gesture that reaches GitHub, for the gh legs
@@ -10365,6 +10374,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
 
+    step("authentication")
     cm0 = rec.get("create_mode") or {}
     src0 = cm0.get("source") if isinstance(cm0, dict) else None
     pr_resume = bool((rec.get("stages") or {}).get("pr_resume"))
@@ -10441,6 +10451,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         # no source twin to measure (edit mode, spec twin): the same start
         return
 
+    step("source_drift_and_base")
     # A resume re-creates its branch from origin/main as a first run does, drift or not
     # (above): the worktree may sit on the previous attempt's branch, and a second commit
     # stacked on that one would be empty (the same build, an idempotent integration).
@@ -10488,6 +10499,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         rec["verdict"], rec["pr"] = "pr-git-failed", entry
         return
 
+    step("branch_and_notebook")
     # Repo integration (21/11, coordinator + po-2028 measurements): a NEW port
     # notebook trips readme-notebook-coverage (no README row) and check-nav-chain
     # (orphan_entry: no inbound nav edge); fixing the latter edits the Python
@@ -10536,6 +10548,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["integration"] = {"skipped": "no source twin in the repo "
                                            "(edit mode or spec twin)"}
 
+    step("integration")
     graft = entry.get("graft") or {}
     graft_idx = ", ".join(str(g["index"]) for g in graft.get("inserted") or [])
     commit_body = (
@@ -10577,6 +10590,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # until #1885's review measured it).
     _, entry["commit"] = _git(wt_path, "rev-parse", "--short", "HEAD")
 
+    step("integration_commit")
     # Twin-parity reseal, AFTER the integration commit (the tool records the
     # git blob SHAs at HEAD: notebook, README row and inbound link must be in
     # already -- po-2028 measured the attestation written LAST on 14 PRs, else
@@ -10612,10 +10626,12 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 integ["reseal"] = sealed["reseal"]
             else:
                 integ["reseal"] = {"why": "source twin not in a registered pair"}
+            step("reseal_and_registry_commit")
             integ["guards"] = nbci.replay_guards(wt_path, nb_rel) + red_side
         except Exception as e:
             integ["guards_error"] = f"{type(e).__name__}: {e}"[:300]
 
+    step("repo_guards")
     # A repo guard that MEASURED red after the integration keeps the branch
     # unpushed (24/11, po-2028 measure: CoursIA#28199/#28282/#28288/#28291/#28293
     # were opened with « Garde `check-nav-chain` : exit 1 (ÉCHEC) » printed in
@@ -10657,7 +10673,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             rec["verdict"], rec["pr"] = "refused-pr-revision-pr-closed:unreadable", entry
             return
     lease = None if pr_revision else ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
+    step("pre_push_checks")
     rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
+    step("push")
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
         non_ff = any(s in out.lower() for s in ("non-fast-forward", "fetch first"))
@@ -10729,6 +10747,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["delivery_comment"] = rc == 0
         if rc != 0:
             entry["delivery_comment_error"] = output[:200]
+        step("revision_pr_and_comment")
         rec["pr"], rec["verdict"] = entry, "pr-created"
         rec["stage5_s"] = round(time.time() - t0, 1)
         return
@@ -10830,6 +10849,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["delivery_comment"] = rc_c == 0
     if rc_c != 0:
         entry["delivery_comment_error"] = out_c[:200]
+    step("pr_and_comment")
     rec["pr"] = entry
     rec["verdict"] = "pr-created"
     rec["stage5_s"] = round(time.time() - t0, 1)

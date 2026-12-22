@@ -674,6 +674,11 @@ def test_stage5_commit_carries_its_own_identity(tmp_path, monkeypatch):
     d.stage5_pr(args, rec, wt, built_nb, {"issue": 27102}, None)
 
     assert rec["verdict"] == "pr-created", rec.get("pr")
+    assert [s["name"] for s in rec["stage5_steps"]] == [
+        "authentication", "source_drift_and_base", "branch_and_notebook", "integration",
+        "integration_commit", "repo_guards", "pre_push_checks", "push", "pr_and_comment",
+    ]
+    assert all(s["elapsed_s"] >= 0 for s in rec["stage5_steps"])
     author = sh("git", "-C", str(wt), "log", "-1", "--format=%an <%ae>")
     assert author.strip() == "nb-coder <nb-coder@nb-coder.invalid>"
     # <login>@users.noreply.github.com is attributed by GitHub to the REAL account
