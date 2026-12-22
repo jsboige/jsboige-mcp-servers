@@ -1,0 +1,332 @@
+"""Conservative checks on executed Rust notebooks, without a renderer or kernel."""
+from __future__ import annotations
+
+import importlib.util
+import math
+import re
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from pathlib import Path
+
+MAX_PER_CELL = 20
+_NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_NUMERIC = re.compile(r"^[-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?\d+)?$")
+_PYTHON = re.compile(r"(?<![\w.])len\s*\(|\brange\s*\(|\blambda\b|\bdict\s*[\[(]|\bnp\.|\[\s*::\s*-1\s*\]|\.append\s*\(|\b(?:True|False|None)\b|\bdef\s+\w+\s*\(")
+
+
+def _text(value):
+    return ''.join(value) if isinstance(value, list) else str(value or '')
+
+
+def _number(value, default=0.0):
+    m = re.match(r'^\s*(' + _NUM + r')', str(value or ''))
+    return float(m.group(1)) if m else default
+
+
+def _mul(a, b):
+    return (a[0]*b[0]+a[2]*b[1], a[1]*b[0]+a[3]*b[1],
+            a[0]*b[2]+a[2]*b[3], a[1]*b[2]+a[3]*b[3],
+            a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5])
+
+
+def _point(m, x, y):
+    return m[0]*x + m[2]*y + m[4], m[1]*x + m[3]*y + m[5]
+
+
+def _transform(value):
+    m = (1., 0., 0., 1., 0., 0.)
+    for name, args in re.findall(r'([a-zA-Z]+)\s*\(([^)]*)\)', value or ''):
+        v = [float(x) for x in re.findall(_NUM, args)]
+        if name == 'translate' and v:
+            op = (1, 0, 0, 1, v[0], v[1] if len(v)>1 else 0)
+        elif name == 'rotate' and v and abs(v[0] / 90 - round(v[0] / 90)) < 1e-7:
+            angle = math.radians(v[0]); c, s = round(math.cos(angle)), round(math.sin(angle))
+            op = (c, s, -s, c, 0, 0)
+            if len(v) >= 3:
+                op = _mul(_mul((1,0,0,1,v[1],v[2]), op), (1,0,0,1,-v[1],-v[2]))
+        else:
+            return None
+        m = _mul(m, op)
+    return m
+
+
+def _style(e, key, inherited=None):
+    styles = dict(x.strip().split(':', 1) for x in (e.get('style') or '').split(';') if ':' in x)
+    return e.get(key, styles.get(key, inherited))
+
+
+def _frame(root):
+    v = [float(x) for x in re.findall(_NUM, root.get('viewBox', ''))]
+    if len(v) == 4 and v[2] > 0 and v[3] > 0:
+        return (v[0], v[1], v[0]+v[2], v[1]+v[3])
+    w, h = _number(root.get('width')), _number(root.get('height'))
+    return (0, 0, w, h) if w > 0 and h > 0 else None
+
+
+def _inside(p, r):
+    return r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3]
+
+
+def _finding(cell, kind, message, blocking=True):
+    return {'cell': cell, 'rule': kind, 'text': f'cellule {cell} : {message}', 'blocking': blocking}
+
+
+def svg_findings(svg, cell):
+    try:
+        root = ET.fromstring(svg)
+    except ET.ParseError:
+        return []
+    view = _frame(root)
+    if not view:
+        return []
+    texts, shapes = [], []
+
+    def walk(e, matrix, font, anchor):
+        transform = _transform(e.get('transform'))
+        if transform is None:
+            return
+        matrix = _mul(matrix, transform)
+        font = _number(_style(e, 'font-size'), font)
+        anchor = _style(e, 'text-anchor', anchor)
+        tag = e.tag.split('}')[-1]
+        if tag == 'text':
+            s = ''.join(e.itertext()).strip()
+            x, y = _number(e.get('x')), _number(e.get('y'))
+            width = .56 * font * len(s)
+            off = {'middle': width/2, 'end': width}.get(anchor, 0)
+            corners = [_point(matrix, x+dx, y+dy) for dx in (-off, width-off) for dy in (-.8*font, .2*font)]
+            if s and font > 0:
+                texts.append({'s': s, 'box': (min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)), 'pos': _point(matrix, x, y), 'anchor': anchor})
+        elif tag in ('rect', 'line', 'circle', 'polyline', 'path'):
+            shapes.append((tag, e, matrix))
+        for child in e:
+            walk(child, matrix, font, anchor)
+    walk(root, (1., 0., 0., 1., 0., 0.), 12., 'start')
+    out = []
+    for t in texts:
+        b = t['box']
+        if b[0] < view[0]-3 or b[1] < view[1]-3 or b[2] > view[2]+3 or b[3] > view[3]+3:
+            out.append(_finding(cell, 'texte-hors-cadre', f"le texte « {t['s'][:65]} » déborde de l'image ; replace-le dans le cadre"))
+    for i, t in enumerate(texts):
+        b = t['box']
+        for u in texts[:i]:
+            d = u['box']; ox = min(b[2], d[2])-max(b[0], d[0]); oy = min(b[3], d[3])-max(b[1], d[1])
+            if ox > 3 and oy > 3:
+                small = min((b[2]-b[0])*(b[3]-b[1]), (d[2]-d[0])*(d[3]-d[1]))
+                ratio = ox*oy/small if small else 0
+                out.append(_finding(cell, 'textes-superposes', f"les textes « {u['s'][:40]} » et « {t['s'][:40]} » se chevauchent ; espace-les", ratio >= .4))
+    # Require at least three equally spaced numbers to avoid mistaking data labels for ticks.
+    for axis in (0, 1):
+        groups = defaultdict(list)
+        for t in texts:
+            if _NUMERIC.fullmatch(t['s']):
+                groups[(t['anchor'], round(t['pos'][1-axis], 1))].append(t)
+        for group in groups.values():
+            group.sort(key=lambda t: t['pos'][axis])
+            positions = [t['pos'][axis] for t in group]
+            gaps = [b-a for a,b in zip(positions, positions[1:])]
+            if len(group) < 3 or min(gaps, default=0) < 5:
+                continue
+            avg = sum(gaps)/len(gaps)
+            if any(abs(g-avg) > max(2, avg*.12) for g in gaps):
+                continue
+            labels = [t['s'] for t in group]
+            if len(set(labels)) < len(labels) or any(re.fullmatch(r'-0(?:[.,]0+)?', s) for s in labels):
+                out.append(_finding(cell, 'graduations-identiques', f"graduations numériques répétées ou « -0 » : {', '.join(labels[:8])} ; augmente la précision", False))
+    frames = []
+    for tag, e, m in shapes:
+        if tag == 'rect' and _style(e, 'fill', 'black') == 'none' and _style(e, 'stroke', 'none') != 'none':
+            x, y = _number(e.get('x')), _number(e.get('y')); w, h = _number(e.get('width')), _number(e.get('height'))
+            a, b = _point(m, x, y), _point(m, x+w, y+h)
+            if w >= 80 and h >= 50 and m[:4] == (1,0,0,1):
+                frames.append((a[0], a[1], b[0], b[1]))
+    # A data polyline outside an explicit plot frame is unambiguous. Ignore short legend samples.
+    for tag, e, m in shapes:
+        if tag != 'polyline':
+            continue
+        raw = e.get('points', '')
+        nums = re.findall(_NUM, raw)
+        invalid = bool(re.search(r'(?i)nan|(?<![a-z])(?:[-+]?inf(?:inity)?)(?![a-z])', raw))
+        pts = [_point(m, float(nums[i]), float(nums[i+1])) for i in range(0, len(nums)-1, 2)]
+        outside = bool(frames and pts) and all(
+            all(p[0] < f[0] for p in pts) or all(p[0] > f[2] for p in pts)
+            or all(p[1] < f[1] for p in pts) or all(p[1] > f[3] for p in pts)
+            for f in frames)
+        if invalid or not pts or outside:
+            out.append(_finding(cell, 'figure-sans-donnees', 'une courbe contient des coordonnées non finies ou aucun point dans le cadre ; corrige le tracé'))
+    # Legend line or swatch followed by text at the same baseline.
+    entries = []
+    for tag, e, m in shapes:
+        if tag == 'line':
+            x1,y1 = _number(e.get('x1')), _number(e.get('y1')); x2,y2 = _number(e.get('x2')), _number(e.get('y2'))
+            color = _style(e, 'stroke', 'none'); width = abs(x2-x1)
+            if not (8 <= width <= 60 and abs(y2-y1) < 2): continue
+            x,y = _point(m, max(x1,x2), y1)
+        elif tag == 'rect':
+            width, height = _number(e.get('width')), _number(e.get('height'))
+            if not (5 <= width <= 40 and 4 <= height <= 25): continue
+            color = _style(e, 'fill', 'none'); x,y = _point(m, _number(e.get('x'))+width, _number(e.get('y'))+height/2)
+        else: continue
+        if color in ('none', 'black', 'white', '#000', '#000000', '#fff', '#ffffff', ''): continue
+        if any(0 <= t['box'][0]-x <= 20 and abs((t['box'][1]+t['box'][3])/2-y) <= 10 and not _NUMERIC.fullmatch(t['s']) for t in texts):
+            entries.append((color.lower(), e))
+    colors = {c for c,_ in entries}
+    if len(colors) >= 2 and frames:
+        marks = set()
+        for tag,e,m in shapes:
+            if any(e is item for _, item in entries): continue
+            color = (_style(e, 'stroke', '') if tag in ('polyline','path') else _style(e, 'fill', '')).lower()
+            if color not in colors: continue
+            if tag == 'circle': pts = [_point(m, _number(e.get('cx')), _number(e.get('cy')))]
+            elif tag == 'rect': pts = [_point(m, _number(e.get('x'))+_number(e.get('width'))/2, _number(e.get('y'))+_number(e.get('height'))/2)]
+            elif tag == 'polyline':
+                nums = re.findall(_NUM, e.get('points','')); pts = [_point(m, float(nums[i]), float(nums[i+1])) for i in range(0,len(nums)-1,2)]
+            elif tag == 'path':
+                # Only simple absolute coordinates; unsupported curves are not proof of absence.
+                d = e.get('d',''); nums = re.findall(_NUM,d)
+                if re.search(r'[a-zHhVvCcSsQqTtAa]', d):
+                    marks.add(color); continue
+                pts = [_point(m,float(nums[i]),float(nums[i+1])) for i in range(0,len(nums)-1,2)]
+            else: continue
+            if any(_inside(p, f) for p in pts for f in frames): marks.add(color)
+        if not marks:
+            out.append(_finding(cell, 'figure-sans-donnees', f"la légende annonce {len(colors)} séries mais aucun tracé de ces couleurs n'est visible dans le cadre ; vérifie les coordonnées"))
+    # Bars with distinct fills and distinct explicit adjacent panel frames.
+    bars = defaultdict(list)
+    for tag,e,m in shapes:
+        if tag != 'rect' or e in [item for _,item in entries] or m[:4] != (1,0,0,1): continue
+        color = _style(e,'fill','none').lower(); w,h = _number(e.get('width')), _number(e.get('height'))
+        if color in ('none','white','#fff','#ffffff','black','#000','#000000') or not (1 <= w <= 80 and h >= 4): continue
+        x,y = _point(m,_number(e.get('x')),_number(e.get('y'))); bars[color].append((x,y,x+w,y+h))
+    if len(frames) >= 2:
+        fs = sorted(frames)
+        for left,right in zip(fs, fs[1:]):
+            if left[2] > right[0] or abs(left[1]-right[1]) > 30: continue
+            for color, group in bars.items():
+                if len(group) < 5: continue
+                starts = sum(left[0] <= b[0] < left[2] for b in group)
+                intrude = sum(b[2] > right[0]+10 and b[0] < right[2] for b in group)
+                other = any(c != color and len(g) >= 5 and sum(right[0] <= b[0] < right[2] for b in g) >= 5 for c,g in bars.items())
+                if starts >= 5 and intrude >= 2 and other:
+                    out.append(_finding(cell,'panneaux-superposes', 'des barres du premier panneau entrent dans le second ; recalcule les bornes des panneaux'))
+    return out[:MAX_PER_CELL]
+
+
+def figure_findings(nb):
+    out = []
+    for i, cell in enumerate(nb.get('cells', [])):
+        if cell.get('cell_type') != 'code': continue
+        found = []
+        for output in cell.get('outputs', []):
+            svg = _text((output.get('data') or {}).get('image/svg+xml'))
+            if svg: found.extend(svg_findings(svg, i))
+        out.extend(found[:MAX_PER_CELL])
+    return out
+
+
+def _hygiene():
+    spec = importlib.util.spec_from_file_location('figure_hygiene', Path(__file__).with_name('nb_coder_rust_hygiene.py'))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+
+
+# « Indice : … » is a hint, « indice du maximum » is an index.
+_HINT = re.compile(r'(?i)\b(?:indices?|hint|astuce|conseil)\b[*_\s]*:')
+_CONSTANT = re.compile(r'&?[A-Z][A-Z0-9_]*(?:\s*\[\s*\d+\s*\]|\s*\.\s*\d+)*')
+_LITERAL = re.compile(r'"(?:[^"\\\\]|\\\\.)*"|-?\d[\d_]*(?:\.\d+)?(?:_?[fiu](?:8|16|32|64|128|size))?|[\s,()\[\]&]')
+LITERAL_SIZE_MIN = 100
+
+
+def _is_literal(expr):
+    """True for a number, a string, or a tuple/array of those: no name, no call, no operator."""
+    return bool(re.search(r'[\d"]', expr)) and not _LITERAL.sub('', expr).strip()
+
+
+def _arguments(body):
+    """Spans of the top-level arguments of a macro call, trailing comma ignored."""
+    depth, start, spans = 0, 0, []
+    for i, c in enumerate(body):
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth -= 1
+        elif c == ',' and depth == 0:
+            spans.append((start, i))
+            start = i + 1
+    spans.append((start, len(body)))
+    return [(a, b) for a, b in spans if body[a:b].strip()]
+
+
+def _compared(equality, body, full):
+    """The two sides an assertion compares, or None. `body` is the code with its literals
+    blanked, `full` the same text with them: the cut is made on the first, the sides are read
+    in the second (`f(&['a', 'b'])` and `f(&['b', 'a'])` are not the same expression)."""
+    spans = _arguments(body)
+    if equality:
+        if len(spans) < 2:
+            return None
+        cuts = spans[:2]
+    else:
+        # A string literal alone is blank in `body`: an assertion always starts with code.
+        if not spans:
+            return None
+        a, b = spans[0]
+        signs = [m for m in re.finditer(r'(?<![=!<>])==(?!=)', body[a:b])]
+        if len(signs) != 1 or re.search(r'&&|\|\||\|', body[a:b]):
+            return None
+        cuts = [(a, a + signs[0].start()), (a + signs[0].end(), b)]
+    left, right = (full[a:b].strip() for a, b in cuts)
+    return (left, right) if left and right else None
+
+
+def lesson_findings(source, nb):
+    hygiene = _hygiene(); out = []
+    source_cells = source.get('cells', [])
+    in_exercise = False
+    printed = set()
+    for cell in nb.get('cells', []):
+        for output in cell.get('outputs') or []:
+            printed.update(re.findall(r'\b(?:True|False)\b', _text(output.get('text')) + _text((output.get('data') or {}).get('text/plain'))))
+    for i, cell in enumerate(nb.get('cells', [])):
+        typ = cell.get('cell_type'); text = _text(cell.get('source'))
+        if typ == 'code':
+            code, comments, strings = hygiene.split_rust(text)
+            full = ''.join(s if c == ' ' else c for c, s in zip(code, strings))
+            for m in re.finditer(r'\bassert(?:_eq)?!\s*\(', code):
+                end = hygiene._balanced(code, m.end()) - 1
+                pair = _compared('assert_eq' in m.group(), code[m.end():end], full[m.end():end])
+                if not pair: continue
+                a,b = pair
+                if re.sub(r'\s+', '', a) == re.sub(r'\s+', '', b):
+                    out.append(_finding(i,'assertion-identique', 'une assertion compare une expression à elle-même ; vérifie une propriété indépendante'))
+                for left,right in ((a,b),(b,a)):
+                    constant = _CONSTANT.fullmatch(left) and _is_literal(right)
+                    size = re.fullmatch(r'.+\.len\s*\(\s*\)', left) and re.fullmatch(r'[0-9][0-9_]*', right)
+                    n = int(right.replace('_','')) if size else 0
+                    if constant or n >= 2:
+                        # A constant against its own literal, or a size that only the settings give
+                        # (11701 = EPISODES - 300 + 1), panics as soon as the learner changes them.
+                        out.append(_finding(i,'assertion-parametre', f"l'assertion fige « {left} » à « {right} » : elle panique dès que l'apprenant change ce paramètre ; écris le calcul qui donne la valeur (par exemple `N - FENETRE + 1`) ou retire-la", bool(constant) or n >= LITERAL_SIZE_MIN))
+                        break
+            lines = [line for line in comments.splitlines() if _HINT.search(line)]
+        elif typ == 'markdown':
+            lines = []
+            for line in text.splitlines():
+                if re.match(r'^\s*#{1,4}\s+', line):
+                    in_exercise = bool(re.search(r'(?i)\b(?:exercice|exercise|challenge)\b|à compléter', line))
+                if re.search(r'\bPython\b', line, re.I): continue
+                if _HINT.search(line): lines.append(line)
+                elif in_exercise: lines.extend(re.findall(r'(?<!`)`([^`]+)`(?!`)', line))
+        else: continue
+        src = _text(source_cells[i].get('source')) if i < len(source_cells) else ''
+        for line in lines:
+            if re.search(r'\bPython\b', line, re.I) or (re.search(r'\bPython\b', src, re.I) and line.strip() in src): continue
+            match = _PYTHON.search(line)
+            if match:
+                word = match.group(0)
+                # `None` is Rust too, `.append` exists on Vec, and a notebook that prints « False »
+                # (the line its Python twin prints) may quote it.
+                sure = word != 'None' and not word.startswith('.append') and not (word in ('True','False') and word in printed)
+                out.append(_finding(i,'indice-python', f"l'énoncé ou indice contient du Python (« {word} » dans « {line.strip()[:120]} ») ; écris-le en Rust", sure))
+                break
+    return out

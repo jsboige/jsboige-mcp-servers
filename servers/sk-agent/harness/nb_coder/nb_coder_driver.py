@@ -8627,6 +8627,7 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         if conf is not None:
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
+            gates.extend(rust_figures_gates(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -8707,6 +8708,33 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in blocking})[:10],
                        "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
+    """Measure figures and lesson defects; a checker crash is explicitly unmeasured."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        source = json.loads(src_nb.read_text(encoding="utf-8"))
+        built = json.loads(built_nb.read_text(encoding="utf-8"))
+        groups = [mod.figure_findings(built), mod.lesson_findings(source, built)]
+    except Exception as e:
+        return [{"gate": name, "ok": True,
+                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+                for name in ("rust-figures", "rust-lessons")]
+    result = []
+    for name, findings in zip(("rust-figures", "rust-lessons"), groups):
+        blocking = [f for f in findings if f.get("blocking", True)]
+        reserves = [f for f in findings if not f.get("blocking", True)]
+        result.append({"gate": name, "ok": not blocking,
+                       "detail": {"measured": True,
+                                  "cells": sorted({f["cell"] for f in blocking})[:10],
+                                  "findings": blocking[:REPO_GUARD_FINDINGS_MAX],
+                                  "reserves": reserves[:REPO_GUARD_FINDINGS_MAX]}})
+    return result
 
 
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
@@ -10302,6 +10330,15 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     row + inbound nav link + C# pair registration), twin-parity reseal LAST, REST
     PR create, delivery comment on the issue."""
     t0 = time.time()
+    step_started = time.monotonic()
+    steps = rec["stage5_steps"] = []
+
+    def step(name: str) -> None:
+        nonlocal step_started
+        now = time.monotonic()
+        steps.append({"name": name, "elapsed_s": round(now - step_started, 1)})
+        step_started = now
+
     # 29/11 (CoursIA#29186, see git_auth_env): the token handed to this stage was minted at
     # run start, and git authenticates with what the launch baked. An App token lives 1 h:
     # it is re-minted here, before the first gesture that reaches GitHub, for the gh legs
@@ -10337,6 +10374,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
 
+    step("authentication")
     cm0 = rec.get("create_mode") or {}
     src0 = cm0.get("source") if isinstance(cm0, dict) else None
     pr_resume = bool((rec.get("stages") or {}).get("pr_resume"))
@@ -10413,6 +10451,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         # no source twin to measure (edit mode, spec twin): the same start
         return
 
+    step("source_drift_and_base")
     # A resume re-creates its branch from origin/main as a first run does, drift or not
     # (above): the worktree may sit on the previous attempt's branch, and a second commit
     # stacked on that one would be empty (the same build, an idempotent integration).
@@ -10460,6 +10499,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         rec["verdict"], rec["pr"] = "pr-git-failed", entry
         return
 
+    step("branch_and_notebook")
     # Repo integration (21/11, coordinator + po-2028 measurements): a NEW port
     # notebook trips readme-notebook-coverage (no README row) and check-nav-chain
     # (orphan_entry: no inbound nav edge); fixing the latter edits the Python
@@ -10508,6 +10548,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["integration"] = {"skipped": "no source twin in the repo "
                                            "(edit mode or spec twin)"}
 
+    step("integration")
     graft = entry.get("graft") or {}
     graft_idx = ", ".join(str(g["index"]) for g in graft.get("inserted") or [])
     commit_body = (
@@ -10549,6 +10590,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # until #1885's review measured it).
     _, entry["commit"] = _git(wt_path, "rev-parse", "--short", "HEAD")
 
+    step("integration_commit")
     # Twin-parity reseal, AFTER the integration commit (the tool records the
     # git blob SHAs at HEAD: notebook, README row and inbound link must be in
     # already -- po-2028 measured the attestation written LAST on 14 PRs, else
@@ -10584,10 +10626,12 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 integ["reseal"] = sealed["reseal"]
             else:
                 integ["reseal"] = {"why": "source twin not in a registered pair"}
+            step("reseal_and_registry_commit")
             integ["guards"] = nbci.replay_guards(wt_path, nb_rel) + red_side
         except Exception as e:
             integ["guards_error"] = f"{type(e).__name__}: {e}"[:300]
 
+    step("repo_guards")
     # A repo guard that MEASURED red after the integration keeps the branch
     # unpushed (24/11, po-2028 measure: CoursIA#28199/#28282/#28288/#28291/#28293
     # were opened with « Garde `check-nav-chain` : exit 1 (ÉCHEC) » printed in
@@ -10629,7 +10673,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             rec["verdict"], rec["pr"] = "refused-pr-revision-pr-closed:unreadable", entry
             return
     lease = None if pr_revision else ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
+    step("pre_push_checks")
     rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
+    step("push")
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
         non_ff = any(s in out.lower() for s in ("non-fast-forward", "fetch first"))
@@ -10701,6 +10747,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["delivery_comment"] = rc == 0
         if rc != 0:
             entry["delivery_comment_error"] = output[:200]
+        step("revision_pr_and_comment")
         rec["pr"], rec["verdict"] = entry, "pr-created"
         rec["stage5_s"] = round(time.time() - t0, 1)
         return
@@ -10802,6 +10849,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["delivery_comment"] = rc_c == 0
     if rc_c != 0:
         entry["delivery_comment_error"] = out_c[:200]
+    step("pr_and_comment")
     rec["pr"] = entry
     rec["verdict"] = "pr-created"
     rec["stage5_s"] = round(time.time() - t0, 1)
@@ -11267,6 +11315,8 @@ EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Toleranc
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
+    "rust-figures": "corrige les figures : textes dans le cadre et espacés, graduations lisibles, courbes visibles et panneaux séparés",
+    "rust-lessons": "remplace les assertions tautologiques ou qui figent un paramètre et écris les exercices et indices en Rust",
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
                     "résultats recalculés indépendamment (sans recopier les sorties Python) et "
                     "n'appelle aucune macro qui fait échouer le carnet",
