@@ -80,6 +80,26 @@ def test_only_the_note_of_the_harness_is_refreshed():
     assert N.with_fresh_note(by_hand, name, NOTE.replace("3 c", "4 c")) == by_hand
 
 
+@pytest.mark.parametrize("tail", ["  known_differences:\n    - une note\n  parity_level: semantic\n",
+                                  "  known_differences: [une note]\n"])
+def test_the_differences_of_an_operator_are_added_once(tail):
+    items = ["SHA-256 réécrit en std ; l'« Option » rendue", "une note"]
+    new = N.with_known_differences(HEAD + tail, items)
+    assert yaml.safe_load(new)[0]["known_differences"] == ["une note", items[0]]
+    assert N.with_known_differences(new, items) == new
+    assert N.with_known_differences(HEAD, items) is None and N.with_known_differences(HEAD, ()) == HEAD
+
+
+def test_a_long_note_stops_after_a_whole_item_and_says_where_the_rest_is(tmp_path):
+    wt = _repo(tmp_path)
+    entry = wt / N.conformance_file(RS)
+    entry.parent.mkdir(parents=True)
+    entry.write_text("".join(f"#   - c{k}: sortie riche côté Python, non mesurée\n" for k in range(60)), encoding="utf-8")
+    note = N.rust_side_note(wt, RS, PY, "myia-ai-01:vllm")
+    assert len(note) <= N.RUST_SIDE_NOTE_MAX
+    assert note.endswith(f"non mesurée ; suite dans rust_conformance.d/{entry.name}")
+
+
 # ---------------------------------------------------------------- a repository and its organ
 
 _ORGAN = r'''import pathlib, re, subprocess, sys
@@ -148,6 +168,18 @@ def test_declared_and_attested_then_the_second_run_writes_nothing(tmp_path):
     assert second == {"declared": False, "held": True, "why": "already declared"}
     assert _pair(wt) == before and _git(wt, "rev-parse", "HEAD") == head
     assert _git(wt, "ls-files", "scripts/notebook_tools/twin_pairs.d/demo-pair") == N_update
+
+
+def test_a_revision_adds_the_differences_of_its_operator_to_a_declared_pair(tmp_path):
+    wt = _repo(tmp_path)
+    assert _seal(wt)["wrote"] and N.commit_registry(wt, "rescelle")["ok"]
+    res = N.declare_and_seal(wt, "Demo Pair", RS, PY, "myia-ai-01:vllm", ["exercices rendus en Option"])
+    assert res["wrote"] and res["rust_held"] is True
+    assert yaml.safe_load(_pair(wt).decode("utf-8"))[0]["known_differences"][-1] == "exercices rendus en Option"
+    assert N.commit_registry(wt, "note")["ok"]
+    before = _pair(wt)
+    N.register_rust_side(wt, "Demo Pair", RS, PY, "myia-ai-01:vllm", ["exercices rendus en Option"])
+    assert _pair(wt) == before
 
 
 def test_a_refused_seal_puts_the_pair_file_back_and_holds_the_branch(tmp_path):

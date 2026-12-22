@@ -1335,7 +1335,13 @@ def rust_side_note(worktree: Path, nb_rel: str, source_rel: str, lane: str,
         if notes:
             parts.append("écarts et cellules non mesurées : " + " ; ".join(notes))
     note = " ".join(". ".join(parts).replace("\\", "/").replace('"', "'").split())
-    return note if len(note) <= RUST_SIDE_NOTE_MAX else note[:RUST_SIDE_NOTE_MAX - 1].rstrip() + "…"
+    if len(note) <= RUST_SIDE_NOTE_MAX:
+        return note
+    # Too long: stop after a whole item and say where the rest is, never inside a sentence.
+    tail = f" ; suite dans rust_conformance.d/{entry.name}"
+    head = note[:RUST_SIDE_NOTE_MAX - len(tail)]
+    cut = head.rfind(" ; ")
+    return (head[:cut] if cut > 0 else head.rstrip() + "…") + tail
 
 
 # What a std-only port computes itself: named in the note only when the twin imports it.
@@ -1472,8 +1478,32 @@ def with_fresh_note(text: str, nb_name: str, note: str) -> str:
     return new if _pair_mapping(_strict_yaml(new)) == want else text
 
 
+def with_known_differences(text: str, items: list[str] | tuple[str, ...]) -> str | None:
+    """The pair file with each of `items` that is not there yet added at the end of
+    `known_differences`; the text itself when there is nothing to add, None when the result
+    does not read back as exactly that."""
+    for item in items:
+        pair = _pair_mapping(_strict_yaml(text)) or {}
+        known = pair.get("known_differences")
+        if not isinstance(known, list) or not known:
+            return None
+        if item in known:
+            continue
+        node, value = _pair_nodes(text)["known_differences"][1], json.dumps(item, ensure_ascii=False)
+        if node.flow_style:
+            at = node.end_mark.index - 1
+            new = text[:at] + ", " + value + text[at:]
+        else:
+            new = _insert_below(text, node.value[-1].end_mark.index,
+                                " " * node.start_mark.column + f"- {value}")
+        if _pair_mapping(_strict_yaml(new)) != pair | {"known_differences": [*known, item]}:
+            return None
+        text = new
+    return text
+
+
 def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
-                       lane: str) -> dict:
+                       lane: str, notes: list[str] | tuple[str, ...] = ()) -> dict:
     """Declare the Rust port in the pair of its twins (CoursIA#27098 schema: `rust:` beside
     `python:` and `csharp:`), so that the attestation written next carries `rust_sha` and
     `content_rust_sha`.
@@ -1481,7 +1511,11 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
     Every issue of the Rust lots asks for it, and six PRs of six came back on 22/12 because
     the integration resealed Python and C# alone. Idempotent; a pair that already declares
     another Rust notebook is left alone and said. `held`: the pair file on disk declares this
-    notebook. `file`: the pair file, only when it was written."""
+    notebook. `file`: the pair file, only when it was written.
+
+    `notes` = the differences an operator states beside the measured line (a review asks for
+    "SHA-256 written in std", "the exercises return an Option"): the measures cannot say them,
+    and a second push for them alone restarts the CI of the pull request."""
     worktree = Path(worktree)
     nb_rel = nb_rel.replace("\\", "/")
     out = {"declared": False, "held": False}
@@ -1502,12 +1536,16 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
         return out | {"why": f"the pair declares another Rust notebook: {held}"}
     note = rust_side_note(worktree, nb_rel, source_rel, lane)
     if held:
-        new = with_fresh_note(text, Path(nb_rel).name, note)
+        fresh = with_fresh_note(text, Path(nb_rel).name, note)
+        new = with_known_differences(fresh, notes)
+        if new is None:
+            return out | {"held": True, "why": f"unknown shape, operator notes not written: {intent['file']}"}
         if new == text:
             return out | {"held": True, "why": "already declared"}
         path.write_bytes(new.encode("utf-8"))
         return out | {"held": True, "file": intent["file"], "why": "already declared, note refreshed"}
     new = with_rust_side(text, nb_rel, note)
+    new = new and with_known_differences(new, notes)
     if new is None:
         return out | {"why": f"unknown shape: {intent['file']}"}
     path.write_bytes(new.encode("utf-8"))
@@ -1515,7 +1553,7 @@ def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: 
 
 
 def declare_and_seal(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
-                     lane: str) -> dict:
+                     lane: str, notes: list[str] | tuple[str, ...] = ()) -> dict:
     """The end of an integration, shared by the driver's stage 5 and `_reseal_after`: declare
     the Rust side, then seal. (22/12: stage 5 called the reseal alone, so every first
     delivery left the pair without its Rust side.)
@@ -1528,7 +1566,7 @@ def declare_and_seal(worktree: Path, pair_name: str, nb_rel: str, source_rel: st
     intent = _pair_intent_fields(worktree, pair_name) or {}
     path = worktree / intent["file"] if intent.get("file") else None
     before = path.read_bytes() if path else None
-    side = register_rust_side(worktree, pair_name, nb_rel, source_rel, lane)
+    side = register_rust_side(worktree, pair_name, nb_rel, source_rel, lane, notes)
     reseal = reseal_pair(worktree, pair_name, lane, nb_rel)
     if side.get("file") and not reseal.get("ok"):
         path.write_bytes(before)

@@ -10621,7 +10621,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 # Declaration of the Rust side and seal: the path `nb_coder_integrate.py`
                 # takes too. The port's own path travels with it (17/12, CoursIA#32623:
                 # without it the bounded nav-insertion filter was never tried).
-                sealed = nbci.declare_and_seal(wt_path, pair, nb_rel, str(src_twin), args.lane)
+                sealed = nbci.declare_and_seal(wt_path, pair, nb_rel, str(src_twin), args.lane,
+                                               operator_known_differences(rec))
                 if sealed["wrote"]:
                     # The same word as the integration commit and the PR body:
                     # a marker-free twin link is not a nav edge.
@@ -12163,8 +12164,20 @@ def load_operator_cells(path: str | None) -> tuple[dict | None, dict]:
                     return None, info | {"error": f"{key} #{k}: {field} must be a string"}
     if "note" in payload and not isinstance(payload["note"], str):
         return None, info | {"error": "note must be a string"}
+    # One line each: they become items of `known_differences` in the pair file of the twins.
+    notes = payload.get("known_differences", [])
+    if not isinstance(notes, list) or not all(
+            isinstance(n, str) and n.strip() and "\n" not in n for n in notes):
+        return None, info | {"error": "known_differences must be a list of one-line strings"}
     info["cells"] = sorted(seen)
     return payload, info
+
+
+def operator_known_differences(rec: dict) -> list[str]:
+    """What the applied operator payloads of this record add to the pair file of the twins."""
+    return list(dict.fromkeys(
+        n.strip() for e in rec.get("operator_revisions") or [] if e.get("result") == "applied"
+        for n in e.get("known_differences") or []))
 
 
 async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: Path,
@@ -12184,6 +12197,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
         # the one prompt they travelled in -- the verifier's rulings are read back onto them.
         "addressed": payload.get("addressed") or [],
         "contested": payload.get("contested") or [],
+        "known_differences": payload.get("known_differences") or [],
         "applied": utcnow()}
     entries.append(entry)
     rep = apply_revision(built, payload)
