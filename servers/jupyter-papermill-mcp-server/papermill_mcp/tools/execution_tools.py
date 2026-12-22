@@ -573,8 +573,13 @@ def register_execution_tools(app: FastMCP) -> None:
             false when the progress is not measured (#5364); ``log_state``
             explains an empty log (lines per stream, capture threads,
             ``empty_reason``); ``partial_output_path`` is the partial result
-            of an interrupted in-place run.
+            of an interrupted in-place run; ``archived_partials`` lists the
+            abandoned partials of earlier runs on the same notebook that this
+            run's start moved into ``.partials-archive/`` next to the
+            notebook (never deleted).
             "logs": both streams in arrival order, plus ``log_state``.
+            ``total_lines`` counts the lines retained after the log bound;
+            the real total is ``total_lines + log_state.dropped_lines``.
         """
         try:
             logger.info(

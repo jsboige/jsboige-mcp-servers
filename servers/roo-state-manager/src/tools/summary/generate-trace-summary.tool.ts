@@ -125,7 +125,7 @@ export async function handleGenerateTraceSummary(
         const conversation = await getConversationSkeleton(args.taskId);
         if (!conversation) {
             throw new StateManagerError(
-                `Conversation avec taskId ${args.taskId} introuvable`,
+                `Conversation avec taskId ${args.taskId} introuvable — aucun squelette local ni copie dans le store PG (vérifier l'identifiant et la source)`,
                 'CONVERSATION_NOT_FOUND',
                 'GenerateTraceSummaryTool',
                 { taskId: args.taskId }

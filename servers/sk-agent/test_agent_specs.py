@@ -931,6 +931,19 @@ class TestResolveConversationSpec:
         conv = resolve_conversation_spec(self.config, spec, base)
         assert conv.max_auto_invoke_attempts == 2
 
+    def test_extends_preset_inherits_the_max_tokens_ceiling(self):
+        """roo-extensions#5514: a spec built on a capped preset keeps its ceiling."""
+        base = ConversationConfig(
+            id="base",
+            type="group_chat",
+            agents=["analyst"],
+            max_rounds=2,
+            max_tokens=8000,
+        )
+        spec = parse_conversation_spec({"extends": "base"})
+        conv = resolve_conversation_spec(self.config, spec, base)
+        assert conv.max_tokens == 8000
+
     def test_replace_agents_and_type(self):
         spec = parse_conversation_spec(
             {"agents": ["analyst", "vision-analyst"], "type": "concurrent"}
@@ -999,6 +1012,15 @@ class TestResolveConversationSpec:
         assert effective_conversation_config(conv)["max_auto_invoke_attempts"] == 2
         uncapped = ConversationConfig(id="c", agents=["analyst"])
         assert effective_conversation_config(uncapped)["max_auto_invoke_attempts"] is None
+
+    def test_effective_conversation_reports_the_max_tokens_ceiling(self):
+        """roo-extensions#5514: the response says which ceiling the turns ran under."""
+        conv = ConversationConfig(
+            id="c", type="group_chat", agents=["analyst"], max_tokens=8000
+        )
+        assert effective_conversation_config(conv)["max_tokens"] == 8000
+        uncapped = ConversationConfig(id="c", agents=["analyst"])
+        assert effective_conversation_config(uncapped)["max_tokens"] is None
 
 
 class TestConversationRunnerSpec:

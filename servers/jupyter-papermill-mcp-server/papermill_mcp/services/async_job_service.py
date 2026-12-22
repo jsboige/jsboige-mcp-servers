@@ -109,9 +109,102 @@ DRIVER_UP_STAMP = (
     "sys.version.split()[0] + ' up\\n'); sys.stderr.flush(); "
 )
 
+#: #5490 -- what the driver says while an import lasts. Four jobs on two
+#: seats stopped inside ``import papermill`` with about two seconds of CPU
+#: over ten to fifteen minutes: the two lines above name the phase, not the
+#: statement. This code runs after the start line. It wraps
+#: ``builtins.__import__`` -- one Python call per import statement of the
+#: main thread -- and keeps the stack of the statements in progress. A daemon
+#: thread looks at it every five seconds and writes one ASCII line to stderr
+#: while the stack is not empty: when what it sees has changed, and at least
+#: every fifteen seconds. The line names the import statement being run, how
+#: long it has been running, and the code running now.
+#: What the lines say: a beat that keeps moving, the import goes on; the
+#: start line and no beat in five seconds, the main thread kept the
+#: interpreter through a call that waits (the beat cannot run), or the line
+#: did not reach the capture (``capture_threads_alive``). An import that ends
+#: inside a tick leaves no line, and the papermill run itself -- no import
+#: statement in progress -- keeps the thread silent.
+#: Sent as one line (``exec`` of the text): the program stays a single
+#: ``-c`` argument, as the rest of the bootstrap. A raw string: it reads as
+#: the interpreter that runs it reads it.
+_DRIVER_HEARTBEAT_CODE = r"""
+import builtins, sys, threading, time
+_beat = {"stack": [], "t0": time.monotonic(), "main": threading.get_ident(),
+         "printed": None, "key": None}
+_import = builtins.__import__
+
+
+def _counted_import(name, globals=None, locals=None, fromlist=None, level=0):
+    if threading.get_ident() != _beat["main"]:
+        return _import(name, globals, locals, fromlist, level)
+    _beat["stack"].append((name, time.monotonic()))
+    try:
+        return _import(name, globals, locals, fromlist, level)
+    finally:
+        _beat["stack"].pop()
+
+
+def _where(frame):
+    code = frame.f_code
+    path = code.co_filename.replace("\\", "/")
+    name = code.co_name if code.co_name.startswith("<") else code.co_name + "()"
+    return "%s:%d %s" % (path[-48:], frame.f_lineno, name)
+
+
+def _beat_thread():
+    while True:
+        time.sleep(5)
+        # One slice: the main thread may pop its last entry at any moment,
+        # so the stack is never indexed after a separate emptiness check.
+        tail = _beat["stack"][-1:]
+        if not tail:
+            _beat["key"] = None
+            continue
+        try:
+            now = time.monotonic()
+            frame = sys._current_frames().get(_beat["main"])
+            where = _where(frame) if frame is not None else "no frame"
+            key = (tail[0][0], where)
+            if key == _beat["key"] and now - _beat["printed"] < 15:
+                continue
+        except Exception:
+            continue
+        line = "[papermill-driver] still importing: %s entered %.0f s ago, " \
+               "%.0f s after the start line; now %s\n" % (
+                   tail[0][0], now - tail[0][1], now - _beat["t0"], where)
+        try:
+            sys.stderr.write(line.encode("ascii", "replace").decode("ascii"))
+            sys.stderr.flush()
+        except Exception:
+            return
+        _beat["key"] = key
+        _beat["printed"] = now
+
+
+builtins.__import__ = _counted_import
+try:
+    threading.Thread(target=_beat_thread, daemon=True,
+                     name="papermill-import-beat").start()
+except Exception as error:
+    sys.stderr.write("[papermill-driver] import beat unavailable: %s\n"
+                     % type(error).__name__)
+"""
+
+#: The same text, as one ``-c`` argument (closed by ``; ``, as each part of
+#: the bootstrap is).
+DRIVER_IMPORT_HEARTBEAT = "exec(" + repr(_DRIVER_HEARTBEAT_CODE) + "); "
+
+#: #5490 -- the beat line, as the capture buffers carry it.
+_IMPORT_BEAT_RE = re.compile(
+    r"\[papermill-driver\] still importing: (?P<module>\S{1,80}) entered "
+    r"(?P<entered>\d+) s ago, (?P<after>\d+) s after the start line; "
+    r"now (?P<where>.{1,160})$"
+)
+
 #: What the driver runs instead of ``-m papermill``: the up line, the filter,
-#: the start line, then papermill the way ``-m`` starts it (``alter_sys=True``
-#: sets ``sys.argv[0]`` likewise).
+#: the start line, the import beat, then papermill the way ``-m`` starts it
+#: (``alter_sys=True`` sets ``sys.argv[0]`` likewise).
 #: ``-P`` needs Python >= 3.11 and leaves ``PYTHONPATH`` alone; ``-I`` also
 #: drops the user site and every ``PYTHON*`` variable of the environment built
 #: for the job.
@@ -119,10 +212,14 @@ DRIVER_BOOTSTRAP = (
     DRIVER_UP_STAMP
     + DRIVER_PATH_FILTER
     + DRIVER_START_STAMP
+    + DRIVER_IMPORT_HEARTBEAT
     + (
         "import runpy; runpy.run_module('papermill', run_name='__main__', alter_sys=True)"
     )
 )
+
+#: #5490 -- how long each witness started at a stop may take (seconds).
+WITNESS_TIMEOUT_S = 5
 
 #: Bornes des journaux d'un job (#5376) : un job très bavard ne fait plus
 #: croître la mémoire du serveur sans limite. Les lignes les plus anciennes
@@ -194,12 +291,28 @@ class ExecutionJob:
     #: d'environnement (aucune valeur hors ``PYTHONPATH``). Vide pour un job
     #: construit à la main ou antérieur à ce champ.
     launch: Dict[str, Any] = field(default_factory=dict)
+    #: #5490 : l'environnement même passé à ``Popen`` (aucune copie), gardé en
+    #: mémoire pour lancer les témoins d'un arrêt dans le contexte du job. Ni
+    #: lu ni rendu par un statut : il porte des clés. ``None`` pour un job
+    #: construit à la main.
+    launch_env: Optional[Dict[str, str]] = field(default=None, repr=False, compare=False)
+    #: #5490 : un arrêt de ce job est en cours (expiration ou annulation).
+    #: Un arrêt peut durer -- le temps des deux témoins, cinq secondes chacun
+    #: au plus -- ; pendant ce temps le statut est encore ``RUNNING``. Un
+    #: second appelant (une annulation pendant l'expiration) lit ce drapeau au
+    #: lieu de publier son propre statut par-dessus le premier.
+    terminating: bool = field(default=False, repr=False, compare=False)
     #: #5490 : temps CPU et threads du pilote relevés juste avant son arrêt
     #: (expiration ou annulation) -- un processus bloqué sur une
-    #: entrée/sortie attend sans consommer de CPU ; ce relevé le dit.
+    #: entrée/sortie attend sans consommer de CPU ; ce relevé le dit. Il
+    #: porte aussi les descendants vivants du pilote (``tree``) et, une fois
+    #: l'arbre arrêté, deux témoins chronométrés (``witnesses``).
     stop_snapshot: Optional[Dict[str, Any]] = None
     #: Résultat partiel d'un run interrompu quand input == output (None sinon).
     partial_output_path: Optional[str] = None
+    #: #5376 (suivi 2) : partiels abandonnés que le balayage au démarrage de CE
+    #: run a rangés dans ``.partials-archive/``, à côté du notebook cible.
+    archived_partials: List[str] = field(default_factory=list)
     #: Lignes écartées par les bornes de journal (#5376) — visible, jamais tu.
     dropped_log_lines: int = 0
     #: Lignes écartées en tête de chaque flux (#5376) : ``stdout_buffer[0]``
@@ -216,8 +329,11 @@ class ExecutionJob:
         Les deux bornes se lisent dans la même horloge (#5376). Toutes deux
         naïves : ``datetime.now()``, le même ``now`` que celui qui les a
         produites. Une seule naïve : elle est lue comme UTC, convention de ce
-        service qui écrit ses propres dates en UTC aware. Jamais de comparaison
-        naïf/aware telle quelle (``TypeError``) ni de durée négative.
+        service qui écrit ses propres dates en UTC aware — une date naïve
+        LOCALE lue ainsi glisse de l'écart avec UTC (négative en début de job
+        à l'est de UTC, ex. −3300 s à UTC+1) ; convention antérieure à #5376,
+        gardée telle quelle et attestée par un test. Jamais de comparaison
+        naïf/aware telle quelle (``TypeError``).
         """
         if not self.started_at:
             return None
@@ -467,6 +583,7 @@ class AsyncJobService:
 
             with self.lock:
                 job.process = process
+                job.launch_env = env
                 job.launch = self._describe_launch(
                     cmd, conda_python, work_dir, process.pid, env
                 )
@@ -631,7 +748,11 @@ class AsyncJobService:
         donne les deux temps, le nombre de threads et la part de CPU sur la
         durée du job -- de quoi lire « il attendait » sans le confondre avec
         « il calculait ». ``None`` quand le processus n'existe pas ou que
-        psutil manque : aucune mesure n'est inventée.
+        psutil manque : aucune mesure n'est inventée. Quand le pilote a des
+        descendants vivants, ``tree`` les porte (``_tree_reading``) et
+        ``reading`` lit l'arbre entier, avec ``tree_cpu_s`` et
+        ``tree_cpu_share`` ; ``cpu_user_s``, ``cpu_system_s`` et
+        ``cpu_share`` restent ceux du pilote seul.
 
         Ne lève jamais : une lecture ou une valeur qui ne s'y prête pas rend
         ``None``. Le relevé est une observation ; appelé depuis ``_terminate_job``,
@@ -664,18 +785,91 @@ class AsyncJobService:
             "threads": threads,
             "status": status,
         }
+        # #5490 : sous un venv de Windows ``python.exe`` est un lanceur -- le
+        # vrai interpréteur est son fils (mesuré sur un siège : lanceur à
+        # 0,047 s de CPU, fils à 2 094 s). Le pilote seul peut donc lire « il
+        # attendait » pendant que l'interpréteur calcule : le relevé lit aussi
+        # les descendants vivants, et la lecture suit l'arbre entier.
+        tree_reading = self._tree_reading(job, child)
+        tree = tree_reading[0] if tree_reading is not None else None
+        not_read = tree_reading[1] if tree_reading is not None else 0
+        if tree is not None:
+            snapshot["tree"] = tree
+            if not_read:
+                snapshot["tree_not_read"] = not_read
         if elapsed:
             total_s = user_s + system_s
             snapshot["cpu_share"] = round(total_s / elapsed, 4)
-            snapshot["reading"] = (
-                f"{total_s:.3f} s of CPU over {elapsed:.1f} s: "
-                + (
-                    "the process was waiting, not running Python code"
-                    if total_s < 0.25
-                    else "the process did run code"
+            if tree:
+                tree_s = total_s + sum(
+                    entry["cpu_user_s"] + entry["cpu_system_s"] for entry in tree
                 )
-            )
+                snapshot["tree_cpu_s"] = round(tree_s, 3)
+                snapshot["tree_cpu_share"] = round(tree_s / elapsed, 4)
+                snapshot["reading"] = (
+                    f"{tree_s:.3f} s of CPU over {elapsed:.1f} s in the driver's "
+                    f"process tree ({len(tree) + 1} processes read"
+                    f"{f', {not_read} not read' if not_read else ''}; the driver pid "
+                    f"itself {total_s:.3f} s): "
+                    + (
+                        "the tree was waiting, not running code"
+                        if tree_s < 0.25
+                        else "the tree did run code"
+                    )
+                )
+            else:
+                snapshot["reading"] = (
+                    f"{total_s:.3f} s of CPU over {elapsed:.1f} s: "
+                    + (
+                        "the process was waiting, not running Python code"
+                        if total_s < 0.25
+                        else "the process did run code"
+                    )
+                )
         return snapshot
+
+    def _tree_reading(
+        self, job: ExecutionJob, child: Any
+    ) -> Optional[Tuple[List[Dict[str, Any]], int]]:
+        """Temps CPU et threads des descendants vivants du pilote (#5490).
+
+        Le pilote lui-même reste le relevé de ``_process_snapshot`` ; ici ses
+        fils, petits-fils... tels qu'ils sont à l'instant de l'arrêt. Rend
+        ``(descendants lus, refusés)`` : une liste vide, aucun descendant lu ;
+        ``refusés`` compte les descendants qu'un refus d'accès a empêchés de
+        lire -- ils manquent aux totaux, et le relevé le dit plutôt que de
+        laisser croire qu'ils étaient absents. ``None`` : l'arbre n'a pas pu
+        être lu -- rien n'est inventé. Un descendant disparu entre le listage
+        et la lecture a simplement fini. Ne lève jamais.
+        """
+        if psutil is None:
+            return None
+        entries: List[Dict[str, Any]] = []
+        denied = 0
+        try:
+            for proc in child.children(recursive=True):
+                try:
+                    with proc.oneshot():
+                        cpu = proc.cpu_times()
+                        entry = {
+                            "pid": int(proc.pid),
+                            "parent_pid": int(proc.ppid()),
+                            "name": str(proc.name())[:80],
+                            "cpu_user_s": round(float(cpu.user), 3),
+                            "cpu_system_s": round(float(cpu.system), 3),
+                            "threads": int(proc.num_threads()),
+                            "status": proc.status(),
+                        }
+                except psutil.NoSuchProcess:
+                    continue
+                except psutil.AccessDenied:
+                    denied += 1
+                    continue
+                entries.append(entry)
+        except Exception as e:  # pragma: no cover - plateforme
+            logger.warning(f"Cannot read the process tree of job {job.job_id}: {e}")
+            return None
+        return entries, denied
 
     def _driver_phase(self, job: ExecutionJob) -> Optional[str]:
         """Où le pilote s'est arrêté, lu dans ses propres marques (#5490).
@@ -708,6 +902,36 @@ class AsyncJobService:
             return "path-filter"
         return "not-up"
 
+    def _last_import_beat(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
+        """Le dernier battement d'import du pilote, lu dans ses lignes (#5490).
+
+        Écrit par le pilote pendant qu'une instruction ``import`` est en
+        cours (``_DRIVER_HEARTBEAT_CODE``), une ligne toutes les cinq
+        secondes au plus vite : elle nomme l'instruction, depuis quand elle
+        tourne, et le code qui tourne maintenant. ``None`` quand le tampon
+        n'en porte aucune -- un import fini dans le premier battement, ou un
+        pilote qui n'a pas démarré.
+        """
+        beats = [
+            line
+            for line in job.stderr_buffer
+            if "[papermill-driver] still importing: " in line
+        ]
+        if not beats:
+            return None
+        reading: Dict[str, Any] = {"lines": len(beats)}
+        match = _IMPORT_BEAT_RE.search(beats[-1])
+        if match is None:
+            reading["readable"] = False
+            return reading
+        reading.update(
+            module=match.group("module"),
+            entered_s=int(match.group("entered")),
+            after_start_s=int(match.group("after")),
+            now=match.group("where"),
+        )
+        return reading
+
     def _run_output_path(self, job: ExecutionJob, final_output: Path) -> Path:
         """
         Chemin vers lequel papermill écrit (#5364).
@@ -726,17 +950,25 @@ class AsyncJobService:
 
         ``input == output`` couvre le même fichier atteint par un autre nom :
         un lien physique (``os.link``) a deux chemins résolus distincts mais
-        une seule cible sur disque (#5376).
+        une seule cible sur disque (#5376). Entrée A, sortie B liée à A : à la
+        promotion, B reçoit le nouveau notebook et A garde l'ancien — le lien
+        est rompu, décidé ainsi (l'entrée n'est jamais réécrite ; suivi 3 de
+        la revue ms#2176).
+
+        Le balayage des partiels abandonnés rend les chemins archivés : ils
+        restent sur le job (``archived_partials``) et l'action ``status`` les
+        rend (suivi 2 de la revue ms#2176).
         """
         same_file = self._same_file(final_output, Path(job.input_path))
         if same_file:
-            self._sweep_stale_partials(final_output)
+            job.archived_partials = self._sweep_stale_partials(final_output)
             partial = final_output.with_name(
                 f"{final_output.stem}.partial-{job.job_id}.ipynb"
             )
             job.partial_output_path = str(partial)
             return partial
         job.partial_output_path = None
+        job.archived_partials = []
         return final_output
 
     @staticmethod
@@ -1049,6 +1281,13 @@ class AsyncJobService:
             error_message: Message d'erreur
         """
         try:
+            # #5490 : un seul arrêt à la fois par job. Le second (une
+            # annulation qui arrive pendant que l'expiration relève le
+            # contexte et lance les témoins) ne publie pas son statut.
+            with self.lock:
+                if job.terminating:
+                    return
+                job.terminating = True
             # #5490 : le processus est ouvert une fois, avant son arrêt -- temps
             # CPU et threads pour le relevé, arbre pour les descendants. Un
             # relevé qui ne se fait pas rend None : il n'empêche jamais l'arrêt.
@@ -1071,6 +1310,11 @@ class AsyncJobService:
 
                 self._kill_survivors(job, descendants)
 
+                # #5490 : deux témoins chronométrés dans le contexte du job,
+                # une fois son arbre arrêté. Une observation : elle n'arrête
+                # jamais l'arrêt, et n'a lieu que pour un job vraiment arrêté.
+                self._record_stop_witnesses(job)
+
             with self.lock:
                 job.status = status
                 job.error_message = error_message
@@ -1080,6 +1324,175 @@ class AsyncJobService:
 
         except Exception as e:
             logger.error(f"Error terminating job {job.job_id}: {e}")
+            with self.lock:
+                # L'arrêt n'a pas abouti : un nouvel essai (annulation) reste
+                # possible, le drapeau ne doit pas le refuser.
+                job.terminating = False
+
+    def _witness_shell(self) -> Optional[List[str]]:
+        """La commande la plus courte du siège : ``cmd /d /c exit`` (un shell POSIX ailleurs).
+
+        ``None`` sous Windows sans ``ComSpec`` lisible : le témoin n'a pas
+        lieu, il est dit absent -- jamais remplacé par un autre programme.
+        """
+        if os.name != "nt":
+            return ["/bin/sh", "-c", "exit"]
+        comspec = os.environ.get("ComSpec") or ""
+        if comspec and Path(comspec).is_file():
+            return [comspec, "/d", "/c", "exit"]
+        return None
+
+    def _run_witness(
+        self, argv: List[str], cwd: str, env: Dict[str, str]
+    ) -> Dict[str, Any]:
+        """Lance un témoin et le chronomètre, borné par ``WITNESS_TIMEOUT_S``.
+
+        Ne lève jamais. ``timed_out`` : le témoin n'a pas fini dans la borne,
+        il a été tué avec ses descendants -- c'est une mesure, pas un échec
+        du relevé. Un lancement qui échoue rend ``{"error": <type>}`` : la
+        lecture dit que le témoin n'a pas été lancé. Une erreur après le
+        lancement rend ``{"error": <type>, "launched": True}`` : lancé, puis
+        pas lu -- les deux cas ne se lisent pas pareil. Un processus qui ne
+        rend pas un code de sortie entier (banc : ``Popen`` remplacé) rend
+        ``{"error": "NotAProcess"}``.
+        """
+        start = time.monotonic()
+        try:
+            witness = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as e:  # le relevé ne casse jamais l'arrêt
+            return {"error": type(e).__name__}
+        try:
+            witness.wait(timeout=WITNESS_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            elapsed_s = round(time.monotonic() - start, 2)
+            self._kill_witness(witness)
+            return {"timed_out": True, "elapsed_s": elapsed_s}
+        except Exception as e:
+            self._kill_witness(witness)
+            return {"error": type(e).__name__, "launched": True}
+        if not isinstance(witness.returncode, int):
+            return {"error": "NotAProcess"}
+        return {
+            "returncode": witness.returncode,
+            "elapsed_s": round(time.monotonic() - start, 3),
+        }
+
+    def _kill_witness(self, witness: Any) -> None:
+        """Tue un témoin et ses descendants ; ne lève jamais.
+
+        Sous un venv de Windows ``python.exe`` est un lanceur : ``kill()``
+        ne tue que lui, et l'interpréteur -- son fils -- reste vivant, avec
+        ce qu'il a lancé. Les descendants sont tués avant le père, comme
+        pour l'arbre d'un job (#5364). Sans ``psutil``, ou sur un faux
+        processus (banc) : ``kill()`` seul.
+        """
+        if psutil is not None and isinstance(getattr(witness, "pid", None), int):
+            try:
+                for child in psutil.Process(witness.pid).children(recursive=True):
+                    try:
+                        child.kill()
+                    except psutil.Error:
+                        continue
+            except psutil.Error:
+                pass
+        try:
+            witness.kill()
+            witness.poll()  # le témoin est récupéré s'il est déjà mort
+        except Exception:
+            pass
+
+    @staticmethod
+    def _witness_text(entry: Optional[Dict[str, Any]]) -> str:
+        if entry is None:
+            return "not launched on this platform"
+        if "error" in entry:
+            if entry.get("launched"):
+                return f"launched, then not read ({entry['error']})"
+            return f"not launched ({entry['error']})"
+        if entry.get("timed_out"):
+            return f"did not end within {WITNESS_TIMEOUT_S} s (killed with its children)"
+        return f"ended in {entry['elapsed_s']:.2f} s (return code {entry['returncode']})"
+
+    def _stop_witnesses(self, job: ExecutionJob) -> Optional[Dict[str, Any]]:
+        """Deux témoins chronométrés, dans le contexte du job arrêté (#5490).
+
+        Quatre jobs de deux sièges se sont arrêtés avant leur première ligne
+        (``not-up``) : un seul processus, 0 s de CPU, pendant 120 à 600 s,
+        alors qu'à la main, depuis un shell, le même interpréteur démarre en
+        0,1 s. Ce qui manquait : une mesure prise **dans le contexte du
+        job** -- son dossier de travail, l'environnement même passé à
+        ``Popen`` (variables conda, ``PYTHONPATH``, ``PATH`` reconstruit) --
+        au moment de l'arrêt. Chaque témoin a la borne ``WITNESS_TIMEOUT_S`` :
+
+        - ``shell`` : ``cmd /d /c exit`` -- créer un processus ici, rien d'autre ;
+        - ``interpreter`` : l'interpréteur résolu du job, ``-c pass`` -- son
+          démarrage jusqu'à sa première instruction (site, ``.pth``,
+          ``PYTHONPATH``), qui est exactement ce que le pilote n'a pas fait.
+
+        Les deux finissent en une fraction de seconde sur un siège sain. Un
+        shell qui ne finit pas : ce n'est pas papermill. Un shell qui finit
+        et un interpréteur qui ne finit pas : le démarrage de l'interpréteur
+        dans cet environnement est à regarder, avant papermill. Les témoins
+        tournent après l'arrêt du processus du job (ses descendants sont tués
+        au mieux ; le texte ne promet pas qu'ils ont disparu), sans lire son
+        entrée standard : c'est le contexte de lancement qui est testé, pas
+        ``stdin`` (écarté en banc, c.74). Un témoin qui dépasse sa borne est
+        tué avec ses descendants (``_kill_witness``). ``None`` quand le job
+        n'a pas de contexte de lancement (construit à la main, antérieur) :
+        rien n'est inventé.
+        """
+        launch = job.launch
+        cwd = launch.get("cwd")
+        interpreter = launch.get("interpreter")
+        if not cwd or not interpreter or job.launch_env is None:
+            return None
+        result: Dict[str, Any] = {}
+        shell = self._witness_shell()
+        if shell is not None:
+            result["shell"] = self._run_witness(shell, cwd, job.launch_env)
+        result["interpreter"] = self._run_witness(
+            [interpreter, "-c", "pass"], cwd, job.launch_env
+        )
+        result["reading"] = self._witness_reading(result)
+        return result
+
+    def _witness_reading(self, result: Dict[str, Any]) -> str:
+        shell = result.get("shell")
+        interpreter = result.get("interpreter")
+        text = "measured after the stop, in the job's folder and environment: "
+        if shell is not None:
+            text += f"the shell command {self._witness_text(shell)}; "
+        text += f"the job's interpreter running pass {self._witness_text(interpreter)}"
+        if interpreter is not None and interpreter.get("timed_out"):
+            text += (
+                " -- look at the interpreter's own start, before papermill, "
+                "for this job's empty log"
+            )
+        elif shell is not None and shell.get("timed_out"):
+            text += " -- the seat was not ending even a shell command here"
+        return text
+
+    def _record_stop_witnesses(self, job: ExecutionJob) -> None:
+        """Range les témoins d'arrêt dans le relevé du job ; ne lève jamais."""
+        try:
+            witnesses = self._stop_witnesses(job)
+        except Exception as e:  # pragma: no cover - plateforme
+            logger.warning(f"Cannot run the stop witnesses of job {job.job_id}: {e}")
+            return
+        if witnesses is None:
+            return
+        if job.stop_snapshot is None:
+            # Le processus ne se lisait pas (psutil absent, accès refusé) :
+            # le relevé porte ce qui a été mesuré, et rien d'autre.
+            job.stop_snapshot = {}
+        job.stop_snapshot["witnesses"] = witnesses
 
     def get_execution_status(self, job_id: str) -> Dict[str, Any]:
         """
@@ -1207,6 +1620,18 @@ class AsyncJobService:
                 return {
                     "success": False,
                     "error": f"Job {job_id} is not cancelable (status: {job.status.value})",
+                    "job_id": job_id,
+                    "status": job.status.value,
+                }
+
+            if job.terminating:
+                # #5490 : l'expiration arrête déjà ce job (témoins en cours) ;
+                # son statut va être publié. Un « annulé » rendu ici serait
+                # démenti par ce statut.
+                return {
+                    "success": False,
+                    "error": f"Job {job_id} is already being stopped "
+                    "(timeout or cancellation in progress)",
                     "job_id": job_id,
                     "status": job.status.value,
                 }
@@ -1703,6 +2128,8 @@ class AsyncJobService:
             "process_started": job.process is not None,
             # #5490 : où le pilote s'est arrêté (marques « up » / « started »)
             "driver_phase": self._driver_phase(job),
+            # #5490 : le dernier battement d'import du pilote (None sans battement)
+            "driver_import": self._last_import_beat(job),
             "empty_reason": empty_reason,
             "capture_note": capture_note,
         }
@@ -1804,6 +2231,8 @@ class AsyncJobService:
                 # #5364 : résultat partiel (run interrompu avec input == output)
                 # et état de capture — un journal vide y trouve son explication.
                 "partial_output_path": self._existing_partial_output(job),
+                # #5376 (suivi 2) : partiels abandonnés archivés au démarrage.
+                "archived_partials": list(job.archived_partials),
                 # #5490 : contexte de lancement et relevé du processus à
                 # l'arrêt (None : job antérieur, construit à la main, ou
                 # processus jamais démarré).
@@ -1850,7 +2279,10 @@ class AsyncJobService:
             log_tail: Nombre de lignes à retourner (None = toutes)
 
         Returns:
-            Dictionary au format Phase 4
+            Dictionary au format Phase 4. ``total_lines`` compte les lignes
+            RETENUES après la borne de journal (#5376) ; le total réel est
+            ``total_lines + log_state.dropped_lines``. Le nom précède la
+            borne, gardé pour les clients (suivi 5 de la revue ms#2176).
         """
         with self.lock:
             if job_id not in self.jobs:
@@ -1897,6 +2329,13 @@ class AsyncJobService:
             if job.status not in [JobStatus.PENDING, JobStatus.RUNNING]:
                 raise ValueError(
                     f"Cannot cancel job '{job_id}' with status '{job.status.value}'"
+                )
+
+            if job.terminating:
+                # #5490 : un arrêt est déjà en cours (expiration) ; il publiera
+                # son propre statut.
+                raise ValueError(
+                    f"Cannot cancel job '{job_id}': a stop is already in progress"
                 )
 
             # Terminer le job
