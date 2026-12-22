@@ -1082,6 +1082,7 @@ class JupyterManager:
                     None,
                     lambda: subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         timeout=10,
                     ),

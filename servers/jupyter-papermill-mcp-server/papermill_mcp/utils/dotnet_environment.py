@@ -47,7 +47,11 @@ class DotNetEnvironmentInjector:
                 else:
                     # Fallback: essayer de detecter via 'dotnet --info'
                     result = subprocess.run(
-                        ["dotnet", "--info"], capture_output=True, text=True, timeout=10
+                        ["dotnet", "--info"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
                     )
                     if result.returncode == 0:
                         for line in result.stdout.split("\n"):
@@ -105,7 +109,11 @@ class DotNetEnvironmentInjector:
         """Detecte la version SDK .NET actuellement active."""
         try:
             result = subprocess.run(
-                ["dotnet", "--version"], capture_output=True, text=True, timeout=5
+                ["dotnet", "--version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=5,
             )
             if result.returncode == 0:
                 version = result.stdout.strip()
