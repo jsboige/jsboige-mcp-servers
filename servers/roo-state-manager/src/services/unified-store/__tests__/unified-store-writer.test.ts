@@ -471,6 +471,50 @@ describe('PgUnifiedStoreWriter', () => {
       ]);
       expect(toolCallsParam[1]).toContain('read_file');
     });
+
+    /**
+     * #5294 — an object KEY carrying a NUL was refused like a value. Measured on
+     * the heal of po-2027 (21/12): one assistant row, `tool_calls[0].parameters`
+     * with a NUL as the first character of a key, `[PG-ROW-REFUSED]`.
+     */
+    test('a NUL or a lone surrogate in an object key never reaches the jsonb bind, and no key is lost', async () => {
+      const writer = createWriter();
+      await writer.init();
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const parameters = { '\x00path': 'a\x00', 'cut\uD83D': { '\x00deep': 1 }, '\uFFFDpath': 'kept', ok: true };
+      await writer.upsertMessages([createMessageRow({ seq: 0, tool_calls: [{ name: 'bash', parameters }] })]);
+
+      const unnestCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('UNNEST')
+      );
+      const [json] = unnestCall![1][5] as string[];
+      expect(json).not.toMatch(/\\u0000|\\ud[89a-f][0-9a-f]{2}/i);
+      expect(JSON.parse(json)).toEqual([
+        {
+          name: 'bash',
+          // `\x00path` would land on the existing `\uFFFDpath`: both stay.
+          parameters: { '\uFFFDpath\uFFFD': 'a\uFFFD', 'cut\uFFFD': { '\uFFFDdeep': 1 }, '\uFFFDpath': 'kept', ok: true },
+        },
+      ]);
+      expect(writer.getMetrics().nulSanitized).toBe(3);
+      // The caller's object is not modified.
+      expect(Object.keys(parameters)[0]).toBe('\x00path');
+      warn.mockRestore();
+    });
+
+    test('an object whose keys are clean is serialized unchanged, key order included', async () => {
+      const writer = createWriter();
+      await writer.init();
+      const tool_calls = [{ name: 'bash', parameters: { z: 1, a: [null, { b: 'x' }], when: new Date(0) } }];
+
+      await writer.upsertMessages([createMessageRow({ seq: 0, tool_calls })]);
+
+      const unnestCall = mockQuery.mock.calls.find(
+        c => typeof c[0] === 'string' && c[0].includes('UNNEST')
+      );
+      expect((unnestCall![1][5] as string[])[0]).toBe(JSON.stringify(tool_calls));
+    });
   });
 
   // ─── Retry + Circuit Breaker ────────────────────────────────────
