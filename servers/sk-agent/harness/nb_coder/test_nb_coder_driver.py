@@ -2058,3 +2058,26 @@ def test_the_wire_set_is_the_collector_replayed(tmp_path):
         assert predicted == [], predicted
     finally:
         srv.shutdown()
+
+
+def test_the_worktree_is_read_beside_the_verifier_once_and_only_to_deliver(tmp_path, monkeypatch):
+    """22/12: the delivery's files are opened while the model verifies. The thread is over
+    before stage 4 returns (nothing may hold a file open when stage 5 moves the worktree)."""
+    from types import SimpleNamespace
+    seen = []
+    fake = SimpleNamespace(warm_worktree=lambda p: seen.append(p) or {"files": 3, "elapsed_s": 0.1})
+    monkeypatch.setattr(d, "_load_integrate_module", lambda: fake)
+    rec = {"stages": {"worktree": {"path": str(tmp_path)}}}
+    assert d.warm_worktree_beside(SimpleNamespace(max_stage=4), rec) is None and not seen
+    d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec).join(30)
+    assert seen == [tmp_path] and rec["stages"]["worktree_warm"] == {"files": 3, "elapsed_s": 0.1}
+    assert d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec) is None   # once per run
+    assert d.warm_worktree_beside(SimpleNamespace(max_stage=5),
+                                  {"stages": {"worktree": {"path": str(tmp_path / "no")}}}) is None
+
+    def boom(path):
+        raise RuntimeError("no")
+    fake.warm_worktree = boom
+    rec = {"stages": {"worktree": {"path": str(tmp_path)}}}
+    d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec).join(30)
+    assert rec["stages"]["worktree_warm"] == {"error": "RuntimeError: no"}

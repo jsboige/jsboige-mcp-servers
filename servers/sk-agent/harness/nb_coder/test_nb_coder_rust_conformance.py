@@ -308,7 +308,8 @@ def test_guard_replayed_only_when_the_entry_exists(tmp_path, monkeypatch):
     seen.clear()
     guards = nbci.replay_guards(tmp_path, RS)
     assert guards[-1]["guard"] == "rust-conformance"
-    assert seen[-1] == [nbci.CONFORMANCE_CHECKER, "--entry", "demo-01-thing.yaml"]
+    # side by side since 22/12: the calls may land in any order, the rows may not
+    assert [nbci.CONFORMANCE_CHECKER, "--entry", "demo-01-thing.yaml"] in seen
     assert "rust-conformance" not in [g["guard"] for g in nbci.replay_guards(tmp_path)]
 
 

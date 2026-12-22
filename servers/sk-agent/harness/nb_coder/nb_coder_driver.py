@@ -59,6 +59,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tokenize
 import traceback
@@ -9005,6 +9006,35 @@ def identity_line(identity: dict | None) -> str:
     return head
 
 
+def warm_worktree(nbci, path: Path) -> dict:
+    """`nb_coder_integrate.warm_worktree`, whose failure is recorded and stops nothing."""
+    try:
+        return nbci.warm_worktree(path)
+    except Exception as e:                        # an optimisation, never a blocker
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def warm_worktree_beside(args, rec: dict):
+    """The delivery's files read while the model verifies (`nb_coder_integrate.warm_worktree`).
+
+    Once per run, and only when this run can deliver. Returns the thread to join before
+    anything moves the worktree, or None. The verifier takes minutes and the read seconds:
+    the join costs nothing."""
+    stages = rec.get("stages") or {}
+    if (getattr(args, "max_stage", None) or 0) < 5 or "worktree_warm" in stages:
+        return None
+    path = Path((stages.get("worktree") or {}).get("path") or "")
+    if path == Path("") or not path.is_dir():
+        return None
+    stages["worktree_warm"] = out = {}
+
+    nbci = _load_integrate_module()
+    thread = threading.Thread(target=lambda: out.update(warm_worktree(nbci, path)),
+                              name="worktree-warm", daemon=True)
+    thread.start()
+    return thread
+
+
 def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
                   prior: dict | None = None) -> None:
     """Stage 4 — the independent verifier runs as a SEPARATE process and agent
@@ -9042,6 +9072,7 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         prior_p.write_text(json.dumps(prior, ensure_ascii=False), encoding="utf-8")
         cmd += ["--prior", str(prior_p)]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}   # the child prints non-ASCII JSON
+    warming = warm_worktree_beside(args, rec)
     t0 = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
@@ -9049,6 +9080,9 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         rc, out = p.returncode, (p.stdout or p.stderr or "")
     except subprocess.TimeoutExpired:
         rc, out = 2, "verify subprocess timeout"
+    finally:
+        if warming:
+            warming.join()
     entry: dict = {"rc": rc, "agent": args.verifier_agent,
                    "elapsed_s": round(time.time() - t0, 1), "tail": out.strip()[-1500:]}
     if stale:
@@ -10438,6 +10472,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src_twin:
         try:
             nbci = _load_integrate_module()
+            # what the base refresh or the restored worktree brought: seconds when stage 4
+            # already read the rest, the whole read when this run had no stage 4
+            entry["worktree_warm"] = warm_worktree(nbci, wt_path)
             integ = nbci.integrate(wt_path, nb_rel, str(src_twin),
                                    spec_body=(issue.get("body")
                                               if isinstance(issue, dict) else None),
