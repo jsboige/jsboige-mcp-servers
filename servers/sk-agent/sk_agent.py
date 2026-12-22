@@ -270,7 +270,10 @@ async def _fetch_review_diff(repo: str, pr_number: int) -> dict[str, Any]:
     diff = re.sub(
         r"<(\s*/?\s*)pr_diff(\s*)>", r"<\1pr_diff_\2>", raw, flags=re.IGNORECASE
     )
-    truncated = total > TIER1_DIFF_MAX_CHARS
+    # The cut is decided on the text that is injected (the rewrite made it up
+    # to one character per marker longer), so a diff that is not cut never
+    # exceeds the bound (NanoClaw review of ms#2317, P3).
+    truncated = len(diff) > TIER1_DIFF_MAX_CHARS
     if truncated:
         cut = diff.rfind("\n", 0, TIER1_DIFF_MAX_CHARS)
         diff = diff[: cut if cut > 0 else TIER1_DIFF_MAX_CHARS]
@@ -4805,11 +4808,16 @@ _REVIEW_VERDICT_FIELD = re.compile(r"\bverdict[\"'*\s]*[:=]", re.IGNORECASE)
 
 # roo-extensions#5335: the VALUE of that field, to refuse an APPROVE on a
 # truncated diff. The JSON key first — a `verdict:` quoted inside another
-# string is not the key — else a `Verdict: APPROVE` line's first word.
+# string is not the key — else a `Verdict: APPROVE` line's first word. The
+# label and the word may be separated by any non-word run, a line break
+# included (`**Verdict:**` then `APPROVE` below), so both readers agree on a
+# decorated value: its verdict is its first word (NanoClaw review of
+# ms#2317, P2).
 _REVIEW_VERDICT_JSON = re.compile(r'"verdict"\s*:\s*"([^"]*)"', re.IGNORECASE)
 _REVIEW_VERDICT_LINE = re.compile(
-    r"(?<![A-Za-z])verdict[\"'*\s]*[:=][^\w\n]*([A-Za-z]+)", re.IGNORECASE
+    r"(?<![A-Za-z])verdict[\"'*\s]*[:=][^\w]*([A-Za-z]+)", re.IGNORECASE
 )
+_REVIEW_VERDICT_WORD = re.compile(r"\W*([A-Za-z]+)")
 
 
 def _review_verdict(text: str) -> str:
@@ -4817,7 +4825,10 @@ def _review_verdict(text: str) -> str:
     found = (
         _REVIEW_VERDICT_JSON.search(text) or _REVIEW_VERDICT_LINE.search(text)
     )
-    return found.group(1).strip().upper() if found else ""
+    if not found:
+        return ""
+    word = _REVIEW_VERDICT_WORD.match(found.group(1))
+    return word.group(1).upper() if word else ""
 
 
 @mcp_server.tool()
@@ -4861,7 +4872,7 @@ async def review_pr(
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
         timeout), no_verdict (a tier >= 2 conversation answered without one;
-raw_response keeps its text), truncated (a tier >= 2 completion
+        raw_response keeps its text), truncated (a tier >= 2 completion
         stopped at its output cap; with truncated_agent, max_tokens and the
         usage of that completion), approve_on_truncated_diff (the verdict
         field reads APPROVE on a cut diff — raw_response keeps its text),
