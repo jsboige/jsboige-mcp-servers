@@ -342,6 +342,32 @@ def content_verdict_class(verdict: str | None) -> bool:
     return v in _CONTENT_VERDICTS or v.startswith(("gates-failed", "built-execution-failed"))
 
 
+# GitHub answers a pull request read with the PREVIOUS head for a while after a push (22/12:
+# 3 of 4 revisions, PR #33640, #33642 and #33648). Read once, the successful push was
+# recorded `pr-revision-read-failed` and the PR kept neither its revision section nor its
+# [DELIVERED] marker.
+PR_HEAD_WAITS_S = (0, 5, 10, 20, 40, 60)
+
+
+def read_pr_after_push(slug: str, number: int, pushed_sha: str,
+                       token: str | None) -> tuple[int, str]:
+    """The PR once GitHub shows the pushed head, or its last answer when it never does.
+
+    A PR that is no longer open answers at once: waiting would not change it."""
+    rc, out = 1, ""
+    for wait in PR_HEAD_WAITS_S:
+        if wait:
+            time.sleep(wait)
+        rc, out = gh(["api", f"repos/{slug}/pulls/{number}"], token, timeout=120)
+        try:
+            live = json.loads(out) if rc == 0 else {}
+            if live.get("state", "open") != "open" or (live.get("head") or {}).get("sha") == pushed_sha:
+                break
+        except (ValueError, AttributeError):
+            pass
+    return rc, out
+
+
 def note_content_verdict(rec: dict, verdict: str) -> str:
     """Set the run's verdict, remembering it when it judges the artifact."""
     rec["verdict"] = verdict
@@ -10519,7 +10545,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         slug, number = pr_revision["repo"], pr_revision["number"]
         entry.update({"number": number, "url": pr_revision.get("url"), "repo": slug})
         rec["pr_revision"] = {**pr_revision, "pushed_sha": entry["head_sha"]}
-        rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], token, timeout=120)
+        rc, output = read_pr_after_push(slug, number, entry["head_sha"], token)
         try:
             live = json.loads(output) if rc == 0 else {}
             body = live.get("body")

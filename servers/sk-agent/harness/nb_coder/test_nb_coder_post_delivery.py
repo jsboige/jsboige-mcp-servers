@@ -542,6 +542,7 @@ def test_revision_read_failure_preserves_the_pushed_head(monkeypatch, tmp_path):
             return 1, "unavailable"
         return original(argv, token, timeout)
     monkeypatch.setattr(D, "gh", gh)
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
     result = _resume(args)
     assert result["verdict"] == "pr-revision-read-failed"
     assert result["pr_revision"]["pushed_sha"] == NEW
