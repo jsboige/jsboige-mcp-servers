@@ -20,7 +20,7 @@ Ported from the lane-local feeder/feeder.py (#1913). Preserved, each one a regre
   is skipped;
 * trap 1 — a grain the scheduler already knows is never re-fed, ``withdrawn`` included
   (``skip already-known``); re-offering needs ``"retry": N+1`` where N is the generation
-  recorded in the scheduler state. The scheduler re-offers only ``failed`` (a re-added
+  recorded in the scheduler state. The scheduler re-offers ``failed`` and ``superseded`` (a re-added
   ``withdrawn`` line is requeued by its own explicit re-add branch); a generation raised on
   any other status is absorbed there, and this feeder does not pretend otherwise;
 * trap 2 — every retry path re-ADDS the queue line when it left the queue and remembers it
@@ -339,11 +339,21 @@ class Feeder:
         return v, leaf.reject_reason(v, item)
 
     # ---------------------------------------------------------------- measures
+    def ended(self, k: tuple, v: dict) -> bool:
+        """The scheduler closed the grain AFTER this feeder's last write of its line.
+
+        Both stamps are cut to the second. A driver takes minutes, so an equal stamp is the
+        previous end of a grain just retried -- except on ``superseded``, which the scheduler
+        writes at its next tick without any launch, possibly within the same second. Read as
+        "not ended yet", that grain held a CAP slot until the feeder's 24 h bound (review
+        ms#2323, F1)."""
+        fin, fed = (v.get("finished") or "")[:19], self.started.get(k, "")
+        return fin > fed or (v.get("status") == SUPERSEDED and bool(fin) and fin == fed)
+
     def reoffer(self, k: tuple, st: dict) -> bool:
         """Retried by the feeder, the scheduler not yet."""
         v = st.get(k, {})
-        return (v.get("status") in REOFFERABLE
-                and (v.get("finished") or "")[:19] <= self.started.get(k, ""))
+        return v.get("status") in REOFFERABLE and not self.ended(k, v)
 
     def count_inflight(self, st: dict) -> int:
         """Grains holding a conveyor slot right now (trap 3: ``deferred`` is excluded — it
@@ -463,8 +473,7 @@ class Feeder:
     def end_of_grain_scan(self, st: dict) -> int | None:
         for k in sorted(self.fed):
             v = st.get(k)
-            if v and v.get("status") in REOFFERABLE and \
-                    (v.get("finished") or "")[:19] > self.started.get(k, ""):
+            if v and v.get("status") in REOFFERABLE and self.ended(k, v):
                 lv = str(v.get("last_verdict") or "")
                 if v.get("status") == SUPERSEDED:
                     # Delivered on main, by us or by another lane: neither a content failure

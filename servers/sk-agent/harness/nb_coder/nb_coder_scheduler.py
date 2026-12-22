@@ -2612,6 +2612,8 @@ class Scheduler:
 
     def _superseded_by(self, item: dict, g: dict) -> dict | None:
         """What already delivers this creation on origin/main, or None to launch."""
+        if item.get("revise_from") or item.get("verify_from"):
+            return None                 # a resume, whatever the scheduler's --source-nb says
         if not (item.get("from_spec") or item.get("source_nb", self.args.source_nb)):
             return None                 # a correction needs its target there
         if g.get("resume_from") or g.get("deliver_from"):
@@ -2750,6 +2752,11 @@ class Scheduler:
                                 "superseded_by": by,
                                 "last_verdict": f"{SUPERSEDED_STATUS}:{by['where']}:"
                                                 f"{by['paths'][0]}"})
+                            if grain.get("attempts", 0) > 0:
+                                # launched, deferred, and delivered elsewhere meanwhile: the
+                                # claim of that launch and its tree end with the grain
+                                self._release_claim(key, item, grain["last_verdict"])
+                                self._release_worktree(key, item)
                         continue
                     # The seat's semaphore (28/11): a slot is taken BEFORE the launch,
                     # and a seat that is full waits this tick (nothing is launched, the
