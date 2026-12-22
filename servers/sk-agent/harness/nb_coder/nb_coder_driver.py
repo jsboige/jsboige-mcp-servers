@@ -1384,16 +1384,36 @@ def only_missing_files(porcelain: str) -> bool:
     return bool(lines) and all(ln[:2] == " D" for ln in lines)
 
 
+def _registration_gone(dest: Path) -> bool:
+    """True when `dest/.git` points at a registration that no longer exists.
+
+    A forced removal unregisters the tree first and deletes the folder after: killed, or
+    stopped by an open handle on `.git`, it leaves a folder git itself no longer knows.
+    Read from the file, not from git's message (it is localised)."""
+    try:
+        text = (dest / ".git").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:                             # a real repository (folder), or unreadable
+        return False
+    target = text.removeprefix("gitdir:").strip()
+    return text.startswith("gitdir:") and bool(target) and not (dest / target).exists()
+
+
 def _free_worktree_path(repo: Path, dest: Path) -> dict | None:
     """Free `dest` for a `worktree add`; None when it is free, else the refusal to return.
 
-    A folder without `.git` is what an interrupted removal leaves behind. git refuses both
-    to remove it ("not a working tree") and to add over it ("already exists"), so the grain
-    failed at every relaunch. It is set ASIDE under a dated name, never deleted: nothing
-    here proves what it holds."""
+    A folder without `.git`, or whose registration is gone, is what an interrupted removal
+    leaves behind. git refuses both to remove it ("not a working tree") and to add over it
+    ("already exists"), so the grain failed at every relaunch. It is set ASIDE under a dated
+    name, never deleted: nothing here proves what it holds.
+
+    The reverse case (folder gone, registration left) is refused by `add` too ("missing but
+    already registered"): the removal then touches .git/worktrees/<id> only, and answers
+    non-zero, unread, on a path git never knew."""
     if not dest.exists():
-        return None
-    if (dest / ".git").exists():
+        rc, err = _worktree_git(repo, "remove", "--force", str(dest))
+        return ({"ok": False, "refused": "remove-timeout", "timed_out": True, "err": err}
+                if rc is None else None)
+    if (dest / ".git").exists() and not _registration_gone(dest):
         rc, err = _worktree_git(repo, "remove", "--force", str(dest))
         if rc is None:
             return {"ok": False, "refused": "remove-timeout", "timed_out": True, "err": err}
@@ -1407,13 +1427,10 @@ def _free_worktree_path(repo: Path, dest: Path) -> dict | None:
         dest.rename(aside)
     except OSError as exc:
         return {"ok": False, "refused": "leftover-locked",
-                "err": f"{dest} holds no .git and could not be set aside: {exc}"}
-    # The registration of the tree that sat there, if any: the folder is gone, so this
-    # touches .git/worktrees/<id> only. A path git never knew answers non-zero, unread.
-    _worktree_git(repo, "remove", "--force", str(dest))
-    print(f"[worktree] {dest} held no .git (an interrupted removal): set aside as {aside}",
-          file=sys.stderr, flush=True)
-    return None
+                "err": f"{dest} is no worktree and could not be set aside: {exc}"}
+    print(f"[worktree] {dest} was no worktree any more (an interrupted removal): set aside "
+          f"as {aside}", file=sys.stderr, flush=True)
+    return _free_worktree_path(repo, dest)      # the folder is gone: its registration, if any
 
 
 def _add_worktree(repo: Path, dest: Path, *add_args: str) -> dict:
@@ -1427,6 +1444,17 @@ def _add_worktree(repo: Path, dest: Path, *add_args: str) -> dict:
     if rc == 0 or not dest.exists():
         mark.unlink(missing_ok=True)
     return {"ok": rc == 0, "err": err}
+
+
+def _read_git(cwd: Path, *git_args: str) -> tuple[int | None, str]:
+    """(returncode, stdout) of a git read; None when it ran out of the worktree budget."""
+    try:
+        p = subprocess.run(["git", "-C", str(cwd), *git_args], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=WORKTREE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None, ""
+    return getattr(p, "returncode", 0), (p.stdout or "").rstrip()
 
 
 def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
@@ -1443,16 +1471,26 @@ def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
 
     Two dirty trees hold no work and are rebuilt (22/12): the one whose own `worktree add`
     never finished (worktree_partial_mark), and the one that only misses files HEAD carries
-    (only_missing_files)."""
-    _git_fetch(repo, "-q", "origin", "main", timeout=300)
-    origin_main = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    (only_missing_files). A tree git could not READ is neither clean nor dirty: it is never
+    rebuilt, since the rebuild would discard whatever it holds."""
+    late = {"path": str(dest), "reused": False, "ok": False, "timed_out": True}
+    try:
+        _git_fetch(repo, "-q", "origin", "main", timeout=WORKTREE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return late | {"refused": "fetch-timeout", "err": "git fetch origin main timed out"}
+    rc, origin_main = _read_git(repo, "rev-parse", "origin/main")
+    if rc is None:
+        return late | {"refused": "read-timeout", "err": "git rev-parse origin/main timed out"}
     if (dest.exists() and (dest / ".git").exists() and not fresh
-            and not worktree_partial_mark(dest).exists()):
-        head_full = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(dest), "status", "--porcelain"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.rstrip()
+            and not worktree_partial_mark(dest).exists() and not _registration_gone(dest)):
+        head_rc, head_full = _read_git(dest, "rev-parse", "HEAD")
+        dirty_rc, dirty = _read_git(dest, "status", "--porcelain")
+        if head_rc is None or dirty_rc is None:
+            return late | {"refused": "read-timeout", "err": f"git could not read {dest} in time"}
+        if dirty_rc != 0:
+            return {"path": str(dest), "refused": "unreadable", "head": head_full[:9],
+                    "ok": False, "err": f"git status failed in {dest}; refusing to rebuild a "
+                                        "tree whose content is unknown"}
         if head_full == origin_main and not dirty:
             return {"path": str(dest), "reused": True, "head": head_full[:9], "ok": True}
         if dirty and not only_missing_files(dirty):
@@ -12609,8 +12647,14 @@ async def run_revision(args, rec: dict) -> dict:
             Path(args.repo), wt_path,
             pr_revision["head_sha"] if pr_revision else
             ((prior.get("stages") or {}).get("worktree") or {}).get("head"))
-        if rec["stages"]["worktree_restored"].get("timed_out"):
+        restored = rec["stages"]["worktree_restored"]
+        if restored.get("timed_out"):
             rec["verdict"] = WORKTREE_TIMEOUT_VERDICT
+            return rec
+        if restored.get("refused"):
+            # something still sits there and it is not the grain's tree: the existence
+            # check below would take it for one
+            rec["verdict"] = f"worktree-refused:{restored['refused']}"
             return rec
     if pr_revision:
         if wt_path.exists():

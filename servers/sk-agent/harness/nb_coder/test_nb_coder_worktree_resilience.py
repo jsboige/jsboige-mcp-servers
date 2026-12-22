@@ -152,6 +152,76 @@ def test_the_run_reads_a_timeout_as_a_deferral_the_scheduler_knows():
     assert D.WORKTREE_TIMEOUT_VERDICT in S.DEFERRED_VERDICT_PREFIXES
 
 
+# ---------------------------------------------------------------- review of ms#2323
+def _registration(repo, wt):
+    return Path((wt / ".git").read_text(encoding="utf-8").split("gitdir:", 1)[1].strip())
+
+
+def test_a_tree_whose_registration_is_gone_is_set_aside(repo, tmp_path):
+    """F2: `worktree remove --force` unregistered it, then died on an open `.git`."""
+    import shutil
+    wt = tmp_path / "wt"
+    assert D.prepare_worktree(repo, wt, False)["ok"] is True
+    shutil.rmtree(_registration(repo, wt))
+    (wt / "left.txt").write_text("left\n", encoding="utf-8")
+    got = D.prepare_worktree(repo, wt, False)
+    assert got["ok"] is True, got
+    aside = [p for p in tmp_path.iterdir() if p.name.startswith("wt.stale-")]
+    assert len(aside) == 1 and (aside[0] / "left.txt").is_file()
+    assert git(wt, "status", "--porcelain") == ""
+
+
+def test_a_registration_without_its_folder_is_freed(repo, tmp_path):
+    """F3: `worktree add` answers "missing but already registered" at every relaunch."""
+    import shutil
+    wt, other = tmp_path / "wt", tmp_path / "other"
+    assert D.prepare_worktree(repo, wt, False)["ok"] is True
+    git(repo, "worktree", "add", str(other), "--detach", "origin/main")
+    shutil.rmtree(wt)
+    shutil.rmtree(other)
+    assert D.prepare_worktree(repo, wt, False)["ok"] is True
+    assert (wt / "A.txt").is_file()
+    # the missing tree of another path keeps its registration: only this path is touched
+    assert "other" in git(repo, "worktree", "list")
+
+
+@pytest.mark.parametrize("verb,refused", [("fetch", "fetch-timeout"), ("rev-parse", "read-timeout"),
+                                          ("status", "read-timeout")])
+def test_every_git_of_the_preparation_defers_on_a_timeout(monkeypatch, repo, tmp_path, verb,
+                                                          refused):
+    """F4: only `worktree` had a budget; the others escaped as `crashed:TimeoutExpired`."""
+    wt = tmp_path / "wt"
+    D.prepare_worktree(repo, wt, False)
+
+    def run(argv, **kw):
+        if verb in argv:
+            assert kw.get("timeout") == D.WORKTREE_TIMEOUT_S
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        return REAL_RUN(argv, **kw)
+
+    monkeypatch.setattr(D.subprocess, "run", run)
+    got = D.prepare_worktree(repo, wt, False)
+    assert got["ok"] is False and got["timed_out"] is True and got["refused"] == refused
+    assert (wt / "A.txt").is_file()
+
+
+def test_a_tree_git_cannot_read_is_never_rebuilt(monkeypatch, repo, tmp_path):
+    """A failed `status` prints nothing, which read as clean: the rebuild then dropped work."""
+    wt = tmp_path / "wt"
+    D.prepare_worktree(repo, wt, False)
+    (wt / "A.txt").write_text("work\n", encoding="utf-8")
+
+    def run(argv, **kw):
+        if "status" in argv:
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: index file corrupt")
+        return REAL_RUN(argv, **kw)
+
+    monkeypatch.setattr(D.subprocess, "run", run)
+    got = D.prepare_worktree(repo, wt, False)
+    assert got["ok"] is False and got["refused"] == "unreadable"
+    assert (wt / "A.txt").read_text(encoding="utf-8") == "work\n"
+
+
 # ---------------------------------------------------------------- superseded (ms#2316)
 def _sched(tmp_path, items, repo, spawn=None, **over):
     queue = tmp_path / "queue.jsonl"
@@ -243,6 +313,28 @@ def test_a_correction_line_and_a_resumed_build_are_never_superseded(repo, tmp_pa
     assert sched._superseded_by(HERE_ALREADY, {})["where"] == "same-path"
 
 
+def test_a_resume_line_is_never_superseded_by_a_default_source(repo, tmp_path):
+    """F5: `driver_command` drops the scheduler's --source-nb on a resume; so does this."""
+    sched, _, _ = _sched(tmp_path, [ABSENT], repo, source_nb="Dir/Twin.ipynb")
+    line = {"issue": 1, "notebook": "Dir/N1.ipynb"}
+    assert sched._superseded_by(line, {})["where"] == "same-path"
+    assert sched._superseded_by(line | {"revise_from": "x.json"}, {}) is None
+    assert sched._superseded_by(line | {"verify_from": "x.json"}, {}) is None
+
+
+@pytest.mark.parametrize("attempts,ended", [(0, []), (1, ["claim", "tree"])])
+def test_a_launched_grain_delivered_elsewhere_gives_its_claim_back(repo, tmp_path, attempts, ended):
+    """F7: the claim of the deferred launch stayed on the issue for the guard's 48 h."""
+    sched, calls, _ = _sched(tmp_path, [HERE_ALREADY], repo)
+    _grain(sched, HERE_ALREADY)["attempts"] = attempts
+    seen = []
+    sched._release_claim = lambda key, item, verdict: seen.append("claim")
+    sched._release_worktree = lambda key, item: seen.append("tree")
+    sched.tick()
+    assert _grain(sched, HERE_ALREADY)["status"] == "superseded" and calls == []
+    assert seen == ended
+
+
 def test_an_unreadable_main_launches(tmp_path):
     """Fail-open: the driver's own preflight still decides."""
     sched, calls, _ = _sched(tmp_path, [HERE_ALREADY], tmp_path / "no-such-repo")
@@ -278,8 +370,23 @@ def test_the_feeder_neither_counts_nor_retries_a_superseded_grain():
     k = (1, "Dir/N1.ipynb")
     feeder = SimpleNamespace(fed={k}, started={k: ""}, streak=2, log=logs.append,
                              auto_retried=set(), args=SimpleNamespace(breaker=3))
+    feeder.ended = lambda k, v: F.Feeder.ended(feeder, k, v)
     st = {k: {"status": "superseded", "finished": "2026-12-22T02:00:00+00:00",
               "last_verdict": "superseded:same-path:Dir/N1.ipynb"}}
     assert F.Feeder.end_of_grain_scan(feeder, st) is None
     assert feeder.streak == 2 and feeder.fed == set() and logs[0].startswith("superseded 1")
     assert "superseded" in F.REOFFERABLE
+
+
+def test_a_grain_superseded_in_the_second_it_was_fed_leaves_the_feeder():
+    """F1: read as "not ended yet", it held a CAP slot until the feeder's 24 h bound."""
+    F = _load("nb_coder_feeder")
+    k, at = (1, "Dir/N1.ipynb"), "2026-12-22T02:00:00"
+    feeder = SimpleNamespace(fed={k}, started={k: at}, streak=0, log=lambda m: None,
+                             auto_retried=set(), args=SimpleNamespace(breaker=3))
+    feeder.ended = lambda k, v: F.Feeder.ended(feeder, k, v)
+    done = {"status": "superseded", "finished": at + "+00:00", "last_verdict": "superseded:x"}
+    assert F.Feeder.reoffer(feeder, k, {k: done}) is False
+    assert F.Feeder.end_of_grain_scan(feeder, {k: done}) is None and feeder.fed == set()
+    # a `failed` stamp of the same second is the previous end of a grain just retried
+    assert F.Feeder.reoffer(feeder, k, {k: done | {"status": "failed"}}) is True

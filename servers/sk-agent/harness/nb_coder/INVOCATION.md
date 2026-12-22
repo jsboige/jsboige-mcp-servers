@@ -315,17 +315,21 @@ le claim, et sert l'agent par défaut sur un id vide). Trace + ligne de
 journal, sortie 2, remède sur stderr ; `NBCODER_PREFLIGHT_CREDENTIALS=0` désarme le seul
 contrôle de crédit. Détail : `harness/README.md` §Preflight refusals.
 
-**Worktree interrompu (22/12)** : un `git worktree add`/`remove` qui dépasse son budget (clone
-partagé en cours de `repack`) diffère le grain (`deferred-by-worktree-timeout`), il ne le tue
-plus (`crashed:TimeoutExpired`). Au lancement suivant, l'arbre à moitié écrit (témoin
-`<worktree>.partial`) et celui auquel il ne manque que des fichiers suivis par `HEAD` sont
-refaits ; un dossier **sans `.git`** est mis de côté sous `<worktree>.stale-<UTC>`, **jamais
-supprimé** — au siège de le relire puis de le retirer. Un arbre qui porte un fichier modifié
-ou non suivi reste refusé (`worktree-refused:dirty`).
+**Worktree interrompu (22/12)** : un `git fetch`, une lecture ou un `git worktree add`/`remove`
+qui dépasse son budget pendant la préparation du worktree (clone partagé en cours de `repack`)
+diffère le grain (`deferred-by-worktree-timeout`), il ne le tue plus (`crashed:TimeoutExpired`).
+Au lancement suivant, l'arbre à moitié écrit (témoin `<worktree>.partial`) et celui auquel il ne
+manque que des fichiers suivis par `HEAD` sont refaits ; un dossier **sans `.git`**, ou dont
+l'enregistrement a disparu, est mis de côté sous `<worktree>.stale-<UTC>`, **jamais supprimé** —
+au siège de le relire puis de le retirer ; un enregistrement resté sans dossier est retiré. Un
+arbre qui porte un fichier modifié ou non suivi reste refusé (`worktree-refused:dirty`), un arbre
+que git ne sait pas lire aussi (`worktree-refused:unreadable`). Une reprise (`revise_from`/
+`verify_from`) ne refait que l'arbre absent ou marqué `.partial`.
 
 **Cible déjà sur `main` (22/12, ms#2316)** : une ligne de **création** (`source_nb` ou
 `from_spec`) dont la cible existe déjà sur `origin/main` finit `superseded`, sans lancement et
-hors du compte `failed`. `same-path` = livrée au même chemin. `moved` = un carnet du même nom
+hors du compte `failed` ; un grain déjà lancé rend alors son claim et son worktree. Une ligne de
+reprise n'est jamais reclassée. `same-path` = livrée au même chemin. `moved` = un carnet du même nom
 existe à **un autre** chemin : grain mis en attente, chemin nommé dans l'événement et dans
 `last_verdict` ; si c'est un homonyme, reposer la ligne avec `"retry": N+1` et
 `"create_anyway": true`. `origin/main` illisible : le grain part, le prévol du pilote tranche.
