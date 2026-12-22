@@ -888,8 +888,17 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
                     mtimeMs: file.mtimeMs, size: file.size, source: file.source, perDay: {}, unparsable: true,
                 };
                 cacheDirty = true;
+            } else if (cached) {
+                // jsboige-mcp-servers#2093: any other failure (the file moved
+                // or became unreadable between discovery and the read) — serve
+                // what was last measured for it, as the budget case does. The
+                // entry stays outdated, so the file counts in `filesPending`
+                // under `stale`, whose contract is full coverage with lagging
+                // entries; dropped instead, it counted for zero under a label
+                // that promised it.
+                absorbEntry({ perDay: cached.perDay });
             }
-            // unreadable (I/O) → cache miss, nothing cached (fail-open)
+            // unreadable (I/O), nothing cached → cache miss (fail-open)
         }
     }
 
