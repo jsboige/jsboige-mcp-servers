@@ -4815,7 +4815,22 @@ async def end_conversation(conversation_id: str) -> str:
 # the decoded value is then validated: only an explicitly non-approving
 # verdict (COMMENT, REQUEST_CHANGES — the schema's other two values) lets a
 # review out.
+#
+# Review 6459599811: the decoding governs the CUT diff only. The tier >= 2
+# whole-diff gate stays the regex below, as on main — a decorated label
+# (`**Overall Verdict:** REQUEST_CHANGES`) is served there, as before. On a
+# cut diff every `"verdict":` key of the text must have been decoded: an inner
+# object can otherwise speak for a broken outer one (the scan goes on inside
+# an object cut at the output cap), and the key left unread may hold the
+# approving value the decoded one hides. Only MORE keys than decoded values
+# refuses: `{"verdict": null}` holds one key and decodes one value — it is
+# the verdict reader that refuses it — and more values than keys never does
+# (a single-quoted literal key is not counted by the key regex). A literal
+# pass that keeps reading while a key is undecoded was measured and rejected:
+# it lets the inner finding answer for the cut outer object again.
 _REVIEW_NON_APPROVING = frozenset({"COMMENT", "REQUEST_CHANGES"})
+_REVIEW_VERDICT_FIELD = re.compile(r"\bverdict[\"'*\s]*[:=]", re.IGNORECASE)
+_REVIEW_VERDICT_KEY = re.compile(r'"verdict"\s*:', re.IGNORECASE)
 _REVIEW_VERDICT_LINE = re.compile(
     r'^[ \t>*_#`"\'~-]*verdict["\'*\s]*[:=][^\w]*([A-Za-z_]+(?:[ \t]+CHANGES\b)?)',
     re.IGNORECASE | re.MULTILINE,
@@ -4881,17 +4896,34 @@ def _decoded_verdict_values(text: str) -> list:
     return values
 
 
-def _review_verdict(text: str) -> str:
+def _cut_diff_verdict(text: str) -> tuple[str, int]:
+    """(decoded verdict, `"verdict":` keys left undecoded) — how a cut diff is judged.
+
+    The verdict is decoded by `_review_verdict`, defined just below. An answer
+    decoded whole yields as many values as it holds keys; a cut answer decodes
+    only the objects that still close: `{"verdict": "APPROVE", "findings":
+    [{"id": 1, "verdict": "COMMENT"}, {"id": 2, "text": "cut he` holds two
+    keys and decodes the inner COMMENT alone — one key is unread.
+    """
+    values = _decoded_verdict_values(text)
+    return (
+        _review_verdict(text, values),
+        max(0, len(_REVIEW_VERDICT_KEY.findall(text)) - len(values)),
+    )
+
+
+def _review_verdict(text: str, values: list | None = None) -> str:
     """The verdict a review answer carries, decoded and upper-cased; "" when none.
 
     Structured values are decoded (json.loads — escapes resolved) and must be
     strings; conflicting non-approving values leave no single verdict,
     unless one of them is approving — an APPROVE is never erased. Without a
     structured verdict a `Verdict: X` / `verdict = X` label at the start of
-    a line is the verdict.
+    a line is the verdict. `values` are the verdict values already decoded
+    from `text`; they are decoded here when not given.
     """
     tokens = []
-    for value in _decoded_verdict_values(text):
+    for value in (_decoded_verdict_values(text) if values is None else values):
         token = _verdict_token(value)
         if not token:
             return ""
@@ -4947,20 +4979,23 @@ async def review_pr(
         agents.
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
-        timeout), no_verdict (a tier >= 2 conversation answered without a
-        decoded verdict; raw_response keeps its text), truncated (a tier >= 2
-        completion stopped at its output cap; with truncated_agent, max_tokens
-        and the usage of that completion), approve_on_truncated_diff (the
-        decoded verdict value reads APPROVE on a cut diff — raw_response
-        keeps its text), truncated_diff_verdict_unverified (a cut diff
-        answered without a decoded verdict that is explicitly non-approving:
-        COMMENT or REQUEST_CHANGES — raw_response keeps its text, no
-        response), auto_invoke_exhausted or empty_model_response (no output;
-        with tool_rounds, auto_invoke_limit, round_index, usage).
+        timeout), no_verdict (a tier >= 2 conversation answered without one;
+        raw_response keeps its text), truncated (a tier >= 2 completion
+        stopped at its output cap; with truncated_agent, max_tokens and the
+        usage of that completion), approve_on_truncated_diff (the decoded
+        verdict value reads APPROVE on a cut diff — raw_response keeps its
+        text), truncated_diff_verdict_unverified (a cut diff answered
+        without a decoded verdict that is explicitly non-approving — COMMENT
+        or REQUEST_CHANGES — or holding more `"verdict":` keys than decoded
+        values; raw_response keeps its text, no response),
+        auto_invoke_exhausted or empty_model_response (no output; with
+        tool_rounds, auto_invoke_limit, round_index, usage).
         Tiers 1-2 add: diff_chars (the size `gh` returned, before the marker
         rewrite and the cut), diff_truncated. On a cut diff a consumable
         `response` is returned only when the decoded verdict is explicitly
-        non-approving (COMMENT or REQUEST_CHANGES).
+        non-approving (COMMENT or REQUEST_CHANGES) and every `"verdict":`
+        key of the answer is decoded. The decoded verdict is read on a cut
+        diff only; a whole diff keeps the verdict FIELD as its gate.
     """
     import time
 
@@ -5178,17 +5213,34 @@ async def review_pr(
             **diff_fields,
         }, indent=2, ensure_ascii=False)
 
-    verdict = _review_verdict(str(response_text))
-    if diff_fields.get("diff_truncated") and verdict not in _REVIEW_NON_APPROVING:
+    verdict, undecoded = (
+        _cut_diff_verdict(str(response_text))
+        if diff_fields.get("diff_truncated") else ("", 0)
+    )
+    if diff_fields.get("diff_truncated") and (
+        verdict not in _REVIEW_NON_APPROVING or undecoded
+    ):
         # roo-extensions#5335 (ms#2164 review, ms#2317 review): the prompt
         # asks the model not to approve a cut diff; the server enforces it.
         # The verdict is the DECODED value of the structured answer: a cut
         # diff serves a consumable `response` only for an explicit
-        # non-approving verdict (COMMENT, REQUEST_CHANGES). An approving
-        # value is approve_on_truncated_diff; a missing, unparseable or
-        # unknown value is truncated_diff_verdict_unverified. Both keep the
+        # non-approving verdict (COMMENT, REQUEST_CHANGES) whose every
+        # `"verdict":` key is decoded. A key left undecoded answers
+        # truncated_diff_verdict_unverified whatever was decoded — an inner
+        # object must not speak for a broken outer one (ms#2317 review
+        # 6459599811). Otherwise an approving value is
+        # approve_on_truncated_diff, and a missing, unparseable or unknown
+        # value is truncated_diff_verdict_unverified. All three keep the
         # prose as `raw_response` — diagnostic only, never `response`.
-        if verdict.startswith("APPROV"):
+        if undecoded:
+            error_code = "truncated_diff_verdict_unverified"
+            error = (
+                f"review_pr tier {tier} answered a truncated diff "
+                f"({diff_fields['diff_chars']} characters) holding "
+                f"{undecoded} `verdict` key(s) no decoded value accounts for "
+                "— the decoded verdict does not stand for the whole answer"
+            )
+        elif verdict.startswith("APPROV"):
             error_code = "approve_on_truncated_diff"
             error = (
                 f"review_pr tier {tier} answered APPROVE on a truncated diff "
@@ -5218,13 +5270,15 @@ async def review_pr(
             payload["conversation_used"] = conv_id
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
-    if tier >= 2 and not verdict:
+    if tier >= 2 and not _REVIEW_VERDICT_FIELD.search(str(response_text)):
         # #5514: a synthesizer handed the reviewers' announcements answers
         # with one ("I'll fetch the PR data...") — a failure, typed, its
         # text kept, never a successful-looking review. The verdict is a
-        # decoded FIELD (ms#2317): a structured answer's `verdict` value or
-        # a `Verdict:` label; the bare word passes a refusal ("no verdict
-        # can be issued") for a review.
+        # FIELD (the synthesizer's JSON key, or a `Verdict:` line): the bare
+        # word passes a refusal ("no verdict can be issued") for a review.
+        # On a whole diff only — a cut diff was judged above, on the decoded
+        # value (ms#2317 review 6459599811: a decoded-value gate here dropped
+        # answers `main` served).
         return json.dumps({
             "error": f"review_pr tier {tier} conversation returned no verdict",
             "error_code": "no_verdict",

@@ -609,6 +609,41 @@ class TestTierRouting:
             assert "error_code" not in out, answer
             assert out["response"] == answer
 
+    # --- ms#2317 review 6459599811, point 1: a whole diff is gated as on main ---
+
+    @pytest.mark.parametrize("answer", [
+        "Final verdict: REQUEST_CHANGES",
+        "**Overall Verdict:** REQUEST_CHANGES",
+        'The reviewer answered {"verdict": "COMMENT"}\n'
+        '{"verdict": "REQUEST_CHANGES", "summary": "the output cap cut',
+        '{"verdict": "REQUEST_CHANGES", "summary": "the output cap cut",}',
+    ])
+    def test_tier2_whole_diff_forms_main_serves_stay_reviews(self, answer):
+        """ms#2317 review 6459599811 (blocking): the tier >= 2 gate used to
+        look for a verdict FIELD anywhere; requiring one DECODED verdict
+        dropped these four answers as `no_verdict` — a two-minute
+        conversation turned into an error on the path #5514 makes reliable.
+        The gate is `_REVIEW_VERDICT_FIELD.search(...)` again, as on main;
+        the decoded verdict governs the cut diff only."""
+        runner = self._runner_returning(response=answer)
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, runner, manager)
+        assert "error_code" not in out, out.get("error_code")
+        assert out["response"] == answer
+        assert out["diff_truncated"] is False
+
+    def test_tier2_whole_diff_refusal_without_a_field_is_still_no_verdict(self):
+        """The restored gate keeps its teeth: a refusal that never names a
+        verdict field (no colon, no assignment) is still not a review."""
+        refusal = "I could not read the diff; no verdict was reached."
+        runner = self._runner_returning(response=refusal)
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        out = self._run(2, runner, manager)
+        assert out["error_code"] == "no_verdict"
+        assert "response" not in out
+
     def test_tier3_calls_conversation_runner_with_preset(self):
         manager = MagicMock()
         manager.call_agent = AsyncMock(return_value={"response": "mono", "model_used": "m"})
@@ -1188,6 +1223,45 @@ class TestTier1InjectedDiff:
         assert out["tier"] == tier
 
     # --- independent review of the first commit (9 minor findings) ---
+
+    # --- ms#2317 review 6459599811, point 2: a key the reader did not decode ---
+
+    @pytest.mark.parametrize("tier", [1, 2])
+    def test_a_cut_answer_with_an_undecoded_verdict_key_is_refused(
+        self, monkeypatch, tier
+    ):
+        """ms#2317 review 6459599811: the outer object does not decode (the
+        answer stopped at its output cap), the scan goes on inside it and the
+        inner finding's COMMENT was taken as the verdict of the review — an
+        approving outer key stayed unread. Two keys, one decoded value: the
+        cut diff answers truncated_diff_verdict_unverified."""
+        self._truncate(monkeypatch)
+        review = (
+            '{"verdict": "APPROVE", "findings": [{"id": 1, "verdict": "COMMENT"}, '
+            '{"id": 2, "text": "cut he'
+        )
+        out, _, _ = self._run(tier=tier, **self._answer(tier, review))
+        assert out["error_code"] == "truncated_diff_verdict_unverified"
+        assert "response" not in out
+        assert out["raw_response"] == review
+        assert out["diff_truncated"] is True and out["diff_chars"] == 76315
+        assert out["tier"] == tier
+
+    @pytest.mark.parametrize("tier", [1, 2])
+    def test_every_decoded_key_of_a_complete_answer_still_serves_it(
+        self, monkeypatch, tier
+    ):
+        """The bound counts KEYS against decoded VALUES, not a verdict count:
+        a complete answer whose two objects agree is served (both keys are
+        decoded); two that disagree already have no single verdict."""
+        self._truncate(monkeypatch)
+        agreeing = 'The reviewer said {"verdict": "COMMENT"}\n{"verdict": "COMMENT"}'
+        out, _, _ = self._run(tier=tier, **self._answer(tier, agreeing))
+        assert out["response"] == agreeing
+        assert "error_code" not in out
+        conflicting = 'The reviewer said {"verdict": "COMMENT"}\n{"verdict": "REQUEST_CHANGES"}'
+        out, _, _ = self._run(tier=tier, **self._answer(tier, conflicting))
+        assert out["error_code"] == "truncated_diff_verdict_unverified"
 
     def test_error_result_declares_a_truncated_diff(self, monkeypatch):
         """The truncation is declared on the error path too, not only on
