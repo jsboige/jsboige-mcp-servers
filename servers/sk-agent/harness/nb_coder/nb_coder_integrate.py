@@ -309,7 +309,8 @@ PERIMETER_FILE = Path("scripts/translation/check_perimeter.py")
 # used only when that file cannot be read.
 TARGET_LANGS_FALLBACK = ("en", "es", "ar", "fa", "zh", "ru", "pt")
 
-GIT_IDENTITY = ("-c", "user.name=nb-coder",
+HARNESS_AUTHOR = "nb-coder"
+GIT_IDENTITY = ("-c", f"user.name={HARNESS_AUTHOR}",
                 "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
@@ -4155,8 +4156,9 @@ def render_conformance_yaml(built: dict) -> str:
         "# les lignes de durée murale sont des ancres en présence seule. Le côté",
         "# C# est comparé où sa cellule alignée imprime le même texte, sinon",
         "# déclaré absent avec l'écart mesuré. À corriger À LA MAIN si une",
-        "# divergence est un écart d'API documenté : le fichier n'est jamais",
-        "# réécrit par l'outil une fois présent.",
+        "# divergence est un écart d'API documenté : une entrée corrigée à la main",
+        "# n'est jamais réécrite par l'outil (celle qu'il a écrite sur la branche",
+        "# d'une PR suit les révisions du carnet).",
     ]
     # The cells the generator chose NOT to measure, with the measured reason
     # (CoursIA#27818 review, 22/11: a PR comment said « motif écrit dans
@@ -4199,25 +4201,56 @@ def render_conformance_yaml(built: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _entry_data(text: str) -> list[str]:
+    """The lines of a registry entry that are not its header comments."""
+    return [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+def _entry_is_the_harness_s(worktree: Path, rel: str) -> bool:
+    """Did this branch create the entry, with no other hand on it since? True only when the
+    file is absent where the branch left `origin/main`, clean in the worktree, and every
+    commit that touched it carries the harness's own author. Anything git cannot answer
+    keeps the entry."""
+    rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
+    base = base.strip()
+    if rc != 0 or not base:
+        return False
+    rc_ls, on_base = _git(worktree, "ls-tree", base, "--", rel)
+    rc_st, dirty = _git(worktree, "status", "--porcelain", "--", rel)
+    rc_log, authors = _git(worktree, "log", "--format=%an", f"{base}..HEAD", "--", rel)
+    return (rc_ls == rc_st == rc_log == 0 and not on_base.strip() and not dirty.strip()
+            and set(authors.split("\n")) == {HARNESS_AUTHOR})
+
+
 def plan_conformance(worktree: Path, nb_rel: str, source_rel: str,
                      spec_body: str | None = None,
                      spec_ref: str | None = None) -> dict:
     """Plan the registry entry of a Rust port: todo when the file is missing.
-    An existing file is NEVER rewritten -- a human correction (an API gap
-    declared by hand) must survive a re-run (idempotence + authorship).
+    An entry somebody else wrote or corrected (an API gap declared by hand) is NEVER
+    rewritten: it must survive a re-run (idempotence + authorship). The entry this branch's
+    own delivery wrote follows the notebook: a revision that changes what a cell prints left
+    the first delivery's measures behind, and the guard then refused the push on a line the
+    review had asked to remove (22/12, CoursIA#33630 cell 2, #33651 cell 1) or the entry
+    went on without the measures of the new outputs (#33648).
     `spec_body`/`spec_ref` thread the lot spec's `## Tolerances` contract into
     the generated entry (see `build_conformance_entry`)."""
     if not is_rust_port(nb_rel):
         return {"todo": False, "why": "not a Rust port"}
     worktree = Path(worktree)
     rel = conformance_file(nb_rel)
-    if (worktree / rel).is_file():
+    present = (worktree / rel).is_file()
+    if present and not _entry_is_the_harness_s(worktree, rel.as_posix()):
         return {"todo": False, "file": rel.as_posix(), "why": "entry already present"}
     if not (worktree / RUST_CONFORMANCE_DIR).is_dir():
         return {"todo": False, "why": f"no {RUST_CONFORMANCE_DIR.as_posix()} in the repo"}
     built = build_conformance_entry(worktree, nb_rel, source_rel,
                                     spec_body=spec_body, spec_ref=spec_ref)
-    return {"todo": True, "path": str(worktree / rel), "text": render_conformance_yaml(built),
+    text = render_conformance_yaml(built)
+    if present and _entry_data(text) == _entry_data(
+            (worktree / rel).read_text(encoding="utf-8", errors="replace")):
+        return {"todo": False, "file": rel.as_posix(), "why": "entry already present"}
+    return {"todo": True, "path": str(worktree / rel), "text": text,
+            **({"regenerated": True} if present else {}),
             **{k: v for k, v in built.items() if k != "entry"}}
 
 
