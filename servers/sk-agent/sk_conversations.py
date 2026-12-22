@@ -450,10 +450,12 @@ class ConversationRunner:
                 agents that pin a model or carry their own MCPs (reuses the
                 manager's shared pools).
             pre_flight: Async refusal seam (#4742 P-b3) consulted after
-                agent resolution, before ANY model call: returns a typed
+                agent resolution, before ANY model call: called as
+                pre_flight(conv_config, model_override) — returns a typed
                 refusal dict (capacity gate / rate limit) or None to run.
-                Covers the conversation's configured agents' models;
-                inline spec agents extending unbounded presets are the
+                The capacity gate judges the model that will actually
+                answer: the pinned one when options.model is set (#5514).
+                Inline spec agents extending unbounded presets are the
                 spec path's own concern.
             header_capture: (capture_factory, fold) pair (#5514), supplied by
                 sk_agent — importing it here would be circular. The factory
@@ -597,13 +599,26 @@ class ConversationRunner:
                     "error_code": "invalid_options_model",
                 }
             model_override = raw_model.strip()
-            if self.config.get_model(model_override) is None:
+            model_cfg = self.config.get_model(model_override)
+            # A disabled entry is refused as typed as an unknown one: left
+            # through, it produced an empty agent list and an untyped
+            # "No agents available" that named no cause.
+            if model_cfg is None or not getattr(model_cfg, "enabled", True):
+                # disabled_reason: why the entry is off, when the config says it.
+                reason = getattr(model_cfg, "disabled_reason", "")
                 return {
-                    "error": f"options.model '{model_override}' not found",
+                    "error": (
+                        f"options.model '{model_override}' not found or disabled"
+                        + (f": {reason}" if reason else "")
+                    ),
                     "error_code": "invalid_options_model",
                     "details": [
                         "available models: "
-                        + ", ".join(m.id for m in self.config.models)
+                        + ", ".join(
+                            m.id
+                            for m in self.config.models
+                            if getattr(m, "enabled", True)
+                        )
                     ],
                 }
 
@@ -619,7 +634,11 @@ class ConversationRunner:
         # as call_agent — capacity gate per distinct model, rate limit per
         # agent — before any model call is issued.
         if self._pre_flight is not None:
-            refusal = await self._pre_flight(conv_config)
+            # #5514: pass the pin — the gate must judge the model that
+            # answers, not the configured one the pin replaced (NanoClaw
+            # P2-1 on ms#2332: a saturated pinned model passed ungated, a
+            # saturated declared model refused a run that never used it).
+            refusal = await self._pre_flight(conv_config, model_override)
             if refusal is not None:
                 return refusal
 
@@ -834,13 +853,19 @@ class ConversationRunner:
         one, else from its inline definition.
         """
         inline_map = {a.id: a for a in conv_config.inline_agents}
-        default_cfg = self.config.get_default_agent()
-        default_model = default_cfg.model if default_cfg else ""
         agents = []
         for agent_id in conv_config.agents:
             cfg = self.config.get_agent(agent_id) or inline_map.get(agent_id)
             if cfg is None:
-                cfg = AgentConfig(id=agent_id, model=default_model, system_prompt="")
+                # Same rule as the unpinned path: an unknown agent is warned
+                # about and skipped, never replaced by a generic empty-prompt
+                # agent that silently joins the run (NanoClaw P3-2).
+                log.warning(
+                    "Agent '%s' not found for conversation '%s'",
+                    agent_id,
+                    conv_config.id,
+                )
+                continue
             pinned = copy.deepcopy(cfg)
             pinned.model = pin_model
             agent = (
@@ -1193,7 +1218,7 @@ def build_run_conversation_description(config: SKAgentConfig) -> str:
             "Parameters:",
             "  prompt: The research question or topic to deliberate",
             "  conversation: Conversation ID (default: deep-search)",
-            "  options: JSON - max_rounds override",
+            "  options: JSON - max_rounds override, model (pins every agent of the run on that configured model id; unknown or disabled id refused)",
             "  conversation_spec: JSON composing a conversation à la carte (#3407): {\"extends\":\"<conv_id>\",\"type\":\"sequential|concurrent|group_chat|handoff|magentic\",\"agents\":[...] or \"add_agents\":[],\"remove_agents\":[],\"inline_agents\":[{\"id\":\"...\",\"system_prompt\":\"...\",\"mcps\":{\"replace\":[...]}}],\"max_rounds\":1-50} — agent refs must resolve to configured or inline agents; handoff runs round-robin like group_chat; response carries effective_conversation (no secrets)",
             "  conversation_id: Not used (reserved for future thread continuity)",
         ]

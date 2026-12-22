@@ -661,6 +661,37 @@ class TestTierRouting:
         assert out["served_model"] == "kimi@k3.1-pro"
         assert out["served_model_variants"] == ["kimi@k3.1-pro", "glm-5.3-flash"]
 
+    def test_non_object_options_is_refused_not_a_crash(self):
+        """options='null' parsed to None and crashed the tier-1 branch
+        (NanoClaw P3-3): a non-object is refused, no agent is reached."""
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        runner = self._runner_returning()
+        with patch("sk_agent._get_manager", AsyncMock(return_value=manager)), \
+             patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)):
+            out = json.loads(asyncio.run(review_pr(
+                repo="x", pr_number=7, tier=1, options="null"
+            )))
+        assert "JSON object" in out["error"]
+        manager.call_agent.assert_not_awaited()
+        runner.run.assert_not_awaited()
+
+    def test_empty_model_option_is_refused_at_every_tier(self):
+        """Tier 1 used to ignore an empty options.model in silence
+        (NanoClaw P3-3): the refusal is the same typed one at both tiers."""
+        for tier in (1, 2):
+            manager = MagicMock()
+            manager.call_agent = AsyncMock()
+            runner = self._runner_returning()
+            with patch("sk_agent._get_manager", AsyncMock(return_value=manager)), \
+                 patch("sk_agent._get_conversation_runner", AsyncMock(return_value=runner)):
+                out = json.loads(asyncio.run(review_pr(
+                    repo="x", pr_number=7, tier=tier, options='{"model": ""}'
+                )))
+            assert out["error_code"] == "invalid_options_model", tier
+            manager.call_agent.assert_not_awaited()
+            runner.run.assert_not_awaited()
+
     def test_tier2_without_capture_omits_the_field(self):
         """Absent in, absent out: no header means no served_model, never a
         value substituted from the requested alias."""

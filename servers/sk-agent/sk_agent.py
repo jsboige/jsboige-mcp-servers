@@ -3039,7 +3039,13 @@ class SKAgentManager:
                 if model_override:
                     override_model_cfg = self.config.get_model(model_override)
                     if not override_model_cfg or not override_model_cfg.enabled:
-                        return {"error": f"Model override '{model_override}' not found or disabled"}
+                        return {
+                            "error": (
+                                f"Model override '{model_override}' not found "
+                                "or disabled"
+                            ),
+                            "error_code": "invalid_options_model",
+                        }
                     override_service = self._services.get(override_model_cfg.id)
                     if not override_service:
                         return {"error": f"Model override '{model_override}' service not available"}
@@ -3345,13 +3351,19 @@ class SKAgentManager:
         epoch = self._epochs.get(conv_id)
         return epoch.base_rounds if epoch else 0
 
-    async def conversation_pre_flight(self, conv_config: Any) -> dict[str, Any] | None:
+    async def conversation_pre_flight(
+        self, conv_config: Any, model_override: str = ""
+    ) -> dict[str, Any] | None:
         """Pre-dispatch refusal seam for run_conversation (#4742 P-b3).
 
         Same gates as call_agent, evaluated after agent resolution and
         before any model call: per-agent rate limit (#1748) then the
         per-model capacity gate (#4712) over the conversation's distinct
-        models. Returns a typed refusal dict or None to proceed.
+        models. model_override (#5514) is the model the run pinned via
+        options.model: every agent then answers on it, so the capacity gate
+        judges THAT model — never the declared one it replaced (same rule
+        as call_agent's effective model). Returns a typed refusal dict or
+        None to proceed.
         """
         agent_cfgs = []
         for agent_id in getattr(conv_config, "agents", []) or []:
@@ -3364,6 +3376,13 @@ class SKAgentManager:
             gate = self._rate_gate(cfg)
             if gate is not None:
                 return gate
+        if model_override:
+            model_cfg = self.config.get_model(model_override)
+            if model_cfg is None:
+                return None
+            return await check_model_capacity_gate(
+                model_cfg, agent_id=agent_cfgs[0].id
+            )
         seen_models: set[str] = set()
         for cfg in agent_cfgs:
             if cfg.model in seen_models:
@@ -4900,10 +4919,10 @@ async def review_pr(
     agent_id = agent or tier_agents.get(tier, "integration-reviewer")
     conv_id = conversation or tier_conversations.get(tier, "pr-review-tier2")
 
-    opts = {}
+    opts: dict[str, Any] = {}
     if options:
         try:
-            opts = json.loads(options)
+            parsed_options = json.loads(options)
         except json.JSONDecodeError as e:
             # #1587: invalid caller input is an error, not silently dropped options.
             return json.dumps({
@@ -4912,6 +4931,35 @@ async def review_pr(
                 "tier": tier,
                 "duration_seconds": round(time.time() - start, 1),
             }, indent=2, ensure_ascii=False)
+        if not isinstance(parsed_options, dict):
+            return json.dumps({
+                "error": (
+                    "options must be a JSON object "
+                    f"(got {type(parsed_options).__name__})"
+                ),
+                "agent_used": agent_id,
+                "tier": tier,
+                "duration_seconds": round(time.time() - start, 1),
+            }, indent=2, ensure_ascii=False)
+        opts = parsed_options
+
+    # #5514: options.model is validated the same at every tier (NanoClaw
+    # P3-3): a non-string or empty value is a typed refusal here, never
+    # silently ignored by the tier-1 branch.
+    if "model" in opts:
+        raw_model = opts["model"]
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            return json.dumps({
+                "error": (
+                    "options.model must be a non-empty string "
+                    f"(got {type(raw_model).__name__})"
+                ),
+                "error_code": "invalid_options_model",
+                "agent_used": agent_id,
+                "tier": tier,
+                "duration_seconds": round(time.time() - start, 1),
+            }, indent=2, ensure_ascii=False)
+        opts["model"] = raw_model.strip()
 
     # roo-extensions#5335: tier 1 is diff-only by design — the SERVER fetches
     # the diff and injects it into the prompt, so the model needs no tool
@@ -5072,6 +5120,11 @@ async def review_pr(
         # alias it asked for — a tier-2 verdict served by a failover read as
         # glm-5.3-flash misleads its reader. Absent in, absent out: no header
         # captured means the field is omitted, never substituted.
+        # served_model is the LAST completion of the conversation (a
+        # concurrent multi-agent run may serve each agent on a different
+        # concrete: served_model_variants then lists all of them and is not
+        # a failover on its own; served_model may belong to another agent
+        # than truncated_agent).
         for key in (
             "served_model",
             "served_model_variants",
@@ -5429,6 +5482,16 @@ async def run_conversation(
             opts = json.loads(options)
         except json.JSONDecodeError:
             return json.dumps({"error": "Invalid options JSON"}, ensure_ascii=False)
+        if not isinstance(opts, dict):
+            return json.dumps(
+                {
+                    "error": (
+                        "options must be a JSON object "
+                        f"(got {type(opts).__name__})"
+                    )
+                },
+                ensure_ascii=False,
+            )
 
     # #4742 P-b3: the conversation runs under the same bounded ceiling as
     # call_agent instead of running unbounded.
