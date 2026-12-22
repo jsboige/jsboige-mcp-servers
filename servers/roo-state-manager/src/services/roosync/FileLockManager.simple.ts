@@ -224,18 +224,18 @@ export class FileLockManager {
    * Mettre à jour un fichier JSON avec verrou
    *
    * @param filePath - Chemin du fichier
-   * @param updater - Fonction de mise à jour (reçoit undefined si fichier n'existe pas)
+   * @param updater - Fonction de mise à jour, synchrone ou asynchrone (reçoit undefined si fichier n'existe pas)
    * @param options - Options de verrouillage
    * @returns Résultat de l'opération
    */
   async updateJsonWithLock<T>(
     filePath: string,
-    updater: (data: T | undefined) => T,
+    updater: (data: T | undefined) => T | Promise<T>,
     options?: LockOptions
   ): Promise<LockOperationResult<T>> {
     return this.withLock(filePath, async () => {
       const data = await this.readJsonWithFallback<T>(filePath);
-      const updated = updater(data);
+      const updated = await updater(data);
       await this.rotateBackups(filePath);
       await fs.writeFile(filePath, JSON.stringify(updated, null, 2), 'utf-8');
       return updated;
