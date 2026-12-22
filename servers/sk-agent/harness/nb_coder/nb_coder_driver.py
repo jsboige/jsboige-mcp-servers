@@ -5928,7 +5928,8 @@ def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
         "par les portes du harnais : des caractères d'alphabets étrangers insérés dans la "
         "prose française (réécris la cellule en recopiant la prose du jumeau Python fournie, "
         "en n'adaptant QUE les termes propres au code), et/ou une référence de coordination "
-        "(Epic, lane, « voir #N ») qu'un carnet livré ne porte pas — seule exception, la note "
+        "(Epic, lane, « voir #N ») ou une remarque sur les fichiers que tu as reçus (« arbre "
+        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas — seule exception, la note "
         "de pied de la DERNIÈRE cellule sous la forme exacte `> Carnet issu de l'EPIC #N.`. "
         "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
         + "\n\n".join(blocks)
@@ -7789,6 +7790,11 @@ COORD_REF_RE = re.compile(
 # The typographic apostrophe is the same note (22/11, CoursIA#28104: « Carnet issu de
 # l’EPIC #26534. » refused for its U+2019 alone).
 PROVENANCE_RE = re.compile(r"Carnet issu de l['’]EPIC #\d+")
+# The producer talking about what it was handed, not about the lesson. PyDS-01-CSharp reached
+# learners with « NumPy C# : cible non disponible dans l’arbre fourni » in its first cell and
+# the same remark in its last one (reported by the CoursIA coordinator, 22/12); three twins of
+# Complexity-03c name « le brief ». « l'arbre fournit » is a verb: the word boundary spares it.
+BUILD_NOTE_RE = re.compile(r"\barbre\s+fourni\b|\bcible\s+non\s+disponible\b|\bpar\s+le\s+brief\b", re.I)
 
 
 def strip_coord_refs(text: str) -> tuple[str, int]:
@@ -7815,7 +7821,9 @@ def last_md_index(cells: list) -> int:
 def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
     """Coordination references on BUILD-CHANGED cells — the coord-refs gate's own rule
     (delta-judged; the footer note in the last markdown cell is legit). Shared by
-    run_gates and the in-session prose round, which can still repair them."""
+    run_gates and the in-session prose round, which can still repair them.
+    A remark about the files the producer was handed (BUILD_NOTE_RE) counts too, unless
+    the twin's cell at the same index already says it (a graph lesson may hand out a tree)."""
     last_md = last_md_index(built_cells)
     hits: list[dict] = []
     for i, c in enumerate(built_cells):
@@ -7823,7 +7831,12 @@ def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
         if i < len(src_cells) and txt == _text(src_cells[i].get("source")):
             continue                      # untouched by the build
         m = COORD_REF_RE.search(txt)
-        if m and not (i == last_md and PROVENANCE_RE.search(txt)):
+        if m and i == last_md and PROVENANCE_RE.search(txt):
+            m = None
+        if not m and not (i < len(src_cells)
+                          and BUILD_NOTE_RE.search(_text(src_cells[i].get("source")))):
+            m = BUILD_NOTE_RE.search(txt)
+        if m:
             hits.append({"cell": i, "cell_type": c.get("cell_type"),
                          "excerpt": txt[max(0, m.start() - 60):m.end() + 60]})
     return hits
@@ -11603,7 +11616,9 @@ _GATE_FIX_TEXT = {
     "coord-refs": "la cellule porte une référence de coordination — `EPIC #…`, `see #…`, "
                   "`part of #…` ou le mot `lane` (toute casse) : supprime cette mention ou "
                   "reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
-                  "d'issue dans les cellules. Seule exception : la note de provenance "
+                  "d'issue dans les cellules. Une remarque sur les fichiers que tu as reçus "
+                  "(« arbre fourni », « cible non disponible », « le brief ») se retire "
+                  "aussi : l'étudiant ne les voit pas. Seule exception : la note de provenance "
                   "`> Carnet issu de l'EPIC #N.`, admise UNIQUEMENT dans la DERNIÈRE cellule "
                   "markdown du carnet — si l'extrait est cette note placée ailleurs, "
                   "retire-la de cette cellule (au besoin, remets-la en fin de la dernière "

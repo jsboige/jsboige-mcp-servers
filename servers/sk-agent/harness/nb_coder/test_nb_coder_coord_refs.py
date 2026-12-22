@@ -160,6 +160,23 @@ def test_lane_is_the_fleet_noun_not_a_surname():
     assert D.coord_ref_hits([md("\n\n".join(kept) + "\n\nPort Rust.")], twin) == []
 
 
+def test_a_remark_about_the_files_handed_to_the_producer_is_refused(tmp_path):
+    """PyDS-01-CSharp cells 0 and 47, verbatim: learners read them until 22/12."""
+    nav = "**Navigation** : [Index](../README.md) | NumPy C# : cible non disponible dans l’arbre fourni."
+    end = "ces liens mènent aux versions Python ; leurs jumeaux C# ne sont pas disponibles dans l'arbre fourni."
+    twin = [md("**Navigation** : [Index](../README.md)"), md("## Pour aller plus loin"),
+            code("# l'arbre fournit le delta\nx = 1")]
+    built = [md(nav), md(end), code("// sinon, l'arbre fournit le delta.\nlet x = 1;")]
+    g, hits = _gate_cells(tmp_path, twin, built)
+    assert g["ok"] is False and hits == [0, 1]
+    assert [d["idx"] for d in D.md_defects(built, twin, create_mode=True, from_spec=False)] == [0, 1]
+    # a lesson whose own twin hands out a tree keeps its sentence
+    lesson = "Parcourez l'arbre fourni en largeur."
+    assert D.coord_ref_hits([md(lesson + " Port Rust.")], [md(lesson)]) == []
+    # the footer note excuses the issue number, not such a remark
+    assert [h["cell"] for h in D.coord_ref_hits([md(end + "\n\n" + FOOTER)], [md("x")])] == [0]
+
+
 # ---------------------------------------------------------------- layer 2: the prose round
 def test_md_defects_merges_and_keeps_to_markdown():
     twin = twin_cells()
