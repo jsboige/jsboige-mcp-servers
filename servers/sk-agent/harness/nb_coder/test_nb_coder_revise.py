@@ -1521,8 +1521,10 @@ def test_restore_worktree_adds_a_detached_tree_at_the_trace_head(monkeypatch, tm
     got = D.restore_worktree(tmp_path / "repo", dest, "0df1b6ad8c7c")
     assert got["ok"] is True and got["head"] == "0df1b6ad8c7c"
     assert cmds[0][-2:] == ["worktree", "prune"]
-    assert cmds[1][-4:] == ["add", "--detach", str(dest), "0df1b6ad8c7c"]
-    assert "--force" not in cmds[1]
+    # the leftover registration of an interrupted add is dropped in between (22/12)
+    add = [c for c in cmds if "add" in c]
+    assert len(add) == 1 and add[0][-4:] == ["add", "--detach", str(dest), "0df1b6ad8c7c"]
+    assert "--force" not in add[0]
     assert D.restore_worktree(tmp_path / "repo", tmp_path / "x", None)["ok"] is False
 
 
