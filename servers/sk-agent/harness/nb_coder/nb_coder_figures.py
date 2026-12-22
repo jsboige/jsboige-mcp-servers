@@ -11,6 +11,8 @@ from pathlib import Path
 MAX_PER_CELL = 20
 _NUM = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _NUMERIC = re.compile(r"^[-+]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][-+]?\d+)?$")
+# A tick label: a plain number, or one with an exponent (10²), a percent sign or a k/M suffix.
+_TICK = re.compile(r"^[-+\u2212]?\d[\d.,\u00a0\u202f ]*(?:[eE][-+]?\d+|\s?%|[\u207b\u2070\u00b9\u00b2\u00b3\u2074-\u2079]+|\s?[kM])?$")
 _PYTHON = re.compile(r"(?<![\w.])len\s*\(|\brange\s*\(|\blambda\b|\bdict\s*[\[(]|\bnp\.|\[\s*::\s*-1\s*\]|\.append\s*\(|\b(?:True|False|None)\b|\bdef\s+\w+\s*\(")
 
 
@@ -67,6 +69,12 @@ def _inside(p, r):
     return r[0] <= p[0] <= r[2] and r[1] <= p[1] <= r[3]
 
 
+def _open_curve(points):
+    """Three points or more, not a closed outline (a table cell drawn as a polyline)."""
+    v = re.findall(_NUM, points)
+    return len(v) >= 6 and v[:2] != v[len(v) // 2 * 2 - 2:len(v) // 2 * 2]
+
+
 def _finding(cell, kind, message, blocking=True):
     return {'cell': cell, 'rule': kind, 'text': f'cellule {cell} : {message}', 'blocking': blocking}
 
@@ -96,7 +104,7 @@ def svg_findings(svg, cell):
             off = {'middle': width/2, 'end': width}.get(anchor, 0)
             corners = [_point(matrix, x+dx, y+dy) for dx in (-off, width-off) for dy in (-.8*font, .2*font)]
             if s and font > 0:
-                texts.append({'s': s, 'box': (min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)), 'pos': _point(matrix, x, y), 'anchor': anchor})
+                texts.append({'s': s, 'box': (min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)), 'pos': _point(matrix, x, y), 'anchor': anchor, 'upright': matrix[1] == 0})
         elif tag in ('rect', 'line', 'circle', 'polyline', 'path'):
             shapes.append((tag, e, matrix))
         for child in e:
@@ -115,6 +123,12 @@ def svg_findings(svg, cell):
                 small = min((b[2]-b[0])*(b[3]-b[1]), (d[2]-d[0])*(d[3]-d[1]))
                 ratio = ox*oy/small if small else 0
                 out.append(_finding(cell, 'textes-superposes', f"les textes « {u['s'][:40]} » et « {t['s'][:40]} » se chevauchent ; espace-les", ratio >= .4))
+    # A curve whose vertical axis is named (rotated label) but that shows no number cannot be read.
+    # Tables with a rotated row title have no curve, and stay out of the rule.
+    if (any(not t['upright'] and not _TICK.fullmatch(t['s']) for t in texts)
+            and any(tag == 'polyline' and _open_curve(e.get('points', '')) for tag, e, _ in shapes)
+            and sum(bool(_TICK.fullmatch(t['s'])) for t in texts) < 2):
+        out.append(_finding(cell, 'axes-sans-graduations', "la figure nomme un axe vertical mais aucun axe n'est gradué ; ajoute des graduations chiffrées sur les deux axes"))
     frames = []
     for tag, e, m in shapes:
         if tag == 'rect' and _style(e, 'fill', 'black') == 'none' and _style(e, 'stroke', 'none') != 'none':
