@@ -624,6 +624,20 @@ def test_contested_only_is_a_verifiable_reply_not_an_unparsed_one(monkeypatch, t
         {"cell": 1, "why": "Les corpus Ciqual et RecipeML sont absents."}]
 
 
+def test_contested_gate_without_patch_remains_red(monkeypatch, tmp_path):
+    built = _nb(tmp_path)
+    before = built.read_bytes()
+    answer = '```json\n{"cells":[],"contested":[{"cell":1,"why":"acceptable"}]}\n```'
+    calls = _fake_engine(monkeypatch, [answer], [("approve", [])])
+    rec = _rejected_rec()
+    rec["verify"]["source"] = "gates"
+    rec["gate_repair"] = {"from": "gates-failed:rust-hygiene"}
+    _loop(_loop_args(), rec, built, tmp_path)
+    assert rec["verdict"] == "gates-failed:rust-hygiene"
+    assert built.read_bytes() == before and not calls["verify"]
+    assert rec["revisions"][0]["contested"]
+
+
 @pytest.mark.parametrize("contested, findings, want", [
     ([{"cell": 2}], [{"cell": 10}], False),                # lifted: the reject moved
     ([{"cell": 2}], [{"cell": 10}, {"cell": 2}], True),      # still rejected on the contest
@@ -1378,6 +1392,22 @@ def test_a_pr_resume_stops_below_stage_5(monkeypatch, tmp_path):
     assert got["verdict"] == "verify-approved" and seen["pr"] == 0
 
 
+def test_a_late_claim_the_guard_could_not_measure_is_a_pr_resume(monkeypatch, tmp_path):
+    """22/12, CoursIA#33743: nobody holds the notebook, the build is approved. It is
+    reserved and delivered as it is: no gate, no second verifier call."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    late = []
+    monkeypatch.setattr(D, "late_reservation", lambda args, rec: late.append(1) or True)
+    trace = _pr_trace(tmp_path, verdict="late-claim-refused:deferred-by-github-rate-limit"
+                                        ":reset=1797941353")
+    t = json.loads(trace.read_text(encoding="utf-8"))
+    t["stages"]["claim_reservation"] = dict(D.LATE_CLAIM_DEFERRED)
+    trace.write_text(json.dumps(t), encoding="utf-8")
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and late == [1]
+
+
 def test_a_pr_resume_needs_a_kernel_cwd_no_longer(monkeypatch, tmp_path):
     # stage 5 executes nothing: a kernel cwd swept since the build is not a reason to throw
     # an approved port away
@@ -1462,6 +1492,13 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     fn = src.split("def stage5_pr", 1)[1].split("\ndef ", 1)[0]
     written = set(re.findall(r'rec\["verdict"\], rec\["pr"\] = (\S+), entry', fn))
     names = {w.strip('",') for w in written if not w.startswith("f")}
+    # A revision failure must not enter the original PR-creation recovery gate.
+    revision = {"pr-revision-read-failed", "pr-revision-patch-failed",
+                "refused-pr-revision-pr-closed:unreadable",
+                "refused-pr-revision-worktree-mismatch",
+                "refused-pr-revision-local-branch-mismatch",
+                "refused-pr-revision-drift-unmeasured", "verdict"}
+    names -= revision
     assert names == {"pr-branch-failed", "pr-git-failed", "pr-push-failed",
                      "pr-auth-shadowed", "pr-repo-unresolved",
                      "pr-create-failed", "source-drifted:graft-failed",
@@ -1470,8 +1507,12 @@ def test_every_stage5_refusal_verdict_names_itself_in_the_gate():
     assert "source-drifted:" in prefixes          # the gate of every source-drifted:<class>
     assert all(n in prefixes or any(n.startswith(p) for p in prefixes) for n in names)
     # …and the f-string ones (source-drifted:<class>, pr-integration-red:<guards>) are
-    # covered by their prefix
-    assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:'))
+    # covered by their prefix. `refused-pr-revision-notebook:<reason>` (20/12; named
+    # `pr-revision-refused:` before ms#2294) is a revision's own refusal -- the delivered
+    # notebook could not be recomposed -- and, like every revision failure above, never a
+    # creation-gate verdict.
+    assert all(w.startswith(('f"source-drifted:', 'f"pr-integration-red:',
+                             'f"refused-pr-revision-notebook:'))
                for w in written if w.startswith("f"))
     assert "pr-integration-red:" in prefixes      # a red-guard delivery is recyclable (ms#1912)
 
@@ -1510,8 +1551,10 @@ def test_restore_worktree_adds_a_detached_tree_at_the_trace_head(monkeypatch, tm
     got = D.restore_worktree(tmp_path / "repo", dest, "0df1b6ad8c7c")
     assert got["ok"] is True and got["head"] == "0df1b6ad8c7c"
     assert cmds[0][-2:] == ["worktree", "prune"]
-    assert cmds[1][-4:] == ["add", "--detach", str(dest), "0df1b6ad8c7c"]
-    assert "--force" not in cmds[1]
+    # the leftover registration of an interrupted add is dropped in between (22/12)
+    add = [c for c in cmds if "add" in c]
+    assert len(add) == 1 and add[0][-4:] == ["add", "--detach", str(dest), "0df1b6ad8c7c"]
+    assert "--force" not in add[0]
     assert D.restore_worktree(tmp_path / "repo", tmp_path / "x", None)["ok"] is False
 
 
@@ -2184,6 +2227,57 @@ def test_revise_loop_hands_the_twin_reference_to_the_reviser(monkeypatch, tmp_pa
     p = calls["sk"][0]["prompt"]
     assert "Jumeau source — code ET sorties de RÉFÉRENCE" in p and "print(3.97)" in p
     assert "VALEURS :" in p
+
+
+def _conformance_rejected_rec(python: str = "0.5\n", rust: str = "0.6\n",
+                              with_full: bool = True) -> dict:
+    """A gates-failed rust-conformance trace as the gate records it since 18/12: the
+    finding, and `detail.full` with the cell's complete outputs on both sides
+    (`with_full=False`: the same trace as a gate recorded before recorded it)."""
+    detail = {"measured": True, "spec_tolerances": 0, "cells": [1],
+              "findings": [{"cell": 1, "text": "cellule 1 (c1_text) : ligne 1 : « 0.6 » contre "
+                                              "« 0.5 » côté Python"}]}
+    if with_full:
+        detail["full"] = [{"cell": 1, "python": python, "rust": rust,
+                           "python_chars": len(python), "rust_chars": len(rust)}]
+    rec = _rejected_rec()
+    rec["gates"] = [{"gate": "rust-conformance", "ok": False, "detail": detail}]
+    rec["verify"] = {"verdict": "gate-reject", "findings": D.gate_repair_findings(rec),
+                     "source": "gates"}
+    return rec
+
+
+def test_revise_loop_hands_the_complete_outputs_of_a_failing_conformance_cell(monkeypatch, tmp_path):
+    """Wiring pin (18/12, CoursIA#32522): the reviser of a gates-failed
+    rust-conformance round sees the COMPLETE outputs of the failing cells under the
+    findings -- unit-testing revision_prompt alone would miss a call site that stops
+    passing them."""
+    _twin(tmp_path)
+    built = _nb(tmp_path)
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    rec = _conformance_rejected_rec()
+    _loop(_loop_args(), rec, built, tmp_path)
+    p = calls["sk"][0]["prompt"]
+    title = "## " + D.CONFORMANCE_FULL_TITLE
+    assert p.index("## Constats du vérificateur") < p.index(title) < p.index("## Règles")
+    assert "### Cellule 1 — référence Python (4 caractères)\n\n````text\n0.5\n````" in p
+    assert "### Cellule 1 — sortie Rust actuelle (4 caractères)\n\n````text\n0.6\n````" in p
+    assert "section « Sorties complètes »" in p
+
+
+def test_revise_loop_shows_no_complete_outputs_without_a_gate_record(monkeypatch, tmp_path):
+    """A verifier reject (no gate failed) and a trace recorded before the complete
+    outputs were kept both render exactly the prompt of before."""
+    _twin(tmp_path)
+    built = _nb(tmp_path)
+    title = "## " + D.CONFORMANCE_FULL_TITLE
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    _loop(_loop_args(), _rejected_rec(), built, tmp_path)
+    assert title not in calls["sk"][0]["prompt"]
+    calls = _fake_engine(monkeypatch, [REVISION], [("approve", [])])
+    _loop(_loop_args(), _conformance_rejected_rec(with_full=False), built, tmp_path)
+    assert title not in calls["sk"][0]["prompt"]
+    assert "section « Sorties complètes »" not in calls["sk"][0]["prompt"]
 
 
 # ---------------------------------------------------------------- a markdown-only round

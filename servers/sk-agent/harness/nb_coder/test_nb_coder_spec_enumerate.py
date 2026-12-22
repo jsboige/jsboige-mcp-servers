@@ -81,14 +81,17 @@ def test_discriminating_cases():
         "s/flow.ipynb": notebook("python"),
         "s/block.ipynb": notebook("python"),
         "s/nested.ipynb": notebook("python"),
+        "s/attested.ipynb": notebook("python"),
         "parent/alone.ipynb": notebook("python"),
         "parent/child/cs.ipynb": notebook("C#"),
         spec.REGISTRY + "pairs.yaml": b'- python: "s/comment.ipynb"  # comment\n- {python: "s/flow.ipynb"}\n- note: |\n    python: s/block.ipynb\n',
+        # A fiche is read at any depth (filed registry); an attestation names a pair without declaring it.
         spec.REGISTRY + "nested/pairs.yaml": b'- python: s/nested.ipynb\n',
+        spec.REGISTRY + "nested/0001-2026-08-04-a.yaml": b'- python: s/attested.ipynb\n',
     }
     result = spec.enumerate_tree(files)
-    assert set(result["u0"]) == {"parent/alone.ipynb", "s/fake-CSharp.ipynb", "s/flow.ipynb", "s/block.ipynb", "s/nested.ipynb"}
-    assert set(result["u2"]) == {"s/fake-CSharp.ipynb", "s/flow.ipynb", "s/block.ipynb", "s/nested.ipynb"}
+    assert set(result["u0"]) == {"parent/alone.ipynb", "s/fake-CSharp.ipynb", "s/flow.ipynb", "s/block.ipynb", "s/attested.ipynb"}
+    assert set(result["u2"]) == {"s/fake-CSharp.ipynb", "s/flow.ipynb", "s/block.ipynb", "s/attested.ipynb"}
     assert json.dumps(result).encode() == json.dumps(spec.enumerate_tree(dict(reversed(list(files.items()))))).encode()
 
 

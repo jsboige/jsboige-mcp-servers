@@ -180,11 +180,29 @@ def test_machine_path_gate_judges_outputs_only_and_on_the_delta(tmp_path):
 
 
 # ------------------------------------------------------------------ copy provenance
+# Written in this repository after the copy: they have no original path to name. A new file goes
+# here, or carries the header when it comes from elsewhere.
+BORN_HERE = [
+    "nb_coder/nb_coder_figures.py",
+    "nb_coder/nb_coder_rust_hygiene.py",
+    "nb_coder/test_nb_coder_figures.py",
+    "nb_coder/test_nb_coder_hygiene_regressions.py",
+    "nb_coder/test_nb_coder_post_delivery.py",
+    "nb_coder/test_nb_coder_push_hook.py",
+    "nb_coder/test_nb_coder_revise_not_rejected.py",
+    "nb_coder/test_nb_coder_rust_prompt_hygiene.py",
+    "nb_coder/test_nb_coder_rust_side.py",
+    "nb_coder/test_nb_coder_twin_layout.py",
+    "nb_coder/test_nb_coder_worktree_resilience.py",
+]
+
+
 def test_every_copied_file_carries_the_provenance_header():
     files = [p for ext in ("*.py", "*.ps1", "*.md") for p in HARNESS.rglob(ext)]
     assert files, "harness copy is missing"
-    missing = [str(p.relative_to(HERE)) for p in files if SHA not in p.read_text(encoding="utf-8")]
-    assert missing == []
+    missing = sorted(p.relative_to(HARNESS).as_posix() for p in files
+                     if SHA not in p.read_text(encoding="utf-8"))
+    assert missing == BORN_HERE
 
 
 # ------------------------------------------------------------------ bundled inputs
