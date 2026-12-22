@@ -3295,12 +3295,23 @@ export async function handleRooSyncIndexing(
                     return { isError: true, content: [{ type: 'text', text: 'tool_usage_stats returned no text content' }] };
                 }
                 const parsed = JSON.parse((textContent as any).text);
+                // jsboige-mcp-servers#2091: an unbounded pass is not always a
+                // complete one — a file nobody can read stays pending. Saved as
+                // `saved`/`weekly_baseline`, such a snapshot undercounts and, as
+                // a baseline, turns the next cycle's real count into growth. The
+                // numbers are still kept (a seat's only measurement of the
+                // week), under their own status and type, the state echoed;
+                // trend_report leaves them out of its comparisons.
+                const scanState: string = typeof parsed.state === 'string' ? parsed.state : 'fresh';
+                const scanFresh = scanState === 'fresh';
                 const snapshot = {
                     ...parsed,
                     snapshot_metadata: {
                         machine: hostname,
                         captured_at: now.toISOString(),
-                        snapshot_type: 'weekly_baseline',
+                        snapshot_type: scanFresh ? 'weekly_baseline' : 'partial_measurement',
+                        state: scanState,
+                        as_of: parsed.as_of ?? null,
                     },
                 };
 
@@ -3316,9 +3327,13 @@ export async function handleRooSyncIndexing(
                         type: 'text',
                         text: JSON.stringify({
                             action: 'save_snapshot',
-                            status: 'saved',
+                            status: scanFresh ? 'saved' : 'saved-partial',
                             path: snapshotPath,
                             filename,
+                            state: scanState,
+                            as_of: parsed.as_of ?? null,
+                            files_pending: parsed.files_pending ?? null,
+                            files_missing: parsed.files_missing ?? null,
                             total_tool_calls: parsed.total_tool_calls,
                             unique_tools: parsed.unique_tools,
                             date_range: parsed.date_range,
@@ -3359,6 +3374,31 @@ export async function handleRooSyncIndexing(
                     };
                 }
 
+                // jsboige-mcp-servers#2091: a snapshot whose scan was not fresh
+                // undercounts — as a comparison point it turns the next cycle's
+                // real count into growth. Read before the filename selection:
+                // a machine whose only snapshots are partial has NO comparable
+                // points at all, rather than two points one of which is later
+                // dropped. Read failures are fail-open, as the JSON.parse of
+                // the selected snapshots already was. An absent field is a
+                // snapshot from before #2091: legacy, treated as fresh, as today.
+                const isComparableSnapshot = async (f: string): Promise<{ filename: string; state: string; fresh: boolean }> => {
+                    try {
+                        const raw = JSON.parse(await fs.readFile(path.join(snapshotsDir, f), 'utf-8'));
+                        const declared = raw?.snapshot_metadata?.state ?? raw?.state;
+                        const state = typeof declared === 'string' ? declared : 'fresh';
+                        return { filename: f, state, fresh: state === 'fresh' };
+                    } catch {
+                        return { filename: f, state: 'unreadable', fresh: true };
+                    }
+                };
+                const freshness = new Map((await Promise.all(files.map(isComparableSnapshot))).map((r) => [r.filename, r]));
+                const skippedSnapshots = files.filter((f) => !freshness.get(f)!.fresh)
+                    .map((f) => `${f} (state=${freshness.get(f)!.state})`);
+                const skippedLine = skippedSnapshots.length > 0
+                    ? `**Not comparable (scan state, #2091):** ${skippedSnapshots.join(', ')}`
+                    : null;
+
                 // #3027: select the two most recent snapshots OF THE SAME MACHINE.
                 // The previous logic sorted filenames lexicographically then took
                 // slice(-2). Because the filename starts with the machineId, that
@@ -3377,8 +3417,10 @@ export async function handleRooSyncIndexing(
                 const unparsed: string[] = [];
                 for (const f of files) {
                     const m = f.match(filenameRe);
-                    if (m) parsed.push({ filename: f, machineId: m[1].toLowerCase(), date: m[2] });
-                    else unparsed.push(f);
+                    if (m) {
+                        if (freshness.get(f)?.fresh) parsed.push({ filename: f, machineId: m[1].toLowerCase(), date: m[2] });
+                        // else: dated, read, not comparable — listed below, never a comparison point
+                    } else unparsed.push(f);
                 }
 
                 const byMachine = new Map<string, ParsedFile[]>();
@@ -3415,6 +3457,7 @@ export async function handleRooSyncIndexing(
                     lines.push(``);
                     lines.push(`**Generated:** ${new Date().toISOString().slice(0, 10)}`);
                     lines.push(`**Snapshots:** ${files.length} total, ${byMachine.size} machines`);
+                    if (skippedLine) lines.push(skippedLine);
                     lines.push(`**Mode:** fleet aggregate — each machine compares its two most recent snapshots (trailing 4-week window each)`);
                     lines.push(``);
 
@@ -3586,6 +3629,24 @@ export async function handleRooSyncIndexing(
                     selectionReason = `legacy filenames (no YYYY-MM-DD suffix) — lexicographic fallback`;
                 }
 
+                if (toLoad.length === 0) {
+                    // #2091: every snapshot on the store says it undercounts.
+                    // Reporting a comparison from them would be a fabrication;
+                    // an empty store still answers "No snapshots found".
+                    const noComparable: string[] = [
+                        '# Tool Usage Trend Report',
+                        '',
+                        'No comparable snapshot: every snapshot on the store says it undercounts (its scan was not fresh).',
+                        '',
+                        `Available snapshots (${files.length}):`,
+                        ...files.map((f) => `- ${f}${freshness.get(f)!.fresh ? '' : ` (state=${freshness.get(f)!.state})`}`),
+                    ];
+                    return {
+                        isError: false,
+                        content: [{ type: 'text', text: noComparable.join('\n') }],
+                    };
+                }
+
                 const snapshots: any[] = [];
                 for (const f of toLoad) {
                     const content = await fs.readFile(path.join(snapshotsDir, f), 'utf-8');
@@ -3607,6 +3668,7 @@ export async function handleRooSyncIndexing(
                     ? `${toLoad[0]} (baseline only)`
                     : `${toLoad[0]} → ${toLoad[1]}`;
                 lines.push(`**Snapshots:** ${files.length} total, comparing ${compareStr}`);
+                if (skippedLine) lines.push(skippedLine);
                 lines.push(`**Machine selected:** ${selectionReason}`);
                 lines.push(``);
 
