@@ -4328,16 +4328,27 @@ def render_conformance_yaml(built: dict) -> str:
     # dropped it). Comments, not keys: the registry schema has no field for a
     # cell that is not a measure, and the repo's hand-written entries already
     # carry such motives as header comments (gametheory-04h-routing-poa).
-    skipped = [" ".join(str(s).split()) for s in built.get("skipped") or []]
+    # A cell with a masked value IS measured: it is said once, under the values, with its
+    # number of pieces (CoursIA#32833 review, 22/12: three cells written in both lists).
+    spec_masked = built.get("spec_masked") or []
+    said = {str(m.get("id")): "" for m in spec_masked}
+    skipped = []
+    for s in (" ".join(str(s).split()) for s in built.get("skipped") or []):
+        mid, _, why = s.partition(": ")
+        if mid in said:
+            said[mid] = why
+        else:
+            skipped.append(s)
     if skipped:
         head += ["#", "# Cellules non mesurées (motif relevé à la génération) :"]
         head += [f"#   - {s}" for s in skipped]
-    masked = [" ".join(str(m.get("reason") or "").split()) for m in built.get("spec_masked") or []]
-    if masked:
+    if spec_masked:
         head += ["#", "# Valeurs non comparées (lignes de tolérance de la spec, appliquées",
                  "# comme un MASQUE : la mesure reste écrite, un morceau par jeton, la valeur",
                  "# nommée seule est masquée) :"]
-        head += [f"#   - {m.get('id')} : {why}" for m, why in zip(built["spec_masked"], masked)]
+        head += [f"#   - {m.get('id')} : "
+                 f"{said[str(m.get('id'))] or ' '.join(str(m.get('reason') or '').split())}"
+                 for m in spec_masked]
     lines = head + [f"- name: {_yq(e['name'])}", f"  family: {_yq(e['family'])}",
                     f"  python: {e['python']}"]
     if e.get("csharp"):
