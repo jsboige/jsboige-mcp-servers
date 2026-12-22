@@ -18,6 +18,7 @@ never rewritten, and the stage-3 gate that repairs a divergence before the PR.
 import importlib.util
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -991,3 +992,63 @@ def test_figure_stream_divergence_is_not_hidden_by_image(tmp_path):
     fig = {"output_type": "display_data", "metadata": {}, "data": {"image/png": "x"}}
     wt = _repo(tmp_path, [_code([_stream("n = 3\n"), fig])], [_code([_stream("n = 4\n")])])
     assert [d["id"] for d in nbci.conformance_divergences(wt / PY, wt / RS)] == ["c0_figure"]
+
+
+# ------------------------------------------- the entry follows a revision (22/12)
+
+def _g(wt, *args, author="nb-coder"):
+    out = subprocess.run(["git", "-C", str(wt), "-c", f"user.name={author}", "-c", "user.email=a@a.invalid",
+                          "-c", "core.autocrlf=false", *args], capture_output=True, text=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+def _delivered(tmp_path, entry_on_main=False):
+    """A delivered port: `origin/main` holds the Python twin, the branch the port and its entry."""
+    py = "ok : 1\nlongueur : 2.5\n"
+    wt = _repo(tmp_path, [_code([_stream(py)]), _code([_stream("b : 2\n")])],
+               [_code([_stream(py)]), _code([_stream("b : 2\n")])])
+    _g(wt, "init", "-q", "-b", "main")
+    plan = nbci.plan_conformance(wt, RS, PY)
+    if entry_on_main:
+        nbci.apply_conformance(plan)
+    _g(wt, "add", "--", *([PY] if not entry_on_main else ["."]))
+    _g(wt, "commit", "-q", "-m", "base", author="somebody")
+    _g(wt, "update-ref", "refs/remotes/origin/main", "HEAD")
+    nbci.apply_conformance(plan)
+    _g(wt, "add", "-A")
+    if not entry_on_main:
+        _g(wt, "commit", "-q", "-m", "S-01 — portage")
+    return wt, wt / nbci.conformance_file(RS)
+
+
+def _revise(wt):
+    """The Python cell 1 now reads as an environment banner: a fresh entry drops its measure."""
+    _nb(wt / PY, [_code([_stream("ok : 1\nlongueur : 2.5\n")]), _code([_stream("Python 3.13.1, numpy 2.4.4\n")])])
+
+
+def test_a_revision_regenerates_the_entry_its_own_delivery_wrote(tmp_path):
+    wt, entry = _delivered(tmp_path)
+    assert nbci.plan_conformance(wt, RS, PY)["why"] == "entry already present"     # nothing moved
+    _revise(wt)
+    plan = nbci.plan_conformance(wt, RS, PY)
+    assert plan["todo"] and plan["regenerated"] and nbci.apply_conformance(plan)
+    text = entry.read_text(encoding="utf-8")
+    assert "id: c0_text" in text and "id: c1_text" not in text
+    assert "c1: bannière d'environnement" in text
+    _g(wt, "add", "-A"), _g(wt, "commit", "-q", "-m", "S-01 — portage")            # a second revision
+    assert nbci.plan_conformance(wt, RS, PY)["why"] == "entry already present"
+
+
+@pytest.mark.parametrize("hand", ["committed", "uncommitted", "on-main"])
+def test_an_entry_another_hand_touched_is_kept(tmp_path, hand):
+    wt, entry = _delivered(tmp_path, entry_on_main=hand == "on-main")
+    if hand != "on-main":
+        entry.write_text(entry.read_text(encoding="utf-8").replace("tolerance: 0", "tolerance: 0.5"), encoding="utf-8")
+    if hand == "committed":
+        _g(wt, "commit", "-q", "-am", "API gap", author="reviewer")
+    before = entry.read_bytes()
+    _revise(wt)
+    plan = nbci.plan_conformance(wt, RS, PY)
+    assert plan == {"todo": False, "file": nbci.conformance_file(RS).as_posix(), "why": "entry already present"}
+    assert not nbci.apply_conformance(plan) and entry.read_bytes() == before

@@ -9964,7 +9964,8 @@ def integration_pr_lines(integ: dict | None) -> str:
         cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
               "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
             else ", pas de jumeau C#"
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` écrite : "
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` "
+                     f"{'régénérée depuis les sorties révisées' if conf.get('regenerated') else 'écrite'} : "
                      f"{conf.get('measures', 0)} mesures, dont "
                      f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
         for d in (conf.get("spec_absent") or [])[:8]:
