@@ -10231,6 +10231,31 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     return drift
 
 
+# The drifts stage 5 delivers nothing on: the port is stale, only a new port answers them.
+STALE_SOURCE_DRIFTS = ("structure", "code", "deleted")
+
+
+def delivery_source_drift(wt_path: Path, rec: dict, src_twin: str,
+                          env: dict | None = None) -> tuple[dict, str]:
+    """(drift of the source twin, revision it is measured from), as the delivery reads it.
+
+    One reading for the two places that decide on it: stage 5, and a resume before it
+    pays for a kernel run and a verifier call. Measured FROM the source the port is
+    aligned with, never from wherever a previous attempt left the worktree: that
+    attempt's main blob when it delivered an already-grafted build (stages.pr_resume
+    carries it), else the build's base, the head the trace recorded (stage5_base_rev).
+    It moves nothing (rebase=False)."""
+    stages = rec.get("stages") or {}
+    pr_revision = stages.get("pr_revision")
+    base_rev = stage5_base_rev(wt_path, rec)
+    old_blob = (pr_revision or stages.get("pr_resume") or {}).get("main_blob")
+    drift = stage5_source_drift(wt_path, src_twin, rebase=False, base_rev=base_rev,
+                                old_blob=old_blob,
+                                main_rev=NB_MAIN_REF if pr_revision else "origin/main",
+                                **_env_kw(env))
+    return drift, base_rev
+
+
 def _stage5_base_refresh(wt_path: Path) -> dict:
     """Start the branch on origin/main when main moved while the grain ran and
     the source twin did not (24/11, po-2028 measure: CoursIA#28196 and #28200
@@ -10564,16 +10589,10 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src0:
         # Measured BEFORE any git gesture, so that a graft refused below leaves HEAD where
         # it was -- a worktree left on origin/main would read "no drift" on the next
-        # attempt and push a port without the cells the source gained. Measured FROM the
-        # source the port is aligned with, never from wherever a previous attempt left
-        # the worktree: that attempt's main blob when it delivered an already-grafted
-        # build (stages.pr_resume carries it), else the build's base, the head the
-        # trace recorded (stage5_base_rev).
-        base_rev = stage5_base_rev(wt_path, rec)
+        # attempt and push a port without the cells the source gained.
         old_blob = (pr_revision or ((rec.get("stages") or {}).get("pr_resume") or {})).get("main_blob")
         main_rev = NB_MAIN_REF if pr_revision else "origin/main"
-        drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
-                                    old_blob=old_blob, main_rev=main_rev, **_env_kw(git_env))
+        drift, base_rev = delivery_source_drift(wt_path, rec, str(src0), git_env)
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
         if pr_revision and (drift.get("fetch_error") or drift.get("drift") not in
@@ -10581,7 +10600,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             entry["error"] = "source drift could not be measured against current origin/main"
             rec["verdict"], rec["pr"] = "refused-pr-revision-drift-unmeasured", entry
             return
-        if drift.get("drift") in ("structure", "code", "deleted"):
+        if drift.get("drift") in STALE_SOURCE_DRIFTS:
             entry["error"] = (f"source twin {src0} changed on origin/main since the build "
                               f"({drift['drift']}): the port is stale, no PR")
             rec["verdict"], rec["pr"] = f"source-drifted:{drift['drift']}", entry
@@ -13416,6 +13435,22 @@ async def run_revision(args, rec: dict) -> dict:
             stage5_pr(args, rec, wt_path, built, issue, token)
         rec["finished"] = utcnow()
         return rec
+    cm = rec.get("create_mode")
+    src_twin = cm.get("source") if isinstance(cm, dict) else None
+    if src_twin and args.max_stage >= 5:
+        # 22/12 (CoursIA#33813): the source twin had moved on main. The revision paid its
+        # kernel run and its verifier call, was approved, and stage 5 refused it for the
+        # drift. Same reading, same verdict, before anything is paid. A drift that could
+        # not be measured refuses nothing here: stage 5 measures it again and decides.
+        drift, base_rev = delivery_source_drift(wt_path, rec, str(src_twin), git_auth_env(token))
+        rec["resume_source_drift"] = {**drift, "source": str(src_twin), "base_rev": base_rev}
+        if drift.get("drift") in STALE_SOURCE_DRIFTS:
+            rec["verdict"] = f"source-drifted:{drift['drift']}"
+            print(f"[resume] source twin {src_twin} changed on origin/main since the build "
+                  f"({drift['drift']}): refused before any kernel run or model call",
+                  file=sys.stderr, flush=True)
+            rec["finished"] = utcnow()
+            return rec
     if op_payload is not None:
         # The operator answered the prior judgment directly: its findings (verifier, gate
         # or execution ones) go to the verifier as the previous round, the payload's own
