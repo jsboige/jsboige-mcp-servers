@@ -507,6 +507,21 @@ def test_render_carries_helpers_and_separates_namesakes():
     assert same.count("def _run(x)") == 1 and "def test_a_bis():\n    assert _run([1])" in same
 
 
+def test_tests_that_create_a_symbolic_link_say_so(tmp_path):
+    plain = "def test_plain():\n    assert mod.pick([1]) == [4]"
+    direct = "def test_direct(tmp_path):\n    (tmp_path / 'a').symlink_to(tmp_path)"
+    helped = "def test_helped(tmp_path):\n    _link(tmp_path)"
+    link = "def _link(folder):\n    (folder / 'b').symlink_to(folder)"
+    row = record(tests={"test_plain": plain, "test_direct": direct, "test_helped": helped}, helpers={"_link": link})
+    text = assemble.render("s/a.py", [row], "a.py")
+    assert text.count("@needs_symlinks\n") == 2 and "@needs_symlinks\ndef test_plain" not in text
+    assert "import tempfile\n" in text
+    (tmp_path / "s").mkdir()
+    (tmp_path / "s" / "a.py").write_text(SOURCE, "utf-8")
+    exec(compile(text, "generated", "exec"), {"__file__": str(tmp_path / "s" / "test_gen_a.py")})  # noqa: S102
+    assert "needs_symlinks" not in assemble.render("s/a.py", [record()], "a.py")
+
+
 def test_a_replay_that_says_nothing_is_not_a_success():
     assert assemble.verdict(0, "3 passed in 0.1s\n", "") == (set(), [], "3 passed in 0.1s")
     out = "FAILED s/t.py::test_a[1] - x\nERROR s/t.py::test_b - y\n1 failed, 1 error\n"

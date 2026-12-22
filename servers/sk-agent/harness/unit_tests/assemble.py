@@ -63,6 +63,22 @@ def _module_as_loaded():
 '''
 
 
+# Added to a file only when one of its tests creates a symbolic link: Windows asks for a privilege.
+SYMLINKS = '''
+
+def _can_symlink():
+    with tempfile.TemporaryDirectory() as folder:
+        try:
+            (Path(folder) / "link").symlink_to(folder)
+        except OSError:
+            return False
+    return True
+
+
+needs_symlinks = pytest.mark.skipif(not _can_symlink(), reason="symbolic links are refused here")
+'''
+
+
 def unchanged(copy):
     """Tells whether the function of a record still reads the same in the frozen copy."""
     def check(row):
@@ -131,7 +147,12 @@ def render(path, records, relative, dropped=(), sha=""):
         parts = blocks.ordered(fresh_helpers) if kept else []
         for name, code in kept.items():
             names = {**mapping, name: free(name, code)}
-            parts.append(blocks.rename(code, names).strip("\n"))
+            text = blocks.rename(code, names).strip("\n")
+            reached = blocks.closure(blocks.ast.parse(code).body[0], nodes) | {n for n in mapping if "autouse" in helpers[n]}
+            if any("symlink_to" in c for c in [code] + [helpers[n] for n in reached]):
+                text = "@needs_symlinks\n" + text
+                imports.add("import tempfile")
+            parts.append(text)
         if parts:
             imports.update(record["imports"])
             title = "# %s: %d of %d modified versions detected" % (
@@ -144,12 +165,14 @@ def render(path, records, relative, dropped=(), sha=""):
         bound = [w.split(" as ")[-1].strip().split(".")[0] for w in item.split("import ", 1)[1].split(",")]
         if item in HEADER_IMPORTS or any(
             re.search(r"\b%s\b" % re.escape(b), body) for b in bound
-        ):
+        ) or (item == "import tempfile" and "@needs_symlinks\n" in body):
             lines.append(item)
     header = HEADER.format(
         path=path, sha=(sha or records[0]["sha"])[:10], relative=relative, imports="\n".join(lines),
         module="gen_" + re.sub(r"\W", "_", Path(path).stem),
     )
+    if "@needs_symlinks\n" in body:
+        header += SYMLINKS
     return header + "\n\n" + body + "\n" if sections else ""
 
 
