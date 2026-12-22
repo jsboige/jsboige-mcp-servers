@@ -845,7 +845,8 @@ def test_orphan_folder_does_not_inspect_parent_repo(tmp_path):
     wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
     wt.mkdir(parents=True)
     parent = subprocess.run(["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
-                            check=True, capture_output=True, text=True)
+                            check=True, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
     assert Path(parent.stdout.strip()).resolve() == tmp_path.resolve()
     sched._release_worktree("#1:Dir/N1.ipynb", item(1))
     assert _events(sched, "worktree-kept")[-1]["reason"] == "not-a-worktree"

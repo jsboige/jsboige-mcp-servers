@@ -1996,8 +1996,11 @@ class Scheduler:
                             verdict=verdict, role=self._relay.get("last_role"),
                             roles=self._relay_roles(now),
                             refunds=g["relay_refunds"], retry_in_s=wait)
-            elif (dverdict := deferred_verdict(verdict)):
-                # the bare deferral, or one the driver wrapped in a refused late claim
+            elif ((dverdict := deferred_verdict(verdict))
+                  and self.approved_undelivered_trace(entry.get("item"), verdict) is None):
+                # the bare deferral, or one the driver wrapped in a refused late claim. When
+                # that late claim closed a run whose build is approved and on disk, only the
+                # delivery is retried (below): waiting here would build the grain again.
                 g["status"] = "deferred"
                 # attempts counts LAUNCHES; the backoff grows with each refusal.
                 wait = min(self.args.backoff_s * max(1, g["attempts"]),
