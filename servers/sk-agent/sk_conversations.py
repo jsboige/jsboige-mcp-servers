@@ -437,7 +437,7 @@ class ConversationRunner:
         sk_agents: dict[str, ChatCompletionAgent],
         agent_factory: Callable[[str], Awaitable[ChatCompletionAgent | None]] | None = None,
         spec_agent_builder: Callable[[AgentConfig], Awaitable[ChatCompletionAgent | None]] | None = None,
-        pre_flight: Callable[[ConversationConfig], Awaitable[dict[str, Any] | None]] | None = None,
+        pre_flight: Callable[[ConversationConfig, str], Awaitable[dict[str, Any] | None]] | None = None,
         header_capture: Any | None = None,
     ):
         """
@@ -653,13 +653,15 @@ class ConversationRunner:
             result = await self._run_turns(
                 prompt, agents, conv_config, max_rounds, spec_applied, header_scope
             )
-            if model_override and isinstance(result, dict) and "error" not in result:
+            if model_override and isinstance(result, dict):
                 # Same contract as call_agent's model_override: the envelope
                 # names what the caller pinned, in model_override and in the
                 # conversation's models (models_used feeds review_pr's
-                # model_used — the entry asked for IS the pinned one).
+                # model_used — the entry asked for IS the pinned one). A
+                # failed run names the pin too: it is part of its diagnosis.
                 result["model_override"] = model_override
-                result["models_used"] = [model_override]
+                if "error" not in result:
+                    result["models_used"] = [model_override]
             return result
         finally:
             if header_scope is not None:

@@ -3365,23 +3365,24 @@ class SKAgentManager:
         as call_agent's effective model). Returns a typed refusal dict or
         None to proceed.
         """
+        agent_ids = list(getattr(conv_config, "agents", []) or [])
         agent_cfgs = []
-        for agent_id in getattr(conv_config, "agents", []) or []:
+        for agent_id in agent_ids:
             cfg = self.config.get_agent(agent_id)
             if cfg is not None:
                 agent_cfgs.append(cfg)
-        if not agent_cfgs:
-            return None
         for cfg in agent_cfgs:
             gate = self._rate_gate(cfg)
             if gate is not None:
                 return gate
         if model_override:
+            # Judged even when no agent is a configured one: a conversation
+            # made of inline agents only still answers on the pinned model.
             model_cfg = self.config.get_model(model_override)
             if model_cfg is None:
                 return None
             return await check_model_capacity_gate(
-                model_cfg, agent_id=agent_cfgs[0].id
+                model_cfg, agent_id=agent_ids[0] if agent_ids else ""
             )
         seen_models: set[str] = set()
         for cfg in agent_cfgs:
@@ -5088,6 +5089,9 @@ async def review_pr(
                 "timeout": effective_timeout,
                 "error_code": "timeout",
             }
+            if opts.get("model"):
+                # The runner was cancelled before it could name the pin.
+                result["model_override"] = opts["model"].strip()
         finally:
             _claudish_capture_ctx.reset(review_capture_token)
         if isinstance(result, dict):
@@ -5136,6 +5140,9 @@ async def review_pr(
         # roo-extensions#5335: the typed cause of an empty response must
         # reach the caller together with its message.
         for key in (
+            # #5514: a failed review names the pin it ran under, as a
+            # successful one does.
+            "model_override",
             "error_code",
             "tool_rounds",
             "auto_invoke_limit",

@@ -785,6 +785,41 @@ class TestTierRouting:
         assert out["served_model"] == "kimi@k3.1-pro"
         assert sk_agent._claudish_capture_ctx.get() is None
 
+    def test_tier2_failed_reviews_name_the_pinned_model(self):
+        """#5514: truncated, empty or without a verdict, a pinned review that
+        failed says it was pinned, as a successful one does."""
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        for returned, code in (
+            ({"error": "cap", "error_code": "truncated"}, "truncated"),
+            ({"response": "   "}, "empty_model_response"),
+            ({"response": "I'll fetch the PR data first."}, "no_verdict"),
+        ):
+            runner = MagicMock()
+            runner.run = AsyncMock(
+                return_value={**returned, "model_override": "glm-5.3-nothink"}
+            )
+            out = self._run(2, runner, manager)
+            assert out["error_code"] == code
+            assert out["model_override"] == "glm-5.3-nothink", code
+
+    def test_tier2_timeout_names_the_pinned_model(self):
+        """The cancelled runner never reaches the line that names the pin."""
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        for options, expected in (
+            ('{"model": " glm-5.3-nothink "}', "glm-5.3-nothink"),
+            ("", None),
+        ):
+            with patch("sk_agent._get_manager", AsyncMock(return_value=manager)), \
+                 patch("sk_agent._get_conversation_runner",
+                       AsyncMock(return_value=self._slow_runner(5))):
+                out = json.loads(asyncio.run(review_pr(
+                    repo="x", pr_number=7, tier=2, timeout=1, options=options
+                )))
+            assert out["error_code"] == "timeout"
+            assert out.get("model_override") == expected
+
     def test_tier2_runner_error_propagates(self):
         manager = MagicMock()
         manager.call_agent = AsyncMock()

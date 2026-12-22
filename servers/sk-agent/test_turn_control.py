@@ -1165,6 +1165,21 @@ class TestRunConversationGate:
 
         assert asyncio.run(runner._pre_flight(conv, "m-y")) is None
 
+    def test_pinned_model_is_gated_when_every_agent_is_inline(self, tmp_path):
+        """No agent of the run is a configured one (conversation_spec with
+        inline agents only): the pin still names the model that answers."""
+        runner = self._runner_with_two_models("green", "red", tmp_path)
+        conv = runner.config.conversations[0]
+        conv.agents = ["inline-only"]
+        conv.inline_agents = [AgentConfig(id="inline-only", model="m-x")]
+
+        refusal = asyncio.run(runner._pre_flight(conv, "m-y"))
+
+        assert refusal is not None
+        assert refusal["error_type"] == "capacity_gate_red"
+        assert refusal["model_used"] == "m-y"
+        assert refusal["agent_used"] == "inline-only"
+
     def test_run_conversation_timeout_bounds_the_run(self):
         from unittest.mock import patch
 

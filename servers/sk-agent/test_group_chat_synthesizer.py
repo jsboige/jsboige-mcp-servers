@@ -16,7 +16,7 @@ import asyncio
 import copy
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -757,6 +757,22 @@ class TestConversationModelOverride:
         assert seen[0].model == "glm-5.3-nothink"
         # the config the runner shares is untouched
         assert config.get_agent("integration-reviewer").model == "glm-5.3"
+
+    def test_failed_pinned_run_names_the_pin(self):
+        """A failure is diagnosed under the model that was pinned: the error
+        names it, without claiming that this model answered."""
+        async def _builder(agent_cfg):
+            return _RecordingAgent("integration-reviewer", "unused")
+
+        with patch.object(
+            ConversationRunner, "_run_turns",
+            AsyncMock(return_value={"error": "cap", "error_code": "truncated"}),
+        ):
+            result, _, _ = self._run({"model": "glm-5.3-nothink"}, _builder)
+
+        assert result["error_code"] == "truncated"
+        assert result["model_override"] == "glm-5.3-nothink"
+        assert "models_used" not in result
 
     def test_no_override_keeps_the_shared_agent(self):
         builder = MagicMock()
