@@ -57,14 +57,16 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +77,20 @@ from typing import Any
 # setdefault keeps an operator override possible through the environment.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+import anyio
 import httpx
+from anyio.streams.text import TextReceiveStream
+from mcp.client.session import ClientSession
+from mcp.client.stdio import (
+    _create_platform_compatible_process,
+    _get_executable_command,
+    get_default_environment,
+)
+from mcp.os.win32.utilities import FallbackProcess, terminate_windows_process_tree
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
+from mcp.types import CONNECTION_CLOSED, JSONRPCMessage
 from openai import AsyncOpenAI
 # The SDK's own Timeout class: httpx.Timeout under openai 1.x, httpx2.Timeout
 # from openai 3.x. httpx2 2.17 refuses an httpx.Timeout, so the pool clients
@@ -478,6 +492,40 @@ class McpRuntimeUnavailableError(Exception):
         }
 
 
+_MCP_FAILURE_REASONS = frozenset({
+    "handshake_timeout", "session_missing", "load_failed", "load_in_progress",
+    "connection_closed", "executable_not_found", "child_exit_unconfirmed",
+    "not_configured", "recursion_ceiling",
+})
+
+
+def _safe_mcp_failure_reason(reason: str) -> str:
+    return reason if reason in _MCP_FAILURE_REASONS else "load_failed"
+
+
+class McpPluginUnavailableError(Exception):
+    """A required MCP failed to load; report only a safe failure code."""
+
+    def __init__(self, agent_id: str, mcp_id: str, reason: str, retry_after_s: float):
+        self.agent_id = agent_id
+        self.mcp_id = mcp_id
+        self.reason = _safe_mcp_failure_reason(reason)
+        self.retry_after_s = max(0.0, retry_after_s)
+        super().__init__(f"agent '{agent_id}' requires unavailable MCP '{mcp_id}' ({self.reason})")
+
+    def to_payload(self) -> dict[str, Any]:
+        payload = {
+            "error": "mcp_plugin_unavailable",
+            "agent_id": self.agent_id,
+            "mcp_id": self.mcp_id,
+            "reason": self.reason,
+            "retryable": self.reason not in {"not_configured", "recursion_ceiling", "child_exit_unconfirmed"},
+        }
+        if payload["retryable"]:
+            payload["retry_after_s"] = self.retry_after_s
+        return payload
+
+
 class McpConfigRejectedError(Exception):
     """An agent requires an MCP entry rejected at config load (#4755 W1).
 
@@ -599,57 +647,76 @@ def _disarm_freeze_dump() -> None:
         faulthandler.cancel_dump_traceback_later()
 
 
-async def _close_timed_out_plugin(plugin: Any, mcp_id: str) -> None:
-    """Close a timed-out MCP plugin AND terminate its child process (#4085 C5).
+@dataclass
+class _McpLoad:
+    deadline: float
+    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    owner: asyncio.Task | None = None
+    handshake: asyncio.Timeout | None = None
+    waiters: int = 0
+    child_exit_unconfirmed: bool = False
+    handshake_timed_out: bool = False
 
-    ``plugin.close()`` alone does not terminate the child: SK's close() awaits
-    the detached ``_inner_connect`` task, which is blocked inside
-    ``session.initialize()`` when the server never answers — the bounded wait
-    below expires and the spawned process survives for the life of the server.
-    Measured on the guard scenario: child still alive 20 s after the failed
-    handshake, killed only by event-loop teardown (which is why the pre-C5
-    test, running under ``asyncio.run``, could not see it).
+    def request_stop(self):
+        self.stop.set()
+        if self.handshake is not None and not self.handshake.expired():
+            # Interrupt only the handshake, never acquisition or teardown.
+            self.handshake.reschedule(asyncio.get_running_loop().time())
 
-    So: best-effort ``close()``, then cancel the detached task and close the
-    plugin's exit stack. That runs ``stdio_client``'s teardown, which
-    terminates the process. anyio raises RuntimeError when a cancel scope is
-    exited from a different task than the one that entered it; measured, the
-    child is already gone when that fires, so it is logged at debug and
-    swallowed rather than degrading the caller's log with a false failure.
-    """
-    try:
-        await asyncio.wait_for(plugin.close(), timeout=_MCP_CLOSE_TIMEOUT_S)
-        return
-    except (asyncio.TimeoutError, TimeoutError):
-        log.warning(
-            "MCP '%s': close() did not complete in %.1fs — forcing the child "
-            "process down",
-            mcp_id,
-            _MCP_CLOSE_TIMEOUT_S,
-        )
-    except Exception:
-        log.exception("Failed to close timed-out MCP plugin: %s", mcp_id)
-        return
 
-    task = getattr(plugin, "_current_task", None)
-    if task is not None:
-        task.cancel()
-        # asyncio.wait never propagates the task's own exception/cancellation;
-        # a cancellation of OUR task still propagates, which is correct.
-        await asyncio.wait({task}, timeout=_MCP_CLOSE_TIMEOUT_S)
-    exit_stack = getattr(plugin, "_exit_stack", None)
-    if exit_stack is None:
-        return
-    try:
-        await asyncio.wait_for(exit_stack.aclose(), timeout=_MCP_CLOSE_TIMEOUT_S)
-    except (asyncio.TimeoutError, TimeoutError):
-        log.warning("MCP '%s': exit-stack close timed out", mcp_id)
-    except RuntimeError:
-        # anyio: cancel scope exited from another task. The child is already
-        # terminated by stdio_client's teardown when this fires (measured).
-        log.debug("MCP '%s': cross-task cancel-scope exit after force close", mcp_id)
-    except Exception:
-        log.exception("MCP '%s': error while forcing the child down", mcp_id)
+async def _join_mcp_owners(owners: set[asyncio.Task]) -> None:
+    """Wait without forwarding even repeated request cancellation to owners."""
+    cancelled = None
+    with anyio.CancelScope(shield=True):
+        while owners:
+            try:
+                _, owners = await asyncio.wait(owners)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
+async def _stop_mcp_process(process, mcp_id: str) -> bool:
+    """Close stdin, then terminate, then kill. Confirm the direct child exited."""
+    async def close_stdin():
+        try:
+            await process.stdin.aclose()
+        except (OSError, anyio.ClosedResourceError, anyio.BrokenResourceError):
+            pass
+
+    async def wait_for_exit():
+        if isinstance(process, FallbackProcess):
+            await anyio.to_thread.run_sync(process.popen.wait, abandon_on_cancel=True)
+        else:
+            await process.wait()
+
+    def send_signal(force):
+        if sys.platform != "win32":
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        elif force:
+            process.kill()
+        else:
+            process.terminate()
+
+    for force in (None, False, True):
+        try:
+            with anyio.fail_after(_MCP_CLOSE_TIMEOUT_S):
+                if force is None:
+                    await close_stdin()
+                else:
+                    try:
+                        send_signal(force)
+                    except ProcessLookupError:
+                        pass
+                await wait_for_exit()
+            return True
+        except TimeoutError:
+            continue
+        except Exception:
+            log.exception("MCP '%s': error during stdio shutdown", mcp_id)
+    return False
 
 
 # How long a failed plugin stays refused before a retry is allowed. Long
@@ -751,6 +818,118 @@ class SchemaNormalizingMCPStdioPlugin(MCPStdioPlugin):
     re-run on ``tools/list_changed`` — instead of re-implementing it, so the
     SK-version-specific registration logic is kept as is.
     """
+
+    def __init__(self, *args, cwd=None, **kwargs):
+        super().__init__(*args, cwd=cwd, **kwargs)
+        self.cwd = cwd
+
+    @asynccontextmanager
+    async def open_owned(self, load: _McpLoad):
+        """Use SK's tool registration, not its detached connection task."""
+        timed_out = False
+        async with self._owned_stdio(load) as (read, write):
+            async with ClientSession(
+                read, write,
+                read_timeout_seconds=timedelta(seconds=self.request_timeout) if self.request_timeout else None,
+                message_handler=self.message_handler,
+                logging_callback=self.logging_callback,
+                sampling_callback=self.sampling_callback,
+            ) as session:
+                self.session = session
+                try:
+                    # No cancellation during spawn: the owner must first have
+                    # a process handle. Charge that time to the same budget.
+                    try:
+                        if load.stop.is_set():
+                            raise TimeoutError
+                        async with asyncio.timeout_at(load.deadline) as handshake:
+                            load.handshake = handshake
+                            try:
+                                await session.initialize()
+                                if self.load_tools_flag:
+                                    await self.load_tools()
+                                if self.load_prompts_flag:
+                                    await self.load_prompts()
+                                sk_log = logging.getLogger(MCPStdioPlugin.__module__)
+                                if sk_log.level:
+                                    from semantic_kernel.connectors.mcp import LOG_LEVEL_MAPPING
+                                    try:
+                                        level = next(name for name, value in LOG_LEVEL_MAPPING.items()
+                                                     if value == sk_log.level)
+                                        await session.set_logging_level(level)
+                                    except Exception:
+                                        log.warning("MCP '%s': could not set SDK logging level", self.name)
+                            finally:
+                                load.handshake = None
+                    except TimeoutError:
+                        timed_out = True
+                        load.handshake_timed_out = not load.stop.is_set()
+                    else:
+                        yield self
+                finally:
+                    self.session = None
+        if timed_out:
+            raise TimeoutError
+
+    @asynccontextmanager
+    async def _owned_stdio(self, load: _McpLoad):
+        # The SDK's stdio_client does not expose the process or report whether
+        # it survived teardown. Retain its platform launcher and MCP framing,
+        # but keep the handle and run teardown in this context's owner.
+        process = await _create_platform_compatible_process(
+            _get_executable_command(self.command), self.args,
+            env={**get_default_environment(), **(self.env or {})},
+            cwd=self.cwd, errlog=sys.stderr,
+        )
+        load.child_exit_unconfirmed = True
+        rx_send, rx = anyio.create_memory_object_stream(0)
+        tx, tx_receive = anyio.create_memory_object_stream(0)
+
+        async def receive():
+            async with rx_send:
+                buffer = ""
+                async for chunk in TextReceiveStream(process.stdout):
+                    lines = (buffer + chunk).split("\n")
+                    buffer = lines.pop()
+                    for line in lines:
+                        try:
+                            message = SessionMessage(JSONRPCMessage.model_validate_json(line))
+                        except ValueError as exc:
+                            message = exc
+                        try:
+                            await rx_send.send(message)
+                        except anyio.BrokenResourceError:
+                            # Keep draining stdout during the EOF grace period.
+                            break
+
+        async def send():
+            async with tx_receive:
+                try:
+                    async for message in tx_receive:
+                        data = message.message.model_dump_json(by_alias=True, exclude_none=True)
+                        await process.stdin.send((data + "\n").encode("utf-8"))
+                except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    pass
+
+        async with anyio.create_task_group() as pumps:
+            pumps.start_soon(receive)
+            pumps.start_soon(send)
+            try:
+                with rx, tx:
+                    yield rx, tx
+            finally:
+                # If a pump failed, its task group has cancelled this scope.
+                # Even in that case, finish reaping before releasing the slot.
+                with anyio.CancelScope(shield=True):
+                    exited = await _stop_mcp_process(process, self.name)
+                    load.child_exit_unconfirmed = not exited
+                    if not exited:
+                        log.error("MCP '%s': child PID %d exit unconfirmed; restart refused", self.name, process.pid)
+                    if sys.platform == "win32" and getattr(process, "_job_object", None):
+                        await terminate_windows_process_tree(process)
+                    pumps.cancel_scope.cancel()
+                    with anyio.move_on_after(_MCP_CLOSE_TIMEOUT_S):
+                        await process.stdout.aclose()
 
     async def load_tools(self):
         await super().load_tools()
@@ -1172,12 +1351,15 @@ class SKAgentManager:
         )
 
         # Lazy MCP loading: track which MCPs are being loaded to avoid duplicates
-        self._loading_mcps: set[str] = set()
+        self._loading_mcps: dict[str, _McpLoad] = {}
+        self._mcp_owners: dict[str, _McpLoad] = {}
+        self._stopping = False
         # Negative cache: mcp_id -> monotonic time until which retries are
         # refused. Without it, every agent creation re-pays the full connect
         # budget (and re-spawns an orphan child) for a plugin that already
         # failed (po-203: analyst creation pended on every attempt).
         self._mcp_failed_until: dict[str, float] = {}
+        self._mcp_failure_reason: dict[str, str] = {}
         self._mcp_configs: dict[str, McpConfig] = {
             cfg.id: cfg for cfg in self.config.mcps
         }
@@ -1349,35 +1531,96 @@ class SKAgentManager:
 
     async def _ensure_mcp_loaded(self, mcp_id: str) -> bool:
         """Ensure a specific MCP is loaded (lazy loading). Returns True if successful."""
-        # Already loaded?
-        if mcp_id in self._mcp_plugins:
-            return True
+        while True:
+            if self._stopping or self._mcp_failure_reason.get(mcp_id) == "child_exit_unconfirmed":
+                return False
+            if mcp_id in self._mcp_plugins:
+                return True
+            if self._mcp_failed_until.get(mcp_id, 0) > time.monotonic():
+                return False
 
-        # Recently failed? Refuse until the negative-cache TTL expires so a
-        # broken plugin does not tax every agent creation with a full
-        # connect budget (plus an orphan child process per attempt).
-        failed_until = self._mcp_failed_until.get(mcp_id)
-        if failed_until is not None and time.monotonic() < failed_until:
-            return False
-
-        # Already loading?
-        if mcp_id in self._loading_mcps:
-            # Wait for existing load to complete (simple polling)
-            for _ in range(50):  # Max 5 seconds
-                if mcp_id in self._mcp_plugins:
-                    return True
-                if mcp_id not in self._loading_mcps:
-                    # Loading failed
+            load = self._loading_mcps.get(mcp_id)
+            if load is None:
+                mcp_cfg = self._mcp_configs.get(mcp_id)
+                if not mcp_cfg:
+                    log.warning("MCP '%s' not found in config", mcp_id)
                     return False
-                await asyncio.sleep(0.1)
-            return False
+                timeout = (mcp_cfg.connect_timeout_s if mcp_cfg.connect_timeout_s is not None
+                           else DEFAULT_MCP_CONNECT_TIMEOUT_S)
+                load = _McpLoad(asyncio.get_running_loop().time() + timeout)
+                self._loading_mcps[mcp_id] = self._mcp_owners[mcp_id] = load
+                load.owner = asyncio.create_task(self._run_mcp_owner(mcp_cfg, load), name=f"mcp:{mcp_id}")
+            if load.stop.is_set():
+                # This attempt has been abandoned. Wait for its cleanup, then
+                # reconsider the cache/slot instead of subscribing to it.
+                await load.ready.wait()
+                continue
 
-        # Start loading
-        mcp_cfg = self._mcp_configs.get(mcp_id)
-        if not mcp_cfg:
-            log.warning("MCP '%s' not found in config", mcp_id)
-            return False
+            load.waiters += 1
+            try:
+                await load.ready.wait()
+                return not self._stopping and mcp_id in self._mcp_plugins
+            finally:
+                load.waiters -= 1
+                if not load.ready.is_set() and load.waiters == 0:
+                    load.request_stop()
+                    await _join_mcp_owners({load.owner})
 
+    async def _run_mcp_owner(self, mcp_cfg: McpConfig, load: _McpLoad):
+        mcp_id = mcp_cfg.id
+        connected = None
+        try:
+            if load.stop.is_set():
+                return
+            async with self._open_mcp_plugin(mcp_cfg, load) as connected:
+                if connected is None or load.stop.is_set():
+                    return
+                if getattr(connected, "session", None) is None:
+                    self._cache_mcp_failure(mcp_id, "session_missing")
+                    return
+                self._mcp_plugins[mcp_id] = connected
+                self._mcp_plugin_list.append(connected)
+                self._mcp_failed_until.pop(mcp_id, None)
+                self._mcp_failure_reason.pop(mcp_id, None)
+                self._loading_mcps.pop(mcp_id)
+                log.info("MCP pool: %s loaded (lazy)", mcp_id)
+                load.ready.set()
+                await load.stop.wait()
+        except TimeoutError:
+            if load.handshake_timed_out or not load.stop.is_set():
+                log.warning("MCP '%s': connect handshake timed out", mcp_id)
+                self._cache_mcp_failure(mcp_id, "handshake_timeout")
+        except Exception as exc:
+            log.exception("Failed to load or close MCP plugin: %s", mcp_id)
+            def connection_closed(error):
+                return isinstance(error, McpError) and error.error.code == CONNECTION_CLOSED
+
+            reason = "load_failed"
+            if isinstance(exc, FileNotFoundError):
+                reason = "executable_not_found"
+            elif connection_closed(exc) or (
+                isinstance(exc, ExceptionGroup) and exc.subgroup(connection_closed) is not None
+            ):
+                reason = "connection_closed"
+            self._cache_mcp_failure(mcp_id, reason)
+        finally:
+            if load.child_exit_unconfirmed:
+                self._mcp_failed_until.pop(mcp_id, None)
+                self._mcp_failure_reason[mcp_id] = "child_exit_unconfirmed"
+            if self._mcp_plugins.get(mcp_id) is connected and connected is not None:
+                self._mcp_plugins.pop(mcp_id)
+                self._mcp_plugin_list.remove(connected)
+            self._mcp_owners.pop(mcp_id)
+            self._loading_mcps.pop(mcp_id, None)
+            load.ready.set()
+
+    def _cache_mcp_failure(self, mcp_id: str, reason: str):
+        self._mcp_failure_reason[mcp_id] = reason
+        self._mcp_failed_until[mcp_id] = time.monotonic() + _MCP_FAILURE_TTL_S
+
+    @asynccontextmanager
+    async def _open_mcp_plugin(self, mcp_cfg: McpConfig, load: _McpLoad):
+        mcp_id = mcp_cfg.id
         # #4741 review (d): an entry rejected at config load is inert — the
         # rest of the seat loaded instead of dying with it. Never spawn it
         # (it carries no trustworthy command), and never let it reach the
@@ -1388,7 +1631,8 @@ class SKAgentManager:
                 mcp_id,
                 mcp_cfg.config_error,
             )
-            return False
+            yield None
+            return
 
         # #4741: a plugin whose declared runtimes exclude the one this
         # process serves never spawns here — no connect budget spent, no
@@ -1404,119 +1648,96 @@ class SKAgentManager:
                 runtime,
                 mcp_cfg.runtimes or "all",
             )
-            return False
+            yield None
+            return
 
-        self._loading_mcps.add(mcp_id)
-        try:
-            # Config still wins per key; only ``${VAR[:-default]}`` placeholders
-            # in its values are resolved against our own environment, so the
-            # shared config can name a host-specific value (vllm#63).
-            env = {**os.environ, **expand_env_placeholders(mcp_cfg.env)}
+        # Config still wins per key; only ``${VAR[:-default]}`` placeholders
+        # in its values are resolved against our own environment, so the
+        # shared config can name a host-specific value (vllm#63).
+        env = {**os.environ, **expand_env_placeholders(mcp_cfg.env)}
 
-            # Detect self-inclusion. #3415: the predicate is centralized in
-            # sk_agent_config so the module launch form (`-m sk_agent`), which
-            # reaches the same server without ever spelling "sk_agent.py",
-            # cannot slip past the ceiling below.
-            is_self = is_self_referential_mcp(mcp_cfg.id, mcp_cfg.args)
+        # Detect self-inclusion. #3415: the predicate is centralized in
+        # sk_agent_config so the module launch form (`-m sk_agent`), which
+        # reaches the same server without ever spelling "sk_agent.py",
+        # cannot slip past the ceiling below.
+        is_self = is_self_referential_mcp(mcp_cfg.id, mcp_cfg.args)
 
-            if is_self:
-                # #3409 — enforce centralized recursion ceiling. A child at
-                # depth ``SK_AGENT_DEPTH + 1`` is refused once the ceiling is
-                # reached, regardless of transport (stdio / streamable-http)
-                # or entry point (presets, inline agents, mcp_overrides).
-                max_depth = (
-                    self.config.max_recursion_depth
-                    if self.config is not None
-                    else DEFAULT_MAX_RECURSION_DEPTH
-                )
-                if not can_spawn_recursive_agent(SK_AGENT_DEPTH, max_depth):
-                    log.warning(
-                        "Recursion ceiling reached (current=%d, max=%d): "
-                        "refusing to spawn child sk-agent '%s'",
-                        SK_AGENT_DEPTH,
-                        max_depth,
-                        mcp_cfg.id,
-                    )
-                    self._loading_mcps.discard(mcp_id)
-                    return False
-
-                env["SK_AGENT_DEPTH"] = str(SK_AGENT_DEPTH + 1)
-                log.info(
-                    "Self-inclusion: spawning child sk-agent with depth=%d",
-                    SK_AGENT_DEPTH + 1,
-                )
-
-            # Relative args (``../open-terminal-mcp/...``, ``../roo-state-manager/...``)
-            # are written against the config file's directory. Without an
-            # explicit cwd the child inherits ours: under Claude Code that is
-            # the session workspace, where those paths do not exist and the
-            # plugin silently drops out of every preset that needs it (vllm#63).
-            # #4755 W2.5: resolved once — the old form called
-            # effective_command_args twice per spawn.
-            spawn_command, spawn_args = mcp_cfg.effective_command_args(runtime)
-            plugin = SchemaNormalizingMCPStdioPlugin(
-                name=mcp_cfg.id,
-                description=mcp_cfg.description,
-                # #4741: in the container runtime a declared ``container``
-                # override replaces the host command/args — one config file,
-                # two launch shapes. No override -> host fields as-is.
-                command=spawn_command,
-                args=spawn_args,
-                env=env,
-                cwd=str(Path(CONFIG_PATH).resolve().parent),
+        if is_self:
+            # #3409 — enforce centralized recursion ceiling. A child at
+            # depth ``SK_AGENT_DEPTH + 1`` is refused once the ceiling is
+            # reached, regardless of transport (stdio / streamable-http)
+            # or entry point (presets, inline agents, mcp_overrides).
+            max_depth = (
+                self.config.max_recursion_depth
+                if self.config is not None
+                else DEFAULT_MAX_RECURSION_DEPTH
             )
-            timeout_s = (
-                mcp_cfg.connect_timeout_s
-                if mcp_cfg.connect_timeout_s is not None
-                else DEFAULT_MCP_CONNECT_TIMEOUT_S
+            if not can_spawn_recursive_agent(SK_AGENT_DEPTH, max_depth):
+                log.warning(
+                    "Recursion ceiling reached (current=%d, max=%d): "
+                    "refusing to spawn child sk-agent '%s'",
+                    SK_AGENT_DEPTH,
+                    max_depth,
+                    mcp_cfg.id,
+                )
+                yield None
+                return
+
+            env["SK_AGENT_DEPTH"] = str(SK_AGENT_DEPTH + 1)
+            log.info(
+                "Self-inclusion: spawning child sk-agent with depth=%d",
+                SK_AGENT_DEPTH + 1,
             )
-            try:
-                connected = await asyncio.wait_for(
-                    self._exit_stack.enter_async_context(plugin),
-                    timeout=timeout_s,
-                )
-            except (asyncio.TimeoutError, TimeoutError):
-                # wait_for cancels the awaiting side; the plugin's detached
-                # _inner_connect task survives, so close it explicitly before
-                # degrading (agent proceeds without this plugin). close() alone
-                # does not kill the child when it hangs — the helper forces it
-                # down so a failed handshake leaves no orphan (#4085 C5).
-                await _close_timed_out_plugin(plugin, mcp_id)
-                log.warning(
-                    "MCP '%s': connect handshake not completed in %.1fs — plugin unavailable",
-                    mcp_id,
-                    timeout_s,
-                )
-                self._mcp_failed_until[mcp_id] = time.monotonic() + _MCP_FAILURE_TTL_S
-                return False
-            if getattr(connected, "session", None) is None:
-                # semantic_kernel 1.42.0: a failed spawn still sets the
-                # ready-event, so connect() returns a session-less zombie
-                # instead of raising (reproduced: missing binary -> True).
-                # Refuse it before it enters the shared pool.
-                try:
-                    await asyncio.wait_for(plugin.close(), timeout=_MCP_CLOSE_TIMEOUT_S)
-                except Exception:
-                    log.exception(
-                        "Failed to close zombie MCP plugin: %s", mcp_id
-                    )
-                log.warning(
-                    "MCP '%s': spawn/handshake failed (no session) — plugin unavailable",
-                    mcp_id,
-                )
-                self._mcp_failed_until[mcp_id] = time.monotonic() + _MCP_FAILURE_TTL_S
-                return False
-            self._mcp_plugins[mcp_cfg.id] = connected
-            self._mcp_failed_until.pop(mcp_id, None)
-            self._mcp_plugin_list.append(connected)
-            log.info("MCP pool: %s loaded (lazy)", mcp_cfg.id)
-            return True
-        except Exception:
-            log.exception("Failed to load MCP plugin: %s", mcp_id)
-            self._mcp_failed_until[mcp_id] = time.monotonic() + _MCP_FAILURE_TTL_S
-            return False
-        finally:
-            self._loading_mcps.discard(mcp_id)
+
+        # Relative args (``../open-terminal-mcp/...``, ``../roo-state-manager/...``)
+        # are written against the config file's directory. Without an
+        # explicit cwd the child inherits ours: under Claude Code that is
+        # the session workspace, where those paths do not exist and the
+        # plugin silently drops out of every preset that needs it (vllm#63).
+        # #4755 W2.5: resolved once — the old form called
+        # effective_command_args twice per spawn.
+        spawn_command, spawn_args = mcp_cfg.effective_command_args(runtime)
+        plugin = SchemaNormalizingMCPStdioPlugin(
+            name=mcp_cfg.id,
+            description=mcp_cfg.description,
+            # #4741: in the container runtime a declared ``container``
+            # override replaces the host command/args — one config file,
+            # two launch shapes. No override -> host fields as-is.
+            command=spawn_command,
+            args=spawn_args,
+            env=env,
+            cwd=str(Path(CONFIG_PATH).resolve().parent),
+        )
+        async with plugin.open_owned(load) as connected:
+            yield connected
+
+    def _refuse_cached_required_mcp(self, agent_id: str, mcp_id: str, optional: set[str]):
+        if mcp_id in optional:
+            return
+        reason = self._mcp_failure_reason.get(mcp_id, "load_failed")
+        if reason == "child_exit_unconfirmed":
+            raise McpPluginUnavailableError(agent_id, mcp_id, reason, 0)
+        remaining = self._mcp_failed_until.get(mcp_id, 0) - time.monotonic()
+        if remaining > 0:
+            raise McpPluginUnavailableError(agent_id, mcp_id, reason, remaining)
+
+    def _raise_failed_required_mcp(self, agent_id: str, mcp_id: str, optional: set[str]):
+        """Refuse a load failure without exposing child-process output."""
+        if mcp_id in optional:
+            return
+        self._refuse_cached_required_mcp(agent_id, mcp_id, optional)
+        if mcp_id in self._loading_mcps:
+            raise McpPluginUnavailableError(agent_id, mcp_id, "load_in_progress", 1)
+        if mcp_id not in self._mcp_configs:
+            self._mcp_failure_reason[mcp_id] = "not_configured"
+            raise McpPluginUnavailableError(agent_id, mcp_id, "not_configured", 0)
+        cfg = self._mcp_configs[mcp_id]
+        max_depth = self.config.max_recursion_depth if self.config else DEFAULT_MAX_RECURSION_DEPTH
+        if is_self_referential_mcp(cfg.id, cfg.args) and not can_spawn_recursive_agent(SK_AGENT_DEPTH, max_depth):
+            self._mcp_failure_reason[mcp_id] = "recursion_ceiling"
+            raise McpPluginUnavailableError(agent_id, mcp_id, "recursion_ceiling", 0)
+        # Unknown failure modes must never silently strip a required plugin.
+        raise McpPluginUnavailableError(agent_id, mcp_id, "load_failed", 0)
 
     async def _init_mcp_pool(self):
         """Load all MCP plugins from config (shared pool). DEPRECATED: Use lazy loading instead."""
@@ -1541,6 +1762,7 @@ class SKAgentManager:
             if await self._ensure_mcp_loaded(mcp_id):
                 agent_plugins.append(self._mcp_plugins[mcp_id])
             else:
+                self._raise_failed_required_mcp(agent_id, mcp_id, set(agent_cfg.optional_mcps))
                 log.warning(
                     "Agent '%s': MCP '%s' failed to load, agent will not have it",
                     agent_id,
@@ -1750,9 +1972,12 @@ class SKAgentManager:
                     agent_id, mcp_id, mcp_cfg.runtimes, runtime
                 )
         for mcp_id in mcp_ids:
+            self._refuse_cached_required_mcp(agent_id, mcp_id, optional)
+        for mcp_id in mcp_ids:
             if await self._ensure_mcp_loaded(mcp_id):
                 plugins.append(self._mcp_plugins[mcp_id])
             else:
+                self._raise_failed_required_mcp(agent_id, mcp_id, optional)
                 log.warning(
                     "Agent '%s': MCP '%s' failed to load for override", agent_id, mcp_id
                 )
@@ -1947,6 +2172,9 @@ class SKAgentManager:
                 raise McpRuntimeUnavailableError(
                     agent_id, mcp_id, mcp_cfg.runtimes, runtime
                 )
+
+        for mcp_id in agent_cfg.mcps:
+            self._refuse_cached_required_mcp(agent_id, mcp_id, optional)
 
         # Get model config
         model = self.config.get_model(agent_cfg.model)
@@ -3279,6 +3507,9 @@ class SKAgentManager:
             except asyncio.CancelledError:
                 await self._rollback_turn(conv_id)
                 raise
+            except McpPluginUnavailableError as e:
+                log.warning("call_agent refused: %s", e)
+                return self._apply_turn_envelope(e.to_payload(), conv_id)
             except McpRuntimeUnavailableError as e:
                 # #4741: typed refusal — the caller (or the medium reading the
                 # tool result) must be able to branch on the error key, not
@@ -4139,7 +4370,12 @@ class SKAgentManager:
         that noise is logged at debug, never as a failure. State flushing
         and the final log run in ``finally`` so they happen in all cases.
         """
+        self._stopping = True
         try:
+            loads = tuple(getattr(self, "_mcp_owners", {}).values())
+            for load in loads:
+                load.request_stop()
+            await _join_mcp_owners({load.owner for load in loads})
             await asyncio.wait_for(
                 self._exit_stack.aclose(), timeout=_MCP_CLOSE_TIMEOUT_S
             )
@@ -4990,6 +5226,8 @@ async def review_pr(
                 ),
                 timeout=effective_timeout or None,
             )
+        except (McpPluginUnavailableError, McpRuntimeUnavailableError, McpConfigRejectedError) as e:
+            result = e.to_payload()
         except asyncio.TimeoutError:
             result = {
                 "error": f"review_pr tier {tier} conversation timed out after {effective_timeout}s",
@@ -5021,6 +5259,10 @@ async def review_pr(
         for key in ("error_code", "tool_rounds", "auto_invoke_limit", "round_index"):
             if key in result:
                 forwarded[key] = result[key]
+        if result.get("error") in {"mcp_plugin_unavailable", "mcp_unavailable_in_runtime", "mcp_config_rejected"}:
+            for key in ("agent_id", "mcp_id", "reason", "retryable", "retry_after_s", "runtime", "mcp_runtimes"):
+                if key in result:
+                    forwarded[key] = result[key]
 
     # Propagate errors (timeout, agent resolution, etc.) instead of silently
     # returning empty response. Fixes #1587 — review_pr returned response=""
@@ -5389,6 +5631,11 @@ async def run_conversation(
             },
             ensure_ascii=False,
         )
+    except McpPluginUnavailableError as e:
+        log.warning("run_conversation refused: %s", e)
+        payload = e.to_payload()
+        payload["conversation_id"] = conversation_id or conversation or None
+        return json.dumps(payload, ensure_ascii=False)
     except McpRuntimeUnavailableError as e:
         # #4741: conversations resolve agents through the same guarded path as
         # call_agent — surface the typed refusal here, where run_conversation
@@ -5554,6 +5801,21 @@ async def diagnostics() -> str:
         result["agents_created"] = list(_manager._sk_agents.keys())
         result["kernels"] = list(_manager._kernels.keys())
         result["mcp_plugins_loaded"] = list(_manager._mcp_plugins.keys())
+        now = time.monotonic()
+        result["mcp_plugins_failed"] = [
+            {"id": mcp_id, "reason": _safe_mcp_failure_reason(
+                _manager._mcp_failure_reason.get(mcp_id, "load_failed")
+            ), "retry_after_s": until - now}
+            for mcp_id, until in _manager._mcp_failed_until.items() if until > now
+        ]
+        result["mcp_plugins_failed"].extend(
+            {"id": mcp_id, "reason": reason, "retryable": False}
+            for mcp_id, reason in _manager._mcp_failure_reason.items()
+            if reason == "child_exit_unconfirmed"
+            or (reason == "not_configured" and mcp_id not in _manager._mcp_configs)
+            or (reason == "recursion_ceiling" and mcp_id in _manager._mcp_configs
+                and not can_spawn_recursive_agent(SK_AGENT_DEPTH, effective_max_depth))
+        )
         configured_mcps = (
             [m.id for m in _manager.config.mcps] if _manager.config else []
         )

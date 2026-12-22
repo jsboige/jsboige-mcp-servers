@@ -637,14 +637,8 @@ class TestDocumentModelResolution:
 
 
 class TestSpecRecursionGuard:
-    def test_spec_mcp_load_failure_degrades_gracefully(self, monkeypatch):
-        """A refused/unloadable MCP degrades the agent (no crash, no tool).
-
-        The spec path loads MCPs through _collect_mcp_plugins ->
-        _ensure_mcp_loaded, i.e. the same #3409-guarded loader as the legacy
-        path — a refused spawn can only drop the tool, never bypass the
-        ceiling (covered discriminately in test_recursion_guard.py).
-        """
+    def test_spec_required_mcp_load_failure_is_refused(self, monkeypatch):
+        """A required MCP refused by the guarded loader must not be stripped."""
         import sk_agent
 
         config = make_config()
@@ -664,10 +658,9 @@ class TestSpecRecursionGuard:
                 agent_spec={"extends": "analyst", "mcps": {"replace": ["wincli"]}},
             )
         )
-        assert "error" not in result, result
-        # The agent ran, without the refused tool; effective config still
-        # reports the requested refs (load outcome is runtime, not config).
-        assert result["effective_config"]["mcps"] == ["wincli"]
+        assert result["error"] == "mcp_plugin_unavailable"
+        assert result["mcp_id"] == "wincli"
+        assert result["reason"] == "load_failed"
 
     def test_spec_builder_routes_through_ensure_mcp_loaded(self, monkeypatch):
         """_build_ephemeral_agent must go through the guarded loader."""
@@ -684,8 +677,9 @@ class TestSpecRecursionGuard:
         cfg = AgentConfig(
             id="x-spec", model="text-model", system_prompt="p", mcps=["searxng"]
         )
-        built = asyncio.run(manager._build_ephemeral_agent(cfg))
-        assert built is not None
+        with pytest.raises(sk_agent.McpPluginUnavailableError) as error:
+            asyncio.run(manager._build_ephemeral_agent(cfg))
+        assert error.value.mcp_id == "searxng"
         assert manager._test_loads[len(loads_before):] == ["searxng"]
 
 
