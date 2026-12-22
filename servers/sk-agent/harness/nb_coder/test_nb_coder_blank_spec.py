@@ -111,6 +111,35 @@ def test_the_spec_forbids_parity_scaffolding_in_the_notebook():
     assert "numéro de cellule de la source" in body
 
 
+def test_rust_spec_forbids_python_banners_and_copied_output_assertions():
+    body = bs.render_body({**SPEC, "lang": "rust", "target": RS, "allow_no_csharp": True},
+                          measure(), ctx("rust"))
+    assert "version de bibliothèque Python" in body and "Imports OK" in body
+    assert "Rust, bibliothèque standard seule" in body
+    assert "graine, taille ou budget" in body
+    assert "une valeur retrouvée par une seconde voie" in body
+    assert "registre de conformité" in body and "comme en Python" in body
+    assert "au plus UNE phrase de conclusion" in body
+    assert "imprimées et assertées" not in body and "propriété vraie pour toute entrée" in body
+    assert "dispense de comparaison" not in body
+    prose = bs.render_body({**SPEC, "lang": "rust", "target": RS, "allow_no_csharp": True,
+                            "notes": [{"clause": "prose_run", "cited": "cellule 3"}]},
+                           measure(), ctx("rust"))
+    assert "Note de parité" not in prose and "Aucun tableau ni registre de parité" in prose
+
+
+def test_csharp_spec_keeps_its_parity_wording_without_the_rust_hygiene():
+    body = bs.render_body(SPEC, measure(), ctx())
+    assert "Aucun échafaudage de vérification de parité dans le carnet" in body
+    assert "version de bibliothèque Python" not in body
+    assert "Rust, bibliothèque standard seule" not in body
+    assert "registre de conformité" not in body
+    assert "imprimées et assertées" in body and "dispense de comparaison" in body
+    prose = bs.render_body({**SPEC, "notes": [{"clause": "prose_run", "cited": "cellule 3"}]},
+                           measure(), ctx())
+    assert "TABLEAU de la « Note de parité »" in prose
+
+
 def test_import_roots_are_sorted_and_deduplicated():
     assert bs.import_roots(NB) == ["matplotlib.pyplot", "numpy", "scipy.stats"]
 

@@ -1,0 +1,160 @@
+"""Small, renderer-free regressions for Rust figure and lesson checks."""
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).parent
+spec = importlib.util.spec_from_file_location('figure_checks', HERE / 'nb_coder_figures.py')
+fig = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fig)
+
+
+def svg(body):
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 200">' + body + '</svg>'
+
+
+def kinds(body):
+    return [f['rule'] for f in fig.svg_findings(svg(body), 0)]
+
+
+def test_clean_figure():
+    assert not kinds('<rect x="40" y="20" width="200" height="120" fill="none" stroke="black"/><text x="100" y="170">Axis</text><polyline points="50,130 120,80 200,50" stroke="red" fill="none"/>')
+
+
+def test_text_outside_and_rotation():
+    assert 'texte-hors-cadre' in kinds('<text x="100" y="210">outside</text>')
+    assert not kinds('<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Axis</text>')
+
+
+def test_an_invalid_svg_blocks():
+    """22/12, CoursIA#33740: the figure was skipped by every check, and a strict reader drew nothing."""
+    broken = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 200"><text style="font-family:"Arial"" x="1" y="9">A</text></svg>'
+    found = fig.svg_findings(broken, 7)
+    assert [(f['rule'], f['blocking'], f['cell']) for f in found] == [('svg-invalide', True, 7)]
+    assert [f['rule'] for f in fig.svg_findings(svg('<text x="9" y="40">a & b</text>'), 0)] == ['svg-invalide']
+    assert not kinds('<text x="9" y="40">a &amp; b</text>')
+
+
+def test_overlap_and_reserve():
+    hits = fig.svg_findings(svg('<text x="40" y="40">abcdef</text><text x="40" y="40">ghijkl</text>'), 2)
+    assert any(h['rule'] == 'textes-superposes' and h['blocking'] for h in hits)
+    hits = fig.svg_findings(svg('<text x="40" y="40">abcdefghij</text><text x="40" y="48.5">klmnopqrst</text>'), 2)
+    assert any(h['rule'] == 'textes-superposes' and not h['blocking'] for h in hits)
+
+
+def test_duplicate_ticks():
+    assert 'graduations-identiques' in kinds(''.join(f'<text x="{x}" y="180" text-anchor="middle">{s}</text>' for x,s in [(40,'1'),(80,'1'),(120,'0'),(160,'-0')]))
+
+
+def test_a_named_vertical_axis_needs_ticks():
+    curve = '<polyline points="50,130 120,80 200,50" stroke="red" fill="none"/>'
+    label = '<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Gain</text>'
+    ticks = lambda values: ''.join(f'<text x="{40 + 60 * i}" y="180">{v}</text>' for i, v in enumerate(values))
+    assert 'axes-sans-graduations' in kinds(curve + label)                      # CoursIA#33701, cells 15 and 17
+    assert 'axes-sans-graduations' in kinds(curve + label + ticks(['p* = 0.571', 'Valeur du jeu = 0.714']))
+    for values in (['0', '0.5', '1'], ['10', '10\u00b2', '10\u00b3'], ['0 %', '50 %'], ['-1.5', '2e3']):
+        assert 'axes-sans-graduations' not in kinds(curve + label + ticks(values)), values
+    assert not kinds(curve)                                                     # a sketch that names no axis
+    # a payoff table with a rotated row title is not a plot (GameTheory-02, cell 24)
+    assert not kinds('<rect x="60" y="40" width="60" height="50" fill="#eee"/>' + label)
+
+
+def test_missing_curves():
+    frame = '<rect x="40" y="20" width="200" height="120" fill="none" stroke="black"/>'
+    legend = '<line x1="50" y1="35" x2="70" y2="35" stroke="red"/><text x="75" y="39">A</text><line x1="50" y1="55" x2="70" y2="55" stroke="blue"/><text x="75" y="59">B</text>'
+    assert 'figure-sans-donnees' in kinds(frame + legend)
+    assert 'figure-sans-donnees' not in kinds(frame + legend + '<polyline points="80,100 120,70" stroke="red"/>')
+    assert 'figure-sans-donnees' in kinds(frame + '<polyline points="NaN,10 100,20" stroke="red"/>')
+    assert 'figure-sans-donnees' in kinds(frame + '<polyline points="500,10 600,20" stroke="red"/>')
+
+
+def test_overlapping_panels():
+    frames = '<rect x="0" y="10" width="120" height="100" fill="none" stroke="black"/><rect x="150" y="10" width="120" height="100" fill="none" stroke="black"/>'
+    bars = ''.join(f'<rect x="{x}" y="40" width="60" height="50" fill="red"/>' for x in (10,30,50,105,110))
+    bars += ''.join(f'<rect x="{x}" y="40" width="5" height="50" fill="blue"/>' for x in (160,170,180,190,200))
+    assert 'panneaux-superposes' in kinds(frames + bars)
+
+
+def test_heatmap_panels_that_share_a_palette_are_not_overlapping():
+    panels = ''
+    for left in (10, 160, 310):
+        panels += f'<rect x="{left}" y="20" width="120" height="100" fill="none" stroke="black"/>'
+        panels += ''.join(f'<rect x="{left + 20*k}" y="{20 + 50*r}" width="20" height="50" fill="{("red", "blue")[(k + r) % 2]}"/>'
+                          for k in range(6) for r in range(2))
+        panels += f'<text x="{left - 4}" y="50" font-size="8" text-anchor="end">0</text>'
+    svg = f'<svg viewBox="0 0 450 150">{panels}</svg>'
+    assert not [f for f in fig.svg_findings(svg, 0) if f['rule'] in ('panneaux-superposes', 'graduations-identiques')]
+
+
+def test_lessons():
+    nb = {'cells': [
+        {'cell_type':'code', 'source':'assert_eq!(x + 1, x+1); assert!(y == y); assert_eq!(v.len(), 3); assert_eq!(LIMIT, 4); // hint: use range(n)'},
+        {'cell_type':'markdown', 'source':'## Exercice\nUse `np.array(x)`.'},
+        {'cell_type':'markdown', 'source':'En Python, `len(x)` existe.'},
+        {'cell_type':'code', 'source':'assert_eq!(v.len(), N); assert_eq!(N, 1 + 1);'},
+        {'cell_type':'markdown', 'source':'## Exercice\nIndice : utiliser `v.len()`.'}]}
+    found = fig.lesson_findings({}, nb)
+    assert sum(x['rule']=='assertion-identique' for x in found) == 2
+    assert sum(x['rule']=='assertion-parametre' for x in found) == 2
+    assert sum(x['rule']=='indice-python' for x in found) == 2
+    assert not any(x['cell'] in (2,3) for x in found)
+
+
+def lessons(*sources, outputs=()):
+    cells = [{'cell_type': kind, 'source': text} for kind, text in sources]
+    if outputs:
+        cells.append({'cell_type': 'code', 'source': '', 'outputs': [{'output_type': 'stream', 'text': list(outputs)}]})
+    return [(f['rule'], f['blocking']) for f in fig.lesson_findings({}, {'cells': cells})]
+
+
+def test_a_constant_fixed_to_its_own_literal_blocks():
+    """22/12: `assert_eq!(GOAL, (4, 4));` and its like are the lines a learner breaks first."""
+    assert lessons(('code', 'assert_eq!(GOAL, (4, 4));')) == [('assertion-parametre', True)]
+    assert lessons(('code', 'assert_eq!(0.2, ALPHA);')) == [('assertion-parametre', True)]
+    assert lessons(('code', 'assert_eq!(WALLS[0], (1, 2), "un mur");')) == [('assertion-parametre', True)]
+    # A constant checked by a calculation, or a result checked against a constant, stays green.
+    assert not lessons(('code', 'assert_eq!(N, a.len() * 2); assert_eq!(somme, TOTAL); assert_eq!(f(GOAL), 4);'))
+
+
+def test_a_size_given_by_the_settings_blocks_and_a_small_one_is_a_reserve():
+    assert lessons(('code', 'assert_eq!(moyenne.len(), 11_701);')) == [('assertion-parametre', True)]
+    assert lessons(('code', 'assert_eq!(lettres.len(), 5);')) == [('assertion-parametre', False)]
+    assert not lessons(('code', 'assert_eq!(xs.len(), 1); assert_eq!(moyenne.len(), EPISODES - 300 + 1);'))
+
+
+def test_literals_count_when_two_sides_are_compared():
+    """The blanked text made `['a', 'b']` and `['b', 'a']` the same expression (leaf 33569)."""
+    assert not lessons(('code', "assert_eq!(norme(&['a', 'b']), norme(&['b', 'a']));"))
+    assert not lessons(('code', 'assert!(f("x") == f("y"));'))
+    assert lessons(('code', 'assert_eq!(f("x, y"), f( "x, y" ), "message, avec virgule");')) == [('assertion-identique', True)]
+    assert lessons(('code', 'assert!(a.b(1, 2) == a.b(1, 2), "x");')) == [('assertion-identique', True)]
+    # `==` inside a closure or a conjunction does not compare the two halves of the line.
+    assert not lessons(('code', 'assert!(v.iter().all(|x| x == x0) && x0 == x0);'))
+
+
+def test_a_hint_is_a_hint_not_an_index():
+    assert lessons(('code', "// Indice : np.argmax(q)")) == [('indice-python', True)]
+    assert not lessons(('code', "// np.argmax : indice du premier maximum"))
+    assert not lessons(('code', "// `None` est la variante vide\n// Indice : renvoyer Some(x)"))
+
+
+def test_a_printed_false_may_be_quoted():
+    enonce = ('markdown', '## Exercice\nLe dernier essai affiche `False`.')
+    assert lessons(enonce) == [('indice-python', True)]
+    assert lessons(enonce, outputs=['Couverture exacte : False\n']) == [('indice-python', False)]
+
+
+def test_run_gates_includes_new_checks(tmp_path, monkeypatch):
+    pytest.importorskip('mcp')
+    spec = importlib.util.spec_from_file_location('driver_figure_test', HERE / 'nb_coder_driver.py')
+    driver = importlib.util.module_from_spec(spec); spec.loader.exec_module(driver)
+    monkeypatch.setattr(driver, 'rust_conformance_gate', lambda *args, **kwargs: {'gate':'rust-conformance', 'ok':True})
+    src = tmp_path / 'src.ipynb'; built = tmp_path / 'built.ipynb'
+    src.write_text(json.dumps({'cells':[], 'nbformat':4,'nbformat_minor':5}),encoding='utf8')
+    built.write_text(json.dumps({'cells':[{'cell_type':'code','source':'assert_eq!(x,x);','outputs':[]}], 'nbformat':4,'nbformat_minor':5}),encoding='utf8')
+    gates = driver.run_gates(src,built,create_mode=True,rel='example-Rust.ipynb')
+    by_name = {g['gate']:g for g in gates}
+    assert by_name['rust-figures']['ok']
+    assert not by_name['rust-lessons']['ok']

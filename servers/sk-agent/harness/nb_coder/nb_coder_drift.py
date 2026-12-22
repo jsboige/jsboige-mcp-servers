@@ -59,6 +59,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -300,9 +301,17 @@ def sweep(repo: Path, slug: str, prefix: str, comment: bool,
     mine = [p for p in prs if p["head"]["ref"].startswith(prefix)
             and (p["head"].get("repo") or {}).get("full_name") == slug]
     if mine:  # one fetch for every head: a fetch per PR cost >120 s on CoursIA
-        _git(repo, "fetch", "-q", "origin", "main",
-             *[f"+refs/pull/{p['number']}/head:refs/nbdrift/pr{p['number']}" for p in mine],
-             timeout=900)
+        # The PR heads land in the sweep's own refs; `main` still goes to
+        # refs/remotes/origin/main, which every fetch of the shared repository rewrites.
+        # A fetch that cannot take that ref's lock is made again (20/12, grain #33070:
+        # such fetches land every 2-8 min) before the sweep reads stale heads.
+        refspecs = [f"+refs/pull/{p['number']}/head:refs/nbdrift/pr{p['number']}" for p in mine]
+        for attempt in range(3):
+            rc, out = _git(repo, "fetch", "-q", "origin", "main", *refspecs, timeout=900)
+            if rc == 0 or not any(m in out.lower() for m in ("cannot lock ref", ".lock",
+                                                             "file exists")):
+                break
+            time.sleep(2 * (attempt + 1))
     report, rc = [], 0
     for p in mine:
         n, head = p["number"], f"refs/nbdrift/pr{p['number']}"

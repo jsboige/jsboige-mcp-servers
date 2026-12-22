@@ -20,7 +20,7 @@ Ported from the lane-local feeder/feeder.py (#1913). Preserved, each one a regre
   is skipped;
 * trap 1 — a grain the scheduler already knows is never re-fed, ``withdrawn`` included
   (``skip already-known``); re-offering needs ``"retry": N+1`` where N is the generation
-  recorded in the scheduler state. The scheduler re-offers only ``failed`` (a re-added
+  recorded in the scheduler state. The scheduler re-offers ``failed`` and ``superseded`` (a re-added
   ``withdrawn`` line is requeued by its own explicit re-add branch); a generation raised on
   any other status is absorbed there, and this feeder does not pretend otherwise;
 * trap 2 — every retry path re-ADDS the queue line when it left the queue and remembers it
@@ -70,7 +70,8 @@ import nb_coder_unfold as unfold_mod  # noqa: E402
 
 LIVE = ("running", "pending", "deferred")          # watched until terminal
 SLOT = ("running", "pending")                      # holds a CAP slot (trap 3: deferred does not)
-REOFFERABLE = ("failed", "withdrawn")              # a raised retry generation re-offers these
+SUPERSEDED = "superseded"                          # its target already sits on origin/main
+REOFFERABLE = ("failed", "withdrawn", SUPERSEDED)  # a raised retry generation re-offers these
 FOREIGN_VERDICTS = ("late-claim-refused", "refused-claim-held-by-another-lane")
 # 20/12 (grain #33070): a late claim DEFERRED (the claim guard met GitHub's rate limit) is
 # wrapped like a late refusal -- `late-claim-refused:deferred-by-...` -- and is not one: the
@@ -194,6 +195,7 @@ class Feeder:
         self._loop_again = False         # a pending line was consumed: re-measure at once
         self.t0 = clock()
         self.last_drift = 0.0
+        self.last_sync = 0.0
         self.restore()
 
     # ---------------------------------------------------------------- paths and IO
@@ -343,11 +345,21 @@ class Feeder:
         return v, leaf.reject_reason(v, item)
 
     # ---------------------------------------------------------------- measures
+    def ended(self, k: tuple, v: dict) -> bool:
+        """The scheduler closed the grain AFTER this feeder's last write of its line.
+
+        Both stamps are cut to the second. A driver takes minutes, so an equal stamp is the
+        previous end of a grain just retried -- except on ``superseded``, which the scheduler
+        writes at its next tick without any launch, possibly within the same second. Read as
+        "not ended yet", that grain held a CAP slot until the feeder's 24 h bound (review
+        ms#2323, F1)."""
+        fin, fed = (v.get("finished") or "")[:19], self.started.get(k, "")
+        return fin > fed or (v.get("status") == SUPERSEDED and bool(fin) and fin == fed)
+
     def reoffer(self, k: tuple, st: dict) -> bool:
         """Retried by the feeder, the scheduler not yet."""
         v = st.get(k, {})
-        return (v.get("status") in REOFFERABLE
-                and (v.get("finished") or "")[:19] <= self.started.get(k, ""))
+        return v.get("status") in REOFFERABLE and not self.ended(k, v)
 
     def count_inflight(self, st: dict) -> int:
         """Grains holding a conveyor slot right now (trap 3: ``deferred`` is excluded — it
@@ -430,6 +442,40 @@ class Feeder:
         self.write_queue(self.queue_rows() + [line])
         self.remember(k, line)
 
+    # ---------------------------------------------------------------- the dedicated clone
+    def sync_checkout(self) -> None:
+        """Bring the files of a clone that belongs to the conveyor to origin/main.
+
+        The drivers run the target repository's own scripts (claim guard, notebook gates)
+        from the FILES of ``--checkout``. In a clone the lanes share, somebody pulls; a
+        dedicated one (22/12, ai-01: the shared clone held 34 700 packs, was being repacked,
+        and `worktree add` as well as the claim guard ran out of their budgets) has nobody
+        else. Only a clone that says it is dedicated is touched (``git config
+        nbcoder.dedicated true``), and git itself refuses to overwrite an edited file.
+        Never fatal: the next poll period tries again."""
+        repo = str(self.args.checkout)
+
+        def git(*a):
+            return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=600)
+        try:
+            if git("config", "--bool", "--get", "nbcoder.dedicated").stdout.strip() != "true":
+                self.log(f"checkout-sync refused: {repo} is not marked nbcoder.dedicated")
+                return
+            before = git("rev-parse", "HEAD").stdout.strip()
+            for step in (("fetch", "-q", "origin", "main"),
+                         ("checkout", "-q", "--detach", "origin/main")):
+                p = git(*step)
+                if p.returncode:
+                    self.log(f"checkout-sync failed at {step[0]}: {(p.stderr or '').strip()[-200:]}")
+                    return
+            after = git("rev-parse", "HEAD").stdout.strip()
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            self.log(f"checkout-sync failed: {type(exc).__name__}")
+            return
+        if after != before:
+            self.log(f"checkout-sync {before[:9]} -> {after[:9]}")
+
     # ---------------------------------------------------------------- drift
     def _run_drift(self):
         return subprocess.run(
@@ -467,9 +513,14 @@ class Feeder:
     def end_of_grain_scan(self, st: dict) -> int | None:
         for k in sorted(self.fed):
             v = st.get(k)
-            if v and v.get("status") in REOFFERABLE and \
-                    (v.get("finished") or "")[:19] > self.started.get(k, ""):
+            if v and v.get("status") in REOFFERABLE and self.ended(k, v):
                 lv = str(v.get("last_verdict") or "")
+                if v.get("status") == SUPERSEDED:
+                    # Delivered on main, by us or by another lane: neither a content failure
+                    # (the streak) nor a transient one (the auto-retry).
+                    self.log(f"superseded {k[0]} {lv}")
+                    self.fed.discard(k)
+                    continue
                 if lv.startswith(QUALIFICATION_VERDICT):
                     # A guard qualification (RELACHEE/GEL/LABEL/HORSFLOTTE) is not a foreign
                     # collision and not a content verdict. Never auto-retry it: RELACHEE's
@@ -633,6 +684,9 @@ class Feeder:
             else:
                 self.log("TIMEOUT-24H")
                 return 3
+        if self.args.sync_checkout_s > 0 and now - self.last_sync > self.args.sync_checkout_s:
+            self.last_sync = now
+            self.sync_checkout()
         if now - self.last_drift > self.args.drift_every_s:
             self.last_drift = now
             code = self.drift_sweep()
@@ -690,6 +744,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--poll-s", type=float, default=60.0)
     ap.add_argument("--bound-s", type=float, default=24 * 3600.0)
     ap.add_argument("--drift-every-s", type=float, default=1800.0)
+    ap.add_argument("--sync-checkout-s", type=float,
+                    default=float(os.environ.get("NBCODER_FEEDER_SYNC_CHECKOUT_S") or 0),
+                    help="bring the files of a DEDICATED --checkout (git config "
+                         "nbcoder.dedicated true) to origin/main every N seconds; 0 = never")
     ap.add_argument("--drift-script", type=Path, default=_HERE / "nb_coder_drift.py",
                     help="the sibling drift sweep, read from THIS tree")
     ap.add_argument("--drift-timeout-s", type=float, default=1200.0)

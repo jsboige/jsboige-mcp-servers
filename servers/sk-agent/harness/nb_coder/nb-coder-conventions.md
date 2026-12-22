@@ -33,6 +33,20 @@ de l'issue, il fixe la forme attendue quand le corps de l'issue est long.
   existantes des cellules de code restent intactes.
 - Seuls les carnets modifiés sont committés.
 
+## Carnets Rust
+
+- Figures : axes lisibles, graduations assez précises, légende conforme aux courbes, éléments dans l'image et panneaux séparés.
+- Ne fige pas un paramètre d'entrée dans une assertion : compare au paramètre ou retire l'assertion.
+- Ne compare jamais une expression à elle-même dans une assertion.
+- N'affirme que ce qui est toujours vrai : un intervalle de bootstrap par percentiles peut ne pas contenir l'estimation, un score avec pénalité peut être négatif.
+- Compare deux méthodes sur les mêmes graines et le même effectif : un écart-type sur 5 graines ne se compare pas à un écart-type sur 20.
+- Chaque figure imprime ce qu'elle trace : un échantillon régulier de chaque courbe et ses extrêmes, dont une partie recalculée par un second chemin. Une ligne par courbe suffit.
+- Nomme la fonction Rust qui calcule, jamais la bibliothèque du jumeau (« Nashpy trouve… »), sauf comparaison explicite avec Python.
+- Écris les énoncés d'exercice et les indices en Rust, sauf comparaison explicite avec Python.
+- La vérification d'un exercice accepte toute réponse juste (ordre libre, signe libre d'un vecteur propre) et refuse une réponse fausse.
+- Aucune note « Carnet issu de l'EPIC » : la règle du pied de carnet ne vaut pas ici.
+- Termine par `;` un bloc final de valeur unité pour éviter d'afficher `()` sous evcxr.
+
 ## Interdits (hors périmètre du harnais)
 
 - Erreur volontaire dans un stub (C.1).
