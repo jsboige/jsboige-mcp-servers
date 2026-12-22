@@ -16,7 +16,7 @@ import asyncio
 import copy
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -609,6 +609,290 @@ class TestConversationMaxTokensCap:
         )
         asyncio.run(runner.run(PROMPT, conversation_id="conv"))
         assert agent.seen[0].max_tokens == 2000
+
+
+class _FakeCapture:
+    """Stands in for sk_agent.ClaudishHeaderCapture (injected, not imported)."""
+
+    def __init__(self):
+        self.folded: list[dict] = []
+
+
+def _capture_config(conv_type: str = "group_chat", model_id: str = "glm-5.3"):
+    return _parse_config(
+        {
+            "config_version": 2,
+            "models": [
+                {"id": "glm-5.3", "base_url": "http://test", "model_id": "v1"},
+                {"id": "glm-5.3-nothink", "base_url": "http://test", "model_id": "v1"},
+            ],
+            "agents": [{"id": "integration-reviewer", "model": model_id}],
+            "conversations": [
+                {
+                    "id": "conv",
+                    "description": "test",
+                    "type": conv_type,
+                    "agents": ["integration-reviewer"],
+                    "max_rounds": 1,
+                }
+            ],
+            "default_agent": "integration-reviewer",
+        }
+    )
+
+
+class TestConversationHeaderCapture:
+    """#5514: a review names who answered — the captured headers reach the
+    envelope on success AND on a typed failure, and the scope is reset."""
+
+    def _runner(self, header_capture):
+        agent = _RecordingAgent("integration-reviewer", '{"verdict": "APPROVE"}')
+        return ConversationRunner(
+            _capture_config(),
+            {"integration-reviewer": agent},
+            header_capture=header_capture,
+        )
+
+    def test_fold_runs_on_the_success_envelope(self):
+        capture = _FakeCapture()
+        resets = []
+        runner = self._runner((
+            lambda: (capture, "token-1"),
+            lambda cap, res: (cap.folded.append(res),
+                              res.update(served_model="kimi@k3.1-pro")),
+            resets.append,
+        ))
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert result["served_model"] == "kimi@k3.1-pro"
+        assert len(capture.folded) == 1
+        assert resets == ["token-1"]
+
+    def test_fold_runs_on_a_failed_conversation(self):
+        """A truncated/failed review still names who answered."""
+        capture = _FakeCapture()
+        resets = []
+        runner = self._runner((
+            lambda: (capture, "token-2"),
+            lambda cap, res: (cap.folded.append(res),
+                              res.update(served_model="kimi@k3.1-pro")),
+            resets.append,
+        ))
+
+        async def _boom(prompt, agents, conv_config, max_rounds):
+            raise RuntimeError("hub 500")
+
+        runner._run_round_robin = _boom
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert result["error"] == "hub 500"
+        assert result["served_model"] == "kimi@k3.1-pro"
+        assert resets == ["token-2"]
+
+    def test_no_capture_keeps_the_legacy_path(self):
+        runner = self._runner(None)
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert "served_model" not in result
+        assert "error" not in result
+
+    def test_a_failing_fold_never_breaks_the_run(self):
+        """Telemetry must not take the conversation down with it."""
+        def _fold(cap, res):
+            raise ValueError("fold exploded")
+
+        runner = self._runner((
+            lambda: (_FakeCapture(), "t"),
+            _fold,
+            lambda token: None,
+        ))
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert result["response"] == '{"verdict": "APPROVE"}'
+        assert "error" not in result
+
+
+class TestConversationModelOverride:
+    """#5514: options.model was documented and ignored. It now pins every
+    agent of the run, on a COPY — the shared config and the shared agent
+    instances keep their own model."""
+
+    def _run(self, options, builder):
+        config = _capture_config()
+        shared = _RecordingAgent("integration-reviewer", "shared-reply")
+        runner = ConversationRunner(
+            config,
+            {"integration-reviewer": shared},
+            spec_agent_builder=builder,
+        )
+        result = asyncio.run(
+            runner.run(PROMPT, conversation_id="conv", options=options)
+        )
+        return result, config, shared
+
+    def test_unknown_model_is_a_typed_refusal(self):
+        builder = MagicMock()
+        result, _, _ = self._run({"model": "no-such-model"}, builder)
+        assert result["error_code"] == "invalid_options_model"
+        assert "no-such-model" in result["error"]
+        builder.assert_not_called()
+
+    def test_non_string_model_is_refused(self):
+        for bad in (None, 5, True, "", "   "):
+            result, _, _ = self._run({"model": bad}, MagicMock())
+            assert result["error_code"] == "invalid_options_model", bad
+
+    def test_pin_builds_a_copy_and_leaves_the_shared_config(self):
+        seen = []
+
+        async def _builder(agent_cfg):
+            seen.append(agent_cfg)
+            return _RecordingAgent("integration-reviewer", "pinned-reply")
+
+        result, config, shared = self._run(
+            {"model": "glm-5.3-nothink"}, _builder
+        )
+        assert result["model_override"] == "glm-5.3-nothink"
+        assert result["models_used"] == ["glm-5.3-nothink"]
+        assert result["response"] == "pinned-reply"
+        # the shared instance never spoke: the pinned copy answered
+        assert shared.seen == []
+        assert len(seen) == 1
+        assert seen[0].model == "glm-5.3-nothink"
+        # the config the runner shares is untouched
+        assert config.get_agent("integration-reviewer").model == "glm-5.3"
+
+    def test_failed_pinned_run_names_the_pin(self):
+        """A failure is diagnosed under the model that was pinned: the error
+        names it, without claiming that this model answered."""
+        async def _builder(agent_cfg):
+            return _RecordingAgent("integration-reviewer", "unused")
+
+        with patch.object(
+            ConversationRunner, "_run_turns",
+            AsyncMock(return_value={"error": "cap", "error_code": "truncated"}),
+        ):
+            result, _, _ = self._run({"model": "glm-5.3-nothink"}, _builder)
+
+        assert result["error_code"] == "truncated"
+        assert result["model_override"] == "glm-5.3-nothink"
+        assert "models_used" not in result
+
+    def test_no_override_keeps_the_shared_agent(self):
+        builder = MagicMock()
+        result, _, shared = self._run({}, builder)
+        assert result["response"] == "shared-reply"
+        assert "model_override" not in result
+        builder.assert_not_called()
+
+    def test_disabled_model_is_a_typed_refusal(self):
+        """A model entry present but disabled is refused like an unknown id
+        (NanoClaw P3-1): untyped, it surfaced as 'No agents available'."""
+        config = _parse_config(
+            {
+                "config_version": 2,
+                "models": [
+                    {"id": "glm-5.3", "base_url": "http://test", "model_id": "v1"},
+                    {"id": "glm-5.3-nothink", "base_url": "http://test",
+                     "model_id": "v1", "enabled": False},
+                ],
+                "agents": [{"id": "integration-reviewer", "model": "glm-5.3"}],
+                "conversations": [{
+                    "id": "conv", "description": "test", "type": "group_chat",
+                    "agents": ["integration-reviewer"], "max_rounds": 1,
+                }],
+                "default_agent": "integration-reviewer",
+            }
+        )
+        # Set on the entry: the config field itself comes with ms#2327.
+        config.get_model("glm-5.3-nothink").disabled_reason = (
+            "entry retired on 2026-12-22"
+        )
+        builder = MagicMock()
+        runner = ConversationRunner(
+            config,
+            {"integration-reviewer": _RecordingAgent("integration-reviewer", "ok")},
+            spec_agent_builder=builder,
+        )
+        result = asyncio.run(runner.run(
+            PROMPT, conversation_id="conv",
+            options={"model": "glm-5.3-nothink"},
+        ))
+        assert result["error_code"] == "invalid_options_model"
+        assert "disabled" in result["error"]
+        assert "entry retired on 2026-12-22" in result["error"]
+        assert "glm-5.3-nothink" not in result["details"][0]
+        builder.assert_not_called()
+
+    def test_unknown_agent_is_skipped_under_pinning(self):
+        """Pinning applies the unpinned path's rule: an unknown agent is
+        warned about and skipped, never built as a generic empty-prompt
+        agent (NanoClaw P3-2)."""
+        seen = []
+
+        async def _builder(agent_cfg):
+            seen.append(agent_cfg.id)
+            return _RecordingAgent(agent_cfg.id, "pinned-reply")
+
+        config = _parse_config(
+            {
+                "config_version": 2,
+                "models": [
+                    {"id": "glm-5.3", "base_url": "http://test", "model_id": "v1"},
+                    {"id": "glm-5.3-nothink", "base_url": "http://test",
+                     "model_id": "v1"},
+                ],
+                "agents": [{"id": "integration-reviewer", "model": "glm-5.3"}],
+                "conversations": [{
+                    "id": "conv", "description": "test", "type": "group_chat",
+                    "agents": ["integration-reviewer", "ghost"], "max_rounds": 1,
+                }],
+                "default_agent": "integration-reviewer",
+            }
+        )
+        runner = ConversationRunner(config, {}, spec_agent_builder=_builder)
+        result = asyncio.run(runner.run(
+            PROMPT, conversation_id="conv",
+            options={"model": "glm-5.3-nothink"},
+        ))
+        assert seen == ["integration-reviewer"]
+        assert "error" not in result
+
+    def test_pin_reaches_pre_flight_and_a_refusal_short_circuits(self):
+        """NanoClaw P2-1: the capacity gate judges the model that answers."""
+        calls = []
+
+        async def _pre_flight(conv_config, model_override=""):
+            calls.append(model_override)
+            return {"error": "capacity gate refused",
+                    "error_type": "capacity_gate_red"}
+
+        async def _builder(agent_cfg):
+            return _RecordingAgent(agent_cfg.id, "never")
+
+        runner = ConversationRunner(
+            _capture_config(), {},
+            spec_agent_builder=_builder,
+            pre_flight=_pre_flight,
+        )
+        result = asyncio.run(runner.run(
+            PROMPT, conversation_id="conv",
+            options={"model": "glm-5.3-nothink"},
+        ))
+        assert calls == ["glm-5.3-nothink"]
+        assert result["error_type"] == "capacity_gate_red"
+
+    def test_no_pin_passes_an_empty_override_to_pre_flight(self):
+        calls = []
+
+        async def _pre_flight(conv_config, model_override=""):
+            calls.append(model_override)
+            return None
+
+        runner = ConversationRunner(
+            _capture_config(),
+            {"integration-reviewer": _RecordingAgent("integration-reviewer", "ok")},
+            pre_flight=_pre_flight,
+        )
+        asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert calls == [""]
+
 
     def test_cap_reaches_the_recovery_call(self):
         agent = _CapSpentAgent(
