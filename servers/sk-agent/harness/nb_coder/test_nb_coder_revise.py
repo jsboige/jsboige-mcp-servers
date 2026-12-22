@@ -1392,6 +1392,22 @@ def test_a_pr_resume_stops_below_stage_5(monkeypatch, tmp_path):
     assert got["verdict"] == "verify-approved" and seen["pr"] == 0
 
 
+def test_a_late_claim_the_guard_could_not_measure_is_a_pr_resume(monkeypatch, tmp_path):
+    """22/12, CoursIA#33743: nobody holds the notebook, the build is approved. It is
+    reserved and delivered as it is: no gate, no second verifier call."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    late = []
+    monkeypatch.setattr(D, "late_reservation", lambda args, rec: late.append(1) or True)
+    trace = _pr_trace(tmp_path, verdict="late-claim-refused:deferred-by-github-rate-limit"
+                                        ":reset=1797941353")
+    t = json.loads(trace.read_text(encoding="utf-8"))
+    t["stages"]["claim_reservation"] = dict(D.LATE_CLAIM_DEFERRED)
+    trace.write_text(json.dumps(t), encoding="utf-8")
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and late == [1]
+
+
 def test_a_pr_resume_needs_a_kernel_cwd_no_longer(monkeypatch, tmp_path):
     # stage 5 executes nothing: a kernel cwd swept since the build is not a reason to throw
     # an approved port away

@@ -59,6 +59,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tokenize
 import traceback
@@ -164,14 +165,24 @@ def normalize_sources(nb_path: Path) -> int:
     return n
 
 
-def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
-    """REST-only GitHub calls (GraphQL bucket is fleet-shared)."""
+def _gh_once(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
     env = {**os.environ}
     if token:
         env["GH_TOKEN"] = token
     p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=timeout, env=env)
     return p.returncode, (p.stdout or p.stderr).strip()
+
+
+def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
+    """REST-only GitHub calls (GraphQL bucket is fleet-shared).
+
+    Once the run holds a paid build (`arm_github_wait`), a drained bucket is waited out and
+    the call repeated: GitHub refused it before doing anything, so a write is safe too."""
+    rc, out = _gh_once(args, token, timeout)
+    while rc != 0 and github_rate_limited(out) and wait_github_refill(out, token):
+        rc, out = _gh_once(args, token, timeout)
+    return rc, out
 
 
 # GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
@@ -203,9 +214,28 @@ def github_rate_bucket(text: str) -> str:
     return "graphql" if "graphql" in (text or "").lower() else "core"
 
 
+_CORE_PROBE = "repos/jsboige/CoursIA"
+_RATE_HEADER_RE = re.compile(r"(?im)^x-ratelimit-(remaining|reset):\s*(\d+)\s*$")
+
+
+def _core_reset_from_headers(token: str | None) -> int | None:
+    """The reset the REST bucket itself announces, read on the headers of a real call.
+    `/rate_limit` may describe another window: on 22/12 at 11:38Z it said 4,037 calls left
+    and a reset at 12:09Z while every call answered 403, `X-RateLimit-Remaining: 0` and a
+    reset at 11:47Z; #33490 was deferred 22 min past the refill. A refused call costs
+    nothing. When the bucket has refilled meanwhile, the reset is now."""
+    _, out = gh(["api", "-i", _CORE_PROBE], token, timeout=20)
+    head = {k.lower(): int(v) for k, v in _RATE_HEADER_RE.findall(out.replace("\r", ""))}
+    if "remaining" not in head or "reset" not in head:
+        return None
+    return int(time.time()) if head["remaining"] else head["reset"]
+
+
 def github_reset(bucket: str = "core", token: str | None = None) -> int | None:
     """Epoch at which that bucket refills. /rate_limit does not count against either."""
     try:
+        if bucket == "core" and (seen := _core_reset_from_headers(token)):
+            return seen
         rc, out = gh(["api", "rate_limit", "--jq", f".resources.{bucket}.reset"],
                      token, timeout=20)
         return int(out) if rc == 0 else None
@@ -217,8 +247,62 @@ def github_core_reset(token: str | None = None) -> int | None:
     return github_reset("core", token)
 
 
+GITHUB_LIMIT_VERDICT = "deferred-by-github-rate-limit"
+
+
 def rate_limit_verdict(reset: int | None) -> str:
-    return "deferred-by-github-rate-limit" + (f":reset={reset}" if reset else "")
+    return GITHUB_LIMIT_VERDICT + (f":reset={reset}" if reset else "")
+
+
+# A drained bucket defers a run that has spent nothing. Past the build it throws paid work
+# away or strands it. Measured on 22/12, bucket empty 11:29-11:47Z: #33743's build, approved
+# after 42 min, was refused at its late claim and classed failed; #33570 and #33490, approved
+# revisions, died before the push. The refill was at most 18 min away. A run that holds a
+# built notebook waits for it instead, a bounded number of times, each wait in its trace.
+GITHUB_WAIT_MAX = 3                 # waits per run: past that the refusal stands
+GITHUB_WAIT_CAP_S = 3900.0          # the bucket's window is one hour
+GITHUB_WAIT_BLIND_S = 300.0         # the reset could not be read
+GITHUB_WAIT_SECONDARY_S = 60.0      # GitHub's floor for a secondary limit
+_github_wait: dict = {"rec": None, "busy": False}
+
+
+def arm_github_wait(rec: dict) -> None:
+    """From here on a drained bucket is waited out: `rec` holds a build already paid for.
+
+    Not under a GitHub App: its installation has a bucket of its own, and the 1-hour token
+    the caller holds could die during the wait."""
+    _github_wait["rec"] = None if gh_app_configured() else rec
+
+
+def disarm_github_wait() -> None:
+    _github_wait["rec"] = None
+
+
+def wait_github_refill(text: str, token: str | None = None, reset: int | None = None) -> bool:
+    """Sleep until the bucket named by this refusal refills; False when the caller must not
+    retry (not armed, waits spent, or called from the reset probe itself)."""
+    rec = _github_wait["rec"]
+    if rec is None or _github_wait["busy"]:
+        return False
+    waits = rec.setdefault("github_waits", [])
+    if len(waits) >= GITHUB_WAIT_MAX:
+        return False
+    _github_wait["busy"] = True          # the probe below goes through gh()
+    try:
+        bucket = github_rate_bucket(text)
+        reset = reset or github_reset(bucket, token)
+    finally:
+        _github_wait["busy"] = False
+    wait = GITHUB_WAIT_BLIND_S if reset is None else max(reset - time.time(), 0.0)
+    if "secondary rate limit" in (text or "").lower():
+        wait = max(wait, GITHUB_WAIT_SECONDARY_S)
+    # every run of the seat met the same wall: spread their returns over a minute
+    wait = min(wait + 15 + os.getpid() % 60, GITHUB_WAIT_CAP_S)
+    waits.append({"at": utcnow(), "bucket": bucket, "reset": reset, "wait_s": round(wait)})
+    print(f"[nb_coder] {bucket} bucket drained: waiting {wait:.0f} s "
+          f"({len(waits)}/{GITHUB_WAIT_MAX})", file=sys.stderr, flush=True)
+    time.sleep(wait)
+    return True
 
 
 def refresh_gh_token(repo_dir: Path) -> str | None:
@@ -257,6 +341,32 @@ def content_verdict_class(verdict: str | None) -> bool:
     """
     v = str(verdict or "")
     return v in _CONTENT_VERDICTS or v.startswith(("gates-failed", "built-execution-failed"))
+
+
+# GitHub answers a pull request read with the PREVIOUS head for a while after a push (22/12:
+# 3 of 4 revisions, PR #33640, #33642 and #33648). Read once, the successful push was
+# recorded `pr-revision-read-failed` and the PR kept neither its revision section nor its
+# [DELIVERED] marker.
+PR_HEAD_WAITS_S = (0, 5, 10, 20, 40, 60)
+
+
+def read_pr_after_push(slug: str, number: int, pushed_sha: str,
+                       token: str | None) -> tuple[int, str]:
+    """The PR once GitHub shows the pushed head, or its last answer when it never does.
+
+    A PR that is no longer open answers at once: waiting would not change it."""
+    rc, out = 1, ""
+    for wait in PR_HEAD_WAITS_S:
+        if wait:
+            time.sleep(wait)
+        rc, out = gh(["api", f"repos/{slug}/pulls/{number}"], token, timeout=120)
+        try:
+            live = json.loads(out) if rc == 0 else {}
+            if live.get("state", "open") != "open" or (live.get("head") or {}).get("sha") == pushed_sha:
+                break
+        except (ValueError, AttributeError):
+            pass
+    return rc, out
 
 
 def note_content_verdict(rec: dict, verdict: str) -> str:
@@ -1253,12 +1363,13 @@ def late_reservation(args, rec: dict) -> bool:
     as stage 0 (scoped pre-check -> authoritative post -> re-read). A refusal means another
     lane took the notebook while we built it: the verdict becomes late-claim-refused:<v>
     and nothing is posted -- the built notebook and its worktree stay on disk. A guard
-    timeout is retried once before it counts as a refusal."""
+    timeout is retried once before it counts as a refusal; a drained GitHub bucket is
+    waited out (wait_github_refill)."""
     cr = rec["stages"].get("claim_reservation") or {}
     if cr.get("deferred") != "late":
         return True
-    attempts = []
-    for _ in range(LATE_CLAIM_ATTEMPTS):
+    attempts, tries = [], 0
+    while tries < LATE_CLAIM_ATTEMPTS:
         with issue_claim_lock(Path(args.out_dir).parent / CLAIM_LOCK_DIRNAME,
                               args.issue) as lock:
             late = (reserve_claim(Path(args.repo), args.issue, args.lane, args.intention,
@@ -1268,7 +1379,15 @@ def late_reservation(args, rec: dict) -> bool:
                      "note": "a sibling grain of this issue held its reservation too long"})
         late["lock"] = lock
         attempts.append(late)
-        if not str(late.get("verdict") or "").startswith(CLAIM_TIMEOUT_VERDICT):
+        refused = str(late.get("verdict") or "")
+        if refused.startswith(GITHUB_LIMIT_VERDICT):
+            # the guard measured nothing: wait for the refill, outside the issue's lock
+            m = re.search(r"reset=(\d+)", refused)
+            if wait_github_refill(refused, reset=int(m.group(1)) if m else None):
+                continue
+            break
+        tries += 1
+        if not refused.startswith(CLAIM_TIMEOUT_VERDICT):
             break
     rec["stages"]["claim_reservation_late"] = {"at": utcnow(), "attempts": attempts}
     verdict = attempts[-1].get("verdict")
@@ -8247,16 +8366,19 @@ def repo_guard_gates(repo: Path, rel: str, built_nb: Path, scratch: Path) -> lis
 
 
 def _shows_unit_result(cell: dict) -> bool:
-    """True when the cell's only displayed value is the unit `()` — an execute_result whose
-    data is text/plain `()` and nothing else. evcxr emits it whenever a cell ENDS with a
-    block (`for`/`while`/`if`/`{…}`) without a trailing `;` (measured 21/11)."""
+    """True when the cell displays the unit `()` — an execute_result whose text/plain is `()`,
+    alone or beside a figure. evcxr emits it whenever a cell ENDS with a block
+    (`for`/`while`/`if`/`{…}`) without a trailing `;` (measured 21/11). Beside a figure it is
+    the same defect: 14 cells drew an SVG and `()`, 53 drew an SVG alone (22/12), and the
+    verifier refused two ports for it while this gate read green."""
     if cell.get("cell_type") != "code":
         return False
     for o in cell.get("outputs") or []:
         if not isinstance(o, dict) or o.get("output_type") != "execute_result":
             continue
         data = o.get("data") or {}
-        if set(data) <= {"text/plain"} and _text(data.get("text/plain")).strip() == "()":
+        if (all(k == "text/plain" or k.startswith("image/") for k in data)
+                and _text(data.get("text/plain")).strip() == "()"):
             return True
     return False
 
@@ -8538,16 +8660,46 @@ def _spec_ref(args, issue: dict | None = None) -> str | None:
     return f"#{num}" if num else None
 
 
+def _rust_hygiene():
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def seal_rust_tails(nb_path: Path, rec: dict, stage: str) -> list[int]:
+    """Before an execution of a port in creation mode: `;` after the last block of a Rust cell
+    when that block is worth `()`. The gate `unit-result` asked the model for that one
+    character, a paid round at a time, and grains still died on it (22/12: #33659 after its
+    repair rounds; #33656, #33658 and #33660 at the verifier, the `()` beside a figure).
+    An edited notebook is left alone: its other cells are not ours to touch."""
+    if not rec.get("create_mode"):
+        return []
+    try:
+        if (_kernel_language(nb_path) or "").lower() != "rust":
+            return []
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cells = _rust_hygiene().seal_unit_tails(nb)
+        if cells:
+            nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
+                               encoding="utf-8")
+            rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
+        return cells
+    except (OSError, ValueError) as e:
+        rec.setdefault("unit_tails", []).append(
+            {"stage": stage, "error": f"{type(e).__name__}: {e}"[:200]})
+        return []
+
+
 def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
     """Block reproducible review defects in executed Rust ports."""
-    import importlib.util
     try:
-        path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
-        spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod = _rust_hygiene()
         # Literal matches include legitimate budgets and arithmetic constants.
-        blocking = mod.read_findings(src_nb, built_nb, rules={"python-banner"})
+        blocking = mod.read_findings(src_nb, built_nb,
+                                     rules={"python-banner", "failing-macro"})
     except Exception as e:
         return {"gate": "rust-hygiene", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -8854,6 +9006,35 @@ def identity_line(identity: dict | None) -> str:
     return head
 
 
+def warm_worktree(nbci, path: Path) -> dict:
+    """`nb_coder_integrate.warm_worktree`, whose failure is recorded and stops nothing."""
+    try:
+        return nbci.warm_worktree(path)
+    except Exception as e:                        # an optimisation, never a blocker
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def warm_worktree_beside(args, rec: dict):
+    """The delivery's files read while the model verifies (`nb_coder_integrate.warm_worktree`).
+
+    Once per run, and only when this run can deliver. Returns the thread to join before
+    anything moves the worktree, or None. The verifier takes minutes and the read seconds:
+    the join costs nothing."""
+    stages = rec.get("stages") or {}
+    if (getattr(args, "max_stage", None) or 0) < 5 or "worktree_warm" in stages:
+        return None
+    path = Path((stages.get("worktree") or {}).get("path") or "")
+    if path == Path("") or not path.is_dir():
+        return None
+    stages["worktree_warm"] = out = {}
+
+    nbci = _load_integrate_module()
+    thread = threading.Thread(target=lambda: out.update(warm_worktree(nbci, path)),
+                              name="worktree-warm", daemon=True)
+    thread.start()
+    return thread
+
+
 def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
                   prior: dict | None = None) -> None:
     """Stage 4 — the independent verifier runs as a SEPARATE process and agent
@@ -8891,6 +9072,7 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         prior_p.write_text(json.dumps(prior, ensure_ascii=False), encoding="utf-8")
         cmd += ["--prior", str(prior_p)]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}   # the child prints non-ASCII JSON
+    warming = warm_worktree_beside(args, rec)
     t0 = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
@@ -8898,6 +9080,9 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         rc, out = p.returncode, (p.stdout or p.stderr or "")
     except subprocess.TimeoutExpired:
         rc, out = 2, "verify subprocess timeout"
+    finally:
+        if warming:
+            warming.join()
     entry: dict = {"rc": rc, "agent": args.verifier_agent,
                    "elapsed_s": round(time.time() - t0, 1), "tail": out.strip()[-1500:]}
     if stale:
@@ -9695,6 +9880,70 @@ def held_branch(repo: Path, branch: str) -> dict | None:
             "commits_ahead": ahead}
 
 
+def set_aside_own_commits(repo: Path, branch: str, since: str) -> dict:
+    """Rename a local delivery branch out of the way of an operator's repair, commits kept.
+
+    A red integration keeps its commits on the local delivery branch, unpushed. The repair
+    that follows (`--revise-from` + `--operator-cells`) rebuilds that delivery whole, and
+    was refused before any call because the branch was still there: `refused-branch-held:local`
+    on a first delivery, `refused-pr-revision-local-branch-mismatch` on a delivered PR
+    (22/12, CoursIA#33574 and #33570, both moved by hand). The gesture the refusal told the
+    operator to make is made here: `git branch -m <branch> <branch>-kept-<head>`.
+
+    Only when every commit past `since` (and past origin/main) carries the harness's own
+    author and no remote-tracking ref holds the tip; anything else, and anything git cannot
+    answer, is left where it is with the reason. Nothing is deleted."""
+    ref = f"refs/heads/{branch}"
+    rc, head = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+    head = head.strip()
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return {"ok": False, "reason": "local-ref-unreadable"}
+    rc, out = _git(repo, "log", "--format=%an", ref, "--not", since, "origin/main")
+    authors = [a.strip() for a in out.splitlines() if a.strip()]
+    if rc != 0:
+        return {"ok": False, "reason": "commits-unreadable", "head": head}
+    foreign = sorted(set(authors) - {_load_integrate_module().HARNESS_AUTHOR})
+    if foreign:
+        return {"ok": False, "reason": "foreign-commits", "head": head, "authors": foreign[:5]}
+    rc, out = _git(repo, "for-each-ref", "--contains", head, "--format=%(refname)",
+                   "refs/remotes")
+    if rc != 0 or (out.strip() and authors):
+        return {"ok": False, "reason": "on-a-remote" if rc == 0 else "remotes-unreadable",
+                "head": head}
+    kept = f"{branch}-kept-{head[:10]}"
+    rc, out = _git(repo, "branch", "-m", branch, kept)
+    if rc != 0:
+        return {"ok": False, "reason": f"rename-failed:{out.strip()[:120]}", "head": head}
+    _git(repo, "branch", "--unset-upstream", kept)      # its upstream is the live branch's
+    return {"ok": True, "branch": branch, "kept": kept, "head": head, "commits": len(authors)}
+
+
+def leave_kept_branch(wt_path: Path, branch: str, head: str) -> dict | None:
+    """Detach the grain's worktree at `head` when it stands on commits set aside.
+
+    `set_aside_own_commits` renames the branch, and a worktree that has it checked out
+    follows the rename: it still stands on the commits of the red integration, and the
+    revision was refused one step later (`refused-pr-revision-worktree-mismatch`, 22/12,
+    CoursIA#33570). Only a clean worktree whose HEAD is exactly the tip of
+    `<branch>-kept-<head>` is moved: that branch keeps every commit the move leaves.
+    None = not that case, nothing done."""
+    rc, actual = _git(wt_path, "rev-parse", "HEAD")
+    actual = actual.strip()
+    if rc != 0 or actual == head or not re.fullmatch(r"[0-9a-f]{40}", actual):
+        return None
+    kept = f"{branch}-kept-{actual[:10]}"
+    rc, tip = _git(wt_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{kept}")
+    if rc != 0 or tip.strip() != actual:
+        return None
+    rc, dirty = _git(wt_path, "status", "--porcelain")
+    if rc != 0 or dirty.strip():
+        return {"ok": False, "kept": kept, "reason": "dirty" if rc == 0 else "status-unreadable"}
+    rc, out = _git(wt_path, "checkout", "-q", "--detach", head)
+    if rc != 0:
+        return {"ok": False, "kept": kept, "reason": f"checkout-failed:{out.strip()[:120]}"}
+    return {"ok": True, "kept": kept, "from": actual, "to": head}
+
+
 def pr_title(issue_n: int, desc: str, create_mode) -> str:
     """House form. A creation (port or spec twin) ADDS a notebook: `Add(notebooks,…)`.
     Titling a port `Fix(notebooks,…) — portage` was a maintainer Concern on CoursIA#27598."""
@@ -10223,6 +10472,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src_twin:
         try:
             nbci = _load_integrate_module()
+            # what the base refresh or the restored worktree brought: seconds when stage 4
+            # already read the rest, the whole read when this run had no stage 4
+            entry["worktree_warm"] = warm_worktree(nbci, wt_path)
             integ = nbci.integrate(wt_path, nb_rel, str(src_twin),
                                    spec_body=(issue.get("body")
                                               if isinstance(issue, dict) else None),
@@ -10394,7 +10646,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         slug, number = pr_revision["repo"], pr_revision["number"]
         entry.update({"number": number, "url": pr_revision.get("url"), "repo": slug})
         rec["pr_revision"] = {**pr_revision, "pushed_sha": entry["head_sha"]}
-        rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], token, timeout=120)
+        rc, output = read_pr_after_push(slug, number, entry["head_sha"], token)
         try:
             live = json.loads(output) if rc == 0 else {}
             body = live.get("body")
@@ -10884,6 +11136,7 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
         if kid is None:
             rec["verdict"] = "kernel-start-failed"
             break
+        seal_rust_tails(scratch, rec, f"{stage}+{rnd}")
         rec["execution"] = await execute_cells(pm, scratch, kid, exec_targets)
         rnd += 1
         after = sum(1 for e in rec["execution"] if not e.get("ok"))
@@ -11014,8 +11267,9 @@ EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Toleranc
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
-    "rust-hygiene": "affiche l'environnement Rust réel et vérifie des invariants ou des "
-                    "résultats recalculés indépendamment, sans recopier les sorties Python",
+    "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
+                    "résultats recalculés indépendamment (sans recopier les sorties Python) et "
+                    "n'appelle aucune macro qui fait échouer le carnet",
     "machine-path": "un chemin local de machine (absolu) figure dans la cellule : remplace-le "
                     "par un chemin relatif au dépôt ou par un littéral de données",
     "svg-display": "la cellule doit AFFICHER une figure vectorielle SVG (sortie réelle), pas "
@@ -11658,6 +11912,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                         else:
                             code_idx = [i for i, c in enumerate(_cells(built_path))
                                         if c.get("cell_type") == "code"]
+                            seal_rust_tails(built_path, rec, f"6-revise+{rnd}")
                             rec["execution"] = await execute_cells(pm, built_path, kid, code_idx)
                             if code_idx and rec.get("execution") and args.repair_rounds > 0:
                                 await repair_kernel_errors(
@@ -11888,6 +12143,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
             rec["verdict"] = "kernel-start-failed"
         else:
             code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+            seal_rust_tails(built, rec, "operator-cells")
             rec["execution"] = await execute_cells(pm, built, kid, code_idx)
             rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
                                                {"action": "stop", "kernel_id": kid})
@@ -11903,9 +12159,13 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 # a repo guard measured red after the integration, so the branch was kept unpushed. Once
 # the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
 # -- the recycling of a paid grain, never a rebuild.
+# `late-claim-refused:deferred-by-` (22/12, CoursIA#33743): the claim guard could not
+# MEASURE (drained bucket, timeout), nobody holds the notebook. A refusal that names a
+# holder is not in this list.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "pr-push-failed", "pr-auth-shadowed", "pr-repo-unresolved",
-                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:")
+                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:",
+                       "late-claim-refused:deferred-by-")
 
 
 
@@ -12009,6 +12269,12 @@ def _fast_forward_local_branch(repo: Path, branch: str, head: str, number: int) 
         return out | {"reason": "local-ref-unreadable"}
     rc_anc, _ = _git(repo, "merge-base", "--is-ancestor", local, head)
     if rc_anc != 0:
+        if rc_anc == 1 and _git(repo, "merge-base", "--is-ancestor", head, local)[0] == 0:
+            # the PR head plus commits of an earlier revision that was never pushed
+            aside = set_aside_own_commits(repo, branch, head)
+            if aside["ok"]:
+                return {"ok": True, "set_aside": aside}
+            out["set_aside"] = aside
         return out | {"reason": "diverged" if rc_anc == 1 else "ancestry-unreadable"}
     rc_wt, listing = _git(repo, "worktree", "list", "--porcelain")
     if rc_wt != 0 or f"branch {ref}" in listing.splitlines():
@@ -12503,6 +12769,8 @@ def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
         pr_revision["head_rebased"] = head_rebased
     if local_ff.get("from"):
         pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
+    if local_ff.get("set_aside"):
+        pr_revision["local_ref_set_aside"] = local_ff["set_aside"]
     rec["revised_from"]["mode"] = "pr"
     # Review NanoClaw on ms#2294 (21/12): what no round can change is refused here,
     # before the operator cells are applied and the notebook executed, gated and
@@ -12549,6 +12817,8 @@ async def run_revision(args, rec: dict) -> dict:
     rec["revised_from"] = {"trace": str(trace_p), "verdict": prior.get("verdict"),
                            "started": prior.get("started"),
                            "mode": "verify" if resume_from else "revise"}
+    if getattr(args, "held_branch_set_aside", None):
+        rec["revised_from"]["held_branch_set_aside"] = args.held_branch_set_aside
     if (prior.get("issue") != args.issue
             or _norm_rel(prior.get("notebook") or "") != _norm_rel(args.notebook)):
         rec["verdict"] = "refused-revise-trace-mismatch"
@@ -12800,6 +13070,9 @@ async def run_revision(args, rec: dict) -> dict:
             return rec
     if pr_revision:
         if wt_path.exists():
+            left = leave_kept_branch(wt_path, pr_revision["branch"], pr_revision["head_sha"])
+            if left:
+                pr_revision["worktree_set_back"] = left
             rc, actual = _git(wt_path, "rev-parse", "HEAD")
             st_rc, dirty = _git(wt_path, "status", "--porcelain")
             if rc != 0 or actual.strip() != pr_revision["head_sha"] or st_rc != 0 or dirty.strip():
@@ -12841,6 +13114,7 @@ async def run_revision(args, rec: dict) -> dict:
     if gate["blocking_refusal"]:
         rec["verdict"] = "deferred-by-capacity-gate"
         return rec
+    arm_github_wait(rec)                 # admitted: the resumed build is paid for
     create_mode = bool(prior.get("create_mode"))
     args.from_spec = bool((prior.get("create_mode") or {}).get("spec_twin"))
     # A creation's trace may record the --meta-from kernel while --kernel-override executed
@@ -13287,6 +13561,8 @@ async def run(args, rec: dict) -> dict:
             # ---- harness: structural diff first, then execution; the harness judges alone
             t3 = time.time()
             exists = scratch.is_file()
+            if exists:
+                arm_github_wait(rec)
             rec["built_notebook"] = {"path": scratch_nb, "exists": exists,
                                      "bytes": scratch.stat().st_size if exists else 0,
                                      "changed": exists and _sha(scratch) != sha_before}
@@ -13337,6 +13613,8 @@ async def run(args, rec: dict) -> dict:
                             exec_targets = code_idx
                         elif mode == "plan":
                             exec_targets = [int(i) for i in exec_idx if int(i) in code_idx]
+                        if exec_targets:
+                            seal_rust_tails(scratch, rec, "3-execute")
                         rec["execution"] = (await execute_cells(pm, scratch, kid, exec_targets)
                                             if exec_targets else [])
                         # ---- repair loop on REAL kernel errors (repair_kernel_errors)
@@ -13880,6 +14158,17 @@ def _refuse_held_branch(ap, args) -> None:
     held = held_branch(Path(args.repo), delivery_branch(args))
     if not held:
         return
+    if (not held["pushed"] and getattr(args, "revise_from", None)
+            and getattr(args, "operator_cells", None)):
+        # 22/12 (CoursIA#33574): the operator's repair of a build whose integration was red
+        # delivers again from the start; the branch of the red integration is renamed.
+        aside = set_aside_own_commits(Path(args.repo), held["branch"], "origin/main")
+        if aside["ok"]:
+            args.held_branch_set_aside = aside
+            print(f"[stage5] held branch renamed: {aside['kept']} "
+                  f"({aside['commits']} commit(s) kept)", flush=True)
+            return
+        held["set_aside"] = aside
     # The first pass's own trace sits where this refusal is about to be written: read
     # its verdict first (it names the guard that was red), then let the recorder keep it.
     prior = Path(args.out_dir) / f"issue-{args.issue}.json"
@@ -14250,6 +14539,8 @@ def main() -> int:
         # `dry` is NOT forced here: it says "the run stopped before stage 5", which a crash on
         # --max-stage 5 does not mean (co-review of #442, F4-1). rec already carries the true
         # value from main() — a crash is a crash, not a dry run.
+    finally:
+        disarm_github_wait()
     rec["engine_tokens_after"] = engine_tokens()
     b, a = rec.get("engine_tokens_before") or {}, rec.get("engine_tokens_after") or {}
     rec["engine_tokens_delta"] = {k: round(a[k] - b[k]) for k in a if k in b} or None

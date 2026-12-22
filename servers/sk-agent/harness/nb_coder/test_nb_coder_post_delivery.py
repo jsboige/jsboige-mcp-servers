@@ -82,7 +82,7 @@ def setup_revision(monkeypatch, tmp_path, *, state="open", live_head=HEAD, fetch
             refs[ref] = new
             return 0, ""
         if refs is not None and argv[:2] == ("merge-base", "--is-ancestor"):
-            return (0, "") if argv[2] in (HEAD, OLD) else (1, "")
+            return (0, "") if argv[2] in (HEAD, OLD) and argv[3] != "e" * 40 else (1, "")
         if argv[:3] == ("worktree", "list", "--porcelain"):
             return 0, worktrees
         if argv[:2] == ("rev-parse", "HEAD"):
@@ -542,6 +542,7 @@ def test_revision_read_failure_preserves_the_pushed_head(monkeypatch, tmp_path):
             return 1, "unavailable"
         return original(argv, token, timeout)
     monkeypatch.setattr(D, "gh", gh)
+    monkeypatch.setattr(D.time, "sleep", lambda s: None)
     result = _resume(args)
     assert result["verdict"] == "pr-revision-read-failed"
     assert result["pr_revision"]["pushed_sha"] == NEW

@@ -75,6 +75,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Display forms of the port languages the driver produces (`*-Rust.ipynb`,
@@ -4261,6 +4262,45 @@ def apply_conformance(plan: dict) -> bool:
     return True
 
 
+# ------------------------------------------------------------------ warm-up (22/12)
+
+# Stage 5 took 7 to 22 minutes per grain (18 deliveries, 21-22/12) and nine drivers out of
+# fourteen sat in it: the repo's organs open the whole twin registry (8 471 YAML files) and
+# every notebook (3 870 files, 1 GB) one after the other, in a worktree nobody has read yet.
+# Measured on the seat: 11.7 ms per file at the first open, 0.56 ms per file when 32 threads
+# open them, 0.08 ms at the second open. The six checks of a delivery took 73 s once the
+# files had been read, 45 s when the checks ran side by side. This pass only reads: nothing
+# of the worktree changes.
+WARM_ROOTS = ("scripts", "MyIA.AI.Notebooks", "translations")
+WARM_SUFFIXES = (".yaml", ".yml", ".ipynb", ".md", ".csv", ".py", ".json")
+WARM_THREADS = 32
+
+
+def _read_through(path: str) -> int:
+    try:
+        with open(path, "rb") as fh:
+            while fh.read(1 << 20):
+                pass
+    except OSError:
+        return 0
+    return 1
+
+
+def warm_worktree(worktree: Path) -> dict:
+    """Open, in parallel, every file the repo's organs are about to open one by one.
+
+    An optimisation, never a condition: what cannot be read is skipped, and a caller goes on
+    whatever this returns. Not to be run beside a `git checkout` of the same worktree (on
+    Windows an open file cannot be replaced): the callers wait for it."""
+    t0 = time.monotonic()
+    files = [os.path.join(base, name) for root in WARM_ROOTS
+             for base, _, names in os.walk(Path(worktree) / root)
+             for name in names if name.endswith(WARM_SUFFIXES)]
+    with ThreadPoolExecutor(max_workers=WARM_THREADS) as pool:
+        read = sum(pool.map(_read_through, files, chunksize=8))
+    return {"files": read, "elapsed_s": round(time.monotonic() - t0, 1)}
+
+
 # ------------------------------------------------------------------ guards
 
 def replay_guards(worktree: Path, notebook: str | None = None) -> list[dict]:
@@ -4268,27 +4308,35 @@ def replay_guards(worktree: Path, notebook: str | None = None) -> list[dict]:
     comments published. Read-only against git; run AFTER the integration
     commits so `--diff-base origin/main` sees them. A Rust port with a
     registry entry also replays the differential conformance organ on it
-    (`--entry <slug>.yaml`: fail-closed when the entry does not exist)."""
+    (`--entry <slug>.yaml`: fail-closed when the entry does not exist).
+
+    Side by side since 22/12: each one is a process of its own that only reads, and the
+    longest (the nav chain, 40 s on a warm worktree) sets the wait instead of the sum. The
+    rows keep the order of the list."""
     guards = list(GUARDS)
     if notebook and is_rust_port(notebook) and (Path(worktree) / conformance_file(notebook)).is_file():
         guards.append(("rust-conformance",
                        [CONFORMANCE_CHECKER, "--entry", conformance_file(notebook).name]))
-    out = []
-    for name, cmd in guards:
+
+    def _replay(item: tuple) -> dict:
+        name, cmd = item
+        t0 = time.monotonic()
+        row = {"guard": name, "cmd": " ".join(["python", *cmd])}
         try:
             proc = run_guard_bounded(cmd, cwd=worktree, timeout=GUARD_TIMEOUT_S,
                                      grace=GUARD_KILL_GRACE_S)
         except OSError as e:                      # sys.executable unusable: recorded, not fatal
-            out.append({"guard": name, "cmd": " ".join(["python", *cmd]), "rc": None,
-                        "tail": f"{type(e).__name__}: {e}"[:GUARD_TAIL_CAP], "timed_out": False})
-            continue
+            return row | {"rc": None, "timed_out": False,
+                          "tail": f"{type(e).__name__}: {e}"[:GUARD_TAIL_CAP]}
         tail = (proc.stdout or "")[-GUARD_TAIL_CAP:]
         timed_out = bool(getattr(proc, "timed_out", False))
         if timed_out:
             tail = _tail_with_prefix(_timed_out_note(proc, GUARD_TIMEOUT_S), proc.stdout or "")
-        out.append({"guard": name, "cmd": " ".join(["python", *cmd]),
-                    "rc": proc.returncode, "tail": tail, "timed_out": timed_out})
-    return out
+        return row | {"rc": proc.returncode, "tail": tail, "timed_out": timed_out,
+                      "elapsed_s": round(time.monotonic() - t0, 1)}
+
+    with ThreadPoolExecutor(max_workers=max(1, len(guards))) as pool:
+        return list(pool.map(_replay, guards))
 
 
 def red_guards(guards: list[dict] | None) -> list[str]:
