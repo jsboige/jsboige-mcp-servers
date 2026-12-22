@@ -140,6 +140,26 @@ def test_coord_ref_hits_is_the_gate_rule(tmp_path):
     assert g4["ok"] is True and hits4 == []
 
 
+def test_lane_is_the_fleet_noun_not_a_surname():
+    """CoursIA#33899, 22/12: eight lines of Evolution-03 quote the biologist Nick Lane."""
+    kept = ["L'argument est celui de Nick Lane sur le sexe et la taille du génome.",
+            "Là, Lane change de registre et parle d'une cellule qui veut grossir.",
+            "- Fridman, L. (entretien) avec Lane, N. — épisode 318.",
+            "  `Bibliographie-travaux/2026-12-02/nick-lane-transcript.txt`",
+            "- Saunders Mac Lane, *Categories for the Working Mathematician*.",
+            "La lane interne ne transporte plus rien ; une lane de routage interne suffit.",
+            "Un mineur lent peut ralentir une lane entière."]
+    for line in kept:
+        assert D.strip_coord_refs(line) == (line.strip("\n"), 0), line
+    for line in ["Mesuré par une autre lane, cité sans être recalculé.",
+                 "Carnet produit par la lane `myia-po-2024:CoursIA`.",
+                 "# Lane myia-po-2026:CoursIA", "Lane : `po-2023`", "claims cross-lane",
+                 "voir l'EPIC #12373", "See #4", "part of #9"]:
+        assert D.strip_coord_refs(line) == ("", 1), line
+    twin = [md("\n\n".join(kept))]
+    assert D.coord_ref_hits([md("\n\n".join(kept) + "\n\nPort Rust.")], twin) == []
+
+
 # ---------------------------------------------------------------- layer 2: the prose round
 def test_md_defects_merges_and_keeps_to_markdown():
     twin = twin_cells()

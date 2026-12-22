@@ -7716,11 +7716,19 @@ _kernel_retry_sleep = asyncio.sleep
 # ---------------------------------------------------------------- stages 3-5
 # Convention forms (nb-coder-conventions.md): a coordination reference only ever survives
 # as the exact footer note; anything else the BUILD adds is a violation.
-# NB: the bare word `lane` in the alternation is deliberately broad -- ANY use of the
-# word in a built cell is a candidate violation, whitelisted only by the footer note
-# (PROVENANCE_RE). This is prose-vocabulary policing, not claim-marker matching: the
-# registry's own markers live on issue comments, never inside notebooks.
-COORD_REF_RE = re.compile(r"(?i)\b(?:epic|see|part\s+of)\s*#|\blane\b")
+# NB: the word `lane` in the alternation is broad -- a lane of the fleet is named in many
+# ways -- and is prose-vocabulary policing, not claim-marker matching: the registry's own
+# markers live on issue comments, never inside notebooks. It is the common noun, in lower
+# case and standing alone, or a capital one that introduces a machine name. Until 22/12 any
+# case matched: `strip_coord_refs` dropped eight lines of Evolution-03 (CoursIA#33899) that
+# quote the biologist Nick Lane, the gate forbade the model to put them back, and the
+# verifier rejected the grain for lost content after three rounds. Same surname elsewhere
+# (Saunders Mac Lane, G. C. Lane); « lane interne », « lane entière » are terms of the transport notebooks.
+COORD_REF_RE = re.compile(
+    r"(?i:\b(?:epic|see|part\s+of)\s*#)"
+    r"|(?<![\w\\/.-])lane(?![\w-])(?!\s+(?:interne|enti[eè]re|de\s+(?:routage|redistribution))\b)"
+    r"|\bcross-lane\b"
+    r"|\b(?i:lane)\s*:?\s*[`*]*(?:myia-|po-\d|ai-\d)")
 # The typographic apostrophe is the same note (22/11, CoursIA#28104: « Carnet issu de
 # l’EPIC #26534. » refused for its U+2019 alone).
 PROVENANCE_RE = re.compile(r"Carnet issu de l['’]EPIC #\d+")
