@@ -2727,6 +2727,14 @@ class Scheduler:
                 # to /metrics through gate.running.
                 floor = max(len(self.active), int(gate.get("running") or 0))
                 budget = self.state["ramp"]["max_active"] - floor
+                limit = "capacity-target"
+                # 22/12: on a host whose memory verdict is ORANGE a few light grains still
+                # fit, a full conveyor does not. The gate says which level the host is at;
+                # only the scheduler knows how many grains are in flight.
+                orange = int(getattr(self.args, "orange_max_active", 0) or 0)
+                if orange and gate.get("host_memory") == "ORANGE" \
+                   and orange - len(self.active) < budget:
+                    budget, limit = orange - len(self.active), "host-memory-orange"
                 gap = float(getattr(self.args, "launch_gap_s", 0) or 0)
                 # Same-issue grains are NOT serialized here: only their claim
                 # reservation races, and the driver serializes that window itself
@@ -2734,7 +2742,7 @@ class Scheduler:
                 # starve the conveyor -- its remaining lots carry 3-9 notebooks each.
                 for key in pending:
                     if budget <= 0:
-                        held = held or "capacity-target"
+                        held = held or limit
                         break
                     item = self.items_by_key[key]
                     # #506 palier 1 — launch in canon, not in cohorts. Every launch
@@ -2976,6 +2984,11 @@ def parse_args(argv=None):
                     help="minimum seconds between two grain launches, so grains in flight "
                          "sit at different stages instead of one cohort (#506 palier 1; "
                          "0 = every free slot is filled in the same tick, the old behavior)")
+    ap.add_argument("--orange-max-active", type=int, default=0,
+                    help="grains in flight while the gate reports host_memory=ORANGE "
+                         "(0 = no such limit). Only useful with a gate that stays green in "
+                         "ORANGE (SWIFT_GATE_ORANGE_STARTS=1); by default ORANGE is yellow "
+                         "and nothing starts")
     ap.add_argument("--max-future-s", type=float, default=86400.0,
                     help="a deferred grain further than this still counts as unfinished")
     ap.add_argument("--timeout-s", type=float, default=0,
@@ -3029,6 +3042,8 @@ def parse_args(argv=None):
             ap.error("--ramp steps must be increasing (a ramp that starts high measures nothing)")
     if args.launch_gap_s < 0:
         ap.error("--launch-gap-s must be >= 0")
+    if args.orange_max_active < 0:
+        ap.error("--orange-max-active must be >= 0")
     if bool(args.seat_dir) != bool(args.seat_cap):
         ap.error("--seat-dir and --seat-cap go together (a directory without a cap, "
                  "or a cap without a directory, is not a seat)")
