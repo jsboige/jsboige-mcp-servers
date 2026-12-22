@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime as _dt
 import difflib
 import importlib.util
 import io
@@ -1278,6 +1279,283 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
             "pair": name}
 
 
+# ------------------------------------------------------------------ rust side of a pair
+
+RUST_SIDE_NOTE_MAX = 1500
+
+
+def rust_side_note(worktree: Path, nb_rel: str, source_rel: str, lane: str,
+                   date: str | None = None) -> str:
+    """The `known_differences` line of a Rust side: what the harness MEASURED on the two
+    notebooks and in the conformance entry it wrote, nothing else -- no verdict, no
+    adjective. One line, no quote and no backslash (it sits in a YAML double-quoted scalar)."""
+    worktree = Path(worktree)
+    nb = json.loads((worktree / nb_rel).read_text(encoding="utf-8"))
+    cells = nb.get("cells") or []
+    code = [c for c in cells if c.get("cell_type") == "code"]
+    ran = bool(code) and all(c.get("execution_count") for c in code) and not any(
+        o.get("output_type") == "error" for c in code for o in c.get("outputs") or [])
+    parts = [f"{date or _dt.date.today().isoformat()} ({lane}, harnais nb_coder) : côté Rust ajouté, "
+             f"{Path(nb_rel).name}, {len(cells)} cellules dont {len(code)} de code"
+             + (", toutes exécutées sous evcxr sans erreur" if ran else "")]
+    figures = sorted(rich_output_cells(worktree / source_rel) & {
+        i for i, c in enumerate(cells)
+        if any("image/svg+xml" in (o.get("data") or {}) for o in c.get("outputs") or [])})
+    if figures:
+        parts.append("figures : matplotlib côté Python, SVG écrit à la main côté Rust (cellules "
+                     + ", ".join(map(str, figures)) + ")")
+    libs = sorted({m.group(1) for c in _notebook_cells(worktree / source_rel)
+                   if c.get("cell_type") == "code"
+                   for m in re.finditer(r"(?m)^\s*(?:import|from)\s+(\w+)", _join(c.get("source")))
+                   if m.group(1) in _NO_RUST_STD})
+    if libs:
+        parts.append("bibliothèques Python remplacées par un calcul en bibliothèque standard Rust : "
+                     + ", ".join(libs))
+    entry = worktree / conformance_file(nb_rel)
+    if entry.is_file():
+        text = entry.read_text(encoding="utf-8")
+        parts.append(f"conformité : {len(re.findall(r'(?m)^    - id: ', text))} mesure(s) dans "
+                     f"rust_conformance.d/{entry.name}")
+        notes = [m.group(1).strip() for m in re.finditer(r"(?m)^#   - (.+)$", text)]
+        if notes:
+            parts.append("écarts et cellules non mesurées : " + " ; ".join(notes))
+    note = " ".join(". ".join(parts).replace("\\", "/").replace('"', "'").split())
+    return note if len(note) <= RUST_SIDE_NOTE_MAX else note[:RUST_SIDE_NOTE_MAX - 1].rstrip() + "…"
+
+
+# What a std-only port computes itself: named in the note only when the twin imports it.
+_NO_RUST_STD = {"numpy", "scipy", "pandas", "networkx", "matplotlib", "seaborn", "sympy", "nashpy",
+                "pulp", "ortools", "sklearn", "statsmodels", "z3", "torch"}
+
+
+def _join(value) -> str:
+    return "".join(value) if isinstance(value, list) else str(value or "")
+
+
+def _notebook_cells(path: Path) -> list[dict]:
+    return json.loads(Path(path).read_text(encoding="utf-8")).get("cells") or []
+
+
+def _strict_yaml(text: str):
+    """The document, duplicate keys refused (PyYAML keeps the last one without a word); None
+    when it does not parse, or without PyYAML. Lazy: the rest of the module needs no YAML."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+
+    class Strict(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            keys = [self.construct_object(k, deep=True) for k, _ in node.value]
+            if len(keys) != len(set(map(str, keys))):
+                raise yaml.YAMLError("duplicate key")
+            return super().construct_mapping(node, deep=deep)
+    try:
+        return yaml.load(text, Loader=Strict)
+    except (yaml.YAMLError, ValueError, TypeError):
+        return None
+
+
+def _pair_mapping(doc) -> dict | None:
+    """The one pair of a file, written bare or as a one-item list."""
+    if isinstance(doc, list) and len(doc) == 1:
+        doc = doc[0]
+    return doc if isinstance(doc, dict) else None
+
+
+def _pair_nodes(text: str) -> dict | None:
+    """`{key: (key node, value node)}` of the pair, with the marks of its source text."""
+    import yaml
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    if isinstance(root, yaml.SequenceNode) and len(root.value) == 1:
+        root = root.value[0]
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        return None
+    return {k.value: (k, v) for k, v in root.value}
+
+
+def _insert_below(text: str, pos: int, line: str) -> str:
+    """`text` with `line` on its own row right after the row where a value ends at `pos`
+    (a multi-line scalar may close alone at column 0; the last row may have no newline)."""
+    row = text.rfind("\n", 0, pos) + 1
+    if row and not text[row:pos].strip():       # a block scalar ends at the start of the next row
+        at = row
+    else:
+        nl = text.find("\n", pos)
+        at = len(text) if nl < 0 else nl + 1
+    eol = "\r\n" if "\r\n" in text else "\n"
+    if at and text[at - 1] != "\n":
+        return text + eol + line
+    return text[:at] + line + eol + text[at:]
+
+
+def with_rust_side(text: str, nb_rel: str, note: str) -> str | None:
+    """The pair file with `rust:` declared and `note` appended to `known_differences`, every
+    other byte kept; None when the result does not read back as exactly that.
+
+    Placed by the YAML marks, not by line shapes (22/12, 551 real files: a quoted item wrapped
+    at the dash column, or closed alone at column 0, took the note INSIDE its text)."""
+    old = _pair_mapping(_strict_yaml(text))
+    if old is None or "rust" in old:
+        return None
+    nodes = _pair_nodes(text)
+    anchor = nodes and next((nodes[k] for k in ("csharp", "python") if k in nodes), None)
+    if not anchor:
+        return None
+    pad = " " * anchor[0].start_mark.column
+    value = nb_rel if re.fullmatch(r"[\w./-]+", nb_rel) else json.dumps(nb_rel, ensure_ascii=False)
+    item = json.dumps(note, ensure_ascii=False)
+    key, known = nodes.get("known_differences", (None, None))
+    new, rows = text, []
+    if key is None:
+        last = max((v for _, v in nodes.values()), key=lambda v: v.end_mark.index)
+        rows = [(last.end_mark.index, f"{pad}known_differences:"),
+                (last.end_mark.index, f"{pad}  - {item}")]
+    elif known.tag.endswith(":null"):
+        rows = [(key.end_mark.index, f"{pad}  - {item}")]
+    elif not known.tag.endswith(":seq"):
+        return None
+    elif known.flow_style:
+        at = known.end_mark.index - 1
+        new = text[:at] + (", " if known.value else "") + item + text[at:]
+    else:
+        rows = [(known.value[-1].end_mark.index, " " * known.start_mark.column + f"- {item}")]
+    for at, row in reversed(rows):              # same place twice: the second row goes first
+        new = _insert_below(new, at, row)
+    # The anchor sits above or below what was just written: read its mark again.
+    again = _pair_nodes(new) if _strict_yaml(new) is not None else None
+    if not again:
+        return None
+    new = _insert_below(new, again[anchor[0].value][1].end_mark.index, f"{pad}rust: {value}")
+    want = old | {"rust": nb_rel, "known_differences": [*(old.get("known_differences") or []), note]}
+    return new if _pair_mapping(_strict_yaml(new)) == want else None
+
+
+_HARNESS_NOTE = r"\d{4}-\d{2}-\d{2} \([^)]*, harnais nb_coder\) : côté Rust ajouté, "
+
+
+def with_fresh_note(text: str, nb_name: str, note: str) -> str:
+    """The pair file with the note THIS HARNESS wrote for `nb_name` rewritten from today's
+    measures: a revision that changes the cells left the first delivery's counts behind. A
+    note written or reworded by hand never matches, and a note that says the same thing keeps
+    its date: the file comes back byte-identical."""
+    pair = _pair_mapping(_strict_yaml(text)) or {}
+    known = pair.get("known_differences")
+    if not isinstance(known, list):
+        return text
+    mine = [k for k, item in enumerate(known) if isinstance(item, str)
+            and re.match(_HARNESS_NOTE + re.escape(nb_name) + ",", item)]
+    if not mine or known[mine[-1]][10:] == note[10:]:
+        return text
+    node = _pair_nodes(text)["known_differences"][1].value[mine[-1]]
+    if node.style in ("|", ">"):
+        return text
+    new = (text[:node.start_mark.index] + json.dumps(note, ensure_ascii=False)
+           + text[node.end_mark.index:])
+    want = pair | {"known_differences": [note if k == mine[-1] else item
+                                         for k, item in enumerate(known)]}
+    return new if _pair_mapping(_strict_yaml(new)) == want else text
+
+
+def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
+                       lane: str) -> dict:
+    """Declare the Rust port in the pair of its twins (CoursIA#27098 schema: `rust:` beside
+    `python:` and `csharp:`), so that the attestation written next carries `rust_sha` and
+    `content_rust_sha`.
+
+    Every issue of the Rust lots asks for it, and six PRs of six came back on 22/12 because
+    the integration resealed Python and C# alone. Idempotent; a pair that already declares
+    another Rust notebook is left alone and said. `held`: the pair file on disk declares this
+    notebook. `file`: the pair file, only when it was written."""
+    worktree = Path(worktree)
+    nb_rel = nb_rel.replace("\\", "/")
+    out = {"declared": False, "held": False}
+    if not is_rust_port(nb_rel):
+        return out | {"why": "not a Rust port"}
+    intent = _pair_intent_fields(worktree, pair_name)
+    if not intent:
+        return out | {"why": "pair file not found"}
+    path = worktree / intent["file"]
+    text = path.read_bytes().decode("utf-8")
+    pair = _pair_mapping(_strict_yaml(text))
+    if pair is None:
+        return out | {"why": f"unreadable pair file: {intent['file']}"
+                      if importlib.util.find_spec("yaml")
+                      else "PyYAML is missing from this interpreter: the pair file cannot be extended"}
+    held = str(pair.get("rust") or "").replace("\\", "/")
+    if held and held != nb_rel:
+        return out | {"why": f"the pair declares another Rust notebook: {held}"}
+    note = rust_side_note(worktree, nb_rel, source_rel, lane)
+    if held:
+        new = with_fresh_note(text, Path(nb_rel).name, note)
+        if new == text:
+            return out | {"held": True, "why": "already declared"}
+        path.write_bytes(new.encode("utf-8"))
+        return out | {"held": True, "file": intent["file"], "why": "already declared, note refreshed"}
+    new = with_rust_side(text, nb_rel, note)
+    if new is None:
+        return out | {"why": f"unknown shape: {intent['file']}"}
+    path.write_bytes(new.encode("utf-8"))
+    return {"declared": True, "held": True, "file": intent["file"]}
+
+
+def declare_and_seal(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
+                     lane: str) -> dict:
+    """The end of an integration, shared by the driver's stage 5 and `_reseal_after`: declare
+    the Rust side, then seal. (22/12: stage 5 called the reseal alone, so every first
+    delivery left the pair without its Rust side.)
+
+    A refused seal takes the declaration back, byte for byte: a declared side without its
+    fingerprints is a red guard on main. `wrote` = the registry has something to commit;
+    `rust_held` = None outside a Rust port, else True when the pair declares this notebook
+    AND its last attestation carries it."""
+    worktree = Path(worktree)
+    intent = _pair_intent_fields(worktree, pair_name) or {}
+    path = worktree / intent["file"] if intent.get("file") else None
+    before = path.read_bytes() if path else None
+    side = register_rust_side(worktree, pair_name, nb_rel, source_rel, lane)
+    reseal = reseal_pair(worktree, pair_name, lane, nb_rel)
+    if side.get("file") and not reseal.get("ok"):
+        path.write_bytes(before)
+        side = {"declared": False, "held": side["held"] and not side["declared"],
+                "why": "reseal refused, the pair file was put back"}
+    held = None
+    if is_rust_port(nb_rel):
+        held = bool(side.get("held") and _rust_side_sealed(worktree, pair_name))
+    return {"rust_side": side, "reseal": reseal, "rust_held": held,
+            "wrote": bool(side.get("file") or reseal.get("audit_files"))}
+
+
+def rust_side_guard(sealed: dict) -> list[dict]:
+    """One red guard when the pair of a Rust port ends without that port: the branch is kept,
+    unpushed, instead of a PR that comes back for it."""
+    if sealed.get("rust_held") is not False:
+        return []
+    side, reseal = sealed.get("rust_side") or {}, sealed.get("reseal") or {}
+    why = side.get("why") or "the last attestation does not carry the Rust side"
+    if not reseal.get("ok"):
+        why += f" ; reseal: {reseal.get('why') or (reseal.get('tail') or '')[-200:]}"
+    return [{"guard": "rust-side", "cmd": "declare_and_seal", "rc": 1, "tail": why,
+             "timed_out": False}]
+
+
+def commit_registry(worktree: Path, message: str) -> dict:
+    """Commit what a seal wrote, so the guards read it at HEAD; `{"ok", "tail"}`."""
+    rc, out = _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
+    if rc == 0:
+        rc, out = _git(worktree, *GIT_IDENTITY, "commit", "-m", message)
+    return {"ok": rc == 0, "tail": out[-300:] if rc else ""}
+
+
+def registry_commit_guard(done: dict | None) -> list[dict]:
+    """A registry commit that failed is red too: the guards replayed on the working tree would
+    say green on a branch whose push carries no attestation."""
+    if not done or done.get("ok"):
+        return []
+    return [{"guard": "registry-commit", "cmd": "git commit", "rc": 1,
+             "tail": done.get("tail") or "", "timed_out": False}]
+
+
 _NAV_FILTER = None
 
 
@@ -1304,12 +1582,12 @@ def _pair_intent_fields(worktree: Path, pair_name: str) -> dict | None:
         if f.name.startswith("_"):
             continue
         text = f.read_text(encoding="utf-8", errors="replace")
-        m = re.search(r"^-\s+name:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text, re.MULTILINE)
+        m = re.search(r"^(?:-\s+)?name:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text, re.MULTILINE)
         if not m or m.group(1).strip() != pair_name:
             continue
-        fields = {"name": pair_name}
+        fields = {"name": pair_name, "file": f.relative_to(worktree).as_posix()}
         for key in ("python", "csharp", "rust"):
-            mk = re.search(rf"^\s+{key}:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text,
+            mk = re.search(rf"^\s*{key}:\s*['\"]?([^'\"\n]+?)['\"]?(?:\s+#.*)?\s*$", text,
                            re.MULTILINE)
             if mk:
                 fields[key] = mk.group(1).strip()
@@ -1365,14 +1643,15 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
     if not att or not att.get("python_sha") or not att.get("content_python_sha"):
         return out | {"why": "no attestation with python_sha/content_python_sha"}
     attested_git, attested_content = att["python_sha"], att["content_python_sha"]
-    rc, parent_sha = _git(worktree, "rev-parse", f"HEAD^:{py}")
+    base_ref = _branch_base(worktree)
+    rc, parent_sha = _git(worktree, "rev-parse", f"{base_ref}:{py}")
     parent_sha = parent_sha.strip()
     if rc != 0 or not parent_sha:
         return out | {"why": f"parent blob of {py} unreadable"}
     base_text, base_git = None, attested_git
     if parent_sha != attested_git:
         # Not the attested blob: a stale base ONLY if the CONTENT moved too.
-        rc, parent_text = _git(worktree, "show", f"HEAD^:{py}")
+        rc, parent_text = _git(worktree, "show", f"{base_ref}:{py}")
         if rc != 0 or not parent_text.strip():
             return out | {"why": f"jumeau illisible au parent : {py}"}
         try:
@@ -1424,6 +1703,20 @@ def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
                   "metadata_only_drift": base_git != attested_git}
 
 
+def _branch_base(worktree: Path) -> str:
+    """The commit the twin is compared FROM: where this branch left `origin/main`.
+
+    `HEAD^` was right for a delivery (the integration commit sits on the generation commit,
+    whose twin is main's) and wrong for everything after it: on a revision, or once
+    `--sync-main` has folded main in, `HEAD^` already carries the nav link and the seal was
+    refused as « base périmée » (22/12, six revisions resealed by hand). `HEAD^` stays the
+    answer where the branch cannot be placed against main."""
+    rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
+    rc_h, head = _git(worktree, "rev-parse", "HEAD")
+    base = base.strip()
+    return base if rc == 0 and rc_h == 0 and base and base != head.strip() else "HEAD^"
+
+
 def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
                       lane: str) -> dict:
     """Bounded AUTOMATIC reseal when the organ refused an asymmetric drift.
@@ -1457,7 +1750,7 @@ def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
          "--pair", pair_name, "--by", lane, "--reason", reason,
          "--audit-kind", "measured"],
         cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
-    audit = _status(worktree, TWIN_PAIRS_DIR.as_posix())
+    audit = _attested(worktree, pair_name)
     if getattr(proc, "timed_out", False) or proc.returncode != 0 or not audit:
         return out | {"ok": False,
                       "why": f"organe : rc={getattr(proc, 'returncode', None)} "
@@ -1500,6 +1793,39 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str,
             + (["--by", lane] if "--update" in extra else []),
             cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
 
+    earlier = branch_attestations(worktree, pair_name, lane) \
+        if notebook and is_rust_port(notebook) else []
+    if earlier:
+        # A revision of a delivered port: the drift is read from MAIN's attestation, never
+        # from the one this branch wrote for its previous draft -- « the Rust side alone
+        # moved » is an asymmetric drift the organ refuses, rightly, on main.
+        if _rust_side_sealed(worktree, pair_name) and _run("--check").returncode == 0:
+            return out | {"ok": True, "rc": 0, "audit_files": [],
+                          "skipped": "already sealed at HEAD"}
+        for rel in earlier:
+            _git(worktree, "rm", "-q", "--", rel)
+        redone = reseal_pair_from(worktree, pair_name, lane, notebook, _run, out)
+        if not redone.get("ok"):
+            for rel in earlier:
+                _git(worktree, "restore", "--source=HEAD", "--staged", "--worktree", "--", rel)
+        return redone | {"superseded": earlier if redone.get("ok") else []}
+    return reseal_pair_from(worktree, pair_name, lane, notebook, _run, out)
+
+
+def _rust_side_sealed(worktree: Path, pair_name: str) -> bool:
+    """True when the pair declares no Rust side, or its latest attestation carries the blob of
+    HEAD: `--check` does not go red on a side that was declared and never attested."""
+    rust = (_pair_intent_fields(worktree, pair_name) or {}).get("rust")
+    if not rust:
+        return True
+    rc, blob = _git(worktree, "rev-parse", f"HEAD:{rust}")
+    att = _latest_attestation(worktree, pair_name) or {}
+    return rc == 0 and att.get("rust_sha") == blob.strip()
+
+
+def reseal_pair_from(worktree: Path, pair_name: str, lane: str, notebook: str | None,
+                     _run, out: dict) -> dict:
+    """The seal itself, once `reseal_pair` has settled which attestation it starts from."""
     proc = _run("--update")
     if getattr(proc, "timed_out", False):
         # A timed-out seal is not a "no-op that --force might fix": re-running the same
@@ -1507,19 +1833,21 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str,
         return out | {"ok": False, "rc": None, "timed_out": True, "audit_files": [],
                       "tail": _tail_with_prefix(_timed_out_note(proc, GUARD_TIMEOUT_S),
                                                 proc.stdout or "")}
-    audit = _status(worktree, TWIN_PAIRS_DIR.as_posix())
+    audit = _attested(worktree, pair_name)
     if proc.returncode == 0 and audit:
         dropped = drop_superseded_attestations(worktree, pair_name, lane, audit)
         return out | {"ok": True, "rc": proc.returncode, "audit_files": audit,
                       "superseded": dropped,
                       "tail": (proc.stdout or proc.stderr or "")[-400:]}
     chk = _run("--check")
-    if chk.returncode == 0:  # pair already sealed at HEAD: nothing to attest
+    # Already sealed at HEAD: nothing to attest -- unless the pair declares a Rust side that
+    # no attestation carries, which `--check` does not see.
+    if chk.returncode == 0 and _rust_side_sealed(worktree, pair_name):
         return out | {"ok": True, "rc": proc.returncode, "audit_files": [],
                       "skipped": "already sealed at HEAD",
                       "tail": (chk.stdout or chk.stderr or "")[-400:]}
     proc = _run("--update", "--force")  # drift present, --update refused
-    audit = _status(worktree, TWIN_PAIRS_DIR.as_posix())
+    audit = _attested(worktree, pair_name)
     out |= {"forced": True, "rc": proc.returncode, "audit_files": audit,
             "tail": (proc.stdout or proc.stderr or "")[-400:]}
     out["ok"] = proc.returncode == 0 and bool(audit)
@@ -1565,6 +1893,17 @@ def drop_superseded_attestations(worktree: Path, pair_name: str, lane: str,
     added on the branch, are never touched. An index gap is valid (the repo's
     own test does not check contiguity), so nothing is renumbered. The removal
     is staged; the callers' ``git add -- twin_pairs.d`` + commit carry it."""
+    keep = {f.strip().rstrip("/") for f in new_files}
+    dropped: list[str] = []
+    for rel in branch_attestations(worktree, pair_name, lane):
+        if rel not in keep and _git(worktree, "rm", "-q", "--", rel)[0] == 0:
+            dropped.append(rel)
+    return dropped
+
+
+def branch_attestations(worktree: Path, pair_name: str, lane: str) -> list[str]:
+    """Attestations of the pair this branch added (diff merge-base..HEAD, status A) and
+    this lane wrote, still on disk."""
     rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
     if rc != 0 or not base.strip():
         return []
@@ -1573,19 +1912,22 @@ def drop_superseded_attestations(worktree: Path, pair_name: str, lane: str,
                    base.strip(), "HEAD", "--", pair_dir)
     if rc != 0:
         return []
-    keep = {f.strip().rstrip("/") for f in new_files}
-    dropped: list[str] = []
-    for rel in (l.strip() for l in out.splitlines()):
-        if not rel or rel in keep or not rel.endswith(".yaml"):
-            continue
-        path = worktree / rel
-        if not path.is_file():
-            continue
-        if _attestation_by(path.read_text(encoding="utf-8", errors="replace")) != lane:
-            continue
-        if _git(worktree, "rm", "-q", "--", rel)[0] == 0:
-            dropped.append(rel)
-    return dropped
+    return [rel for rel in (ln.strip() for ln in out.splitlines())
+            if rel.endswith(".yaml") and (worktree / rel).is_file()
+            and _attestation_by((worktree / rel).read_text(encoding="utf-8", errors="replace")) == lane]
+
+
+def _attested(worktree: Path, pair_name: str) -> list[str]:
+    """Attestation files of the pair written and not committed yet: neither the pair file
+    itself (registering a side modifies it) nor the attestations a reseal removes."""
+    proc = subprocess.run(
+        ["git", "-C", str(worktree), "status", "--porcelain=v1", "-z", "--no-renames",
+         "--untracked-files=all", "--", (TWIN_PAIRS_DIR / _slug(pair_name)).as_posix()],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    if proc.returncode != 0:
+        return []
+    return [entry[3:] for entry in proc.stdout.split("\0")
+            if entry.endswith(".yaml") and "D" not in entry[:2]]
 
 
 def _status(worktree: Path, path: str) -> list[str]:
@@ -1644,6 +1986,19 @@ ENV_BANNER_MAX_LINES = 6
 # on the FULL outputs, so a pattern that ignored the banner would make the checker
 # compare exactly what the gate had not measured.
 _IN_LINE_WS = r"[^\S\r\n]"      # a space or a tab INSIDE a line (never a line break)
+
+
+def _hygiene():
+    """The module of the hygiene gate (same folder): the grammar of an environment line is
+    its own, so that the two gates cannot ask for opposite outputs."""
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_rust_hygiene", Path(__file__).resolve().with_name("nb_coder_rust_hygiene.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_HYGIENE = _hygiene()
 # `name x.y.z`: a library or a crate followed by its three-part version. Three parts
 # on purpose: `x = 1.5, y = 2.5` is a result line, `numpy 2.5.2, matplotlib 3.10.8` is
 # not -- two named decimals must never read as a banner.
@@ -1651,8 +2006,9 @@ _VERSION_PAIR_SRC = (r"[A-Za-z_][\w.-]*(?:" + _IN_LINE_WS + r"*[:=]+" + _IN_LINE
                      + _IN_LINE_WS + r"+)v?\d+\.\d+\.\d+")
 # A line that announces the environment: the four shapes of ENV_BANNER_RE, read on ONE
 # line (`(?m:…)` keeps `^`/`$` line-scoped once the source sits inside a larger
-# pattern), and a line naming at least two `name x.y.z` anywhere on it (`Tete
-# compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`).
+# pattern), a line naming at least two `name x.y.z` anywhere on it (`Tete
+# compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`), and a line made of
+# nothing but an environment (`Imports OK : numpy`, `Rust, bibliothèque standard seule`).
 ENV_BANNER_LINE_SRC = (
     r"\bPython" + _IN_LINE_WS + r"+3\.\d+"
     r"|\bversion\b" + _IN_LINE_WS + r"*[:=]?" + _IN_LINE_WS + r"*v?\d+\.\d+"
@@ -1660,7 +2016,8 @@ ENV_BANNER_LINE_SRC = (
     r"v?\d+\.\d+\.\d+" + _IN_LINE_WS + r"*\r?$)"
     r"|(?m:^" + _IN_LINE_WS + r"*configuration" + _IN_LINE_WS + r"+"
     r"(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b)"
-    r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC)
+    r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC
+    + r"|" + _HYGIENE.PY_ENV_LINE_SRC + r"|" + _HYGIENE.RUST_ENV_LINE_SRC)
 ENV_BANNER_LINE_RE = re.compile(ENV_BANNER_LINE_SRC)
 # The skip every measure of a cell with a leading banner carries, right after `\A`:
 # leading blank lines, then at most ENV_BANNER_MAX_LINES banner lines (the rest of each
@@ -2012,6 +2369,58 @@ def rich_output_cells(path: Path) -> set[int]:
     return {i for i, c in enumerate(nb.get("cells", []))
             if c.get("cell_type") == "code"
             and any(set((o.get("data") or {})) & set(RICH_MIMES) for o in c.get("outputs") or [])}
+
+
+def notebook_streams(path: Path) -> dict[int, str]:
+    """{code-cell index: what it PRINTS}: the streams alone, without the repr a rich
+    display leaves in `text/plain`."""
+    return {i: "".join(_join(o.get("text")) for o in c.get("outputs") or []
+                       if o.get("output_type") == "stream")
+            for i, c in enumerate(_notebook_cells(path)) if c.get("cell_type") == "code"}
+
+
+FIGURE_LINES_MAX = 20
+
+
+def _figure_text(i: int, printed: str, py_full: str, rs_full: str, cs_out: dict | None) -> dict:
+    """Measures of the text a FIGURE cell prints: `{"measures", "missing", "note"}`.
+
+    The figure itself is never compared, but its cell often prints results beside it: on
+    CoursIA#33651 (22/12) three cells out of eight were left out for having a figure, and
+    the table of one of them differed in its last digits, undeclared. A Rust figure cell
+    prints more than its twin (each drawn value is named), so the cell cannot be compared
+    whole: each line of the twin that carries a number is one measure, read at line start and
+    line end on every side. A line the port does not print is `missing`."""
+    wanted: list[str] = []
+    for ln in printed.replace("\r\n", "\n").split("\n"):
+        s = ln.strip()
+        if (re.search(r"\d", s) and s not in wanted and "\r" not in s and not DURATION_RE.search(s)
+                and not ENV_BANNER_LINE_RE.search(s) and not NONDETERMINISTIC_RE.search(s)):
+            wanted.append(s)
+    if not wanted:
+        return {"measures": [], "missing": [], "note": "figure côté Python, aucune ligne chiffrée à comparer"}
+    measures, missing = [], []
+    for k, s in enumerate(wanted[:FIGURE_LINES_MAX]):
+        pat = r"(?m:^[ \t]*(" + re.escape(s) + r")[ \t]*\r?$)"
+        if _extract(py_full, pat) != s:
+            continue
+        if _extract(rs_full, pat) != s:
+            missing.append(s)
+            continue
+        side = {"cell": i, "pattern": pat, "transform": "text"}
+        sides = {"python": dict(side), "rust": dict(side)}
+        if cs_out is not None:
+            sides["csharp"] = dict(side) if _extract(cs_out.get(i) or "", pat) == s else {
+                "absent": f"La cellule C# {i} n'imprime pas cette ligne : côté déclaré absent, mesuré à "
+                          "la génération ; la comparaison porte sur Python et Rust."}
+        measures.append({"id": f"c{i}_fig{k + 1}", "tolerance": 0, "reference": "python", "sides": sides,
+                         "description": f"Ligne {k + 1} du texte imprimé avec la figure de la cellule {i}"})
+    note = f"figure côté Python, {len(measures)} ligne(s) de son texte mesurée(s)"
+    if len(wanted) > FIGURE_LINES_MAX:
+        note += f" sur les {FIGURE_LINES_MAX} premières ({len(wanted)} en tout)"
+    if missing:
+        note += f", {len(missing)} absente(s) ou différente(s) côté Rust : « {missing[0][:80]} »"
+    return {"measures": measures, "missing": missing, "note": note}
 
 
 def is_env_banner(text: str) -> bool:
@@ -3403,6 +3812,7 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     rs_out = notebook_outputs(rs_path)
     cs_out = notebook_outputs(cs_path) if cs_path is not None and Path(cs_path).is_file() else None
     rich = rich_output_cells(py_path)
+    streams = notebook_streams(py_path)
     tolerances = parse_spec_tolerances(spec_body)
     all_rows = parse_spec_tolerance_rows(spec_body)
     measures: list[dict] = []
@@ -3431,7 +3841,16 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         if not py_out[i].strip():
             continue
         if i in rich:
-            skipped.append(f"c{i}: sortie riche côté Python (figure/HTML), non mesurée")
+            text = _figure_text(i, streams.get(i) or "", py_out[i], rs_out.get(i) or "", cs_out)
+            measures.extend(text["measures"])
+            skipped.append(f"c{i}: {text['note']}")
+            if text["missing"] and spec_row_kind(tolerances.get(i)) == "strict" \
+                    and not all_rows.get(i):
+                emit({"id": f"c{i}_figure", "cell": i, "text": (
+                    "cette cellule trace une figure ET imprime du texte : "
+                    + " ; ".join(f"ligne du jumeau absente ou différente « {ln[:90]} »"
+                                 for ln in text["missing"][:4])
+                    + (f" (et {len(text['missing']) - 4} autre(s))" if len(text["missing"]) > 4 else ""))})
             continue
         if NONDETERMINISTIC_RE.search(py_out[i]):
             skipped.append(f"c{i}: adresse mémoire dans la sortie Python, non mesurée")
@@ -4118,9 +4537,9 @@ def sync_main(worktree: Path, notebook: str, source_nb: str, lane: str,
         return {"merge": merge, "integration": result,
                 "commit_error": out_c[-300:] if rc_c != 0 else None,
                 "guards": replay_guards(worktree, notebook)}
-    return {"merge": merge, "integration": result,
-            "reseal": _reseal_after(worktree, notebook, source_nb, lane, facts),
-            "guards": replay_guards(worktree, notebook)}
+    sealed = _reseal_after(worktree, notebook, source_nb, lane, facts) or {}
+    return {"merge": merge, "integration": result, "reseal": sealed,
+            "guards": replay_guards(worktree, notebook) + sealed.get("red", [])}
 
 
 def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
@@ -4131,16 +4550,21 @@ def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
     pair = find_twin_pair(worktree, source_nb)
     if not pair:
         return {"registered": reg, "why": "no pair to seal"}
-    reseal = reseal_pair(worktree, pair, lane, notebook)
-    if reg.get("registered") or reseal.get("audit_files"):
-        _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
-        msg = (f"Chore(twin-parity): rescelle « {pair} » après intégration "
-               f"({Path(notebook).stem})\n\nAttestation écrite en DERNIÈRE "
-               "opération, après carnet, ligne README et lien de navigation.\n\n"
-               f"Lane: {lane}\n"
-               "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n")
-        _git(worktree, *GIT_IDENTITY, "commit", "-m", msg)
-    return {"registered": reg, "reseal": reseal}
+    sealed = declare_and_seal(worktree, pair, notebook, source_nb, lane)
+    done = None
+    if reg.get("registered") or sealed["wrote"]:
+        done = commit_registry(worktree, (
+            f"Chore(twin-parity): rescelle « {pair} » après intégration "
+            f"({Path(notebook).stem})\n\nAttestation écrite en DERNIÈRE "
+            "opération, après carnet, ligne README et lien de navigation."
+            + RUST_SIDE_SENTENCE * bool(sealed["rust_side"].get("declared")) + "\n\n"
+            f"Lane: {lane}\n"
+            "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n"))
+    return {"registered": reg, "rust_side": sealed["rust_side"], "reseal": sealed["reseal"],
+            "red": rust_side_guard(sealed) + registry_commit_guard(done)}
+
+
+RUST_SIDE_SENTENCE = " Le côté `rust:` de la paire est déclaré, avec ses écarts connus."
 
 
 # ------------------------------------------------------------------ cli
@@ -4195,7 +4619,7 @@ def main(argv: list[str] | None = None) -> int:
         _git(wt, *GIT_IDENTITY, "commit", "-m", integration_commit_message(result, args.by))
     result["reseal"] = _reseal_after(wt, args.notebook, args.source_nb,
                                      args.by, facts)
-    result["guards"] = replay_guards(wt, args.notebook)
+    result["guards"] = replay_guards(wt, args.notebook) + (result["reseal"] or {}).get("red", [])
     print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
     return 0 if all(g["rc"] == 0 for g in result["guards"]) else 1
 

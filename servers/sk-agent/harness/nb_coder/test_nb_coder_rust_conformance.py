@@ -178,7 +178,7 @@ def test_label_lines_identical_on_three_sides_become_three_sided(tmp_path):
     _assert_checker_reads_back(wt, b)
 
 
-def test_rich_display_and_addresses_are_not_measured(tmp_path):
+def test_rich_display_measures_stream_but_not_repr_or_addresses(tmp_path):
     wt = _repo(tmp_path,
                [_code([_stream("n = 3\n"), {"output_type": "display_data", "metadata": {},
                                            "data": {"text/plain": "<Figure size 640x480>",
@@ -186,7 +186,8 @@ def test_rich_display_and_addresses_are_not_measured(tmp_path):
                 _code([_result("<Node object at 0x7f3a2b1c9d00>")])],
                [_code([_stream("n = 3\n")]), _code([_stream("Node\n")])])
     b = nbci.build_conformance_entry(wt, RS, PY)
-    assert b["entry"]["measures"] == [] and b["divergences"] == []
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_fig1"]
+    assert b["divergences"] == []
     assert len(b["skipped"]) == 2
 
 
@@ -223,7 +224,8 @@ def test_unmeasured_cells_are_written_with_their_motive(tmp_path):
     text = nbci.render_conformance_yaml(b)
     assert "# Cellules non mesurées (motif relevé à la génération) :" in text
     assert "#   - c0: bannière d'environnement (versions) côté Python, non mesurée" in text
-    assert "#   - c1: sortie riche côté Python (figure/HTML), non mesurée" in text
+    assert "#   - c1: figure côté Python, 1 ligne(s) de son texte mesurée(s)" in text
+    assert "c1_fig1" in [m["id"] for m in b["entry"]["measures"]]
     assert yaml.safe_load(text)[0]["measures"] == b["entry"]["measures"]
 
 
@@ -854,7 +856,9 @@ BANNER_NOTE = ("c0: lignes d'environnement (versions) en tête, non mesurées "
     ("Python 3.13.16, stdlib only", True),
     ("Z3 version : 4.16.0", True),
     ("Environnement pret : .NET=10.0.16, SDK 17.0.0", True),
-    ("numpy 1.26.4", False),                       # ONE version pair: a datum, not a banner
+    ("demo 1.26.4", False),                        # ONE version pair: a datum, not a banner
+    ("numpy 1.26.4", True),                        # a KNOWN library alone on its line is one
+    ("numpy 1.26.4 : score=123", False),           # ... and only alone: the rest is a result
     ("Tete compilee : myia_nb 0.1.0", False),
     ("Utilité finale: -0.0556", False),
     ("x = 1.5, y = 2.5", False),                   # two decimals, no name: a result
@@ -914,7 +918,7 @@ def test_rust_printing_only_its_banner_under_a_result_still_fails(tmp_path):
 
 def test_a_result_line_is_never_a_leading_banner():
     for first in ("Utilité finale: -0.0556", "Tete compilee : myia_nb 0.1.0",
-                  "numpy 1.26.4", "Monte-Carlo 0.94337  (10494 tirages autour de x)"):
+                  "demo 1.26.4", "Monte-Carlo 0.94337  (10494 tirages autour de x)"):
         text = first + "\nTotal : 3\n"
         assert nbci.drop_leading_env_banner(text) == (text, 0, 0), first
     assert nbci.drop_leading_env_banner(PY_BANNER + "x = 1\n") == ("x = 1\n", 1, 1)
@@ -968,3 +972,22 @@ def test_a_leading_banner_with_duration_segments_reads_back(tmp_path):
     _assert_checker_reads_back(wt, b)
     assert BANNER_NOTE in b["skipped"]
     assert _checker_read(rs, b["entry"]["measures"][1]["sides"]["rust"]["pattern"]) == "Total OK"
+
+
+def test_rust_hygiene_rejects_replayed_python_banner(tmp_path):
+    """CoursIA#33651, cell 1: the port printed the Python import banner verbatim."""
+    rust_hygiene_gate = _driver().rust_hygiene_gate
+
+    banner = "imports OK : numpy 2.4.4\n"
+    wt = _repo(tmp_path, [_code([_stream(banner)])], [_code([_stream(banner)])])
+    gate = rust_hygiene_gate(wt / PY, wt / RS)
+    assert not gate["ok"]
+    assert [(f["cell"], f["rule"]) for f in gate["detail"]["findings"]] == [(0, "python-banner")]
+    _nb(wt / RS, [_code([_stream("Rust, bibliothèque standard seule\n")])], "rust")
+    assert rust_hygiene_gate(wt / PY, wt / RS)["ok"]
+
+
+def test_figure_stream_divergence_is_not_hidden_by_image(tmp_path):
+    fig = {"output_type": "display_data", "metadata": {}, "data": {"image/png": "x"}}
+    wt = _repo(tmp_path, [_code([_stream("n = 3\n"), fig])], [_code([_stream("n = 4\n")])])
+    assert [d["id"] for d in nbci.conformance_divergences(wt / PY, wt / RS)] == ["c0_figure"]

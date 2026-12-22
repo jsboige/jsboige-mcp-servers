@@ -841,3 +841,18 @@ def test_drift_path_refuses_a_parent_twin_that_is_not_a_notebook(tmp_path):
     assert not res["ok"] and not res.get("matched") and not res.get("stale"), res
     assert res["why"] == "jumeau illisible au parent : not a notebook object"
     assert [p.name[:4] for p in (wt / _PAIR_DIR).glob("*.yaml")] == ["0001"]
+
+
+def test_register_rust_side_preserves_known_differences(tmp_path):
+    wt = _repo(tmp_path)
+    rel = "MyIA.AI.Notebooks/GameTheory/Metajeux/" + TARGET
+    pair = wt / "scripts/notebook_tools/twin_pairs.d/demo-pair.yaml"
+    with pair.open("a", encoding="utf-8") as f:
+        f.write('  known_differences:\n    - "existant"\n')
+    res = nbci.register_rust_side(wt, "Demo Pair", rel, TWIN, "myia-ai-01:vllm")
+    assert res["declared"], res
+    text = pair.read_text(encoding="utf-8")
+    assert f"  rust: {rel}\n" in text
+    assert '    - "existant"\n    - "' in text
+    assert nbci.register_rust_side(wt, "Demo Pair", rel, TWIN, "myia-ai-01:vllm")["why"] == "already declared"
+    assert pair.read_text(encoding="utf-8") == text
