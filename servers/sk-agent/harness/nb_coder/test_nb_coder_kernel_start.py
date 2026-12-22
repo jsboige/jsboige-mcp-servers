@@ -177,7 +177,8 @@ def test_the_model_calls_no_longer_read_the_memory_verdict(monkeypatch):
     assert env["SK_AGENT_CONFIG"] == str(nbcd.SK_CONFIG)
     probe = f"import os; print(repr(os.environ.get({GATE_ENV!r}, 'default')))"
     child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {probe!r}])"
-    out = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True,
+                         encoding="utf-8", errors="replace")
     assert out.stdout.strip() == "''", out.stderr
 
 
