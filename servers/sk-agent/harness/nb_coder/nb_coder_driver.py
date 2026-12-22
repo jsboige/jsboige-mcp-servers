@@ -164,14 +164,24 @@ def normalize_sources(nb_path: Path) -> int:
     return n
 
 
-def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
-    """REST-only GitHub calls (GraphQL bucket is fleet-shared)."""
+def _gh_once(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
     env = {**os.environ}
     if token:
         env["GH_TOKEN"] = token
     p = subprocess.run(["gh", *args], capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=timeout, env=env)
     return p.returncode, (p.stdout or p.stderr).strip()
+
+
+def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
+    """REST-only GitHub calls (GraphQL bucket is fleet-shared).
+
+    Once the run holds a paid build (`arm_github_wait`), a drained bucket is waited out and
+    the call repeated: GitHub refused it before doing anything, so a write is safe too."""
+    rc, out = _gh_once(args, token, timeout)
+    while rc != 0 and github_rate_limited(out) and wait_github_refill(out, token):
+        rc, out = _gh_once(args, token, timeout)
+    return rc, out
 
 
 # GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
@@ -203,9 +213,28 @@ def github_rate_bucket(text: str) -> str:
     return "graphql" if "graphql" in (text or "").lower() else "core"
 
 
+_CORE_PROBE = "repos/jsboige/CoursIA"
+_RATE_HEADER_RE = re.compile(r"(?im)^x-ratelimit-(remaining|reset):\s*(\d+)\s*$")
+
+
+def _core_reset_from_headers(token: str | None) -> int | None:
+    """The reset the REST bucket itself announces, read on the headers of a real call.
+    `/rate_limit` may describe another window: on 22/12 at 11:38Z it said 4,037 calls left
+    and a reset at 12:09Z while every call answered 403, `X-RateLimit-Remaining: 0` and a
+    reset at 11:47Z; #33490 was deferred 22 min past the refill. A refused call costs
+    nothing. When the bucket has refilled meanwhile, the reset is now."""
+    _, out = gh(["api", "-i", _CORE_PROBE], token, timeout=20)
+    head = {k.lower(): int(v) for k, v in _RATE_HEADER_RE.findall(out.replace("\r", ""))}
+    if "remaining" not in head or "reset" not in head:
+        return None
+    return int(time.time()) if head["remaining"] else head["reset"]
+
+
 def github_reset(bucket: str = "core", token: str | None = None) -> int | None:
     """Epoch at which that bucket refills. /rate_limit does not count against either."""
     try:
+        if bucket == "core" and (seen := _core_reset_from_headers(token)):
+            return seen
         rc, out = gh(["api", "rate_limit", "--jq", f".resources.{bucket}.reset"],
                      token, timeout=20)
         return int(out) if rc == 0 else None
@@ -217,8 +246,62 @@ def github_core_reset(token: str | None = None) -> int | None:
     return github_reset("core", token)
 
 
+GITHUB_LIMIT_VERDICT = "deferred-by-github-rate-limit"
+
+
 def rate_limit_verdict(reset: int | None) -> str:
-    return "deferred-by-github-rate-limit" + (f":reset={reset}" if reset else "")
+    return GITHUB_LIMIT_VERDICT + (f":reset={reset}" if reset else "")
+
+
+# A drained bucket defers a run that has spent nothing. Past the build it throws paid work
+# away or strands it. Measured on 22/12, bucket empty 11:29-11:47Z: #33743's build, approved
+# after 42 min, was refused at its late claim and classed failed; #33570 and #33490, approved
+# revisions, died before the push. The refill was at most 18 min away. A run that holds a
+# built notebook waits for it instead, a bounded number of times, each wait in its trace.
+GITHUB_WAIT_MAX = 3                 # waits per run: past that the refusal stands
+GITHUB_WAIT_CAP_S = 3900.0          # the bucket's window is one hour
+GITHUB_WAIT_BLIND_S = 300.0         # the reset could not be read
+GITHUB_WAIT_SECONDARY_S = 60.0      # GitHub's floor for a secondary limit
+_github_wait: dict = {"rec": None, "busy": False}
+
+
+def arm_github_wait(rec: dict) -> None:
+    """From here on a drained bucket is waited out: `rec` holds a build already paid for.
+
+    Not under a GitHub App: its installation has a bucket of its own, and the 1-hour token
+    the caller holds could die during the wait."""
+    _github_wait["rec"] = None if gh_app_configured() else rec
+
+
+def disarm_github_wait() -> None:
+    _github_wait["rec"] = None
+
+
+def wait_github_refill(text: str, token: str | None = None, reset: int | None = None) -> bool:
+    """Sleep until the bucket named by this refusal refills; False when the caller must not
+    retry (not armed, waits spent, or called from the reset probe itself)."""
+    rec = _github_wait["rec"]
+    if rec is None or _github_wait["busy"]:
+        return False
+    waits = rec.setdefault("github_waits", [])
+    if len(waits) >= GITHUB_WAIT_MAX:
+        return False
+    _github_wait["busy"] = True          # the probe below goes through gh()
+    try:
+        bucket = github_rate_bucket(text)
+        reset = reset or github_reset(bucket, token)
+    finally:
+        _github_wait["busy"] = False
+    wait = GITHUB_WAIT_BLIND_S if reset is None else max(reset - time.time(), 0.0)
+    if "secondary rate limit" in (text or "").lower():
+        wait = max(wait, GITHUB_WAIT_SECONDARY_S)
+    # every run of the seat met the same wall: spread their returns over a minute
+    wait = min(wait + 15 + os.getpid() % 60, GITHUB_WAIT_CAP_S)
+    waits.append({"at": utcnow(), "bucket": bucket, "reset": reset, "wait_s": round(wait)})
+    print(f"[nb_coder] {bucket} bucket drained: waiting {wait:.0f} s "
+          f"({len(waits)}/{GITHUB_WAIT_MAX})", file=sys.stderr, flush=True)
+    time.sleep(wait)
+    return True
 
 
 def refresh_gh_token(repo_dir: Path) -> str | None:
@@ -1253,12 +1336,13 @@ def late_reservation(args, rec: dict) -> bool:
     as stage 0 (scoped pre-check -> authoritative post -> re-read). A refusal means another
     lane took the notebook while we built it: the verdict becomes late-claim-refused:<v>
     and nothing is posted -- the built notebook and its worktree stay on disk. A guard
-    timeout is retried once before it counts as a refusal."""
+    timeout is retried once before it counts as a refusal; a drained GitHub bucket is
+    waited out (wait_github_refill)."""
     cr = rec["stages"].get("claim_reservation") or {}
     if cr.get("deferred") != "late":
         return True
-    attempts = []
-    for _ in range(LATE_CLAIM_ATTEMPTS):
+    attempts, tries = [], 0
+    while tries < LATE_CLAIM_ATTEMPTS:
         with issue_claim_lock(Path(args.out_dir).parent / CLAIM_LOCK_DIRNAME,
                               args.issue) as lock:
             late = (reserve_claim(Path(args.repo), args.issue, args.lane, args.intention,
@@ -1268,7 +1352,15 @@ def late_reservation(args, rec: dict) -> bool:
                      "note": "a sibling grain of this issue held its reservation too long"})
         late["lock"] = lock
         attempts.append(late)
-        if not str(late.get("verdict") or "").startswith(CLAIM_TIMEOUT_VERDICT):
+        refused = str(late.get("verdict") or "")
+        if refused.startswith(GITHUB_LIMIT_VERDICT):
+            # the guard measured nothing: wait for the refill, outside the issue's lock
+            m = re.search(r"reset=(\d+)", refused)
+            if wait_github_refill(refused, reset=int(m.group(1)) if m else None):
+                continue
+            break
+        tries += 1
+        if not refused.startswith(CLAIM_TIMEOUT_VERDICT):
             break
     rec["stages"]["claim_reservation_late"] = {"at": utcnow(), "attempts": attempts}
     verdict = attempts[-1].get("verdict")
@@ -11940,9 +12032,13 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 # a repo guard measured red after the integration, so the branch was kept unpushed. Once
 # the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
 # -- the recycling of a paid grain, never a rebuild.
+# `late-claim-refused:deferred-by-` (22/12, CoursIA#33743): the claim guard could not
+# MEASURE (drained bucket, timeout), nobody holds the notebook. A refusal that names a
+# holder is not in this list.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "pr-push-failed", "pr-auth-shadowed", "pr-repo-unresolved",
-                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:")
+                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:",
+                       "late-claim-refused:deferred-by-")
 
 
 
@@ -12878,6 +12974,7 @@ async def run_revision(args, rec: dict) -> dict:
     if gate["blocking_refusal"]:
         rec["verdict"] = "deferred-by-capacity-gate"
         return rec
+    arm_github_wait(rec)                 # admitted: the resumed build is paid for
     create_mode = bool(prior.get("create_mode"))
     args.from_spec = bool((prior.get("create_mode") or {}).get("spec_twin"))
     # A creation's trace may record the --meta-from kernel while --kernel-override executed
@@ -13324,6 +13421,8 @@ async def run(args, rec: dict) -> dict:
             # ---- harness: structural diff first, then execution; the harness judges alone
             t3 = time.time()
             exists = scratch.is_file()
+            if exists:
+                arm_github_wait(rec)
             rec["built_notebook"] = {"path": scratch_nb, "exists": exists,
                                      "bytes": scratch.stat().st_size if exists else 0,
                                      "changed": exists and _sha(scratch) != sha_before}
@@ -14289,6 +14388,8 @@ def main() -> int:
         # `dry` is NOT forced here: it says "the run stopped before stage 5", which a crash on
         # --max-stage 5 does not mean (co-review of #442, F4-1). rec already carries the true
         # value from main() — a crash is a crash, not a dry run.
+    finally:
+        disarm_github_wait()
     rec["engine_tokens_after"] = engine_tokens()
     b, a = rec.get("engine_tokens_before") or {}, rec.get("engine_tokens_after") or {}
     rec["engine_tokens_delta"] = {k: round(a[k] - b[k]) for k in a if k in b} or None

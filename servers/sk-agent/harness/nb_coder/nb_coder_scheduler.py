@@ -574,9 +574,15 @@ PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
 # is a judgement already paid for: only the delivery is retried, by the driver's
 # stage-5-only resume (`--verify-from` on the run's own record: no gate, no verify, no model
 # turn), and the claim is never released while that build waits on disk.
+#
+# A late claim the guard could not MEASURE is one of them (22/12, CoursIA#33743): approved
+# after 42 min, refused on a GitHub bucket 15 min from its refill, classed failed. Only the
+# `deferred-by-` refusals: one that names a holder stays terminal.
+LATE_CLAIM_UNMEASURED = "late-claim-refused:deferred-by-"
 DELIVERY_REFUSED_VERDICTS = ("pr-branch-failed", "pr-git-failed", "pr-push-failed",
                              "pr-auth-shadowed", "pr-repo-unresolved",
-                             "pr-create-failed", "pr-rebase-failed")
+                             "pr-create-failed", "pr-rebase-failed",
+                             LATE_CLAIM_UNMEASURED)
 
 # A verifier call that never answered for a reason that says RETRY -- a provider 429, a cut
 # transport, a relaying proxy that lost its hub -- is not a crash of the verifier either:
@@ -2050,7 +2056,8 @@ class Scheduler:
                 g["status"] = "deferred"
                 g["delivery_recoveries"] = g.get("delivery_recoveries", 0) + 1
                 g["deliver_from"] = str(trace)
-                wait = self.args.backoff_s
+                wait = max(self.args.backoff_s, github_reset_wait(
+                    verdict.removeprefix("late-claim-refused:"), self.clock()) or 0.0)
                 g["not_before"] = self.clock() + wait
                 ramp["deferred"] += 1
                 self._event("delivery-recovery", key=key, rc=rc, verdict=verdict,
