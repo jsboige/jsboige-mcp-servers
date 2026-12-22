@@ -184,8 +184,10 @@ def test_machine_path_gate_judges_outputs_only_and_on_the_delta(tmp_path):
 # here, or carries the header when it comes from elsewhere.
 BORN_HERE = [
     "nb_coder/nb_coder_figures.py",
+    "nb_coder/nb_coder_front_matter.py",
     "nb_coder/nb_coder_rust_hygiene.py",
     "nb_coder/test_nb_coder_figures.py",
+    "nb_coder/test_nb_coder_front_matter.py",
     "nb_coder/test_nb_coder_hygiene_regressions.py",
     "nb_coder/test_nb_coder_post_delivery.py",
     "nb_coder/test_nb_coder_push_hook.py",
