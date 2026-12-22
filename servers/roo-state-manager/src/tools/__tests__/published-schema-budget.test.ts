@@ -119,9 +119,12 @@
  * roosync_mcp_management 1 054 → 1 034, roosync_storage_management 1 265 → 1 257.
  * No contract changed — names, order, types, enums, bounds, patterns, required and
  * defaults are identical — and no ceiling went up. FROZEN_TOTAL on the lot-6 branch:
- * 43 088 → 43 001 (−87). Lots 5 and 6 touch disjoint parameters but share the header,
- * the FROZEN block, the total and two appended test blocks, so the second one lands
- * with these values re-derived on the combined tree.
+ * 43 088 → 43 001 (−87). Lots 5 and 6 touch disjoint parameters but share this header,
+ * the FROZEN block, the total and two appended test blocks: a trial merge measured three
+ * conflicting files (six hunks), with tool-definitions.ts merging cleanly. Whichever lands
+ * second re-derives the ceilings and FROZEN_TOTAL on the combined tree; the resolution is
+ * published for review on branch wt/5341-param-refs-lot6-merged, which carries this
+ * combined tree and its measured numbers.
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
