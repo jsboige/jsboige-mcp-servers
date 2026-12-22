@@ -27,7 +27,7 @@
  */
 import { describe, test, expect, afterAll, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync } from 'fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import type { QdrantLike } from '../supplement-index.js';
@@ -726,10 +726,19 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 		expect(existsSync(leasePath)).toBe(false);
 	});
 
+	test('failed renewal leaves the previous complete lease intact', () => {
+		const leasePath = tempLeasePath();
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(true);
+		const previous = readFileSync(leasePath, 'utf8');
+		mkdirSync(`${leasePath}.${process.pid}.tmp`); // a temporary-file write must fail
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
+		expect(readFileSync(leasePath, 'utf8')).toBe(previous);
+	});
+
 	test('a live foreign holder blocks the acquire — the second PROCESS does not start', () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
 	});
 
 	test('retry waits with bounded jitter and stop cancels the pending retry', async () => {
@@ -819,18 +828,18 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 	test('a dead holder is only taken over via the serialized path', async () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
-		expect(await tryTakeOverWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(true);
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
 	});
 
 	test('serialized takeover rechecks dead and living holders', async () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
-		expect(await tryTakeOverWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(false);
 		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(foreignLivePid());
 		writeLease(leasePath, { pid: 4194303, timestamp: Date.now() });
-		expect(await tryTakeOverWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(true);
+		expect(await tryTakeOverWsRefreshLease({ leasePath })).toBe(true);
 		expect(JSON.parse(readFileSync(leasePath, 'utf8')).pid).toBe(process.pid);
 		expect(releaseWsRefreshLeaseIfOurs({ leasePath })).toBe(true);
 	});
@@ -838,7 +847,7 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 	test('a stale but living foreign holder is never stolen', () => {
 		const leasePath = tempLeasePath();
 		writeLease(leasePath, { pid: foreignLivePid(), timestamp: Date.now() - 120_000 });
-		expect(tryAcquireWsRefreshLease({ leasePath, staleMs: 60_000 })).toBe(false);
+		expect(tryAcquireWsRefreshLease({ leasePath })).toBe(false);
 		const holder = JSON.parse(readFileSync(leasePath, 'utf8'));
 		expect(holder.pid).toBe(foreignLivePid());
 	});
@@ -846,13 +855,13 @@ describe('host lease — one loop per HOST, not per process (ms#1782 B2)', () =>
 	test('an unparseable lease is never stolen without proof the creator is dead', async () => {
 		const freshPath = tempLeasePath();
 		writeLease(freshPath, 'not json');
-		expect(tryAcquireWsRefreshLease({ leasePath: freshPath, staleMs: 60_000 })).toBe(false);
+		expect(tryAcquireWsRefreshLease({ leasePath: freshPath })).toBe(false);
 		expect(readFileSync(freshPath, 'utf8')).toBe('not json'); // untouched — fail-closed
 		const oldPath = tempLeasePath();
 		writeLease(oldPath, '');
 		utimesSync(oldPath, new Date(Date.now() - 120_000), new Date(Date.now() - 120_000));
-		expect(tryAcquireWsRefreshLease({ leasePath: oldPath, staleMs: 60_000 })).toBe(false);
-		expect(await tryTakeOverWsRefreshLease({ leasePath: oldPath, staleMs: 60_000 })).toBe(false);
+		expect(tryAcquireWsRefreshLease({ leasePath: oldPath })).toBe(false);
+		expect(await tryTakeOverWsRefreshLease({ leasePath: oldPath })).toBe(false);
 	});
 
 	test('TWO LOOP INSTANCES sharing one lease: first runs, second PROCESS refused, release→third runs', () => {

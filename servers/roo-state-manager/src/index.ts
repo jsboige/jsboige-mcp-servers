@@ -1162,7 +1162,7 @@ async function gracefulShutdown(signal: string): Promise<void> {
                 stopWsRefreshLoop();
                 logger.info('[shutdown] ws refresh loop and retries asked to stop');
             } catch {
-                // never fatal — the lease self-heals via its stale threshold
+                // Never fatal to shutdown; another host can take over after this PID exits.
             }
         }
 

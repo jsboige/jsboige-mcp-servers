@@ -26,7 +26,7 @@ export function divergenceSince(reflog, indexedHead, currentHead) {
 export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleMs, factor, isAlive }) {
   if (!armed) return result(0, 'disabled');
   if (!lease) return result(2, 'no-lease');
-  if (!Number.isInteger(lease.pid) || lease.pid <= 0 || !Number.isFinite(lease.timestamp)) return result(3, 'invalid-lease');
+  if (!Number.isInteger(lease.pid) || lease.pid <= 0 || !Number.isFinite(lease.timestamp)) return result(2, 'invalid-lease');
   if (!isAlive(lease.pid)) return result(2, 'dead-holder');
   if (now - lease.timestamp > staleMs) return result(2, 'stale-live-holder');
   if (!state?.indexed_head || !head) return result(3, 'missing-indexed-head-or-head');
@@ -36,6 +36,19 @@ export function evaluateRefresh({ armed, lease, state, head, reflog, now, staleM
   if (since === null) return result(3, 'indexed-head-not-in-reflog');
   if (now - since > factor * state.announced_delay_s * 1000) return result(2, 'no-progress');
   return result(0, 'within-delay');
+}
+
+/** Add actionable context without printing environment contents. */
+export function formatVerdict(verdict, leasePath, lease, state, head) {
+  const reason = verdict.reason;
+  if (['no-lease', 'invalid-lease', 'dead-holder', 'stale-live-holder'].includes(reason)) {
+    const pid = Number.isInteger(lease?.pid) && lease.pid > 0 ? lease.pid : 'unknown';
+    return `ws-refresh ${reason} pid=${pid} lease=${leasePath}`;
+  }
+  if (reason === 'no-progress') {
+    return `ws-refresh ${reason} indexed=${state.indexed_head.slice(0, 12)} head=${head.slice(0, 12)}`;
+  }
+  return `ws-refresh ${reason}`;
 }
 
 function readJson(path) {
@@ -57,7 +70,8 @@ export function main(args = process.argv.slice(2)) {
   const workspace = env.WS_INDEX_REFRESH_WORKSPACE;
   if (!workspace || !env.WS_INDEX_REFRESH_HASH_PREFIX) return result(3, 'incomplete-config');
   const dir = join(homedir(), '.roo-state-manager');
-  const lease = readJson(join(dir, 'ws-refresh-loop.lock'));
+  const leasePath = join(dir, 'ws-refresh-loop.lock');
+  const lease = readJson(leasePath);
   const state = readJson(join(dir, 'ws-refresh-state.json'));
   let head = null;
   let reflog = '';
@@ -67,11 +81,13 @@ export function main(args = process.argv.slice(2)) {
       reflog = execFileSync('git', ['-C', workspace, 'reflog', 'show', '--date=iso-strict', '--format=%H%x09%gd', 'HEAD'], { encoding: 'utf8', timeout: 10_000 });
     }
   } catch { /* Missing HEAD/reflog is reported as undetermined, never green. */ }
-  return evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive });
+  // Keep this threshold in sync with WS_REFRESH_LEASE_STALE_MS in ws-refresh-loop.ts.
+  const verdict = evaluateRefresh({ armed: true, lease, state, head, reflog, now: Date.now(), staleMs: 15 * 60 * 1000, factor, isAlive: alive });
+  return { ...verdict, message: formatVerdict(verdict, leasePath, lease, state, head) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const verdict = main();
-  console.log(`ws-refresh ${verdict.reason}`);
+  console.log(verdict.message ?? `ws-refresh ${verdict.reason}`);
   process.exitCode = verdict.code;
 }

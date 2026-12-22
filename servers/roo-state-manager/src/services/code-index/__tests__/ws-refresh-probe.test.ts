@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // @ts-expect-error The independent Node CLI is plain JavaScript.
-import { divergenceSince, evaluateRefresh } from '../../../../scripts/probe-ws-refresh.mjs';
+import { divergenceSince, evaluateRefresh, formatVerdict } from '../../../../scripts/probe-ws-refresh.mjs';
 
 const indexed = 'a'.repeat(40);
 const middle = 'b'.repeat(40);
@@ -46,6 +46,15 @@ describe('independent ws-refresh probe', () => {
     expect(evaluateRefresh({ ...base, lease: null })).toEqual({ code: 2, reason: 'no-lease' });
     expect(evaluateRefresh({ ...base, isAlive: () => false })).toEqual({ code: 2, reason: 'dead-holder' });
     expect(evaluateRefresh({ ...base, lease: { pid: 123, timestamp: now - 900_001 } })).toEqual({ code: 2, reason: 'stale-live-holder' });
+  });
+  test('invalid lease is a fault and holder diagnostics include the path and PID', () => {
+    const invalid = evaluateRefresh({ ...base, lease: {} });
+    expect(invalid).toEqual({ code: 2, reason: 'invalid-lease' });
+    expect(formatVerdict(invalid, '/seat/lease', {}, base.state, head)).toContain('pid=unknown lease=/seat/lease');
+    const stale = evaluateRefresh({ ...base, lease: { pid: 123, timestamp: now - 900_001 } });
+    expect(formatVerdict(stale, '/seat/lease', base.lease, base.state, head)).toContain('pid=123 lease=/seat/lease');
+    const stalled = evaluateRefresh({ ...base, now: now + 61_000 });
+    expect(formatVerdict(stalled, '/seat/lease', base.lease, base.state, head)).toContain(`indexed=${indexed.slice(0, 12)} head=${head.slice(0, 12)}`);
   });
   test('missing indexed head in reflog is undetermined, never green or no-progress', () => {
     expect(evaluateRefresh({ ...base, reflog: `${head}\tHEAD@{2026-12-22T11:00:00Z}\n` })).toEqual({ code: 3, reason: 'indexed-head-not-in-reflog' });

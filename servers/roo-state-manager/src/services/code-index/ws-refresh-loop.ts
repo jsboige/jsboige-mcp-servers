@@ -40,8 +40,8 @@
  *    bounds one PROCESS, and a machine runs N RSM host processes (one per
  *    Claude session) — each would start a loop with the SAME writer string,
  *    which the sentinel cannot tell apart. A machine-level file lease
- *    (PID + heartbeat, fail-closed, stale takeover — same shape as the Worker
- *    A leader lock #3661/#4352) closes that: the first starter holds it, the
+ *    (PID + heartbeat, fail-closed, serialized dead-holder takeover) closes
+ *    that: the first starter holds it, the
  *    others refuse to start, a dead holder is stolen by PID probe, and a loop
  *    that loses the lease mid-flight self-disarms instead of writing alongside.
  *  - DEGRADED SIGNAL (roo-extensions#5443): from WS_REFRESH_DEGRADED_AFTER_FAILURES
@@ -170,6 +170,7 @@ export function wsRefreshDegradedMessageId(writer: string, openedIso: string): s
  * and `stop()` must release the lease before process.exit() in the shutdown
  * path — a fire-and-forget async unlink would race it.
  */
+/** Keep the independent probe's stale threshold in sync (scripts/probe-ws-refresh.mjs). */
 export const WS_REFRESH_LEASE_STALE_MS = 15 * 60 * 1000;
 
 export function defaultWsRefreshLeasePath(): string {
@@ -184,8 +185,6 @@ interface WsRefreshLeaseFile {
 export interface WsRefreshLeaseOptions {
 	/** Default `~/.roo-state-manager/ws-refresh-loop.lock`. */
 	leasePath?: string;
-	/** Tests tighten it; production uses WS_REFRESH_LEASE_STALE_MS. */
-	staleMs?: number;
 	/** Optional takeover diagnostic, emitted only after the new lease is created. */
 	log?: (message: string) => void;
 }
@@ -211,13 +210,17 @@ export function tryAcquireWsRefreshLease(options: WsRefreshLeaseOptions = {}): b
 		const parsed = JSON.parse(readFileSync(leasePath, 'utf8'));
 		if (typeof parsed?.pid === 'number') existing = parsed;
 	} catch {
-		/* unparseable — handled below by the mtime net */
+		/* A malformed lease remains untouched: its holder is unknown. */
 	}
 	if (existing) {
 		if (existing.pid === process.pid) {
 			// Our own lease from the previous tick → renew (the heartbeat).
 			try {
-				writeFileSync(leasePath, write);
+				// Write beside the lease, then replace it atomically; a failed write
+				// must not truncate the last valid holder record.
+				const tmp = `${leasePath}.${process.pid}.tmp`;
+				writeFileSync(tmp, write);
+				renameSync(tmp, leasePath);
 				return true;
 			} catch {
 				return false;
@@ -549,7 +552,7 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 	if (activeLoop !== null || (retryingLoop !== null && !startingRetryLoop)) {
 		throw new Error('a ws refresh loop is already active in this host — one loop per host (#4736 P4)');
 	}
-	const leaseOptions: WsRefreshLeaseOptions = { leasePath: config.leasePath, staleMs: config.leaseStaleMs };
+	const leaseOptions: WsRefreshLeaseOptions = { leasePath: config.leasePath };
 	if (!tryAcquireWsRefreshLease(leaseOptions)) {
 		throw new Error(
 			`the ws-refresh HOST lease is held by another process on this machine ` +
@@ -561,8 +564,8 @@ export function startWsRefreshLoop(config: WsRefreshLoopConfig, onLeaseLost?: ()
 	const renewSchedule = config.renewalSchedule ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
 	const renewCancel = config.renewalCancel ?? ((handle: any) => clearTimeout(handle));
 	const pollMs = Math.max(10_000, config.pollSeconds * 1000);
-	// Mid-run renewal cadence: a third of the steal threshold, so a pass of any
-	// length renews the lease at least twice before a contender could steal.
+	// Mid-run renewal cadence: a third of the probe's stale threshold, so a
+	// healthy long pass refreshes its heartbeat before the alarm becomes due.
 	const renewalMs = Math.max(1_000, Math.floor((config.leaseStaleMs ?? WS_REFRESH_LEASE_STALE_MS) / 3));
 	let stopped = false;
 	let handle: any = null;
@@ -665,7 +668,7 @@ export function startWsRefreshLoopWithRetry(config: WsRefreshLoopConfig): { stop
 	});
 	const cancelRetry = config.retryCancel ?? ((handle: any) => clearTimeout(handle));
 	let running: { stop: () => void } | null = null;
-	const leaseOptions = { leasePath: config.leasePath, staleMs: config.leaseStaleMs, log: config.log };
+	const leaseOptions = { leasePath: config.leasePath, log: config.log };
 	const retry = () => {
 		if (stopped) return;
 		// Bounded 15–30 s per round; no unbounded retry rate or synchronized herd.

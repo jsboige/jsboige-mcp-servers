@@ -62,8 +62,8 @@ async function runRace(mode: 'fixed' | 'mutant'): Promise<number> {
 }
 
 describe('real-process lease takeover witness', () => {
-	test('one winner among three contenders over five races', async () => {
-		for (let i = 0; i < 5; i++) expect(await runRace('fixed')).toBe(1);
+	test('one winner among three contenders over ten races', async () => {
+		for (let i = 0; i < 10; i++) expect(await runRace('fixed')).toBe(1);
 	}, 60_000);
 
 	test('the overwrite/read-back mutant violates the single-winner witness', async () => {
