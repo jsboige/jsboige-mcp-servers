@@ -230,6 +230,25 @@ def test_unmeasured_cells_are_written_with_their_motive(tmp_path):
     assert yaml.safe_load(text)[0]["measures"] == b["entry"]["measures"]
 
 
+@pytest.mark.parametrize("figure_first", [True, False])
+def test_the_text_beside_a_figure_is_read_on_either_side_of_its_repr(tmp_path, figure_first):
+    """22/12, CoursIA#33741 c16: the figure comes before the prints, its repr is glued to the
+    first line. The checker of the consuming repo joins the outputs the same way."""
+    figure = {"output_type": "display_data", "metadata": {},
+              "data": {"text/plain": "<Figure size 800x450 with 1 Axes>", "image/png": "iVBOR"}}
+    prints = _stream("gain moyen 0.571\nécart 0.02")
+    py = [figure, prints] if figure_first else [prints, figure]
+    wt = _repo(tmp_path, [_code(py)], [_code([_stream("gain moyen 0.571\nécart 0.02\nmax 0.9\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_fig1", "c0_fig2"]
+    assert b["divergences"] == []
+    # and a line that differs is still one
+    wt = _repo(tmp_path / "other", [_code(py)], [_code([_stream("gain moyen 0.571\nécart 0.03\n")])])
+    b = nbci.build_conformance_entry(wt, RS, PY)
+    assert [m["id"] for m in b["entry"]["measures"]] == ["c0_fig1"]
+    assert [d["id"] for d in b["divergences"]] == ["c0_figure"]
+
+
 def test_no_unmeasured_block_when_every_cell_is_measured(tmp_path):
     wt = _repo(tmp_path, [_code([_stream("ok\n")])], [_code([_stream("ok\n")])])
     b = nbci.build_conformance_entry(wt, RS, PY)

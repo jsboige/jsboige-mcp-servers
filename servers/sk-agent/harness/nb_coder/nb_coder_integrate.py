@@ -2391,6 +2391,10 @@ def notebook_streams(path: Path) -> dict[int, str]:
 
 
 FIGURE_LINES_MAX = 20
+# The repr matplotlib leaves beside a figure. Outputs are joined without a line break, so the
+# first printed line after a figure starts behind it (22/12, CoursIA#33741 c16: every line of
+# the cell was out of reach of `^`, and the entry said « 0 ligne(s) mesurée(s) »).
+_FIGURE_REPR = r"(?:<Figure size [^>\n]*>)*"
 
 
 def _figure_text(i: int, printed: str, py_full: str, rs_full: str, cs_out: dict | None) -> dict:
@@ -2410,10 +2414,11 @@ def _figure_text(i: int, printed: str, py_full: str, rs_full: str, cs_out: dict 
             wanted.append(s)
     if not wanted:
         return {"measures": [], "missing": [], "note": "figure côté Python, aucune ligne chiffrée à comparer"}
-    measures, missing = [], []
+    measures, missing, unread = [], [], 0
     for k, s in enumerate(wanted[:FIGURE_LINES_MAX]):
-        pat = r"(?m:^[ \t]*(" + re.escape(s) + r")[ \t]*\r?$)"
+        pat = r"(?m:^" + _FIGURE_REPR + r"[ \t]*(" + re.escape(s) + r")[ \t]*" + _FIGURE_REPR + r"\r?$)"
         if _extract(py_full, pat) != s:
+            unread += 1
             continue
         if _extract(rs_full, pat) != s:
             missing.append(s)
@@ -2431,6 +2436,8 @@ def _figure_text(i: int, printed: str, py_full: str, rs_full: str, cs_out: dict 
         note += f" sur les {FIGURE_LINES_MAX} premières ({len(wanted)} en tout)"
     if missing:
         note += f", {len(missing)} absente(s) ou différente(s) côté Rust : « {missing[0][:80]} »"
+    if unread:
+        note += f", {unread} non relue(s) dans la sortie Python"
     return {"measures": measures, "missing": missing, "note": note}
 
 

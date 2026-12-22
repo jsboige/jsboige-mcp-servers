@@ -82,8 +82,10 @@ def _finding(cell, kind, message, blocking=True):
 def svg_findings(svg, cell):
     try:
         root = ET.fromstring(svg)
-    except ET.ParseError:
-        return []
+    except ET.ParseError as e:
+        # A browser that reads the notebook's SVG strictly draws nothing (22/12, CoursIA#33740:
+        # a style attribute whose font name closed the quote).
+        return [_finding(cell, 'svg-invalide', f"la figure n'est pas du XML valide ({e}) ; ferme les balises, échappe `&` et `<`, et n'écris pas de guillemets doubles à l'intérieur d'un attribut")]
     view = _frame(root)
     if not view:
         return []

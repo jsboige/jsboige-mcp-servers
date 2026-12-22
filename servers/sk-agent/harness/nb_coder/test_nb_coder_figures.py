@@ -28,6 +28,15 @@ def test_text_outside_and_rotation():
     assert not kinds('<text x="20" y="100" transform="rotate(-90 20 100)" text-anchor="middle">Axis</text>')
 
 
+def test_an_invalid_svg_blocks():
+    """22/12, CoursIA#33740: the figure was skipped by every check, and a strict reader drew nothing."""
+    broken = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 200"><text style="font-family:"Arial"" x="1" y="9">A</text></svg>'
+    found = fig.svg_findings(broken, 7)
+    assert [(f['rule'], f['blocking'], f['cell']) for f in found] == [('svg-invalide', True, 7)]
+    assert [f['rule'] for f in fig.svg_findings(svg('<text x="9" y="40">a & b</text>'), 0)] == ['svg-invalide']
+    assert not kinds('<text x="9" y="40">a &amp; b</text>')
+
+
 def test_overlap_and_reserve():
     hits = fig.svg_findings(svg('<text x="40" y="40">abcdef</text><text x="40" y="40">ghijkl</text>'), 2)
     assert any(h['rule'] == 'textes-superposes' and h['blocking'] for h in hits)
