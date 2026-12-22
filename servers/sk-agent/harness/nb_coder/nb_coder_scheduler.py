@@ -109,6 +109,9 @@ ITEM_FIELDS = {
                                # cells the operator rewrote, applied before any model turn
     "retry": int,              # retry generation: raise it to re-offer a FAILED grain once
                                # (scheduler-only, never passed to the driver)
+    "create_anyway": bool,     # scheduler-only: the operator read the notebook of the same
+                               # name found at ANOTHER path of origin/main and wants this
+                               # creation all the same (see SUPERSEDED_STATUS)
 }
 # Verdicts the driver itself treats as success (its own exit-0 list, kept in
 # sync so a rc!=0 wrapper around a successful verdict is still classified done).
@@ -196,6 +199,10 @@ REVISE_TIMEOUT_VERDICT = "deferred-by-revise-timeout"
 # (CoursIA#29799, #29803, #29808, #29805), two of them [RELEASED] for a GitHub outage.
 # The grain did nothing wrong: it waits, and the next launch re-reads the claim.
 CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
+# deferred-by-worktree-timeout (22/12): `git worktree add` / `remove` ran out of its budget
+# because the shared clone was being repacked. Used to surface as `crashed:TimeoutExpired`
+# (claim released, CoursIA#33485). Ordinary backoff; the launch is NOT refunded.
+WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -206,6 +213,7 @@ DEFERRED_VERDICT_PREFIXES = (
     ENDPOINT_UNREACHABLE_VERDICT,
     EMPTY_CUT_VERDICT,
     REVISE_TIMEOUT_VERDICT,
+    WORKTREE_TIMEOUT_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0
@@ -293,6 +301,19 @@ CLAIM_RELEASED_VERDICT = "refused-claim-not-qualified:RELACHEE"
 # deferral and terminated the grain. Classification, failure_class and last_verdict
 # all see the unwrapped inner form; the raw line stays in the driver log.
 REVISE_REFUSAL_PREFIX = "refused-revise-no-reservation:"
+# A --revise-from launch refused BEFORE any model call because the trace it names was never
+# rejected (the driver's run_revision): "refused-revise-not-rejected:<content verdict of the
+# prior>". Measured 18/12 by ai-01:vllm: with <prior> = verify-approved the verdict ENDS
+# with a DONE_VERDICT_SUFFIX, so the reaper counted the grain `done` -- on a stage-5 seat
+# that is an APPROVED build nobody delivered (the prior launch had stopped at stage 5).
+# The reaper reads the prior's own top-level verdict in the launch record: the grain is done
+# only when THAT verdict was already a done one (the refusal then re-ran a finished grain).
+REVISE_NOT_REJECTED_PREFIX = "refused-revise-not-rejected:"
+# The `kept_as` chain is followed through at most this many links (review c0377, point 1):
+# one link per relaunch of the same queue line, and _keep_prior_trace names each renamed
+# record with its own timestamp, so a genuine loop is impossible -- the bound only ends a
+# crafted or corrupt record that points backwards.
+KEPT_AS_CHAIN_MAX = 8
 CLAIM_RELEASED_WAIT_S = 3 * 86400.0 + 60.0
 # The whole window from the refusal is the starting point, not the last word: the probe
 # below reads the thread and bounds the wait to the guard's own expiry. Measured 24/11 on
@@ -456,6 +477,21 @@ DONE_VERDICT_SUFFIXES = (
     "pr-created",
 )
 
+
+def revise_refusal_keeps_done(refused: dict) -> bool:
+    """True when the trace a `refused-revise-not-rejected:` launch was asked to revise had
+    already reached a done verdict (REVISE_NOT_REJECTED_PREFIX): the refusal re-ran a
+    finished grain and the grain stays done. False for any other prior verdict -- an
+    approved build that stage 5 never delivered -- and for an unreadable record: unknown
+    never counts a grain done. The prior is held to this reaper's own rule: the unwrapped
+    form, a suffix match, and a refused revision is never a done verdict (a chain of
+    refused revisions stays failed)."""
+    v = str((refused or {}).get("verdict") or "").strip()
+    if v.startswith(REVISE_REFUSAL_PREFIX):
+        v = v[len(REVISE_REFUSAL_PREFIX):]
+    return (not v.startswith(REVISE_NOT_REJECTED_PREFIX)
+            and any(v.endswith(s) for s in DONE_VERDICT_SUFFIXES))
+
 # Failures where the engine served the whole conversation and the harness reached a
 # CONTENT judgement: the notebook did not pass, the capacity did not fail. They prove a
 # served run for the ramp and never block its promotion. Measured 20/11 -> 21/11: one
@@ -523,6 +559,13 @@ ADMISSION_FAILURE_PREFIXES = (
     # rows in the spec. Refused by the driver BEFORE any model call; the remedy is the
     # spec's, never the engine's, so it judges nothing about the capacity either.
     "refused-revise-spec-without-tolerances",
+    # ms#2294 (21/12, review NanoClaw P2): the notebook refusals of a post-delivery
+    # revision. What no round can change -- an unreadable delivered notebook, a cell count
+    # that does not line up, a revised index out of range -- is refused by the driver at
+    # admission, before any kernel or model call, with the reason stage 5 used to give
+    # after the round. The engine was never asked: like the refusals above, that judges
+    # nothing about the capacity and must not hold the ramp.
+    "refused-pr-revision-notebook",
 ) + SEAT_REFUSAL_VERDICTS
 
 
@@ -564,9 +607,15 @@ PLAN_RECOVERY_VERDICT = "stage1-unaddressable-creation-plan"
 # is a judgement already paid for: only the delivery is retried, by the driver's
 # stage-5-only resume (`--verify-from` on the run's own record: no gate, no verify, no model
 # turn), and the claim is never released while that build waits on disk.
+#
+# A late claim the guard could not MEASURE is one of them (22/12, CoursIA#33743): approved
+# after 42 min, refused on a GitHub bucket 15 min from its refill, classed failed. Only the
+# `deferred-by-` refusals: one that names a holder stays terminal.
+LATE_CLAIM_UNMEASURED = "late-claim-refused:deferred-by-"
 DELIVERY_REFUSED_VERDICTS = ("pr-branch-failed", "pr-git-failed", "pr-push-failed",
                              "pr-auth-shadowed", "pr-repo-unresolved",
-                             "pr-create-failed", "pr-rebase-failed")
+                             "pr-create-failed", "pr-rebase-failed",
+                             LATE_CLAIM_UNMEASURED)
 
 # A verifier call that never answered for a reason that says RETRY -- a provider 429, a cut
 # transport, a relaying proxy that lost its hub -- is not a crash of the verifier either:
@@ -1004,6 +1053,21 @@ def _reset_step_counters(ramp: dict, now: float) -> None:
                  "preempt_max": 0.0})
 
 
+# A creation whose target already sits on origin/main has nothing left to do (ms#2316).
+# Measured 21/12 on ai-01: 49 of the 62 grains counted `failed` were delivered on main, 9 of
+# them under another path after a folder reorganisation, and each re-offer paid a spawn and
+# 91-92 s to be told so by the driver's preflight. The state is terminal and is decided
+# BEFORE the spawn, on the creation lines only (`source_nb` / `from_spec`):
+#   - `same-path`: the target exists. A raised `retry` re-reads main and lands here again.
+#   - `moved`: a notebook of the same name exists at ANOTHER path. Another lane's delivery
+#     or a homonym: the grain is put on hold and the event names the path found (decision
+#     CoursIA c0396, 22/12). `create_anyway` on the re-offered line lifts the hold.
+# Fail-open: a git that does not answer launches, and the driver's own preflight decides.
+# The ref read is the shared clone's origin/main, which every launched driver fetches.
+SUPERSEDED_STATUS = "superseded"
+MAIN_TREE_TIMEOUT_S = 60
+
+
 def git_run(argv: list[str], timeout: float = 300) -> tuple[int, str]:
     """(returncode, stdout+stderr) of a git command; -1 when it could not run."""
     try:
@@ -1222,6 +1286,7 @@ class Scheduler:
                  git=None, claims=None, relay_get=None, seat=None):
         self.args = args
         self.git = git or git_run
+        self._main_tree: tuple[str, dict[str, list[str]]] | None = None
         # main() wires GuardClaims; left None, nothing is released (offline tests never
         # reach GitHub through a failed claimed grain).
         self.claims = claims
@@ -1327,7 +1392,9 @@ class Scheduler:
         20/11 on CoursIA#27314: the harness defect that failed the grain was fixed and merged
         (#509) while the scheduler kept it terminal for want of a gesture.
 
-        Only `failed` is re-offered. `done` delivered a PR, so running it again is a new grain
+        `failed` is re-offered, and `superseded` too: origin/main is then read again, so the
+        grain launches only if its target left it (or, for a notebook found at another path,
+        if the line says `create_anyway`). Nothing else is. `done` delivered a PR, so running it again is a new grain
         and not a retry. `orphaned` may still have a live driver, and its recovery is the
         reconciliation gesture. A generation raised on any other status is absorbed, so it
         can never fire later on a failure it was not written for. Attempts restart at 0
@@ -1338,7 +1405,7 @@ class Scheduler:
         """
         status = g.get("status")
         g["retry"] = retry
-        if status != "failed":
+        if status not in ("failed", SUPERSEDED_STATUS):
             # Say what was absorbed and what holds the grain, so the operator does not read
             # a silent event as "the park was released" (#1987).
             self._event("retry-ignored", key=key, retry=retry, status=status,
@@ -1349,6 +1416,7 @@ class Scheduler:
                     previous_verdict=g.get("last_verdict"))
         g.update({"status": "pending", "not_before": None, "attempts": 0,
                   "requeued": utcnow()})
+        g.pop("superseded_by", None)
         # A retry is a decision on a FAILED grain, usually after its spec or the harness
         # changed: it builds afresh, never from the trace of the run it replaces.
         g.pop("resume_from", None)
@@ -1860,6 +1928,10 @@ class Scheduler:
                     break
             if verdict.startswith(REVISE_REFUSAL_PREFIX):
                 verdict = verdict[len(REVISE_REFUSAL_PREFIX):]
+            # a revise refused on a trace that was never rejected: what the launch recorded
+            # about that trace decides done / not done (REVISE_NOT_REJECTED_PREFIX)
+            refused = (self.refused_revision(entry.get("item"))
+                       if verdict.startswith(REVISE_NOT_REJECTED_PREFIX) else None)
             g = self.state["grains"][key]
             elapsed = round(now - entry["started"], 1)
             g.update({"finished": utcnow(), "returncode": rc,
@@ -1924,8 +1996,11 @@ class Scheduler:
                             verdict=verdict, role=self._relay.get("last_role"),
                             roles=self._relay_roles(now),
                             refunds=g["relay_refunds"], retry_in_s=wait)
-            elif (dverdict := deferred_verdict(verdict)):
-                # the bare deferral, or one the driver wrapped in a refused late claim
+            elif ((dverdict := deferred_verdict(verdict))
+                  and self.approved_undelivered_trace(entry.get("item"), verdict) is None):
+                # the bare deferral, or one the driver wrapped in a refused late claim. When
+                # that late claim closed a run whose build is approved and on disk, only the
+                # delivery is retried (below): waiting here would build the grain again.
                 g["status"] = "deferred"
                 # attempts counts LAUNCHES; the backoff grows with each refusal.
                 wait = min(self.args.backoff_s * max(1, g["attempts"]),
@@ -1943,7 +2018,11 @@ class Scheduler:
                 ramp["deferred"] += 1
                 self._event("deferred", key=key, rc=rc, verdict=verdict,
                             retry_in_s=wait)
-            elif rc == 0 or any(verdict.endswith(s) for s in DONE_VERDICT_SUFFIXES):
+            elif ((rc == 0 or any(verdict.endswith(s) for s in DONE_VERDICT_SUFFIXES))
+                  and (refused is None or revise_refusal_keeps_done(refused))):
+                # a refused revision counts done only when the trace it was asked to revise
+                # was already at a done verdict (18/12): a suffix match on the refusal
+                # itself (`...:verify-approved`) is not a delivery
                 g["status"] = "done"
                 ramp["done"] += 1
                 self._event("completed", key=key, rc=rc, verdict=verdict,
@@ -2013,7 +2092,8 @@ class Scheduler:
                 g["status"] = "deferred"
                 g["delivery_recoveries"] = g.get("delivery_recoveries", 0) + 1
                 g["deliver_from"] = str(trace)
-                wait = self.args.backoff_s
+                wait = max(self.args.backoff_s, github_reset_wait(
+                    verdict.removeprefix("late-claim-refused:"), self.clock()) or 0.0)
                 g["not_before"] = self.clock() + wait
                 ramp["deferred"] += 1
                 self._event("delivery-recovery", key=key, rc=rc, verdict=verdict,
@@ -2026,6 +2106,8 @@ class Scheduler:
                 counter = FAILURE_COUNTERS[cls]
                 ramp[counter] = ramp.get(counter, 0) + 1
                 handover = self._note_needs_operator(key, entry.get("item"), verdict)
+                if refused:
+                    handover["prior_verdict"] = refused.get("verdict")
                 self._event("failed", key=key, rc=rc, verdict=verdict,
                             elapsed_s=elapsed, failure_class=cls, **handover)
                 self._release_claim(key, entry.get("item"), verdict)
@@ -2127,6 +2209,83 @@ class Scheduler:
                     and isinstance(verify, dict) and verify.get("verdict") == "approve")
         return path if approved else None
 
+    def _kept_launch_record(self, kept: str) -> tuple[dict, str] | None:
+        """The record a `kept_as` link names, following the chain of refused launches to
+        the first record that is not one (review c0377, point 1).
+
+        `kept_as` is what occupied the launch record's own name before the driver renamed
+        it aside: on the SECOND relaunch of the same queue line that file is the record of
+        the previous REFUSED launch, which names the real trace in its own
+        `revised_from.kept_as`. A record that is itself a `refused-*` launch is never
+        accepted as the prior. The chain is bounded (KEPT_AS_CHAIN_MAX links) and
+        cycle-safe; a link that is missing, unreadable, not an object, or a loop answers
+        None -- unknown is never approved and never counts a grain done. Never raises."""
+        path, seen = kept, set()
+        for _ in range(KEPT_AS_CHAIN_MAX):
+            if not (isinstance(path, str) and path) or path in seen:
+                return None
+            seen.add(path)
+            try:
+                p = Path(path)
+                if not p.is_file():
+                    return None
+                rec = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                return None
+            if not isinstance(rec, dict):
+                return None
+            if not str(rec.get("verdict") or "").startswith("refused-"):
+                return rec, path
+            nxt = rec.get("revised_from")
+            path = nxt.get("kept_as") if isinstance(nxt, dict) else None
+        return None
+
+    def refused_revision(self, item: dict | None) -> dict:
+        """What a `refused-revise-not-rejected:` launch recorded about the trace it was
+        asked to revise (REVISE_NOT_REJECTED_PREFIX).
+
+        {'verdict': that trace's top-level verdict as the driver read it at admission,
+        'record': the path of its record -- renamed aside by the driver (`kept_as`), or the
+        file the queue line names when the launch wrote elsewhere -- or None when no record
+        of it can be read, 'approved': True when that record is an approved build with no
+        PR}. `{}` when the launch left no readable record: unknown never counts the grain
+        done. Never raises.
+
+        The record is read through the `kept_as` CHAIN (review c0377, point 1): on the
+        second relaunch of the same queue line, the file that line names holds the record
+        of the previous REFUSED launch, and that launch names the real trace in its own
+        `revised_from.kept_as` -- the chain is followed to the first non-`refused-*`
+        record, and a link that cannot be followed answers no record at all."""
+        out: dict = {}
+        try:
+            path = self.launch_record(item) if item else None
+            if path is None:
+                return {}
+            rec = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            revised = rec.get("revised_from") if isinstance(rec, dict) else None
+            if not isinstance(revised, dict):
+                return {}
+            out["verdict"] = str(revised.get("verdict") or "")
+            explicit = item.get("revise_from") or item.get("verify_from")
+            kept = revised.get("kept_as") or (
+                explicit if explicit and Path(explicit) != path else None)
+            if not (isinstance(kept, str) and kept):
+                return out
+            prior = self._kept_launch_record(kept)
+            if prior is None:
+                return out
+            kept_rec, kept_path = prior
+            verify, delivered = kept_rec.get("verify"), kept_rec.get("pr")
+            out["record"] = kept_path
+            # the driver's own stage-5-only test: the approval of the verifier, and no PR
+            out["approved"] = (
+                kept_rec.get("last_content_verdict") == "verify-approved"
+                and isinstance(verify, dict) and verify.get("verdict") == "approve"
+                and not (isinstance(delivered, dict) and delivered.get("number")))
+        except Exception:
+            return out
+        return out
+
     def _note_needs_operator(self, key: str, item: dict | None, verdict: str) -> dict:
         """A failed grain whose OWN record hands the draft over to the operator keeps that
         hand-over on its grain: the contested claims, the majors that still stand, the
@@ -2206,6 +2365,19 @@ class Scheduler:
             return self._event("claim-release-skipped", key=key, issue=issue,
                                reason="approved-build-undelivered", verdict=verdict,
                                trace=str(approved))
+        if (verdict or "").strip().startswith(REVISE_NOT_REJECTED_PREFIX):
+            # the revise was refused on a trace that was never rejected (18/12): when that
+            # trace is an approved build with no PR, it is the same waiting delivery as
+            # above -- a [RELEASED] would freeze the notebook 3 days. The grain names the
+            # record the next batch delivers from; anything else releases as before.
+            prior = self.refused_revision(item)
+            if prior.get("record") and prior.get("approved"):
+                grain = (self.state.get("grains") or {}).get(key)
+                if grain is not None:
+                    grain["deliverable_trace"] = prior["record"]
+                return self._event("claim-release-skipped", key=key, issue=issue,
+                                   reason="approved-build-undelivered", verdict=verdict,
+                                   trace=prior["record"])
         if (verdict or "").strip().startswith("refused-branch-held"):
             # refused before any call too, and the grain's delivery sits on that branch
             # (kept commits, or a pushed PR to follow): a [RELEASED] would hand the issue
@@ -2269,6 +2441,11 @@ class Scheduler:
         def kept(reason: str, detail: str = "") -> None:
             self._event("worktree-kept", key=key, worktree=str(wt), reason=reason,
                         detail=detail.strip()[:300])
+
+        # A timed-out removal can leave a folder without .git. Git would otherwise
+        # walk up to the parent repository and report its status instead.
+        if not (wt / ".git").exists():
+            return kept("not-a-worktree")
 
         rc, out = self.git(["git", "-C", str(wt), "status", "--porcelain"])
         if rc != 0:
@@ -2451,6 +2628,50 @@ class Scheduler:
         cap = int(getattr(self.args, "max_gate_refusals", 0) or 0)
         return cap > 0 and g.get("gate_refusals", 0) >= cap
 
+    def _main_notebooks(self) -> dict[str, list[str]] | None:
+        """{file name: [paths]} of the notebooks on origin/main, listed once per commit.
+
+        None = unmeasured (git failed or timed out, no such ref)."""
+        repo = str(self.args.repo)
+        rc, out = self.git(["git", "-C", repo, "rev-parse", "--verify", "origin/main"],
+                           timeout=MAIN_TREE_TIMEOUT_S)
+        sha = out.strip()
+        if rc != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            return None
+        if self._main_tree and self._main_tree[0] == sha:
+            return self._main_tree[1]
+        # -z: no quoting of the accented paths; the listing of the commit just read, not of
+        # a ref a concurrent fetch may have moved in between
+        rc, out = self.git(["git", "-C", repo, "ls-tree", "-r", "-z", "--name-only", sha],
+                           timeout=MAIN_TREE_TIMEOUT_S)
+        if rc != 0:
+            return None
+        names: dict[str, list[str]] = {}
+        for path in out.split("\0"):
+            if path.endswith(".ipynb"):
+                names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+        self._main_tree = (sha, names)
+        return names
+
+    def _superseded_by(self, item: dict, g: dict) -> dict | None:
+        """What already delivers this creation on origin/main, or None to launch."""
+        if item.get("revise_from") or item.get("verify_from"):
+            return None                 # a resume, whatever the scheduler's --source-nb says
+        if not (item.get("from_spec") or item.get("source_nb", self.args.source_nb)):
+            return None                 # a correction needs its target there
+        if g.get("resume_from") or g.get("deliver_from"):
+            return None                 # a build of ours waits on disk: its resume decides
+        names = self._main_notebooks()
+        if names is None:
+            return None
+        target = item["notebook"].replace("\\", "/")
+        found = names.get(target.rsplit("/", 1)[-1], [])
+        if target in found:
+            return {"where": "same-path", "paths": [target]}
+        if found and not item.get("create_anyway"):
+            return {"where": "moved", "paths": found[:5]}
+        return None
+
     def _launch(self, key: str, item: dict, cmd: list[str], now: float) -> None:
         proc = self.spawn(cmd)
         g = self.state["grains"][key]
@@ -2542,6 +2763,14 @@ class Scheduler:
                 # to /metrics through gate.running.
                 floor = max(len(self.active), int(gate.get("running") or 0))
                 budget = self.state["ramp"]["max_active"] - floor
+                limit = "capacity-target"
+                # 22/12: on a host whose memory verdict is ORANGE a few light grains still
+                # fit, a full conveyor does not. The gate says which level the host is at;
+                # only the scheduler knows how many grains are in flight.
+                orange = int(getattr(self.args, "orange_max_active", 0) or 0)
+                if orange and gate.get("host_memory") == "ORANGE" \
+                   and orange - len(self.active) < budget:
+                    budget, limit = orange - len(self.active), "host-memory-orange"
                 gap = float(getattr(self.args, "launch_gap_s", 0) or 0)
                 # Same-issue grains are NOT serialized here: only their claim
                 # reservation races, and the driver serializes that window itself
@@ -2549,7 +2778,7 @@ class Scheduler:
                 # starve the conveyor -- its remaining lots carry 3-9 notebooks each.
                 for key in pending:
                     if budget <= 0:
-                        held = held or "capacity-target"
+                        held = held or limit
                         break
                     item = self.items_by_key[key]
                     # #506 palier 1 — launch in canon, not in cohorts. Every launch
@@ -2564,6 +2793,22 @@ class Scheduler:
                             held = "launch-gap"
                             held_extra["next_launch_in_s"] = round(wait, 1)
                             break
+                    grain = self.state["grains"][key]
+                    by = self._superseded_by(item, grain)
+                    if by:
+                        self._event(SUPERSEDED_STATUS, key=key, dry_run=self.args.dry_run, **by)
+                        if not self.args.dry_run:
+                            grain.update({
+                                "status": SUPERSEDED_STATUS, "finished": utcnow(),
+                                "superseded_by": by,
+                                "last_verdict": f"{SUPERSEDED_STATUS}:{by['where']}:"
+                                                f"{by['paths'][0]}"})
+                            if grain.get("attempts", 0) > 0:
+                                # launched, deferred, and delivered elsewhere meanwhile: the
+                                # claim of that launch and its tree end with the grain
+                                self._release_claim(key, item, grain["last_verdict"])
+                                self._release_worktree(key, item)
+                        continue
                     # The seat's semaphore (28/11): a slot is taken BEFORE the launch,
                     # and a seat that is full waits this tick (nothing is launched, the
                     # grain's state is untouched).
@@ -2629,6 +2874,8 @@ class Scheduler:
                                                 for g in self.state["grains"].values()),
                             failed=sum(g.get("status") == "failed"
                                        for g in self.state["grains"].values()),
+                            superseded=sum(g.get("status") == SUPERSEDED_STATUS
+                                           for g in self.state["grains"].values()),
                             parked=parked, ramp=self.state["ramp"])
                 return 0
             if self.args.watch:
@@ -2773,6 +3020,11 @@ def parse_args(argv=None):
                     help="minimum seconds between two grain launches, so grains in flight "
                          "sit at different stages instead of one cohort (#506 palier 1; "
                          "0 = every free slot is filled in the same tick, the old behavior)")
+    ap.add_argument("--orange-max-active", type=int, default=0,
+                    help="grains in flight while the gate reports host_memory=ORANGE "
+                         "(0 = no such limit). Only useful with a gate that stays green in "
+                         "ORANGE (SWIFT_GATE_ORANGE_STARTS=1); by default ORANGE is yellow "
+                         "and nothing starts")
     ap.add_argument("--max-future-s", type=float, default=86400.0,
                     help="a deferred grain further than this still counts as unfinished")
     ap.add_argument("--timeout-s", type=float, default=0,
@@ -2826,6 +3078,8 @@ def parse_args(argv=None):
             ap.error("--ramp steps must be increasing (a ramp that starts high measures nothing)")
     if args.launch_gap_s < 0:
         ap.error("--launch-gap-s must be >= 0")
+    if args.orange_max_active < 0:
+        ap.error("--orange-max-active must be >= 0")
     if bool(args.seat_dir) != bool(args.seat_cap):
         ap.error("--seat-dir and --seat-cap go together (a directory without a cap, "
                  "or a cap without a directory, is not a seat)")

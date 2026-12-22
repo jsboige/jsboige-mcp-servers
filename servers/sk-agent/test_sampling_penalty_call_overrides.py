@@ -269,6 +269,17 @@ class TestSamplingSpecSchema(unittest.TestCase):
             with self.assertRaises(ValidationError, msg=bad):
                 SamplingSpec(**bad)
 
+    def test_thinking_token_budget_optional_and_bounded(self):
+        # a vLLM extra like repetition_penalty: optional, positive, at most the
+        # per-call max_tokens ceiling
+        self.assertEqual(SamplingSpec(thinking_token_budget=16384).overrides(),
+                         {"thinking_token_budget": 16384})
+        self.assertNotIn("thinking_token_budget",
+                         SamplingSpec(max_tokens=512).overrides())
+        for bad in (0, -1, 32_769):
+            with self.assertRaises(ValidationError, msg=bad):
+                SamplingSpec(thinking_token_budget=bad)
+
     def test_extra_still_forbidden(self):
         with self.assertRaises(ValidationError):
             SamplingSpec(frequency_penalty=0.5)

@@ -953,3 +953,28 @@ def test_the_lease_refuses_a_branch_moved_past_the_recorded_commit(tmp_path):
     assert "stale info" in rec["pr"]["error"]
     assert "head_sha" not in rec["pr"]
     assert _origin_head(r, f"refs/heads/{name}") == main, "the moved branch is still there"
+
+
+def test_the_sweep_fetch_is_made_again_when_it_loses_a_lock_race(monkeypatch, tmp_path):
+    """20/12: the shared repository is fetched by others every 2-8 min. A sweep fetch that
+    cannot take the lock of refs/remotes/origin/main is made again before the sweep reads
+    stale PR heads."""
+    fetches, slept = [], []
+    pr = {"number": 7, "head": {"ref": "nbcoder/x", "repo": {"full_name": "o/r"}}, "body": ""}
+    monkeypatch.setattr(nbdr, "_gh_json", lambda argv: [pr])
+    monkeypatch.setattr(nbdr.time, "sleep", slept.append)
+
+    def git(repo, *argv, **kw):
+        if argv[:1] == ("fetch",):
+            fetches.append(argv)
+            if len(fetches) == 1:
+                return 1, ("error: cannot lock ref 'refs/remotes/origin/main': is at "
+                           "134fe0059eaef but expected 2426daccbcb8")
+            return 0, ""
+        return 1, ""                                   # no history in this repository
+    monkeypatch.setattr(nbdr, "_git", git)
+    rc, report = nbdr.sweep(tmp_path, "o/r", "nbcoder/", comment=False)
+    assert len(fetches) == 2 and slept == [2] and rc == 0
+    assert fetches[0] == fetches[1] == ("fetch", "-q", "origin", "main",
+                                        "+refs/pull/7/head:refs/nbdrift/pr7")
+    assert report == [{"pr": 7, "error": "merge-base unreadable"}]
