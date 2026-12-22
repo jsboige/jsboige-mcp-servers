@@ -10519,6 +10519,9 @@ def note_execution_kernel(rec: dict, kname: str) -> None:
                                   "source": "manage_kernel-start"}
 
 
+HELD_VERDICT = "branch-held"      # --hold-pr: branch on origin, PR left to the lane
+
+
 def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
               token: str | None) -> None:
     """Stage 5 — harness-only GitHub gestures: the model never writes to git or GitHub.
@@ -11012,9 +11015,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
     body_file = built_nb.parent / f"pr-body-{args.issue}.md"
     body_file.write_text(pr_body, encoding="utf-8")
+    title = pr_title(args.issue, desc, rec.get("create_mode"))
+    if getattr(args, "hold_pr", False):
+        # 22/12 (CoursIA coordinator, c0403): one PR per series, 3 to 5 notebooks. The branch
+        # is pushed, sealed and guarded like any delivery; the lane merges the branches of the
+        # series and opens the one PR. The title and the body stay on disk, next to the trace,
+        # so that PR can quote them. No [DELIVERED] marker: nothing is delivered yet, and the
+        # claim posted before this stage keeps holding the notebook.
+        entry |= {"held": True, "title": title, "body_file": str(body_file)}
+        step("held")
+        rec["pr"], rec["verdict"] = entry, HELD_VERDICT
+        rec["stage5_s"] = round(time.time() - t0, 1)
+        return
     entry["gh_identity"] = gh_identity_record()
     rc, out = gh(["api", f"repos/{repo_slug}/pulls",
-                  "-f", f"title={pr_title(args.issue, desc, rec.get('create_mode'))}",
+                  "-f", f"title={title}",
                   "-f", f"head={branch}", "-f", f"base={args.pr_base}",
                   "-F", f"body=@{body_file}"], token, timeout=120)
     body_file.unlink(missing_ok=True)
@@ -14574,6 +14589,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "post the [CLAIMED] only once the verifier approved, right before "
                          "stage 5 (CoursIA auto-pick rule 21/11: a failed launch locks "
                          "nothing). Requires --max-stage 5")
+    ap.add_argument("--hold-pr", action="store_true",
+                    help="stage 5 pushes the sealed branch and opens NO PR: the title and the "
+                         "body stay in --out-dir and the verdict is branch-held (the lane "
+                         "groups the branches of one series in one PR). Requires --max-stage 5; "
+                         "a revision of an open PR ignores it")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="warn",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
@@ -14746,6 +14766,8 @@ def main() -> int:
     if args.claim_late and args.max_stage < 5:
         ap.error("--claim-late reserves right before stage 5: a run stopping earlier would "
                  "spend model turns under no reservation and never take one")
+    if args.hold_pr and args.max_stage < 5:
+        ap.error("--hold-pr is a stage-5 mode: a run stopping earlier pushes no branch")
     if args.source_nb and args.write_mode == "mcp":
         ap.error("creation mode (--source-nb) requires --write-mode json: the harness "
                  "assembles the whole notebook in one write, MCP cell tools would race "
@@ -14873,7 +14895,8 @@ def main() -> int:
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))
     verdict = rec.get("verdict", "")
     return 0 if not verdict.startswith("refused-") and verdict.endswith(
-        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created")) else 1
+        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created",
+         HELD_VERDICT)) else 1
 
 
 if __name__ == "__main__":

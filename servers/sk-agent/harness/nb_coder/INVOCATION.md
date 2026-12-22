@@ -114,8 +114,17 @@ qualité anti-faux-positifs, pilote 09-22).
 | `pr_base` / `pr_repo` / `pr_branch` / `allow_foreign_origin` | — | gardes GitHub |
 
 Verdicts `ok` : `built-executed-ok`, `gates-ok`, `stage0-only`, `stage1-only`,
-`verify-approved`, `pr-created`. Sous `max_stage 5` le run est **sec** : ni
+`verify-approved`, `pr-created`, `branch-held`. Sous `max_stage 5` le run est **sec** : ni
 branche, ni commit, ni push, ni PR.
+
+### Une PR par série
+
+`--hold-pr` (champ `hold_pr` d'une ligne de file, avec `max_stage` 5) : l'étape 5 fait tout ce
+qu'elle fait d'habitude (intégration, attestation, gardes, push de la branche) et n'ouvre **aucune
+PR**. Le verdict est `branch-held` ; `pr.branch`, `pr.title` et `pr.body_file` sont dans la trace.
+La lane fusionne les branches d'une série dans une branche commune et ouvre une seule PR. La
+réservation `[CLAIMED]` reste posée jusque-là, et aucun `[DELIVERED]` n'est écrit. Une révision
+d'une PR déjà ouverte ignore ce mode.
 
 ### Révision après livraison
 

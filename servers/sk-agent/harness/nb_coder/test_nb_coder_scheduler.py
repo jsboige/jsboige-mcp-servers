@@ -381,6 +381,19 @@ def test_a_grain_readded_after_its_last_launch_can_start_again(tmp_path):
     assert _events(sched, "requeued")[-1]["previous_attempts"] == sched.args.max_attempts
 
 
+def test_a_held_grain_reaches_the_driver_and_counts_as_done(tmp_path):
+    held = item(1) | {"hold_pr": True, "max_stage": 5}
+    sched = make_sched(tmp_path, [held, item(2)])
+    assert "--hold-pr" in sched.driver_command(held)
+    assert "--hold-pr" not in sched.driver_command(item(2))
+    assert "branch-held".endswith(S.DONE_VERDICT_SUFFIXES)
+
+
+def test_a_held_grain_that_stops_before_the_push_is_refused(tmp_path):
+    with pytest.raises(S.QueueError, match="hold_pr is a stage-5 mode"):
+        S.load_queue(write_queue(tmp_path, [item(1) | {"hold_pr": True, "max_stage": 4}]))
+
+
 def test_dry_run_logs_command_without_spawning(tmp_path):
     spawn = SpawnRecorder()
     sched = make_sched(tmp_path, [item(1)], spawn=spawn, dry_run=True)
