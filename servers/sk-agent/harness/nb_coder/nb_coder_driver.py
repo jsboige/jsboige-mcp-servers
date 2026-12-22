@@ -8627,6 +8627,7 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
         if conf is not None:
             gates.append(conf)
             gates.append(rust_hygiene_gate(src_nb, built_nb))
+            gates.extend(rust_figures_gates(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -8707,6 +8708,33 @@ def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
             "detail": {"measured": True,
                        "cells": sorted({f["cell"] for f in blocking})[:10],
                        "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
+    """Measure figures and lesson defects; a checker crash is explicitly unmeasured."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        source = json.loads(src_nb.read_text(encoding="utf-8"))
+        built = json.loads(built_nb.read_text(encoding="utf-8"))
+        groups = [mod.figure_findings(built), mod.lesson_findings(source, built)]
+    except Exception as e:
+        return [{"gate": name, "ok": True,
+                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+                for name in ("rust-figures", "rust-lessons")]
+    result = []
+    for name, findings in zip(("rust-figures", "rust-lessons"), groups):
+        blocking = [f for f in findings if f.get("blocking", True)]
+        reserves = [f for f in findings if not f.get("blocking", True)]
+        result.append({"gate": name, "ok": not blocking,
+                       "detail": {"measured": True,
+                                  "cells": sorted({f["cell"] for f in blocking})[:10],
+                                  "findings": blocking[:REPO_GUARD_FINDINGS_MAX],
+                                  "reserves": reserves[:REPO_GUARD_FINDINGS_MAX]}})
+    return result
 
 
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
@@ -11267,6 +11295,8 @@ EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Toleranc
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
+    "rust-figures": "corrige les figures : textes dans le cadre et espacés, graduations lisibles, courbes visibles et panneaux séparés",
+    "rust-lessons": "remplace les assertions tautologiques ou qui figent un paramètre et écris les exercices et indices en Rust",
     "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
                     "résultats recalculés indépendamment (sans recopier les sorties Python) et "
                     "n'appelle aucune macro qui fait échouer le carnet",

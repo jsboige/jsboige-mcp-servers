@@ -33,6 +33,16 @@ de l'issue, il fixe la forme attendue quand le corps de l'issue est long.
   existantes des cellules de code restent intactes.
 - Seuls les carnets modifiés sont committés.
 
+## Carnets Rust
+
+- Figures : axes lisibles, graduations assez précises, légende conforme aux courbes, éléments dans l'image et panneaux séparés.
+- Ne fige pas un paramètre d'entrée dans une assertion : compare au paramètre ou retire l'assertion.
+- Ne compare jamais une expression à elle-même dans une assertion.
+- N'affirme que ce qui est toujours vrai : un intervalle de bootstrap par percentiles peut ne pas contenir l'estimation, un score avec pénalité peut être négatif.
+- Chaque figure imprime ce qu'elle trace : un échantillon régulier de chaque courbe et ses extrêmes, dont une partie recalculée par un second chemin.
+- Écris les énoncés d'exercice et les indices en Rust, sauf comparaison explicite avec Python.
+- Termine par `;` un bloc final de valeur unité pour éviter d'afficher `()` sous evcxr.
+
 ## Interdits (hors périmètre du harnais)
 
 - Erreur volontaire dans un stub (C.1).
