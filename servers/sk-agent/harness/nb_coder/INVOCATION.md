@@ -313,7 +313,10 @@ Le même chemin par MCP depuis n'importe quel agent du siège :
 Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_ENGINE_METRICS`, `NBCODER_KERNEL_MAP`, `SK_AGENT_NB_CODER_HOME`,
 `NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3 ;
-`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800) :
+`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
+`NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
+plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
+N secondes que ce verdict quitte ROUGE) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —

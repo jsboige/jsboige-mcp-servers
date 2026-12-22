@@ -7659,6 +7659,58 @@ async def execute_cells(pm: ClientSession, nb_path: Path, kernel_id: str,
     return results
 
 
+# What the host-memory verdict of the seat holds back in a grain already running (22/12,
+# ai-01). The capacity gate caps its answer to red when that verdict is ROUGE, and sk-agent
+# reads the gate before EVERY model call: two grains stood still for 30 minutes each on an
+# engine serving one request, and a grain held that long is deferred, its paid work dropped.
+# A model call takes no memory on the host; the kernel that runs the notebook does, and
+# nothing held it back. With NBCODER_KERNEL_MEMORY_WAIT_S=N (N > 0) the verdict moves to
+# where it applies: the calls of a running grain no longer read it (sk_child_env), and a
+# kernel start waits up to N seconds for the verdict to leave ROUGE (kernel_memory_wait).
+# The engine rules, the commit ceiling and the launch of a new grain are untouched. Unset or
+# 0: nothing changes for the seat.
+KERNEL_MEMORY_HELD = ("ROUGE", "unmeasured")
+_memory_sleep = asyncio.sleep   # seam for tests
+
+
+def kernel_memory_wait_s() -> int:
+    """NBCODER_KERNEL_MEMORY_WAIT_S, read at call time; 0 when unset. A value that is not a
+    whole number >= 0 is refused loud: a bound the driver cannot honour is no bound."""
+    raw = os.environ.get("NBCODER_KERNEL_MEMORY_WAIT_S", "").strip()
+    if raw and not raw.isdecimal():
+        raise ValueError(f"NBCODER_KERNEL_MEMORY_WAIT_S must be an integer >= 0, got {raw!r}")
+    return int(raw or 0)
+
+
+def sk_child_env() -> dict:
+    """Environment of the sk-agent child: this process's, the seat's config, and no
+    host-memory rule in its gate when the kernel starts carry that rule instead."""
+    env = {**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)}
+    if kernel_memory_wait_s():
+        env["SWIFT_GATE_MEMORY_VERDICT"] = ""     # swift_capacity_gate.py: empty path = off
+    return env
+
+
+async def kernel_memory_wait(kernel_name: str) -> bool:
+    """True when a kernel may start. Waits while the gate reports the host's memory ROUGE or
+    unreadable; False once the budget is spent. A gate that reports no memory level (remote
+    engine, no instrument, unreachable engine) holds nothing back."""
+    budget, waited = kernel_memory_wait_s(), 0
+    while budget:
+        level = (await asyncio.to_thread(gate_call, "warn")).get("host_memory")
+        if level not in KERNEL_MEMORY_HELD:
+            break
+        if waited >= budget:
+            print(f"[kernel] {kernel_name} not started: host memory still {level} after "
+                  f"{waited} s", file=sys.stderr)
+            return False
+        print(f"[kernel] {kernel_name} waits: host memory {level} ({waited}/{budget} s)",
+              file=sys.stderr)
+        await _memory_sleep(GATE_WAIT_POLL_S)
+        waited += GATE_WAIT_POLL_S
+    return True
+
+
 async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -> str | None:
     """The kernel runs with the SOURCE notebook's directory as cwd. Without it the MCP
     server's own cwd wins, and any notebook loading a sibling file of its series dies —
@@ -7670,7 +7722,12 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
     30 s to answer, and the evcxr `rust` kernel's first start of a session overshoots it
     (`Kernel didn't respond in 30 seconds`) while the next one passes — measured on
     CoursIA#27133, where the miss came at stage 3 after 1,273 s of paid model work. The
-    server cleans up the spawned process of a failed start, so a retry leaks nothing."""
+    server cleans up the spawned process of a failed start, so a retry leaks nothing.
+
+    On a seat that sets NBCODER_KERNEL_MEMORY_WAIT_S the start first waits for the host's
+    memory verdict (kernel_memory_wait)."""
+    if not await kernel_memory_wait(kernel_name):
+        return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
         r = await pm_call(pm, "manage_kernel", payload)
@@ -11496,7 +11553,7 @@ async def mcp_sessions(out_dir: Path):
     """sk-agent + papermill MCP sessions, handshake bounded (the 18/11 wave-1b hang:
     a child blocked in StreamHandler.emit never answered initialize, 2h30 lost)."""
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -13750,7 +13807,7 @@ async def run(args, rec: dict) -> dict:
 
     scratch_nb = (out_dir / f"nb_{args.issue}_built.ipynb").as_posix()
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
