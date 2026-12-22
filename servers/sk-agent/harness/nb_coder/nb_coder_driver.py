@@ -2833,6 +2833,22 @@ def local_module_verifier_block(modules: list | None) -> str:
             "révision perdus à cette phrase, le port étant fidèle).\n")
 
 
+# Rust only: reference outputs explain the computation; they are not a copied assertion
+# oracle, a Python environment banner or a report about parity inside the notebook.
+RUST_NOTEBOOK_RULES = (
+    "RÈGLES RUST — ENVIRONNEMENT, ASSERTIONS, PARITÉ :\n"
+    "- Environnement : jamais de version de bibliothèque Python (numpy, matplotlib, networkx, pulp…) ni "
+    "« Imports OK » dans une sortie Rust. Quand la source annonce son environnement, annonce celui de CE "
+    "carnet (par exemple `Rust, bibliothèque standard seule ; graine 7`), sans copier sa bannière.\n"
+    "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
+    "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
+    "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
+    "`.abs()`, jamais une expression contre elle-même.\n"
+    "- Parité : les sorties Python sont un matériel de référence, pas un échafaudage à recopier. Le carnet "
+    "ne parle pas de sa vérification : ni registre de conformité, ni numéro de cellule de la source, ni "
+    "commentaire « comme en Python ». Une seule phrase sur la fidélité au jumeau, dans la conclusion.\n")
+
+
 def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel: dict,
                     ctx: str, view: str, conventions: str = "", cs_view: str = "",
                     modules: list | None = None) -> str:
@@ -2841,9 +2857,11 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
     Measured 17/11 (#27099 dry pass): asking for FULL cell sources here returned a
     16 268-char response that never parsed — the sources belong to stage 2, in SEGMENTS.
     Stage 1 stays a LIGHT plan: one line per cell, no sources."""
+    rust = _norm_rel(rel).endswith("-Rust.ipynb")
+    target_lang, runtime = ("Rust", "Rust") if rust else ("C#", ".NET")
     return (
         f"MODE CRÉATION — tu n'édites pas un carnet existant : tu prépares la CRÉATION COMPLÈTE "
-        f"du jumeau C# pour l'issue jsboige/CoursIA#{issue_n}.\n\n"
+        f"du jumeau {target_lang} pour l'issue jsboige/CoursIA#{issue_n}.\n\n"
         f"## Issue\nTITRE : {issue['title']}\n\n"
         f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
@@ -2859,19 +2877,22 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
            "Ce port C# du même carnet éclaire ton portage : structure retenue, découpage des "
            "cellules, commentaires de traduction, choix de bibliothèques (prends les "
            "équivalents dans le langage cible de ses libs quand la spec les permet). Le "
-           "jumeau PYTHON ci-dessus reste l'AUTORITÉ : prose reprise telle quelle, valeurs "
-           "et ordre des sorties identiques au Python.\n\n" if cs_view else "")
-        + "Le jumeau C# rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
-        "cellule du jumeau C# (markdown adapté au contexte .NET, code traduit selon la table "
+           "jumeau PYTHON ci-dessus reste l'AUTORITÉ : prose reprise telle quelle, "
+           + ("valeurs calculées et ordre des sorties fidèles au Python, sans bannière "
+              "d'environnement recopiée.\n\n" if rust else
+              "valeurs et ordre des sorties identiques au Python.\n\n") if cs_view else "")
+        + f"Le jumeau {target_lang} rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
+        f"cellule du jumeau {target_lang} (markdown adapté au contexte {runtime}, code traduit selon la table "
         "de l'issue). TYPE : le `cell_type` de chaque cellule du plan est celui de la cellule "
         "source de même idx (code → code, markdown → markdown, raw → raw), quel que soit le "
-        "découpage du jumeau C# -- le harnais refuse un carnet dont la signature de types "
+        f"découpage du jumeau {target_lang} -- le harnais refuse un carnet dont la signature de types "
         "diffère. Une "
         "cellule de code source sans équivalent exact reste une cellule de code. "
         "Respecte les interdits de l'issue (pas de NotImplementedException, "
         "stubs `// TODO étudiant` + valeur neutre, pas d'appel réseau). La dernière cellule "
         "markdown est le pied de provenance.\n\n"
-        "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
+        + (RUST_NOTEBOOK_RULES + "\n" if rust else "")
+        + "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
         '{"cells":[{"idx":<0..N-1>,"cell_type":"markdown|code","titre":"<titre ou 1ère ligne>'
         '","role":"<ce que fait cette cellule en une phrase>"}],'
         '"expectations":["..."],"risques":["..."]}\n'
@@ -3067,10 +3088,61 @@ PORT_CONTENT_RULES = (
     "disponible dans tout noyau C# du dépôt.\n")
 
 
+# The shared port doctrine stays, minus its copied-output comparison instructions and
+# C#-only wording: on a Rust notebook the Python outputs are reference material.
+_RUST_PORT_REPLACEMENTS = (
+    ("Le stub rend une valeur neutre ; un contrôle éventuel compare à des valeurs "
+     "de référence FIGÉES (littéraux), jamais à un calcul qui implémente la réponse.",
+     "Le stub rend une valeur neutre ; un contrôle éventuel vérifie une propriété vraie "
+     "pour toute entrée ou une valeur retrouvée par une seconde voie (recomptage, formule "
+     "fermée), jamais un nombre copié d'une sortie Python ni un calcul qui implémente la réponse."),
+    ("la stubber casse la clause de parité numérique.",
+     "la stubber supprime le calcul et sa sortie réelle."),
+    ("écris la réimplémentation fidèle, compare au "
+     "jumeau, et si un écart subsiste, nomme-le et déclare la tolérance (règle "
+     "RECETTE À L'IDENTIQUE).",
+     "écris la réimplémentation fidèle et exécute-la ; la parité est mesurée hors du "
+     "carnet et aucun contrôle de parité ne s'ajoute ici (règle RECETTE À L'IDENTIQUE)."),
+    ("Dis-le en prose (« données tirées par le "
+     "jumeau, reprises telles quelles »), puis CALCULE tous les résultats à partir d'elles "
+     "ET COMPARE ces résultats recalculés à ceux que le jumeau affiche, sous une "
+     "tolérance déclarée. Ne recopie jamais une SORTIE du jumeau à la place d'un calcul, "
+     "et ne garde jamais la comparaison derrière un test que le tableau vide rend faux.",
+     "Dis-le en prose (« données tirées par le "
+     "jumeau, reprises telles quelles »), puis CALCULE tous les résultats à partir d'elles "
+     "et AFFICHE ces résultats recalculés ; aucune sortie Python ne devient une constante "
+     "d'assertion. Ne recopie jamais une SORTIE du jumeau à la place d'un calcul, et ne "
+     "garde jamais une vérification derrière un test que le tableau vide rend faux."),
+    ("les quantités STOCHASTIQUES sont TES résultats réels, "
+     "et la prose nomme l'écart (« graine fixe, RNG différent de numpy : source +0.471, "
+     "ce carnet +0.427 »).",
+     "les quantités STOCHASTIQUES sont TES résultats réels, sans commentaire de parité ni "
+     "chiffre de la source recopié (au plus une phrase de conclusion sur la fidélité au jumeau)."),
+    ("seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est ",
+     "seedé, protocole identique, parité attestée hors du carnet). L'équivalence exigée est "),
+    ("équivalent C#", "équivalent Rust"),
+    ("structures C# standard", "structures Rust standard"),
+    ("réécrire en C# la MÊME définition", "réécrire en Rust la MÊME définition"),
+    ("Un jumeau C# exécute POUR DE VRAI", "Un jumeau Rust exécute POUR DE VRAI"),
+)
+
+
+def _rust_port_content_rules() -> str:
+    rules = PORT_CONTENT_RULES
+    for old, new in _RUST_PORT_REPLACEMENTS:
+        if old not in rules:
+            raise ValueError(f"Rust port rule replacement no longer matches: {old[:80]!r}")
+        rules = rules.replace(old, new)
+    return rules
+
+
+RUST_PORT_CONTENT_RULES = _rust_port_content_rules()
+
+
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
                          src_cells: list | None = None,
                          cs_cells: list | None = None,
-                         modules: list | None = None) -> str:
+                         modules: list | None = None, rust: bool = False) -> str:
     """Stage 2 in creation mode, ONE SEGMENT at a time: the model returns the sources of
     the plan's cells i..j only. Measured 17/11: the whole-notebook single-shot answer
     does not survive the output budget. The harness assembles every segment.
@@ -3131,6 +3203,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
                      "d'implémentation). "
                      "N'invente, ne traduis et ne reformule AUCUNE phrase — la prose "
                      "réinventée arrive corrompue (mesuré 17/11) :\n"
+                     + ("; une annonce d'environnement Python devient celle du carnet Rust, "
+                        "sans version de bibliothèque Python.\n" if rust else "")
                      + "\n\n".join(parts)[:16000] + "\n")
             if stripped:
                 prose += (f"({stripped} ligne(s) du jumeau portant une référence de "
@@ -3145,17 +3219,25 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
                         "garde `Uncommented code` du dépôt (mesuré 21/11) :\n"
                         + "\n\n".join(cparts)[:8000] + "\n")
         if rparts:
-            refs = ("\n\nCODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de "
-                    "cette tranche : porte ce code, et fais en sorte que ton exécution affiche "
-                    "les MÊMES valeurs que la sortie réelle ci-dessous (1er motif de rejet "
-                    "mesuré 22/11 : valeurs réinventées faute d'avoir vu la référence) :\n"
-                    + "\n\n".join(rparts)[:24000] + "\n" + TWIN_VALUES_RULE)
+            if rust:
+                refs = ("\n\nCODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de "
+                        "cette tranche : porte ce code et calcule son résultat ; la sortie Python "
+                        "ci-dessous documente le calcul attendu, jamais une bannière d'environnement "
+                        "à recopier ni une constante d'assertion :\n"
+                        + "\n\n".join(rparts)[:24000] + "\n" + RUST_TWIN_VALUES_RULE)
+            else:
+                refs = ("\n\nCODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de "
+                        "cette tranche : porte ce code, et fais en sorte que ton exécution affiche "
+                        "les MÊMES valeurs que la sortie réelle ci-dessous (1er motif de rejet "
+                        "mesuré 22/11 : valeurs réinventées faute d'avoir vu la référence) :\n"
+                        + "\n\n".join(rparts)[:24000] + "\n" + TWIN_VALUES_RULE)
         if csparts:
             comments += ("\n\nCOMMENTAIRES DU JUMEAU C# (portage antérieur du même carnet) — "
                          "choix de traduction notés par le porteur précédent, pour les "
                          "cellules CODE de cette tranche. Ils éclairent ton port (structures, "
                          "API, bibliothèques) ; le jumeau PYTHON reste l'autorité pour la "
-                         "prose et les valeurs :\n"
+                         + ("prose et les calculs ; aucune bannière d'environnement Python ne se recopie :\n"
+                            if rust else "prose et les valeurs :\n")
                          + "\n\n".join(csparts)[:6000] + "\n")
     return (
         "TOUR 2 — CRÉATION, TRANCHE COURANTE : rends les sources COMPLÈTES des cellules "
@@ -3167,7 +3249,7 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
         + json.dumps(segment_cells, ensure_ascii=False)[:9000] + "\n"
         + prose + comments + refs + local_module_block(modules) + "\n"
         + CREATION_LINK_COUNT_RULES + "\n"
-        + PORT_CONTENT_RULES + "\n"
+        + ((RUST_NOTEBOOK_RULES + RUST_PORT_CONTENT_RULES) if rust else PORT_CONTENT_RULES) + "\n"
         + (f"Conventions de livraison (imposées) :\n{conventions}\n\n" if conventions else "")
         + f"Le jumeau complet compte {n_src_cells} cellules — cette tranche n'en couvre "
         "qu'une partie, ne rends QUE celles listées.\n\n"
@@ -3306,6 +3388,7 @@ def spec_creation_prompt(issue_n: int, issue: dict, rel: str, kernel: dict,
                          ctx: str, view: str, conventions: str = "") -> str:
     """Stage 1 of --from-spec: same LIGHT plan contract as creation_prompt, without a
     twin — the issue's spec is the only reference, the [SPEC] twin fixes the skeleton."""
+    rust = _norm_rel(rel).endswith("-Rust.ipynb")
     return (
         f"MODE CRÉATION DEPUIS LA SPEC — tu prépares la CRÉATION COMPLÈTE d'un carnet NEUF "
         f"pour l'issue jsboige/CoursIA#{issue_n}. Il n'existe AUCUN carnet source : la spec "
@@ -3326,7 +3409,8 @@ def spec_creation_prompt(issue_n: int, issue: dict, rel: str, kernel: dict,
         "réelles, aucune valeur annoncée sans le calcul qui l'affiche, stubs d'exercice "
         "exécutables avec valeur neutre, aucun appel réseau, aucune source citée que l'issue "
         "ne fournit pas. La dernière cellule markdown est le pied de provenance.\n\n"
-        "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
+        + (RUST_NOTEBOOK_RULES + "\n" if rust else "")
+        + "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
         '{"cells":[{"idx":<0..N-1>,"cell_type":"markdown|code","titre":"<titre ou 1ère ligne>'
         '","role":"<ce que fait cette cellule en une phrase>"}],'
         '"expectations":["..."],"risques":["..."]}\n'
@@ -3436,7 +3520,7 @@ def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
                              n_src_cells: int, conventions: str = "",
                              src_cells: list | None = None,
                              cs_cells: list | None = None,
-                             modules: list | None = None) -> str:
+                             modules: list | None = None, rust: bool = False) -> str:
     """The corrective re-ask for an empty build answer. It quotes what the model answered,
     names the rule it broke, and asks again for the SAME tranche in the same build
     contract. The twin material is re-sent only when the caller passes it, i.e. when no
@@ -3465,7 +3549,7 @@ def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
     return (head + f"Rends maintenant les {len(idxs)} cellules de la tranche (idx "
             + ", ".join(idxs) + "), chacune entière.\n\n"
             + creation_json_prompt(tranche, n_src_cells, conventions, src_cells, cs_cells,
-                                   modules=modules))
+                                   modules=modules, rust=rust))
 
 
 def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
@@ -3639,6 +3723,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     with the missing idx listed."""
     all_cells: list = []
     seg_reports: list = []
+    rust = _norm_rel(getattr(args, "notebook", "")).endswith("-Rust.ipynb")
     # 23/11: the source notebook's local .py modules are part of the material a port must
     # reproduce — computed once, injected into every segment prompt (CoursIA#28208)
     mods = local_modules(getattr(args, "source_nb", None)) if src_cells else []
@@ -3698,7 +3783,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         unparsed/empty answer returns parsed=None and the caller decides."""
         env = await sk_call_retry(session, args, rec, stage,
                                   creation_json_prompt(tranche, n_src_cells, conventions,
-                                                       src_cells, cs_cells, modules=mods), conv,
+                                                       src_cells, cs_cells, modules=mods, rust=rust), conv,
                                   max_tokens=BUILD_MAX_TOKENS)
         part, env = await parse_or_repair(session, args, rec, stage, env, conv,
                                           max_tokens=BUILD_MAX_TOKENS)
@@ -3730,7 +3815,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             empty_build_reask_prompt(cls, part, env.get("response") or "", tranche,
                                      n_src_cells, conventions,
                                      None if c else src_cells, None if c else cs_cells,
-                                     modules=mods),
+                                     modules=mods, rust=rust),
             c, max_tokens=BUILD_MAX_TOKENS)
         part2, env2 = await parse_or_repair(session, args, rec, stage, env2,
                                             env2.get("conversation_id") or c,
@@ -3880,7 +3965,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             # smaller tranche, so the omissions cannot hide in a long answer again
             env = await sk_call_retry(session, args, rec, f"2-build+{si}+repair",
                                       creation_json_prompt(missing, n_src_cells,
-                                                           conventions, modules=mods), conv,
+                                                           conventions, modules=mods, rust=rust), conv,
                                       max_tokens=BUILD_MAX_TOKENS)
             conv = env.get("conversation_id") or conv
             part2, env = await parse_or_repair(session, args, rec, f"2-build+{si}+repair",
@@ -5977,6 +6062,19 @@ TWIN_VALUES_RULE = (
     "dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.\n")
 
 
+RUST_TWIN_VALUES_RULE = (
+    "- VALEURS : les sorties du jumeau Python montrent le calcul attendu, mais aucun de leurs "
+    "nombres ne devient une constante d'assertion. Ton exécution affiche son résultat réel ; "
+    "une assertion vérifie une propriété vraie pour toute entrée ou une valeur retrouvée par "
+    "une seconde voie (recomptage, formule fermée), et tout écart numérique passe par `.abs()` "
+    "avec une tolérance déclarée. Une cellule « indisponible » à la place d'un calcul est un "
+    "rejet.\n"
+    "- TIRAGES : porte le protocole de la source (même graine déclarée, même loi, même taille, "
+    "RNG cible seedé) et affiche TES résultats réels. Ne garde jamais une comparaison derrière "
+    "un test que des données citées vides rendraient faux ; un fait hors de portée (HTTP réel, "
+    "durée) se dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.\n")
+
+
 # ------------------------------------------------- rust-conformance: complete outputs
 # 18/12 (CoursIA#32522 c2, #32577 c14): a conformance finding names lines through
 # 12 x 60-character windows; six rounds went to formatting because the model never saw
@@ -6026,9 +6124,11 @@ def conformance_full_block(rows: list) -> str:
                       "Le texte EXACT de chaque côté, la référence Python d'abord puis la "
                       "sortie Rust actuelle : les constats ci-dessus n'en citaient que des "
                       "fenêtres. Une coupe est dite « … N caractères omis … » dans le texte. "
-                      "Reproduis la référence caractère pour caractère (espaces, tabulations "
-                      "et fins de ligne compris) ; les fins de ligne finales ne sont pas "
-                      "répétées dans le bloc."]
+                      "Aligne le calcul et sa mise en forme sur la référence, sans recopier "
+                      "les marques d'environnement propres au Python (versions de "
+                      "bibliothèques, « Imports OK ») ni transformer une sortie Python en "
+                      "constante d'assertion (espaces, tabulations et fins de ligne compris) ; "
+                      "les fins de ligne finales ne sont pas répétées dans le bloc."]
     for r in rows:
         cell = r.get("cell")
         for side, key, empty in (
@@ -6049,7 +6149,8 @@ def conformance_full_block(rows: list) -> str:
 
 def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: str = "",
                     spec: bool = False, twin_view: str = "", api_block: str = "",
-                    modules: list | None = None, conformance_full: list | None = None) -> str:
+                    modules: list | None = None, conformance_full: list | None = None,
+                    rust: bool = False) -> str:
     """Self-contained on purpose: the build conversation may be gone (sk-agent keeps no
     durable store here, and --revise-from runs in a new process). The reviser gets the
     spec, the whole notebook with its REAL outputs, the twin's code cells with THEIR real
@@ -6062,7 +6163,9 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
     left was a substitute — CoursIA#27742 lost six rounds to « le message ne fournit
     pas les algorithmes de spectral_… » while the 14 KB source sat one pass away.
     ``conformance_full`` (18/12): rows of `conformance_full_outputs` -- the complete
-    outputs of the cells the rust-conformance gate fails, shown under the findings."""
+    outputs of the cells the rust-conformance gate fails, shown under the findings.
+    ``rust``: the target is a Rust notebook; its reference outputs never become copied
+    assertions, Python banners or in-notebook parity scaffolding."""
     fl = [{"cell": f.get("cell"), "severity": f.get("severity"), "detail": f.get("detail")}
           for f in findings if isinstance(f, dict)]
     return (
@@ -6079,15 +6182,18 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
            if issue.get("comments") else "")
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet actuel — sources ET sorties réelles\n{view}\n\n"
-        + (f"## Jumeau source — code ET sorties de RÉFÉRENCE (les valeurs à reproduire)\n"
-           f"{twin_view}\n\n" if twin_view else "")
+        + ((f"## Jumeau source — code ET sorties de RÉFÉRENCE (matériel de calcul ; aucune "
+            "sortie copiée dans une assertion)\n" if rust else
+            "## Jumeau source — code ET sorties de RÉFÉRENCE (les valeurs à reproduire)\n")
+           + f"{twin_view}\n\n" if twin_view else "")
         + local_module_block(modules)
         + (f"## {api_block}\n\n" if api_block else "")
         + f"## Constats du vérificateur\n{json.dumps(fl, ensure_ascii=False, indent=1)}\n\n"
         + conformance_full_block(conformance_full)
         + "## Règles\n"
-        + (TWIN_VALUES_RULE if twin_view else "")
-        + PORT_CONTENT_RULES.split("\n", 1)[1]
+        + (RUST_NOTEBOOK_RULES if rust else "")
+        + ((RUST_TWIN_VALUES_RULE if rust else TWIN_VALUES_RULE) if twin_view else "")
+        + (RUST_PORT_CONTENT_RULES if rust else PORT_CONTENT_RULES).split("\n", 1)[1]
         + "- Ne crée ni ne supprime aucune cellule : index et types inchangés (le plan est "
         "imposé). Tu peux modifier toute cellule existante, code ou markdown, y compris une "
         "voisine de la cellule citée quand le constat l'exige.\n"
@@ -8395,6 +8501,7 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                      spec_ref=spec_ref)
         if conf is not None:
             gates.append(conf)
+            gates.append(rust_hygiene_gate(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -8426,6 +8533,22 @@ def _spec_ref(args, issue: dict | None = None) -> str | None:
     still names the `Tolerances` table and the cell."""
     num = getattr(args, "issue", None) or (issue or {}).get("number")
     return f"#{num}" if num else None
+
+
+def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
+    """Block reproducible review defects in executed Rust ports."""
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    findings = mod.read_findings(src_nb, built_nb)
+    # The other heuristics are advisory until their false-positive rate is measured.
+    blocking = [f for f in findings if f["rule"] in {"python-banner", "twin-literal"}]
+    return {"gate": "rust-hygiene", "ok": not blocking,
+            "detail": {"measured": True,
+                       "cells": sorted({f["cell"] for f in blocking})[:10],
+                       "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
 
 
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
@@ -10882,6 +11005,8 @@ EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Toleranc
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
+    "rust-hygiene": "affiche l'environnement Rust réel et vérifie des invariants ou des "
+                    "résultats recalculés indépendamment, sans recopier les sorties Python",
     "machine-path": "un chemin local de machine (absolu) figure dans la cellule : remplace-le "
                     "par un chemin relatif au dépôt ou par un littéral de données",
     "svg-display": "la cellule doit AFFICHER une figure vectorielle SVG (sortie réelle), pas "
@@ -11421,7 +11546,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                     spec=bool(getattr(args, "from_spec", False)),
                                     twin_view=twin, api_block=api_block, modules=mods,
                                     conformance_full=conformance_full_outputs(
-                                        rec, cells=cited_cells(findings))),
+                                        rec, cells=cited_cells(findings)),
+                                    rust=_norm_rel(getattr(args, "notebook", "")).endswith("-Rust.ipynb")),
                     None, max_tokens=answer_cap)
                 return await parse_or_repair(sk, args, rec, stage, e, None,
                                              max_tokens=answer_cap,
