@@ -359,6 +359,28 @@ def test_withdrawn_then_readded_is_requeued(tmp_path):
     assert sched3.state["grains"]["#2:Dir/N2.ipynb"]["status"] == "pending"
 
 
+def test_a_grain_readded_after_its_last_launch_can_start_again(tmp_path):
+    """22/12, CoursIA#33741: `pending` with six launches of six, skipped at every tick."""
+    key = "#2:Dir/N2.ipynb"
+    sched = make_sched(tmp_path, [item(1), item(2)])
+    grain = sched.state["grains"].get(key)
+    if grain is None:
+        sched.merge_queue(*S.load_queue(sched.args.queue))
+        grain = sched.state["grains"][key]
+    grain.update({"attempts": sched.args.max_attempts, "gate_refusals": 99})
+    assert key not in sched._eligible(1.0)
+
+    sched.merge_queue([item(1)], "without")
+    assert sched.state["grains"][key]["status"] == "withdrawn"
+    sched.merge_queue([item(1), item(2)], "with")
+
+    grain = sched.state["grains"][key]
+    assert grain["status"] == "pending" and grain["attempts"] == 0
+    assert "gate_refusals" not in grain
+    assert key in sched._eligible(1.0)
+    assert _events(sched, "requeued")[-1]["previous_attempts"] == sched.args.max_attempts
+
+
 def test_dry_run_logs_command_without_spawning(tmp_path):
     spawn = SpawnRecorder()
     sched = make_sched(tmp_path, [item(1)], spawn=spawn, dry_run=True)

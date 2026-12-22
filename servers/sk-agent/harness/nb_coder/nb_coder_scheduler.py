@@ -1367,16 +1367,21 @@ class Scheduler:
                                "retry": item.get("retry", 0)}
                 self._event("queued", key=key)
             elif g.get("status") == "withdrawn":
-                # an explicit re-add after a withdrawal is an operator decision
-                g.update({"status": "pending", "not_before": None,
+                # an explicit re-add after a withdrawal is an operator decision: its launches
+                # are counted afresh. Measured 22/12 on CoursIA#33741: re-added with the six
+                # launches of its previous life, the grain stayed `pending` and was skipped
+                # at every tick without an event, while later grains started.
+                previous = g.get("attempts", 0)
+                g.update({"status": "pending", "not_before": None, "attempts": 0,
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
+                g.pop("gate_refusals", None)
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
                 g.pop("plan_recoveries", None)
                 g.pop("deliver_from", None)
                 g.pop("delivery_recoveries", None)
                 g.pop("verify_deferrals", None)
-                self._event("requeued", key=key)
+                self._event("requeued", key=key, previous_attempts=previous)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
         self.state["queue_sha256"] = digest
