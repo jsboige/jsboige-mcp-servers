@@ -39,6 +39,18 @@ export interface ServerState {
      * backward compatibility with pre-#2427 state (and test fixtures that omit it).
      */
     lastClaudeRefreshAt?: number;
+    /**
+     * #5616: Claude sessions whose dual-write the writer refused for good
+     * (`deterministic`: PostgreSQL refuses the payload itself, the same rows
+     * would be refused at every tick). Freezing the cursor for those would hold
+     * back every other Claude session forever, so they are NOT a freeze: the
+     * cursor advances, the session is retried only when its transcript changes
+     * (new mtime past the cursor), and it is named here (taskId -> ISO instant
+     * of the last refusal) so the Worker A status can publish it. An entry
+     * leaves when a later write of that session succeeds. Optional for older
+     * test fixtures.
+     */
+    deterministicRefusedClaudeSessions?: Record<string, string>;
     // Worker B: Qdrant indexation (driven by skeleton state)
     qdrantIndexQueue: Set<string>;
     // #4352 W4: leader-published queue observability. Only the leader's queue

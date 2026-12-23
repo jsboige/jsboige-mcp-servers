@@ -94,10 +94,20 @@ export interface IUnifiedStoreWriter {
   close(): Promise<void>;
   /** Atomic upsert of conversation + messages. */
   upsertConversation(bundle: ConversationBundle): Promise<void>;
-  /** Conversation-only upsert (msg_count refresh, no message rows). */
-  upsertConversationOnly(row: ConversationRow): Promise<void>;
-  /** Batched message upsert. */
-  upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void>;
+  /**
+   * Conversation-only upsert (msg_count refresh, no message rows).
+   * #5616: RETURNS the writer's terminal state instead of swallowing it. A
+   * caller that gates a cursor or a follow-up on "written" reads `ok`; the call
+   * still never rejects.
+   */
+  upsertConversationOnly(row: ConversationRow): Promise<UnifiedStoreWriteOutcome>;
+  /**
+   * Batched message upsert. #5616: returns the terminal state (see
+   * upsertConversationOnly). A batch the server refused row by row (#5312
+   * split) answers `ok:false, reason:'deterministic'` with the refused row's
+   * error: its accepted rows are written, the refused ones are not.
+   */
+  upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<UnifiedStoreWriteOutcome>;
   /**
    * #5266 — what the store holds of these tasks: the message range (rows, max
    * seq, first/last ts) and the header's last_ts.
@@ -503,8 +513,12 @@ export class NullUnifiedStoreWriter implements IUnifiedStoreWriter {
   async init(): Promise<void> {}
   async close(): Promise<void> {}
   async upsertConversation(_bundle: ConversationBundle): Promise<void> {}
-  async upsertConversationOnly(_row: ConversationRow): Promise<void> {}
-  async upsertMessages(_rows: MessageRow[]): Promise<void> {}
+  async upsertConversationOnly(_row: ConversationRow): Promise<UnifiedStoreWriteOutcome> {
+    return { ok: false, reason: 'disabled' };
+  }
+  async upsertMessages(_rows: MessageRow[]): Promise<UnifiedStoreWriteOutcome> {
+    return { ok: false, reason: 'disabled' };
+  }
   async readMessageRanges(_taskIds: string[]): Promise<UnifiedStoreMessageRange[]> { return []; }
   async readMessageTail(_taskId: string, _limit: number): Promise<MessageRow[]> { return []; }
   async readMessagesAt(_taskId: string, _stamps: string[], _maxSeq: number): Promise<MessageRow[]> { return []; }

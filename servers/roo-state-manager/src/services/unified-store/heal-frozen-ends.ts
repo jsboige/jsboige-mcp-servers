@@ -526,8 +526,9 @@ export async function healFrozenSession(
       return report;
     }
 
-    // Apply: `upsertMessages` is best-effort — `withRetry` swallows the failure
-    // and resolves. The status is therefore decided from the store itself —
+    // Apply: `upsertMessages` is best-effort — it resolves with an outcome
+    // (`ok:false` on failure, #5616) instead of throwing, and the heal ignores
+    // the outcome. The status is therefore decided from the store itself —
     // from the PLANNED rows: what the store holds in the seq range the plan
     // occupies.
     //
@@ -992,8 +993,8 @@ export async function fillSeqGaps(
       // proof just made, so the fill is declared.
       await options.writer.upsertMessages(plan.slice(at, at + chunkRows), { provenGapFill: true });
     }
-    // `upsertMessages` is best-effort (withRetry resolves); the store is the
-    // witness. The range's own answer is exact: the planned rows are there or
+    // `upsertMessages` is best-effort (it resolves with an outcome, #5616, never
+    // throws); the store is the witness. The range's own answer is exact: the planned rows are there or
     // they are not, and the boundaries tell them from rows that merely occupy
     // the same seqs.
     const last = from + n - 1;

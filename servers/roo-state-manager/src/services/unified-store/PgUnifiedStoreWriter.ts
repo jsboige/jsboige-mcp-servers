@@ -259,6 +259,17 @@ type SplitOutcome =
   | { systematic: false; accepted: number; held: number; statements: number; refused: RefusedMessageRow[] };
 
 /**
+ * #5616 — a batch the #5312 split wrote in part: `refused` rows the server
+ * refused for good were NOT written (their accepted siblings were). The batch
+ * path turns this into the `deterministic` outcome so the caller names the
+ * session instead of reading the batch as fully written.
+ */
+interface MessageRowRefusalSummary {
+  refused: number;
+  detail: string;
+}
+
+/**
  * #5312: how a message write may fall back, and how its journal lines name
  * it. Outside a transaction a refused batch can be sent again in halves; inside
  * one it cannot — the refused statement has aborted the transaction.
@@ -333,6 +344,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
   private initialized = false;
   /** #3342: warn about NUL sanitization once per writer instance (not per cycle). */
   private nulWarned = false;
+  /**
+   * #5616: whether the current breaker opening has already left its one log
+   * line. A skipped write is not an event of its own — the opening is: the
+   * first skip of an opening says so (stderr + journal), the rest stay silent
+   * until the breaker closes or opens again after a failed probe.
+   */
+  private breakerSkipLogged = false;
   /** #5266: last time a held batch was warned about, per task — one line per task per hour. */
   private readonly appendHoldWarnedAt = new Map<string, number>();
   /** #5278: last time a pre-anchor skip was warned about, per task — same budget. */
@@ -623,8 +641,13 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     }, 1 + bundle.messages.length); // #5330: the header row + its messages
   }
 
-  async upsertConversationOnly(row: ConversationRow): Promise<void> {
-    await this.withRetry('upsertConversationOnly', async () => {
+  /**
+   * #5616: the outcome is RETURNED (withRetryResult, not the void withRetry) so
+   * a caller that gates a cursor on "written" — the Worker A Claude cursor —
+   * can tell a stored row from a refused batch. Still never rejects.
+   */
+  async upsertConversationOnly(row: ConversationRow): Promise<UnifiedStoreWriteOutcome> {
+    return this.withRetryResult('upsertConversationOnly', async () => {
       if (!this.pool) await this.init(); // #2816: no path calls init() explicitly — self-init on first use
       if (!this.pool) throw new Error('Pool not initialized');
       const client = await this.pool.connect();
@@ -638,15 +661,20 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     });
   }
 
-  async upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<void> {
-    if (rows.length === 0) return;
+  /**
+   * #5616: the outcome is RETURNED (withRetryResult, not the void withRetry) —
+   * see upsertConversationOnly. An empty row list writes nothing and answers
+   * `written`: there was nothing to lose. Still never rejects.
+   */
+  async upsertMessages(rows: MessageRow[], options?: UpsertMessagesOptions): Promise<UnifiedStoreWriteOutcome> {
+    if (rows.length === 0) return { ok: true, reason: 'written' };
 
     // #5322: the caller's declaration is the only thing that lets a row land
     // inside an inner hole. Read once, here: a retry below repeats the same
     // decision.
     const provenGapFill = options?.provenGapFill === true;
 
-    await this.withRetry('upsertMessages', async () => {
+    return this.withRetryResult('upsertMessages', async () => {
       if (!this.pool) await this.init(); // #2816: no path calls init() explicitly — self-init on first use
       if (!this.pool) throw new Error('Pool not initialized');
       const client = await this.pool.connect();
@@ -654,11 +682,23 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       // retry engine: the halves a split took before that are written.
       const written: WrittenSubstituted = new Map();
       try {
-        await this.upsertMessagesRows(client, rows, provenGapFill, {
+        const splitRefusal = await this.upsertMessagesRows(client, rows, provenGapFill, {
           splitRefusedBatch: true,
           handedRows: rows.length,
           label: 'upsertMessages',
         }, written);
+        // #5616: a row the server refused for good (#5312 split) was NOT written —
+        // the batch answers `deterministic`, not `written`, so the caller names the
+        // session instead of advancing as if nothing had been lost. The batch's own
+        // metrics stay a success: the accepted rows were written and the refused
+        // ones are counted in messageRowsRefused (the #5312 contract).
+        if (splitRefusal) {
+          return {
+            ok: false,
+            reason: 'deterministic',
+            detail: splitRefusal.detail,
+          } satisfies UnifiedStoreWriteOutcome;
+        }
       } finally {
         client.release();
         // Never throws (`countSubstituted`): it cannot keep the client from being released above.
@@ -2825,17 +2865,19 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     mode: MessageWriteMode = PgUnifiedStoreWriter.IN_TRANSACTION,
     /** #5312: receives, per task, the lone surrogates of the rows a statement the server took carried. */
     written: WrittenSubstituted = new Map(),
-  ): Promise<void> {
+  ): Promise<MessageRowRefusalSummary | null> {
     // #2427 client-side: skip what the store already holds. An empty result means the whole
     // batch was redundant -- the common case for a conversation re-scanned by the 2-min
     // refresh worker, and the reason nothing is sent at all in that case.
     // #5312: the rows the store already holds and the batch sends again.
     const storedAgain = new Set<MessageRow>();
     const rows = await this.selectNewMessageRows(client, allRows, provenGapFill, storedAgain);
-    if (rows.length === 0) return;
+    if (rows.length === 0) return null;
 
     // Batch insert using UNNEST for efficiency (up to 100x faster than individual INSERTs)
     const bound = this.bindMessageRows(rows, storedAgain);
+    // #5616: rows the server refused individually in the #5312 split — NOT written.
+    let splitRefused: MessageRowRefusalSummary | null = null;
     try {
       await this.sendMessages(client, bound, 0, rows.length);
       PgUnifiedStoreWriter.markTaken(bound, 0, rows.length);
@@ -2855,11 +2897,16 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         `accepted=${split.accepted} refused=${split.refused.length} held=${split.held} statements=${split.statements}`,
       );
       for (const { row, error } of split.refused) this.traceRefusedRow(row, error, mode.label);
+      splitRefused = {
+        refused: split.refused.length,
+        detail: split.refused[0]?.error.message ?? refusal.message,
+      };
     } finally {
       // #5312: also when the write is thrown back to the retry engine above —
       // the halves taken before that are written.
       this.collectWritten(bound, written);
     }
+    return splitRefused;
   }
 
   /**
@@ -3146,7 +3193,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       this.metrics.upsertsFailed++;
       const state = this.breaker.getState();
       const detail = `circuit breaker ${state}`;
-      console.warn(`[PgUnifiedStoreWriter] Circuit breaker ${state}, skipping ${label}`);
+      // #5616: one line per OPENING of the breaker, not one per skipped call.
+      // Nothing reached the server, so this is not a refused batch — but a
+      // session lost while the breaker is open used to leave no trace at all.
+      if (!this.breakerSkipLogged) {
+        this.breakerSkipLogged = true;
+        console.warn(`[PgUnifiedStoreWriter] Circuit breaker ${state}, skipping ${label}`);
+        this.traceRefusedBatch('breaker-skip', label, new Error(detail), rows, undefined, key);
+      }
       return toFailure('breaker-skip', detail);
     }
 
@@ -3155,6 +3209,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       try {
         const outcome = await fn();
         this.breaker.recordSuccess();
+        this.breakerSkipLogged = false;
         this.metrics.upsertsSuccess++;
         return outcome ?? toWritten();
       } catch (err) {
@@ -3194,6 +3249,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
 
     if (this.breaker.getState() === 'OPEN') {
       this.metrics.breakerOpens++;
+      // #5616: a new opening (or a failed half-open probe) — the next skip
+      // leaves its own line.
+      this.breakerSkipLogged = false;
     }
 
     // Best-effort: log error but do NOT throw (writer failure never blocks caller)
@@ -3221,8 +3279,14 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * millisecond) on the lines that follow it.
    *
    * Both terminal states PG answered for are traced: `deterministic` (SQLSTATE
-   * class 22, sent once) and `exhausted` (sent `maxRetries + 1` times). A
-   * breaker-skip is not: nothing reached the server.
+   * class 22, sent once) and `exhausted` (sent `maxRetries + 1` times).
+   *
+   * #5616: a `breaker-skip` is traced too, ONCE PER OPENING of the breaker (the
+   * first skipped write of the opening, the moment `breakerSkipLogged` flips):
+   * nothing reached the server, so the line carries `reason=breaker-skip` and
+   * the breaker state instead of a server message. Before this it left no
+   * durable trace at all — a session lost while the breaker was open could not
+   * be attributed.
    *
    * `rows` is what the caller handed over — null when it hands over no row
    * list (a single row, a purge whose rows the server selects itself). It is
@@ -3263,7 +3327,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * writing the same dashboards, attributed to no dashboard at all.
    */
   private traceRefusedBatch(
-    reason: Exclude<RetryFailureReason, 'breaker-skip'>,
+    reason: RetryFailureReason,
     label: string,
     error: Error,
     rows: number | null,
