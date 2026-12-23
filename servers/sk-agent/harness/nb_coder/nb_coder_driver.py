@@ -8883,22 +8883,31 @@ def _rust_hygiene():
 
 
 def seal_rust_tails(nb_path: Path, rec: dict, stage: str) -> list[int]:
-    """Before an execution of a port in creation mode: `;` after the last block of a Rust cell
-    when that block is worth `()`. The gate `unit-result` asked the model for that one
-    character, a paid round at a time, and grains still died on it (22/12: #33659 after its
-    repair rounds; #33656, #33658 and #33660 at the verifier, the `()` beside a figure).
-    An edited notebook is left alone: its other cells are not ours to touch."""
+    """Before an execution of a port in creation mode: drop trailing lines made only of `;`
+    after a `;`-ending statement (measured 23/12, CoursIA#33971 cell 13: evcxr reported
+    only `unnecessary trailing semicolon` and hid the real error), then `;` after the last
+    block of a Rust cell when that block is worth `()`. The gate `unit-result` asked the
+    model for that one character, a paid round at a time, and grains still died on it
+    (22/12: #33659 after its repair rounds; #33656, #33658 and #33660 at the verifier, the
+    `()` beside a figure). An edited notebook is left alone: its other cells are not ours
+    to touch."""
     if not rec.get("create_mode"):
         return []
     try:
         if (_kernel_language(nb_path) or "").lower() != "rust":
             return []
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        cells = _rust_hygiene().seal_unit_tails(nb)
-        if cells:
+        mod = _rust_hygiene()
+        stray = mod.drop_stray_semicolon_lines(nb)
+        cells = mod.seal_unit_tails(nb)
+        if stray or cells:
             nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
                                encoding="utf-8")
-            rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
+            if stray:
+                rec.setdefault("stray_semicolons", []).append(
+                    {"stage": stage, "cells": stray})
+            if cells:
+                rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
         return cells
     except (OSError, ValueError) as e:
         rec.setdefault("unit_tails", []).append(

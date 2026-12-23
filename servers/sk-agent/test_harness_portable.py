@@ -194,6 +194,7 @@ BORN_HERE = [
     "nb_coder/test_nb_coder_revise_not_rejected.py",
     "nb_coder/test_nb_coder_rust_prompt_hygiene.py",
     "nb_coder/test_nb_coder_rust_side.py",
+    "nb_coder/test_nb_coder_stray_semicolon.py",
     "nb_coder/test_nb_coder_twin_layout.py",
     "nb_coder/test_nb_coder_worktree_resilience.py",
 ]
