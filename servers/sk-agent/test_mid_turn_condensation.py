@@ -66,6 +66,8 @@ from sk_context_condensation import (
     CondensationConfig,
     ContextCondenser,
     _DEFAULT_CHARS_PER_TOKEN,
+    _estimate_context_tokens,
+    _message_tokens,
 )
 
 TOOL_NAME = "probe-big"
@@ -664,3 +666,96 @@ async def test_condensed_turn_leaves_a_thread_whose_tool_messages_pair(tmp_path,
         assert any(
             r == f"round-{last}" or r.startswith(f"round-{last}-") for r in results
         ), f"turn {turn_no}: the thread lost the turn's tool rounds"
+
+
+# ---------------------------------------------------------------------------
+# Unit: the real prompt_tokens anchors the context size (#4816, decision 23/12)
+# ---------------------------------------------------------------------------
+
+
+def _history_with_real_prompt(prompt_tokens: int | None) -> ChatHistory:
+    """History tiny by its own estimate, whose last response carries usage.
+
+    Own estimate: ~ (1 + 40 + 400 + 400) chars / 4 ≈ 210 tokens — far
+    below the 2 000-token trigger (50% of a 4 000-token window). The
+    backend's real prompt_tokens sits on the assistant tool-call message.
+    """
+    history = ChatHistory()
+    history.add_message(
+        ChatMessageContent(role=AuthorRole.USER, items=[TextContent(text="u" * 40)])
+    )
+    metadata = (
+        {"usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5}}
+        if prompt_tokens is not None
+        else {}
+    )
+    history.add_message(
+        ChatMessageContent(
+            role=AuthorRole.ASSISTANT,
+            items=[
+                FunctionCallContent(
+                    id="c1", name=TOOL_NAME, arguments='{"n": 1, "pad": "' + "a" * 380 + '"}'
+                )
+            ],
+            metadata=metadata,
+        )
+    )
+    history.add_message(
+        ChatMessageContent(
+            role=AuthorRole.TOOL,
+            items=[FunctionResultContent(function_name=TOOL_NAME, result="r" * 400)],
+        )
+    )
+    return history
+
+
+def test_estimate_uses_real_prompt_tokens_plus_messages_after():
+    messages = list(_history_with_real_prompt(30_000).messages)
+    # The real figure covers every message before the response; only the
+    # response and what follows it are estimated.
+    assert _estimate_context_tokens(messages) == 30_000 + sum(
+        _message_tokens(m) for m in messages[-2:]
+    )
+    assert sum(_message_tokens(m) for m in messages) < 2_000
+
+
+def test_estimate_without_real_figure_is_the_char_estimate():
+    messages = list(_history_with_real_prompt(None).messages)
+    assert _estimate_context_tokens(messages) == sum(
+        _message_tokens(m) for m in messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_condense_starts_on_real_prompt_tokens_above_threshold():
+    """The closing test of #4816 (decision 23/12): own estimate below the
+    threshold, real prompt_tokens above it → condensation starts. Fails on
+    the char/4-only code (which saw ~210 tokens and returned no-op)."""
+    condenser = ContextCondenser(
+        config=CondensationConfig(enabled=True, trigger_fraction=0.5)
+    )
+    history = _history_with_real_prompt(30_000)
+
+    metrics = await condenser.maybe_condense_live(
+        history, model_context_window=4_000
+    )
+
+    assert metrics.triggered, "real prompt_tokens above threshold was ignored"
+    assert metrics.reason == "trigger_fraction=0.5"
+    assert metrics.total_tokens_in >= 30_000
+
+
+@pytest.mark.asyncio
+async def test_live_condense_keeps_estimate_when_no_usage_reported():
+    condenser = ContextCondenser(
+        config=CondensationConfig(enabled=True, trigger_fraction=0.5)
+    )
+    history = _history_with_real_prompt(None)
+    before = list(history.messages)
+
+    metrics = await condenser.maybe_condense_live(
+        history, model_context_window=4_000
+    )
+
+    assert not metrics.triggered
+    assert history.messages == before

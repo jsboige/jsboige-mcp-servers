@@ -440,6 +440,52 @@ def _message_tokens(message: ChatMessageContent) -> int:
     return int(_message_chars(message) / _DEFAULT_CHARS_PER_TOKEN)
 
 
+def _usage_prompt_tokens(message: ChatMessageContent) -> int | None:
+    """The backend's real ``prompt_tokens`` on a completion message, or None.
+
+    Semantic Kernel attaches ``metadata["usage"]`` to every completion
+    message (the assistant message, tool calls included); the value is a
+    ``CompletionUsage`` or a plain dict depending on the connector. A
+    zero or unreadable figure counts as absent.
+    """
+    meta = getattr(message, "metadata", None)
+    usage = meta.get("usage") if isinstance(meta, dict) else None
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        raw = usage.get("prompt_tokens")
+    else:
+        raw = getattr(usage, "prompt_tokens", None)
+    try:
+        prompt = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        prompt = None
+    return prompt if prompt and prompt > 0 else None
+
+
+def _estimate_context_tokens(messages: list[ChatMessageContent]) -> int:
+    """Context size in tokens: the real prompt figure when one is known.
+
+    #4816: the char/4 estimate only sees the messages. The system prompt
+    and the tool schemas are not messages, so on a turn with tools the
+    estimate runs ~31 000 tokens low (measured by po-2023, 13/12). The
+    backend already counts them: every completion carries its request's
+    ``prompt_tokens``. When the history holds such a message, that figure
+    is the starting point — it covers every message before the response
+    — and the char/4 estimate is added only for the messages from that
+    response onward (the response itself is re-sent in the next request).
+    Without the figure, the estimate is the sum over all messages, as
+    before.
+    """
+    for idx in range(len(messages) - 1, -1, -1):
+        prompt_tokens = _usage_prompt_tokens(messages[idx])
+        if prompt_tokens is not None:
+            return prompt_tokens + sum(
+                _message_tokens(m) for m in messages[idx:]
+            )
+    return sum(_message_tokens(m) for m in messages)
+
+
 def _has_text_or_call(message: ChatMessageContent) -> bool:
     """True when the message carries text or a tool call (not result-only)."""
     return any(
@@ -623,8 +669,7 @@ class ContextCondenser:
         """
         start = time.monotonic()
         messages = _thread_messages(thread)
-        total_chars = sum(_message_chars(m) for m in messages)
-        total_tokens = sum(_message_tokens(m) for m in messages)
+        total_tokens = _estimate_context_tokens(messages)
 
         trigger, reason = self._should_trigger(
             total_tokens=total_tokens,
@@ -725,7 +770,7 @@ class ContextCondenser:
                 total_duration_s=time.monotonic() - start,
             )
         messages = list(msgs)
-        total_tokens = sum(_message_tokens(m) for m in messages)
+        total_tokens = _estimate_context_tokens(messages)
         trigger, reason = self._should_trigger(
             total_tokens=total_tokens,
             context_window=model_context_window,
