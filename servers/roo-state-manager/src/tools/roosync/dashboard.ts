@@ -10291,6 +10291,24 @@ export interface DashboardRequestEcho {
   intercomLimit?: number | null;
 }
 
+/**
+ * #5342 — what a read left out of the intercom. Present only when something was
+ * left out, and placed BEFORE `data`: a cut output keeps its first keys (#5042).
+ */
+export interface DashboardReadTruncation {
+  servedMessages: number;
+  /** Length of the list the page was taken from (after mentionsOnly). */
+  totalMessages: number;
+  /** Characters served, counted as in `sizes` (content + 110 per message). */
+  servedChars: number;
+  /** null = no character budget on this read. */
+  budgetChars: number | null;
+  olderOmitted: number;
+  newerOmitted: number;
+  /** Same call with this `messageEnd` serves the older page; null = nothing older. */
+  resume: { messageEnd: number } | null;
+}
+
 /** Size metrics for dashboard content */
 export interface DashboardSizes {
   statusLength: number;
@@ -10320,6 +10338,8 @@ export interface DashboardResult {
   type: string;
   request?: DashboardRequestEcho;
   sizes?: DashboardSizes;
+  /** #5342 — absent when the read left nothing out. */
+  truncation?: DashboardReadTruncation;
   data?: Partial<Dashboard>;
   messageCount?: number;
   condensed?: boolean;
@@ -10667,6 +10687,102 @@ function buildSizes(dashboard: Dashboard): DashboardSizes {
     hardCapBytes: MAX_DASHBOARD_SIZE_BYTES,
     utilizationPct: Math.round((totalLength / MAX_DASHBOARD_SIZE_BYTES) * 1000) / 10
   };
+}
+
+/** #5342 — intercom characters a markdown read serves unless `maxChars` says otherwise. */
+export const DEFAULT_READ_INTERCOM_CHARS = 8000;
+
+/** #5342 — omitted messages listed one per line; beyond, only their number is given. */
+const MAX_LISTED_OMITTED = 40;
+
+/**
+ * #5342 — the page of messages a read serves: from `messageEnd` back, whole
+ * messages, no gap, until `intercomLimit` or the character budget is reached. No
+ * gap is what makes `resume` true. The newest message of the page is always served,
+ * whatever its size, so a page is never empty and paging always advances.
+ *
+ * A `json` read keeps no default budget: programs read it (escalations organ,
+ * question collector), and a silent cut there would read as "nothing to report".
+ */
+function selectReadPage(
+  candidates: IntercomMessage[],
+  args: DashboardArgs
+): { messages: IntercomMessage[]; truncation?: DashboardReadTruncation } {
+  const total = candidates.length;
+  const end = args.messageEnd ?? total;
+  if (end > total) {
+    throw new Error(
+      `messageEnd (${end}) dépasse la liste (${total} message(s)) : le tableau a été condensé ` +
+      `depuis la page précédente. Relire sans messageEnd.`
+    );
+  }
+  const floor = args.intercomLimit ? Math.max(0, end - args.intercomLimit) : 0;
+  const budget = args.maxChars ?? (args.format === 'json' ? 0 : DEFAULT_READ_INTERCOM_CHARS);
+
+  let first = end;
+  let servedChars = 0;
+  while (first > floor) {
+    const cost = candidates[first - 1].content.length + 110;
+    if (budget > 0 && first < end && servedChars + cost > budget) break;
+    servedChars += cost;
+    first--;
+  }
+
+  const messages = candidates.slice(first, end);
+  if (messages.length === total) return { messages };
+  return {
+    messages,
+    truncation: {
+      servedMessages: messages.length,
+      totalMessages: total,
+      servedChars,
+      budgetChars: budget > 0 ? budget : null,
+      olderOmitted: first,
+      newerOmitted: total - end,
+      resume: first > 0 ? { messageEnd: first } : null
+    }
+  };
+}
+
+/**
+ * #5342 — head of the Intercom section when the page is partial: how to get the
+ * rest, then one line per older message (position, time, lane, first line), so a
+ * lane sees what it did not get and can ask for that message alone.
+ */
+function buildTruncationNotice(
+  candidates: IntercomMessage[],
+  t: DashboardReadTruncation,
+  machineId: string,
+  workspaceId: string
+): string {
+  const lines = [
+    `> **${t.servedMessages} message(s) servi(s) sur ${t.totalMessages}** (${t.servedChars} caractères` +
+    `${t.budgetChars !== null ? `, plafond ${t.budgetChars}` : ''}).` +
+    `${t.newerOmitted > 0 ? ` ${t.newerOmitted} plus récent(s) : relire sans \`messageEnd\`.` : ''}`
+  ];
+  if (t.resume) {
+    lines.push(
+      `> Page plus ancienne : même appel avec \`messageEnd:${t.resume.messageEnd}\`. ` +
+      `Un seul message n : \`messageEnd:n, intercomLimit:1\`. Tout : \`maxChars:0\`.`,
+      '',
+      `Messages plus anciens, non servis ici :`,
+      ''
+    );
+    const oldestListed = Math.max(0, t.olderOmitted - MAX_LISTED_OMITTED);
+    for (let i = t.olderOmitted - 1; i >= oldestListed; i--) {
+      const msg = candidates[i];
+      const firstLine = (msg.content.split('\n').find(l => l.trim() !== '') ?? '').replace(/^[\s#>*-]+/, '');
+      const title = firstLine.length > 110 ? `${firstLine.slice(0, 110)}…` : firstLine;
+      const mine = isMentioned(parseMentions(msg.content), machineId, workspaceId);
+      lines.push(
+        `- ${i + 1} · ${msg.timestamp.slice(0, 16)}Z · ${msg.author.machineId}|${msg.author.workspace} · ` +
+        `${title} (${msg.content.length} c.)${mine ? ' **← vous mentionne**' : ''}`
+      );
+    }
+    if (oldestListed > 0) lines.push(`- … et ${oldestListed} message(s) plus ancien(s).`);
+  }
+  lines.push('');
+  return lines.join('\n');
 }
 
 /**
@@ -11144,7 +11260,8 @@ function buildMarkdownOutput(
   section: 'status' | 'intercom' | 'all' | 'pinned',
   filteredMessages?: IntercomMessage[],
   pinnedView?: PinnedView | null,
-  pinnedRender?: { index: boolean; machine: string; workspace: string }
+  pinnedRender?: { index: boolean; machine: string; workspace: string },
+  intercomNotice?: string
 ): string {
   const parts: string[] = [];
 
@@ -11217,6 +11334,7 @@ function buildMarkdownOutput(
   if (section === 'intercom' || section === 'all') {
     const messages = filteredMessages ?? dashboard.intercom.messages;
     parts.push('\n## Intercom\n');
+    if (intercomNotice) parts.push(intercomNotice);
     if (messages.length === 0) {
       parts.push('*Aucun message.*');
     } else {
@@ -11416,34 +11534,34 @@ async function handleRead(
       logger.warn('Auto-ACK write failed', { key, error: String(err) });
     }
   }
-  // intercomLimit is kept as an optional safety net but defaults to returning ALL messages.
-  // The dashboard should stay under 50KB thanks to size-based condensation,
-  // so agents always see the full picture without needing to paginate.
-  const intercomLimit = args.intercomLimit;
   let data: Partial<Dashboard> = {};
 
   if (readSection === 'status' || readSection === 'all') {
     data.status = dashboard.status;
   }
+  let truncation: DashboardReadTruncation | undefined;
+  let intercomNotice: string | undefined;
   if (readSection === 'intercom' || readSection === 'all') {
-    let messages = dashboard.intercom.messages;
+    let candidates = dashboard.intercom.messages;
 
-    // mentionsOnly must filter the full history BEFORE the slice, otherwise
-    // intercomLimit takes the raw tail and older mentions vanish silently.
+    // mentionsOnly must filter the full history BEFORE the page is taken, otherwise
+    // the page is cut from the raw tail and older mentions vanish silently.
     if (args.mentionsOnly) {
-      messages = messages.filter(msg => {
+      candidates = candidates.filter(msg => {
         const mentions = parseMentions(msg.content);
         return isMentioned(mentions, resolvedMachineId, resolvedWorkspace);
       });
     }
 
-    if (intercomLimit) {
-      messages = messages.slice(-intercomLimit);
+    const page = selectReadPage(candidates, args);
+    truncation = page.truncation;
+    if (truncation && args.format !== 'json') {
+      intercomNotice = buildTruncationNotice(candidates, truncation, resolvedMachineId, resolvedWorkspace);
     }
 
     data.intercom = {
       ...dashboard.intercom,
-      messages
+      messages: page.messages
     };
   }
   if (readSection === 'all') {
@@ -11463,6 +11581,7 @@ async function handleRead(
     type: args.type!,
     request: requestEcho,
     sizes: buildSizes(dashboard),
+    ...(truncation ? { truncation } : {}),
     data,
     messageCount: dashboard.intercom.messages.length
   };
@@ -11529,7 +11648,8 @@ async function handleRead(
       readSection,
       data.intercom?.messages,
       pinnedView,
-      pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined
+      pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined,
+      intercomNotice
     );
   }
 

@@ -1146,7 +1146,9 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
             'error_texts', 'tool_name',
         ]);
         expect(Object.keys(propsOf(roosyncDashboardDefinition))).toEqual([
-            'action', 'type', 'machineId', 'workspace', 'section', 'intercomLimit', 'mentionsOnly', 'format',
+            'action', 'type', 'machineId', 'workspace', 'section', 'intercomLimit',
+            'maxChars', 'messageEnd', // roo-extensions#5342, a bounded and paged read
+            'mentionsOnly', 'format',
             'content', 'author', 'createIfNotExists', 'messageId', 'tags', 'since', 'aggregate', 'teamStage',
             'teamStageData', 'mentions', 'crossPost', 'archiveFile', 'sourceKey', 'deleteSource', 'baseline',
             'outputDir', 'mode',
@@ -1195,6 +1197,9 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(p.deleteSource?.description).toContain('default true');
         expect(p.baseline?.description).toContain('default: myia-ai-01');
         expect(p.intercomLimit?.description).toContain('default: all');
+        expect(p.maxChars?.description).toContain('markdown default 8000, json none');
+        expect(p.maxChars?.description).toContain('0 = no limit');
+        expect(p.messageEnd?.description).toContain('1 = oldest');
         expect(p.outputDir?.description).toContain('<repo>/outputs');
         expect(p.mode?.description).toContain('default replace');
         expect(p.aggregate?.description).toContain('no bodies');
