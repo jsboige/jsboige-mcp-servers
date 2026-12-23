@@ -7,7 +7,7 @@ import { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { toUnifiedTask } from '../../types/unified-task.js';
 import { getQdrantClient } from '../../services/qdrant.js';
 import { getEmbeddingQueryClient, getEmbeddingModel } from '../../services/openai.js';
-import { handleSearchTasksSemanticFallback } from './search-fallback.tool.js';
+import { handleSearchTasksSemanticFallback, SearchFallbackArgs } from './search-fallback.tool.js';
 import { getHostIdentifier, splitChunkId } from '../../services/task-indexer/ChunkExtractor.js';
 import { resetEmbeddingCircuitBreaker as resetWriteCircuitBreaker } from '../../services/task-indexer/VectorIndexer.js';
 import { parseFilterDate, isWithinDateRange } from '../../utils/date-filters.js';
@@ -2383,6 +2383,23 @@ export const searchTasksByContentTool = {
             }
         }
 
+        // #5707: the text fallback receives what the caller asked for on EVERY path. The
+        // three calls below used to pass the query and the workspace only, so an open
+        // breaker returned every match (216 results, 102 KB, for max_results: 3).
+        // Same rules as the fallback of roosync-search.tool.ts (#2548, #2920, #936).
+        const textFallbackArgs: SearchFallbackArgs = {
+            query: args.search_query,
+            workspace: args.workspace,
+            source: args.source,
+            max_results: Math.min(Math.max(args.max_results || 10, 1), 100),
+            offset: args.offset,
+            // Only the filters that text mode cannot evaluate; the three below are applied.
+            filters_requested: !!(args.chunk_type || args.role || args.tool_name || args.model || args.exclude_tool_results),
+            has_errors: args.has_errors,
+            start_date: args.start_date,
+            end_date: args.end_date
+        };
+
         // #1232: Circuit breaker — if embedding API failed recently, skip directly to text fallback
         const now = Date.now();
         if (lastEmbeddingFailureTime > 0 && (now - lastEmbeddingFailureTime) < EMBEDDING_CIRCUIT_BREAKER_TTL_MS) {
@@ -2390,7 +2407,7 @@ export const searchTasksByContentTool = {
             console.warn(`[WARN] #1232: Embedding circuit breaker active, skipping semantic search (${Math.ceil(remainingMs / 1000)}s remaining). Using text fallback.`);
             try {
                 const fallbackResult = await fallbackHandler(
-                    { query: args.search_query, workspace: args.workspace },
+                    textFallbackArgs,
                     conversationCache
                 );
                 // #1496/#4880: Tag fallback results so callers know semantic was skipped,
@@ -2421,7 +2438,7 @@ export const searchTasksByContentTool = {
             console.warn(`[WARN] #4880: Qdrant search circuit breaker active, skipping semantic search (${remainingSec}s remaining). Using text fallback.`);
             try {
                 const fallbackResult = await fallbackHandler(
-                    { query: args.search_query, workspace: args.workspace },
+                    textFallbackArgs,
                     conversationCache
                 );
                 const enriched = injectFallbackMeta(fallbackResult, 'qdrant_circuit_breaker_active', {
@@ -3428,7 +3445,7 @@ export const searchTasksByContentTool = {
             // Fallback vers la recherche textuelle simple (legacy — default path)
             try {
                 const fallbackResult = await fallbackHandler(
-                    { query: args.search_query, workspace: args.workspace },
+                    textFallbackArgs,
                     conversationCache
                 );
 
