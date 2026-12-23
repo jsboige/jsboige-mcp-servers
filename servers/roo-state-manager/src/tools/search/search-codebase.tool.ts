@@ -155,6 +155,34 @@ const VARIANT_LIVENESS_PROBE_TIMEOUT_MS = resolveVariantLivenessTimeout(process.
 /** #4863: bounds each ws-writer sentinel probe (shared with the probe module's env contract). */
 const WRITER_SENTINEL_PROBE_TIMEOUT_MS = resolveWriterProbeTimeout(process.env.WRITER_SENTINEL_PROBE_TIMEOUT_MS);
 
+/**
+ * #5655: a claimed corpus whose LAST writer pass is older than this is flagged.
+ * The sentinel's `since` is rewritten at every non-dry pass (claimWsWriter, now()),
+ * so its age is the age of the last writer pass — `claimed` alone says nothing
+ * about freshness (a corpus 15 days old was served without a word about its age).
+ */
+const WRITER_AGE_WARN_HOURS = 48;
+
+/**
+ * #5655: milliseconds since the last writer pass recorded in the ws-writer
+ * sentinel, or null when `since` is missing / unparsable — an unknown age is
+ * never read as a fresh one.
+ */
+function writerPassAgeMs(signal: Pick<WsWriterSignal, 'since'>, nowMs: number = Date.now()): number | null {
+	const sinceMs = Date.parse(signal.since ?? '');
+	return Number.isFinite(sinceMs) ? nowMs - sinceMs : null;
+}
+
+/**
+ * #5655: the exact call that re-indexes a frozen (WRITER-LESS) or stale corpus.
+ * `index_code_ws` is a dry run by default; the report is read, then the same
+ * call with `dry_run:false` writes. `hash_path_prefix` is the absolute writer
+ * path prefix Zoo hashed under (the reference corpus: d:\dev\roo-extensions).
+ */
+function writerRemedy(workspace: string): string {
+	return `roosync_indexing(action:"index_code_ws", workspace:"${workspace}", hash_path_prefix:"<path as it was hashed>") — a dry run by default: read its report, then call it again with dry_run:false to write. hash_path_prefix is the absolute writer path prefix Zoo hashed under (on the reference corpus: d:\\dev\\roo-extensions); a wrong prefix is refused by evidence.`;
+}
+
 // ─── #4880: the content-match resolution cache ────────────────────────────────
 // Measured ai-01, 23/11 13:20Z (read-only): for the workspace `d:/roo-extensions` NO
 // `ws-*` collection matches any of the 4 hash spellings (each answers 404 in <30 ms),
@@ -2583,6 +2611,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			? contentMatchDetails?.writer
 			: writerSignals?.get(collectionName);
 
+		// #5655: claimed is not fresh. The sentinel's `since` ages on every non-dry
+		// pass; older than WRITER_AGE_WARN_HOURS the response cites the writer and the
+		// age in hours, plus the exact call that refreshes the corpus.
+		const writerAgeMs = servedWriter ? writerPassAgeMs(servedWriter) : null;
+		const writerAgeHours = writerAgeMs !== null ? Math.floor(writerAgeMs / 3_600_000) : null;
+		const writerAgeStale = writerAgeMs !== null && writerAgeMs > WRITER_AGE_WARN_HOURS * 3_600_000;
+		const writerAgeWarning = servedWriter && writerAgeStale
+			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(workspace)}`
+			: undefined;
+
 		// 7. Construire la réponse
 		const writerProbed = collectionResolvedBy === 'content-match'
 			? isWriterSignalEnabled() && contentMatchDetails !== undefined
@@ -2613,7 +2651,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				},
 			} : {}),
 			...(servedWriter === null ? {
-				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine.`,
+				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine: ${writerRemedy(workspace)}`,
+			} : writerAgeWarning ? {
+				// #5655: a claimed corpus can still be stale — the warning names the writer
+				// and the age of its last pass, and the call that refreshes it.
+				writer_warning: writerAgeWarning,
 			} : writerProbed && !servedWriter && existingVariants.length > 1 ? {
 				// #4863 closure criterion: 'undecidable' (sentinel probe failed on the served
 				// collection) with several variants must ALSO carry a human-readable warning —
