@@ -63,6 +63,33 @@ Paths are relative to `servers/roo-state-manager/`.
 - `includeCss` (#3178): opt-in, default false — CSS is included in HTML output only when
   asked.
 
+### Identifiers — which `list` ids open where, and with which `source` (#5233, #5234)
+
+- **Only the ids `list` prints are accepted**, verbatim:
+  - Claude sessions: `claude-<project>--<sessionUuid>` (one line per session, #937), where
+    `<project>` is the session directory name (`c--dev-roo-extensions`). A legacy
+    `claude-<project>` line (no session suffix) still opens, as the whole project.
+  - Roo/Zoo tasks: the task id `list` prints — the directory name under
+    `<storage>/tasks/` (a UUID for Roo tasks).
+  - Synthetic condensation summaries: `_cond-<dashboard key>-<stamp>` — last bullet.
+- **A Claude session's UUID alone is not an id.** `list` never returns it; `view` answers
+  `Task with ID '…' not found in cache.`; `summarize` with `source: "claude"` answers
+  `Conversation avec taskId … introuvable`. `view` takes the id as `task_id` (`taskId` is
+  the `summarize` alias and `view` refuses it, #3173); `summarize` takes `taskId` (or
+  `task_id`).
+- **`summarize` `source`**: omitted or `roo` reads the Roo/Zoo cache — a `claude-…` id is
+  resolved from the Claude store, then Tier 3, then the PG copy; `claude` opens only a
+  `claude-<project>` id whose project owns it locally (or its PG copy) — no other project
+  is scanned, a mismatch is « introuvable » (#5233, measured 12/12: a bare UUID rendered
+  an empty trace of another task); `all` resolves by prefix (`claude-` → claude, else roo).
+- **Synthetic condensation tasks** (`_cond-<dashboard key>-<stamp>`, #2825 volet A) are the
+  archives a dashboard fallback truncation writes for the indexer — not conversations.
+  `list` leaves them out of every result, `source: "all"` included, and returns them only
+  for `source: "condensation"`, each with `source: "condensation"` (never `zoo`). `view`
+  and `summarize` refuse them and name the dashboard archive to read instead
+  (`roosync_dashboard`, `action: "read_archive"`, `archiveFile`). `source: "condensation"`
+  on any action other than `list` is a validation error, not a silent fallback.
+
 ---
 
 <a id="roosync-dashboard"></a>

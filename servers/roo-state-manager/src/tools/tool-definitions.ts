@@ -95,7 +95,8 @@ export const conversationBrowserDefinition = {
             // --- summarize ---
             summarize_type: { type: 'string', enum: ['trace', 'cluster'], description: "trace=stats/timeline, cluster=parent-child." },
             taskId: { type: 'string' },
-            source: { type: 'string', enum: ['roo', 'claude', 'all'] },
+            // #5234 — [list] 'condensation' rend les seules tâches synthétiques `_cond-*` (exclues par défaut) ; refusé par les autres actions.
+            source: { type: 'string', enum: ['roo', 'claude', 'all', 'condensation'], description: '[list/summarize] roo (défaut), claude, all ; [list] condensation = tâches synthétiques _cond-* seules.' },
             filePath: { type: 'string' },
             summarize_output_format: { type: 'string', enum: ['markdown', 'html', 'json'] },
             detailLevel: { type: 'string', enum: ['Full', 'NoTools', 'NoToolParams', 'Compact', 'NoResults', 'Messages', 'Summary', 'UserOnly'], description: "NoTools = alias of Compact; NoToolParams masks tool params, keeps results." },

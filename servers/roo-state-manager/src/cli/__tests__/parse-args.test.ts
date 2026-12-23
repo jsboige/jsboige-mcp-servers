@@ -105,6 +105,11 @@ describe('rsm parseArgs', () => {
                 .toMatchObject({ ok: true, kind: 'list', args: { limit: 3, sortBy: 'totalSize' } });
         });
 
+        it('#5234 --source condensation is whitelisted, like the MCP list filter', () => {
+            expect(parseArgs(['conversation-browser', 'list', '--source=condensation']))
+                .toMatchObject({ ok: true, kind: 'list', args: { source: 'condensation' } });
+        });
+
         it('a boolean flag is true when bare, and takes true|false', () => {
             expect(parseArgs(['conversation-browser', 'list', '--pending-subtask-only']))
                 .toMatchObject({ args: { pendingSubtaskOnly: true } });
