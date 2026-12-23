@@ -114,6 +114,8 @@ ITEM_FIELDS = {
     "create_anyway": bool,     # scheduler-only: the operator read the notebook of the same
                                # name found at ANOTHER path of origin/main and wants this
                                # creation all the same (see SUPERSEDED_STATUS)
+    "heavy_build": bool,       # scheduler-only: this grain compiles crates outside std (z3...).
+                               # While it runs an ORANGE host keeps --orange-max-active grains
 }
 # Verdicts the driver itself treats as success (its own exit-0 list, kept in
 # sync so a rc!=0 wrapper around a successful verdict is still classified done).
@@ -2840,9 +2842,8 @@ class Scheduler:
                 # 22/12: on a host whose memory verdict is ORANGE a few light grains still
                 # fit, a full conveyor does not. The gate says which level the host is at;
                 # only the scheduler knows how many grains are in flight.
-                orange = int(getattr(self.args, "orange_max_active", 0) or 0)
-                if orange and gate.get("host_memory") == "ORANGE" \
-                   and orange - len(self.active) < budget:
+                orange = self._orange_limit(gate)
+                if orange is not None and orange - len(self.active) < budget:
                     budget, limit = orange - len(self.active), "host-memory-orange"
                 gap = float(getattr(self.args, "launch_gap_s", 0) or 0)
                 # Same-issue grains are NOT serialized here: only their claim
@@ -2854,6 +2855,10 @@ class Scheduler:
                         held = held or limit
                         break
                     item = self.items_by_key[key]
+                    if orange is not None and item.get("heavy_build") \
+                            and len(self.active) >= self.args.orange_max_active:
+                        held = "host-memory-orange"
+                        break
                     # #506 palier 1 — launch in canon, not in cohorts. Every launch
                     # in one tick makes a homogeneous cohort whose conversations all
                     # grow together (the funnel). With a gap, at most one grain starts
@@ -2907,6 +2912,9 @@ class Scheduler:
                         self._seat_bind(key, slot)
                     launched += 1
                     budget -= 1
+                    if orange is not None and item.get("heavy_build"):
+                        budget = min(budget, self.args.orange_max_active - len(self.active))
+                        limit = "host-memory-orange"
         if held:
             self._event("held", reason=held, pending=len(pending),
                         active=len(self.active), gate=gate.get("verdict"), **held_extra)
@@ -2914,6 +2922,33 @@ class Scheduler:
         return {"gate": gate.get("verdict"), "launched": launched,
                 "active": len(self.active), "held": held,
                 "max_active": self.state["ramp"]["max_active"]}
+
+    def _orange_limit(self, gate: dict) -> int | None:
+        """Grains in flight allowed on a host whose memory verdict is ORANGE; None = no limit
+        (another verdict, or none asked for).
+
+        Two steps (rule of the seat's Maintenance lane, 23/12): --orange-max-active, and
+        --orange-roomy-active while the gate reports at least --orange-roomy-gb available. When
+        the extra grains leave less than --orange-stop-gb, nothing starts before the host is
+        back at --orange-roomy-gb. A gate that gives no figure is read as below every floor.
+        A running grain marked heavy_build keeps the seat at the low step."""
+        low = int(getattr(self.args, "orange_max_active", 0) or 0)
+        if not low or gate.get("host_memory") != "ORANGE":
+            self.state.pop("orange_stopped", None)
+            return None
+        roomy = int(getattr(self.args, "orange_roomy_active", 0) or 0)
+        if roomy <= low:
+            return low
+        available = gate.get("host_available_gb")
+        if available is not None and available >= self.args.orange_roomy_gb:
+            self.state.pop("orange_stopped", None)
+            heavy = any((e.get("item") or {}).get("heavy_build") for e in self.active.values())
+            return low if heavy else roomy
+        if len(self.active) > low and (available is None or available < self.args.orange_stop_gb):
+            if not self.state.get("orange_stopped"):
+                self._event("orange-stopped", available_gb=available, active=len(self.active))
+            self.state["orange_stopped"] = True
+        return 0 if self.state.get("orange_stopped") else low
 
     def unfinished(self) -> bool:
         now = self.clock()
@@ -3099,6 +3134,15 @@ def parse_args(argv=None):
                          "(0 = no such limit). Only useful with a gate that stays green in "
                          "ORANGE (SWIFT_GATE_ORANGE_STARTS=1); by default ORANGE is yellow "
                          "and nothing starts")
+    ap.add_argument("--orange-roomy-active", type=int, default=0,
+                    help="in ORANGE, grains in flight while the gate reports at least "
+                         "--orange-roomy-gb of available memory (host_available_gb); above "
+                         "--orange-max-active or without effect (0 = off)")
+    ap.add_argument("--orange-roomy-gb", type=float, default=25.0,
+                    help="available memory, in GB, from which --orange-roomy-active applies")
+    ap.add_argument("--orange-stop-gb", type=float, default=22.0,
+                    help="with more than --orange-max-active grains in flight, less available "
+                         "memory than this stops every launch until --orange-roomy-gb is back")
     ap.add_argument("--max-future-s", type=float, default=86400.0,
                     help="a deferred grain further than this still counts as unfinished")
     ap.add_argument("--timeout-s", type=float, default=0,
@@ -3154,6 +3198,11 @@ def parse_args(argv=None):
         ap.error("--launch-gap-s must be >= 0")
     if args.orange_max_active < 0:
         ap.error("--orange-max-active must be >= 0")
+    if args.orange_roomy_active:
+        if not 0 < args.orange_max_active < args.orange_roomy_active:
+            ap.error("--orange-roomy-active goes above a non-zero --orange-max-active")
+        if not 0 < args.orange_stop_gb < args.orange_roomy_gb:
+            ap.error("--orange-stop-gb must be between 0 and --orange-roomy-gb")
     if bool(args.seat_dir) != bool(args.seat_cap):
         ap.error("--seat-dir and --seat-cap go together (a directory without a cap, "
                  "or a cap without a directory, is not a seat)")
