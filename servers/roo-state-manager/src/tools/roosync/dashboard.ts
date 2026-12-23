@@ -261,7 +261,8 @@ function isDetachedCondenseEnabled(): boolean {
 // caller is gone and that bound only starves the last tier: measured 23/12 on
 // `global`, two dead cloud links took 80 s and the local engine inherited 51 s for
 // an answer it gives in 41-46 s, 267 s under traffic. The detached default leaves
-// it room for the slow case and stays under half of CONDENSE_LOCK_TTL_MS (900 s).
+// it room for the slow case, and never exceeds the condense lock's own TTL (900 s
+// by default): a pass must not outlive the lock that keeps a second one away.
 const CONDENSE_PASS_BUDGET_SYNC_MS = 165000;
 const CONDENSE_PASS_BUDGET_DETACHED_MS = 420000;
 
@@ -269,7 +270,9 @@ const CONDENSE_PASS_BUDGET_DETACHED_MS = 420000;
 export function condensePassBudgetMs(): number {
   const explicit = parseInt(process.env.CONDENSE_PASS_DEADLINE_MS ?? '', 10);
   if (Number.isFinite(explicit)) return explicit;
-  return isDetachedCondenseEnabled() ? CONDENSE_PASS_BUDGET_DETACHED_MS : CONDENSE_PASS_BUDGET_SYNC_MS;
+  return isDetachedCondenseEnabled()
+    ? Math.min(CONDENSE_PASS_BUDGET_DETACHED_MS, CONDENSE_LOCK_TTL_MS)
+    : CONDENSE_PASS_BUDGET_SYNC_MS;
 }
 
 // #1589: Per-message size cap. Messages larger than this are split into multiple
@@ -362,7 +365,7 @@ export function computeFallbackAttemptTimeoutMs(
 // the reserve is now sized to the cloud attempt THIS prompt will request
 // (computeFallbackAttemptTimeoutMs, same knobs: FALLBACK_TIMEOUT_MIN_MS / _PER_KB /
 // FALLBACK_TIMEOUT_MS) plus the skip floor, never below the historical 35s, and
-// capped so the primary always keeps at least half of the default 165s pass. An
+// capped so the primary always keeps at least half of the synchronous 165s pass. An
 // explicit CONDENSE_CLOUD_RESERVE_MS still wins as-is.
 const CONDENSE_CLOUD_RESERVE_DEFAULT_MS = 35000;
 const CONDENSE_CLOUD_RESERVE_MAX_MS = 82000;

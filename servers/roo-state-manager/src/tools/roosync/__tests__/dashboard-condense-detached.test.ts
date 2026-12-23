@@ -359,6 +359,18 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     expect(condensePassBudgetMs()).toBe(420000);
   });
 
+  it('#5015 — une passe détachée ne dépasse pas le TTL du verrou de condensation du siège', async () => {
+    process.env.CONDENSE_LOCK_TTL_MS = '180000'; // lu au chargement du module
+    vi.resetModules();
+    try {
+      const fresh = await import('../dashboard.js');
+      expect(fresh.condensePassBudgetMs()).toBe(180000);
+    } finally {
+      delete process.env.CONDENSE_LOCK_TTL_MS;
+      vi.resetModules();
+    }
+  });
+
   it.each([
     { mode: 'détachée', detached: undefined, min: 300000, max: 420000 },
     { mode: 'synchrone', detached: '0', min: 80000, max: 165000 },
