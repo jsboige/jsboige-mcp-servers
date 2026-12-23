@@ -1253,3 +1253,185 @@ describe('#5341 lot 5 — parameter descriptions of the four largest tools compa
         expect(indexing).toContain('`diagnose` with `deep=true`: `sample_size` caps at 5000 (default 1000) and `top_n_workspaces` at 100 (default 20).');
     });
 });
+
+// #5341 lot 6 — the last issue references carried by published *parameter*
+// descriptions are gone; the surrounding sentences are unchanged, the issue numbers
+// moved to docs/TOOL-CONTRACT-NOTES.md. Scope: roosync_search (workspace #3999,
+// reset_circuit_breaker #2634), read_vscode_logs (lines, maxSessions #4002),
+// roosync_baseline (createChangelog #4001, source #2983/#4001), roosync_inventory
+// (type #2224), roosync_mcp_management (targetExtension #2766 S2, #3006),
+// roosync_storage_management (dry_run #3984). The sweep below reads allToolDefinitions
+// only: legacy objects that tools/list no longer serves (e.g. roosyncReadDefinition,
+// which still cites #3292 on its `deep` parameter) are outside the wire criterion.
+describe('#5341 lot 6 — no issue reference left in any served description (tool or parameter)', () => {
+    const notesPath = new URL('../../../docs/TOOL-CONTRACT-NOTES.md', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+    const notes = readFileSync(notesPath, 'utf-8').replace(/\r\n/g, '\n');
+    const notesOf = (anchor: string): string => {
+        const start = notes.indexOf(`<a id="${anchor}"></a>`);
+        expect(start, `no anchor "${anchor}" in the notes`).toBeGreaterThan(-1);
+        const next = notes.indexOf('<a id="', start + 1);
+        return notes.slice(start, next === -1 ? undefined : next);
+    };
+    const unwrapped = (text: string): string => text.replace(/\n\s*/g, ' ');
+
+    /** Every description a client reads, wherever the schema nests it. */
+    const collectDescriptions = (node: unknown, path: string, out: string[]): void => {
+        if (!node || typeof node !== 'object') return;
+        const record = node as Record<string, unknown>;
+        if (typeof record.description === 'string') out.push(`${path}: ${record.description}`);
+        for (const [key, value] of Object.entries(record)) {
+            if (key === 'description') continue;
+            if (value && typeof value === 'object') collectDescriptions(value, `${path}.${key}`, out);
+        }
+    };
+
+    it('no served tool or parameter description carries an issue number (18 tools, whole inputSchema)', () => {
+        const hits: string[] = [];
+        for (const definition of allToolDefinitions) {
+            if (/#\d{2,}/.test(definition.description)) hits.push(`${definition.name} (tool description)`);
+            const descriptions: string[] = [];
+            collectDescriptions(definition.inputSchema, `${definition.name}.inputSchema`, descriptions);
+            hits.push(...descriptions.filter((entry) => /#\d{2,}/.test(entry)));
+        }
+        expect(hits, 'an issue reference on the wire belongs in docs/TOOL-CONTRACT-NOTES.md (#5341 closure criterion)').toEqual([]);
+    });
+
+    it('a description citing an issue number is caught by that sweep (mutation proof)', () => {
+        const descriptions: string[] = [];
+        collectDescriptions({ properties: { p: { type: 'string', description: 'bounded (#4002)' } } }, 'probe', descriptions);
+        expect(descriptions.filter((entry) => /#\d{2,}/.test(entry))).toHaveLength(1);
+    });
+
+    it('legacy tool objects that still cite an issue are not what tools/list serves', () => {
+        // The closure criterion is about the wire, not about every string in the source:
+        // roosyncReadDefinition still cites #3292 on `deep`; tools/list does not serve it.
+        const served = new Set(allToolDefinitions.map((definition) => definition.name));
+        expect(allToolDefinitions).not.toContain(roosyncReadDefinition);
+        expect(served.has(roosyncReadDefinition.name)).toBe(false);
+    });
+
+    it('a nested description (items, oneOf) is walked too', () => {
+        const descriptions: string[] = [];
+        collectDescriptions({ properties: { list: { type: 'array', items: { description: 'see #1234' } } } }, 'probe', descriptions);
+        expect(descriptions).toHaveLength(1);
+    });
+
+    it('the six rewritten parameter descriptions keep their facts on the wire, without the issue number', () => {
+        const served = (definition: { inputSchema: { properties?: Record<string, unknown> } }, property: string): string =>
+            (definition.inputSchema.properties?.[property] as { description?: string } | undefined)?.description ?? '';
+        expect(served(roosyncSearchDefinition, 'workspace')).toBe('Workspace name filter. NO default is applied — omitting it searches across ALL workspaces; use "*" or "all" for explicit cross-workspace search.');
+        expect(served(roosyncSearchDefinition, 'reset_circuit_breaker')).toBe('Reset embeddings circuit breaker if armed (diagnose action only)');
+        expect(served(readVscodeLogsDefinition, 'lines')).toBe('Bounded — slice(-NaN) and unbounded loops are rejected.');
+        expect(served(readVscodeLogsDefinition, 'maxSessions')).toBe('Use 3-5 for MCP startup errors. Bounded.');
+        expect(served(roosyncBaselineDefinition, 'createChangelog')).toBe('Update CHANGELOG-baseline.md; entry dated YYYY-MM-DD in machine LOCAL time');
+        expect(served(roosyncInventoryDefinition, 'type')).toBe('Inventory type to query. "health" = unified cluster health view with score');
+    });
+
+    it('roosync_baseline.source and roosync_mcp_management.targetExtension keep their facts on the wire', () => {
+        const baselineSource = roosyncBaselineDefinition.inputSchema.properties?.source as { description?: string } | undefined;
+        expect(baselineSource?.description).toBe('Restore source: backup file path (sync-config.ref.backup.* under .rollback/). Git tag sources (baseline-v*) are rejected — restore-from-tag unsupported');
+        const targetExtension = roosyncMcpManagementDefinition.inputSchema.properties?.targetExtension as { description?: string } | undefined;
+        expect(targetExtension?.description).toBe('Target extension for path resolution (read AND write). "roo" = RooVeterinaryInc.roo-cline, "zoo" = ZooCodeOrganization.zoo-code. When omitted, auto-detects via filesystem probe');
+        const dryRun = roosyncStorageManagementDefinition.inputSchema.properties?.dry_run as { description?: string } | undefined;
+        expect(dryRun?.description).toBe('For maintenance (repair_bom, cache_rebuild, rebuild_index). Default: true — simulation; pass dry_run=false to execute.');
+    });
+
+    it('the rewritten descriptions carry no issue number themselves', () => {
+        const entries = [
+            [roosyncSearchDefinition, 'workspace'],
+            [roosyncSearchDefinition, 'reset_circuit_breaker'],
+            [readVscodeLogsDefinition, 'lines'],
+            [readVscodeLogsDefinition, 'maxSessions'],
+            [roosyncBaselineDefinition, 'createChangelog'],
+            [roosyncBaselineDefinition, 'source'],
+            [roosyncInventoryDefinition, 'type'],
+            [roosyncMcpManagementDefinition, 'targetExtension'],
+            [roosyncStorageManagementDefinition, 'dry_run'],
+        ] as const;
+        for (const [definition, property] of entries) {
+            const description = (definition.inputSchema.properties?.[property] as { description?: string } | undefined)?.description ?? '';
+            expect(description, `${definition.name}.${property}`).not.toMatch(/#\d{2,}/);
+        }
+    });
+
+    // The contract: text moves, the schema does not — the bounds that make "bounded" true stay.
+    it('read_vscode_logs bounds and defaults are unchanged', () => {
+        const props = readVscodeLogsDefinition.inputSchema.properties as Record<string, { minimum?: number; maximum?: number; default?: number }>;
+        expect(props.lines).toMatchObject({ minimum: 1, maximum: 10000, default: 100 });
+        expect(props.maxSessions).toMatchObject({ minimum: 1, maximum: 100, default: 1 });
+        expect(Object.keys(props)).toEqual(['lines', 'filter', 'maxSessions']);
+    });
+
+    it('roosync_baseline.source keeps the pattern that rejects git-tag sources', () => {
+        const source = roosyncBaselineDefinition.inputSchema.properties?.source as { pattern?: string } | undefined;
+        expect(source?.pattern).toBe('^(?!baseline-v)');
+    });
+
+    it('roosync_mcp_management.targetExtension enum and roosync_storage_management.dry_run default are unchanged', () => {
+        const targetExtension = roosyncMcpManagementDefinition.inputSchema.properties?.targetExtension as { enum?: string[] } | undefined;
+        expect(targetExtension?.enum).toEqual(['roo', 'zoo']);
+        const dryRun = roosyncStorageManagementDefinition.inputSchema.properties?.dry_run as { default?: boolean } | undefined;
+        expect(dryRun?.default).toBe(true);
+    });
+
+    it('roosync_inventory.type enum is unchanged (6 types)', () => {
+        const type = roosyncInventoryDefinition.inputSchema.properties?.type as { enum?: string[] } | undefined;
+        expect(type?.enum).toEqual(['machine', 'heartbeat', 'all', 'machines', 'status', 'health']);
+    });
+
+    // The notes — one section per tool, each holding the issue number the wire dropped.
+    it('the notes carry the five new sections after roosync_inventory, each under its tool name', () => {
+        const lot = [
+            [roosyncSearchDefinition, 'roosync-search'],
+            [readVscodeLogsDefinition, 'read-vscode-logs'],
+            [roosyncBaselineDefinition, 'roosync-baseline'],
+            [roosyncMcpManagementDefinition, 'roosync-mcp-management'],
+            [roosyncStorageManagementDefinition, 'roosync-storage-management'],
+        ] as const;
+        let previous = notes.indexOf('<a id="roosync-inventory"></a>');
+        expect(previous).toBeGreaterThan(-1);
+        for (const [definition, anchor] of lot) {
+            const position = notes.indexOf(`<a id="${anchor}"></a>`);
+            expect(position, `section "${anchor}" must follow the previous one`).toBeGreaterThan(previous);
+            expect(notes, `heading of the "${anchor}" section`).toContain(`<a id="${anchor}"></a>\n\n## ${definition.name}`);
+            previous = position;
+        }
+    });
+
+    it('roosync_search notes keep the no-default workspace rule and the circuit-breaker reset', () => {
+        const section = unwrapped(notesOf('roosync-search'));
+        expect(section).toContain('omitting it searches across ALL workspaces');
+        expect(section).toContain('(#3999;');
+        expect(section).toContain('`reset_circuit_breaker`: resets the embeddings circuit breaker if armed — `diagnose` action only (#2634)');
+    });
+
+    it('read_vscode_logs notes keep why the parameters are bounded, and the bounds', () => {
+        const section = unwrapped(notesOf('read-vscode-logs'));
+        expect(section).toContain('`lines` and `maxSessions` are bounded (#4002): `slice(-NaN)` and unbounded loops are rejected');
+        expect(section).toContain('`lines` 1–10000 default 100, `maxSessions` 1–100 default 1');
+    });
+
+    it('roosync_baseline notes keep the LOCAL-time changelog date and the unsupported restore-from-tag', () => {
+        const section = unwrapped(notesOf('roosync-baseline'));
+        expect(section).toContain("the machine's LOCAL time (#4001), not UTC.");
+        expect(section).toContain('restore-from-tag is unsupported (#2983/#4001); the schema pattern `^(?!baseline-v)` enforces it.');
+    });
+
+    it('roosync_inventory notes still carry the issue number its type description dropped', () => {
+        const section = unwrapped(notesOf('roosync-inventory'));
+        expect(section).toContain('`type="health"` (#2224)');
+    });
+
+    it('roosync_mcp_management notes keep the two extension ids and the construction-time detection', () => {
+        const section = unwrapped(notesOf('roosync-mcp-management'));
+        expect(section).toContain('`"roo"` = `RooVeterinaryInc.roo-cline`, `"zoo"` = `ZooCodeOrganization.zoo-code`');
+        expect(section).toContain('auto-detected via a filesystem probe (#2766 S2, #3006)');
+        expect(section).toContain('not frozen at module load (#2766 W1, `services/RooSettingsService.ts`)');
+    });
+
+    it('roosync_storage_management notes keep the dry_run default and what it applies to', () => {
+        const section = unwrapped(notesOf('roosync-storage-management'));
+        expect(section).toContain('`dry_run`: applies to maintenance (`repair_bom`, `cache_rebuild`, `rebuild_index`).');
+        expect(section).toContain('Default `true` = simulation; pass `dry_run=false` to execute (#3984).');
+    });
+});
