@@ -60,12 +60,15 @@ def _env_line(names: str, others: str, needs: str) -> str:
 
 
 # A bare list of libraries, or `numpy 12.34` in a timing table, announces nothing: a
-# three-part version, an import or a configuration has to be there.
+# three-part version, an import, a configuration or « environnement prêt » has to be there
+# (`Environnement pret : numpy + matplotlib`, CoursIA#33923 c2, 23/12: only the Rust half of
+# the pair was read as a banner, and the gate compared the twin's line with nothing).
 PY_ENV_LINE_SRC = _env_line(
     PY_LIBS + r"|python",
     r"itertools|dataclasses|collections|functools|typing|random|math|json|time|heapq|copy|abc|"
     r"statistics|fractions|pathlib|stdlib|only|np|plt|nx|pd",
-    rf"\d\.\d+\.\d|\bimport|\bcharg|\bversion|\bloaded|\bconfiguration|\bpython{_W}*[:=]?{_W}*3\.")
+    rf"\d\.\d+\.\d|\bimport|\bcharg|\bversion|\bloaded|\bconfiguration|\benvironne?ment{_W}+pr[êe]t"
+    rf"|\bpython{_W}*[:=]?{_W}*3\.")
 RUST_ENV_LINE_SRC = _env_line(
     r"rust|rustc|evcxr",
     r"std|stdlib|only|seule?s?|seulement|biblioth[èe]que|library|standard|sans|aucune?|crates?|externes?|"
