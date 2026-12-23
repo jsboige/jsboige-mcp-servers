@@ -25,6 +25,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -134,7 +136,7 @@ ROUTE_DEFERRAL = d.endpoint_unreachable({"error": ROUTE})
 WALL_DEFERRAL = d.provider_rate_refusal({"error": RATE_WALL})
 
 
-def _sched(tmp_path, clock, items=(PORT,), max_attempts=6):
+def _sched(tmp_path, clock, items=(PORT,), max_attempts=6, verdict="verify-error"):
     q = tmp_path / "queue.jsonl"
     q.write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
     args = S.parse_args(["--queue", str(q), "--state-dir", str(tmp_path / "state"),
@@ -144,7 +146,7 @@ def _sched(tmp_path, clock, items=(PORT,), max_attempts=6):
 
     def spawn(cmd):
         spawned.append(cmd)
-        return S.FakeProc("verify-error", 1, 0)
+        return S.FakeProc(verdict, 1, 0)
 
     sched = S.Scheduler(args, spawn=spawn,
                         gate=lambda: {"verdict": "green", "running": 0, "waiting": 0,
@@ -207,6 +209,47 @@ def test_a_refused_verifier_waits_on_its_trace_without_spending_the_recovery(tmp
     cmd = spawned[1]
     assert _flag(cmd, "--verify-from") == str(trace) and "--source-nb" not in cmd
     assert released == [] and not _journal(sched, "claim-released")
+
+
+WAITING = {"issue": 1, "verdict": "kernel-start-failed", "kernel_start_cause": "host-memory",
+           "create_mode": {"source": "Dir/N1-Python.ipynb"},
+           "built_notebook": {"path": "nb_1_built.ipynb"}, "stages": {}}
+
+
+def _reaped_without_a_kernel(tmp_path, over):
+    clock = {"t": 1000.0}
+    sched, spawned, released = _sched(tmp_path, clock, verdict="kernel-start-failed")
+    trace = Path(sched.args.out_root) / f"issue-{S.grain_slug(PORT)}" / "issue-1.json"
+    trace.parent.mkdir(parents=True)
+    trace.write_text(json.dumps({**WAITING, **over}), encoding="utf-8")
+    sched.tick()
+    clock["t"] += 10
+    sched.tick()
+    return sched, clock, spawned, released, trace
+
+
+def test_a_build_the_host_memory_kept_from_its_kernel_waits_on_its_trace(tmp_path):
+    """23/12, CoursIA#33898 and #33922: the wait of a finished build ran out while the host's
+    memory stayed ROUGE. The grain keeps its claim and its tree and is run later."""
+    sched, clock, spawned, released, trace = _reaped_without_a_kernel(tmp_path, {})
+    g = sched.state["grains"][KEY]
+    assert g["status"] == "deferred" and g["resume_from"] == str(trace)
+    ev = _journal(sched, "verify-deferred")[-1]
+    assert ev["deferral"] == S.HOST_MEMORY_DEFERRAL and not _journal(sched, "failed")
+    assert sched.state["ramp"]["failed"] == 0
+    _step(sched, clock)
+    assert _flag(spawned[1], "--verify-from") == str(trace) and released == []
+    # the first judgement of that draft is still to come: a reject keeps its trace
+    trace.write_text(json.dumps({**WAITING, "verdict": "verify-reject"}), encoding="utf-8")
+    assert sched.resumable_trace(KEY, PORT, "verify-reject") == trace
+
+
+@pytest.mark.parametrize("over", [
+    {"kernel_start_cause": "start"}, {"create_mode": None}, {"built_notebook": None},
+    {"stages": {"pr_revision": {"branch": "b"}}}, {"verdict": "verify-reject"}])
+def test_any_other_missing_kernel_fails_as_before(tmp_path, over):
+    sched, _, _, released, _ = _reaped_without_a_kernel(tmp_path, over)
+    assert sched.state["grains"][KEY]["status"] == "failed" and len(released) == 1
 
 
 def test_the_wait_grows_and_a_wall_waits_the_hour(tmp_path):

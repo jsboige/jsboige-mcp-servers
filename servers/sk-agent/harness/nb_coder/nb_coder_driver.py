@@ -12541,6 +12541,45 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
     return True
 
 
+def awaits_its_kernel(prior: dict) -> bool:
+    """A creation whose notebook was written and whose kernel never started (23/12,
+    CoursIA#33898 and #33922: two hours of host memory ROUGE spent the wait of two finished
+    builds). Nothing judged it: the cells on disk are run, not written again."""
+    return (prior.get("verdict") == "kernel-start-failed" and bool(prior.get("create_mode"))
+            and bool((prior.get("built_notebook") or {}).get("path"))
+            and not (prior.get("stages") or {}).get("pr_revision"))
+
+
+async def execute_waiting_build(args, rec: dict, *, src_nb: Path, built: Path, kname: str,
+                                exec_dir: Path, out_dir: Path, conventions: str) -> None:
+    """The execution such a build is owed, as stage 3 gives it: every code cell in a fresh
+    kernel, the repair rounds on the real errors, the prose round. The conversation that
+    wrote the cells died with its process, so a repair opens a new one."""
+    async with mcp_sessions(out_dir) as (sk, pm):
+        kid = await start_kernel(pm, kname, exec_dir)
+        rec["kernel_id"] = kid
+        if kid is None:
+            kernel_start_failed(rec)
+            return
+        targets = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+        seal_rust_tails(built, rec, "3-execute")
+        rec["execution"] = await execute_cells(pm, built, kid, targets)
+        conv = None
+        if rec["execution"] and args.repair_rounds > 0:
+            _, conv = await repair_kernel_errors(sk, pm, args, rec, built, kname, exec_dir,
+                                                 kid, targets, conv, conventions)
+        await repair_markdown_defects(sk, args, rec, built, _cells(src_nb), conv,
+                                      conventions, True, args.from_spec)
+        if rec.get("kernel_id"):
+            rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
+                                               {"action": "stop", "kernel_id": rec["kernel_id"]})
+    execution_verdict(rec, built)
+    note_execution_kernel(rec, kname)
+    if rec["verdict"] != "kernel-start-failed":
+        for k in ("verify", "gate_repair", "exec_repair"):
+            rec.pop(k, None)              # judgments of the cells before this execution
+
+
 # Stage 5 refused to DELIVER an approved build. The content was judged; only the delivery
 # gestures are worth retrying -- on the build as it is.
 # `pr-integration-red:` too (ms#1912, merge of main 29/11): the build was approved and only
@@ -13312,7 +13351,8 @@ async def run_revision(args, rec: dict) -> dict:
                        and not ((prior.get("stages") or {}).get("pr_revision"))
                        and content_prior == "verify-approved"
                        and (prior.get("verify") or {}).get("verdict") == "approve")
-        if prior.get("verdict") != "verify-error" and not late_refused and not stage5_only:
+        if (prior.get("verdict") != "verify-error" and not late_refused and not stage5_only
+                and not awaits_its_kernel(prior)):
             rec["verdict"] = f"refused-verify-not-crashed:{prior.get('verdict')}"
             return rec
     elif content_prior != "verify-reject" and pr_revision is None:
@@ -13599,6 +13639,12 @@ async def run_revision(args, rec: dict) -> dict:
                 args, rec, op_entry, op_rule, out_dir)
             rec["finished"] = utcnow()
             return rec
+    elif resume_from and awaits_its_kernel(prior):
+        rec["revised_from"]["mode"] = "execute"
+        await execute_waiting_build(args, rec, src_nb=src_nb, built=built, kname=kname,
+                                    exec_dir=exec_dir, out_dir=out_dir, conventions=conventions)
+        gates_then_verify(args, rec, src_nb, built, create_mode, kname, wt_path, out_dir,
+                          spec_body=issue.get("body"), spec_ref=_spec_ref(args, issue))
     elif resume_from or regate:
         # verify-error is NOT a verdict: the verifier process crashed on an instrument
         # failure (20/11: the shared GitHub REST bucket ran out mid-run), so the build was

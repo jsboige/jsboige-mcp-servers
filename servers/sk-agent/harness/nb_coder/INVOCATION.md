@@ -316,7 +316,10 @@ Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
 `NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
 plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
-N secondes que ce verdict quitte ROUGE) :
+N secondes que ce verdict quitte ROUGE ; l'attente épuisée, la trace porte
+`kernel-start-failed` et `kernel_start_cause: host-memory`, le grain est différé avec son claim
+et son arbre, et la relance (`verify_from`) exécute le carnet déjà écrit ; une sonde qui ne
+rend pas de niveau mémoire laisse partir le noyau, le journal dit `starts unchecked`) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —
