@@ -311,6 +311,59 @@ describe('tool_usage_stats — background rescans are spaced (#2092)', () => {
 		expect(done.total_tool_calls).toBe(2);
 	});
 
+	/**
+	 * Two Roo histories, nothing parsed in the foreground: the background pass
+	 * reads both. Returns the cache file as it stood on disk when the pass
+	 * read the SECOND one (null: no file yet) — what a killed host would leave.
+	 */
+	async function cacheOnDiskWhileThePassRuns(clockJumps: boolean): Promise<any> {
+		for (const id of ['task-1', 'task-2']) {
+			const taskDir = path.join(rooBase, 'tasks', id);
+			await fs.mkdir(taskDir, { recursive: true });
+			await fs.writeFile(path.join(taskDir, 'api_conversation_history.json'), JSON.stringify([
+				{ role: 'assistant', ts: '2026-05-20T09:00:00Z', content: [{ type: 'tool_use', id, name: 'Bash', input: {} }] },
+			]), 'utf-8');
+		}
+		process.env.ROOSYNC_TOOL_USAGE_BUDGET_MS = '0';
+		let reads = 0;
+		let onDisk: any;
+		io.onRead = (p) => {
+			if (!p.endsWith('api_conversation_history.json') || ++reads !== 2) return;
+			onDisk = nodeFs.existsSync(cachePath()) ? JSON.parse(nodeFs.readFileSync(cachePath(), 'utf-8')) : null;
+		};
+		if (clockJumps) ageWallClockWhen(() => reads >= 1);
+		const first = JSON.parse((await call(window)).content[0].text);
+		expect(first.rescan).toBe('started');
+		await settleToolUsageRefresh();
+		expect(reads).toBe(2);
+		restoreWallClockAndHooks();
+		return onDisk;
+	}
+
+	test('a background pass saves what it has parsed as it goes, and the next pass resumes it (roo-extensions#5720)', async () => {
+		const onDisk = await cacheOnDiskWhileThePassRuns(true);
+		expect(Object.keys(onDisk.files)).toHaveLength(1);
+		// Not the end of a pass: no stamp, so a host killed here defers nothing.
+		expect(onDisk.last_refresh_at).toBeUndefined();
+		expect(onDisk.last_scan_at).toBeUndefined();
+
+		// The host is killed here: the next one finds that file, and resumes.
+		await fs.writeFile(cachePath(), JSON.stringify(onDisk), 'utf-8');
+		const resumed = JSON.parse((await call(window)).content[0].text);
+		expect(resumed.cache_hits).toBe(1);
+		expect(resumed.files_missing).toBe(1);
+		expect(resumed.rescan).toBe('started');
+		await settleToolUsageRefresh();
+		const done = JSON.parse((await call(window)).content[0].text);
+		expect(done.state).toBe('fresh');
+		expect(done.total_tool_calls).toBe(2);
+	});
+
+	test('a pass shorter than the checkpoint interval writes once, at its end', async () => {
+		expect(await cacheOnDiskWhileThePassRuns(false)).toBeNull();
+		expect(Object.keys((await readCache()).files)).toHaveLength(2);
+	});
+
 	test('a Claude parse aborted by the deadline destroys its file stream', async () => {
 		// The deadline is checked every 4096 lines: 4098 lines reach it once.
 		const fp = await writeSession(projDir, 'long.jsonl', Array.from({ length: 4098 }, (_, i) => userResult(`id-${i}`)));
