@@ -67,7 +67,7 @@ import { toPinnedView } from '@/services/unified-store/roosync-dashboard-pinned.
 
 const testTmpBase = path.join(os.tmpdir(), 'dashboard-pinned-');
 
-const DEFAULT_CAPS = { maxBlockBytes: 4096, maxDashboardBytes: 12800, staleDays: 7 };
+const DEFAULT_CAPS = { maxBlockBytes: 2048, maxDashboardBytes: 65536, staleDays: 7 };
 
 interface Lane {
   machine: string;
@@ -142,22 +142,24 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
       if (prev && prev.content === args.content) {
         return { ok: true, reason: 'unchanged', blockBytes: bytes, dashboardBytes: totalBytes(), heads: heads() };
       }
-      if (bytes > args.caps.maxBlockBytes) {
+      const prevBytes = prev ? Buffer.byteLength(prev.content, 'utf8') : 0;
+      const laneCap = Math.max(args.caps.maxBlockBytes, prevBytes);
+      if (bytes > laneCap) {
         return {
           ok: false,
           reason: 'cap-block',
-          detail: `bloc ${bytes} octets > limite ${args.caps.maxBlockBytes} (ROOSYNC_PINNED_BLOCK_MAX_BYTES)`,
+          detail: `bloc ${bytes} octets > limite ${laneCap} (ROOSYNC_PINNED_BLOCK_MAX_BYTES)`,
           blockBytes: bytes,
           dashboardBytes: totalBytes(),
           heads: heads(),
         };
       }
-      const otherBytes = totalBytes() - (prev ? Buffer.byteLength(prev.content, 'utf8') : 0);
+      const otherBytes = totalBytes() - prevBytes;
       if (otherBytes + bytes > args.caps.maxDashboardBytes) {
         return {
           ok: false,
           reason: 'cap-dashboard',
-          detail: `total ${otherBytes + bytes} octets > limite ${args.caps.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_PCT du budget dashboard)`,
+          detail: `total ${otherBytes + bytes} octets > limite ${args.caps.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_MAX_BYTES)`,
           blockBytes: bytes,
           dashboardBytes: totalBytes(),
           heads: heads(),
@@ -312,11 +314,11 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
 
   it('(t3) bloc trop gros → REFUSÉ, les chiffres sont nommés, rien n’est écrit', async () => {
     await createDashboard();
-    const tooBig = 'x'.repeat(4097);
+    const tooBig = 'x'.repeat(2049);
     const r = await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: tooBig });
     expect(r.success).toBe(false);
     expect(r.message).toContain('REFUSÉ');
-    expect(r.message).toContain('4097 octets > limite 4096');
+    expect(r.message).toContain('2049 octets > limite 2048');
     expect(r.pinnedUpdate?.reason).toBe('cap-block');
     expect(lanes.size).toBe(0);
   });
@@ -485,5 +487,87 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(r.pinnedCount).toBe(1);
     expect(r.markdownContent).toContain('périmé');
     expect(lanes.size).toBe(1); // nothing deleted
+  });
+
+  // ─── #5057 — plain read of global: index + own block; update: own block ──
+
+  it('#5057 — read global section="all" : index de tous les blocs + le bloc de l’appelant seul', async () => {
+    await createDashboard();
+    const other = '**Q-other-1** (2 j) — question secrète de l’autre lane\nsuite CONFIDENTIELLE\n';
+    lanes.set('other-machine:w', {
+      machine: 'other-machine',
+      workspace: 'w',
+      content: other,
+      updatedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
+      id: nextId++,
+    });
+    await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: '**Q-mine** (0 j) — ma question\n' });
+
+    const all = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    expect((all.pinned ?? []).map(b => b.lane)).toEqual(['test-machine:test-workspace']);
+    expect(all.pinnedCount).toBe(2);
+    const index = all.pinnedIndex ?? [];
+    expect(index.map(e => e.lane)).toEqual(['other-machine:w', 'test-machine:test-workspace']);
+    expect(index[0]).toMatchObject({ questions: 1, bytes: Buffer.byteLength(other, 'utf8') });
+    expect(index[1].questions).toBe(1);
+    expect(JSON.stringify(all)).not.toContain('CONFIDENTIEL');
+    const md = String(all.markdownContent);
+    expect(md).toContain('other-machine:w');
+    expect(md).not.toContain('CONFIDENTIEL');
+    expect(md).toContain('**Q-mine**');
+    expect(md).toContain('section:"pinned"');
+
+    const full = await roosyncDashboard({ action: 'read', type: 'global', section: 'pinned' });
+    expect((full.pinned ?? []).map(b => b.lane)).toEqual(['other-machine:w', 'test-machine:test-workspace']);
+    expect(full.pinnedIndex).toBeUndefined();
+    expect(JSON.stringify(full)).toContain('CONFIDENTIEL');
+  });
+
+  it('#5057 — update ne renvoie que le bloc de l’appelant et les totaux', async () => {
+    await createDashboard();
+    lanes.set('other-machine:w', {
+      machine: 'other-machine',
+      workspace: 'w',
+      content: 'bloc voisin CONFIDENTIEL',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const upd = await roosyncDashboard({ action: 'update', type: 'global', section: 'pinned', content: block });
+    expect(upd.success).toBe(true);
+    expect((upd.pinned ?? []).map(b => b.lane)).toEqual(['test-machine:test-workspace']);
+    expect(upd.pinnedCount).toBe(2);
+    expect(JSON.stringify(upd)).not.toContain('CONFIDENTIEL');
+  });
+
+  it('#5057 — read global section="all" sans bloc appelant : index seul, pas de contenu d’autrui', async () => {
+    await createDashboard();
+    lanes.set('other-machine:w', {
+      machine: 'other-machine',
+      workspace: 'w',
+      content: '**Q-x** question\n',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const all = await roosyncDashboard({ action: 'read', type: 'global', section: 'all' });
+    expect(all.pinned).toEqual([]);
+    expect(all.pinnedCount).toBe(1);
+    expect(all.pinnedIndex).toHaveLength(1);
+    expect(all.pinnedIndex![0].questions).toBe(1);
+    expect(all.markdownContent).toContain('pas de bloc épinglé');
+    expect(all.markdownContent).not.toContain('**Q-x** question');
+  });
+
+  it('#5057 — un autre tableau (workspace) garde la liste complète des blocs', async () => {
+    await createDashboard('workspace');
+    lanes.set('other-machine:test-workspace', {
+      machine: 'other-machine',
+      workspace: 'test-workspace',
+      content: 'bloc voisin',
+      updatedAt: new Date().toISOString(),
+      id: nextId++,
+    });
+    const all = await roosyncDashboard({ action: 'read', type: 'workspace', section: 'all' });
+    expect((all.pinned ?? []).map(b => b.lane)).toEqual(['other-machine:test-workspace']);
+    expect(all.pinnedIndex).toBeUndefined();
   });
 });

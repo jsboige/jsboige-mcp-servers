@@ -19,10 +19,18 @@
  *     content is that lane's removal.
  *
  * Caps are enforced in the writer transaction under a per-key advisory lock
- * (two lanes cannot both pass "total + mine ≤ cap"): 4 KB per block and 25% of
- * the dashboard budget by default, both env-tunable, refusals naming the
- * numbers. Age is read from the head row's `created_at`; a block older than
- * `ROOSYNC_PINNED_STALE_DAYS` is FLAGGED on read, never deleted silently.
+ * (two lanes cannot both pass "total + mine ≤ cap"): 2 KB per block and 64 KB
+ * for the whole pinned table by default (#5057), env-tunable, refusals naming
+ * the numbers. A lane whose block already exceeds 2 KB may rewrite it up to its
+ * current size (it never grows through that clause). Age is read from the head
+ * row's `created_at`; a block older than `ROOSYNC_PINNED_STALE_DAYS` is FLAGGED
+ * on read, never deleted silently.
+ *
+ * #5057 — a plain read serves an INDEX of the blocks (lane, question count,
+ * age, size) plus the caller's own block; only `section:'pinned'` returns every
+ * block in full, and an update returns the caller's own block plus the totals.
+ * The index counts question lines by the collector's rule: a line opening with
+ * a bold `Q-…` id (`**Q-<name>** …`).
  *
  * A host with no PG half (Null writer / no UNIFIED_STORE_PG_URL) cannot serve
  * pinned blocks: reads come back with `gap` and writes as `disabled` — never a
@@ -75,14 +83,17 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 
 export interface PinnedCaps {
   /**
-   * Max bytes of one block (default 4 KB, ROOSYNC_PINNED_BLOCK_MAX_BYTES).
-   * 4 KB, not the 2 KB first suggested on #5148: measured 06/12, the real
-   * `ASK-USER` entries weigh 2.6–4.5 KB (po-2027's own 3 459 B / 6 questions,
-   * po-2024's compact 3 673 B) — a default that refuses the normal case
-   * refuses the feature. The dashboard cap below is what bounds the total.
+   * Max bytes of one block (default 2 KB, ROOSYNC_PINNED_BLOCK_MAX_BYTES — #5057).
+   * A lane whose block already exceeds the limit may rewrite it up to its
+   * current size: the cap never forces an existing block to shrink, it just
+   * stops a new or already-small block from growing past it.
    */
   maxBlockBytes: number;
-  /** Max bytes of all live blocks on one dashboard (default 25% of the budget). */
+  /**
+   * Max bytes of all live blocks on one dashboard (default 64 KB,
+   * ROOSYNC_PINNED_DASHBOARD_MAX_BYTES — #5057). ROOSYNC_PINNED_DASHBOARD_PCT
+   * still overrides it as a share of the dashboard budget when set.
+   */
   maxDashboardBytes: number;
   /** Age at which a block is flagged on read (default 7 days, ROOSYNC_PINNED_STALE_DAYS). */
   staleDays: number;
@@ -90,13 +101,62 @@ export interface PinnedCaps {
 
 /** Caps for the dashboard family `dashboardBudgetBytes` wide (MAX_DASHBOARD_SIZE_BYTES). */
 export function pinnedCaps(dashboardBudgetBytes: number): PinnedCaps {
+  const maxRaw = Number(process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES);
   const pctRaw = Number(process.env.ROOSYNC_PINNED_DASHBOARD_PCT);
-  const pct = Number.isFinite(pctRaw) && pctRaw > 0 && pctRaw <= 100 ? pctRaw : 25;
+  const maxDashboardBytes = Number.isFinite(maxRaw) && maxRaw > 0
+    ? Math.floor(maxRaw)
+    : Number.isFinite(pctRaw) && pctRaw > 0 && pctRaw <= 100
+      ? Math.floor((dashboardBudgetBytes * pctRaw) / 100)
+      : 65536;
   return {
-    maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 4096),
-    maxDashboardBytes: Math.floor((dashboardBudgetBytes * pct) / 100),
+    maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 2048),
+    maxDashboardBytes,
     staleDays: positiveInt(process.env.ROOSYNC_PINNED_STALE_DAYS, 7),
   };
+}
+
+/**
+ * #5057 — question lines, by the collector's rule: a line opens with a bold
+ * `Q-…` id (`**Q-<name>** (date) …`). The collector counts a question only on
+ * that form; a heading or list marker before the bold id is tolerated like the
+ * collector's own QID_HEAD_RE does.
+ */
+const PINNED_QUESTION_LINE_RE =
+  /^\s*(?:[-*]\s+|#{1,6}\s+)?(?:\d{1,3}[.)]\s+)?\*\*\s*(?:Q[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|Q(?:-[A-Za-z][A-Za-z0-9_-]*)+|C-\d+)/gm;
+
+export function countPinnedQuestions(content: string): number {
+  const matches = content.match(PINNED_QUESTION_LINE_RE);
+  return matches ? matches.length : 0;
+}
+
+/** #5057 — one lane's entry in the pinned index, never its block content. */
+export interface PinnedIndexEntry {
+  lane: string;
+  machine: string;
+  workspace: string;
+  questions: number;
+  ageDays: number;
+  stale: boolean;
+  bytes: number;
+  updatedAt: string;
+}
+
+export function buildPinnedIndex(blocks: PinnedBlock[]): PinnedIndexEntry[] {
+  return blocks.map(block => ({
+    lane: block.lane,
+    machine: block.machine,
+    workspace: block.workspace,
+    questions: countPinnedQuestions(block.content),
+    ageDays: block.ageDays,
+    stale: block.stale,
+    bytes: block.bytes,
+    updatedAt: block.updatedAt,
+  }));
+}
+
+/** #5057 — is this block the caller's own? Machine compared case-insensitively (ms#2097 N3). */
+export function isCallerBlock(block: PinnedBlock, machine: string, workspace: string): boolean {
+  return block.machine.toLowerCase() === machine.toLowerCase() && block.workspace === workspace;
 }
 
 /** One lane's live block, as a read presents it. */

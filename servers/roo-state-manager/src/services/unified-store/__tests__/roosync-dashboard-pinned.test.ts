@@ -44,7 +44,10 @@ vi.mock('../writer-factory.js', () => ({
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
 import { PgUnifiedStoreReader } from '../PgUnifiedStoreReader.js';
 import {
+  buildPinnedIndex,
+  countPinnedQuestions,
   fetchPinnedView,
+  isCallerBlock,
   pinnedCaps,
   resetPinnedReaderForTests,
   toPinnedView,
@@ -191,14 +194,14 @@ describe('#5148 pinned view (pure)', () => {
     expect(view.blocks[0].ageDays).toBe(35);
   });
 
-  test('caps : 4 Ko par bloc et 25 % du budget par défaut, surchargeables', () => {
+  test('caps (#5057) : 2 Ko par bloc et 64 Ko pour la table par défaut, surchargeables', () => {
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
+    delete process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_STALE_DAYS;
-    // 4 KB, not 2: measured 06/12, the real ASK-USER entries weigh 2.6–4.5 KB.
     expect(pinnedCaps(50 * 1024)).toEqual({
-      maxBlockBytes: 4096,
-      maxDashboardBytes: 12800,
+      maxBlockBytes: 2048,
+      maxDashboardBytes: 65536,
       staleDays: 7,
     });
 
@@ -211,14 +214,53 @@ describe('#5148 pinned view (pure)', () => {
       staleDays: 2,
     });
 
+    // Le plafond absolu l'emporte sur le pourcentage quand les deux sont posés.
+    process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES = '70000';
+    expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(70000);
+
     // Hors bornes : on retombe sur les défauts plutôt que de désarmer la garde.
     process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES = '0';
     process.env.ROOSYNC_PINNED_DASHBOARD_PCT = '250';
-    expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(4096);
-    expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(12800);
+    process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES = '-5';
+    expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(2048);
+    expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(65536);
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
+    delete process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_STALE_DAYS;
+  });
+
+  test('#5057 — countPinnedQuestions compte les lignes qui ouvrent sur un id Q- en gras', () => {
+    const content = [
+      '[ASK-USER] ma lane',
+      '**Q-alpha** (3 j) — première question',
+      '- **Q-2026-12-07-2 — deux** : avec puce',
+      '1. **Q-po2026-9 (56 j)** — numérotée',
+      '## Q-heading sans gras — ne compte pas',
+      'texte qui cite **Q-citee** au milieu — ne compte pas',
+      '**pas une question** — ne compte pas',
+    ].join('\n');
+    expect(countPinnedQuestions(content)).toBe(3);
+    expect(countPinnedQuestions('aucune question')).toBe(0);
+  });
+
+  test('#5057 — buildPinnedIndex expose lane, questions, âge, taille, jamais le contenu', () => {
+    const view = toPinnedView(
+      [
+        { id: 1, message_id: 'a', author_machine: 'm2', author_workspace: 'w', content: '**Q-x** question', tags: ['PINNED'], created_at: '2026-12-20T00:00:00Z' },
+        { id: 2, message_id: 'b', author_machine: 'm1', author_workspace: 'w', content: 'sans question', tags: ['PINNED'], created_at: '2026-12-20T00:00:00Z' },
+      ],
+      { maxBlockBytes: 2048, maxDashboardBytes: 65536, staleDays: 7 },
+      new Date('2026-12-23T00:00:00Z').getTime(),
+    );
+    const index = buildPinnedIndex(view.blocks);
+    expect(index.map(e => e.lane)).toEqual(['m1:w', 'm2:w']);
+    expect(index[0]).toMatchObject({ questions: 0, ageDays: 3, stale: false, bytes: Buffer.byteLength('sans question', 'utf8') });
+    expect(index[1]).toMatchObject({ questions: 1, ageDays: 3 });
+    expect(JSON.stringify(index)).not.toContain('**Q-x**');
+    expect(JSON.stringify(index)).not.toContain('sans question');
+    expect(isCallerBlock(view.blocks[0], 'M1', 'w')).toBe(true);
+    expect(isCallerBlock(view.blocks[0], 'm2', 'w')).toBe(false);
   });
 });
 
@@ -365,6 +407,44 @@ describe('#5148 writeRooSyncPinnedBlock (transaction)', () => {
     const { inserts } = armWriter({ headsBefore: [] });
     const outcome = await newWriter().writeRooSyncPinnedBlock(
       blockInput({ maxBlockBytes: 10, content: 'x'.repeat(11) }),
+    );
+    expect(outcome.ok).toBe(false);
+    expect(outcome.reason).toBe('cap-block');
+    expect(outcome.detail).toContain('11 octets > limite 10');
+    expect(inserts()).toHaveLength(0);
+  });
+
+  test('#5057 — une lane déjà au-dessus du plafond réécrit jusqu’à sa taille actuelle (pas forcée de rétrécir)', async () => {
+    const { inserts } = armWriter({
+      headsBefore: [{ id: 1, machine: 'myia-ai-01', workspace: 'roo-extensions', content: 'x'.repeat(30) }],
+    });
+    const same = await newWriter().writeRooSyncPinnedBlock(
+      blockInput({ maxBlockBytes: 10, content: 'y'.repeat(30) }),
+    );
+    expect(same.ok).toBe(true);
+    expect(same.reason).toBe('written');
+    expect(inserts()).toHaveLength(1);
+  });
+
+  test('#5057 — la clause du bloc existant ne laisse pas la lane grossir', async () => {
+    const { inserts } = armWriter({
+      headsBefore: [{ id: 1, machine: 'myia-ai-01', workspace: 'roo-extensions', content: 'x'.repeat(30) }],
+    });
+    const grown = await newWriter().writeRooSyncPinnedBlock(
+      blockInput({ maxBlockBytes: 10, content: 'y'.repeat(31) }),
+    );
+    expect(grown.ok).toBe(false);
+    expect(grown.reason).toBe('cap-block');
+    expect(grown.detail).toContain('31 octets > limite 30');
+    expect(inserts()).toHaveLength(0);
+  });
+
+  test('#5057 — un nouveau bloc reste plafonné à la limite, même quand une autre lane dépasse', async () => {
+    const { inserts } = armWriter({
+      headsBefore: [{ id: 1, machine: 'other', workspace: 'w', content: 'x'.repeat(30) }],
+    });
+    const outcome = await newWriter().writeRooSyncPinnedBlock(
+      blockInput({ maxBlockBytes: 10, content: 'y'.repeat(11) }),
     );
     expect(outcome.ok).toBe(false);
     expect(outcome.reason).toBe('cap-block');

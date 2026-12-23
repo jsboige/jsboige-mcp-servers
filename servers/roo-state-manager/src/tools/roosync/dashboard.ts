@@ -99,7 +99,10 @@ import {
   fetchPinnedView,
   writePinnedBlock,
   toPinnedView,
+  buildPinnedIndex,
+  isCallerBlock,
   type PinnedBlock,
+  type PinnedIndexEntry,
   type PinnedView,
 } from '../../services/unified-store/roosync-dashboard-pinned.js';
 import { isPgFlagOn, pgFlagState } from '@vibesync/core/services/unified-store/pg-flags';
@@ -9818,13 +9821,28 @@ export interface DashboardResult {
   pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
   /**
    * #5148 — (read) the lanes' pinned blocks, alphabetical by lane. Present on
-   * `section:'pinned'` (served) and on `section:'all'` whenever blocks exist;
-   * absent otherwise, so a store with no pinned blocks keeps the historical
-   * payload shape.
+   * `section:'pinned'` (all blocks, served) and on `section:'all'` whenever
+   * blocks exist; absent otherwise, so a store with no pinned blocks keeps the
+   * historical payload shape.
+   *
+   * #5057 — on a plain read of `global` (`section:'all'`) this carries the
+   * CALLER's own block only (`[]` when the caller pinned nothing): the other
+   * lanes' blocks are described by `pinnedIndex` instead of being sent in full.
+   * `section:'pinned'` still returns every block in full. On an `update`, this
+   * carries the caller's own block as written (empty after a removal).
    */
   pinned?: PinnedBlock[];
-  /** #5148 — (read) number of live pinned blocks served alongside `pinned`. */
+  /**
+   * #5148 — number of LIVE pinned blocks on the key, all lanes counted (the
+   * total is reported even when only the caller's block is served).
+   */
   pinnedCount?: number;
+  /**
+   * #5057 — (read `global` section:'all') index of every live block: lane,
+   * question count, age, size — never its content. Absent on `section:'pinned'`
+   * (which serves the blocks themselves) and on other dashboard types.
+   */
+  pinnedIndex?: PinnedIndexEntry[];
   /**
    * #5148 — (read) why the pinned view may be partial: `null` = PG answered for
    * the whole key; any other value = no block list was served at all (a pinned
@@ -10416,7 +10434,8 @@ function buildMarkdownOutput(
   dashboard: Dashboard,
   section: 'status' | 'intercom' | 'all' | 'pinned',
   filteredMessages?: IntercomMessage[],
-  pinnedView?: PinnedView | null
+  pinnedView?: PinnedView | null,
+  pinnedRender?: { index: boolean; machine: string; workspace: string }
 ): string {
   const parts: string[] = [];
 
@@ -10438,7 +10457,28 @@ function buildMarkdownOutput(
       if (blocks.length === 0) {
         parts.push('*Aucun bloc épinglé.*');
       } else {
-        for (const block of blocks) {
+        // #5057 — a plain read of `global` serves the index of every block plus
+        // the caller's own block; `section:'pinned'` still serves them all.
+        const indexMode = section === 'all' && pinnedRender?.index === true;
+        const shown = indexMode
+          ? blocks.filter(b => isCallerBlock(b, pinnedRender!.machine, pinnedRender!.workspace))
+          : blocks;
+        if (indexMode) {
+          parts.push(
+            `*Index des blocs épinglés — ${blocks.length} bloc(s), ` +
+            `${pinnedView!.dashboardBytes}/${pinnedView!.caps.maxDashboardBytes} o. ` +
+            `Seul votre bloc est servi en entier ici ; section:"pinned" rend tous les blocs.*\n`
+          );
+          for (const entry of buildPinnedIndex(blocks)) {
+            parts.push(
+              `- \`${entry.lane}\` — ${entry.questions} question(s), ${entry.ageDays} j, ${entry.bytes} o` +
+              (entry.stale ? ` — ⚠️ périmé (> ${pinnedView!.caps.staleDays} j)` : '')
+            );
+          }
+          parts.push('');
+          if (shown.length === 0) parts.push("*Vous n'avez pas de bloc épinglé sur ce tableau.*\n");
+        }
+        for (const block of shown) {
           const age = block.stale
             ? `⚠️ ${block.ageDays} j — périmé (> ${pinnedView!.caps.staleDays} j), à rafraîchir ou retirer`
             : `${block.ageDays} j`;
@@ -10723,8 +10763,17 @@ async function handleRead(
   // store with no blocks keeps the historical payload shape). A PG half that
   // SHOULD serve but didn't is named on 'all' too — a file-only seat is not an
   // outage (`no-url` stays silent there).
+  // #5057 — a plain read of `global` serves the INDEX of every block (lane,
+  // question count, age, size) plus the caller's own block; `section:'pinned'`
+  // still serves every block in full. Other dashboard types keep the full list.
+  const pinnedIndexMode = key === 'global' && readSection === 'all';
   if (pinnedView && (readSection === 'pinned' || (pinnedView.gap === null && pinnedView.blocks.length > 0))) {
-    jsonResult.pinned = pinnedView.blocks;
+    if (pinnedIndexMode) {
+      jsonResult.pinned = pinnedView.blocks.filter(b => isCallerBlock(b, resolvedMachineId, resolvedWorkspace));
+      jsonResult.pinnedIndex = buildPinnedIndex(pinnedView.blocks);
+    } else {
+      jsonResult.pinned = pinnedView.blocks;
+    }
     jsonResult.pinnedCount = pinnedView.blocks.length;
   }
   if (pinnedView && pinnedView.gap !== null && pinnedView.gap !== 'no-url') {
@@ -10766,7 +10815,13 @@ async function handleRead(
 
   // #1832: markdown format (default) — return human-readable markdown instead of JSON envelope
   if (args.format !== 'json') {
-    jsonResult.markdownContent = buildMarkdownOutput(dashboard, readSection, data.intercom?.messages, pinnedView);
+    jsonResult.markdownContent = buildMarkdownOutput(
+      dashboard,
+      readSection,
+      data.intercom?.messages,
+      pinnedView,
+      pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined
+    );
   }
 
   // #3226(a): an effective read of the global dashboard advances the reader's
@@ -14953,7 +15008,7 @@ async function handleUpdatePinned(
     const message = outcome.reason === 'cap-block'
       ? `Bloc REFUSÉ (#5148) : ${detail}. Raccourcir le bloc (ou relever ROOSYNC_PINNED_BLOCK_MAX_BYTES) puis réessayer — rien n'a été écrit.`
       : outcome.reason === 'cap-dashboard'
-        ? `Bloc REFUSÉ (#5148) : ${detail}. Les blocs épinglés de '${key}' saturent le budget — retirer ou raccourcir celui d'une autre lane (ou relever ROOSYNC_PINNED_DASHBOARD_PCT) puis réessayer — rien n'a été écrit.`
+        ? `Bloc REFUSÉ (#5148) : ${detail}. Les blocs épinglés de '${key}' saturent le budget — retirer ou raccourcir celui d'une autre lane (ou relever ROOSYNC_PINNED_DASHBOARD_MAX_BYTES) puis réessayer — rien n'a été écrit.`
         : outcome.reason === 'retired-skip'
           ? `Bloc REFUSÉ (#5148) : ${detail}. Un dashboard retiré par merge (#3782) n'accepte plus d'écriture — écrire sur la cible de la fusion.`
           : outcome.reason === 'disabled'
@@ -14970,6 +15025,11 @@ async function handleUpdatePinned(
   recordRooSyncActivityAsync('dashboard-write', { key, type: args.type, action: 'update', section: 'pinned' });
 
   const view = outcome.heads ? toPinnedView(outcome.heads, caps) : null;
+  // #5057 — an update answers with the caller's OWN block plus the totals, never
+  // the blocks of the other lanes (each write used to re-send ~12 KB of them).
+  const ownBlocks = view
+    ? view.blocks.filter(b => isCallerBlock(b, author.machineId, author.workspace))
+    : [];
   const counts = view
     ? `${view.blocks.length} bloc(s), ${view.dashboardBytes}/${caps.maxDashboardBytes} o`
     : `${outcome.blockBytes ?? 0} o`;
@@ -14983,7 +15043,7 @@ async function handleUpdatePinned(
     key,
     type: args.type!,
     request: requestEcho,
-    ...(view ? { pinned: view.blocks, pinnedCount: view.blocks.length } : {}),
+    ...(view ? { pinned: ownBlocks, pinnedCount: view.blocks.length } : {}),
     pinnedUpdate,
     message: `Bloc épinglé ${verb} pour '${lane}' sur '${key}' (${counts}).`
   };
