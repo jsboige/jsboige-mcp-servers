@@ -104,7 +104,7 @@ vi.mock('@/services/openai', () => ({
 
 // La passe ratée tente aussi d'écrire une tâche synthétique dans un stockage
 // Roo détecté : aucune location en test → aucun effet hors du tmp.
-vi.mock('../../utils/roo-storage-detector.js', () => ({
+vi.mock('../../../utils/roo-storage-detector.js', () => ({
   RooStorageDetector: { detectStorageLocations: async () => [] },
 }));
 
