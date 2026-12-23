@@ -12595,6 +12595,16 @@ PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "late-claim-refused:deferred-by-")
 
 
+def stopped_before_delivery(prior: dict) -> bool:
+    """An approved build whose run ended at `--max-stage 4`: stage 5 never ran.
+
+    23/12 (CoursIA#33920, #33921, #33966..#33969): six ports were approved by a queue
+    capped at stage 4 and no launch could deliver them -- `--verify-from` answered
+    `refused-verify-not-crashed:verify-approved`, `--revise-from` asked for operator cells,
+    and both would have paid the kernel and the verifier again. Nothing about the content is
+    open: stage 5 alone is run, on the build the approval is bound to."""
+    return prior.get("verdict") == "verify-approved" and not prior.get("pr")
+
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
     """Is the build on disk the one the verifier approved? (stage-5-only resume, 23/11)
@@ -13398,7 +13408,10 @@ async def run_revision(args, rec: dict) -> dict:
         # 23/11 (#28209): stage 5 refused to DELIVER an approved build (a source drift
         # made of one markdown cell). The build on disk is the one the verifier
         # approved: stage 5 is re-run on it as it is -- no gate, no verify, no model turn.
-        stage5_only = (str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+        # 23/12: the same for an approval no stage 5 followed (`--max-stage 4`), when this
+        # launch has one.
+        stage5_only = ((str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+                        or (args.max_stage >= 5 and stopped_before_delivery(prior)))
                        and not ((prior.get("stages") or {}).get("pr_revision"))
                        and content_prior == "verify-approved"
                        and (prior.get("verify") or {}).get("verdict") == "approve")

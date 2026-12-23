@@ -10,7 +10,7 @@
 Pins the exact acceptance set of ``nb_coder_nav_reseal_filter`` and the
 harness wiring in ``nb_coder_integrate.nav_filter_reseal``:
 
-  * accepted: ONLY the two canonical shapes the generator writes for a Rust
+  * accepted: ONLY the canonical shapes the generator writes for a Rust
     port — ``extended-nav-bar`` (`` | [label](target)`` appended to a nav bar)
     and ``added-final-pointer`` (the ``**<Label>** → [stem](target) — le même
     carnet, porté en Rust.`` line, list item or sibling paragraph), target =
@@ -332,11 +332,12 @@ def test_reject_pointer_wrong_relation():
 
 
 def test_reject_pointer_template_not_generated_by_plan_nav_link():
-    """`**Jumeau Rust** : [stem](target)` (appended-under-navigation-cell) is
-    NOT one of the two admitted shapes."""
+    """A pointer without its relation sentence is written by no path of the generator.
+    (`**Jumeau Rust** : [stem](target)` was refused here until 23/12: the generator does
+    write it, shape 4.)"""
     base = _nb([_md(BODY)])
     head = copy.deepcopy(base)
-    head["cells"][0]["source"] = (BODY + f"\n**Jumeau Rust** : [{STEM}]({TARGET})\n").splitlines(keepends=True)
+    head["cells"][0]["source"] = (BODY + f"\n**Jumeau Rust** → [{STEM}]({TARGET})\n").splitlines(keepends=True)
     assert not _run(base, head)["ok"]
 
 
@@ -470,6 +471,65 @@ def test_added_nav_table_row_markerless_form_accepted():
         "| x | [prev](Prev.ipynb) |\n", "| x | [prev](Prev.ipynb) |\n" + row).splitlines(keepends=True)
     r = _run(base, head)
     assert r["ok"] and r["forms"] == ["added-nav-table-row"], r
+
+
+# ---------------------------------------------------------------- shape 4: added-marker-free-link
+# 23/12, CoursIA#33924 (Percolation-01): a series without internal nav edge gets
+# `**Jumeau Rust** : [...](...)` instead of a nav edge. The generator wrote it, the
+# filter refused it, and the approved port stayed red on `twin-parity-changed`.
+
+FREE = f"**Jumeau Rust** : [jumeau Rust]({TARGET})\n"
+CS_LINE = ("**Jumeau C#** : [Metajeux-01-Open-Games-Lentilles-CSharp]"
+           "(Metajeux-01-Open-Games-Lentilles-CSharp.ipynb) — la même mesure, en C#.\n")
+
+
+@pytest.mark.parametrize("before, after", [
+    ("# Titre\n\nProse.\n", FREE + "\n# Titre\n\nProse.\n"),                       # on top
+    ("# Titre\n\n" + CS_LINE + "\nProse.\n",
+     "# Titre\n\n" + CS_LINE + "\n" + FREE.replace("jumeau Rust", STEM) + "\nProse.\n"),
+    ("# Titre\n\n" + CS_LINE.rstrip("\n"),                                          # end of cell
+     "# Titre\n\n" + CS_LINE + "\n" + FREE.rstrip("\n")),
+])
+def test_marker_free_link_accepted(before, after):
+    base, head = _nb([_md(before), _code()]), _nb([_md(after), _code()])
+    res = _run(base, head)
+    assert res["ok"], res["why"]
+    assert res["forms"] == ["added-marker-free-link"] and res["cells"] == [0]
+    assert res["labels"] == [STEM if STEM + "]" in after else "jumeau Rust"]
+
+
+@pytest.mark.parametrize("line", [
+    f"**Jumeau Rust** : [jumeau Rust]({TARGET}) — à jour.\n",                # trailing prose
+    f"**Jumeau C#** : [jumeau Rust]({TARGET})\n",                            # another language
+    f"**Jumeau Rust** : [jumeau C#]({TARGET})\n",                            # label of another
+    "**Jumeau Rust** : [jumeau Rust](Autre-Rust.ipynb)\n",                   # another target
+    f"Voir **Jumeau Rust** : [jumeau Rust]({TARGET})\n",                     # prose before
+])
+def test_reject_marker_free_link_look_alikes(line):
+    base = _nb([_md("# Titre\n\nProse.\n"), _code()])
+    assert not _run(base, _nb([_md(line + "\n# Titre\n\nProse.\n"), _code()]))["ok"]
+
+
+def test_reject_marker_free_link_without_its_blank_line_or_with_more():
+    base = _nb([_md("# Titre\n\nProse.\n"), _code()])
+    for head in (FREE + "# Titre\n\nProse.\n", FREE + "\nEt aussi.\n# Titre\n\nProse.\n"):
+        assert not _run(base, _nb([_md(head), _code()]))["ok"]
+
+
+@pytest.mark.parametrize("text", ["# Titre\n\nProse.\n", "# Titre\n\n" + CS_LINE + "\nProse.\n",
+                                  "# Titre\n\n" + CS_LINE.rstrip("\n")])
+def test_marker_free_link_generator_round_trip(tmp_path, text):
+    """What `plan_nav_link(marked=False)` writes is what the filter accepts."""
+    base = _nb([_md(text), _code()])
+    path = tmp_path / Path(TWIN).name
+    path.write_text(_text(base), encoding="utf-8")
+    plan = nbci.plan_nav_link(path, TARGET, set(), marked=False)
+    assert plan["how"] == "added-marker-free-link"
+    assert nbci.apply_nav_link(plan) is True
+    head = json.loads(path.read_text(encoding="utf-8"))
+    res = _run(base, head)
+    assert res["ok"], res["why"]
+    assert res["forms"] == ["added-marker-free-link"]
 
 
 def test_reject_nav_table_row_before_the_table():

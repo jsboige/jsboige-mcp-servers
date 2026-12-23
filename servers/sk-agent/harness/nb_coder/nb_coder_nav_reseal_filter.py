@@ -20,7 +20,7 @@ is never written, the commit has nothing to seal, and the guard
 
 This module decides — purely on bytes, no model, no write — whether the ONLY
 difference between the twin at HEAD and the blob of the pair's latest
-attestation is one of the three canonical shapes the generator itself produces
+attestation is one of the four canonical shapes the generator itself produces
 for a Rust port, and nothing else:
 
   1. ``extended-nav-bar`` — one existing nav-bar line of a markdown cell has
@@ -44,7 +44,14 @@ for a Rust port, and nothing else:
      column: ``Précédent``, ``Suivant``, …) in that row's marker column, the
      optional generator relation (``même carnet, porté en Rust`` /
      ``carnet d'origine, en Rust``) in the last free column, nothing else,
-     and ``max(separator column count, link column + 1)`` cells.
+     and ``max(separator column count, link column + 1)`` cells;
+  4. ``added-marker-free-link`` — the paragraph a series without internal nav
+     edge gets instead of a nav edge (``_plan_marker_free_link``):
+     ``**Jumeau Rust** : [<label>](<target>.ipynb)`` and the ONE blank line
+     that separates it from its neighbour, where ``<label>`` is a Rust label
+     or the target's own stem. Measured 2026-12-23 (CoursIA#33924): the
+     generator wrote it, this filter did not know it, and an approved grain
+     stayed red on ``twin-parity-changed``.
 
 Bounds that make the filter narrower than the question "does the diff look
 like a link?":
@@ -105,6 +112,8 @@ BLOCKQUOTE_RE = re.compile(r"^\s*(?:>\s*)*")
 POINTER_RE = re.compile(
     r"^\*\*(?P<cap>[^*]+)\*\* → \[(?P<stem>[^\]]+)\]\((?P<tgt>[^)]+)\) "
     r"— le même carnet, porté en Rust\.$")
+MARKER_FREE_RE = re.compile(
+    r"^\*\*Jumeau Rust\*\* : \[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)$")
 FORBIDDEN_LABEL_RE = re.compile(r"[\[\]()|*`<>\n\r]")
 
 # The nav-table-row shape (3): mirrored from nb_coder_integrate's _table_block /
@@ -233,6 +242,27 @@ def _pointer_line_ok(line: str, target_name: str) -> str | None:
     if label[:1].upper() + label[1:] != cap:
         return None
     return label
+
+
+def _marker_free_line_ok(line: str, target_name: str) -> str | None:
+    """Label of the marker-free twin link line, or None."""
+    m = MARKER_FREE_RE.match(line.rstrip("\r\n"))
+    if not m or m.group("tgt") != target_name:
+        return None
+    label = m.group("label")
+    return label if label == target_name[:-len(".ipynb")] or label_ok(label) else None
+
+
+def _marker_free_pair(new: list[str], target_name: str) -> dict | None:
+    """Shape 4 decision for two inserted lines: the link and one empty line, in
+    either order (a diff may credit the blank line on either side of the link)."""
+    for blank, link in ((new[0], new[1]), (new[1], new[0])):
+        if blank.strip("\r\n"):
+            continue
+        lab = _marker_free_line_ok(link, target_name)
+        if lab is not None:
+            return {"form": "added-marker-free-link", "label": lab}
+    return None
 
 
 def _blank_quote_line_ok(line: str) -> bool:
@@ -376,6 +406,7 @@ def _classify_region(old: list[str], new: list[str],
                 lab = _pointer_line_ok(ptr, target_name)
                 if lab is not None:
                     return {"form": "added-final-pointer", "label": lab}
+            return _marker_free_pair(new, target_name)
         return None
     # generator quirk: host line lacking its trailing newline gets one added
     # before the insertion (``_insert_list_item`` / ``_insert_sibling_line``,
@@ -394,6 +425,7 @@ def _classify_region(old: list[str], new: list[str],
                 lab = _pointer_line_ok(ptr, target_name)
                 if lab is not None:
                     return {"form": "added-final-pointer", "label": lab}
+            return _marker_free_pair(rest, target_name)
     return None
 
 
@@ -482,7 +514,7 @@ def filter_nav_only_change(base_text: str, head_text: str, *,
         cells.append(i)
     if not cells:
         return no("aucune cellule modifiée")
-    res |= {"ok": True, "why": "changement canonique unique (3 formes bornées)",
+    res |= {"ok": True, "why": "changement canonique unique (4 formes bornées)",
             "forms": sorted(forms), "cells": cells, "labels": sorted(labels)}
     return res
 
