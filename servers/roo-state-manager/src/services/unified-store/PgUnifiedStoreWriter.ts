@@ -1470,14 +1470,19 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       }
 
       // Caps: refusal names the numbers, nothing is written.
-      if (blockBytes > input.maxBlockBytes) {
+      // #5057 — the block cap does not force an existing block to shrink: a
+      // lane already above it may rewrite up to its current size. It never grows
+      // through that clause (cap = max(limit, size of the lane's existing block)).
+      const laneHeadBytes = Buffer.byteLength(laneHead?.content ?? '', 'utf8');
+      const laneCap = Math.max(input.maxBlockBytes, laneHeadBytes);
+      if (blockBytes > laneCap) {
         await client.query('COMMIT');
         return {
           ok: false,
           reason: 'cap-block',
-          detail: `bloc ${blockBytes} octets > limite ${input.maxBlockBytes} (ROOSYNC_PINNED_BLOCK_MAX_BYTES)`,
+          detail: `bloc ${blockBytes} octets > limite ${laneCap} (ROOSYNC_PINNED_BLOCK_MAX_BYTES${laneCap > input.maxBlockBytes ? ', ou taille du bloc existant de la lane' : ''})`,
           blockBytes,
-          dashboardBytes: otherBytes + Buffer.byteLength(laneHead?.content ?? '', 'utf8'),
+          dashboardBytes: otherBytes + laneHeadBytes,
           heads,
         };
       }
@@ -1488,9 +1493,9 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         return {
           ok: false,
           reason: 'cap-dashboard',
-          detail: `total ${afterBytes} octets > limite ${input.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_PCT du budget dashboard)`,
+          detail: `total ${afterBytes} octets > limite ${input.maxDashboardBytes} (ROOSYNC_PINNED_DASHBOARD_MAX_BYTES)`,
           blockBytes,
-          dashboardBytes: otherBytes + Buffer.byteLength(laneHead?.content ?? '', 'utf8'),
+          dashboardBytes: otherBytes + laneHeadBytes,
           heads,
         };
       }
