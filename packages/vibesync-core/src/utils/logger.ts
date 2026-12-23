@@ -330,8 +330,11 @@ export class Logger {
             metadataStr = '\n' + formattedMetadata.split('\n').map(line => `  ${line}`).join('\n');
         }
 
-        // Create log entry for file (plain text, no colors)
-        const logEntry = `[${readableTimestamp}] [${level}] [${this.source}] ${icon} ${message}${metadataStr}`;
+        // Create log entry for file (plain text, no colors).
+        // The day's file is shared by every server process of the machine: without
+        // the pid, a line cannot be tied to the process that wrote it (roo-extensions#5670).
+        // It sits AFTER the source: readers parse `[time] [LEVEL] [source] rest`.
+        const logEntry = `[${readableTimestamp}] [${level}] [${this.source}] [pid ${process.pid}] ${icon} ${message}${metadataStr}`;
 
         // Output to console (critical for Task Scheduler Windows visibility)
         this.logToConsole(level, logEntry);

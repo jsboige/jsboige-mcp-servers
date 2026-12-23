@@ -163,6 +163,31 @@ describe('#5324 — writeWorkerAStatus / readWorkerAStatus', () => {
         expect(read.published!.counters).toBeNull();
     });
 
+    it('roo-extensions#5670: publishes the memory of the leader, in MB', async () => {
+        await writeWorkerAStatus(BASE_ID);
+        const memory = (await readWorkerAStatus(BASE_ID)).published!.memory!;
+
+        expect(Object.keys(memory).sort()).toEqual(['arrayBuffers', 'external', 'heapTotal', 'heapUsed', 'rss']);
+        // MB, not bytes: this process holds more than 10 MB and less than 100 GB.
+        expect(memory.rss).toBeGreaterThan(10);
+        expect(memory.rss).toBeLessThan(100_000);
+        expect(memory.heapUsed).toBeGreaterThan(0);
+    });
+
+    it.each([
+        ['absent (leader on an older build)', undefined],
+        ['incomplete', { rss: 1200 }],
+        ['not numbers', { rss: '1', heapTotal: '1', heapUsed: '1', external: '1', arrayBuffers: '1' }],
+    ])('roo-extensions#5670: a memory %s reads null, and the counters stay served', async (_label, memory) => {
+        const id = sandboxId('no-memory');
+        await writeStatusRaw(id, { pid: 4242, since: new Date().toISOString(), updatedAt: Date.now(), counters: COUNTS, memory });
+
+        const { published } = await readWorkerAStatus(id);
+
+        expect(published!.memory).toBeNull();
+        expect(published!.counters).toEqual(COUNTS);
+    });
+
     it('publishes the process start as `since`, and the same instant at every tick', async () => {
         await writeWorkerAStatus(BASE_ID);
         const first = (await readWorkerAStatus(BASE_ID)).published!.since;

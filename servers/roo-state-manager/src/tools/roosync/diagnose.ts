@@ -20,6 +20,7 @@ import { getLocalIdentityDiagnostic } from '../../utils/message-helpers.js';
 import { getDiagnoseVibeSyncPort } from '../../services/diagnose-registry.js';
 import type { MessageAppendCounters, WriteOutcomeCounters } from '../../services/unified-store/writer-factory.js';
 import type { WorkerAReading } from '../../services/worker-a-status.js';
+import type { ProcessMemoryMb } from '../../services/worker-a-status.js';
 
 // V-side adapters remain lazy (#1910), behind the core diagnostic contract.
 
@@ -843,6 +844,48 @@ function messageAppendsForHealth(
     };
 }
 
+function formatMemory(memory: ProcessMemoryMb): string {
+    return `${memory.rss} MB (heap used ${memory.heapUsed} of ${memory.heapTotal}, external ${memory.external})`;
+}
+
+/**
+ * roo-extensions#5670 — memory of the answering process and of the machine's
+ * Worker A leader. On a seat with N server processes one of them weighed
+ * 1.2 GB against 150-280 MB for the others, and nothing read from a tool said
+ * that it was the leader.
+ */
+function memoryForHealth(workerA: WorkerAReading, own: ProcessMemoryMb): { block: Record<string, unknown>; summary: string } {
+    const mine = `this process (PID ${process.pid}) ${formatMemory(own)}`;
+    if (workerA.thisProcessIsLeader) {
+        return {
+            block: { thisProcess: { pid: process.pid, isLeader: true, ...own }, leader: null },
+            summary: `Memory: ${mine}, Worker A leader of this machine`,
+        };
+    }
+    const published = workerA.published;
+    const memory = published?.memory ?? null;
+    return {
+        block: {
+            thisProcess: { pid: process.pid, isLeader: false, ...own },
+            leader: published && memory
+                ? {
+                    pid: published.pid,
+                    publishedAt: new Date(published.updatedAt).toISOString(),
+                    stale: published.stale,
+                    currentLeader: published.fromCurrentLeader,
+                    ...memory,
+                }
+                : null,
+        },
+        summary: `Memory: ${mine}; Worker A leader ` + (published && memory
+            ? `(PID ${published.pid}) ${formatMemory(memory)}, published ${formatAge(published.ageMs)} ago${published.stale ? ' — STALE' : ''}` +
+                (published.fromCurrentLeader === false ? ` — PREVIOUS leader, the lock is now held by PID ${workerA.lockPid}` : '')
+            : workerA.lockPid !== null
+                ? `(PID ${workerA.lockPid}) NOT MEASURED (it published no memory)`
+                : 'NOT MEASURED (no readable leader lock, no published memory)'),
+    };
+}
+
 /**
  * #1747 sub-issue B: Health-check du cache skeleton 3-tier.
  * Retourne le nombre de skeletons par tier et la configuration active.
@@ -906,15 +949,20 @@ async function handleHealthAction(
   const workerA = await readWorkerAStatus(resolveWorkerAMachineId());
   const appends = messageAppendsForHealth(workerA, readMessageAppendCounters(), readWriteOutcomeCounters(), processStartedAtIso());
 
+  // roo-extensions#5670
+  const { readProcessMemoryMb } = await import('../../services/worker-a-status.js');
+  const memory = memoryForHealth(workerA, readProcessMemoryMb());
+
   return {
     success: true,
     action: 'health',
     timestamp,
-    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | ${appends.summary}`,
+    message: `Skeleton cache health (measured source: memory skeleton cache): ${tierSummary} — Total: ${stats.total}${freshness} | PostgreSQL conversation tier (source served by list when enabled): ${pgSummary} | ${appends.summary} | ${memory.summary}`,
     data: {
       measuredSource: 'memory-skeleton-cache',
       pgConversationTier: pgTier,
       messageAppends: appends.block,
+      memoryMb: memory.block,
       tiers: {
         tier1_roo: { enabled: true, count: stats.tier1_roo },
         tier2_claude: { enabled: stats.config.enableClaudeTier, count: stats.tier2_claude },

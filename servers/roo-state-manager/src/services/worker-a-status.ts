@@ -47,9 +47,39 @@ export async function getWorkerAStatusPath(machineId: string): Promise<string> {
     return path.join(os.tmpdir(), `roosync-worker-a-status-${safeId}.json`);
 }
 
+/** Memory of one process, in MB: what sits on the V8 heap against what sits outside it. */
+export interface ProcessMemoryMb {
+    rss: number;
+    heapTotal: number;
+    heapUsed: number;
+    /** C++ objects bound to JS ones, `arrayBuffers` included. */
+    external: number;
+    arrayBuffers: number;
+}
+
+const MEMORY_KEYS = ['rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers'] as const;
+
+export function readProcessMemoryMb(): ProcessMemoryMb {
+    const usage = process.memoryUsage();
+    const toMb = (bytes: number): number => Math.round(bytes / 1024 / 1024);
+    return {
+        rss: toMb(usage.rss),
+        heapTotal: toMb(usage.heapTotal),
+        heapUsed: toMb(usage.heapUsed),
+        external: toMb(usage.external),
+        arrayBuffers: toMb(usage.arrayBuffers),
+    };
+}
+
 /** What the leader writes at the end of each of its ticks. */
 export interface WorkerAStatusPayload {
     pid: number;
+    /**
+     * roo-extensions#5670 — the leader carries the background work of the whole
+     * machine and weighs several times a follower; nothing said which of the N
+     * server processes it was, nor whether the weight is heap or native memory.
+     */
+    memory: ProcessMemoryMb;
     /** ISO — when the publishing leader's process started; its counts cover since then. */
     since: string;
     /** Epoch ms — end of the tick that wrote this. */
@@ -93,6 +123,7 @@ export async function writeWorkerAStatus(
         const statusPath = await getWorkerAStatusPath(machineId);
         const payload: WorkerAStatusPayload = {
             pid: process.pid,
+            memory: readProcessMemoryMb(),
             since: processStartedAtIso(),
             updatedAt: Date.now(),
             counters: readMessageAppendCounters(),
@@ -105,12 +136,14 @@ export async function writeWorkerAStatus(
         await fs.rename(tmpPath, statusPath);
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        console.warn(`⚠️ [WorkerA-Status] failed to publish the leader's message-append counters: ${message}`);
+        console.warn(`⚠️ [WorkerA-Status] failed to publish the leader's status: ${message}`);
     }
 }
 
 export interface WorkerALeaderStatus {
     pid: number;
+    /** null: published by a build that did not measure it (or unreadable) — not a zero. */
+    memory: ProcessMemoryMb | null;
     since: string;
     /** Epoch ms — end of the tick that published it. */
     updatedAt: number;
@@ -160,6 +193,14 @@ function isCounters(value: unknown): value is MessageAppendCounters {
         && typeof counters.preAnchorAbsent === 'number';
 }
 
+function readMemory(value: unknown): ProcessMemoryMb | null {
+    if (!value || typeof value !== 'object') return null;
+    const memory = value as Record<string, unknown>;
+    return MEMORY_KEYS.every((key) => Number.isFinite(memory[key]))
+        ? (Object.fromEntries(MEMORY_KEYS.map((key) => [key, memory[key]])) as unknown as ProcessMemoryMb)
+        : null;
+}
+
 /**
  * Read the lock and the published status. Never throws: an absent, unreadable
  * or corrupt file reads as null, never as a zero.
@@ -190,6 +231,7 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
             const ageMs = Date.now() - data.updatedAt;
             published = {
                 pid: data.pid,
+                memory: readMemory(data.memory),
                 since: data.since,
                 updatedAt: data.updatedAt,
                 ageMs,
