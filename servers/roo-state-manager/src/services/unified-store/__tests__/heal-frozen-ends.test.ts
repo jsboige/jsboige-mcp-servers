@@ -649,14 +649,16 @@ describe('heal-frozen-ends — #5266', () => {
     expect(writer.rows).toHaveLength(22);
   });
 
-  test('#5645 — more matches than stored copies: the rows the store already holds past the anchor are skipped, never rewritten', async () => {
-    // The scenario review 6272330245 (H1) refused, same input. 300 rows are
-    // stored — one copy of the top among them, at seq 299 — and the transcript
-    // repeats the top's exact identity EARLY (line 10). One stored copy: the
-    // anchor is that first copy (line 10), and the 288 stored rows that sit
-    // past it (seqs 11..298) are candidates. None is written a second time:
-    // each is recognized as a stored copy by its instant. Only the second twin
-    // (line 299) and the end the store never received are written.
+  test('#5645 — more matches than stored copies: the anchor is the match the stored rows under the top precede, and msg-299 is written once', async () => {
+    // The scenario review 6272330245 (H1) refused, same input, and the limit
+    // the reviewer kept from it (review 6470945603, coordinator 23/12): 300
+    // rows are stored — ONE copy of the top among them, at seq 299 — and the
+    // transcript repeats the top's exact identity EARLY (line 10). With one
+    // stored copy the anchor is the match the rows stored UNDER the top
+    // (seqs 44..298, the tail's 255 rows) precede in the transcript: line 299
+    // and only line 299 — line 10 is not preceded by them. The early twin is
+    // past the anchor, the stored rows that follow it are already stored, and
+    // the store's top is never written a second time.
     const lines = Array.from({ length: 320 }, (_, i) => line(i));
     lines[10] = JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'msg-299' }, timestamp: ts(299), uuid: 'u-10' });
     await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
@@ -664,21 +666,113 @@ describe('heal-frozen-ends — #5266', () => {
     writer.rows = Array.from({ length: 300 }, (_, i) => storedRow(i, i));
     writer.headerLastTs = ts(319);
 
-    // Small chunks, so the two copies sit in different ones: the count is made
-    // over the whole stream, not inside one chunk.
+    // Small chunks, so the two copies sit in different ones: the fit is made
+    // over the whole stream, across chunks, not inside one chunk.
     const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 50 });
 
     expect(report.status).toBe('healed');
-    expect(report.rowsPlanned).toBe(21);
-    expect(report.spareCopyRows).toBe(288);
-    // 289 stored rows sit past the anchor's own position: reported, not hidden.
-    expect(report.displacedRows).toBe(289);
-    expect(writer.rows).toHaveLength(321);
+    expect(report.rowsPlanned).toBe(20);
+    expect(report.spareCopyRows).toBe(0);
+    expect(report.displacedRows).toBe(0);
+    expect(writer.rows).toHaveLength(320);
+    expect(writer.rows.filter(row => row.content === 'msg-299')).toHaveLength(1);
     expect(writer.rows.filter(row => row.content === 'msg-150')).toHaveLength(1);
-    expect(writer.rows.slice(300).map(row => [row.seq, row.content])).toEqual([
-      [300, 'msg-299'],
-      ...Array.from({ length: 20 }, (_, k) => [301 + k, `msg-${300 + k}`]),
+    expect(writer.rows.slice(300).map(row => [row.seq, row.content])).toEqual(
+      Array.from({ length: 20 }, (_, k) => [300 + k, `msg-${300 + k}`])
+    );
+  });
+
+  test('#5645 — ONE stored copy, several matches, none preceded by the rows under the top: ambiguous, nothing written', async () => {
+    // The store stopped at seq 19 (msg-19) and holds msg-0..msg-18 under it.
+    // The transcript carries msg-19 twice, but neither match is preceded by
+    // those rows: the first has nothing before it, the second has the twin and
+    // msg-1..msg-18. Neither is the boundary, so nothing is written.
+    const writer = new FakeWriter();
+    writer.rows = Array.from({ length: 20 }, (_, i) => storedRow(i, i));
+    writer.headerLastTs = ts(29);
+    const lines = [
+      twinOfTop('early'),
+      ...Array.from({ length: 19 }, (_, i) => line(1 + i)),
+      ...Array.from({ length: 10 }, (_, i) => line(20 + i)),
+    ];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 8 });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('carried by 2 rows');
+    expect(report.error).toContain('1 copy of it');
+    expect(report.error).toContain('no match is preceded by the rows the store holds under its top');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(20);
+  });
+
+  test('#5645 — ONE stored copy, two matches, both preceded by the rows under the top: ambiguous, nothing written', async () => {
+    // A periodic transcript: msg-0, msg-1, msg-2 twice. The store holds one
+    // copy of the top (msg-2, seq 2) under msg-0, msg-1. Both matches are
+    // preceded by that pair — the fit cannot tell them apart, so none is taken.
+    const writer = new FakeWriter();
+    writer.rows = [storedRow(0, 0), storedRow(1, 1), storedRow(2, 2)];
+    writer.headerLastTs = ts(4);
+    const row = (i: number, uuid: string) => JSON.stringify({
+      type: i % 2 === 0 ? 'user' : 'assistant',
+      message: { role: i % 2 === 0 ? 'user' : 'assistant', content: `msg-${i}` },
+      timestamp: ts(i),
+      uuid,
+    });
+    const lines = [row(0, 'a-0'), row(1, 'a-1'), row(2, 'a-2'), row(0, 'b-0'), row(1, 'b-1'), row(2, 'b-2'), row(3, 'c-3'), row(4, 'c-4')];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 2 });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('carried by 2 rows');
+    expect(report.error).toContain('2 matches are preceded by the rows the store holds under its top');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(3);
+  });
+
+  test('#5645 — ONE stored copy and ONE row under the top: the match that row precedes is the anchor — healed', async () => {
+    // The boundary of the fit window: the store holds msg-18, then the top
+    // (msg-19). The transcript carries the top twice: line 0 has nothing
+    // before it, line 2 is preceded by msg-18 — the one row stored under the
+    // top. The window of one key must still be filled and read.
+    const writer = new FakeWriter();
+    writer.rows = [storedRow(18, 18), storedRow(19, 19)];
+    writer.headerLastTs = ts(21);
+    const lines = [twinOfTop('early'), line(18), line(19), line(20), line(21)];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 2 });
+
+    expect(report.status).toBe('healed');
+    expect(report.rowsPlanned).toBe(2);
+    expect(report.displacedRows).toBe(0);
+    expect(writer.rows).toHaveLength(4);
+    expect(writer.rows.slice(2).map(row => [row.seq, row.content])).toEqual([
+      [20, 'msg-20'],
+      [21, 'msg-21'],
     ]);
+  });
+
+  test('#5645 — ONE stored copy with nothing stored under the top: no match can be told apart — ambiguous', async () => {
+    // The store holds the top alone (seq 19): there is no row under it to
+    // compare the transcript against, and the transcript carries it twice.
+    const writer = new FakeWriter();
+    writer.rows = [storedRow(19, 19)];
+    writer.headerLastTs = ts(21);
+    const lines = [twinOfTop('a'), twinOfTop('b'), line(20), line(21)];
+    await fs.writeFile(filePath, lines.join('\n') + '\n', 'utf-8');
+
+    const report = await healFrozenSession('claude-proj--session', filePath, writer, { apply: true, chunkRows: 2 });
+
+    expect(report.status).toBe('ambiguous-anchor');
+    expect(report.error).toContain('the store holds no row under its top');
+    expect(report.rowsPlanned).toBe(0);
+    expect(writer.writes).toHaveLength(0);
+    expect(writer.rows).toHaveLength(1);
   });
 
   test('#5645 — ONE exact match stays the anchor whatever the store holds, and costs no round trip (the writer\'s order)', async () => {

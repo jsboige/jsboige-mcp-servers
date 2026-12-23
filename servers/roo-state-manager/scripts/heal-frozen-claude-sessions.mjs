@@ -72,6 +72,9 @@
  * --task it requires, and a --max-duration-seconds that is not a number of
  * seconds); 3 when the run crossed --max-duration-seconds — nothing failed,
  * some sessions may be unmeasured or unhealed, and a re-run continues.
+ * #5611: an error that stops the end heal before its last session (a transport
+ * drop the per-session handling did not catch) also exits 1 — its result block
+ * says what the run finished and names the session that was in flight.
  */
 
 import { resolveBuildDir } from './lib/resolve-build-dir.mjs';
@@ -298,23 +301,89 @@ if (FILL_GAPS) {
   process.exit(failed ? 1 : 0);
 }
 
-const { reports, totals } = await healFrozenSessions({
-  writer,
-  taskIds,
-  resolveTranscript: (taskId) => transcripts.get(taskId) ?? null,
-  apply: APPLY,
-  minLagHours: MIN_LAG_HOURS,
-  limit: LIMIT,
-  maxRowsPerSession: MAX_ROWS,
-  // #5320 — an unattended launch gets a bound; the run stops cleanly at it.
-  maxDurationMs: MAX_DURATION_S !== undefined ? MAX_DURATION_S * 1000 : undefined,
-  // One session asked for by name never ends in silence: when the run leaves it
-  // out, the report says why (not in the store, not frozen, epoch artefact).
-  explainSkipped: Boolean(TASK),
-  // #5266 — a task asked for by name skips the lag floor: a session whose
-  // header is late too is compared with the store, not answered `not-frozen`.
-  explicitTasks: Boolean(TASK),
-});
+// #5611 — the reports the run finished, kept as they arrive: an error that
+// stops the end heal before its last session must still leave its result
+// block — in LIVE mode it is the only record of what was written.
+// healFrozenSessions only returns its reports when it ends.
+const finished = [];
+let inFlight = null;
+// One per-session line, the format the result block prints.
+const sessionLine = (report) => {
+  const after = report.rowsAfter !== undefined ? ` → ${report.rowsAfter}` : '';
+  const error = report.error ? ` — ${report.error}` : '';
+  const skipped = report.skippedLines !== undefined ? `  skippedLines=${report.skippedLines}` : '';
+  const spares = report.spareCopyRows > 0 ? `  spareCopies=${report.spareCopyRows}` : '';
+  return `    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${spares}${skipped}${error}`;
+};
+const stopRun = (err) => {
+  const reason = err?.reason ?? err;
+  const byStatus = {};
+  let rowsPlanned = 0;
+  let rowsWritten = 0;
+  for (const report of finished) {
+    byStatus[report.status] = (byStatus[report.status] ?? 0) + 1;
+    rowsPlanned += report.rowsPlanned ?? 0;
+    rowsWritten += report.rowsLanded ?? 0;
+  }
+  console.log('=== Result ===');
+  console.log(`  stopped by:         ${reason instanceof Error ? reason.message : String(reason)}`);
+  // Not "sessions processed": that count in the normal block is the heal loop's
+  // own. Here it is every report emitted so far — healed, failed to measure, or
+  // left out with a reason under --task — and the sessions never reached are unknown.
+  console.log(`  sessions reported:  ${finished.length} — every session the run gave a result for (healed or with a reason); the sessions it never reached are unknown`);
+  for (const [status, count] of Object.entries(byStatus)) {
+    if (count > 0) console.log(`    ${status.padEnd(17)} ${count}`);
+  }
+  console.log(`  rows planned:       ${rowsPlanned}`);
+  if (APPLY) console.log(`  rows written:       ${rowsWritten}`);
+  if (inFlight) console.log(`  session in flight:  ${inFlight} — its outcome is unknown; a re-run measures it against the new stored top`);
+  if (finished.length) {
+    console.log('');
+    console.log('  per session (task id, status, rows before → after, displaced rows):');
+    for (const report of finished) console.log(sessionLine(report));
+  }
+  console.log('');
+  console.log(`${APPLY ? 'LIVE heal' : 'DRY RUN'} STOPPED before its end (exit 1) — what the run processed is above; a re-run continues from the new stored top.`);
+  // The stack stays on stderr: the block says what the run did, not where it was thrown.
+  console.error(reason instanceof Error ? (reason.stack ?? reason.message) : String(reason));
+  process.exit(1);
+};
+// A client 'error' emitted with no listener (pg on a checked-out client, #5611)
+// arrives here as an uncaught exception; a rejection escaping the call below
+// arrives through the catch. Both stop the run with the same result block.
+process.on('uncaughtException', stopRun);
+let outcome;
+try {
+  outcome = await healFrozenSessions({
+    writer,
+    taskIds,
+    // The in-flight session at a stop: healFrozenSessions asks for the
+    // transcript right before it starts healing that session.
+    resolveTranscript: (taskId) => {
+      inFlight = taskId;
+      return transcripts.get(taskId) ?? null;
+    },
+    apply: APPLY,
+    minLagHours: MIN_LAG_HOURS,
+    limit: LIMIT,
+    maxRowsPerSession: MAX_ROWS,
+    // #5320 — an unattended launch gets a bound; the run stops cleanly at it.
+    maxDurationMs: MAX_DURATION_S !== undefined ? MAX_DURATION_S * 1000 : undefined,
+    // One session asked for by name never ends in silence: when the run leaves it
+    // out, the report says why (not in the store, not frozen, epoch artefact).
+    explainSkipped: Boolean(TASK),
+    // #5266 — a task asked for by name skips the lag floor: a session whose
+    // header is late too is compared with the store, not answered `not-frozen`.
+    explicitTasks: Boolean(TASK),
+    onReport: (report) => {
+      finished.push(report);
+      if (inFlight === report.taskId) inFlight = null;
+    },
+  });
+} catch (err) {
+  stopRun(err);
+}
+const { reports, totals } = outcome;
 
 console.log('=== Result ===');
 console.log(`  sessions measured:  ${totals.scanned}`);
@@ -353,13 +422,7 @@ if (APPLY) console.log(`  rows written:       ${totals.rowsWritten}`);
 if (reports.length) {
   console.log('');
   console.log('  per session (task id, status, rows before → after, displaced rows):');
-  for (const report of reports) {
-    const after = report.rowsAfter !== undefined ? ` → ${report.rowsAfter}` : '';
-    const error = report.error ? ` — ${report.error}` : '';
-    const skipped = report.skippedLines !== undefined ? `  skippedLines=${report.skippedLines}` : '';
-    const spares = report.spareCopyRows > 0 ? `  spareCopies=${report.spareCopyRows}` : '';
-    console.log(`    ${report.taskId}  ${report.status}  ${report.rowsBefore}${after}  displaced=${report.displacedRows}${spares}${skipped}${error}`);
-  }
+  for (const report of reports) console.log(sessionLine(report));
 }
 // Exit non-zero when the run failed, so a caller (operator, cron) notices:
 //   - `error` in EITHER mode — a run that could not measure the store says

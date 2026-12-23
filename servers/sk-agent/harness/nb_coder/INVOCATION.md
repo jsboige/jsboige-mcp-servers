@@ -191,7 +191,7 @@ maillage `kept_as` est suivi jusqu'au premier enregistrement non `refused-*` (re
 c0377, borné et sans cycle) — un maillon illisible ou manquant n'approuve rien.
 
 Même lecture pour un `--verify-from` reporté avant tout travail (porte de capacité, garde de
-claim, arbre en attente) : son enregistrement prend le nom de la trace reprise et dit
+claim, quota GitHub, arbre en attente) : son enregistrement prend le nom de la trace reprise et dit
 seulement « plus tard ». La relance suivante juge l'enregistrement qui est derrière
 (`record_behind_deferrals`), pas le report. Sans cela, un vérificateur planté puis une porte
 rouge finissaient en `refused-verify-not-crashed:deferred-by-capacity-gate`
@@ -323,7 +323,10 @@ Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
 `NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
 plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
-N secondes que ce verdict quitte ROUGE) :
+N secondes que ce verdict quitte ROUGE ; l'attente épuisée, la trace porte
+`kernel-start-failed` et `kernel_start_cause: host-memory`, le grain est différé avec son claim
+et son arbre, et la relance (`verify_from`) exécute le carnet déjà écrit ; une sonde qui ne
+rend pas de niveau mémoire laisse partir le noyau, le journal dit `starts unchecked`) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —

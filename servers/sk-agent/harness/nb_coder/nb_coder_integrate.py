@@ -2895,6 +2895,9 @@ _WILD_NUMBER = r"[0-9]+(?:[.,][0-9]+)?"
 # row masks the final column.
 _MASK_EXP_CLASS = r"[-+]?[0-9]+(?:[.,][0-9]+)?(?:[eE][-+]?[0-9]+)?"
 _MASK_CLOCK_CLASS = _MASK_EXP_CLASS + r"[a-zA-Zµ]*"
+# The numbers of a text matched by a `forme seulement` regex, sign and exponent
+# included (`-3.1e-15`, `+45.0000`).
+_FORM_NUMBER_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?")
 _MASK_CLOCK_RE = re.compile(_MASK_EXP_CLASS + r"[a-zA-Zµ]*")
 _BACKTICKED_RE = re.compile(r"`([^`\n]+)`")
 _REGEX_META = set("\\[]{}+*?|^$")
@@ -3163,13 +3166,42 @@ def _mask_non_comparable(py: str, rs: str, row: dict) -> tuple[
     return spans, rust, None
 
 
+def _form_residue_spans(a: str, b: str) -> list[tuple[int, int, int, int]]:
+    """`[(start, end, rust_start, rust_end), …]`: the numbers that differ between
+    two texts matched by one `forme seulement` regex, when each of them is in
+    scientific notation on both sides and everything else is the same text.
+    Empty otherwise -- the caller then says why the row does not hold."""
+    ta, tb = list(_FORM_NUMBER_RE.finditer(a)), list(_FORM_NUMBER_RE.finditer(b))
+    if len(ta) != len(tb) or _FORM_NUMBER_RE.split(a) != _FORM_NUMBER_RE.split(b):
+        return []
+    out: list[tuple[int, int, int, int]] = []
+    for x, y in zip(ta, tb):
+        if x.group(0) == y.group(0):
+            continue
+        if not all(re.search(r"[eE]", m.group(0)) for m in (x, y)):
+            return []
+        out.append((x.start(), x.end(), y.start(), y.end()))
+    return out
+
+
 def _mask_form(py: str, rs: str, row: dict) -> tuple[
         list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
     """`forme seulement` -- `Compare a` holds a REGEX the output satisfies on
     its own (`Solution \\(MAC\\): [0-9.]+ms, 81 assignations, 0 backtracks`: the
     counters are pinned BY the regex, the milliseconds float is not). Both
     sides must satisfy it; what differs between the two matches is the mask,
-    and it must be a number on both sides."""
+    and it must be a number on both sides.
+
+    Two readings of a ROUNDING RESIDUE (`7.1e-14` against `1.1e-13`), which
+    depends on the order of the operations (vllm lot 7, 23/12):
+    - the two values may come out EQUAL. The row then holds with nothing to
+      mask; until now it was « not a number » and its cell lost every other
+      row, so a port was refused for one value it had right;
+    - its exponent may differ, and one regex may name several residues of a
+      line. Every differing number is masked when all of them are in
+      scientific notation on both sides (`_form_residue_spans`). A plain
+      number beside another one stays refused: a counter the regex forgot to
+      pin is never tolerated."""
     rx = None
     for lit in _BACKTICKED_RE.findall(row.get("compare") or ""):
         if not any(ch in _REGEX_META for ch in lit):
@@ -3187,6 +3219,8 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
     if not mr:
         return [], [], "la sortie Rust ne satisfait pas la regex déclarée"
     a, b = mp.group(0), mr.group(0)
+    if a == b:
+        return [], [], None
     p = 0
     while p < min(len(a), len(b)) and a[p] == b[p]:
         p += 1
@@ -3195,6 +3229,11 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
         s += 1
     mid_a, mid_b = a[p:len(a) - s], b[p:len(b) - s]
     if not (_MASK_NUMBER_RE.fullmatch(mid_a) and _MASK_NUMBER_RE.fullmatch(mid_b)):
+        cut = _form_residue_spans(a, b)
+        if cut:
+            return ([(mp.start() + x, mp.start() + y, _MASK_EXP_CLASS) for x, y, _, _ in cut],
+                    [(mr.start() + x, mr.start() + y, _MASK_EXP_CLASS) for _, _, x, y in cut],
+                    None)
         return [], [], ("la partie variable de « forme seulement » n'est pas un nombre : "
                         f"« {mid_a} » côté Python, « {mid_b} » côté Rust")
     return ([(mp.start() + p, mp.start() + len(a) - s, _MASK_NUMBER_CLASS)],

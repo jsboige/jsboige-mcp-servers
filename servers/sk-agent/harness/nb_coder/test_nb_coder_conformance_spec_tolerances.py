@@ -567,6 +567,51 @@ def test_form_masks_the_number_and_pins_the_counters(tmp_path):
     assert b2["spec_masked"] == []
 
 
+_ROWS_RESIDUE = (
+    "| 1 | residu des rotations | forme seulement | `rotations [0-9.]+e[+-][0-9]+` |\n"
+    "| 1 | residu des azimuts | forme seulement | `azimuts [0-9.]+e[+-][0-9]+` |\n")
+_ROW_RESIDUES = ("| 1 | les deux residus | forme seulement |"
+                 " `rotations [0-9.]+e[+-][0-9]+, azimuts [0-9.]+e[+-][0-9]+` |\n")
+_RESIDUES_PY = "angle +45.0000 deg\ndispersion : rotations 7.8e-16, azimuts 7.8e-14\n"
+
+
+def _form_cell(tmp_path, py: str, rs: str, rows: str) -> dict:
+    wt = _repo(tmp_path, [_md(), _code([_stream(py)])], [_md(), _code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(rows), spec_ref="#1")
+    if not b["divergences"]:
+        _assert_checker_reads_back(wt, b)
+    return b
+
+
+@pytest.mark.parametrize("rows", [_ROWS_RESIDUE, _ROW_RESIDUES])
+@pytest.mark.parametrize("residues", [
+    ("4.4e-16", "9.2e-14"),     # both differ
+    ("7.8e-16", "9.2e-14"),     # the first one comes out equal
+    ("4.4e-16", "7.8e-14"),     # the second one comes out equal
+    ("1.3e-15", "0.0e+00"),     # other exponents
+])
+def test_form_reads_rounding_residues_equal_or_not(tmp_path, rows, residues):
+    """Un residu d'arrondi depend de l'ordre des operations : il peut tomber
+    egal a celui de Python, ou changer d'exposant. Les deux cas tiennent."""
+    rs = _RESIDUES_PY.replace("7.8e-16", residues[0]).replace("7.8e-14", residues[1])
+    assert _form_cell(tmp_path / "ok", _RESIDUES_PY, rs, rows)["divergences"] == []
+    # everything the regex does not name stays compared
+    bad = _form_cell(tmp_path / "bad", _RESIDUES_PY, rs.replace("45.0000", "46.0000"), rows)
+    assert [d["id"] for d in bad["divergences"]] == ["c1_text"]
+    assert "ne couvre que la valeur" in bad["divergences"][0]["text"]
+
+
+def test_form_never_masks_a_plain_counter_beside_the_number(tmp_path):
+    """Une regex trop large laisse un compteur libre : il differe, la ligne ne
+    tient pas."""
+    row = "| 1 | taux et essais | forme seulement | `[0-9.]+ %, [0-9]+ essais` |\n"
+    bad = _form_cell(tmp_path / "pct", "33.7 %, 81 essais\n", "6.1 %, 82 essais\n", row)
+    assert "n'est pas un nombre" in bad["divergences"][0]["text"]
+    row = "| 1 | residu et essais | forme seulement | `[0-9.e-]+, [0-9]+ essais` |\n"
+    bad = _form_cell(tmp_path / "exp", "7.8e-16, 81 essais\n", "1.3e-15, 82 essais\n", row)
+    assert "n'est pas un nombre" in bad["divergences"][0]["text"]
+
+
 def test_declared_gap_masks_the_named_difference_only(tmp_path):
     py = "Dossier Puzzles: <repo>MyIA.AI.Notebooks\\Sudoku\\Puzzles\n"
     rs = "Dossier Puzzles: <repo>MyIA.AI.Notebooks/Sudoku/Puzzles\n"

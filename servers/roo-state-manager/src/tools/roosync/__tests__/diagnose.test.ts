@@ -32,6 +32,7 @@ vi.mock('../../../services/unified-store/conversation-list-store.js', () => ({
 vi.mock('../../../services/unified-store/writer-factory.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../services/unified-store/writer-factory.js')>()),
   readMessageAppendCounters: vi.fn(),
+  readWriteOutcomeCounters: vi.fn(),
 }));
 
 // #5324: health reads the Worker A lock and the leader's published counters through
@@ -45,7 +46,7 @@ vi.mock('../../../services/worker-a-status.js', async (importOriginal) => ({
 
 import { reloadConfig } from '../../../services/config-reload.js';
 import { getPgConversationTierStatus } from '../../../services/unified-store/conversation-list-store.js';
-import { readMessageAppendCounters } from '../../../services/unified-store/writer-factory.js';
+import { readMessageAppendCounters, readWriteOutcomeCounters } from '../../../services/unified-store/writer-factory.js';
 import { readWorkerAStatus } from '../../../services/worker-a-status.js';
 import type { WorkerAReading, WorkerALeaderStatus } from '../../../services/worker-a-status.js';
 
@@ -91,6 +92,7 @@ describe('roosync_diagnose', () => {
     // module-mock factory's vi.fn, so the default is re-armed before each test.
     vi.mocked(getPgConversationTierStatus).mockResolvedValue({ status: 'disabled', conversations: null });
     vi.mocked(readMessageAppendCounters).mockReturnValue(null);
+    vi.mocked(readWriteOutcomeCounters).mockReturnValue(null);
     vi.mocked(readWorkerAStatus).mockResolvedValue({ lockPid: 424242, thisProcessIsLeader: false, published: null });
   });
 
@@ -615,6 +617,9 @@ describe('roosync_diagnose', () => {
         staleAfterMs: 600_000,
         fromCurrentLeader: true,
         counters: LEADER_COUNTS,
+        writeFailures: null,
+        deterministicRefused: {},
+        heldClaudeSessions: {},
         ...over,
       };
     }
@@ -653,11 +658,37 @@ describe('roosync_diagnose', () => {
         stale: false,
         currentLeader: true,
         ...LEADER_COUNTS,
+        writeFailures: null,
+        deterministicRefused: {},
+        heldClaudeSessions: {},
         thisProcess: { status: 'counted', ...ZERO_COUNTS },
       });
       expect(result.message).toContain('Worker A leader of this machine, PID 137160, since 2026-12-11T21:43:52.000Z, published 12s ago');
       expect(result.message).toContain('is a follower');
       expect(result.message).toContain(`): ${COUNTS_LINE}`);
+    });
+
+    it('#5616 review: a session with held rows is named on its own health line, never as refused for good', async () => {
+      stubHealthCache();
+      vi.mocked(readMessageAppendCounters).mockReturnValue(ZERO_COUNTS);
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID,
+        thisProcessIsLeader: false,
+        published: leaderStatus({
+          deterministicRefused: { 'claude-refused--a': '2026-12-22T20:01:00.000Z' },
+          heldClaudeSessions: { 'claude-held--b': '2026-12-22T20:02:00.000Z' },
+        }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({
+        deterministicRefused: { 'claude-refused--a': '2026-12-22T20:01:00.000Z' },
+        heldClaudeSessions: { 'claude-held--b': '2026-12-22T20:02:00.000Z' },
+      });
+      expect(result.message).toContain('refused for good (deterministic, cursor not frozen): claude-refused--a');
+      expect(result.message).toContain('rows held (budget spent, cursor not frozen): claude-held--b');
+      expect(result.message, 'the held session is not listed as refused').not.toContain('refused for good (deterministic, cursor not frozen): claude-refused--a, claude-held--b');
     });
 
     it('#5324: the lookup is keyed by the machineId the Worker A lock uses', async () => {
@@ -691,6 +722,9 @@ describe('roosync_diagnose', () => {
         ambiguous: null,
         preAnchorSkipped: null,
         preAnchorAbsent: null,
+        writeFailures: null,
+        deterministicRefused: {},
+        heldClaudeSessions: {},
         thisProcess: { status: 'counted', ...ZERO_COUNTS },
       });
       expect(result.message).toContain(`Message appends: NOT COUNTED — this process (PID ${process.pid}) is a Worker A follower`);
@@ -729,6 +763,9 @@ describe('roosync_diagnose', () => {
         stale: null,
         currentLeader: true,
         ...LEADER_COUNTS,
+        writeFailures: null,
+        deterministicRefused: {},
+        heldClaudeSessions: {},
         thisProcess: null,
       });
       expect(result.message).toContain(`this process is the Worker A leader of this machine, PID ${process.pid}, since `);
