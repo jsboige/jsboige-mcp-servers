@@ -229,6 +229,20 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(again.pinnedUpdate?.reason).toBe('unchanged');
   });
 
+  it('#5236 — bloc épinglé sans author sur le tableau d\'une autre lane : la lane est le siège, pas le workspace cible', async () => {
+    await createDashboard();
+    const upd = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      workspace: 'pin-create',
+      section: 'pinned',
+      content: block,
+    });
+    expect(upd.success).toBe(true);
+    // L'ancienne ligne rangeait le bloc sous test-machine:pin-create (le workspace cible).
+    expect([...lanes.keys()]).toEqual(['test-machine:test-workspace']);
+  });
+
   it('dashboard absent en PG → le handler le crée (createIfNotExists) puis réessaie le bloc', async () => {
     absentOnce = true;
     const upd = await roosyncDashboard({
