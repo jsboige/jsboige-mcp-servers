@@ -567,6 +567,51 @@ def test_form_masks_the_number_and_pins_the_counters(tmp_path):
     assert b2["spec_masked"] == []
 
 
+_ROWS_RESIDUE = (
+    "| 1 | residu des rotations | forme seulement | `rotations [0-9.]+e[+-][0-9]+` |\n"
+    "| 1 | residu des azimuts | forme seulement | `azimuts [0-9.]+e[+-][0-9]+` |\n")
+_ROW_RESIDUES = ("| 1 | les deux residus | forme seulement |"
+                 " `rotations [0-9.]+e[+-][0-9]+, azimuts [0-9.]+e[+-][0-9]+` |\n")
+_RESIDUES_PY = "angle +45.0000 deg\ndispersion : rotations 7.8e-16, azimuts 7.8e-14\n"
+
+
+def _form_cell(tmp_path, py: str, rs: str, rows: str) -> dict:
+    wt = _repo(tmp_path, [_md(), _code([_stream(py)])], [_md(), _code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(rows), spec_ref="#1")
+    if not b["divergences"]:
+        _assert_checker_reads_back(wt, b)
+    return b
+
+
+@pytest.mark.parametrize("rows", [_ROWS_RESIDUE, _ROW_RESIDUES])
+@pytest.mark.parametrize("residues", [
+    ("4.4e-16", "9.2e-14"),     # both differ
+    ("7.8e-16", "9.2e-14"),     # the first one comes out equal
+    ("4.4e-16", "7.8e-14"),     # the second one comes out equal
+    ("1.3e-15", "0.0e+00"),     # other exponents
+])
+def test_form_reads_rounding_residues_equal_or_not(tmp_path, rows, residues):
+    """Un residu d'arrondi depend de l'ordre des operations : il peut tomber
+    egal a celui de Python, ou changer d'exposant. Les deux cas tiennent."""
+    rs = _RESIDUES_PY.replace("7.8e-16", residues[0]).replace("7.8e-14", residues[1])
+    assert _form_cell(tmp_path / "ok", _RESIDUES_PY, rs, rows)["divergences"] == []
+    # everything the regex does not name stays compared
+    bad = _form_cell(tmp_path / "bad", _RESIDUES_PY, rs.replace("45.0000", "46.0000"), rows)
+    assert [d["id"] for d in bad["divergences"]] == ["c1_text"]
+    assert "ne couvre que la valeur" in bad["divergences"][0]["text"]
+
+
+def test_form_never_masks_a_plain_counter_beside_the_number(tmp_path):
+    """Une regex trop large laisse un compteur libre : il differe, la ligne ne
+    tient pas."""
+    row = "| 1 | taux et essais | forme seulement | `[0-9.]+ %, [0-9]+ essais` |\n"
+    bad = _form_cell(tmp_path / "pct", "33.7 %, 81 essais\n", "6.1 %, 82 essais\n", row)
+    assert "n'est pas un nombre" in bad["divergences"][0]["text"]
+    row = "| 1 | residu et essais | forme seulement | `[0-9.e-]+, [0-9]+ essais` |\n"
+    bad = _form_cell(tmp_path / "exp", "7.8e-16, 81 essais\n", "1.3e-15, 82 essais\n", row)
+    assert "n'est pas un nombre" in bad["divergences"][0]["text"]
+
+
 def test_declared_gap_masks_the_named_difference_only(tmp_path):
     py = "Dossier Puzzles: <repo>MyIA.AI.Notebooks\\Sudoku\\Puzzles\n"
     rs = "Dossier Puzzles: <repo>MyIA.AI.Notebooks/Sudoku/Puzzles\n"
@@ -586,6 +631,36 @@ def test_declared_gap_masks_the_named_difference_only(tmp_path):
     assert [d["id"] for d in b2["divergences"]] == ["c1_text"]
     assert "n'est pas la seule différence" in b2["divergences"][0]["text"]
     assert b2["spec_masked"] == []
+
+
+@pytest.mark.parametrize("tail", ["", "Total : 3\n"])
+def test_a_declared_gap_is_read_on_a_line_only_rust_shows_as_a_banner(tmp_path, tail):
+    """CoursIA#33923 cellule 2 : la ligne Rust est exactement la forme declaree, mais la
+    porte la retirait comme banniere d'environnement et comparait le jumeau a rien."""
+    ref, dec = "Pret : numpy + matplotlib", "Pret : Rust, bibliothèque standard seule"
+    assert nbci.drop_leading_env_banner(ref + "\n")[1] == 0
+    assert nbci.drop_leading_env_banner(dec + "\n")[1] == 1
+    spec = _spec(f"| 1 | ligne d'environnement | écart déclaré | `{ref}` devient `{dec}` |\n")
+
+    def build(name, rust):
+        wt = _repo(tmp_path / name, [_md(), _code([_stream(ref + "\n" + tail)])],
+                   [_md(), _code([_stream(rust)])])
+        return wt, nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#33923")
+
+    wt, good = build("good", dec + "\n" + tail)
+    assert good["divergences"] == []
+    # du texte reste : il est mesure ; rien ne reste : le contrat est cite
+    assert (len(good["spec_masked"]), len(good["spec_absent"])) == ((1, 0) if tail else (0, 1))
+    if tail:
+        _assert_checker_reads_back(wt, good)
+    else:
+        assert dec in good["spec_absent"][0]["reason"]
+    # une autre banniere que la forme declaree reste refusee
+    _, other = build("other", "Rust, bibliothèque standard seule\n" + tail)
+    assert [d["cell"] for d in other["divergences"]] == [1] and other["spec_masked"] == []
+    if tail:
+        _, wrong = build("wrong", dec + "\nTotal : 4\n")
+        assert "n'est pas la seule différence" in wrong["divergences"][0]["text"]
 
 
 def test_masked_cell_is_written_in_the_yaml_with_its_reason(tmp_path):
@@ -1429,3 +1504,22 @@ def test_a_rust_only_literal_missing_from_rust_is_named(tmp_path):
         "rust_only : «   OpenSpiel non requis : exploitabilite locale » est absent "
         "côté Rust")
     assert b["spec_masked"] == []
+
+
+GAP_ELSEWHERE = _spec("| 1 | chemin | écart déclaré | `out/a` au lieu de `out\\a`, une seule ligne concernée |\n")
+
+
+@pytest.mark.parametrize("py_head,rs_head", [
+    ("", "Rust, bibliothèque standard seule\n"),
+    ("NumPy 2.5.2 | matplotlib 3.10.8\n", ""),
+    ("NumPy 2.5.2 | matplotlib 3.10.8\n", "Rust, bibliothèque standard seule\n"),
+    ("", ""),
+])
+def test_a_declared_gap_on_another_line_leaves_the_banner_out(tmp_path, py_head, rs_head):
+    """The row names a form of the SECOND line: a banner on one side only is still dropped."""
+    wt = _repo(tmp_path,
+               [_md(), _code([_stream(py_head + "Total : 3\nfichier out\\a\nfin\n")])],
+               [_md(), _code([_stream(rs_head + "Total : 3\nfichier out/a\nfin\n")])])
+    e = nbci.build_conformance_entry(wt, RS, PY, spec_body=GAP_ELSEWHERE, spec_ref="#1")
+    assert e["divergences"] == []
+    assert len(e["spec_masked"]) == 1 and not e["spec_absent"]

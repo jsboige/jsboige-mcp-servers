@@ -65,13 +65,14 @@ remplie. Le test ne lit pas GitHub : l'ouverture se contrôle à chaque audit
 | `src/tools/roosync/__tests__/dashboard-llm-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services l'exécute avec `LLM_LIVE_INTEGRATION=1` (roo-extensions#5274), ou le fichier est retiré avec preuve de préservation. |
 | `src/tools/search/__tests__/search-live.integration.test.ts` | jsboige/roo-extensions#5349 | Décision du 2026-12-13 (option b) : opt-in manuel uniquement, commande au README du serveur. L'entrée devient inutile quand un nightly sur un siège qui héberge les services exécute ses 6 tests contre Qdrant et le service d'embeddings (roo-extensions#5274). |
 | `**/_archives/**` | jsboige/jsboige-mcp-servers#2276 | Mesuré le 2026-12-19 sous `vitest.config.ci.ts`, exclusion levée : 8 fichiers de test archivés, 7 ne se chargent pas (module déplacé vers `src/services/_archives/` par `056a8db8b`, ou profondeur d'import fausse), 1 passe (90 tests). L'entrée quitte le config unit et cette ligne part quand ces fichiers sont retirés avec preuve de préservation ou passent sous `vitest.config.ci.ts`. |
-| `tests/unit/services/roosync/FileLockManager.simple.test.ts` | jsboige/jsboige-mcp-servers#2277 | Mesuré le 2026-12-19 sous `vitest.config.ci.ts`, exclusion levée : 14 tests, 13 verts, 1 rouge (`should handle concurrent operations with delays`, `expected undefined to be 5`, l.248). L'entrée quitte le config unit et cette ligne part quand le fichier passe 14 sur 14 sous cette config ou est retiré avec preuve de préservation. |
-| `tests/unit/services/roosync/PresenceManager.integration.test.ts` | jsboige/jsboige-mcp-servers#2277 | Mesuré le 2026-12-19 sous `vitest.config.ci.ts`, exclusion levée : 5 tests, 5 rouges (`Cannot read properties of undefined (reading 'registerHeartbeat')` dans `PresenceManager.updatePresence`, `src/services/roosync/PresenceManager.ts:100`). L'entrée quitte le config unit et cette ligne part quand le fichier passe 5 sur 5 sous cette config ou est retiré avec preuve de préservation. |
 
-**Les 3 dernières lignes sont celles du config unit** (ajoutées le 2026-12-19, roo-extensions#5343) : ces entrées
-sont déclarées dans le tableau `exclude` de `vitest.config.unit.ts` et héritées par la CI à travers `mergeConfig`.
-Avant cette date elles étaient en vigueur sans ligne ; elles sont mesurées et justifiées comme les autres, et la
-garde compte désormais ce tableau avec le sien (union sans doublon : 11 lignes pour 11 entrées).
+**La dernière ligne est celle du config unit** (ajoutée le 2026-12-19, roo-extensions#5343) : cette entrée
+(`**/_archives/**`) est déclarée dans le tableau `exclude` de `vitest.config.unit.ts` et héritée par la CI à travers
+`mergeConfig`. Avant cette date elle était en vigueur sans ligne ; elle est mesurée et justifiée comme les autres, et la
+garde compte désormais ce tableau avec le sien (union sans doublon : 9 lignes pour 9 entrées). Les deux autres lignes
+du config unit sont sorties le 2026-12-22 (jsboige/jsboige-mcp-servers#2277) : `FileLockManager.simple` passe 14 sur 14
+après le correctif de l'updater async de `updateJsonWithLock`, et `PresenceManager.integration` est retiré, ses cinq
+scénarios étant couverts par `src/services/roosync/__tests__/PresenceManager.test.ts`.
 
 **Décision datée du 2026-12-13 (roo-extensions#5349, option b) — `dashboard-llm-live` et `search-live` :**
 opt-in manuel uniquement ; les deux lignes ci-dessus portent la décision. Aucun workflow ni script de tâche planifiée des
@@ -261,6 +262,19 @@ changements W1**, stash posé pour la preuve ; déjà documentés hors-lot-2 au 
 Les 6 nouvelles entrées nominales conservent le **statu quo** pour les fichiers qu'elles couvrent
 (couverts par le blanket avant, nommés après) — leur réactivation est le sujet des rangs suivants
 de #2639.
+**2026-12-22 (jsboige/jsboige-mcp-servers#2277 — les 2 dernières entrées nommées du config unit sortent) :**
+`FileLockManager.simple.test.ts` réactivé — l'updater de `updateJsonWithLock` est typé
+`(data: T | undefined) => T | Promise<T>` et **awaité avant la rotation des backups** (avant, un updater
+`async` compilait avec `T` inféré comme `Promise` et le fichier était écrit `JSON.stringify(<Promise>)`,
+soit `{}` : contenu silencieusement détruit) ; un updater qui rejette laisse le fichier intact et retourne
+`{ success: false, error }`. Mesuré : **14/14 verts** sous `vitest.config.ci.ts` (le rouge
+`should handle concurrent operations with delays` passait un updater async). `PresenceManager.integration.test.ts`
+**retiré** avec son setup `tests/setup/presence.setup.js` (seul importateur) — PresenceManager n'écrit plus sur
+disque depuis roo-extensions#2121 phase 2.1 (délégation à `HeartbeatService`, en mémoire) ; ses 5 scénarios
+sont couverts par `src/services/roosync/__tests__/PresenceManager.test.ts`, qui reçoit les 2 assertions sans
+contrepartie (`conflictDetected === false` dans `updatePresence`, et « n'écrit rien sous sharedPath » sur un
+vrai répertoire temporaire). → **1 entrée héritée** du config unit (`**/_archives/**`), **9 lignes au registre
+pour 9 entrées** (8 du config CI + 1 héritée).
 
 ---
 
@@ -370,6 +384,10 @@ config unit ont été réactivées** — retrait du config unit aussi, verdict 1
 (voir historique 13e passe). `FileLockManager.simple` et `PresenceManager.integration` restent
 exclues au config unit, raison #307 proper-lockfile/threads documentée à cet endroit.)*
 
+**Sorties le 2026-12-22 (jsboige/jsboige-mcp-servers#2277)** — `FileLockManager.simple.test.ts` est réactivé,
+`PresenceManager.integration.test.ts` est retiré ; cause, correctif et couverture : entrée du 2026-12-22 de l'historique
+ci-dessus.
+
 **Mesure du 2026-12-19 (roo-extensions#5343, résidu)** — les 2 entrées levées sous `vitest.config.ci.ts` :
 `FileLockManager.simple.test.ts` 14 tests, 13 verts, 1 rouge (`should handle concurrent operations with delays`,
 `expected undefined to be 5`, l.248) ; `PresenceManager.integration.test.ts` 5 tests, 5 rouges (`Cannot read
@@ -433,13 +451,14 @@ ne sont **plus exclus** et tournent désormais en CI (include nominal du config 
 
 **Total déclaré : 6+0+1+0+0+0+1+0+0 = 8 fichiers (+0 glob/dossier) · qui excluent quelque chose : 7 fichiers / 165 tests (mesuré le 2026-12-12)**
 
-**Hors de ce total, héritées du `vitest.config.unit.ts` : 3 entrées (2 fichiers + 1 glob)** — en vigueur sur le job
+**Hors de ce total, héritées du `vitest.config.unit.ts` : 1 entrée (1 glob)** — en vigueur sur le job
 Linux par `mergeConfig`, au registre depuis le 2026-12-19 (section « Registre des justifications ») :
-`**/_archives/**` (8 fichiers archivés : 7 ne se chargent pas, 1 passe — 90 tests),
-`tests/unit/services/roosync/FileLockManager.simple.test.ts` (14 tests : 13 verts, 1 rouge) et
-`tests/unit/services/roosync/PresenceManager.integration.test.ts` (5 tests : 5 rouges). Mesure du 2026-12-19 sous
-`vitest.config.ci.ts`, les 3 levées ensemble : **10 fichiers, 109 tests — 103 verts, 6 rouges** ; les 3 excluent donc
-quelque chose. Traqueurs : jsboige/jsboige-mcp-servers#2276, jsboige/jsboige-mcp-servers#2277.
+`**/_archives/**` (8 fichiers archivés : 7 ne se chargent pas, 1 passe — 90 tests ; traqueur :
+jsboige/jsboige-mcp-servers#2276). **Mesure du 2026-12-19 (historique)** — les 3 entrées alors présentes, levées
+ensemble sous `vitest.config.ci.ts` : **10 fichiers, 109 tests — 103 verts, 6 rouges** ; les 3 excluaient donc
+quelque chose (`FileLockManager.simple` : 14 tests, 13 verts, 1 rouge ; `PresenceManager.integration` : 5 tests,
+5 rouges ; traqueur commun jsboige/jsboige-mcp-servers#2277). Ces deux dernières sont sorties du config unit le
+2026-12-22 (#2277) — voir le registre et la section « Inherited ».
 
 ---
 

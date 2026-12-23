@@ -2895,6 +2895,9 @@ _WILD_NUMBER = r"[0-9]+(?:[.,][0-9]+)?"
 # row masks the final column.
 _MASK_EXP_CLASS = r"[-+]?[0-9]+(?:[.,][0-9]+)?(?:[eE][-+]?[0-9]+)?"
 _MASK_CLOCK_CLASS = _MASK_EXP_CLASS + r"[a-zA-Zµ]*"
+# The numbers of a text matched by a `forme seulement` regex, sign and exponent
+# included (`-3.1e-15`, `+45.0000`).
+_FORM_NUMBER_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?")
 _MASK_CLOCK_RE = re.compile(_MASK_EXP_CLASS + r"[a-zA-Zµ]*")
 _BACKTICKED_RE = re.compile(r"`([^`\n]+)`")
 _REGEX_META = set("\\[]{}+*?|^$")
@@ -3071,6 +3074,10 @@ def _spec_absent_reason(kind: str, cell: int, row: dict, spec_ref: str | None) -
     """The `absent:` motif of a spec-declared Rust side: it QUOTES the spec row
     so a reviewer reads the contract, not a bare skip."""
     at = f"{spec_ref}, " if spec_ref else ""
+    if kind == "declared_gap":
+        return (f"ecart declare par la spec ({at}Tolerances, cellule {cell}), seule difference"
+                " entre les deux textes : "
+                + " ; ".join(s for s in (row.get("tolerance"), row.get("compare")) if s))
     if kind == "duration":
         return (f"durees en presence seule (spec {at}Tolerances, cellule {cell}) : "
                 f"{row.get('tolerance') or ''}".rstrip(" :"))
@@ -3163,13 +3170,42 @@ def _mask_non_comparable(py: str, rs: str, row: dict) -> tuple[
     return spans, rust, None
 
 
+def _form_residue_spans(a: str, b: str) -> list[tuple[int, int, int, int]]:
+    """`[(start, end, rust_start, rust_end), …]`: the numbers that differ between
+    two texts matched by one `forme seulement` regex, when each of them is in
+    scientific notation on both sides and everything else is the same text.
+    Empty otherwise -- the caller then says why the row does not hold."""
+    ta, tb = list(_FORM_NUMBER_RE.finditer(a)), list(_FORM_NUMBER_RE.finditer(b))
+    if len(ta) != len(tb) or _FORM_NUMBER_RE.split(a) != _FORM_NUMBER_RE.split(b):
+        return []
+    out: list[tuple[int, int, int, int]] = []
+    for x, y in zip(ta, tb):
+        if x.group(0) == y.group(0):
+            continue
+        if not all(re.search(r"[eE]", m.group(0)) for m in (x, y)):
+            return []
+        out.append((x.start(), x.end(), y.start(), y.end()))
+    return out
+
+
 def _mask_form(py: str, rs: str, row: dict) -> tuple[
         list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
     """`forme seulement` -- `Compare a` holds a REGEX the output satisfies on
     its own (`Solution \\(MAC\\): [0-9.]+ms, 81 assignations, 0 backtracks`: the
     counters are pinned BY the regex, the milliseconds float is not). Both
     sides must satisfy it; what differs between the two matches is the mask,
-    and it must be a number on both sides."""
+    and it must be a number on both sides.
+
+    Two readings of a ROUNDING RESIDUE (`7.1e-14` against `1.1e-13`), which
+    depends on the order of the operations (vllm lot 7, 23/12):
+    - the two values may come out EQUAL. The row then holds with nothing to
+      mask; until now it was « not a number » and its cell lost every other
+      row, so a port was refused for one value it had right;
+    - its exponent may differ, and one regex may name several residues of a
+      line. Every differing number is masked when all of them are in
+      scientific notation on both sides (`_form_residue_spans`). A plain
+      number beside another one stays refused: a counter the regex forgot to
+      pin is never tolerated."""
     rx = None
     for lit in _BACKTICKED_RE.findall(row.get("compare") or ""):
         if not any(ch in _REGEX_META for ch in lit):
@@ -3187,6 +3223,8 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
     if not mr:
         return [], [], "la sortie Rust ne satisfait pas la regex déclarée"
     a, b = mp.group(0), mr.group(0)
+    if a == b:
+        return [], [], None
     p = 0
     while p < min(len(a), len(b)) and a[p] == b[p]:
         p += 1
@@ -3195,6 +3233,11 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
         s += 1
     mid_a, mid_b = a[p:len(a) - s], b[p:len(b) - s]
     if not (_MASK_NUMBER_RE.fullmatch(mid_a) and _MASK_NUMBER_RE.fullmatch(mid_b)):
+        cut = _form_residue_spans(a, b)
+        if cut:
+            return ([(mp.start() + x, mp.start() + y, _MASK_EXP_CLASS) for x, y, _, _ in cut],
+                    [(mr.start() + x, mr.start() + y, _MASK_EXP_CLASS) for _, _, x, y in cut],
+                    None)
         return [], [], ("la partie variable de « forme seulement » n'est pas un nombre : "
                         f"« {mid_a} » côté Python, « {mid_b} » côté Rust")
     return ([(mp.start() + p, mp.start() + len(a) - s, _MASK_NUMBER_CLASS)],
@@ -3229,6 +3272,20 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     cls = f"(?:{re.escape(dec)}|{re.escape(ref)})"
     return ([(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(ref), py)],
             [(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(dec), rs)], None)
+
+
+def _declared_gap_holds(py: str, rs: str, rows: list[dict]) -> bool:
+    """Every mask row of the segment is a declared gap, and the Rust text is the Python one
+    with that substitution alone."""
+    return (all(_spec_one_row_kind(r) == "declared_gap" for r in rows)
+            and not _spec_mask(py.replace("\r\n", "\n"), rs.replace("\r\n", "\n"), rows)[2])
+
+
+def _declared_gap_names(head: str, rows: list[dict]) -> bool:
+    """A declared-gap row names a form written in `head`, the banner lines just dropped."""
+    return any(lit in head for r in rows if _spec_one_row_kind(r) == "declared_gap"
+               for lit in _BACKTICKED_RE.findall(
+                   " ".join((r.get("compare") or "", r.get("tolerance") or ""))))
 
 
 def _declared_literals(row: dict) -> list[str]:
@@ -4000,6 +4057,16 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         rs_full = rs_out.get(i) or ""
         py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
         rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
+        if bool(py_banners) != bool(rs_banners) and _declared_gap_names(
+                py_out[i][:len(py_out[i]) - len(py_txt)] + rs_full[:len(rs_full) - len(rs_txt)],
+                all_rows.get(i, [])):
+            # Only one side opens on a banner, and the spec DECLARES a difference on the very
+            # line dropped as that banner. Dropped, the row is compared with
+            # nothing and refuses a port that prints exactly what it asks for (CoursIA#33923
+            # c2, 23/12: three rounds, six findings, no text could satisfy the gate).
+            # Nothing is dropped, and the row decides on the full outputs.
+            py_txt, py_banners, py_off = py_out[i], 0, 0
+            rs_txt, rs_banners, rs_off = rs_full, 0, 0
         lead = ""
         if py_banners or rs_banners:
             if not py_txt.strip():
@@ -4081,6 +4148,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                     and mask_rows and not decl_broken):
                 masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
+                if masked is None and _declared_gap_holds(seg["text"], got, mask_rows):
+                    # The two declared forms are the whole segment: no text is left for a
+                    # masked measure, and the strict one can never pass.
+                    absent_reason = _spec_absent_reason("declared_gap", i, mask_rows[0], spec_ref)
             if masked is not None and masked["masked"] is not None:
                 # The mask holds and every piece is written: the cell stays
                 # measured, only the named value is never compared.

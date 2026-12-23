@@ -330,6 +330,17 @@ def _burning_tree():
     )
 
 
+def _bare_interpreter():
+    """The interpreter that runs the code, not the launcher in front of it.
+
+    Under a Windows venv ``sys.executable`` is a launcher and the interpreter
+    that runs is its child ``sys._base_executable`` (measured 23/12 on
+    myia-po-2024: a driver started with ``sys.executable`` has that child in
+    its tree).  Started with the base interpreter the driver has none.
+    """
+    return getattr(sys, "_base_executable", None) or sys.executable
+
+
 def test_a_launcher_driver_is_read_with_its_tree():
     """The driver pid waits and its child works: the reading follows the tree.
 
@@ -383,7 +394,7 @@ def test_a_launcher_driver_is_read_with_its_tree():
 def test_a_driver_alone_keeps_its_reading():
     """No descendant: the reading is the one of the driver alone, unchanged."""
     process = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(20)"],
+        [_bare_interpreter(), "-c", "import time; time.sleep(20)"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

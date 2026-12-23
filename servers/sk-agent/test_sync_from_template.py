@@ -686,6 +686,453 @@ def test_env_binding_survives_when_literal_key_is_placeholder():
         assert qwen["api_key"] == "YOUR_MEDIUM_API_KEY_HERE"
 
 
+# --- #3401 étape 5: role aliases on the hub, option-B seats ------------------
+#
+# The template names the local medium by ROLE (hub aliases local-coding /
+# local-fast, `${HUB_BASE_URL}` + ZAI_API_KEY). Two sync consequences:
+#   - such an entry is new to most seats: no same-id local entry, no literal
+#     endpoint to match — its key comes from the api_key_env binding it shares
+#     with the seat's hub models (step 5);
+#   - an option-B seat keeps the template entry id `swift-1.5-27b` while its
+#     model_id points at the alias: that local entry is ANOTHER route, and the
+#     template's direct fallback must not inherit its endpoint, key or binding.
+
+TEMPLATE_WITH_ROLE_ALIAS = {
+    "models": [
+        {
+            "id": "glm-5.3",
+            "base_url": "${HUB_BASE_URL}",
+            "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "glm-5.3",
+        },
+        {
+            "id": "local-coding",
+            "base_url": "${HUB_BASE_URL}",
+            "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "local-coding",
+        },
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [],
+}
+
+# web2-shaped seat: literal hub endpoint, the hub client key on glm-5.3 under
+# the same env binding, and the medium reached under the template entry id.
+LOCAL_OPTION_B_SEAT = {
+    "models": [
+        {
+            "id": "glm-5.3",
+            "base_url": "https://models.myia.io/v1",
+            "api_key": "sk-hub-real-key",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "glm-5.3",
+        },
+        {
+            # Template entry id kept, wire id re-pointed onto the hub alias.
+            "id": "swift-1.5-27b",
+            "base_url": "https://models.myia.io/v1",
+            "api_key": "sk-hub-real-key",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "local-coding",
+        },
+        {
+            # The seat's pre-rename direct entry (medium endpoint, medium key).
+            "id": "qwen3.6-35b-a3b",
+            "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+            "api_key": "sk-medium-real-key",
+            "model_id": "qwen3.6-35b-a3b",
+        },
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [],
+}
+
+TEMPLATE_WITH_DIRECT_FALLBACK = {
+    "models": [
+        {
+            "id": "local-coding",
+            "base_url": "${HUB_BASE_URL}",
+            "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "local-coding",
+        },
+        {
+            "id": "local-fast",
+            "base_url": "${HUB_BASE_URL}",
+            "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "local-fast",
+        },
+        {
+            "id": "swift-1.5-27b",
+            "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+            "api_key": "YOUR_MEDIUM_API_KEY_HERE",
+            "succeeds": "qwen3.6-35b-a3b",
+            "model_id": "swift-1.5-27b",
+        },
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [],
+}
+
+
+def test_role_alias_entry_inherits_key_from_local_entry_bound_to_same_env():
+    """#3401: a hub-route entry new to the seat takes the key of a local
+    entry bound to the SAME api_key_env — no same-id local entry, no literal
+    endpoint to match. Without step 5 the alias shipped a placeholder and the
+    sync exited 1 on a seat that already holds the hub client key."""
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(
+            Path(td), LOCAL_OPTION_B_SEAT, template=TEMPLATE_WITH_ROLE_ALIAS
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        assert "MISSING API KEYS" not in proc.stderr
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        by_id = {m["id"]: m for m in written["models"]}
+        alias = by_id["local-coding"]
+        assert alias["api_key"] == "sk-hub-real-key", (
+            f"the role alias must inherit the hub key via its api_key_env: {alias!r}"
+        )
+        # The route stays the template's — no endpoint is grafted by step 5.
+        assert alias["base_url"] == "${HUB_BASE_URL}"
+        assert alias["model_id"] == "local-coding"
+        # The report never carries a key value.
+        assert "sk-hub-real-key" not in proc.stderr + proc.stdout
+
+
+def test_key_donor_requires_the_same_api_key_env_name():
+    """Negative control: a real key bound to ANOTHER env var is not a donor.
+    The shared binding is the evidence that the credential is the same."""
+    local = json.loads(json.dumps(LOCAL_OPTION_B_SEAT))
+    local["models"] = local["models"][:1]
+    local["models"][0]["api_key_env"] = "ZAI_API_KEY_SEAT"
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(
+            Path(td), local, template=TEMPLATE_WITH_ROLE_ALIAS
+        )
+        assert proc.returncode == 1
+        assert "MISSING API KEYS" in proc.stderr
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        by_id = {m["id"]: m for m in written["models"]}
+        assert by_id["local-coding"]["api_key"] == "YOUR_HUB_CLIENT_KEY_HERE"
+        assert "ZAI_API_KEY" in proc.stderr, "banner must hint the env var"
+        assert "sk-hub-real-key" not in proc.stderr + proc.stdout
+
+
+def test_same_id_entry_serving_another_model_lends_neither_endpoint_nor_binding():
+    """#3401 option B seat: its `swift-1.5-27b` entry reaches the hub alias
+    (model_id local-coding) while the template entry of that id is the DIRECT
+    fallback (model_id swift-1.5-27b). The sync keeps the template's direct
+    route, gives it the MEDIUM key (exact endpoint match on the seat's direct
+    entry) and carries neither the seat's hub endpoint nor its env binding
+    over — the fallback stays direct, or it is no fallback."""
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(
+            Path(td), LOCAL_OPTION_B_SEAT, template=TEMPLATE_WITH_DIRECT_FALLBACK
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        assert "MISSING API KEYS" not in proc.stderr
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        by_id = {m["id"]: m for m in written["models"]}
+        direct = by_id["swift-1.5-27b"]
+        assert direct["base_url"] == (
+            "https://api.medium.text-generation-webui.myia.io/v1"
+        ), f"hub endpoint grafted onto the direct fallback: {direct!r}"
+        assert direct["model_id"] == "swift-1.5-27b"
+        assert direct["api_key"] == "sk-medium-real-key", (
+            f"the direct fallback must take the medium key, not the hub key: {direct!r}"
+        )
+        assert "api_key_env" not in direct, (
+            "the seat's binding belongs to the other route (hub alias), not "
+            f"to the direct fallback: {direct!r}"
+        )
+        # No preserved-endpoint note for it: nothing was taken from local.
+        notes = [
+            line for line in proc.stderr.splitlines()
+            if line.strip().startswith("- swift-1.5-27b:")
+        ]
+        assert notes == [], f"unexpected preserved-endpoint note: {notes!r}"
+        # The role aliases take the hub key through the shared binding.
+        for alias_id in ("local-coding", "local-fast"):
+            alias = by_id[alias_id]
+            assert alias["api_key"] == "sk-hub-real-key", alias
+            assert alias["base_url"] == "${HUB_BASE_URL}"
+            assert alias["model_id"] == alias_id
+
+
+def test_same_id_entry_serving_the_same_model_still_lends_its_endpoint():
+    """Positive control for the #3401 guard: same id AND same model_id on a
+    diverging endpoint is still the same route — local key, endpoint and
+    enabled flag win, as before the guard."""
+    template = json.loads(json.dumps(TEMPLATE_WITH_DIRECT_FALLBACK))
+    template["models"] = template["models"][2:]
+    local = {
+        "models": [
+            {
+                "id": "swift-1.5-27b",
+                "base_url": "http://host.docker.internal:5002/v1",
+                "api_key": "sk-medium-real-key",
+                "api_key_env": "VLLM_API_KEY_MEDIUM",
+                "model_id": "swift-1.5-27b",
+                "enabled": False,
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(Path(td), local, template=template)
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        entry = next(m for m in written["models"] if m["id"] == "swift-1.5-27b")
+        assert entry["base_url"] == "http://host.docker.internal:5002/v1"
+        assert entry["api_key"] == "sk-medium-real-key"
+        assert entry["api_key_env"] == "VLLM_API_KEY_MEDIUM"
+        assert entry["enabled"] is False
+        assert "PRESERVED LOCAL ENDPOINTS" in proc.stderr
+
+
+def test_template_disable_with_reason_beats_local_enabled_true():
+    """ms#2327: a template entry disabled WITH a ``disabled_reason`` states a
+    fleet fact (the engine behind the route serves text only) — a same-id
+    local entry that still carries enabled=true does not re-enable it. The
+    local key and endpoint are still taken; the ignored flag is named on
+    stderr. Control: without the reason, the local flag still wins."""
+    template = {
+        "models": [
+            {
+                "id": "vision-arm",
+                "enabled": False,
+                "disabled_reason": "no local route accepts images (engine text-only)",
+                "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+                "api_key": "YOUR_MEDIUM_API_KEY_HERE",
+                "model_id": "swift-1.5-27b",
+                "vision": False,
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    local = {
+        "models": [
+            {
+                "id": "vision-arm",
+                "enabled": True,
+                "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+                "api_key": "sk-medium-real-key",
+                "model_id": "swift-1.5-27b",
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(Path(td), local, template=template)
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        entry = next(m for m in written["models"] if m["id"] == "vision-arm")
+        assert entry["enabled"] is False, (
+            f"local enabled=true re-enabled a template-disabled entry: {entry!r}"
+        )
+        assert entry["disabled_reason"] == (
+            "no local route accepts images (engine text-only)"
+        )
+        assert entry["api_key"] == "sk-medium-real-key"
+        assert "TEMPLATE-DISABLED ENTRIES" in proc.stderr, proc.stderr
+        assert "vision-arm" in proc.stderr
+
+        # Control: no disabled_reason -> the local enabled flag still wins.
+        template_no_reason = json.loads(json.dumps(template))
+        template_no_reason["models"][0]["enabled"] = False
+        del template_no_reason["models"][0]["disabled_reason"]
+        with tempfile.TemporaryDirectory() as td2:
+            proc2, config_path2 = _run_sync(
+                Path(td2), local, template=template_no_reason
+            )
+            assert proc2.returncode == 0, f"stderr={proc2.stderr!r}"
+            entry2 = next(
+                m
+                for m in json.loads(config_path2.read_text(encoding="utf-8"))["models"]
+                if m["id"] == "vision-arm"
+            )
+            assert entry2["enabled"] is True, (
+                f"local enabled flag must still win without a reason: {entry2!r}"
+            )
+            assert "TEMPLATE-DISABLED ENTRIES" not in proc2.stderr
+
+
+def test_entry_declaring_no_model_id_cannot_disagree_with_local():
+    """An entry without model_id sends its own id: the guard must not turn a
+    missing field into a mismatch (the pre-#3411 fixtures have no model_id)."""
+    local = {
+        "models": [
+            {
+                "id": "swift-1.5-27b",
+                "base_url": "http://host.docker.internal:5002/v1",
+                "api_key": "sk-medium-real-key",
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    template = json.loads(json.dumps(TEMPLATE_WITH_DIRECT_FALLBACK))
+    template["models"] = template["models"][2:]
+    del template["models"][0]["model_id"]
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(Path(td), local, template=template)
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        entry = next(m for m in written["models"] if m["id"] == "swift-1.5-27b")
+        assert entry["base_url"] == "http://host.docker.internal:5002/v1"
+        assert entry["api_key"] == "sk-medium-real-key"
+
+
+# --- #3401 étape 5: the vision role alias and its direct successor ----------
+#
+# local-vision declares the direct medium route and `succeeds: swift-1.5-27b`
+# so a seat whose medium endpoint diverges (host.docker.internal) inherits the
+# key and endpoint the seat actually reaches. On an option-B seat the entry
+# `swift-1.5-27b` has been re-pointed onto the hub alias (model_id
+# local-coding): it is no longer the direct route the successor declares, so
+# nothing may be inherited from it (a hub endpoint under vision=true would
+# pass sk-agent's own vision gate and fail on an opaque relay 400).
+
+TEMPLATE_WITH_VISION_ALIAS = {
+    "models": [
+        {
+            "id": "glm-5.3",
+            "base_url": "${HUB_BASE_URL}",
+            "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "glm-5.3",
+        },
+        {
+            "id": "local-vision",
+            "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+            "api_key": "YOUR_MEDIUM_API_KEY_HERE",
+            "succeeds": "swift-1.5-27b",
+            "model_id": "swift-1.5-27b",
+        },
+        {
+            "id": "swift-1.5-27b",
+            "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+            "api_key": "YOUR_MEDIUM_API_KEY_HERE",
+            "succeeds": "qwen3.6-35b-a3b",
+            "model_id": "swift-1.5-27b",
+        },
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [],
+}
+
+LOCAL_OPTION_B_DIVERGENT = {
+    "models": [
+        {
+            "id": "glm-5.3",
+            "base_url": "https://models.myia.io/v1",
+            "api_key": "sk-hub-real-key",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "glm-5.3",
+        },
+        {
+            # Option-B seat: entry id kept, wire model re-pointed onto the hub.
+            "id": "swift-1.5-27b",
+            "base_url": "https://models.myia.io/v1",
+            "api_key": "sk-hub-real-key",
+            "api_key_env": "ZAI_API_KEY",
+            "model_id": "local-coding",
+        },
+        {
+            # Diverging medium endpoint (docker-network URL), old id only.
+            "id": "qwen3.6-35b-a3b",
+            "base_url": "http://host.docker.internal:5002/v1",
+            "api_key": "sk-medium-real-key",
+            "model_id": "qwen3.6-35b-a3b",
+        },
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [],
+}
+
+
+def test_repointed_alias_lends_nothing_to_its_declared_successor():
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(
+            Path(td), LOCAL_OPTION_B_DIVERGENT, template=TEMPLATE_WITH_VISION_ALIAS
+        )
+        assert proc.returncode == 1, (
+            "local-vision has no direct credential on this seat — the sync "
+            f"must say so, not graft the hub route: stderr={proc.stderr!r}"
+        )
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        by_id = {m["id"]: m for m in written["models"]}
+        vision = by_id["local-vision"]
+        assert vision["base_url"] == (
+            "https://api.medium.text-generation-webui.myia.io/v1"
+        ), f"hub endpoint grafted onto the vision role: {vision!r}"
+        assert vision["api_key"] == "YOUR_MEDIUM_API_KEY_HERE", (
+            f"hub key grafted onto the vision role: {vision!r}"
+        )
+        assert vision["model_id"] == "swift-1.5-27b"
+        assert "local-vision" in proc.stderr, "banner must name the entry"
+        assert "sk-hub-real-key" not in proc.stderr + proc.stdout
+        # The direct fallback still inherits from the RETIRED id the template
+        # no longer declares (ms#1421 unchanged): medium key + seat endpoint.
+        direct = by_id["swift-1.5-27b"]
+        assert direct["api_key"] == "sk-medium-real-key"
+        assert direct["base_url"] == "http://host.docker.internal:5002/v1"
+
+
+def test_vision_alias_inherits_from_same_wire_alias_on_diverging_seat():
+    """Positive control: the local alias serves the SAME wire model on a
+    diverging endpoint — the successor inherits key and endpoint (ms#1421)."""
+    local = {
+        "models": [
+            {
+                "id": "glm-5.3",
+                "base_url": "https://models.myia.io/v1",
+                "api_key": "sk-hub-real-key",
+                "api_key_env": "ZAI_API_KEY",
+                "model_id": "glm-5.3",
+            },
+            {
+                "id": "swift-1.5-27b",
+                "base_url": "http://host.docker.internal:5002/v1",
+                "api_key": "sk-medium-real-key",
+                "model_id": "swift-1.5-27b",
+            },
+        ],
+        "agents": [],
+        "conversations": [],
+        "mcps": [],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(
+            Path(td), local, template=TEMPLATE_WITH_VISION_ALIAS
+        )
+        assert proc.returncode == 0, f"stderr={proc.stderr!r}"
+        assert "MISSING API KEYS" not in proc.stderr
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        by_id = {m["id"]: m for m in written["models"]}
+        vision = by_id["local-vision"]
+        assert vision["api_key"] == "sk-medium-real-key"
+        assert vision["base_url"] == "http://host.docker.internal:5002/v1"
+        assert vision["model_id"] == "swift-1.5-27b"
+        assert "local-vision: key+base_url inherited from local alias" in proc.stderr
+        assert "sk-medium-real-key" not in proc.stderr + proc.stdout
+
+
 # --- #4699: F1 runtime flattening of the npx child plugins -------------------
 #
 # The template ships searxng/playwright as `npx -y <pkg>` chains (one failed
@@ -1009,12 +1456,49 @@ def test_template_url_fields_publish_no_internal_topology():
     walk(template, "")
     assert not violations, "; ".join(violations)
 
-    hub_ids = {"glm-5.3", "glm-5.3-flash", "frognano-4b"}
+    hub_ids = {
+        "glm-5.3",
+        "glm-5.3-flash",
+        "frognano-4b",
+        # #3401 étape 5: the local medium by role alias on the hub, and the
+        # three former OWUI entries re-pointed onto it (option B).
+        "local-coding",
+        "local-fast",
+        "owui-swift-1.5-27b",
+        "owui-expert-analyste",
+        "owui-redacteur-technique",
+    }
     for model in template["models"]:
         if model.get("id") in hub_ids:
             assert model["base_url"] == "${HUB_BASE_URL}", (
                 f"{model['id']}: hub base_url must be the runtime placeholder"
             )
+
+    # The vision entries stay DIRECT and DISABLED with a reason (ms#2327,
+    # option b): no local route accepts images while the medium engine is
+    # text-only (since 21/12, REPORTED BY ai-01 22/12) — vision=true here,
+    # on either route, would pass sk-agent's own gate and fail on every image.
+    direct_vision = {"local-vision", "owui-vision-expert"}
+    by_id = {m.get("id"): m for m in template["models"]}
+    for model_id in direct_vision:
+        model = by_id[model_id]
+        assert model["base_url"] == (
+            "https://api.medium.text-generation-webui.myia.io/v1"
+        ), f"{model_id}: vision entries keep the direct route"
+        assert model.get("enabled") is False, (
+            f"{model_id}: no local route is measured to accept images"
+        )
+        assert model.get("vision") is False, f"{model_id}: vision must be false"
+        assert model.get("disabled_reason"), (
+            f"{model_id}: the typed refusal must say WHY the entry is off"
+        )
+        assert model.get("succeeds") == "swift-1.5-27b", (
+            f"{model_id}: direct route inherits key+endpoint from the seat's "
+            "swift-1.5-27b entry (ms#1421), never from the hub"
+        )
+        assert model["api_key"].startswith("YOUR_"), (
+            f"{model_id}: no literal credential in the template"
+        )
 
     open_terminal = next(m for m in template["mcps"] if m["id"] == "open_terminal")
     assert open_terminal["env"]["OPEN_TERMINAL_URL"] == "${OPEN_TERMINAL_URL}", (

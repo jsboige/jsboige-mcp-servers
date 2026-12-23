@@ -251,6 +251,27 @@ test('no lane of another machine is told, although the news is on this machine�
   foreignLane.dispose();
 });
 
+test('a lane on another machine asks for its own dashboard only — this machine’s ASK never reaches it', async () => {
+  // The notifiable news exists on machine-test-machine's dashboard only; the
+  // store is scoped per key, so a read for any other machine returns nothing.
+  mockReadMachineIntercomMessages.mockImplementation(async (machineId: string) => (
+    machineId === LOCAL ? askOnMachine() : null
+  ));
+  await advanceMachineSeenCursor('myia-po-2024', READER, '2026-12-05T10:00:00Z');
+
+  const foreignLane = makeInterceptor({ machineId: 'myia-po-2024' });
+  await runTick(foreignLane);
+
+  // Exactly one lookup, for the reader's own machine: the foreign lane never
+  // asks for the machine holding the news (no wildcard, no second call).
+  expect(mockReadMachineIntercomMessages.mock.calls).toEqual([['myia-po-2024']]);
+  expect(mockReadMachineIntercomMessages).not.toHaveBeenCalledWith(LOCAL);
+  // Nothing to tell: the tool response is passed through untouched — no footer.
+  const result = await foreignLane.interceptToolCall('conversation_browser', {}, async () => 'raw');
+  expect(result).toBe('raw');
+  foreignLane.dispose();
+});
+
 test('INFO never notifies (default-deny), HANDOVER does', async () => {
   const quiet = makeInterceptor();
   mockReadMachineIntercomMessages.mockResolvedValue([
@@ -331,6 +352,23 @@ test('the footer survives any other roosync_dashboard call (the push is the feat
     expect(result, JSON.stringify(args)).toContain(MACHINE_HEADER);
     interceptor.dispose();
   }
+});
+
+test('an alias-key dashboard never notifies: only the canonical machine id is ever asked for', async () => {
+  // News living on an alias key (a DriveFS twin like `test-machine (1)` or an
+  // old alias spelling) is out of reach: the tick asks for the canonical id
+  // ONLY, and gets nothing back for it, so no footer is built.
+  mockReadMachineIntercomMessages.mockImplementation(async (machineId: string) => (
+    machineId === LOCAL ? null : [mkMsg('alias1', LOCAL, OTHER_LANE, '[ASK] sur une clé alias')]
+  ));
+
+  const interceptor = makeInterceptor();
+  await runTick(interceptor);
+
+  expect(mockReadMachineIntercomMessages.mock.calls).toEqual([[LOCAL]]);
+  const result = await interceptor.interceptToolCall('conversation_browser', {}, async () => 'raw');
+  expect(result).toBe('raw');
+  interceptor.dispose();
 });
 
 test('the cursor moves on the read only — never on footer emission', async () => {

@@ -163,7 +163,7 @@ export const roosyncSearchDefinition = {
             search_query: { type: 'string', description: 'Required for semantic/text' },
             conversation_id: { type: 'string' },
             max_results: { type: 'number' },
-            workspace: { type: 'string', description: 'Workspace name filter. NO default is applied (#3999) — omitting it searches across ALL workspaces; use "*" or "all" for explicit cross-workspace search.' },
+            workspace: { type: 'string', description: 'Workspace name filter. NO default is applied — omitting it searches across ALL workspaces; use "*" or "all" for explicit cross-workspace search.' },
             source: { type: 'string', enum: ['roo', 'claude-code'] },
             chunk_type: { type: 'string', enum: ['message_exchange', 'tool_interaction'] },
             role: { type: 'string', enum: ['user', 'assistant'] },
@@ -173,7 +173,7 @@ export const roosyncSearchDefinition = {
             start_date: { type: 'string', description: 'ISO 8601 or YYYY-MM-DD' },
             end_date: { type: 'string', description: 'ISO 8601 or YYYY-MM-DD' },
             exclude_tool_results: { type: 'boolean', description: 'default true (semantic action only; ignored in text mode): excludes tool_interaction chunks via must_not — pass false, or chunk_type:"tool_interaction", to include tool results' },
-            reset_circuit_breaker: { type: 'boolean', description: '#2634: Reset embeddings circuit breaker if armed (diagnose action only)' }
+            reset_circuit_breaker: { type: 'boolean', description: 'Reset embeddings circuit breaker if armed (diagnose action only)' }
         },
         required: ['action'],
         additionalProperties: false
@@ -277,9 +277,9 @@ export const readVscodeLogsDefinition = {
     inputSchema: {
         type: 'object',
         properties: {
-            lines: { type: 'number', minimum: 1, maximum: 10000, default: 100, description: '#4002: bounded — slice(-NaN) and unbounded loops are rejected.' },
+            lines: { type: 'number', minimum: 1, maximum: 10000, default: 100, description: 'Bounded — slice(-NaN) and unbounded loops are rejected.' },
             filter: { type: 'string', description: 'Keyword or regex' },
-            maxSessions: { type: 'number', minimum: 1, maximum: 100, description: 'Use 3-5 for MCP startup errors. #4002: bounded.', default: 1 }
+            maxSessions: { type: 'number', minimum: 1, maximum: 100, description: 'Use 3-5 for MCP startup errors. Bounded.', default: 1 }
         }
     }
 };
@@ -472,8 +472,8 @@ export const roosyncBaselineDefinition = {
             updatedBy: { type: 'string', description: 'Author' },
             message: { type: 'string', description: 'Git tag message' },
             pushTags: { type: 'boolean', default: true },
-            createChangelog: { type: 'boolean', default: true, description: 'Update CHANGELOG-baseline.md; entry dated YYYY-MM-DD in machine LOCAL time (#4001)' },
-            source: { type: 'string', description: 'Restore source: backup file path (sync-config.ref.backup.* under .rollback/). Git tag sources (baseline-v*) are rejected — restore-from-tag unsupported (#2983/#4001)', pattern: '^(?!baseline-v)' },
+            createChangelog: { type: 'boolean', default: true, description: 'Update CHANGELOG-baseline.md; entry dated YYYY-MM-DD in machine LOCAL time' },
+            source: { type: 'string', description: 'Restore source: backup file path (sync-config.ref.backup.* under .rollback/). Git tag sources (baseline-v*) are rejected — restore-from-tag unsupported', pattern: '^(?!baseline-v)' },
             targetVersion: { type: 'string', description: 'Target version for restore' },
             restoredBy: { type: 'string', description: 'Author of restore operation' },
             format: { type: 'string', enum: ['json', 'yaml', 'csv'], description: 'Export format (required for export)' },
@@ -577,7 +577,7 @@ export const roosyncInventoryDefinition = {
     inputSchema: {
         type: 'object',
         properties: {
-            type: { type: 'string', enum: ['machine', 'heartbeat', 'all', 'machines', 'status', 'health'], description: 'Inventory type to query. "health" = unified cluster health view with score (#2224)' },
+            type: { type: 'string', enum: ['machine', 'heartbeat', 'all', 'machines', 'status', 'health'], description: 'Inventory type to query. "health" = unified cluster health view with score' },
             machineId: { type: 'string', description: 'Machine ID filter (default: hostname)' },
             includeHeartbeats: { type: 'boolean', description: 'Include heartbeat data' },
             status: { type: 'string', enum: ['unknown', 'idle', 'all'], description: 'Filter by status (type=machines)' },
@@ -613,7 +613,7 @@ export const roosyncMcpManagementDefinition = {
             backup: { type: 'boolean', default: true },
             tools: { type: 'array', items: { type: 'string' } },
             mcp_name: { type: 'string', description: 'Required for rebuild' },
-            targetExtension: { type: 'string', enum: ['roo', 'zoo'], description: 'Target extension for path resolution (read AND write). "roo" = RooVeterinaryInc.roo-cline, "zoo" = ZooCodeOrganization.zoo-code. When omitted, auto-detects via filesystem probe (#2766 S2). (#3006)' }
+            targetExtension: { type: 'string', enum: ['roo', 'zoo'], description: 'Target extension for path resolution (read AND write). "roo" = RooVeterinaryInc.roo-cline, "zoo" = ZooCodeOrganization.zoo-code. When omitted, auto-detects via filesystem probe' }
         },
         required: ['action'],
         additionalProperties: false
@@ -633,7 +633,7 @@ export const roosyncStorageManagementDefinition = {
             workspace_filter: { type: 'string' },
             task_ids: { type: 'array', items: { type: 'string' } },
             fix_found: { type: 'boolean' },
-            dry_run: { type: 'boolean', description: 'For maintenance (repair_bom, cache_rebuild, rebuild_index). Default: true — simulation; pass dry_run=false to execute (#3984).', default: true },
+            dry_run: { type: 'boolean', description: 'For maintenance (repair_bom, cache_rebuild, rebuild_index). Default: true — simulation; pass dry_run=false to execute.', default: true },
             max_tasks: { type: 'number', description: 'Max tâches à traiter, 0 = toutes (maintenanceAction: rebuild_index)' }
         },
         required: ['action'],

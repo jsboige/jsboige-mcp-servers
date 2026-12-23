@@ -272,4 +272,35 @@ describe('#5139 — readMachineIntercomMessages serves the canonical snapshot', 
   it('returns null when the machine dashboard does not exist', async () => {
     expect(await readMachineIntercomMessages(LOCAL)).toBeNull();
   });
+
+  it('an alias-shaped machineId is never folded onto the canonical dashboard', async () => {
+    seedMachineDashboard(`machine-${LOCAL}.md`, LAST_MODIFIED, ownMachineMessages());
+
+    // `myia-po-2025 (1)` is a DriveFS alias key, not the reader's own id.
+    expect(await readMachineIntercomMessages(`${LOCAL} (1)`)).toBeNull();
+  });
+
+  it('a DriveFS alias twin never feeds the notification read — even when read would serve it', async () => {
+    // Only the twin exists (canonical file absent): the read TOOL serves it
+    // under its #4439 label, but the notification snapshot stays canonical.
+    seedMachineDashboard(`machine-${LOCAL} (1).md`, LAST_MODIFIED, ownMachineMessages());
+
+    const read = await roosyncDashboard({ action: 'read', type: 'machine', section: 'intercom' }) as any;
+    expect(read.success).toBe(true);
+    expect(read.resolved_from_fork).toBe(`machine-${LOCAL} (1)`);
+
+    expect(await readMachineIntercomMessages(LOCAL)).toBeNull();
+  });
+
+  it('a newer alias twin never leaks into the canonical snapshot', async () => {
+    seedMachineDashboard(`machine-${LOCAL}.md`, LAST_MODIFIED, ownMachineMessages());
+    seedMachineDashboard(`machine-${LOCAL} (1).md`, '2026-10-20T13:00:00.000Z', [
+      { id: 'alias1', timestamp: '2026-10-20T13:00:00.000Z', content: '[ASK] écrit sous la clé alias' },
+    ]);
+
+    const messages = await readMachineIntercomMessages(LOCAL);
+
+    expect(messages).not.toBeNull();
+    expect(messages!.map(m => m.id)).toEqual(['old', 'newest']);
+  });
 });

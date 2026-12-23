@@ -85,9 +85,10 @@ describe('PgUnifiedStoreReader.recyclePool() (#4731 lever 4)', () => {
     expect(builds).toHaveLength(2);
     expect(builds[1][0]).toEqual(builds[0][0]);
     // The idle-client error guard travels with it — an unhandled 'error'
-    // event on a pool with no awaited query crashes the process (#3292) — and
-    // so does the connect marker the mailbox timings read.
-    expect(pools[1].on.mock.calls.map((call) => call[0])).toEqual(['error', 'connect']);
+    // event on a pool with no awaited query crashes the process (#3292) — the
+    // connect marker the mailbox timings read, and the checked-out loan guard
+    // (#5611: acquire/release).
+    expect(pools[1].on.mock.calls.map((call) => call[0])).toEqual(['error', 'connect', 'acquire', 'release']);
   });
 
   test('nothing to recycle before the first read → false, no pool created', () => {
