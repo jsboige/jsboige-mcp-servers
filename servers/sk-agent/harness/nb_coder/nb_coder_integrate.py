@@ -1069,14 +1069,18 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
 def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: list[dict],
                            is_hot, new_name: str, lang: str, base_stem: str | None,
                            extra: dict) -> dict | None:
-    """`marked=False`: one line on top of the first non-hot markdown cell that
-    is no navigation context (the word, or a marked line: the organ reads an
-    edge from the cell or the line, whatever the link says). None when there is
-    no such cell, or when the twin's own name carries a nav word -- that link
-    is an edge however it is written; the caller then plans the marked shapes."""
+    """`marked=False`: one paragraph in a non-hot markdown cell that is no
+    navigation context (the word, or a marked line: the organ reads an edge from
+    the cell or the line, whatever the link says). Right after the paragraph
+    where the notebook already names another twin (`**Jumeau C#** : […](…)`,
+    Percolation, CoursIA#33924: on top of the cell, the link stood above the
+    title), else on top of the first such cell. None when there is no such cell,
+    or when the twin's own name carries a nav word -- that link is an edge
+    however it is written; the caller then plans the marked shapes."""
     label = _family_label(cells, base_stem, lang) or f"jumeau {lang}"
     if any(k in f"{label} {new_name}".lower() for k in NAV_KEYWORDS):
         return None
+    hosts = []
     for i, cell in enumerate(cells):
         if cell.get("cell_type") != "markdown" or is_hot(i):
             continue
@@ -1085,15 +1089,53 @@ def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: lis
                 m in visible_text(line).lower()
                 for line in text.splitlines() for m in NAV_LINE_MARKERS):
             continue
-        set_cell_text(cell, f"**Jumeau {lang}** : [{label}]({new_name})\n\n" + text)
-        return _finish_plan(path, nb, fmt, raw,
-                            {"todo": True, "how": "added-marker-free-link",
-                             "cells": [i], "label": label,
-                             "note": "series without internal nav edge (organ: "
-                                     "not_judged/no_internal_nav_edge): the twin "
-                                     "link carries no nav marker",
-                             **extra})
-    return None
+        hosts.append(i)
+    if not hosts:
+        return None
+    for i in hosts:
+        lines = cell_text(cells[i]).splitlines(keepends=True)
+        j, label_at = _twin_paragraph(lines, base_stem, new_name, label)
+        if j is None:
+            continue
+        label = label_at
+        tail = "\n" if lines[j].endswith("\n") else ""
+        lines[j] = lines[j].rstrip("\r\n") + "\n"
+        lines[j + 1:j + 1] = ["\n", f"**Jumeau {lang}** : [{label}]({new_name}){tail}"]
+        set_cell_text(cells[i], "".join(lines))
+        break
+    else:
+        i = hosts[0]
+        set_cell_text(cells[i], f"**Jumeau {lang}** : [{label}]({new_name})\n\n"
+                                + cell_text(cells[i]))
+    return _finish_plan(path, nb, fmt, raw,
+                        {"todo": True, "how": "added-marker-free-link",
+                         "cells": [i], "label": label,
+                         "note": "series without internal nav edge (organ: "
+                                 "not_judged/no_internal_nav_edge): the twin "
+                                 "link carries no nav marker",
+                         **extra})
+
+
+# `**Jumeau C#** : [Percolation-01-…-CSharp](Percolation-01-…-CSharp.ipynb)`
+TWIN_LINE_RE = re.compile(r"^\*\*Jumeau [^*]+\*\* : \[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)")
+
+
+def _twin_paragraph(lines: list[str], base_stem: str | None, new_name: str,
+                    label: str) -> tuple[int | None, str]:
+    """(index of the last line of the paragraph naming another twin, label of the new
+    link), or (None, label). A twin named by its file (`[X-CSharp](X-CSharp.ipynb)`)
+    gives the new link the same form."""
+    family = twin_family_names(base_stem) if base_stem else set()
+    for j, line in enumerate(lines):
+        m = TWIN_LINE_RE.match(line)
+        if not m or m.group("tgt") not in family:
+            continue
+        if m.group("label") == m.group("tgt")[:-len(".ipynb")]:
+            label = new_name[:-len(".ipynb")]
+        while j + 1 < len(lines) and lines[j + 1].strip():
+            j += 1
+        return j, label
+    return None, label
 
 
 def _finish_plan(path: Path, nb: dict, fmt: dict, raw: str, plan: dict) -> dict:

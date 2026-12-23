@@ -1521,6 +1521,35 @@ def test_a_red_guard_delivery_is_recycled_without_a_model_turn(monkeypatch, tmp_
     assert got["stages"]["pr_resume"]["pushed_sha"] is None     # never pushed: no lease
 
 
+def test_an_approval_that_stopped_at_stage_4_is_delivered_without_a_model_turn(monkeypatch,
+                                                                              tmp_path):
+    """23/12 (CoursIA#33920, #33921, #33966..#33969): the queue was capped at stage 4, the
+    ports were approved, and no launch could deliver them."""
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _pr_trace(tmp_path, verdict="verify-approved")
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and seen["loop"] == 0
+    assert got["calls"] == [] and got["revised_from"]["mode"] == "pr"
+    assert got["stages"]["pr_resume"]["from"] == "verify-approved"
+
+
+def test_an_approval_that_stopped_at_stage_4_needs_a_stage_5_and_its_own_build(monkeypatch,
+                                                                             tmp_path):
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _no_reverify)
+    trace = _pr_trace(tmp_path, verdict="verify-approved")
+    got = _resume(_verify_args(tmp_path, trace, max_stage=4))    # nothing left to do
+    assert got["verdict"] == "refused-verify-not-crashed:verify-approved" and seen["pr"] == 0
+    trace = _pr_trace(tmp_path, verdict="verify-approved", pr={"number": 7})   # delivered
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-verify-not-crashed:verify-approved" and seen["pr"] == 0
+    trace = _pr_trace(tmp_path, verdict="verify-approved")
+    (tmp_path / "nb_8_built.ipynb").write_text("{}", encoding="utf-8")         # edited since
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-pr-resume-build-changed:sha256" and seen["pr"] == 0
+
+
 def test_a_pr_resume_stops_below_stage_5(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
     monkeypatch.setattr(D, "gates_then_verify", _no_reverify)

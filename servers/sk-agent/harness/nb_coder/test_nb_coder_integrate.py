@@ -1356,6 +1356,28 @@ def test_marker_free_link_never_lands_in_a_hot_cell_or_a_navigation_context(tmp_
     assert plan == {"todo": False, "why": "twin link already present"}
 
 
+def test_marker_free_link_follows_the_line_that_names_another_twin(tmp_path):
+    """23/12, CoursIA#33924: on top of the cell the link stood above the title, away from
+    `**Jumeau C#** : […](…)`. It goes after that paragraph, in the same form."""
+    stem_line = "**Jumeau C#** : [Solo-01-CSharp](Solo-01-CSharp.ipynb) — en C#.\n"
+    for line, label in ((stem_line, "Solo-01-Rust"),
+                        ("**Jumeau C#** : [jumeau C#](Solo-01-CSharp.ipynb)\nsans NumPy.\n",
+                         "jumeau Rust"),
+                        # another notebook's twin is no host
+                        ("**Jumeau C#** : [Autre](Autre-CSharp.ipynb)\n", None)):
+        twin = _nb(tmp_path / "T.ipynb", [_md("Avant-propos.\n"),
+                                          _md("# Solo 01\n\n" + line + "\nIntro.\n")])
+        plan = nbci.plan_nav_link(twin, "Solo-01-Rust.ipynb", set(), marked=False)
+        assert plan["how"] == "added-marker-free-link"
+        if label is None:
+            assert plan["cells"] == [0]
+            continue
+        assert plan["cells"] == [1] and plan["label"] == label
+        assert "".join(plan["_nb"]["cells"][1]["source"]) == (
+            "# Solo 01\n\n" + line + f"\n**Jumeau Rust** : [{label}](Solo-01-Rust.ipynb)\n"
+            + "\nIntro.\n")
+
+
 def test_red_guards_counts_only_a_measured_rc():
     guards = [{"guard": "check-nav-chain", "cmd": "python …", "rc": 1, "tail": "FAIL: 1 NEW"},
               {"guard": "readme-notebook-coverage", "cmd": "python …", "rc": 0, "tail": ""},
