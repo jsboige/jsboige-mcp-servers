@@ -2066,6 +2066,38 @@ export function normalizeAuthorMachineId(raw: string, extraKnown: Iterable<strin
 }
 
 /**
+ * #5704 — la lane qu'un bloc `[ASK-USER]` nomme sur sa PREMIÈRE ligne, par la
+ * convention de la flotte (`[ASK-USER] <machine>:<workspace>` — 11 blocs sur
+ * 11 au `global` le 23/12). `undefined` quand la première ligne ne porte pas
+ * `[ASK-USER]`, ou pas de `<machine>:<workspace>` de la flotte ensuite : le
+ * bloc s'écrit comme avant (la convention est une garde, pas une obligation).
+ * La machine est normalisée comme `author.machineId` (#5177) ; le workspace
+ * est rendu tel qu'écrit (la clé du bloc garde sa casse) et se compare sans casse.
+ * `targetWorkspace` : quand le texte porte ce nom-là, entier, à cette place, c'est
+ * lui qui est rendu — un nom à espace n'est jamais coupé au détriment de sa lane.
+ */
+export function pinnedBlockNamedLane(
+  content: string,
+  extraKnown: Iterable<string> = [],
+  targetWorkspace = ''
+): { machineId: string; workspace: string } | undefined {
+  const firstLine = content.trimStart().split(/\r?\n/, 1)[0];
+  const tag = /\[ask-user\]/i.exec(firstLine);
+  if (!tag) return undefined;
+  const afterTag = firstLine.slice(tag.index + tag[0].length);
+  const named = /(\p{L}[\p{L}\p{N}._-]*):([\p{L}\p{N}](?:[\p{L}\p{N}._-]*[\p{L}\p{N}])?)/u.exec(afterTag);
+  if (!named) return undefined;
+  const machine = normalizeAuthorMachineId(named[1], extraKnown);
+  if (!machine.ok) return undefined;
+  const written = afterTag.slice(named.index + named[1].length + 1);
+  const target = targetWorkspace.trim();
+  const isTarget = target !== ''
+    && written.slice(0, target.length).toLowerCase() === target.toLowerCase()
+    && !/^[._-]*[\p{L}\p{N}]/u.test(written.slice(target.length));
+  return { machineId: machine.value, workspace: isTarget ? target : named[2] };
+}
+
+/**
  * Construit la clé dashboard à partir du type et des paramètres
  *
  * Exporté pour les tests de normalisation #3537 §6.3 : la dérivation est une
@@ -15612,6 +15644,27 @@ async function handleUpdatePinned(
   const content = maskSecretText(raw);
   if (content !== raw) {
     logger.warn('[DASHBOARD-REDACTION] secret masqué à la publication (#3584, pinned)', { key, lane });
+  }
+  // #5704 — a block names its lane on its first line by convention. On 23/12,
+  // nanoclaw's block landed in roo-extensions' slot and its four open questions
+  // vanished without a word: a block replaces as a whole. A block that names
+  // ANOTHER lane than the one whose slot it would replace (author, or the
+  // calling seat) is refused before anything is written.
+  const laneMachines = [getLocalMachineId(), author.machineId];
+  const namedLane = pinnedBlockNamedLane(content, laneMachines, author.workspace);
+  const targetMachine = normalizeAuthorMachineId(author.machineId, laneMachines);
+  if (
+    namedLane
+    && (!targetMachine.ok
+      || targetMachine.value !== namedLane.machineId
+      || namedLane.workspace.toLowerCase() !== author.workspace.trim().toLowerCase())
+  ) {
+    return refuse(
+      `Bloc REFUSÉ (#5704) : sa première ligne nomme la lane « ${namedLane.machineId}:${namedLane.workspace} », ` +
+      `mais il aurait remplacé le bloc de « ${lane} » (author, ou le siège appelant). Rien n'a été écrit. ` +
+      `Pour écrire le bloc de cette lane, passer author={"machineId":"${namedLane.machineId}","workspace":"${namedLane.workspace}"} ; ` +
+      `si le bloc est bien celui de ${lane}, corriger sa première ligne.`
+    );
   }
   // The actor is tagged only when it writes on behalf of a lane that is not
   // its own. #5236: without `author` the author IS this seat, so no tag — the
