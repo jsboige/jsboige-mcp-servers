@@ -7098,6 +7098,27 @@ def engine_unreachable(env: dict, probe=None) -> str:
     return f"{ENGINE_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# A PLUGIN of the agent that did not start = the host was busy, not the grain wrong. Measured
+# 23/12 on ai-01:vllm: `open_terminal` missed its 30 s handshake on CoursIA#34126 (17:36Z)
+# and CoursIA#33744 (18:19Z), host load 35 to 42 on 32 threads. sk-agent refused the first
+# model call, the run ended `stage1-call-failed: mcp_plugin_unavailable`, and the scheduler
+# counted a terminal failure; #33744 lost its claim. No model had read either grain. The
+# launch is not refunded, so --max-attempts bounds a plugin that never comes back.
+MCP_PLUGIN_VERDICT = "deferred-by-mcp-plugin"
+
+
+def mcp_plugin_refusal(env: dict) -> str:
+    """The deferral when sk-agent refused the call because a plugin did not start, or "".
+
+    The server's typed payload carries `retryable`: false (not configured, recursion ceiling,
+    child that will not exit) keeps today's verdict, since waiting cannot cure it. The
+    verifier's trace keeps the error word alone; that one defers."""
+    if (env.get("error") or "").strip() != "mcp_plugin_unavailable" or not env.get("retryable", True):
+        return ""
+    what = " ".join(str(env[k]) for k in ("mcp_id", "reason") if env.get(k))
+    return f"{MCP_PLUGIN_VERDICT}: {what or 'unnamed'}"
+
+
 # A CONNECT timeout says as little about the grain as a cut transport. Measured 30/11 on
 # ai-01:vllm, batch conveyor-20261130b: the claudish hub that the `critic` agent calls
 # (`glm-5.3-critic`, served on po-2025) went unreachable from about 10:46Z to 11:51Z. The
@@ -7254,7 +7275,7 @@ def defer_refusal(env: dict, probe=None) -> str:
     call this single helper so a new deferrable class is wired everywhere at once, not
     into six of the seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
-            or github_rate_refusal(env)
+            or github_rate_refusal(env) or mcp_plugin_refusal(env)
             or engine_unreachable(env, probe=probe)
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
@@ -7759,10 +7780,16 @@ def kernel_memory_wait_s() -> int:
     return int(raw or 0)
 
 
+# Bound of a plugin handshake inside the sk-agent child (its default is 30 s).
+MCP_CONNECT_TIMEOUT_S = "120"
+
+
 def sk_child_env() -> dict:
     """Environment of the sk-agent child: this process's, the seat's config, and no
     host-memory rule in its gate when the kernel starts carry that rule instead."""
     env = {**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)}
+    # A grain is worth a slow plugin start: the operator's own value wins when it is set.
+    env.setdefault("SK_AGENT_MCP_CONNECT_TIMEOUT_S", MCP_CONNECT_TIMEOUT_S)
     if kernel_memory_wait_s():
         env["SWIFT_GATE_MEMORY_VERDICT"] = ""     # swift_capacity_gate.py: empty path = off
     return env

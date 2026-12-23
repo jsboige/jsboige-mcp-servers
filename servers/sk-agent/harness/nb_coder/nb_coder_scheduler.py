@@ -212,6 +212,9 @@ CLAIM_GUARD_TRANSIENT_VERDICT = "deferred-by-claim-guard-transient"
 # because the shared clone was being repacked. Used to surface as `crashed:TimeoutExpired`
 # (claim released, CoursIA#33485). Ordinary backoff; the launch is NOT refunded.
 WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
+# deferred-by-mcp-plugin (23/12): a plugin of the agent did not start in time on a busy host
+# (CoursIA#34126, #33744). No model call was made. Ordinary backoff; the launch is NOT refunded.
+MCP_PLUGIN_VERDICT = "deferred-by-mcp-plugin"
 DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-capacity-gate",
     "deferred-by-claim-timeout",
@@ -224,6 +227,7 @@ DEFERRED_VERDICT_PREFIXES = (
     EMPTY_CUT_VERDICT,
     REVISE_TIMEOUT_VERDICT,
     WORKTREE_TIMEOUT_VERDICT,
+    MCP_PLUGIN_VERDICT,
 )
 # A reset further than this is not believed: the core bucket refills every hour.
 GITHUB_RESET_MAX_S = 3700.0

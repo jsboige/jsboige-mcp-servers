@@ -327,6 +327,8 @@ Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_ENGINE_METRICS`, `NBCODER_KERNEL_MAP`, `SK_AGENT_NB_CODER_HOME`,
 `NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3 ;
 `NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
+`SK_AGENT_MCP_CONNECT_TIMEOUT_S` — délai de démarrage d'un plugin MCP, 120 s pour un grain et
+30 s ailleurs ; passé ce délai, le grain est différé (`deferred-by-mcp-plugin`) ;
 `NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
 plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
 N secondes que ce verdict quitte ROUGE ; l'attente épuisée, la trace porte

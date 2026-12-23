@@ -546,7 +546,7 @@ class McpConfig:
     env: dict[str, str] = field(default_factory=dict)
     risk_class: str = "read"  # see #3408: ToolRiskClass
     allowed_capabilities: list[str] = field(default_factory=list)
-    # None -> DEFAULT_MCP_CONNECT_TIMEOUT_S in sk_agent (bound handshake,
+    # None -> SK_AGENT_MCP_CONNECT_TIMEOUT_S, else 30 s (mcp_connect_timeout_s in sk_agent;
     # po-203 finding: a spawned-but-silent server otherwise hangs forever)
     connect_timeout_s: float | None = None
     # #4741: runtimes that serve this plugin. None (or empty) = every
