@@ -924,7 +924,7 @@ export interface CodebaseSearchArgs {
 	/** Requête de recherche sémantique */
 	query: string;
 
-	/** Chemin absolu du workspace. Fortement recommande — auto-detection via MCP roots/WORKSPACE_PATH echoue souvent. */
+	/** Chemin absolu du workspace (obligatoire). */
 	workspace: string;
 
 	/** Préfixe de répertoire pour filtrer les résultats */
@@ -1005,7 +1005,7 @@ export const codebaseSearchTool: Tool = {
 			},
 			workspace: {
 				type: 'string',
-				description: 'Chemin absolu du workspace. Fortement recommande — auto-detection via MCP roots/WORKSPACE_PATH echoue souvent. Passer explicitement recommande.'
+				description: 'Chemin absolu du workspace (obligatoire). Ex: "C:/dev/roo-extensions"'
 			},
 			directory_prefix: {
 				type: 'string',
@@ -1020,7 +1020,7 @@ export const codebaseSearchTool: Tool = {
 				description: 'Score minimum de similarité 0-1 (défaut: 0.5)'
 			}
 		},
-		required: ['query']
+		required: ['query', 'workspace']
 	}
 };
 
