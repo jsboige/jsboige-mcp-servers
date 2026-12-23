@@ -335,9 +335,21 @@ Paths are relative to `servers/roo-state-manager/`.
   remapped, not billed).
 - `reqN` is reset to zero at every process start banner.
 - `[resp]`/`[ttft]` lines carry no `machine=`: the counts are request-based.
+- Histogram source (#5175): it counts the `[Request]` lines — EXCEPT on a relay seat (or a
+  window where `[Request]` lines cover less than half of the `[ttft]` responses). It then
+  counts the `[ttft]` lines, one per served response, per bucket and per requested model as
+  logged, and its header names the line counted (`counted lines: [ttft] relayed responses —
+  NOT [Request]`). The interactive/cron split is then marked `NOT MEASURABLE` — the
+  `[Request]` sample is partial, not a measured share (measured 06/12 on po-2024: 265
+  `[Request]` for 7 227 `[ttft]` over 24 h, 17 of 24 hours with zero `[Request]`).
 - Zero request on a reachable container = a NOMINAL silent sidecar, NOT an outage — EXCEPT:
-  - (a) rotated corpus: docker serves the old file to `--since` without warning; the tool
-    then probes with `--tail` and returns UNKNOWN rather than a false NOMINAL or a false GAP;
+  - (a) rotated corpus (#5142): docker serves the old file to `--since` without warning; the
+    tool re-reads the CURRENT file itself with a bounded `--tail` ladder (1 000 → 300 → 100
+    lines — measured 15/12 on po-2024: `--tail 1 000` returned 133 952 B while `--tail
+    5 000` returned 0 B), filters by timestamp on the requested window, discards the rotated
+    corpus and states the window actually covered (`CORPUS SOURCE (#5142)`). UNKNOWN is
+    kept for a current file the ladder could not read at all — never a false NOMINAL or a
+    false GAP;
   - (b) sidecar in RELAY mode (#4769): it forwards to the hub and writes NO `[Request]` line
     (routing happens on the hub). The tool detects it — the switch `[Relay] … relay resumed`
     / `→ AUTONOMOUS`, and a `[ttft]` flow without `[Request]`; the per-request fallback
