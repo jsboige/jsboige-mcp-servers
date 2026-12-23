@@ -189,6 +189,6 @@ def test_every_execution_of_a_build_is_preceded_by_the_sealing():
     import re
     text = _DRV.read_text(encoding="utf-8")
     calls = [m.start() for m in re.finditer(r"await execute_cells\(", text)]
-    assert len(calls) == 4
+    assert len(calls) == 5
     for at in calls:
         assert "seal_rust_tails(" in text[max(0, at - 260):at]

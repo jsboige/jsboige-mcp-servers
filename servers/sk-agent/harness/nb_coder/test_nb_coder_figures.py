@@ -124,6 +124,40 @@ def test_a_size_given_by_the_settings_blocks_and_a_small_one_is_a_reserve():
     assert not lessons(('code', 'assert_eq!(xs.len(), 1); assert_eq!(moyenne.len(), EPISODES - 300 + 1);'))
 
 
+@pytest.mark.parametrize('code, blocking', [
+    # 22/12, CoursIA PR 33683 cell 7: the value and its check are the same line written twice.
+    ('for n in ns { let t = 0.5 * (*n as f64).log2(); assert!((t - 0.5 * (*n as f64).log2()).abs() < 0.005); }', True),
+    ('let pente = (b - a) / 3.0; let verif = (b - a) / 3.0; assert!((pente - verif).abs() < 1e-12);', True),
+    # PR 33701 cell 15: `g0` was computed once, only the `min` is written twice.
+    ('let g0 = jeu.gain(p); let m = g0.min(g1); assert!((m - g0.min(g1)).abs() < 1e-12);', True),
+    ('let r = long / borne; assert_eq!(r, (long / borne), "ratio");', True),
+    # The function of the lesson called again: said, not blocked.
+    ('let h = entropie(mot, &liste); assert_eq!(h, entropie(mot, &liste));', False),
+])
+def test_an_assertion_that_redoes_its_calculation_is_found(code, blocking):
+    assert lessons(('code', code)) == [('assertion-recalcul', blocking)]
+
+
+@pytest.mark.parametrize('code', [
+    'let h = -p * p.log2(); assert!((h - 0.5).abs() < 1e-9);',                       # a known case
+    'let s = a + b; let t: f64 = xs.iter().sum(); assert!((s - t).abs() < 1e-9);',   # a second path
+    'let avant = jeu.r; jeu.joue(); assert_eq!(jeu.r, avant);',                      # a state, read twice
+    'let avant = cache.lock().unwrap().len(); f(); let apres = cache.lock().unwrap().len(); assert_eq!(apres, avant);',
+    'let mut x = 1.0; let a = x * 2.0; x += 1.0; assert_eq!(a, x * 2.0);',           # x moved
+    'let a = rng.gen() * 2.0; assert_eq!(a, rng.gen() * 2.0);',                      # two draws
+    'let a = x * 2.0; { let x = 3.0; assert_eq!(a, x * 2.0); }',                     # another x
+    'fn f(a: f64) -> bool { true } let a = x * 2.0; assert_eq!(a, x * 2.0);',        # `a` is bound twice
+    'let (a, b) = (x * 2.0, y); assert_eq!(a, x * 2.0 + b);',
+    'assert!((a - b).abs() < 1e-9); assert!((-a + 1e-9).abs() < 1.0);',
+])
+def test_an_assertion_that_can_fail_stays_green(code):
+    assert not lessons(('code', code))
+
+
+def test_a_difference_of_a_value_with_itself_is_an_identity():
+    assert lessons(('code', 'assert!((cote - cote).abs() < 1e-12);')) == [('assertion-identique', True)]
+
+
 def test_literals_count_when_two_sides_are_compared():
     """The blanked text made `['a', 'b']` and `['b', 'a']` the same expression (leaf 33569)."""
     assert not lessons(('code', "assert_eq!(norme(&['a', 'b']), norme(&['b', 'a']));"))

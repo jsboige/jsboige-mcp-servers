@@ -109,13 +109,14 @@ def test_degraded_continuation_after_timeout():
 
     async def scenario():
         first = await mgr._ensure_mcp_loaded("hang-server")
-        second = await mgr._ensure_mcp_loaded("echo-server")
-        return first, second
+        try:
+            assert first is False
+            assert await mgr._ensure_mcp_loaded("echo-server"), "healthy plugin must still load after a timeout"
+            assert "echo-server" in mgr._mcp_plugins
+        finally:
+            await mgr.stop()
 
-    first, second = asyncio.run(scenario())
-    assert first is False
-    assert second is True, "healthy plugin must still load after a timeout"
-    assert "echo-server" in mgr._mcp_plugins
+    asyncio.run(scenario())
 
 
 def test_negative_cache_short_circuits_retry():
@@ -163,9 +164,14 @@ def test_relative_args_resolve_against_config_dir(tmp_path, monkeypatch):
             connect_timeout_s=15.0,
         )
     ])
-    ok = asyncio.run(mgr._ensure_mcp_loaded("sibling-echo"))
-    assert ok is True, "relative args must resolve against the config directory"
-    assert "sibling-echo" in mgr._mcp_plugins
+    async def scenario():
+        try:
+            assert await mgr._ensure_mcp_loaded("sibling-echo"), "relative args must resolve against the config directory"
+            assert "sibling-echo" in mgr._mcp_plugins
+        finally:
+            await mgr.stop()
+
+    asyncio.run(scenario())
 
 
 def test_diagnostics_lists_unavailable_plugins(monkeypatch):

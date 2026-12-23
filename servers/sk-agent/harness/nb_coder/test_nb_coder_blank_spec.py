@@ -90,6 +90,31 @@ def test_force_solved_beats_the_exercise_regex():
     assert bs.inventory(nb, bs.LANGS["csharp"])[0]["archetype"] == "exercice"
 
 
+SOLVED = "\n".join(["PAIRES = {('A', 'U'), ('U', 'A')}", "def possible(a, b, boite=False):",
+                    "    # la paire G-U seulement si l'option est ouverte (exercice 1)",
+                    "    if (a, b) in PAIRES:", "        return True",
+                    "    return boite and {a, b} == {'G', 'U'}", "print(possible('A', 'U'))"])
+
+
+def test_real_code_that_only_names_an_exercise_is_not_a_stub():
+    """Structures-03 cell 5 (lot 7, 23/12): the base-pair rules of the whole notebook were tabled as a stub."""
+    row = bs.inventory(notebook(code(SOLVED)), bs.LANGS["rust"])[0]
+    assert row["archetype"] == "exemple résolu" and "PAS un stub" in row["equivalent"]
+    assert bs.inventory(notebook(code(SOLVED)), bs.LANGS["rust"], force_exo=(0,))[0]["archetype"] == "exercice"
+
+
+@pytest.mark.parametrize("mark", ["# TODO etudiant : etape 2", "# a completer", "# à compléter", "    return None",
+                                  "    pass", "    ...", "resultat = None  # remplacer", "raise NotImplementedError"])
+def test_a_mark_anywhere_in_the_cell_keeps_it_an_exercise(mark):
+    body = "# Exercice 2\n" + SOLVED + "\n" + mark
+    assert bs.inventory(notebook(code(body)), bs.LANGS["rust"])[0]["archetype"] == "exercice"
+
+
+def test_an_exercise_cell_that_computes_almost_nothing_stays_an_exercise():
+    body = "# Exercice 1 : quatre alternatives\n# une boucle suffit\nalternatives = ['A', 'B']\nprint('Exercice 1')"
+    assert bs.inventory(notebook(code(body)), bs.LANGS["rust"])[0]["archetype"] == "exercice"
+
+
 def test_a_pipe_in_the_first_line_is_escaped_in_the_table():
     row = bs.inventory(notebook(code("print(a | b)")), bs.LANGS["csharp"])[0]
     assert bs.render_row(row) == "| 0 | `print(a \\| b)` | calcul | mêmes entrées, mêmes calculs, sorties affichées |"

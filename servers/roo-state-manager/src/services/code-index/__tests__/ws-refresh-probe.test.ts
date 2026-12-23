@@ -1,0 +1,67 @@
+import { describe, expect, test } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+// @ts-expect-error The independent Node CLI is plain JavaScript.
+import { divergenceSince, evaluateRefresh, formatVerdict } from '../../../../scripts/probe-ws-refresh.mjs';
+
+const indexed = 'a'.repeat(40);
+const middle = 'b'.repeat(40);
+const head = 'c'.repeat(40);
+const now = Date.parse('2026-12-22T12:00:00Z');
+const base = {
+  armed: true, lease: { pid: 123, timestamp: now },
+  state: { indexed_head: indexed, announced_delay_s: 120 }, head,
+  reflog: `${head}\tHEAD@{2026-12-22T11:59:00Z}\n${middle}\tHEAD@{2026-12-22T11:55:00Z}\n${indexed}\tHEAD@{2026-12-22T11:00:00Z}\n`,
+  now, staleMs: 900_000, factor: 3, isAlive: () => true,
+};
+
+describe('independent ws-refresh probe', () => {
+  test('reads dates emitted by an actual git reflog', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ws-probe-git-'));
+    const git = (...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { encoding: 'utf8' }).trim();
+    try {
+      git('init', '-q');
+      writeFileSync(join(dir, 'fixture'), 'first');
+      git('add', 'fixture');
+      git('commit', '-qm', 'first');
+      const first = git('rev-parse', 'HEAD');
+      writeFileSync(join(dir, 'fixture'), 'second');
+      git('commit', '-qam', 'second');
+      const second = git('rev-parse', 'HEAD');
+      const reflog = git('reflog', 'show', '--date=iso-strict', '--format=%H%x09%gd', 'HEAD');
+      expect(divergenceSince(reflog, first, second)).toBeGreaterThan(Date.now() - 60_000);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test('uses the first HEAD movement after the indexed commit', () => {
+    expect(divergenceSince(base.reflog, indexed, head)).toBe(Date.parse('2026-12-22T11:55:00Z'));
+    expect(evaluateRefresh(base)).toEqual({ code: 0, reason: 'within-delay' });
+    expect(evaluateRefresh({ ...base, now: now + 61_000 })).toEqual({ code: 2, reason: 'no-progress' });
+  });
+  test('reports unchanged HEAD as current even if the state file is old', () => {
+    expect(evaluateRefresh({ ...base, head: indexed, reflog: '' })).toEqual({ code: 0, reason: 'current' });
+  });
+  test('distinguishes no lease, dead holder and stale live holder', () => {
+    expect(evaluateRefresh({ ...base, lease: null })).toEqual({ code: 2, reason: 'no-lease' });
+    expect(evaluateRefresh({ ...base, isAlive: () => false })).toEqual({ code: 2, reason: 'dead-holder' });
+    expect(evaluateRefresh({ ...base, lease: { pid: 123, timestamp: now - 900_001 } })).toEqual({ code: 2, reason: 'stale-live-holder' });
+  });
+  test('invalid lease is a fault and holder diagnostics include the path and PID', () => {
+    const invalid = evaluateRefresh({ ...base, lease: {} });
+    expect(invalid).toEqual({ code: 2, reason: 'invalid-lease' });
+    expect(formatVerdict(invalid, '/seat/lease', {}, base.state, head)).toContain('pid=unknown lease=/seat/lease');
+    const stale = evaluateRefresh({ ...base, lease: { pid: 123, timestamp: now - 900_001 } });
+    expect(formatVerdict(stale, '/seat/lease', base.lease, base.state, head)).toContain('pid=123 lease=/seat/lease');
+    const stalled = evaluateRefresh({ ...base, now: now + 61_000 });
+    expect(formatVerdict(stalled, '/seat/lease', base.lease, base.state, head)).toContain(`indexed=${indexed.slice(0, 12)} head=${head.slice(0, 12)}`);
+  });
+  test('missing indexed head in reflog is undetermined, never green or no-progress', () => {
+    expect(evaluateRefresh({ ...base, reflog: `${head}\tHEAD@{2026-12-22T11:00:00Z}\n` })).toEqual({ code: 3, reason: 'indexed-head-not-in-reflog' });
+    expect(evaluateRefresh({ ...base, state: null })).toEqual({ code: 3, reason: 'missing-indexed-head-or-head' });
+  });
+  test('a recent first move is within the allowed delay', () => {
+    const reflog = `${head}\tHEAD@{2026-12-22T11:59:00Z}\n${indexed}\tHEAD@{2026-12-22T10:00:00Z}\n`;
+    expect(evaluateRefresh({ ...base, reflog })).toEqual({ code: 0, reason: 'within-delay' });
+  });
+});

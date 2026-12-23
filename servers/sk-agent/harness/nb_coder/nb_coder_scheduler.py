@@ -80,6 +80,8 @@ ITEM_FIELDS = {
     "claim": bool,
     "claim_late": bool,        # --claim-late: no [CLAIMED] before an openable PR (CoursIA
                                # auto-pick rule 21/11); needs claim and max_stage 5
+    "hold_pr": bool,           # --hold-pr: the branch is pushed, no PR is opened (one PR per
+                               # series, opened by the lane); needs max_stage 5
     "fresh_worktree": bool,
     "agent": str,
     "intention": str,
@@ -475,6 +477,7 @@ DONE_VERDICT_SUFFIXES = (
     "stage1-only",
     "verify-approved",
     "pr-created",
+    "branch-held",             # --hold-pr: the sealed branch is on origin, the PR is the lane's
 )
 
 
@@ -627,8 +630,19 @@ DELIVERY_REFUSED_VERDICTS = ("pr-branch-failed", "pr-git-failed", "pr-push-faile
 # The driver names that refusal in the record (`verify.deferral`, the build stages'
 # `defer_refusal` reading); the scheduler waits on the same trace instead, without spending
 # the recovery, and a grain whose launches run out keeps its claim (`attempts-exhausted`).
+#
+# A kernel start whose wait for the host's memory ran out judged nothing either (23/12,
+# CoursIA#33898 and #33922: two builds written, then two hours of memory ROUGE; the grain
+# would have ended `failed`, its claim released for 3 days). The driver names that cause
+# (`kernel_start_cause`) and --verify-from runs the build that waits on disk. The relaunch
+# passes the capacity gate, which starts nothing while the memory is ROUGE.
+KERNEL_START_VERDICT = "kernel-start-failed"
+HOST_MEMORY_DEFERRAL = "deferred-by-host-memory"
+
+
 def verify_deferral(record: Path | None, verdict: str) -> str:
-    """The deferral the driver named for THIS run's verifier call, or "". Never raises.
+    """The deferral the driver named for THIS run's verifier call or kernel start, or "".
+    Never raises.
 
     Read only from a record whose verdict is the reaped verify-error: a resumed driver
     that died early leaves the previous round's record in place, and a deferral read from
@@ -638,7 +652,8 @@ def verify_deferral(record: Path | None, verdict: str) -> str:
     launch writes its record before it prints the verdict line the scheduler reaps, and
     stage 4 moves the old verify trace aside before the new call. A driver change that
     printed before writing would reopen that case."""
-    if record is None or not (verdict or "").startswith(VERIFY_RECOVERY_PREFIX):
+    if record is None or not (verdict or "").startswith((VERIFY_RECOVERY_PREFIX,
+                                                         KERNEL_START_VERDICT)):
         return ""
     try:
         rec = json.loads(record.read_text(encoding="utf-8", errors="replace"))
@@ -646,6 +661,12 @@ def verify_deferral(record: Path | None, verdict: str) -> str:
         return ""
     if not isinstance(rec, dict) or rec.get("verdict") != verdict:
         return ""
+    if verdict == KERNEL_START_VERDICT:
+        # what the driver resumes (awaits_its_kernel); anything else fails as before
+        waits = (rec.get("kernel_start_cause") == "host-memory" and rec.get("create_mode")
+                 and (rec.get("built_notebook") or {}).get("path")
+                 and not (rec.get("stages") or {}).get("pr_revision"))
+        return HOST_MEMORY_DEFERRAL if waits else ""
     v = rec.get("verify")
     deferral = v.get("deferral") if isinstance(v, dict) else None
     if not isinstance(deferral, str) or not deferral.startswith(DEFERRED_VERDICT_PREFIXES):
@@ -978,6 +999,9 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
             if "max_stage" in item and item["max_stage"] < 5:
                 raise QueueError(f"queue line {lineno}: claim_late reserves before stage 5: "
                                  "max_stage must be 5")
+        if item.get("hold_pr") and item.get("max_stage", 5) < 5:
+            raise QueueError(f"queue line {lineno}: hold_pr is a stage-5 mode: "
+                             "max_stage must be 5")
         key = grain_key(item)
         if key in seen:
             raise QueueError(f"queue line {lineno}: duplicate grain {key}")
@@ -1367,16 +1391,23 @@ class Scheduler:
                                "retry": item.get("retry", 0)}
                 self._event("queued", key=key)
             elif g.get("status") == "withdrawn":
-                # an explicit re-add after a withdrawal is an operator decision
-                g.update({"status": "pending", "not_before": None,
+                # an explicit re-add after a withdrawal is an operator decision: its launches
+                # are counted afresh. Measured 22/12 on CoursIA#33741: re-added with the six
+                # launches of its previous life, the grain stayed `pending` and was skipped
+                # at every tick without an event, while later grains started.
+                previous = g.get("attempts", 0)
+                if previous > 0:
+                    g["launched_before"] = True     # its claim and tree may still be there
+                g.update({"status": "pending", "not_before": None, "attempts": 0,
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
+                g.pop("gate_refusals", None)
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
                 g.pop("plan_recoveries", None)
                 g.pop("deliver_from", None)
                 g.pop("delivery_recoveries", None)
                 g.pop("verify_deferrals", None)
-                self._event("requeued", key=key)
+                self._event("requeued", key=key, previous_attempts=previous)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
         self.state["queue_sha256"] = digest
@@ -1726,6 +1757,8 @@ class Scheduler:
             cmd.append("--claim")
             if item.get("claim_late", getattr(a, "claim_late", False)):
                 cmd.append("--claim-late")
+        if item.get("hold_pr"):
+            cmd.append("--hold-pr")
         if item.get("fresh_worktree", a.fresh_worktree):
             cmd.append("--fresh-worktree")
         if item.get("allow_foreign_origin", False):
@@ -2027,7 +2060,7 @@ class Scheduler:
                 ramp["done"] += 1
                 self._event("completed", key=key, rc=rc, verdict=verdict,
                             elapsed_s=elapsed)
-            elif (verdict.startswith(VERIFY_RECOVERY_PREFIX)
+            elif (verdict.startswith((VERIFY_RECOVERY_PREFIX, KERNEL_START_VERDICT))
                   and (trace := self.launch_record(entry.get("item") or {})) is not None
                   and (deferral := verify_deferral(trace, verdict))):
                 # The verifier's call was refused for a reason that says RETRY (see
@@ -2160,7 +2193,8 @@ class Scheduler:
         a second content failure on the same draft is terminal.
 
         One resume is not a second chance: a launch resumed ONLY because its verifier was
-        refused for a reason that says retry (`verify_deferrals`, no `verify_recoveries`).
+        refused for a reason that says retry, or its kernel start held for the host's
+        memory (`verify_deferrals`, no `verify_recoveries`).
         That refusal names the transport or the provider, never the draft, so the first
         verdict on the draft is still to come; releasing on it would hold the issue 3 days
         for a draft judged once (review ai-01, 29/11 — deferrals outnumber crashes). A
@@ -2803,9 +2837,10 @@ class Scheduler:
                                 "superseded_by": by,
                                 "last_verdict": f"{SUPERSEDED_STATUS}:{by['where']}:"
                                                 f"{by['paths'][0]}"})
-                            if grain.get("attempts", 0) > 0:
+                            if grain.get("attempts", 0) > 0 or grain.get("launched_before"):
                                 # launched, deferred, and delivered elsewhere meanwhile: the
-                                # claim of that launch and its tree end with the grain
+                                # claim of that launch and its tree end with the grain (a
+                                # re-added grain counts its launches afresh, hence the mark)
                                 self._release_claim(key, item, grain["last_verdict"])
                                 self._release_worktree(key, item)
                         continue

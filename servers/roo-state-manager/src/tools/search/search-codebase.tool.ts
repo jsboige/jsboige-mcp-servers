@@ -155,6 +155,34 @@ const VARIANT_LIVENESS_PROBE_TIMEOUT_MS = resolveVariantLivenessTimeout(process.
 /** #4863: bounds each ws-writer sentinel probe (shared with the probe module's env contract). */
 const WRITER_SENTINEL_PROBE_TIMEOUT_MS = resolveWriterProbeTimeout(process.env.WRITER_SENTINEL_PROBE_TIMEOUT_MS);
 
+/**
+ * #5655: a claimed corpus whose LAST writer pass is older than this is flagged.
+ * The sentinel's `since` is rewritten at every non-dry pass (claimWsWriter, now()),
+ * so its age is the age of the last writer pass — `claimed` alone says nothing
+ * about freshness (a corpus 15 days old was served without a word about its age).
+ */
+const WRITER_AGE_WARN_HOURS = 48;
+
+/**
+ * #5655: milliseconds since the last writer pass recorded in the ws-writer
+ * sentinel, or null when `since` is missing / unparsable — an unknown age is
+ * never read as a fresh one.
+ */
+function writerPassAgeMs(signal: Pick<WsWriterSignal, 'since'>, nowMs: number = Date.now()): number | null {
+	const sinceMs = Date.parse(signal.since ?? '');
+	return Number.isFinite(sinceMs) ? nowMs - sinceMs : null;
+}
+
+/**
+ * #5655: the exact call that re-indexes a frozen (WRITER-LESS) or stale corpus.
+ * `index_code_ws` is a dry run by default; the report is read, then the same
+ * call with `dry_run:false` writes. `hash_path_prefix` is the absolute writer
+ * path prefix Zoo hashed under (the reference corpus: d:\dev\roo-extensions).
+ */
+function writerRemedy(workspace: string): string {
+	return `roosync_indexing(action:"index_code_ws", workspace:"${workspace}", hash_path_prefix:"<path as it was hashed>") — a dry run by default: read its report, then call it again with dry_run:false to write. hash_path_prefix is the absolute writer path prefix Zoo hashed under (on the reference corpus: d:\\dev\\roo-extensions); a wrong prefix is refused by evidence.`;
+}
+
 // ─── #4880: the content-match resolution cache ────────────────────────────────
 // Measured ai-01, 23/11 13:20Z (read-only): for the workspace `d:/roo-extensions` NO
 // `ws-*` collection matches any of the 4 hash spellings (each answers 404 in <30 ms),
@@ -303,11 +331,16 @@ async function boundedDiagnosticSignature(
 
 /** Warn when distinct indexed files / eligible disk files falls below this ratio. */
 const COVERAGE_WARN_RATIO = parseFloat(process.env.CODEBASE_COVERAGE_WARN_RATIO || '0.8');
-/** Scroll page size for the distinct-file count (payload-only, no vector). */
-const COVERAGE_SCROLL_LIMIT = 256;
-/** Hard cap on scroll pages — bounds the count on a runaway collection. */
-const COVERAGE_SCROLL_MAX_PAGES = 1200;
-/** Per-collection TTL: the full scroll is O(points), never re-paid per search. */
+/** Largest answer asked of the facet count; a collection with more files is not measured. */
+const COVERAGE_FACET_LIMIT = 200_000;
+/**
+ * Without a `filePath` index the count has to read every point, so it runs only on a small
+ * collection (5 requests at most). On ai-01, 22/12 (#5641), walking the large ones page by
+ * page was 81 % of the engine's scrolls: up to 1,200 requests and 302 s per walk.
+ */
+const COVERAGE_SCROLL_LIMIT = 10_000;
+const COVERAGE_SCROLL_MAX_POINTS = 50_000;
+/** Per-collection TTL, for a count that failed too: it is never re-paid per search. */
 const COVERAGE_CACHE_TTL_MS = parseInt(process.env.CODEBASE_COVERAGE_CACHE_TTL_MS || '900000', 10);
 /**
  * Extensions the Zoo indexer parses — the denominator's eligible set. #4352: Zoo 3.92's
@@ -344,29 +377,50 @@ export type CoverageInfo = {
 /** Git-visible text files outside the Zoo index by design, counted per kind (`.ps1`, `hidden-dir`…). */
 export type BlindSpotInfo = { files: number; kinds: Record<string, number> };
 
-/** Distinct-file count of a collection via full payload-only scroll (no vector). */
-async function countIndexedFiles(qdrant: any, collectionName: string): Promise<number | null> {
+/** The number of distinct indexed files, or why it was not measured — never a lower bound. */
+type IndexedFileCount = { files: number } | { unmeasured: string };
+
+/**
+ * Distinct-file count of a collection (#5641). With a `keyword` index on `filePath` it is one
+ * facet request: 25-176 ms on 61 k to 554 k points, ai-01 22/12.
+ */
+async function countIndexedFiles(qdrant: any, collectionName: string): Promise<IndexedFileCount> {
 	try {
+		const info: any = await qdrant.getCollection(collectionName);
+		const points: number = info?.points_count ?? 0;
+		const index: any = info?.payload_schema?.filePath;
+		if (index?.data_type === 'keyword') {
+			// Metadata points carry no filePath: a couple of them are missing from a complete index.
+			if (index.points < points * 0.99) {
+				return { unmeasured: `the filePath index covers ${index.points} of ${points} points` };
+			}
+			const facet: any = await qdrant.facet(collectionName, { key: 'filePath', limit: COVERAGE_FACET_LIMIT });
+			return facet.hits.length < COVERAGE_FACET_LIMIT
+				? { files: facet.hits.length }
+				: { unmeasured: `more than ${COVERAGE_FACET_LIMIT} distinct files` };
+		}
+		if (points > COVERAGE_SCROLL_MAX_POINTS) {
+			return { unmeasured: `no keyword index on filePath, and ${points} points are too many to read one by one` };
+		}
 		const files = new Set<string>();
 		let offset: any = undefined;
-		for (let page = 0; page < COVERAGE_SCROLL_MAX_PAGES; page++) {
+		for (let read = 0; read < COVERAGE_SCROLL_MAX_POINTS; read += COVERAGE_SCROLL_LIMIT) {
 			const result: any = await qdrant.scroll(collectionName, {
 				limit: COVERAGE_SCROLL_LIMIT,
 				...(offset !== undefined && offset !== null ? { offset } : {}),
 				with_payload: { include: ['filePath'] },
 				with_vector: false,
 			});
-			const points = result?.points || result?.result?.points || [];
-			for (const p of points) {
+			for (const p of result?.points || []) {
 				const fp = p?.payload?.filePath;
 				if (fp) files.add(String(fp));
 			}
-			offset = result?.next_page_offset ?? result?.result?.next_page_offset;
-			if (offset === undefined || offset === null) return files.size;
+			offset = result?.next_page_offset;
+			if (offset === undefined || offset === null) return { files: files.size };
 		}
-		return files.size; // page cap hit — a lower bound, still reported as-is
-	} catch {
-		return null;
+		return { unmeasured: `the collection grew past ${COVERAGE_SCROLL_MAX_POINTS} points while it was read` };
+	} catch (error) {
+		return { unmeasured: `the count failed: ${error instanceof Error ? error.message : String(error)}` };
 	}
 }
 
@@ -456,8 +510,11 @@ export function evaluateCoverage(indexedFiles: number, eligibleFiles: number, th
 	};
 }
 
+/** One coverage read: `info` is null when undecidable; `unmeasured` says why the count is missing. */
+type CoverageRead = { info: CoverageInfo | null; unmeasured?: string };
+
 /** Per-collection coverage cache (module-level, TTL-bounded). */
-const coverageCache = new Map<string, { value: CoverageInfo; expiresAt: number }>();
+const coverageCache = new Map<string, { value: CoverageRead; expiresAt: number }>();
 
 // ─── #2609 V2 follow-up (ai-01, 2026-09-30): overlapping-window merge at ranking ──
 // The indexer stores overlapping windows as SEPARATE chunks — measured live, golden
@@ -533,43 +590,44 @@ export function clearCoverageCache(): void {
 	coverageInFlight.clear();
 }
 
-/** Orchestrates the resolution-time coverage check (cache → scroll → disk walk). */
-async function computeCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageInfo | null> {
+/** Orchestrates the resolution-time coverage check (cache → count → disk walk). */
+async function computeCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageRead> {
 	const cached = coverageCache.get(collectionName);
 	if (cached && cached.expiresAt > Date.now()) return cached.value;
+	const remember = (value: CoverageRead): CoverageRead => {
+		coverageCache.set(collectionName, { value, expiresAt: Date.now() + COVERAGE_CACHE_TTL_MS });
+		return value;
+	};
 	const indexed = await countIndexedFiles(qdrant, collectionName);
-	if (indexed === null) return null;
+	if ('unmeasured' in indexed) return remember({ info: null, unmeasured: indexed.unmeasured });
 	const gitVisible = await countGitVisibleFiles(workspaceRoot);
 	const eligible = gitVisible?.eligible ?? countEligibleWorkspaceFiles(workspaceRoot);
-	if (eligible <= 0) return null; // workspace not on disk here — ratio undecidable
-	const value = evaluateCoverage(indexed, eligible);
-	if (value && gitVisible && gitVisible.blindSpots.files > 0) value.not_indexed_by_design = gitVisible.blindSpots;
-	if (value) coverageCache.set(collectionName, { value, expiresAt: Date.now() + COVERAGE_CACHE_TTL_MS });
-	return value;
+	if (eligible <= 0) return { info: null }; // workspace not on disk here — ratio undecidable
+	const info = evaluateCoverage(indexed.files, eligible);
+	if (info && gitVisible && gitVisible.blindSpots.files > 0) info.not_indexed_by_design = gitVisible.blindSpots;
+	return remember({ info });
 }
 
 /**
- * #4352: the indexed-file count scrolls the whole collection — measured on ai-01, 25/10:
- * 12-14 s for ws-59e7574de63c6e62 (486,533 points). It ran BEFORE the embedding, so every
- * search after the TTL paid it in full (17.6 s against 2-4 s for the raw Qdrant search).
- * It now starts before the search and is read after it, within a short wait; a count
- * still running is reported as pending and fills the cache for the next search.
+ * #4352: the count starts before the search and is read after it, within a short wait, so a
+ * slow engine never holds the answer; a count still running is reported as pending and fills
+ * the cache for the next search.
  * Concurrent searches on one collection share the same count.
  */
-const coverageInFlight = new Map<string, Promise<CoverageInfo | null>>();
+const coverageInFlight = new Map<string, Promise<CoverageRead>>();
 
-function startCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageInfo | null> {
+function startCollectionCoverage(qdrant: any, collectionName: string, workspaceRoot: string): Promise<CoverageRead> {
 	const running = coverageInFlight.get(collectionName);
 	if (running) return running;
 	const started = computeCollectionCoverage(qdrant, collectionName, workspaceRoot)
-		.catch(() => null)
+		.catch((): CoverageRead => ({ info: null }))
 		.finally(() => coverageInFlight.delete(collectionName));
 	coverageInFlight.set(collectionName, started);
 	return started;
 }
 
-/** The count if it settles within `ms` (null = undecidable), `undefined` if still running. */
-async function readCoverageWithin(count: Promise<CoverageInfo | null>, ms: number): Promise<CoverageInfo | null | undefined> {
+/** The count if it settles within `ms`, `undefined` if still running. */
+async function readCoverageWithin(count: Promise<CoverageRead>, ms: number): Promise<CoverageRead | undefined> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const stillRunning = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), ms); });
 	try {
@@ -2179,7 +2237,7 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 		// #4352: the coverage count started before the embedding, read within
 		// CODEBASE_COVERAGE_WAIT_MS; still running → reported as pending.
 		const coverageRead = await readCoverageWithin(coverageCount, parseInt(process.env.CODEBASE_COVERAGE_WAIT_MS || '1000', 10));
-		const coverage: CoverageInfo | null = coverageRead ?? null;
+		const coverage: CoverageInfo | null = coverageRead?.info ?? null;
 		const coveragePending = coverageRead === undefined;
 		// #4352: the blind spots ride in the cached coverage value; the response lifts them out.
 		const { not_indexed_by_design: blindSpots, ...coverageBlock } = coverage ?? ({} as CoverageInfo);
@@ -2583,6 +2641,16 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			? contentMatchDetails?.writer
 			: writerSignals?.get(collectionName);
 
+		// #5655: claimed is not fresh. The sentinel's `since` ages on every non-dry
+		// pass; older than WRITER_AGE_WARN_HOURS the response cites the writer and the
+		// age in hours, plus the exact call that refreshes the corpus.
+		const writerAgeMs = servedWriter ? writerPassAgeMs(servedWriter) : null;
+		const writerAgeHours = writerAgeMs !== null ? Math.floor(writerAgeMs / 3_600_000) : null;
+		const writerAgeStale = writerAgeMs !== null && writerAgeMs > WRITER_AGE_WARN_HOURS * 3_600_000;
+		const writerAgeWarning = servedWriter && writerAgeStale
+			? `collection ${collectionName} is claimed by ${servedWriter.writer}, but its last writer pass is ${writerAgeHours} h old (ws-writer sentinel since ${servedWriter.since}) — older than ${WRITER_AGE_WARN_HOURS} h, so results may lag the repository. Remedy: ${writerRemedy(workspace)}`
+			: undefined;
+
 		// 7. Construire la réponse
 		const writerProbed = collectionResolvedBy === 'content-match'
 			? isWriterSignalEnabled() && contentMatchDetails !== undefined
@@ -2613,7 +2681,11 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 				},
 			} : {}),
 			...(servedWriter === null ? {
-				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine.`,
+				writer_warning: `collection ${collectionName} is WRITER-LESS: it was read and holds no RSM ws-writer sentinel — no refresh loop claims it, so this corpus is frozen (typically a legacy Zoo-era index). Its files may still exist on disk: liveness is NOT freshness. Results can lag the repository. When the writer seat indexes this same repository under another checkout path, form that path in the query workspace to reach the refreshed collection, or re-index from this machine: ${writerRemedy(workspace)}`,
+			} : writerAgeWarning ? {
+				// #5655: a claimed corpus can still be stale — the warning names the writer
+				// and the age of its last pass, and the call that refreshes it.
+				writer_warning: writerAgeWarning,
 			} : writerProbed && !servedWriter && existingVariants.length > 1 ? {
 				// #4863 closure criterion: 'undecidable' (sentinel probe failed on the served
 				// collection) with several variants must ALSO carry a human-readable warning —
@@ -2682,6 +2754,8 @@ async function handleCodebaseSearchUnbounded(args: CodebaseSearchArgs, phase: Co
 			} : {}),
 			// #4352: the count is still running in the background; the next search reports it.
 			...(coveragePending ? { coverage_pending: true } : {}),
+			// #5641: no ratio, and why — a truncated or failed count is not a measurement.
+			...(coverageRead?.unmeasured ? { coverage_unmeasured: coverageRead.unmeasured } : {}),
 			// #2609 grain 3: the resolved collection itself is decaying — most of its
 			// sampled indexed paths no longer exist under this workspace. Its hits are
 			// dead paths no ranking can revive; only a re-index repairs.

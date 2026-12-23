@@ -113,6 +113,19 @@ def test_stray_unit_is_a_divergence_never_smoothed(tmp_path):
     assert len(b["entry"]["measures"]) == 1      # written anyway: fail-closed
 
 
+def test_a_throughput_floats_like_the_duration_it_comes_from():
+    """22/12, CoursIA PRs 33707 and 33720: `0\\.10 Mo/s` was frozen in the entry."""
+    line = "  encodeur :   0.10 Mo/s (construction seule : 0.13 s, 16384 suffixes)"
+    template = nbci._duration_template(line)
+    for same in ("  encodeur :  12.41 Mo/s (construction seule : 1.2 s, 16384 suffixes)", line):
+        assert re.fullmatch(template, same)
+    assert not re.fullmatch(template, line.replace("16384", "16385"))
+    assert not re.fullmatch(template, line.replace("Mo/s", "Ko/s"))
+    segs = nbci._segments(f"taille : 10767\n{line}\n  zlib  : 17.61 MB/s\ngain : 45.0 %")
+    assert [s["text"] for s in segs] == ["taille : 10767", "gain : 45.0 %"]
+    assert not nbci.DURATION_RE.search("4 Mo par bloc ; 3 octets/symbole ; 2 B/seuil")
+
+
 def test_duration_lines_are_presence_anchors(tmp_path):
     """Sudoku-07: two `Temps moyen` lines share one template; the values float."""
     py = "Grille 1\nTemps moyen : 1.25 ms\nGrille 2\nTemps moyen : 0.8 ms\nTotal OK\n"
@@ -360,6 +373,29 @@ def test_gate_routes_a_divergence_to_the_repair_loop(tmp_path):
     assert "« B » contre « b »" in f[0]["detail"]
 
 
+def test_gate_says_when_it_compared_nothing(tmp_path):
+    """Review of ms#2349 (22/12): a twin without outputs gave `measured: true`, zero
+    finding: a reader took an absence of measure for an agreement."""
+    nbcd = _driver()
+    src = _nb(tmp_path / "twin.ipynb", [_code([]), _code([_stream("  \n")])])
+    built = _nb(tmp_path / "built.ipynb", [_code([_stream("a\n")]), _code([])], "rust")
+    g = nbcd.rust_conformance_gate(src, built)
+    assert g["ok"] is True
+    assert g["detail"]["measured"] is False and g["detail"]["compared"] == 0
+    assert "aucune cellule comparée" in g["detail"]["note"]
+
+
+def test_gate_counts_the_cells_it_compared(tmp_path):
+    nbcd = _driver()
+    src = _nb(tmp_path / "twin.ipynb", [_code([_stream("a\n")]), _code([]),
+                                        _code([_stream("b\n")])])
+    built = _nb(tmp_path / "built.ipynb", [_code([_stream("a\n")]), _code([]),
+                                           _code([_stream("B\n")])], "rust")
+    g = nbcd.rust_conformance_gate(src, built)
+    assert g["ok"] is False and g["detail"]["measured"] is True
+    assert g["detail"]["compared"] == 2 and "note" not in g["detail"]
+
+
 def test_gate_silent_without_a_python_twin(tmp_path):
     nbcd = _driver()
     cs = _nb(tmp_path / "twin.ipynb", [_code([_stream("a\n")])], "C#")
@@ -390,6 +426,24 @@ def test_pr_body_says_the_entry_and_its_divergences():
     present = nbcd.integration_pr_lines({"conformance": {
         "todo": False, "file": "f.yaml", "why": "entry already present"}})
     assert "`f.yaml` : entry already present" in present
+
+
+def test_a_revision_refreshes_the_count_of_the_pr_body():
+    """22/12, CoursIA PR 33683: 8 measures announced, 17 in the registry after the revision."""
+    nbcd = _driver()
+    conf = {"todo": True, "file": "scripts/notebook_tools/rust_conformance.d/x.yaml", "measures": 8,
+            "three_sided": 0, "csharp": None, "divergences": [{"id": "c6_text", "text": "ligne 10"}]}
+    body = "Closes #1" + nbcd.integration_pr_lines({"readme": "R", "nav": "l", "conformance": conf}) + "\n- Garde `x` : exit 0 (OK)."
+    now = conf | {"measures": 17, "divergences": [], "regenerated": True}
+    new = nbcd.with_fresh_conformance(body, {"conformance": now})
+    assert "17 mesures" in new and "8 mesures" not in new and "c6_text" not in new
+    assert new.startswith("Closes #1") and new.endswith("- Garde `x` : exit 0 (OK).")
+    assert nbcd.with_fresh_conformance(new, {"conformance": now}) == new
+    crlf = body.replace("\n", "\r\n")                # a body edited on the web
+    assert nbcd.with_fresh_conformance(crlf, {"conformance": now}).count("\r\n") == crlf.count("\r\n") - 1
+    for integ in (None, {}, {"error": "x"}, {"conformance": conf | {"todo": False}},
+                  {"conformance": now | {"file": "autre.yaml"}}):
+        assert nbcd.with_fresh_conformance(body, integ) == body
 
 
 def test_integration_commit_message_names_only_what_was_written():
