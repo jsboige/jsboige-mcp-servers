@@ -2011,6 +2011,134 @@ export function buildDashboardKey(
 }
 
 /**
+ * #5140 — formes de workspace non canoniques, refusées à l'écriture d'un
+ * tableau `workspace` (append / write / update) avec la clé attendue dans le
+ * message. Décision ai-01 du 23/12 (#5140) : canoniser à l'écriture, pas de
+ * fusion des anciennes clés ; une clé réellement neuve reste permise.
+ * Les cinq formes mesurées dans le recensement :
+ *   - `path`                    : 'd:\CoursIA', '/home/user/dev/Argumentum'
+ *   - `percent-encoded-colon`   : 'myia-po-2025%3ACoursIA-2'
+ *   - `machine-colon-workspace` : 'myia-po-2025:CoursIA-2'
+ *   - `workspace-prefix`        : 'workspace-Argumentum' (la clé passée comme workspace)
+ *   - `case-twin`               : 'maintenance' alors que 'workspace-Maintenance' existe
+ */
+export type NonCanonicalWorkspaceForm =
+  | 'path'
+  | 'percent-encoded-colon'
+  | 'machine-colon-workspace'
+  | 'workspace-prefix'
+  | 'case-twin';
+
+export interface NonCanonicalWorkspaceVerdict {
+  form: NonCanonicalWorkspaceForm;
+  /** Valeur reçue, telle quelle (avant trim). */
+  rawWorkspace: string;
+  /** Workspace à passer pour obtenir la clé attendue. */
+  expectedWorkspace: string;
+  /** Clé canonique attendue (pour `case-twin` : la clé existante jumelle). */
+  expectedKey: string;
+}
+
+/**
+ * Formes 1 à 4 — détection pure, sans énumération du store. La forme 5
+ * (`case-twin`) exige la liste des clés existantes : voir
+ * `detectCaseTwinWorkspace`.
+ */
+export function detectNonCanonicalWorkspaceForm(workspace: string): NonCanonicalWorkspaceVerdict | null {
+  const value = workspace.trim();
+  const expectedKey = buildDashboardKey('workspace', '', value);
+  const verdict = (form: NonCanonicalWorkspaceForm): NonCanonicalWorkspaceVerdict => ({
+    form,
+    rawWorkspace: workspace,
+    expectedWorkspace: expectedKey.slice('workspace-'.length),
+    expectedKey,
+  });
+  if (/[/\\]/.test(value) || /^[A-Za-z]:/.test(value)) return verdict('path');
+  if (/%3A/i.test(value)) return verdict('percent-encoded-colon');
+  if (value.includes(':')) return verdict('machine-colon-workspace');
+  if (value.startsWith('workspace-')) return verdict('workspace-prefix');
+  return null;
+}
+
+/**
+ * Forme 5 — la clé candidate (casse comprise) ne diffère d'une clé workspace
+ * existante que par la casse. Une clé exacte déjà existante reste canonique
+ * (vérifiée avant toute comparaison insensible à la casse).
+ */
+export function detectCaseTwinWorkspace(
+  workspace: string,
+  existingKeys: readonly string[]
+): NonCanonicalWorkspaceVerdict | null {
+  const candidateKey = buildDashboardKey('workspace', '', workspace.trim());
+  if (existingKeys.includes(candidateKey)) return null;
+  const lower = candidateKey.toLowerCase();
+  for (const existing of existingKeys) {
+    if (existing.startsWith('workspace-') && existing.toLowerCase() === lower) {
+      return {
+        form: 'case-twin',
+        rawWorkspace: workspace,
+        expectedWorkspace: existing.slice('workspace-'.length),
+        expectedKey: existing,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Clés existantes pour la forme `case-twin`. Disque d'abord (readdir rend la
+ * casse réelle, y compris sur un FS Windows insensible à la casse) ; la liste
+ * PG (budget 8 s) seulement quand la clé candidate n'est pas déjà exactement
+ * sur disque — jamais pour un tableau déjà établi. Énumération impossible =
+ * fail-open (liste vide/partielle → pas de refus `case-twin`) : la forme 5 ne
+ * bloque jamais une écriture légitime.
+ */
+async function listExistingDashboardKeysForCaseGuard(candidateKey: string): Promise<string[]> {
+  const keys = new Set<string>();
+  try {
+    const files = await fs.readdir(getDashboardsDir());
+    for (const f of files) {
+      if (f.endsWith('.md') && !f.endsWith('.tmp')) keys.add(f.slice(0, -3));
+    }
+  } catch {
+    // store absent/illisible : on tente PG, sinon fail-open
+  }
+  if (keys.has(candidateKey)) return [...keys];
+  try {
+    const pgKeys = await listRooSyncDashboardKeysFromPg();
+    if (pgKeys) for (const k of pgKeys) keys.add(k);
+  } catch {
+    // PG indisponible : le disque seul décide
+  }
+  return [...keys];
+}
+
+/**
+ * Verdict complet (#5140) sur le workspace effectif d'une écriture : formes
+ * 1-4 pures, puis forme 5 si elles passent.
+ */
+async function workspaceCanonicalityVerdict(resolvedWorkspace: string): Promise<NonCanonicalWorkspaceVerdict | null> {
+  const direct = detectNonCanonicalWorkspaceForm(resolvedWorkspace);
+  if (direct) return direct;
+  const candidateKey = buildDashboardKey('workspace', '', resolvedWorkspace.trim());
+  const existingKeys = await listExistingDashboardKeysForCaseGuard(candidateKey);
+  return detectCaseTwinWorkspace(resolvedWorkspace, existingKeys);
+}
+
+function nonCanonicalWorkspaceMessage(verdict: NonCanonicalWorkspaceVerdict): string {
+  if (verdict.form === 'case-twin') {
+    return `⛔ REFUSÉ (#5140): workspace '${verdict.rawWorkspace}' ne diffère que par la casse de la clé existante '${verdict.expectedKey}' — écrire sur la clé existante (workspace attendu : '${verdict.expectedWorkspace}', clé attendue : '${verdict.expectedKey}').`;
+  }
+  const labels: Record<Exclude<NonCanonicalWorkspaceForm, 'case-twin'>, string> = {
+    'path': 'chemin de fichier',
+    'percent-encoded-colon': 'deux-points encodé URL (%3A)',
+    'machine-colon-workspace': 'adressage machine:workspace',
+    'workspace-prefix': 'clé déjà préfixée workspace-',
+  };
+  return `⛔ REFUSÉ (#5140): workspace '${verdict.rawWorkspace}' est non canonique (${labels[verdict.form]}) — passer le workspace seul : workspace attendu '${verdict.expectedWorkspace}', clé attendue '${verdict.expectedKey}'.`;
+}
+
+/**
  * Convertit la clé en nom de fichier Markdown
  */
 function keyToFilename(key: string): string {
@@ -10132,6 +10260,35 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // `machineId` y reste un filtre cross-machine légitime, non gated par
   // conception — et non par caractérisation de la famille d'actions.
 
+  // #5140 — canonisation à l'écriture : un append / write / update d'un
+  // tableau `workspace` dont le workspace effectif est non canonique (chemin,
+  // %3A, machine:workspace, workspace-<x>, jumeau de casse) est refusé avec la
+  // clé attendue, AVANT buildDashboardKey (qui plierait la forme en silence),
+  // les verrous et la redirection #3782. Une clé réellement neuve reste permise.
+  if (
+    (args.action === 'append' || args.action === 'write' || args.action === 'update') &&
+    args.type === 'workspace'
+  ) {
+    const verdict = await workspaceCanonicalityVerdict(resolvedWorkspace);
+    if (verdict) {
+      logger.warn('[#5140] écriture refusée — workspace non canonique', {
+        action: args.action,
+        form: verdict.form,
+        rawWorkspace: verdict.rawWorkspace,
+        expectedKey: verdict.expectedKey,
+        expectedWorkspace: verdict.expectedWorkspace,
+      });
+      return {
+        success: false,
+        action: args.action,
+        key: verdict.expectedKey,
+        type: 'workspace',
+        request: requestEcho,
+        message: nonCanonicalWorkspaceMessage(verdict),
+      };
+    }
+  }
+
   let key = buildDashboardKey(args.type, resolvedMachineId, resolvedWorkspace);
   const createIfNotExists = args.createIfNotExists !== false; // défaut: true
 
@@ -11727,6 +11884,21 @@ async function handleAppend(
       try {
         const targetMachineId = target.machineId ?? resolvedMachineId;
         const targetWorkspace = target.workspace ?? resolvedWorkspace;
+        // #5140 — même refus que l'écriture primaire, par cible : une cible
+        // `workspace` non canonique ne crée pas de clé jumelle via le cross-post.
+        if (target.type === 'workspace') {
+          const targetVerdict = await workspaceCanonicalityVerdict(targetWorkspace);
+          if (targetVerdict) {
+            const refusalMsg = nonCanonicalWorkspaceMessage(targetVerdict);
+            logger.warn('[#5140] cross-post refusé — workspace non canonique', {
+              form: targetVerdict.form,
+              rawWorkspace: targetVerdict.rawWorkspace,
+              expectedKey: targetVerdict.expectedKey,
+            });
+            crossPostResults.push({ key: targetVerdict.expectedKey, ok: false, error: refusalMsg });
+            continue;
+          }
+        }
         targetKey = buildDashboardKey(target.type, targetMachineId, targetWorkspace);
         if (targetKey === key) {
           // Skip self-cross-post (the primary write already covered it)

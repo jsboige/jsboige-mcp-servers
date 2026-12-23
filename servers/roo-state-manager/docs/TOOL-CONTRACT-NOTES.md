@@ -97,6 +97,12 @@ Paths are relative to `servers/roo-state-manager/`.
 
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
+- Workspace keys are canonicalised at write time (#5140): an `append`, `write` or
+  `update` on a `workspace` dashboard whose workspace is a path, contains `%3A`,
+  reads `machine:workspace` or `workspace-<x>`, or differs from an existing key
+  only by case is refused with the expected key named in the message (same check
+  per cross-post target). A genuinely new key stays allowed; existing twin keys
+  are not merged.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
