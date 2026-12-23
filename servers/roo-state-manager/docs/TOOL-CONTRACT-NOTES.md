@@ -97,6 +97,9 @@ Paths are relative to `servers/roo-state-manager/`.
 
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
+- `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
+  It only knows the secrets held in this process's environment; archives and journal
+  history need the manual withdrawal procedure.
 - A successful condensation replays the summaries a failed pass never wrote
   (#5015): the `append` result's `condenseDiagnostic[].fallbackReplay` lists the
   `*-fallback.md` archives of the same key that received their summary
@@ -113,9 +116,6 @@ Paths are relative to `servers/roo-state-manager/`.
   `messageCount` declares — is refused (`partial-read:<read>/<declared>`) and the
   file is left untouched, so a truncated read can never rewrite the archive
   without the missing messages.
-- `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
-  It only knows the secrets held in this process's environment; archives and journal
-  history need the manual withdrawal procedure.
 - `census` (#5002) reads the archived journal rows carrying the given tags — as a tag or
   as the leading `[TAG]` token of the body (`leadingTokens: true`) — of any age.
   `success: false` with `pgCensusWindow` when PG did not answer; never a partial list.
