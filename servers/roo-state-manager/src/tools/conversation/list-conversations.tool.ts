@@ -16,6 +16,7 @@ import { stripXmlTags, truncateAtBoundary } from '../../utils/text-preview.js';
 import { matchesWorkspace } from '../../utils/workspace-match.js';
 import { deriveWorkspaceFromClaudeProjectSlug } from '../../utils/claude-project-workspace.js';
 import { applyUnifiedHeaderFiltersAndSort } from './unified-header-pipeline.js';
+import { isCondensationSummaryTask } from './condensation-tasks.js';
 import { resolveDateRangeBounds } from '../../utils/date-filters.js';
 import { sanitizeInt } from '@vibesync/core/utils/int-validator';
 import { promises as fs } from 'fs';
@@ -95,7 +96,7 @@ interface ApiMessage {
 interface ConversationSummary {
     taskId: string;
     /** #883 / #1244 Couche 3.2 — 'roo' or 'claude'. Prefer metadata.source over taskId prefix. */
-    source?: 'roo' | 'claude' | 'zoo';
+    source?: 'roo' | 'claude' | 'zoo' | 'condensation';
     /** #1244 Couche 3.2 — 'local' (hot tier 1/2) or 'archive' (cold tier 3 GDrive). */
     tier?: 'local' | 'archive';
     parentTaskId?: string;
@@ -240,8 +241,13 @@ function toConversationSummary(node: SkeletonNode, _depth = 0): Record<string, u
     // #1244 Couche 3.2 — Prefer metadata.source (set by SkeletonCacheService Tier 2/3)
     // before falling back to taskId prefix detection.
     // #2429 — Added 'zoo-code' source attribution.
+    // #5234 — A synthetic condensation summary (`_cond-*`, stored in the Zoo
+    // directory by the dashboard's fallback truncation) is neither a Zoo nor a
+    // Roo task: it carries its own source, on every tier.
     const metaSource = (node.metadata as any)?.source;
-    if (metaSource === 'claude-code' || metaSource === 'claude') {
+    if (isCondensationSummaryTask(node.taskId)) {
+        summary.source = 'condensation';
+    } else if (metaSource === 'claude-code' || metaSource === 'claude') {
         summary.source = 'claude';
     } else if (metaSource === 'zoo-code') {
         summary.source = 'zoo';
@@ -540,7 +546,7 @@ export const listConversationsTool = {
             workspacePathMatch?: 'exact' | 'normalized' | 'substring',
             pendingSubtaskOnly?: boolean,
             contentPattern?: string,
-            source?: 'roo' | 'claude' | 'all',
+            source?: 'roo' | 'claude' | 'all' | 'condensation',
             // #1244 Couche 2.1 — Filtres date/machine cross-machine
             startDate?: string,
             endDate?: string,
@@ -555,7 +561,10 @@ export const listConversationsTool = {
         // Profiling removed (#832) — was emitting ~1131 lines of timing noise during tests
 
         const source = args.source || 'roo';
-        const includeRoo = source === 'roo' || source === 'all';
+        // #5234 — the synthetic condensation summaries live in the Roo/Zoo task
+        // directories: asking for them reads the same tiers as `source: 'roo'`.
+        const includeCondensation = source === 'condensation';
+        const includeRoo = source === 'roo' || source === 'all' || includeCondensation;
         const includeClaude = source === 'claude' || source === 'all';
 
         let allSkeletons: StoredConversation[] = [];
@@ -796,6 +805,22 @@ export const listConversationsTool = {
                 ...(pgResult.error ? { error: pgResult.error } : {}),
             };
         }
+
+        // #5234 — Synthetic condensation summaries (`_cond-*`, dashboard fallback
+        // truncation) are not conversations: they are left out of every listing
+        // — including `source: 'all'`, whose "Zoo vs Claude" reading they skewed
+        // (7 rows of 100 on two seats) — and come back only behind the explicit
+        // `source: 'condensation'`. Applied before the header filters so it covers
+        // every tier: local cache, Claude scan, Tier 3 archives and PG.
+        // #5234 review: the filter runs before `total_count`, so the count left
+        // out is surfaced (only when above zero) — a caller counting conversations
+        // otherwise gets a smaller total with no sign of it.
+        const condensationRowsOmitted = includeCondensation
+            ? 0
+            : allSkeletons.filter(skeleton => isCondensationSummaryTask(skeleton.taskId)).length;
+        allSkeletons = allSkeletons.filter(skeleton =>
+            isCondensationSummaryTask(skeleton.taskId) === includeCondensation
+        );
 
         // #4151 S3 — the deferred G: kick-off moved BELOW the filters (review N3):
         // the decision needs to know whether the PG tier ACTUALLY served THIS
@@ -1316,6 +1341,7 @@ export const listConversationsTool = {
             },
             ...(tier3Info ? { tier3: tier3Info } : {}),
             ...(pgTierInfo ? { pg_tier: pgTierInfo } : {}),
+            ...(condensationRowsOmitted > 0 ? { condensation_rows_omitted: condensationRowsOmitted } : {}),
             ...(archiveNotice ? { notice: archiveNotice } : {}),
             ...(machineFilterNotice ? { machine_filter_notice: machineFilterNotice } : {}),
         }, null, 2);

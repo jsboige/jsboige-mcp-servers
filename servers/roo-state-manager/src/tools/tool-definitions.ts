@@ -95,7 +95,8 @@ export const conversationBrowserDefinition = {
             // --- summarize ---
             summarize_type: { type: 'string', enum: ['trace', 'cluster'], description: "trace=stats/timeline, cluster=parent-child." },
             taskId: { type: 'string' },
-            source: { type: 'string', enum: ['roo', 'claude', 'all'] },
+            // #5234 — [list] 'condensation' rend les seules tâches synthétiques `_cond-*` (exclues par défaut) ; refusé par les autres actions. Explanation lives in docs/TOOL-CONTRACT-NOTES.md (schema budget: enum value only, no description).
+            source: { type: 'string', enum: ['roo', 'claude', 'all', 'condensation'] },
             filePath: { type: 'string' },
             summarize_output_format: { type: 'string', enum: ['markdown', 'html', 'json'] },
             detailLevel: { type: 'string', enum: ['Full', 'NoTools', 'NoToolParams', 'Compact', 'NoResults', 'Messages', 'Summary', 'UserOnly'], description: "NoTools = alias of Compact; NoToolParams masks tool params, keeps results." },
