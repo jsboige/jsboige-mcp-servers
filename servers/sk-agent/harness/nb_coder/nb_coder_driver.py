@@ -7672,6 +7672,7 @@ async def execute_cells(pm: ClientSession, nb_path: Path, kernel_id: str,
 # 0: nothing changes for the seat.
 KERNEL_MEMORY_HELD = ("ROUGE", "unmeasured")
 _memory_sleep = asyncio.sleep   # seam for tests
+_kernel_refusal = "start"       # why the last start_kernel gave None (kernel_start_failed)
 
 
 def kernel_memory_wait_s() -> int:
@@ -7695,10 +7696,14 @@ def sk_child_env() -> dict:
 async def kernel_memory_wait(kernel_name: str) -> bool:
     """True when a kernel may start. Waits while the gate reports the host's memory ROUGE or
     unreadable; False once the budget is spent. A gate that reports no memory level (remote
-    engine, no instrument, unreachable engine) holds nothing back."""
+    engine, no instrument, unreachable engine) holds nothing back, and the trace says so:
+    the model calls no longer read the rule either, so the seat would run without it."""
     budget, waited = kernel_memory_wait_s(), 0
     while budget:
         level = (await asyncio.to_thread(gate_call, "warn")).get("host_memory")
+        if level is None:
+            print(f"[kernel] {kernel_name} starts unchecked: {GATE} reports no host memory",
+                  file=sys.stderr)
         if level not in KERNEL_MEMORY_HELD:
             break
         if waited >= budget:
@@ -7727,7 +7732,10 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
 
     On a seat that sets NBCODER_KERNEL_MEMORY_WAIT_S the start first waits for the host's
     memory verdict (kernel_memory_wait)."""
+    global _kernel_refusal
+    _kernel_refusal = "start"
     if not await kernel_memory_wait(kernel_name):
+        _kernel_refusal = "host-memory"
         return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
@@ -7743,6 +7751,13 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
         if attempt < KERNEL_START_ATTEMPTS:
             await _kernel_retry_sleep(KERNEL_START_BACKOFF_S * attempt)
     return None
+
+
+def kernel_start_failed(rec: dict) -> None:
+    """The verdict of a grain without a kernel, and its cause: `host-memory` = the wait ran
+    out, the notebook and its kernelspec are not in question; `start` = the server gave none."""
+    rec["verdict"] = "kernel-start-failed"
+    rec["kernel_start_cause"] = _kernel_refusal
 
 
 def _kernel_start_attempts_from_env(default: int = 3) -> int:
@@ -11468,7 +11483,7 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
             break
         seal_rust_tails(scratch, rec, f"{stage}+{rnd}")
         rec["execution"] = await execute_cells(pm, scratch, kid, exec_targets)
@@ -11614,8 +11629,8 @@ _GATE_FIX_TEXT = {
     # described another defect; five revision rounds aligned cell numbers and the
     # `lane` word stayed. The gate is COORD_REF_RE: an issue-tracker reference.
     "coord-refs": "la cellule porte une référence de coordination — `EPIC #…`, `see #…`, "
-                  "`part of #…` ou le mot `lane` (toute casse) : supprime cette mention ou "
-                  "reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
+                  "`part of #…` ou le mot `lane` pour une file de travail : supprime "
+                  "cette mention ou reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
                   "d'issue dans les cellules. Une remarque sur les fichiers que tu as reçus "
                   "(« arbre fourni », « cible non disponible », « le brief ») se retire "
                   "aussi : l'étudiant ne les voit pas. Seule exception : la note de provenance "
@@ -12246,7 +12261,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                         kid = await start_kernel(pm, kname, exec_dir)
                         rec["kernel_id"] = kid
                         if kid is None:
-                            rec["verdict"] = "kernel-start-failed"
+                            kernel_start_failed(rec)
                         else:
                             code_idx = [i for i, c in enumerate(_cells(built_path))
                                         if c.get("cell_type") == "code"]
@@ -12513,7 +12528,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
         else:
             code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
             seal_rust_tails(built, rec, "operator-cells")
@@ -13978,7 +13993,7 @@ async def run(args, rec: dict) -> dict:
                         # a kernel that fails to start must never read as a pass: without
                         # this, an absent .net-csharp kernelspec would produce a
                         # built-executed-ok verdict with ZERO executed cells
-                        rec["verdict"] = "kernel-start-failed"
+                        kernel_start_failed(rec)
                     # exec policy: plan indexes are SOURCE-space and shift with deletes/inserts.
                     # auto = run ALL built code cells in order when the plan touches code
                     # (state-safe: dependencies run first, execution_count contiguous —
@@ -14820,6 +14835,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    if args.gate:             # one probe for the whole run: the kernel wait has no args at hand
+        global GATE
+        GATE = args.gate
     # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
     # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
     # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
