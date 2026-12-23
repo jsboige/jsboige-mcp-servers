@@ -170,6 +170,60 @@ def _truncated(
     return CompletionTruncated(str(name), _completion_usage(response), max_tokens)
 
 
+class EmptyCompletion(RuntimeError):
+    """A turn's completion produced nothing at all (#5531).
+
+    Hub log 21/12 22:48Z -> 22/12 20:26Z: 38 of the 66 thinking-off sk-agent
+    completions the hub failed over to k3.1-pro ended `end_turn` with
+    `output_tokens: 0` — HTTP 200, no text, no tool call. That completion is
+    a failed round, never a response: once its recovery turn answers the
+    same way, the turn fails typed instead of handing "" to the next agent
+    or returning it as the answer.
+    """
+
+    def __init__(
+        self,
+        agent: str,
+        usage: dict[str, int] | None = None,
+        stage: str = "first",
+    ):
+        self.agent = agent
+        self.usage = usage
+        self.stage = stage
+        details = ["completion_tokens=0", "no tool call"]
+        if stage == "recovery":
+            details.append("after recovery")
+        if usage is not None and usage.get("prompt_tokens") is not None:
+            details.append(f"prompt_tokens={usage['prompt_tokens']}")
+        super().__init__(
+            f"agent '{agent}' completion produced no output "
+            f"({', '.join(details)})"
+        )
+
+
+def _zero_output(
+    response: Any, fallback_agent: str, stage: str = "first"
+) -> EmptyCompletion | None:
+    """The typed error for a completion with zero output tokens, else None.
+
+    Measured shape (#5531): finish_reason stop, HTTP 200, `output_tokens: 0`,
+    no text and no tool call. Only a MEASURED zero is classified — a response
+    without usage metadata (or a provider that does not report it) keeps the
+    legacy empty-text path. A completion carrying a tool call is not empty
+    output, whatever its usage says.
+    """
+    if response is None:
+        return None
+    items = getattr(response, "items", None) or []
+    if any(isinstance(item, FunctionCallContent) for item in items):
+        return None
+    usage = _completion_usage(response)
+    if usage is None or usage.get("completion_tokens") != 0:
+        return None
+    name = getattr(response, "name", None) or fallback_agent
+    return EmptyCompletion(str(name), usage, stage)
+
+
 def _apply_max_tokens(settings: Any, max_tokens: int | None) -> int | None:
     """Bound a turn's output budget by the conversation's ceiling (#5514).
 
@@ -294,6 +348,9 @@ async def _invoke_turn(
     )
     if fail_fast and truncation is not None:
         raise truncation
+    empty = _zero_output(last_response, getattr(agent, "name", "") or "", "recovery")
+    if empty is not None:
+        raise empty
     return text
 
 
@@ -707,6 +764,17 @@ class ConversationRunner:
                 result["usage"] = e.usage
             if e.max_tokens is not None:
                 result["max_tokens"] = e.max_tokens
+        except EmptyCompletion as e:
+            # #5531: a completion with completion_tokens=0 and no tool call is
+            # a failed round, never a response — typed and returned with the
+            # agent that produced it and the usage of the dead completion.
+            result = {
+                "error": str(e),
+                "error_code": "empty_model_response",
+                "empty_agent": e.agent,
+            }
+            if e.usage is not None:
+                result["usage"] = e.usage
         except Exception as e:
             log.exception("Conversation '%s' failed", conv_config.id)
             result = {"error": str(e)}
@@ -1069,6 +1137,9 @@ class ConversationRunner:
         steps = []
         final_response = ""
         async for message in chat.invoke():
+            empty = _zero_output(message, getattr(message, "name", None) or "")
+            if empty is not None:
+                raise empty
             step = {
                 "agent": message.name or str(message.role),
                 "content": str(message.content) if message.content else "",
@@ -1180,8 +1251,8 @@ class ConversationRunner:
 
         steps = []
         for r in results:
-            if isinstance(r, CompletionTruncated):
-                raise r  # a truncated completion fails the conversation (#5514)
+            if isinstance(r, (CompletionTruncated, EmptyCompletion)):
+                raise r  # a truncated or zero-output completion fails the conversation
             if isinstance(r, Exception):
                 steps.append({"agent": "error", "response": str(r)})
             else:
