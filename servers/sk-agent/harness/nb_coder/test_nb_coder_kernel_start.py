@@ -187,3 +187,42 @@ def test_a_bound_that_is_not_a_whole_number_is_refused(monkeypatch, value):
     monkeypatch.setenv(WAIT, value)
     with pytest.raises(ValueError, match=WAIT):
         nbcd.kernel_memory_wait_s()
+
+
+@pytest.mark.parametrize("levels, answers, cause", [(["ROUGE"], [], "host-memory"),
+                                                    (["VERT"], [TIMEOUT] * 10, "start")])
+def test_the_trace_tells_a_spent_wait_from_a_broken_kernel(monkeypatch, tmp_path, levels,
+                                                           answers, cause):
+    monkeypatch.setenv(WAIT, "180")
+    _levels(monkeypatch, levels)
+    _fake(monkeypatch, answers)
+    assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) is None
+    rec = {}
+    nbcd.kernel_start_failed(rec)
+    assert rec == {"verdict": "kernel-start-failed", "kernel_start_cause": cause}
+
+
+def test_the_wait_reads_the_probe_given_on_the_command_line(monkeypatch, tmp_path):
+    """Review of jsboige-mcp-servers#2357: with only --gate, the wait read the bundled probe,
+    which reports no memory level, and no kernel was ever held."""
+    probe = tmp_path / "seat_gate.py"
+    probe.write_text("print('{\"verdict\": \"red\", \"host_memory\": \"ROUGE\"}')", encoding="utf-8")
+    monkeypatch.setattr(nbcd, "GATE", nbcd.GATE)          # restored after the test
+    monkeypatch.setattr(sys, "argv", ["nb_coder_driver.py", "--issue", "1", "--notebook", "a.ipynb",
+                                      "--gate", str(probe), "--repo", ""])
+    with pytest.raises(SystemExit):                       # no --repo: main stops after the parse
+        nbcd.main()
+    monkeypatch.setenv(WAIT, "60")
+
+    async def fake_sleep(s):
+        pass
+    monkeypatch.setattr(nbcd, "_memory_sleep", fake_sleep)
+    assert asyncio.run(nbcd.kernel_memory_wait("rust")) is False
+
+
+def test_a_probe_without_a_memory_level_is_said(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(WAIT, "600")
+    _levels(monkeypatch, [None])
+    _fake(monkeypatch, [{"kernel_id": "k-1"}])
+    assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) == "k-1"
+    assert "starts unchecked" in capsys.readouterr().err
