@@ -416,6 +416,11 @@ class ModelConfig:
     # models stay up.
     max_retries: int | None = None
     max_retries_error: str | None = None
+    # #5531: model id to replay the call on ONCE when the hub refuses a
+    # no-failover request (HTTP 429 carrying `[No-failover refusal]`).
+    # Empty (the default) keeps the legacy behaviour: the refusal reaches
+    # the caller as an error. Serialized only when set.
+    fallback_model: str = ""
     # ms#2327 review: WHY a deliberately disabled model is off — e.g. the
     # engine behind the route no longer accepts images. Empty (the default)
     # keeps the legacy disabled-model behaviour exactly: warn and fall
@@ -485,6 +490,11 @@ class ModelConfig:
             default_headers_error=headers_error,
             max_retries=retries,
             max_retries_error=retries_error,
+            fallback_model=(
+                data.get("fallback_model").strip()
+                if isinstance(data.get("fallback_model"), str)
+                else ""
+            ),
             disabled_reason=data.get("disabled_reason", ""),
         )
 
@@ -524,6 +534,8 @@ class ModelConfig:
             d["max_retries"] = self.max_retries  # rejected: kept verbatim
         elif self.max_retries is not None:
             d["max_retries"] = self.max_retries
+        if self.fallback_model:
+            d["fallback_model"] = self.fallback_model
         if self.disabled_reason:
             d["disabled_reason"] = self.disabled_reason
         return d
