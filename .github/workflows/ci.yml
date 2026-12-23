@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [ main ]
 
+# One group per PR or main ref: a new push on a PR cancels the run of the
+# previous head; on main the running run is kept and at most one pending run
+# survives (the latest, the intermediates being replaced — #5681).
+concurrency:
+  group: ci-${{ (github.event_name == 'pull_request' || github.event_name == 'push') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-22.04
