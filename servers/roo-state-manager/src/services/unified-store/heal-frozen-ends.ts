@@ -23,8 +23,12 @@
  * entry), and the writer's rule (ms#2249) then applies: with n stored copies,
  * the anchor is the n-th transcript match — taken only when that boundary is
  * PROVEN against the store (#5266): the transcript rows from the first copy to
- * the n-th are the last rows the store holds. An anchor that is neither absent
- * nor that proven n-th match writes nothing (`ambiguous-anchor`): a wrong
+ * the n-th are the last rows the store holds. With ONE stored copy and several
+ * matches (#5645, coordinator 23/12), that rule compares the first match with
+ * itself and proves nothing: the anchor is the match the rows the store holds
+ * UNDER its top precede in the transcript, and none or several fitting is
+ * `ambiguous-anchor` too. An anchor that is neither absent nor that proven
+ * match writes nothing (`ambiguous-anchor`): a wrong
  * anchor would number the rows that follow an EARLIER copy of the stored top,
  * or skip the rows a replay left between two copies, and the store has no
  * update or delete path to undo either.
@@ -308,6 +312,15 @@ interface AnchorScan {
    * first copy and the n-th are the rows the store holds under its top.
    */
   keysFromFirstMatch: string[];
+  /**
+   * #5645 (coordinator, 23/12) — exact matches that the rows the store holds
+   * UNDER its top precede in the transcript (`precedesLikeStore`), and the
+   * position of the last of them (-1: none) — read only when `fitCount` is 1,
+   * where first and last are the same match. For the ONE stored copy case:
+   * the n-th copy rule would compare the first match with itself.
+   */
+  fitCount: number;
+  fitPosition: number;
   /** Position of the first weak match in the transcript's row order (-1: none). */
   weakIndex: number;
   /** Rows the transcript yielded. */
@@ -334,6 +347,11 @@ interface AnchorScan {
  * SEVERAL: with `storedCopies` copies of the top's identity in the store, the
  * anchor is the `storedCopies`-th exact match in the transcript — the rows
  * between that copy and a later one are the missing end, not duplicates.
+ * ONE stored copy with several matches (#5645, coordinator 23/12) is NOT the
+ * first match: the n-th copy rule would compare it with itself and prove
+ * nothing. The anchor is the match the rows the store holds UNDER its top
+ * precede in the transcript (`precedesLikeStore`); none or several fit is
+ * `ambiguous-anchor`.
  * Fewer matches than stored copies is NOT resolved by taking the last one: the
  * store holds a copy the transcript does not carry, so the boundary is not
  * proven. When there is no exact match, the weaker identity (ts and role alone
@@ -355,6 +373,14 @@ function resolveAnchor(
   if (scan.exactMatches > 1) {
     if (storedCopies === undefined || storedCopies <= 0 || scan.exactMatches < storedCopies) {
       return { index: -1, ambiguous: true, unproven: false };
+    }
+    if (storedCopies === 1) {
+      // #5645 (coordinator, 23/12): ONE stored copy and several matches — the
+      // n-th copy rule would compare the first match with itself and prove
+      // nothing. The anchor is the match the rows the store holds UNDER its
+      // top precede in the transcript; none or several fit is no boundary.
+      if (scan.fitCount === 1) return { index: scan.fitPosition, ambiguous: false, unproven: false };
+      return { index: -1, ambiguous: true, unproven: scan.fitCount === 0 };
     }
     const nth = scan.exactPositions[storedCopies - 1];
     if (!boundaryProven(scan, nth, tail)) return { index: -1, ambiguous: true, unproven: true };
@@ -382,6 +408,35 @@ function boundaryProven(scan: AnchorScan, nth: number, tail: MessageRow[]): bool
     if (scan.keysFromFirstMatch[k] !== messageKey(tail[under + k])) return false;
   }
   return true;
+}
+
+/**
+ * #5645 (coordinator, 23/12) — ONE stored copy and several matches: is this
+ * match the one the rows the store holds UNDER its top precede? `window` is a
+ * ring of the last `underKeys.length` transcript row keys, oldest at
+ * `windowAt`; the keys are never more than the stored tail holds. A match with
+ * fewer rows before it than the store holds under its top cannot fit.
+ */
+function precedesLikeStore(window: string[], windowAt: number, underKeys: string[]): boolean {
+  const under = underKeys.length;
+  for (let k = 0; k < under; k++) {
+    if (window[(windowAt + k) % under] !== underKeys[k]) return false;
+  }
+  return true;
+}
+
+/**
+ * #5645 (coordinator, 23/12) — ONE stored copy, several transcript matches:
+ * none of them is the anchor, and this says why.
+ */
+function singleCopyError(copies: string, fitCount: number, underCount: number): string {
+  if (underCount === 0) {
+    return `${copies}, and the store holds no row under its top — no match can be told apart, nothing was written`;
+  }
+  if (fitCount === 0) {
+    return `${copies}, but no match is preceded by the rows the store holds under its top — the boundary is not proven, nothing was written`;
+  }
+  return `${copies}, and ${fitCount} matches are preceded by the rows the store holds under its top — the boundary cannot be told apart, nothing was written`;
 }
 
 /**
@@ -422,12 +477,19 @@ async function scanAnchor(
   taskId: string,
   anchor: MessageRow,
   chunkRows: number,
-  maxSpan: number
+  maxSpan: number,
+  underKeys: string[]
 ): Promise<AnchorScan> {
   const scan: AnchorScan = {
-    exactMatches: 0, weakMatches: 0, exactPositions: [], keysFromFirstMatch: [], weakIndex: -1, rows: 0,
-    complete: false,
+    exactMatches: 0, weakMatches: 0, exactPositions: [], keysFromFirstMatch: [], fitCount: 0, fitPosition: -1,
+    weakIndex: -1, rows: 0, complete: false,
   };
+  // #5645 (coordinator, 23/12): the last keys of the rows the store holds
+  // UNDER its top are compared with the transcript rows right before each
+  // exact match — a ring of that many keys, never the rows.
+  const under = underKeys.length;
+  const window: string[] = new Array(under);
+  let windowAt = 0;
   const stream = await ClaudeStorageDetector.streamSessionChunks(
     transcriptPath,
     { chunkEntries: chunkRows },
@@ -438,6 +500,10 @@ async function scanAnchor(
         if (exact) {
           scan.exactMatches++;
           scan.exactPositions.push(position);
+          if (under > 0 && precedesLikeStore(window, windowAt, underKeys)) {
+            scan.fitCount++;
+            scan.fitPosition = position;
+          }
         } else if (sameTsRole(row, anchor)) {
           scan.weakMatches++;
           if (scan.weakIndex < 0) scan.weakIndex = position;
@@ -446,6 +512,10 @@ async function scanAnchor(
         // needs (`boundaryProven`), and no more of them than the tail can hold.
         if (scan.exactMatches > 0 && scan.keysFromFirstMatch.length < maxSpan) {
           scan.keysFromFirstMatch.push(messageKey(row));
+        }
+        if (under > 0) {
+          window[windowAt] = messageKey(row);
+          windowAt = (windowAt + 1) % under;
         }
       }
       return true;
@@ -509,7 +579,8 @@ export async function healFrozenSession(
     // single row is written (`resolveAnchor`).
     let anchorIndex = -1;
     if (anchor !== null) {
-      const scan = await scanAnchor(transcriptPath, taskId, anchor, chunkRows, tail.length);
+      const underKeys = tail.slice(0, -1).map(messageKey);
+      const scan = await scanAnchor(transcriptPath, taskId, anchor, chunkRows, tail.length, underKeys);
       // A file that was not read to its end places no anchor — one rule for
       // every count. Before #5645 two exact copies were the exception: they
       // proved the anchor ambiguous whatever the unread part held. The n-th
@@ -531,9 +602,11 @@ export async function healFrozenSession(
       if (resolved.ambiguous) {
         const copies = `the stored top is carried by ${scan.exactMatches} rows of the transcript and the store holds ${storedCopies} cop${storedCopies === 1 ? 'y' : 'ies'} of it`;
         report.error = scan.exactMatches > 1
-          ? (resolved.unproven
-            ? `${copies}, but the transcript rows from the first copy to the ${storedCopies}-th cannot be proven to be the rows the store holds under its top — the boundary is not proven, nothing was written`
-            : `${copies} — the anchor is not the n-th copy, nothing was written`)
+          ? (storedCopies === 1
+            ? singleCopyError(copies, scan.fitCount, underKeys.length)
+            : resolved.unproven
+              ? `${copies}, but the transcript rows from the first copy to the ${storedCopies}-th cannot be proven to be the rows the store holds under its top — the boundary is not proven, nothing was written`
+              : `${copies} — the anchor is not the n-th copy, nothing was written`)
           : `${scan.weakMatches} rows of the transcript share the stored top's ts and role and none its content — the anchor is not unique, nothing was written`;
         return { ...report, status: 'ambiguous-anchor' };
       }
