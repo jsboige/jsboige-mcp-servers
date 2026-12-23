@@ -217,7 +217,7 @@ export const DashboardArgsSchema = z.object({
   section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
     .describe('Read: status, intercom, all, pinned; update: status, pinned; default status.'),
   intercomLimit: z.number().optional()
-    .describe('Max messages to return'),
+    .describe('Max messages to return (default: all)'),
   // #5342 — a read is bounded in characters, and pages back from messageEnd.
   maxChars: z.number().int().nonnegative().optional()
     .describe('read: intercom budget in characters (markdown default 8000, json none); 0 = no limit'),

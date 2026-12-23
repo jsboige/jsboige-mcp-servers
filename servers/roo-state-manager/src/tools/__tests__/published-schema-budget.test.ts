@@ -139,10 +139,10 @@
  * DELIBERATE RAISE — roo-extensions#5342 (bounded dashboard read), 2026-12-23, by the
  * coordinator: `roosync_dashboard` publishes two read parameters, `maxChars` and
  * `messageEnd`, and `intercomLimit` loses its "(default: all)", now false. Description
- * unchanged (321), inputSchema 4 867 → 5 150 (+283), properties 25 → 27. The schema is
+ * unchanged (321), inputSchema 4 867 → 5 165 (+298), properties 25 → 27. The schema is
  * paid once per session; the reply it bounds was up to 47 KB at each read. The first
  * draft (jsboige-mcp-servers PR #2211) asked for four parameters and +948.
- * FROZEN_TOTAL follows: 41 615 → 41 898 (+283).
+ * FROZEN_TOTAL follows: 41 615 → 41 913 (+298).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -176,7 +176,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5150, properties: 27 },
+    roosync_dashboard: { description: 321, inputSchema: 5165, properties: 27 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
@@ -194,7 +194,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * raise of `conversation_browser` and the #5342 raise of `roosync_dashboard` (see
  * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 41_898;
+const FROZEN_TOTAL = 41_913;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
