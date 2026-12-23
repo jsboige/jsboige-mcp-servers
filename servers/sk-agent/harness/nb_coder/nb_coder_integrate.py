@@ -3281,6 +3281,13 @@ def _declared_gap_holds(py: str, rs: str, rows: list[dict]) -> bool:
             and not _spec_mask(py.replace("\r\n", "\n"), rs.replace("\r\n", "\n"), rows)[2])
 
 
+def _declared_gap_names(head: str, rows: list[dict]) -> bool:
+    """A declared-gap row names a form written in `head`, the banner lines just dropped."""
+    return any(lit in head for r in rows if _spec_one_row_kind(r) == "declared_gap"
+               for lit in _BACKTICKED_RE.findall(
+                   " ".join((r.get("compare") or "", r.get("tolerance") or ""))))
+
+
 def _declared_literals(row: dict) -> list[str]:
     """The backticked literals of a row's `Grandeur comparee` column that name
     TEXT -- the row's contract. A WITNESS NAME (`c03_l21_ref`, `c11_t01_ref`)
@@ -4050,10 +4057,11 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         rs_full = rs_out.get(i) or ""
         py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
         rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
-        if bool(py_banners) != bool(rs_banners) and any(
-                _spec_one_row_kind(r) == "declared_gap" for r in all_rows.get(i, [])):
-            # The spec DECLARES a difference on this cell and only one side opens on a
-            # banner: the line may be the declared one. Dropped, the row is compared with
+        if bool(py_banners) != bool(rs_banners) and _declared_gap_names(
+                py_out[i][:len(py_out[i]) - len(py_txt)] + rs_full[:len(rs_full) - len(rs_txt)],
+                all_rows.get(i, [])):
+            # Only one side opens on a banner, and the spec DECLARES a difference on the very
+            # line dropped as that banner. Dropped, the row is compared with
             # nothing and refuses a port that prints exactly what it asks for (CoursIA#33923
             # c2, 23/12: three rounds, six findings, no text could satisfy the gate).
             # Nothing is dropped, and the row decides on the full outputs.

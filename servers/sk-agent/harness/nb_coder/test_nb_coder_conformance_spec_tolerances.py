@@ -1504,3 +1504,22 @@ def test_a_rust_only_literal_missing_from_rust_is_named(tmp_path):
         "rust_only : «   OpenSpiel non requis : exploitabilite locale » est absent "
         "côté Rust")
     assert b["spec_masked"] == []
+
+
+GAP_ELSEWHERE = _spec("| 1 | chemin | écart déclaré | `out/a` au lieu de `out\\a`, une seule ligne concernée |\n")
+
+
+@pytest.mark.parametrize("py_head,rs_head", [
+    ("", "Rust, bibliothèque standard seule\n"),
+    ("NumPy 2.5.2 | matplotlib 3.10.8\n", ""),
+    ("NumPy 2.5.2 | matplotlib 3.10.8\n", "Rust, bibliothèque standard seule\n"),
+    ("", ""),
+])
+def test_a_declared_gap_on_another_line_leaves_the_banner_out(tmp_path, py_head, rs_head):
+    """The row names a form of the SECOND line: a banner on one side only is still dropped."""
+    wt = _repo(tmp_path,
+               [_md(), _code([_stream(py_head + "Total : 3\nfichier out\\a\nfin\n")])],
+               [_md(), _code([_stream(rs_head + "Total : 3\nfichier out/a\nfin\n")])])
+    e = nbci.build_conformance_entry(wt, RS, PY, spec_body=GAP_ELSEWHERE, spec_ref="#1")
+    assert e["divergences"] == []
+    assert len(e["spec_masked"]) == 1 and not e["spec_absent"]
