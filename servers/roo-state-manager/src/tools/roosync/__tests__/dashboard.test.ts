@@ -119,13 +119,9 @@ describe('roosync_dashboard', () => {
     expect(result.key).toBe('workspace-test-workspace');
   });
 
-  // === Test 4: workspace- prefix refused at write (#5140) ===
-  // #5140 — a workspace still carrying the `workspace-` key prefix is refused
-  // at write with the expected key named (was: silently stripped by the
-  // double-prefix guard, #1409 item 2 — the derivation is still in
-  // buildDashboardKey for reads, the write path no longer folds it).
-  it('refuses a workspace that already starts with workspace- and names the expected key', async () => {
-    // Simulate a seat misconfigured with the dashboard key as workspace name
+  // === Test 4: Double-prefix guard (#1409 item 2) ===
+  it('prevents double-prefix when workspace already starts with workspace-', async () => {
+    // Simulate a caller that passes the full key as workspace name
     process.env.ROOSYNC_WORKSPACE_ID = 'workspace-Argumentum';
     const result = await roosyncDashboard({
       action: 'write',
@@ -133,63 +129,58 @@ describe('roosync_dashboard', () => {
       content: '# Double-prefix test'
     });
 
-    expect(result.success).toBe(false);
-    expect(result.key).toBe('workspace-Argumentum'); // expected key, NOT workspace-workspace-Argumentum
-    expect(result.message).toContain('workspace-Argumentum');
-    expect(result.message).toContain('Argumentum');
+    expect(result.success).toBe(true);
+    expect(result.key).toBe('workspace-Argumentum'); // NOT workspace-workspace-Argumentum
     // Restore for other tests
     process.env.ROOSYNC_WORKSPACE_ID = 'test-workspace';
   });
 
-  // === Test 4b: Path-style workspace refused at write (#5140) ===
-  // Historically (2026-05-23) callers that passed a full path (d:\CoursIA,
-  // g:\Mon Drive\...\CoursIA) were folded onto the directory basename. #5140
-  // (ai-01 decision 23/12) turns that silent collapse into a refusal that
-  // names the expected key; the caller passes the bare workspace name.
-  it('refuses a Windows path-style workspace and names the expected key', async () => {
+  // === Test 4b: Path-style workspace collapses to basename (2026-05-23) ===
+  // Regression: callers that passed a full path (d:\CoursIA, g:\Mon Drive\...\CoursIA)
+  // produced scattered orphan dashboards (workspace-d--CoursIA.md,
+  // workspace-g--Mon-Drive-CoursIA.md). The key must collapse to the directory
+  // basename only, so every path form for a project folds onto one dashboard.
+  it('collapses a Windows path-style workspace to its basename', async () => {
     const result = await roosyncDashboard({
       action: 'write',
       type: 'workspace',
       workspace: 'd:\\CoursIA',
-      content: '# Path refusal test'
+      content: '# Path collapse test'
     });
 
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
     expect(result.key).toBe('workspace-CoursIA');
-    expect(result.message).toContain('workspace-CoursIA');
   });
 
-  it('refuses a nested Windows path-style workspace and names the expected key', async () => {
+  it('collapses a nested Windows path-style workspace to its basename', async () => {
     const result = await roosyncDashboard({
       action: 'write',
       type: 'workspace',
       workspace: 'g:\\Mon Drive\\dev\\CoursIA',
-      content: '# Nested path refusal test'
+      content: '# Nested path collapse test'
     });
 
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
     expect(result.key).toBe('workspace-CoursIA');
-    expect(result.message).toContain('workspace-CoursIA');
   });
 
-  it('refuses a POSIX path-style workspace and names the expected key', async () => {
+  it('collapses a POSIX path-style workspace to its basename', async () => {
     const result = await roosyncDashboard({
       action: 'write',
       type: 'workspace',
       workspace: '/home/user/dev/Argumentum',
-      content: '# POSIX path refusal test'
+      content: '# POSIX path collapse test'
     });
 
-    expect(result.success).toBe(false);
+    expect(result.success).toBe(true);
     expect(result.key).toBe('workspace-Argumentum');
-    expect(result.message).toContain('workspace-Argumentum');
   });
 
-  it('preserves case of a bare workspace name (no lowercasing)', async () => {
+  it('preserves case when collapsing a path-style workspace (no lowercasing)', async () => {
     const result = await roosyncDashboard({
       action: 'write',
       type: 'workspace',
-      workspace: 'CoursIA',
+      workspace: 'd:\\CoursIA',
       content: '# Case preservation test'
     });
 

@@ -2011,89 +2011,129 @@ export function buildDashboardKey(
 }
 
 /**
- * #5140 — formes de workspace non canoniques, refusées à l'écriture d'un
- * tableau `workspace` (append / write / update) avec la clé attendue dans le
- * message. Décision ai-01 du 23/12 (#5140) : canoniser à l'écriture, pas de
- * fusion des anciennes clés ; une clé réellement neuve reste permise.
- * Les cinq formes mesurées dans le recensement :
- *   - `path`                    : 'd:\CoursIA', '/home/user/dev/Argumentum'
- *   - `percent-encoded-colon`   : 'myia-po-2025%3ACoursIA-2'
- *   - `machine-colon-workspace` : 'myia-po-2025:CoursIA-2'
- *   - `workspace-prefix`        : 'workspace-Argumentum' (la clé passée comme workspace)
- *   - `case-twin`               : 'maintenance' alors que 'workspace-Maintenance' existe
+ * #5140 — clés de workspace refusées à l'écriture d'un tableau `workspace`
+ * (append / write / update), la clé attendue dans le message.
+ *
+ * Revue ai-01 du 23/12 (ms#2375) — deux formes refusées :
+ *   - `project-folder` : un nom de dossier de projet Claude (`<lettre>--…` :
+ *     `d--dev-claudish`, `g--Mon-Drive-CoursIA`). Clé attendue = la plus
+ *     longue clé existante dont le nom termine la valeur reçue après un `-`,
+ *     comparée sans la casse ; aucune → refus quand même, le message demande
+ *     le nom du répertoire.
+ *   - `case-twin` : de deux clés existantes qui ne diffèrent que par la
+ *     casse, les accents ou un séparateur (`workspaceIdentity`), la plus
+ *     récemment écrite est la bonne, l'autre est refusée. Une seule clé
+ *     existante : toute autre écriture du même nom est refusée.
+ * Les autres valeurs (chemin, `%3A`, `machine:workspace`, `workspace-<x>`)
+ * restent repliées par `buildDashboardKey`, sans refus ; la réponse nomme la
+ * clé écrite (`workspaceFoldNote`). Pas de fusion des anciennes clés ; une
+ * clé réellement neuve reste permise. Garde muette ou en échec = fail-open.
  */
-export type NonCanonicalWorkspaceForm =
-  | 'path'
-  | 'percent-encoded-colon'
-  | 'machine-colon-workspace'
-  | 'workspace-prefix'
-  | 'case-twin';
+export type NonCanonicalWorkspaceForm = 'project-folder' | 'case-twin';
 
 export interface NonCanonicalWorkspaceVerdict {
   form: NonCanonicalWorkspaceForm;
   /** Valeur reçue, telle quelle (avant trim). */
   rawWorkspace: string;
-  /** Workspace à passer pour obtenir la clé attendue. */
-  expectedWorkspace: string;
-  /** Clé canonique attendue (pour `case-twin` : la clé existante jumelle). */
-  expectedKey: string;
+  /** Clé sur laquelle la valeur se replie — celle qui serait écrite. */
+  refusedKey: string;
+  /** Clé(s) attendue(s), la plus récemment écrite d'abord ; vide si aucune. */
+  expectedKeys: string[];
+}
+
+const WORKSPACE_KEY_PREFIX = 'workspace-';
+
+/** Nom de workspace que retient `buildDashboardKey` (la valeur repliée). */
+function foldedWorkspaceName(workspace: string): string {
+  return buildDashboardKey('workspace', '', workspace.trim()).slice(WORKSPACE_KEY_PREFIX.length);
+}
+
+function workspaceNameOf(key: string): string {
+  return key.startsWith(WORKSPACE_KEY_PREFIX) ? key.slice(WORKSPACE_KEY_PREFIX.length) : '';
+}
+
+/** Nom de dossier de projet Claude : une lettre, deux tirets, puis un suffixe. */
+export function isProjectFolderName(name: string): boolean {
+  return /^[A-Za-z]--/.test(name);
 }
 
 /**
- * Formes 1 à 4 — détection pure, sans énumération du store. La forme 5
- * (`case-twin`) exige la liste des clés existantes : voir
- * `detectCaseTwinWorkspace`.
+ * Identité d'un nom de workspace pour la comparaison des jumelles : sans
+ * casse, sans accents, sans séparateurs (`-`, `_`, blancs). Mesuré sur les
+ * 85 clés du 23/12, elle rassemble exactement les cinq paires jumelles du
+ * recensement — `maintenance`/`Maintenance`, `livresagites`/`LivresAgités`,
+ * `NanoClaw`/`nanoclaw`, `epita`/`Epita`, `iis-management`/`IISManagement` —
+ * et aucune autre.
  */
-export function detectNonCanonicalWorkspaceForm(workspace: string): NonCanonicalWorkspaceVerdict | null {
-  const value = workspace.trim();
-  const expectedKey = buildDashboardKey('workspace', '', value);
-  const verdict = (form: NonCanonicalWorkspaceForm): NonCanonicalWorkspaceVerdict => ({
-    form,
-    rawWorkspace: workspace,
-    expectedWorkspace: expectedKey.slice('workspace-'.length),
-    expectedKey,
-  });
-  if (/[/\\]/.test(value) || /^[A-Za-z]:/.test(value)) return verdict('path');
-  if (/%3A/i.test(value)) return verdict('percent-encoded-colon');
-  if (value.includes(':')) return verdict('machine-colon-workspace');
-  if (value.startsWith('workspace-')) return verdict('workspace-prefix');
-  return null;
+export function workspaceIdentity(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[-_\s]+/g, '');
 }
 
 /**
- * Forme 5 — la clé candidate (casse comprise) ne diffère d'une clé workspace
- * existante que par la casse. Une clé exacte déjà existante reste canonique
- * (vérifiée avant toute comparaison insensible à la casse).
+ * Règle `project-folder` — noms des clés existantes qui terminent `name`
+ * après un `-` (comparaison par `workspaceIdentity`), pour le suffixe le plus
+ * long. Un suffixe vide, qui commence par un séparateur (double tiret), ou
+ * qui est lui-même un nom de dossier de projet, est écarté : une jumelle
+ * n'est jamais la clé attendue d'une autre.
  */
-export function detectCaseTwinWorkspace(
-  workspace: string,
-  existingKeys: readonly string[]
-): NonCanonicalWorkspaceVerdict | null {
-  const candidateKey = buildDashboardKey('workspace', '', workspace.trim());
-  if (existingKeys.includes(candidateKey)) return null;
-  const lower = candidateKey.toLowerCase();
-  for (const existing of existingKeys) {
-    if (existing.startsWith('workspace-') && existing.toLowerCase() === lower) {
-      return {
-        form: 'case-twin',
-        rawWorkspace: workspace,
-        expectedWorkspace: existing.slice('workspace-'.length),
-        expectedKey: existing,
-      };
-    }
+export function expectedKeysForProjectFolderName(
+  name: string,
+  existingNames: readonly string[]
+): string[] {
+  const byIdentity = new Map<string, string[]>();
+  for (const existing of existingNames) {
+    const identity = workspaceIdentity(existing);
+    byIdentity.set(identity, [...(byIdentity.get(identity) ?? []), existing]);
   }
-  return null;
+  let bestLength = 0;
+  let best: string[] = [];
+  for (let i = 0; i < name.length; i++) {
+    if (name[i] !== '-') continue;
+    const suffix = name.slice(i + 1);
+    if (suffix.length <= bestLength || suffix.startsWith('-') || isProjectFolderName(suffix)) continue;
+    const names = byIdentity.get(workspaceIdentity(suffix));
+    if (!names) continue;
+    bestLength = suffix.length;
+    best = names;
+  }
+  return best;
 }
 
 /**
- * Clés existantes pour la forme `case-twin`. Disque d'abord (readdir rend la
- * casse réelle, y compris sur un FS Windows insensible à la casse) ; la liste
- * PG (budget 8 s) seulement quand la clé candidate n'est pas déjà exactement
- * sur disque — jamais pour un tableau déjà établi. Énumération impossible =
- * fail-open (liste vide/partielle → pas de refus `case-twin`) : la forme 5 ne
- * bloque jamais une écriture légitime.
+ * Règle `case-twin` — d'un groupe de clés qui ne diffèrent que par la casse,
+ * la plus récemment écrite d'abord (`dates` : ms de la dernière écriture
+ * connue par clé ; absente ou `null` = inconnue). `determinate` est faux
+ * quand la tête ne se laisse pas établir (date inconnue, ex æquo) : l'ordre
+ * rendu n'est alors qu'un ordre d'énumération.
  */
-async function listExistingDashboardKeysForCaseGuard(candidateKey: string): Promise<string[]> {
+export function orderByLastWrite(
+  keys: readonly string[],
+  dates: ReadonlyMap<string, number | null>
+): { ordered: string[]; determinate: boolean } {
+  const known = keys.filter(k => typeof dates.get(k) === 'number');
+  const unknown = keys.filter(k => typeof dates.get(k) !== 'number');
+  const sorted = [...known].sort((a, b) => (dates.get(b) as number) - (dates.get(a) as number));
+  const top = sorted.length > 0 ? (dates.get(sorted[0]) as number) : null;
+  const determinate =
+    unknown.length === 0 &&
+    sorted.length > 0 &&
+    (sorted.length === 1 || (top as number) > (dates.get(sorted[1]) as number));
+  return { ordered: [...sorted, ...unknown], determinate };
+}
+
+/**
+ * Clés existantes pour la garde. Disque d'abord (readdir rend la casse
+ * réelle, y compris sur un FS Windows insensible à la casse) ; la liste PG
+ * (budget 8 s) quand la clé candidate n'est pas déjà exactement sur disque —
+ * jamais pour un tableau déjà établi — et toujours pour la règle
+ * `project-folder`, dont les clés attendues sont d'autres tableaux.
+ * Énumération impossible = fail-open.
+ */
+async function listExistingDashboardKeysForGuard(candidateKey: string, forcePg: boolean): Promise<string[]> {
   const keys = new Set<string>();
   try {
     const files = await fs.readdir(getDashboardsDir());
@@ -2103,7 +2143,7 @@ async function listExistingDashboardKeysForCaseGuard(candidateKey: string): Prom
   } catch {
     // store absent/illisible : on tente PG, sinon fail-open
   }
-  if (keys.has(candidateKey)) return [...keys];
+  if (!forcePg && keys.has(candidateKey)) return [...keys];
   try {
     const pgKeys = await listRooSyncDashboardKeysFromPg();
     if (pgKeys) for (const k of pgKeys) keys.add(k);
@@ -2114,28 +2154,146 @@ async function listExistingDashboardKeysForCaseGuard(candidateKey: string): Prom
 }
 
 /**
- * Verdict complet (#5140) sur le workspace effectif d'une écriture : formes
- * 1-4 pures, puis forme 5 si elles passent.
+ * Dernière écriture connue d'une clé : `lastModified` de sa rangée PG, sinon
+ * le mtime du fichier ; `null` quand aucune des deux ne répond.
  */
-async function workspaceCanonicalityVerdict(resolvedWorkspace: string): Promise<NonCanonicalWorkspaceVerdict | null> {
-  const direct = detectNonCanonicalWorkspaceForm(resolvedWorkspace);
-  if (direct) return direct;
-  const candidateKey = buildDashboardKey('workspace', '', resolvedWorkspace.trim());
-  const existingKeys = await listExistingDashboardKeysForCaseGuard(candidateKey);
-  return detectCaseTwinWorkspace(resolvedWorkspace, existingKeys);
+async function lastWriteMsOf(key: string): Promise<number | null> {
+  try {
+    const fromPg = await readDashboardFromPg(key);
+    const pgMs = fromPg ? Date.parse(fromPg.lastModified) : NaN;
+    if (!Number.isNaN(pgMs)) return pgMs;
+  } catch {
+    // lecture PG impossible : le disque décide
+  }
+  try {
+    return (await fs.stat(getDashboardPath(key))).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+async function lastWriteDates(keys: readonly string[]): Promise<Map<string, number | null>> {
+  const dates = new Map<string, number | null>();
+  await Promise.all(keys.map(async (k) => { dates.set(k, await lastWriteMsOf(k)); }));
+  return dates;
+}
+
+/**
+ * Verdict (#5140) sur le workspace effectif d'une écriture, ou `null` quand
+ * la clé s'écrit sans refus : valeur repliée, clé neuve, casse canonique,
+ * ou tête de cluster indéterminable (fail-open).
+ *
+ * `primary` : l'écriture primaire passe aussi quand la clé candidate est
+ * retirée (#3782) — sa redirection décide ; un cross-post, qui ne redirige
+ * pas, reste refusé. Les clés retirées ne sont jamais la clé attendue.
+ */
+async function workspaceKeyVerdict(
+  resolvedWorkspace: string,
+  primary: boolean
+): Promise<NonCanonicalWorkspaceVerdict | null> {
+  const name = foldedWorkspaceName(resolvedWorkspace);
+  const candidateKey = `${WORKSPACE_KEY_PREFIX}${name}`;
+  const projectFolder = isProjectFolderName(name);
+  const existing = await listExistingDashboardKeysForGuard(candidateKey, projectFolder);
+  const identity = workspaceIdentity(name);
+  const sameIdentity = (k: string) =>
+    k.startsWith(WORKSPACE_KEY_PREFIX) && workspaceIdentity(workspaceNameOf(k)) === identity;
+  if (!projectFolder && !existing.some(sameIdentity)) return null;
+
+  const retired = await listRetiredDashboardKeys();
+  if (primary && retired.has(candidateKey)) return null;
+  const live = existing.filter(k => !retired.has(k));
+
+  if (projectFolder) {
+    const liveNames = live
+      .filter(k => k.startsWith(WORKSPACE_KEY_PREFIX))
+      .map(workspaceNameOf);
+    const expected = expectedKeysForProjectFolderName(name, liveNames)
+      .map(n => `${WORKSPACE_KEY_PREFIX}${n}`);
+    return {
+      form: 'project-folder',
+      rawWorkspace: resolvedWorkspace,
+      refusedKey: candidateKey,
+      expectedKeys: expected.length > 1
+        ? orderByLastWrite(expected, await lastWriteDates(expected)).ordered
+        : expected,
+    };
+  }
+
+  const cluster = live.filter(sameIdentity);
+  const present = cluster.includes(candidateKey);
+  if (cluster.length === 0 || (present && cluster.length === 1)) return null;
+  const { ordered, determinate } = orderByLastWrite(cluster, await lastWriteDates(cluster));
+  if (present && (!determinate || ordered[0] === candidateKey)) return null;
+  return {
+    form: 'case-twin',
+    rawWorkspace: resolvedWorkspace,
+    refusedKey: candidateKey,
+    expectedKeys: determinate ? ordered : cluster,
+  };
+}
+
+/**
+ * Garde fail-open : une erreur de la garde (énumération, lecture de dates,
+ * liste des retirées) ne bloque jamais une écriture.
+ */
+async function workspaceKeyVerdictFailOpen(
+  resolvedWorkspace: string,
+  primary: boolean
+): Promise<NonCanonicalWorkspaceVerdict | null> {
+  try {
+    return await workspaceKeyVerdict(resolvedWorkspace, primary);
+  } catch (error) {
+    logger.warn('[#5140] garde indisponible — écriture laissée passer (fail-open)', {
+      error: String(error),
+    });
+    return null;
+  }
+}
+
+/** Clé rendue par un refus : l'attendue quand il y en a une, la refusée sinon. */
+function refusedResultKey(verdict: NonCanonicalWorkspaceVerdict): string {
+  return verdict.expectedKeys[0] ?? verdict.refusedKey;
 }
 
 function nonCanonicalWorkspaceMessage(verdict: NonCanonicalWorkspaceVerdict): string {
-  if (verdict.form === 'case-twin') {
-    return `⛔ REFUSÉ (#5140): workspace '${verdict.rawWorkspace}' ne diffère que par la casse de la clé existante '${verdict.expectedKey}' — écrire sur la clé existante (workspace attendu : '${verdict.expectedWorkspace}', clé attendue : '${verdict.expectedKey}').`;
+  const expected = verdict.expectedKeys
+    .map(k => `'${k}' (workspace '${workspaceNameOf(k)}')`)
+    .join(', ');
+  const received = `workspace '${verdict.rawWorkspace}'`;
+  if (verdict.form === 'project-folder') {
+    return expected
+      ? `⛔ REFUSÉ (#5140): ${received} est un nom de dossier de projet Claude (<lettre>--…), pas un nom de workspace — écrire sur la clé existante ${expected}.`
+      : `⛔ REFUSÉ (#5140): ${received} est un nom de dossier de projet Claude (<lettre>--…), pas un nom de workspace, et aucune clé existante ne correspond — passer le nom du répertoire du workspace.`;
   }
-  const labels: Record<Exclude<NonCanonicalWorkspaceForm, 'case-twin'>, string> = {
-    'path': 'chemin de fichier',
-    'percent-encoded-colon': 'deux-points encodé URL (%3A)',
-    'machine-colon-workspace': 'adressage machine:workspace',
-    'workspace-prefix': 'clé déjà préfixée workspace-',
-  };
-  return `⛔ REFUSÉ (#5140): workspace '${verdict.rawWorkspace}' est non canonique (${labels[verdict.form]}) — passer le workspace seul : workspace attendu '${verdict.expectedWorkspace}', clé attendue '${verdict.expectedKey}'.`;
+  return `⛔ REFUSÉ (#5140): ${received} replié sur '${verdict.refusedKey}', qui ne diffère d'une clé existante que par la casse, les accents ou un séparateur — écrire sur la clé existante ${expected}.`;
+}
+
+/**
+ * #5140 — phrase qui nomme la clé écrite quand la valeur reçue diffère du
+ * nom de la clé (chemin, `%3A`, `machine:workspace`, `workspace-<x>`, ou
+ * redirection #3782) ; `undefined` quand la valeur est déjà le nom.
+ */
+function workspaceFoldNote(
+  type: DashboardArgs['type'] | undefined,
+  received: string,
+  key: string
+): string | undefined {
+  return type === 'workspace' && received.trim() !== workspaceNameOf(key)
+    ? `Clé écrite : '${key}' (workspace reçu : '${received.trim()}').`
+    : undefined;
+}
+
+/** #5140 — ajoute en fin de `message` la phrase qui nomme la clé écrite (succès seulement). */
+async function withFoldNote(
+  note: string | undefined,
+  run: Promise<DashboardResult>
+): Promise<DashboardResult> {
+  const result = await run;
+  if (note && result && result.success && typeof result.message === 'string') {
+    result.message = `${result.message} ${note}`;
+  }
+  return result;
 }
 
 /**
@@ -10023,7 +10181,7 @@ export interface DashboardResult {
     lastModifiedBy: Author;
   } | null>;
   /** Per-target cross-post outcomes (v3 #1363). Present only when args.crossPost was used. */
-  crossPost?: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult }>;
+  crossPost?: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult; note?: string }>;
   /**
    * Raw markdown content (#1832). Present only when format='markdown' (default)
    * for read/read_overview. When present, registry returns this directly as text
@@ -10260,28 +10418,30 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // `machineId` y reste un filtre cross-machine légitime, non gated par
   // conception — et non par caractérisation de la famille d'actions.
 
-  // #5140 — canonisation à l'écriture : un append / write / update d'un
-  // tableau `workspace` dont le workspace effectif est non canonique (chemin,
-  // %3A, machine:workspace, workspace-<x>, jumeau de casse) est refusé avec la
-  // clé attendue, AVANT buildDashboardKey (qui plierait la forme en silence),
-  // les verrous et la redirection #3782. Une clé réellement neuve reste permise.
+  // #5140 — garde des clés de workspace, AVANT buildDashboardKey, les verrous
+  // et la redirection #3782 : un append / write / update dont le workspace est
+  // un nom de dossier de projet Claude ou la casse jumelle d'une clé existante
+  // est refusé, la clé attendue dans le message. Une clé retirée n'est pas
+  // refusée : la redirection décide. Garde en échec = fail-open. Les autres
+  // valeurs (chemin, %3A, machine:workspace, workspace-<x>) se replient comme
+  // avant ; la réponse nomme alors la clé écrite (foldNote, plus bas).
   if (
     (args.action === 'append' || args.action === 'write' || args.action === 'update') &&
     args.type === 'workspace'
   ) {
-    const verdict = await workspaceCanonicalityVerdict(resolvedWorkspace);
+    const verdict = await workspaceKeyVerdictFailOpen(resolvedWorkspace, true);
     if (verdict) {
-      logger.warn('[#5140] écriture refusée — workspace non canonique', {
+      logger.warn('[#5140] écriture refusée — clé de workspace non canonique', {
         action: args.action,
         form: verdict.form,
         rawWorkspace: verdict.rawWorkspace,
-        expectedKey: verdict.expectedKey,
-        expectedWorkspace: verdict.expectedWorkspace,
+        refusedKey: verdict.refusedKey,
+        expectedKeys: verdict.expectedKeys,
       });
       return {
         success: false,
         action: args.action,
-        key: verdict.expectedKey,
+        key: refusedResultKey(verdict),
         type: 'workspace',
         request: requestEcho,
         message: nonCanonicalWorkspaceMessage(verdict),
@@ -10323,6 +10483,11 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
     }
   }
 
+  // #5140 — la valeur reçue s'est repliée sur un autre nom (chemin, %3A,
+  // machine:workspace, workspace-<x>) ou l'écriture a été redirigée : la
+  // réponse nomme la clé effectivement écrite.
+  const foldNote = workspaceFoldNote(args.type, resolvedWorkspace, key);
+
   // Store pending custom messageId for append action
   if (customMessageId && args.action === 'append') {
     pendingMessageIds.set(key, customMessageId);
@@ -10338,20 +10503,23 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
         // Serialized: read-modify-write races can overwrite concurrent updates
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
-            handleWrite(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho))
+            withFoldNote(foldNote,
+              handleWrite(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho)))
         );
       case 'append':
         // Serialized: prevents concurrent condensations producing duplicate archives
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
-            handleAppend(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho))
+            withFoldNote(foldNote,
+              handleAppend(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho)))
         );
       case 'update':
         // #3549: update = read-modify-write v3, même discipline de sérialisation
         // que write/append (per-key + cross-process append lock dans le handler)
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
-            handleUpdate(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho))
+            withFoldNote(foldNote,
+              handleUpdate(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho)))
         );
       case 'scrub':
         // #3584 (retrait) : même discipline read-modify-write sérialisée que write.
@@ -11850,7 +12018,7 @@ async function handleAppend(
 
   // v3 (#1363) — Structured mentions: resolve each to UserId and notify via RooSync.
   // Fire-and-forget, same robustness pattern as v1.
-  const crossPostResults: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult }> = [];
+  const crossPostResults: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult; note?: string }> = [];
   if (args.mentions && args.mentions.length > 0) {
     try {
       const targets = args.mentions.map(m => resolveMentionTarget(m));
@@ -11884,25 +12052,28 @@ async function handleAppend(
       try {
         const targetMachineId = target.machineId ?? resolvedMachineId;
         const targetWorkspace = target.workspace ?? resolvedWorkspace;
-        // #5140 — même refus que l'écriture primaire, par cible : une cible
-        // `workspace` non canonique ne crée pas de clé jumelle via le cross-post.
+        // #5140 — mêmes règles que l'écriture primaire, par cible : un nom de
+        // dossier de projet Claude ou la casse jumelle d'une clé existante ne
+        // crée pas (ni ne réécrit) de clé jumelle via le cross-post.
         if (target.type === 'workspace') {
-          const targetVerdict = await workspaceCanonicalityVerdict(targetWorkspace);
+          const targetVerdict = await workspaceKeyVerdictFailOpen(targetWorkspace, false);
           if (targetVerdict) {
             const refusalMsg = nonCanonicalWorkspaceMessage(targetVerdict);
-            logger.warn('[#5140] cross-post refusé — workspace non canonique', {
+            logger.warn('[#5140] cross-post refusé — clé de workspace non canonique', {
               form: targetVerdict.form,
               rawWorkspace: targetVerdict.rawWorkspace,
-              expectedKey: targetVerdict.expectedKey,
+              refusedKey: targetVerdict.refusedKey,
+              expectedKeys: targetVerdict.expectedKeys,
             });
-            crossPostResults.push({ key: targetVerdict.expectedKey, ok: false, error: refusalMsg });
+            crossPostResults.push({ key: refusedResultKey(targetVerdict), ok: false, error: refusalMsg });
             continue;
           }
         }
         targetKey = buildDashboardKey(target.type, targetMachineId, targetWorkspace);
+        const targetFoldNote = workspaceFoldNote(target.type, targetWorkspace, targetKey);
         if (targetKey === key) {
           // Skip self-cross-post (the primary write already covered it)
-          crossPostResults.push({ key: targetKey, ok: true });
+          crossPostResults.push({ key: targetKey, ok: true, note: targetFoldNote });
           continue;
         }
 
@@ -11956,6 +12127,7 @@ async function handleAppend(
         crossPostResults.push({
           key: targetKey,
           ok: true,
+          note: targetFoldNote,
           writeVerification: targetWv?.forkSuspected ? targetWv : undefined
         });
       } catch (err) {
