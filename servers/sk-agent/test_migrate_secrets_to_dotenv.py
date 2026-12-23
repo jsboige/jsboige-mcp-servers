@@ -61,6 +61,7 @@ CONFIG = {
             "command": "echo",
             "env": {
                 "SEARXNG_URL": "http://127.0.0.1:9",
+                "PYTHONPATH": "C:/only/this/mcp",
                 "AUTH_PASSWORD": "pw-secret-0004",
                 "KEEP_PLACEHOLDER": "${KEEP_PLACEHOLDER:-default}",
             },
@@ -95,8 +96,10 @@ def test_dry_run_is_default_writes_nothing_and_prints_names_only(tmp_path, capsy
     assert "EMBEDDINGS_API_KEY" in cap.out
     assert "qdrant" in cap.out          # qdrant shares SECRET_C: same variable
     assert "QDRANT_API_KEY" not in cap.out
-    assert "SEARXNG_URL" in cap.out
+    assert "variables to create in the .env: 4" in cap.out
     assert "AUTH_PASSWORD" in cap.out
+    assert "settings left in the config (no secret): " \
+           "mcp searxng env SEARXNG_URL, mcp searxng env PYTHONPATH" in cap.out
     assert "DRY RUN" in cap.out
 
 
@@ -137,7 +140,8 @@ def test_apply_moves_keys_to_dotenv_and_runtime_still_resolves(tmp_path, monkeyp
     assert "api_key" not in written["qdrant"]
     assert written["qdrant"]["api_key_env"] == "EMBEDDINGS_API_KEY"
     env = written["mcps"][0]["env"]
-    assert env["SEARXNG_URL"] == "${SEARXNG_URL}"
+    assert env["SEARXNG_URL"] == "http://127.0.0.1:9", "a setting stays in its entry"
+    assert env["PYTHONPATH"] == "C:/only/this/mcp"
     assert env["AUTH_PASSWORD"] == "${AUTH_PASSWORD}"
     assert env["KEEP_PLACEHOLDER"] == "${KEEP_PLACEHOLDER:-default}"
     # Only the source config is rewritten: no backup carrying the old keys.
@@ -146,6 +150,8 @@ def test_apply_moves_keys_to_dotenv_and_runtime_still_resolves(tmp_path, monkeyp
     dotenv_text = (tmp_path / ".env").read_text(encoding="utf-8")
     assert dotenv_text.count(SECRET_A) == 1, "identical values are written once"
     assert dotenv_text.count(SECRET_C) == 1
+    # The .env fills the environment of the whole process and of its children.
+    assert "PYTHONPATH" not in dotenv_text and "SEARXNG_URL" not in dotenv_text
 
     # Runtime path: the migrated config + .env resolve the original values.
     try:
@@ -224,16 +230,18 @@ def test_env_key_collision_across_mcps_gets_a_suffix(tmp_path, capsys):
         "models": [],
         "agents": [],
         "mcps": [
-            {"id": "a", "env": {"URL": "http://a"}},
-            {"id": "b", "env": {"URL": "http://b"}},
+            {"id": "a", "env": {"API_TOKEN": "tok-a"}},
+            {"id": "b", "env": {"API_TOKEN": "tok-b"}},
+            {"id": "c", "env": {"URL": "http://user:pw@c"}},
         ],
     }
     cfg_path = _write_config(tmp_path, cfg)
     assert main(["--config", str(cfg_path), "--apply"]) == 0
     capsys.readouterr()
     written = json.loads(cfg_path.read_text(encoding="utf-8"))
-    envs = [m["env"]["URL"] for m in written["mcps"]]
-    assert envs[0] == "${URL}"
-    assert envs[1] == "${URL_2}"
+    envs = [m["env"]["API_TOKEN"] for m in written["mcps"][:2]]
+    assert envs[0] == "${API_TOKEN}"
+    assert envs[1] == "${API_TOKEN_2}"
+    assert written["mcps"][2]["env"]["URL"] == "${URL}", "a URL that carries a password"
     dotenv = (tmp_path / ".env").read_text(encoding="utf-8")
-    assert "URL=http://a" in dotenv and "URL_2=http://b" in dotenv
+    assert "API_TOKEN=tok-a" in dotenv and "API_TOKEN_2=tok-b" in dotenv

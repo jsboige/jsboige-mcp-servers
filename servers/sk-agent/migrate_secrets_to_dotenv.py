@@ -12,8 +12,11 @@ rewrites the config atomically:
 - models / embeddings / qdrant: the literal ``api_key`` is removed and the
   entry keeps / gains ``api_key_env`` (an already declared variable name is
   kept; otherwise ``<ID>_API_KEY``, e.g. ``EMBEDDINGS_API_KEY``);
-- mcps[].env: a literal value becomes the ``${VAR}`` placeholder named after
-  the env key (``SEARXNG_URL`` -> ``${SEARXNG_URL}``).
+- mcps[].env: a literal secret becomes the ``${VAR}`` placeholder named after
+  the env key (``AUTH_PASSWORD`` -> ``${AUTH_PASSWORD}``). A setting that is no
+  secret (``PYTHONPATH``, an endpoint) stays in the entry, and is listed: the
+  .env fills the environment of the whole sk-agent process, so a value written
+  for one MCP would reach every child it starts.
 
 Identical values are grouped: one variable for every field sharing a value.
 A name already taken by a different value in the .env is suffixed (``_2``,
@@ -50,6 +53,10 @@ DEFAULT_CONFIG = SCRIPT_DIR / "sk_agent_config.json"
 _ID_RE = re.compile(r"[^A-Za-z0-9]+")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NON_SECRET_VALUES = ("", "no-key", "REPLACE_ME")
+# An MCP env entry is moved when its NAME says credential, or its value is a URL
+# that carries one (``https://user:password@host``).
+_SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH", re.IGNORECASE)
+_URL_CREDENTIAL_RE = re.compile(r"://[^/@\s]+@")
 
 
 def is_literal_secret(value) -> bool:
@@ -66,6 +73,11 @@ def is_literal_secret(value) -> bool:
         and not stripped.startswith("YOUR_")
         and "${" not in value
     )
+
+
+def is_secret_env(key: str, value: str) -> bool:
+    """True when an MCP env literal is a credential, by its name or in its URL."""
+    return bool(_SECRET_NAME_RE.search(key) or _URL_CREDENTIAL_RE.search(value))
 
 
 def _derive_model_env(model_id: str) -> str:
@@ -100,14 +112,17 @@ class EnvEntry:
 @dataclass
 class MigrationPlan:
     entries: list[EnvEntry] = field(default_factory=list)
+    kept: list[str] = field(default_factory=list)  # MCP env settings left in the config
 
     @property
     def field_count(self) -> int:
         return sum(len(e.targets) for e in self.entries)
 
 
-def _collect_candidates(config: dict) -> list[_Candidate]:
+def _collect_candidates(config: dict) -> tuple[list[_Candidate], list[str]]:
+    """(literal secrets to move, MCP env settings left in place)."""
     candidates: list[_Candidate] = []
+    kept: list[str] = []
     for i, model in enumerate(config.get("models") or []):
         if not isinstance(model, dict):
             continue
@@ -156,6 +171,9 @@ def _collect_candidates(config: dict) -> list[_Candidate]:
             if not is_literal_secret(value):
                 continue
             key = str(env_key)
+            if not is_secret_env(key, value):
+                kept.append(f"mcp {mid} env {key}")
+                continue
             if _ENV_NAME_RE.match(key):
                 hint, declared = key, True
             else:
@@ -170,7 +188,7 @@ def _collect_candidates(config: dict) -> list[_Candidate]:
                     target=("mcp", mi, mid, key),
                 )
             )
-    return candidates
+    return candidates, kept
 
 
 def plan_migration(config: dict) -> MigrationPlan:
@@ -181,7 +199,8 @@ def plan_migration(config: dict) -> MigrationPlan:
     candidate falls to its next hint, then to a numeric suffix.
     """
     groups: dict[str, list[_Candidate]] = {}
-    for cand in _collect_candidates(config):
+    candidates, kept = _collect_candidates(config)
+    for cand in candidates:
         groups.setdefault(cand.value, []).append(cand)
     used: set[str] = set()
     entries: list[EnvEntry] = []
@@ -205,7 +224,7 @@ def plan_migration(config: dict) -> MigrationPlan:
                 targets=[c.target for c in cands],
             )
         )
-    return MigrationPlan(entries=entries)
+    return MigrationPlan(entries=entries, kept=kept)
 
 
 def apply_plan_to_config(config: dict, plan: MigrationPlan) -> dict:
@@ -238,6 +257,8 @@ def _print_plan(plan: MigrationPlan, out) -> None:
             f"{', '.join(entry.refs)})",
             file=out,
         )
+    if plan.kept:
+        print(f"settings left in the config (no secret): {', '.join(plan.kept)}", file=out)
 
 
 def _write_atomic(path: Path, text: str, *, restrict: bool = False) -> None:
