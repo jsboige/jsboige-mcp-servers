@@ -97,6 +97,16 @@ Paths are relative to `servers/roo-state-manager/`.
 
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
+- A successful condensation replays the summaries a failed pass never wrote
+  (#5015): the `append` result's `condenseDiagnostic[].fallbackReplay` lists the
+  `*-fallback.md` archives of the same key that received their summary
+  (`replayed`), those that did not and why (`failed`), and `deadlineReached`
+  when the replay budget ran out — the next successful pass picks them up again.
+  A replayed archive carries `summaryReplayedAt` / `summaryReplayedBy` in its
+  frontmatter and a `## Résumé rejoué (#5015, …)` section before the archived
+  status; `read_archive` still returns the original messages. Only archives
+  present in the local archive directory are replayed, one LLM call each
+  (`FALLBACK_REPLAY_BUDGET_MS`, default 120 s).
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
