@@ -260,12 +260,16 @@ type SplitOutcome =
 
 /**
  * #5616 — a batch the #5312 split wrote in part: `refused` rows the server
- * refused for good were NOT written (their accepted siblings were). The batch
- * path turns this into the `deterministic` outcome so the caller names the
- * session instead of reading the batch as fully written.
+ * refused for good were NOT written (their accepted siblings were), and `held`
+ * rows were left to the next batch because the split's statement budget ran
+ * out — nothing was refused about those. Only `refused > 0` makes the batch a
+ * refusal: it turns into the `deterministic` outcome so the caller names the
+ * session instead of reading the batch as fully written. A split that refused
+ * nothing and held rows answers `written` with `held` (review, 23/12).
  */
 interface MessageRowRefusalSummary {
   refused: number;
+  held: number;
   detail: string;
 }
 
@@ -692,12 +696,23 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         // session instead of advancing as if nothing had been lost. The batch's own
         // metrics stay a success: the accepted rows were written and the refused
         // ones are counted in messageRowsRefused (the #5312 contract).
+        // #5616 review (23/12): `refused > 0` is what makes it a refusal. Rows the
+        // split only HELD (budget spent, refused = 0) are a success carrying their
+        // own count — the session is not named refused for good, and the caller
+        // does not freeze its cursor on them (it would never move again).
         if (splitRefusal) {
-          return {
-            ok: false,
-            reason: 'deterministic',
-            detail: splitRefusal.detail,
-          } satisfies UnifiedStoreWriteOutcome;
+          const held = splitRefusal.held > 0 ? splitRefusal.held : undefined;
+          if (splitRefusal.refused > 0) {
+            return {
+              ok: false,
+              reason: 'deterministic',
+              detail: splitRefusal.detail,
+              ...(held !== undefined ? { held } : {}),
+            } satisfies UnifiedStoreWriteOutcome;
+          }
+          if (held !== undefined) {
+            return { ok: true, reason: 'written', held } satisfies UnifiedStoreWriteOutcome;
+          }
         }
       } finally {
         client.release();
@@ -2897,10 +2912,15 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
         `accepted=${split.accepted} refused=${split.refused.length} held=${split.held} statements=${split.statements}`,
       );
       for (const { row, error } of split.refused) this.traceRefusedRow(row, error, mode.label);
-      splitRefused = {
-        refused: split.refused.length,
-        detail: split.refused[0]?.error.message ?? refusal.message,
-      };
+      // #5616 review: a split that refused nothing and held nothing lost nothing
+      // (every row was taken) — no summary to carry.
+      splitRefused = split.refused.length > 0 || split.held > 0
+        ? {
+            refused: split.refused.length,
+            held: split.held,
+            detail: split.refused[0]?.error.message ?? refusal.message,
+          }
+        : null;
     } finally {
       // #5312: also when the write is thrown back to the retry engine above —
       // the halves taken before that are written.

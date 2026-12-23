@@ -703,10 +703,13 @@ function formatAppendCounters(counters: MessageAppendCounters): string {
  * #5616 — the writer's durable failures (`upsertsFailed`, `lastErrorTs`) and the
  * Claude sessions refused for good (`deterministic`, cursor NOT frozen), for the
  * health summary. Empty string when there is nothing to say.
+ * #5616 review: sessions whose message rows were HELD by the #5312 split (write
+ * succeeded, budget spent, nothing refused) get their own segment — never "refused".
  */
 function formatWriteOutcome(
     writeFailures: WriteOutcomeCounters | null,
     deterministicRefused: Record<string, string>,
+    heldClaudeSessions: Record<string, string>,
 ): string {
     const parts: string[] = [];
     if (writeFailures) {
@@ -718,6 +721,10 @@ function formatWriteOutcome(
     const refused = Object.keys(deterministicRefused);
     if (refused.length > 0) {
         parts.push(`refused for good (deterministic, cursor not frozen): ${refused.join(', ')}`);
+    }
+    const held = Object.keys(heldClaudeSessions);
+    if (held.length > 0) {
+        parts.push(`rows held (budget spent, cursor not frozen): ${held.join(', ')}`);
     }
     return parts.length ? `; ${parts.join('; ')}` : '';
 }
@@ -744,6 +751,7 @@ function messageAppendsForHealth(
         // #5616: the leader's live counters; the refused-for-good list comes from
         // its own last published tick (the state lives in the refresh worker).
         const deterministicRefused = workerA.published?.deterministicRefused ?? {};
+        const heldClaudeSessions = workerA.published?.heldClaudeSessions ?? {};
         return {
             block: {
                 scope: 'machine-leader',
@@ -759,11 +767,12 @@ function messageAppendsForHealth(
                 ...appendCountersFields(own),
                 writeFailures,
                 deterministicRefused,
+                heldClaudeSessions,
                 thisProcess: null,
             },
             summary: `Message appends (this process is the Worker A leader of this machine, PID ${process.pid}, since ${processStartedAt}): ` +
                 (own ? formatAppendCounters(own) : 'not counted (no PG writer in this process)') +
-                formatWriteOutcome(writeFailures, deterministicRefused),
+                formatWriteOutcome(writeFailures, deterministicRefused, heldClaudeSessions),
         };
     }
 
@@ -791,6 +800,7 @@ function messageAppendsForHealth(
                 ...appendCountersFields(null),
                 writeFailures: null,
                 deterministicRefused: {},
+                heldClaudeSessions: {},
                 thisProcess,
             },
             summary: `Message appends: NOT COUNTED — this process (PID ${process.pid}) is a Worker A follower; the counts belong to the machine's leader ${leader}`,
@@ -822,13 +832,14 @@ function messageAppendsForHealth(
             ...appendCountersFields(published.counters),
             writeFailures: published.writeFailures,
             deterministicRefused: published.deterministicRefused,
+            heldClaudeSessions: published.heldClaudeSessions,
             thisProcess,
         },
         summary: `Message appends (Worker A leader of this machine, PID ${published.pid}, since ${published.since}, published ${formatAge(published.ageMs)} ago` +
             (caveats.length ? ` — ${caveats.join('; ')}` : '') +
             `; this process, PID ${process.pid}, is a follower: these are the leader's counts, not its own): ` +
             (published.counters ? formatAppendCounters(published.counters) : 'not counted (no PG writer in the leader process)') +
-            formatWriteOutcome(published.writeFailures, published.deterministicRefused),
+            formatWriteOutcome(published.writeFailures, published.deterministicRefused, published.heldClaudeSessions),
     };
 }
 

@@ -462,6 +462,11 @@ export interface MessageSeqGap {
  * Discriminated outcome of a checked write (rework #1134, review ask 2).
  *
  * - `written` — the transaction committed.
+ *   #5616 review: `held` counts message rows a #5312 split left to the next batch
+ *   because its statement budget ran out (nothing was refused about them). The
+ *   batch is a success with `held` rows still missing — never a refusal. Absent
+ *   when zero. `deterministic` carries the same count when rows were held besides
+ *   the refused ones.
  * - `retired-skip` — #4596 (ii): an ACTIVE retirement mark (#3782) was found
  *   for the dashboard key inside the transaction; the sync was a designed
  *   no-op (empty transaction committed, nothing written). Gate semantics:
@@ -476,11 +481,11 @@ export interface MessageSeqGap {
  * - `exhausted` — retries spent, last error in `detail`.
  */
 export type UnifiedStoreWriteOutcome =
-  | { ok: true; reason: 'written' }
+  | { ok: true; reason: 'written'; held?: number }
   | { ok: true; reason: 'retired-skip' }
   | { ok: false; reason: 'disabled' }
   | { ok: false; reason: 'breaker-skip'; detail: string }
-  | { ok: false; reason: 'deterministic'; detail: string }
+  | { ok: false; reason: 'deterministic'; detail: string; held?: number }
   | { ok: false; reason: 'exhausted'; detail: string };
 
 /**

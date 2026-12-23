@@ -619,6 +619,7 @@ describe('roosync_diagnose', () => {
         counters: LEADER_COUNTS,
         writeFailures: null,
         deterministicRefused: {},
+        heldClaudeSessions: {},
         ...over,
       };
     }
@@ -659,11 +660,35 @@ describe('roosync_diagnose', () => {
         ...LEADER_COUNTS,
         writeFailures: null,
         deterministicRefused: {},
+        heldClaudeSessions: {},
         thisProcess: { status: 'counted', ...ZERO_COUNTS },
       });
       expect(result.message).toContain('Worker A leader of this machine, PID 137160, since 2026-12-11T21:43:52.000Z, published 12s ago');
       expect(result.message).toContain('is a follower');
       expect(result.message).toContain(`): ${COUNTS_LINE}`);
+    });
+
+    it('#5616 review: a session with held rows is named on its own health line, never as refused for good', async () => {
+      stubHealthCache();
+      vi.mocked(readMessageAppendCounters).mockReturnValue(ZERO_COUNTS);
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID,
+        thisProcessIsLeader: false,
+        published: leaderStatus({
+          deterministicRefused: { 'claude-refused--a': '2026-12-22T20:01:00.000Z' },
+          heldClaudeSessions: { 'claude-held--b': '2026-12-22T20:02:00.000Z' },
+        }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.messageAppends).toMatchObject({
+        deterministicRefused: { 'claude-refused--a': '2026-12-22T20:01:00.000Z' },
+        heldClaudeSessions: { 'claude-held--b': '2026-12-22T20:02:00.000Z' },
+      });
+      expect(result.message).toContain('refused for good (deterministic, cursor not frozen): claude-refused--a');
+      expect(result.message).toContain('rows held (budget spent, cursor not frozen): claude-held--b');
+      expect(result.message, 'the held session is not listed as refused').not.toContain('refused for good (deterministic, cursor not frozen): claude-refused--a, claude-held--b');
     });
 
     it('#5324: the lookup is keyed by the machineId the Worker A lock uses', async () => {
@@ -699,6 +724,7 @@ describe('roosync_diagnose', () => {
         preAnchorAbsent: null,
         writeFailures: null,
         deterministicRefused: {},
+        heldClaudeSessions: {},
         thisProcess: { status: 'counted', ...ZERO_COUNTS },
       });
       expect(result.message).toContain(`Message appends: NOT COUNTED — this process (PID ${process.pid}) is a Worker A follower`);
@@ -739,6 +765,7 @@ describe('roosync_diagnose', () => {
         ...LEADER_COUNTS,
         writeFailures: null,
         deterministicRefused: {},
+        heldClaudeSessions: {},
         thisProcess: null,
       });
       expect(result.message).toContain(`this process is the Worker A leader of this machine, PID ${process.pid}, since `);

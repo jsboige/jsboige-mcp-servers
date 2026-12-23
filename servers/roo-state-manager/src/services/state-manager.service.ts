@@ -51,6 +51,16 @@ export interface ServerState {
      * test fixtures.
      */
     deterministicRefusedClaudeSessions?: Record<string, string>;
+    /**
+     * #5616 review: Claude sessions whose dual-write left message rows HELD by
+     * the #5312 split (statement budget spent, nothing refused about them).
+     * The write answered ok:true with a held count, so this is NOT a refusal
+     * and the cursor is NOT frozen: the session is named here (taskId -> ISO
+     * instant of its last held write) so it is not confused with a refused one,
+     * and the Worker A status publishes it. An entry leaves on the next write
+     * of that session that holds nothing. Optional for older test fixtures.
+     */
+    heldClaudeSessions?: Record<string, string>;
     // Worker B: Qdrant indexation (driven by skeleton state)
     qdrantIndexQueue: Set<string>;
     // #4352 W4: leader-published queue observability. Only the leader's queue

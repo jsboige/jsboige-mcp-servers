@@ -887,12 +887,27 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
             const claudeFailed: Array<{ taskId: string; reason?: string; error?: string }> = [];
             const claudeDeterministic: string[] = [];
             const deterministicNow: Record<string, string> = { ...(state.deterministicRefusedClaudeSessions ?? {}) };
+            // #5616 review: a fourth, distinct record — `ok:true` with `held > 0` means the
+            // #5312 split held some message rows (statement budget spent, nothing refused).
+            // The write succeeded: the cursor advances, and the session is named on its own
+            // held line + in the Worker A status so it cannot be mistaken for a refusal.
+            const claudeHeld: string[] = [];
+            const heldNow: Record<string, string> = { ...(state.heldClaudeSessions ?? {}) };
             claudeResults.forEach((r, index) => {
                 const taskId = claudeWrites[index].taskId;
                 if (!(r && typeof r === 'object' && r.ok === false)) {
                     delete deterministicNow[taskId];
+                    const held = r && typeof r === 'object' && typeof (r as { held?: unknown }).held === 'number'
+                        ? (r as { held: number }).held : 0;
+                    if (held > 0) {
+                        claudeHeld.push(taskId);
+                        heldNow[taskId] = new Date().toISOString();
+                    } else {
+                        delete heldNow[taskId];
+                    }
                     return;
                 }
+                delete heldNow[taskId];
                 if (r.reason === 'deterministic') {
                     claudeDeterministic.push(taskId);
                     deterministicNow[taskId] = new Date().toISOString();
@@ -901,6 +916,7 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
                 claudeFailed.push({ taskId, reason: r.reason, error: r.error });
             });
             state.deterministicRefusedClaudeSessions = deterministicNow;
+            state.heldClaudeSessions = heldNow;
 
             state.lastSkeletonRefreshAt = startTime;
             if (claudeFailed.length === 0) {
@@ -923,6 +939,12 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
                     `Claude cursor NOT frozen; retried only when the transcript changes: ${claudeDeterministic.join(', ')}`
                 );
             }
+            if (claudeHeld.length > 0) {
+                console.warn(
+                    `[Skeleton-Worker] ${claudeHeld.length} Claude dual-write(s) left message rows held (statement budget spent; not refused) — ` +
+                    `Claude cursor NOT frozen; heal with --task: ${claudeHeld.join(', ')}`
+                );
+            }
             const elapsed = Date.now() - startTime;
 
             if (updatedCount > 0 || newCount > 0) {
@@ -941,7 +963,7 @@ export function startSkeletonRefreshWorker(state: ServerState): void {
             // stepped-down leader return above and must never overwrite the leader's
             // counts with their own.
             if (state.isWorkerALeader) {
-                await writeWorkerAStatus(state.machineId, state.deterministicRefusedClaudeSessions ?? {});
+                await writeWorkerAStatus(state.machineId, state.deterministicRefusedClaudeSessions ?? {}, state.heldClaudeSessions ?? {});
             }
         }
     }, SKELETON_REFRESH_INTERVAL_MS);

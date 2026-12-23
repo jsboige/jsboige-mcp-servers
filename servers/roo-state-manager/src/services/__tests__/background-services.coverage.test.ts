@@ -669,6 +669,58 @@ describe('startSkeletonRefreshWorker', () => {
             expect(JSON.parse(String(statusWrite![1])).deterministicRefused).toEqual({ 'claude-mix--bad': expect.any(String) });
         });
 
+        it('#5616 review: held rows (ok:true, held>0) advance the cursor, are named apart from a refusal, and reach the status', async () => {
+            mockRoo.detectStorageLocations.mockResolvedValue([]);
+            mockClaude.detectStorageLocations.mockResolvedValue([{ projectPath: '/cproj/hld' }]);
+            mockFs.readdir.mockResolvedValue(['ok.jsonl', 'held.jsonl']);
+            mockFs.stat.mockResolvedValue({ mtime: new Date('2026-03-01T00:00:00Z') } as any);
+            mockClaude.analyzeConversation.mockImplementation(async (id: string) => makeSkeleton(id));
+            mockDualWrite.mockImplementation(async (taskId: string) =>
+                taskId.endsWith('--held')
+                    ? { ok: true, held: 3 }
+                    : { ok: true }
+            );
+            mockFs.writeFile.mockClear();
+            const state = makeState({ lastClaudeRefreshAt: 111 });
+
+            await fireOnce(state);
+
+            // held is a success: the cursor advances (never frozen on held)
+            expect(state.lastClaudeRefreshAt).toBeGreaterThan(111);
+            expect(state.lastSkeletonRefreshAt).toBe(state.lastClaudeRefreshAt);
+            // named on its own line, in its own state record, NOT as a refusal
+            expect(state.heldClaudeSessions).toEqual({ 'claude-hld--held': expect.any(String) });
+            expect(state.deterministicRefusedClaudeSessions).toEqual({});
+            expect(warnText()).toContain('left message rows held');
+            expect(warnText()).toContain('claude-hld--held');
+            expect(warnText()).not.toContain('refused for good');
+            const statusWrite = mockFs.writeFile.mock.calls.find(
+                (c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes('roosync-worker-a-status-test-machine.json.tmp-')
+            );
+            expect(statusWrite, 'the Worker A status was published').toBeDefined();
+            const published = JSON.parse(String(statusWrite![1]));
+            expect(published.heldClaudeSessions).toEqual({ 'claude-hld--held': expect.any(String) });
+            expect(published.deterministicRefused).toEqual({});
+        });
+
+        it('#5616 review: a later write that holds nothing clears the session from heldClaudeSessions', async () => {
+            mockRoo.detectStorageLocations.mockResolvedValue([]);
+            mockClaude.detectStorageLocations.mockResolvedValue([{ projectPath: '/cproj/ok2' }]);
+            mockFs.readdir.mockResolvedValue(['a.jsonl']);
+            mockFs.stat.mockResolvedValue({ mtime: new Date('2026-03-01T00:00:00Z') } as any);
+            mockClaude.analyzeConversation.mockResolvedValue(makeSkeleton('claude-ok2--a'));
+            mockDualWrite.mockResolvedValue({ ok: true });
+            const state = makeState({
+                lastClaudeRefreshAt: 111,
+                heldClaudeSessions: { 'claude-ok2--a': '2026-12-22T00:00:00.000Z' },
+            });
+
+            await fireOnce(state);
+
+            expect(state.lastClaudeRefreshAt).toBeGreaterThan(111);
+            expect(state.heldClaudeSessions).toEqual({});
+        });
+
         it('treats a legacy resolved undefined (older writers) as success (no false freeze)', async () => {
             mockRoo.detectStorageLocations.mockResolvedValue([]);
             mockClaude.detectStorageLocations.mockResolvedValue([{ projectPath: '/cproj/legacy' }]);

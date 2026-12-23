@@ -103,6 +103,25 @@ describe('#5616 — dual-write carries the writer outcome', () => {
     expect(messagesSpy, 'header-only skeleton: no empty upsertMessages').not.toHaveBeenCalled();
   });
 
+  test('c2 (#5616 review): written with rows held → ok:true carrying the held count, not a failure', async () => {
+    headerSpy.mockResolvedValue({ ok: true, reason: 'written', taskId: 'claude-proj--s1', changed: true });
+    messagesSpy.mockResolvedValue({ ok: true, reason: 'written', held: 3 });
+
+    await expect(dualWriteConversationToStore('claude-proj--s1', makeSkeleton())).resolves.toEqual({ ok: true, held: 3 });
+  });
+
+  test('c3 (#5616 review): deterministic with rows held → ok:false with both the refused detail and the held count', async () => {
+    headerSpy.mockResolvedValue({ ok: true, reason: 'written', taskId: 'claude-proj--s1', changed: true });
+    messagesSpy.mockResolvedValue({ ok: false, reason: 'deterministic', detail: 'row 5 refused', held: 2 });
+
+    await expect(dualWriteConversationToStore('claude-proj--s1', makeSkeleton())).resolves.toEqual({
+      ok: false,
+      reason: 'deterministic',
+      error: 'row 5 refused',
+      held: 2,
+    });
+  });
+
   test('d: failure on the header alone → ok:false with the writer reason', async () => {
     headerSpy.mockResolvedValue({ ok: false, reason: 'deterministic', detail: 'invalid byte sequence for encoding "UTF8": 0x00' });
 

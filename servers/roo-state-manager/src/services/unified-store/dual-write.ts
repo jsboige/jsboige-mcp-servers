@@ -167,16 +167,29 @@ export interface DualWriteResult {
   reason?: DualWriteFailureReason;
   /** Short diagnostic when `ok` is false (never a secret; writer message only). */
   error?: string;
+  /**
+   * #5616 review: message rows a #5312 split left to the next batch because its
+   * statement budget ran out — nothing was refused about them. Set only when
+   * > 0. With `ok: true` it is a success with rows still missing; with
+   * `reason: 'deterministic'` the refused rows are named as well.
+   */
+  held?: number;
 }
 
 /**
  * #5616: `disabled` is the Null writer (no PG half on this host): nothing was
  * expected and nothing was lost. Every other `ok:false` is a real failure and
- * is carried out with the writer's `reason`.
+ * is carried out with the writer's `reason`. #5616 review: the `held` count
+ * rides along when the writer set one.
  */
 function failureOf(outcome: UnifiedStoreWriteOutcome): DualWriteResult | null {
   if (!outcome || outcome.ok !== false || outcome.reason === 'disabled') return null;
-  return { ok: false, reason: outcome.reason, error: outcome.detail };
+  const held = outcome.reason === 'deterministic' && typeof outcome.held === 'number' && outcome.held > 0
+    ? outcome.held
+    : undefined;
+  return held === undefined
+    ? { ok: false, reason: outcome.reason, error: outcome.detail }
+    : { ok: false, reason: outcome.reason, error: outcome.detail, held };
 }
 
 /**
@@ -248,8 +261,15 @@ export async function dualWriteConversationToStore(
     const sequence = skeleton.sequence ?? [];
     const messageRows = mapSequenceToMessageRows(taskId, sequence, mask);
     if (messageRows.length > 0) {
-      const messagesFailure = failureOf(await writer.upsertMessages(messageRows));
+      const messagesOutcome = await writer.upsertMessages(messageRows);
+      const messagesFailure = failureOf(messagesOutcome);
       if (messagesFailure) return messagesFailure;
+      // #5616 review: a split that only held rows is a success — the caller
+      // gets the held count so the session is named apart from a refusal.
+      if (messagesOutcome && messagesOutcome.ok === true && messagesOutcome.reason === 'written'
+        && typeof messagesOutcome.held === 'number' && messagesOutcome.held > 0) {
+        return { ok: true, held: messagesOutcome.held };
+      }
     }
     return { ok: true };
   } catch (err) {
