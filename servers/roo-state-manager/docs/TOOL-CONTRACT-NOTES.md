@@ -372,6 +372,8 @@ Paths are relative to `servers/roo-state-manager/`.
   priority on `inbox` is honoured — it used to be rejected as bulk-only, and that
   rejection produced retry loops. `before_date` and `tag` are the two parameters that
   stay bulk-only.
+- `per_page` (roo-extensions#5710): on `inbox`, alone it returns page 1. `page` alone is
+  ignored: it needs `per_page`. When both `per_page` and `limit` are given, `per_page` wins.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
