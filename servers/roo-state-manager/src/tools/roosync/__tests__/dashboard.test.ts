@@ -2913,11 +2913,15 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
   // par un tiers ait au moins échoué à le prendre. Preuve : la branche « détenu »
   // d'acquireAppendLock lit le fichier de verrou après son EEXIST — or readFile
   // est un vi.fn au niveau de la suite (mock module-level en tête de fichier).
-  // On laisse la boucle d'événements tourner (I/O réel) jusqu'à lire la preuve.
-  const waitForLockAttempt = async (lockPath: string, maxTurns = 2000): Promise<boolean> => {
+  // On laisse la boucle d'événements tourner (I/O réel) jusqu'à lire la preuve,
+  // ou jusqu'à ce que l'appel SUT ait rendu la main. Pas de plafond de tours :
+  // 2 000 `setImmediate` passent en quelques millisecondes, moins que les
+  // lectures disque du SUT sur un coureur chargé. La fin est garantie par le
+  // SUT, qui passe sans verrou au bout de son budget d'attente.
+  const waitForLockAttempt = async (lockPath: string, isSettled: () => boolean): Promise<boolean> => {
     const calls = vi.mocked(fsp.readFile).mock.calls;
     const seen = () => calls.some(call => call[0] === lockPath);
-    for (let turns = 0; turns < maxTurns && !seen(); turns++) {
+    while (!seen() && !isSettled()) {
       await new Promise<void>(resolve => setImmediate(resolve));
     }
     return seen();
@@ -2993,12 +2997,12 @@ describe('#3205 write-side résiduel — status-write / Auto-ACK / crossPost sou
     vi.mocked(fsp.readFile).mockClear(); // les seeds ont lu ce verrou en le relâchant
     let settled = false;
     const pendingRead = roosyncDashboard({ action: 'read', type: 'global', section: 'intercom' })
-      .then(result => { settled = true; return result; });
+      .finally(() => { settled = true; }); // un rejet aussi termine l'attente
     void pendingRead.catch(() => {}); // un rejet est lu par le await ci-dessous, jamais « unhandled »
     try {
       // Le read n'a pas rendu la main ET il a déjà échoué à prendre le verrou :
       // il attend, il n'est pas passé sans verrou.
-      expect(await waitForLockAttempt(lockPath)).toBe(true);
+      expect(await waitForLockAttempt(lockPath, () => settled)).toBe(true);
       expect(settled).toBe(false);
 
       // Pendant l'attente, une « autre machine » append au fichier. L'écriture

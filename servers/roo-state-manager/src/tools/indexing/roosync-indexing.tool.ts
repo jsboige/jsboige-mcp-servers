@@ -877,8 +877,16 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
     // jsboige-mcp-servers#2092: the cooldown is read from the cache file, not
     // from a variable, so it also spaces the passes of the several host
     // processes a seat runs — each one sees when the last pass ended.
+    // ms#2319 follow-up (review, point 3): the window is [0, 5 min). A stamp in
+    // the future — a clock set back, or a seat whose clock runs ahead writing
+    // into the shared store — gave a negative age, which read as "inside the
+    // cooldown" and deferred every rescan until that date. The lower bound at
+    // 0 keeps it out of the window: it never blocks.
     const lastRefreshMs = typeof usageCache.last_refresh_at === 'string' ? Date.parse(usageCache.last_refresh_at) : NaN;
-    const withinCooldown = Number.isFinite(lastRefreshMs) && Date.now() - lastRefreshMs < TOOL_USAGE_RESCAN_COOLDOWN_MS;
+    const refreshAgeMs = Date.now() - lastRefreshMs;
+    const withinCooldown = Number.isFinite(lastRefreshMs)
+        && refreshAgeMs >= 0
+        && refreshAgeMs < TOOL_USAGE_RESCAN_COOLDOWN_MS;
 
     const mergedPerDay: Record<string, DayBucket> = {};
     const absorbEntry = (fileAgg: FileAggregates): void => {
@@ -3315,7 +3323,34 @@ export async function handleRooSyncIndexing(
                     },
                 };
 
-                await fs.writeFile(snapshotPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+                // ms#2319 follow-up (review, point 2): the file name is per machine
+                // and per day, so a second save_snapshot the same day overwrites the
+                // first. A partial scan must not replace a complete snapshot — the
+                // seat would lose its weekly comparison point. The state is read as
+                // trend_report reads it (declared state, else legacy = fresh); a
+                // file that cannot be read is not known to be complete, so the
+                // partial is written, as before.
+                let keptExisting: { filename: string; state: string; captured_at: string | null } | null = null;
+                if (!scanFresh) {
+                    try {
+                        const existing = JSON.parse(await fs.readFile(snapshotPath, 'utf-8'));
+                        const declared = existing?.snapshot_metadata?.state ?? existing?.state;
+                        const existingState = typeof declared === 'string' ? declared : 'fresh';
+                        if (existingState === 'fresh') {
+                            keptExisting = {
+                                filename,
+                                state: existingState,
+                                captured_at: typeof existing?.snapshot_metadata?.captured_at === 'string'
+                                    ? existing.snapshot_metadata.captured_at
+                                    : null,
+                            };
+                        }
+                    } catch { /* no same-day snapshot (ENOENT) or unreadable: the partial is written, as before */ }
+                }
+
+                if (!keptExisting) {
+                    await fs.writeFile(snapshotPath, JSON.stringify(snapshot, null, 2), 'utf-8');
+                }
 
                 // 4. List existing snapshots
                 let existingFiles: string[] = [];
@@ -3339,6 +3374,10 @@ export async function handleRooSyncIndexing(
                             date_range: parsed.date_range,
                             total_snapshots: existingFiles.length,
                             all_snapshots: existingFiles,
+                            kept_existing: keptExisting,
+                            ...(keptExisting ? {
+                                note: `Kept the complete snapshot already saved for ${dateStr} (${keptExisting.filename}): the scan was ${scanState}, and a partial snapshot does not replace a complete one.`,
+                            } : {}),
                         }, null, 2),
                     }],
                 };

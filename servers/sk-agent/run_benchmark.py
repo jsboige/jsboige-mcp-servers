@@ -25,6 +25,11 @@ with open(ACTIVE_CONFIG_PATH, "r", encoding="utf-8") as f:
 # Import tasks from benchmark_models
 sys.path.insert(0, str(Path(__file__).parent))
 from benchmark_models import TASKS, generate_benchmark_report
+from sk_agent_dotenv import load_config_dotenv
+
+# #5673: the keys live in the .env beside the active config. Exported
+# variables keep priority; no .env means nothing changes.
+load_config_dotenv(ACTIVE_CONFIG_PATH)
 
 
 def derive_benchmark_model_ids(cfg: dict) -> list[str]:

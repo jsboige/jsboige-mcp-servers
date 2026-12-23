@@ -72,12 +72,16 @@ LOCAL_NO_MEDIUM = {
 }
 
 
-def _run_sync(tmp_path, local, extra_args=(), template=TEMPLATE):
+def _run_sync(tmp_path, local, extra_args=(), template=TEMPLATE, dotenv=None):
     """Copy the real script + fixtures into tmp, run it, return (proc, config_path)."""
     shutil.copy2(SK_AGENT_DIR / SCRIPT_NAME, tmp_path / SCRIPT_NAME)
+    # #5673: sync_from_template imports the seat .env reader from its own dir.
+    shutil.copy2(SK_AGENT_DIR / "sk_agent_dotenv.py", tmp_path / "sk_agent_dotenv.py")
     (tmp_path / "sk_agent_config.template.json").write_text(
         json.dumps(template, indent=2), encoding="utf-8"
     )
+    if dotenv is not None:
+        (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
     config_path = tmp_path / "sk_agent_config.json"
     config_path.write_text(json.dumps(local, indent=2), encoding="utf-8")
     proc = subprocess.run(
@@ -458,6 +462,7 @@ def test_missing_local_config_exits_nonzero_with_error():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         shutil.copy2(SK_AGENT_DIR / SCRIPT_NAME, tmp / SCRIPT_NAME)
+        shutil.copy2(SK_AGENT_DIR / "sk_agent_dotenv.py", tmp / "sk_agent_dotenv.py")
         (tmp / "sk_agent_config.template.json").write_text(
             json.dumps(TEMPLATE), encoding="utf-8"
         )
@@ -1533,3 +1538,86 @@ def test_docs_publish_no_rfc1918_literal():
         "deployment docs publish a private-range IPv4 literal (#4814): "
         + ", ".join(offenders)
     )
+
+
+# --- Migrated seat: keys named in the config, values in the seat .env (#5673) ---
+# migrate_secrets_to_dotenv.py removes every literal key and leaves api_key_env
+# (models/embeddings/qdrant) or a ${VAR} placeholder (MCP env); the .env beside
+# the config holds the values. A template rebuild must keep those bindings
+# instead of writing the template's YOUR_* decoys and exiting 1.
+
+_MIGRATED_TEMPLATE = {
+    "models": [
+        {
+            "id": "glm-5.3",
+            "base_url": "${HUB_BASE_URL}",
+            "api_key": "YOUR_HUB_CLIENT_KEY_HERE",
+            "api_key_env": "SYNC_TEST_HUB_KEY",
+        },
+        {
+            "id": "swift-1.5-27b",
+            "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+            "api_key": "YOUR_MEDIUM_API_KEY_HERE",
+        },
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [
+        {"id": "open_terminal", "command": "x",
+         "env": {"OPEN_TERMINAL_API_KEY": "YOUR_OPEN_TERMINAL_API_KEY_HERE"}},
+    ],
+}
+
+_MIGRATED_LOCAL = {
+    "models": [
+        {"id": "glm-5.3", "base_url": "${HUB_BASE_URL}", "api_key_env": "SYNC_TEST_HUB_KEY"},
+        {"id": "swift-1.5-27b",
+         "base_url": "https://api.medium.text-generation-webui.myia.io/v1",
+         "api_key_env": "SYNC_TEST_MEDIUM_KEY"},
+    ],
+    "agents": [],
+    "conversations": [],
+    "mcps": [
+        {"id": "open_terminal", "command": "x",
+         "env": {"OPEN_TERMINAL_API_KEY": "${SYNC_TEST_OT_KEY}"}},
+    ],
+}
+
+_MIGRATED_DOTENV = (
+    "SYNC_TEST_HUB_KEY=sk-sync-hub-0001\n"
+    "SYNC_TEST_MEDIUM_KEY=sk-sync-medium-0002\n"
+    "SYNC_TEST_OT_KEY=ot-sync-0003\n"
+)
+
+
+def test_migrated_seat_sync_resolves_keys_from_seat_dotenv():
+    with tempfile.TemporaryDirectory() as td:
+        proc, config_path = _run_sync(
+            Path(td), _MIGRATED_LOCAL, template=_MIGRATED_TEMPLATE,
+            dotenv=_MIGRATED_DOTENV,
+        )
+        assert proc.returncode == 0, (
+            f"migrated seat must sync clean — stderr={proc.stderr!r}"
+        )
+        assert "MISSING API KEYS" not in proc.stderr
+        assert "ENV-BOUND KEYS" in proc.stderr
+        # Names only: no secret value on any stream.
+        for secret in ("sk-sync-hub-0001", "sk-sync-medium-0002", "ot-sync-0003"):
+            assert secret not in proc.stdout and secret not in proc.stderr
+        written = json.loads(config_path.read_text(encoding="utf-8"))
+        by_id = {m["id"]: m for m in written["models"]}
+        assert by_id["glm-5.3"]["api_key_env"] == "SYNC_TEST_HUB_KEY"
+        assert "api_key" not in by_id["glm-5.3"], "no YOUR_* decoy written"
+        assert by_id["swift-1.5-27b"]["api_key_env"] == "SYNC_TEST_MEDIUM_KEY"
+        assert "api_key" not in by_id["swift-1.5-27b"]
+        env = written["mcps"][0]["env"]
+        assert env["OPEN_TERMINAL_API_KEY"] == "${SYNC_TEST_OT_KEY}"
+
+
+def test_migrated_seat_without_dotenv_still_flags_missing_keys():
+    """No .env, no exported variable: the pre-#5673 behaviour is unchanged."""
+    with tempfile.TemporaryDirectory() as td:
+        proc, _ = _run_sync(Path(td), _MIGRATED_LOCAL, template=_MIGRATED_TEMPLATE)
+        assert proc.returncode == 1
+        assert "MISSING API KEYS" in proc.stderr
+        assert "glm-5.3" in proc.stderr and "swift-1.5-27b" in proc.stderr

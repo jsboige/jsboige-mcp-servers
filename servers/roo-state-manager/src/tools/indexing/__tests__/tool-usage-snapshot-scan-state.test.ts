@@ -184,6 +184,98 @@ describe('save_snapshot and trend_report — the scan state of a snapshot (#2091
 		expect(snapshot.snapshot_metadata.state).toBe('fresh');
 	});
 
+	// ms#2319 review, point 2: the file name is per machine and per day, so two
+	// save_snapshot the same day write the same file. A partial scan replacing a
+	// complete snapshot took the seat's comparison point for the week away.
+	const todaysSnapshot = () => `${os.hostname().toLowerCase()}-${new Date().toISOString().slice(0, 10)}.json`;
+	const save = () => call({ action: 'save_snapshot', start_date: '2026-05-19', end_date: '2026-05-21' });
+	/** One readable transcript, plus one nobody can read: the pass cannot complete. */
+	const anIncompleteDay = async (): Promise<void> => {
+		await writeSession(projDir, 'good.jsonl', [
+			assistantToolUse('2026-05-20T10:00:00Z', [{ id: 'a1', name: 'Bash' }]),
+			userResult('a1'),
+		]);
+		const hole = await writeSession(projDir, 'hole.jsonl', [
+			assistantToolUse('2026-05-20T11:00:00Z', [{ id: 'h1', name: 'Grep' }]),
+			userResult('h1'),
+		]);
+		await becomeADirectory(hole);
+	};
+
+	test('a partial scan never replaces the complete snapshot of the same day: the file stays, the answer says so', async () => {
+		await writeSession(projDir, 'good.jsonl', [
+			assistantToolUse('2026-05-20T10:00:00Z', [{ id: 'a1', name: 'Bash' }, { id: 'a2', name: 'Read' }]),
+			userResult('a1'),
+			userResult('a2'),
+		]);
+		const first = JSON.parse((await save()).content[0].text);
+		expect(first.status).toBe('saved');
+		const complete = await fs.readFile(first.path, 'utf-8');
+
+		// The day goes on: a transcript nobody can read appears.
+		const hole = await writeSession(projDir, 'hole.jsonl', [
+			assistantToolUse('2026-05-20T12:00:00Z', [{ id: 'h1', name: 'Grep' }]),
+			userResult('h1'),
+		]);
+		await becomeADirectory(hole);
+
+		const second = JSON.parse((await save()).content[0].text);
+		expect(second.status).toBe('saved-partial');
+		expect(second.state).toBe('partial');
+		expect(second.filename).toBe(first.filename);
+		// The measurement of the partial pass is still answered…
+		expect(second.total_tool_calls).toBe(2);
+		// …but it is not what the day keeps: the complete snapshot is intact, byte for byte.
+		expect(await fs.readFile(second.path, 'utf-8')).toBe(complete);
+		const kept = JSON.parse(complete).snapshot_metadata;
+		expect(second.kept_existing).toEqual({ filename: first.filename, state: 'fresh', captured_at: kept.captured_at });
+		expect(second.note).toContain('Kept the complete snapshot');
+	});
+
+	test('a same-day snapshot from before #2091 (no state) is read as complete, and kept', async () => {
+		const today = todaysSnapshot();
+		await writeSnapshot(today, 100); // no state: legacy, complete — as trend_report reads it
+		await anIncompleteDay();
+
+		const saved = JSON.parse((await save()).content[0].text);
+		expect(saved.status).toBe('saved-partial');
+		expect(saved.filename).toBe(today);
+		const onDisk = JSON.parse(await fs.readFile(path.join(snapshotsDir, today), 'utf-8'));
+		expect(onDisk.total_tool_calls).toBe(100);
+		expect(onDisk.snapshot_metadata.snapshot_type).toBe('weekly_baseline');
+		expect(saved.kept_existing).toEqual({ filename: today, state: 'fresh', captured_at: onDisk.snapshot_metadata.captured_at });
+	});
+
+	test('a partial scan still replaces a partial snapshot of the same day; nothing is reported kept', async () => {
+		const today = todaysSnapshot();
+		await writeSnapshot(today, 50, 'partial');
+		await anIncompleteDay();
+
+		const saved = JSON.parse((await save()).content[0].text);
+		expect(saved.status).toBe('saved-partial');
+		expect(saved.kept_existing).toBeNull();
+		expect(saved.note).toBeUndefined();
+		const onDisk = JSON.parse(await fs.readFile(path.join(snapshotsDir, today), 'utf-8'));
+		expect(onDisk.total_tool_calls).toBe(1);
+		expect(onDisk.snapshot_metadata.state).toBe('partial');
+	});
+
+	test('a complete scan replaces a partial snapshot of the same day: the day ends comparable', async () => {
+		const today = todaysSnapshot();
+		await writeSnapshot(today, 50, 'partial');
+		await writeSession(projDir, 'good.jsonl', [
+			assistantToolUse('2026-05-20T10:00:00Z', [{ id: 'a1', name: 'Bash' }]),
+			userResult('a1'),
+		]);
+
+		const saved = JSON.parse((await save()).content[0].text);
+		expect(saved.status).toBe('saved');
+		expect(saved.kept_existing).toBeNull();
+		const onDisk = JSON.parse(await fs.readFile(path.join(snapshotsDir, today), 'utf-8'));
+		expect(onDisk.total_tool_calls).toBe(1);
+		expect(onDisk.snapshot_metadata.state).toBe('fresh');
+	});
+
 	test('trend_report compares around a partial snapshot and names it', async () => {
 		await writeSnapshot('seat-2026-05-13.json', 100); // before #2091: no state — legacy, compared
 		await writeSnapshot('seat-2026-05-20.json', 50, 'partial'); // undercounts: not a comparison point

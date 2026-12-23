@@ -7768,6 +7768,42 @@ def sk_child_env() -> dict:
     return env
 
 
+_DOTENV_MODULE = None
+
+
+def _dotenv_module():
+    """sk_agent_dotenv from THIS driver's tree (#5673).
+
+    Anchored on the driver file (harness/nb_coder/ -> ../.. = the sk-agent root
+    that ships the module), never on SK_DIR: SK_DIR is overridable per seat and
+    a seat checkout may predate the module (the preflight tests point it at a
+    tmp seat). Loaded by path so sys.path is not touched.
+    """
+    global _DOTENV_MODULE
+    if _DOTENV_MODULE is None:
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / "sk_agent_dotenv.py"
+        spec = importlib.util.spec_from_file_location("_nb_coder_sk_agent_dotenv", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _DOTENV_MODULE = mod
+    return _DOTENV_MODULE
+
+
+def load_seat_dotenv() -> list[str]:
+    """Fill os.environ from the .env beside SK_CONFIG (#5673): names, never values.
+
+    Called once at launch, before the preflight reads a credential and before
+    any child (sk-agent, verifier) inherits this environment. An exported
+    variable keeps priority; no .env means nothing changes. Fail-open: a
+    missing helper or unreadable file leaves the environment untouched.
+    """
+    try:
+        return _dotenv_module().load_config_dotenv(SK_CONFIG)
+    except (OSError, ImportError, AttributeError, ValueError):
+        return []
+
+
 async def kernel_memory_wait(kernel_name: str) -> bool:
     """True when a kernel may start. Waits while the gate reports the host's memory ROUGE or
     unreadable; False once the budget is spent. A gate that reports no memory level (remote
@@ -15130,6 +15166,9 @@ def main() -> int:
     if args.spec_mode == "run" and args.revise_from:
         ap.error("--spec-mode run has no effect with --revise-from: a revision re-plans "
                  "nothing, the spec turn would never run (declare --spec-mode skip)")
+    # #5673: the seat's keys may live in the .env beside SK_CONFIG; fill them
+    # before the preflight judges them and before any child inherits the env.
+    load_seat_dotenv()
     if args.max_stage >= 1:   # stage 0 is git-only: a claim must not require the MCP wiring
         _preflight(ap, args)
     if args.max_stage >= 5:   # stage 5 cuts the delivery branch: one of the same grain
