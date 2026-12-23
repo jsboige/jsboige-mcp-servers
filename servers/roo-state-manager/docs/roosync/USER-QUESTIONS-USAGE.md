@@ -57,7 +57,7 @@ un échec produit `success: false` **et** une cause nommée.
 | `collector-not-a-file` | le chemin désigné (surcharge ou dérivé) est un **dossier** |
 | `timeout` | le délai borné a expiré — le collecteur a été tué par l'action |
 | `collector-killed` | le collecteur a été tué par un signal, sans que le délai soit atteint |
-| `exit-not-zero` | le collecteur a rendu un exit ≠ 0 (`exitCode` ; `outputHead` = début de sa sortie, secrets masqués) |
+| `exit-not-zero` | le collecteur a rendu un exit ≠ 0 (`exitCode` ; `outputHead` = début de sa sortie, secrets masqués). Exception : exit 1 avec une vue qui porte `degraded_source` (lecture du miroir) est **servie**, `provenance.degraded: true` et son label (#5722) |
 | `invalid-json` | la sortie n'est pas du JSON exploitable, ou sans liste `lanes` |
 | `output-too-large` | la sortie a dépassé la borne tolérée (16 Mio cumulés sur `stdout` et `stderr`) |
 | `spawn-error` | l'enfant n'a pas pu être lancé |
