@@ -1928,6 +1928,30 @@ class TestConversationRunner:
         assert "error" in result
         assert "no agents" in result["error"].lower()
 
+    @pytest.mark.asyncio
+    async def test_run_rejected_conversation_refused_by_name(self):
+        """roo-extensions#5577: a conversation rejected at load is refused by name."""
+        config = make_v2_config(
+            models=[{"id": "m1", "base_url": "http://test", "model_id": "v1"}],
+            agents=[{"id": "a1", "model": "m1"}],
+            conversations=[
+                {
+                    "id": "broken-conv",
+                    "type": "sequential",
+                    "agents": ["a1"],
+                    "max_auto_invoke_attempts": 0,
+                }
+            ],
+        )
+        runner = ConversationRunner(config, {})
+        result = await runner.run("test prompt", conversation_id="broken-conv")
+        assert result.get("config_error") is True
+        assert "broken-conv" in result["error"]
+        assert "max_auto_invoke_attempts" in result["error"]
+        # the listing names the rejected entry too
+        listed = [c for c in runner.list_conversations() if c["id"] == "broken-conv"]
+        assert listed and "config_error" in listed[0]
+
 
 class TestConversationDescriptionBuilder:
     """Tests for build_run_conversation_description."""
