@@ -727,6 +727,9 @@ runs instead.
 - `reset_circuit_breaker`: resets the embeddings circuit breaker if armed — `diagnose`
   action only (#2634); the reset reports the previous state (see
   `services/task-indexer/VectorIndexer.ts`).
+- Secrets are masked at the exit of the tool (roo-extensions#5699), with the masker of the
+  dashboards and the messages: `<redacted…>` in a result means the source carried a value
+  of that form, or a value this server holds in its environment.
 
 ---
 

@@ -47,8 +47,12 @@ export const SECRET_PATTERNS: Array<[RegExp, string]> = [
         /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]*:[^\s/@]+@/gi,
         '$1<redacted>@',
     ],
+    // One start per run of name characters (roo-extensions#5699, same remedy as
+    // #5231 below): a match that starts inside a run also starts at its origin,
+    // so the lookbehind changes no verdict. Without it a 40 000 character run
+    // after a marker cost 3 s.
     [
-        /((?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|URL|URI|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)\s*[=:]\s*)['"]?[A-Za-z0-9_\-./+]{8,}['"]?/gi,
+        /(?<![A-Za-z0-9_])((?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|URL|URI|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)\s*[=:]\s*)['"]?[A-Za-z0-9_\-./+]{8,}['"]?/gi,
         '$1<redacted>',
     ],
 ];
