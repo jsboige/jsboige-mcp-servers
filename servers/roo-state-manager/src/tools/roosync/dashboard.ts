@@ -2583,6 +2583,201 @@ export function buildArchiveMessagesMarkdown(messages: IntercomMessage[]): strin
     .join('\n\n---\n\n');
 }
 
+/**
+ * #5015 — parse le corps d'une archive (après frontmatter) en messages, exact
+ * même contrat que `read_archive` (#1363 `[msg:]`, #1956 `[reply-to:]`/`[ack:]`,
+ * #4003 `[tags:]`). Extrait de `handleReadArchive` pour que le rejeu des
+ * archives `-fallback.md` relise les messages par la MÊME grammaire.
+ * Seuls les blocs qui COMMENCENT par `### [` sont des messages : le préambule
+ * (titre, statut archivé, sections `##`) est ignoré — un `### [` cité dans le
+ * statut n'est pas un message.
+ */
+export function parseArchiveMessagesFromMarkdown(markdownContent: string): IntercomMessage[] {
+  const messages: IntercomMessage[] = [];
+  // Split on message headers instead of `---` to avoid content interference
+  // Legacy format `### [ts] machine|workspace [TAGS]` is still parsed (tags discarded).
+  const messageBlocks = markdownContent.split(/(?=^### \[)/m).filter(b => b.trim());
+  for (const rawBlock of messageBlocks) {
+    const block = rawBlock.replace(/\n---\s*$/, '').trim();
+    if (!block.startsWith('### [')) continue;
+    // v3 (#1363) + #1956: parse header then metadata lines.
+    // Le groupe optionnel de tags legacy prend une ESPACE LITTÉRALE, comme le
+    // parseur principal (dashboard-markdown.ts). Un `\s+` franchit le retour
+    // à la ligne et absorbe la ligne `[msg: <id>]` qui suit immédiatement le
+    // header (forme émise par buildArchiveMessagesMarkdown) : l'id persisté
+    // était régénéré à la lecture, et un `scope: <messageId>` ne résolvait
+    // plus une fois l'escalade archivée (signal r1210, 24/11).
+    const headerMatch = block.match(/### \[([^\]]+)\]\s+([^|]+)\|([^|\s]+)( \[[^\]]+\])?\n([\s\S]+)/);
+    if (headerMatch) {
+      const [, timestamp, machineId, workspace, , afterHeader] = headerMatch;
+      let persistedId: string | undefined;
+      let replyTo: string | undefined;
+      let persistedTags: string[] | undefined;
+      let remaining = afterHeader;
+
+      const msgMatch = remaining.match(/^\[msg: ([^\]]+)\]\n([\s\S]*)/);
+      if (msgMatch) { persistedId = msgMatch[1]; remaining = msgMatch[2]; }
+      const replyMatch = remaining.match(/^\[reply-to: ([^\]]+)\]\n([\s\S]*)/);
+      if (replyMatch) { replyTo = replyMatch[1]; remaining = replyMatch[2]; }
+      // Skip [ack:] for archive reading — not needed, but it MUST be stripped
+      // (emit order [msg:]→[reply-to:]→[ack:]→[tags:]): without this, the
+      // [tags:] anchor below misses and both meta lines leak into content.
+      // Mirrors the main parser (dashboard-markdown.ts #1956).
+      const ackMatch = remaining.match(/^\[ack: ([^\]]+)\]\n([\s\S]*)/);
+      if (ackMatch) { remaining = ackMatch[2]; }
+      // #4003 — [tags:] remonté pour la relecture a posteriori des archives
+      const tagsMatch = remaining.match(/^\[tags: ([^\]]+)\]\n([\s\S]*)/);
+      if (tagsMatch) {
+        const parsedTags = tagsMatch[1].split(',').map((t: string) => t.trim()).filter((t: string) => t !== '');
+        if (parsedTags.length > 0) persistedTags = parsedTags;
+        remaining = tagsMatch[2];
+      }
+
+      const content = remaining.replace(/^\n/, '').trim();
+      const msg: IntercomMessage = {
+        id: persistedId || generateMessageId(machineId, workspace),
+        timestamp,
+        author: { machineId, workspace },
+        content
+      };
+      if (replyTo) msg.reply_to = replyTo;
+      if (persistedTags) msg.tags = persistedTags;
+      messages.push(msg);
+    }
+  }
+  return messages;
+}
+
+/**
+ * #5015 — résultat d'un rejeu des résumés sur les archives `*-fallback.md`.
+ * `deadlineReached` : la passe s'est arrêtée au budget, des archives restent
+ * non résumées (elles seront reprises par la passe réussie suivante).
+ */
+export interface FallbackReplayOutcome {
+  replayed: string[];
+  failed: Array<{ archive: string; reason: string }>;
+  deadlineReached?: true;
+}
+
+/**
+ * #5015 — noms des archives de TRUNCATION FALLBACK d'une clé, dans l'ordre
+ * chronologique (le nom porte l'horodatage ISO tronqué à la seconde, `-fallback.md`
+ * le distingue des archives de passe réussie `${key}-${dateStr}.md`).
+ */
+export function listFallbackArchiveNames(names: string[], key: string): string[] {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${escapedKey}-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-fallback\\.md$`);
+  return names.filter((n) => re.test(n)).sort();
+}
+
+/**
+ * #5015 — marque une archive fallback comme résumée : `summaryReplayedAt` /
+ * `summaryReplayedBy` dans le frontmatter (le skippage des passes suivantes lit
+ * `summaryReplayedAt`), et section `## Résumé rejoué (#5015, <date>)` AVANT la
+ * section `## Statut avant condensation` (jamais en fin de fichier : tout ce qui
+ * suit un message est avalé par son corps au parsing `^### [`).
+ * Le résumé est échappé sur `^### [` comme un corps de message
+ * (buildArchiveMessagesMarkdown) pour qu'il ne fabrique pas un message factice.
+ * Contenu sans frontmatter → rendu inchangé.
+ */
+export function markFallbackArchiveSummarised(
+  content: string,
+  summary: string,
+  replayedAt: string,
+  replayedBy: string
+): string {
+  const fmMatch = content.match(/^---\n([\s\S]+?)\n---\n/);
+  if (!fmMatch) return content;
+  const stamp = yaml.dump({ summaryReplayedAt: replayedAt, summaryReplayedBy: replayedBy }).trim();
+  const marked = `---\n${fmMatch[1]}\n${stamp}\n---\n`;
+  const body = content.slice(fmMatch[0].length);
+  const escapedSummary = summary.trim().replace(/^### \[/gm, '\\#\\#\\# [');
+  const section = `\n## Résumé rejoué (#5015, ${replayedAt})\n\n${escapedSummary}\n\n---\n`;
+  const anchor = body.indexOf('\n## Statut avant condensation');
+  const newBody = anchor >= 0
+    ? body.slice(0, anchor) + section + body.slice(anchor)
+    : `${section}${body.replace(/^\n/, '')}`;
+  return marked + newBody;
+}
+
+/**
+ * #5015 — budget du rejeu : `FALLBACK_REPLAY_BUDGET_MS` s'il est un nombre positif,
+ * 120 000 ms sinon. Un `parseInt('abc')` rendrait `NaN` : `Date.now() >= NaN` est
+ * toujours faux et la limite de temps disparaîtrait (revue ai-01, 23/12).
+ */
+export function resolveFallbackReplayBudgetMs(raw: string | undefined): number {
+  const parsed = parseInt(raw ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 120000;
+}
+
+/**
+ * #5015 — rejoue le résumé des archives `*-fallback.md` NON résumées de `key`.
+ *
+ * Une passe ratée (LLM indisponible → executeTruncationFallback) conserve les
+ * messages en entier dans l'archive `-fallback.md` ; ce qui manque est leur
+ * résumé. À la passe RÉUSSIE suivante sur la même clé, l'outil relit chaque
+ * archive fallback non marquée, produit son résumé par le MÊME chemin LLM que la
+ * condensation (aucun maillon de plus dans la chaîne), et marque l'archive
+ * (`summaryReplayedAt`). Borné par `opts.passDeadlineMs` ; une erreur par
+ * archive n'arrête pas les autres et ne remonte jamais (jamais bloquant pour la
+ * passe de condensation en cours).
+ */
+export async function replayFallbackArchiveSummaries(
+  key: string,
+  opts?: { skipPrimary?: boolean; passDeadlineMs?: number }
+): Promise<FallbackReplayOutcome> {
+  const outcome: FallbackReplayOutcome = { replayed: [], failed: [] };
+  let archiveDir: string;
+  let names: string[];
+  try {
+    archiveDir = getArchiveDir();
+    names = await fs.readdir(archiveDir);
+  } catch {
+    return outcome;
+  }
+  for (const name of listFallbackArchiveNames(names, key)) {
+    if (opts?.passDeadlineMs !== undefined && Date.now() >= opts.passDeadlineMs) {
+      outcome.deadlineReached = true;
+      break;
+    }
+    try {
+      const archivePath = path.join(archiveDir, name);
+      const content = (await fs.readFile(archivePath, 'utf8')).replace(/\r\n/g, '\n');
+      const fmMatch = content.match(/^---\n([\s\S]+?)\n---\n/);
+      if (!fmMatch) { outcome.failed.push({ archive: name, reason: 'no-frontmatter' }); continue; }
+      // Déjà résumée par ce rejeu OU par backfill_fallback_summaries.py (`backfilledAt`) :
+      // les deux chemins paieraient sinon le même résumé deux fois.
+      if (/^(summaryReplayedAt|backfilledAt):/m.test(fmMatch[1])) continue;
+      const messages = parseArchiveMessagesFromMarkdown(content.slice(fmMatch[0].length));
+      // Lecture partielle (fichier tronqué) : réécrire l'archive avec les seuls messages
+      // lus perdrait les autres, et `summaryReplayedAt` empêcherait d'y revenir. Le compte
+      // attendu est déclaré dans l'en-tête (`messageCount`) : moins que lui = refus.
+      // `<` et non `!==` : une ligne `### [` citée dans le statut archivé peut compter
+      // comme un message de trop, ce n'est pas une perte.
+      const declared = Number((yaml.load(fmMatch[1]) as { messageCount?: unknown } | undefined)?.messageCount);
+      if (Number.isFinite(declared) && messages.length < declared) {
+        outcome.failed.push({ archive: name, reason: `partial-read:${messages.length}/${declared}` });
+        continue;
+      }
+      if (messages.length === 0) { outcome.failed.push({ archive: name, reason: 'no-messages' }); continue; }
+      const call = await generateLLMSummary(messages, { skipPrimary: opts?.skipPrimary, passDeadlineMs: opts?.passDeadlineMs });
+      if (!call.content) { outcome.failed.push({ archive: name, reason: `llm:${call.stats.finalOutcome}` }); continue; }
+      const failover = stripFailoverNotice(call.content);
+      if (failover.notice) stampServedBy(call.stats, failover.notice);
+      const summary = stripLeadingPreamble(failover.content).trim();
+      if (!summary) { outcome.failed.push({ archive: name, reason: 'empty-summary' }); continue; }
+      const updated = markFallbackArchiveSummarised(content, summary, new Date().toISOString(), getLocalMachineId());
+      await writeArchiveAtomically(archivePath, updated);
+      outcome.replayed.push(name);
+      logger.info('Fallback archive summary replayed (#5015)', { key, archive: name, messages: messages.length });
+    } catch (error) {
+      outcome.failed.push({ archive: name, reason: truncateError(safeErrorString(error)) });
+      logger.warn('Fallback archive summary replay failed (#5015)', { key, archive: name, error: safeErrorString(error) });
+    }
+  }
+  return outcome;
+}
+
 // ─── #4003 : sweep des staging .tmp orphelins ───
 
 /**
@@ -5735,6 +5930,8 @@ export interface CondenseAttemptInfo {
     summary?: LLMCallStats;
     status?: LLMCallStats;
   };
+  /** #5015: résumés rejoués sur les archives `*-fallback.md` de la clé. */
+  fallbackReplay?: FallbackReplayOutcome;
 }
 
 function newDiagnostic(phase: CondenseAttemptInfo['phase']): CondenseAttemptInfo {
@@ -9867,6 +10064,35 @@ ${archiveMessages}
   const archiveFileFailed = await writeArchiveOrProveInPg(key, archivePath, archiveContent, toArchive);
   if (!archiveFileFailed) {
     logger.info('Messages archivés', { key, count: toArchive.length, archivePath });
+  }
+
+  // #5015 — rejeu des résumés manquants : une passe RÉUSSIE est l'occasion de
+  // résumer ce qu'une passe ratée antérieure a archivé sans LLM (archive
+  // `*-fallback.md` non marquée). Budget propre à ce rejeu (la deadline de la
+  // passe est déjà consommée par status+summary) — 120 s par défaut : la réserve
+  // cloud retenue avant l'appel primaire monte jusqu'à 82 s (condenseCloudReserveMs),
+  // un budget de 60 s refusait l'appel primaire (`llm:budget-exhausted`, mesuré en
+  // test le 23/12). Jamais bloquant : la passe de condensation est acquise
+  // (archive écrite), un échec du rejeu est loggé seul. En production la passe
+  // est détachée (#4527) : ce temps n'est pas pris sur la réponse de l'append.
+  if (llmSummary) {
+    try {
+      const replayDeadlineMs = Date.now() + resolveFallbackReplayBudgetMs(process.env.FALLBACK_REPLAY_BUDGET_MS);
+      const replay = await replayFallbackArchiveSummaries(key, { skipPrimary: primaryCircuitOpen, passDeadlineMs: replayDeadlineMs });
+      if (replay.replayed.length > 0 || replay.failed.length > 0 || replay.deadlineReached) {
+        logger.info('Fallback archive summaries replayed (#5015)', {
+          key,
+          replayed: replay.replayed.length,
+          failed: replay.failed.length,
+          deadlineReached: replay.deadlineReached === true,
+        });
+      }
+      if (diagnostic && (replay.replayed.length > 0 || replay.failed.length > 0 || replay.deadlineReached)) {
+        diagnostic.fallbackReplay = replay;
+      }
+    } catch (error) {
+      logger.warn('Fallback archive replay failed — condensation pass unaffected (#5015)', { key, error: safeErrorString(error) });
+    }
   }
 
   // Créer les messages système de condensation
@@ -15057,60 +15283,9 @@ async function handleReadArchive(key: string, args: DashboardArgs, requestEcho: 
       messageCount: number;
     };
 
-    // Extraire les messages intercom
+    // Extraire les messages intercom (#5015 : parseur partagé avec le rejeu)
     const markdownContent = content.slice(frontmatterMatch[0].length);
-    const messages: IntercomMessage[] = [];
-
-    // Split on message headers instead of `---` to avoid content interference
-    // Legacy format `### [ts] machine|workspace [TAGS]` is still parsed (tags discarded).
-    const messageBlocks = markdownContent.split(/(?=^### \[)/m).filter(b => b.trim());
-    for (const rawBlock of messageBlocks) {
-      const block = rawBlock.replace(/\n---\s*$/, '').trim();
-      // v3 (#1363) + #1956: parse header then metadata lines.
-      // Le groupe optionnel de tags legacy prend une ESPACE LITTÉRALE, comme le
-      // parseur principal (dashboard-markdown.ts). Un `\s+` franchit le retour
-      // à la ligne et absorbe la ligne `[msg: <id>]` qui suit immédiatement le
-      // header (forme émise par buildArchiveMessagesMarkdown) : l'id persisté
-      // était régénéré à la lecture, et un `scope: <messageId>` ne résolvait
-      // plus une fois l'escalade archivée (signal r1210, 24/11).
-      const headerMatch = block.match(/### \[([^\]]+)\]\s+([^|]+)\|([^|\s]+)( \[[^\]]+\])?\n([\s\S]+)/);
-      if (headerMatch) {
-        const [, timestamp, machineId, workspace, , afterHeader] = headerMatch;
-        let persistedId: string | undefined;
-        let replyTo: string | undefined;
-        let persistedTags: string[] | undefined;
-        let remaining = afterHeader;
-
-        const msgMatch = remaining.match(/^\[msg: ([^\]]+)\]\n([\s\S]*)/);
-        if (msgMatch) { persistedId = msgMatch[1]; remaining = msgMatch[2]; }
-        const replyMatch = remaining.match(/^\[reply-to: ([^\]]+)\]\n([\s\S]*)/);
-        if (replyMatch) { replyTo = replyMatch[1]; remaining = replyMatch[2]; }
-        // Skip [ack:] for archive reading — not needed, but it MUST be stripped
-        // (emit order [msg:]→[reply-to:]→[ack:]→[tags:]): without this, the
-        // [tags:] anchor below misses and both meta lines leak into content.
-        // Mirrors the main parser (dashboard-markdown.ts #1956).
-        const ackMatch = remaining.match(/^\[ack: ([^\]]+)\]\n([\s\S]*)/);
-        if (ackMatch) { remaining = ackMatch[2]; }
-        // #4003 — [tags:] remonté pour la relecture a posteriori des archives
-        const tagsMatch = remaining.match(/^\[tags: ([^\]]+)\]\n([\s\S]*)/);
-        if (tagsMatch) {
-          const parsedTags = tagsMatch[1].split(',').map((t: string) => t.trim()).filter((t: string) => t !== '');
-          if (parsedTags.length > 0) persistedTags = parsedTags;
-          remaining = tagsMatch[2];
-        }
-
-        const content = remaining.replace(/^\n/, '').trim();
-        const msg: IntercomMessage = {
-          id: persistedId || generateMessageId(machineId, workspace),
-          timestamp,
-          author: { machineId, workspace },
-          content
-        };
-        if (replyTo) msg.reply_to = replyTo;
-        if (persistedTags) msg.tags = persistedTags;
-        messages.push(msg);
-      }
-    }
+    const messages = parseArchiveMessagesFromMarkdown(markdownContent);
 
     return {
       success: true,

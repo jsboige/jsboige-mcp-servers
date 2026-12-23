@@ -145,6 +145,22 @@ Paths are relative to `servers/roo-state-manager/`.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
+- A successful condensation replays the summaries a failed pass never wrote
+  (#5015): the `append` result's `condenseDiagnostic[].fallbackReplay` lists the
+  `*-fallback.md` archives of the same key that received their summary
+  (`replayed`), those that did not and why (`failed`), and `deadlineReached`
+  when the replay budget ran out — the next successful pass picks them up again.
+  A replayed archive carries `summaryReplayedAt` / `summaryReplayedBy` in its
+  frontmatter and a `## Résumé rejoué (#5015, …)` section before the archived
+  status; `read_archive` still returns the original messages. An archive already
+  marked `summaryReplayedAt` or `backfilledAt` (written by
+  `scripts/roosync/backfill_fallback_summaries.py`) is skipped. Only archives
+  present in the local archive directory are replayed, one LLM call each
+  (`FALLBACK_REPLAY_BUDGET_MS`, default 120 s; a non-positive or unreadable value
+  keeps 120 s). A partial read — fewer messages parsed than the header's
+  `messageCount` declares — is refused (`partial-read:<read>/<declared>`) and the
+  file is left untouched, so a truncated read can never rewrite the archive
+  without the missing messages.
 - `census` (#5002) reads the archived journal rows carrying the given tags — as a tag or
   as the leading `[TAG]` token of the body (`leadingTokens: true`) — of any age.
   `success: false` with `pgCensusWindow` when PG did not answer; never a partial list.
