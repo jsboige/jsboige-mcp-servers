@@ -9,7 +9,32 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { stripFailoverNotice, stripLeadingPreamble, stripSummaryPreamble } from '../dashboard.js';
+import { stripFailoverNotice, stripLeadingPreamble, stripSummaryPreamble, stripTrailingSessionNotice } from '../dashboard.js';
+
+// Verbatim notice from workspace-claudish archive 2026-12-22T11-58-09.
+const SESSION_NOTICE = "[claudish] You are serving this session as Qwen prepaid (`qwen-token-plan@deepseek-v4.1-flash-1214`) — the 3rd fallback of the `sonnet` cascade, for this request only. The nominal Sonnet model did not serve this request (HTTP 429 on the nominal attempt). The 1st and 2nd fallbacks did not serve this request either. This substitution recorded no failure state; it says nothing about the availability of any model beyond this request. Capability is roughly equivalent to the nominal Sonnet model's.";
+
+describe('#5106 trailing session notice', () => {
+  it('removes the archived glued notice', () => {
+    expect(stripTrailingSessionNotice(`- Suite planifiée.${SESSION_NOTICE}`)).toBe('- Suite planifiée.');
+  });
+  it('removes the notice on its own line with trailing blanks', () => {
+    expect(stripTrailingSessionNotice(`Résumé\n${SESSION_NOTICE}\n\n`)).toBe('Résumé');
+  });
+  it('keeps a backtick quotation in the middle', () => {
+    const text = `Exemple : \`[claudish] You are serving this session as …\` puis la suite.`;
+    expect(stripTrailingSessionNotice(text)).toBe(text);
+  });
+  it('keeps a quoted notice at the end', () => {
+    const text = `Exemple : \`\`${SESSION_NOTICE}\`\``;
+    expect(stripTrailingSessionNotice(text)).toBe(text);
+  });
+  it('keeps ordinary following text and notice-free summaries byte for byte', () => {
+    for (const text of [`Résumé ${SESSION_NOTICE} Suite ordinaire.`, 'Résumé sans notice  \n']) {
+      expect(stripTrailingSessionNotice(text)).toBe(text);
+    }
+  });
+});
 
 const EM = '—'; // em dash, as the hub emits it
 

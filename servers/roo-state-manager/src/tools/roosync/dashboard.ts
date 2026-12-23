@@ -8773,6 +8773,23 @@ function parseFailoverNotice(block: string[]): HubFailoverNotice {
   return { fallbackReason: 'failover-active (no served-model line)' };
 }
 
+// The measured third notice can be glued to the preceding summary line. Require
+// its complete observed ending: an opener alone may be a quotation or ordinary text.
+export function stripTrailingSessionNotice(text: string): string {
+  const opener = '[claudish] You are serving this session as ';
+  const start = text.lastIndexOf(opener);
+  if (start < 0) return text;
+  const prefix = text.slice(0, start);
+  const line = prefix.slice(prefix.lastIndexOf('\n') + 1);
+  // Do not mistake a quoted example for a hub notice.
+  if ((line.match(/`/g)?.length ?? 0) % 2 !== 0 ||
+      (line.match(/"/g)?.length ?? 0) % 2 !== 0 ||
+      /['“‘]$/.test(line)) return text;
+  const suffix = text.slice(start);
+  if (!/^\[claudish\] You are serving this session as [^\r\n]+\. Capability is roughly equivalent to the nominal [^\r\n]+ model's\.\s*$/.test(suffix)) return text;
+  return prefix.trimEnd();
+}
+
 /**
  * #5106 — remove the hub's failover banner — and, since R3, its "Nominal model
  * restored" notice — from an LLM output and return the facts a failover banner
@@ -9046,7 +9063,7 @@ async function condenseIntercom(
   // written as STATUS/SUMMARY content, and keep what it said as structured
   // telemetry. Both legs can carry their own banner (they are separate calls).
   const statusFailover = newStatus !== null ? stripFailoverNotice(newStatus) : null;
-  const summaryFailover = llmSummary !== null ? stripFailoverNotice(llmSummary) : null;
+  const summaryFailover = llmSummary !== null ? stripFailoverNotice(stripTrailingSessionNotice(llmSummary)) : null;
   if (statusFailover) { newStatus = statusFailover.content; if (statusFailover.notice) stampServedBy(statusCall.stats, statusFailover.notice); }
   // The summary also sheds any preamble before its first heading (arbitration 05/12).
   if (summaryFailover) { llmSummary = stripLeadingPreamble(summaryFailover.content); if (summaryFailover.notice) stampServedBy(summaryCall.stats, summaryFailover.notice); }
@@ -9216,7 +9233,7 @@ async function condenseIntercom(
     llmSummary = summaryPreScrub.scrubbed;
   }
   {
-    const guard = stripFailoverNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled()));
+    const guard = stripFailoverNotice(stripTrailingSessionNotice(await condenseTextIfTooLarge(llmSummary, MAX_SUMMARY_SIZE_BYTES, 'Summary', passDeadlineMs, SUMMARY_REQUIRED_SECTIONS, summaryCloudFirstEnabled())));
     llmSummary = guard.content;
     if (guard.notice && !summaryCall.stats.servedBy) stampServedBy(summaryCall.stats, guard.notice);
     // #5106 review — the guard makes its OWN LLM call, and a model answering that
