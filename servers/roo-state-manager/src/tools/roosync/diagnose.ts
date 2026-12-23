@@ -833,7 +833,9 @@ function memoryForHealth(workerA: WorkerAReading, own: ProcessMemoryMb): { block
         summary: `Memory: ${mine}; Worker A leader ` + (published && memory
             ? `(PID ${published.pid}) ${formatMemory(memory)}, published ${formatAge(published.ageMs)} ago${published.stale ? ' — STALE' : ''}` +
                 (published.fromCurrentLeader === false ? ` — PREVIOUS leader, the lock is now held by PID ${workerA.lockPid}` : '')
-            : `${workerA.lockPid !== null ? `(PID ${workerA.lockPid}) ` : ''}NOT MEASURED (it published no memory)`),
+            : workerA.lockPid !== null
+                ? `(PID ${workerA.lockPid}) NOT MEASURED (it published no memory)`
+                : 'NOT MEASURED (no readable leader lock, no published memory)'),
     };
 }
 

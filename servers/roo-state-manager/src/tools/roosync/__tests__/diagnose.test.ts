@@ -846,6 +846,16 @@ describe('roosync_diagnose', () => {
       expect(result.data.messageAppends).toMatchObject({ status: 'counted', ...LEADER_COUNTS });
     });
 
+    it('roo-extensions#5670: without a leader lock the sentence names no process', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({ lockPid: null, thisProcessIsLeader: false, published: null });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect((result.data.memoryMb as any).leader).toBeNull();
+      expect(result.message).toContain('Worker A leader NOT MEASURED (no readable leader lock, no published memory)');
+    });
+
     it('roo-extensions#5670: the leader answers with its own live memory, not with a published one', async () => {
       stubHealthCache();
       vi.mocked(readWorkerAStatus).mockResolvedValue({
