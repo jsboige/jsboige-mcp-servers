@@ -593,7 +593,12 @@ export function findUnrepresentableNotes(payload: CascadePayload): CascadeUnrepr
 function splitChain(key: string, value: string): string[] {
     if (value.trim() === '') return [];
     const parts = value.split('>').map((s) => s.trim());
-    return /_(NOTE|RESET)$/.test(key) ? parts : parts.filter((s) => s !== '');
+    return isPositionalKey(key) ? parts : parts.filter((s) => s !== '');
+}
+
+/** Clés dont le runtime garde les cases vides (`splitStepNotes`, `parseStepResets`). */
+function isPositionalKey(key: string): boolean {
+    return /_(NOTE|RESET)$/.test(key);
 }
 
 /**
@@ -604,10 +609,15 @@ function splitChain(key: string, value: string): string[] {
  * vides, alors que le canon ne rend que les clés INFORMATIVES
  * (`renderCascadeEnv`). Une clé présente-vide n'est pas une valeur — c'est
  * l'absence de valeur.
+ *
+ * Même règle pour les cases vides de QUEUE d'une valeur positionnelle : le
+ * canon vif porte `note>>>>` et `RESET=>>>>`, le runtime n'y lit que la note,
+ * et `renderCascadeEnv` ne les écrit pas.
  */
-function blankAsNull(value: string | null): string | null {
+function blankAsNull(key: string, value: string | null): string | null {
     if (value === null) return null;
-    return value.trim() === '' ? null : value;
+    const informative = isPositionalKey(key) ? value.replace(/[\s>]+$/, '') : value;
+    return informative.trim() === '' ? null : informative;
 }
 
 /**
@@ -640,7 +650,7 @@ export function compareCascadeEnv(
     for (const key of [...keys].sort()) {
         const before = Object.prototype.hasOwnProperty.call(seatEnv, key) ? seatEnv[key] : null;
         const after = Object.prototype.hasOwnProperty.call(sourceEnv, key) ? sourceEnv[key] : null;
-        if (blankAsNull(before) === blankAsNull(after)) {
+        if (blankAsNull(key, before) === blankAsNull(key, after)) {
             unchanged += 1;
             continue;
         }

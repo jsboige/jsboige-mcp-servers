@@ -454,7 +454,8 @@ Paths are relative to `servers/roo-state-manager/`.
     placeholder for a step without a note; older runtimes filtered empty slots. The claudish
     version of the other seats is NOT measured here — the model follows main.
   - The writer keeps the empty slots (`a>>c`, `>b`) and drops the trailing ones, so a note
-    stays on its step; a canon without a hole keeps the same value.
+    stays on its step; a canon without a hole keeps the same value. The comparison reads
+    trailing empty slots (`note>>>>`, `RESET=>>>>`) as absent, as the runtime does.
   - Reported today: a note that itself contains `>` (the runtime splits it) and the notes it
     pushes onto another step.
   - The field is ABSENT when every note is read as written, and it never moves a verdict.

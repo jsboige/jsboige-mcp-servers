@@ -211,8 +211,7 @@ describe('#4427 PR2 — rendu fidèle à la grammaire du runtime (failover.ts)',
         expect(env[`${CASCADE_ENV_PREFIX}SONNET_LABEL`]).toBe('Mistral GLM>Kimi K3');
         // DIRECTION : la première est le défaut 'degraded', la seconde 'lateral'.
         expect(env[`${CASCADE_ENV_PREFIX}SONNET_DIRECTION`]).toBe('degraded>lateral');
-        // NOTE scalaire : un préfixe contigu (l'écrivain s'arrête au trou ;
-        // l'écriture positionnelle `a>>c` est un grain de suivi).
+        // NOTE au seul barreau 0 : les cases vides de queue ne s'écrivent pas.
         expect(env[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('pas de thinking, raisonne en clair');
         // HAIKU n'a ni label déclaré ni direction ≠ défaut, ni note, ni reset.
         expect(env[`${CASCADE_ENV_PREFIX}HAIKU_LABEL`]).toBeUndefined();
@@ -473,6 +472,16 @@ describe('#4427 PR2 — comparaison de VALEURS (pas de comptes)', () => {
         // Un seul barreau change : les autres gardent leur indice malgré le trou.
         const [filled] = compareCascadeEnv({ [key]: 'a>b>c' }, { [key]: 'a>>c' }).changes;
         expect(filled.elements).toEqual([{ index: 1, before: null, after: 'b' }]);
+    });
+
+    test('cases vides de QUEUE d’une valeur positionnelle : même lecture, donc aucune divergence', () => {
+        const note = `${CASCADE_ENV_PREFIX}SONNET_NOTE`;
+        const reset = `${CASCADE_ENV_PREFIX}SONNET_RESET`;
+        const same = compareCascadeEnv({ [note]: 'a>>c' }, { [note]: 'a>>c>>', [reset]: '>>>>' });
+        expect(same.changes).toEqual([]);
+        expect(same.unchanged).toBe(2);
+        // Une case vide de TÊTE, elle, déplace la note : c'est une divergence.
+        expect(compareCascadeEnv({ [note]: '>a' }, { [note]: 'a>' }).changes).toHaveLength(1);
     });
 
     test('changement de MÊME cardinalité : modified, cardinalité constante, élément indexé', () => {

@@ -400,7 +400,7 @@ describe('notes non représentables — rapportées, jamais inventées', () => {
             env_path: envPath,
             now: T0,
         })) as Record<string, unknown>;
-        expect(JSON.stringify(compared.changes ?? [])).not.toContain('SONNET_NOTE');
+        expect(compared.written).toMatchObject({ aligned: true });
     });
 
     test('contrôle négatif : une note de TÊTE est écrite, et rien n’est rapporté', async () => {
