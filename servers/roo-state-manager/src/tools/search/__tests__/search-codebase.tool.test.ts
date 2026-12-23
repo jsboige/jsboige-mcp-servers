@@ -3544,6 +3544,29 @@ describe('#3344 transport resilience + hash convergence', () => {
 			expect(mockReadFileSync).not.toHaveBeenCalled();
 		});
 
+		test('expandHitBlock: a .py hit is served whole although its body holds a dict', () => {
+			// The dict line used to cut the block; with the .py path the whole declaration is served.
+			const content = [
+				'def load(path):',
+				'    opts = {"mode": "r"}',
+				'    with open(path) as f:',
+				'        return parse(f, opts)',
+				'',
+				'def save(path, opts):',
+				'    return None'
+			].join('\n');
+			mockReadFileSync.mockReturnValue(content);
+			const cache = new Map<string, string[] | null>();
+			// Anchor on the dict line (1-based line 2).
+			const out = expandHitBlock('src/loader.py', 2, '    opts = {"mode": "r"}', '/ws', cache);
+			expect(out).not.toBeNull();
+			expect(out!.startLine).toBe(1);
+			expect(out!.endLine).toBe(4);
+			expect(out!.matchStartLine).toBe(2);
+			expect(out!.text).toContain('def load(path):');
+			expect(out!.text).toContain('return parse(f, opts)');
+		});
+
 		test('computeBlockRange: braceless language (python def) closes on dedent', () => {
 			const py = [
 				'import os',
@@ -3554,8 +3577,9 @@ describe('#3344 transport resilience + hash convergence', () => {
 				'',
 				'x = 3'
 			];
-			// anchor on 'b = 2' (idx 4) → block = def run() .. idx 4 (blank line at 5 stops it)
-			const range = computeBlockRange(py, 4);
+			// anchor on 'b = 2' (idx 4) → block = def run() .. idx 4 (the dedent at 'x = 3' ends it,
+			// the blank line at 5 is walked back over)
+			const range = computeBlockRange(py, 4, 'src/run.py');
 			expect(range).toEqual({ startIdx: 2, endIdx: 4 });
 		});
 
@@ -3660,8 +3684,8 @@ describe('#3344 transport resilience + hash convergence', () => {
 			];
 			// Before: the parameter lines set the body indent (4) and `):` dedented below it — the block
 			// was the 3-line signature head, and a body anchor fell to the window below the blank.
-			expect(computeBlockRange(py, 6)).toEqual({ startIdx: 0, endIdx: 7 });
-			expect(computeBlockRange(py, 1)).toEqual({ startIdx: 0, endIdx: 7 });
+			expect(computeBlockRange(py, 6, 'src/run.py')).toEqual({ startIdx: 0, endIdx: 7 });
+			expect(computeBlockRange(py, 1, 'src/run.py')).toEqual({ startIdx: 0, endIdx: 7 });
 		});
 
 		test('computeBlockRange: a PowerShell param block is a signature — the block runs to the first brace group after it', () => {
@@ -3886,15 +3910,16 @@ describe('#3344 transport resilience + hash convergence', () => {
 				'def _gate_manager(agent=None):',                                                 // idx 7
 				'    return build()'
 			];
-			// The walk of a braceless declaration closes on the dedent of the closing parenthesis: that line
-			// is left out, as before the signature walk existed — no regression is the goal, not a better cut.
-			expect(computeBlockRange(py, 1)).toEqual({ startIdx: 0, endIdx: 3 });
+			// The Python grammar ends the block just before the next declaration: the closing parenthesis
+			// line (idx 4) belongs to the call the one-line body opened, so the right end is THAT line —
+			// the old brace walk left it out (endIdx 3).
+			expect(computeBlockRange(py, 1, 'sk-agent/test_rate_limit.py')).toEqual({ startIdx: 0, endIdx: 4 });
 		});
 
 		test('computeBlockRange: a Python def whose parameter list stays open is still a multi-line signature', () => {
-			// Guard of `defHeaderClosedOnLine`: a colon met inside a bracket (a default value, a lambda) or
-			// after a comment marker does not close the header. The blank line makes the fallback window
-			// differ from the block, so an over-firing guard fails.
+			// A colon inside a bracket (a default value, a lambda) or after a comment marker starts no
+			// statement: the parameter list stays open over the next line and the body below belongs to
+			// the def. The blank line makes the fallback window differ from the block, so a wrong cut fails.
 			const py = [
 				'def build(config: dict = {"mode": "fast"}, factory=lambda value: value,  # noqa: C901',   // idx 0
 				'        fallback=None):',                                                     // idx 1
@@ -3903,7 +3928,7 @@ describe('#3344 transport resilience + hash convergence', () => {
 				'',                                                                            // idx 4
 				'    return fallback',                                                         // idx 5 — ANCHOR
 			];
-			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 0, endIdx: 5 });
+			expect(computeBlockRange(py, 5, 'src/build.py')).toEqual({ startIdx: 0, endIdx: 5 });
 		});
 
 		test('computeBlockRange: a Python def whose body sits on the line that closes its signature ends there', () => {
@@ -3930,14 +3955,14 @@ describe('#3344 transport resilience + hash convergence', () => {
 			'class Other:',                                  // idx 15
 			'    pass'                                       // idx 16
 			];
-			expect(computeBlockRange(py, 2)).toEqual({ startIdx: 2, endIdx: 5 });
-			expect(computeBlockRange(py, 5)).toEqual({ startIdx: 2, endIdx: 5 });
+			expect(computeBlockRange(py, 2, 'anyio/abc/_tasks.py')).toEqual({ startIdx: 2, endIdx: 5 });
+			expect(computeBlockRange(py, 5, 'anyio/abc/_tasks.py')).toEqual({ startIdx: 2, endIdx: 5 });
 		});
 
 		test('computeBlockRange: a Python def whose signature closes with a trailing comment still walks its body', () => {
-			// Guard of `defBodyOnSignatureCloseLine`: what follows the header's colon is a comment, the body
-			// starts below. The blank line makes the fallback window differ from the block, so an over-firing
-			// guard fails.
+			// What follows the header's colon is a comment, so the body starts below and the blank line
+			// inside it does not end the block. The blank line makes the fallback window differ from the
+			// block, so a wrong cut fails.
 			const py = [
 			'def load(',                                  // idx 0
 			'    path: str,',                             // idx 1
@@ -3947,7 +3972,208 @@ describe('#3344 transport resilience + hash convergence', () => {
 			'',                                          // idx 5
 			'    return {}',                              // idx 6 — ANCHOR
 			];
-			expect(computeBlockRange(py, 6)).toEqual({ startIdx: 0, endIdx: 6 });
+			expect(computeBlockRange(py, 6, 'src/loader.py')).toEqual({ startIdx: 0, endIdx: 6 });
+		});
+
+		test('computeBlockRange: a dict in a Python body does not cut the block (.py path)', () => {
+			// The defect: the brace walk closed the block on the dict line. The Python grammar ends
+			// it just before the next declaration, and the blank line is walked back over.
+			const py = [
+				'def load(path):',               // idx 0
+				'    opts = {"mode": "r"}',      // idx 1 — ANCHOR, the dict that used to cut the block
+				'    with open(path) as f:',
+				'        return parse(f, opts)', // idx 3
+				'',                              // idx 4
+				'def save(path, opts):',         // idx 5 — bounds the block
+				'    return None'
+			];
+			expect(computeBlockRange(py, 1, 'src/loader.py')).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a brace inside a Python string does not cut the block', () => {
+			// The braces sit inside a single-quoted string: not brackets — and the old brace walk
+			// still closed the block on this line (its `opened` flag).
+			const py = [
+				'def check(output):',                        // idx 0
+				'    if output.startswith(\'{"error"}\'):',   // idx 1 — ANCHOR
+				'        return True',
+				'    return False',                          // idx 3
+				'',
+				'x = 1'
+			];
+			expect(computeBlockRange(py, 1, 'src/check.py')).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a multi-line dict whose closing brace sits at the declaration indentation', () => {
+			// The `}` at column 0 is inside the open bracket — not a dedent, not a statement.
+			const py = [
+				'def load(path):',          // idx 0
+				'    opts = {',             // idx 1
+				'        "mode": "r",',     // idx 2 — ANCHOR
+				'}',                        // idx 3 — closing brace at the declaration's indentation
+				'    return opts',          // idx 4
+				'',
+				'x = 1'
+			];
+			expect(computeBlockRange(py, 2, 'src/loader.py')).toEqual({ startIdx: 0, endIdx: 4 });
+		});
+
+		test('computeBlockRange: a triple-quoted string with unindented lines and a fake def inside', () => {
+			// `def fake():` is string content: an open string over a line means it starts no
+			// statement — so it is neither a declaration nor a dedent ending the real one.
+			const py = [
+				'def real():',     // idx 0
+				'    s = """',     // idx 1
+				'def fake():',     // idx 2 — unindented, inside the string
+				'    pass',        // idx 3 — ANCHOR
+				'"""',             // idx 4
+				'    return s',    // idx 5
+				'',
+				'x = 1'
+			];
+			expect(computeBlockRange(py, 3, 'src/real.py')).toEqual({ startIdx: 0, endIdx: 5 });
+		});
+
+		test('computeBlockRange: an unindented comment in the middle of a Python body does not end the block', () => {
+			// Comment-only lines never end a block, whatever their indentation.
+			const py = [
+				'def f():',               // idx 0
+				'    a = 1',
+				'# unindented comment',   // idx 2
+				'    b = 2',              // idx 3 — ANCHOR
+				'x = 1'
+			];
+			expect(computeBlockRange(py, 3, 'src/f.py')).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a body comment indented deeper than the declaration stays in the block', () => {
+			// The walk-back trims comment-only lines only at or below the declaration's indent.
+			const py = [
+				'def f():',                    // idx 0
+				'    a = 1',
+				'    # trailing body comment', // idx 2 — ANCHOR, deeper than the declaration
+				'x = 1'
+			];
+			expect(computeBlockRange(py, 2, 'src/f.py')).toEqual({ startIdx: 0, endIdx: 2 });
+		});
+
+		test('computeBlockRange: a nested def followed by outer code serves the outer function', () => {
+			// The innermost declaration CONTAINING the anchor wins: the nested def's block closes
+			// before the outer code, so the anchor belongs to the outer function — not to the
+			// blank-line window that starts at the blank above it.
+			const py = [
+				'def outer():',       // idx 0
+				'    def inner():',   // idx 1
+				'        return 1',
+				'',                   // idx 3
+				'    x = 2',          // idx 4 — ANCHOR, outer code after the nested def
+				'    return x',       // idx 5
+				'',
+				'y = 3'
+			];
+			expect(computeBlockRange(py, 4, 'src/outer.py')).toEqual({ startIdx: 0, endIdx: 5 });
+		});
+
+		test('computeBlockRange: a backslash continuation line does not start a statement', () => {
+			// The unindented `2` continues the previous line — without the carried backslash it
+			// would read as a column-0 statement and cut the block above the anchor.
+			const py = [
+				'def f():',             // idx 0
+				'    total = 1 + \\',    // idx 1 — backslash continuation
+				'2',                    // idx 2 — unindented continuation line
+				'    return total',     // idx 3 — ANCHOR
+				'y = 1'
+			];
+			expect(computeBlockRange(py, 3, 'src/f.py')).toEqual({ startIdx: 0, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a class attribute after the first method belongs to the class block', () => {
+			// The first method's block closes before the attribute; the innermost declaration
+			// containing the anchor is the class itself.
+			const py = [
+				'class Greeter:',            // idx 0
+				'    def hello(self):',      // idx 1
+				'        return "hi"',
+				'',
+				'    kind = "friendly"',     // idx 4 — ANCHOR, class attribute after the first method
+				'',
+				'    def bye(self):',        // idx 6
+				'        return "bye"',
+				'y = 1'
+			];
+			expect(computeBlockRange(py, 4, 'src/greeter.py')).toEqual({ startIdx: 0, endIdx: 7 });
+		});
+
+		test('computeBlockRange: an unclosed bracket still terminates with a range containing the anchor', () => {
+			// Not valid Python: the bracket never closes, so no later line starts a statement.
+			// The walk-back must not cross the blank lines the open bracket runs through.
+			const py = [
+				'def load(path):',       // idx 0
+				'    opts = {',          // idx 1 — never closed
+				'        "mode": "r",',  // idx 2 — ANCHOR
+				'',
+				''
+			];
+			expect(computeBlockRange(py, 2, 'src/broken.py')).toEqual({ startIdx: 0, endIdx: 4 });
+		});
+
+		test('computeBlockRange: a comment above the next Python declaration belongs to that one, and a comment opens neither bracket nor string', () => {
+			// The comment at the declaration's indentation is walked back over. Read as code, the
+			// `(` of the trailing comment would open a bracket, its apostrophe a string.
+			const py = [
+				'def f():',                          // idx 0
+				'    a = 1  # (doesn\'t matter',    // idx 1
+				'    return a',                      // idx 2 — ANCHOR
+				'',
+				'# --- helpers ---',                 // idx 4 — introduces `g`
+				'def g():',                          // idx 5
+				'    return 2'
+			];
+			expect(computeBlockRange(py, 2, 'src/f.py')).toEqual({ startIdx: 0, endIdx: 2 });
+			expect(computeBlockRange(py, 6, 'src/f.py')).toEqual({ startIdx: 5, endIdx: 6 });
+		});
+
+		test('computeBlockRange: a quote left open on a Python line does not swallow the rest of the file', () => {
+			// A file saved mid-edit: a single-quoted string cannot cross the end of its line.
+			const py = [
+				'def f():',
+				'    a = "unterminated',   // idx 1
+				'    return a',            // idx 2 — ANCHOR
+				'def g():',                // idx 3
+				'    return 2'
+			];
+			expect(computeBlockRange(py, 2, 'src/f.py')).toEqual({ startIdx: 0, endIdx: 2 });
+		});
+
+		test('computeBlockRange: Python indentation counts a tab up to the next multiple of 8, and `.PY` is Python', () => {
+			// The method is indented by 4 spaces, its body by one tab: 8 columns, deeper than the method.
+			const py = [
+				'class A:',               // idx 0
+				'    def f(self):',       // idx 1
+				'\topts = {"k": 1}',      // idx 2 — ANCHOR
+				'\treturn opts',          // idx 3
+				'x = 1'
+			];
+			expect(computeBlockRange(py, 2, 'SRC/A.PY')).toEqual({ startIdx: 1, endIdx: 3 });
+		});
+
+		test('computeBlockRange: a very long Python declaration is served up to the forward bound', () => {
+			const py = ['def f():', ...Array.from({ length: 600 }, (_, i) => `    x${i} = ${i}`)];
+			expect(computeBlockRange(py, 3, 'src/f.py')).toEqual({ startIdx: 0, endIdx: 400 });
+		});
+
+		test('computeBlockRange: the same Python lines without a path keep the brace cut', () => {
+			// No .py path → the brace rules apply unchanged: the block still closes on the dict line.
+			const py = [
+				'def load(path):',
+				'    opts = {"mode": "r"}',   // idx 1 — ANCHOR
+				'    with open(path) as f:',
+				'        return parse(f, opts)',
+				'',
+				'def save(path, opts):',
+				'    return None'
+			];
+			expect(computeBlockRange(py, 1)).toEqual({ startIdx: 0, endIdx: 1 });
 		});
 
 		test('verifyAnchor: segment chunk (substring of a long line) verifies via containment', () => {
