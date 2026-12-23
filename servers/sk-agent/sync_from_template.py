@@ -30,10 +30,14 @@ Strategy:
 """
 
 import json
+import os
+import re
 import sys
 import argparse
 from pathlib import Path
 from copy import deepcopy
+
+from sk_agent_dotenv import dotenv_path_for, read_dotenv
 
 SCRIPT_DIR = Path(__file__).parent
 TEMPLATE_PATH = SCRIPT_DIR / "sk_agent_config.template.json"
@@ -167,6 +171,173 @@ def _same_wire_model(template_model: dict, local_model: dict) -> bool:
     if not template_wire or not local_wire:
         return True
     return template_wire == local_wire
+
+
+# #5673: a migrated seat carries no literal key (migrate_secrets_to_dotenv.py
+# moved it to the .env beside the config) and NAMES the variable instead.
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BRACE_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _is_template_placeholder(value) -> bool:
+    """True for a value that is not a usable literal key (absent, empty, decoy)."""
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    return value == "" or value.startswith("YOUR_") or value == "REPLACE_ME"
+
+
+def _resolved_env_value(name: str, dotenv_values: dict[str, str]) -> str:
+    """The value a runtime resolves for env var ``name`` (#5673).
+
+    Mirror of ``os.environ.get(name, literal)``: an exported variable wins,
+    even when empty; the seat .env only fills the names the environment does
+    not carry (sk_agent_dotenv.load_config_dotenv).
+    """
+    if name in os.environ:
+        return os.environ[name]
+    return dotenv_values.get(name, "")
+
+
+def bind_env_resolved_keys(
+    config: dict, local_config: dict, dotenv_values: dict[str, str]
+) -> list[str]:
+    """Bind to their variable the entries a migrated seat keys through .env (#5673).
+
+    A migrated seat (migrate_secrets_to_dotenv.py) carries no literal key:
+    models, embeddings and qdrant name the variable in ``api_key_env`` and
+    MCP env values are ``${VAR}`` placeholders, the .env beside the config
+    holding the value. A template rebuild used to re-inject the template's
+    ``YOUR_*`` decoy into every entry no literal matched, and the missing-keys
+    guard then exited 1.
+
+    For an entry whose rebuilt ``api_key`` is still a template placeholder (or
+    absent), the variable is resolved the way the runtime does -- exported
+    environment first (even when empty), then the seat .env:
+
+    - the entry's own ``api_key_env`` (carried from the local seat by the
+      rebuild);
+    - embeddings / qdrant: the local section's ``api_key_env``, carried over;
+    - a model with none: the binding of the local same-id entry (same served
+      model only, #3401), of its declared ``succeeds`` alias, or of a local
+      entry on the same base_url;
+    - an MCP env value: the seat's ``${VAR}`` placeholder beats a template
+      literal when VAR resolves (a template placeholder stays canonical, #4758).
+
+    When the variable resolves, the placeholder is dropped -- no decoy is
+    written -- and the binding stays. A variable that does not resolve leaves
+    the entry as it was: the missing-keys guard names it. Without a .env and
+    without exported variables, nothing changes.
+
+    Returns notes naming ids and variables only, never a value.
+    """
+    notes: list[str] = []
+    if not isinstance(config, dict):
+        return notes
+    local_models = [
+        m for m in (local_config.get("models") or []) if isinstance(m, dict)
+    ]
+    local_by_id = {m["id"]: m for m in local_models if m.get("id")}
+    local_env_by_url: dict[str, str] = {}
+    for m in local_models:
+        var = (m.get("api_key_env") or "").strip()
+        if (
+            var
+            and _ENV_NAME_RE.match(var)
+            and m.get("base_url")
+            and _resolved_env_value(var, dotenv_values)
+        ):
+            local_env_by_url.setdefault(m["base_url"], var)
+
+    def _resolves(name: str) -> bool:
+        return bool(_ENV_NAME_RE.match(name)) and bool(
+            _resolved_env_value(name, dotenv_values)
+        )
+
+    for model in config.get("models") or []:
+        if not isinstance(model, dict) or not model.get("id"):
+            continue
+        mid = model["id"]
+        if not _is_template_placeholder(model.get("api_key")):
+            continue  # a real literal was injected by the rebuild: unchanged
+        declared = (model.get("api_key_env") or "").strip()
+        candidates: list[str] = [declared] if declared else []
+        local_same = local_by_id.get(mid)
+        if local_same is not None and _same_wire_model(model, local_same):
+            cand = (local_same.get("api_key_env") or "").strip()
+            if cand:
+                candidates.append(cand)
+        if model.get("succeeds"):
+            alias = local_by_id.get(model["succeeds"])
+            if alias and alias.get("api_key_env"):
+                candidates.append(alias["api_key_env"].strip())
+        url_var = local_env_by_url.get(model.get("base_url", ""))
+        if url_var:
+            candidates.append(url_var)
+        chosen = next((c for c in candidates if _resolves(c)), None)
+        if chosen is None:
+            continue
+        if "api_key" in model:
+            model.pop("api_key")
+            notes.append(f"model {mid}: api_key dropped, bound to {chosen}")
+        elif declared != chosen:
+            notes.append(f"model {mid}: bound to {chosen}")
+        model["api_key_env"] = chosen
+
+    for section_name in ("embeddings", "qdrant"):
+        section = config.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        local_section = local_config.get(section_name) or {}
+        carried = (
+            (local_section.get("api_key_env") or "").strip()
+            if isinstance(local_section, dict)
+            else ""
+        )
+        declared = (section.get("api_key_env") or "").strip()
+        var = declared or carried
+        if carried and not declared:
+            section["api_key_env"] = carried
+        if (
+            _is_template_placeholder(section.get("api_key"))
+            and var
+            and _resolves(var)
+        ):
+            if "api_key" in section:
+                section.pop("api_key")
+                notes.append(f"{section_name}: api_key dropped, bound to {var}")
+            elif not declared:
+                notes.append(f"{section_name}: bound to {var}")
+
+    local_mcp_env: dict[tuple[str, str], str] = {}
+    for mcp in local_config.get("mcps") or []:
+        if isinstance(mcp, dict):
+            for k, v in (mcp.get("env") or {}).items():
+                local_mcp_env[(str(mcp.get("id", "")), k)] = v
+    for mcp in config.get("mcps") or []:
+        if not isinstance(mcp, dict):
+            continue
+        mid = str(mcp.get("id", ""))
+        env = mcp.get("env")
+        if not isinstance(env, dict):
+            continue
+        for env_key, tpl_val in list(env.items()):
+            local_val = local_mcp_env.get((mid, env_key))
+            if not isinstance(local_val, str) or "${" not in local_val:
+                continue
+            if isinstance(tpl_val, str) and "${" in tpl_val:
+                continue  # template placeholder is already canonical (#4758)
+            referenced = _BRACE_VAR_RE.search(local_val)
+            if not referenced or not _resolves(referenced.group(1)):
+                continue
+            env[env_key] = local_val
+            notes.append(
+                f"mcp {mid}: env {env_key} bound to seat placeholder "
+                f"${{{referenced.group(1)}}}"
+            )
+
+    return notes
 
 
 def inject_keys_into_template(
@@ -623,6 +794,8 @@ def main():
 
     template = load_json(TEMPLATE_PATH)
     local = load_json(LOCAL_PATH)
+    # #5673: the values a migrated seat keeps in the .env beside its config.
+    dotenv_values = read_dotenv(dotenv_path_for(LOCAL_PATH))
 
     # Extract secrets from local
     local_keys = extract_api_keys(local)
@@ -706,6 +879,18 @@ def main():
             "agent(s): " + str(ORACLE_RATE_LIMIT_DEFAULT),
             file=sys.stderr,
         )
+
+    # #5673: a migrated seat names its variables (api_key_env, ${VAR}) and holds
+    # the values in the .env beside the config: keep those bindings instead of
+    # writing the template's YOUR_* decoys. Nothing changes without a .env.
+    env_bound_notes = bind_env_resolved_keys(new_config, local, dotenv_values)
+    if env_bound_notes:
+        print("", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
+        print("ENV-BOUND KEYS (read from the seat .env/environment; names only):", file=sys.stderr)
+        for note in env_bound_notes:
+            print(f"  - {note}", file=sys.stderr)
+        print("=" * 62, file=sys.stderr)
 
     # MCP install-path cure (#4085): runs over the FINAL config (template +
     # preserved-local + additions) so seats synced before the fix heal too.

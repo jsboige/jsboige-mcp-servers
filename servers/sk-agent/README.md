@@ -577,6 +577,8 @@ Each agent has its own collection: `{prefix}-{collection}` (e.g., `sk-agent-anal
 
 `models[].base_url` and `mcps[].env` values may reference the sk-agent process environment as `${VAR}` (and, for MCP env only, `${VAR:-default}` — default used when `VAR` is unset or empty). The config entry still wins over the inherited environment for its key; only the placeholder is resolved. An unset `VAR` without default is passed through literally and logged as a warning. This is how one config file serves both the container and the host without publishing seat-specific endpoints (vllm#63, #4814).
 
+**Seat `.env` (#5673).** A `.env` file beside the config (`<directory of SK_AGENT_CONFIG>/.env`, never committed) is read at startup by `sk_agent_dotenv.py` — from `load_config()` (hence the server) and by `run_benchmark.py`, `sync_from_template.py` and the nb_coder driver. It fills **only** the variables absent from the process environment; an exported variable keeps priority (even when empty), and without a `.env` nothing changes. `python migrate_secrets_to_dotenv.py` moves the clear-text keys of a seat config into that `.env`: dry-run by default (names and counts only, never a value), `--apply` to write — models, `embeddings` and `qdrant` drop the literal `api_key` for an `api_key_env` variable, an MCP `env` secret becomes a `${VAR}` placeholder (a setting such as `PYTHONPATH` stays in its entry: the `.env` fills the whole process), identical values share one variable, and an existing `.env` entry holding another value stops the run without writing. `sync_from_template.py` keeps those bindings instead of writing the template's `YOUR_*` placeholders.
+
 ## Requirements
 
 - Python 3.11+
