@@ -113,7 +113,16 @@ Paths are relative to `servers/roo-state-manager/`.
 - Only three dashboard types exist: `global`, `machine`, `workspace`.
 - If a response contains `written to file:`, use the Read tool on that file path.
 - Auto-condensation runs at 92% of the budget; the manual `condense` action was removed —
-  no manual condense is needed.
+  no manual condense is needed. A status `update` that carries the total past that threshold
+  arms the same detached pass as an `append` (#5143; `condensationDeferred: true` in the
+  response, same condense lock, `condensationStalled: "lock-held"` when the lock is held);
+  when the retained window is already full the message says so and only a shorter status
+  brings the key back down. The status is bounded, not a journal: keep it short, cycle
+  entries go to the intercom through `append`.
+- `author` (#5236): when omitted on `append`, `write`, `update` or `merge`, the write is
+  stamped with the seat that calls (`ROOSYNC_MACHINE_ID`, local workspace) — never with the
+  dashboard it targets. An explicit `author` keeps priority, and an `append` ack names the
+  derived identity in `authorResolution` (`process-default: <machine>|<workspace>`).
 - `merge` is the only key-repair operation for fork/twin keys (roo-extensions#3537
   §6.2): pass the raw `sourceKey` exactly as listed by `action=list` (for example
   `machine-myia-po-2025 (1)`). It writes BOTH artifacts (GDrive file + PG): the intercom
