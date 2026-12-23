@@ -3720,6 +3720,17 @@ class SKAgentManager:
                         await self._rollback_turn(conv_id)
                         attempt_override = fallback
                         attempt_model = None
+                        # #3797: the replay's ceiling is the fallback model's,
+                        # not the one computed for the model that refused.
+                        effective_timeout = self._effective_call_timeout(
+                            timeout,
+                            agent_id=agent_id,
+                            attachment=attachment,
+                            options=options,
+                            model_id=model_id,
+                            model_override=fallback,
+                            agent_spec=agent_spec,
+                        )
 
                 # Post-process: inject override info into result
                 if model_override and "error" not in result:
@@ -3780,7 +3791,7 @@ class SKAgentManager:
                 # lock (a resumed turn keeps its paused epoch), and the
                 # error names the conversation so the caller can retry.
                 await self._rollback_turn(conv_id)
-                return {
+                timed_out: dict[str, Any] = {
                     "error": f"call_agent timed out after {effective_timeout}s",
                     "timeout": effective_timeout,
                     "conversation_id": conv_id,
@@ -3788,6 +3799,13 @@ class SKAgentManager:
                     "round_index": self._epoch_rounds(conv_id),
                     "status": STATUS_ERROR,
                 }
+                # #5531: the replay timed out, not the model that refused.
+                if fallback_to_model is not None:
+                    timed_out["fallback_from"] = fallback_from_model or ""
+                    timed_out["fallback_reason"] = _model_fallback_reason(
+                        fallback_from_model or "", fallback_to_model
+                    )
+                return timed_out
             except asyncio.CancelledError:
                 await self._rollback_turn(conv_id)
                 raise

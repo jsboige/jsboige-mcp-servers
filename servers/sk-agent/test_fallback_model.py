@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -41,6 +42,10 @@ ORDINARY_429_BODY = {
         "code": "rate_limit_exceeded",
     }
 }
+
+
+# A "slow" route answers after this long: beyond a 1 s ceiling, inside a 10 s one.
+SLOW_S = 2.0
 
 
 class _HubHandler(BaseHTTPRequestHandler):
@@ -69,6 +74,8 @@ class _HubHandler(BaseHTTPRequestHandler):
         elif mode == "ordinary429":
             self._json(429, ORDINARY_429_BODY)
         else:
+            if mode == "slow":
+                time.sleep(SLOW_S)
             self._json(200, {
                 "id": "c1", "object": "chat.completion", "created": 0,
                 "model": "x",
@@ -85,7 +92,10 @@ class _HubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except ConnectionError:
+            pass  # the client gave up on a "slow" answer
 
     def log_message(self, *args):
         pass
@@ -289,6 +299,42 @@ class TestNoFailoverRefusalFallback(_EndpointCase):
         self.assertEqual(result["fallback_from"], "primary")
         self.assertEqual(len(self._requests_on("primary")), 1)
         self.assertEqual(len(self._requests_on("fallback")), 1)
+
+    def _timed_call(self, manager, timeout):
+        return asyncio.run(manager.call_agent(
+            prompt="answer plainly",
+            agent_id="agent-a",
+            conversation_id="conv-timed",
+            timeout=timeout,
+        ))
+
+    def test_a_timed_out_replay_names_the_fallback(self):
+        # Without it the timeout reads as the pinned model's, which refused.
+        _HubHandler.modes = {"primary": "refusal", "fallback": "slow"}
+        manager = self._manager([
+            self._model("primary", "primary", fallback_model="fallback"),
+            self._model("fallback", "fallback"),
+        ])
+
+        result = self._timed_call(manager, timeout=1)
+
+        self.assertIn("timed out", result.get("error", ""))
+        self.assertEqual(result["fallback_from"], "primary")
+        self.assertIn("'fallback'", result["fallback_reason"])
+
+    def test_the_replay_runs_under_the_fallback_models_own_ceiling(self):
+        # #3797: a model that declares request_timeout_s is not cancelled by
+        # a lower ceiling — the replay's is the fallback model's.
+        _HubHandler.modes = {"primary": "refusal", "fallback": "slow"}
+        manager = self._manager([
+            self._model("primary", "primary", fallback_model="fallback"),
+            self._model("fallback", "fallback", request_timeout_s=10),
+        ])
+
+        result = self._timed_call(manager, timeout=1)
+
+        self.assertEqual(result.get("response"), "served by fallback",
+                         f"call must succeed: {result!r}")
 
     def test_disabled_fallback_model_is_not_used(self):
         _HubHandler.modes = {"primary": "refusal", "fallback": "ok"}
