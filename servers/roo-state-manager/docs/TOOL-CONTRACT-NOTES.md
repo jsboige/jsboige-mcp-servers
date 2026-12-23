@@ -104,9 +104,15 @@ Paths are relative to `servers/roo-state-manager/`.
   when the replay budget ran out — the next successful pass picks them up again.
   A replayed archive carries `summaryReplayedAt` / `summaryReplayedBy` in its
   frontmatter and a `## Résumé rejoué (#5015, …)` section before the archived
-  status; `read_archive` still returns the original messages. Only archives
+  status; `read_archive` still returns the original messages. An archive already
+  marked `summaryReplayedAt` or `backfilledAt` (written by
+  `scripts/roosync/backfill_fallback_summaries.py`) is skipped. Only archives
   present in the local archive directory are replayed, one LLM call each
-  (`FALLBACK_REPLAY_BUDGET_MS`, default 120 s).
+  (`FALLBACK_REPLAY_BUDGET_MS`, default 120 s; a non-positive or unreadable value
+  keeps 120 s). A partial read — fewer messages parsed than the header's
+  `messageCount` declares — is refused (`partial-read:<read>/<declared>`) and the
+  file is left untouched, so a truncated read can never rewrite the archive
+  without the missing messages.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.

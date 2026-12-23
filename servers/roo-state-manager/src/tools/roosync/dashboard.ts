@@ -2314,6 +2314,16 @@ export function markFallbackArchiveSummarised(
 }
 
 /**
+ * #5015 — budget du rejeu : `FALLBACK_REPLAY_BUDGET_MS` s'il est un nombre positif,
+ * 120 000 ms sinon. Un `parseInt('abc')` rendrait `NaN` : `Date.now() >= NaN` est
+ * toujours faux et la limite de temps disparaîtrait (revue ai-01, 23/12).
+ */
+export function resolveFallbackReplayBudgetMs(raw: string | undefined): number {
+  const parsed = parseInt(raw ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 120000;
+}
+
+/**
  * #5015 — rejoue le résumé des archives `*-fallback.md` NON résumées de `key`.
  *
  * Une passe ratée (LLM indisponible → executeTruncationFallback) conserve les
@@ -2348,8 +2358,20 @@ export async function replayFallbackArchiveSummaries(
       const content = (await fs.readFile(archivePath, 'utf8')).replace(/\r\n/g, '\n');
       const fmMatch = content.match(/^---\n([\s\S]+?)\n---\n/);
       if (!fmMatch) { outcome.failed.push({ archive: name, reason: 'no-frontmatter' }); continue; }
-      if (/^summaryReplayedAt:/m.test(fmMatch[1])) continue;
+      // Déjà résumée par ce rejeu OU par backfill_fallback_summaries.py (`backfilledAt`) :
+      // les deux chemins paieraient sinon le même résumé deux fois.
+      if (/^(summaryReplayedAt|backfilledAt):/m.test(fmMatch[1])) continue;
       const messages = parseArchiveMessagesFromMarkdown(content.slice(fmMatch[0].length));
+      // Lecture partielle (fichier tronqué) : réécrire l'archive avec les seuls messages
+      // lus perdrait les autres, et `summaryReplayedAt` empêcherait d'y revenir. Le compte
+      // attendu est déclaré dans l'en-tête (`messageCount`) : moins que lui = refus.
+      // `<` et non `!==` : une ligne `### [` citée dans le statut archivé peut compter
+      // comme un message de trop, ce n'est pas une perte.
+      const declared = Number((yaml.load(fmMatch[1]) as { messageCount?: unknown } | undefined)?.messageCount);
+      if (Number.isFinite(declared) && messages.length < declared) {
+        outcome.failed.push({ archive: name, reason: `partial-read:${messages.length}/${declared}` });
+        continue;
+      }
       if (messages.length === 0) { outcome.failed.push({ archive: name, reason: 'no-messages' }); continue; }
       const call = await generateLLMSummary(messages, { skipPrimary: opts?.skipPrimary, passDeadlineMs: opts?.passDeadlineMs });
       if (!call.content) { outcome.failed.push({ archive: name, reason: `llm:${call.stats.finalOutcome}` }); continue; }
@@ -9669,7 +9691,7 @@ ${archiveMessages}
   // est détachée (#4527) : ce temps n'est pas pris sur la réponse de l'append.
   if (llmSummary) {
     try {
-      const replayDeadlineMs = Date.now() + parseInt(process.env.FALLBACK_REPLAY_BUDGET_MS || '120000', 10);
+      const replayDeadlineMs = Date.now() + resolveFallbackReplayBudgetMs(process.env.FALLBACK_REPLAY_BUDGET_MS);
       const replay = await replayFallbackArchiveSummaries(key, { skipPrimary: primaryCircuitOpen, passDeadlineMs: replayDeadlineMs });
       if (replay.replayed.length > 0 || replay.failed.length > 0 || replay.deadlineReached) {
         logger.info('Fallback archive summaries replayed (#5015)', {

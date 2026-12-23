@@ -112,6 +112,7 @@ import {
   listFallbackArchiveNames,
   markFallbackArchiveSummarised,
   replayFallbackArchiveSummaries,
+  resolveFallbackReplayBudgetMs,
   parseArchiveMessagesFromMarkdown,
   buildArchiveMessagesMarkdown,
   resetCondenseCircuitBreaker,
@@ -311,6 +312,40 @@ describe('#5015 — rejeu des résumés des archives fallback', () => {
       expect(outcome.failed[0].archive).toBe(name);
       expect(outcome.failed[0].reason).toMatch(/^llm:/);
       expect(await readFile(path.join(archiveDir, name), 'utf8')).toBe(original);
+    });
+
+    it('(r3d) lecture partielle — en-tête à 5 messages, corps à 2 → aucun appel LLM, fichier inchangé octet pour octet', async () => {
+      const name = `${KEY}-2026-12-23T05-10-00-fallback.md`;
+      const declared5 = fallbackArchiveContent(KEY, [msg('m1', 'message 1'), msg('m2', 'message 2')])
+        .replace('messageCount: 2', 'messageCount: 5');
+      const original = Buffer.from(declared5, 'utf8');
+      await writeFile(path.join(archiveDir, name), original);
+      const outcome = await replayFallbackArchiveSummaries(KEY, { passDeadlineMs: Date.now() + 60000 });
+      expect(outcome.replayed).toEqual([]);
+      expect(outcome.failed).toEqual([{ archive: name, reason: 'partial-read:2/5' }]);
+      expect(llm.summaryPrompts.length).toBe(0);
+      expect(await readFile(path.join(archiveDir, name))).toEqual(original);
+      expect(Buffer.compare(await readFile(path.join(archiveDir, name)), original)).toBe(0);
+    });
+
+    it('(r3e) archive déjà résumée par backfill_fallback_summaries.py (`backfilledAt`) → sautée, fichier inchangé', async () => {
+      const name = `${KEY}-2026-12-23T05-10-00-fallback.md`;
+      const backfilled = fallbackArchiveContent(KEY, [msg('m1', 'message')])
+        .replace('llmGenerated: false', "llmGenerated: false\nbackfilledAt: '2026-12-22T10:00:00.000Z'");
+      await writeFile(path.join(archiveDir, name), backfilled, 'utf8');
+      const outcome = await replayFallbackArchiveSummaries(KEY, { passDeadlineMs: Date.now() + 60000 });
+      expect(outcome).toEqual({ replayed: [], failed: [] });
+      expect(llm.summaryPrompts.length).toBe(0);
+      expect(await readFile(path.join(archiveDir, name), 'utf8')).toBe(backfilled);
+    });
+
+    it('(r3f) budget illisible → la limite par défaut de 120 000 ms s’applique', () => {
+      expect(resolveFallbackReplayBudgetMs('abc')).toBe(120000);
+      expect(resolveFallbackReplayBudgetMs(undefined)).toBe(120000);
+      expect(resolveFallbackReplayBudgetMs('')).toBe(120000);
+      expect(resolveFallbackReplayBudgetMs('0')).toBe(120000);
+      expect(resolveFallbackReplayBudgetMs('-5')).toBe(120000);
+      expect(resolveFallbackReplayBudgetMs('5000')).toBe(5000);
     });
 
     it('(r3c) deadline déjà passée → deadlineReached, rien d’écrit', async () => {
