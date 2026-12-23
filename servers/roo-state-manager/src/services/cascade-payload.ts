@@ -474,6 +474,10 @@ const SECRET_PATTERNS: Array<{ re: RegExp; name: string }> = [
     { re: /github_pat_[A-Za-z0-9_]{20,}/, name: 'token GitHub fine-grained' },
     { re: /xox[baprs]-[A-Za-z0-9-]{10,}/, name: 'token Slack' },
     { re: /\b\w*(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSPHRASE)\w*\s*[:=]/i, name: 'assignation de secret' },
+    // #5700 — quoted JSON key (`"api_key": "..."`) and its escaped form, the
+    // same family the shared masker now masks. Value class and quote pair kept
+    // identical to the publication pattern; the refusal only needs to see it.
+    { re: /(?<![A-Za-z0-9_])(?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|URL|URI|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)\\?["']\s*[:=]\s*\\?["'][A-Za-z0-9_\-./+]{8,}/i, name: 'assignation de secret' },
     { re: /Bearer\s+[A-Za-z0-9_+/=.\-]+/i, name: 'header d\'authentification Bearer' },
     { re: /Basic\s+[A-Za-z0-9+/=]{20,}/i, name: 'header d\'authentification Basic' },
 ];

@@ -47,6 +47,16 @@ export const SECRET_PATTERNS: Array<[RegExp, string]> = [
         /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]*:[^\s/@]+@/gi,
         '$1<redacted>@',
     ],
+    // #5700 — a quoted JSON key (`"api_key": "..."`) and its escaped form
+    // (`{\"api_key\": \"...\"}`). The quote between name and colon escaped the
+    // NAME=VALUE pattern below. Only the quoted value is matched, and the
+    // matching quote pair is kept (`<redacted>` replaces the value alone), so a
+    // masked JSON.stringify output still parses. Unquoted JSON numbers/booleans
+    // are left untouched for the same reason.
+    [
+        /(?<![A-Za-z0-9_])((?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|URL|URI|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)\\?["']\s*[=:]\s*)(\\?["'])[A-Za-z0-9_\-./+]{8,}\2/gi,
+        '$1$2<redacted>$2',
+    ],
     // One start per run of name characters (roo-extensions#5699, same remedy as
     // #5231 below): a match that starts inside a run also starts at its origin,
     // so the lookbehind changes no verdict. Without it a 40 000 character run

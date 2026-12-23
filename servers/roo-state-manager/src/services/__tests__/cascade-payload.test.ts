@@ -750,4 +750,17 @@ describe('cascade payload #1957 — parité masquage / refus des 44 formes mesur
             expect(refused(text), `refus — ${label}`).toBe(false);
         }
     });
+
+    test('#5700 — quoted JSON secret names masked by the publication layer are refused here too', () => {
+        const forms = [
+            '{"api_key": "abcd1234efgh"}',
+            '{"api_key":"abcd1234efgh"}',
+            "{'api_key': 'abcd1234efgh'}",
+            '{\\"api_key\\": \\"abcd1234efgh\\"}',
+        ];
+        for (const text of forms) {
+            expect(masked(text), `masquage — ${text}`).toBe(true);
+            expect(refused(text), `refus — ${text}`).toBe(true);
+        }
+    });
 });

@@ -273,3 +273,66 @@ describe('NAME=VALUE — one start per run: same output, linear cost (roo-extens
     expect(elapsedMs, `${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
   });
 });
+
+describe('JSON quoted secret name — roo-extensions#5700', () => {
+  const SECRET = 'abcd1234efgh';
+
+  it('masks a quoted JSON key and its escaped form, keeping the quotes', () => {
+    const cases: Array<[string, string]> = [
+      ['{"api_key": "abcd1234efgh"}', '{"api_key": "<redacted>"}'],
+      ['{"api_key":"abcd1234efgh"}', '{"api_key":"<redacted>"}'],
+      ["{'api_key': 'abcd1234efgh'}", "{'api_key': '<redacted>'}"],
+      ['"API_KEY": "abcd1234efgh"', '"API_KEY": "<redacted>"'],
+      ['{\\"api_key\\": \\"abcd1234efgh\\"}', '{\\"api_key\\": \\"<redacted>\\"}'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(redactSecrets(input), input).toBe(expected);
+      expect(maskSecretTextForPublication(input), input).toBe(expected);
+    }
+  });
+
+  it('a masked JSON.stringify output still parses', () => {
+    const payload = JSON.stringify({
+      api_key: SECRET,
+      nextPageToken: 'abcdefghij',
+      nested: { token: 'zzzzzzzzzz' },
+      n: 42,
+      tokenCount: 12345678,
+    });
+    const masked = maskSecretTextForPublication(payload);
+    const parsed = JSON.parse(masked);
+    expect(parsed.api_key).toBe('<redacted>');
+    expect(parsed.nextPageToken).toBe('<redacted>');
+    expect(parsed.nested.token).toBe('<redacted>');
+    expect(parsed.n).toBe(42);
+    expect(parsed.tokenCount).toBe(12345678);
+    expect(masked).not.toContain(SECRET);
+  });
+
+  it('keeps the eight-character threshold and ignores short or unrelated names', () => {
+    expect(redactSecrets('{"api_key": "1234567"}')).toBe('{"api_key": "1234567"}');
+    expect(redactSecrets('{"api_key": "12345678"}')).toBe('{"api_key": "<redacted>"}');
+    expect(redactSecrets('{"api_key": ""}')).toBe('{"api_key": ""}');
+    expect(redactSecrets('{"not_a_value_name": "abcd1234efgh"}')).toBe('{"not_a_value_name": "abcd1234efgh"}');
+  });
+
+  it('the form-layer prefilter recognises the quoted JSON form', () => {
+    expect(FORM_LAYER_MARKER.test('{"api_key": "abcd1234efgh"}')).toBe(true);
+    expect(FORM_LAYER_MARKER.test('{\\"api_key\\": \\"abcd1234efgh\\"}')).toBe(true);
+  });
+
+  it('stays linear on long JSON-like inputs', () => {
+    const texts = [
+      '{"api_key": "' + 'a'.repeat(40000) + '"}',
+      '{"api_key": "' + 'a'.repeat(40000) + '", "other": "' + 'b'.repeat(40000) + '"}',
+      'a'.repeat(40000),
+    ];
+    for (const text of texts) {
+      redactSecrets(text); // warm-up
+      const start = performance.now();
+      redactSecrets(text);
+      const elapsedMs = performance.now() - start;
+      expect(elapsedMs, `${text.length} car. : ${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
+    }
+  });
+});
