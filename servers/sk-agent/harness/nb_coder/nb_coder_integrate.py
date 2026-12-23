@@ -3286,12 +3286,69 @@ def _mask_form(py: str, rs: str, row: dict) -> tuple[
             [(mr.start() + p, mr.start() + len(b) - s, _MASK_NUMBER_CLASS)], None)
 
 
+# An expected Rust line quoted in a finding is bounded at this many characters; a
+# cut keeps the head (the very part a lost-prefix port dropped) and says so.
+DECLARED_EXPECTED_MAX = 200
+
+
+def _bounded_quote(text: str, cap: int = DECLARED_EXPECTED_MAX) -> str:
+    """A line quoted in a finding: whole when it fits `cap`, else its head and a
+    marker counting what is not shown. A long line never makes a finding an
+    unbounded wall, and is never cut silently."""
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"… ({len(text) - cap} caractères non montrés)"
+
+
+def _declared_expected_line(py: str, rs: str, ref: str, dec: str,
+                            row: dict) -> tuple[int, str] | None:
+    """`(line number, Rust line)`: the FIRST line where the Rust text parts from
+    the text the row would accept -- `py` with the reference form alone replaced
+    by the declared one -- when that line can be promised: the row's count of
+    concerned lines is read (it declares none, or exactly that many) and the
+    PYTHON line of that rank carries the reference form. `None` otherwise: the
+    difference then sits on a line the row says nothing about, or on a row no
+    single line can make hold, and no line is promised.
+
+    CoursIA#34081, #34083, #34084 (23/12): the port printed the declared form
+    `Rust, bibliothèque standard seule` for the whole Python line
+    `Imports OK : json, re (…)`, and the revision rounds went by without the
+    finding ever saying which line this gate reads as accepted. The reason now
+    quotes it. It states what THIS gate accepts, nothing more: for an
+    environment line that is the Python line with its value swapped, which the
+    issue's own « Interdits » may forbid (« Imports OK » in a Rust notebook)."""
+    blob = " ".join((row.get("compare") or "", row.get("tolerance") or ""))
+    m = _SPEC_DECLARED_LINES_RE.search(_flat(blob))
+    if m:
+        try:
+            declared = 1 if m.group(1) is None else int(m.group(1))
+        except ValueError:      # a digit run too long for int(): no count is read
+            return None
+        if declared != sum(1 for line in py.split("\n") if ref in line):
+            return None
+    py_l = py.split("\n")
+    want_l = py.replace(ref, dec).split("\n")
+    rs_l = rs.split("\n")
+    for n in range(max(len(want_l), len(rs_l))):
+        want = want_l[n] if n < len(want_l) else None
+        got = rs_l[n] if n < len(rs_l) else None
+        if want == got:
+            continue
+        if want is not None and n < len(py_l) and ref in py_l[n]:
+            return n + 1, want
+        return None
+    return None
+
+
 def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
         list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
     """`écart déclaré` -- a NAMED difference (« `/` au lieu de `\\`, une seule
     ligne concernée »). The form the Python twin shows is the reference and the
     other the declared one; the two texts must differ by that substitution
-    ALONE, on the number of lines the row declares."""
+    ALONE, on the number of lines the row declares. When another difference
+    keeps the row from holding, its reason also QUOTES the line that row would
+    accept (`_declared_expected_line`): a message improvement only -- the row
+    refuses and accepts exactly the same texts as before."""
     blob = " ".join((row.get("compare") or "", row.get("tolerance") or ""))
     lits = _BACKTICKED_RE.findall(blob)
     if len(lits) != 2 or lits[0] == lits[1]:
@@ -3304,7 +3361,14 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     else:
         return [], [], "une seule des deux formes doit être lisible côté Python"
     if py.replace(ref, dec) != rs:
-        return [], [], f"l'écart « {dec} » au lieu de « {ref} » n'est pas la seule différence"
+        reason = f"l'écart « {dec} » au lieu de « {ref} » n'est pas la seule différence"
+        hint = _declared_expected_line(py, rs, ref, dec, row)
+        if hint is not None:
+            # What THIS gate reads as accepted, and where the line comes from.
+            n, want = hint
+            reason += (f" ; ligne attendue côté Rust : « {_bounded_quote(want)} »"
+                       f" (ligne {n} du jumeau Python, seul l'écart déclaré remplacé)")
+        return [], [], reason
     lines = sum(1 for line in py.split("\n") if ref in line)
     m = _SPEC_DECLARED_LINES_RE.search(_flat(blob))
     if m:
