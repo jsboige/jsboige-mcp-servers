@@ -45,6 +45,7 @@ import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER
 import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
+import { refreshChatKeyEnvIfChanged } from '../../services/chat-key-refresh.js';
 import {
   sendMentionNotificationsAsync,
   sendStructuredMentionNotificationsAsync,
@@ -1161,8 +1162,16 @@ async function cloudCondenseOnce(
  * single-model tier could only turn into truncation. The next model only survives
  * a quota if it sits with ANOTHER provider: on the hub, `claude-sonnet-*` names are
  * served by glm-5.3 (measured 22/09). A single value behaves exactly as before.
+ *
+ * #5705: the `.env` refresh runs BEFORE the snapshot (same stat-guarded refresh
+ * the client getters run, #4095). It used to run only later, when
+ * getFallbackChatOpenAIClient() built the client — so a chain snapshotted at the
+ * loop head kept the pre-rewrite value for the whole first attempt (po-2026,
+ * 23/12 16:28Z: the status leg read glm-5.4 / qwen3.8-flash while `.env` already
+ * held deepseek-flash,claude-sonnet-5-5).
  */
 function getFallbackModelChain(): string[] {
+  refreshChatKeyEnvIfChanged();
   const models = getFallbackLLMModelId().split(',').map(m => m.trim()).filter(Boolean);
   return models.length > 0 ? models : [getFallbackLLMModelId()];
 }
@@ -1230,10 +1239,26 @@ export async function cloudCondenseWithRetry(
   let answeredUsageTotal: LLMTokenUsage | undefined;
   // #2719 borne: computed once — the prompt size is fixed for the whole retry/chain.
   const promptBytes = Buffer.byteLength(systemPrompt + userPrompt, 'utf8');
-  budgetExhausted: for (const [position, fbModel] of getFallbackModelChain().entries()) {
+  // #5705: the chain is re-read after the `.env` refresh at EVERY attempt, not
+  // snapshotted once at the loop head (see getFallbackModelChain). `let chain` lets
+  // a rewrite mid-pass move the next attempt onto the new chain; positions already
+  // spent stay spent.
+  let chain = getFallbackModelChain();
+  budgetExhausted: for (let position = 0; position < chain.length; position++) {
+    let fbModel = chain[position];
     const maxAttempts = position === 0 ? FB_MAX_ATTEMPTS : 1;
     let lastError: string | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const freshChain = getFallbackModelChain();
+      if (freshChain.join('\n') !== chain.join('\n')) {
+        chain = freshChain;
+        if (position >= chain.length) {
+          // The rewritten chain has no model at this position: nothing left to try.
+          if (lastError) modelErrors.push(`${fbModel}: ${lastError}`);
+          break budgetExhausted;
+        }
+        fbModel = chain[position];
+      }
       // Per-attempt recompute: the deadline shrinks as time passes (retries, backoffs,
       // previous chain models), so a late attempt gets only what the pass has left.
       const attemptTimeoutMs = computeFallbackAttemptTimeoutMs(promptBytes, opts.passDeadlineMs);
