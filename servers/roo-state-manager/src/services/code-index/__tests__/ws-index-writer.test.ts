@@ -1731,4 +1731,48 @@ describe('runWsIndexWriter (roo-extensions#5694) — cache points flushed in bat
 		expect(firstDelete).toBeGreaterThan(-1);
 		expect(cacheWrite).toBeGreaterThan(firstDelete);
 	});
+
+	test('A CACHE FLUSH THAT FAILS ONCE MID-RUN DOES NOT STOP THE RUN — the next flush writes the same files', async () => {
+		const ws = makeWorkspace(FILES);
+		const fake = new FakeWsQdrant(INDEXED);
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const upsert = fake.upsert.bind(fake);
+		let cacheUpserts = 0;
+		fake.upsert = async (collection, body) => {
+			const isCache = body.points.every((p) => p.payload?.source === 'rsm-ws-writer-cache');
+			if (isCache && ++cacheUpserts === 1) throw new TypeError('fetch failed');
+			return upsert(collection, body);
+		};
+		const report = await runWsIndexWriter({ ...deps, dryRun: false, batchSize: 1 });
+
+		// one dropped connection on a cache write is no worse than one failed batch
+		expect(report.status).toBe('success');
+		expect(report.points_written).toBe(NAMES.length * BLOCKS_PER_FILE);
+		expect(cacheUpserts).toBeGreaterThan(1);
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (const name of NAMES) expect(points.has(wsWriterCachePointId(name))).toBe(true);
+		expect(report.warnings.some((w) => /cache flush/.test(w) && /fetch failed/.test(w))).toBe(true);
+	});
+
+	test('points_deleted COUNTS THE OLD GENERATIONS COLLECTED DURING THE RUN, EACH ONCE', async () => {
+		const NEW_DOC = manySections(2, 'new');
+		const ws = makeWorkspace(Object.fromEntries(NAMES.map((n) => [n, NEW_DOC])));
+		const fake = new FakeWsQdrant(INDEXED);
+		const oldIds = NAMES.flatMap((n) => seedZooPoints(fake, COLLECTION, PREFIX, n, DOC_V1));
+		// the first flush collects, then loses its cache write: the retry must not count twice
+		const upsert = fake.upsert.bind(fake);
+		let cacheUpserts = 0;
+		fake.upsert = async (collection, body) => {
+			const isCache = body.points.every((p) => p.payload?.source === 'rsm-ws-writer-cache');
+			if (isCache && ++cacheUpserts === 1) throw new TypeError('fetch failed');
+			return upsert(collection, body);
+		};
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...deps, dryRun: false, batchSize: 1 });
+
+		expect(report.batches).toBeGreaterThan(WS_WRITER_CACHE_FLUSH_EVERY_BATCHES);
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (const id of oldIds) expect(points.has(id)).toBe(false);
+		expect(report.points_deleted).toBe(oldIds.length);
+	});
 });

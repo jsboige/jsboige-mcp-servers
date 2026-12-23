@@ -1363,7 +1363,9 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		const stored = await contentPointsForFile(deps.client, collection, toNativeRel(filePath), false, sleep);
 		oldIdsByRemoved.set(filePath, [...stored.keys()]);
 	}
-	let pointsDeleted = 0;
+	// Ids of the old generations already collected. A set, not a counter: a flush
+	// that collected and then lost its cache write is replayed by the next one.
+	const collectedIds = new Set<string>();
 
 	// #5694 — cache points of the files whose blocks ALL landed, written as the
 	// run goes (every WS_WRITER_CACHE_FLUSH_EVERY_BATCHES batches, then once more
@@ -1386,11 +1388,11 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		for (const relPath of ready) {
 			const landed = landedIdsByFile.get(relPath) ?? new Set<string>();
 			for (const id of oldIdsByFile.get(relPath) ?? []) {
-				if (!landed.has(id)) staleIds.push(id);
+				if (!landed.has(id) && !collectedIds.has(id)) staleIds.push(id);
 			}
 		}
 		await deleteIds(deps.client, collection, staleIds);
-		pointsDeleted += staleIds.length;
+		for (const id of staleIds) collectedIds.add(id);
 		const byPath = new Map(planned.map(({ item, blocks }) => [wsWriterCachePointId(item.relPath), { item, blocks }]));
 		for (let i = 0; i < ready.length; i += 500) {
 			const slice = ready.slice(i, i + 500);
@@ -1424,6 +1426,8 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// 10. Embed and upsert — Zoo ids, Zoo payload, nothing else. Every file in
 	// `planned` fits whole: the budget above already excluded the rest.
 	let written = 0;
+	let flushesFailed = 0;
+	let lastFlushError = '';
 	const batchTotal = Math.ceil(pending.length / batchSize);
 	for (let i = 0; i < pending.length; i += batchSize) {
 		const batch = pending.slice(i, i + batchSize);
@@ -1465,8 +1469,23 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				`${affected.length} file(s) not written: ${preview}`
 			);
 		}
-		if (batchNo % WS_WRITER_CACHE_FLUSH_EVERY_BATCHES === 0) await flushCachePoints();
+		if (batchNo % WS_WRITER_CACHE_FLUSH_EVERY_BATCHES === 0) {
+			try {
+				await flushCachePoints();
+			} catch (error) {
+				// A flush that fails is no worse than a failed batch: nothing was marked
+				// flushed, so the next flush (or the final one) takes the same files again.
+				flushesFailed++;
+				lastFlushError = describeErrorWithCause(error);
+			}
+		}
 		if (throttleMs > 0 && i + batchSize < pending.length) await sleep(throttleMs);
+	}
+	if (flushesFailed > 0) {
+		warnings.push(
+			`${flushesFailed} cache flush(es) failed during the run (last: ${lastFlushError}) — ` +
+			`their files were taken again by the following flush`
+		);
 	}
 	report.points_written = written;
 	report.files_indexed = [...plannedByFile].filter(
@@ -1486,16 +1505,16 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		if ((inPlaceByFile.get(item.relPath) ?? 0) !== total) continue;
 		const landed = landedIdsByFile.get(item.relPath) ?? new Set<string>();
 		for (const id of oldIdsByFile.get(item.relPath) ?? []) {
-			if (!landed.has(id)) collectIds.push(id);
+			if (!landed.has(id) && !collectedIds.has(id)) collectIds.push(id);
 		}
 	}
 	for (const filePath of removed) {
 		for (const id of oldIdsByRemoved.get(filePath) ?? []) collectIds.push(id);
 	}
 	await deleteIds(deps.client, collection, collectIds);
-	pointsDeleted = collectIds.length;
+	for (const id of collectIds) collectedIds.add(id);
 	await deleteIds(deps.client, collection, removed.map((filePath) => wsWriterCachePointId(filePath)));
-	report.points_deleted = pointsDeleted;
+	report.points_deleted = collectedIds.size;
 
 	// 11. Cache points for every file whose blocks ALL landed — the incremental
 	// skip key for the next run. A file spanning several batches that lost one
