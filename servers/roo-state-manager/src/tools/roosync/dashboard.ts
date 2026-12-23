@@ -2073,21 +2073,28 @@ export function normalizeAuthorMachineId(raw: string, extraKnown: Iterable<strin
  * bloc s'écrit comme avant (la convention est une garde, pas une obligation).
  * La machine est normalisée comme `author.machineId` (#5177) ; le workspace
  * est rendu tel qu'écrit (la clé du bloc garde sa casse) et se compare sans casse.
+ * `targetWorkspace` : quand le texte porte ce nom-là, entier, à cette place, c'est
+ * lui qui est rendu — un nom à espace n'est jamais coupé au détriment de sa lane.
  */
 export function pinnedBlockNamedLane(
   content: string,
-  extraKnown: Iterable<string> = []
+  extraKnown: Iterable<string> = [],
+  targetWorkspace = ''
 ): { machineId: string; workspace: string } | undefined {
-  const firstLine = content.split(/\r?\n/, 1)[0];
+  const firstLine = content.trimStart().split(/\r?\n/, 1)[0];
   const tag = /\[ask-user\]/i.exec(firstLine);
   if (!tag) return undefined;
-  const named = /(\p{L}[\p{L}\p{N}._-]*):([\p{L}\p{N}][\p{L}\p{N}._-]*)/u.exec(
-    firstLine.slice(tag.index + tag[0].length)
-  );
+  const afterTag = firstLine.slice(tag.index + tag[0].length);
+  const named = /(\p{L}[\p{L}\p{N}._-]*):([\p{L}\p{N}](?:[\p{L}\p{N}._-]*[\p{L}\p{N}])?)/u.exec(afterTag);
   if (!named) return undefined;
   const machine = normalizeAuthorMachineId(named[1], extraKnown);
   if (!machine.ok) return undefined;
-  return { machineId: machine.value, workspace: named[2] };
+  const written = afterTag.slice(named.index + named[1].length + 1);
+  const target = targetWorkspace.trim();
+  const isTarget = target !== ''
+    && written.slice(0, target.length).toLowerCase() === target.toLowerCase()
+    && !/^[._-]*[\p{L}\p{N}]/u.test(written.slice(target.length));
+  return { machineId: machine.value, workspace: isTarget ? target : named[2] };
 }
 
 /**
@@ -15644,7 +15651,7 @@ async function handleUpdatePinned(
   // ANOTHER lane than the one whose slot it would replace (author, or the
   // calling seat) is refused before anything is written.
   const laneMachines = [getLocalMachineId(), author.machineId];
-  const namedLane = pinnedBlockNamedLane(content, laneMachines);
+  const namedLane = pinnedBlockNamedLane(content, laneMachines, author.workspace);
   const targetMachine = normalizeAuthorMachineId(author.machineId, laneMachines);
   if (
     namedLane

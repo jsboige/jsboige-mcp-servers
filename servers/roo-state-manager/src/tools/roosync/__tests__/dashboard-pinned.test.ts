@@ -371,6 +371,41 @@ describe('#5148 pinned dashboard blocks', { timeout: 60000 }, () => {
     expect(lanes.get('myia-po-2024:CoursIA-3')).toBeDefined();
   });
 
+  it.each([
+    { workspace: 'vllm', line: '[ASK-USER] myia-po-2026:vllm. 2 ouvertes' },
+    { workspace: 'Demo roo', line: '[ASK-USER] myia-po-2026:Demo roo — 1 ouverte' },
+    { workspace: 'vllm', line: '\n[ASK-USER] myia-po-2026:vllm — 1 ouverte' },
+  ])('#5704 — le nom de sa propre lane est lu entier : $line', async ({ workspace, line }) => {
+    await createDashboard();
+    process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'global',
+      section: 'pinned',
+      author: { machineId: 'myia-po-2026', workspace },
+      content: `${line}\n**Q-1** — question.\n`,
+    });
+    expect(r.success).toBe(true);
+    expect(lanes.has(`myia-po-2026:${workspace}`)).toBe(true);
+  });
+
+  it.each([
+    { target: 'roo', line: '[ASK-USER] myia-ai-01:roo-extensions — 1 ouverte' },
+    { target: 'roo-extensions', line: '\n[ASK-USER] myia-ai-01:nanoclaw — 1 ouverte' },
+  ])('#5704 — le bloc d\'une autre lane reste refusé pour $target : $line', async ({ target, line }) => {
+    await createDashboard();
+    process.env.ROOSYNC_TRUSTED_CALLER_IDS = FLEET.join(',');
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'global',
+      section: 'pinned',
+      author: { machineId: 'myia-ai-01', workspace: target },
+      content: `${line}\n**Q-1** — question.\n`,
+    });
+    expect(r.success).toBe(false);
+    expect(mockWritePinnedBlock).not.toHaveBeenCalled();
+  });
+
   it('#5704 — pinnedBlockNamedLane : seule la première ligne compte, et seulement une lane de la flotte', () => {
     expect(pinnedBlockNamedLane('## Ma lane\n[ASK-USER] myia-ai-01:nanoclaw — x')).toBeUndefined();
     expect(pinnedBlockNamedLane('[ASK-USER] EPF — échéance:15/01 — x')).toBeUndefined();
