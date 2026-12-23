@@ -49,6 +49,7 @@ import {
 	CACHE_CONTENT_CHECK_FETCH_RETRIES,
 	CACHE_CONTENT_CHECK_FETCH_RETRY_DELAY_MS,
 	WS_WRITER_SENTINEL_ID,
+	WS_WRITER_CACHE_FLUSH_EVERY_BATCHES,
 	wsWriterCachePointId,
 	MAX_WS_WRITER_FILE_BYTES,
 	type WsIndexWriterDeps,
@@ -1590,5 +1591,188 @@ describe('claimWsWriter (#4736 P3)', () => {
 		).rejects.toThrow(/lane-a/);
 		await claimWsWriter(fake, COLLECTION, 'lane-b', { hashPathPrefix: PREFIX, vector: [0, 0, 0, 0], takeover: true });
 		expect((await readWsWriterRecord(fake, COLLECTION))?.takenOverFrom).toBe('lane-a');
+	});
+});
+
+// ── #5694 — cache points written in batches as the run goes, not once at the end ──
+
+/** #5694 — a markdown document with one `## Section` per requested block. */
+function manySections(sections: number, tag: string): string {
+	return Array.from({ length: sections }, (_, i) =>
+		`## Section ${tag} ${i}\n\n` + `content line ${tag} ${i} long enough to clear the block minimum\n`.repeat(3),
+	).join('\n');
+}
+
+describe('runWsIndexWriter (roo-extensions#5694) — cache points flushed in batches', () => {
+	const FILES: Record<string, string> = Object.fromEntries(
+		Array.from({ length: 12 }, (_, i) => [`docs/f${String(i).padStart(2, '0')}.md`, DOC_V1]),
+	);
+	const NAMES = Object.keys(FILES).sort();
+	const BLOCKS_PER_FILE = expectedBlocks(PREFIX, 'docs/f00.md', DOC_V1).length;
+	const FLUSHED_AT_8 = 8 / BLOCKS_PER_FILE;
+	// A collection whose cache-check indexes already exist (the measured dry runs
+	// under #4938 counted cache hits): a dry run trusts a cache point only when the
+	// `filePath` / `type` keyword indexes are there to verify its content (#4938).
+	const INDEXED = { [COLLECTION]: { size: 4, payloadSchema: { filePath: 'keyword', type: 'keyword' } } };
+
+	test('AN INTERRUPTED RUN KEEPS THE CACHE POINTS OF THE FILES IT COMPLETED — the next dry run skips them', async () => {
+		expect(BLOCKS_PER_FILE).toBeGreaterThan(0);
+		// the fixture must complete whole files at the first flush, or nothing is proven
+		expect(Number.isInteger(FLUSHED_AT_8)).toBe(true);
+		const completed = FLUSHED_AT_8;
+		const ws = makeWorkspace(FILES);
+		const fake = new FakeWsQdrant(INDEXED);
+		let sleeps = 0;
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		// one block per batch: the run dies right after the first flush's sleep
+		await expect(runWsIndexWriter({
+			...deps, dryRun: false, batchSize: 1,
+			sleep: async () => {
+				sleeps++;
+				if (sleeps === WS_WRITER_CACHE_FLUSH_EVERY_BATCHES) throw new Error('interrupted');
+			},
+		})).rejects.toThrow(/interrupted/);
+
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (let i = 0; i < NAMES.length; i++) {
+			expect(points.has(wsWriterCachePointId(NAMES[i]))).toBe(i < completed);
+		}
+		const dry = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...dry, dryRun: true });
+		expect(report.cache_check_indexed).toBe(true);
+		expect(report.files_skipped_unchanged).toBe(completed);
+		expect(report.files_to_index).toBe(NAMES.length - completed);
+	});
+
+	test('AN INTERRUPTION BETWEEN TWO BATCHES OF THE SAME FILE leaves it NO cache point and its PREVIOUS blocks intact', async () => {
+		const NEW_DOC = manySections(12, 'new');
+		const newBlocks = expectedBlocks(PREFIX, 'docs/a.md', NEW_DOC);
+		expect(newBlocks.length).toBe(12);
+		const ws = makeWorkspace({ 'docs/a.md': NEW_DOC });
+		const fake = new FakeWsQdrant(INDEXED);
+		const oldIds = seedZooPoints(fake, COLLECTION, PREFIX, 'docs/a.md', DOC_V1);
+		let sleeps = 0;
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		// the file spans batches 1..12; the run dies between batch 8 and batch 9
+		await expect(runWsIndexWriter({
+			...deps, dryRun: false, batchSize: 1,
+			sleep: async () => {
+				sleeps++;
+				if (sleeps === WS_WRITER_CACHE_FLUSH_EVERY_BATCHES) throw new Error('interrupted');
+			},
+		})).rejects.toThrow(/interrupted/);
+
+		const points = fake.collections.get(COLLECTION)!.points;
+		expect(points.has(wsWriterCachePointId('docs/a.md'))).toBe(false);
+		for (const id of oldIds) expect(points.has(id)).toBe(true);
+		for (const b of newBlocks.slice(0, 8)) expect(points.has(zooPointId(b.segmentHash))).toBe(true);
+		for (const b of newBlocks.slice(8)) expect(points.has(zooPointId(b.segmentHash))).toBe(false);
+		// and the next run re-plans the file instead of skipping it at 8 of 12 blocks
+		const next = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const rerun = await runWsIndexWriter({ ...next, dryRun: true });
+		expect(rerun.files_skipped_unchanged).toBe(0);
+		expect(rerun.files_to_index).toBe(1);
+	});
+
+	test('A DRY RUN MADE DURING THE RUN SEES files_to_index GOING DOWN', async () => {
+		expect(Number.isInteger(FLUSHED_AT_8)).toBe(true);
+		const perFlush = FLUSHED_AT_8;
+		const ws = makeWorkspace(FILES);
+		const fake = new FakeWsQdrant(INDEXED);
+		const before = await runWsIndexWriter({
+			...baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles }), dryRun: true,
+		});
+		expect(before.files_to_index).toBe(NAMES.length);
+		let calls = 0;
+		const snapshots = new Map<number, number>();
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({
+			...deps, dryRun: false, batchSize: 1,
+			embed: async (texts: string[]) => {
+				calls++;
+				if (calls === 9 || calls === 17) {
+					const d = await runWsIndexWriter({
+						...baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles }), dryRun: true,
+					});
+					snapshots.set(calls, d.files_to_index);
+				}
+				return texts.map(() => [0.1, 0.2, 0.3, 0.4]);
+			},
+		});
+		expect(report.status).toBe('success');
+		expect(snapshots.get(9)).toBe(NAMES.length - perFlush);
+		expect(snapshots.get(17)).toBe(NAMES.length - 2 * perFlush);
+		expect(before.files_to_index).toBeGreaterThan(snapshots.get(9)!);
+		expect(snapshots.get(9)!).toBeGreaterThan(snapshots.get(17)!);
+	});
+
+	test('THE COLLECTION OF A FILE COMES BEFORE ITS CACHE POINT, AND THE WRITES STAY BOUNDED BY THE NAMED INTERVAL', async () => {
+		const NEW_DOC = manySections(2, 'new');
+		const ws = makeWorkspace({ ...FILES, 'docs/f00.md': NEW_DOC });
+		const fake = new FakeWsQdrant(INDEXED);
+		const oldIds = seedZooPoints(fake, COLLECTION, PREFIX, 'docs/f00.md', DOC_V1);
+		const newIds = expectedBlocks(PREFIX, 'docs/f00.md', NEW_DOC).map((b) => zooPointId(b.segmentHash));
+		expect(oldIds.length).toBeGreaterThan(0);
+		expect(oldIds.every((id) => !newIds.includes(id))).toBe(true);
+
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...deps, dryRun: false, batchSize: 1 });
+
+		expect(report.status).toBe('success');
+		const cacheUpserts = fake.upsertCalls.filter((c) => c.points.every((p) => p.payload?.source === 'rsm-ws-writer-cache'));
+		const batches = report.batches;
+		expect(batches).toBeGreaterThan(WS_WRITER_CACHE_FLUSH_EVERY_BATCHES);
+		// bounded: one cache upsert per interval, never one per batch
+		expect(cacheUpserts.length).toBeLessThanOrEqual(Math.ceil(batches / WS_WRITER_CACHE_FLUSH_EVERY_BATCHES));
+		expect(cacheUpserts.length).toBeLessThan(batches);
+		// #4938 order, now mid-run: the old generation goes before the cache point
+		const firstDelete = fake.ops.findIndex((op) => oldIds.some((id) => op === `delete:${id}`));
+		const cacheWrite = fake.ops.findIndex((op) => op === `upsert:${wsWriterCachePointId('docs/f00.md')}`);
+		expect(firstDelete).toBeGreaterThan(-1);
+		expect(cacheWrite).toBeGreaterThan(firstDelete);
+	});
+
+	test('A CACHE FLUSH THAT FAILS ONCE MID-RUN DOES NOT STOP THE RUN — the next flush writes the same files', async () => {
+		const ws = makeWorkspace(FILES);
+		const fake = new FakeWsQdrant(INDEXED);
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const upsert = fake.upsert.bind(fake);
+		let cacheUpserts = 0;
+		fake.upsert = async (collection, body) => {
+			const isCache = body.points.every((p) => p.payload?.source === 'rsm-ws-writer-cache');
+			if (isCache && ++cacheUpserts === 1) throw new TypeError('fetch failed');
+			return upsert(collection, body);
+		};
+		const report = await runWsIndexWriter({ ...deps, dryRun: false, batchSize: 1 });
+
+		// one dropped connection on a cache write is no worse than one failed batch
+		expect(report.status).toBe('success');
+		expect(report.points_written).toBe(NAMES.length * BLOCKS_PER_FILE);
+		expect(cacheUpserts).toBeGreaterThan(1);
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (const name of NAMES) expect(points.has(wsWriterCachePointId(name))).toBe(true);
+		expect(report.warnings.some((w) => /cache flush/.test(w) && /fetch failed/.test(w))).toBe(true);
+	});
+
+	test('points_deleted COUNTS THE OLD GENERATIONS COLLECTED DURING THE RUN, EACH ONCE', async () => {
+		const NEW_DOC = manySections(2, 'new');
+		const ws = makeWorkspace(Object.fromEntries(NAMES.map((n) => [n, NEW_DOC])));
+		const fake = new FakeWsQdrant(INDEXED);
+		const oldIds = NAMES.flatMap((n) => seedZooPoints(fake, COLLECTION, PREFIX, n, DOC_V1));
+		// the first flush collects, then loses its cache write: the retry must not count twice
+		const upsert = fake.upsert.bind(fake);
+		let cacheUpserts = 0;
+		fake.upsert = async (collection, body) => {
+			const isCache = body.points.every((p) => p.payload?.source === 'rsm-ws-writer-cache');
+			if (isCache && ++cacheUpserts === 1) throw new TypeError('fetch failed');
+			return upsert(collection, body);
+		};
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...deps, dryRun: false, batchSize: 1 });
+
+		expect(report.batches).toBeGreaterThan(WS_WRITER_CACHE_FLUSH_EVERY_BATCHES);
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (const id of oldIds) expect(points.has(id)).toBe(false);
+		expect(report.points_deleted).toBe(oldIds.length);
 	});
 });
