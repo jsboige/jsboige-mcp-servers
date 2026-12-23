@@ -4826,6 +4826,66 @@ def _config_file_mtime_utc(config_path: Path) -> str | None:
         return None
 
 
+# What diagnostics() reports when requirements.txt is not beside the server.
+_CORE_DISTRIBUTIONS = ("semantic-kernel", "mcp", "openai", "httpx", "qdrant-client")
+
+
+def _dependency_state(
+    path: str | Path | None = None,
+) -> tuple[dict[str, str], list[dict[str, str]] | None]:
+    """Installed version of each library requirements.txt declares, and the
+    ones this environment does not satisfy (roo-extensions#5689).
+
+    A seat's environment is installed by hand once, then the file moves on.
+    PyMuPDF is imported when a PDF arrives, so a seat without it started,
+    reported healthy, and failed on every PDF — with five names hard-coded
+    here, none of them the missing one.
+
+    The second value is None when the file could not be read or parsed:
+    unknown, which is not the same as "nothing missing".
+    """
+    import importlib.metadata
+
+    def installed(name: str) -> str:
+        # A half-installed library (its folder without its METADATA) answers None
+        # with the standard finder and raises TypeError with importlib_metadata's,
+        # which a dependency installs in this process: both are UNREADABLE.
+        try:
+            return importlib.metadata.version(name) or "UNREADABLE"
+        except importlib.metadata.PackageNotFoundError:
+            return "NOT INSTALLED"
+        except Exception:
+            return "UNREADABLE"
+
+    try:
+        from packaging.requirements import Requirement
+
+        text = Path(path or Path(__file__).with_name("requirements.txt")).read_text(
+            encoding="utf-8"
+        )
+        declared = [
+            Requirement(line)
+            for line in (raw.split("#", 1)[0].strip() for raw in text.splitlines())
+            if line
+        ]
+    except (ImportError, OSError, ValueError):
+        return {name: installed(name) for name in _CORE_DISTRIBUTIONS}, None
+
+    versions: dict[str, str] = {}
+    unmet: list[dict[str, str]] = []
+    for req in declared:
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        found = versions[req.name] = installed(req.name)
+        if found in ("NOT INSTALLED", "UNREADABLE") or not req.specifier.contains(
+            found, prereleases=True
+        ):
+            unmet.append(
+                {"name": req.name, "required": str(req.specifier) or "any", "installed": found}
+            )
+    return versions, unmet
+
+
 def _open_conversation_capture() -> tuple[ClaudishHeaderCapture, Any]:
     """Conversation-wide capture scope (#5514), the counterpart of the
     per-call scope call_agent sets. Returns (capture, token).
@@ -6206,24 +6266,17 @@ async def diagnostics() -> str:
     """Report sk-agent health status for troubleshooting.
 
     Returns config status, model pool health, agent availability,
-    kernel state, dependency versions, and last init error (if any).
+    kernel state, dependency versions (and the declared ones this
+    environment does not satisfy), and last init error (if any).
     """
-    import importlib.metadata
-
     result: dict[str, Any] = {
         "status": "unknown",
         "config_path": CONFIG_PATH,
         "python": sys.version,
     }
 
-    # Dependency versions
-    deps = {}
-    for pkg in ("semantic-kernel", "mcp", "openai", "httpx", "qdrant-client"):
-        try:
-            deps[pkg] = importlib.metadata.version(pkg)
-        except importlib.metadata.PackageNotFoundError:
-            deps[pkg] = "NOT INSTALLED"
-    result["dependencies"] = deps
+    # Dependency versions, against what requirements.txt declares (#5689)
+    result["dependencies"], result["dependencies_unmet"] = _dependency_state()
 
     # Config check
     config_path = Path(CONFIG_PATH)
