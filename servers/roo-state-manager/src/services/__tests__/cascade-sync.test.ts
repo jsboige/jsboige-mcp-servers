@@ -324,34 +324,39 @@ describe('#4427 — notes non représentables (rapportées, jamais inventées)',
         expect(findUnrepresentableNotes(noted(['a', 'b', 'c', 'd']))).toEqual([]);
     });
 
-    test('le trou du rapport : note au 2ᵉ barreau, rien au 1ᵉʳ — rien n’est écrit, la note est rapportée', () => {
+    test('le trou du rapport : note au 2ᵉ barreau, rien au 1ᵉʳ — la case vide est écrite, la note garde son barreau', () => {
         const payload = noted([undefined, 'luna']);
-        expect(renderCascadeEnv(payload)[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBeUndefined();
-        expect(findUnrepresentableNotes(payload)).toEqual([
-            { role: 'SONNET', index: 1, target: 'b@two', note: 'luna', reason: 'after-hole' },
-        ]);
+        expect(renderCascadeEnv(payload)[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('>luna');
+        expect(runtimeRead(payload)).toEqual([undefined, 'luna', undefined, undefined]);
+        expect(findUnrepresentableNotes(payload)).toEqual([]);
     });
 
-    test('MUTANT — l’écrivain s’arrête au trou ; le runtime POSITIONNEL lirait `a>>c` correctement', () => {
+    test('trou au MILIEU : `a>>c`, écrit et lu à la même place', () => {
         const payload = noted(['a', undefined, 'c']);
-        // L'écriture positionnelle est représentable depuis claudish 34941b09
-        // (grain de suivi) : c'est l'ÉCRIVAIN qui laisse la note de côté, pas
-        // le runtime. Les deux moitiés sont figées ici, sinon une régression de
-        // l'une se cacherait derrière l'autre.
+        // Les deux moitiés sont figées ici, sinon une régression de l'une se
+        // cacherait derrière l'autre.
         expect(splitStepNotes('a>>c')).toEqual(['a', '', 'c']);
-        expect(renderCascadeEnv(payload)[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('a');
-        expect(reported(payload)).toEqual(['SONNET#2:after-hole']);
+        expect(renderCascadeEnv(payload)[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('a>>c');
+        expect(runtimeRead(payload)).toEqual(['a', undefined, 'c', undefined]);
+        expect(reported(payload)).toEqual([]);
     });
 
-    test('plusieurs rôles, plusieurs barreaux après le trou — dans l’ordre des rôles', () => {
+    test('cases vides de QUEUE : jamais écrites — un canon sans trou garde sa valeur, un canon sans note n’a pas la clé', () => {
+        const value = (notes: Array<string | undefined>) =>
+            renderCascadeEnv(noted(notes))[`${CASCADE_ENV_PREFIX}SONNET_NOTE`];
+        expect(value(['a'])).toBe('a');
+        expect(value(['a', 'b', undefined, ''])).toBe('a>b');
+        expect(value([])).toBeUndefined();
+        expect(value(['', '  '])).toBeUndefined();
+    });
+
+    test('plusieurs rôles, plusieurs barreaux après le trou — chaque rôle a sa valeur', () => {
         const payload = noted([undefined, 'luna', 'sol', 'terra']);
         payload.roles.HAIKU.steps[1].note = 'swift';
-        expect(reported(payload)).toEqual([
-            'SONNET#1:after-hole',
-            'SONNET#2:after-hole',
-            'SONNET#3:after-hole',
-            'HAIKU#1:after-hole',
-        ]);
+        const env = renderCascadeEnv(payload);
+        expect(env[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('>luna>sol>terra');
+        expect(env[`${CASCADE_ENV_PREFIX}HAIKU_NOTE`]).toBe('>swift');
+        expect(reported(payload)).toEqual([]);
     });
 
     test('note BLANCHE : le runtime la lit comme absente à SA place — plus aucun décalage', () => {
@@ -366,8 +371,8 @@ describe('#4427 — notes non représentables (rapportées, jamais inventées)',
 
     test('une note VIDE au milieu est un trou comme un autre — rien n’est inventé', () => {
         const payload = noted(['a', '', 'c']);
-        expect(renderCascadeEnv(payload)[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('a');
-        expect(reported(payload)).toEqual(['SONNET#2:after-hole']);
+        expect(renderCascadeEnv(payload)[`${CASCADE_ENV_PREFIX}SONNET_NOTE`]).toBe('a>>c');
+        expect(reported(payload)).toEqual([]);
     });
 
     test('note contenant le séparateur : écrite, COUPÉE par le runtime — et tout ce qui suit est décalé', () => {
@@ -410,7 +415,7 @@ describe('#4427 — notes non représentables (rapportées, jamais inventées)',
     });
 
     test('le snapshot porte le diagnostic sur un canon FRAIS comme sur un canon PÉRIMÉ', () => {
-        const payload = noted([undefined, 'luna']);
+        const payload = noted([undefined, 'lu>na']);
         const fresh = assessCascadePayload({
             source: 'canon v2',
             payload,
@@ -420,7 +425,7 @@ describe('#4427 — notes non représentables (rapportées, jamais inventées)',
         });
         expect(fresh.coverage).toBe('ok');
         expect(fresh.unrepresentableNotes).toEqual([
-            { role: 'SONNET', index: 1, target: 'b@two', note: 'luna', reason: 'after-hole' },
+            { role: 'SONNET', index: 1, target: 'b@two', note: 'lu>na', reason: 'contains-separator' },
         ]);
         // Aucune note écartée ⇒ champ ABSENT (pas un tableau vide qui se balade).
         const clean = assessCascadePayload({
@@ -457,6 +462,19 @@ describe('#4427 — notes non représentables (rapportées, jamais inventées)',
 });
 
 describe('#4427 PR2 — comparaison de VALEURS (pas de comptes)', () => {
+    test('_NOTE est POSITIONNELLE : `luna` et `>luna` diffèrent, et la différence nomme les barreaux', () => {
+        const key = `${CASCADE_ENV_PREFIX}SONNET_NOTE`;
+        const [change] = compareCascadeEnv({ [key]: '>luna' }, { [key]: 'luna' }).changes;
+        expect(change.kind).toBe('modified');
+        expect(change.elements).toEqual([
+            { index: 0, before: 'luna', after: null },
+            { index: 1, before: null, after: 'luna' },
+        ]);
+        // Un seul barreau change : les autres gardent leur indice malgré le trou.
+        const [filled] = compareCascadeEnv({ [key]: 'a>b>c' }, { [key]: 'a>>c' }).changes;
+        expect(filled.elements).toEqual([{ index: 1, before: null, after: 'b' }]);
+    });
+
     test('changement de MÊME cardinalité : modified, cardinalité constante, élément indexé', () => {
         const comparison = compareCascadeEnv(
             { [`${CASCADE_ENV_PREFIX}SONNET`]: 'alpha>bravo>charlie' },

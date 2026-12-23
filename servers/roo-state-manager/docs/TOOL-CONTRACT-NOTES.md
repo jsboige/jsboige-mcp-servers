@@ -453,9 +453,10 @@ Paths are relative to `servers/roo-state-manager/`.
   - The runtime reads `_NOTE` POSITIONALLY since claudish `34941b09`: an empty slot is a
     placeholder for a step without a note; older runtimes filtered empty slots. The claudish
     version of the other seats is NOT measured here — the model follows main.
-  - The writer still stops at the first step without a note, so a note after a hole is not
-    written yet (the positional write is a follow-up grain), and a note containing `>` is
-    split.
+  - The writer keeps the empty slots (`a>>c`, `>b`) and drops the trailing ones, so a note
+    stays on its step; a canon without a hole keeps the same value.
+  - Reported today: a note that itself contains `>` (the runtime splits it) and the notes it
+    pushes onto another step.
   - The field is ABSENT when every note is read as written, and it never moves a verdict.
 - Never reads, publishes or writes credentials, proxy keys, relay upstreams, ports, binds or
   capture paths; only allow-listed cascade keys cross the boundary.
