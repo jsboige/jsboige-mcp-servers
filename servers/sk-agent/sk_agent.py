@@ -4848,7 +4848,8 @@ def _dependency_state(
 
     def installed(name: str) -> str:
         try:
-            return importlib.metadata.version(name)
+            # None for a half-installed library: its folder without its METADATA.
+            return importlib.metadata.version(name) or "UNREADABLE"
         except importlib.metadata.PackageNotFoundError:
             return "NOT INSTALLED"
 
@@ -4872,7 +4873,9 @@ def _dependency_state(
         if req.marker is not None and not req.marker.evaluate():
             continue
         found = versions[req.name] = installed(req.name)
-        if found == "NOT INSTALLED" or not req.specifier.contains(found, prereleases=True):
+        if found in ("NOT INSTALLED", "UNREADABLE") or not req.specifier.contains(
+            found, prereleases=True
+        ):
             unmet.append(
                 {"name": req.name, "required": str(req.specifier) or "any", "installed": found}
             )
