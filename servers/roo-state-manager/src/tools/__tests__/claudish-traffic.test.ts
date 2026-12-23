@@ -30,6 +30,7 @@ import {
     renderTrafficReport,
     boundOutput,
     validateClaudishArgs,
+    filterRawLinesToWindow,
 } from '../claudish-traffic.js';
 import { execFile } from 'child_process';
 
@@ -614,6 +615,46 @@ describe('renderTrafficReport -- rotated corpus (docker --since sert le fichier 
         expect(report).not.toContain('ROTATED CORPUS');
         expect(report).toContain('NOMINAL (silent)');
     });
+
+    // #5142 suivi (ai-01, point 2) — un siege simplement CALME n est pas « tourne » : avec
+    // since:"2h" et une derniere ligne vieille de 3 h, --since ne rend rien et la sonde
+    // montre que le fichier COURANT finit avant la fenetre. On dit l age de cette ligne.
+    it('#5142 suivi — siege CALME (sonde avant la fenetre) => SEAT QUIET + age, pas ROTATED', () => {
+        const quietNow = Date.parse('2026-12-23T12:00:00.000Z');
+        const lastLine = Date.parse('2026-12-23T09:00:00.000Z'); // 3 h avant now
+        const report = renderTrafficReport(parseClaudishLogLines([]), {
+            ...baseOpts, since: '2h', now: quietNow, currentTailTs: lastLine,
+        });
+        expect(report).toContain('SEAT QUIET');
+        expect(report).toContain('2026-12-23T09:00:00Z');
+        expect(report).toContain('3h00 ago');
+        expect(report).not.toContain('ROTATED CORPUS');
+        expect(report).not.toContain('UNKNOWN: no verdict possible');
+        expect(report).toContain('NOMINAL (no output)');
+    });
+});
+
+describe('filterRawLinesToWindow (#5142)', () => {
+    it('ne garde que les lignes dont l horodatage tombe dans la fenetre', () => {
+        const windowStart = Date.parse('2026-12-23T10:00:00.000Z');
+        const kept = filterRawLinesToWindow(
+            [
+                '2026-12-23T09:00:00.000000000Z   [resp] anthropic model=glm-5.2 reqN=1',
+                '2026-12-23T10:00:00.000000000Z [claudish] [Request] model=m handler=ComposedHandler src=direct stream msgs=1 max_tokens=1 ua=cli',
+                '2026-12-23T11:00:00.000000000Z   [ttft] anthropic model=glm-5.2 reqN=2',
+                'a line without a stamp',
+            ],
+            windowStart
+        );
+        expect(kept).toHaveLength(2);
+        expect(kept[0]).toContain('2026-12-23T10:00:00');
+        expect(kept[1]).toContain('2026-12-23T11:00:00');
+    });
+
+    it('sans fenetre (since illisible), rend les lignes telles quelles', () => {
+        const raw = ['2026-12-23T09:00:00.000000000Z x', 'y'];
+        expect(filterRawLinesToWindow(raw, null)).toEqual(raw);
+    });
 });
 
 describe('claudishTraffic.handler -- sonde de rotation', () => {
@@ -713,6 +754,124 @@ describe('claudishTraffic.handler -- sonde de rotation', () => {
         expect(text).toContain('UNKNOWN: no verdict possible');
         expect(text).toContain('the ladder --tail 1000 → 300 → 100 returned no line either');
         expect(text).toContain('UNKNOWN stands');
+    });
+
+    // #5142 suivi (ai-01, point 1) — la derniere ligne RELUE (all.lastLineTs) est comparee a
+    // celle de la sonde (currentTailTs) : un palier EN RETARD compte comme un echec. Sinon
+    // des lignes du fichier tourne, filtrees a vide, donneraient un faux "NOMINAL (no output)".
+    it('#5142 suivi — palier 1000 EN RETARD sur la sonde => compte comme un echec, palier 300 relu', async () => {
+        const nowMs = Date.now();
+        const fresh = new Date(nowMs - 60_000).toISOString().replace('Z', '000000Z');
+        const stale = new Date(nowMs - 8 * 3_600_000).toISOString().replace('Z', '000000Z');
+        vi.mocked(execFile).mockImplementation(((file: string, args: string[], _opts: any, cb: any) => {
+            if (!args.includes('--tail')) { cb(null, RESP(stale), ''); return {} as any; }   // --since: fichier tourne
+            const n = args[args.indexOf('--tail') + 1];
+            if (n === '5') { cb(null, TTFT(fresh), ''); return {} as any; }                   // sonde: fichier courant frais
+            if (n === '1000') { cb(null, REQ(stale, 'fict-model-stale', 'ComposedHandler', 'myia-po-2024', UA_CLI), ''); return {} as any; } // retombe sur le tourne
+            cb(null, REQ(fresh, 'glm-5.2', 'ComposedHandler', 'myia-po-2024', UA_CLI), '');
+            return {} as any;
+        }) as any);
+        const res = await claudishTraffic.handler({ bucket_minutes: 30, since: '2h', container: 'claudish-sidecar' });
+        const text = (res.content as any)[0].text as string;
+        const tailArgs = vi.mocked(execFile).mock.calls.map(c => c[1]).filter(a => a.includes('--tail')).map(a => a[a.indexOf('--tail') + 1]);
+        expect(tailArgs).toEqual(['5', '1000', '300']);
+        expect(text).toContain('CORPUS SOURCE (#5142)');
+        expect(text).toContain('--tail 300');
+        expect(text).toContain('Rung(s) rejected as lagging the current tail: --tail 1000');
+        expect(text).toContain('Requests parsed: 1');
+        expect(text).toContain('VERDICT: traffic ACTIVE');
+        expect(text).not.toContain('fict-model-stale');
+        expect(text).not.toContain('NOMINAL (no output)');
+        expect(text).not.toContain('UNKNOWN: no verdict possible');
+    });
+
+    it('#5142 suivi — tous les paliers EN RETARD => UNKNOWN, jamais un faux "NOMINAL (no output)"', async () => {
+        const nowMs = Date.now();
+        const fresh = new Date(nowMs - 60_000).toISOString().replace('Z', '000000Z');
+        const stale = new Date(nowMs - 8 * 3_600_000).toISOString().replace('Z', '000000Z');
+        vi.mocked(execFile).mockImplementation(((file: string, args: string[], _opts: any, cb: any) => {
+            if (!args.includes('--tail')) { cb(null, RESP(stale), ''); return {} as any; }
+            const n = args[args.indexOf('--tail') + 1];
+            if (n === '5') { cb(null, TTFT(fresh), ''); return {} as any; }
+            cb(null, REQ(stale, 'fict-model-stale', 'ComposedHandler', 'myia-po-2024', UA_CLI), '');
+            return {} as any;
+        }) as any);
+        const res = await claudishTraffic.handler({ bucket_minutes: 30, since: '2h', container: 'claudish-sidecar' });
+        const text = (res.content as any)[0].text as string;
+        expect(text).toContain('UNKNOWN: no verdict possible');
+        expect(text).toContain('returned only lines lagging the probe');
+        expect(text).toContain('--tail 1000 ended at');
+        expect(text).not.toContain('NOMINAL (no output)');
+        expect(text).not.toContain('Requests parsed: 1');
+    });
+
+    // Garde de verdict (ai-01, point 3) : la sonde tourne (corpus vieux de 10 min, au-dela de
+    // la tolerance) mais rend la MEME derniere ligne — pas de rotation. Sans la garde
+    // `if (rotated)`, le handler relirait le fichier courant et ecrirait CORPUS SOURCE a tort.
+    it('#5142 suivi — sonde lancee mais corpus NON tourne => aucune relecture --tail', async () => {
+        const tenMin = new Date(Date.now() - 10 * 60_000).toISOString().replace('Z', '000000Z');
+        vi.mocked(execFile).mockImplementation(((_file: string, _args: string[], _opts: any, cb: any) => {
+            cb(null, REQ(tenMin, 'glm-5.2', 'ComposedHandler', 'myia-po-2024', UA_CLI), '');
+            return {} as any;
+        }) as any);
+        const res = await claudishTraffic.handler({ bucket_minutes: 30, container: 'claudish-sidecar' });
+        const text = (res.content as any)[0].text as string;
+        expect(vi.mocked(execFile)).toHaveBeenCalledTimes(2);   // --since + sonde --tail 5 seulement
+        expect(vi.mocked(execFile).mock.calls.some(c => (c[1] as string[]).includes('1000'))).toBe(false);
+        expect(text).not.toContain('CORPUS SOURCE (#5142)');
+        expect(text).not.toContain('ROTATED CORPUS');
+        expect(text).toContain('VERDICT: traffic ACTIVE');
+    });
+
+    // Point 2 : un siege simplement calme n est pas « tourne ». since:"2h", derniere ligne
+    // vieille de 3 h => --since ne rend rien, la sonde montre la ligne de 3 h : on dit son age.
+    it('#5142 suivi — siege CALME (since 2h, derniere ligne il y a 3 h) => age de la ligne, pas ROTATED', async () => {
+        const at = Date.now() - 3 * 3_600_000;
+        const threeHoursLine = new Date(at).toISOString().replace('Z', '000000Z');
+        const threeHoursIso = new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z');
+        vi.mocked(execFile).mockImplementation(((file: string, args: string[], _opts: any, cb: any) => {
+            if (!args.includes('--tail')) { cb(null, '', ''); return {} as any; }   // --since 2h: rien
+            cb(null, TTFT(threeHoursLine), '');                                      // sonde: le fichier courant finit il y a 3 h
+            return {} as any;
+        }) as any);
+        const res = await claudishTraffic.handler({ bucket_minutes: 30, since: '2h', container: 'claudish-sidecar' });
+        const text = (res.content as any)[0].text as string;
+        expect(vi.mocked(execFile)).toHaveBeenCalledTimes(2);   // --since + sonde, aucune relecture --tail
+        expect(text).toContain('SEAT QUIET');
+        expect(text).toContain(threeHoursIso);
+        expect(text).toMatch(/3h\d{2} ago/);
+        expect(text).not.toContain('ROTATED CORPUS');
+        expect(text).not.toContain('UNKNOWN: no verdict possible');
+        expect(text).toContain('NOMINAL (no output)');
+    });
+
+    // Point 3 : le filtre de fenetre de la relecture. La relecture rend une ligne fraiche
+    // (dans la fenetre) ET une ligne de 6 h ; seule la fraiche est retenue. Sans le filtre,
+    // l ancienne serait comptee ("Requests parsed: 2").
+    it('#5142 suivi — le filtre de fenetre ecarte les lignes relues hors fenetre', async () => {
+        const nowMs = Date.now();
+        const fresh = new Date(nowMs - 60_000).toISOString().replace('Z', '000000Z');
+        const old = new Date(nowMs - 6 * 3_600_000).toISOString().replace('Z', '000000Z');
+        vi.mocked(execFile).mockImplementation(((file: string, args: string[], _opts: any, cb: any) => {
+            if (!args.includes('--tail')) { cb(null, RESP(old), ''); return {} as any; }
+            const n = args[args.indexOf('--tail') + 1];
+            if (n === '5') { cb(null, TTFT(fresh), ''); return {} as any; }
+            cb(
+                null,
+                [
+                    REQ(old, 'fict-model-hors-fenetre', 'ComposedHandler', 'myia-po-2024', UA_CRON),
+                    REQ(fresh, 'glm-5.2', 'ComposedHandler', 'myia-po-2024', UA_CLI),
+                ].join('\n'),
+                ''
+            );
+            return {} as any;
+        }) as any);
+        const res = await claudishTraffic.handler({ bucket_minutes: 30, since: '2h', container: 'claudish-sidecar' });
+        const text = (res.content as any)[0].text as string;
+        expect(text).toContain('CORPUS SOURCE (#5142)');
+        expect(text).toContain('Requests parsed: 1');
+        expect(text).toContain('1 of 2 lines read by --tail 1000 fall inside the requested window');
+        expect(text).not.toContain('fict-model-hors-fenetre');
     });
 });
 
@@ -866,7 +1025,8 @@ describe('relay mode (#4769) — un sidecar en relais n ecrit AUCUNE ligne [Requ
     it('#5175 — journal de relais (reponses SANS [Request]) : l histogramme somme toutes les reponses de la fenetre', () => {
         const relayOnly = RELAY_LINES.filter(l => !l.includes('[Request]'));
         const report = renderRelay(relayOnly);
-        expect(report).toContain('counted lines: [ttft] relayed responses — NOT [Request]');
+        expect(report).toContain('counted lines: [ttft] responses of the window — NOT [Request] (relay seat: [Request] lines are absent by construction)');
+        expect(report).toContain('total 4 response(s) — 4 relayed + 0 local, equal to the sum of the rows');
         const rows = report.split('\n').filter(l => l.includes('(relayed [ttft] — requested model:'));
         expect(rows.length).toBeGreaterThan(0);
         const sum = rows.reduce((s, l) => s + Number(/\s(\d+)\s+\(relayed \[ttft\]/.exec(l)![1]), 0);
@@ -892,10 +1052,75 @@ describe('relay mode (#4769) — un sidecar en relais n ecrit AUCUNE ligne [Requ
         expect(report).not.toContain('RELAY:');
         expect(report).toContain('interactive/cron split NOT MEASURABLE');
         expect(report).toContain('1 [Request] line(s) cover less than half of the 5 [ttft] response(s)');
-        expect(report).toContain('counted lines: [ttft] relayed responses — NOT [Request] ([Request] lines cover less than half');
-        const rows = report.split('\n').filter(l => l.includes('(relayed [ttft] — requested model:'));
-        const sum = rows.reduce((s, l) => s + Number(/\s(\d+)\s+\(relayed \[ttft\]/.exec(l)![1]), 0);
+        expect(report).toContain('counted lines: [ttft] responses of the window — NOT [Request] ([Request] lines cover less than half');
+        expect(report).toContain('total 5 response(s), equal to the sum of the rows');
+        // hors verdict RELAY : aucune etiquette « relayed » n est posee sur ces reponses
+        expect(report).not.toContain('(relayed [ttft]');
+        const rows = report.split('\n').filter(l => l.includes('([ttft] — requested model:'));
+        expect(rows.length).toBeGreaterThan(0);
+        const sum = rows.reduce((s, l) => s + Number(/\s(\d+)\s+\(\[ttft\]/.exec(l)![1]), 0);
         expect(sum).toBe(5);
+    });
+
+    // #5175 suivi (ai-01, point 4) — fenetre MIXTE : 3 reponses LOCALES (chacune ferme une
+    // [Request] du corpus, moins de 2 min apres) et 2 reponses RELAYEES apres la bascule.
+    // Le ratio [Request]/[ttft] (3 pour 5) ne declenche PAS le repli : seul `relayActive`
+    // choisit l histogramme reponses — sans `relayActive ||`, il retomberait sur [Request].
+    it('#5175 suivi — fenetre mixte : total en-tete == lignes, aucune reponse locale dite « relayed »', () => {
+        const TTFT_M = (ts: string, model: string) =>
+            `${ts}   [ttft] anthropic model=${model} reqN=56 headers=1200ms firstEvent=0ms total=1200ms`;
+        const lines = [
+            REQ('2026-11-16T00:00:00.000000000Z', 'fict-model-delta', 'ComposedHandler', 'myia-po-fict', UA_CLI),
+            TTFT_M('2026-11-16T00:00:05.000000000Z', 'fict-model-delta'),
+            REQ('2026-11-16T00:02:00.000000000Z', 'fict-model-delta', 'ComposedHandler', 'myia-po-fict', UA_CLI),
+            TTFT_M('2026-11-16T00:02:04.000000000Z', 'fict-model-delta'),
+            REQ('2026-11-16T00:04:00.000000000Z', 'fict-model-delta', 'ComposedHandler', 'myia-po-fict', UA_CLI),
+            TTFT_M('2026-11-16T00:04:03.000000000Z', 'fict-model-delta'),
+            RELAY_SWITCH('2026-11-16T00:06:00.000000000Z'),
+            TTFT_M('2026-11-16T00:10:00.000000000Z', 'fict-model-alpha'),
+            TTFT_M('2026-11-16T00:11:00.000000000Z', 'fict-model-gamma'),
+        ];
+        const report = renderTrafficReport(parseClaudishLogLines(lines), {
+            bucketMinutes: 5,
+            since: '1h',
+            container: 'claudish-sidecar',
+            command: 'docker logs --timestamps --since 1h claudish-sidecar',
+            maxOutputLength: 20000,
+            now: NOW_RELAY,
+        });
+        expect(report).toContain('RELAY:');
+        expect(report).toContain('counted lines: [ttft] responses of the window — NOT [Request] (relay seat: [Request] lines are absent by construction)');
+        expect(report).toContain('total 5 response(s) — 2 relayed + 3 local, equal to the sum of the rows');
+        const rows = report.split('\n').filter(l => l.includes('— requested model:'));
+        const sum = rows.reduce((s, l) => s + Number(/\s(\d+)\s+\((?:relayed |local |mixed )?\[ttft\]/.exec(l)![1]), 0);
+        expect(sum).toBe(5);   // meme total que l en-tete
+        expect(rows.some(l => l.includes('(local [ttft] — requested model: fict-model-delta 3)'))).toBe(true);
+        expect(rows.some(l => l.includes('(relayed [ttft] — requested model: fict-model-alpha 1, fict-model-gamma 1)'))).toBe(true);
+        expect(report).not.toMatch(/relayed \[ttft\] — requested model:[^\n]*fict-model-delta/);
+        // l en-tete des reponses relayees ne compte que les 2 relayees
+        expect(report).toMatch(/Relayed responses — .*: fict-model-alpha 1, fict-model-gamma 1 \(2 total\)/);
+        expect(report).toContain('3 local response(s)');
+    });
+
+    // #5175 suivi — le filtre de fenetre de l histogramme : une [ttft] hors fenetre n est
+    // ni comptee dans le total de l en-tete ni dans les lignes.
+    it('#5175 suivi — une [ttft] hors fenetre n est pas comptee par l histogramme', () => {
+        const lines = [
+            RELAY_SWITCH('2026-11-15T22:00:00.000000000Z'),
+            RELAY_TTFT('2026-11-15T22:05:00.000000000Z', 'fict-model-hors-fenetre'),
+            RELAY_TTFT('2026-11-16T00:11:00.000000000Z', 'fict-model-alpha'),
+        ];
+        const report = renderTrafficReport(parseClaudishLogLines(lines), {
+            bucketMinutes: 5,
+            since: '30m',
+            container: 'claudish-sidecar',
+            command: 'docker logs --timestamps --since 30m claudish-sidecar',
+            maxOutputLength: 20000,
+            now: NOW_RELAY,
+        });
+        expect(report).toContain('total 1 response(s) — 1 relayed + 0 local');
+        expect(report).not.toContain('fict-model-hors-fenetre');
+        expect(report).toContain('(relayed [ttft] — requested model: fict-model-alpha 1)');
     });
 
     it('handler : un corpus de relais rend RELAY: de bout en bout', async () => {
