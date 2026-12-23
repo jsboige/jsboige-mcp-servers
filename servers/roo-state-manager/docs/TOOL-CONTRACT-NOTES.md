@@ -204,6 +204,10 @@ Paths are relative to `servers/roo-state-manager/`.
   `ROOSYNC_PINNED_BLOCK_MAX_BYTES`, `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose
   block already exceeds the block cap may
   rewrite it up to its current size; refusals name the numbers.
+- Pinned ownership (#5704): a block whose first line names ANOTHER lane (`[ASK-USER]
+  <machine>:<workspace>`, machine normalised like `author.machineId` #5177, workspace
+  case-insensitive) is refused before any write — nothing written, and the message gives the
+  `author` to pass; no `[ASK-USER]` or no lane on the first line writes as before.
 - Legacy `machine`/`global`/`decisions`/`metrics` sections of the monolithic
   `DASHBOARD.md` no longer exist: on `update`, `section` accepts `status` or `pinned`
   only.
