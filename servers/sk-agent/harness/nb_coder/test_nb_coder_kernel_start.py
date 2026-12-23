@@ -108,3 +108,82 @@ def test_start_kernel_honours_the_overridden_count(monkeypatch, tmp_path):
     monkeypatch.setattr(nbcd, "KERNEL_START_ATTEMPTS", 2)
     assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) is None
     assert len(calls) == 2 and len(sleeps) == 1
+
+
+# ------------------------------------------------ host memory: the kernel waits, not the calls
+# 22/12, ai-01: ROUGE capped the gate sk-agent reads before every model call. Two running
+# grains stood still while the engine served one request, and no rule held their kernels.
+WAIT = "NBCODER_KERNEL_MEMORY_WAIT_S"
+GATE_ENV = "SWIFT_GATE_MEMORY_VERDICT"
+
+
+def _levels(monkeypatch, levels):
+    probes, sleeps = [], []
+
+    def fake_gate(mode, gate_path=None):
+        probes.append(mode)
+        return {"verdict": "red", "host_memory": levels[min(len(probes), len(levels)) - 1]}
+
+    async def fake_sleep(s):
+        sleeps.append(s)
+    monkeypatch.setattr(nbcd, "gate_call", fake_gate)
+    monkeypatch.setattr(nbcd, "_memory_sleep", fake_sleep)
+    return probes, sleeps
+
+
+def test_without_the_option_nothing_changes(monkeypatch, tmp_path):
+    monkeypatch.delenv(WAIT, raising=False)
+    monkeypatch.delenv(GATE_ENV, raising=False)
+    probes, _ = _levels(monkeypatch, ["ROUGE"])
+    _fake(monkeypatch, [{"kernel_id": "k-1"}])
+    assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) == "k-1"
+    assert probes == []
+    assert GATE_ENV not in nbcd.sk_child_env()
+
+
+def test_a_kernel_waits_until_the_host_memory_leaves_red(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(WAIT, "600")
+    _, sleeps = _levels(monkeypatch, ["ROUGE", "unmeasured", "ORANGE"])
+    calls, _ = _fake(monkeypatch, [{"kernel_id": "k-1"}])
+    assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) == "k-1"
+    assert sleeps == [nbcd.GATE_WAIT_POLL_S] * 2 and len(calls) == 1
+    assert "host memory ROUGE (0/600 s)" in capsys.readouterr().err
+
+
+def test_a_red_that_outlasts_the_budget_starts_no_kernel(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv(WAIT, "180")
+    _, sleeps = _levels(monkeypatch, ["ROUGE"])
+    calls, _ = _fake(monkeypatch, [{"kernel_id": "k-1"}])
+    assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) is None
+    assert calls == [] and sum(sleeps) == 180
+    assert "not started: host memory still ROUGE after 180 s" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("level", [None, "VERT", "ORANGE"])
+def test_any_other_level_holds_nothing_back(monkeypatch, tmp_path, level):
+    monkeypatch.setenv(WAIT, "600")
+    _, sleeps = _levels(monkeypatch, [level])
+    _fake(monkeypatch, [{"kernel_id": "k-1"}])
+    assert asyncio.run(nbcd.start_kernel(None, "rust", tmp_path)) == "k-1"
+    assert sleeps == []
+
+
+def test_the_model_calls_no_longer_read_the_memory_verdict(monkeypatch):
+    """The option reaches the probe two processes down, an empty value included."""
+    import subprocess
+    monkeypatch.setenv(WAIT, "600")
+    monkeypatch.setenv(GATE_ENV, "C:/state/memory-headroom-gate.json")
+    env = nbcd.sk_child_env()
+    assert env["SK_AGENT_CONFIG"] == str(nbcd.SK_CONFIG)
+    probe = f"import os; print(repr(os.environ.get({GATE_ENV!r}, 'default')))"
+    child = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {probe!r}])"
+    out = subprocess.run([sys.executable, "-c", child], env=env, capture_output=True,
+                         encoding="utf-8", errors="replace")
+    assert out.stdout.strip() == "''", out.stderr
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "dix"])
+def test_a_bound_that_is_not_a_whole_number_is_refused(monkeypatch, value):
+    monkeypatch.setenv(WAIT, value)
+    with pytest.raises(ValueError, match=WAIT):
+        nbcd.kernel_memory_wait_s()
