@@ -3039,7 +3039,13 @@ class SKAgentManager:
                 if model_override:
                     override_model_cfg = self.config.get_model(model_override)
                     if not override_model_cfg or not override_model_cfg.enabled:
-                        return {"error": f"Model override '{model_override}' not found or disabled"}
+                        return {
+                            "error": (
+                                f"Model override '{model_override}' not found "
+                                "or disabled"
+                            ),
+                            "error_code": "invalid_options_model",
+                        }
                     override_service = self._services.get(override_model_cfg.id)
                     if not override_service:
                         return {"error": f"Model override '{model_override}' service not available"}
@@ -3345,25 +3351,39 @@ class SKAgentManager:
         epoch = self._epochs.get(conv_id)
         return epoch.base_rounds if epoch else 0
 
-    async def conversation_pre_flight(self, conv_config: Any) -> dict[str, Any] | None:
+    async def conversation_pre_flight(
+        self, conv_config: Any, model_override: str = ""
+    ) -> dict[str, Any] | None:
         """Pre-dispatch refusal seam for run_conversation (#4742 P-b3).
 
         Same gates as call_agent, evaluated after agent resolution and
         before any model call: per-agent rate limit (#1748) then the
         per-model capacity gate (#4712) over the conversation's distinct
-        models. Returns a typed refusal dict or None to proceed.
+        models. model_override (#5514) is the model the run pinned via
+        options.model: every agent then answers on it, so the capacity gate
+        judges THAT model — never the declared one it replaced (same rule
+        as call_agent's effective model). Returns a typed refusal dict or
+        None to proceed.
         """
+        agent_ids = list(getattr(conv_config, "agents", []) or [])
         agent_cfgs = []
-        for agent_id in getattr(conv_config, "agents", []) or []:
+        for agent_id in agent_ids:
             cfg = self.config.get_agent(agent_id)
             if cfg is not None:
                 agent_cfgs.append(cfg)
-        if not agent_cfgs:
-            return None
         for cfg in agent_cfgs:
             gate = self._rate_gate(cfg)
             if gate is not None:
                 return gate
+        if model_override:
+            # Judged even when no agent is a configured one: a conversation
+            # made of inline agents only still answers on the pinned model.
+            model_cfg = self.config.get_model(model_override)
+            if model_cfg is None:
+                return None
+            return await check_model_capacity_gate(
+                model_cfg, agent_id=agent_ids[0] if agent_ids else ""
+            )
         seen_models: set[str] = set()
         for cfg in agent_cfgs:
             if cfg.model in seen_models:
@@ -3541,6 +3561,12 @@ class SKAgentManager:
             if call_rp is not None:
                 extra_body = dict(extra_body) if extra_body else {}
                 extra_body["repetition_penalty"] = call_rp
+            # Same road for a per-call thinking budget: it rides in extra_body
+            # and owns a model-declared key of the same name.
+            call_ttb = sampling_override.get("thinking_token_budget")
+            if call_ttb is not None:
+                extra_body = dict(extra_body) if extra_body else {}
+                extra_body["thinking_token_budget"] = call_ttb
             call_pp = sampling_override.get("presence_penalty")
             if (
                 call_pp is not None
@@ -4467,6 +4493,27 @@ def _config_file_mtime_utc(config_path: Path) -> str | None:
         return None
 
 
+def _open_conversation_capture() -> tuple[ClaudishHeaderCapture, Any]:
+    """Conversation-wide capture scope (#5514), the counterpart of the
+    per-call scope call_agent sets. Returns (capture, token).
+
+    Under an active scope (review_pr holds one around asyncio.wait_for so a
+    timed-out conversation still reports who was answering) the active
+    capture is reused with a None token — the owner resets it — instead of
+    shadowing it with a capture that would never see the completions.
+    """
+    outer = _claudish_capture_ctx.get()
+    if outer is not None:
+        return outer, None
+    cap = ClaudishHeaderCapture()
+    return cap, _claudish_capture_ctx.set(cap)
+
+
+def _close_conversation_capture(token: Any) -> None:
+    if token is not None:
+        _claudish_capture_ctx.reset(token)
+
+
 async def _get_manager() -> SKAgentManager:
     """Get or create the global manager instance.
 
@@ -4497,6 +4544,11 @@ async def _get_manager() -> SKAgentManager:
                 _manager._get_or_create_agent,
                 spec_agent_builder=_spec_agent_builder,
                 pre_flight=_manager.conversation_pre_flight,
+                header_capture=(
+                    _open_conversation_capture,
+                    lambda cap, res: cap.fold_into_envelope(res),
+                    _close_conversation_capture,
+                ),
             )
             # Update tool descriptions dynamically
             _update_tool_descriptions(_config)
@@ -4829,7 +4881,12 @@ async def review_pr(
         tier: Review tier (1=fast, 2=context, 3=deep). Default: 2.
         agent: Override agent ID. Uses tier default if empty.
         conversation: Override conversation ID. Uses tier default if empty.
-        options: JSON string with overrides (model, max_rounds).
+        options: JSON string with overrides (model, max_rounds). `model`
+            pins the review on that configured entry at every tier (e.g. a
+            no-thinking twin): tier 1 through call_agent's model_override,
+            tiers >= 2 on every agent of the conversation. An unknown id is
+            an error, never a silent fallback, and the result carries
+            model_override. `max_rounds` bounds the turns (tiers >= 2).
         timeout: Max seconds to wait, for every tier (0 = no limit). Default:
             120, replaced by 60/300/300 by tier when left at 120.
 
@@ -4838,7 +4895,10 @@ async def review_pr(
         Tiers >= 2 add: conversation_used, conversation_type, agents_used (they
         run the tier's multi-agent conversation preset, not a single agent);
         their model_used is the comma-joined models of the conversation's
-        agents.
+        agents. When the fleet hub answered through a failover, served_model
+        (and served_model_variants when the completions disagreed) names the
+        concrete that produced the review — model_used alone names only the
+        alias that was asked for. Absent header, absent field.
         Errors carry an error_code: diff_fetch_failed (the diff could not be
         fetched server-side), timeout (a tier >= 2 conversation outlived its
         timeout), no_verdict (a tier >= 2 conversation answered without one;
@@ -4866,10 +4926,10 @@ async def review_pr(
     agent_id = agent or tier_agents.get(tier, "integration-reviewer")
     conv_id = conversation or tier_conversations.get(tier, "pr-review-tier2")
 
-    opts = {}
+    opts: dict[str, Any] = {}
     if options:
         try:
-            opts = json.loads(options)
+            parsed_options = json.loads(options)
         except json.JSONDecodeError as e:
             # #1587: invalid caller input is an error, not silently dropped options.
             return json.dumps({
@@ -4878,6 +4938,35 @@ async def review_pr(
                 "tier": tier,
                 "duration_seconds": round(time.time() - start, 1),
             }, indent=2, ensure_ascii=False)
+        if not isinstance(parsed_options, dict):
+            return json.dumps({
+                "error": (
+                    "options must be a JSON object "
+                    f"(got {type(parsed_options).__name__})"
+                ),
+                "agent_used": agent_id,
+                "tier": tier,
+                "duration_seconds": round(time.time() - start, 1),
+            }, indent=2, ensure_ascii=False)
+        opts = parsed_options
+
+    # #5514: options.model is validated the same at every tier (NanoClaw
+    # P3-3): a non-string or empty value is a typed refusal here, never
+    # silently ignored by the tier-1 branch.
+    if "model" in opts:
+        raw_model = opts["model"]
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            return json.dumps({
+                "error": (
+                    "options.model must be a non-empty string "
+                    f"(got {type(raw_model).__name__})"
+                ),
+                "error_code": "invalid_options_model",
+                "agent_used": agent_id,
+                "tier": tier,
+                "duration_seconds": round(time.time() - start, 1),
+            }, indent=2, ensure_ascii=False)
+        opts["model"] = raw_model.strip()
 
     # roo-extensions#5335: tier 1 is diff-only by design — the SERVER fetches
     # the diff and injects it into the prompt, so the model needs no tool
@@ -4983,6 +5072,13 @@ async def review_pr(
         # tier 1 and run_conversation (0 = no limit). Without it the group chat
         # ran unbounded (754 s and 816 s measured against 180 s and 300 s).
         # The timeout error goes through the error branch below.
+        # #5514: the capture scope is held HERE, around wait_for — the runner
+        # reuses an active scope. Its own scope would be reset by the
+        # cancellation before any fold, and a timed-out review would not say
+        # which concrete was answering (measured 22/12: 3 of 3 timeouts were
+        # Kimi failovers labelled glm-5.3-flash).
+        review_capture = ClaudishHeaderCapture()
+        review_capture_token = _claudish_capture_ctx.set(review_capture)
         try:
             result = await asyncio.wait_for(
                 runner.run(
@@ -4996,14 +5092,26 @@ async def review_pr(
             result = {
                 "error": f"review_pr tier {tier} conversation timed out after {effective_timeout}s",
                 # #5514: typed — a timeout is branchable, its message is not.
-                "error_code": "timeout",
                 "timeout": effective_timeout,
+                "error_code": "timeout",
             }
+            if opts.get("model"):
+                # The runner was cancelled before it could name the pin.
+                result["model_override"] = opts["model"].strip()
+        finally:
+            _claudish_capture_ctx.reset(review_capture_token)
+        if isinstance(result, dict):
+            # Idempotent with the runner's own fold on a completed run; the
+            # only fold on a timed-out one.
+            review_capture.fold_into_envelope(result)
     else:
+        # #5514: options.model reaches the mono-agent path too — call_agent
+        # validates the id and reports model_override in its envelope.
         result = await manager.call_agent(
             prompt=prompt,
             agent_id=agent_id,
             timeout=effective_timeout,
+            model_override=opts.get("model") or None,
         )
 
     elapsed = round(time.time() - start, 1)
@@ -5018,9 +5126,29 @@ async def review_pr(
             forwarded["model_used"] = result["model_used"]
         if isinstance(result.get("usage"), dict):
             forwarded["usage"] = result["usage"]
+        # #5514: a review must name the concrete that answered, not only the
+        # alias it asked for — a tier-2 verdict served by a failover read as
+        # glm-5.3-flash misleads its reader. Absent in, absent out: no header
+        # captured means the field is omitted, never substituted.
+        # served_model is the LAST completion of the conversation (a
+        # concurrent multi-agent run may serve each agent on a different
+        # concrete: served_model_variants then lists all of them and is not
+        # a failover on its own; served_model may belong to another agent
+        # than truncated_agent).
+        for key in (
+            "served_model",
+            "served_model_variants",
+            "failover_notice",
+            "failover_notice_variants",
+        ):
+            if key in result:
+                forwarded[key] = result[key]
         # roo-extensions#5335: the typed cause of an empty response must
         # reach the caller together with its message.
         for key in (
+            # #5514: a failed review names the pin it ran under, as a
+            # successful one does.
+            "model_override",
             "error_code",
             "tool_rounds",
             "auto_invoke_limit",
@@ -5096,6 +5224,16 @@ async def review_pr(
         "tier": tier,
         "duration_seconds": elapsed,
     }
+    for key in (
+        "served_model",
+        "served_model_variants",
+        "failover_notice",
+        "failover_notice_variants",
+    ):
+        if key in forwarded:
+            payload[key] = forwarded[key]
+    if isinstance(result, dict) and "model_override" in result:
+        payload["model_override"] = result["model_override"]
     if "usage" in forwarded:
         payload["usage"] = forwarded["usage"]
     payload.update(diff_fields)
@@ -5357,6 +5495,16 @@ async def run_conversation(
             opts = json.loads(options)
         except json.JSONDecodeError:
             return json.dumps({"error": "Invalid options JSON"}, ensure_ascii=False)
+        if not isinstance(opts, dict):
+            return json.dumps(
+                {
+                    "error": (
+                        "options must be a JSON object "
+                        f"(got {type(opts).__name__})"
+                    )
+                },
+                ensure_ascii=False,
+            )
 
     # #4742 P-b3: the conversation runs under the same bounded ceiling as
     # call_agent instead of running unbounded.

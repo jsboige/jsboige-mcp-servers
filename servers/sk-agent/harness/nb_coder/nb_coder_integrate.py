@@ -37,7 +37,7 @@ cycle (~1 h) for remedies a deterministic pass applies itself:
      attestation(s) of the same pair that this branch added under the same
      lane (CoursIA#27855 review: an intermediate seal is not registry history).
   4. C# ports additionally REGISTER the new pair at delivery
-     (``twin_pairs.d/<slug>.yaml``, parity_level semantic, schema python/
+     (in ``twin_pairs.d/``, parity_level semantic, schema python/
      csharp -- a Rust notebook is not a schema member and lot 1 measured no
      Rust registration: Rust ports only re-seal the twin's existing pair).
      `semantic`, never `native-both`: the registry schema reserves
@@ -63,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime as _dt
 import difflib
 import importlib.util
 import io
@@ -74,6 +75,7 @@ import subprocess
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Display forms of the port languages the driver produces (`*-Rust.ipynb`,
@@ -90,6 +92,12 @@ LABEL_WORD_RE = re.compile(r"^(?P<word>jumeau|twin|version)\s+(?P<lang>c#|python
                            re.IGNORECASE)
 TITLED_RE = re.compile(r"^(?P<title>.+?)\s+(?P<lang>C#|Python|Rust)$")
 BARE_LANG_RE = re.compile(r"^(C#|Python|Rust)$", re.IGNORECASE)
+# Direction arrows a nav-bar link label may carry (`[<< SW-2 C#]`,
+# `[SW-3 Python >>]`). They say where the SIBLING sits in the bar, not what the
+# twin is: a mirrored label never keeps them (CoursIA#33025, 19/12 -- the
+# generator wrote `[<< SW-2 Rust]`, which the reseal filter refuses by design,
+# and the approved grain stayed red on `twin-parity-changed`).
+LABEL_ARROWS_RE = re.compile(r"^(?:<<|«|←|‹)\s*|\s*(?:>>|»|→|›)$")
 
 # Nav vocabulary, MIRRORED from the repo's own guard
 # (scripts/notebook_tools/check_notebook_nav_chain.py). If the guard ever
@@ -284,6 +292,11 @@ GUARDS = (
 )
 
 TWIN_PAIRS_DIR = Path("scripts/notebook_tools/twin_pairs.d")
+# The registry has two layouts (CoursIA#31742): flat (`<slug>.yaml` + `<slug>/`) and filed by
+# family (`<family>/<slug>.yaml` + `<family>/<slug>/`). In the second a folder can hold both the
+# attestations of one pair and the fiches of others: only the file NAME tells them apart.
+# Same rule as CoursIA `twin_pairs_layout.AUDIT_NAME_RE`.
+ATTESTATION_NAME_RE = re.compile(r"^\d{1,4}-20\d{2}-.*\.yaml$")
 
 # Differential conformance registry of the Rust ports (CoursIA Epic Origami
 # #26510, Pli 3): one YAML per triplet, read by the repo's own organ.
@@ -302,7 +315,8 @@ PERIMETER_FILE = Path("scripts/translation/check_perimeter.py")
 # used only when that file cannot be read.
 TARGET_LANGS_FALLBACK = ("en", "es", "ar", "fa", "zh", "ru", "pt")
 
-GIT_IDENTITY = ("-c", "user.name=nb-coder",
+HARNESS_AUTHOR = "nb-coder"
+GIT_IDENTITY = ("-c", f"user.name={HARNESS_AUTHOR}",
                 "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
@@ -452,10 +466,12 @@ def mirror_label(sibling_text: str, lang: str, in_plus_group: bool) -> str:
     `[Complexity-06 C#]` -> `Complexity-06 Rust`; a sibling inside a `(+ ...)`
     group takes the bare language (Part1-Foundations' `(+ [jumeau C#](...) ·
     [Rust](...))`). Default `jumeau <Lang>` (the repo's dominant twin word).
+    A direction arrow around the sibling's label is dropped (`[<< SW-2 C#]` ->
+    `SW-2 Rust`): it places the sibling in its bar, it does not name the twin.
     """
     if in_plus_group:
         return lang
-    text = sibling_text.strip()
+    text = LABEL_ARROWS_RE.sub("", sibling_text.strip()).strip()
     if BARE_LANG_RE.match(text):
         return lang
     m = LABEL_WORD_RE.match(text)
@@ -809,12 +825,23 @@ def _table_nav_row(bar_row: str, n_cols: int, label: str, stem: str,
     return "| " + " | ".join(out) + " |\n"
 
 
-def _nav_label(bar_line: str, cell_text_: str, lang: str) -> str:
+def _nav_label(bar_line: str, cell_text_: str, lang: str,
+               family: set[str] | None = None) -> str:
     """Twin segment of the nav bar, mirroring the bar's own twin link
     (`| [twin C#](...)` -> `twin Rust`, `[jumeau C#]` -> `jumeau Rust`);
-    default `jumeau <Lang>` (lot-1 cell-0 bars)."""
+    default `jumeau <Lang>` (lot-1 cell-0 bars).
+
+    ``family`` (the twin's family basenames, `twin_family_names`) restricts the
+    mirror to links that point INTO the family: a previous/next link to another
+    notebook (`[<< SW-03 Python](SW-03-…-Python.ipynb)` in SW-03b's bar) names
+    that other notebook, and its mirror would be a wrong label the reseal
+    filter can no longer tell apart once the arrows are dropped (19/12)."""
     for m in LINK_RE.finditer(bar_line):
-        text = m.group(1).strip()
+        if family is not None:
+            target = m.group(2).strip().split("#", 1)[0].rsplit("/", 1)[-1]
+            if target not in family:
+                continue
+        text = LABEL_ARROWS_RE.sub("", m.group(1).strip()).strip()
         if BARE_LANG_RE.match(text):
             return lang
         mm = LABEL_WORD_RE.match(text) or TITLED_RE.match(text)
@@ -959,7 +986,7 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
             text = cell_text(cells[i])
             lines = text.splitlines(keepends=True)
             bar = lines[j]
-            label = _nav_label(bar, text, lang)
+            label = _nav_label(bar, text, lang, twin_family_names(base_stem))
             if label == f"jumeau {lang}":
                 label = _family_label(cells, base_stem, lang) or label
             labels.append(label)
@@ -1141,17 +1168,25 @@ def _slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(name).lower()).strip("-")
 
 
+def registry_fiches(worktree: Path) -> list[Path]:
+    """The pair files of the registry at any depth, attestations and `_*` files left out."""
+    return sorted(f for f in (Path(worktree) / TWIN_PAIRS_DIR).rglob("*.yaml")
+                  if not f.name.startswith("_") and not ATTESTATION_NAME_RE.match(f.name))
+
+
+def attestation_dirs(worktree: Path, pair_name: str) -> list[Path]:
+    """Folders that may hold the attestations of a pair: beside its pair file, and the flat
+    place, where a pull request opened before the move still adds its own."""
+    root, slug = Path(worktree) / TWIN_PAIRS_DIR, _slug(pair_name)
+    return sorted({f.with_suffix("") for f in root.rglob(f"{slug}.yaml")} | {root / slug})
+
+
 def pair_member(worktree: Path, rel_path: str, key: str) -> str | None:
     """Value of `key:` of the registry pair whose PYTHON member is `rel_path`.
-    Flat scan, no yaml import (pair files are flat mappings; the name line is
+    Line scan, no yaml import (pair files are flat mappings; the name line is
     the list dash form `- name:`)."""
     rel_path = rel_path.replace("\\", "/")
-    d = worktree / TWIN_PAIRS_DIR
-    if not d.is_dir():
-        return None
-    for f in sorted(d.glob("*.yaml")):
-        if f.name.startswith("_"):
-            continue
+    for f in registry_fiches(worktree):
         text = f.read_text(encoding="utf-8", errors="replace")
         m_py = re.search(r"^\s+python:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
                          text, re.MULTILINE)
@@ -1175,12 +1210,7 @@ def find_twin_pair(worktree: Path, source_rel: str) -> str | None:
 def _csharp_member_exists(worktree: Path, nb_rel: str) -> bool:
     """True when `nb_rel` is already the csharp member of some registered pair."""
     nb_rel = nb_rel.replace("\\", "/")
-    d = worktree / TWIN_PAIRS_DIR
-    if not d.is_dir():
-        return False
-    for f in sorted(d.glob("*.yaml")):
-        if f.name.startswith("_"):
-            continue
+    for f in registry_fiches(worktree):
         text = f.read_text(encoding="utf-8", errors="replace")
         m = re.search(r"^\s+csharp:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
                       text, re.MULTILINE)
@@ -1250,16 +1280,607 @@ def register_pair(worktree: Path, source_rel: str, nb_rel: str, lane: str,
         f"Parite semantic : portage ecrit a la main des deux cotes, sans moteur "
         f"externe nommable (le niveau natif des deux cotes en exige un par cote). "
         f"Aucun verdict de pont porte : jugement de premiere main, laisse a la review.\"\n")
-    dest = worktree / TWIN_PAIRS_DIR / f"{_slug(name)}.yaml"
-    if dest.exists():
-        return {"registered": False, "why": f"{dest.name} already exists"}
+    root, fiches = worktree / TWIN_PAIRS_DIR, registry_fiches(worktree)
+    file_name = f"{_slug(name)}.yaml"
+    if any(f.name == file_name for f in fiches):
+        return {"registered": False, "why": f"{file_name} already exists"}
+    # Once the registry is filed by family, a pair file at its root is a finding of the
+    # flat-directory guard. `family` is the folder of the notebook, a real one.
+    filed = any(f.parent != root for f in fiches)
+    dest = (root / family if filed else root) / file_name
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(entry, encoding="utf-8", newline="")
-    return {"registered": True, "file": (TWIN_PAIRS_DIR / dest.name).as_posix(),
+    return {"registered": True, "file": dest.relative_to(worktree).as_posix(),
             "pair": name}
 
 
-def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
+# ------------------------------------------------------------------ rust side of a pair
+
+RUST_SIDE_NOTE_MAX = 1500
+
+
+def rust_side_note(worktree: Path, nb_rel: str, source_rel: str, lane: str,
+                   date: str | None = None) -> str:
+    """The `known_differences` line of a Rust side: what the harness MEASURED on the two
+    notebooks and in the conformance entry it wrote, nothing else -- no verdict, no
+    adjective. One line, no quote and no backslash (it sits in a YAML double-quoted scalar)."""
+    worktree = Path(worktree)
+    cells = _notebook_cells(worktree / nb_rel)
+    code = [c for c in cells if c.get("cell_type") == "code"]
+    ran = bool(code) and all(c.get("execution_count") for c in code) and not any(
+        o.get("output_type") == "error" for c in code for o in c.get("outputs") or [])
+    parts = [f"{date or _dt.date.today().isoformat()} ({lane}, harnais nb_coder) : côté Rust ajouté, "
+             f"{Path(nb_rel).name}, {len(cells)} cellules dont {len(code)} de code"
+             + (", toutes exécutées sous evcxr sans erreur" if ran else "")]
+    figures = sorted(rich_output_cells(worktree / source_rel) & {
+        i for i, c in enumerate(cells)
+        if any("image/svg+xml" in (o.get("data") or {}) for o in c.get("outputs") or [])})
+    if figures:
+        parts.append("figures : matplotlib côté Python, SVG écrit à la main côté Rust (cellules "
+                     + ", ".join(map(str, figures)) + ")")
+    libs = _python_libs(worktree / source_rel)
+    if libs:
+        parts.append("bibliothèques Python remplacées par un calcul en bibliothèque standard Rust : "
+                     + ", ".join(libs))
+    entry = worktree / conformance_file(nb_rel)
+    if entry.is_file():
+        text = entry.read_text(encoding="utf-8")
+        parts.append(f"conformité : {len(re.findall(r'(?m)^    - id: ', text))} mesure(s) dans "
+                     f"rust_conformance.d/{entry.name}")
+        notes = [m.group(1).strip() for m in re.finditer(r"(?m)^#   - (.+)$", text)]
+        if notes:
+            parts.append("écarts et cellules non mesurées : " + " ; ".join(notes))
+    note = " ".join(". ".join(parts).replace("\\", "/").replace('"', "'").split())
+    if len(note) <= RUST_SIDE_NOTE_MAX:
+        return note
+    # Too long: stop after a whole item and say where the rest is, never inside a sentence.
+    tail = f" ; suite dans rust_conformance.d/{entry.name}"
+    head = note[:RUST_SIDE_NOTE_MAX - len(tail)]
+    cut = head.rfind(" ; ")
+    return (head[:cut] if cut > 0 else head.rstrip() + "…") + tail
+
+
+# What a std-only port computes itself: named in the note only when the twin imports it.
+_NO_RUST_STD = {"numpy", "scipy", "pandas", "networkx", "matplotlib", "seaborn", "sympy", "nashpy",
+                "pulp", "ortools", "sklearn", "statsmodels", "z3", "torch"}
+
+
+def _join(value) -> str:
+    return "".join(value) if isinstance(value, list) else str(value or "")
+
+
+def _notebook_cells(path: Path) -> list[dict]:
+    """The cells as the harness numbers them: without a Quarto front-matter cell."""
+    nb = json.loads(Path(path).read_text(encoding="utf-8"))
+    return (_FRONT.without_front_matter(nb) or {}).get("cells") or []
+
+
+def _python_libs(source: Path) -> list[str]:
+    """The libraries the Python twin imports and Rust's standard library does not have."""
+    return sorted({m.group(1) for c in _notebook_cells(source) if c.get("cell_type") == "code"
+                   for m in re.finditer(r"(?m)^\s*(?:import|from)\s+(\w+)", _join(c.get("source")))
+                   if m.group(1) in _NO_RUST_STD})
+
+
+def rust_engine_sentence(worktree: Path, nb_rel: str, source_rel: str) -> str:
+    """What the Rust side computes with, MEASURED on the two notebooks: the crates its cells
+    load, or the standard library alone and the Python libraries it goes without."""
+    worktree = Path(worktree)
+    crates = sorted({m.group(1) for c in _notebook_cells(worktree / nb_rel)
+                     if c.get("cell_type") == "code"
+                     for m in re.finditer(r"(?m)^\s*:dep\s+([\w-]+)", _join(c.get("source")))})
+    if crates:
+        return f"Côté Rust (evcxr) : crates {', '.join(crates)}."
+    libs = _python_libs(worktree / source_rel)
+    return ("Côté Rust (evcxr) : bibliothèque standard seule"
+            + (f", sans les bibliothèques importées par le jumeau Python ({', '.join(libs)})"
+               if libs else "") + ".")
+
+
+def _strict_yaml(text: str):
+    """The document, duplicate keys refused (PyYAML keeps the last one without a word); None
+    when it does not parse, or without PyYAML. Lazy: the rest of the module needs no YAML."""
+    try:
+        import yaml
+    except ImportError:
+        return None
+
+    class Strict(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            keys = [self.construct_object(k, deep=True) for k, _ in node.value]
+            if len(keys) != len(set(map(str, keys))):
+                raise yaml.YAMLError("duplicate key")
+            return super().construct_mapping(node, deep=deep)
+    try:
+        return yaml.load(text, Loader=Strict)
+    except (yaml.YAMLError, ValueError, TypeError):
+        return None
+
+
+def _pair_mapping(doc) -> dict | None:
+    """The one pair of a file, written bare or as a one-item list."""
+    if isinstance(doc, list) and len(doc) == 1:
+        doc = doc[0]
+    return doc if isinstance(doc, dict) else None
+
+
+def _pair_nodes(text: str) -> dict | None:
+    """`{key: (key node, value node)}` of the pair, with the marks of its source text."""
+    import yaml
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    if isinstance(root, yaml.SequenceNode) and len(root.value) == 1:
+        root = root.value[0]
+    if not isinstance(root, yaml.MappingNode) or root.flow_style:
+        return None
+    return {k.value: (k, v) for k, v in root.value}
+
+
+def _insert_below(text: str, pos: int, line: str) -> str:
+    """`text` with `line` on its own row right after the row where a value ends at `pos`
+    (a multi-line scalar may close alone at column 0; the last row may have no newline)."""
+    row = text.rfind("\n", 0, pos) + 1
+    if row and not text[row:pos].strip():       # a block scalar ends at the start of the next row
+        at = row
+    else:
+        nl = text.find("\n", pos)
+        at = len(text) if nl < 0 else nl + 1
+    eol = "\r\n" if "\r\n" in text else "\n"
+    if at and text[at - 1] != "\n":
+        return text + eol + line
+    return text[:at] + line + eol + text[at:]
+
+
+def with_rust_side(text: str, nb_rel: str, note: str) -> str | None:
+    """The pair file with `rust:` declared and `note` appended to `known_differences`, every
+    other byte kept; None when the result does not read back as exactly that.
+
+    Placed by the YAML marks, not by line shapes (22/12, 551 real files: a quoted item wrapped
+    at the dash column, or closed alone at column 0, took the note INSIDE its text)."""
+    old = _pair_mapping(_strict_yaml(text))
+    if old is None or "rust" in old:
+        return None
+    nodes = _pair_nodes(text)
+    anchor = nodes and next((nodes[k] for k in ("csharp", "python") if k in nodes), None)
+    if not anchor:
+        return None
+    pad = " " * anchor[0].start_mark.column
+    value = nb_rel if re.fullmatch(r"[\w./-]+", nb_rel) else json.dumps(nb_rel, ensure_ascii=False)
+    item = json.dumps(note, ensure_ascii=False)
+    key, known = nodes.get("known_differences", (None, None))
+    new, rows = text, []
+    if key is None:
+        last = max((v for _, v in nodes.values()), key=lambda v: v.end_mark.index)
+        rows = [(last.end_mark.index, f"{pad}known_differences:"),
+                (last.end_mark.index, f"{pad}  - {item}")]
+    elif known.tag.endswith(":null"):
+        rows = [(key.end_mark.index, f"{pad}  - {item}")]
+    elif not known.tag.endswith(":seq"):
+        return None
+    elif known.flow_style:
+        at = known.end_mark.index - 1
+        new = text[:at] + (", " if known.value else "") + item + text[at:]
+    else:
+        rows = [(known.value[-1].end_mark.index, " " * known.start_mark.column + f"- {item}")]
+    for at, row in reversed(rows):              # same place twice: the second row goes first
+        new = _insert_below(new, at, row)
+    # The anchor sits above or below what was just written: read its mark again.
+    again = _pair_nodes(new) if _strict_yaml(new) is not None else None
+    if not again:
+        return None
+    new = _insert_below(new, again[anchor[0].value][1].end_mark.index, f"{pad}rust: {value}")
+    want = old | {"rust": nb_rel, "known_differences": [*(old.get("known_differences") or []), note]}
+    return new if _pair_mapping(_strict_yaml(new)) == want else None
+
+
+_HARNESS_NOTE = r"\d{4}-\d{2}-\d{2} \([^)]*, harnais nb_coder\) : côté Rust ajouté, "
+
+
+def with_fresh_note(text: str, nb_name: str, note: str) -> str:
+    """The pair file with the note THIS HARNESS wrote for `nb_name` rewritten from today's
+    measures: a revision that changes the cells left the first delivery's counts behind. A
+    note written or reworded by hand never matches, and a note that says the same thing keeps
+    its date: the file comes back byte-identical."""
+    pair = _pair_mapping(_strict_yaml(text)) or {}
+    known = pair.get("known_differences")
+    if not isinstance(known, list):
+        return text
+    mine = [k for k, item in enumerate(known) if isinstance(item, str)
+            and re.match(_HARNESS_NOTE + re.escape(nb_name) + ",", item)]
+    if not mine or known[mine[-1]][10:] == note[10:]:
+        return text
+    node = _pair_nodes(text)["known_differences"][1].value[mine[-1]]
+    if node.style in ("|", ">"):
+        return text
+    new = (text[:node.start_mark.index] + json.dumps(note, ensure_ascii=False)
+           + text[node.end_mark.index:])
+    want = pair | {"known_differences": [note if k == mine[-1] else item
+                                         for k, item in enumerate(known)]}
+    return new if _pair_mapping(_strict_yaml(new)) == want else text
+
+
+def with_known_differences(text: str, items: list[str] | tuple[str, ...]) -> str | None:
+    """The pair file with each of `items` that is not there yet added at the end of
+    `known_differences`; the text itself when there is nothing to add, None when the result
+    does not read back as exactly that."""
+    for item in items:
+        pair = _pair_mapping(_strict_yaml(text)) or {}
+        known = pair.get("known_differences")
+        if not isinstance(known, list) or not known:
+            return None
+        if item in known:
+            continue
+        node, value = _pair_nodes(text)["known_differences"][1], json.dumps(item, ensure_ascii=False)
+        if node.flow_style:
+            at = node.end_mark.index - 1
+            new = text[:at] + ", " + value + text[at:]
+        else:
+            new = _insert_below(text, node.value[-1].end_mark.index,
+                                " " * node.start_mark.column + f"- {value}")
+        if _pair_mapping(_strict_yaml(new)) != pair | {"known_differences": [*known, item]}:
+            return None
+        text = new
+    return text
+
+
+_TWO_SIDES = re.compile(r"\b([LlDd]es)\s+(?:deux|DEUX)\s+"
+                        r"(c[oô]t[eé]s|carnets|notebooks|jumeaux|twins|versions|impl[eé]mentations)\b")
+
+
+def with_rust_in_reason(text: str, sentence: str) -> str:
+    """The pair file whose `bridge_verdict_reason` counts the Rust side: "les deux carnets" of
+    a Python and C# pair becomes "les carnets Python et C#", and `sentence` closes the text.
+
+    The reviews of 22/12 found it in nearly every port: the pair had three notebooks and its
+    reason still spoke of two. A reason that already names Rust was written with it in mind and
+    is left alone, as is a pair without a C# side ("les deux" is then Python and Rust). The
+    text comes back unchanged when the result does not read back as exactly that."""
+    pair = _pair_mapping(_strict_yaml(text)) or {}
+    old = pair.get("bridge_verdict_reason")
+    if (not isinstance(old, str) or not old.strip() or re.search(r"\bRust\b", old)
+            or not all(pair.get(side) for side in ("python", "csharp", "rust"))):
+        return text
+
+    def three(value: str) -> str:
+        return _TWO_SIDES.sub(r"\1 \2 Python et C#", value)
+    end = "" if re.search(r"[.!?…]\W*$", old.strip()) else "."
+    want = f"{three(old).rstrip()}{end} {sentence}"
+    node = _pair_nodes(text)["bridge_verdict_reason"][1]
+    at, stop = node.start_mark.index, node.end_mark.index
+    if node.style in ("|", ">"):
+        # The block keeps its rows, the sentence is one more of them.
+        body = three(text[at:stop].rstrip())
+        row = body.rfind("\n") + 1
+        pad = body[row:len(body) - len(body[row:].lstrip())]
+        eol = "\r\n" if "\r\n" in text else "\n"
+        new = text[:at] + body + end + eol + pad + sentence + text[at + len(text[at:stop].rstrip()):]
+    else:
+        new = text[:at] + json.dumps(want, ensure_ascii=False) + text[stop:]
+    got = _pair_mapping(_strict_yaml(new)) or {}
+    said = got.get("bridge_verdict_reason")
+    same = isinstance(said, str) and said.split() == want.split()
+    return new if same and got == pair | {"bridge_verdict_reason": said} else text
+
+
+def register_rust_side(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
+                       lane: str, notes: list[str] | tuple[str, ...] = ()) -> dict:
+    """Declare the Rust port in the pair of its twins (CoursIA#27098 schema: `rust:` beside
+    `python:` and `csharp:`), so that the attestation written next carries `rust_sha` and
+    `content_rust_sha`.
+
+    Every issue of the Rust lots asks for it, and six PRs of six came back on 22/12 because
+    the integration resealed Python and C# alone. Idempotent; a pair that already declares
+    another Rust notebook is left alone and said. `held`: the pair file on disk declares this
+    notebook. `file`: the pair file, only when it was written.
+
+    `notes` = the differences an operator states beside the measured line (a review asks for
+    "SHA-256 written in std", "the exercises return an Option"): the measures cannot say them,
+    and a second push for them alone restarts the CI of the pull request."""
+    worktree = Path(worktree)
+    nb_rel = nb_rel.replace("\\", "/")
+    out = {"declared": False, "held": False}
+    if not is_rust_port(nb_rel):
+        return out | {"why": "not a Rust port"}
+    intent = _pair_intent_fields(worktree, pair_name)
+    if not intent:
+        return out | {"why": "pair file not found"}
+    path = worktree / intent["file"]
+    text = path.read_bytes().decode("utf-8")
+    pair = _pair_mapping(_strict_yaml(text))
+    if pair is None:
+        return out | {"why": f"unreadable pair file: {intent['file']}"
+                      if importlib.util.find_spec("yaml")
+                      else "PyYAML is missing from this interpreter: the pair file cannot be extended"}
+    held = str(pair.get("rust") or "").replace("\\", "/")
+    if held and held != nb_rel:
+        return out | {"why": f"the pair declares another Rust notebook: {held}"}
+    note = rust_side_note(worktree, nb_rel, source_rel, lane)
+    engine = rust_engine_sentence(worktree, nb_rel, source_rel)
+    if held:
+        fresh = with_rust_in_reason(with_fresh_note(text, Path(nb_rel).name, note), engine)
+        new = with_known_differences(fresh, notes)
+        if new is None:
+            return out | {"held": True, "why": f"unknown shape, operator notes not written: {intent['file']}"}
+        if new == text:
+            return out | {"held": True, "why": "already declared"}
+        path.write_bytes(new.encode("utf-8"))
+        return out | {"held": True, "file": intent["file"], "why": "already declared, note refreshed"}
+    new = with_rust_side(text, nb_rel, note)
+    new = new and with_known_differences(new, notes)
+    if new is None:
+        return out | {"why": f"unknown shape: {intent['file']}"}
+    path.write_bytes(with_rust_in_reason(new, engine).encode("utf-8"))
+    return {"declared": True, "held": True, "file": intent["file"]}
+
+
+def declare_and_seal(worktree: Path, pair_name: str, nb_rel: str, source_rel: str,
+                     lane: str, notes: list[str] | tuple[str, ...] = ()) -> dict:
+    """The end of an integration, shared by the driver's stage 5 and `_reseal_after`: declare
+    the Rust side, then seal. (22/12: stage 5 called the reseal alone, so every first
+    delivery left the pair without its Rust side.)
+
+    A refused seal takes the declaration back, byte for byte: a declared side without its
+    fingerprints is a red guard on main. `wrote` = the registry has something to commit;
+    `rust_held` = None outside a Rust port, else True when the pair declares this notebook
+    AND its last attestation carries it."""
+    worktree = Path(worktree)
+    intent = _pair_intent_fields(worktree, pair_name) or {}
+    path = worktree / intent["file"] if intent.get("file") else None
+    before = path.read_bytes() if path else None
+    side = register_rust_side(worktree, pair_name, nb_rel, source_rel, lane, notes)
+    reseal = reseal_pair(worktree, pair_name, lane, nb_rel)
+    if side.get("file") and not reseal.get("ok"):
+        path.write_bytes(before)
+        side = {"declared": False, "held": side["held"] and not side["declared"],
+                "why": "reseal refused, the pair file was put back"}
+    held = None
+    if is_rust_port(nb_rel):
+        held = bool(side.get("held") and _rust_side_sealed(worktree, pair_name))
+    return {"rust_side": side, "reseal": reseal, "rust_held": held,
+            "wrote": bool(side.get("file") or reseal.get("audit_files"))}
+
+
+def rust_side_guard(sealed: dict) -> list[dict]:
+    """One red guard when the pair of a Rust port ends without that port: the branch is kept,
+    unpushed, instead of a PR that comes back for it."""
+    if sealed.get("rust_held") is not False:
+        return []
+    side, reseal = sealed.get("rust_side") or {}, sealed.get("reseal") or {}
+    why = side.get("why") or "the last attestation does not carry the Rust side"
+    if not reseal.get("ok"):
+        why += f" ; reseal: {reseal.get('why') or (reseal.get('tail') or '')[-200:]}"
+    return [{"guard": "rust-side", "cmd": "declare_and_seal", "rc": 1, "tail": why,
+             "timed_out": False}]
+
+
+def commit_registry(worktree: Path, message: str) -> dict:
+    """Commit what a seal wrote, so the guards read it at HEAD; `{"ok", "tail"}`."""
+    rc, out = _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
+    if rc == 0:
+        rc, out = _git(worktree, *GIT_IDENTITY, "commit", "-m", message)
+    return {"ok": rc == 0, "tail": out[-300:] if rc else ""}
+
+
+def registry_commit_guard(done: dict | None) -> list[dict]:
+    """A registry commit that failed is red too: the guards replayed on the working tree would
+    say green on a branch whose push carries no attestation."""
+    if not done or done.get("ok"):
+        return []
+    return [{"guard": "registry-commit", "cmd": "git commit", "rc": 1,
+             "tail": done.get("tail") or "", "timed_out": False}]
+
+
+_NAV_FILTER = None
+
+
+def _nav_filter():
+    """Lazy load of the bounded nav-insertion reseal filter (same folder)."""
+    global _NAV_FILTER
+    if _NAV_FILTER is None:
+        spec = importlib.util.spec_from_file_location(
+            "nb_coder_nav_reseal_filter",
+            Path(__file__).resolve().with_name("nb_coder_nav_reseal_filter.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _NAV_FILTER = mod
+    return _NAV_FILTER
+
+
+def _pair_intent_fields(worktree: Path, pair_name: str) -> dict | None:
+    """`python:` member (and siblings) of the registered pair `pair_name`,
+    read line by line from the pair files (no yaml import)."""
+    for f in registry_fiches(worktree):
+        text = f.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"^(?:-\s+)?name:\s*['\"]?([^'\"\n]+?)['\"]?\s*$", text, re.MULTILINE)
+        if not m or m.group(1).strip() != pair_name:
+            continue
+        fields = {"name": pair_name, "file": f.relative_to(worktree).as_posix()}
+        for key in ("python", "csharp", "rust"):
+            mk = re.search(rf"^\s*{key}:\s*['\"]?([^'\"\n]+?)['\"]?(?:\s+#.*)?\s*$", text,
+                           re.MULTILINE)
+            if mk:
+                fields[key] = mk.group(1).strip()
+        return fields
+    return None
+
+
+def _latest_attestation(worktree: Path, pair_name: str) -> dict | None:
+    """The pair's last attestation (highest zero-padded index file)."""
+    files = sorted((p for d in attestation_dirs(worktree, pair_name) for p in d.glob("*.yaml")
+                    if ATTESTATION_NAME_RE.match(p.name)), key=lambda p: (p.name, p.as_posix()))
+    if not files:
+        return None
+    out = {"file": files[-1].relative_to(worktree).as_posix()}
+    for line in files[-1].read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^([a-z_]+):\s*'?([^'\n]*)'?\s*$", line)
+        if m:
+            out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def nav_filter_assess(worktree: Path, pair_name: str, notebook: str) -> dict:
+    """Read-only half of ``nav_filter_reseal``: all the refusal checks, the
+    filter decision and the reason text. Returns ``{"ok", "matched", "why",
+    "filter", "reason", "stale", "base_git_sha", "metadata_only_drift"}``;
+    writes nothing (the replay on past port commits calls this directly).
+
+    Which base is "current" (measured 18/12, CoursIA#32861, station 4): the
+    attestation is current when the parent commit's twin carries the ATTESTED
+    CONTENT (``content_python_sha``) -- the very criterion of the registry's
+    own gate, which answered ``base=OK`` on that grain.  Its git blob may
+    differ from ``python_sha`` when the twin received a notebook-metadata-only
+    change after the seal (kernelspec, ``language_info``...): #31140 fixed
+    the kernelspec of the whole ArgumentAnalysis series on 08/12, twelve days
+    after the seals of 26/11, and every port of that series was then refused
+    as ``base périmée`` with a guard still red.  A parent whose CONTENT
+    differs from the attested one is still refused as ``base périmée``: the
+    seal then no longer describes what the reseal would bless.  In the
+    metadata-only case the nav filter compares HEAD to the PARENT's twin
+    (the attested blob carries the old metadata, and top-level keys must be
+    equal on both sides of the comparison)."""
+    navf = _nav_filter()
+    notebook = notebook.replace("\\", "/")
+    out: dict = {"ok": False, "matched": False}
+    _, lang = split_port_name(notebook)
+    if lang != "Rust":
+        return out | {"why": f"not a Rust port ({lang})"}
+    intent = _pair_intent_fields(worktree, pair_name) or {}
+    py = intent.get("python", "").replace("\\", "/")
+    if not py:
+        return out | {"why": "pair python member not found in twin_pairs.d"}
+    att = _latest_attestation(worktree, pair_name)
+    if not att or not att.get("python_sha") or not att.get("content_python_sha"):
+        return out | {"why": "no attestation with python_sha/content_python_sha"}
+    attested_git, attested_content = att["python_sha"], att["content_python_sha"]
+    base_ref = _branch_base(worktree)
+    rc, parent_sha = _git(worktree, "rev-parse", f"{base_ref}:{py}")
+    parent_sha = parent_sha.strip()
+    if rc != 0 or not parent_sha:
+        return out | {"why": f"parent blob of {py} unreadable"}
+    base_text, base_git = None, attested_git
+    if parent_sha != attested_git:
+        # Not the attested blob: a stale base ONLY if the CONTENT moved too.
+        rc, parent_text = _git(worktree, "show", f"{base_ref}:{py}")
+        if rc != 0 or not parent_text.strip():
+            return out | {"why": f"jumeau illisible au parent : {py}"}
+        try:
+            parent_content = navf.content_sha(parent_text)
+        except ValueError as exc:
+            return out | {"why": f"jumeau illisible au parent : {exc}"}
+        if parent_content != attested_content:
+            return out | {"why": f"base périmée : parent {parent_sha[:12]} != blob "
+                                 f"attesté {attested_git[:12]} (contenu "
+                                 f"{parent_content[:12]} != content_python_sha "
+                                 f"{attested_content[:12]})", "stale": True}
+        # The parent's twin carries the ATTESTED CONTENT (canonicalised, its
+        # top-level `metadata` excepted): the drift is metadata-only up to
+        # canonicalisation (a re-serialisation changes a blob too), and the
+        # attested blob itself is NOT read on this path. The comparison base is
+        # the parent's twin -- it carries the new metadata.
+        base_text, base_git = parent_text, parent_sha
+    rc, target_sha = _git(worktree, "rev-parse", f"HEAD:{notebook}")
+    if rc != 0 or not target_sha.strip():
+        return out | {"why": f"cible absente à HEAD : {notebook}"}
+    if base_text is None:
+        rc, base_text = _git(worktree, "cat-file", "-p", attested_git)
+        if rc != 0:
+            return out | {"why": "blob attesté illisible (objet absent du dépôt)"}
+        try:
+            got_content = navf.content_sha(base_text)
+        except ValueError as exc:
+            return out | {"why": f"blob attesté illisible : {exc}"}
+        if got_content != attested_content:
+            return out | {"why": f"attestation incohérente : contenu {got_content[:12]} "
+                                 f"!= content_python_sha {attested_content[:12]}",
+                          "stale": True}
+    rc, head_text = _git(worktree, "show", f"HEAD:{py}")
+    if rc != 0:
+        return out | {"why": f"jumeau illisible à HEAD : {py}"}
+    fres = navf.filter_nav_only_change(
+        base_text, head_text, twin_rel=py, target_name=Path(notebook).name)
+    out["filter"] = fres
+    if not fres.get("ok"):
+        return out | {"why": fres.get("why") or "filtre : refus",
+                      "base_git_sha": base_git,
+                      "metadata_only_drift": base_git != attested_git}
+    reason = navf.build_reason(
+        fres, twin_rel=py, target_name=Path(notebook).name,
+        attested_git_sha=attested_git, attested_content_sha=attested_content,
+        attested_file=att.get("file", "?"), base_git_sha=base_git)
+    return out | {"matched": True, "reason": reason,
+                  "attested_file": att.get("file"), "base_git_sha": base_git,
+                  "metadata_only_drift": base_git != attested_git}
+
+
+def _branch_base(worktree: Path) -> str:
+    """The commit the twin is compared FROM: where this branch left `origin/main`.
+
+    `HEAD^` was right for a delivery (the integration commit sits on the generation commit,
+    whose twin is main's) and wrong for everything after it: on a revision, or once
+    `--sync-main` has folded main in, `HEAD^` already carries the nav link and the seal was
+    refused as « base périmée » (22/12, six revisions resealed by hand). `HEAD^` stays the
+    answer where the branch cannot be placed against main."""
+    rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
+    rc_h, head = _git(worktree, "rev-parse", "HEAD")
+    base = base.strip()
+    return base if rc == 0 and rc_h == 0 and base and base != head.strip() else "HEAD^"
+
+
+def nav_filter_reseal(worktree: Path, pair_name: str, notebook: str,
+                      lane: str) -> dict:
+    """Bounded AUTOMATIC reseal when the organ refused an asymmetric drift.
+
+    Defect (step 5, Rust ports of CoursIA, 15..17/12): `plan_nav_link` appends
+    the inbound edge to the Python twin; the twin blob changes, its registered
+    counterpart does not, `check_twin_parity.py --update` (and `--force`)
+    refuses as `asymetrique` (#22267) and the guard `twin-parity-changed`
+    stays red with no attestation to commit.
+
+    This path writes nothing itself. It admits the reseal ONLY when ALL hold
+    (`nav_filter_assess`): the port is a Rust port; the pair is registered
+    with a Python member; the parent commit's twin IS the pair's latest
+    attested twin (same git blob, or at least the same attested CONTENT after
+    a notebook-metadata-only change -- a stale attestation is refused); the
+    target exists at HEAD; and the ONLY difference base twin -> HEAD twin is
+    one of the two canonical generated shapes (extended nav bar / final
+    pointer), target = the Rust sister of this twin, no other cell, key,
+    output, order or prose change
+    (`nb_coder_nav_reseal_filter.filter_nav_only_change`). It then
+    hands a narrow machine reason to the repo's own organ (`--update --reason
+    … --audit-kind measured` — automatic provenance, never a simulated
+    `manual` audit, never a general reason) and replays `--check`.
+    """
+    out = nav_filter_assess(worktree, pair_name, notebook)
+    if not out.get("matched"):
+        return out
+    reason = out["reason"]
+    proc = run_guard_bounded(
+        ["scripts/notebook_tools/check_twin_parity.py", "--update",
+         "--pair", pair_name, "--by", lane, "--reason", reason,
+         "--audit-kind", "measured"],
+        cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+    audit = _attested(worktree, pair_name)
+    if getattr(proc, "timed_out", False) or proc.returncode != 0 or not audit:
+        return out | {"ok": False,
+                      "why": f"organe : rc={getattr(proc, 'returncode', None)} "
+                             f"audit={len(audit)}",
+                      "rc": getattr(proc, "returncode", None),
+                      "audit_files": audit,
+                      "tail": ((proc.stdout or "") + (proc.stderr or ""))[-400:]}
+    chk = run_guard_bounded(
+        ["scripts/notebook_tools/check_twin_parity.py", "--check",
+         "--pair", pair_name],
+        cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
+    if getattr(chk, "timed_out", False) or chk.returncode != 0:
+        return out | {"ok": False,
+                      "why": f"rejeu --check rc={getattr(chk, 'returncode', None)}",
+                      "audit_files": audit,
+                      "tail": ((chk.stdout or "") + (chk.stderr or ""))[-400:]}
+    return out | {"ok": True, "reason": reason, "audit_files": audit,
+                  "check_rc": 0}
+
+
+def reseal_pair(worktree: Path, pair_name: str, lane: str,
+                notebook: str | None = None) -> dict:
     """Re-seal a pair with the repo's own tool (``check_twin_parity.py
     --update``), like the lot-1 hand reseal. Records the git blob SHAs AT
     HEAD, so the notebook, README row and inbound link must already be
@@ -1267,7 +1888,10 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
     blob-only on a content change (measured po-2028): before retrying with
     ``--force``, the pair's OWN check decides whether a seal is actually
     missing -- a forced duplicate attestation on an already-sealed pair would
-    be exactly the false audit the registry's design gate forbids (#9399)."""
+    be exactly the false audit the registry's design gate forbids (#9399).
+    When both refusals are the asymmetric drift of a canonical nav insertion
+    (Rust port), the bounded automatic filter ``nav_filter_reseal`` is tried
+    last -- never on anything else."""
     out = {"pair": pair_name, "forced": False}
 
     def _run(*extra: str) -> subprocess.CompletedProcess:
@@ -1277,6 +1901,39 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
             + (["--by", lane] if "--update" in extra else []),
             cwd=worktree, timeout=GUARD_TIMEOUT_S, grace=GUARD_KILL_GRACE_S)
 
+    earlier = branch_attestations(worktree, pair_name, lane) \
+        if notebook and is_rust_port(notebook) else []
+    if earlier:
+        # A revision of a delivered port: the drift is read from MAIN's attestation, never
+        # from the one this branch wrote for its previous draft -- « the Rust side alone
+        # moved » is an asymmetric drift the organ refuses, rightly, on main.
+        if _rust_side_sealed(worktree, pair_name) and _run("--check").returncode == 0:
+            return out | {"ok": True, "rc": 0, "audit_files": [],
+                          "skipped": "already sealed at HEAD"}
+        for rel in earlier:
+            _git(worktree, "rm", "-q", "--", rel)
+        redone = reseal_pair_from(worktree, pair_name, lane, notebook, _run, out)
+        if not redone.get("ok"):
+            for rel in earlier:
+                _git(worktree, "restore", "--source=HEAD", "--staged", "--worktree", "--", rel)
+        return redone | {"superseded": earlier if redone.get("ok") else []}
+    return reseal_pair_from(worktree, pair_name, lane, notebook, _run, out)
+
+
+def _rust_side_sealed(worktree: Path, pair_name: str) -> bool:
+    """True when the pair declares no Rust side, or its latest attestation carries the blob of
+    HEAD: `--check` does not go red on a side that was declared and never attested."""
+    rust = (_pair_intent_fields(worktree, pair_name) or {}).get("rust")
+    if not rust:
+        return True
+    rc, blob = _git(worktree, "rev-parse", f"HEAD:{rust}")
+    att = _latest_attestation(worktree, pair_name) or {}
+    return rc == 0 and att.get("rust_sha") == blob.strip()
+
+
+def reseal_pair_from(worktree: Path, pair_name: str, lane: str, notebook: str | None,
+                     _run, out: dict) -> dict:
+    """The seal itself, once `reseal_pair` has settled which attestation it starts from."""
     proc = _run("--update")
     if getattr(proc, "timed_out", False):
         # A timed-out seal is not a "no-op that --force might fix": re-running the same
@@ -1284,25 +1941,37 @@ def reseal_pair(worktree: Path, pair_name: str, lane: str) -> dict:
         return out | {"ok": False, "rc": None, "timed_out": True, "audit_files": [],
                       "tail": _tail_with_prefix(_timed_out_note(proc, GUARD_TIMEOUT_S),
                                                 proc.stdout or "")}
-    audit = _status(worktree, TWIN_PAIRS_DIR.as_posix())
+    audit = _attested(worktree, pair_name)
     if proc.returncode == 0 and audit:
         dropped = drop_superseded_attestations(worktree, pair_name, lane, audit)
         return out | {"ok": True, "rc": proc.returncode, "audit_files": audit,
                       "superseded": dropped,
                       "tail": (proc.stdout or proc.stderr or "")[-400:]}
     chk = _run("--check")
-    if chk.returncode == 0:  # pair already sealed at HEAD: nothing to attest
+    # Already sealed at HEAD: nothing to attest -- unless the pair declares a Rust side that
+    # no attestation carries, which `--check` does not see.
+    if chk.returncode == 0 and _rust_side_sealed(worktree, pair_name):
         return out | {"ok": True, "rc": proc.returncode, "audit_files": [],
                       "skipped": "already sealed at HEAD",
                       "tail": (chk.stdout or chk.stderr or "")[-400:]}
     proc = _run("--update", "--force")  # drift present, --update refused
-    audit = _status(worktree, TWIN_PAIRS_DIR.as_posix())
+    audit = _attested(worktree, pair_name)
     out |= {"forced": True, "rc": proc.returncode, "audit_files": audit,
             "tail": (proc.stdout or proc.stderr or "")[-400:]}
     out["ok"] = proc.returncode == 0 and bool(audit)
     if out["ok"]:
         out["superseded"] = drop_superseded_attestations(
             worktree, pair_name, lane, audit)
+    elif notebook:
+        # Asymmetric drift refused by the organ: bounded automatic filter.
+        auto = nav_filter_reseal(worktree, pair_name, notebook, lane)
+        out["nav_filter"] = auto
+        if auto.get("ok"):
+            out.update({"ok": True, "auto_nav_filter": True, "rc": 0,
+                        "audit_files": auto.get("audit_files", []),
+                        "tail": (auto.get("reason") or "")[-400:]})
+            out["superseded"] = drop_superseded_attestations(
+                worktree, pair_name, lane, out["audit_files"])
     return out
 
 
@@ -1332,27 +2001,42 @@ def drop_superseded_attestations(worktree: Path, pair_name: str, lane: str,
     added on the branch, are never touched. An index gap is valid (the repo's
     own test does not check contiguity), so nothing is renumbered. The removal
     is staged; the callers' ``git add -- twin_pairs.d`` + commit carry it."""
+    keep = {f.strip().rstrip("/") for f in new_files}
+    dropped: list[str] = []
+    for rel in branch_attestations(worktree, pair_name, lane):
+        if rel not in keep and _git(worktree, "rm", "-q", "--", rel)[0] == 0:
+            dropped.append(rel)
+    return dropped
+
+
+def branch_attestations(worktree: Path, pair_name: str, lane: str) -> list[str]:
+    """Attestations of the pair this branch added (diff merge-base..HEAD, status A) and
+    this lane wrote, still on disk."""
     rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
     if rc != 0 or not base.strip():
         return []
-    pair_dir = (TWIN_PAIRS_DIR / _slug(pair_name)).as_posix() + "/"
-    rc, out = _git(worktree, "diff", "--name-only", "--diff-filter=A",
-                   base.strip(), "HEAD", "--", pair_dir)
+    rc, out = _git(worktree, "diff", "--name-only", "--diff-filter=A", base.strip(), "HEAD", "--",
+                   *(d.relative_to(worktree).as_posix() + "/"
+                     for d in attestation_dirs(worktree, pair_name)))
     if rc != 0:
         return []
-    keep = {f.strip().rstrip("/") for f in new_files}
-    dropped: list[str] = []
-    for rel in (l.strip() for l in out.splitlines()):
-        if not rel or rel in keep or not rel.endswith(".yaml"):
-            continue
-        path = worktree / rel
-        if not path.is_file():
-            continue
-        if _attestation_by(path.read_text(encoding="utf-8", errors="replace")) != lane:
-            continue
-        if _git(worktree, "rm", "-q", "--", rel)[0] == 0:
-            dropped.append(rel)
-    return dropped
+    return [rel for rel in (ln.strip() for ln in out.splitlines())
+            if ATTESTATION_NAME_RE.match(Path(rel).name) and (worktree / rel).is_file()
+            and _attestation_by((worktree / rel).read_text(encoding="utf-8", errors="replace")) == lane]
+
+
+def _attested(worktree: Path, pair_name: str) -> list[str]:
+    """Attestation files of the pair written and not committed yet: neither the pair file
+    itself (registering a side modifies it) nor the attestations a reseal removes."""
+    proc = subprocess.run(
+        ["git", "-C", str(worktree), "status", "--porcelain=v1", "-z", "--no-renames",
+         "--untracked-files=all", "--",
+         *(d.relative_to(worktree).as_posix() for d in attestation_dirs(worktree, pair_name))],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    if proc.returncode != 0:
+        return []
+    return [entry[3:] for entry in proc.stdout.split("\0")
+            if ATTESTATION_NAME_RE.match(entry.rsplit("/", 1)[-1]) and "D" not in entry[:2]]
 
 
 def _status(worktree: Path, path: str) -> list[str]:
@@ -1371,9 +2055,11 @@ def _rel(repo: Path, path: Path) -> str:
 
 # A wall-clock duration inside an output line (`Resolu en 1.72 ms`, `Temps
 # total: 22.33 ms`): its VALUE is never compared (the specs say "présence
-# seule"), the line around it is an anchor that must exist on both sides.
+# seule"), the line around it is an anchor that must exist on both sides. A throughput
+# (`0.10 Mo/s`) is the same clock read the other way (22/12, CoursIA PRs 33707 and 33720:
+# the entry froze it, and the next run of the Python twin would have broken the guard).
 DURATION_RE = re.compile(
-    r"(?<![\w.,])\d+(?:[.,]\d+)?\s*(?:ms|µs|us|ns|s|sec|secondes?)(?![A-Za-zÀ-ÿ])")
+    r"(?<![\w.,])\d+(?:[.,]\d+)?\s*(?:ms|µs|us|ns|s|sec|secondes?|[kKMGT]?i?[oB]/s)(?![A-Za-zÀ-ÿ])")
 DURATION_NUM = r"\d+(?:[.,]\d+)?"
 # `label : value` / `label ? value` / `label = value` -- the label is the anchor
 # of a three-sided line measure, the value what is compared.
@@ -1392,8 +2078,88 @@ NONDETERMINISTIC_RE = re.compile(r"\bat 0x[0-9a-fA-F]{6,}")
 # Short outputs only -- a long cell that mentions a version still carries results.
 ENV_BANNER_RE = re.compile(
     r"(?im)\bPython\s+3\.\d+|\bversion\b\s*[:=]?\s*v?\d+\.\d+"
-    r"|^\s*[\w.-]+\s*[:=]\s*v?\d+\.\d+\.\d+\s*$")
+    r"|^\s*[\w.-]+\s*[:=]\s*v?\d+\.\d+\.\d+\s*$"
+    # A configuration announcement (« Configuration terminee: numpy, matplotlib »,
+    # CoursIA#32623 c2): the libraries a twin loaded, not a result -- each twin
+    # names its own, and no port can be asked to print Python's.
+    r"|^\s*configuration\s+(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b")
 ENV_BANNER_MAX_LINES = 6
+
+# ------------------------------------------------- leading banner lines (18/12)
+# CoursIA#32577 c1: Python prints `numpy 2.5.2 | matplotlib 3.10.8`, the Rust port
+# answers `Tete compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7 (...)` --
+# each twin names ITS OWN environment, and `is_env_banner` read neither shape (no
+# `Python 3.x`, no `version`, no `name : x.y.z` alone on the line). A version banner
+# is noise wherever it stands: the whole cell (as before), or the LEADING lines of a
+# cell whose other lines are results -- those are dropped from BOTH sides and the rest
+# stays strictly compared. ONE regex decides (LEAD_BANNER_SKIP) and the same source is
+# embedded in every measure pattern of the cell: the repo checker replays the pattern
+# on the FULL outputs, so a pattern that ignored the banner would make the checker
+# compare exactly what the gate had not measured.
+_IN_LINE_WS = r"[^\S\r\n]"      # a space or a tab INSIDE a line (never a line break)
+
+
+def _hygiene():
+    """The module of the hygiene gate (same folder): the grammar of an environment line is
+    its own, so that the two gates cannot ask for opposite outputs."""
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_rust_hygiene", Path(__file__).resolve().with_name("nb_coder_rust_hygiene.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_HYGIENE = _hygiene()
+
+
+def _front_matter():
+    """nb_coder_front_matter.py (same folder): one reading of the Quarto head cell."""
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_front_matter", Path(__file__).resolve().with_name("nb_coder_front_matter.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_FRONT = _front_matter()
+# `name x.y.z`: a library or a crate followed by its three-part version. Three parts
+# on purpose: `x = 1.5, y = 2.5` is a result line, `numpy 2.5.2, matplotlib 3.10.8` is
+# not -- two named decimals must never read as a banner.
+_VERSION_PAIR_SRC = (r"[A-Za-z_][\w.-]*(?:" + _IN_LINE_WS + r"*[:=]+" + _IN_LINE_WS + r"*|"
+                     + _IN_LINE_WS + r"+)v?\d+\.\d+\.\d+")
+# A line that announces the environment: the four shapes of ENV_BANNER_RE, read on ONE
+# line (`(?m:…)` keeps `^`/`$` line-scoped once the source sits inside a larger
+# pattern), a line naming at least two `name x.y.z` anywhere on it (`Tete
+# compilee : myia_nb 0.1.0, num-rational 0.4.2, plotters 0.3.7`), and a line made of
+# nothing but an environment (`Imports OK : numpy`, `Rust, bibliothèque standard seule`).
+ENV_BANNER_LINE_SRC = (
+    r"\bPython" + _IN_LINE_WS + r"+3\.\d+"
+    r"|\bversion\b" + _IN_LINE_WS + r"*[:=]?" + _IN_LINE_WS + r"*v?\d+\.\d+"
+    r"|(?m:^" + _IN_LINE_WS + r"*[\w.-]+" + _IN_LINE_WS + r"*[:=]" + _IN_LINE_WS + r"*"
+    r"v?\d+\.\d+\.\d+" + _IN_LINE_WS + r"*\r?$)"
+    r"|(?m:^" + _IN_LINE_WS + r"*configuration" + _IN_LINE_WS + r"+"
+    r"(?:termin[ée]e?|charg[ée]e?|pr[êe]te?|ok)\b)"
+    r"|[^\n]*?" + _VERSION_PAIR_SRC + r"[^\n]*?" + _VERSION_PAIR_SRC
+    + r"|" + _HYGIENE.PY_ENV_LINE_SRC + r"|" + _HYGIENE.RUST_ENV_LINE_SRC)
+ENV_BANNER_LINE_RE = re.compile(ENV_BANNER_LINE_SRC)
+# The skip every measure of a cell with a leading banner carries, right after `\A`:
+# leading blank lines, then at most ENV_BANNER_MAX_LINES banner lines (the rest of each
+# line, blank lines between and after them). The generator drops what this regex
+# matches (`drop_leading_env_banner`): the two cannot drift apart.
+LEAD_BANNER_SKIP = (r"(?:[ \t]*\r?\n)*(?:(?:" + ENV_BANNER_LINE_SRC + r")[^\n]*"
+                    r"(?:\r?\n|\Z)(?:[ \t]*\r?\n)*){0," + str(ENV_BANNER_MAX_LINES) + "}")
+_LEAD_BANNER_RE = re.compile(r"\A" + LEAD_BANNER_SKIP)
+
+
+def drop_leading_env_banner(text: str) -> tuple[str, int, int]:
+    """`(text without its leading environment-banner lines, banner lines dropped, lines
+    dropped)`. A banner that is only the head of a cell is not measured: the rest is,
+    strictly. (0 banner lines -> the text unchanged.)"""
+    m = _LEAD_BANNER_RE.match(text or "")
+    head = m.group(0) if m else ""
+    if not head.strip():
+        return text or "", 0, 0
+    return text[m.end():], sum(1 for ln in head.split("\n") if ln.strip()), head.count("\n")
 
 
 def is_rust_port(nb_rel: str) -> bool:
@@ -1413,10 +2179,11 @@ def notebook_outputs(path: Path) -> dict[int, str]:
     """{code-cell index: output text} -- MIRROR of the repo checker's
     `read_notebook_outputs` (stream `text` + `text/plain` of execute_result /
     display_data, concatenated). A different reading would generate patterns
-    the checker does not see."""
-    nb = json.loads(path.read_text(encoding="utf-8"))
+    the checker does not see. Indices are the harness's (`_notebook_cells`); the shift of
+    a side whose notebook opens on a front-matter cell is added back where the registry
+    entry is written (`_conformance_core`)."""
     out: dict[int, str] = {}
-    for i, cell in enumerate(nb.get("cells", [])):
+    for i, cell in enumerate(_notebook_cells(path)):
         if cell.get("cell_type") != "code":
             continue
         chunks: list[str] = []
@@ -1434,10 +2201,13 @@ def notebook_outputs(path: Path) -> dict[int, str]:
 
 def _duration_template(line: str) -> str:
     """Regex for one output line whose duration values float: the text is
-    escaped verbatim, each duration number becomes `\\d+(?:[.,]\\d+)?`."""
+    escaped verbatim, each duration number becomes `\\d+(?:[.,]\\d+)?`. The spaces that align
+    a column on the right (`:   0.10 Mo/s`, `:  17.61 Mo/s`) follow the width of the number."""
     parts, pos = [], 0
     for m in DURATION_RE.finditer(line):
-        parts.append(re.escape(line[pos:m.start()]))
+        before = line[pos:m.start()]
+        text = before.rstrip(" ")
+        parts.append(re.escape(text) + r"\ +" if len(before) - len(text) > 1 else re.escape(before))
         unit = re.sub(r"^" + DURATION_NUM, "", m.group(0))
         parts.append(DURATION_NUM + re.escape(unit))
         pos = m.end()
@@ -1445,14 +2215,17 @@ def _duration_template(line: str) -> str:
     return "".join(parts)
 
 
-def _segments(text: str) -> list[dict]:
+def _segments(text: str, lead: str = "") -> list[dict]:
     """Split a reference output on its duration lines. Each segment is the
     text BETWEEN two anchors; its pattern captures it, the anchors (duration
-    lines with floating values) must match on the compared side too."""
+    lines with floating values) must match on the compared side too.
+    `lead`: what every pattern skips right after `\\A` (LEAD_BANNER_SKIP when
+    `text` was cut of its leading banner lines: the pattern reads the FULL output)."""
     lines = text.split("\n")
     dur = [i for i, l in enumerate(lines) if DURATION_RE.search(l)]
     if not dur:
-        return [{"pattern": r"\A\s*(.*?)\s*\Z", "text": text.strip(), "durations": 0}]
+        return [{"pattern": r"\A" + lead + r"\s*(.*?)\s*\Z", "text": text.strip(),
+                 "durations": 0}]
     # `\r?$`: the C# kernel writes CRLF; a bare `$` would never anchor there.
     anchor = {i: r"(?m:^" + _duration_template(lines[i].rstrip("\r")) + r"\r?$)" for i in dur}
     bounds = [None, *dur, None]
@@ -1467,7 +2240,8 @@ def _segments(text: str) -> list[dict]:
         # The left anchor walks EVERY earlier duration line in order: two
         # `Temps moyen : … ms` lines share one template, and a lone anchor
         # would match the first occurrence for the second segment.
-        left = r"\A" + "".join(r"(?:.*?)" + anchor[j] for j in dur if a is not None and j <= a)
+        left = r"\A" + lead + "".join(r"(?:.*?)" + anchor[j]
+                                      for j in dur if a is not None and j <= a)
         right = r"\Z" if b is None else anchor[b]
         segs.append({"pattern": left + r"\s*(.*?)\s*" + right, "text": body,
                      "durations": len(dur)})
@@ -1505,11 +2279,174 @@ def _first_diff(ref: str, other: str) -> str:
 
 DIFF_CONTEXT_BEFORE = 20
 DIFF_WINDOW = 60
+# Differing lines a conformance divergence names before it counts the rest.
+DIFF_LINES_MAX = 12
 
 
 def _window(line: str, start: int) -> str:
     cut = line[start:start + DIFF_WINDOW]
     return ("…" if start else "") + cut + ("…" if start + DIFF_WINDOW < len(line) else "")
+
+
+# ------------------------------------------------ whitespace-only divergences (18/12)
+# CoursIA#32577 c14: two lines of a 59-line census differed by ONE space in a column
+# (« sigma = cdf   WSE » against « sigma = cdf  WSE »); the finding quoted two 60-char
+# windows the model had to eyeball. A difference of whitespace alone is still a
+# divergence -- the contract is the exact text -- but it is SAID, and the lines are
+# rendered with their whitespace visible instead of two windows that read alike.
+WS_ONLY_HEAD = ("écart d'espacement seul — les deux textes sont identiques caractère pour "
+                "caractère hors espaces, tabulations et lignes vides ; "
+                "`·` = espace, `→` = tabulation, `¶` = fin de ligne ; ")
+WS_LEGEND = "(`·` = espace, `→` = tabulation, `¶` = fin de ligne) "
+# A line whose visible rendering exceeds this is shown through the window around its
+# first difference, as any other line.
+WS_LINE_MAX = 400
+# Whitespace differences named per line, the rest counted.
+WS_NOTES_MAX = 6
+
+
+def _ws_only(ref: str, other: str) -> bool:
+    """True when nothing but whitespace separates the two texts."""
+    return "".join(ref.split()) == "".join(other.split())
+
+
+def _visible_run(run: str) -> str:
+    """A whitespace run made visible: `···`, `→`, `∅` when the side has none."""
+    if not run:
+        return "∅"
+    out = []
+    for ch in run:
+        out.append("·" if ch == " " else "→" if ch == "\t" else f"⟨U+{ord(ch):04X}⟩")
+    return "".join(out)
+
+
+def _visible_ws(line: str) -> str:
+    """A line with every space `·`, every tab `→`, its end `¶`."""
+    return "".join("·" if ch == " " else "→" if ch == "\t"
+                   else ch if not ch.isspace() else f"⟨U+{ord(ch):04X}⟩" for ch in line) + "¶"
+
+
+def _ws_amount(run: str) -> str:
+    """A whitespace run in words: `3 espaces`, `1 tabulation`, `2 espaces + 1 tabulation`,
+    `rien` when the side has none there."""
+    parts = []
+    for ch, word in ((" ", "espace"), ("\t", "tabulation")):
+        n = run.count(ch)
+        if n:
+            parts.append(f"{n} {word}" + ("s" if n > 1 else ""))
+    # The count leaves the f-string: a backslash inside an f-string expression is a
+    # SyntaxError before Python 3.12 (PEP 701), and the image and ci.yml pin 3.11.
+    n_other = sum(1 for ch in run if ch not in " \t")
+    if n_other:
+        parts.append(f"{n_other} autre(s) blanc(s)")
+    return " + ".join(parts) or "rien"
+
+
+def _ws_run(s: str, lo: int, hi: int) -> tuple[int, int]:
+    """The whole whitespace run of `s` around `s[lo:hi]` (a line pair that differs in
+    whitespace only: that slice is whitespace, or empty on the side that has none)."""
+    while lo > 0 and s[lo - 1].isspace():
+        lo -= 1
+    while hi < len(s) and s[hi].isspace():
+        hi += 1
+    return lo, hi
+
+
+def _ws_notes(la: str, lb: str) -> str:
+    """Where two lines differ in whitespace only, oldest first:
+    `colonne 12 : 3 espaces côté Python contre 2 espaces côté Rust` (the column is
+    Python's, 1-based; one note per whitespace run, however the differencing aligned
+    the individual characters)."""
+    notes: list[str] = []
+    runs: set[tuple[int, int]] = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, la, lb, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        a0, a1 = _ws_run(la, i1, i2)
+        b0, b1 = _ws_run(lb, j1, j2)
+        if (a0, b0) in runs:
+            continue
+        runs.add((a0, b0))
+        notes.append(f"colonne {a0 + 1} : {_ws_amount(la[a0:a1])} côté Python contre "
+                     f"{_ws_amount(lb[b0:b1])} côté Rust")
+    if len(notes) > WS_NOTES_MAX:
+        notes = notes[:WS_NOTES_MAX] + [f"… et {len(notes) - WS_NOTES_MAX} autre(s) écart(s)"]
+    return " ; ".join(notes)
+
+
+def _ws_pair_phrase(n: int, la: str, lb: str) -> str:
+    """One line pair that differs in whitespace only: both lines WHOLE with their
+    whitespace visible (a line longer than WS_LINE_MAX through the usual window), then
+    where they part."""
+    va, vb = _visible_ws(la), _visible_ws(lb)
+    cut = ""
+    if max(len(va), len(vb)) > WS_LINE_MAX:
+        col = next((c for c, (x, y) in enumerate(zip(la, lb)) if x != y),
+                   min(len(la), len(lb)))
+        start = max(0, col - DIFF_CONTEXT_BEFORE)
+        va, vb = _window(va, start), _window(vb, start)
+        cut = f" ; ligne de {len(la)} caractère(s) côté Python, fenêtre autour du 1er écart"
+    return (f"ligne {n} : « {vb} » contre « {va} » côté Python ({_ws_notes(la, lb)}{cut})")
+
+
+def _diff_lines(ref: str, other: str, max_lines: int = DIFF_LINES_MAX,
+                offset_py: int = 0, offset_rs: int = 0) -> str:
+    """Every differing line of two outputs, oldest first, bounded: the repair
+    loop reads the WHOLE gap. The first phrase is `_first_diff`'s own.
+    Measured 17/12 (CoursIA#32522 c2): a 24-line table whose 8 rows printed
+    `0` for `0.00` showed its first row only -- the revision fixed that row
+    and failed on the next. Lines are paired by their longest common runs, so
+    a line the port adds does not make every later line read as different.
+
+    Two texts identical once their whitespace is removed open with
+    `écart d'espacement seul` (the difference is real and stays a divergence);
+    a line pair that differs in whitespace only is rendered with the whitespace
+    visible, WHOLE. `offset_py`/`offset_rs`: lines the caller dropped from the head
+    of each side (a leading banner), so the numbers stay those of the printed output."""
+    a, b = ref.split("\n"), other.replace("\r\n", "\n").split("\n")
+    phrases: list[str] = []
+    total = 0
+    ws_only = _ws_only(ref, other)
+    shown_ws = False
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for d in range(max(i2 - i1, j2 - j1)):
+            total += 1
+            if len(phrases) >= max_lines:
+                continue
+            if d < i2 - i1 and d < j2 - j1:
+                la, lb = a[i1 + d], b[j1 + d]
+                if _ws_only(la, lb):
+                    shown_ws = True
+                    phrases.append(_ws_pair_phrase(i1 + d + 1 + offset_py, la, lb))
+                    continue
+                col = next((c for c, (x, y) in enumerate(zip(la, lb)) if x != y),
+                           min(len(la), len(lb)))
+                start = max(0, col - DIFF_CONTEXT_BEFORE)
+                phrases.append(f"ligne {i1 + d + 1 + offset_py} : « {_window(lb, start)} » contre "
+                               f"« {_window(la, start)} » côté Python")
+            elif d < i2 - i1:
+                line, n = a[i1 + d], i1 + d + 1 + offset_py
+                if ws_only:
+                    shown_ws = True
+                    line = _visible_ws(line)
+                phrases.append(f"ligne {n} : « {_window(line, 0)} » côté "
+                               "Python, absente côté Rust")
+            else:
+                line, n = b[j1 + d], j1 + d + 1 + offset_rs
+                if ws_only:
+                    shown_ws = True
+                    line = _visible_ws(line)
+                phrases.append(f"ligne {n} : « {_window(line, 0)} » en plus "
+                               "côté Rust")
+    if not phrases:
+        return "texte identique"
+    head = WS_ONLY_HEAD if ws_only else (WS_LEGEND if shown_ws else "")
+    return head + " ; ".join(phrases) + (f" ; … et {total - len(phrases)} autre(s) ligne(s)"
+                                         if total > len(phrases) else "")
 
 
 def _label_lines(text: str) -> dict[str, str]:
@@ -1555,15 +2492,318 @@ def rich_output_cells(path: Path) -> set[int]:
     """Code cells with a rich display (figure, HTML table). Their `text/plain`
     is a language-specific repr (`<Figure size 640x480 with 1 Axes>`, a pandas
     frame) that a Rust port can never print verbatim: never measured here."""
-    nb = json.loads(Path(path).read_text(encoding="utf-8"))
-    return {i for i, c in enumerate(nb.get("cells", []))
+    return {i for i, c in enumerate(_notebook_cells(path))
             if c.get("cell_type") == "code"
             and any(set((o.get("data") or {})) & set(RICH_MIMES) for o in c.get("outputs") or [])}
+
+
+def notebook_streams(path: Path) -> dict[int, str]:
+    """{code-cell index: what it PRINTS}: the streams alone, without the repr a rich
+    display leaves in `text/plain`."""
+    return {i: "".join(_join(o.get("text")) for o in c.get("outputs") or []
+                       if o.get("output_type") == "stream")
+            for i, c in enumerate(_notebook_cells(path)) if c.get("cell_type") == "code"}
+
+
+FIGURE_LINES_MAX = 20
+# The repr matplotlib leaves beside a figure. Outputs are joined without a line break, so the
+# first printed line after a figure starts behind it (22/12, CoursIA#33741 c16: every line of
+# the cell was out of reach of `^`, and the entry said « 0 ligne(s) mesurée(s) »).
+_FIGURE_REPR = r"(?:<Figure size [^>\n]*>)*"
+
+
+def _figure_text(i: int, printed: str, py_full: str, rs_full: str, cs_out: dict | None) -> dict:
+    """Measures of the text a FIGURE cell prints: `{"measures", "missing", "note"}`.
+
+    The figure itself is never compared, but its cell often prints results beside it: on
+    CoursIA#33651 (22/12) three cells out of eight were left out for having a figure, and
+    the table of one of them differed in its last digits, undeclared. A Rust figure cell
+    prints more than its twin (each drawn value is named), so the cell cannot be compared
+    whole: each line of the twin that carries a number is one measure, read at line start and
+    line end on every side. A line the port does not print is `missing`."""
+    wanted: list[str] = []
+    for ln in printed.replace("\r\n", "\n").split("\n"):
+        s = ln.strip()
+        if (re.search(r"\d", s) and s not in wanted and "\r" not in s and not DURATION_RE.search(s)
+                and not ENV_BANNER_LINE_RE.search(s) and not NONDETERMINISTIC_RE.search(s)):
+            wanted.append(s)
+    if not wanted:
+        return {"measures": [], "missing": [], "note": "figure côté Python, aucune ligne chiffrée à comparer"}
+    measures, missing, unread = [], [], 0
+    for k, s in enumerate(wanted[:FIGURE_LINES_MAX]):
+        pat = r"(?m:^" + _FIGURE_REPR + r"[ \t]*(" + re.escape(s) + r")[ \t]*" + _FIGURE_REPR + r"\r?$)"
+        if _extract(py_full, pat) != s:
+            unread += 1
+            continue
+        if _extract(rs_full, pat) != s:
+            missing.append(s)
+            continue
+        side = {"cell": i, "pattern": pat, "transform": "text"}
+        sides = {"python": dict(side), "rust": dict(side)}
+        if cs_out is not None:
+            sides["csharp"] = dict(side) if _extract(cs_out.get(i) or "", pat) == s else {
+                "absent": f"La cellule C# {i} n'imprime pas cette ligne : côté déclaré absent, mesuré à "
+                          "la génération ; la comparaison porte sur Python et Rust."}
+        measures.append({"id": f"c{i}_fig{k + 1}", "tolerance": 0, "reference": "python", "sides": sides,
+                         "description": f"Ligne {k + 1} du texte imprimé avec la figure de la cellule {i}"})
+    note = f"figure côté Python, {len(measures)} ligne(s) de son texte mesurée(s)"
+    if len(wanted) > FIGURE_LINES_MAX:
+        note += f" sur les {FIGURE_LINES_MAX} premières ({len(wanted)} en tout)"
+    if missing:
+        note += f", {len(missing)} absente(s) ou différente(s) côté Rust : « {missing[0][:80]} »"
+    if unread:
+        note += f", {unread} non relue(s) dans la sortie Python"
+    return {"measures": measures, "missing": missing, "note": note}
 
 
 def is_env_banner(text: str) -> bool:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     return 0 < len(lines) <= ENV_BANNER_MAX_LINES and bool(ENV_BANNER_RE.search(text))
+
+
+# ------------------------------------------------- noise around result lines
+# Rust ports, 17/12: of the 26 conformance findings of five stuck grains
+# (CoursIA#32522, #32519, #32595, #32644, #32623) 11 were none of the port's
+# doing. A progress bar (`  0%|          | 0/100 [00:00<?, ?it/s]`, redrawn
+# after each `\r`) is not a result, on either side; the evcxr `Timing: true`
+# line reports a kernel directive; `true` is Rust's spelling of `True`; `12.0`
+# is `12`. The stray `()` is NOT noise here: it stays a divergence
+# (CoursIA#27803, `test_stray_unit_is_a_divergence_never_smoothed`) and the
+# stage-3 gate `unit-result` carries its fix.
+PROGRESS_RE = re.compile(r"[ \t]*\d+%\|[^|\n\r]*\|[^\n\r]*")
+KERNEL_TIMING_RE = re.compile(r"[ \t]*Timing:[ \t]*(?:true|false)[ \t]*")
+_PROG_SRC = r"[ \t]*\d+%\|[^|\n\r]*\|[^\n\r]*"
+_TIMING_SRC = r"[ \t]*Timing:[ \t]*(?:true|false)[ \t]*"
+# A standalone number of an output line (`12`, `0.00e+00`, `1,5`): never part
+# of a word, an identifier or a version (`v1.2.3` stays text).
+NUM_SRC = r"-?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?"
+NUM_TOKEN_RE = re.compile(r"(?<![\w.])(" + NUM_SRC + r")(?![\w.])")
+BOOL_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:True|true|False|false)(?![A-Za-z0-9_])")
+
+
+def _bool_fold(line: str) -> str:
+    return BOOL_TOKEN_RE.sub(lambda m: m.group(0).lower(), line)
+
+
+def _line_tokens(line: str) -> list[tuple[str, str]]:
+    """`[("t", text), ("n", number), …]`: the line cut on its standalone numbers."""
+    toks, pos = [], 0
+    for m in NUM_TOKEN_RE.finditer(line):
+        if m.start() > pos:
+            toks.append(("t", line[pos:m.start()]))
+        toks.append(("n", m.group(1)))
+        pos = m.end()
+    if pos < len(line):
+        toks.append(("t", line[pos:]))
+    return toks
+
+
+def _line_class(py_line: str, rs_line: str) -> str | None:
+    """`same`, `bool` (True/true), `num` (same text, same numbers, another
+    spelling) -- or None: a real difference, which stays a divergence."""
+    if py_line == rs_line:
+        return "same"
+    if _bool_fold(py_line) == _bool_fold(rs_line):
+        return "bool"
+    a, b = _line_tokens(py_line), _line_tokens(rs_line)
+    if [k for k, _ in a] != [k for k, _ in b]:
+        return None
+    num = False
+    for (ka, ta), (_, tb) in zip(a, b):
+        if ka == "t":
+            if _bool_fold(ta) != _bool_fold(tb):
+                return None
+        elif float(ta.replace(",", ".")) != float(tb.replace(",", ".")):
+            return None
+        else:
+            num = True
+    return "num" if num else None
+
+
+def _result_lines(text: str, rust: bool) -> list[str]:
+    """The lines that carry a result: split on `\n` then `\r` (a progress bar
+    is redrawn after each `\r`), blank fragments and progress bars dropped on
+    both sides, the kernel's `Timing` line dropped on the Rust side."""
+    out: list[str] = []
+    for line in text.split("\n"):
+        for fr in line.split("\r"):
+            if not fr.strip() or PROGRESS_RE.fullmatch(fr):
+                continue
+            if rust and KERNEL_TIMING_RE.fullmatch(fr):
+                continue
+            out.append(fr.rstrip())
+    return out
+
+
+def _dropped(text: str, rust: bool) -> dict[str, int]:
+    out = {"progress": 0, "timing": 0, "blank": 0}
+    for line in text.split("\n"):
+        for fr in line.split("\r"):
+            if not fr.strip():
+                out["blank"] += 1
+            elif PROGRESS_RE.fullmatch(fr):
+                out["progress"] += 1
+            elif rust and KERNEL_TIMING_RE.fullmatch(fr):
+                out["timing"] += 1
+    return out
+
+
+def _checker_value(text: str, spec: dict) -> float | str | None:
+    """What the repo checker reads for one side: its extraction (`re.search`
+    DOTALL, first group, strip), then its `float` or `text` transform. A
+    MIRROR of `check_rust_conformance.py`: the generator writes no measure
+    the organ would read otherwise. The organ's `float` keeps the FIRST
+    number of the region and no exponent (`1e-05` reads 1): the generator
+    never leans on it for a value it did not already compare exactly."""
+    region = _extract(text, spec["pattern"])
+    if region is None:
+        return None
+    if spec.get("transform") == "float":
+        m = re.search(r"-?\d+(?:[.,]\d+)?", region)
+        return None if m is None else float(m.group(0).replace(",", "."))
+    return region
+
+
+def _sequence_pattern(lines: list[str], rust: bool, cap: int = 0, lead: str = "") -> str:
+    """Anchored on the WHOLE cell (start to end): the result lines in order
+    and in number, each on its own line, nothing but noise between them; the
+    compared value is line `cap`. One flat separator (a mandatory line break,
+    then a loop that never matches empty): no nested quantifier, so a long
+    cell cannot make the checker backtrack. `lead` (LEAD_BANNER_SKIP): what the
+    pattern skips right after `\\A` -- the leading banner lines the generator
+    dropped from `lines`."""
+    noise = "(?:" + _PROG_SRC + ("|" + _TIMING_SRC if rust else "") + ")"
+    pad = r"[ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
+    sep = r"[ \t]*[\r\n][ \t\r\n]*(?:" + noise + r"[ \t\r\n]*)*"
+    pieces = ["(" + re.escape(l) + ")" if k == cap else re.escape(l)
+              for k, l in enumerate(lines)]
+    return r"\A" + lead + pad + pieces[0] + "".join(sep + p for p in pieces[1:]) + pad + r"\Z"
+
+
+def _number_pattern(line: str, rank: int) -> str:
+    """The line, anchored on its own (`(?m)^…$`), every standalone number a
+    `NUM` class and the number of rank `rank` the captured group."""
+    parts, pos, k = [], 0, 0
+    for m in NUM_TOKEN_RE.finditer(line):
+        parts.append(re.escape(line[pos:m.start()]))
+        k += 1
+        parts.append("(" + NUM_SRC + ")" if k == rank else "(?:" + NUM_SRC + ")")
+        pos = m.end()
+    parts.append(re.escape(line[pos:]))
+    return r"(?m)^[ \t]*" + "".join(parts) + r"[ \t]*\r?$"
+
+
+def _organ_reads_same(measures: list[dict], py_txt: str, rs_txt: str) -> bool:
+    """Read back as the organ will, on the two texts it will read: False as soon as
+    a measure would not be read, or not read equal, on both sides. A measure the
+    organ would read wrong is a measure the generator must not write."""
+    for m in measures:
+        values = []
+        for side, txt in (("python", py_txt), ("rust", rs_txt)):
+            v = _checker_value(txt, m["sides"][side])
+            if v is None:
+                return False
+            values.append(v)
+        if m.get("case_insensitive"):
+            if str(values[0]).strip().lower() != str(values[1]).strip().lower():
+                return False
+        elif values[0] != values[1]:
+            return False
+    return True
+
+
+def _normalized_measures(i: int, mid: str, py_txt: str, rs_txt: str,
+                         lead: str = "") -> dict | None:
+    """The strict measure of a segment failed although the port prints the
+    Python twin's result lines: same lines, same order, same number -- around
+    noise, with Rust's spelling of a boolean or of a number. What replaces the
+    strict measure:
+
+    * `mid`, a SEQUENCE measure: one pattern per side, anchored on the whole
+      cell, so any missing, extra or different line makes the checker fail
+      (`motif absent`) exactly as before. Its compared value is the first
+      strictly identical line (the first line otherwise): `case_insensitive`
+      when a boolean differs in case only, `transform: float` when that line
+      differs in number spelling only;
+    * `c<i>_l<k>_n<j>`, one measure per respelled number: the generator
+      compared the two values EXACTLY (tolerance 0) before writing it.
+
+    None whenever anything else differs -- or whenever the organ, on the
+    generator's own mirror of its reading, would not read a measure the same
+    on both sides: the strict divergence stands. `lead`: the skip the sequence
+    patterns carry after `\\A` when the texts given here are a cell's lines
+    WITHOUT its leading banner (the checker reads the full output)."""
+    py_l, rs_l = _result_lines(py_txt, False), _result_lines(rs_txt, True)
+    n = len(py_l)
+    if not py_l or len(rs_l) != n:
+        return None
+    kinds = [_line_class(a, b) for a, b in zip(py_l, rs_l)]
+    if any(k is None for k in kinds):
+        return None
+    bool_case = "bool" in kinds
+    cap = kinds.index("same") if "same" in kinds else 0
+    transform = "float" if kinds[cap] == "num" else "text"
+    pat_py = _sequence_pattern(py_l, False, cap, lead)
+    pat_rs = _sequence_pattern(rs_l, True, cap, lead)
+    if (_extract(py_txt, pat_py) != py_l[cap].strip()
+            or _extract(rs_txt, pat_rs) != rs_l[cap].strip()):
+        return None
+    seq: dict = {"id": mid, "tolerance": 0, "reference": "python",
+                 "sides": {"python": {"cell": i, "pattern": pat_py, "transform": transform},
+                           "rust": {"cell": i, "pattern": pat_rs, "transform": transform}}}
+    if bool_case:
+        seq["case_insensitive"] = True
+    measures: list[dict] = [seq]
+    for k, (kind, a, b) in enumerate(zip(kinds, py_l, rs_l), 1):
+        if kind != "num":
+            continue
+        j = 0
+        for (ka, va), (_, vb) in zip(_line_tokens(a), _line_tokens(b)):
+            if ka != "n":
+                continue
+            j += 1
+            if va == vb:
+                continue
+            if "e" in va.lower() or "e" in vb.lower():
+                # Exponent notation: the organ's `float` would compare two
+                # mantissas, not two values (`1e-05` is `0.00001`). Not ours to
+                # write -- the strict divergence names the line.
+                return None
+            pp, pr = _number_pattern(a, j), _number_pattern(b, j)
+            if _extract(py_txt, pp) != va or _extract(rs_txt, pr) != vb:
+                return None
+            measures.append({
+                "id": f"c{i}_l{k}_n{j}", "tolerance": 0, "reference": "python",
+                "description": (f"Ligne {k} de la cellule {i}, nombre {j} : même valeur "
+                                f"exacte côté Rust, écriture seule différente "
+                                f"(« {va} » côté Python, « {vb} » côté Rust)"),
+                "sides": {"python": {"cell": i, "pattern": pp, "transform": "float"},
+                          "rust": {"cell": i, "pattern": pr, "transform": "float"}}})
+    # Read back as the organ will: a measure it would not read equal on both
+    # sides is a measure the generator must not write.
+    if not _organ_reads_same(measures, py_txt, rs_txt):
+        return None
+    respelled = len(measures) - 1
+    seq["description"] = (
+        f"Sortie de la cellule {i} : {n} ligne(s) résultat, dans le même ordre et "
+        "identiques au jumeau Python, barres de progression et lignes du noyau exceptées"
+        + (" ; booléens comparés sans casse (True/true)" if bool_case else "")
+        + (f" ; {respelled} nombre(s) de même valeur exacte écrits autrement, "
+           "mesurés un à un ci-dessous" if respelled else ""))
+    seen = _dropped(py_txt, False)
+    rs_seen = _dropped(rs_txt, True)
+    seen["progress"] += rs_seen["progress"]
+    seen["timing"] = rs_seen["timing"]
+    bits = [f"{seen[key]} {word}" for key, word in
+            (("progress", "barre(s) de progression"),
+             ("timing", "ligne(s) « Timing » du noyau Rust"),
+             ("blank", "ligne(s) vide(s)")) if seen[key]]
+    note = (f"{mid}: séquence de {n} ligne(s) résultat identique(s) au jumeau Python"
+            + (f" ; bruit ignoré : {', '.join(bits)}" if bits else "")
+            + (" ; casse des booléens ignorée" if bool_case else "")
+            + (f" ; {respelled} nombre(s) de même valeur exacte, mesurés un à un"
+               if respelled else ""))
+    return {"measures": measures, "note": note}
 
 
 # --------------------------------------------------------- spec `## Tolerances`
@@ -1614,14 +2854,68 @@ _SPEC_FORM_ONLY_RE = re.compile(r"forme\s+seule(?:ment)?|forme\s+uniquement")
 _SPEC_DECLARED_GAP_RE = re.compile(r"ecart\s+declare|declared\s+(?:gap|difference)")
 _SPEC_DECLARED_COUNT_RE = re.compile(r"\((\d+)\s+(?:valeurs?|values?)\)")
 _SPEC_DECLARED_LINES_RE = re.compile(r"(?:une\s+seule|(\d+))\s+lignes?\s+concerne")
+# --- rows a spec declares BEYOND the three mask words (CoursIA#32656, #32531,
+# 18/12). Two real grains stayed blocked because the organ did not READ the
+# rows the page wrote: `| 03 | 4 lignes de chargement Python (…) | **absentes
+# côté Rust** … |` was classified `strict`, so the gate demanded the very
+# lines the spec forbids copying; `| 17 | … les deux lignes 5 et 7 … déclaré
+# ici |` was split on its `\|` and fell to `strict` too. Each word below names
+# its own contract, enforced fail-closed:
+#   `absentes côté Rust`  a literal the Python side prints and Rust must NOT
+#                         (the reconciliation removes its Python line);
+#   `propres à Rust` /    a literal ONLY the Rust side prints (removed from
+#   `sortie Rust mesurée` the Rust sequence before comparing the rest);
+#   `préfixe stable …      the final column named after `colonne … hors mesure`
+#   colonne … hors mesure` is not compared, the prefix of each table line is;
+#   `lignes N et M …       the LISTED lines (1-based) may differ by ONE numeric
+#   déclaré`              token each, every other line byte-identical.
+_SPEC_ABSENT_RUST_RE = re.compile(
+    r"\babsent(?:e|s|es)?\s+(?:cote\s+rust|du\s+cote\s+rust|on\s+the\s+rust\s+side"
+    r"|from\s+(?:the\s+)?rust|side\s+rust)\b")
+_SPEC_RUST_ONLY_RE = re.compile(
+    r"\bpropres?\s+(?:a|au\s+jumeau)\s+rust\b|\bsortie\s+rust\s+mesuree\b"
+    r"|\brust[\s-]+only\b")
+_SPEC_PREFIX_RE = re.compile(
+    r"\bprefixe\s+stable\b|\bcolonne\b[^;]*\bhors\s+(?:de\s+)?(?:la\s+)?mesure\b")
+_SPEC_LINE_GAP_DECL_RE = re.compile(r"\bdeclar(?:e|ee|es|ees|ed)\b")
+_SPEC_LINE_GAP_LINES_RE = re.compile(r"\blignes?\s+\d+|\blines?\s+\d+")
+_SPEC_LINE_LIST_RE = re.compile(
+    r"\blignes?\s+(\d+(?:\s*(?:,|;|\bet\b|\band\b|&|\ba\b|-)\s*\d+)*)")
+# A backticked token that is a WITNESS NAME (`c03_l21_ref`, `c11_t01_ref`), not
+# a string to find in the output: the spec names the registry rows it stands for.
+_SPEC_WITNESS_NAME_RE = re.compile(r"^[a-z0-9]+_(?:l\d+|t\d+)_ref$")
+_SPEC_REFERENCE_RUST_RE = re.compile(r"^\s*reference\s*:\s*rust\s*$", re.I)
 # A value a mask row tolerates: a number, and nothing else.
 _MASK_NUMBER_RE = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 # Its wildcard in a measure's pattern. NON-capturing on purpose: the checker
 # (and `_extract`) read group 1, the first literal run of the cell.
 _WILD_NUMBER = r"[0-9]+(?:[.,][0-9]+)?"
+# A numeric token with an exponent (`4.4e-16`) as the `lignes N et M` row
+# masks it, and a clock value (`7.243s`, `0.048s`) as the `préfixe stable`
+# row masks the final column.
+_MASK_EXP_CLASS = r"[-+]?[0-9]+(?:[.,][0-9]+)?(?:[eE][-+]?[0-9]+)?"
+_MASK_CLOCK_CLASS = _MASK_EXP_CLASS + r"[a-zA-Zµ]*"
+_MASK_CLOCK_RE = re.compile(_MASK_EXP_CLASS + r"[a-zA-Zµ]*")
 _BACKTICKED_RE = re.compile(r"`([^`\n]+)`")
 _REGEX_META = set("\\[]{}+*?|^$")
-_MASK_KINDS = ("non_comparable", "form", "declared_gap")
+_MASK_KINDS = ("non_comparable", "form", "declared_gap", "line_gap", "prefix")
+_DECLARED_SIDE_KINDS = ("absent_rust", "rust_only")
+# A markdown row may carry a pipe INSIDE a cell, escaped `\|` (CoursIA#32531
+# cell 17: `` `\|H(0)\|` `` and `` `\|H_ferme - H_carnet\|` ``). Splitting on
+# every `|` cut that row into six pieces and truncated its three columns.
+_TABLE_SPLIT_RE = re.compile(r"(?<!\\)\|")
+
+
+def _split_spec_table_row(line: str) -> list[str]:
+    """Cells of one markdown table row: split on `|` not escaped by a
+    backslash, then unescape `\\|` -> `|` in each cell. A row that does not
+    yield four cells is ignored by the caller, as before."""
+    raw = _TABLE_SPLIT_RE.split(line.strip())
+    if raw and not raw[0].strip():
+        raw = raw[1:]                       # the leading pipe
+    if raw and not raw[-1].strip():
+        raw = raw[:-1]                      # the trailing pipe
+    return [c.replace("\\|", "|").strip() for c in raw]
 
 
 def parse_spec_tolerance_rows(spec_body: str | None) -> dict[int, list[dict]]:
@@ -1646,7 +2940,7 @@ def parse_spec_tolerance_rows(spec_body: str | None) -> dict[int, list[dict]]:
             continue
         if not in_section or not stripped.startswith("|"):
             continue
-        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        cells = _split_spec_table_row(stripped)
         if len(cells) < 4:
             continue
         if not header_seen:
@@ -1695,7 +2989,13 @@ def _spec_one_row_kind(row: dict | None) -> str:
       (« durees : presence seule »);
     - `non_comparable` / `form` / `declared_gap`: a MASK row (see the block
       comment above) -- the rest of the cell stays exactly compared;
-    - `strict` (or no row at all): today's exact-text rule."""
+    - `line_gap` / `prefix`: the two mask rows the #32656/#32531 tables write
+      (counted lines differing by one number; a wall-clock final column);
+    - `absent_rust` / `rust_only`: rows that declare LINES of one side only
+      (reconciled by the core, see `_reconcile_declared`);
+    - `strict` (or no row at all): today's exact-text rule. The new words are
+      tested AFTER every existing rule, so no row that classified before
+      changes kind."""
     if not row:
         return "strict"
     blob = _flat(" ".join((row.get("compare") or "", row.get("tolerance") or "",
@@ -1714,6 +3014,14 @@ def _spec_one_row_kind(row: dict | None) -> str:
         return "declared_gap"
     if _SPEC_NON_COMPARABLE_RE.search(blob):
         return "non_comparable"
+    if _SPEC_ABSENT_RUST_RE.search(blob):
+        return "absent_rust"
+    if _SPEC_RUST_ONLY_RE.search(blob):
+        return "rust_only"
+    if _SPEC_PREFIX_RE.search(blob):
+        return "prefix"
+    if _SPEC_LINE_GAP_DECL_RE.search(blob) and _SPEC_LINE_GAP_LINES_RE.search(blob):
+        return "line_gap"
     return "strict"
 
 
@@ -1923,8 +3231,394 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
             [(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(dec), rs)], None)
 
 
+def _declared_literals(row: dict) -> list[str]:
+    """The backticked literals of a row's `Grandeur comparee` column that name
+    TEXT -- the row's contract. A WITNESS NAME (`c03_l21_ref`, `c11_t01_ref`)
+    is the registry's label, not a string to find; `reference: rust` says
+    where the comparison lives. Both are dropped."""
+    out: list[str] = []
+    for lit in _BACKTICKED_RE.findall(row.get("quantity") or ""):
+        if _SPEC_WITNESS_NAME_RE.match(lit) or _SPEC_REFERENCE_RUST_RE.match(lit):
+            continue
+        if lit not in out:
+            out.append(lit)
+    return out
+
+
+def _literal_hits(text: str, lit: str) -> list[str]:
+    """The lines of `text` that carry a declared literal: the literal verbatim,
+    or -- when it ends in `…`/`...` -- its prefix (CoursIA#32656: `Socle charge
+    depuis …` stands for `Socle charge depuis GameTheory-…`)."""
+    stripped = lit.rstrip()
+    if stripped.endswith("..."):
+        needle = stripped[:-3].rstrip()
+    elif stripped.endswith("…"):
+        needle = stripped[:-1].rstrip()
+    else:
+        needle = lit
+    if not needle:
+        return []
+    return [ln for ln in text.replace("\r\n", "\n").split("\n") if needle in ln]
+
+
+def _declared_side_reasons(py_txt: str, rs_txt: str, rows: list[dict]) -> list[str]:
+    """Why a cell's `absent_rust` / `rust_only` rows do NOT hold -- empty when
+    every contract holds. Fail-closed: an `absent_rust` literal must exist on
+    the Python side (>= 1 line) and appear NOWHERE on the Rust side; a
+    `rust_only` literal the other way round. A row that names no literal at
+    all does not hold."""
+    reasons: list[str] = []
+    for row in rows:
+        kind = _spec_one_row_kind(row)
+        lits = _declared_literals(row)
+        if not lits:
+            reasons.append(f"{kind} : la ligne ne nomme aucun littéral entre backticks")
+            continue
+        for lit in lits:
+            py_hits = _literal_hits(py_txt, lit)
+            rs_hits = _literal_hits(rs_txt, lit)
+            if kind == "absent_rust":
+                if not py_hits:
+                    reasons.append(f"absent_rust : « {lit} » est absent côté Python")
+                if rs_hits:
+                    reasons.append(f"absent_rust : « {lit} » apparaît côté Rust "
+                                   f"({len(rs_hits)} ligne(s))")
+            else:
+                if not rs_hits:
+                    reasons.append(f"rust_only : « {lit} » est absent côté Rust")
+                if py_hits:
+                    reasons.append(f"rust_only : « {lit} » apparaît côté Python "
+                                   f"({len(py_hits)} ligne(s))")
+    return reasons
+
+
+def _declared_line_numbers(row: dict) -> list[int]:
+    """The 1-based line numbers a `line_gap` row lists (`les deux lignes 5 et 7`,
+    `lines 5 and 7`, `ligne 6`), in citation order, deduplicated. A count written
+    BEFORE the word (`24 lignes`) is not a citation and is not read."""
+    blob = _flat(" ".join((row.get("tolerance") or "", row.get("quantity") or "",
+                           row.get("compare") or "")))
+    out: list[int] = []
+    for m in _SPEC_LINE_LIST_RE.finditer(blob):
+        for n in re.findall(r"\d+", m.group(1)):
+            if int(n) not in out:
+                out.append(int(n))
+    return out
+
+
+def _numeric_line_cut(line: str) -> list[tuple[str, str, int, int]]:
+    """`[("t", text, start, end), ("n", number, start, end), …]`: the line cut on
+    its standalone numbers (`NUM_TOKEN_RE`, exponent notation included)."""
+    out: list[tuple[str, str, int, int]] = []
+    pos = 0
+    for m in NUM_TOKEN_RE.finditer(line):
+        if m.start() > pos:
+            out.append(("t", line[pos:m.start()], pos, m.start()))
+        out.append(("n", m.group(1), m.start(), m.end()))
+        pos = m.end()
+    if pos < len(line):
+        out.append(("t", line[pos:], pos, len(line)))
+    return out
+
+
+def _line_excerpt(a: str, b: str) -> str:
+    """The first differing window of two single lines: `_first_diff`'s words
+    without its « ligne 1 » prefix (inside a message that already names the
+    cell line, a nested « ligne 1 » would mislead)."""
+    col = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    start = max(0, col - DIFF_CONTEXT_BEFORE)
+    return f"« {_window(b, start)} » côté Rust contre « {_window(a, start)} » côté Python"
+
+
+def _mask_line_gap(py: str, rs: str, row: dict) -> tuple[
+        list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
+    """`lignes N et M … déclaré` -- a COUNTED gap: only the listed lines
+    (1-based, in the cell text) may differ between the two sides, and each of
+    them by ONE numeric token alone (a tolerance bound `4.4e-16` against
+    `2.2e-16`). Fail-closed: a non-listed line that differs, a listed line that
+    differs by anything else than a single number, a missing line, or a listed
+    number out of range does not mask and says why."""
+    declared = _declared_line_numbers(row)
+    if not declared:
+        return [], [], "la ligne dit « déclaré » sans citer de numéro de ligne"
+    py_l = py.split("\n")
+    rs_l = rs.split("\n")
+    if py_l and py_l[-1] == "":
+        py_l = py_l[:-1]
+    if rs_l and rs_l[-1] == "":
+        rs_l = rs_l[:-1]
+    if len(py_l) != len(rs_l):
+        return [], [], f"{len(py_l)} lignes côté Python, {len(rs_l)} côté Rust"
+    out_of_range = [n for n in declared if n < 1 or n > len(py_l)]
+    if out_of_range:
+        return [], [], " ; ".join(f"la ligne déclarée {n} n'existe pas ({len(py_l)} lignes)"
+                                  for n in out_of_range)
+    spans: list[tuple[int, int, str]] = []
+    rust: list[tuple[int, int, str]] = []
+    reasons: list[str] = []
+    base = rbase = 0
+    for n, (a, b) in enumerate(zip(py_l, rs_l), 1):
+        if a != b:
+            if n not in declared:
+                reasons.append(f"ligne {n} non déclarée diffère : {_line_excerpt(a, b)}")
+            else:
+                ta, tb = _numeric_line_cut(a), _numeric_line_cut(b)
+                if [k for k, *_ in ta] != [k for k, *_ in tb]:
+                    reasons.append(f"ligne {n} déclarée : la structure diffère par autre "
+                                   "chose qu'un nombre")
+                elif any(x[0] == "t" and x[1] != y[1] for x, y in zip(ta, tb)):
+                    reasons.append(f"ligne {n} déclarée : le texte diffère par autre "
+                                   "chose qu'un nombre")
+                else:
+                    diffs = [(x, y) for x, y in zip(ta, tb)
+                             if x[0] == "n" and x[1] != y[1]]
+                    if len(diffs) != 1:
+                        reasons.append(f"ligne {n} déclarée : {len(diffs)} jeton(s) "
+                                       "numérique(s) diffèrent, un seul est déclaré")
+                    else:
+                        (xa, xb) = diffs[0]
+                        spans.append((base + xa[2], base + xa[3], _MASK_EXP_CLASS))
+                        rust.append((rbase + xb[2], rbase + xb[3], _MASK_EXP_CLASS))
+        base += len(a) + 1
+        rbase += len(b) + 1
+    if reasons:
+        # Every offending line is named (the repair loop reads the WHOLE gap),
+        # bounded like `_diff_lines`; nothing is masked.
+        shown = reasons[:DIFF_LINES_MAX]
+        if len(reasons) > len(shown):
+            shown.append(f"… et {len(reasons) - len(shown)} autre(s) ligne(s)")
+        return [], [], " ; ".join(shown)
+    if not spans:
+        return [], [], "aucune ligne déclarée ne diffère : rien à masquer"
+    return spans, rust, None
+
+
+def _mask_prefix(py: str, rs: str, row: dict) -> tuple[
+        list[tuple[int, int, str]], list[tuple[int, int, str]], str | None]:
+    """`préfixe stable … colonne … hors mesure` -- the FINAL column named by
+    the row (the word before `hors mesure`) holds values never compared; the
+    prefix of each table line stays exact. The table header is located by the
+    stable column labels the row quotes between backticks (`mode solveur
+    exploitabilite strategie Q`); the named column must share a word with the
+    header's trailing tokens (`temps horloge` against `temps total`), else the
+    row does not apply and says so. Every data line's last whitespace token
+    must be a clock-shaped value on BOTH sides."""
+    tol_flat = _flat(row.get("tolerance") or "")
+    m = re.search(r"\bcolonne\s+([^*;()]+?)\s+hors\s+(?:de\s+)?(?:la\s+)?mesure\b", tol_flat)
+    if not m:
+        return [], [], "la ligne dit « hors mesure » sans nommer de colonne"
+    col_name = " ".join(m.group(1).split())
+    named_keys = {_col_key(w) for w in re.findall(r"[a-z0-9]+", col_name) if _col_key(w)}
+    lits = _BACKTICKED_RE.findall(row.get("quantity") or "")
+    if not lits:
+        return [], [], "la ligne ne nomme pas les colonnes stables entre backticks"
+    stable_raw = _flat(lits[0])
+    stable_keys = [_col_key(w) for w in re.findall(r"[a-z0-9]+", stable_raw) if _col_key(w)]
+    if not stable_keys:
+        return [], [], f"les colonnes stables « {lits[0]} » sont illisibles"
+    py_l = py.split("\n")
+    rs_l = rs.split("\n")
+    header = None
+    for n, line in enumerate(py_l):
+        keys = [_col_key(t) for t in line.split()]
+        if len(keys) > len(stable_keys) and keys[:len(stable_keys)] == stable_keys:
+            header = n
+            break
+    if header is None:
+        return [], [], (f"aucune ligne de la sortie Python ne porte l'en-tête « "
+                        f"{' '.join(stable_keys)} »")
+    trailing = [_col_key(t) for t in py_l[header].split()[len(stable_keys):]]
+    if not named_keys & set(trailing):
+        return [], [], (f"la colonne « {col_name} » ne se retrouve pas dans l'en-tête "
+                        f"« {' '.join(trailing)} »")
+    if len(py_l) != len(rs_l):
+        return [], [], f"{len(py_l)} lignes côté Python, {len(rs_l)} côté Rust"
+    spans: list[tuple[int, int, str]] = []
+    rust: list[tuple[int, int, str]] = []
+    base = sum(len(py_l[k]) + 1 for k in range(header + 1))
+    rbase = sum(len(rs_l[k]) + 1 for k in range(header + 1))
+    for n in range(header + 1, len(py_l)):
+        pt, rt = list(re.finditer(r"\S+", py_l[n])), list(re.finditer(r"\S+", rs_l[n]))
+        if not pt and not rt:
+            break                            # the table ends at the blank line
+        if not pt or not rt:
+            return [], [], f"ligne {n + 1} : ligne de table présente d'un seul côté"
+        a, b = pt[-1], rt[-1]
+        if not _MASK_CLOCK_RE.fullmatch(a.group(0)):
+            return [], [], (f"ligne {n + 1} : « {a.group(0)} » côté Python, "
+                            "une valeur d'horloge est attendue")
+        if not _MASK_CLOCK_RE.fullmatch(b.group(0)):
+            return [], [], (f"ligne {n + 1} : « {b.group(0)} » côté Rust, "
+                            "une valeur d'horloge est attendue")
+        spans.append((base + a.start(), base + a.end(), _MASK_CLOCK_CLASS))
+        rust.append((rbase + b.start(), rbase + b.end(), _MASK_CLOCK_CLASS))
+        if n + 1 < len(py_l):
+            base += len(py_l[n]) + 1
+            rbase += len(rs_l[n]) + 1
+    if not spans:
+        return [], [], "aucune ligne de table sous l'en-tête"
+    return spans, rust, None
+
+
 _MASK_FNS = {"non_comparable": _mask_non_comparable, "form": _mask_form,
-             "declared_gap": _mask_declared_gap}
+             "declared_gap": _mask_declared_gap, "line_gap": _mask_line_gap,
+             "prefix": _mask_prefix}
+
+
+def _declared_sequence_pattern(lines: list[str], cap: int) -> str:
+    """Anchored on the WHOLE cell (`\\A…\\Z`): the lines in order, each its own
+    line, nothing between them but the line break -- a line
+    more, a line less, a moved line fails the match. The compared value is the
+    line of index `cap`.
+    A line break is `\\r\\n`, `\\n` or a lone `\\r`: the three the CR->LF
+    normalisation of `_reconcile_declared` reads as ONE, so the pattern reads
+    again on the FULL raw output the repo checker replays it on (ms#2255,
+    CoursIA#32644 c30/c34: a lone `\\r` between two tqdm fragments)."""
+    pieces = []
+    for k, ln in enumerate(lines):
+        code = re.escape(ln)
+        if k == cap:
+            code = "(" + code + ")"
+        pieces.append(code + r"[ \t]*")
+    return r"\A" + r"(?:\r\n|\r|\n)".join(pieces) + r"\s*\Z"
+
+
+def _reconcile_declared(cell: int, mid: str, py_txt: str, rs_txt: str,
+                        rows: list[dict], spec_ref: str | None) -> dict:
+    """Sequence reconciliation for a cell whose spec declares lines of ONE side
+    only (`absent_rust` + `rust_only`, CoursIA#32656 cell 03) -- fail-closed:
+
+    * remove from the Python lines those that carry an `absent_rust` literal
+      (each literal must remove >= 1 line; the side contract was already
+      verified by `_declared_side_reasons`);
+    * remove from the Rust lines those that carry a `rust_only` literal;
+    * the two remaining sequences must be IDENTICAL, in order, byte for byte,
+      empty lines set aside (no row can name one);
+    * a remaining Rust line carrying an `absent_rust` literal is a divergence.
+
+    Then ONE sequence measure is written per side (`_declared_sequence_pattern`:
+    every line escaped in order, anchored `\\A…\\Z`; a line more, less or
+    changed fails the checker's extraction), the captured value being the first
+    non-blank common line read at its own rank on each side -- the first kept
+    blank line when none remains -- and the `spec_masked` entry NAMES the
+    tolerance rows, cites the spec and counts the blank lines set aside on each
+    side. `spec_masked` (not `spec_absent`) is the vehicle: the
+    cell STAYS measured under its written contract -- the ordinary measures
+    keep being compared, what changes is which lines are declared one-sided --
+    and the renderer/PR body already quote `spec_masked` as the spec's tolerance
+    at work. Returns `{"measures", "masked", "note"}` on success, `{"divergence",
+    ...}` otherwise (nothing is masked)."""
+    at = (f"{spec_ref}, Tolerances, cellule {cell}" if spec_ref
+          else f"Tolerances, cellule {cell}")
+    py_n = py_txt.replace("\r\n", "\n").replace("\r", "\n")
+    rs_n = rs_txt.replace("\r\n", "\n").replace("\r", "\n")
+    always = [lit for r in rows if _spec_one_row_kind(r) == "absent_rust"
+              for lit in _declared_literals(r)]
+    only = [lit for r in rows if _spec_one_row_kind(r) == "rust_only"
+            for lit in _declared_literals(r)]
+    py_l, rs_l = py_n.split("\n"), rs_n.split("\n")
+
+    def bad(reason: str) -> dict:
+        return {"divergence": {"id": mid, "cell": cell, "text": (
+            f"réconciliation des lignes déclarées ({at}) : {reason} -- la cellule "
+            f"reste comparée strictement ; premier écart : "
+            f"{_first_diff(py_txt, rs_txt)}")}, "masked": None, "measures": [],
+            "note": ""}
+
+    def hit_idx(lines: list[str], lits: list[str]) -> set[int]:
+        return {i for i, ln in enumerate(lines)
+                if any(_literal_hits(ln, lit) for lit in lits)}
+
+    for lit in always:
+        if len(hit_idx(py_l, [lit])) < 1:
+            return bad(f"absent_rust : « {lit} » ne retire aucune ligne côté Python")
+    for lit in only:
+        if len(hit_idx(rs_l, [lit])) < 1:
+            return bad(f"rust_only : « {lit} » ne retire aucune ligne côté Rust")
+    rm_py, rm_rs = hit_idx(py_l, always), hit_idx(rs_l, only)
+    kept_py = [ln for i, ln in enumerate(py_l) if i not in rm_py]
+    kept_rs = [ln for i, ln in enumerate(rs_l) if i not in rm_rs]
+    # Compared WITHOUT the empty lines, as the soft path drops them: the two
+    # streams do not split blanks the same way (CoursIA#32644 c30/c34: tqdm's
+    # final `\n` arrives as its own stream after a stdout ending in `\n`; a
+    # `\n` + `\r` stream boundary) and no row can name an empty line --
+    # `needle in ''` is false for every literal.
+    common_py = [ln for ln in kept_py if ln.strip()]
+    common_rs = [ln for ln in kept_rs if ln.strip()]
+    if common_py != common_rs:
+        return bad(f"après retrait des lignes déclarées ({len(rm_py)} côté Python, "
+                   f"{len(rm_rs)} côté Rust), les {len(common_py)} contre "
+                   f"{len(common_rs)} lignes restantes diffèrent : "
+                   f"{_first_diff(chr(10).join(common_py), chr(10).join(common_rs))}")
+    leaked = [i for i, ln in enumerate(kept_rs, 1)
+              if any(_literal_hits(ln, lit) for lit in always)]
+    if leaked:
+        return bad(f"ligne(s) restante(s) côté Rust portant un littéral « absent côté "
+                   f"Rust » : {', '.join(map(str, leaked[:4]))}")
+
+    def pat_lines(lines: list[str]) -> list[str]:
+        out = [ln.rstrip() for ln in lines]
+        if out and out[-1] == "":
+            out = out[:-1]
+        return out
+
+    # Captured line: the first non-blank common line, read at ITS OWN rank on
+    # each side -- the blank lines stay in `kept_py`/`kept_rs` and do not fall
+    # at the same rank on both sides (a separator line after a declared banner,
+    # on one side only: ms#2256); the comparison above guarantees the two lines
+    # are identical. When the declared lines took every content line
+    # (CoursIA#32644 c43) only blank lines remain on both sides: the capture is
+    # the first kept blank line of each side, which may be the TRAILING one --
+    # that line stays in the pattern.
+    blank_only = not any(ln.strip() for ln in kept_py)
+    pl = [ln.rstrip() for ln in py_l]
+    rl = [ln.rstrip() for ln in rs_l]
+    if not blank_only:
+        pl, rl = pat_lines(py_l), pat_lines(rs_l)
+    kpy = [i for i in range(len(py_l)) if i not in rm_py]
+    krs = [i for i in range(len(rs_l)) if i not in rm_rs]
+    k_py = next((q for q, ln in enumerate(kept_py) if ln.strip()), 0)
+    k_rs = next((q for q, ln in enumerate(kept_rs) if ln.strip()), 0)
+    cap_py = kpy[k_py] if kpy else 0
+    cap_rs = krs[k_rs] if krs else 0
+    if cap_py >= len(pl):
+        cap_py = len(pl) - 1
+    if cap_rs >= len(rl):
+        cap_rs = len(rl) - 1
+    pat_py = _declared_sequence_pattern(pl, cap_py)
+    pat_rs = _declared_sequence_pattern(rl, cap_rs)
+    want = kept_py[k_py].strip() if kept_py else ""
+    if _extract(py_txt, pat_py) != want or _extract(rs_txt, pat_rs) != want:
+        return {"divergence": {"id": mid, "cell": cell, "text": (
+            f"réconciliation des lignes déclarées ({at}) : motif de séquence non relu "
+            "côté Python ou côté Rust, mesure non écrite par fail-closed")},
+            "masked": None, "measures": [], "note": ""}
+    tol_words = " ; ".join(" ".join(str(r.get("tolerance") or r.get("compare") or "").split())
+                           for r in rows)
+    quote = lambda xs: ", ".join("« " + x + " »" for x in xs) or "aucun"
+    # The motif names the blanks the comparison set aside on each side, as the
+    # ordinary path names its noise (`bruit ignoré`): the trailing empty line
+    # of a text ending in a line break counts there as here.
+    blank_py, blank_rs = len(kept_py) - len(common_py), len(kept_rs) - len(common_rs)
+    reason = (f"lignes déclarées par la spec ({at}) : réconciliation de séquences -- "
+              f"absent côté Rust : {quote(always)} ({len(rm_py)} ligne(s) retirée(s) côté "
+              f"Python) ; propres à Rust : {quote(only)} ({len(rm_rs)} ligne(s) retirée(s) "
+              f"côté Rust) ; {len(common_py)} ligne(s) commune(s) identique(s) à l'octet près "
+              f"; bruit ignoré : {blank_py} ligne(s) vide(s) côté Python, {blank_rs} côté Rust"
+              f" -- tolérance : {tol_words}")
+    measure = {
+        "id": mid,
+        "description": (f"Sortie de la cellule {cell} : séquence identique au jumeau Python "
+                        f"après réconciliation des lignes déclarées ({len(common_py)} lignes "
+                        f"communes comparées à l'octet près ; lignes d'un seul côté "
+                        f"déclarées par la spec ({at}))"),
+        "tolerance": 0, "reference": "python",
+        "sides": {"python": {"cell": cell, "pattern": pat_py, "transform": "text"},
+                  "rust": {"cell": cell, "pattern": pat_rs, "transform": "text"}}}
+    return {"measures": [measure],
+            "masked": {"id": mid, "cell": cell, "reason": reason},
+            "note": f"{mid}: {reason} -- 1 mesure de séquence",
+            "divergence": None}
 
 
 def _spec_mask(py: str, rs: str, rows: list[dict]) -> tuple[
@@ -2196,6 +3890,32 @@ def _masked_segment(mid: str, cell: int, seg: dict, got: str, rs_txt: str, py_tx
             "divergence": divergence}
 
 
+def _leading_banner_note(cell: int, py_n: int, rs_n: int) -> str:
+    """The `skipped` entry of a cell whose leading banner lines were not measured."""
+    n = py_n + rs_n
+    return (f"c{cell}: {'ligne' if n == 1 else 'lignes'} d'environnement (versions) en tête, "
+            f"non mesurée{'s' if n > 1 else ''} ({py_n} côté Python, {rs_n} côté Rust)")
+
+
+# The COMPLETE outputs a failing cell carries for the repair prompt, per side: head and
+# tail with the omission said, never a silent window (the findings name lines, the
+# full texts show the layout to reproduce).
+CONFORMANCE_FULL_CAP = 6000
+# Failing cells that carry them: a trace stays sane however many cells fail.
+CONFORMANCE_FULL_CELLS_MAX = 6
+
+
+def bounded_full(text: str, cap: int = CONFORMANCE_FULL_CAP) -> str:
+    """A text whole when it fits `cap`, else its head and tail around an explicit
+    « … N caractères omis … »."""
+    t = text or ""
+    if len(t) <= cap:
+        return t
+    head = cap // 2
+    return (t[:head] + f"\n… {len(t) - cap} caractères omis …\n"
+            + t[len(t) - (cap - head):])
+
+
 def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                       spec_body: str | None = None,
                       spec_ref: str | None = None) -> dict:
@@ -2214,11 +3934,18 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     A mask row (`non comparée`, `forme seulement`, `écart déclaré`) works the
     other way round: the cell STAYS measured, under one pattern per piece that
     masks the value the row names and compares everything else
-    (`_masked_segment`); the replaced measure is named in `spec_masked`."""
+    (`_masked_segment`); the replaced measure is named in `spec_masked`.
+
+    Leading environment-banner lines of a cell (a version announcement, at most
+    ENV_BANNER_MAX_LINES) are dropped from both sides before any of this and
+    named in `skipped`; the rest of the cell is compared exactly as before
+    (18/12, CoursIA#32577 c1). A divergence carries `full`: the bounded COMPLETE
+    outputs of its cell (Python reference, Rust), for the repair prompt."""
     py_out = notebook_outputs(py_path)
     rs_out = notebook_outputs(rs_path)
     cs_out = notebook_outputs(cs_path) if cs_path is not None and Path(cs_path).is_file() else None
     rich = rich_output_cells(py_path)
+    streams = notebook_streams(py_path)
     tolerances = parse_spec_tolerances(spec_body)
     all_rows = parse_spec_tolerance_rows(spec_body)
     measures: list[dict] = []
@@ -2227,11 +3954,36 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
     spec_absent: list[dict] = []
     spec_masked: list[dict] = []
     cs_code = set(cs_out) if cs_out is not None else set()
+    full_cells: set[int] = set()
+
+    def emit(divergence: dict) -> None:
+        """Record a divergence. The first CONFORMANCE_FULL_CELLS_MAX failing cells also
+        carry their COMPLETE outputs (bounded, both sides): the repair prompt shows the
+        whole reference at once (18/12, CoursIA#32522: six rounds on formatting because
+        a finding only ever quoted 12 lines x 60-char windows)."""
+        cell = divergence["cell"]
+        if cell not in full_cells and len(full_cells) < CONFORMANCE_FULL_CELLS_MAX:
+            full_cells.add(cell)
+            py_full, rs_whole = py_out[cell], rs_out.get(cell) or ""
+            divergence["full"] = {"python": bounded_full(py_full),
+                                  "rust": bounded_full(rs_whole),
+                                  "python_chars": len(py_full), "rust_chars": len(rs_whole)}
+        divergences.append(divergence)
+
     for i in sorted(py_out):
         if not py_out[i].strip():
             continue
         if i in rich:
-            skipped.append(f"c{i}: sortie riche côté Python (figure/HTML), non mesurée")
+            text = _figure_text(i, streams.get(i) or "", py_out[i], rs_out.get(i) or "", cs_out)
+            measures.extend(text["measures"])
+            skipped.append(f"c{i}: {text['note']}")
+            if text["missing"] and spec_row_kind(tolerances.get(i)) == "strict" \
+                    and not all_rows.get(i):
+                emit({"id": f"c{i}_figure", "cell": i, "text": (
+                    "cette cellule trace une figure ET imprime du texte : "
+                    + " ; ".join(f"ligne du jumeau absente ou différente « {ln[:90]} »"
+                                 for ln in text["missing"][:4])
+                    + (f" (et {len(text['missing']) - 4} autre(s))" if len(text["missing"]) > 4 else ""))})
             continue
         if NONDETERMINISTIC_RE.search(py_out[i]):
             skipped.append(f"c{i}: adresse mémoire dans la sortie Python, non mesurée")
@@ -2239,10 +3991,68 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         if is_env_banner(py_out[i]):
             skipped.append(f"c{i}: bannière d'environnement (versions) côté Python, non mesurée")
             continue
+        # Leading environment-banner lines (18/12, CoursIA#32577 c1): dropped from BOTH
+        # sides, the rest compared as strictly as before. A banner that is the WHOLE
+        # Python output is the whole-cell banner of the rule above, in a shape
+        # ENV_BANNER_RE does not read. `py_txt`/`rs_txt` are what remains; every
+        # pattern is read on the FULL outputs (`py_out[i]`, `rs_full`) and skips the
+        # banner itself, exactly as the repo checker will.
+        rs_full = rs_out.get(i) or ""
+        py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
+        rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
+        lead = ""
+        if py_banners or rs_banners:
+            if not py_txt.strip():
+                skipped.append(f"c{i}: bannière d'environnement (versions) côté Python, "
+                               "non mesurée")
+                continue
+            skipped.append(_leading_banner_note(i, py_banners, rs_banners))
+            lead = LEAD_BANNER_SKIP
         row = tolerances.get(i)
         kind = spec_row_kind(row)
-        segs = _segments(py_out[i])
-        rs_txt = rs_out.get(i)
+        segs = _segments(py_txt, lead)
+        decl_rows = [r for r in all_rows.get(i, [])
+                     if _spec_one_row_kind(r) in _DECLARED_SIDE_KINDS]
+        decl_broken: list[str] = []
+        if decl_rows:
+            # Fail-closed EVEN when the strict text already matches: a row
+            # saying these lines are ABSENT from the Rust side refuses the
+            # port that COPIED them (CoursIA#32656: the loading lines copied
+            # from the twin are the very defect the spec forbids). Read on the
+            # FULL outputs: the declared literals are cell lines and the
+            # reconciliation patterns anchor on `\A…\Z`.
+            decl_broken = (_declared_side_reasons(py_out[i], rs_full, decl_rows)
+                           if rs_full else ["la cellule Rust n'imprime rien"])
+        decl_at = f" ({spec_ref}, Tolerances, cellule {i})" if spec_ref else ""
+        prefix_rows = [r for r in all_rows.get(i, [])
+                       if _spec_one_row_kind(r) == "prefix"]
+        if prefix_rows and not decl_broken and kind == "strict" and rs_full:
+            # `préfixe stable … colonne … hors mesure`: the wall-clock column a
+            # duration-anchor cell splits its segments on is NOT compared, the
+            # prefix of each table line is. A whole-cell mask is the faithful
+            # reading (the anchors stop at the very lines the row governs: when
+            # Rust's clock column changes width the anchors no longer match and
+            # the segment path says « les lignes-ancres manquent »). The pattern
+            # skips a leading banner (`lead`) and reads the FULL outputs.
+            whole = {"pattern": r"\A" + lead + r"\s*(.*?)\s*\Z", "text": py_txt.strip(),
+                     "durations": 0}
+            got_w = _extract(rs_full, whole["pattern"])
+            if (got_w is not None and got_w != whole["text"]
+                    and _extract(py_out[i], whole["pattern"]) == whole["text"]):
+                wm = _masked_segment(f"c{i}_text", i, whole, got_w, rs_full, py_out[i],
+                                     prefix_rows, spec_ref, cs_out, cs_code)
+                if wm is not None and wm["masked"] is not None:
+                    measures.extend(wm["measures"])
+                    if wm["divergence"] is not None:
+                        emit(wm["divergence"])
+                    spec_masked.append(wm["masked"])
+                    skipped.append(f"c{i}_text: {wm['masked']['reason']} -- "
+                                   f"{len(wm['measures'])} morceaux mesurés")
+                    continue
+                if wm is not None and wm["divergence"] is not None:
+                    # The prefix row does not apply: named, nothing masked.
+                    emit(wm["divergence"])
+                    continue
         for k, seg in enumerate(segs):
             mid = f"c{i}_text" if len(segs) == 1 else f"c{i}_seg{k + 1}"
             desc = (f"Sortie de la cellule {i}, texte identique au jumeau Python"
@@ -2255,7 +4065,7 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 continue
             sides: dict = {"python": {"cell": i, "pattern": seg["pattern"], "transform": "text"},
                            "rust": {"cell": i, "pattern": seg["pattern"], "transform": "text"}}
-            got = _extract(rs_txt, seg["pattern"]) if rs_txt else None
+            got = _extract(rs_full, seg["pattern"]) if rs_full else None
             strict_ok = got == seg["text"]
             absent_reason: str | None = None
             if kind == "invariants":
@@ -2267,21 +4077,50 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 absent_reason = _spec_absent_reason(kind, i, row, spec_ref)
             masked = None
             mask_rows = [r for r in all_rows.get(i, []) if _spec_one_row_kind(r) in _MASK_KINDS]
-            if not strict_ok and got is not None and absent_reason is None and mask_rows:
-                masked = _masked_segment(mid, i, seg, got, rs_txt, py_out[i], mask_rows,
+            if (not strict_ok and got is not None and absent_reason is None
+                    and mask_rows and not decl_broken):
+                masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
             if masked is not None and masked["masked"] is not None:
                 # The mask holds and every piece is written: the cell stays
                 # measured, only the named value is never compared.
                 measures.extend(masked["measures"])
                 if masked["divergence"] is not None:
-                    divergences.append(masked["divergence"])
+                    emit(masked["divergence"])
                 spec_masked.append(masked["masked"])
                 skipped.append(f"{mid}: {masked['masked']['reason']} -- "
                                f"{len(masked['measures'])} morceaux mesurés")
                 continue
-            if masked is not None and masked["divergence"] is not None:
-                divergences.append(masked["divergence"])
+            if decl_broken:
+                # A declared row that does NOT hold masks nothing and names
+                # its reason beside the strict divergence.
+                emit({"id": mid, "cell": i, "text": (
+                    f"ligne de tolérance non applicable{decl_at} : "
+                    f"{' ; '.join(decl_broken)} -- la cellule reste comparée "
+                    f"strictement ; premier écart : "
+                    f"{_first_diff(py_out[i], rs_full or '')}")})
+            elif masked is not None and masked["divergence"] is not None:
+                emit(masked["divergence"])
+            elif (not strict_ok and got is not None and absent_reason is None
+                  and decl_rows and not mask_rows):
+                # `absent_rust` / `rust_only` lines: sequence reconciliation,
+                # fail-closed (only when the cell is ONE segment -- the anchors
+                # of a multi-segment cell are not lines to reconcile).
+                if len(segs) == 1:
+                    rec = _reconcile_declared(i, mid, py_out[i], rs_full, decl_rows,
+                                              spec_ref)
+                    if rec.get("masked") is not None:
+                        measures.extend(rec["measures"])
+                        spec_masked.append(rec["masked"])
+                        skipped.append(rec["note"])
+                        continue
+                    emit(rec["divergence"])
+                else:
+                    emit({"id": mid, "cell": i, "text": (
+                        f"lignes déclarées par la spec{decl_at} : réconciliation non "
+                        "appliquée sur une cellule à plusieurs segments (ancres de "
+                        f"durée) -- la cellule reste comparée strictement ; premier "
+                        f"écart : {_first_diff(seg['text'], got)}")})
             elif absent_reason is not None:
                 # Fail-closed stays readable: the spec's own contract replaces
                 # the strict measure, the motif quotes the row, the checker
@@ -2291,9 +4130,27 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 skipped.append(f"{mid}: côté Rust déclaré absent -- {absent_reason}")
                 spec_absent.append({"id": mid, "cell": i, "reason": absent_reason})
             elif not strict_ok:
-                text = ("la cellule Rust n'imprime rien" if not rs_txt
+                soft = None
+                if len(segs) == 1 and got is not None and rs_full:
+                    # The port prints the Python twin's result lines around
+                    # noise: the strict measure gives way to a sequence
+                    # measure (and one exact measure per respelled number).
+                    # Anything else -- a missing, an extra or a different
+                    # line -- stays a divergence, and says every one of them.
+                    soft = _normalized_measures(i, mid, py_txt, rs_txt, lead=lead)
+                    if soft is not None and lead and not _organ_reads_same(
+                            soft["measures"], py_out[i], rs_full):
+                        soft = None        # the checker reads the FULL outputs
+                if soft is not None:
+                    measures.extend(soft["measures"])
+                    skipped.append(soft["note"])
+                    continue
+                text = ("la cellule Rust n'imprime rien" if not rs_full
+                        else "la cellule Rust n'imprime rien hors la (les) ligne(s) "
+                             "d'environnement en tête" if not rs_txt.strip()
                         else "les lignes-ancres de durée du segment Python manquent"
-                        if got is None else _first_diff(seg["text"], got))
+                        if got is None else _diff_lines(seg["text"], got, offset_py=py_off,
+                                                        offset_rs=rs_off))
                 held = [r for r in all_rows.get(i, [])
                         if _spec_one_row_kind(r) in ("invariants", "mixed")]
                 if held:
@@ -2308,7 +4165,7 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                              f" cellule : {quoted} -- une grandeur tolérée à côté de compteurs"
                              " exacts s'écrit « non comparée », « forme seulement » ou"
                              " « écart déclaré »")
-                divergences.append({"id": mid, "cell": i, "text": text})
+                emit({"id": mid, "cell": i, "text": text})
             if cs_out is not None:
                 cs_txt = cs_out.get(i)
                 cs_got = _extract(cs_txt, seg["pattern"]) if cs_txt else None
@@ -2321,8 +4178,8 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                         "la comparaison stricte porte sur Python et Rust.")}
             measures.append({"id": mid, "description": desc, "tolerance": 0,
                              "reference": "python", "sides": sides})
-        if cs_out is not None and rs_txt and cs_out.get(i):
-            py_l, rs_l, cs_l = (_label_lines(py_out[i]), _label_lines(rs_txt),
+        if cs_out is not None and rs_full and cs_out.get(i):
+            py_l, rs_l, cs_l = (_label_lines(py_txt), _label_lines(rs_txt),
                                 _label_lines(cs_out[i]))
             for label, value in py_l.items():
                 if rs_l.get(label) != value or cs_l.get(label) != value:
@@ -2332,8 +4189,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                 # search, so only a cell's LAST line would ever match.
                 pat = r"(?m:^" + re.escape(label) + r"[ \t]+([^\n]*?)[ \t]*\r?$)"
                 # Self-check with the checker's own extraction on all three
-                # sides: a measure the organ cannot read is never written.
-                if any(_extract(t, pat) != value for t in (py_out[i], rs_txt, cs_out[i])):
+                # sides, on the FULL outputs (the organ's own reading: a banner
+                # line of the same label would be read first): a measure the
+                # organ cannot read is never written.
+                if any(_extract(t, pat) != value for t in (py_out[i], rs_full, cs_out[i])):
                     continue
                 lid = f"c{i}_{_ascii_slug(label)[:40] or 'ligne'}"
                 if any(m["id"] == lid for m in measures):
@@ -2344,9 +4203,33 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                     "tolerance": 0, "reference": "python",
                     "sides": {s: {"cell": i, "pattern": pat, "transform": "text"}
                               for s in ("python", "csharp", "rust")}})
+    # Cells where a Rust output was actually read against the twin's: a skipped cell (no
+    # Python output, a banner, a side the spec declares absent) is not one of them.
+    compared = {m["sides"]["rust"]["cell"] for m in measures
+                if "cell" in (m["sides"].get("rust") or {})}
+    compared |= {d["cell"] for d in divergences}
+    # The registry holds RAW indices. A side that opens on a front-matter cell is one
+    # further than the numbering used above (22/12, CoursIA#33150: the Python twins).
+    shift = {side: _FRONT.front_matter_count(json.loads(Path(p).read_text(encoding="utf-8")))
+             for side, p in (("python", py_path), ("rust", rs_path),
+                             ("csharp", cs_path if cs_out is not None else None)) if p}
+    for m in measures:
+        for side, spec in m["sides"].items():
+            if "cell" in spec and shift.get(side):
+                m["sides"][side] = {**spec, "cell": spec["cell"] + shift[side]}
     return {"measures": measures, "divergences": divergences, "skipped": skipped,
             "spec_absent": spec_absent, "spec_masked": spec_masked,
-            "has_csharp": cs_out is not None}
+            "compared": len(compared), "has_csharp": cs_out is not None,
+            "shift": {side: n for side, n in shift.items() if n}}
+
+
+def conformance_reading(py_path: Path, rs_path: Path, spec_body: str | None = None,
+                        spec_ref: str | None = None) -> dict:
+    """`divergences` (see `conformance_divergences`) and `compared`: in how many cells a
+    Rust output was read against the twin's. Zero compared cells and zero divergences is
+    an absence of measure, not an agreement (review of ms#2349, 22/12)."""
+    core = _conformance_core(py_path, rs_path, None, spec_body=spec_body, spec_ref=spec_ref)
+    return {"divergences": core["divergences"], "compared": core["compared"]}
 
 
 def conformance_divergences(py_path: Path, rs_path: Path,
@@ -2407,7 +4290,8 @@ def build_conformance_entry(worktree: Path, nb_rel: str, source_rel: str,
             "measures": len(measures), "three_sided": three,
             "csharp": cs_rel if core["has_csharp"] else None,
             "divergences": core["divergences"], "skipped": core["skipped"],
-            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"]}
+            "spec_absent": core["spec_absent"], "spec_masked": core["spec_masked"],
+            "shift": core["shift"]}
 
 
 def _yq(s) -> str:
@@ -2429,25 +4313,42 @@ def render_conformance_yaml(built: dict) -> str:
         "# les lignes de durée murale sont des ancres en présence seule. Le côté",
         "# C# est comparé où sa cellule alignée imprime le même texte, sinon",
         "# déclaré absent avec l'écart mesuré. À corriger À LA MAIN si une",
-        "# divergence est un écart d'API documenté : le fichier n'est jamais",
-        "# réécrit par l'outil une fois présent.",
+        "# divergence est un écart d'API documenté : une entrée corrigée à la main",
+        "# n'est jamais réécrite par l'outil (celle qu'il a écrite sur la branche",
+        "# d'une PR suit les révisions du carnet).",
     ]
+    names = {"python": "Python", "rust": "Rust", "csharp": "C#"}
+    for side, n in (built.get("shift") or {}).items():
+        head += ["#", f"# Le carnet {names[side]} s'ouvre sur {n} cellule(s) `raw` de vignette : son `cell:`",
+                 f"# est l'index brut, soit le numéro de cellule plus {n}. Les identifiants, les",
+                 "# descriptions et les notes ci-dessous numérotent les cellules sans elle."]
     # The cells the generator chose NOT to measure, with the measured reason
     # (CoursIA#27818 review, 22/11: a PR comment said « motif écrit dans
     # l'entrée » and the entry carried none -- the generator knew it and
     # dropped it). Comments, not keys: the registry schema has no field for a
     # cell that is not a measure, and the repo's hand-written entries already
     # carry such motives as header comments (gametheory-04h-routing-poa).
-    skipped = [" ".join(str(s).split()) for s in built.get("skipped") or []]
+    # A cell with a masked value IS measured: it is said once, under the values, with its
+    # number of pieces (CoursIA#32833 review, 22/12: three cells written in both lists).
+    spec_masked = built.get("spec_masked") or []
+    said = {str(m.get("id")): "" for m in spec_masked}
+    skipped = []
+    for s in (" ".join(str(s).split()) for s in built.get("skipped") or []):
+        mid, _, why = s.partition(": ")
+        if mid in said:
+            said[mid] = why
+        else:
+            skipped.append(s)
     if skipped:
         head += ["#", "# Cellules non mesurées (motif relevé à la génération) :"]
         head += [f"#   - {s}" for s in skipped]
-    masked = [" ".join(str(m.get("reason") or "").split()) for m in built.get("spec_masked") or []]
-    if masked:
+    if spec_masked:
         head += ["#", "# Valeurs non comparées (lignes de tolérance de la spec, appliquées",
                  "# comme un MASQUE : la mesure reste écrite, un morceau par jeton, la valeur",
                  "# nommée seule est masquée) :"]
-        head += [f"#   - {m.get('id')} : {why}" for m, why in zip(built["spec_masked"], masked)]
+        head += [f"#   - {m.get('id')} : "
+                 f"{said[str(m.get('id'))] or ' '.join(str(m.get('reason') or '').split())}"
+                 for m in spec_masked]
     lines = head + [f"- name: {_yq(e['name'])}", f"  family: {_yq(e['family'])}",
                     f"  python: {e['python']}"]
     if e.get("csharp"):
@@ -2455,8 +4356,10 @@ def render_conformance_yaml(built: dict) -> str:
     lines += [f"  rust: {e['rust']}", "  measures:"]
     for m in e["measures"]:
         lines += [f"    - id: {m['id']}", f"      description: {_yq(m['description'])}",
-                  f"      tolerance: {m['tolerance']}", f"      reference: {m['reference']}",
-                  "      sides:"]
+                  f"      tolerance: {m['tolerance']}", f"      reference: {m['reference']}"]
+        if m.get("case_insensitive"):
+            lines.append("      case_insensitive: true")
+        lines.append("      sides:")
         for side in ("python", "rust", "csharp"):
             spec = m["sides"].get(side)
             if spec is None:
@@ -2471,25 +4374,56 @@ def render_conformance_yaml(built: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _entry_data(text: str) -> list[str]:
+    """The lines of a registry entry that are not its header comments."""
+    return [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+def _entry_is_the_harness_s(worktree: Path, rel: str) -> bool:
+    """Did this branch create the entry, with no other hand on it since? True only when the
+    file is absent where the branch left `origin/main`, clean in the worktree, and every
+    commit that touched it carries the harness's own author. Anything git cannot answer
+    keeps the entry."""
+    rc, base = _git(worktree, "merge-base", "HEAD", "origin/main")
+    base = base.strip()
+    if rc != 0 or not base:
+        return False
+    rc_ls, on_base = _git(worktree, "ls-tree", base, "--", rel)
+    rc_st, dirty = _git(worktree, "status", "--porcelain", "--", rel)
+    rc_log, authors = _git(worktree, "log", "--format=%an", f"{base}..HEAD", "--", rel)
+    return (rc_ls == rc_st == rc_log == 0 and not on_base.strip() and not dirty.strip()
+            and set(authors.split("\n")) == {HARNESS_AUTHOR})
+
+
 def plan_conformance(worktree: Path, nb_rel: str, source_rel: str,
                      spec_body: str | None = None,
                      spec_ref: str | None = None) -> dict:
     """Plan the registry entry of a Rust port: todo when the file is missing.
-    An existing file is NEVER rewritten -- a human correction (an API gap
-    declared by hand) must survive a re-run (idempotence + authorship).
+    An entry somebody else wrote or corrected (an API gap declared by hand) is NEVER
+    rewritten: it must survive a re-run (idempotence + authorship). The entry this branch's
+    own delivery wrote follows the notebook: a revision that changes what a cell prints left
+    the first delivery's measures behind, and the guard then refused the push on a line the
+    review had asked to remove (22/12, CoursIA#33630 cell 2, #33651 cell 1) or the entry
+    went on without the measures of the new outputs (#33648).
     `spec_body`/`spec_ref` thread the lot spec's `## Tolerances` contract into
     the generated entry (see `build_conformance_entry`)."""
     if not is_rust_port(nb_rel):
         return {"todo": False, "why": "not a Rust port"}
     worktree = Path(worktree)
     rel = conformance_file(nb_rel)
-    if (worktree / rel).is_file():
+    present = (worktree / rel).is_file()
+    if present and not _entry_is_the_harness_s(worktree, rel.as_posix()):
         return {"todo": False, "file": rel.as_posix(), "why": "entry already present"}
     if not (worktree / RUST_CONFORMANCE_DIR).is_dir():
         return {"todo": False, "why": f"no {RUST_CONFORMANCE_DIR.as_posix()} in the repo"}
     built = build_conformance_entry(worktree, nb_rel, source_rel,
                                     spec_body=spec_body, spec_ref=spec_ref)
-    return {"todo": True, "path": str(worktree / rel), "text": render_conformance_yaml(built),
+    text = render_conformance_yaml(built)
+    if present and _entry_data(text) == _entry_data(
+            (worktree / rel).read_text(encoding="utf-8", errors="replace")):
+        return {"todo": False, "file": rel.as_posix(), "why": "entry already present"}
+    return {"todo": True, "path": str(worktree / rel), "text": text,
+            **({"regenerated": True} if present else {}),
             **{k: v for k, v in built.items() if k != "entry"}}
 
 
@@ -2500,6 +4434,45 @@ def apply_conformance(plan: dict) -> bool:
     return True
 
 
+# ------------------------------------------------------------------ warm-up (22/12)
+
+# Stage 5 took 7 to 22 minutes per grain (18 deliveries, 21-22/12) and nine drivers out of
+# fourteen sat in it: the repo's organs open the whole twin registry (8 471 YAML files) and
+# every notebook (3 870 files, 1 GB) one after the other, in a worktree nobody has read yet.
+# Measured on the seat: 11.7 ms per file at the first open, 0.56 ms per file when 32 threads
+# open them, 0.08 ms at the second open. The six checks of a delivery took 73 s once the
+# files had been read, 45 s when the checks ran side by side. This pass only reads: nothing
+# of the worktree changes.
+WARM_ROOTS = ("scripts", "MyIA.AI.Notebooks", "translations")
+WARM_SUFFIXES = (".yaml", ".yml", ".ipynb", ".md", ".csv", ".py", ".json")
+WARM_THREADS = 32
+
+
+def _read_through(path: str) -> int:
+    try:
+        with open(path, "rb") as fh:
+            while fh.read(1 << 20):
+                pass
+    except OSError:
+        return 0
+    return 1
+
+
+def warm_worktree(worktree: Path) -> dict:
+    """Open, in parallel, every file the repo's organs are about to open one by one.
+
+    An optimisation, never a condition: what cannot be read is skipped, and a caller goes on
+    whatever this returns. Not to be run beside a `git checkout` of the same worktree (on
+    Windows an open file cannot be replaced): the callers wait for it."""
+    t0 = time.monotonic()
+    files = [os.path.join(base, name) for root in WARM_ROOTS
+             for base, _, names in os.walk(Path(worktree) / root)
+             for name in names if name.endswith(WARM_SUFFIXES)]
+    with ThreadPoolExecutor(max_workers=WARM_THREADS) as pool:
+        read = sum(pool.map(_read_through, files, chunksize=8))
+    return {"files": read, "elapsed_s": round(time.monotonic() - t0, 1)}
+
+
 # ------------------------------------------------------------------ guards
 
 def replay_guards(worktree: Path, notebook: str | None = None) -> list[dict]:
@@ -2507,27 +4480,35 @@ def replay_guards(worktree: Path, notebook: str | None = None) -> list[dict]:
     comments published. Read-only against git; run AFTER the integration
     commits so `--diff-base origin/main` sees them. A Rust port with a
     registry entry also replays the differential conformance organ on it
-    (`--entry <slug>.yaml`: fail-closed when the entry does not exist)."""
+    (`--entry <slug>.yaml`: fail-closed when the entry does not exist).
+
+    Side by side since 22/12: each one is a process of its own that only reads, and the
+    longest (the nav chain, 40 s on a warm worktree) sets the wait instead of the sum. The
+    rows keep the order of the list."""
     guards = list(GUARDS)
     if notebook and is_rust_port(notebook) and (Path(worktree) / conformance_file(notebook)).is_file():
         guards.append(("rust-conformance",
                        [CONFORMANCE_CHECKER, "--entry", conformance_file(notebook).name]))
-    out = []
-    for name, cmd in guards:
+
+    def _replay(item: tuple) -> dict:
+        name, cmd = item
+        t0 = time.monotonic()
+        row = {"guard": name, "cmd": " ".join(["python", *cmd])}
         try:
             proc = run_guard_bounded(cmd, cwd=worktree, timeout=GUARD_TIMEOUT_S,
                                      grace=GUARD_KILL_GRACE_S)
         except OSError as e:                      # sys.executable unusable: recorded, not fatal
-            out.append({"guard": name, "cmd": " ".join(["python", *cmd]), "rc": None,
-                        "tail": f"{type(e).__name__}: {e}"[:GUARD_TAIL_CAP], "timed_out": False})
-            continue
+            return row | {"rc": None, "timed_out": False,
+                          "tail": f"{type(e).__name__}: {e}"[:GUARD_TAIL_CAP]}
         tail = (proc.stdout or "")[-GUARD_TAIL_CAP:]
         timed_out = bool(getattr(proc, "timed_out", False))
         if timed_out:
             tail = _tail_with_prefix(_timed_out_note(proc, GUARD_TIMEOUT_S), proc.stdout or "")
-        out.append({"guard": name, "cmd": " ".join(["python", *cmd]),
-                    "rc": proc.returncode, "tail": tail, "timed_out": timed_out})
-    return out
+        return row | {"rc": proc.returncode, "tail": tail, "timed_out": timed_out,
+                      "elapsed_s": round(time.monotonic() - t0, 1)}
+
+    with ThreadPoolExecutor(max_workers=max(1, len(guards))) as pool:
+        return list(pool.map(_replay, guards))
 
 
 def red_guards(guards: list[dict] | None) -> list[str]:
@@ -2695,7 +4676,13 @@ def integration_commit_message(result: dict, lane: str) -> str:
 
 
 def _conformance_summary(plan: dict) -> dict:
-    return {k: v for k, v in plan.items() if k not in ("path", "text", "entry")}
+    out = {k: v for k, v in plan.items() if k not in ("path", "text", "entry")}
+    # The complete outputs serve the stage-3 repair prompt (the gate record carries
+    # them); an integration record keeps the findings alone.
+    if isinstance(out.get("divergences"), list):
+        out["divergences"] = [{k: v for k, v in d.items() if k != "full"}
+                              for d in out["divergences"] if isinstance(d, dict)]
+    return out
 
 
 def plan_only(worktree: Path, notebook: str, source_nb: str,
@@ -2803,9 +4790,9 @@ def sync_main(worktree: Path, notebook: str, source_nb: str, lane: str,
         return {"merge": merge, "integration": result,
                 "commit_error": out_c[-300:] if rc_c != 0 else None,
                 "guards": replay_guards(worktree, notebook)}
-    return {"merge": merge, "integration": result,
-            "reseal": _reseal_after(worktree, notebook, source_nb, lane, facts),
-            "guards": replay_guards(worktree, notebook)}
+    sealed = _reseal_after(worktree, notebook, source_nb, lane, facts) or {}
+    return {"merge": merge, "integration": result, "reseal": sealed,
+            "guards": replay_guards(worktree, notebook) + sealed.get("red", [])}
 
 
 def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
@@ -2816,16 +4803,21 @@ def _reseal_after(worktree: Path, notebook: str, source_nb: str, lane: str,
     pair = find_twin_pair(worktree, source_nb)
     if not pair:
         return {"registered": reg, "why": "no pair to seal"}
-    reseal = reseal_pair(worktree, pair, lane)
-    if reg.get("registered") or reseal.get("audit_files"):
-        _git(worktree, "add", "--", TWIN_PAIRS_DIR.as_posix())
-        msg = (f"Chore(twin-parity): rescelle « {pair} » après intégration "
-               f"({Path(notebook).stem})\n\nAttestation écrite en DERNIÈRE "
-               "opération, après carnet, ligne README et lien de navigation.\n\n"
-               f"Lane: {lane}\n"
-               "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n")
-        _git(worktree, *GIT_IDENTITY, "commit", "-m", msg)
-    return {"registered": reg, "reseal": reseal}
+    sealed = declare_and_seal(worktree, pair, notebook, source_nb, lane)
+    done = None
+    if reg.get("registered") or sealed["wrote"]:
+        done = commit_registry(worktree, (
+            f"Chore(twin-parity): rescelle « {pair} » après intégration "
+            f"({Path(notebook).stem})\n\nAttestation écrite en DERNIÈRE "
+            "opération, après carnet, ligne README et lien de navigation."
+            + RUST_SIDE_SENTENCE * bool(sealed["rust_side"].get("declared")) + "\n\n"
+            f"Lane: {lane}\n"
+            "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>\n"))
+    return {"registered": reg, "rust_side": sealed["rust_side"], "reseal": sealed["reseal"],
+            "red": rust_side_guard(sealed) + registry_commit_guard(done)}
+
+
+RUST_SIDE_SENTENCE = " Le côté `rust:` de la paire est déclaré, avec ses écarts connus."
 
 
 # ------------------------------------------------------------------ cli
@@ -2880,7 +4872,7 @@ def main(argv: list[str] | None = None) -> int:
         _git(wt, *GIT_IDENTITY, "commit", "-m", integration_commit_message(result, args.by))
     result["reseal"] = _reseal_after(wt, args.notebook, args.source_nb,
                                      args.by, facts)
-    result["guards"] = replay_guards(wt, args.notebook)
+    result["guards"] = replay_guards(wt, args.notebook) + (result["reseal"] or {}).get("red", [])
     print(json.dumps(result, ensure_ascii=False, indent=1, default=str))
     return 0 if all(g["rc"] == 0 for g in result["guards"]) else 1
 

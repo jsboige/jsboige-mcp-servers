@@ -430,6 +430,49 @@ describe('heal-frozen-claude-sessions.mjs — the --max-duration-seconds bound (
   });
 });
 
+// ─── #5266 — a task asked for by name skips the lag floor (ai-01, 22/12) ───
+
+describe('heal-frozen-claude-sessions.mjs — --task skips the lag floor (#5266)', () => {
+  beforeEach(() => {
+    root = makeRoot();
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('--task reaches the heal as an explicit task: the lag floor does not apply to it', () => {
+    const seen = path.join(root, 'seen-options.json');
+    const run = runCli(['--task', 'claude-proj--abc'], { healed: 1 }, 0, {
+      HEAL_CLI_OPTIONS_FILE: seen, ...seatWithTranscript(),
+    });
+
+    const options = JSON.parse(readFileSync(seen, 'utf-8'));
+    expect(options.explicitTasks).toBe(true);
+    expect(options.taskIds).toEqual(['claude-proj--abc']);
+    expect(options.explainSkipped).toBe(true);
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a whole-seat scan keeps the floor: explicitTasks is not set without --task', () => {
+    const seen = path.join(root, 'seen-options.json');
+    const run = runCli([], { healed: 1 }, 0, { HEAL_CLI_OPTIONS_FILE: seen, ...seatWithTranscript() });
+
+    const options = JSON.parse(readFileSync(seen, 'utf-8'));
+    expect(options.explicitTasks).toBe(false);
+    expect(options.explainSkipped).toBe(false);
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('the help says the floor is not applied to a task asked for by name', () => {
+    const run = runCli(['--help'], {});
+
+    expect(run.stdout).toContain('Not applied to a task');
+    expect(run.stdout).toContain('lag floor is skipped');
+    expect(run.status).toBe(0);
+  });
+});
+
 // ─── #5611 — a transport drop at top level ends the run, but it must still say
 // what it did: the heal measures and writes, so its result block is the only
 // record of both. The drop is not one of the announced outcomes.

@@ -59,6 +59,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tokenize
 import traceback
@@ -164,8 +165,7 @@ def normalize_sources(nb_path: Path) -> int:
     return n
 
 
-def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
-    """REST-only GitHub calls (GraphQL bucket is fleet-shared)."""
+def _gh_once(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
     env = {**os.environ}
     if token:
         env["GH_TOKEN"] = token
@@ -174,14 +174,31 @@ def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[in
     return p.returncode, (p.stdout or p.stderr).strip()
 
 
+def gh(args: list[str], token: str | None = None, timeout: int = 60) -> tuple[int, str]:
+    """REST-only GitHub calls (GraphQL bucket is fleet-shared).
+
+    Once the run holds a paid build (`arm_github_wait`), a drained bucket is waited out and
+    the call repeated: GitHub refused it before doing anything, so a write is safe too."""
+    rc, out = _gh_once(args, token, timeout)
+    while rc != 0 and github_rate_limited(out) and wait_github_refill(out, token):
+        rc, out = _gh_once(args, token, timeout)
+    return rc, out
+
+
 # GitHub's refusals for a drained bucket: "API rate limit exceeded for user ID …" (core),
 # "You have exceeded a secondary rate limit" (abuse), and the GraphQL leg's own
 # `[{"type": "RATE_LIMITED"}]` — a SEPARATE bucket, and the one the claim guard drains
 # first (it reads the open-PR legs through GraphQL). None says anything about the grain,
 # so a run that dies on one is deferred, not failed (21/11, CoursIA#27134 2.3c;
 # 04/12, CoursIA#30328: a verifier's issue fetch, 35.4 M prompt tokens in).
+# 17/12 (ai-01:vllm, conveyor-20261203-reprise): the claim guard's own wording for a drained
+# GraphQL bucket is « GraphQL: API rate limit already exceeded for user ID … » — « already »
+# was not matched, so three grains (#32623, #32611 and a re-run) were REFUSED
+# `refused-claim-check-not-scoped` at admission and failed with zero model call, where the
+# contract says: a drained bucket defers until its reset. Measured again on the guard's
+# verbatim rc 2 (test_nb_coder_rate_limit.py::test_guard_wording_already_exceeded_defers).
 _GH_RATE_LIMIT_RE = re.compile(
-    r"API rate limit exceeded|secondary rate limit"
+    r"API rate limit (?:already )?exceeded|secondary rate limit"
     r'|"type"\s*:\s*"RATE_LIMITED"', re.I)
 
 
@@ -197,9 +214,28 @@ def github_rate_bucket(text: str) -> str:
     return "graphql" if "graphql" in (text or "").lower() else "core"
 
 
+_CORE_PROBE = "repos/jsboige/CoursIA"
+_RATE_HEADER_RE = re.compile(r"(?im)^x-ratelimit-(remaining|reset):\s*(\d+)\s*$")
+
+
+def _core_reset_from_headers(token: str | None) -> int | None:
+    """The reset the REST bucket itself announces, read on the headers of a real call.
+    `/rate_limit` may describe another window: on 22/12 at 11:38Z it said 4,037 calls left
+    and a reset at 12:09Z while every call answered 403, `X-RateLimit-Remaining: 0` and a
+    reset at 11:47Z; #33490 was deferred 22 min past the refill. A refused call costs
+    nothing. When the bucket has refilled meanwhile, the reset is now."""
+    _, out = gh(["api", "-i", _CORE_PROBE], token, timeout=20)
+    head = {k.lower(): int(v) for k, v in _RATE_HEADER_RE.findall(out.replace("\r", ""))}
+    if "remaining" not in head or "reset" not in head:
+        return None
+    return int(time.time()) if head["remaining"] else head["reset"]
+
+
 def github_reset(bucket: str = "core", token: str | None = None) -> int | None:
     """Epoch at which that bucket refills. /rate_limit does not count against either."""
     try:
+        if bucket == "core" and (seen := _core_reset_from_headers(token)):
+            return seen
         rc, out = gh(["api", "rate_limit", "--jq", f".resources.{bucket}.reset"],
                      token, timeout=20)
         return int(out) if rc == 0 else None
@@ -211,8 +247,62 @@ def github_core_reset(token: str | None = None) -> int | None:
     return github_reset("core", token)
 
 
+GITHUB_LIMIT_VERDICT = "deferred-by-github-rate-limit"
+
+
 def rate_limit_verdict(reset: int | None) -> str:
-    return "deferred-by-github-rate-limit" + (f":reset={reset}" if reset else "")
+    return GITHUB_LIMIT_VERDICT + (f":reset={reset}" if reset else "")
+
+
+# A drained bucket defers a run that has spent nothing. Past the build it throws paid work
+# away or strands it. Measured on 22/12, bucket empty 11:29-11:47Z: #33743's build, approved
+# after 42 min, was refused at its late claim and classed failed; #33570 and #33490, approved
+# revisions, died before the push. The refill was at most 18 min away. A run that holds a
+# built notebook waits for it instead, a bounded number of times, each wait in its trace.
+GITHUB_WAIT_MAX = 3                 # waits per run: past that the refusal stands
+GITHUB_WAIT_CAP_S = 3900.0          # the bucket's window is one hour
+GITHUB_WAIT_BLIND_S = 300.0         # the reset could not be read
+GITHUB_WAIT_SECONDARY_S = 60.0      # GitHub's floor for a secondary limit
+_github_wait: dict = {"rec": None, "busy": False}
+
+
+def arm_github_wait(rec: dict) -> None:
+    """From here on a drained bucket is waited out: `rec` holds a build already paid for.
+
+    Not under a GitHub App: its installation has a bucket of its own, and the 1-hour token
+    the caller holds could die during the wait."""
+    _github_wait["rec"] = None if gh_app_configured() else rec
+
+
+def disarm_github_wait() -> None:
+    _github_wait["rec"] = None
+
+
+def wait_github_refill(text: str, token: str | None = None, reset: int | None = None) -> bool:
+    """Sleep until the bucket named by this refusal refills; False when the caller must not
+    retry (not armed, waits spent, or called from the reset probe itself)."""
+    rec = _github_wait["rec"]
+    if rec is None or _github_wait["busy"]:
+        return False
+    waits = rec.setdefault("github_waits", [])
+    if len(waits) >= GITHUB_WAIT_MAX:
+        return False
+    _github_wait["busy"] = True          # the probe below goes through gh()
+    try:
+        bucket = github_rate_bucket(text)
+        reset = reset or github_reset(bucket, token)
+    finally:
+        _github_wait["busy"] = False
+    wait = GITHUB_WAIT_BLIND_S if reset is None else max(reset - time.time(), 0.0)
+    if "secondary rate limit" in (text or "").lower():
+        wait = max(wait, GITHUB_WAIT_SECONDARY_S)
+    # every run of the seat met the same wall: spread their returns over a minute
+    wait = min(wait + 15 + os.getpid() % 60, GITHUB_WAIT_CAP_S)
+    waits.append({"at": utcnow(), "bucket": bucket, "reset": reset, "wait_s": round(wait)})
+    print(f"[nb_coder] {bucket} bucket drained: waiting {wait:.0f} s "
+          f"({len(waits)}/{GITHUB_WAIT_MAX})", file=sys.stderr, flush=True)
+    time.sleep(wait)
+    return True
 
 
 def refresh_gh_token(repo_dir: Path) -> str | None:
@@ -251,6 +341,32 @@ def content_verdict_class(verdict: str | None) -> bool:
     """
     v = str(verdict or "")
     return v in _CONTENT_VERDICTS or v.startswith(("gates-failed", "built-execution-failed"))
+
+
+# GitHub answers a pull request read with the PREVIOUS head for a while after a push (22/12:
+# 3 of 4 revisions, PR #33640, #33642 and #33648). Read once, the successful push was
+# recorded `pr-revision-read-failed` and the PR kept neither its revision section nor its
+# [DELIVERED] marker.
+PR_HEAD_WAITS_S = (0, 5, 10, 20, 40, 60)
+
+
+def read_pr_after_push(slug: str, number: int, pushed_sha: str,
+                       token: str | None) -> tuple[int, str]:
+    """The PR once GitHub shows the pushed head, or its last answer when it never does.
+
+    A PR that is no longer open answers at once: waiting would not change it."""
+    rc, out = 1, ""
+    for wait in PR_HEAD_WAITS_S:
+        if wait:
+            time.sleep(wait)
+        rc, out = gh(["api", f"repos/{slug}/pulls/{number}"], token, timeout=120)
+        try:
+            live = json.loads(out) if rc == 0 else {}
+            if live.get("state", "open") != "open" or (live.get("head") or {}).get("sha") == pushed_sha:
+                break
+        except (ValueError, AttributeError):
+            pass
+    return rc, out
 
 
 def note_content_verdict(rec: dict, verdict: str) -> str:
@@ -509,9 +625,15 @@ def select_target_spec(issue: dict, comments: list[dict], target: str | None,
         c = comments[chosen]
         info.update({"comment_id": c.get("id"), "created_at": c.get("created_at"),
                      "chars": len(c.get("body") or ""), "versions": len(mine)})
-        issue["body"] = (f"{issue.get('body') or ''}\n\n"
-                         f"## Spécification de ce carnet (commentaire {SPEC_DRAFT_TAG} "
-                         f"{c.get('id')} du {c.get('created_at')})\n\n{c.get('body') or ''}")
+        spec, tag = c.get("body") or "", (
+            f"\n\n## Spécification de ce carnet (commentaire {SPEC_DRAFT_TAG} "
+            f"{c.get('id')} du {c.get('created_at')})\n\n")
+        # The spec comment goes WHOLE, as its thread entry announces; when the two do not fit
+        # the cap, the LOT body is what is cut (declared), never the end of the spec (review
+        # NanoClaw P3-3 on #2287, 20/12: a direct-format spec is 45 784-63 839 chars long).
+        issue["body"] = (_cut_to_fit(issue.get("body") or "",
+                                     ISSUE_BODY_CAP - len(tag) - len(spec), "corps du lot")
+                        + tag + spec)
     return info
 
 
@@ -1241,12 +1363,13 @@ def late_reservation(args, rec: dict) -> bool:
     as stage 0 (scoped pre-check -> authoritative post -> re-read). A refusal means another
     lane took the notebook while we built it: the verdict becomes late-claim-refused:<v>
     and nothing is posted -- the built notebook and its worktree stay on disk. A guard
-    timeout is retried once before it counts as a refusal."""
+    timeout is retried once before it counts as a refusal; a drained GitHub bucket is
+    waited out (wait_github_refill)."""
     cr = rec["stages"].get("claim_reservation") or {}
     if cr.get("deferred") != "late":
         return True
-    attempts = []
-    for _ in range(LATE_CLAIM_ATTEMPTS):
+    attempts, tries = [], 0
+    while tries < LATE_CLAIM_ATTEMPTS:
         with issue_claim_lock(Path(args.out_dir).parent / CLAIM_LOCK_DIRNAME,
                               args.issue) as lock:
             late = (reserve_claim(Path(args.repo), args.issue, args.lane, args.intention,
@@ -1256,7 +1379,15 @@ def late_reservation(args, rec: dict) -> bool:
                      "note": "a sibling grain of this issue held its reservation too long"})
         late["lock"] = lock
         attempts.append(late)
-        if not str(late.get("verdict") or "").startswith(CLAIM_TIMEOUT_VERDICT):
+        refused = str(late.get("verdict") or "")
+        if refused.startswith(GITHUB_LIMIT_VERDICT):
+            # the guard measured nothing: wait for the refill, outside the issue's lock
+            m = re.search(r"reset=(\d+)", refused)
+            if wait_github_refill(refused, reset=int(m.group(1)) if m else None):
+                continue
+            break
+        tries += 1
+        if not refused.startswith(CLAIM_TIMEOUT_VERDICT):
             break
     rec["stages"]["claim_reservation_late"] = {"at": utcnow(), "attempts": attempts}
     verdict = attempts[-1].get("verdict")
@@ -1333,6 +1464,121 @@ def midrun_claim_abort(args, rec: dict, stage: str) -> bool:
     return False
 
 
+# `git worktree add` / `remove` on a repository somebody repacks. Measured 22/12 on ai-01:
+# CoursIA's shared clone holds 34 685 packs, a `repack -a -d` of it ran for hours, and an
+# `add` that takes 60-120 s otherwise passed its 300 s timer: the TimeoutExpired escaped as
+# `crashed:` (CoursIA#33485, claim released), the killed git left a half-written tree, and
+# the relaunches read that tree as `worktree-refused:dirty` or `worktree-refused:
+# rebuild-failed` (CoursIA#33489, #33490). Nothing in the grain was wrong: the launch is
+# deferred, and what an interrupted git left never blocks the next one.
+WORKTREE_TIMEOUT_S = float(os.environ.get("NBCODER_WORKTREE_TIMEOUT_S") or 1800)
+WORKTREE_TIMEOUT_VERDICT = "deferred-by-worktree-timeout"
+
+
+def worktree_partial_mark(dest: Path) -> Path:
+    """The file that says a `worktree add` of `dest` started and never came back.
+
+    A sibling, never inside: the tree does not exist yet. Written before the add, removed
+    once the add succeeded, so it also outlives a driver killed mid-checkout."""
+    return dest.with_name(dest.name + ".partial")
+
+
+def _worktree_git(repo: Path, *git_args: str) -> tuple[int | None, str]:
+    """(returncode, stderr) of a `git worktree` command; None when its budget ran out."""
+    try:
+        p = subprocess.run(["git", "-C", str(repo), "worktree", *git_args],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=WORKTREE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None, f"git worktree {git_args[0]} passed its {WORKTREE_TIMEOUT_S:.0f} s budget"
+    return getattr(p, "returncode", 1), (getattr(p, "stderr", "") or "").strip()[-500:]
+
+
+def only_missing_files(porcelain: str) -> bool:
+    """True when every entry of a `status --porcelain` is a tracked file gone from disk.
+
+    That is what a killed `worktree remove` leaves. HEAD carries every one of those files,
+    so rebuilding the tree discards nothing; one edited or untracked file answers False."""
+    lines = [ln for ln in porcelain.splitlines() if ln.strip()]
+    return bool(lines) and all(ln[:2] == " D" for ln in lines)
+
+
+def _registration_gone(dest: Path) -> bool:
+    """True when `dest/.git` points at a registration that no longer exists.
+
+    A forced removal unregisters the tree first and deletes the folder after: killed, or
+    stopped by an open handle on `.git`, it leaves a folder git itself no longer knows.
+    Read from the file, not from git's message (it is localised)."""
+    try:
+        text = (dest / ".git").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:                             # a real repository (folder), or unreadable
+        return False
+    target = text.removeprefix("gitdir:").strip()
+    return text.startswith("gitdir:") and bool(target) and not (dest / target).exists()
+
+
+def _free_worktree_path(repo: Path, dest: Path) -> dict | None:
+    """Free `dest` for a `worktree add`; None when it is free, else the refusal to return.
+
+    A folder without `.git`, or whose registration is gone, is what an interrupted removal
+    leaves behind. git refuses both to remove it ("not a working tree") and to add over it
+    ("already exists"), so the grain failed at every relaunch. It is set ASIDE under a dated
+    name, never deleted: nothing here proves what it holds.
+
+    The reverse case (folder gone, registration left) is refused by `add` too ("missing but
+    already registered"): the removal then touches .git/worktrees/<id> only, and answers
+    non-zero, unread, on a path git never knew."""
+    # A killed add leaves git's initializing lock; only our partial mark authorizes unlock.
+    if worktree_partial_mark(dest).exists():
+        _worktree_git(repo, "unlock", str(dest))
+    if not dest.exists():
+        rc, err = _worktree_git(repo, "remove", "--force", str(dest))
+        return ({"ok": False, "refused": "remove-timeout", "timed_out": True, "err": err}
+                if rc is None else None)
+    if (dest / ".git").exists() and not _registration_gone(dest):
+        rc, err = _worktree_git(repo, "remove", "--force", str(dest))
+        if rc is None:
+            return {"ok": False, "refused": "remove-timeout", "timed_out": True, "err": err}
+        if not dest.exists():
+            return None
+        if (dest / ".git").exists():
+            return {"ok": False, "refused": "rebuild-failed", "err": err}
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    aside = dest.with_name(f"{dest.name}.stale-{stamp}")
+    try:
+        dest.rename(aside)
+    except OSError as exc:
+        return {"ok": False, "refused": "leftover-locked",
+                "err": f"{dest} is no worktree and could not be set aside: {exc}"}
+    print(f"[worktree] {dest} was no worktree any more (an interrupted removal): set aside "
+          f"as {aside}", file=sys.stderr, flush=True)
+    return _free_worktree_path(repo, dest)      # the folder is gone: its registration, if any
+
+
+def _add_worktree(repo: Path, dest: Path, *add_args: str) -> dict:
+    """`git worktree add` under the partial mark; {"ok", "err"[, "timed_out"]}."""
+    mark = worktree_partial_mark(dest)
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.write_text(f"{utcnow()} worktree add {' '.join(add_args)}\n", encoding="utf-8")
+    rc, err = _worktree_git(repo, "add", *add_args)
+    if rc is None:
+        return {"ok": False, "refused": "add-timeout", "timed_out": True, "err": err}
+    if rc == 0 or not dest.exists():
+        mark.unlink(missing_ok=True)
+    return {"ok": rc == 0, "err": err}
+
+
+def _read_git(cwd: Path, *git_args: str) -> tuple[int | None, str]:
+    """(returncode, stdout) of a git read; None when it ran out of the worktree budget."""
+    try:
+        p = subprocess.run(["git", "-C", str(cwd), *git_args], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=WORKTREE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None, ""
+    return getattr(p, "returncode", 0), (p.stdout or "").rstrip()
+
+
 def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
     """Detached worktree of origin/main: the dirty checkout is never read or touched.
 
@@ -1343,34 +1589,48 @@ def prepare_worktree(repo: Path, dest: Path, fresh: bool) -> dict:
     ride into the next PR as a stowaway (measured 16/11: CoursIA#26986 was born
     with two files). Clean-but-elsewhere is rebuilt (the branch itself survives
     in the repo — only the scratch checkout is discarded); dirty is REFUSED,
-    because rebuilding would discard uncommitted work."""
-    subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
-    origin_main = subprocess.run(["git", "-C", str(repo), "rev-parse", "origin/main"],
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    if dest.exists() and (dest / ".git").exists() and not fresh:
-        head_full = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
-                                   capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(dest), "status", "--porcelain"],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
+    because rebuilding would discard uncommitted work.
+
+    Two dirty trees hold no work and are rebuilt (22/12): the one whose own `worktree add`
+    never finished (worktree_partial_mark), and the one that only misses files HEAD carries
+    (only_missing_files). A tree git could not READ is neither clean nor dirty: it is never
+    rebuilt, since the rebuild would discard whatever it holds."""
+    late = {"path": str(dest), "reused": False, "ok": False, "timed_out": True}
+    try:
+        _git_fetch(repo, "-q", "origin", "main", timeout=WORKTREE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return late | {"refused": "fetch-timeout", "err": "git fetch origin main timed out"}
+    rc, origin_main = _read_git(repo, "rev-parse", "origin/main")
+    if rc is None:
+        return late | {"refused": "read-timeout", "err": "git rev-parse origin/main timed out"}
+    if (dest.exists() and (dest / ".git").exists() and not fresh
+            and not worktree_partial_mark(dest).exists() and not _registration_gone(dest)):
+        head_rc, head_full = _read_git(dest, "rev-parse", "HEAD")
+        dirty_rc, dirty = _read_git(dest, "status", "--porcelain")
+        if head_rc is None or dirty_rc is None:
+            return late | {"refused": "read-timeout", "err": f"git could not read {dest} in time"}
+        if dirty_rc != 0:
+            return {"path": str(dest), "refused": "unreadable", "head": head_full[:9],
+                    "ok": False, "err": f"git status failed in {dest}; refusing to rebuild a "
+                                        "tree whose content is unknown"}
         if head_full == origin_main and not dirty:
             return {"path": str(dest), "reused": True, "head": head_full[:9], "ok": True}
-        if dirty:
+        if dirty and not only_missing_files(dirty):
             return {"path": str(dest), "refused": "dirty", "head": head_full[:9],
                     "origin_main": origin_main[:9], "ok": False,
                     "err": ("shared worktree holds uncommitted changes; refusing to rebuild "
                             "-- commit or stash them, or use --fresh-worktree / another "
                             "--worktree")}
         # clean but not at origin/main: previous run's branch or stale base -> rebuild
-    if dest.exists():
-        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(dest)],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
-    p = subprocess.run(["git", "-C", str(repo), "worktree", "add", str(dest), "--detach", "origin/main"],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+    refusal = _free_worktree_path(repo, dest)
+    if refusal:
+        return {"path": str(dest), "reused": False} | refusal
+    added = _add_worktree(repo, dest, str(dest), "--detach", "origin/main")
+    if not added["ok"]:
+        return {"path": str(dest), "reused": False} | added
     head = subprocess.run(["git", "-C", str(dest), "rev-parse", "--short", "HEAD"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
-    return {"path": str(dest), "reused": False, "head": head,
-            "ok": p.returncode == 0, "err": (p.stderr or "").strip()[:500]}
+    return {"path": str(dest), "reused": False, "head": head, "ok": True, "err": added["err"]}
 
 
 def restore_worktree(repo: Path, dest: Path, head: str | None) -> dict:
@@ -1384,14 +1644,12 @@ def restore_worktree(repo: Path, dest: Path, head: str | None) -> dict:
     A missing head refuses (never a silent re-base on today's origin/main)."""
     if not head:
         return {"ok": False, "err": "no worktree head in the trace"}
-    subprocess.run(["git", "-C", str(repo), "worktree", "prune"],
-                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
-    p = subprocess.run(["git", "-C", str(repo), "worktree", "add", "--detach", str(dest), head],
-                       capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=600)
-    rc = getattr(p, "returncode", 1)
-    return {"ok": rc == 0 and dest.exists(), "head": head, "path": str(dest),
-            "err": (getattr(p, "stderr", "") or "").strip()[-300:]}
+    _worktree_git(repo, "prune")
+    refusal = _free_worktree_path(repo, dest)     # the tree of an add that never finished
+    if refusal:
+        return {"head": head, "path": str(dest)} | refusal
+    added = _add_worktree(repo, dest, "--detach", str(dest), head)
+    return {"head": head, "path": str(dest)} | added | {"ok": added["ok"] and dest.exists()}
 
 
 def engine_tokens() -> dict:
@@ -1766,6 +2024,58 @@ def _loads_answer(s: str):
             raise exc from None
 
 
+# A tool call written as TEXT (22/12, ai-01, first day under Muse Glimmer 1.5). The model's
+# native tool markup reaches the driver raw when the request declared no tool: the engine
+# then runs no tool parser, and its reasoning parser hands the markup back as the answer.
+# Two grains of the ten launched that day died on it, each named after something else:
+#   CoursIA#33493 `stage2-truncated:0+h0`: both build answers were COMPLETE (21 646 and
+#     10 953 chars) and carried the cells as a call PARAMETER. An answer ending on
+#     `</atem:function_calls>` ends on neither a fence nor a brace, so it read as cut by
+#     max_tokens: bisected, then failed, with the format repair skipped;
+#   CoursIA#32531 `stage1-unparsed`: a genuine read request (`read_file`) on the closing
+#     round, where the tools are withdrawn. It holds no answer: the model is asked again.
+_ATEM_BLOCK_RE = re.compile(
+    r"<atem:function_calls>.*?</atem:function_calls>|<atem:invoke\b.*?</atem:invoke>", re.S)
+_ATEM_INVOKE_RE = re.compile(r"<atem:invoke\b[^<>]*>(.*?)</atem:invoke>", re.S)
+_ATEM_PARAM_RE = re.compile(
+    r'<atem:parameter\b[^<>]*?\bname="([^"]+)"[^<>]*>(.*?)</atem:parameter>', re.S)
+_ATEM_CLOSED_RE = re.compile(
+    r"</atem:(?:function_calls|invoke)>\s*(?:<\|(?:eom|eot)\|>\s*)*$")
+ATEM_CALL_ERROR = "appel d'outil écrit en texte, alors que ce tour n'a aucun outil"
+
+
+def text_tool_call(text: str) -> bool:
+    """The answer carries at least one CLOSED tool call written as text."""
+    return bool(_ATEM_BLOCK_RE.search(text or ""))
+
+
+def _cell_list(value) -> bool:
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(c, dict) and "idx" in c for c in value))
+
+
+def atem_answer(text: str) -> dict | None:
+    """The `{"cells": [...]}` answer a text tool call carries as a parameter, or None.
+
+    Only the cells contract is recognised: a list of objects that each carry an `idx`,
+    under whatever parameter name, or an object holding such a list. A genuine call (a path,
+    a repo, a cell's bare source) has none of these and is never mistaken for an answer. The
+    last call that qualifies wins, like the last fenced block."""
+    for body in reversed(_ATEM_INVOKE_RE.findall(text or "")):
+        for _name, raw in _ATEM_PARAM_RE.findall(body):
+            if raw.strip()[:1] not in ("{", "["):
+                continue
+            try:
+                value = _loads_answer(raw.strip())
+            except json.JSONDecodeError:
+                continue
+            if _cell_list(value):
+                return {"cells": value}
+            if isinstance(value, dict) and _cell_list(value.get("cells")):
+                return value
+    return None
+
+
 def parse_json_report(text: str) -> tuple[dict | None, str]:
     """(parsed object, "") or (None, the decoder's error on the most plausible candidate).
 
@@ -1789,6 +2099,18 @@ def parse_json_report(text: str) -> tuple[dict | None, str]:
             if isinstance(obj, dict):
                 return obj, ""
             return None, f"la réponse est un JSON {type(obj).__name__}, pas un objet"
+    call, fence = _ATEM_BLOCK_RE.search(text), text.find("```json")
+    if call and not 0 <= fence < call.start():
+        # The answer is what the model wrote OUTSIDE the call, else what the call carries.
+        # The brace slice never runs over the markup: on a one-cell parameter it would read
+        # the cell itself as the answer, an object without cells. A fence opened BEFORE the
+        # markup is the answer, and the markup may be the text of one of its cells: that
+        # case is read as any fenced answer, below.
+        outside, err = parse_json_report(_ATEM_BLOCK_RE.sub("", text))
+        if outside is not None:
+            return outside, ""
+        obj = atem_answer(text)
+        return (obj, "") if obj is not None else (None, ATEM_CALL_ERROR)
     err = ""
     for cand in _json_candidates(text):
         try:
@@ -1822,6 +2144,40 @@ def _cut(text: str, limit: int, label: str, tail: bool = False) -> str:
             f"{where} seulement sont affichés.]")
 
 
+def _cut_to_fit(text: str, room: int, label: str) -> str:
+    """`_cut(text, limit, label)` whose WHOLE result, marker included, fits in ``room`` chars --
+    for a text that something must follow (a lot issue body with the target's spec comment
+    appended after it). ``text`` whole when it already fits; ``""`` when the room cannot hold
+    both a prefix and its marker."""
+    if len(text) <= room:
+        return text
+    if room <= 0:
+        return ""
+    limit = room
+    for _ in range(8):
+        out = _cut(text, limit, label)
+        over = len(out) - room
+        if over <= 0:
+            return out
+        limit -= over
+        if limit <= 0:
+            break
+    return ""
+
+
+# The issue body as every model prompt shows it (plan, spec, creation, spec creation,
+# revision, and the verifier's). GitHub caps an issue body at 65 536 chars, so this
+# shows a whole body; only a lot issue's body with its spec comment appended (by
+# select_target_spec) can still be cut, and then the cut is declared. It was 30 000
+# until 19/12, measured on the 16 station-4 Rust specs (45 784-63 839 chars): the
+# producer AND the verifier saw 49-100 % of the reference kernel (median ~65 %), and
+# the 14-24 k chars after it (Attendus, Tolerances, Ecueils, Interdits, Livraison)
+# never reached either model -- the verifier judged without the declared tolerances.
+# Headroom measured on CoursIA#33025 (SW-02): stage 1 = 46 563 prompt tokens, the
+# longest build conversation 199 207, window 262 144; +35 k chars is ~+10 k tokens.
+ISSUE_BODY_CAP = 65_536
+
+
 def read_conventions(path: str | None) -> str:
     """The conventions as the prompts carry them. A leading HTML comment is dropped: it is the
     provenance header the harness tree requires of every file, written for the reader."""
@@ -1842,7 +2198,7 @@ def plan_prompt(issue_n: int, issue: dict, rel: str, kernel: dict, ctx: str, vie
         f"MODE CONSTRUCTION — tu n'audites pas, tu prépares une modification de carnet pour l'issue "
         f"jsboige/CoursIA#{issue_n}.\n\n"
         f"## Issue\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet cible : {rel} (branche origin/main)\n"
@@ -1872,7 +2228,7 @@ def spec_prompt(issue_n: int, issue: dict, rel: str, kernel: dict, ctx: str, vie
         f"donnée telle quelle au codeur. Tu la pré mâches : tu réécris l'issue en une issue "
         f"HYPER-DÉTAILLÉE, prête pour le codeur.\n\n"
         f"## Issue brute\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet cible : {rel} (branche origin/main)\n"
@@ -1897,7 +2253,7 @@ def spec_prompt(issue_n: int, issue: dict, rel: str, kernel: dict, ctx: str, vie
         "perdue pour la livraison."
     )
 
-SPEC_BODY_CAP = 30_000   # the spec becomes stage 1's issue body: same cap as plan_prompt's
+SPEC_BODY_CAP = ISSUE_BODY_CAP   # the spec becomes stage 1's issue body: same cap as plan_prompt's
 
 
 def spec_skip_trace(issue_body_chars: int) -> dict:
@@ -2599,6 +2955,26 @@ def local_module_verifier_block(modules: list | None) -> str:
             "révision perdus à cette phrase, le port étant fidèle).\n")
 
 
+# Rust only: reference outputs explain the computation; they are not a copied assertion
+# oracle, a Python environment banner or a report about parity inside the notebook.
+RUST_NOTEBOOK_RULES = (
+    "RÈGLES RUST — ENVIRONNEMENT, ASSERTIONS, PARITÉ :\n"
+    "- Environnement : jamais de version de bibliothèque Python (numpy, matplotlib, networkx, pulp…) ni "
+    "« Imports OK » dans une sortie Rust. Quand la source annonce son environnement, annonce celui de CE "
+    "carnet (par exemple `Rust, bibliothèque standard seule ; graine 7`), sans copier sa bannière.\n"
+    "- Assertions : aucun nombre lu dans une sortie Python dans un `assert!`. Vérifie une propriété vraie "
+    "pour toute entrée, ou une valeur retrouvée par une seconde voie (recomptage, formule fermée). Changer "
+    "une graine, une taille ou un budget ne doit jamais faire paniquer une cellule ; un écart se teste avec "
+    "`.abs()`, jamais une expression contre elle-même ni un résultat contre son propre calcul réécrit "
+    "(`let r = a / b; assert!((r - a / b).abs() < 1e-12)` ne peut pas échouer).\n"
+    "- Prose : tout nombre mesuré que le texte cite se lit dans une sortie de CE carnet. Un nombre que le "
+    "jumeau Python a mesuré et que ce carnet n'affiche pas se remplace par la valeur affichée ici, ou la "
+    "phrase s'écrit sans lui. Un paramètre ou un ordre de grandeur théorique reste.\n"
+    "- Parité : les sorties Python sont un matériel de référence, pas un échafaudage à recopier. Le carnet "
+    "ne parle pas de sa vérification : ni registre de conformité, ni numéro de cellule de la source, ni "
+    "commentaire « comme en Python ». Une seule phrase sur la fidélité au jumeau, dans la conclusion.\n")
+
+
 def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel: dict,
                     ctx: str, view: str, conventions: str = "", cs_view: str = "",
                     modules: list | None = None) -> str:
@@ -2607,11 +2983,13 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
     Measured 17/11 (#27099 dry pass): asking for FULL cell sources here returned a
     16 268-char response that never parsed — the sources belong to stage 2, in SEGMENTS.
     Stage 1 stays a LIGHT plan: one line per cell, no sources."""
+    rust = _norm_rel(rel).endswith("-Rust.ipynb")
+    target_lang, runtime = ("Rust", "Rust") if rust else ("C#", ".NET")
     return (
         f"MODE CRÉATION — tu n'édites pas un carnet existant : tu prépares la CRÉATION COMPLÈTE "
-        f"du jumeau C# pour l'issue jsboige/CoursIA#{issue_n}.\n\n"
+        f"du jumeau {target_lang} pour l'issue jsboige/CoursIA#{issue_n}.\n\n"
         f"## Issue\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet à CRÉER : {rel} (absent d'origin/main — sa création EST la livraison)\n"
@@ -2625,14 +3003,22 @@ def creation_prompt(issue_n: int, issue: dict, rel: str, source_rel: str, kernel
            "Ce port C# du même carnet éclaire ton portage : structure retenue, découpage des "
            "cellules, commentaires de traduction, choix de bibliothèques (prends les "
            "équivalents dans le langage cible de ses libs quand la spec les permet). Le "
-           "jumeau PYTHON ci-dessus reste l'AUTORITÉ : prose reprise telle quelle, valeurs "
-           "et ordre des sorties identiques au Python.\n\n" if cs_view else "")
-        + "Le jumeau C# rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
-        "cellule du jumeau C# (markdown adapté au contexte .NET, code traduit selon la table "
-        "de l'issue). Respecte les interdits de l'issue (pas de NotImplementedException, "
+           "jumeau PYTHON ci-dessus reste l'AUTORITÉ : prose reprise telle quelle, "
+           + ("valeurs calculées et ordre des sorties fidèles au Python, sans bannière "
+              "d'environnement recopiée.\n\n" if rust else
+              "valeurs et ordre des sorties identiques au Python.\n\n") if cs_view else "")
+        + f"Le jumeau {target_lang} rejoue le MÊME fil pédagogique : une cellule du jumeau Python = une "
+        f"cellule du jumeau {target_lang} (markdown adapté au contexte {runtime}, code traduit selon la table "
+        "de l'issue). TYPE : le `cell_type` de chaque cellule du plan est celui de la cellule "
+        "source de même idx (code → code, markdown → markdown, raw → raw), quel que soit le "
+        f"découpage du jumeau {target_lang} -- le harnais refuse un carnet dont la signature de types "
+        "diffère. Une "
+        "cellule de code source sans équivalent exact reste une cellule de code. "
+        "Respecte les interdits de l'issue (pas de NotImplementedException, "
         "stubs `// TODO étudiant` + valeur neutre, pas d'appel réseau). La dernière cellule "
         "markdown est le pied de provenance.\n\n"
-        "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
+        + (RUST_NOTEBOOK_RULES + "\n" if rust else "")
+        + "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
         '{"cells":[{"idx":<0..N-1>,"cell_type":"markdown|code","titre":"<titre ou 1ère ligne>'
         '","role":"<ce que fait cette cellule en une phrase>"}],'
         '"expectations":["..."],"risques":["..."]}\n'
@@ -2828,10 +3214,61 @@ PORT_CONTENT_RULES = (
     "disponible dans tout noyau C# du dépôt.\n")
 
 
+# The shared port doctrine stays, minus its copied-output comparison instructions and
+# C#-only wording: on a Rust notebook the Python outputs are reference material.
+_RUST_PORT_REPLACEMENTS = (
+    ("Le stub rend une valeur neutre ; un contrôle éventuel compare à des valeurs "
+     "de référence FIGÉES (littéraux), jamais à un calcul qui implémente la réponse.",
+     "Le stub rend une valeur neutre ; un contrôle éventuel vérifie une propriété vraie "
+     "pour toute entrée ou une valeur retrouvée par une seconde voie (recomptage, formule "
+     "fermée), jamais un nombre copié d'une sortie Python ni un calcul qui implémente la réponse."),
+    ("la stubber casse la clause de parité numérique.",
+     "la stubber supprime le calcul et sa sortie réelle."),
+    ("écris la réimplémentation fidèle, compare au "
+     "jumeau, et si un écart subsiste, nomme-le et déclare la tolérance (règle "
+     "RECETTE À L'IDENTIQUE).",
+     "écris la réimplémentation fidèle et exécute-la ; la parité est mesurée hors du "
+     "carnet et aucun contrôle de parité ne s'ajoute ici (règle RECETTE À L'IDENTIQUE)."),
+    ("Dis-le en prose (« données tirées par le "
+     "jumeau, reprises telles quelles »), puis CALCULE tous les résultats à partir d'elles "
+     "ET COMPARE ces résultats recalculés à ceux que le jumeau affiche, sous une "
+     "tolérance déclarée. Ne recopie jamais une SORTIE du jumeau à la place d'un calcul, "
+     "et ne garde jamais la comparaison derrière un test que le tableau vide rend faux.",
+     "Dis-le en prose (« données tirées par le "
+     "jumeau, reprises telles quelles »), puis CALCULE tous les résultats à partir d'elles "
+     "et AFFICHE ces résultats recalculés ; aucune sortie Python ne devient une constante "
+     "d'assertion. Ne recopie jamais une SORTIE du jumeau à la place d'un calcul, et ne "
+     "garde jamais une vérification derrière un test que le tableau vide rend faux."),
+    ("les quantités STOCHASTIQUES sont TES résultats réels, "
+     "et la prose nomme l'écart (« graine fixe, RNG différent de numpy : source +0.471, "
+     "ce carnet +0.427 »).",
+     "les quantités STOCHASTIQUES sont TES résultats réels, sans commentaire de parité ni "
+     "chiffre de la source recopié (au plus une phrase de conclusion sur la fidélité au jumeau)."),
+    ("seedé, protocole identique, écarts nommés en prose). L'équivalence exigée est ",
+     "seedé, protocole identique, parité attestée hors du carnet). L'équivalence exigée est "),
+    ("équivalent C#", "équivalent Rust"),
+    ("structures C# standard", "structures Rust standard"),
+    ("réécrire en C# la MÊME définition", "réécrire en Rust la MÊME définition"),
+    ("Un jumeau C# exécute POUR DE VRAI", "Un jumeau Rust exécute POUR DE VRAI"),
+)
+
+
+def _rust_port_content_rules() -> str:
+    rules = PORT_CONTENT_RULES
+    for old, new in _RUST_PORT_REPLACEMENTS:
+        if old not in rules:
+            raise ValueError(f"Rust port rule replacement no longer matches: {old[:80]!r}")
+        rules = rules.replace(old, new)
+    return rules
+
+
+RUST_PORT_CONTENT_RULES = _rust_port_content_rules()
+
+
 def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str = "",
                          src_cells: list | None = None,
                          cs_cells: list | None = None,
-                         modules: list | None = None) -> str:
+                         modules: list | None = None, rust: bool = False) -> str:
     """Stage 2 in creation mode, ONE SEGMENT at a time: the model returns the sources of
     the plan's cells i..j only. Measured 17/11: the whole-notebook single-shot answer
     does not survive the output budget. The harness assembles every segment.
@@ -2892,6 +3329,8 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
                      "d'implémentation). "
                      "N'invente, ne traduis et ne reformule AUCUNE phrase — la prose "
                      "réinventée arrive corrompue (mesuré 17/11) :\n"
+                     + ("; une annonce d'environnement Python devient celle du carnet Rust, "
+                        "sans version de bibliothèque Python.\n" if rust else "")
                      + "\n\n".join(parts)[:16000] + "\n")
             if stripped:
                 prose += (f"({stripped} ligne(s) du jumeau portant une référence de "
@@ -2906,28 +3345,37 @@ def creation_json_prompt(segment_cells: list, n_src_cells: int, conventions: str
                         "garde `Uncommented code` du dépôt (mesuré 21/11) :\n"
                         + "\n\n".join(cparts)[:8000] + "\n")
         if rparts:
-            refs = ("\n\nCODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de "
-                    "cette tranche : porte ce code, et fais en sorte que ton exécution affiche "
-                    "les MÊMES valeurs que la sortie réelle ci-dessous (1er motif de rejet "
-                    "mesuré 22/11 : valeurs réinventées faute d'avoir vu la référence) :\n"
-                    + "\n\n".join(rparts)[:24000] + "\n" + TWIN_VALUES_RULE)
+            if rust:
+                refs = ("\n\nCODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de "
+                        "cette tranche : porte ce code et calcule son résultat ; la sortie Python "
+                        "ci-dessous documente le calcul attendu, jamais une bannière d'environnement "
+                        "à recopier ni une constante d'assertion :\n"
+                        + "\n\n".join(rparts)[:24000] + "\n" + RUST_TWIN_VALUES_RULE)
+            else:
+                refs = ("\n\nCODE ET SORTIES DE RÉFÉRENCE DU JUMEAU — pour les cellules de CODE de "
+                        "cette tranche : porte ce code, et fais en sorte que ton exécution affiche "
+                        "les MÊMES valeurs que la sortie réelle ci-dessous (1er motif de rejet "
+                        "mesuré 22/11 : valeurs réinventées faute d'avoir vu la référence) :\n"
+                        + "\n\n".join(rparts)[:24000] + "\n" + TWIN_VALUES_RULE)
         if csparts:
             comments += ("\n\nCOMMENTAIRES DU JUMEAU C# (portage antérieur du même carnet) — "
                          "choix de traduction notés par le porteur précédent, pour les "
                          "cellules CODE de cette tranche. Ils éclairent ton port (structures, "
                          "API, bibliothèques) ; le jumeau PYTHON reste l'autorité pour la "
-                         "prose et les valeurs :\n"
+                         + ("prose et les calculs ; aucune bannière d'environnement Python ne se recopie :\n"
+                            if rust else "prose et les valeurs :\n")
                          + "\n\n".join(csparts)[:6000] + "\n")
     return (
         "TOUR 2 — CRÉATION, TRANCHE COURANTE : rends les sources COMPLÈTES des cellules "
         "listées ci-dessous, et rien d'autre. Le harnais assemble lui-même le fichier "
         "(squelette + metadata de série déjà posés) ; tu n'écris aucun fichier et tu "
         "n'appelles aucun outil d'écriture.\n\n"
-        f"Cellules de cette tranche (index du PLAN, ordre du carnet) :\n"
+        f"Cellules de cette tranche (index du PLAN, ordre du carnet) -- le `cell_type` de "
+        f"chaque cellule est celui de la cellule source de même idx, rends-la avec CE type :\n"
         + json.dumps(segment_cells, ensure_ascii=False)[:9000] + "\n"
         + prose + comments + refs + local_module_block(modules) + "\n"
         + CREATION_LINK_COUNT_RULES + "\n"
-        + PORT_CONTENT_RULES + "\n"
+        + ((RUST_NOTEBOOK_RULES + RUST_PORT_CONTENT_RULES) if rust else PORT_CONTENT_RULES) + "\n"
         + (f"Conventions de livraison (imposées) :\n{conventions}\n\n" if conventions else "")
         + f"Le jumeau complet compte {n_src_cells} cellules — cette tranche n'en couvre "
         "qu'une partie, ne rends QUE celles listées.\n\n"
@@ -3066,12 +3514,13 @@ def spec_creation_prompt(issue_n: int, issue: dict, rel: str, kernel: dict,
                          ctx: str, view: str, conventions: str = "") -> str:
     """Stage 1 of --from-spec: same LIGHT plan contract as creation_prompt, without a
     twin — the issue's spec is the only reference, the [SPEC] twin fixes the skeleton."""
+    rust = _norm_rel(rel).endswith("-Rust.ipynb")
     return (
         f"MODE CRÉATION DEPUIS LA SPEC — tu prépares la CRÉATION COMPLÈTE d'un carnet NEUF "
         f"pour l'issue jsboige/CoursIA#{issue_n}. Il n'existe AUCUN carnet source : la spec "
         "de l'issue est la seule référence.\n\n"
         f"## Issue — la spec\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         f"## Fil (extrait récent)\n{_cut(issue['comments'], 8000, 'fil de l issue', tail=True)}\n\n"
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet à CRÉER : {rel} (absent d'origin/main — sa création EST la livraison)\n"
@@ -3086,7 +3535,8 @@ def spec_creation_prompt(issue_n: int, issue: dict, rel: str, kernel: dict,
         "réelles, aucune valeur annoncée sans le calcul qui l'affiche, stubs d'exercice "
         "exécutables avec valeur neutre, aucun appel réseau, aucune source citée que l'issue "
         "ne fournit pas. La dernière cellule markdown est le pied de provenance.\n\n"
-        "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
+        + (RUST_NOTEBOOK_RULES + "\n" if rust else "")
+        + "Rends UNIQUEMENT un bloc ```json — le PLAN, SANS les sources complètes :\n"
         '{"cells":[{"idx":<0..N-1>,"cell_type":"markdown|code","titre":"<titre ou 1ère ligne>'
         '","role":"<ce que fait cette cellule en une phrase>"}],'
         '"expectations":["..."],"risques":["..."]}\n'
@@ -3129,6 +3579,37 @@ def segment_keep_valid(got: list, seg: list) -> tuple[list, list]:
             [asked[i] for i in sorted(asked) if i not in kept])
 
 
+# 17/12 (ai-01:vllm, CoursIA#32577, conveyor-20261203-reprise): a plan must address every
+# source cell exactly once (creation_plan_addressing). When the source has a line the twin
+# has no cell for, the planner does what that rule asks AND SAYS SO in the line's own role:
+# idx 13 of 39, titre « (réordonnancement — voir remarque) », role « Aucune : la
+# numérotation du plan suit la source ; cette ligne n'existe pas. ». The tranche was asked
+# for it; the coder answered the missing-idx repair `{"cells": [], "notes": "idx 13 est un
+# artefact du plan … le harnais doit ignorer idx 13"}` — read as "still missing", the grain
+# was failed `stage2-short-segment:8` after 2 457 s of build with 38 of 39 cells built. Such
+# a line is VOID: never asked, never counted missing, LISTED on the run record
+# (rec["plan_void"]) — nothing is dropped silently (the segment_keep_valid rule). Two
+# conditions, both on the `role` alone: it IS « none » (Aucune / None / No cell …) and it
+# says the line does not exist. A real cell the planner adds could say « cette cellule
+# n'existe pas dans le jumeau » under a real role — the first condition keeps it. The
+# coverage rule itself is untouched: it is what makes the planner write the line.
+_PLAN_NONE_ROLE_RE = re.compile(
+    r"^\W*(?:aucune(?:\s+(?:cellule|sortie|action|fonction))?|rien\b|none\b|no\s+cell\b)", re.I)
+_PLAN_NOT_EXIST_RE = re.compile(
+    r"\b(?:cette\s+(?:ligne|cellule|entr[ée]e)|this\s+(?:line|cell|entry))\s+"
+    r"(?:n['’]?\s*existe\s+pas|does\s+n[o']t\s+exist)\b", re.I)
+
+
+def plan_cell_void(cell) -> bool:
+    """True when a plan cell's own `role` declares the line void: the role is « none » AND
+    says the line does not exist (_PLAN_NONE_ROLE_RE + _PLAN_NOT_EXIST_RE). Only the role is
+    read — a titre or a note is not a declaration."""
+    if not isinstance(cell, dict):
+        return False
+    role = str(cell.get("role") or "")
+    return bool(_PLAN_NONE_ROLE_RE.match(role) and _PLAN_NOT_EXIST_RE.search(role))
+
+
 # 29/11 (myia-po-2028:claudish): census of the stage-2 build failures kept on disk. Four
 # answers PARSED and carried no cell, and each grain died stage2-empty-segment on its first
 # answer: the loop re-asks a SHORT segment (#27104) and a CUT one (wave-1c), never an EMPTY
@@ -3165,7 +3646,7 @@ def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
                              n_src_cells: int, conventions: str = "",
                              src_cells: list | None = None,
                              cs_cells: list | None = None,
-                             modules: list | None = None) -> str:
+                             modules: list | None = None, rust: bool = False) -> str:
     """The corrective re-ask for an empty build answer. It quotes what the model answered,
     names the rule it broke, and asks again for the SAME tranche in the same build
     contract. The twin material is re-sent only when the caller passes it, i.e. when no
@@ -3194,7 +3675,7 @@ def empty_build_reask_prompt(cls: str, part: dict, text: str, tranche: list,
     return (head + f"Rends maintenant les {len(idxs)} cellules de la tranche (idx "
             + ", ".join(idxs) + "), chacune entière.\n\n"
             + creation_json_prompt(tranche, n_src_cells, conventions, src_cells, cs_cells,
-                                   modules=modules))
+                                   modules=modules, rust=rust))
 
 
 def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
@@ -3236,6 +3717,41 @@ def creation_plan_addressing(plan_cells: list, n_src_cells: int) -> list[str]:
                       f"({head}{'...' if len(missing) > 12 else ''}) — the plan must "
                       f"address every one of the {n_src_cells} source cells exactly once")
     return errors
+
+
+def reconcile_plan_types(plan_cells: list, src_cells: list | None) -> list:
+    """Creation mode: impose the SOURCE cell's type on every plan entry, in place.
+
+    17/12 (CoursIA#32511, #32523): the model plans the twin from the C# port of the same
+    notebook, whose cell layout differs -- 6 plan entries of #32523 declared the swapped
+    types of the C# twin. `verify_structure_create` refuses any signature but the source's,
+    and that verdict only comes AFTER the whole build (20-37 min). The signature is not a
+    modelling decision: it is imposed. Every reconciled entry carries the fact in its role
+    (the build prompt renders the plan), and the run record lists them. Inert when the
+    caller passes no source cells (from-spec: the [SPEC] twin keeps its own contract).
+    Returns [[idx, declared, imposed], ...] of the entries changed."""
+    if not src_cells:
+        return []
+    changed: list = []
+    for c in plan_cells:
+        if not isinstance(c, dict):
+            continue
+        try:
+            i = int(c.get("idx"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= i < len(src_cells):
+            continue
+        want = src_cells[i].get("cell_type")
+        got = c.get("cell_type")
+        if want in ("code", "markdown", "raw") and got != want:
+            c["cell_type"] = want
+            # one separator: an empty role must not start the note with a space
+            role = str(c.get("role") or "").rstrip()
+            c["role"] = (f"{role} " if role else "") + (
+                f"[type imposé par le harnais : {want}, celui de la cellule source {i}]")
+            changed.append([i, got, want])
+    return changed
 
 
 def creation_plan_seq_fill(cells: list, n_src_cells: int) -> bool:
@@ -3333,6 +3849,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
     with the missing idx listed."""
     all_cells: list = []
     seg_reports: list = []
+    rust = _norm_rel(getattr(args, "notebook", "")).endswith("-Rust.ipynb")
     # 23/11: the source notebook's local .py modules are part of the material a port must
     # reproduce — computed once, injected into every segment prompt (CoursIA#28208)
     mods = local_modules(getattr(args, "source_nb", None)) if src_cells else []
@@ -3379,27 +3896,36 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
         rec["creation_plan_addressing_errors"] = addressing_errors
         return {}
 
+    # 17/12 (CoursIA#32511, #32523): impose the source's cell types on the plan BEFORE the
+    # first build call -- a plan typed like the C# twin (see reconcile_plan_types) used to
+    # poison every segment prompt and die at the structure gate after the whole build.
+    # rec['plan']['cells'] is this same list: the trace carries the reconciled plan.
+    types_reconciled = reconcile_plan_types(plan_cells, src_cells)
+    if types_reconciled:
+        rec["creation_plan_types"] = {"reconciled": types_reconciled}
+
     async def ask_tranche(tranche: list, stage: str):
         """One build tour; returns (kept, missing, parsed, env). Raises nothing — an
         unparsed/empty answer returns parsed=None and the caller decides."""
         env = await sk_call_retry(session, args, rec, stage,
                                   creation_json_prompt(tranche, n_src_cells, conventions,
-                                                       src_cells, cs_cells, modules=mods), conv,
+                                                       src_cells, cs_cells, modules=mods, rust=rust), conv,
                                   max_tokens=BUILD_MAX_TOKENS)
         part, env = await parse_or_repair(session, args, rec, stage, env, conv,
                                           max_tokens=BUILD_MAX_TOKENS)
         kept, missing = segment_keep_valid((part or {}).get("cells") or [], tranche)
         return kept, missing, part, env
 
-    def truncated(env: dict) -> bool:
-        r = (env.get("response") or "").rstrip()
-        return bool(r) and not (r.endswith("```") or r.endswith("}"))
+    truncated = looks_truncated
 
     def why_bisect(env: dict) -> str:
-        """'truncated', 'timeout' or '' — the two failures a smaller tranche can cure."""
+        """'truncated', 'timeout', 'capped' or '' — the three failures a smaller tranche can
+        cure."""
         if truncated(env):
             return "truncated"
-        return "timeout" if call_timed_out(env) else ""
+        if call_timed_out(env):
+            return "timeout"
+        return "capped" if empty_at_cap(env, BUILD_MAX_TOKENS) else ""
 
     async def recover_empty(tranche: list, stage: str, cls: str, part: dict, env: dict,
                             where: str):
@@ -3415,7 +3941,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             empty_build_reask_prompt(cls, part, env.get("response") or "", tranche,
                                      n_src_cells, conventions,
                                      None if c else src_cells, None if c else cs_cells,
-                                     modules=mods),
+                                     modules=mods, rust=rust),
             c, max_tokens=BUILD_MAX_TOKENS)
         part2, env2 = await parse_or_repair(session, args, rec, stage, env2,
                                             env2.get("conversation_id") or c,
@@ -3459,6 +3985,17 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
 
     for si in range(0, len(plan_cells), CREATE_SEGMENT):
         seg = plan_cells[si:si + CREATE_SEGMENT]
+        # 17/12 (CoursIA#32577, see plan_cell_void): the plan's own VOID lines are never
+        # asked and never counted missing — each one is listed on the run record.
+        live = [c for c in seg if not plan_cell_void(c)]
+        if len(live) != len(seg):
+            rec.setdefault("plan_void", []).extend(
+                {"idx": c.get("idx"), "titre": str(c.get("titre") or "")[:120],
+                 "role": str(c.get("role") or "")[:240]}
+                for c in seg if plan_cell_void(c))
+        seg = live
+        if not seg:
+            continue
         if claim_stop(f"build+{si}"):
             return {}
         kept, missing, part, env = await ask_tranche(seg, f"2-build+{si}")
@@ -3474,6 +4011,9 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             # cells at ~25-35 tok/s per stream under 4-6 concurrent streams do not fit
             # the model's 600 s request budget (x2 with the client's own retry: 1 201 s,
             # 0 char). Half the tranche is half the output: the same cure.
+            # 16/12 (ai-01:vllm, CoursIA#32375): the third shape, EMPTY AT THE CAP — the tour
+            # reasoned to max_tokens and wrote nothing (empty_at_cap); the fresh retry of the
+            # same tranche met the same cap. Half the tranche is half the thinking.
             halves = [seg[:max(1, len(seg) // 2)], seg[max(1, len(seg) // 2):]]
             kept, missing, chars_first = [], [], 0
             for hi, half in enumerate(h for h in halves if h):
@@ -3551,7 +4091,7 @@ async def create_segments(session, args, rec: dict, conv: str | None, plan_cells
             # smaller tranche, so the omissions cannot hide in a long answer again
             env = await sk_call_retry(session, args, rec, f"2-build+{si}+repair",
                                       creation_json_prompt(missing, n_src_cells,
-                                                           conventions, modules=mods), conv,
+                                                           conventions, modules=mods, rust=rust), conv,
                                       max_tokens=BUILD_MAX_TOKENS)
             conv = env.get("conversation_id") or conv
             part2, env = await parse_or_repair(session, args, rec, f"2-build+{si}+repair",
@@ -3601,14 +4141,20 @@ def apply_create(nb_path: Path, payload: dict, src_types: list | None = None) ->
         # the first plan cell markdown and the build prompt offers markdown|code, so the
         # coder cannot declare the source's `raw` front matter: a whole paid build used to
         # fail the structure gate on that one cell. `raw` over a `code` source is still an
-        # error, and nothing is coerced to or from `code`.
+        # error. 17/12 (CoursIA#32511, #32523, arbre a0fca912): every OTHER type
+        # disagreement is imposed too -- verify_structure_create refuses any differing
+        # signature, so a declared `markdown` over a code source (a figure cell the model
+        # prefers to prose) killed the grain AFTER the whole build (22 and 20 min, 3 grains
+        # in the run). The cell's CONTENT answers to the execution-repair loop, never to
+        # the structure gate.
         if ctype not in ("code", "markdown", "raw") or (ctype == "raw" and
                 src_types is not None and len(src_types) == len(cells_in)
                 and src_types[k] == "code"):
             rep["errors"].append(f"cell {k}: cell_type invalide {ctype!r}")
             continue
         if (src_types is not None and len(src_types) == len(cells_in)
-                and ctype in ("markdown", "raw") and src_types[k] in ("markdown", "raw")
+                and ctype in ("code", "markdown", "raw")
+                and src_types[k] in ("code", "markdown", "raw")
                 and ctype != src_types[k]):
             rep["type_coerced"].append([k, ctype, src_types[k]])
             ctype = src_types[k]
@@ -5382,7 +5928,8 @@ def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
         "par les portes du harnais : des caractères d'alphabets étrangers insérés dans la "
         "prose française (réécris la cellule en recopiant la prose du jumeau Python fournie, "
         "en n'adaptant QUE les termes propres au code), et/ou une référence de coordination "
-        "(Epic, lane, « voir #N ») qu'un carnet livré ne porte pas — seule exception, la note "
+        "(Epic, lane, « voir #N ») ou une remarque sur les fichiers que tu as reçus (« arbre "
+        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas — seule exception, la note "
         "de pied de la DERNIÈRE cellule sous la forme exacte `> Carnet issu de l'EPIC #N.`. "
         "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
         + "\n\n".join(blocks)
@@ -5740,9 +6287,95 @@ TWIN_VALUES_RULE = (
     "dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.\n")
 
 
+RUST_TWIN_VALUES_RULE = (
+    "- VALEURS : les sorties du jumeau Python montrent le calcul attendu, mais aucun de leurs "
+    "nombres ne devient une constante d'assertion. Ton exécution affiche son résultat réel ; "
+    "une assertion vérifie une propriété vraie pour toute entrée ou une valeur retrouvée par "
+    "une seconde voie (recomptage, formule fermée), et tout écart numérique passe par `.abs()` "
+    "avec une tolérance déclarée. Une cellule « indisponible » à la place d'un calcul est un "
+    "rejet.\n"
+    "- TIRAGES : porte le protocole de la source (même graine déclarée, même loi, même taille, "
+    "RNG cible seedé) et affiche TES résultats réels. Ne garde jamais une comparaison derrière "
+    "un test que des données citées vides rendraient faux ; un fait hors de portée (HTTP réel, "
+    "durée) se dit dans une cellule MARKDOWN, jamais dans la sortie d'une cellule de code.\n")
+
+
+# ------------------------------------------------- rust-conformance: complete outputs
+# 18/12 (CoursIA#32522 c2, #32577 c14): a conformance finding names lines through
+# 12 x 60-character windows; six rounds went to formatting because the model never saw
+# the cell it was asked to reproduce. The gate's record now carries the COMPLETE
+# outputs of the failing cells (`detail.full`, bounded per side by the integrate module)
+# and the revision prompt shows them, right under the findings that cite them.
+CONFORMANCE_FULL_TITLE = ("Sorties complètes des cellules en échec de la porte "
+                          "rust-conformance")
+
+
+def conformance_full_outputs(rec: dict, cells=None) -> list[dict]:
+    """`detail.full` of the failing rust-conformance gate(s) of `rec`: one row per failing
+    cell (`cell`, `python`, `rust`, `python_chars`, `rust_chars`), restricted to `cells`
+    when any is given. Empty without such a gate -- a gate that passed, or a trace
+    recorded before the complete outputs were kept: the prompt then has no section."""
+    rows: list[dict] = []
+    seen: set = set()
+    for g in rec.get("gates") or []:
+        if not isinstance(g, dict) or g.get("ok") or g.get("gate") != "rust-conformance":
+            continue
+        detail = g.get("detail")
+        for r in (detail.get("full") or []) if isinstance(detail, dict) else []:
+            if not isinstance(r, dict) or r.get("cell") in seen:
+                continue
+            if cells and r.get("cell") not in cells:
+                continue
+            seen.add(r.get("cell"))
+            rows.append(r)
+    return rows
+
+
+def _fence(text: str) -> str:
+    """A backtick fence no run of backticks of `text` can close (never fewer than four)."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    return "`" * max(4, longest + 1)
+
+
+def conformance_full_block(rows: list) -> str:
+    """The revision prompt's section for the failing rust-conformance cells: each cell's
+    Python reference WHOLE, then its Rust output WHOLE (each bounded; a cut is written
+    « … N caractères omis … » inside the text). Verbatim texts in raw fences: the layout
+    to reproduce is the point, so nothing of it is reformatted here."""
+    rows = [r for r in rows or [] if isinstance(r, dict)]
+    if not rows:
+        return ""
+    out: list[str] = [f"## {CONFORMANCE_FULL_TITLE}",
+                      "Le texte EXACT de chaque côté, la référence Python d'abord puis la "
+                      "sortie Rust actuelle : les constats ci-dessus n'en citaient que des "
+                      "fenêtres. Une coupe est dite « … N caractères omis … » dans le texte. "
+                      "Aligne le calcul et sa mise en forme sur la référence, sans recopier "
+                      "les marques d'environnement propres au Python (versions de "
+                      "bibliothèques, « Imports OK ») ni transformer une sortie Python en "
+                      "constante d'assertion (espaces, tabulations et fins de ligne compris) ; "
+                      "les fins de ligne finales ne sont pas répétées dans le bloc."]
+    for r in rows:
+        cell = r.get("cell")
+        for side, key, empty in (
+                ("référence Python", "python", "(aucune sortie de référence)"),
+                ("sortie Rust actuelle", "rust", "(la cellule Rust n'imprime rien)")):
+            text = str(r.get(key) or "")
+            chars = r.get(f"{key}_chars")
+            size = (f" ({chars} caractères)"
+                    if isinstance(chars, int) and not isinstance(chars, bool) else "")
+            out.append(f"### Cellule {cell} — {side}{size}")
+            if not text:
+                out.append(empty)
+                continue
+            fence = _fence(text)
+            out.append(f"{fence}text\n{text.rstrip(chr(10))}\n{fence}")
+    return "\n\n".join(out) + "\n\n"
+
+
 def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: str = "",
                     spec: bool = False, twin_view: str = "", api_block: str = "",
-                    modules: list | None = None) -> str:
+                    modules: list | None = None, conformance_full: list | None = None,
+                    rust: bool = False) -> str:
     """Self-contained on purpose: the build conversation may be gone (sk-agent keeps no
     durable store here, and --revise-from runs in a new process). The reviser gets the
     spec, the whole notebook with its REAL outputs, the twin's code cells with THEIR real
@@ -5753,7 +6386,11 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
     block the creation prompt uses. A revision used to carry the twin's CALLS
     (`SP.spectral_summary(...)`) but never the module defining them, so the only move
     left was a substitute — CoursIA#27742 lost six rounds to « le message ne fournit
-    pas les algorithmes de spectral_… » while the 14 KB source sat one pass away."""
+    pas les algorithmes de spectral_… » while the 14 KB source sat one pass away.
+    ``conformance_full`` (18/12): rows of `conformance_full_outputs` -- the complete
+    outputs of the cells the rust-conformance gate fails, shown under the findings.
+    ``rust``: the target is a Rust notebook; its reference outputs never become copied
+    assertions, Python banners or in-notebook parity scaffolding."""
     fl = [{"cell": f.get("cell"), "severity": f.get("severity"), "detail": f.get("detail")}
           for f in findings if isinstance(f, dict)]
     return (
@@ -5762,7 +6399,7 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
         "être traité ; un `minor` l'est s'il ne coûte qu'une retouche locale.\n\n"
         + ("## Issue — spec (plan des cellules, attendus, interdits)\n" if spec
            else "## Issue — critères d'acceptation\n")
-        + f"TITRE : {issue['title']}\n\nCORPS :\n{_cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        + f"TITRE : {issue['title']}\n\nCORPS :\n{_cut(issue['body'], ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         # the build prompts have carried the thread tail since the lot workflow; the reviser
         # did not (24/11, CoursIA#28079: an acceptance amendment lived in the thread only, and
         # a reviser that cannot read it bends the notebook to a finding the thread struck).
@@ -5770,14 +6407,18 @@ def revision_prompt(issue: dict, view: str, findings: list[dict], conventions: s
            if issue.get("comments") else "")
         + (f"## Conventions de livraison (imposées)\n{conventions}\n\n" if conventions else "")
         + f"## Carnet actuel — sources ET sorties réelles\n{view}\n\n"
-        + (f"## Jumeau source — code ET sorties de RÉFÉRENCE (les valeurs à reproduire)\n"
-           f"{twin_view}\n\n" if twin_view else "")
+        + ((f"## Jumeau source — code ET sorties de RÉFÉRENCE (matériel de calcul ; aucune "
+            "sortie copiée dans une assertion)\n" if rust else
+            "## Jumeau source — code ET sorties de RÉFÉRENCE (les valeurs à reproduire)\n")
+           + f"{twin_view}\n\n" if twin_view else "")
         + local_module_block(modules)
         + (f"## {api_block}\n\n" if api_block else "")
         + f"## Constats du vérificateur\n{json.dumps(fl, ensure_ascii=False, indent=1)}\n\n"
-        "## Règles\n"
-        + (TWIN_VALUES_RULE if twin_view else "")
-        + PORT_CONTENT_RULES.split("\n", 1)[1]
+        + conformance_full_block(conformance_full)
+        + "## Règles\n"
+        + (RUST_NOTEBOOK_RULES if rust else "")
+        + ((RUST_TWIN_VALUES_RULE if rust else TWIN_VALUES_RULE) if twin_view else "")
+        + (RUST_PORT_CONTENT_RULES if rust else PORT_CONTENT_RULES).split("\n", 1)[1]
         + "- Ne crée ni ne supprime aucune cellule : index et types inchangés (le plan est "
         "imposé). Tu peux modifier toute cellule existante, code ou markdown, y compris une "
         "voisine de la cellule citée quand le constat l'exige.\n"
@@ -5878,8 +6519,21 @@ def verify_structure_create(src_path: Path, built_path: Path) -> dict:
 BUILD_MAX_TOKENS = 32768
 
 
+def thinking_budget_for(max_tokens: int, budget) -> int | None:
+    """The thinking budget sent for ONE call capped at `max_tokens`: `--thinking-token-budget`,
+    never more than HALF the cap, so the answer always keeps the other half. None (no key)
+    when no budget is declared or it is not a positive number."""
+    try:
+        b = int(budget) if budget is not None and not isinstance(budget, bool) else 0
+    except (TypeError, ValueError):
+        return None
+    if b <= 0 or max_tokens <= 0:
+        return None
+    return min(b, max_tokens // 2)
+
+
 def agent_spec_for(agent: str, model: str | None, max_tokens: int, temperature: float,
-                   tools: bool = True) -> dict:
+                   tools: bool = True, thinking_budget=None) -> dict:
     """call_agent composition spec (#4831: model per step). The `model` key is present
     ONLY when a per-step model is declared — absent, the extends preset's own model
     serves the call (the seat default). The server validates the ref against its
@@ -5887,9 +6541,16 @@ def agent_spec_for(agent: str, model: str | None, max_tokens: int, temperature: 
     envelope (served_fields), never from this declaration.
 
     tools=False strips every MCP and the GitHub read tools from THIS turn only (the
-    preset, its model and its capacity gate are kept). See TOOLLESS_STAGE_RE."""
+    preset, its model and its capacity gate are kept). See TOOLLESS_STAGE_RE.
+
+    thinking_budget: a positive number adds `sampling.thinking_token_budget` — at most
+    half of max_tokens (thinking_budget_for); the engine then cuts the thinking there
+    and the model spends the rest of the cap on its answer."""
     spec: dict = {"extends": agent,
                   "sampling": {"max_tokens": max_tokens, "temperature": temperature}}
+    budget = thinking_budget_for(max_tokens, thinking_budget)
+    if budget:
+        spec["sampling"]["thinking_token_budget"] = budget
     if model:
         spec["model"] = model
     if not tools:
@@ -5917,6 +6578,22 @@ def stage_uses_tools(stage: str) -> bool:
     return not TOOLLESS_STAGE_RE.search(stage)
 
 
+# A build TRANCHE — the whole of it (`2-build+<si>`) or one bisected half (`+h<k>`) — is the
+# one model call whose owner cures an EMPTY answer that spent the whole output budget:
+# create_segments halves it. For that call alone `sk_call_retry` skips its fresh retry (see
+# empty_at_cap). The repair, recover and format tours keep theirs.
+BUILD_TRANCHE_RE = re.compile(r"^2-build\+\d+(?:\+h\d+)?$")
+
+
+def nothink_model(args) -> str:
+    """The seat model entry the thinking-off attempt routes to (`--nothink-model`,
+    NBCODER_NOTHINK_MODEL), or '' when the seat declares none — the attempt is then never
+    made. The entry is the SAME served model with `thinking: false`: sk-agent injects
+    chat_template_kwargs.enable_thinking=false for that turn alone (ai-01:vllm declares
+    `swift-1.5-27b-no-thinking` for the Qwen4 alias)."""
+    return (getattr(args, "nothink_model", None) or "").strip()
+
+
 # The preset's system prompt still tells the coder to write cells with add_cell /
 # update_cell: on a tool-less tour it must hear, in the turn itself, that the answer is the
 # JSON and nothing else (otherwise it may narrate a tool call it cannot make).
@@ -5932,7 +6609,8 @@ async def sk_call(session: ClientSession, args, prompt: str, conv: str | None,
     # resume: re-enter the PAUSED loop of `conv` (sk-agent #4742 options.continue). No new
     # user message is added, and the tool rounds already run are never re-run.
     spec = agent_spec_for(args.agent, model or getattr(args, "coder_model", None),
-                          max_tokens or args.max_tokens, 0.4, tools=tools)
+                          max_tokens or args.max_tokens, 0.4, tools=tools,
+                          thinking_budget=getattr(args, "thinking_token_budget", None))
     payload = {"prompt": "" if resume else prompt, "agent": args.agent,
                "timeout": args.timeout, "include_steps": True,
                "agent_spec": json.dumps(spec)}
@@ -5996,19 +6674,23 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
                         conv: str | None, max_tokens: int | None = None,
                         model: str | None = None) -> dict:
     tools = stage_uses_tools(stage)
+    cap = max_tokens or getattr(args, "max_tokens", None)   # what sk_call asks for
     attempt = 0
     waited = 0
     continues = 0
     resume = False
+    nothink = False        # the ONE thinking-off attempt (NOTHINK), spent at most once
     while True:
         tob = engine_tokens()
         env, dt = await sk_call(session, args,
                                 prompt + ("" if tools else TOOLLESS_NOTE)
-                                + (RETRY_NOTE if attempt else ""), conv,
-                                max_tokens, model=model, tools=tools, resume=resume)
+                                + (RETRY_NOTE if attempt and not nothink else ""), conv,
+                                max_tokens,
+                                model=(nothink_model(args) or model) if nothink else model,
+                                tools=tools, resume=resume)
         toa = engine_tokens()
         pause = resumable_pause(env)
-        label = stage if not attempt else f"{stage}-retry"
+        label = f"{stage}-nothink" if nothink else (stage if not attempt else f"{stage}-retry")
         rec["calls"].append({"stage": f"{label}-continue" if resume else label,
                              "tools": tools,
                              **({"gate_waited_s": waited} if waited else {}),
@@ -6050,11 +6732,35 @@ async def sk_call_retry(session: ClientSession, args, rec: dict, stage: str, pro
             waited += GATE_WAIT_POLL_S
             continue        # same call: a refused fresh turn committed nothing, a refused
             #                 continue keeps its paused epoch (resume stays set)
-        if attempt == 0 and (env.get("error") or "").startswith("empty model response"):
+        if (attempt == 0 and not nothink
+                and (env.get("error") or "").startswith("empty model response")
+                and not (BUILD_TRANCHE_RE.match(stage) and empty_at_cap(env, cap))):
+            # a build tranche empty AT THE CAP is not retried: same prompt, same cap
+            # (877 s measured, see empty_at_cap) — its caller bisects it instead
             attempt = 1
             resume = False  # the retry is a fresh prompt: an emptied epoch cannot continue
             continue
-        cut = empty_cut(env, max_tokens or getattr(args, "max_tokens", None), tools)
+        # 17/12 (ai-01:vllm, conveyor-20261203-reprise, 8 launches / 0 delivered): the cap
+        # is where the grain dies. Empty AT THE CAP on 4 of 19 whole tranches; once bisected,
+        # the half met the same cap again (CoursIA#32531 `2-build+16+h0`, 575.6 s, 32 768
+        # completion tokens, 0 char; #32577 and #32644 likewise on +h0) and the grain was
+        # failed; and on #32595 nine of the fourteen revision calls came back empty at
+        # REVISE_MAX_TOKENS (12 288) — a built, executed notebook lost to three gates. The
+        # same prompt at the same cap answers nothing again (877 s measured, above); half the
+        # tranche is not always half the thinking. What is left to remove is the thinking
+        # itself: ONE attempt on the same prompt with the model's thinking switched off
+        # (`--nothink-model`, a seat entry that injects enable_thinking=false). It comes
+        # AFTER the thinking cures — a whole tranche keeps its bisect (the caller's), every
+        # other stage keeps its fresh retry — and only on an answer that is empty AT THE CAP:
+        # an empty answer under the cap is not this defect. Off when no model is declared:
+        # nothing changes for a seat that does not set it. An attempt that is empty too
+        # returns as any dead call: the verdict is the caller's, unchanged.
+        if (nothink_model(args) and not nothink and empty_at_cap(env, cap)
+                and (attempt or (BUILD_TRANCHE_RE.match(stage) and "+h" in stage))):
+            nothink = True
+            resume = False
+            continue
+        cut = empty_cut(env, cap, tools)
         if cut:
             rec["calls"][-1]["error"] = cut     # the record names it like any dead call
             return {**env, "response": "", "error": cut}
@@ -6418,6 +7124,41 @@ def empty_cut_refusal(env: dict) -> str:
     return f"{EMPTY_CUT_VERDICT}: {err[len(EMPTY_CUT_MARKER) + 2:][:200]}"
 
 
+# An EMPTY answer that spent the WHOLE output budget is the third failure a smaller tranche
+# cures (with a cut and a timed-out answer). Measured 16/12 on ai-01:vllm, CoursIA#32375,
+# 4th pass (conveyor-20261203-reprise): tranche `2-build+8` answered `empty model response —
+# agent.invoke produced no output` after 419.8 s, completion_tokens 32768 = BUILD_MAX_TOKENS,
+# 0 visible char; the one fresh retry of the SAME tranche ran 877.2 s, 65 919 completion
+# tokens over its tool rounds, 0 char, and the grain died `stage2-call-failed: …:8`. Three of
+# four passes ended so — about 2 h of engine, nothing delivered. The same prompt meets the
+# same cap (thinking counts toward max_tokens), and a higher cap would meet the request
+# timeout: half the tranche is half the output. Unlike the empty cut above (a rerouted call,
+# deferred, never bisected), this one is read on sk-agent's own error.
+# The cap is read with no margin, as `empty_cut` and `revision_cut` read it: reached when
+# completion_tokens >= max_tokens. Two limits are the envelope's own. The usage is the call's
+# SUM over its completions (sk-agent's UsageMeter) and this error envelope carries no `steps`
+# (sk-agent returns before setting them), so a single capped completion cannot be told from a
+# tool turn that ended empty past the cap — both take the bisect. And the exhausted-loop
+# variant (`error_code` auto_invoke_exhausted, which names its rounds) keeps its retry.
+# The answer itself must be EMPTY: the predicate reads `response`, not only sk-agent's wording
+# (review 6376414103) — an envelope that carries text with that error keeps its retry and is
+# never bisected as empty. A `completion_tokens` that is not a number is dropped by
+# `usage_fields`: never read as at the cap, the retry is kept, no exception.
+def empty_at_cap(env: dict, max_tokens: int | None) -> bool:
+    """True when sk-agent's empty-output error came back with nothing written and a usage that
+    reached the call's `max_tokens`: nothing to parse, and nothing a fresh retry of the same
+    prompt would change."""
+    if not (env.get("error") or "").startswith("empty model response"):
+        return False
+    if not max_tokens or env.get("error_code") == "auto_invoke_exhausted":
+        return False
+    response = env.get("response")
+    if response is not None and (not isinstance(response, str) or response.strip()):
+        return False        # text came back with the error: not known empty, keep the retry
+    comp = (usage_fields(env).get("usage") or {}).get("completion_tokens")
+    return comp is not None and comp >= max_tokens
+
+
 def github_rate_refusal(env: dict) -> str:
     """A GitHub bucket drained under a STAGE's own gh call: a wait, with its reset.
 
@@ -6464,9 +7205,10 @@ def revise_timeout_refusal(env: dict, stage: str) -> str:
 def looks_truncated(env: dict) -> bool:
     """An answer cut by max_tokens ends inside the JSON, not on its fence or brace. Asking
     the model to re-emit it under the same budget would cut it again: that case is the
-    bisect's (create segments), never the format repair's."""
+    bisect's (create segments), never the format repair's. An answer that ends on a CLOSED
+    text tool call was not cut either (see `text_tool_call`)."""
     r = (env.get("response") or "").rstrip()
-    return bool(r) and not (r.endswith("```") or r.endswith("}"))
+    return bool(r) and not (r.endswith("```") or r.endswith("}") or _ATEM_CLOSED_RE.search(r))
 
 
 # A revision answer cut at its token cap WITH readable text (29/11, measured). CoursIA#29148,
@@ -6760,6 +7502,14 @@ FORMAT_REPAIR_PROMPT = (
     "de fond) dans un seul bloc ```json valide, sans texte autour. Dans les chaînes JSON : "
     "guillemet = \\\", retour à la ligne = \\n, tabulation = \\t, antislash = \\\\.{prev}")
 
+# The answer was a tool call written as text (ATEM_CALL_ERROR): there is no content to
+# re-emit, the model still owes the answer itself.
+TOOL_CALL_REPAIR_PROMPT = (
+    "Ta réponse précédente est un appel d'outil écrit en texte. Ce tour n'a AUCUN outil : "
+    "l'appel n'a pas été exécuté et ne le sera pas.\n\n"
+    "N'appelle plus d'outil. Rends maintenant la réponse demandée au message précédent, avec "
+    "ce que tu sais déjà, dans un seul bloc ```json valide, sans texte autour.{prev}")
+
 
 async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, env: dict,
                           conv: str | None, max_tokens: int | None = None,
@@ -6783,8 +7533,9 @@ async def parse_or_repair(session: ClientSession, args, rec: dict, stage: str, e
     rconv = env.get("conversation_id") or conv
     # No conversation to continue: the model would not see the answer it must re-emit.
     prev = "" if rconv else f"\n\nRéponse à reprendre :\n{text}"
-    env2 = await sk_call_retry(session, args, rec, f"{stage}-format",
-                               FORMAT_REPAIR_PROMPT.format(err=err, prev=prev), rconv,
+    prompt = (TOOL_CALL_REPAIR_PROMPT.format(prev=prev) if err == ATEM_CALL_ERROR
+              else FORMAT_REPAIR_PROMPT.format(err=err, prev=prev))
+    env2 = await sk_call_retry(session, args, rec, f"{stage}-format", prompt, rconv,
                                max_tokens=max_tokens)
     obj2, err2 = parse_json_report(env2.get("response") or "")
     rec.setdefault("format_repairs", []).append(
@@ -6909,6 +7660,63 @@ async def execute_cells(pm: ClientSession, nb_path: Path, kernel_id: str,
     return results
 
 
+# What the host-memory verdict of the seat holds back in a grain already running (22/12,
+# ai-01). The capacity gate caps its answer to red when that verdict is ROUGE, and sk-agent
+# reads the gate before EVERY model call: two grains stood still for 30 minutes each on an
+# engine serving one request, and a grain held that long is deferred, its paid work dropped.
+# A model call takes no memory on the host; the kernel that runs the notebook does, and
+# nothing held it back. With NBCODER_KERNEL_MEMORY_WAIT_S=N (N > 0) the verdict moves to
+# where it applies: the calls of a running grain no longer read it (sk_child_env), and a
+# kernel start waits up to N seconds for the verdict to leave ROUGE (kernel_memory_wait).
+# The engine rules, the commit ceiling and the launch of a new grain are untouched. Unset or
+# 0: nothing changes for the seat.
+KERNEL_MEMORY_HELD = ("ROUGE", "unmeasured")
+_memory_sleep = asyncio.sleep   # seam for tests
+_kernel_refusal = "start"       # why the last start_kernel gave None (kernel_start_failed)
+
+
+def kernel_memory_wait_s() -> int:
+    """NBCODER_KERNEL_MEMORY_WAIT_S, read at call time; 0 when unset. A value that is not a
+    whole number >= 0 is refused loud: a bound the driver cannot honour is no bound."""
+    raw = os.environ.get("NBCODER_KERNEL_MEMORY_WAIT_S", "").strip()
+    if raw and not raw.isdecimal():
+        raise ValueError(f"NBCODER_KERNEL_MEMORY_WAIT_S must be an integer >= 0, got {raw!r}")
+    return int(raw or 0)
+
+
+def sk_child_env() -> dict:
+    """Environment of the sk-agent child: this process's, the seat's config, and no
+    host-memory rule in its gate when the kernel starts carry that rule instead."""
+    env = {**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)}
+    if kernel_memory_wait_s():
+        env["SWIFT_GATE_MEMORY_VERDICT"] = ""     # swift_capacity_gate.py: empty path = off
+    return env
+
+
+async def kernel_memory_wait(kernel_name: str) -> bool:
+    """True when a kernel may start. Waits while the gate reports the host's memory ROUGE or
+    unreadable; False once the budget is spent. A gate that reports no memory level (remote
+    engine, no instrument, unreachable engine) holds nothing back, and the trace says so:
+    the model calls no longer read the rule either, so the seat would run without it."""
+    budget, waited = kernel_memory_wait_s(), 0
+    while budget:
+        level = (await asyncio.to_thread(gate_call, "warn")).get("host_memory")
+        if level is None:
+            print(f"[kernel] {kernel_name} starts unchecked: {GATE} reports no host memory",
+                  file=sys.stderr)
+        if level not in KERNEL_MEMORY_HELD:
+            break
+        if waited >= budget:
+            print(f"[kernel] {kernel_name} not started: host memory still {level} after "
+                  f"{waited} s", file=sys.stderr)
+            return False
+        print(f"[kernel] {kernel_name} waits: host memory {level} ({waited}/{budget} s)",
+              file=sys.stderr)
+        await _memory_sleep(GATE_WAIT_POLL_S)
+        waited += GATE_WAIT_POLL_S
+    return True
+
+
 async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -> str | None:
     """The kernel runs with the SOURCE notebook's directory as cwd. Without it the MCP
     server's own cwd wins, and any notebook loading a sibling file of its series dies —
@@ -6920,7 +7728,15 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
     30 s to answer, and the evcxr `rust` kernel's first start of a session overshoots it
     (`Kernel didn't respond in 30 seconds`) while the next one passes — measured on
     CoursIA#27133, where the miss came at stage 3 after 1,273 s of paid model work. The
-    server cleans up the spawned process of a failed start, so a retry leaks nothing."""
+    server cleans up the spawned process of a failed start, so a retry leaks nothing.
+
+    On a seat that sets NBCODER_KERNEL_MEMORY_WAIT_S the start first waits for the host's
+    memory verdict (kernel_memory_wait)."""
+    global _kernel_refusal
+    _kernel_refusal = "start"
+    if not await kernel_memory_wait(kernel_name):
+        _kernel_refusal = "host-memory"
+        return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
         r = await pm_call(pm, "manage_kernel", payload)
@@ -6935,6 +7751,13 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
         if attempt < KERNEL_START_ATTEMPTS:
             await _kernel_retry_sleep(KERNEL_START_BACKOFF_S * attempt)
     return None
+
+
+def kernel_start_failed(rec: dict) -> None:
+    """The verdict of a grain without a kernel, and its cause: `host-memory` = the wait ran
+    out, the notebook and its kernelspec are not in question; `start` = the server gave none."""
+    rec["verdict"] = "kernel-start-failed"
+    rec["kernel_start_cause"] = _kernel_refusal
 
 
 def _kernel_start_attempts_from_env(default: int = 3) -> int:
@@ -6966,14 +7789,27 @@ _kernel_retry_sleep = asyncio.sleep
 # ---------------------------------------------------------------- stages 3-5
 # Convention forms (nb-coder-conventions.md): a coordination reference only ever survives
 # as the exact footer note; anything else the BUILD adds is a violation.
-# NB: the bare word `lane` in the alternation is deliberately broad -- ANY use of the
-# word in a built cell is a candidate violation, whitelisted only by the footer note
-# (PROVENANCE_RE). This is prose-vocabulary policing, not claim-marker matching: the
-# registry's own markers live on issue comments, never inside notebooks.
-COORD_REF_RE = re.compile(r"(?i)\b(?:epic|see|part\s+of)\s*#|\blane\b")
+# NB: the word `lane` in the alternation is broad -- a lane of the fleet is named in many
+# ways -- and is prose-vocabulary policing, not claim-marker matching: the registry's own
+# markers live on issue comments, never inside notebooks. It is the common noun, in lower
+# case and standing alone, or a capital one that introduces a machine name. Until 22/12 any
+# case matched: `strip_coord_refs` dropped eight lines of Evolution-03 (CoursIA#33899) that
+# quote the biologist Nick Lane, the gate forbade the model to put them back, and the
+# verifier rejected the grain for lost content after three rounds. Same surname elsewhere
+# (Saunders Mac Lane, G. C. Lane); « lane interne », « lane entière » are terms of the transport notebooks.
+COORD_REF_RE = re.compile(
+    r"(?i:\b(?:epic|see|part\s+of)\s*#)"
+    r"|(?<![\w\\/.-])lane(?![\w-])(?!\s+(?:interne|enti[eè]re|de\s+(?:routage|redistribution))\b)"
+    r"|\bcross-lane\b"
+    r"|\b(?i:lane)\s*:?\s*[`*]*(?:myia-|po-\d|ai-\d)")
 # The typographic apostrophe is the same note (22/11, CoursIA#28104: « Carnet issu de
 # l’EPIC #26534. » refused for its U+2019 alone).
 PROVENANCE_RE = re.compile(r"Carnet issu de l['’]EPIC #\d+")
+# The producer talking about what it was handed, not about the lesson. PyDS-01-CSharp reached
+# learners with « NumPy C# : cible non disponible dans l’arbre fourni » in its first cell and
+# the same remark in its last one (reported by the CoursIA coordinator, 22/12); three twins of
+# Complexity-03c name « le brief ». « l'arbre fournit » is a verb: the word boundary spares it.
+BUILD_NOTE_RE = re.compile(r"\barbre\s+fourni\b|\bcible\s+non\s+disponible\b|\bpar\s+le\s+brief\b", re.I)
 
 
 def strip_coord_refs(text: str) -> tuple[str, int]:
@@ -7000,7 +7836,9 @@ def last_md_index(cells: list) -> int:
 def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
     """Coordination references on BUILD-CHANGED cells — the coord-refs gate's own rule
     (delta-judged; the footer note in the last markdown cell is legit). Shared by
-    run_gates and the in-session prose round, which can still repair them."""
+    run_gates and the in-session prose round, which can still repair them.
+    A remark about the files the producer was handed (BUILD_NOTE_RE) counts too, unless
+    the twin's cell at the same index already says it (a graph lesson may hand out a tree)."""
     last_md = last_md_index(built_cells)
     hits: list[dict] = []
     for i, c in enumerate(built_cells):
@@ -7008,7 +7846,12 @@ def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
         if i < len(src_cells) and txt == _text(src_cells[i].get("source")):
             continue                      # untouched by the build
         m = COORD_REF_RE.search(txt)
-        if m and not (i == last_md and PROVENANCE_RE.search(txt)):
+        if m and i == last_md and PROVENANCE_RE.search(txt):
+            m = None
+        if not m and not (i < len(src_cells)
+                          and BUILD_NOTE_RE.search(_text(src_cells[i].get("source")))):
+            m = BUILD_NOTE_RE.search(txt)
+        if m:
             hits.append({"cell": i, "cell_type": c.get("cell_type"),
                          "excerpt": txt[max(0, m.start() - 60):m.end() + 60]})
     return hits
@@ -7704,6 +8547,11 @@ def prose_anchor_gate(repo: Path, src_nb: Path, built_nb: Path) -> dict:
                                         if f["cell"] is not None})[:10],
                        "flagged": len(findings), "source_flagged": len(src),
                        "anchored_by_section": len(held),
+                       # Unproven in the twin too: its stock, so nothing blocks, but a port
+                       # that keeps the twin's measure states what it never printed.
+                       "inherited": [f"cellule {f.get('markdown_cell')} : « {str(f.get('raw')).strip()} »"
+                                     for f in built if f not in new and f not in held]
+                       [:REPO_GUARD_FINDINGS_MAX],
                        "findings": findings[:REPO_GUARD_FINDINGS_MAX]}}
 
 
@@ -7730,16 +8578,19 @@ def repo_guard_gates(repo: Path, rel: str, built_nb: Path, scratch: Path) -> lis
 
 
 def _shows_unit_result(cell: dict) -> bool:
-    """True when the cell's only displayed value is the unit `()` — an execute_result whose
-    data is text/plain `()` and nothing else. evcxr emits it whenever a cell ENDS with a
-    block (`for`/`while`/`if`/`{…}`) without a trailing `;` (measured 21/11)."""
+    """True when the cell displays the unit `()` — an execute_result whose text/plain is `()`,
+    alone or beside a figure. evcxr emits it whenever a cell ENDS with a block
+    (`for`/`while`/`if`/`{…}`) without a trailing `;` (measured 21/11). Beside a figure it is
+    the same defect: 14 cells drew an SVG and `()`, 53 drew an SVG alone (22/12), and the
+    verifier refused two ports for it while this gate read green."""
     if cell.get("cell_type") != "code":
         return False
     for o in cell.get("outputs") or []:
         if not isinstance(o, dict) or o.get("output_type") != "execute_result":
             continue
         data = o.get("data") or {}
-        if set(data) <= {"text/plain"} and _text(data.get("text/plain")).strip() == "()":
+        if (all(k == "text/plain" or k.startswith("image/") for k in data)
+                and _text(data.get("text/plain")).strip() == "()"):
             return True
     return False
 
@@ -7987,6 +8838,8 @@ def run_gates(src_nb: Path, built_nb: Path, create_mode: bool = False,
                                      spec_ref=spec_ref)
         if conf is not None:
             gates.append(conf)
+            gates.append(rust_hygiene_gate(src_nb, built_nb))
+            gates.extend(rust_figures_gates(src_nb, built_nb))
     if create_mode and rel and _norm_rel(rel).endswith("-CSharp.ipynb") \
             and (spec_body is None or SPEC_ASKS_SVG_RE.search(spec_body)):
         # C# only: the measured rejects (28/11) were all C#; Rust ports answer to
@@ -8020,6 +8873,82 @@ def _spec_ref(args, issue: dict | None = None) -> str | None:
     return f"#{num}" if num else None
 
 
+def _rust_hygiene():
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_rust_hygiene.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_rust_hygiene", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def seal_rust_tails(nb_path: Path, rec: dict, stage: str) -> list[int]:
+    """Before an execution of a port in creation mode: `;` after the last block of a Rust cell
+    when that block is worth `()`. The gate `unit-result` asked the model for that one
+    character, a paid round at a time, and grains still died on it (22/12: #33659 after its
+    repair rounds; #33656, #33658 and #33660 at the verifier, the `()` beside a figure).
+    An edited notebook is left alone: its other cells are not ours to touch."""
+    if not rec.get("create_mode"):
+        return []
+    try:
+        if (_kernel_language(nb_path) or "").lower() != "rust":
+            return []
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cells = _rust_hygiene().seal_unit_tails(nb)
+        if cells:
+            nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
+                               encoding="utf-8")
+            rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
+        return cells
+    except (OSError, ValueError) as e:
+        rec.setdefault("unit_tails", []).append(
+            {"stage": stage, "error": f"{type(e).__name__}: {e}"[:200]})
+        return []
+
+
+def rust_hygiene_gate(src_nb: Path, built_nb: Path) -> dict:
+    """Block reproducible review defects in executed Rust ports."""
+    try:
+        mod = _rust_hygiene()
+        # Literal matches include legitimate budgets and arithmetic constants.
+        blocking = mod.read_findings(src_nb, built_nb,
+                                     rules={"python-banner", "failing-macro"})
+    except Exception as e:
+        return {"gate": "rust-hygiene", "ok": True,
+                "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+    return {"gate": "rust-hygiene", "ok": not blocking,
+            "detail": {"measured": True,
+                       "cells": sorted({f["cell"] for f in blocking})[:10],
+                       "findings": blocking[:REPO_GUARD_FINDINGS_MAX]}}
+
+
+def rust_figures_gates(src_nb: Path, built_nb: Path) -> list[dict]:
+    """Measure figures and lesson defects; a checker crash is explicitly unmeasured."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "nb_coder_figures", Path(__file__).with_name("nb_coder_figures.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        source = json.loads(src_nb.read_text(encoding="utf-8"))
+        built = json.loads(built_nb.read_text(encoding="utf-8"))
+        groups = [mod.figure_findings(built), mod.lesson_findings(source, built)]
+    except Exception as e:
+        return [{"gate": name, "ok": True,
+                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
+                for name in ("rust-figures", "rust-lessons")]
+    result = []
+    for name, findings in zip(("rust-figures", "rust-lessons"), groups):
+        blocking = [f for f in findings if f.get("blocking", True)]
+        reserves = [f for f in findings if not f.get("blocking", True)]
+        result.append({"gate": name, "ok": not blocking,
+                       "detail": {"measured": True,
+                                  "cells": sorted({f["cell"] for f in blocking})[:10],
+                                  "findings": blocking[:REPO_GUARD_FINDINGS_MAX],
+                                  "reserves": reserves[:REPO_GUARD_FINDINGS_MAX]}})
+    return result
+
+
 def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = None,
                           spec_ref: str | None = None) -> dict | None:
     """Stage-3 gate for a Rust port of a Python twin (CoursIA c0018, 21/11): the
@@ -8041,8 +8970,9 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         return None
     try:
         nbci = _load_integrate_module()
-        divs = nbci.conformance_divergences(src_nb, built_nb, spec_body=spec_body,
-                                            spec_ref=spec_ref)
+        reading = nbci.conformance_reading(src_nb, built_nb, spec_body=spec_body,
+                                           spec_ref=spec_ref)
+        divs, compared = reading["divergences"], reading["compared"]
     except Exception as e:  # the gate measures, it never crashes a build
         return {"gate": "rust-conformance", "ok": True,
                 "detail": {"measured": False, "error": f"{type(e).__name__}: {e}"[:300]}}
@@ -8050,16 +8980,43 @@ def rust_conformance_gate(src_nb: Path, built_nb: Path, spec_body: str | None = 
         spec_tolerances = len(nbci.parse_spec_tolerances(spec_body) or {})
     except Exception:  # unknown is recorded as unknown, never read as 0
         spec_tolerances = None
-    detail = {"measured": True,
+    detail = {"measured": compared > 0,      # nothing compared is not an agreement
+              "compared": compared,
               "spec_tolerances": spec_tolerances,
               "cells": sorted({d["cell"] for d in divs})[:10],
-                       "findings": [{"cell": d["cell"],
-                                     "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
+              "findings": [{"cell": d["cell"],
+                            "text": f"cellule {d['cell']} ({d['id']}) : {d['text']}"}
                                     for d in divs][:REPO_GUARD_FINDINGS_MAX]}
+    if not compared:
+        detail["note"] = ("aucune cellule comparée : le jumeau Python n'a pas de sortie "
+                          "de texte à comparer")
     if divs and spec_tolerances == 0:
         detail["cause"] = EMPTY_TOLERANCES_CAUSE
         detail["remedy"] = EMPTY_TOLERANCES_REMEDY
+    # Last on purpose: a reader that dumps the detail and cuts it (the release cause)
+    # keeps the same head as before the complete outputs were recorded (18/12).
+    full = conformance_full_rows(divs)
+    if full:
+        detail["full"] = full
     return {"gate": "rust-conformance", "ok": not divs, "detail": detail}
+
+
+def conformance_full_rows(divs: list) -> list[dict]:
+    """`detail.full` of the rust-conformance gate: the COMPLETE outputs of each failing
+    cell the integrate module attached to its divergences (`full`: bounded per side, the
+    first failing cells only), one row per cell."""
+    out: list[dict] = []
+    seen: set = set()
+    for d in divs or []:
+        full = d.get("full") if isinstance(d, dict) else None
+        if not isinstance(full, dict) or d.get("cell") in seen:
+            continue
+        seen.add(d.get("cell"))
+        out.append({"cell": d.get("cell"), "python": str(full.get("python") or ""),
+                    "rust": str(full.get("rust") or ""),
+                    "python_chars": full.get("python_chars"),
+                    "rust_chars": full.get("rust_chars")})
+    return out
 
 
 # The kernel's own extension-loading notice, one line per loaded package:
@@ -8294,6 +9251,35 @@ def identity_line(identity: dict | None) -> str:
     return head
 
 
+def warm_worktree(nbci, path: Path) -> dict:
+    """`nb_coder_integrate.warm_worktree`, whose failure is recorded and stops nothing."""
+    try:
+        return nbci.warm_worktree(path)
+    except Exception as e:                        # an optimisation, never a blocker
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def warm_worktree_beside(args, rec: dict):
+    """The delivery's files read while the model verifies (`nb_coder_integrate.warm_worktree`).
+
+    Once per run, and only when this run can deliver. Returns the thread to join before
+    anything moves the worktree, or None. The verifier takes minutes and the read seconds:
+    the join costs nothing."""
+    stages = rec.get("stages") or {}
+    if (getattr(args, "max_stage", None) or 0) < 5 or "worktree_warm" in stages:
+        return None
+    path = Path((stages.get("worktree") or {}).get("path") or "")
+    if path == Path("") or not path.is_dir():
+        return None
+    stages["worktree_warm"] = out = {}
+
+    nbci = _load_integrate_module()
+    thread = threading.Thread(target=lambda: out.update(warm_worktree(nbci, path)),
+                              name="worktree-warm", daemon=True)
+    thread.start()
+    return thread
+
+
 def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
                   prior: dict | None = None) -> None:
     """Stage 4 — the independent verifier runs as a SEPARATE process and agent
@@ -8331,6 +9317,7 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         prior_p.write_text(json.dumps(prior, ensure_ascii=False), encoding="utf-8")
         cmd += ["--prior", str(prior_p)]
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}   # the child prints non-ASCII JSON
+    warming = warm_worktree_beside(args, rec)
     t0 = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
@@ -8338,6 +9325,9 @@ def stage4_verify(args, rec: dict, src_nb: Path, built_nb: Path, out_dir: Path,
         rc, out = p.returncode, (p.stdout or p.stderr or "")
     except subprocess.TimeoutExpired:
         rc, out = 2, "verify subprocess timeout"
+    finally:
+        if warming:
+            warming.join()
     entry: dict = {"rc": rc, "agent": args.verifier_agent,
                    "elapsed_s": round(time.time() - t0, 1), "tail": out.strip()[-1500:]}
     if stale:
@@ -8394,11 +9384,126 @@ _GIT_IDENTITY = ("-c", "user.name=nb-coder",
                  "-c", "user.email=nb-coder@nb-coder.invalid")
 
 
+def _lane_trailers(lane: str) -> str:
+    """The trailers of every commit the driver writes, in this order: the lane
+    signature (`Lane: <machine[:workspace]>`, the fleet convention -- the CoursIA
+    reviewer reads a branch commit by commit), then the assistant attribution.
+    20/12, measured on five delivered PRs (CoursIA#32892, #33101, #33087, #33163,
+    #32833): the notebook commit of a first delivery and the commit of a
+    post-delivery revision ended with the lone `Co-Authored-By`, while the reseal
+    commit of the same branch carried both. A published commit is never amended
+    (no force-push on a shared branch): the signature has to be there at the
+    first write."""
+    return (f"Lane: {lane}\n"
+            "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+
+
 def _git(wt: Path, *git_args: str, timeout: int = 300,
          env: dict | None = None) -> tuple[int, str]:
     p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=timeout, env=env)
     return p.returncode, (p.stdout or p.stderr).strip()
+
+
+def _git_both(wt: Path, *git_args: str, timeout: int = 300,
+              env: dict | None = None) -> tuple[int, str]:
+    """`_git` answering BOTH streams concatenated (review c0377, point 3).
+
+    A push git rejects writes `! [rejected] ... (non-fast-forward)` to STDERR while the
+    pre-push hook (`git lfs pre-push`) writes its chatter to STDOUT: `stdout or stderr`
+    kept the chatter and masked the rejection, and stage 5 classified the failure a plain
+    pr-revision-push-failed. Only the push reads this: the call sites that PARSE a git
+    answer keep `_git`'s single-stream contract."""
+    p = subprocess.run(["git", "-C", str(wt), *git_args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout, env=env)
+    return p.returncode, (p.stdout + "\n" + p.stderr).strip()
+
+
+# ------------------------------------------------ fetches in a repository others fetch too
+# Measured 20/12 on grain #33070 (CoursIA#33087), twice in one morning. The repo's `.git`
+# is shared by every driver worktree, the feeder, the drift sweep and other lanes, which
+# fetch it every 2-8 min:
+#   - 06:33:49Z a foreign `fetch origin main` finished between the revision preflight's own
+#     fetch and its read of FETCH_HEAD: the preflight read the tip of main for the PR
+#     branch's and refused a revision whose head had not moved
+#     (`refused-pr-revision-head-moved:1d90b098...`, 30 s, no spend);
+#   - 07:09:52Z another one held `refs/remotes/origin/main` when stage 5 fetched it
+#     ("cannot lock ref ... is at 134fe005 but expected 2426dacc"): the drift of an
+#     APPROVED build read `unmeasured` (`refused-pr-revision-drift-unmeasured`) after
+#     10 min 43 s of kernel, gates and verifier.
+# FETCH_HEAD is never read again (a revision's PR head is fetched into a ref this driver
+# owns); a revision's drift is measured against `refs/nb_coder/main`, the harness's own
+# copy of main; a fetch that loses a lock race is made again, seconds later.
+FETCH_LOCK_MARKERS = ("cannot lock ref", ".lock", "file exists")
+FETCH_ATTEMPTS = 3
+FETCH_PAUSE_S = 2.0
+NB_MAIN_REF = "refs/nb_coder/main"
+
+
+def fetch_is_lock_contention(out: str) -> bool:
+    """`git fetch`'s output when ANOTHER process held a ref it had to write."""
+    low = (out or "").lower()
+    return any(marker in low for marker in FETCH_LOCK_MARKERS)
+
+
+def _git_fetch(wt: Path, *git_args: str, timeout: int = 300, env: dict | None = None,
+               attempts: int = FETCH_ATTEMPTS, pause: float = FETCH_PAUSE_S) -> tuple[int, str]:
+    """`git fetch` through `_git`, made again while it loses a lock race: `attempts` in
+    all, `pause` seconds before the second, doubling. Any other failure is final. The
+    output of a fetch that needed more than one says how many it took."""
+    rc, out = _git(wt, "fetch", *git_args, timeout=timeout, **_env_kw(env))
+    tried, wait = 1, pause
+    while rc != 0 and fetch_is_lock_contention(out) and tried < attempts:
+        time.sleep(wait)
+        tried, wait = tried + 1, wait * 2
+        rc, out = _git(wt, "fetch", *git_args, timeout=timeout, **_env_kw(env))
+    return rc, f"{out} [fetch attempts: {tried}]" if tried > 1 else out
+
+
+def pr_head_ref(number) -> str:
+    """The ref a revision's PR head is fetched into: this driver's own, one per PR."""
+    return f"refs/nb_coder/pr-{int(number)}/head"
+
+
+_CREDENTIALS_IN_URL_RE = re.compile(r"(://)[^/\s@]+@")
+
+
+def _git_blob_detail(wt: Path, spec: str, timeout: int = 120,
+                     env: dict | None = None) -> tuple[bytes | None, str]:
+    """The raw bytes of `<rev>:<path>` in the worktree's repository, and why git could not
+    read them: `(bytes, "")`, or `(None, <state>)`. Three states, never one blank
+    (review NanoClaw on ms#2294, 21/12): `absent:<git's first line>` -- the path is not in
+    that revision, nothing to relaunch, something to correct; `git-error:<git's first
+    line>` -- anything else git said (a promisor remote it could not reach, a directory
+    that is no repository); `timeout` -- no answer in `timeout` seconds (a partial clone
+    fetches a missing blob on demand): the one to relaunch. The operator reads the detail
+    in the refusal to know which. Bytes, never `_git`'s text: a notebook's line endings
+    are part of its bytes, and the text mode translates them. `env` is the fetch's
+    environment (`git_auth_env`)."""
+    try:
+        p = subprocess.run(["git", "-C", str(wt), "cat-file", "blob", spec],
+                           capture_output=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return None, f"timeout:git cat-file gave no answer in {timeout} s"
+    except OSError as e:
+        return None, f"git-error:{type(e).__name__}"
+    if p.returncode == 0:
+        return p.stdout, ""
+    err = (p.stderr or b"").decode("utf-8", "replace")
+    first = _CREDENTIALS_IN_URL_RE.sub(
+        r"\1***@", next((ln.strip() for ln in err.splitlines() if ln.strip()), ""))[:200]
+    low = err.lower()
+    state = ("absent" if any(k in low for k in ("does not exist", "not a valid object name",
+                                                "exists on disk, but not in"))
+             else "git-error")
+    return None, f"{state}:{first}" if first else state
+
+
+def _git_blob(wt: Path, spec: str, timeout: int = 120,
+              env: dict | None = None) -> bytes | None:
+    """The raw bytes of `<rev>:<path>`, None when git cannot read them -- `_git_blob_detail`
+    says why."""
+    return _git_blob_detail(wt, spec, timeout, env)[0]
 
 
 # Measured 29/11 on CoursIA#29186: a revision round was built, re-executed and APPROVED in
@@ -8710,6 +9815,81 @@ def _env_kw(env: dict | None) -> dict:
 
 
 PUSH_TIMEOUT_S = 900
+PUSH_KEEP_HOOK_ENV = "NBCODER_PUSH_KEEP_HOOK"
+LFS_HOOK_GUARD = "command -v git-lfs >/dev/null 2>&1 || {"
+LFS_HOOK_CALL = 'git lfs pre-push "$@"'
+
+
+def _push_git(wt: Path, *args: str, timeout: int = 120, input_text: str | None = None) -> str:
+    """One LOCAL git reading for the pre-push hook decision (never reaches origin).
+    It does not go through `_git`: the tests of `_push_branch` patch that one to count
+    the calls that reach origin. Raises on any non-zero rc: the caller fails closed."""
+    p = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=timeout,
+                       input=input_text)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout or "").strip()[:200])
+    return p.stdout
+
+
+def _is_stock_lfs_hook(text: str) -> bool:
+    """True for the hook `git lfs install` writes and nothing else: two significant
+    lines, the look-up of git-lfs and the call to `git lfs pre-push`. Any other
+    pre-push hook is left to run."""
+    lines = [l.strip() for l in text.splitlines()
+             if l.strip() and not l.strip().startswith("#")]
+    return (len(lines) == 2 and lines[0].startswith(LFS_HOOK_GUARD)
+            and lines[1] == LFS_HOOK_CALL)
+
+
+def _push_skips_lfs_hook(wt: Path, branch: str) -> tuple[bool, str]:
+    """Whether `git push` may carry `--no-verify` (ms#2312, measured 21/12 on CoursIA).
+
+    CoursIA's `pre-push` is the stock Git-LFS hook, `.gitattributes` routes `*.pt` and
+    `*.pkl` to LFS, and a lane branch holds neither. The hook still ran on an object
+    store of 34 260 packs (#33320: two `pr-push-failed`, `push timed out after 900 s`,
+    at 09:23Z and 09:45Z; #32903: the revision's driver push spent ~15 min in the hook
+    and its update was then rejected). With nothing to upload the hook has nothing to
+    do, and it is skipped only then: (1) the hook file is the stock one, (2) no path
+    of any commit the push carries is `filter=lfs`.
+    Anything unreadable, any other hook, any LFS path: the hook runs, as before.
+    `NBCODER_PUSH_KEEP_HOOK` (any non-empty value) keeps it unconditionally."""
+    if os.environ.get(PUSH_KEEP_HOOK_ENV):
+        return False, f"{PUSH_KEEP_HOOK_ENV} set"
+    try:
+        hooks = _push_git(wt, "rev-parse", "--git-path", "hooks").strip()
+        hooks_dir = Path(hooks) if hooks and os.path.isabs(hooks) else (wt / hooks)
+        hook = hooks_dir / "pre-push"
+        if not hooks or not hook.is_file():
+            return False, "no pre-push hook"
+        if not _is_stock_lfs_hook(hook.read_text(encoding="utf-8", errors="replace")):
+            return False, "the pre-push hook is not the stock Git-LFS one"
+        hex40 = re.compile(r"^[0-9a-f]{40}$")
+        try:
+            base = _push_git(wt, "rev-parse", "--verify", "-q",
+                             f"refs/remotes/origin/{branch}^{{commit}}").strip()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            base = ""
+        if not hex40.match(base):
+            main = _push_git(wt, "rev-parse", "--verify", "-q",
+                             "refs/remotes/origin/main^{commit}").strip()
+            base = _push_git(wt, "merge-base", "HEAD", main).strip()
+        if not hex40.match(base):
+            return False, "push range unreadable"
+        out = _push_git(wt, "log", "--format=", "--name-only", "--no-renames",
+                        f"{base}..HEAD")
+        paths = sorted({l.strip() for l in out.splitlines() if l.strip()})
+        if not paths:
+            return True, "no path changed in the commits pushed"
+        attrs = _push_git(wt, "check-attr", "-z", "filter", "--stdin",
+                          input_text="\0".join(paths) + "\0")
+        fields = attrs.split("\0")
+        lfs = [fields[i] for i in range(0, len(fields) - 2, 3) if fields[i + 2] == "lfs"]
+        if lfs:
+            return False, f"LFS-filtered path in the push: {lfs[0]}"
+        return True, f"{len(paths)} changed path(s), none LFS-filtered"
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"hook decision unreadable: {exc}"
 
 
 def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
@@ -8721,6 +9901,8 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
     grain whose notebook was built AND approved. A timed-out push is judged by the remote,
     not the timer: if origin's branch already points at HEAD the push landed and stage 5
     goes on; otherwise it is a plain push failure, recorded, never a crash.
+    When the hook is the stock Git-LFS one and the pushed commits carry no LFS-filtered
+    path, the push runs `--no-verify`: the hook has nothing to upload (ms#2312, 21/12).
 
     `lease` is the full sha of the commit a PREVIOUS attempt of the same grain pushed
     (a resume from `pr-create-failed`, #1885 review). The push then carries
@@ -8730,10 +9912,15 @@ def _push_branch(wt: Path, branch: str, timeout: int = PUSH_TIMEOUT_S,
 
     `env` (29/11, ``git_auth_env``) is the environment of the two calls that reach origin:
     the push, and the ls-remote that judges a timed-out one. None inherits the driver's."""
+    skip, why = _push_skips_lfs_hook(wt, branch)
+    note = f"[push] pre-push hook skipped (--no-verify): {why}" if skip else ""
     extra = [f"--force-with-lease=refs/heads/{branch}:{lease}"] if lease else []
+    if skip:
+        extra.append("--no-verify")
     try:
-        return _git(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
-                    **_env_kw(env))
+        rc, out = _git_both(wt, "push", "-u", *extra, "origin", branch, timeout=timeout,
+                            **_env_kw(env))
+        return rc, (out + ("\n" + note if note else ""))
     except subprocess.TimeoutExpired:
         pass
     try:
@@ -8880,6 +10067,21 @@ def grain_tag(tier: str, lane: str, genre: str = "notebook-python",
     return f"{head} — prev: {prev}"
 
 
+def replayed_cells(rec: dict) -> str:
+    """How much of the notebook the kernel ran, for the PR body. « code réexécuté : 0 » (the
+    number of UNREVISED cells whose output moved) read as « nothing was run » (review of
+    CoursIA#33101 and #33087, 22/12)."""
+    last = (rec.get("operator_revisions") or [{}])[-1]
+    if last.get("exec") == "kept-markdown-only":
+        return "aucun, seule la prose change ; les sorties sont celles de l'exécution précédente"
+    runs = [e for e in rec.get("execution") or [] if isinstance(e, dict)]
+    if not runs:
+        return "non mesuré"
+    bad = sum(not e.get("ok") for e in runs)
+    return (f"{len(runs)} cellules de code exécutées dans l'ordre sur un noyau neuf, "
+            f"{bad} en erreur")
+
+
 def default_pr_branch(issue_n: int, notebook: str) -> str:
     """`nbcoder/auto-<issue>-<notebook stem>-<6 hex>`: one branch per GRAIN.
 
@@ -8938,6 +10140,70 @@ def held_branch(repo: Path, branch: str) -> dict | None:
             "commits_ahead": ahead}
 
 
+def set_aside_own_commits(repo: Path, branch: str, since: str) -> dict:
+    """Rename a local delivery branch out of the way of an operator's repair, commits kept.
+
+    A red integration keeps its commits on the local delivery branch, unpushed. The repair
+    that follows (`--revise-from` + `--operator-cells`) rebuilds that delivery whole, and
+    was refused before any call because the branch was still there: `refused-branch-held:local`
+    on a first delivery, `refused-pr-revision-local-branch-mismatch` on a delivered PR
+    (22/12, CoursIA#33574 and #33570, both moved by hand). The gesture the refusal told the
+    operator to make is made here: `git branch -m <branch> <branch>-kept-<head>`.
+
+    Only when every commit past `since` (and past origin/main) carries the harness's own
+    author and no remote-tracking ref holds the tip; anything else, and anything git cannot
+    answer, is left where it is with the reason. Nothing is deleted."""
+    ref = f"refs/heads/{branch}"
+    rc, head = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+    head = head.strip()
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return {"ok": False, "reason": "local-ref-unreadable"}
+    rc, out = _git(repo, "log", "--format=%an", ref, "--not", since, "origin/main")
+    authors = [a.strip() for a in out.splitlines() if a.strip()]
+    if rc != 0:
+        return {"ok": False, "reason": "commits-unreadable", "head": head}
+    foreign = sorted(set(authors) - {_load_integrate_module().HARNESS_AUTHOR})
+    if foreign:
+        return {"ok": False, "reason": "foreign-commits", "head": head, "authors": foreign[:5]}
+    rc, out = _git(repo, "for-each-ref", "--contains", head, "--format=%(refname)",
+                   "refs/remotes")
+    if rc != 0 or (out.strip() and authors):
+        return {"ok": False, "reason": "on-a-remote" if rc == 0 else "remotes-unreadable",
+                "head": head}
+    kept = f"{branch}-kept-{head[:10]}"
+    rc, out = _git(repo, "branch", "-m", branch, kept)
+    if rc != 0:
+        return {"ok": False, "reason": f"rename-failed:{out.strip()[:120]}", "head": head}
+    _git(repo, "branch", "--unset-upstream", kept)      # its upstream is the live branch's
+    return {"ok": True, "branch": branch, "kept": kept, "head": head, "commits": len(authors)}
+
+
+def leave_kept_branch(wt_path: Path, branch: str, head: str) -> dict | None:
+    """Detach the grain's worktree at `head` when it stands on commits set aside.
+
+    `set_aside_own_commits` renames the branch, and a worktree that has it checked out
+    follows the rename: it still stands on the commits of the red integration, and the
+    revision was refused one step later (`refused-pr-revision-worktree-mismatch`, 22/12,
+    CoursIA#33570). Only a clean worktree whose HEAD is exactly the tip of
+    `<branch>-kept-<head>` is moved: that branch keeps every commit the move leaves.
+    None = not that case, nothing done."""
+    rc, actual = _git(wt_path, "rev-parse", "HEAD")
+    actual = actual.strip()
+    if rc != 0 or actual == head or not re.fullmatch(r"[0-9a-f]{40}", actual):
+        return None
+    kept = f"{branch}-kept-{actual[:10]}"
+    rc, tip = _git(wt_path, "rev-parse", "--verify", "--quiet", f"refs/heads/{kept}")
+    if rc != 0 or tip.strip() != actual:
+        return None
+    rc, dirty = _git(wt_path, "status", "--porcelain")
+    if rc != 0 or dirty.strip():
+        return {"ok": False, "kept": kept, "reason": "dirty" if rc == 0 else "status-unreadable"}
+    rc, out = _git(wt_path, "checkout", "-q", "--detach", head)
+    if rc != 0:
+        return {"ok": False, "kept": kept, "reason": f"checkout-failed:{out.strip()[:120]}"}
+    return {"ok": True, "kept": kept, "from": actual, "to": head}
+
+
 def pr_title(issue_n: int, desc: str, create_mode) -> str:
     """House form. A creation (port or spec twin) ADDS a notebook: `Add(notebooks,…)`.
     Titling a port `Fix(notebooks,…) — portage` was a maintainer Concern on CoursIA#27598."""
@@ -8978,6 +10244,16 @@ def _load_drift_module():
     return mod
 
 
+def _load_front_matter_module():
+    """nb_coder_front_matter.py, loaded by path like the drift module."""
+    import importlib.util
+    path = Path(__file__).with_name("nb_coder_front_matter.py")
+    spec = importlib.util.spec_from_file_location("nb_coder_front_matter", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def stage5_base_rev(wt_path: Path, rec: dict) -> str:
     """The revision the port was BUILT on: the worktree head its trace recorded.
 
@@ -8996,7 +10272,7 @@ def stage5_base_rev(wt_path: Path, rec: dict) -> str:
 
 def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
                         base_rev: str = "HEAD", old_blob: str | None = None,
-                        env: dict | None = None) -> dict:
+                        env: dict | None = None, main_rev: str = "origin/main") -> dict:
     """Did the port's source twin move on origin/main since the port was built?
 
     22/11, CoursIA main red for every open PR: #27805 ported Sudoku-07-Norvig while
@@ -9020,11 +10296,20 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     24/11: a source twin that did NOT move no longer pins the branch to the
     build base -- `none` starts it on the fetched origin/main too
     (`_stage5_base_refresh`). Under ``rebase=False`` nothing moves here: stage 5
-    makes that same move itself, after the measure, on a first run."""
-    rc_f, out_f = _git(wt_path, "fetch", "-q", "origin", "main", **_env_kw(env))
+    makes that same move itself, after the measure, on a first run.
+    ``main_rev`` is the ref main is fetched into and measured against: a post-delivery
+    revision, whose branch is the PR head and never origin/main, reads the harness's own
+    `NB_MAIN_REF` -- `refs/remotes/origin/main` is rewritten by every fetch of the shared
+    repository, and a lock race on it cost an approved build its measure (20/12)."""
+    if main_rev == "origin/main":
+        rc_f, out_f = _git_fetch(wt_path, "-q", "origin", "main", env=env)
+    else:
+        rc_f, out_f = _git_fetch(wt_path, "-q", "origin", f"+refs/heads/main:{main_rev}",
+                                 env=env)
     try:
         drift = _load_drift_module().source_drift(wt_path, base_rev, src_twin,
-                                                  old_blob=old_blob)
+                                                  main_rev=main_rev, old_blob=old_blob)
+        drift["main_rev"] = main_rev
     except Exception as e:  # never a blocker on an instrument failure
         return {"drift": "unmeasured", "error": f"{type(e).__name__}: {e}"[:300]}
     if rc_f != 0:
@@ -9037,6 +10322,31 @@ def stage5_source_drift(wt_path: Path, src_twin: str, rebase: bool = True,
     elif rebase and drift.get("drift") == "none":
         drift["base_refresh"] = _stage5_base_refresh(wt_path)
     return drift
+
+
+# The drifts stage 5 delivers nothing on: the port is stale, only a new port answers them.
+STALE_SOURCE_DRIFTS = ("structure", "code", "deleted")
+
+
+def delivery_source_drift(wt_path: Path, rec: dict, src_twin: str,
+                          env: dict | None = None) -> tuple[dict, str]:
+    """(drift of the source twin, revision it is measured from), as the delivery reads it.
+
+    One reading for the two places that decide on it: stage 5, and a resume before it
+    pays for a kernel run and a verifier call. Measured FROM the source the port is
+    aligned with, never from wherever a previous attempt left the worktree: that
+    attempt's main blob when it delivered an already-grafted build (stages.pr_resume
+    carries it), else the build's base, the head the trace recorded (stage5_base_rev).
+    It moves nothing (rebase=False)."""
+    stages = rec.get("stages") or {}
+    pr_revision = stages.get("pr_revision")
+    base_rev = stage5_base_rev(wt_path, rec)
+    old_blob = (pr_revision or stages.get("pr_resume") or {}).get("main_blob")
+    drift = stage5_source_drift(wt_path, src_twin, rebase=False, base_rev=base_rev,
+                                old_blob=old_blob,
+                                main_rev=NB_MAIN_REF if pr_revision else "origin/main",
+                                **_env_kw(env))
+    return drift, base_rev
 
 
 def _stage5_base_refresh(wt_path: Path) -> dict:
@@ -9067,26 +10377,38 @@ def _stage5_base_refresh(wt_path: Path) -> dict:
     return rec
 
 
+def _serialisation_forms():
+    """The serialisations the harness writes a notebook with, in the order they are tried:
+    `json.dumps` keywords for each indent (1, 2, compact) x keys sorted or not x ASCII
+    escapes or not -- twelve. One list for `_nb_style` and `_cells_span`, so the style a
+    build is rewritten in and the styles a delivered file is read in cannot drift apart.
+    `json.dumps(nb)`'s own default separators (", ", ": ") are NOT among them: a delivered
+    file written that way is refused by `_cells_span` (`delivered-format`, fail-closed),
+    it never was a file the harness reproduces."""
+    for indent in (1, 2, None):
+        for sort_keys in (True, False):
+            for ascii_ in (False, True):
+                kw = {"indent": indent, "sort_keys": sort_keys, "ensure_ascii": ascii_}
+                if indent is None:
+                    kw["separators"] = (",", ":")
+                yield kw
+
+
 def _nb_style(text: str, nb: dict) -> dict:
     """How a notebook file was serialised, found by round-trip: the style whose
     re-serialisation of the parsed notebook gives back its own text. A rewrite then
     differs from the file only by what was changed in it, never by indent, key order,
     escapes or a trailing newline. Falls back to nbformat's own style."""
-    for indent in (1, 2, None):
-        for sort_keys in (True, False):
-            for ascii_ in (False, True):
-                for tail in ("\n", ""):
-                    kw = {"indent": indent, "sort_keys": sort_keys, "ensure_ascii": ascii_}
-                    if indent is None:
-                        kw["separators"] = (",", ":")
-                    if json.dumps(nb, **kw) + tail == text:
-                        return {"kw": kw, "tail": tail}
+    for kw in _serialisation_forms():
+        for tail in ("\n", ""):
+            if json.dumps(nb, **kw) + tail == text:
+                return {"kw": kw, "tail": tail}
     return {"kw": {"indent": 1, "sort_keys": True, "ensure_ascii": False}, "tail": "\n"}
 
 
 def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
                           built_nb: Path, base_rev: str = "HEAD",
-                          old_blob: str | None = None) -> dict:
+                          old_blob: str | None = None, main_rev: str = "origin/main") -> dict:
     """Copy into the built port the markdown cells its source twin gained on origin/main.
 
     Admitted only by `graft_markdown` (the port is cell-aligned with the source it was
@@ -9104,8 +10426,9 @@ def stage5_graft_markdown(wt_path: Path, src_twin: str, drift: dict,
         port = json.loads(text)
         old_nb = ((mod.blob_notebook(wt_path, old_blob) if old_blob else None)
                   or mod.notebook_at(wt_path, base_rev, src_twin))
+        # the fresh source is read where `stage5_source_drift` measured it
         res = mod.graft_markdown(port, old_nb,
-                                 mod.notebook_at(wt_path, "origin/main", src_twin))
+                                 mod.notebook_at(wt_path, main_rev, src_twin))
         if res.get("error"):
             return {"ok": False, "error": res["error"]}
         cells, already = res.pop("cells"), res.pop("already")
@@ -9151,6 +10474,45 @@ def operator_revision_pr_lines(entries) -> str:
     return "".join(out)
 
 
+def conformance_pr_lines(conf: dict | None) -> list[str]:
+    """The lines of a PR body about the conformance entry of a Rust port."""
+    conf, lines = conf or {}, []
+    if conf.get("todo") and conf.get("file"):
+        cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
+              "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
+            else ", pas de jumeau C#"
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` "
+                     f"{'régénérée depuis les sorties révisées' if conf.get('regenerated') else 'écrite'} : "
+                     f"{conf.get('measures', 0)} mesures, dont "
+                     f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
+        for d in (conf.get("spec_absent") or [])[:8]:
+            lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
+        for d in (conf.get("spec_masked") or [])[:8]:
+            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
+                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
+        for d in (conf.get("divergences") or [])[:5]:
+            lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
+    elif conf.get("file") and conf.get("why"):
+        lines.append(f"- Entrée de conformité Rust `{conf['file']}` : {conf['why']}.")
+    return lines
+
+
+def with_fresh_conformance(body: str, integ: dict | None) -> str:
+    """The body of a delivered PR with the lines of its conformance entry rewritten from what
+    the revision just measured. The first delivery's count stayed there while the registry
+    moved (22/12: 8 measures announced for 17 written, 23 for 38), and a reviewer reads the
+    body first. Unchanged when the revision wrote no entry, or when the body has no such line."""
+    conf = (integ or {}).get("conformance") if isinstance(integ, dict) else None
+    lines = conformance_pr_lines(conf) if (conf or {}).get("todo") else []
+    if not lines:
+        return body
+    name = re.escape(conf["file"])
+    # A body edited on the web comes back with CRLF: the end of a row stays where it is.
+    found = re.compile(rf"(?m)^- Entrée de conformité Rust `{name}` (?:écrite|régénérée[^:\r\n]*) :"
+                       r"[^\r\n]*(?:\r?\n  - [^\r\n]*)*")
+    return found.sub(lambda m: "\n".join(lines), body, count=1)
+
+
 def integration_pr_lines(integ: dict | None) -> str:
     """PR-body section for the stage-5 repo integration (21/11): one line per
     replayed guard with its exit code. A guard still red AFTER integration is
@@ -9180,23 +10542,7 @@ def integration_pr_lines(integ: dict | None) -> str:
     if integ.get("back"):
         lines.append(f"- Lien retour vers le jumeau d'origine ajouté au nouveau carnet "
                      f"(`{integ['back']}`, markdown seul).")
-    conf = integ.get("conformance") or {}
-    if conf.get("todo") and conf.get("file"):
-        cs = (f", côté C# `{conf['csharp']}` comparé où il imprime le même texte, "
-              "sinon déclaré absent avec l'écart mesuré") if conf.get("csharp") \
-            else ", pas de jumeau C#"
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` écrite : "
-                     f"{conf.get('measures', 0)} mesures, dont "
-                     f"{conf.get('three_sided', 0)} à trois côtés{cs}.")
-        for d in (conf.get("spec_absent") or [])[:8]:
-            lines.append(f"  - Côté Rust déclaré absent {d.get('id')} : {d.get('reason')}.")
-        for d in (conf.get("spec_masked") or [])[:8]:
-            lines.append(f"  - Valeur non comparée {d.get('id')} : {d.get('reason')} "
-                         f"(mesure écrite morceau par morceau, tout le reste comparé).")
-        for d in (conf.get("divergences") or [])[:5]:
-            lines.append(f"  - Divergence mesurée {d.get('id')} : {d.get('text')}.")
-    elif conf.get("file") and conf.get("why"):
-        lines.append(f"- Entrée de conformité Rust `{conf['file']}` : {conf['why']}.")
+    lines += conformance_pr_lines(integ.get("conformance"))
     reg = integ.get("registered") or {}
     if reg.get("registered"):
         lines.append(f"- Paire « {reg['pair']} » enregistrée à la livraison "
@@ -9266,6 +10612,9 @@ def note_execution_kernel(rec: dict, kname: str) -> None:
                                   "source": "manage_kernel-start"}
 
 
+HELD_VERDICT = "branch-held"      # --hold-pr: branch on origin, PR left to the lane
+
+
 def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
               token: str | None) -> None:
     """Stage 5 — harness-only GitHub gestures: the model never writes to git or GitHub.
@@ -9273,6 +10622,15 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     row + inbound nav link + C# pair registration), twin-parity reseal LAST, REST
     PR create, delivery comment on the issue."""
     t0 = time.time()
+    step_started = time.monotonic()
+    steps = rec["stage5_steps"] = []
+
+    def step(name: str) -> None:
+        nonlocal step_started
+        now = time.monotonic()
+        steps.append({"name": name, "elapsed_s": round(now - step_started, 1)})
+        step_started = now
+
     # 29/11 (CoursIA#29186, see git_auth_env): the token handed to this stage was minted at
     # run start, and git authenticates with what the launch baked. An App token lives 1 h:
     # it is re-minted here, before the first gesture that reaches GitHub, for the gh legs
@@ -9285,7 +10643,10 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     git_env = git_auth_env(token)
     git_auth, git_auth_sources = git_auth_state(wt_path, token, git_env)
     nb_rel = args.notebook.replace("\\", "/")
+    pr_revision = (rec.get("stages") or {}).get("pr_revision")
     branch = delivery_branch(args)
+    if pr_revision:
+        branch = pr_revision["branch"]
     desc = _short_desc(args, rec.get("plan") or {}, rec.get("create_mode"))
     entry: dict = {"branch": branch, "gh_token": gh_token_state, "git_auth": git_auth}
     if gh_token_state != "no-app":
@@ -9305,6 +10666,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["published_kernel"] = {"name": executed_as, "note": kernel_note,
                                  "record": rec.get("executed_kernel")}
 
+    step("authentication")
     cm0 = rec.get("create_mode") or {}
     src0 = cm0.get("source") if isinstance(cm0, dict) else None
     pr_resume = bool((rec.get("stages") or {}).get("pr_resume"))
@@ -9323,18 +10685,18 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src0:
         # Measured BEFORE any git gesture, so that a graft refused below leaves HEAD where
         # it was -- a worktree left on origin/main would read "no drift" on the next
-        # attempt and push a port without the cells the source gained. Measured FROM the
-        # source the port is aligned with, never from wherever a previous attempt left
-        # the worktree: that attempt's main blob when it delivered an already-grafted
-        # build (stages.pr_resume carries it), else the build's base, the head the
-        # trace recorded (stage5_base_rev).
-        base_rev = stage5_base_rev(wt_path, rec)
-        old_blob = ((rec.get("stages") or {}).get("pr_resume") or {}).get("main_blob")
-        drift = stage5_source_drift(wt_path, str(src0), rebase=False, base_rev=base_rev,
-                                    old_blob=old_blob, **_env_kw(git_env))
+        # attempt and push a port without the cells the source gained.
+        old_blob = (pr_revision or ((rec.get("stages") or {}).get("pr_resume") or {})).get("main_blob")
+        main_rev = NB_MAIN_REF if pr_revision else "origin/main"
+        drift, base_rev = delivery_source_drift(wt_path, rec, str(src0), git_env)
         entry["source_drift"] = drift
         entry["base_rev"] = base_rev
-        if drift.get("drift") in ("structure", "code", "deleted"):
+        if pr_revision and (drift.get("fetch_error") or drift.get("drift") not in
+                            ("none", "markdown-only", "markdown-added", "structure", "code", "deleted")):
+            entry["error"] = "source drift could not be measured against current origin/main"
+            rec["verdict"], rec["pr"] = "refused-pr-revision-drift-unmeasured", entry
+            return
+        if drift.get("drift") in STALE_SOURCE_DRIFTS:
             entry["error"] = (f"source twin {src0} changed on origin/main since the build "
                               f"({drift['drift']}): the port is stale, no PR")
             rec["verdict"], rec["pr"] = f"source-drifted:{drift['drift']}", entry
@@ -9347,7 +10709,8 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
             # port at the index they hold in the fresh source (deterministic, no model
             # turn), and the approval stays true for everything it judged.
             grafted = stage5_graft_markdown(wt_path, str(src0), drift, built_nb,
-                                            base_rev=base_rev, old_blob=old_blob)
+                                            base_rev=base_rev, old_blob=old_blob,
+                                            main_rev=main_rev)
             entry["graft"] = {k: v for k, v in grafted.items() if k != "cells"}
             if not grafted.get("ok"):
                 entry["error"] = f"markdown-added drift, graft refused: {grafted.get('error')}"
@@ -9355,7 +10718,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
                 return
         # The integration lands on the fresh twin. Every refusal above has returned
         # already, so nothing below finds the worktree on origin/main by accident.
-        if drift.get("drift") in ("markdown-only", "markdown-added"):
+        if pr_revision:
+            pass  # the existing PR head, never origin/main, is the revision base
+        elif drift.get("drift") in ("markdown-only", "markdown-added"):
             if _rebase():
                 drift["rebased"] = True
             else:
@@ -9372,24 +10737,55 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         # no source twin to measure (edit mode, spec twin): the same start
         return
 
+    step("source_drift_and_base")
     # A resume re-creates its branch from origin/main as a first run does, drift or not
     # (above): the worktree may sit on the previous attempt's branch, and a second commit
     # stacked on that one would be empty (the same build, an idempotent integration).
     # It also meets the branch its previous attempt left in the repo (the scheduler
     # releases a failed grain's worktree, never its branch). Nothing is force-pushed -- a
     # branch already on origin with other bytes is refused by the push below, as before.
-    rc, out = _git(wt_path, "checkout", "-B" if pr_resume else "-b", branch)
+    if pr_revision:
+        rc, current = _git(wt_path, "rev-parse", "HEAD")
+        if rc != 0 or current.strip() != pr_revision["head_sha"]:
+            entry["error"] = "worktree no longer at the delivered PR head"
+            rec["verdict"], rec["pr"] = "refused-pr-revision-worktree-mismatch", entry
+            return
+        rc_ref, local_head = _git(wt_path, "rev-parse", "--verify", "--quiet",
+                                  f"refs/heads/{branch}")
+        if rc_ref not in (0, 1) or (rc_ref == 0 and local_head.strip() != pr_revision["head_sha"]):
+            entry["error"] = "local branch does not match the delivered PR head"
+            rec["verdict"], rec["pr"] = "refused-pr-revision-local-branch-mismatch", entry
+            return
+        # A revision pushes the DELIVERED notebook with the revised cells alone (20/12,
+        # `compose_pr_revision_notebook`), never the build: composed and checked BEFORE
+        # any git gesture, so a refusal leaves the worktree and the PR as they are. What
+        # no round can change was already refused at admission (`precheck_pr_revision`);
+        # what depends on the state after execution is decided here.
+        revision_nb = revision_notebook(pr_revision, rec, wt_path, nb_rel, built_nb,
+                                        graft=entry.get("graft"), env=git_env)
+        if revision_nb.get("error"):
+            entry["error"] = revision_nb["error"]
+            rec["verdict"], rec["pr"] = f"refused-pr-revision-notebook:{revision_nb['reason']}", entry
+            return
+    else:
+        revision_nb = None
+    rc, out = _git(wt_path, "checkout", "-B" if pr_resume or pr_revision else "-b", branch)
     if rc != 0:
         entry["error"] = out[:300]
         rec["verdict"], rec["pr"] = "pr-branch-failed", entry
         return
-    shutil.copy2(built_nb, wt_path / args.notebook)
+    if revision_nb is not None:
+        (wt_path / args.notebook).write_bytes(revision_nb["data"])
+        entry["revision_notebook"] = revision_nb["summary"]
+    else:
+        shutil.copy2(built_nb, wt_path / args.notebook)
     rc, out = _git(wt_path, "add", "--", nb_rel)
     if rc != 0:
         entry["error"] = f"add: {out[:300]}"
         rec["verdict"], rec["pr"] = "pr-git-failed", entry
         return
 
+    step("branch_and_notebook")
     # Repo integration (21/11, coordinator + po-2028 measurements): a NEW port
     # notebook trips readme-notebook-coverage (no README row) and check-nav-chain
     # (orphan_entry: no inbound nav edge); fixing the latter edits the Python
@@ -9402,6 +10798,9 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src_twin:
         try:
             nbci = _load_integrate_module()
+            # what the base refresh or the restored worktree brought: seconds when stage 4
+            # already read the rest, the whole read when this run had no stage 4
+            entry["worktree_warm"] = warm_worktree(nbci, wt_path)
             integ = nbci.integrate(wt_path, nb_rel, str(src_twin),
                                    spec_body=(issue.get("body")
                                               if isinstance(issue, dict) else None),
@@ -9435,6 +10834,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         entry["integration"] = {"skipped": "no source twin in the repo "
                                            "(edit mode or spec twin)"}
 
+    step("integration")
     graft = entry.get("graft") or {}
     graft_idx = ", ".join(str(g["index"]) for g in graft.get("inserted") or [])
     commit_body = (
@@ -9452,7 +10852,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         + f"\nExécution : kernel {executed_as}{kernel_note}, "
         f"{len(rec.get('execution') or [])} cellules exécutées, C.2 "
         f"{'séquentiel' if (rec.get('c2') or {}).get('sequential') else 'BROKEN'}."
-        + "\n\nCo-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+        + "\n\n" + _lane_trailers(args.lane))
     msg_file = built_nb.parent / f"commit-msg-{args.issue}.txt"
     msg_file.write_text(commit_body, encoding="utf-8")
     rc, out = _git(wt_path, *_GIT_IDENTITY, "commit", "--file", str(msg_file))
@@ -9476,6 +10876,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # until #1885's review measured it).
     _, entry["commit"] = _git(wt_path, "rev-parse", "--short", "HEAD")
 
+    step("integration_commit")
     # Twin-parity reseal, AFTER the integration commit (the tool records the
     # git blob SHAs at HEAD: notebook, README row and inbound link must be in
     # already -- po-2028 measured the attestation written LAST on 14 PRs, else
@@ -9485,32 +10886,39 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     if src_twin and isinstance(integ, dict) and not integ.get("error"):
         try:
             nbci = _load_integrate_module()
+            red_side: list[dict] = []
             pair = nbci.find_twin_pair(wt_path, str(src_twin))
             if pair:
-                reseal = nbci.reseal_pair(wt_path, pair, args.lane)
-                if reseal.get("audit_files"):
-                    _git(wt_path, "add", "--",
-                         "scripts/notebook_tools/twin_pairs.d")
+                # Declaration of the Rust side and seal: the path `nb_coder_integrate.py`
+                # takes too. The port's own path travels with it (17/12, CoursIA#32623:
+                # without it the bounded nav-insertion filter was never tried).
+                sealed = nbci.declare_and_seal(wt_path, pair, nb_rel, str(src_twin), args.lane,
+                                               operator_known_differences(rec))
+                if sealed["wrote"]:
                     # The same word as the integration commit and the PR body:
                     # a marker-free twin link is not a nav edge.
                     nav_word = ("lien de jumeau" if (integ.get("nav_form") or {})
                                 .get("form") == "marker-free" else "arête nav")
-                    _git(wt_path, *_GIT_IDENTITY, "commit", "-m",
-                         f"Chore(twin-parity,#{args.issue}): rescelle « {pair} » "
-                         "après l'ajout du lien jumeau\n\n"
-                         "Le jumeau Python ne change qu'en markdown. "
-                         "Attestation écrite en DERNIÈRE opération, après carnet, "
-                         f"ligne README et {nav_word}.\n\n"
-                         f"Lane: {args.lane}\n"
-                         "Co-Authored-By: Claude Sonnet 5.5 "
-                         "<noreply@anthropic.com>\n")
-                integ["reseal"] = reseal
+                    red_side += nbci.registry_commit_guard(nbci.commit_registry(
+                        wt_path,
+                        f"Chore(twin-parity,#{args.issue}): rescelle « {pair} » "
+                        "après l'ajout du lien jumeau\n\n"
+                        "Le jumeau Python ne change qu'en markdown. "
+                        "Attestation écrite en DERNIÈRE opération, après carnet, "
+                        f"ligne README et {nav_word}."
+                        + nbci.RUST_SIDE_SENTENCE * bool(sealed["rust_side"].get("declared"))
+                        + f"\n\n{_lane_trailers(args.lane)}\n"))
+                integ["rust_side"] = sealed["rust_side"]
+                red_side += nbci.rust_side_guard(sealed)
+                integ["reseal"] = sealed["reseal"]
             else:
                 integ["reseal"] = {"why": "source twin not in a registered pair"}
-            integ["guards"] = nbci.replay_guards(wt_path, nb_rel)
+            step("reseal_and_registry_commit")
+            integ["guards"] = nbci.replay_guards(wt_path, nb_rel) + red_side
         except Exception as e:
             integ["guards_error"] = f"{type(e).__name__}: {e}"[:300]
 
+    step("repo_guards")
     # A repo guard that MEASURED red after the integration keeps the branch
     # unpushed (24/11, po-2028 measure: CoursIA#28199/#28282/#28288/#28291/#28293
     # were opened with « Garde `check-nav-chain` : exit 1 (ÉCHEC) » printed in
@@ -9532,14 +10940,106 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     # would loop to `pr-push-failed` (ai-01, #1885). The lease is the commit that attempt
     # recorded at its push: origin is replaced only while it still sits there. A first run,
     # and every other resume, pushes without one and is refused as before.
-    lease = ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
+    if pr_revision:
+        rc, output = gh(["api", f"repos/{pr_revision['repo']}/pulls/{pr_revision['number']}"],
+                        token, timeout=120)
+        try:
+            live = json.loads(output) if rc == 0 else {}
+            live_head = live.get("head") or {}
+            if live.get("state") != "open":
+                rec["verdict"], rec["pr"] = (f"refused-pr-revision-pr-closed:"
+                                               f"{live.get('state') or 'unreadable'}"), entry
+                return
+            if (live_head.get("sha") != pr_revision["head_sha"]
+                    or live_head.get("ref") != branch
+                    or (live_head.get("repo") or {}).get("full_name") != pr_revision["repo"]):
+                rec["verdict"], rec["pr"] = (f"refused-pr-revision-head-moved:"
+                                               f"{live_head.get('sha') or 'unreadable'}"), entry
+                return
+        except (ValueError, AttributeError, TypeError):
+            rec["verdict"], rec["pr"] = "refused-pr-revision-pr-closed:unreadable", entry
+            return
+    lease = None if pr_revision else ((rec.get("stages") or {}).get("pr_resume") or {}).get("pushed_sha")
+    step("pre_push_checks")
     rc, out = _push_branch(wt_path, branch, lease=lease, **_env_kw(git_env))
+    step("push")
     if rc != 0:
         entry["error"] = f"push: {out[:300]}"
-        rec["verdict"], rec["pr"] = "pr-push-failed", entry
+        non_ff = any(s in out.lower() for s in ("non-fast-forward", "fetch first"))
+        verdict = ("pr-revision-non-fast-forward" if non_ff else "pr-revision-push-failed")
+        if pr_revision:
+            rec["verdict"], rec["pr"] = verdict, entry
+        else:
+            rec["verdict"], rec["pr"] = "pr-push-failed", entry
         return
     # The full commit origin now holds: what a later resume may replace, under lease.
     _, entry["head_sha"] = _git(wt_path, "rev-parse", "HEAD")
+
+    if pr_revision:
+        slug, number = pr_revision["repo"], pr_revision["number"]
+        entry.update({"number": number, "url": pr_revision.get("url"), "repo": slug})
+        rec["pr_revision"] = {**pr_revision, "pushed_sha": entry["head_sha"]}
+        rc, output = read_pr_after_push(slug, number, entry["head_sha"], token)
+        try:
+            live = json.loads(output) if rc == 0 else {}
+            body = live.get("body")
+            if not isinstance(body, str):
+                raise ValueError("PR body unavailable")
+            if (live.get("state") != "open" or (live.get("head") or {}).get("ref") != branch
+                    or (live.get("head") or {}).get("sha") != entry["head_sha"]):
+                raise ValueError("PR closed or head changed after push")
+        except (ValueError, TypeError, AttributeError) as exc:
+            entry["error"] = str(exc)
+            rec["verdict"], rec["pr"] = "pr-revision-read-failed", entry
+            return
+        cell_text = ", ".join(f"{c['idx']} ({c['cell_type']})" for c in pr_revision["cells"])
+        gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
+        repo_guards = (entry.get("integration") or {}).get("guards") or []
+        repo_summary = ", ".join(f"{g.get('guard')}: {g.get('rc') if g.get('rc') is not None else 'non mesuré'}"
+                                 for g in repo_guards if isinstance(g, dict)) or "non mesurées"
+        composed = entry.get("revision_notebook") or {}
+        section = (f"\n\n## Révision après livraison — {utcnow()}\n\n"
+                   f"- Cellules opérateur : {cell_text}.\n"
+                   f"- Carnet poussé : la tête livrée `{pr_revision['head_sha'][:12]}` avec les "
+                   f"seules cellules révisées remplacées (markdown tenu de la livraison : "
+                   f"{len(composed.get('kept_delivered') or [])} ; cellules de code non révisées "
+                   f"dont la sortie a changé : {len(composed.get('reexecuted') or [])} ; id stable : "
+                   f"`{composed.get('stable_id')}`).\n"
+                   f"- Rejeu : {replayed_cells(rec)}.\n"
+                   f"- Vérificateur : {(rec.get('verify') or {}).get('verdict')} ; modèle "
+                   f"{(rec.get('verify') or {}).get('model_used')}.\n"
+                   f"- Gates : {', '.join(gates_ok) or 'aucune'} OK ; "
+                   f"non mesurées : {', '.join(gates_unmeasured) or 'aucune'}.\n"
+                   f"- Gardes dépôt (codes de sortie) : {repo_summary}.\n")
+        rebased = pr_revision.get("head_rebased")
+        if rebased:
+            # ms#2271: a revision that started from the live head says so in the PR itself.
+            section += (f"- Base : `{rebased['to'][:12]}`, avance rapide de "
+                        f"{len(rebased.get('commits') or [])} commit(s) de {rebased.get('author')} "
+                        f"sur la tête livrée `{rebased['from'][:12]}` (fichiers : "
+                        f"{', '.join(rebased.get('files') or [])}).\n")
+        body_file = built_nb.parent / f"pr-revision-body-{args.issue}.md"
+        body_file.write_text(with_fresh_conformance(body, entry.get("integration")) + section,
+                             encoding="utf-8")
+        rc, output = gh(["api", "--method", "PATCH", f"repos/{slug}/pulls/{number}",
+                         "-F", f"body=@{body_file}"], token, timeout=120)
+        body_file.unlink(missing_ok=True)
+        if rc != 0:
+            entry["error"] = f"PR patch: {output[:300]}"
+            rec["verdict"], rec["pr"] = "pr-revision-patch-failed", entry
+            return
+        comment = (f"[DELIVERED] lane {args.lane} -- PR #{number} -- paths: {nb_rel}\n\n"
+                   f"Révision après livraison : cellules {cell_text}. Vérificateur : "
+                   f"{(rec.get('verify') or {}).get('verdict')} ; commit {entry['head_sha']}.")
+        rc, output = gh(["api", f"repos/{slug}/issues/{args.issue}/comments", "-f",
+                         f"body={comment}"], token, timeout=120)
+        entry["delivery_comment"] = rc == 0
+        if rc != 0:
+            entry["delivery_comment_error"] = output[:200]
+        step("revision_pr_and_comment")
+        rec["pr"], rec["verdict"] = entry, "pr-created"
+        rec["stage5_s"] = round(time.time() - t0, 1)
+        return
 
     n_exec = len(rec.get("execution") or [])
     gates_ok, gates_unmeasured = split_gates(rec.get("gates") or [])
@@ -9608,9 +11108,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
     body_file = built_nb.parent / f"pr-body-{args.issue}.md"
     body_file.write_text(pr_body, encoding="utf-8")
+    title = pr_title(args.issue, desc, rec.get("create_mode"))
+    if getattr(args, "hold_pr", False):
+        # 22/12 (CoursIA coordinator, c0403): one PR per series, 3 to 5 notebooks. The branch
+        # is pushed, sealed and guarded like any delivery; the lane merges the branches of the
+        # series and opens the one PR. The title and the body stay on disk, next to the trace,
+        # so that PR can quote them. No [DELIVERED] marker: nothing is delivered yet, and the
+        # claim posted before this stage keeps holding the notebook.
+        entry |= {"held": True, "title": title, "body_file": str(body_file)}
+        step("held")
+        rec["pr"], rec["verdict"] = entry, HELD_VERDICT
+        rec["stage5_s"] = round(time.time() - t0, 1)
+        return
     entry["gh_identity"] = gh_identity_record()
     rc, out = gh(["api", f"repos/{repo_slug}/pulls",
-                  "-f", f"title={pr_title(args.issue, desc, rec.get('create_mode'))}",
+                  "-f", f"title={title}",
                   "-f", f"head={branch}", "-f", f"base={args.pr_base}",
                   "-F", f"body=@{body_file}"], token, timeout=120)
     body_file.unlink(missing_ok=True)
@@ -9638,6 +11150,7 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
     entry["delivery_comment"] = rc_c == 0
     if rc_c != 0:
         entry["delivery_comment_error"] = out_c[:200]
+    step("pr_and_comment")
     rec["pr"] = entry
     rec["verdict"] = "pr-created"
     rec["stage5_s"] = round(time.time() - t0, 1)
@@ -9970,8 +11483,9 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
             break
+        seal_rust_tails(scratch, rec, f"{stage}+{rnd}")
         rec["execution"] = await execute_cells(pm, scratch, kid, exec_targets)
         rnd += 1
         after = sum(1 for e in rec["execution"] if not e.get("ok"))
@@ -10067,7 +11581,7 @@ async def mcp_sessions(out_dir: Path):
     """sk-agent + papermill MCP sessions, handshake bounded (the 18/11 wave-1b hang:
     a child blocked in StreamHandler.emit never answered initialize, 2h30 lost)."""
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -10102,6 +11616,11 @@ EMPTY_TOLERANCES_REMEDY = ("remède : ajouter une ligne à la table `## Toleranc
 # Actionable phrasing per measured failing gate (20/11 funnel: machine-path 3,
 # svg-display 2, coord-refs 1). Falls back to a generic instruction for new gates.
 _GATE_FIX_TEXT = {
+    "rust-figures": "corrige les figures : textes dans le cadre et espacés, graduations lisibles, courbes visibles et panneaux séparés",
+    "rust-lessons": "remplace les assertions tautologiques ou qui figent un paramètre et écris les exercices et indices en Rust",
+    "rust-hygiene": "affiche l'environnement Rust réel, vérifie des invariants ou des "
+                    "résultats recalculés indépendamment (sans recopier les sorties Python) et "
+                    "n'appelle aucune macro qui fait échouer le carnet",
     "machine-path": "un chemin local de machine (absolu) figure dans la cellule : remplace-le "
                     "par un chemin relatif au dépôt ou par un littéral de données",
     "svg-display": "la cellule doit AFFICHER une figure vectorielle SVG (sortie réelle), pas "
@@ -10110,9 +11629,11 @@ _GATE_FIX_TEXT = {
     # described another defect; five revision rounds aligned cell numbers and the
     # `lane` word stayed. The gate is COORD_REF_RE: an issue-tracker reference.
     "coord-refs": "la cellule porte une référence de coordination — `EPIC #…`, `see #…`, "
-                  "`part of #…` ou le mot `lane` (toute casse) : supprime cette mention ou "
-                  "reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
-                  "d'issue dans les cellules. Seule exception : la note de provenance "
+                  "`part of #…` ou le mot `lane` pour une file de travail : supprime "
+                  "cette mention ou reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
+                  "d'issue dans les cellules. Une remarque sur les fichiers que tu as reçus "
+                  "(« arbre fourni », « cible non disponible », « le brief ») se retire "
+                  "aussi : l'étudiant ne les voit pas. Seule exception : la note de provenance "
                   "`> Carnet issu de l'EPIC #N.`, admise UNIQUEMENT dans la DERNIÈRE cellule "
                   "markdown du carnet — si l'extrait est cette note placée ailleurs, "
                   "retire-la de cette cellule (au besoin, remets-la en fin de la dernière "
@@ -10220,7 +11741,12 @@ def gate_repair_findings(rec: dict) -> list[dict]:
     """Synthesize verifier-shaped findings from the failing gates, so the EXISTING
     constructive loop can repair a gates-failed build instead of dying terminal.
     Measured 20/11: gates-failed killed ~8 grains with no retry path at all — the
-    revise loop only triggered on a verify-reject."""
+    revise loop only triggered on a verify-reject.
+
+    A rust-conformance finding (18/12) also says, in one clause, that the gap is
+    whitespace alone, and names the section of the revision message that shows the
+    cell's complete outputs on both sides -- the texts themselves stay in the gate's
+    record (`detail.full`), never in a persisted finding."""
     out: list[dict] = []
     for g in rec.get("gates") or []:
         if g.get("ok") or g.get("gate") in _GATE_NON_REPAIRABLE:
@@ -10234,10 +11760,22 @@ def gate_repair_findings(rec: dict) -> list[dict]:
             tail = ""
             if g.get("gate") == "rust-conformance"                     and isinstance(g.get("detail"), dict) and g["detail"].get("spec_tolerances") == 0:
                 tail = f" ; {EMPTY_TOLERANCES_CAUSE} ; {EMPTY_TOLERANCES_REMEDY}"
+            with_full = ({r["cell"] for r in conformance_full_outputs({"gates": [g]})}
+                         if g.get("gate") == "rust-conformance" else set())
             for e in entries:
+                extra = ""
+                if isinstance(e, dict) and e.get("cell") in with_full:
+                    if "écart d'espacement seul" in str(e.get("text") or ""):
+                        extra += (" ; l'écart tient aux seuls blancs (espaces, tabulations, "
+                                  "fins de ligne) : reprends l'alignement du jumeau caractère "
+                                  "pour caractère (largeurs et alignement des formats, "
+                                  "séparateurs répétés, blancs de fin de ligne)")
+                    extra += (" ; sorties COMPLÈTES des deux côtés de cette cellule : "
+                              "fournies en entier dans le message de révision "
+                              "(section « Sorties complètes »)")
                 out.append({"cell": e.get("cell"), "severity": "major",
                             "detail": (f"porte {g.get('gate')} en échec — {fix} ; "
-                                       f"{e.get('text')}{tail}")})
+                                       f"{e.get('text')}{tail}{extra}")})
             continue
         hits = (g.get("detail") or {}).get("hits") \
             if isinstance(g.get("detail"), dict) and g.get("gate") in _GATE_EXCERPT_GATES else None
@@ -10250,8 +11788,12 @@ def gate_repair_findings(rec: dict) -> list[dict]:
                                 "detail": f"porte {g['gate']} en échec — {fix} ; extrait "
                                           f"fautif : « {str(h.get('excerpt') or '').strip()} »"})
             continue
-        detail = g.get("detail") if isinstance(g.get("detail"), (str, int, float)) else json.dumps(
-            g.get("detail") or {}, ensure_ascii=False)
+        raw = g.get("detail")
+        # `full` (the failing cells' complete outputs) is shown by the revision prompt,
+        # never dumped into a finding: a gate without `findings` names the rest.
+        detail = (raw if isinstance(raw, (str, int, float))
+                  else json.dumps({k: v for k, v in raw.items() if k != "full"}
+                                  if isinstance(raw, dict) else raw, ensure_ascii=False))
         cells = (g.get("detail") or {}).get("cells") if isinstance(g.get("detail"), dict) else None
         out.append({"cell": (cells or [None])[0], "severity": "major",
                     "detail": f"porte {g.get('gate')} en échec — "
@@ -10599,7 +12141,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                                       entry)
             twin = (twin_reference_view(src_nb)
                     if src_nb and Path(src_nb) != Path(built_path) else "")
-            mods = (local_modules(src_nb)
+            mods = (local_modules(source_origin(rec, wt_path, src_nb))
                     if src_nb and Path(src_nb) != Path(built_path) else None)
 
             answer_cap = revise_cap(args)  # every revision call of this loop, halves included
@@ -10609,6 +12151,8 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                 # `findings` = what THIS call answers: the round's, one half of them, or the
                 # ones a previous answer of the round left unanswered (`view_path`: the
                 # working copy, so a drain answer sees the sources already rewritten)
+                # The complete outputs come from the CURRENT failing gate, and for the
+                # cells THIS call cites only (a bisect half sees its own cells).
                 # noinspection PyTypeChecker
                 e = await sk_call_retry(
                     sk, args, rec, stage,
@@ -10616,7 +12160,10 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                                                         cited=cited_cells(findings)),
                                     findings, conventions,
                                     spec=bool(getattr(args, "from_spec", False)),
-                                    twin_view=twin, api_block=api_block, modules=mods),
+                                    twin_view=twin, api_block=api_block, modules=mods,
+                                    conformance_full=conformance_full_outputs(
+                                        rec, cells=cited_cells(findings)),
+                                    rust=_norm_rel(getattr(args, "notebook", "")).endswith("-Rust.ipynb")),
                     None, max_tokens=answer_cap)
                 return await parse_or_repair(sk, args, rec, stage, e, None,
                                              max_tokens=answer_cap,
@@ -10714,10 +12261,11 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                         kid = await start_kernel(pm, kname, exec_dir)
                         rec["kernel_id"] = kid
                         if kid is None:
-                            rec["verdict"] = "kernel-start-failed"
+                            kernel_start_failed(rec)
                         else:
                             code_idx = [i for i, c in enumerate(_cells(built_path))
                                         if c.get("cell_type") == "code"]
+                            seal_rust_tails(built_path, rec, f"6-revise+{rnd}")
                             rec["execution"] = await execute_cells(pm, built_path, kid, code_idx)
                             if code_idx and rec.get("execution") and args.repair_rounds > 0:
                                 await repair_kernel_errors(
@@ -10734,6 +12282,13 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
         contested_only = entry.get("result") == "contested-only"
         if not applied and not contested_only:
             break                       # the draft is untouched; verdict stays verify-reject
+        if contested_only and (rec.get("verify") or {}).get("source") == "gates":
+            # A contest cannot overturn a mechanical measurement without changing the artifact.
+            rec["verdict"] = (rec.get("gate_repair") or {}).get("from") or "gates-failed:unknown"
+            entry["exec_verdict"] = "contested-only"
+            entry["result"] = rec["verdict"]
+            entry["elapsed_s"] = round(time.time() - t0, 1)
+            break
         if contested_only:
             # No cell changed: re-execution and gates would only rewrite the artifact
             # that was just judged. Re-enter ONLY the independent verification stage,
@@ -10806,6 +12361,28 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
             and rec.get("verdict") != "kernel-start-failed"):
         origin = rec.get("gate_repair" if src == "gates" else "exec_repair") or {}
         rec["verdict"] = origin.get("from") or rec["verdict"]
+
+
+def source_view(src_nb: Path, view: Path) -> Path:
+    """The source as the port numbers it: `src_nb` itself, or a copy at `view` without the
+    Quarto front-matter cell some Python notebooks open with (22/12, CoursIA#33150). The
+    twins do not carry that cell: a build that reads it would port it, and every gate that
+    pairs cells by index would compare each cell with its neighbour."""
+    front = _load_front_matter_module()
+    nb = json.loads(Path(src_nb).read_text(encoding="utf-8"))
+    if not front.front_matter_count(nb):
+        return src_nb
+    view.write_text(json.dumps(front.without_front_matter(nb), ensure_ascii=False, indent=1)
+                    + "\n", encoding="utf-8")
+    return view
+
+
+def source_origin(rec: dict, wt_path: Path, src_nb: Path) -> Path:
+    """Where the source LIVES: `src_nb` may be a view in the run folder (`source_view`),
+    the C# twin and the local modules sit beside the notebook of the worktree."""
+    cm = rec.get("create_mode")
+    rel = cm.get("source") if isinstance(cm, dict) else None
+    return wt_path / rel if rel and (wt_path / rel).is_file() else Path(src_nb)
 
 
 def _prior_src_nb(prior: dict, wt_path: Path, notebook: str) -> Path:
@@ -10895,8 +12472,20 @@ def load_operator_cells(path: str | None) -> tuple[dict | None, dict]:
                     return None, info | {"error": f"{key} #{k}: {field} must be a string"}
     if "note" in payload and not isinstance(payload["note"], str):
         return None, info | {"error": "note must be a string"}
+    # One line each: they become items of `known_differences` in the pair file of the twins.
+    notes = payload.get("known_differences", [])
+    if not isinstance(notes, list) or not all(
+            isinstance(n, str) and n.strip() and "\n" not in n for n in notes):
+        return None, info | {"error": "known_differences must be a list of one-line strings"}
     info["cells"] = sorted(seen)
     return payload, info
+
+
+def operator_known_differences(rec: dict) -> list[str]:
+    """What the applied operator payloads of this record add to the pair file of the twins."""
+    return list(dict.fromkeys(
+        n.strip() for e in rec.get("operator_revisions") or [] if e.get("result") == "applied"
+        for n in e.get("known_differences") or []))
 
 
 async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: Path,
@@ -10916,6 +12505,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
         # the one prompt they travelled in -- the verifier's rulings are read back onto them.
         "addressed": payload.get("addressed") or [],
         "contested": payload.get("contested") or [],
+        "known_differences": payload.get("known_differences") or [],
         "applied": utcnow()}
     entries.append(entry)
     rep = apply_revision(built, payload)
@@ -10938,9 +12528,10 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
         else:
             code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
+            seal_rust_tails(built, rec, "operator-cells")
             rec["execution"] = await execute_cells(pm, built, kid, code_idx)
             rec["kernel_stop"] = await pm_call(pm, "manage_kernel",
                                                {"action": "stop", "kernel_id": kid})
@@ -10956,9 +12547,13 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
 # a repo guard measured red after the integration, so the branch was kept unpushed. Once
 # the guard's cause is repaired (harness or main), stage 5 alone is re-run on that build
 # -- the recycling of a paid grain, never a rebuild.
+# `late-claim-refused:deferred-by-` (22/12, CoursIA#33743): the claim guard could not
+# MEASURE (drained bucket, timeout), nobody holds the notebook. A refusal that names a
+# holder is not in this list.
 PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "pr-push-failed", "pr-auth-shadowed", "pr-repo-unresolved",
-                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:")
+                       "pr-create-failed", "pr-rebase-failed", "pr-integration-red:",
+                       "late-claim-refused:deferred-by-")
 
 
 
@@ -10993,13 +12588,604 @@ def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict
                   "verify_finished": t.isoformat(timespec="seconds")}
 
 
+LANE_FF_MAX_COMMITS = 3
+# GitHub's compare endpoint lists at most 300 files: a list that long may be cut.
+_COMPARE_FILES_CAP = 300
+
+
+def _grain_file(path: str) -> bool:
+    """A path a post-delivery revision owns: any notebook (the target, its twin, a
+    sibling) and any conformance registry entry. A commit touching one is never a base
+    the revision may silently build on."""
+    return path.endswith(".ipynb") or "rust_conformance.d/" in path
+
+
+def _lane_fast_forward(slug: str, delivered: str, live: str, pr: dict,
+                       token: str | None) -> dict:
+    """ms#2271: may a post-delivery revision start from the live PR head instead of
+    the delivered one? Only for a small fast-forward (`ahead`, behind 0, at most
+    LANE_FF_MAX_COMMITS) whose commits are ALL authored by the PR's author and touch no
+    grain file (`_grain_file`). Anything unreadable, foreign, behind, rewritten or
+    touching a notebook keeps the head-moved refusal (fail closed)."""
+    out = {"from": delivered, "to": live, "ok": False}
+    rc, output = gh(["api", f"repos/{slug}/compare/{delivered}...{live}"], token, timeout=120)
+    try:
+        cmp = json.loads(output) if rc == 0 else None
+    except ValueError:
+        cmp = None
+    if not isinstance(cmp, dict):
+        return out | {"reason": "compare-unreadable"}
+    status, ahead, behind = cmp.get("status"), cmp.get("ahead_by"), cmp.get("behind_by")
+    if (status != "ahead" or behind != 0 or not isinstance(ahead, int)
+            or isinstance(ahead, bool) or not 1 <= ahead <= LANE_FF_MAX_COMMITS):
+        return out | {"reason": f"not-a-small-fast-forward:{status}:{ahead}:{behind}"}
+    commits = cmp.get("commits")
+    owner = (pr.get("user") or {}).get("login") if isinstance(pr, dict) else None
+    if not isinstance(commits, list) or len(commits) != ahead or not owner:
+        return out | {"reason": "commits-unreadable"}
+    authors = sorted({str(((c or {}).get("author") or {}).get("login") or "")
+                      for c in commits if isinstance(c, dict)})
+    if authors != [owner]:
+        return out | {"reason": f"foreign-author:{','.join(a or '?' for a in authors)}"}
+    files = cmp.get("files")
+    if (not isinstance(files, list) or not files or len(files) >= _COMPARE_FILES_CAP
+            or not all(isinstance(f, dict) and isinstance(f.get("filename"), str)
+                       for f in files)):
+        return out | {"reason": "files-unreadable"}
+    names = [f["filename"] for f in files]
+    touched = [n for n in names if _grain_file(n)]
+    if touched:
+        return out | {"reason": "grain-file-touched", "files": touched}
+    return out | {"ok": True, "author": owner, "files": names,
+                  "commits": [str((c or {}).get("sha") or "") for c in commits]}
+
+
+def _fast_forward_local_branch(repo: Path, branch: str, head: str, number: int) -> dict:
+    """ms#2271 facet 2: the revision builds on `head`, and stage 5 refuses a local
+    `refs/heads/<branch>` at any other commit. A lane commit pushed from another clone
+    leaves that ref behind (CoursIA#32893, 19/12). An ancestor of `head` that no worktree
+    has checked out loses nothing by moving: it is fast-forwarded here, old value
+    guarded. A divergent ref, a checked-out branch or an unreadable state is refused
+    now, before any model call, instead of after it."""
+    ref = f"refs/heads/{branch}"
+    rc, local = _git(repo, "rev-parse", "--verify", "--quiet", ref)
+    local = local.strip()
+    if rc == 1 or (rc == 0 and local == head):
+        return {"ok": True}
+    out = {"ok": False, "ref": ref, "local": local or None, "head": head}
+    if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", local):
+        return out | {"reason": "local-ref-unreadable"}
+    rc_anc, _ = _git(repo, "merge-base", "--is-ancestor", local, head)
+    if rc_anc != 0:
+        if rc_anc == 1 and _git(repo, "merge-base", "--is-ancestor", head, local)[0] == 0:
+            # the PR head plus commits of an earlier revision that was never pushed
+            aside = set_aside_own_commits(repo, branch, head)
+            if aside["ok"]:
+                return {"ok": True, "set_aside": aside}
+            out["set_aside"] = aside
+        return out | {"reason": "diverged" if rc_anc == 1 else "ancestry-unreadable"}
+    rc_wt, listing = _git(repo, "worktree", "list", "--porcelain")
+    if rc_wt != 0 or f"branch {ref}" in listing.splitlines():
+        return out | {"reason": "checked-out" if rc_wt == 0 else "worktrees-unreadable"}
+    rc_up, msg = _git(repo, "update-ref", "-m",
+                      f"nb_coder: fast-forward to PR #{number} head before a post-delivery revision",
+                      ref, head, local)
+    if rc_up != 0:
+        return out | {"reason": f"update-ref-failed:{msg.strip()[:120]}"}
+    return {"ok": True, "from": local, "to": head}
+
+
+# ------------------------------------------------------ the notebook a revision pushes (20/12)
+# Measured 20/12 on CoursIA PR #33101 (grain #33090, SW-11c-GraphQuality-Rust.ipynb). The
+# first delivery's stage 5 had extended the nav bars of cells 0 and 32 with the twin link
+# (the integration's `back` link) and minted the notebook's stable `metadata.coursia.id`.
+# The post-delivery revision (operator cell 32) copied its BUILD -- the pre-integration
+# build plus the operator cells -- over the delivered notebook, as a first delivery copies
+# its own. The integration, idempotent, then found the twin "already linked" (the
+# operator's cell 32 was copied from the delivered one) and minted a SECOND id: commit
+# 8f1fe8db removed the link of cell 0 and changed the notebook's identity
+# (nb-82b3eaf691 -> nb-dac0e1d77c) under a revision that meant to change cell 32 alone.
+# The id is opaque and random (scripts/notebook_tools/notebook_ids.py: `secrets.token_hex`,
+# "frappé une fois, jamais recalculé"): it is the notebook's identity to the repo, so a
+# revision keeps the delivered one.
+#
+# The notebook a revision pushes is therefore the DELIVERED one where each revised cell is
+# the revision run's cell, and nothing else of it moves. One exception, by need: a CODE
+# cell outside the revised set keeps the outputs of the revision run's execution (a revised
+# cell feeds the cells after it, and one execution must have produced every output of the
+# pushed notebook); its source is checked against the delivered one.
+EXECUTION_KEYS = ("outputs", "execution_count")
+
+
+def _cell_wo_execution(cell: dict) -> dict:
+    """A cell as the source and its declarations make it, without what an execution wrote."""
+    return {k: v for k, v in cell.items() if k not in EXECUTION_KEYS}
+
+
+def compose_pr_revision_notebook(delivered_raw, built_raw, pre_raw, revised,
+                                 inserted=()) -> dict:
+    """The notebook a post-delivery revision pushes, or the reason nothing may be.
+
+    `delivered_raw`: the notebook as the PR's head holds it. `built_raw`: the revision
+    run's build as it is at stage 5 -- operator cells applied, re-executed when they
+    touch code, possibly grafted since. `pre_raw`: the build before the operator cells
+    (the trace's `draft_backup`). `revised`: the indices the payload replaced.
+    `inserted`: the indices a graft added to the build. Cells are matched by position:
+    the delivered notebook, the pre-revision build and the build before any graft share
+    one indexing.
+
+    Every cell outside the revised set is the DELIVERED one, its integration-time edits
+    (nav bars) included; a code cell there carries the round's outputs. `ok: False` and
+    `reason` name the refusal when the delivered notebook cannot be read, when the cell
+    counts do not line up, when the build changed a cell outside the revised set in
+    anything but a code cell's outputs, when a code cell's delivered source is not the
+    one the round executed, or when the notebook-level metadata moved. The notebook-level
+    metadata, the stable id included, is the delivered one. Never raises."""
+    def load(raw, label):
+        try:
+            nb = json.loads(raw.decode("utf-8-sig") if isinstance(raw, bytes) else str(raw))
+        except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
+            return None, f"{label}-unreadable"
+        if (not isinstance(nb, dict) or not isinstance(nb.get("cells"), list)
+                or not all(isinstance(c, dict) for c in nb["cells"])):
+            return None, f"{label}-unreadable"
+        return nb, ""
+
+    delivered, err = load(delivered_raw, "delivered")
+    if err:
+        return {"ok": False, "reason": err}
+    built, err = load(built_raw, "build")
+    if err:
+        return {"ok": False, "reason": err}
+    pre, err = load(pre_raw, "pre-revision-build")
+    if err:
+        return {"ok": False, "reason": err}
+    try:
+        rev = sorted({int(i) for i in revised or []})
+        ins = sorted({int(i) for i in inserted or []})
+    except (TypeError, ValueError):
+        return {"ok": False, "reason": "indices-unreadable"}
+    n_d, n_p, n_b = len(delivered["cells"]), len(pre["cells"]), len(built["cells"])
+    if n_d != n_p:
+        return {"ok": False, "reason": f"cell-count:delivered={n_d},pre-revision={n_p}"}
+    if n_b != n_p + len(ins):
+        return {"ok": False, "reason": f"cell-count:build={n_b},pre-revision={n_p},"
+                                       f"grafted={len(ins)}"}
+    if rev and (rev[0] < 0 or rev[-1] >= n_p):
+        return {"ok": False, "reason": f"revised-cell-out-of-range:{','.join(map(str, rev))}"}
+    if any(delivered.get(k) != built.get(k) for k in ("nbformat", "nbformat_minor")):
+        return {"ok": False, "reason": "nbformat-changed"}
+    meta_d, meta_b = delivered.get("metadata"), built.get("metadata")
+    if not isinstance(meta_d, dict) or not isinstance(meta_b, dict):
+        return {"ok": False, "reason": "notebook-metadata-unreadable"}
+    moved = sorted(k for k in set(meta_d) | set(meta_b)
+                   if k != "coursia" and meta_d.get(k) != meta_b.get(k))
+    if moved:
+        return {"ok": False, "reason": f"notebook-metadata-changed:{','.join(moved)}"}
+    rev_set, ins_set = set(rev), set(ins)
+    cells, kept, reexecuted, grafted, undeclared, foreign = [], [], [], [], [], []
+    j = 0
+    for p, cell_b in enumerate(built["cells"]):
+        if p in ins_set:
+            cells.append(cell_b)
+            grafted.append(p)
+            continue
+        if j >= n_p:
+            break
+        cell_d, cell_p = delivered["cells"][j], pre["cells"][j]
+        if j in rev_set:
+            cells.append(cell_b)
+        elif cell_b.get("cell_type") == "code":
+            # a code cell the payload did not rewrite: same source as before the round
+            # (else the round edited outside its declared set) and as delivered (the
+            # source the round executed is the one the PR holds)
+            if _cell_wo_execution(cell_b) != _cell_wo_execution(cell_p):
+                undeclared.append(j)
+            elif (cell_d.get("cell_type") != "code"
+                  or _cell_wo_execution(cell_d) != _cell_wo_execution(cell_b)):
+                foreign.append(j)
+            elif cell_b != cell_p:
+                reexecuted.append(j)           # the round's outputs, nothing else
+            cells.append(cell_b)
+        else:
+            # markdown or raw: the DELIVERED cell, the integration's edits included
+            if cell_b != cell_p:
+                undeclared.append(j)
+            cells.append(cell_d)
+            kept.append(j)
+        j += 1
+    if j != n_p or len(grafted) != len(ins):
+        return {"ok": False, "reason": f"graft-misaligned:indices={','.join(map(str, ins))}"}
+    if undeclared:
+        return {"ok": False, "reason": f"undeclared-change:cells={','.join(map(str, undeclared))}"}
+    if foreign:
+        return {"ok": False, "reason": f"delivered-code-differs:cells={','.join(map(str, foreign))}"}
+    if all(c.get("id") == f"cell-{k:03d}" for k, c in enumerate(delivered["cells"])):
+        # the delivered ids are the cell index (nb_coder's ports): a graft shifts them,
+        # the pushed notebook keeps the invariant
+        for k, c in enumerate(cells):
+            c["id"] = f"cell-{k:03d}"
+    else:
+        seen, duplicate = set(), False
+        for c in cells:
+            duplicate = duplicate or (c.get("id") is not None and c["id"] in seen)
+            seen.add(c.get("id"))
+        if duplicate:
+            return {"ok": False, "reason": "duplicate-cell-ids"}
+    nb = dict(delivered)
+    nb["cells"] = cells
+    return {"ok": True, "nb": nb, "kept_delivered": kept, "reexecuted": reexecuted,
+            "revised": rev, "grafted": grafted}
+
+
+def _render_cells(cells: list, kw: dict, pad: str) -> str:
+    """The root `cells` array as `json.dumps` writes it in a notebook serialised with
+    `kw`: every line after the first sits one level in (`pad`)."""
+    out = json.dumps(cells, **kw)
+    return out.replace("\n", "\n" + pad) if "\n" in out else out
+
+
+def _cells_span(text: str, cells: list):
+    """Where the root `cells` array lies in a notebook file's text, and the serialisation
+    that reproduces it byte for byte: `(start, end, kw, pad)`, or None when none of the
+    harness's serialisations (`_serialisation_forms`) does. Read on the FILE as it stands,
+    CRLF included -- the comparison sets line endings aside, the indexes are the file's
+    own: the repo's id organ writes `metadata.coursia.id` at text level with an indent of
+    its own, so a whole-file round-trip is not what a delivered notebook offers -- its
+    cells are."""
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r'"cells"\s*:\s*\[', text):
+        start = m.end() - 1
+        try:
+            found, end = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if found != cells:
+            continue
+        held = text[start:end].replace("\r\n", "\n")
+        for kw in _serialisation_forms():
+            pad = " " * (kw["indent"] or 0)
+            if _render_cells(cells, kw, pad) == held:
+                return start, end, kw, pad
+        return None
+    return None
+
+
+# ------------------------------------------------ refused before the round (21/12)
+# Review NanoClaw on ms#2294: a post-delivery revision has no model pass
+# (`--revise-rounds 0`), yet an unreadable delivered notebook still cost the whole round
+# that precedes stage 5 -- operator cells applied, notebook executed, gates, verifier -- to
+# end in a refusal that needed none of it. What no round can change is now decided at
+# admission (`precheck_pr_revision`), on the build the operator cells will be applied to:
+# outside the revised cells nothing in it has moved yet.
+# The reasons that DO depend on the state after execution (a graft, `language_info`, a
+# cell the run edited) stay with stage 5:
+PR_REVISION_POST_ROUND_REASONS = ("undeclared-change", "delivered-code-differs",
+                                  "notebook-metadata-changed", "graft-misaligned")
+
+
+def _indices(items, key: str) -> list | None:
+    """The `key` of every item of a list, None when an item is not an object: the caller
+    refuses `indices-unreadable` where an unchecked `.get` raised AttributeError."""
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            return None
+        out.append(item.get(key))
+    return out
+
+
+def _refuse_pr_revision(reason: str, detail: str) -> dict:
+    return {"error": f"{detail} -- nothing is pushed", "reason": reason}
+
+
+def read_delivered_notebook(raw: bytes, where: str) -> dict:
+    """The delivered notebook as the repository holds it: `text` (decoded, a BOM removed,
+    line endings AS THEY ARE -- the bytes outside its cells array are pushed back
+    untouched), `nb` (parsed) and `span` (where `_cells_span` found the root `cells`
+    array), or `reason` and `detail` naming the refusal. Never raises."""
+    try:
+        text = (raw.encode("utf-8") if isinstance(raw, str) else raw).decode("utf-8-sig")
+    except (UnicodeDecodeError, UnicodeEncodeError, AttributeError):
+        return {"reason": "delivered-unreadable",
+                "detail": f"the delivered notebook at {where} is not UTF-8"}
+    try:
+        nb = json.loads(text)
+    except ValueError:
+        return {"reason": "delivered-unreadable",
+                "detail": f"the delivered notebook at {where} is not JSON"}
+    if (not isinstance(nb, dict) or not isinstance(nb.get("cells"), list)
+            or not all(isinstance(c, dict) for c in nb["cells"])):
+        return {"reason": "delivered-unreadable",
+                "detail": f"the delivered notebook at {where} has no array of cell objects"}
+    span = _cells_span(text, nb["cells"])
+    if span is None:
+        return {"reason": "delivered-format",
+                "detail": "the delivered notebook's cells are not in a serialisation the "
+                          "harness reproduces byte for byte: writing them would reformat "
+                          "the whole file"}
+    return {"text": text, "nb": nb, "span": span}
+
+
+def read_pre_revision_build(prior: dict) -> tuple[bytes, str] | dict:
+    """The build the operator cells will be applied to -- the trace's own
+    `built_notebook.path`, which `apply_operator_cells` copies into the `draft_backup`
+    stage 5 composes from: `(bytes, path)`, or `reason` and `detail`."""
+    built = prior.get("built_notebook") if isinstance(prior, dict) else None
+    path = str(built.get("path") or "") if isinstance(built, dict) else ""
+    try:
+        return Path(path).read_bytes(), path
+    except OSError as e:
+        return {"reason": "pre-revision-build-missing",
+                "detail": "the build before the operator cells is unreadable "
+                          f"({path or 'no built_notebook in the trace'}): {type(e).__name__}"}
+
+
+def precheck_pr_revision(pr_revision: dict, prior: dict, repo: Path, nb_rel: str,
+                         env: dict | None = None) -> dict:
+    """Decide at admission what no round can change of the notebook a revision pushes.
+
+    Right after the PR head is checked and the local branch fast-forwarded, the delivered
+    notebook (read at `head_sha`), the build the operator cells will be applied to and
+    the payload are all in hand. The payload comes first, before any read
+    (`indices-unreadable`); then, read-only -- one `git cat-file`, one file read -- the
+    refusals are decided with the reasons stage 5 would have given after the operator
+    cells were applied and the notebook executed, gated and verified:
+    `delivered-unreadable`, `pre-revision-build-missing`, `build-unreadable`,
+    `cell-count:...`, `revised-cell-out-of-range:...`, `nbformat-changed`,
+    `notebook-metadata-unreadable`, `duplicate-cell-ids`, `delivered-format`. The build
+    before the operator cells stands for the revision build: outside the revised cells
+    nothing in it has moved yet. The reasons that depend on the state after execution
+    (`PR_REVISION_POST_ROUND_REASONS`) are left to stage 5.
+
+    `{"ok": True}`, or `{"ok": False, "reason", "detail"}`."""
+    revised = _indices(pr_revision.get("cells"), "idx")
+    if revised is None:                  # the payload is in hand: refused before any read
+        return {"ok": False, "reason": "indices-unreadable",
+                "detail": "the revised cells are not a list of objects (indices-unreadable)"}
+    where = f"{pr_revision['head_sha'][:12]}:{nb_rel}"
+    raw, why = _git_blob_detail(repo, f"{pr_revision['head_sha']}:{nb_rel}", env=env)
+    if raw is None:
+        return {"ok": False, "reason": "delivered-unreadable",
+                "detail": "the delivered notebook is unreadable in the repository at "
+                          f"{where} ({why})"}
+    pre = read_pre_revision_build(prior)
+    if not isinstance(pre, tuple):
+        return {"ok": False} | pre
+    comp = compose_pr_revision_notebook(raw, pre[0], pre[0], revised)
+    if (not comp.get("ok")
+            and comp["reason"].split(":")[0] not in PR_REVISION_POST_ROUND_REASONS):
+        return {"ok": False, "reason": comp["reason"],
+                "detail": "the pushed notebook would not be the delivered one with the "
+                          f"revised cells alone ({comp['reason']})"}
+    read = read_delivered_notebook(raw, where)
+    return {"ok": True} if "reason" not in read else {"ok": False} | read
+
+
+def _mostly_crlf(segment: str) -> bool:
+    """Whether most of a text's line endings are CRLF: the ending given to the cells
+    written back in its place. A delivered file that mixes both keeps its own bytes
+    everywhere outside its cells array; inside it, the minority endings follow the
+    majority."""
+    crlf = segment.count("\r\n")
+    return crlf > segment.count("\n") - crlf
+
+
+def revision_notebook(pr_revision: dict, rec: dict, wt_path: Path, nb_rel: str,
+                      built_nb: Path, graft: dict | None = None,
+                      env: dict | None = None) -> dict:
+    """Compose, from what stage 5 has in hand, the notebook a post-delivery revision pushes.
+
+    The DELIVERED notebook is read in the repository at the revision's `head_sha` (the PR
+    head the admission anchored -- never whatever lies in the worktree), the build is the
+    file the round left, the pre-revision build is the trace's own `draft_backup`
+    (`operator_revisions[-1]`). On success: `data` (the bytes to write: the delivered
+    FILE with its root `cells` array alone replaced -- everything outside it, the stable
+    id's block as the repo's organ wrote it, is the delivered file's own bytes, its line
+    endings included; inside the array the new cells take the ending most of its lines
+    use, `_mostly_crlf`), `sha256`, and `summary` for the trace and the PR body. `error`
+    and `reason` name a refusal: nothing is written and nothing is pushed. Every
+    unreadable input is a refusal -- revised or grafted indices that are not lists of
+    objects included, where an unchecked `.get` used to raise (review NanoClaw on
+    ms#2294) -- and the detail of an unreadable delivered notebook says which of
+    `_git_blob_detail`'s three states it is. What is left to a caller is a `pr_revision`
+    without `head_sha`."""
+    revised = _indices(pr_revision.get("cells"), "idx")
+    # a graft that is not an object is no graft; one that is not a list of objects is refused
+    inserted = ([] if graft is None else None if not isinstance(graft, dict)
+                else _indices(graft.get("inserted"), "index"))
+    if revised is None or inserted is None:
+        return _refuse_pr_revision(
+            "indices-unreadable",
+            "the revised cells or the grafted cells are not lists of objects "
+            "(indices-unreadable)")
+    where = f"{pr_revision['head_sha'][:12]}:{nb_rel}"
+    raw, why = _git_blob_detail(wt_path, f"{pr_revision['head_sha']}:{nb_rel}", env=env)
+    if raw is None:
+        return _refuse_pr_revision(
+            "delivered-unreadable",
+            f"the delivered notebook is unreadable in the repository at {where} ({why})")
+    try:
+        built_raw = built_nb.read_bytes()
+    except OSError as e:
+        return _refuse_pr_revision(
+            "build-unreadable",
+            f"the revision build is unreadable ({built_nb}): {type(e).__name__}")
+    entries = [e for e in (rec.get("operator_revisions") or []) if isinstance(e, dict)]
+    backup = str((entries[-1] if entries else {}).get("draft_backup") or "")
+    try:
+        pre_raw = Path(backup).read_bytes()
+    except OSError as e:
+        return _refuse_pr_revision(
+            "pre-revision-build-missing",
+            "the build before the operator cells is unreadable "
+            f"({backup or 'no draft_backup in the trace'}): {type(e).__name__}")
+    comp = compose_pr_revision_notebook(raw, built_raw, pre_raw, revised, inserted=inserted)
+    if not comp.get("ok"):
+        return _refuse_pr_revision(
+            comp["reason"],
+            "the pushed notebook would not be the delivered one with the revised "
+            f"cells alone ({comp['reason']})")
+    read = read_delivered_notebook(raw, where)
+    if "reason" in read:
+        return _refuse_pr_revision(read["reason"], read["detail"])
+    text, (start, end, kw, pad) = read["text"], read["span"]
+    rendered = _render_cells(comp["nb"]["cells"], kw, pad)
+    if _mostly_crlf(text[start:end]):
+        rendered = rendered.replace("\n", "\r\n")
+    out = text[:start] + rendered + text[end:]
+    data = (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"") + out.encode("utf-8")
+    coursia = (read["nb"].get("metadata") or {}).get("coursia")
+    return {"data": data, "sha256": hashlib.sha256(data).hexdigest(),
+            "summary": {"kept_delivered": comp["kept_delivered"],
+                        "reexecuted": comp["reexecuted"], "revised": comp["revised"],
+                        "grafted": comp["grafted"],
+                        "stable_id": coursia.get("id") if isinstance(coursia, dict) else None,
+                        "delivered_sha256": hashlib.sha256(raw).hexdigest()[:16]}}
+
+
+def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
+                       prior: dict, main_blob: str | None = None,
+                       slug_hint: str | None = None) -> dict | None:
+    """Prove, before any spend, that a post-delivery revision may land on ITS PR: the
+    delivered PR is open on the expected branch and repository, its live head is the one
+    the trace recorded (or a small fast-forward of the lane's own commits, ms#2271), the
+    remote holds that head (fetched into a ref this driver owns), the local branch is that
+    head or fast-forwarded to it. Writes the refusal on `rec` and returns None; else the
+    `pr_revision` stage. Shared by a first revision (from the delivery's `pr` entry) and
+    by the recovery of a revision whose verifier crashed (from its own stage, 20/12).
+
+    Once the PR is admitted, what no round can change of the notebook the revision
+    pushes is decided here, read-only (`precheck_pr_revision`, review NanoClaw on
+    ms#2294): the delivered notebook at the head just anchored, the payload, and the
+    build before the operator cells -- `prior` is the trace whose `built_notebook.path`
+    is that build (a recovery hands the crashed round's own `draft_backup`). Refused
+    with the reason stage 5 would have given after the whole round."""
+    if not isinstance(delivered, dict):
+        rec["verdict"] = "refused-pr-revision-no-pr"
+        return None
+    number, branch, head = (delivered.get("number"), delivered.get("branch"),
+                            delivered.get("head_sha"))
+    if (not isinstance(number, int) or isinstance(number, bool) or number <= 0
+            or not isinstance(branch, str) or not branch
+            or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        rec["verdict"] = "refused-pr-revision-no-pr"
+        return None
+    repo = Path(args.repo)
+    rc_origin, origin_url = _git(repo, "remote", "get-url", "origin")
+    if (rc_origin != 0 or ("jsboige/CoursIA" not in origin_url
+                           and not args.allow_foreign_origin)):
+        rec["verdict"] = "refused-foreign-origin:untrusted-or-unreadable"
+        return None
+    slug = slug_hint or getattr(args, "pr_repo", None) or _repo_slug(repo)
+    if (not slug or _repo_slug(repo) != slug
+            or _git(repo, "check-ref-format", "--branch", branch)[0] != 0):
+        rec["verdict"] = "refused-pr-revision-no-pr"
+        return None
+    admission_token = refresh_gh_token(repo)
+    rec["token_mint"] = token_mint_record()
+    if not admission_token and (os.environ.get("NBCODER_GH_APP_ID")
+                                or os.environ.get("NBCODER_GH_KEY")):
+        rec["verdict"] = "refused-gh-token-refresh"
+        return None
+    admission_env = git_auth_env(admission_token)
+    auth, sources = git_auth_state(repo, admission_token, admission_env)
+    if auth == "shadowed":
+        rec["stages"]["pr_revision_auth"] = {"state": auth, "sources": sources}
+        rec["verdict"] = "pr-auth-shadowed"
+        return None
+    rc, output = gh(["api", f"repos/{slug}/pulls/{number}"], admission_token)
+    try:
+        live = json.loads(output) if rc == 0 else {}
+        state = live.get("state")
+        live_head = (live.get("head") or {}).get("sha")
+        live_branch = (live.get("head") or {}).get("ref")
+        live_repo = ((live.get("head") or {}).get("repo") or {}).get("full_name")
+    except (ValueError, AttributeError, TypeError):
+        state, live_head, live_branch, live_repo = None, None, None, None
+    if state != "open":
+        rec["verdict"] = f"refused-pr-revision-pr-closed:{state or 'unreadable'}"
+        return None
+    if (live_branch != branch or live_repo != slug or not isinstance(live_head, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", live_head)):
+        rec["verdict"] = f"refused-pr-revision-head-moved:{live_head or 'unreadable'}"
+        return None
+    head_rebased = None
+    if live_head != head:
+        # ms#2271 (19/12, CoursIA#32881/#32888/#32893): the owning lane answered a
+        # review with a README commit after delivery, and every revision was refused.
+        # A small fast-forward of the PR author's own commits that touches no
+        # notebook and no conformance registry is taken as the new base, and said so.
+        head_rebased = _lane_fast_forward(slug, head, live_head, live, admission_token)
+        if not head_rebased.get("ok"):
+            rec["head_moved"] = head_rebased
+            rec["verdict"] = f"refused-pr-revision-head-moved:{live_head}"
+            return None
+        head = live_head
+    # The PR head is fetched into a ref this driver owns and THAT ref is read: never
+    # FETCH_HEAD, which any fetch of the shared repository overwrites (20/12,
+    # 06:33:49Z: a foreign fetch landed between these two steps and the preflight
+    # read the tip of main for the PR branch's). `--no-write-fetch-head` keeps ours
+    # from overwriting it for others; a git without the option fetches as before.
+    head_ref = pr_head_ref(number)
+    rc, out = _git_fetch(repo, "-q", "--no-write-fetch-head", "origin",
+                         f"+refs/heads/{branch}:{head_ref}", env=admission_env)
+    if rc != 0 and "no-write-fetch-head" in out.lower():
+        rc, _ = _git_fetch(repo, "-q", "origin", f"+refs/heads/{branch}:{head_ref}",
+                           env=admission_env)
+    rc_head, fetched = _git(repo, "rev-parse", "--verify", f"{head_ref}^{{commit}}")
+    if rc == 0:
+        _git(repo, "update-ref", "-d", head_ref)     # read once, the temporary ref goes
+    if rc != 0 or rc_head != 0:
+        rec["verdict"] = "refused-pr-revision-head-absent"
+        return None
+    if fetched.strip() != head:
+        rec["verdict"] = f"refused-pr-revision-head-moved:{fetched.strip() or 'unreadable'}"
+        return None
+    local_ff = _fast_forward_local_branch(repo, branch, head, number)
+    if not local_ff.get("ok"):
+        # ms#2271 facet 2 (#32893, 19/12): stage 5 refused this after 726 s of model
+        # and verifier time; the same check now runs before any of it.
+        rec["local_branch"] = local_ff
+        rec["verdict"] = "refused-pr-revision-local-branch-mismatch"
+        return None
+    pr_revision = {"number": number, "branch": branch, "head_sha": head,
+                   "repo": slug, "url": delivered.get("url"), "cells": list(cells or []),
+                   "main_blob": main_blob if main_blob is not None
+                   else ((delivered.get("source_drift") or {}).get("main_blob"))}
+    if head_rebased:
+        pr_revision["head_rebased"] = head_rebased
+    if local_ff.get("from"):
+        pr_revision["local_ref_ff"] = {"from": local_ff["from"], "to": local_ff["to"]}
+    if local_ff.get("set_aside"):
+        pr_revision["local_ref_set_aside"] = local_ff["set_aside"]
+    rec["revised_from"]["mode"] = "pr"
+    # Review NanoClaw on ms#2294 (21/12): what no round can change is refused here,
+    # before the operator cells are applied and the notebook executed, gated and
+    # verified -- with the reason stage 5 would have given after all of it.
+    precheck = precheck_pr_revision(pr_revision, prior, repo,
+                                    args.notebook.replace("\\", "/"), env=admission_env)
+    if not precheck.get("ok"):
+        rec["stages"]["pr_revision_precheck"] = {
+            k: v for k, v in precheck.items() if k != "ok"}
+        rec["verdict"] = f"refused-pr-revision-notebook:{precheck['reason']}"
+        return None
+    return pr_revision
+
+
 async def run_revision(args, rec: dict) -> dict:
     """--revise-from <issue-N.json> / --verify-from <issue-N.json>: resume a grain without
     re-paying plan and build (IT08 #27460: 22.9 min and 4 calls already spent). Fail-closed
     before any spend: same issue + notebook, the expected prior verdict (verify-reject for
     a revise, verify-error for a crash recovery), a successful reservation in the
     trace re-read NOW by the scoped claim guard (no new [CLAIMED] comment), and the
-    worktree, source/twin and built notebook still on disk."""
+    worktree, source/twin and built notebook still on disk.
+
+    A delivered PR may be revised only with operator cells. To requeue a done grain,
+    explicitly withdraw its queue line, then add a revision line after validating a
+    copy with the production load_queue. The scheduler deliberately does not relaunch
+    done grains merely because a line changed; its attempt and gate limits still apply.
+    """
     # Two resume modes on the same fail-closed skeleton:
     #   --revise-from : the verifier DELIVERED a verdict — reject with findings to answer;
     #   --verify-from : the verifier CRASHED (instrument failure, e.g. the GitHub REST
@@ -11019,6 +13205,8 @@ async def run_revision(args, rec: dict) -> dict:
     rec["revised_from"] = {"trace": str(trace_p), "verdict": prior.get("verdict"),
                            "started": prior.get("started"),
                            "mode": "verify" if resume_from else "revise"}
+    if getattr(args, "held_branch_set_aside", None):
+        rec["revised_from"]["held_branch_set_aside"] = args.held_branch_set_aside
     if (prior.get("issue") != args.issue
             or _norm_rel(prior.get("notebook") or "") != _norm_rel(args.notebook)):
         rec["verdict"] = "refused-revise-trace-mismatch"
@@ -11037,7 +13225,80 @@ async def run_revision(args, rec: dict) -> dict:
     # The content field, when present, is what this gate decides on; old traces fall back
     # to the top-level verdict unchanged.
     content_prior = prior.get("last_content_verdict") or prior.get("verdict")
+    revision_recovery = False
+    if ((prior.get("stages") or {}).get("pr_revision")
+            and (resume_from or prior.get("verdict") != "pr-created")):
+        if resume_from and prior.get("verdict") == "verify-error":
+            # 20/12 (grain #32884 -> CoursIA#32892): the revision's verifier call was
+            # refused by a provider rate limit -- `verify-error` judges nothing. The paid
+            # round (worktree, operator cells, kernel execution, gates) is on disk; the
+            # resume re-gates and re-verifies THAT build and runs the revision's own stage
+            # 5. Admitted again below exactly like a first revision: nothing is trusted
+            # from the crashed trace but its own `pr_revision` stage.
+            revision_recovery = True
+        else:
+            rec["verdict"] = "refused-pr-revision-recovery-required"
+            return rec
     stage5_only = False
+    pr_revision = None
+    if (not resume_from and op_payload is not None and content_prior == "verify-approved"
+            and prior.get("verdict") == "pr-created"):
+        if args.max_stage < 5:
+            # Review c0377 (point 2): a post-delivery revision ENDS on the push of the open
+            # PR, a stage-5 act. Admitted under --max-stage 4, it stopped at the verify,
+            # left stages.pr_revision behind and answered refused-pr-revision-recovery-required
+            # to every later generic resume, while the reaper counted the grain done. Refused
+            # here, at admission, before any model call, git call or token mint.
+            rec["verdict"] = f"refused-pr-revision-max-stage:{args.max_stage}"
+            return rec
+        rounds = revise_rounds_of(args)
+        if rounds != 0:
+            # A negative value is refused too (NanoClaw P3.1 on ms#2270, c0380): it used to
+            # be admitted and behave as 0, which left the gate open to a typo.
+            # c0377 follow-up (coordinator, 19/12): the operator payload is the repair, and
+            # a model round rewrites the very cells it restored verbatim (03/12, #30168).
+            # `--revise-rounds 0` was required by INVOCATION.md alone; a launcher that never
+            # read it would buy a rewrite of an open, reviewed PR. Same form as max-stage:
+            # refused at admission, before any model call, git call or token mint.
+            rec["verdict"] = f"refused-pr-revision-revise-rounds:{rounds}"
+            return rec
+        delivered = prior.get("pr") or {}
+        if not isinstance(delivered, dict):
+            rec["verdict"] = "refused-pr-revision-no-pr"
+            return rec
+        pr_revision = _admit_pr_revision(
+            args, rec, delivered, prior=prior,
+            cells=[{"idx": c["idx"], "cell_type": c["cell_type"]} for c in op_payload["cells"]])
+        if pr_revision is None:
+            return rec
+    if revision_recovery:
+        if args.max_stage < 5:
+            # a post-delivery revision ENDS on the push of the open PR (review c0377)
+            rec["verdict"] = f"refused-pr-revision-max-stage:{args.max_stage}"
+            return rec
+        rounds = revise_rounds_of(args)
+        if rounds != 0:
+            # a model round would rewrite the cells the operator restored verbatim
+            rec["verdict"] = f"refused-pr-revision-revise-rounds:{rounds}"
+            return rec
+        # The notebook a revision pushes is the DELIVERED one with the revised cells
+        # alone (`revision_notebook`, ms#2294), composed from the build the crashed round
+        # left and from the build BEFORE its operator cells -- read from the trace's own
+        # `operator_revisions`, since this resume applies none. Unreadable, stage 5 would
+        # refuse AFTER the verifier was paid again: refused at admission, with the
+        # delivered notebook and for the reasons a first revision is
+        # (`precheck_pr_revision`, review NanoClaw on ms#2294). On this resume the build
+        # before the operator cells is the crashed round's own backup, not the trace's
+        # `built_notebook` -- that one already carries the operator cells.
+        entries = [e for e in (prior.get("operator_revisions") or []) if isinstance(e, dict)]
+        kept = (prior.get("stages") or {}).get("pr_revision") or {}
+        pr_revision = _admit_pr_revision(
+            args, rec, kept, cells=kept.get("cells") or [], main_blob=kept.get("main_blob"),
+            slug_hint=kept.get("repo"),
+            prior={"built_notebook": {
+                "path": str((entries[-1] if entries else {}).get("draft_backup") or "")}})
+        if pr_revision is None:
+            return rec
     if resume_from:
         # a late-claim refusal is resumable once the holder RELEASED the notebook: the
         # build was approved and only the reservation failed (21/11, #27851). The live
@@ -11048,12 +13309,13 @@ async def run_revision(args, rec: dict) -> dict:
         # made of one markdown cell). The build on disk is the one the verifier
         # approved: stage 5 is re-run on it as it is -- no gate, no verify, no model turn.
         stage5_only = (str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+                       and not ((prior.get("stages") or {}).get("pr_revision"))
                        and content_prior == "verify-approved"
                        and (prior.get("verify") or {}).get("verdict") == "approve")
         if prior.get("verdict") != "verify-error" and not late_refused and not stage5_only:
             rec["verdict"] = f"refused-verify-not-crashed:{prior.get('verdict')}"
             return rec
-    elif content_prior != "verify-reject":
+    elif content_prior != "verify-reject" and pr_revision is None:
         # gates-failed:<gates> is resumable too (20/11: w2u lost 2 grains to it one
         # base BEFORE gate-repair landed): the trace carries the failing gates and the
         # build on disk — repair findings are synthesized from the gates exactly like
@@ -11176,10 +13438,35 @@ async def run_revision(args, rec: dict) -> dict:
     rec["stages"]["claim_reservation"] = live_cr or (prior.get("stages") or {}).get("claim_reservation")
     wt_path = Path(((prior.get("stages") or {}).get("worktree") or {}).get("path") or "")
     built = Path((prior.get("built_notebook") or {}).get("path") or "")
-    if str(wt_path) and wt_path != Path("") and not wt_path.exists() and built.is_file():
+    if pr_revision and (wt_path == Path("") or not wt_path.is_absolute()):
+        rec["verdict"] = "refused-pr-revision-worktree-mismatch"
+        return rec
+    if (str(wt_path) and wt_path != Path("") and built.is_file()
+            and (not wt_path.exists() or worktree_partial_mark(wt_path).exists())):
         rec["stages"]["worktree_restored"] = restore_worktree(
             Path(args.repo), wt_path,
+            pr_revision["head_sha"] if pr_revision else
             ((prior.get("stages") or {}).get("worktree") or {}).get("head"))
+        restored = rec["stages"]["worktree_restored"]
+        if restored.get("timed_out"):
+            rec["verdict"] = WORKTREE_TIMEOUT_VERDICT
+            return rec
+        if restored.get("refused"):
+            # something still sits there and it is not the grain's tree: the existence
+            # check below would take it for one
+            rec["verdict"] = f"worktree-refused:{restored['refused']}"
+            return rec
+    if pr_revision:
+        if wt_path.exists():
+            left = leave_kept_branch(wt_path, pr_revision["branch"], pr_revision["head_sha"])
+            if left:
+                pr_revision["worktree_set_back"] = left
+            rc, actual = _git(wt_path, "rev-parse", "HEAD")
+            st_rc, dirty = _git(wt_path, "status", "--porcelain")
+            if rc != 0 or actual.strip() != pr_revision["head_sha"] or st_rc != 0 or dirty.strip():
+                rec["verdict"] = "refused-pr-revision-worktree-mismatch"
+                return rec
+        rec["stages"]["pr_revision"] = pr_revision
     src_nb = _prior_src_nb(prior, wt_path, args.notebook)
     exec_dir = Path(prior.get("kernel_cwd") or "")
     for label, p in (("worktree", wt_path), ("built", built), ("source", src_nb),
@@ -11215,6 +13502,7 @@ async def run_revision(args, rec: dict) -> dict:
     if gate["blocking_refusal"]:
         rec["verdict"] = "deferred-by-capacity-gate"
         return rec
+    arm_github_wait(rec)                 # admitted: the resumed build is paid for
     create_mode = bool(prior.get("create_mode"))
     args.from_spec = bool((prior.get("create_mode") or {}).get("spec_twin"))
     # A creation's trace may record the --meta-from kernel while --kernel-override executed
@@ -11257,6 +13545,22 @@ async def run_revision(args, rec: dict) -> dict:
             stage5_pr(args, rec, wt_path, built, issue, token)
         rec["finished"] = utcnow()
         return rec
+    cm = rec.get("create_mode")
+    src_twin = cm.get("source") if isinstance(cm, dict) else None
+    if src_twin and args.max_stage >= 5:
+        # 22/12 (CoursIA#33813): the source twin had moved on main. The revision paid its
+        # kernel run and its verifier call, was approved, and stage 5 refused it for the
+        # drift. Same reading, same verdict, before anything is paid. A drift that could
+        # not be measured refuses nothing here: stage 5 measures it again and decides.
+        drift, base_rev = delivery_source_drift(wt_path, rec, str(src_twin), git_auth_env(token))
+        rec["resume_source_drift"] = {**drift, "source": str(src_twin), "base_rev": base_rev}
+        if drift.get("drift") in STALE_SOURCE_DRIFTS:
+            rec["verdict"] = f"source-drifted:{drift['drift']}"
+            print(f"[resume] source twin {src_twin} changed on origin/main since the build "
+                  f"({drift['drift']}): refused before any kernel run or model call",
+                  file=sys.stderr, flush=True)
+            rec["finished"] = utcnow()
+            return rec
     if op_payload is not None:
         # The operator answered the prior judgment directly: its findings (verifier, gate
         # or execution ones) go to the verifier as the previous round, the payload's own
@@ -11268,7 +13572,8 @@ async def run_revision(args, rec: dict) -> dict:
                                  if isinstance(f, dict)],
                     "addressed": op_payload.get("addressed") or [],
                     "contested": op_payload.get("contested") or []}
-        rec["revised_from"]["mode"] = "operator"
+        if not pr_revision:
+            rec["revised_from"]["mode"] = "operator"
         if not await apply_operator_cells(rec, op_payload, op_info, built=built, kname=kname,
                                           exec_dir=exec_dir, out_dir=out_dir):
             # refused before anything changed on disk: the carried judgment stays, so the
@@ -11416,7 +13721,9 @@ async def run(args, rec: dict) -> dict:
     if not wt.get("ok", True):
         # #460: a refused/broken worktree must stop the run BEFORE any stage pays a
         # token -- and a rebuild failure must not fall through to stage 1 either.
-        rec["verdict"] = f"worktree-refused:{wt.get('refused', 'rebuild-failed')}"
+        # A git that ran out of its budget judged nothing: the scheduler waits (22/12).
+        rec["verdict"] = (WORKTREE_TIMEOUT_VERDICT if wt.get("timed_out") else
+                          f"worktree-refused:{wt.get('refused', 'rebuild-failed')}")
         return rec
     rec["stage0_s"] = round(time.time() - t0, 1)
     if args.max_stage < 1:
@@ -11466,6 +13773,7 @@ async def run(args, rec: dict) -> dict:
                 return rec
             create_mode = True
             rec["create_mode"] = {"source": args.source_nb, "target": args.notebook}
+            src_nb = source_view(src_nb, out_dir / f"src-view-{args.issue}.ipynb")
             if meta_rel:
                 rec["create_mode"]["meta_from"] = meta_rel
         else:
@@ -11517,7 +13825,8 @@ async def run(args, rec: dict) -> dict:
     rec["src_nb"] = str(src_nb)
     # The kernel runs where the DELIVERABLE will live: a from-spec twin sits in the out
     # dir, so its parent would make every relative path resolve outside the series.
-    exec_dir = target_nb.parent if from_spec else src_nb.parent
+    origin_nb = source_origin(rec, wt_path, src_nb)
+    exec_dir = target_nb.parent if from_spec else origin_nb.parent
     if from_spec:
         exec_dir.mkdir(parents=True, exist_ok=True)
     gate = gate_call(args.gate_mode, getattr(args, "gate", None))
@@ -11528,7 +13837,7 @@ async def run(args, rec: dict) -> dict:
 
     scratch_nb = (out_dir / f"nb_{args.issue}_built.ipynb").as_posix()
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -11551,7 +13860,7 @@ async def run(args, rec: dict) -> dict:
                     "child's logging — see the wave-1b post-mortem 18/11)") from None
             view = build_view(src_nb)
             # user 22/11: a port reads the Python AND the C# twin when one exists
-            cs_nb = csharp_sibling(src_nb) if (create_mode and not from_spec) else None
+            cs_nb = csharp_sibling(origin_nb) if (create_mode and not from_spec) else None
             cs_view = build_view(cs_nb, CS_VIEW_MAX) if cs_nb else ""
             if cs_nb:
                 rec["csharp_twin"] = cs_nb.name
@@ -11569,7 +13878,7 @@ async def run(args, rec: dict) -> dict:
             elif create_mode:
                 prompt = creation_prompt(args.issue, issue_eff, args.notebook, args.source_nb,
                                          kernel, ctx, view, conventions, cs_view,
-                                         modules=local_modules(src_nb))
+                                         modules=local_modules(origin_nb))
             else:
                 prompt = plan_prompt(args.issue, issue_eff, args.notebook, kernel,
                                      ctx, view, conventions)
@@ -11658,6 +13967,8 @@ async def run(args, rec: dict) -> dict:
             # ---- harness: structural diff first, then execution; the harness judges alone
             t3 = time.time()
             exists = scratch.is_file()
+            if exists:
+                arm_github_wait(rec)
             rec["built_notebook"] = {"path": scratch_nb, "exists": exists,
                                      "bytes": scratch.stat().st_size if exists else 0,
                                      "changed": exists and _sha(scratch) != sha_before}
@@ -11682,7 +13993,7 @@ async def run(args, rec: dict) -> dict:
                         # a kernel that fails to start must never read as a pass: without
                         # this, an absent .net-csharp kernelspec would produce a
                         # built-executed-ok verdict with ZERO executed cells
-                        rec["verdict"] = "kernel-start-failed"
+                        kernel_start_failed(rec)
                     # exec policy: plan indexes are SOURCE-space and shift with deletes/inserts.
                     # auto = run ALL built code cells in order when the plan touches code
                     # (state-safe: dependencies run first, execution_count contiguous —
@@ -11708,6 +14019,8 @@ async def run(args, rec: dict) -> dict:
                             exec_targets = code_idx
                         elif mode == "plan":
                             exec_targets = [int(i) for i in exec_idx if int(i) in code_idx]
+                        if exec_targets:
+                            seal_rust_tails(scratch, rec, "3-execute")
                         rec["execution"] = (await execute_cells(pm, scratch, kid, exec_targets)
                                             if exec_targets else [])
                         # ---- repair loop on REAL kernel errors (repair_kernel_errors)
@@ -12053,11 +14366,9 @@ def _launch_target_gap(args) -> dict | None:
     def norm(s) -> str:
         return str(s).replace("\\", "/")
     try:
-        fetched = subprocess.run(["git", "-C", str(repo), "fetch", "-q", "origin", "main"],
-                                 capture_output=True, text=True, encoding="utf-8",
-                                 errors="replace", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                                 timeout=120)
-        if fetched.returncode != 0:
+        rc_f, _ = _git_fetch(repo, "-q", "origin", "main", timeout=120,
+                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        if rc_f != 0:
             return None                # an unreadable or stale ref is never an answer
         rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
                               "origin/main^{commit}"], capture_output=True, text=True,
@@ -12195,6 +14506,16 @@ def _preflight(ap, args) -> None:
     ap.error(detail)
 
 
+def is_revision_trace(trace) -> bool:
+    """A post-delivery revision's trace: it carried a `pr_revision` stage (set once its
+    admission proved the open PR and the worktree) and says its mode is `pr`. A first
+    pass, a model revision or an operator revision of an undelivered grain carries neither."""
+    if not isinstance(trace, dict):
+        return False
+    return (isinstance((trace.get("stages") or {}).get("pr_revision"), dict)
+            and (trace.get("revised_from") or {}).get("mode") == "pr")
+
+
 def _refuse_held_branch(ap, args) -> None:
     """Refuse a stage-5 launch whose delivery branch is already there, before any spend.
 
@@ -12209,25 +14530,51 @@ def _refuse_held_branch(ap, args) -> None:
     (`--verify-from` a trace whose verdict is in PR_REFUSED_VERDICTS). It pays no model
     call and re-creates ITS OWN branch (`checkout -B`, lease push): refusing it would
     close the very path that recycles a `pr-integration-red` or `pr-create-failed`
-    grain. Every other launch -- fresh, `--revise-from`, `--verify-from` a crash -- cuts
-    with `checkout -b` and is refused as before.
+    grain. A delivered-PR operator revision also passes this preflight, but must prove
+    its trace, open PR, branch, remote head and worktree in run_revision before any edit.
+    Other launches still cut with `checkout -b` and are refused as before.
 
     The gate stands before `engine_tokens()` is read: zero model call. Two readings,
     one per verdict suffix -- `:pushed` (origin holds the branch: the delivery exists,
     follow the PR) and `:local` (the kept commits are local only: repair and push that
     branch, or move it aside deliberately before a rebuild). Either way the commits are
     NOT touched: the refusal is what keeps them."""
+    if getattr(args, "revise_from", None):
+        try:
+            prior = json.loads(Path(args.revise_from).read_text(encoding="utf-8"))
+            if prior.get("verdict") == "pr-created":
+                return  # run_revision refuses an absent payload or validates the live PR
+        except (OSError, ValueError, AttributeError):
+            pass
     if getattr(args, "verify_from", None):
         try:
-            prior_v = str((json.loads(Path(args.verify_from).read_text(encoding="utf-8"))
-                           or {}).get("verdict") or "")
+            prior = json.loads(Path(args.verify_from).read_text(encoding="utf-8")) or {}
         except (OSError, ValueError, AttributeError):
-            prior_v = ""      # unreadable: run_revision refuses it, nothing is spent here
+            prior = {}        # unreadable: run_revision refuses it, nothing is spent here
+        prior_v = str(prior.get("verdict") or "")
         if prior_v.startswith(PR_REFUSED_VERDICTS):
+            return
+        if is_revision_trace(prior):
+            # 20/12 (grain #32884 -> CoursIA#32892): a revision whose verifier crashed is
+            # relaunched with `--verify-from` on its own trace. Its PR branch is pushed BY
+            # DESIGN (it is the delivered PR's): read as a first pass's leftover, it
+            # refused the resume before any model call. run_revision admits it again only
+            # for a `verify-error` trace, and proves trace, PR, remote head and worktree.
             return
     held = held_branch(Path(args.repo), delivery_branch(args))
     if not held:
         return
+    if (not held["pushed"] and getattr(args, "revise_from", None)
+            and getattr(args, "operator_cells", None)):
+        # 22/12 (CoursIA#33574): the operator's repair of a build whose integration was red
+        # delivers again from the start; the branch of the red integration is renamed.
+        aside = set_aside_own_commits(Path(args.repo), held["branch"], "origin/main")
+        if aside["ok"]:
+            args.held_branch_set_aside = aside
+            print(f"[stage5] held branch renamed: {aside['kept']} "
+                  f"({aside['commits']} commit(s) kept)", flush=True)
+            return
+        held["set_aside"] = aside
     # The first pass's own trace sits where this refusal is about to be written: read
     # its verdict first (it names the guard that was red), then let the recorder keep it.
     prior = Path(args.out_dir) / f"issue-{args.issue}.json"
@@ -12337,6 +14684,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "post the [CLAIMED] only once the verifier approved, right before "
                          "stage 5 (CoursIA auto-pick rule 21/11: a failed launch locks "
                          "nothing). Requires --max-stage 5")
+    ap.add_argument("--hold-pr", action="store_true",
+                    help="stage 5 pushes the sealed branch and opens NO PR: the title and the "
+                         "body stay in --out-dir and the verdict is branch-held (the lane "
+                         "groups the branches of one series in one PR). Requires --max-stage 5; "
+                         "a revision of an open PR ignores it")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="warn",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
@@ -12397,6 +14749,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--spec-model", default=os.environ.get("NBCODER_SPEC_MODEL"),
                     help="model serving the spec pre-chew turn (required with "
                          "--spec-mode run)")
+    ap.add_argument("--nothink-model", default=os.environ.get("NBCODER_NOTHINK_MODEL"),
+                    help="seat model entry with the thinking off: ONE last attempt on an "
+                         "answer that came back empty at the cap, after the thinking cures "
+                         "(see nothink_model); unset = no such attempt")
     ap.add_argument("--verify-timeout", type=int, default=900)
     ap.add_argument("--pr-base", default="main")
     ap.add_argument("--pr-repo", default=None,
@@ -12442,6 +14798,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "the build cap is too far for a loaded stream to reach inside the "
                          "model entry's request timeout, so a long revision died there with "
                          "nothing to bisect (0 = the build cap, as before)")
+    ap.add_argument("--thinking-token-budget", type=int,
+                    default=os.environ.get("NBCODER_THINKING_TOKEN_BUDGET"),
+                    help="cut the thinking of every model call at this many tokens; the "
+                         "answer keeps the rest of the call's cap, and at least half of it "
+                         "(unset or 0 = the model thinks until the cap; default from "
+                         "NBCODER_THINKING_TOKEN_BUDGET)")
     ap.add_argument("--revise-drain", type=int, default=REVISE_DRAIN_DEFAULT,
                     help="after a parsed revision answer, ask again unanswered major findings, "
                          "up to this many answers in the same round, then execute and verify "
@@ -12473,6 +14835,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    if args.gate:             # one probe for the whole run: the kernel wait has no args at hand
+        global GATE
+        GATE = args.gate
     # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
     # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
     # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
@@ -12499,6 +14864,8 @@ def main() -> int:
     if args.claim_late and args.max_stage < 5:
         ap.error("--claim-late reserves right before stage 5: a run stopping earlier would "
                  "spend model turns under no reservation and never take one")
+    if args.hold_pr and args.max_stage < 5:
+        ap.error("--hold-pr is a stage-5 mode: a run stopping earlier pushes no branch")
     if args.source_nb and args.write_mode == "mcp":
         ap.error("creation mode (--source-nb) requires --write-mode json: the harness "
                  "assembles the whole notebook in one write, MCP cell tools would race "
@@ -12513,8 +14880,14 @@ def main() -> int:
         # source of 478/2183). Zero rounds is what makes the payload authoritative: the
         # resumed build is re-executed, gated and judged like any revision, and a reject
         # surfaces as verify-reject instead of buying a model rewrite.
-        ap.error("--revise-from needs --revise-rounds >= 1 unless --operator-cells "
-                 "carries the repair (a mechanical payload takes 0 model rounds)")
+        try:
+            zero_prior = json.loads(Path(args.revise_from).read_text(encoding="utf-8"))
+            delivered_trace = zero_prior.get("verdict") == "pr-created"
+        except (OSError, ValueError, AttributeError):
+            delivered_trace = False
+        if not delivered_trace:
+            ap.error("--revise-from needs --revise-rounds >= 1 unless --operator-cells "
+                     "carries the repair (a mechanical payload takes 0 model rounds)")
     if args.operator_cells and not args.revise_from:
         ap.error("--operator-cells is applied on a --revise-from resume only: a build or a "
                  "--verify-from recovery has no prior judgment for the operator to answer")
@@ -12582,6 +14955,8 @@ def main() -> int:
         # `dry` is NOT forced here: it says "the run stopped before stage 5", which a crash on
         # --max-stage 5 does not mean (co-review of #442, F4-1). rec already carries the true
         # value from main() — a crash is a crash, not a dry run.
+    finally:
+        disarm_github_wait()
     rec["engine_tokens_after"] = engine_tokens()
     b, a = rec.get("engine_tokens_before") or {}, rec.get("engine_tokens_after") or {}
     rec["engine_tokens_delta"] = {k: round(a[k] - b[k]) for k in a if k in b} or None
@@ -12616,8 +14991,10 @@ def main() -> int:
                      | {"verify": (rec.get("verify") or {}).get("verdict"),
                         "revisions": [r.get("result") for r in rec.get("revisions") or []],
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))
-    return 0 if rec.get("verdict", "").endswith(
-        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created")) else 1
+    verdict = rec.get("verdict", "")
+    return 0 if not verdict.startswith("refused-") and verdict.endswith(
+        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created",
+         HELD_VERDICT)) else 1
 
 
 if __name__ == "__main__":

@@ -359,6 +359,41 @@ def test_withdrawn_then_readded_is_requeued(tmp_path):
     assert sched3.state["grains"]["#2:Dir/N2.ipynb"]["status"] == "pending"
 
 
+def test_a_grain_readded_after_its_last_launch_can_start_again(tmp_path):
+    """22/12, CoursIA#33741: `pending` with six launches of six, skipped at every tick."""
+    key = "#2:Dir/N2.ipynb"
+    sched = make_sched(tmp_path, [item(1), item(2)])
+    grain = sched.state["grains"].get(key)
+    if grain is None:
+        sched.merge_queue(*S.load_queue(sched.args.queue))
+        grain = sched.state["grains"][key]
+    grain.update({"attempts": sched.args.max_attempts, "gate_refusals": 99})
+    assert key not in sched._eligible(1.0)
+
+    sched.merge_queue([item(1)], "without")
+    assert sched.state["grains"][key]["status"] == "withdrawn"
+    sched.merge_queue([item(1), item(2)], "with")
+
+    grain = sched.state["grains"][key]
+    assert grain["status"] == "pending" and grain["attempts"] == 0
+    assert "gate_refusals" not in grain
+    assert key in sched._eligible(1.0)
+    assert _events(sched, "requeued")[-1]["previous_attempts"] == sched.args.max_attempts
+
+
+def test_a_held_grain_reaches_the_driver_and_counts_as_done(tmp_path):
+    held = item(1) | {"hold_pr": True, "max_stage": 5}
+    sched = make_sched(tmp_path, [held, item(2)])
+    assert "--hold-pr" in sched.driver_command(held)
+    assert "--hold-pr" not in sched.driver_command(item(2))
+    assert "branch-held".endswith(S.DONE_VERDICT_SUFFIXES)
+
+
+def test_a_held_grain_that_stops_before_the_push_is_refused(tmp_path):
+    with pytest.raises(S.QueueError, match="hold_pr is a stage-5 mode"):
+        S.load_queue(write_queue(tmp_path, [item(1) | {"hold_pr": True, "max_stage": 4}]))
+
+
 def test_dry_run_logs_command_without_spawning(tmp_path):
     spawn = SpawnRecorder()
     sched = make_sched(tmp_path, [item(1)], spawn=spawn, dry_run=True)
@@ -655,6 +690,39 @@ def test_launch_gap_never_bypasses_the_capacity_target(tmp_path):
     assert r["launched"] == 0 and r["held"] == "capacity-target"
 
 
+@pytest.mark.parametrize("level,limit,launched,held", [
+    ("ORANGE", 2, 2, "host-memory-orange"),   # five free slots, two grains start
+    ("ORANGE", 0, 3, None),                   # no limit asked for
+    ("VERT", 2, 3, None),                     # the limit only applies in ORANGE
+    (None, 2, 3, None),                       # a gate that reports no level
+])
+def test_orange_host_memory_limits_the_grains_in_flight(tmp_path, level, limit, launched, held):
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(i) for i in (1, 2, 3)], spawn=spawn, max_active=5,
+                       gate=lambda: dict(GREEN, host_memory=level), orange_max_active=limit)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (launched, held)
+
+
+def test_orange_limit_counts_the_grains_already_in_flight(tmp_path):
+    level = {"host_memory": "VERT"}
+    spawn = SpawnRecorder(done_after=99)
+    sched = make_sched(tmp_path, [item(i) for i in (1, 2, 3, 4)], spawn=spawn, max_active=3,
+                       gate=lambda: dict(GREEN, **level), orange_max_active=2)
+    assert sched.tick()["launched"] == 3
+    level["host_memory"] = "ORANGE"                  # three in flight: they go on, none starts
+    r = sched.tick()
+    assert (r["launched"], r["active"], r["held"]) == (0, 3, "host-memory-orange")
+
+
+def test_orange_limit_never_raises_the_capacity_target(tmp_path):
+    sched = make_sched(tmp_path, [item(i) for i in (1, 2, 3)], max_active=1,
+                       spawn=SpawnRecorder(done_after=99),
+                       gate=lambda: dict(GREEN, host_memory="ORANGE"), orange_max_active=2)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (1, "capacity-target")
+
+
 def test_parse_args_refuses_a_negative_launch_gap(tmp_path):
     with pytest.raises(SystemExit):
         S.parse_args(["--queue", "q.jsonl", "--state-dir", str(tmp_path), "--repo", "R",
@@ -765,6 +833,7 @@ def _sched_with_tree(tmp_path, git, verdict="built-executed-ok", rc=0, **over):
     sched.git = git
     wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
     wt.mkdir(parents=True)
+    (wt / ".git").touch()
     return sched, wt
 
 
@@ -799,6 +868,25 @@ def test_a_tree_holding_something_unique_is_kept(tmp_path, git, reason):
     assert not _events(sched, "worktree-released")
     if reason != "remove-failed":
         assert not _removes(git)
+
+
+def test_orphan_folder_does_not_inspect_parent_repo(tmp_path):
+    import subprocess
+
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    git = FakeGit()
+    sched = make_sched(tmp_path, [item(1)])
+    sched.git = git
+    wt = Path(sched.args.worktree_root) / f"wt-{S.grain_slug(item(1))}"
+    wt.mkdir(parents=True)
+    parent = subprocess.run(["git", "-C", str(wt), "rev-parse", "--show-toplevel"],
+                            check=True, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace")
+    assert Path(parent.stdout.strip()).resolve() == tmp_path.resolve()
+    sched._release_worktree("#1:Dir/N1.ipynb", item(1))
+    assert _events(sched, "worktree-kept")[-1]["reason"] == "not-a-worktree"
+    assert git.calls == []
+    assert wt.exists()
 
 
 def test_keep_worktrees_flag_never_touches_the_tree(tmp_path):

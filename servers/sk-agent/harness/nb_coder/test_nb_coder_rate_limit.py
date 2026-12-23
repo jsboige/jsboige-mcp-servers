@@ -64,9 +64,138 @@ def test_the_reset_is_read_from_the_free_endpoint(monkeypatch):
         return 0, "1795237229"
     monkeypatch.setattr(d, "gh", fake_gh)
     assert d.github_core_reset() == 1795237229
-    assert seen == [["api", "rate_limit", "--jq", ".resources.core.reset"]]
+    assert seen == [["api", "-i", "repos/jsboige/CoursIA"],
+                    ["api", "rate_limit", "--jq", ".resources.core.reset"]]
     monkeypatch.setattr(d, "gh", lambda *a, **k: (1, "gh: error"))
     assert d.github_core_reset() is None
+
+
+def _headers(status, remaining, reset):
+    return (f"HTTP/2.0 {status}\r\nX-Ratelimit-Limit: 5000\r\n"
+            f"X-Ratelimit-Remaining: {remaining}\r\nX-Ratelimit-Reset: {reset}\r\n"
+            f"X-Ratelimit-Resource: core\r\n\r\n{{}}")
+
+
+def test_the_reset_of_a_refused_call_beats_the_free_endpoint(monkeypatch):
+    """22/12 11:38Z: `/rate_limit` announced a later reset than the refusals themselves."""
+    def fake_gh(args, token=None, timeout=60):
+        return (1, _headers("403 Forbidden", 0, 1797940038)) if "-i" in args else (0, "1797941353")
+    monkeypatch.setattr(d, "gh", fake_gh)
+    assert d.github_core_reset() == 1797940038
+    assert d.github_reset("graphql") == 1797941353
+
+
+def test_a_bucket_that_refilled_meanwhile_is_not_waited_for(monkeypatch):
+    monkeypatch.setattr(d, "gh", lambda *a, **k: (0, _headers("200 OK", 4900, 1797943600)))
+    monkeypatch.setattr(d.time, "time", lambda: 1797940100.7)
+    assert d.github_core_reset() == 1797940100
+
+
+# ---- a run that holds a paid build waits for the refill (22/12) ---------------------------
+def _bucket(monkeypatch, refusals, reset=2000.0, app=False, message=REAL):
+    """A GitHub that refuses `refusals` calls, then answers. The clock only moves by sleep."""
+    clock, seen = {"t": 1000.0, "slept": []}, []
+    left = {"n": refusals}
+
+    def once(args, token=None, timeout=60):
+        if args[:2] == ["api", "-i"]:                    # the reset probe
+            return 1, _headers("403 Forbidden", 0, int(reset))
+        seen.append(args)
+        if left["n"] > 0:
+            left["n"] -= 1
+            return 1, message
+        return 0, "answered"
+
+    def sleep(s):
+        clock["slept"].append(s)
+        clock["t"] += s
+    monkeypatch.setattr(d, "_gh_once", once)
+    monkeypatch.setattr(d, "gh_app_configured", lambda: app)
+    monkeypatch.setattr(d.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(d.time, "sleep", sleep)
+    monkeypatch.setitem(d._github_wait, "rec", None)
+    return clock, seen
+
+
+def test_a_drained_bucket_is_not_waited_for_before_the_build(monkeypatch):
+    clock, seen = _bucket(monkeypatch, 1)
+    assert d.gh(["api", "x"]) == (1, REAL)
+    assert clock["slept"] == [] and len(seen) == 1
+
+
+def test_a_run_that_holds_a_build_waits_for_the_refill_then_repeats_the_call(monkeypatch):
+    clock, seen = _bucket(monkeypatch, 1)
+    rec = {}
+    d.arm_github_wait(rec)
+    call = ["api", "--method", "PATCH", "x"]
+    assert d.gh(call) == (0, "answered")
+    assert seen == [call, call]
+    wait, = clock["slept"]
+    assert 1015 <= wait < 1075                           # the reset, then a per-process spread
+    noted, = rec["github_waits"]
+    assert noted["bucket"] == "core" and noted["reset"] == 2000 and noted["wait_s"] == round(wait)
+    d.disarm_github_wait()
+    assert d._github_wait["rec"] is None
+
+
+def test_the_waits_of_a_run_are_bounded(monkeypatch):
+    clock, seen = _bucket(monkeypatch, 99)
+    rec = {}
+    d.arm_github_wait(rec)
+    assert d.gh(["api", "x"]) == (1, REAL)
+    assert len(clock["slept"]) == len(rec["github_waits"]) == d.GITHUB_WAIT_MAX
+    assert len(seen) == d.GITHUB_WAIT_MAX + 1
+    d.gh(["api", "y"])                                   # spent for the whole run
+    assert len(clock["slept"]) == d.GITHUB_WAIT_MAX
+
+
+def test_an_ordinary_failure_is_never_waited_for(monkeypatch):
+    clock, _ = _bucket(monkeypatch, 1, message='{"message": "Not Found"}')
+    d.arm_github_wait({})
+    assert d.gh(["api", "x"])[0] == 1 and clock["slept"] == []
+
+
+def test_a_secondary_limit_waits_its_floor_even_with_calls_left(monkeypatch):
+    clock, _ = _bucket(monkeypatch, 1, reset=900.0,      # already past
+                       message="You have exceeded a secondary rate limit")
+    d.arm_github_wait({})
+    assert d.gh(["api", "x"]) == (0, "answered")
+    assert clock["slept"][0] >= d.GITHUB_WAIT_SECONDARY_S
+
+
+def test_an_app_run_is_not_armed(monkeypatch):
+    """Its 1-hour token could die during the wait, and its bucket is its own."""
+    clock, _ = _bucket(monkeypatch, 1, app=True)
+    d.arm_github_wait({})
+    assert d.gh(["api", "x"]) == (1, REAL) and clock["slept"] == []
+
+
+def test_the_pull_request_is_read_until_it_shows_the_pushed_head(monkeypatch):
+    """22/12, PR #33640, #33642, #33648: the push had landed, the read still said the old head."""
+    slept, answers = [], ["old", "old", "new", "new"]
+    monkeypatch.setattr(d.time, "sleep", slept.append)
+    monkeypatch.setattr(d, "gh", lambda *a, **k: (
+        0, json.dumps({"state": "open", "head": {"sha": answers.pop(0)}})))
+    rc, out = d.read_pr_after_push("o/r", 7, "new", None)
+    assert rc == 0 and json.loads(out)["head"]["sha"] == "new"
+    assert slept == list(d.PR_HEAD_WAITS_S[1:3]) and answers == ["new"]
+
+
+def test_a_closed_pull_request_is_not_waited_for(monkeypatch):
+    slept = []
+    monkeypatch.setattr(d.time, "sleep", slept.append)
+    monkeypatch.setattr(d, "gh", lambda *a, **k: (
+        0, json.dumps({"state": "closed", "head": {"sha": "old"}})))
+    assert json.loads(d.read_pr_after_push("o/r", 7, "new", None)[1])["state"] == "closed"
+    assert slept == []
+
+
+def test_a_head_that_never_shows_ends_with_the_last_answer(monkeypatch):
+    slept = []
+    monkeypatch.setattr(d.time, "sleep", slept.append)
+    monkeypatch.setattr(d, "gh", lambda *a, **k: (1, "unavailable"))
+    assert d.read_pr_after_push("o/r", 7, "new", None) == (1, "unavailable")
+    assert slept == list(d.PR_HEAD_WAITS_S[1:])
 
 
 def test_the_two_copies_of_the_verdict_constant_agree():
@@ -483,3 +612,30 @@ def test_the_announced_reset_survives_the_excerpt_and_reaches_the_wait():
                  "'type': 'rate_limit_error', 'code': None}}\"))")
     now = datetime(2026, 11, 28, 21, 8, 10, tzinfo=timezone.utc).timestamp()
     assert S.provider_wall_wait(v, now) == 359.0 + S.PROVIDER_WALL_RESET_MARGIN_S
+
+
+# ---- 17/12 (ai-01:vllm, conveyor-20261203-reprise): the claim guard's own wording --------
+# The guard's GraphQL leg came back « GraphQL: API rate limit already exceeded for user ID
+# 3159389. » (rc 2, implicit_occupation_measured false). « already » was not read as a drained
+# bucket: three grains (#32623, #32611, and #32644's re-run) were REFUSED
+# `refused-claim-check-not-scoped` and failed with zero model call.
+GUARD_1712 = (
+    "[TRANSPORT] gh issue view (GraphQL) indisponible (GraphQL: API rate limit already "
+    "exceeded for user ID 3159389.) -- bascule REST, quota distinct.\n"
+    "WARN: la jambe PR-ouverte n'a pas pu tourner sur `--paths` (gh repo view failed "
+    "(exit 1): GraphQL: API rate limit already exceeded for user ID 3159389.)")
+
+
+def test_the_guard_wording_already_exceeded_defers_never_refuses(monkeypatch):
+    """Driver -> scheduler, on the guard's verbatim wording."""
+    assert d.github_rate_limited(GUARD_1712)
+    assert d.github_rate_bucket(GUARD_1712) == "graphql"      # GraphQL's own reset is read
+    monkeypatch.setattr(d, "github_reset", lambda bucket="core", token=None: 1_800_000_000)
+    v = d.claim_verdict({"rc": 2, "out": GUARD_1712, "warnings": GUARD_1712})
+    assert v == "deferred-by-github-rate-limit:reset=1800000000"
+    assert v.startswith(S.DEFERRED_VERDICT_PREFIXES)
+    assert S.github_reset_wait(v, 1_800_000_000 - 600) == 600 + S.GITHUB_RESET_MARGIN_S
+
+
+def test_the_older_wording_still_reads_the_same(monkeypatch):
+    assert d.github_rate_limited(REAL) and not d.github_rate_limited("gh: command not found")

@@ -159,6 +159,7 @@ class PapermillExecutor:
             )
             result = subprocess.run(
                 [sys.executable, "-m", "jupyter", "kernelspec", "list", "--json"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=kernel_timeout,

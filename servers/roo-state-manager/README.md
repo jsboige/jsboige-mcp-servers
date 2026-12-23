@@ -4,6 +4,19 @@
 
 Serveur MCP (Model Context Protocol) unifié pour la gestion des conversations et configurations Roo.
 
+## WS refresh independent probe
+
+From `servers/roo-state-manager`, run `node scripts/probe-ws-refresh.mjs [env-file] [factor]` on the writer seat.
+The optional env-file defaults to this server's `.env`; the positive factor defaults to 3. The probe reads the
+configured workspace, local lease and refresh state without modifying them. Exit 0 means disabled, current, or
+within the allowed divergence delay; exit 2 means no lease, an invalid lease, a dead holder, a stale live holder,
+or no progress; exit 3 means the verdict is undetermined. A missing indexed HEAD in the reflog is undetermined,
+not green. Lease alarms include the lease path and PID when valid; no-progress includes the two short commit IDs.
+For a stale live holder, verify the PID is not an RSM host and no writer is running before an authorized operator
+removes the lease file. Never remove a malformed lease until its holder and writer are independently ruled out.
+The age of a divergence is measured from the first subsequent move in this clone's HEAD reflog, not the commit date.
+This local probe does not establish exclusion across different machines.
+
 ## 🔒 CI & Branch Protection
 
 **Branch `main` is protected.** The `roo-state-manager` CI job must pass before merging.

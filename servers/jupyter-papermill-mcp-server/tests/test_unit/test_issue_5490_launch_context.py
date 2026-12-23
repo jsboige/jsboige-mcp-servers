@@ -16,14 +16,14 @@ What the record was missing, it now carries:
   reads them as ``not-up`` / ``path-filter`` / ``importing`` / ``papermill``;
 - what the launch received: resolved interpreter, working folder (the
   notebook's folder by default), pid, argv with the driver code and the
-  parameter values masked, stdin (inherited from the host: ``Popen`` is
-  called without ``stdin``), creation flags (none), the number of
+  parameter values masked, stdin (closed, see
+  ``test_issue_5490_child_stdin.py``), creation flags (none), the number of
   environment variables and ``PYTHONPATH`` -- never the other values;
 - a CPU/threads snapshot of the child taken just before it is stopped, with
   its share of CPU over the job's duration.
 
-The cause on the failing seats is not settled here; the record says where
-the next empty job stopped.
+The cause was the inherited stdin (``test_issue_5490_child_stdin.py``); the
+record still says where the next empty job stopped.
 """
 
 import json
@@ -157,7 +157,7 @@ async def test_async_job_records_launch_context_and_phase(tmp_path):
     assert Path(launch["cwd"]) == notebook_dir.resolve(), launch
     assert launch["pid"] == job.process.pid, launch
     assert launch["creationflags"] == 0
-    assert "inherited" in launch["stdin"]
+    assert launch["stdin"] == "devnull"
     assert launch["env_var_count"] > 0
     assert launch["host_python"] == sys.version.split()[0]
     # The driver code and the parameter value are masked; the option is not.

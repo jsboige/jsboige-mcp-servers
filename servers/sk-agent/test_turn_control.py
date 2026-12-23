@@ -29,6 +29,7 @@ installed on the kernel. Only the network is fake.
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -1110,6 +1111,76 @@ class TestRunConversationGate:
 
         assert refusal is None, "green gate must let the conversation run"
 
+    def _runner_with_two_models(self, declared_state, pinned_state, tmp_path):
+        """a-x declares m-x (gate: declared_state); options.model can pin m-y
+        (gate: pinned_state)."""
+        from sk_agent_config import ConversationConfig
+        from sk_conversations import ConversationRunner
+
+        def _gate(name, value):
+            state = tmp_path / name
+            state.write_text(value)
+            return _gate_dict(_state_probe(state))
+
+        manager = SKAgentManager.__new__(SKAgentManager)
+        manager.config = SKAgentConfig(
+            models=[
+                ModelConfig(id="m-x",
+                            capacity_gate=_gate("declared.txt", declared_state)),
+                ModelConfig(id="m-y",
+                            capacity_gate=_gate("pinned.txt", pinned_state)),
+            ],
+            agents=[AgentConfig(id="a-x", model="m-x")],
+            conversations=[
+                ConversationConfig(
+                    id="seq", description="seq", type="sequential",
+                    agents=["a-x"], max_rounds=2,
+                )
+            ],
+        )
+        manager._conv_locks = {}
+        manager._turn_counts = {}
+        manager._epochs = {}
+        manager._store = ConversationStore(None)
+        return ConversationRunner(
+            manager.config, {}, pre_flight=manager.conversation_pre_flight
+        )
+
+    def test_pinned_model_is_gated_instead_of_the_declared_one(self, tmp_path):
+        """NanoClaw P2-1 on ms#2332 (#5514): options.model pins every agent
+        of the run — the capacity gate must judge the pinned model."""
+        runner = self._runner_with_two_models("green", "red", tmp_path)
+        conv = runner.config.conversations[0]
+
+        refusal = asyncio.run(runner._pre_flight(conv, "m-y"))
+
+        assert refusal is not None
+        assert refusal["error_type"] == "capacity_gate_red"
+        assert refusal["model_used"] == "m-y"
+
+    def test_pinned_run_is_not_refused_by_the_declared_models_gate(self, tmp_path):
+        """A saturated declared model must not refuse a run pinned on another
+        model: the pinned run never calls the declared one."""
+        runner = self._runner_with_two_models("red", "green", tmp_path)
+        conv = runner.config.conversations[0]
+
+        assert asyncio.run(runner._pre_flight(conv, "m-y")) is None
+
+    def test_pinned_model_is_gated_when_every_agent_is_inline(self, tmp_path):
+        """No agent of the run is a configured one (conversation_spec with
+        inline agents only): the pin still names the model that answers."""
+        runner = self._runner_with_two_models("green", "red", tmp_path)
+        conv = runner.config.conversations[0]
+        conv.agents = ["inline-only"]
+        conv.inline_agents = [AgentConfig(id="inline-only", model="m-x")]
+
+        refusal = asyncio.run(runner._pre_flight(conv, "m-y"))
+
+        assert refusal is not None
+        assert refusal["error_type"] == "capacity_gate_red"
+        assert refusal["model_used"] == "m-y"
+        assert refusal["agent_used"] == "inline-only"
+
     def test_run_conversation_timeout_bounds_the_run(self):
         from unittest.mock import patch
 
@@ -1300,8 +1371,10 @@ class TestConversationStore:
 
 class TestCiRunsTurnControl:
     def test_ci_sk_agent_job_runs_this_file(self):
-        """The test-sk-agent job runs an explicit file list; this file was
-        missing from it, so no turn-control test ran in CI."""
+        """The test-sk-agent job lets pytest discover the tests; this file was
+        missing from the list it used to carry, so no turn-control test ran in CI.
+        Since #5648 the command names no file, so this one is collected as long as
+        the job runs from servers/sk-agent and nothing excludes it."""
         ci = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
         if not ci.exists():
             pytest.skip("server copied without its repository (no ci.yml)")
@@ -1314,6 +1387,17 @@ class TestCiRunsTurnControl:
             job.append(line)
         pytest_lines = [line for line in job if "python -m pytest" in line]
         assert pytest_lines, "test-sk-agent job runs no pytest command"
-        assert any(
-            os.path.basename(__file__) in line.split() for line in pytest_lines
-        ), "test_turn_control.py is missing from the test-sk-agent pytest list"
+        named = sorted({tok for line in pytest_lines for tok in line.split() if tok.endswith(".py")})
+        assert not named, f"the pytest command still names test files: {named}"
+        assert any("cd servers/sk-agent" in line for line in job), (
+            "the test-sk-agent job does not run pytest from servers/sk-agent"
+        )
+        conftest = Path(__file__).resolve().parent / "conftest.py"
+        spec = importlib.util.spec_from_file_location(
+            "sk_agent_conftest_under_test", str(conftest)
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert os.path.basename(__file__) not in module.collect_ignore, (
+            "test_turn_control.py is excluded from the test-sk-agent run"
+        )

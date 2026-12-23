@@ -674,16 +674,22 @@ def test_stage5_commit_carries_its_own_identity(tmp_path, monkeypatch):
     d.stage5_pr(args, rec, wt, built_nb, {"issue": 27102}, None)
 
     assert rec["verdict"] == "pr-created", rec.get("pr")
+    assert [s["name"] for s in rec["stage5_steps"]] == [
+        "authentication", "source_drift_and_base", "branch_and_notebook", "integration",
+        "integration_commit", "repo_guards", "pre_push_checks", "push", "pr_and_comment",
+    ]
+    assert all(s["elapsed_s"] >= 0 for s in rec["stage5_steps"])
     author = sh("git", "-C", str(wt), "log", "-1", "--format=%an <%ae>")
     assert author.strip() == "nb-coder <nb-coder@nb-coder.invalid>"
     # <login>@users.noreply.github.com is attributed by GitHub to the REAL account
     # NB-Coder (id 54853046) — .invalid (RFC 2606) can never collide (vllm-a9).
-    # All three commit attempts (primary + the pre-commit auto-fix retry + the
-    # twin-parity reseal commit of the 21/11 repo integration) carry it: a
-    # source pin, because the retry path only runs when a hook rewrites.
+    # Both commit attempts (primary + the pre-commit auto-fix retry) carry it: a
+    # source pin, because the retry path only runs when a hook rewrites. The
+    # twin-parity commit is `nb_coder_integrate.commit_registry`'s, same identity.
     src = Path(d.__file__).read_text(encoding="utf-8")
     fn = src.split("def stage5_pr", 1)[1].split("\ndef ", 1)[0]
-    assert fn.count("*_GIT_IDENTITY") == 3, "a commit site lost its identity"
+    assert fn.count("*_GIT_IDENTITY") == 2, "a commit site lost its identity"
+    assert d._load_integrate_module().GIT_IDENTITY == d._GIT_IDENTITY
 
 
 # ---- stage5 commit retry after a pre-commit auto-fixer (CoursIA #27113 + #27102) ----
@@ -809,6 +815,8 @@ def test_push_timeout_is_a_recorded_failure_not_a_crash(tmp_path, monkeypatch):
             raise subprocess.TimeoutExpired(["git", *a], timeout)
         return real(w, *a, timeout=timeout)
     monkeypatch.setattr(d, "_git", slow_push)
+    # the push reads _git_both (both streams, review c0377): patch it the same way
+    monkeypatch.setattr(d, "_git_both", slow_push)
     rc, out = d._push_branch(wt, "main", timeout=5)
     assert rc != 0 and "timed out after 5 s" in out and "not at HEAD" in out
 
@@ -826,6 +834,8 @@ def test_push_timeout_after_the_branch_landed_goes_on(tmp_path, monkeypatch):
             raise subprocess.TimeoutExpired(["git", *a], timeout)
         return real(w, *a, timeout=timeout)
     monkeypatch.setattr(d, "_git", slow_push)
+    # the push reads _git_both (both streams, review c0377): patch it the same way
+    monkeypatch.setattr(d, "_git_both", slow_push)
     rc, out = d._push_branch(wt, "main", timeout=5)
     assert rc == 0 and "is at HEAD" in out
 
@@ -866,7 +876,7 @@ def test_the_published_kernel_prefers_the_execution_record_to_carried_metadata()
 def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards=None,
                             expect="pr-created", flags=None, drift=None,
                             nav_form=None, reseal=False, pr_branch="nbcoder/kernel-27947",
-                            refresh=None):
+                            refresh=None, rust_side=None):
     """Real branch, real commit, real push to a bare origin; gh and the repo
     integration are fakes that return what the caller wants to read back.
     `guards` is what the fake integration replayed; `drift` replaces the
@@ -926,7 +936,14 @@ def _stage5_kernel_delivery(tmp_path, monkeypatch, rec, create_mode=None, guards
             integrate=lambda *a, **k: integ,
             register_pair=register_pair,
             find_twin_pair=lambda *a: ("x.yaml" if reseal else None),
-            reseal_pair=lambda *a, **k: {"audit_files": ["x.yaml"]},
+            declare_and_seal=lambda *a: (sent.__setitem__("seal_args", a), {
+                "rust_side": dict(rust_side or {"declared": True, "held": True}),
+                "reseal": {"ok": True, "audit_files": ["x.yaml"]}, "wrote": True,
+                "rust_held": (rust_side or {}).get("held", True)})[1],
+            commit_registry=real.commit_registry,
+            registry_commit_guard=real.registry_commit_guard,
+            rust_side_guard=real.rust_side_guard,
+            RUST_SIDE_SENTENCE=real.RUST_SIDE_SENTENCE,
             replay_guards=lambda *a: list(guards or []),
             red_guards=real.red_guards))
     d.stage5_pr(args, rec, wt, built, {"issue": 27947}, None)
@@ -968,6 +985,27 @@ def test_stage5_keeps_the_branch_unpushed_on_a_measured_red_guard(tmp_path, monk
     assert re.fullmatch(r"[0-9a-f]{7,}", pr["commit"]), pr["commit"]
     assert "branch not pushed" in pr["error"]
     assert pr["integration"]["guards"] == _RED_GUARDS      # the tails stay in the trace
+
+
+def test_stage5_notebook_commit_carries_the_lane_trailer(tmp_path, monkeypatch):
+    """20/12 (CoursIA#33101 review, point 4): measured on five delivered PRs --
+    the notebook commit of a first delivery (#33101 fecf31ce57, #33087 c8550813e4,
+    #32892 5fe804af88) and the commit of a post-delivery revision (#32892 8767065945,
+    #33101 4bee083edd) ended with the lone `Co-Authored-By`, while the reseal commit
+    of the same branch carried `Lane:`. The lane signature rule reads a branch
+    commit by commit, and a published commit is never amended (no force-push on a
+    shared branch): the trailer has to be written with the commit. Both commit
+    sites share `_lane_trailers`, so the mutant that drops one trailer drops it
+    in the unit pin below and in the real commit read here."""
+    assert d._lane_trailers("myia-ai-01:vllm") == (
+        "Lane: myia-ai-01:vllm\n"
+        "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+    sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
+                                   create_mode=True, guards=_RED_GUARDS,
+                                   expect="pr-integration-red:check-nav-chain")
+    assert sent["commit"].rstrip().endswith(
+        "Lane: myia-po-2028:claudish\n"
+        "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"), sent["commit"]
 
 
 # ---- two launches of the same grain (ms#1912 review, 24/11) ---------------------
@@ -1132,6 +1170,131 @@ def test_a_stage5_only_resume_passes_the_held_branch_gate(tmp_path, monkeypatch,
     assert "--verify-from" in rec["recovery"]
 
 
+def test_the_verify_resume_of_a_post_delivery_revision_passes_the_held_branch_gate(tmp_path,
+                                                                                 monkeypatch):
+    """20/12 (grain #32884 -> CoursIA#32892): a revision whose verifier call was refused
+    by a provider rate limit ends `verify-error`; the scheduler relaunches it with
+    `--verify-from` on its own trace. Its PR branch IS pushed (it is the delivered PR's):
+    read as a first pass's leftover, the gate refused the resume before any model call.
+    run_revision proves the trace, the open PR, the remote head and the worktree."""
+    wt, _ = _push_repo(tmp_path)
+    branch = d.default_pr_branch(27947, "Series/Planners-05c-Rust.ipynb")
+    _sh("git", "-C", str(wt), "checkout", "-q", "-b", branch)
+    (wt / "b.txt").write_text("b", encoding="utf-8")
+    _sh("git", "-C", str(wt), "add", "b.txt")
+    _sh("git", "-C", str(wt), "-c", "user.email=t@t", "-c", "user.name=t",
+        "commit", "-q", "-m", "b")
+    _sh("git", "-C", str(wt), "push", "-q", "-u", "origin", branch)
+    assert d.held_branch(wt, branch)["pushed"] is True
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    revision = {"issue": 27947, "verdict": "verify-error", "revised_from": {"mode": "pr"},
+                "stages": {"pr_revision": {"number": 1, "branch": branch,
+                                           "head_sha": "a" * 40}}}
+    path = tmp_path / "revision.json"
+    path.write_text(json.dumps(revision), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*_RELUNCH_ARGV, "--repo", str(wt),
+                                      "--out-dir", str(out_dir), "--verify-from", str(path)])
+    d._refuse_held_branch(d.build_parser(), d.build_parser().parse_args())   # no refusal
+    assert not (out_dir / "issue-27947.json").exists()
+    # the same held branch, a FIRST-pass trace that crashed the same way: still refused
+    path.write_text(json.dumps(revision | {"revised_from": {"mode": "verify"},
+                                           "stages": {}}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [*_RELUNCH_ARGV, "--repo", str(wt),
+                                      "--out-dir", str(out_dir), "--verify-from", str(path)])
+    with pytest.raises(SystemExit):
+        d._refuse_held_branch(d.build_parser(), d.build_parser().parse_args())
+    rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
+    assert rec["verdict"] == "refused-branch-held:pushed"
+    assert d.is_revision_trace(revision) and not d.is_revision_trace({}) \
+        and not d.is_revision_trace({"stages": {"pr_revision": {}}})
+
+
+def _held_repo(tmp_path, branch, author="nb-coder"):
+    """A readable origin/main and a local branch one commit ahead of it."""
+    wt, _ = _push_repo(tmp_path)
+    _sh("git", "-C", str(wt), "push", "-q", "-u", "origin", "main")
+    _sh("git", "-C", str(wt), "checkout", "-q", "-b", branch)
+    (wt / "b.txt").write_text("b", encoding="utf-8")
+    _sh("git", "-C", str(wt), "add", "b.txt")
+    _sh("git", "-C", str(wt), "-c", "user.email=t@t", "-c", f"user.name={author}",
+        "commit", "-q", "-m", "b")
+    return wt, _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip()
+
+
+@pytest.mark.parametrize("operator,author,passes", [
+    (True, "nb-coder", True), (True, "someone", False), (False, "nb-coder", False)])
+def test_an_operator_repair_renames_the_branch_of_a_red_integration(tmp_path, monkeypatch,
+                                                                    operator, author, passes):
+    """22/12 (CoursIA#33574): the repair of a build whose integration was red was refused
+    (`refused-branch-held:local`) until the operator renamed the branch by hand. Same
+    gesture, made by the driver, for that launch only and on the harness's own commits."""
+    branch = d.default_pr_branch(27947, "Series/Planners-05c-Rust.ipynb")
+    wt, head = _held_repo(tmp_path, branch, author)
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps({"issue": 27947, "verdict": "verify-reject"}), encoding="utf-8")
+    ops = tmp_path / "ops.json"
+    ops.write_text("{}", encoding="utf-8")
+    out_dir = tmp_path / "run"
+    monkeypatch.setattr(sys, "argv", [
+        *_RELUNCH_ARGV, "--repo", str(wt), "--out-dir", str(out_dir),
+        "--revise-from", str(prior), *(["--operator-cells", str(ops)] if operator else [])])
+    args = d.build_parser().parse_args()
+    if not passes:
+        with pytest.raises(SystemExit):
+            d._refuse_held_branch(d.build_parser(), args)
+        assert d.held_branch(wt, branch)["head"] == head            # left where it was
+        rec = json.loads((out_dir / "issue-27947.json").read_text(encoding="utf-8"))
+        assert rec["verdict"] == "refused-branch-held:local"
+        if operator:
+            assert rec["held_branch"]["set_aside"] == {
+                "ok": False, "reason": "foreign-commits", "head": head, "authors": ["someone"]}
+        return
+    d._refuse_held_branch(d.build_parser(), args)
+    kept = f"{branch}-kept-{head[:10]}"
+    assert args.held_branch_set_aside == {"ok": True, "branch": branch, "kept": kept,
+                                          "head": head, "commits": 1}
+    assert d.held_branch(wt, branch) is None
+    assert _sh("git", "-C", str(wt), "rev-parse", f"refs/heads/{kept}").strip() == head
+
+
+def test_the_unpushed_commits_of_a_red_revision_leave_the_pr_branch(tmp_path):
+    """22/12 (CoursIA#33570): a post-delivery revision whose integration was red left two
+    commits past the PR head on the local branch; the next revision was refused
+    (`refused-pr-revision-local-branch-mismatch`). They are renamed away, checked out or not,
+    and stay readable; a commit another hand made keeps the refusal."""
+    branch = "nbcoder/auto-1-nb-abcdef"
+    wt, pr_head = _held_repo(tmp_path, branch)
+    _sh("git", "-C", str(wt), "push", "-q", "-u", "origin", branch)
+    for author in ("nb-coder", "someone"):
+        (wt / "b.txt").write_text(author, encoding="utf-8")
+        _sh("git", "-C", str(wt), "-c", "user.email=t@t", "-c", f"user.name={author}",
+            "commit", "-q", "-a", "-m", author)
+        tip = _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip()
+        out = d._fast_forward_local_branch(wt, branch, pr_head, 1)
+        if author == "someone":
+            assert out["ok"] is False and out["reason"] == "diverged"
+            assert out["set_aside"]["reason"] == "foreign-commits"
+            assert d.held_branch(wt, branch)["head"] == tip
+            continue
+        kept = f"{branch}-kept-{tip[:10]}"
+        assert out == {"ok": True, "set_aside": {"ok": True, "branch": branch, "kept": kept,
+                                                 "head": tip, "commits": 1}}
+        assert d.held_branch(wt, kept)["upstream"] is None
+        # the worktree followed the rename: a clean one is set back on the PR head
+        assert _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip() == tip
+        (wt / "b.txt").write_text("unsaved", encoding="utf-8")
+        assert d.leave_kept_branch(wt, branch, pr_head) == {"ok": False, "kept": kept,
+                                                            "reason": "dirty"}
+        (wt / "b.txt").write_text(author, encoding="utf-8")
+        assert d.leave_kept_branch(wt, branch, pr_head) == {"ok": True, "kept": kept,
+                                                            "from": tip, "to": pr_head}
+        assert _sh("git", "-C", str(wt), "rev-parse", "HEAD").strip() == pr_head
+        assert _sh("git", "-C", str(wt), "rev-parse", kept).strip() == tip
+        assert d.leave_kept_branch(wt, branch, pr_head) is None
+        _sh("git", "-C", str(wt), "checkout", "-q", "-b", branch, pr_head)
+
+
 def test_a_landed_push_without_upstream_reads_as_pushed(tmp_path):
     """`_push_branch` judges a timed-out push by the remote; the reading does the same.
     A push that landed without `-u` left no upstream: it must not be mistaken for a
@@ -1226,6 +1389,56 @@ def test_stage5_reseal_commit_names_the_link_that_was_added(tmp_path, monkeypatc
     assert f"ligne README et {word}." in last
     if other:
         assert other not in last
+
+
+def test_stage5_reseal_commit_carries_the_lane_trailer(tmp_path, monkeypatch):
+    """ms#2303 review 6433476573 (21/12): the one non-equivalent surviving
+    mutant of the series emptied the RESEAL site of its `Lane:` trailer while
+    the helper stayed intact at the notebook site -- and the suite stayed
+    green, because no test read the trailers of the reseal commit. Read here on
+    the real commits of the branch (git log, newest first): the reseal commit
+    and the notebook commit both end with the two trailers, lane signature
+    first."""
+    sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
+                                   create_mode=True, nav_form={"form": "marked"},
+                                   reseal=True)
+    reseal, notebook = sent["messages"][0], sent["messages"][1]
+    assert reseal.startswith("Chore(twin-parity,#27947): rescelle"), reseal
+    trailers = ("Lane: myia-po-2028:claudish\n"
+                "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>")
+    assert reseal.rstrip().endswith(trailers), reseal
+    assert notebook.rstrip().endswith(trailers), notebook
+
+
+
+def test_stage5_declares_and_seals_with_the_port_path(tmp_path, monkeypatch):
+    """17/12 (CoursIA#32623, measured): called without the port's own path, the reseal never
+    tried its bounded nav-insertion filter, and every Rust port stayed red on
+    `twin-parity-changed`. 22/12: it was called alone, so every first delivery left the pair
+    without its `rust:` side. One shared call does both."""
+    sent = _stage5_kernel_delivery(tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE),
+                                   create_mode=True, nav_form={"form": "marked"},
+                                   reseal=True)
+    assert sent["seal_args"][1] == "x.yaml" and sent["seal_args"][4] == "myia-po-2028:claudish"
+    assert sent["seal_args"][5] == []                      # no operator payload: nothing to add
+    assert sent["seal_args"][2] == "Series/Planners-05c-Rust.ipynb"
+    assert sent["seal_args"][3].endswith("Planners-05c-Python.ipynb")
+    integ = sent["rec"]["pr"]["integration"]
+    assert integ["rust_side"]["declared"] and integ["reseal"]["ok"]
+    assert "Le côté `rust:` de la paire est déclaré" in sent["messages"][0]
+
+
+def test_stage5_holds_a_port_whose_pair_ends_without_its_rust_side(tmp_path, monkeypatch):
+    """Six PRs of six came back for it on 22/12. The repo's own guards are green on such a
+    pair: the harness says red itself, keeps the branch and pushes nothing."""
+    sent = _stage5_kernel_delivery(
+        tmp_path, monkeypatch, dict(_STALE_KERNEL_TRACE), create_mode=True, reseal=True,
+        nav_form={"form": "marked"}, expect="pr-integration-red:rust-side",
+        rust_side={"declared": False, "held": False, "why": "unknown shape: x.yaml"})
+    assert sent["remote_heads"] == "" and "body" not in sent
+    (guard,) = [g for g in sent["rec"]["pr"]["integration"]["guards"] if g["guard"] == "rust-side"]
+    assert "unknown shape: x.yaml" in guard["tail"]
+    assert "Le côté `rust:`" not in sent["messages"][0]
 
 
 _STALE_KERNEL_TRACE = {
@@ -1404,6 +1617,8 @@ def test_push_branch_hands_its_environment_to_both_calls_that_reach_origin(tmp_p
             raise subprocess.TimeoutExpired(["git", *a], timeout)
         return 0, ""
     monkeypatch.setattr(d, "_git", git)
+    # the push reads _git_both (both streams, review c0377): patch it the same way
+    monkeypatch.setattr(d, "_git_both", git)
     env = {"GIT_CONFIG_COUNT": "0"}
     d._push_branch(tmp_path, "b", timeout=5, env=env)
     # the local rev-parse between them never reaches origin: it inherits
@@ -1849,3 +2064,26 @@ def test_the_wire_set_is_the_collector_replayed(tmp_path):
         assert predicted == [], predicted
     finally:
         srv.shutdown()
+
+
+def test_the_worktree_is_read_beside_the_verifier_once_and_only_to_deliver(tmp_path, monkeypatch):
+    """22/12: the delivery's files are opened while the model verifies. The thread is over
+    before stage 4 returns (nothing may hold a file open when stage 5 moves the worktree)."""
+    from types import SimpleNamespace
+    seen = []
+    fake = SimpleNamespace(warm_worktree=lambda p: seen.append(p) or {"files": 3, "elapsed_s": 0.1})
+    monkeypatch.setattr(d, "_load_integrate_module", lambda: fake)
+    rec = {"stages": {"worktree": {"path": str(tmp_path)}}}
+    assert d.warm_worktree_beside(SimpleNamespace(max_stage=4), rec) is None and not seen
+    d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec).join(30)
+    assert seen == [tmp_path] and rec["stages"]["worktree_warm"] == {"files": 3, "elapsed_s": 0.1}
+    assert d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec) is None   # once per run
+    assert d.warm_worktree_beside(SimpleNamespace(max_stage=5),
+                                  {"stages": {"worktree": {"path": str(tmp_path / "no")}}}) is None
+
+    def boom(path):
+        raise RuntimeError("no")
+    fake.warm_worktree = boom
+    rec = {"stages": {"worktree": {"path": str(tmp_path)}}}
+    d.warm_worktree_beside(SimpleNamespace(max_stage=5), rec).join(30)
+    assert rec["stages"]["worktree_warm"] == {"error": "RuntimeError: no"}

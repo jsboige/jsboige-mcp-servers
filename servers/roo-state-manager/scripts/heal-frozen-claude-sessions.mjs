@@ -17,6 +17,12 @@
  * transcript — in file order, numbered past the stored top. Nothing stored is
  * ever rewritten.
  *
+ * --task ID asks for ONE session by name (#5266): the lag floor is skipped and
+ * the transcript is compared with the store, so a session whose header is late
+ * too (its header as old as its last stored row — e.g. the header and the rows
+ * were refused together) is healed when the transcript runs past it. The floor
+ * stays on the whole-seat scan, where it saves reading thousands of files.
+ *
  * DRY-RUN BY DEFAULT: it plans and prints counts, it writes nothing.
  *
  * --fill-gaps (#5303) is a second mode, for ONE session: the store holds the
@@ -140,8 +146,11 @@ if (HELP) {
   --max-rows N       At most N rows per session (default 100000); in
                      --fill-gaps mode, per hole.
   --min-lag-hours H  Only sessions whose header is at least H hours ahead of
-                     their last stored row (default 24).
-  --task ID          One session only (claude-<project>--<sessionUuid>).
+                     their last stored row (default 24). Not applied to a task
+                     asked for by name with --task.
+  --task ID          One session only (claude-<project>--<sessionUuid>): the
+                     lag floor is skipped, the transcript is compared with the
+                     store whatever its header says.
   --max-duration-seconds S
                      Stop cleanly after S seconds. The bound is read before
                      every measure round trip and before every healed session,
@@ -363,6 +372,9 @@ try {
     // One session asked for by name never ends in silence: when the run leaves it
     // out, the report says why (not in the store, not frozen, epoch artefact).
     explainSkipped: Boolean(TASK),
+    // #5266 — a task asked for by name skips the lag floor: a session whose
+    // header is late too is compared with the store, not answered `not-frozen`.
+    explicitTasks: Boolean(TASK),
     onReport: (report) => {
       finished.push(report);
       if (inFlight === report.taskId) inFlight = null;
@@ -385,7 +397,11 @@ for (const [status, count] of Object.entries(totals.byStatus)) {
   if (count > 0) console.log(`    ${status.padEnd(17)} ${count}`);
 }
 if (ambiguousAnchors > 0) {
-  console.log('    (ambiguous-anchor: the stored top is matched more than once in the transcript — the boundary is unknown, nothing was written past it)');
+  // #5645 / ms#2249: several matches are no longer refused by themselves — the
+  // anchor is the n-th match, by the number of copies the STORE holds. What is
+  // refused: fewer matches than stored copies (a copy the transcript does not
+  // carry), or several rows sharing the top's ts and role and none its content.
+  console.log('    (ambiguous-anchor: no row of the transcript is provably the stored top — fewer matches than the copies the store holds, a copy the store cannot prove to be the boundary (the rows from the first copy to the n-th are not the rows it holds under its top), or several rows matching its ts and role alone. The boundary is unknown, nothing was written past it)');
 }
 if (totals.epochArtifacts > 0) {
   console.log(`  epoch artefacts:    ${totals.epochArtifacts} (lag over 3 650 days — a timestamp read in the wrong unit, left out)`);
