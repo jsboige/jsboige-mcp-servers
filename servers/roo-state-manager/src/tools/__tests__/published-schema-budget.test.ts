@@ -103,6 +103,15 @@
  * 3 259 → 2 989. Property counts unchanged (40, 25, 57, 33); no contract changed —
  * names, order, types, enums, required and defaults are identical — and no ceiling
  * went up. FROZEN_TOTAL follows: 43 088 → 41 687 (−1 401).
+ *
+ * DELIBERATE RAISE — roo-extensions#5234 (condensation summaries), 2026-12-23, by
+ * arbitration of the coordinator's review (jsboige-mcp-servers PR #2371, review
+ * 6474881594, CHANGES_REQUESTED): the `condensation` enum value on
+ * `conversation_browser.source` is accepted (+15), the description that came with
+ * it is NOT — it was dropped, the explanation lives in
+ * docs/TOOL-CONTRACT-NOTES.md. Measured on the #5234 branch: description unchanged
+ * (239), inputSchema 4 831 → 4 846 (+15: the enum value alone), properties
+ * unchanged (57). FROZEN_TOTAL follows: 41 687 → 41 702 (+15).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -122,13 +131,14 @@ interface FrozenCeilings {
  * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
  * except `roosync_dashboard`, raised for roo-extensions#5295, the four lot-1 tools,
  * the four lot-2 tools, the two lot-3 tools, the three lot-4 tools and the four lot-5
- * tools lowered for roo-extensions#5341 (see header).
+ * tools lowered for roo-extensions#5341, and `conversation_browser` raised for
+ * roo-extensions#5234 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
     claudish_traffic: { description: 393, inputSchema: 1273, properties: 6 },
     codebase_search: { description: 387, inputSchema: 668, properties: 5 },
-    conversation_browser: { description: 239, inputSchema: 4831, properties: 57 },
+    conversation_browser: { description: 239, inputSchema: 4846, properties: 57 },
     export_data: { description: 400, inputSchema: 1656, properties: 21 },
     read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
     roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
@@ -149,10 +159,11 @@ const FROZEN: Record<string, FrozenCeilings> = {
 /**
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
- * the #5341 lot-1, lot-2, lot-3, lot-4 and lot-5 lowerings (see header). Asserted
- * with equality: re-derive it in the PR that changes any ceiling.
+ * the #5341 lot-1, lot-2, lot-3, lot-4 and lot-5 lowerings, plus the #5234 raise of
+ * `conversation_browser` (see header). Asserted with equality: re-derive it in the
+ * PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 41_687;
+const FROZEN_TOTAL = 41_702;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

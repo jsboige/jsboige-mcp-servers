@@ -36,7 +36,7 @@ vi.mock('../list-conversations.tool.js', () => ({
 }));
 
 import { handleConversationBrowser, ConversationBrowserArgs } from '../conversation-browser.js';
-import { condensationDashboardKeyFromId, isCondensationSummaryTask } from '../condensation-tasks.js';
+import { condensationDashboardAddress, condensationDashboardKeyFromId, isCondensationSummaryTask } from '../condensation-tasks.js';
 import { RooStorageDetector } from '../../../utils/roo-storage-detector.js';
 import type { StoredConversation } from '../../../services/unified-store/types.js';
 
@@ -107,9 +107,11 @@ describe('#5234 — conversation_browser and the synthetic condensation tasks', 
             expect(text).toContain(COND_ID);
             expect(text).toContain('tâche synthétique de condensation');
             expect(text).toContain(`le tableau « ${KEY} »`);
-            expect(text).toContain('roosync_dashboard');
-            expect(text).toContain('read_archive');
-            expect(text).toContain(`archiveFile « ${ARCHIVE_FILE} »`);
+            expect(text).not.toContain('approximatif');
+            // The complete call, ready to copy: `read_archive` requires `type`.
+            expect(text).toContain(
+                `roosync_dashboard(action: "read_archive", type: "workspace", workspace: "roo-extensions", archiveFile: "${ARCHIVE_FILE}")`
+            );
             expect(mockViewHandler).not.toHaveBeenCalled();
         });
 
@@ -137,7 +139,9 @@ describe('#5234 — conversation_browser and the synthetic condensation tasks', 
             );
 
             expect(result.isError).toBe(true);
-            expect(getText(result)).toContain(`archiveFile « ${ARCHIVE_FILE} »`);
+            expect(getText(result)).toContain(
+                `roosync_dashboard(action: "read_archive", type: "workspace", workspace: "roo-extensions", archiveFile: "${ARCHIVE_FILE}")`
+            );
             expect(getText(result)).toContain('l\'action « summarize »');
             expect(mockHandleSummarize).not.toHaveBeenCalled();
         });
@@ -186,9 +190,44 @@ describe('#5234 — conversation_browser and the synthetic condensation tasks', 
 
             expect(result.isError).toBe(true);
             const text = getText(result);
-            expect(text).toContain('le tableau « machine-myia-web1 »');
+            expect(text).toContain('le tableau « machine-myia-web1 » (nom tiré de l\'id, approximatif)');
+            expect(text).toContain(
+                'roosync_dashboard(action: "read_archive", type: "machine", machineId: "myia-web1")'
+            );
             expect(text).toContain('sans archiveFile');
-            expect(text).not.toContain('archiveFile «');
+            expect(text).not.toContain('archiveFile:');
+            expect(text).toContain('corriger si le vrai nom diffère');
+            expect(mockViewHandler).not.toHaveBeenCalled();
+        });
+
+        test('a global board read from the id alone still prints type "global"', async () => {
+            const result = await handleConversationBrowser(
+                { action: 'view', task_id: '_cond-global-2026-12-22T10-00-00' } as ConversationBrowserArgs,
+                cache,
+                ensureCache
+            );
+
+            expect(result.isError).toBe(true);
+            const text = getText(result);
+            expect(text).toContain('le tableau « global »');
+            expect(text).toContain('roosync_dashboard(action: "read_archive", type: "global")');
+            expect(text).not.toContain('approximatif');
+            expect(mockViewHandler).not.toHaveBeenCalled();
+        });
+
+        test('a workspace key with a dot is flagged approximate — the id only carries the sanitised key', async () => {
+            const result = await handleConversationBrowser(
+                { action: 'view', task_id: '_cond-workspace-my_project-2026-12-22T10-00-00' } as ConversationBrowserArgs,
+                cache,
+                ensureCache
+            );
+
+            expect(result.isError).toBe(true);
+            const text = getText(result);
+            expect(text).toContain('nom tiré de l\'id, approximatif');
+            expect(text).toContain(
+                'roosync_dashboard(action: "read_archive", type: "workspace", workspace: "my_project")'
+            );
             expect(mockViewHandler).not.toHaveBeenCalled();
         });
     });
@@ -257,6 +296,15 @@ describe('#5234 — condensation-tasks helpers', () => {
         expect(condensationDashboardKeyFromId('_cond-no-stamp')).toBeUndefined();
         expect(condensationDashboardKeyFromId('roo-task-1')).toBeUndefined();
         expect(condensationDashboardKeyFromId('')).toBeUndefined();
+    });
+
+    test('condensationDashboardAddress maps the three dashboard key shapes', () => {
+        expect(condensationDashboardAddress('global')).toEqual({ type: 'global' });
+        expect(condensationDashboardAddress('machine-myia-web1')).toEqual({ type: 'machine', scope: 'myia-web1' });
+        expect(condensationDashboardAddress('workspace-roo-extensions')).toEqual({ type: 'workspace', scope: 'roo-extensions' });
+        expect(condensationDashboardAddress('my_project')).toBeUndefined();
+        expect(condensationDashboardAddress(undefined)).toBeUndefined();
+        expect(condensationDashboardAddress('')).toBeUndefined();
     });
 
     test('an ill-formed _cond-* id is refused without touching the storage', async () => {

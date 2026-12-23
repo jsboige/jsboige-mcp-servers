@@ -21,7 +21,7 @@ import { handleTaskBrowse, TaskBrowseArgs } from '../task/browse.js';
 import { viewConversationTree } from '../view-conversation-tree.js';
 import { handleRooSyncSummarize, RooSyncSummarizeArgs } from '../summary/roosync-summarize.tool.js';
 import { listConversationsTool } from './list-conversations.tool.js';
-import { isCondensationSummaryTask, resolveCondensationArchive, condensationDashboardKeyFromId } from './condensation-tasks.js';
+import { isCondensationSummaryTask, resolveCondensationArchive, condensationDashboardKeyFromId, condensationDashboardAddress } from './condensation-tasks.js';
 import { handleBuildSkeletonCache } from '../cache/build-skeleton-cache.tool.js';
 import { handleGetConversationSynthesis } from '../summary/get-conversation-synthesis.tool.js';
 import { ServerState } from '../../services/state-manager.service.js';
@@ -346,7 +346,7 @@ function validateArgs(args: ConversationBrowserArgs): void {
     // `list` avec cette source) : refus explicite, même convention que #3173.
     if (args.source === 'condensation' && args.action !== 'list') {
         throw new StateManagerError(
-            'La valeur "condensation" de "source" n\'est honorée que par l\'action "list" — les tâches synthétiques _cond-* ne sont pas des conversations : lire l\'archive du tableau de bord (roosync_dashboard, action "read_archive").',
+            'La valeur "condensation" de "source" n\'est honorée que par l\'action "list" — les tâches synthétiques _cond-* ne sont pas des conversations : lire l\'archive du tableau de bord (roosync_dashboard(action: "read_archive", type: "global" | "machine" | "workspace", <workspace ou machineId du tableau>, archiveFile: <nom listé>)).',
             'VALIDATION_FAILED',
             'ConversationBrowserTool',
             { action: args.action, rejectedValue: args.source, acceptedValues: ['roo', 'claude', 'all'] }
@@ -527,17 +527,42 @@ export async function handleConversationBrowser(
  */
 async function condensationRefusal(taskId: string, action: 'view' | 'summarize'): Promise<CallToolResult> {
     const ref = await resolveCondensationArchive(taskId);
-    const dashboardKey = ref?.dashboardKey ?? condensationDashboardKeyFromId(taskId);
-    const dashboard = dashboardKey ? `le tableau « ${dashboardKey} »` : 'son tableau de bord';
+    const exactKey = ref?.dashboardKey;
+    // The id alone goes through the dashboard's key sanitiser
+    // (`[^a-zA-Z0-9_-]` → `_`): `my.project` became `my_project`. A key read
+    // from it is therefore approximate and the message says so.
+    const idKey = exactKey ? undefined : condensationDashboardKeyFromId(taskId);
+    const dashboardKey = exactKey ?? idKey;
+    const address = condensationDashboardAddress(dashboardKey);
+    const approximate = Boolean(idKey) && address !== undefined && address.type !== 'global';
+    const dashboard = dashboardKey
+        ? `le tableau « ${dashboardKey} »${approximate ? ' (nom tiré de l\'id, approximatif)' : ''}`
+        : 'son tableau de bord';
+
+    // The complete call: `read_archive` requires `type`, and `workspace` /
+    // `machineId` for those boards — a call without `type` fails as written.
+    const callArgs: string[] = [];
+    if (address) {
+        callArgs.push(`type: "${address.type}"`);
+        if (address.type === 'workspace') callArgs.push(`workspace: "${address.scope}"`);
+        if (address.type === 'machine') callArgs.push(`machineId: "${address.scope}"`);
+    } else {
+        callArgs.push('type: "global" | "machine" | "workspace"');
+    }
+    if (ref?.archiveFile) callArgs.push(`archiveFile: "${ref.archiveFile}"`);
+    const call = `roosync_dashboard(action: "read_archive", ${callArgs.join(', ')})`;
     const how = ref?.archiveFile
-        ? `roosync_dashboard, action « read_archive », archiveFile « ${ref.archiveFile} »`
-        : 'roosync_dashboard, action « read_archive » sans archiveFile (liste les archives du tableau)';
+        ? call
+        : `${call} (sans archiveFile, l'action liste les archives du tableau)`;
+    const approximateNote = approximate
+        ? ' Le nom du tableau et le workspace/machineId de l\'appel viennent de l\'id, qui remplace par « _ » tout caractère hors [A-Za-z0-9_-] : corriger si le vrai nom diffère.'
+        : '';
     return {
         content: [{
             type: 'text',
             text: `Erreur: « ${taskId} » est une tâche synthétique de condensation de tableau de bord ` +
                 `(task_metadata.source = « condensation-fallback »), pas une conversation : l'action « ${action} » ` +
-                `ne l'ouvre pas. Le texte archivé se lit sur ${dashboard} via ${how}.`,
+                `ne l'ouvre pas. Le texte archivé se lit sur ${dashboard} via ${how}.${approximateNote}`,
         }],
         isError: true,
     };

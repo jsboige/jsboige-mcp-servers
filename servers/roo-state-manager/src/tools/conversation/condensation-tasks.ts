@@ -56,10 +56,32 @@ export function condensationDashboardKeyFromId(taskId: string): string | undefin
     return match ? match[1] : undefined;
 }
 
+/** Dashboard `type` and its scope, as `roosync_dashboard` derives the key (`buildDashboardKey`). */
+export interface CondensationDashboardAddress {
+    type: 'global' | 'machine' | 'workspace';
+    /** `workspace` (type `workspace`) or `machineId` (type `machine`); absent for `global`. */
+    scope?: string;
+}
+
+/**
+ * The dashboard a key names: `global`, `machine-<machineId>`,
+ * `workspace-<name>` — the three shapes `buildDashboardKey` produces
+ * (dashboard.ts). The scope is the key's tail as written: exact when the key
+ * came from the task metadata, sanitised when it came from the id alone.
+ * Undefined for a key of none of those shapes.
+ */
+export function condensationDashboardAddress(key: string | undefined | null): CondensationDashboardAddress | undefined {
+    if (!key) return undefined;
+    if (key === 'global') return { type: 'global' };
+    if (key.startsWith('machine-')) return { type: 'machine', scope: key.slice('machine-'.length) };
+    if (key.startsWith('workspace-')) return { type: 'workspace', scope: key.slice('workspace-'.length) };
+    return undefined;
+}
+
 export interface CondensationArchiveRef {
     /** Dashboard key the archive belongs to (e.g. `workspace-roo-extensions`). */
     dashboardKey?: string;
-    /** File name to hand to `roosync_dashboard(action: "read_archive", archiveFile: …)`. */
+    /** File name to hand to `roosync_dashboard(action: "read_archive", type: …, archiveFile: …)`. */
     archiveFile?: string;
 }
 

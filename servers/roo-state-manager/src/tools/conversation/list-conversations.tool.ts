@@ -812,6 +812,12 @@ export const listConversationsTool = {
         // (7 rows of 100 on two seats) — and come back only behind the explicit
         // `source: 'condensation'`. Applied before the header filters so it covers
         // every tier: local cache, Claude scan, Tier 3 archives and PG.
+        // #5234 review: the filter runs before `total_count`, so the count left
+        // out is surfaced (only when above zero) — a caller counting conversations
+        // otherwise gets a smaller total with no sign of it.
+        const condensationRowsOmitted = includeCondensation
+            ? 0
+            : allSkeletons.filter(skeleton => isCondensationSummaryTask(skeleton.taskId)).length;
         allSkeletons = allSkeletons.filter(skeleton =>
             isCondensationSummaryTask(skeleton.taskId) === includeCondensation
         );
@@ -1335,6 +1341,7 @@ export const listConversationsTool = {
             },
             ...(tier3Info ? { tier3: tier3Info } : {}),
             ...(pgTierInfo ? { pg_tier: pgTierInfo } : {}),
+            ...(condensationRowsOmitted > 0 ? { condensation_rows_omitted: condensationRowsOmitted } : {}),
             ...(archiveNotice ? { notice: archiveNotice } : {}),
             ...(machineFilterNotice ? { machine_filter_notice: machineFilterNotice } : {}),
         }, null, 2);

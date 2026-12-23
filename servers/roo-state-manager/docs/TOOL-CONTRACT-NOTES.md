@@ -85,10 +85,14 @@ Paths are relative to `servers/roo-state-manager/`.
 - **Synthetic condensation tasks** (`_cond-<dashboard key>-<stamp>`, #2825 volet A) are the
   archives a dashboard fallback truncation writes for the indexer — not conversations.
   `list` leaves them out of every result, `source: "all"` included, and returns them only
-  for `source: "condensation"`, each with `source: "condensation"` (never `zoo`). `view`
-  and `summarize` refuse them and name the dashboard archive to read instead
-  (`roosync_dashboard`, `action: "read_archive"`, `archiveFile`). `source: "condensation"`
-  on any action other than `list` is a validation error, not a silent fallback.
+  for `source: "condensation"`, each with `source: "condensation"` (never `zoo`). When rows
+  are left out, the response carries `condensation_rows_omitted: <n>` beside `pagination`
+  (absent at zero). `view` and `summarize` refuse them and print the complete
+  `roosync_dashboard` call that reads the archive instead (`action: "read_archive"`,
+  `type: "global" | "machine" | "workspace"`, `workspace` or `machineId` for those boards,
+  `archiveFile`); a key read from the id alone is sanitised (`my.project` → `my_project`),
+  so the message flags it as approximate. `source: "condensation"` on any action other
+  than `list` is a validation error, not a silent fallback.
 
 ---
 

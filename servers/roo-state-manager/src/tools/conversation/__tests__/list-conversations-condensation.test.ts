@@ -75,10 +75,13 @@ function makeCache(): Map<string, StoredConversation> {
   ]);
 }
 
-async function list(args: Record<string, unknown>): Promise<Array<Record<string, unknown>>> {
+async function listResponse(args: Record<string, unknown>): Promise<Record<string, any>> {
   const result = await listConversationsTool.handler(args, makeCache());
-  const response = JSON.parse((result.content[0] as any).text);
-  return response.conversations;
+  return JSON.parse((result.content[0] as any).text);
+}
+
+async function list(args: Record<string, unknown>): Promise<Array<Record<string, unknown>>> {
+  return (await listResponse(args)).conversations;
 }
 
 // ─────────────────── setup ───────────────────
@@ -113,6 +116,27 @@ describe('#5234 — list leaves the synthetic condensation tasks out', () => {
   test('source: "claude" — nothing synthetic either', async () => {
     const rows = await list({ source: 'claude' });
     expect(rows.some(r => isCond(r))).toBe(false);
+  });
+
+  test('the rows left out are counted: condensation_rows_omitted = 1 when one is omitted', async () => {
+    for (const args of [{}, { source: 'roo' }, { source: 'all' }]) {
+      const response = await listResponse(args);
+      expect(response.condensation_rows_omitted).toBe(1);
+    }
+  });
+
+  test('the count is absent when no condensation row was left out', async () => {
+    // source: 'condensation' keeps them — nothing left out.
+    expect('condensation_rows_omitted' in await listResponse({ source: 'condensation' })).toBe(false);
+    // source: 'claude' never reads the Roo/Zoo tasks: nothing synthetic in its rows.
+    expect('condensation_rows_omitted' in await listResponse({ source: 'claude' })).toBe(false);
+    // A cache with no synthetic row at all.
+    mockScanDisk.mockResolvedValue([]);
+    const onlyReal = new Map<string, StoredConversation>([[REAL_ID, makeTask(REAL_ID, 'a real task')]]);
+    const result = await listConversationsTool.handler({}, onlyReal);
+    const response = JSON.parse((result.content[0] as any).text);
+    expect(response.conversations.map((r: any) => r.taskId)).toEqual([REAL_ID]);
+    expect('condensation_rows_omitted' in response).toBe(false);
   });
 });
 
