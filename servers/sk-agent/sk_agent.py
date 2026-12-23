@@ -152,6 +152,7 @@ from sk_agent_config import (
     expand_env_placeholders,
     is_self_referential_mcp,
 )
+from sk_agent_dotenv import load_config_dotenv
 from sk_context_condensation import (
     CondensationConfig,
     CondensationMetrics,
@@ -6378,6 +6379,8 @@ def _build_http_app():
 
 
 def main():
+    # #5673: seat-local .env beside the config, before any consumer reads a key.
+    load_config_dotenv(CONFIG_PATH)
     if _transport_mode == "streamable-http":
         if not _http_api_key:
             raise RuntimeError(

@@ -45,6 +45,9 @@ except ImportError:  # pragma: no cover - exercised only when pydantic missing
 # imported here so ModelConfig.from_dict can validate at parse time).
 from sk_agent_capacity_gate import parse_capacity_gate
 
+# #5673: seat-local .env beside the config fills the variables it names.
+from sk_agent_dotenv import load_config_dotenv
+
 # #4755 W2.4: runtime/container validators shared with sk_agent_schemas so
 # the dataclass facade and the Pydantic layer cannot drift (#1773 review).
 # Aliased ``parse_runtimes`` -> ``_parse_runtimes`` keeps the historical
@@ -1452,6 +1455,10 @@ def load_config(path: str | None = None) -> SKAgentConfig:
     if not config_path.exists():
         log.warning("Config not found at %s, using defaults", config_path)
         return SKAgentConfig()
+
+    # #5673: the keys live in the .env beside the config; variables already
+    # exported keep priority, no .env means nothing changes.
+    load_config_dotenv(config_path)
 
     with open(config_path, encoding="utf-8") as f:
         raw = json.load(f)
