@@ -1239,25 +1239,25 @@ export async function cloudCondenseWithRetry(
   let answeredUsageTotal: LLMTokenUsage | undefined;
   // #2719 borne: computed once — the prompt size is fixed for the whole retry/chain.
   const promptBytes = Buffer.byteLength(systemPrompt + userPrompt, 'utf8');
-  // #5705: the chain is re-read after the `.env` refresh at EVERY attempt, not
-  // snapshotted once at the loop head (see getFallbackModelChain). `let chain` lets
-  // a rewrite mid-pass move the next attempt onto the new chain; positions already
-  // spent stay spent.
-  let chain = getFallbackModelChain();
-  budgetExhausted: for (let position = 0; position < chain.length; position++) {
-    let fbModel = chain[position];
-    const maxAttempts = position === 0 ? FB_MAX_ATTEMPTS : 1;
+  // #5705: the chain is re-read after the `.env` refresh at EVERY attempt, never
+  // snapshotted for the whole pass (see getFallbackModelChain). The model to call is
+  // the first one of the CURRENT chain that has not had its turn: a rewrite mid-pass
+  // starts at the head of the new chain, whatever its length.
+  const spent = new Set<string>();
+  const nextUnspentModel = () => getFallbackModelChain().find(m => !spent.has(m));
+  let candidateModel = nextUnspentModel();
+  budgetExhausted: while (candidateModel !== undefined) {
+    let fbModel: string = candidateModel;
+    const maxAttempts = spent.size === 0 ? FB_MAX_ATTEMPTS : 1;
     let lastError: string | undefined;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const freshChain = getFallbackModelChain();
-      if (freshChain.join('\n') !== chain.join('\n')) {
-        chain = freshChain;
-        if (position >= chain.length) {
-          // The rewritten chain has no model at this position: nothing left to try.
-          if (lastError) modelErrors.push(`${fbModel}: ${lastError}`);
-          break budgetExhausted;
-        }
-        fbModel = chain[position];
+      const current = nextUnspentModel();
+      if (current !== undefined && current !== fbModel) {
+        // The rewrite landed during the backoff: the old model has had its turn.
+        if (lastError) modelErrors.push(`${fbModel}: ${lastError}`);
+        lastError = undefined;
+        spent.add(fbModel);
+        fbModel = current;
       }
       // Per-attempt recompute: the deadline shrinks as time passes (retries, backoffs,
       // previous chain models), so a late attempt gets only what the pass has left.
@@ -1509,6 +1509,8 @@ export async function cloudCondenseWithRetry(
       await new Promise(resolve => setTimeout(resolve, backoff));
     }
     modelErrors.push(`${fbModel}: ${lastError ?? 'unknown error'}`);
+    spent.add(fbModel);
+    candidateModel = nextUnspentModel();
   }
   // A single-model chain keeps its historical error shape (no model prefix).
   const error = modelErrors.length === 1

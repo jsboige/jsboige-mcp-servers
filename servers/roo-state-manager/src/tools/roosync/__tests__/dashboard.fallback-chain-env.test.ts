@@ -92,4 +92,43 @@ describe('#5705 fallback chain re-read after .env refresh', { timeout: 30000 }, 
     expect(calls).toEqual(['glm-5.4', 'deepseek-flash']);
     expect(result).toMatchObject({ model: 'deepseek-flash' });
   });
+
+  // The rewrite lands while the pass is leaving the first model: the second turn must
+  // start at the head of the new chain, even when that chain is shorter than the old one.
+  it.each([
+    ['a shorter chain', 'deepseek-flash'],
+    ['a chain of the same length', 'deepseek-flash,claude-sonnet-5-5'],
+  ])('a .env rewritten on the last attempt of the first model, %s: the new head is tried', async (_label, newChain) => {
+    process.env.FALLBACK_LLM_MODEL_ID = 'glm-5.4,qwen3.8-flash';
+    mockCreate.mockImplementation(async (body: any) => {
+      calls.push(body.model);
+      if (body.model !== 'deepseek-flash') {
+        fs.writeFileSync(envPath, `FALLBACK_LLM_MODEL_ID=${newChain}\n`, 'utf8');
+        const error: any = new Error('400 model retired'); // not retryable: the chain moves on
+        error.status = 400;
+        throw error;
+      }
+      return { choices: [{ message: { content: '# OK' }, finish_reason: 'stop' }] };
+    });
+
+    const result = await cloudCondenseWithRetry('sys', 'user', { maxTokens: 16, temperature: 0 });
+
+    expect(calls).toEqual(['glm-5.4', 'deepseek-flash']);
+    expect(result).toMatchObject({ model: 'deepseek-flash', content: '# OK' });
+  });
+
+  it('an unchanged chain keeps its order: every model has its turn once, then the pass fails', async () => {
+    process.env.FALLBACK_LLM_MODEL_ID = 'glm-5.4,qwen3.8-flash';
+    mockCreate.mockImplementation(async (body: any) => {
+      calls.push(body.model);
+      const error: any = new Error('400 model retired');
+      error.status = 400;
+      throw error;
+    });
+
+    const result = await cloudCondenseWithRetry('sys', 'user', { maxTokens: 16, temperature: 0 });
+
+    expect(calls).toEqual(['glm-5.4', 'qwen3.8-flash']);
+    expect(result).toMatchObject({ attempts: 2 });
+  });
 });
