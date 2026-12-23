@@ -109,6 +109,18 @@ describe('#4985 — tool error classes', () => {
         expect(classifyToolErrorText('The exit code 0 was fine').rule).not.toBe('command_nonzero_exit');
     });
 
+    test('the win-cli MCP fork\'s non-zero exit is the same class as Exit code N (#5314)', () => {
+        // `execute_command` prefixes a non-zero exit with this line (measured
+        // on myia-po-2026, 163 of its 200 errors, 11/11 → 11/12).
+        const r = classifyToolErrorText('Command failed with exit code 1\nError output:\nusage: check_lane_claim.py [-h] action\ncheck_lane_claim.py: error: the following arguments are required: action');
+        expect(r).toEqual({ class: 'command_nonzero_exit', rule: 'command_failed_nonzero_exit' });
+        expect(r.class).not.toBe('contract_violation');
+        expect(r.class).not.toBe('tool_failure');
+        expect(classifyToolErrorText('Command failed with exit code 2 Standard output: [ok] fetch: origin/main a jour').class).toBe('command_nonzero_exit');
+        // Exit code 0 is not an error text — the rule must not swallow one.
+        expect(classifyToolErrorText('Command failed with exit code 0').rule).not.toBe('command_failed_nonzero_exit');
+    });
+
     test('mauvais usage: a schema validator\'s structured output', () => {
         const r = classifyToolErrorText('Error: [ { "validation": "regex", "code": "invalid_string", "message": "bad id", "path": [ "messageId" ] } ]');
         expect(r.class).toBe('contract_violation');
@@ -210,6 +222,16 @@ describe('#4985 — tool error classes', () => {
         });
         expect(classifyToolErrorText('Contains expansion')).toEqual({
             class: 'transport_or_host', rule: 'host_command_refused',
+        });
+        // roo-extensions#5133 (a): the host could not read the repo's git config
+        // to neutralize filter drivers (139 texts in a month), and refused an
+        // isolation worktree on a DriveFS path that reads as a link or a
+        // symbolic ref (11 texts) — refused before creating anything.
+        expect(classifyToolErrorText('Could not read the repository git config to neutralize filter drivers')).toEqual({
+            class: 'transport_or_host', rule: 'config_unreadable',
+        });
+        expect(classifyToolErrorText('Cannot create worktree "agent-a8a7bb7970fc20db5": git could write outside this repository through G:\\Mon Drive\\Synchronisation\\RooSync\\.tmp\\i4875-witness\\repo\\.git\\logs\\HEAD or a folder on the way to it, which is a link, a symbolic ref, a list naming another path or another entry that is not a plain file, or could not be checked.')).toEqual({
+            class: 'transport_or_host', rule: 'isolation_worktree_path_refused',
         });
     });
 
