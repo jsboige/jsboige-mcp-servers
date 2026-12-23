@@ -88,6 +88,43 @@
  * roosync_inventory 354 → 353 / 1 152 → 1 152. No contract changed — names,
  * order, types, enums, required and defaults are identical — and no ceiling
  * went up. FROZEN_TOTAL follows: 43 590 → 43 088 (−502).
+ *
+ * LOWERED — volet A step 3, lot 5 (roo-extensions#5341), 2026-12-22: the PARAMETER
+ * descriptions of the four largest published tools (roosync_indexing,
+ * roosync_dashboard, conversation_browser, roosync_messages) were compacted — the
+ * action scope as a bare prefix (`archive: …`), defaults the schema already carries
+ * dropped from the prose, the rest moved to docs/TOOL-CONTRACT-NOTES.md; no top-level
+ * description changed. The wire facts a caller can read nowhere else stay in the
+ * descriptions (the inverted dry_run default, the priority/before_date warnings,
+ * hash_path_prefix REQUIRED, the sample_size/top_n_workspaces caps in the notes).
+ * Measured on the lot-5 branch at the commit that lowers these ceilings (description
+ * and inputSchema): roosync_indexing 280 / 6 331 → 5 607, roosync_dashboard 321 /
+ * 5 201 → 4 867, conversation_browser 239 / 4 904 → 4 831, roosync_messages 260 /
+ * 3 259 → 2 989. Property counts unchanged (40, 25, 57, 33); no contract changed —
+ * names, order, types, enums, required and defaults are identical — and no ceiling
+ * went up. FROZEN_TOTAL follows: 43 088 → 41 687 (−1 401).
+ *
+ * LOWERED — volet A step 3, lot 6 (roo-extensions#5341), 2026-12-22: the last nine
+ * issue references carried by published PARAMETER descriptions were removed — the
+ * surrounding sentences are unchanged, the issue numbers moved to
+ * docs/TOOL-CONTRACT-NOTES.md, in five new sections (roosync_search, read_vscode_logs,
+ * roosync_baseline, roosync_mcp_management, roosync_storage_management) and in the
+ * existing roosync_inventory one. A closure criterion of the issue is "0 issue
+ * reference in a description"; after this lot, no served description (tool or
+ * parameter, whole inputSchema) carries an issue number — the remaining ones live on
+ * legacy objects tools/list does not serve (e.g. roosyncReadDefinition). Measured on
+ * the lot-6 branch, based on main after lot 4, at the commit that lowers these
+ * ceilings (description + inputSchema): roosync_search 1 544 → 1 529, read_vscode_logs
+ * 437 → 423, roosync_baseline 1 902 → 1 880, roosync_inventory 1 505 → 1 497,
+ * roosync_mcp_management 1 054 → 1 034, roosync_storage_management 1 265 → 1 257.
+ * No contract changed — names, order, types, enums, bounds, patterns, required and
+ * defaults are identical — and no ceiling went up. FROZEN_TOTAL on the lot-6 branch:
+ * 43 088 → 43 001 (−87). Lots 5 and 6 touch disjoint parameters but share this header,
+ * the FROZEN block, the total and two appended test blocks: a trial merge measured three
+ * conflicting files (six hunks), with tool-definitions.ts merging cleanly. Whichever lands
+ * second re-derives the ceilings and FROZEN_TOTAL on the combined tree; the resolution is
+ * published for review on branch wt/5341-param-refs-lot6-merged, which carries this
+ * combined tree and its measured numbers.
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -106,38 +143,38 @@ interface FrozenCeilings {
 /**
  * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
  * except `roosync_dashboard`, raised for roo-extensions#5295, the four lot-1 tools,
- * the four lot-2 tools, the two lot-3 tools and the three lot-4 tools lowered for
- * roo-extensions#5341 (see header).
+ * the four lot-2 tools, the two lot-3 tools, the three lot-4 tools, the four lot-5
+ * tools and the six lot-6 tools lowered for roo-extensions#5341 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
     claudish_traffic: { description: 393, inputSchema: 1273, properties: 6 },
     codebase_search: { description: 387, inputSchema: 668, properties: 5 },
-    conversation_browser: { description: 239, inputSchema: 4904, properties: 57 },
+    conversation_browser: { description: 239, inputSchema: 4831, properties: 57 },
     export_data: { description: 400, inputSchema: 1656, properties: 21 },
-    read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
-    roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
+    read_vscode_logs: { description: 64, inputSchema: 359, properties: 3 },
+    roosync_baseline: { description: 86, inputSchema: 1794, properties: 19 },
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5201, properties: 25 },
+    roosync_dashboard: { description: 321, inputSchema: 4867, properties: 25 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
-    roosync_indexing: { description: 280, inputSchema: 6331, properties: 40 },
-    roosync_inventory: { description: 353, inputSchema: 1152, properties: 10 },
-    roosync_mcp_management: { description: 177, inputSchema: 877, properties: 9 },
-    roosync_messages: { description: 260, inputSchema: 3259, properties: 33 },
-    roosync_search: { description: 173, inputSchema: 1371, properties: 15 },
-    roosync_storage_management: { description: 208, inputSchema: 1057, properties: 9 },
+    roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
+    roosync_inventory: { description: 353, inputSchema: 1144, properties: 10 },
+    roosync_mcp_management: { description: 177, inputSchema: 857, properties: 9 },
+    roosync_messages: { description: 260, inputSchema: 2989, properties: 33 },
+    roosync_search: { description: 173, inputSchema: 1356, properties: 15 },
+    roosync_storage_management: { description: 208, inputSchema: 1049, properties: 9 },
 };
 
 /**
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
- * the #5341 lot-1, lot-2, lot-3 and lot-4 lowerings (see header). Asserted with
- * equality: re-derive it in the PR that changes any ceiling.
+ * the #5341 lot-1, lot-2, lot-3, lot-4, lot-5 and lot-6 lowerings (see header). Asserted
+ * with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 43_088;
+const FROZEN_TOTAL = 41_600;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;

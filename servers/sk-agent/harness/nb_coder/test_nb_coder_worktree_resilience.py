@@ -357,6 +357,21 @@ def test_a_launched_grain_delivered_elsewhere_gives_its_claim_back(repo, tmp_pat
     assert seen == ended
 
 
+def test_a_readded_grain_still_gives_back_the_claim_of_its_previous_life(repo, tmp_path):
+    """22/12 (review of ms#2353): a re-added grain counts its launches afresh; superseded
+    before a new launch, it must still release what the old launch reserved."""
+    sched, calls, _ = _sched(tmp_path, [HERE_ALREADY, ABSENT], repo)
+    _grain(sched, HERE_ALREADY)["attempts"] = 2
+    sched.merge_queue([ABSENT], "without")
+    sched.merge_queue([HERE_ALREADY, ABSENT], "with")
+    assert _grain(sched, HERE_ALREADY)["attempts"] == 0
+    seen = []
+    sched._release_claim = lambda key, item, verdict: seen.append("claim")
+    sched._release_worktree = lambda key, item: seen.append("tree")
+    sched.tick()
+    assert _grain(sched, HERE_ALREADY)["status"] == "superseded" and seen == ["claim", "tree"]
+
+
 def test_an_unreadable_main_launches(tmp_path):
     """Fail-open: the driver's own preflight still decides."""
     sched, calls, _ = _sched(tmp_path, [HERE_ALREADY], tmp_path / "no-such-repo")

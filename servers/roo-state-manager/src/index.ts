@@ -618,7 +618,7 @@ class RooStateManagerServer {
                 parseInt(process.env.WS_INDEX_REFRESH_POLL_SECONDS || '120', 10) || 120,
             );
             const [
-                { startWsRefreshLoop },
+                { startWsRefreshLoopWithRetry },
                 { runWsIndexWriter },
                 { getQdrantClient },
                 { embedCodebaseTexts, getCodebaseEmbeddingModel, getCodebaseEmbeddingEndpoint },
@@ -649,7 +649,7 @@ class RooStateManagerServer {
                 return;
             }
             const writer = resolveWsWriterIdentity(workspaceRoot, stateMachineId);
-            startWsRefreshLoop({
+            startWsRefreshLoopWithRetry({
                 workspaceRoot,
                 writer,
                 hashPathPrefix,
@@ -1156,15 +1156,13 @@ async function gracefulShutdown(signal: string): Promise<void> {
         // pays nothing (the module itself imports node builtins only).
         if (process.env.WS_INDEX_REFRESH_ENABLED === 'true') {
             try {
-                const { isWsRefreshLoopRunning, stopWsRefreshLoop } = await import(
+                const { stopWsRefreshLoop } = await import(
                     './services/code-index/ws-refresh-loop.js'
                 );
-                if (isWsRefreshLoopRunning()) {
-                    stopWsRefreshLoop();
-                    logger.info('[shutdown] ws refresh loop stopped, host lease released');
-                }
+                stopWsRefreshLoop();
+                logger.info('[shutdown] ws refresh loop and retries asked to stop');
             } catch {
-                // never fatal — the lease self-heals via its stale threshold
+                // Never fatal to shutdown; another host can take over after this PID exits.
             }
         }
 

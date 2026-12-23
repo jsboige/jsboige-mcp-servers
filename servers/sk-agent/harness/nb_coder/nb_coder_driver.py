@@ -5928,7 +5928,8 @@ def md_repair_prompt(failing: list[dict], conventions: str = "") -> str:
         "par les portes du harnais : des caractères d'alphabets étrangers insérés dans la "
         "prose française (réécris la cellule en recopiant la prose du jumeau Python fournie, "
         "en n'adaptant QUE les termes propres au code), et/ou une référence de coordination "
-        "(Epic, lane, « voir #N ») qu'un carnet livré ne porte pas — seule exception, la note "
+        "(Epic, lane, « voir #N ») ou une remarque sur les fichiers que tu as reçus (« arbre "
+        "fourni », « cible non disponible ») qu'un carnet livré ne porte pas — seule exception, la note "
         "de pied de la DERNIÈRE cellule sous la forme exacte `> Carnet issu de l'EPIC #N.`. "
         "Ne change aucune autre cellule, ne reformule rien d'autre.\n\n"
         + "\n\n".join(blocks)
@@ -7659,6 +7660,63 @@ async def execute_cells(pm: ClientSession, nb_path: Path, kernel_id: str,
     return results
 
 
+# What the host-memory verdict of the seat holds back in a grain already running (22/12,
+# ai-01). The capacity gate caps its answer to red when that verdict is ROUGE, and sk-agent
+# reads the gate before EVERY model call: two grains stood still for 30 minutes each on an
+# engine serving one request, and a grain held that long is deferred, its paid work dropped.
+# A model call takes no memory on the host; the kernel that runs the notebook does, and
+# nothing held it back. With NBCODER_KERNEL_MEMORY_WAIT_S=N (N > 0) the verdict moves to
+# where it applies: the calls of a running grain no longer read it (sk_child_env), and a
+# kernel start waits up to N seconds for the verdict to leave ROUGE (kernel_memory_wait).
+# The engine rules, the commit ceiling and the launch of a new grain are untouched. Unset or
+# 0: nothing changes for the seat.
+KERNEL_MEMORY_HELD = ("ROUGE", "unmeasured")
+_memory_sleep = asyncio.sleep   # seam for tests
+_kernel_refusal = "start"       # why the last start_kernel gave None (kernel_start_failed)
+
+
+def kernel_memory_wait_s() -> int:
+    """NBCODER_KERNEL_MEMORY_WAIT_S, read at call time; 0 when unset. A value that is not a
+    whole number >= 0 is refused loud: a bound the driver cannot honour is no bound."""
+    raw = os.environ.get("NBCODER_KERNEL_MEMORY_WAIT_S", "").strip()
+    if raw and not raw.isdecimal():
+        raise ValueError(f"NBCODER_KERNEL_MEMORY_WAIT_S must be an integer >= 0, got {raw!r}")
+    return int(raw or 0)
+
+
+def sk_child_env() -> dict:
+    """Environment of the sk-agent child: this process's, the seat's config, and no
+    host-memory rule in its gate when the kernel starts carry that rule instead."""
+    env = {**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)}
+    if kernel_memory_wait_s():
+        env["SWIFT_GATE_MEMORY_VERDICT"] = ""     # swift_capacity_gate.py: empty path = off
+    return env
+
+
+async def kernel_memory_wait(kernel_name: str) -> bool:
+    """True when a kernel may start. Waits while the gate reports the host's memory ROUGE or
+    unreadable; False once the budget is spent. A gate that reports no memory level (remote
+    engine, no instrument, unreachable engine) holds nothing back, and the trace says so:
+    the model calls no longer read the rule either, so the seat would run without it."""
+    budget, waited = kernel_memory_wait_s(), 0
+    while budget:
+        level = (await asyncio.to_thread(gate_call, "warn")).get("host_memory")
+        if level is None:
+            print(f"[kernel] {kernel_name} starts unchecked: {GATE} reports no host memory",
+                  file=sys.stderr)
+        if level not in KERNEL_MEMORY_HELD:
+            break
+        if waited >= budget:
+            print(f"[kernel] {kernel_name} not started: host memory still {level} after "
+                  f"{waited} s", file=sys.stderr)
+            return False
+        print(f"[kernel] {kernel_name} waits: host memory {level} ({waited}/{budget} s)",
+              file=sys.stderr)
+        await _memory_sleep(GATE_WAIT_POLL_S)
+        waited += GATE_WAIT_POLL_S
+    return True
+
+
 async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -> str | None:
     """The kernel runs with the SOURCE notebook's directory as cwd. Without it the MCP
     server's own cwd wins, and any notebook loading a sibling file of its series dies —
@@ -7670,7 +7728,15 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
     30 s to answer, and the evcxr `rust` kernel's first start of a session overshoots it
     (`Kernel didn't respond in 30 seconds`) while the next one passes — measured on
     CoursIA#27133, where the miss came at stage 3 after 1,273 s of paid model work. The
-    server cleans up the spawned process of a failed start, so a retry leaks nothing."""
+    server cleans up the spawned process of a failed start, so a retry leaks nothing.
+
+    On a seat that sets NBCODER_KERNEL_MEMORY_WAIT_S the start first waits for the host's
+    memory verdict (kernel_memory_wait)."""
+    global _kernel_refusal
+    _kernel_refusal = "start"
+    if not await kernel_memory_wait(kernel_name):
+        _kernel_refusal = "host-memory"
+        return None
     payload = {"action": "start", "kernel_name": kernel_name, "working_dir": str(working_dir)}
     for attempt in range(1, KERNEL_START_ATTEMPTS + 1):
         r = await pm_call(pm, "manage_kernel", payload)
@@ -7685,6 +7751,13 @@ async def start_kernel(pm: ClientSession, kernel_name: str, working_dir: Path) -
         if attempt < KERNEL_START_ATTEMPTS:
             await _kernel_retry_sleep(KERNEL_START_BACKOFF_S * attempt)
     return None
+
+
+def kernel_start_failed(rec: dict) -> None:
+    """The verdict of a grain without a kernel, and its cause: `host-memory` = the wait ran
+    out, the notebook and its kernelspec are not in question; `start` = the server gave none."""
+    rec["verdict"] = "kernel-start-failed"
+    rec["kernel_start_cause"] = _kernel_refusal
 
 
 def _kernel_start_attempts_from_env(default: int = 3) -> int:
@@ -7716,14 +7789,27 @@ _kernel_retry_sleep = asyncio.sleep
 # ---------------------------------------------------------------- stages 3-5
 # Convention forms (nb-coder-conventions.md): a coordination reference only ever survives
 # as the exact footer note; anything else the BUILD adds is a violation.
-# NB: the bare word `lane` in the alternation is deliberately broad -- ANY use of the
-# word in a built cell is a candidate violation, whitelisted only by the footer note
-# (PROVENANCE_RE). This is prose-vocabulary policing, not claim-marker matching: the
-# registry's own markers live on issue comments, never inside notebooks.
-COORD_REF_RE = re.compile(r"(?i)\b(?:epic|see|part\s+of)\s*#|\blane\b")
+# NB: the word `lane` in the alternation is broad -- a lane of the fleet is named in many
+# ways -- and is prose-vocabulary policing, not claim-marker matching: the registry's own
+# markers live on issue comments, never inside notebooks. It is the common noun, in lower
+# case and standing alone, or a capital one that introduces a machine name. Until 22/12 any
+# case matched: `strip_coord_refs` dropped eight lines of Evolution-03 (CoursIA#33899) that
+# quote the biologist Nick Lane, the gate forbade the model to put them back, and the
+# verifier rejected the grain for lost content after three rounds. Same surname elsewhere
+# (Saunders Mac Lane, G. C. Lane); « lane interne », « lane entière » are terms of the transport notebooks.
+COORD_REF_RE = re.compile(
+    r"(?i:\b(?:epic|see|part\s+of)\s*#)"
+    r"|(?<![\w\\/.-])lane(?![\w-])(?!\s+(?:interne|enti[eè]re|de\s+(?:routage|redistribution))\b)"
+    r"|\bcross-lane\b"
+    r"|\b(?i:lane)\s*:?\s*[`*]*(?:myia-|po-\d|ai-\d)")
 # The typographic apostrophe is the same note (22/11, CoursIA#28104: « Carnet issu de
 # l’EPIC #26534. » refused for its U+2019 alone).
 PROVENANCE_RE = re.compile(r"Carnet issu de l['’]EPIC #\d+")
+# The producer talking about what it was handed, not about the lesson. PyDS-01-CSharp reached
+# learners with « NumPy C# : cible non disponible dans l’arbre fourni » in its first cell and
+# the same remark in its last one (reported by the CoursIA coordinator, 22/12); three twins of
+# Complexity-03c name « le brief ». « l'arbre fournit » is a verb: the word boundary spares it.
+BUILD_NOTE_RE = re.compile(r"\barbre\s+fourni\b|\bcible\s+non\s+disponible\b|\bpar\s+le\s+brief\b", re.I)
 
 
 def strip_coord_refs(text: str) -> tuple[str, int]:
@@ -7750,7 +7836,9 @@ def last_md_index(cells: list) -> int:
 def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
     """Coordination references on BUILD-CHANGED cells — the coord-refs gate's own rule
     (delta-judged; the footer note in the last markdown cell is legit). Shared by
-    run_gates and the in-session prose round, which can still repair them."""
+    run_gates and the in-session prose round, which can still repair them.
+    A remark about the files the producer was handed (BUILD_NOTE_RE) counts too, unless
+    the twin's cell at the same index already says it (a graph lesson may hand out a tree)."""
     last_md = last_md_index(built_cells)
     hits: list[dict] = []
     for i, c in enumerate(built_cells):
@@ -7758,7 +7846,12 @@ def coord_ref_hits(built_cells: list, src_cells: list) -> list[dict]:
         if i < len(src_cells) and txt == _text(src_cells[i].get("source")):
             continue                      # untouched by the build
         m = COORD_REF_RE.search(txt)
-        if m and not (i == last_md and PROVENANCE_RE.search(txt)):
+        if m and i == last_md and PROVENANCE_RE.search(txt):
+            m = None
+        if not m and not (i < len(src_cells)
+                          and BUILD_NOTE_RE.search(_text(src_cells[i].get("source")))):
+            m = BUILD_NOTE_RE.search(txt)
+        if m:
             hits.append({"cell": i, "cell_type": c.get("cell_type"),
                          "excerpt": txt[max(0, m.start() - 60):m.end() + 60]})
     return hits
@@ -10519,6 +10612,9 @@ def note_execution_kernel(rec: dict, kname: str) -> None:
                                   "source": "manage_kernel-start"}
 
 
+HELD_VERDICT = "branch-held"      # --hold-pr: branch on origin, PR left to the lane
+
+
 def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
               token: str | None) -> None:
     """Stage 5 — harness-only GitHub gestures: the model never writes to git or GitHub.
@@ -11012,9 +11108,21 @@ def stage5_pr(args, rec: dict, wt_path: Path, built_nb: Path, issue: dict,
         "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
     body_file = built_nb.parent / f"pr-body-{args.issue}.md"
     body_file.write_text(pr_body, encoding="utf-8")
+    title = pr_title(args.issue, desc, rec.get("create_mode"))
+    if getattr(args, "hold_pr", False):
+        # 22/12 (CoursIA coordinator, c0403): one PR per series, 3 to 5 notebooks. The branch
+        # is pushed, sealed and guarded like any delivery; the lane merges the branches of the
+        # series and opens the one PR. The title and the body stay on disk, next to the trace,
+        # so that PR can quote them. No [DELIVERED] marker: nothing is delivered yet, and the
+        # claim posted before this stage keeps holding the notebook.
+        entry |= {"held": True, "title": title, "body_file": str(body_file)}
+        step("held")
+        rec["pr"], rec["verdict"] = entry, HELD_VERDICT
+        rec["stage5_s"] = round(time.time() - t0, 1)
+        return
     entry["gh_identity"] = gh_identity_record()
     rc, out = gh(["api", f"repos/{repo_slug}/pulls",
-                  "-f", f"title={pr_title(args.issue, desc, rec.get('create_mode'))}",
+                  "-f", f"title={title}",
                   "-f", f"head={branch}", "-f", f"base={args.pr_base}",
                   "-F", f"body=@{body_file}"], token, timeout=120)
     body_file.unlink(missing_ok=True)
@@ -11375,7 +11483,7 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
             break
         seal_rust_tails(scratch, rec, f"{stage}+{rnd}")
         rec["execution"] = await execute_cells(pm, scratch, kid, exec_targets)
@@ -11473,7 +11581,7 @@ async def mcp_sessions(out_dir: Path):
     """sk-agent + papermill MCP sessions, handshake bounded (the 18/11 wave-1b hang:
     a child blocked in StreamHandler.emit never answered initialize, 2h30 lost)."""
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -11521,9 +11629,11 @@ _GATE_FIX_TEXT = {
     # described another defect; five revision rounds aligned cell numbers and the
     # `lane` word stayed. The gate is COORD_REF_RE: an issue-tracker reference.
     "coord-refs": "la cellule porte une référence de coordination — `EPIC #…`, `see #…`, "
-                  "`part of #…` ou le mot `lane` (toute casse) : supprime cette mention ou "
-                  "reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
-                  "d'issue dans les cellules. Seule exception : la note de provenance "
+                  "`part of #…` ou le mot `lane` pour une file de travail : supprime "
+                  "cette mention ou reformule sans elle (« voie », « filière », ou rien) ; aucun numéro "
+                  "d'issue dans les cellules. Une remarque sur les fichiers que tu as reçus "
+                  "(« arbre fourni », « cible non disponible », « le brief ») se retire "
+                  "aussi : l'étudiant ne les voit pas. Seule exception : la note de provenance "
                   "`> Carnet issu de l'EPIC #N.`, admise UNIQUEMENT dans la DERNIÈRE cellule "
                   "markdown du carnet — si l'extrait est cette note placée ailleurs, "
                   "retire-la de cette cellule (au besoin, remets-la en fin de la dernière "
@@ -12151,7 +12261,7 @@ async def revise_loop(args, rec: dict, *, issue: dict, src_nb: Path, built_path:
                         kid = await start_kernel(pm, kname, exec_dir)
                         rec["kernel_id"] = kid
                         if kid is None:
-                            rec["verdict"] = "kernel-start-failed"
+                            kernel_start_failed(rec)
                         else:
                             code_idx = [i for i, c in enumerate(_cells(built_path))
                                         if c.get("cell_type") == "code"]
@@ -12418,7 +12528,7 @@ async def apply_operator_cells(rec: dict, payload: dict, info: dict, *, built: P
         kid = await start_kernel(pm, kname, exec_dir)
         rec["kernel_id"] = kid
         if kid is None:
-            rec["verdict"] = "kernel-start-failed"
+            kernel_start_failed(rec)
         else:
             code_idx = [i for i, c in enumerate(_cells(built)) if c.get("cell_type") == "code"]
             seal_rust_tails(built, rec, "operator-cells")
@@ -13727,7 +13837,7 @@ async def run(args, rec: dict) -> dict:
 
     scratch_nb = (out_dir / f"nb_{args.issue}_built.ipynb").as_posix()
     sk_params = StdioServerParameters(command=str(SK_PY), args=[str(SK_DIR / "sk_agent.py")],
-                                      env={**os.environ, "SK_AGENT_CONFIG": str(SK_CONFIG)},
+                                      env=sk_child_env(),
                                       cwd=str(out_dir))
     pm_params = StdioServerParameters(command=str(PM_PY), args=["-u", "-m", "papermill_mcp.main"],
                                       env={**os.environ, "PYTHONUNBUFFERED": "1"},
@@ -13883,7 +13993,7 @@ async def run(args, rec: dict) -> dict:
                         # a kernel that fails to start must never read as a pass: without
                         # this, an absent .net-csharp kernelspec would produce a
                         # built-executed-ok verdict with ZERO executed cells
-                        rec["verdict"] = "kernel-start-failed"
+                        kernel_start_failed(rec)
                     # exec policy: plan indexes are SOURCE-space and shift with deletes/inserts.
                     # auto = run ALL built code cells in order when the plan touches code
                     # (state-safe: dependencies run first, execution_count contiguous —
@@ -14574,6 +14684,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "post the [CLAIMED] only once the verifier approved, right before "
                          "stage 5 (CoursIA auto-pick rule 21/11: a failed launch locks "
                          "nothing). Requires --max-stage 5")
+    ap.add_argument("--hold-pr", action="store_true",
+                    help="stage 5 pushes the sealed branch and opens NO PR: the title and the "
+                         "body stay in --out-dir and the verdict is branch-held (the lane "
+                         "groups the branches of one series in one PR). Requires --max-stage 5; "
+                         "a revision of an open PR ignores it")
     ap.add_argument("--gate-mode", choices=["warn", "block", "off"], default="warn",
                     help="capacity gate only (gate_call -> swift_capacity_gate.py): warn = probe "
                          "and record, never refuse; block = refuse the launch on a "
@@ -14720,6 +14835,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     ap = build_parser()
     args = ap.parse_args()
+    if args.gate:             # one probe for the whole run: the kernel wait has no args at hand
+        global GATE
+        GATE = args.gate
     # The out-dir is normalised to an ABSOLUTE path here, once, at the argument boundary
     # (port of vllm 0045cbce69, vllm#453 review). The build hands the papermill server the
     # built notebook's path, and that server is spawned with cwd=PM_CWD -- a different,
@@ -14746,6 +14864,8 @@ def main() -> int:
     if args.claim_late and args.max_stage < 5:
         ap.error("--claim-late reserves right before stage 5: a run stopping earlier would "
                  "spend model turns under no reservation and never take one")
+    if args.hold_pr and args.max_stage < 5:
+        ap.error("--hold-pr is a stage-5 mode: a run stopping earlier pushes no branch")
     if args.source_nb and args.write_mode == "mcp":
         ap.error("creation mode (--source-nb) requires --write-mode json: the harness "
                  "assembles the whole notebook in one write, MCP cell tools would race "
@@ -14873,7 +14993,8 @@ def main() -> int:
                         "pr": (rec.get("pr") or {}).get("number")}, ensure_ascii=False))
     verdict = rec.get("verdict", "")
     return 0 if not verdict.startswith("refused-") and verdict.endswith(
-        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created")) else 1
+        ("ok", "stage0-only", "stage1-only", "verify-approved", "pr-created",
+         HELD_VERDICT)) else 1
 
 
 if __name__ == "__main__":

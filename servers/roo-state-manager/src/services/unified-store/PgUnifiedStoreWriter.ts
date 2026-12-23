@@ -1967,11 +1967,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
    * ("unsupported Unicode escape sequence") — one NUL in one row fails the
    * whole batched INSERT (outside a transaction, the per-row fallback of #5312
    * then writes the other rows). Two binds therefore go through `jsonbSafe`,
-   * which applies the same substitution to every string VALUE before
-   * serialization: `messages.tool_calls` (transcript tool inputs and results,
-   * #5294) and the header `conversations.metadata` (#5303). Object keys are
-   * not rewritten (a JSON replacer cannot), and the other jsonb binds (dashboard
-   * status, RooSync tags, payloads) have not been observed carrying NUL.
+   * which applies the same substitution to every string value and every object
+   * key before serialization: `messages.tool_calls` (transcript tool inputs and
+   * results, #5294) and the header `conversations.metadata` (#5303). The other
+   * jsonb binds (dashboard status, RooSync tags, payloads) have not been
+   * observed carrying NUL.
    */
   private static readonly NUL_RE = /\x00/g;
   private static readonly NUL_REPLACEMENT = '\uFFFD';
@@ -2000,24 +2000,46 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
 
   /**
    * #5294: a value serialized for a `jsonb` bind, with NUL replaced in every
-   * string value (see the block above). A replacer, not a substitution on the
-   * serialized text: the text form of a literal backslash-u-0000 string is
-   * `\\u0000`, and rewriting the text would alter it.
+   * string value and object key (see the block above). A replacer, not a
+   * substitution on the serialized text: the text form of a literal
+   * backslash-u-0000 string is `\\u0000`, and rewriting the text would alter it.
    *
    * #5303: the same replacer writes a lone surrogate as U+FFFD. #5312: says
    * how many it replaced — the caller counts them when the row is written.
    */
   private jsonbSafe(value: unknown): { json: string; substituted: number } {
     let substituted = 0;
-    const json = JSON.stringify(value, (_key, item: unknown) => {
-      if (typeof item !== 'string') return item;
-      const sanitized = this.sanitizeText(item);
+    const clean = (text: string): string => {
+      const sanitized = this.sanitizeText(text);
       // `match` on a global regex answers null when nothing matches: the probe
       // costs no more than the replacement it guards.
       const lone = sanitized.match(PgUnifiedStoreWriter.LONE_SURROGATE_RE);
       if (!lone) return sanitized;
       substituted += lone.length;
       return sanitized.replace(PgUnifiedStoreWriter.LONE_SURROGATE_RE, PgUnifiedStoreWriter.NUL_REPLACEMENT);
+    };
+    const json = JSON.stringify(value, (_key, item: unknown) => {
+      if (typeof item === 'string') return clean(item);
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+      // A replacer cannot rename the key it is called for, but it can hand back
+      // the object that holds it with its keys renamed: JSON.stringify then
+      // walks that object, and its string values pass here in turn.
+      const keys = Object.keys(item);
+      const cleaned = keys.map(clean);
+      if (cleaned.every((key, i) => key === keys[i])) return item;
+      const taken = new Set(keys);
+      // No prototype: a `__proto__` key stays a key.
+      const renamed: Record<string, unknown> = Object.create(null);
+      keys.forEach((key, i) => {
+        let name = cleaned[i];
+        if (name !== key) {
+          // Two keys that differ only by the replaced characters: keep both.
+          while (taken.has(name)) name += PgUnifiedStoreWriter.NUL_REPLACEMENT;
+          taken.add(name);
+        }
+        renamed[name] = (item as Record<string, unknown>)[key];
+      });
+      return renamed;
     });
     return { json, substituted };
   }
