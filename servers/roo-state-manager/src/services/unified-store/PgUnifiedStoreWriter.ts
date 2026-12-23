@@ -37,6 +37,7 @@ import type {
 import type { IUnifiedStoreWriter, MessageSeqGap, RooSyncLockAcquireStatus, RooSyncLockHolderLiveness, UnifiedStoreMessageRange, UnifiedStoreSeqRange, UnifiedStoreWriterConfig, UnifiedStoreWriteOutcome, UpsertMessagesOptions } from './UnifiedStoreWriter.js';
 import { createLogger } from '@vibesync/core/utils/logger';
 import { pgApplicationName, resolveSeatId, resolveServedVintage } from './pg-application-name.js';
+import { guardCheckedOutClients } from './pg-loan-error-guard.js';
 
 /** Terminal failure states the shared retry engine produces (#5148 generic). */
 type RetryFailureReason = 'breaker-skip' | 'deterministic' | 'exhausted';
@@ -451,6 +452,11 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
     this.pool.on('error', err => {
       console.warn('[PgUnifiedStoreWriter] Idle pool client error — pool stays usable', err?.message ?? err);
     });
+    // #5611 — the checked-out half of the same protection (shared helper with
+    // the reader). The beacon pool must not use it: armBeacon already holds a
+    // session-lost listener for the whole of its long-lived, checked-out
+    // session (#5359).
+    guardCheckedOutClients(this.pool, 'PgUnifiedStoreWriter');
 
     // Verify connectivity
     const client = await this.pool.connect();
