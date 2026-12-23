@@ -42,7 +42,7 @@ import { spawnSync } from 'child_process';
 import * as yaml from 'js-yaml';
 import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isSharedPathAccessible } from '../../utils/shared-state-path.js';
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
-import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine } from '../../utils/message-helpers.js';
+import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
 import {
@@ -144,6 +144,14 @@ import {
   formatAskUserMandateAdvisory,
   type AskUserMandateCheck,
 } from '../../services/roosync/user-question-mandate-fields.js';
+// #5515 / #5016 (d) — avis non bloquants de l'append : heure future dans le
+// titre, [REPAIRED] sans portée lisible.
+import {
+  checkFutureTitleTime,
+  formatFutureTitleTimeAdvisory,
+  checkRepairedScope,
+  formatRepairedScopeAdvisory,
+} from '../../services/roosync/dashboard-append-guards.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -1962,6 +1970,76 @@ function normalizeWorkspaceInput(workspace: string): string {
     return value.slice(colon + 1);
   }
   return value;
+}
+
+/**
+ * #5177 — machines canoniques de la flotte (`.claude/configs/fleet-manifest.json`
+ * du dépôt parent, 23/12 : 9 sièges). `ROO_FLEET_ROSTER` (env du process)
+ * étend la liste sans redéployer : une machine ajoutée au roster n'est pas
+ * refusée.
+ */
+const FLEET_CANONICAL_MACHINES: readonly string[] = [
+  'myia-ai-01', 'myia-po-2023', 'myia-po-2024', 'myia-po-2025',
+  'myia-po-2026', 'myia-po-2027', 'myia-po-2028', 'myia-web1', 'myia-web2',
+];
+
+function knownFleetMachines(extraKnown: Iterable<string> = []): Set<string> {
+  const known = new Set<string>(FLEET_CANONICAL_MACHINES);
+  for (const entry of (process.env.ROO_FLEET_ROSTER ?? '').split(',')) {
+    const id = entry.trim().toLowerCase();
+    if (id) known.add(id);
+  }
+  for (const entry of extraKnown) {
+    const id = String(entry ?? '').trim().toLowerCase();
+    if (id) known.add(id);
+  }
+  return known;
+}
+
+export type AuthorMachineCheck =
+  | { ok: true; value: string; corrected: boolean }
+  | { ok: false; message: string };
+
+/**
+ * #5177 — normalise `author.machineId` avant son écriture.
+ *
+ * L'identité d'auteur était écrite telle quelle (`args.author`) : casse
+ * fausse, préfixe doublé ou alias court forkait l'attribution de la lane
+ * (`MYIA-PO-2023` vs `myia-po-2023`, `myia-po-2025:myia-po-2025:claudish` vs
+ * `myia-po-2025`, `po-2024` vs `myia-po-2024` — 22 lignes, 14 clés, 7 sièges
+ * sur 30 jours).
+ *
+ * Corrigé sans ambiguïté : trim / résidu URL / suffixe plateforme
+ * (`normalizeMachineIdInput`, la fonction qui sert déjà à la cible), un
+ * suffixe `machine:workspace` (la machine est avant le premier `:`), la casse,
+ * les alias courts de la flotte (`po-2024`, `ai-01`, `web2` → `myia-…`). Ce
+ * qui ne se ramène pas à une machine de la flotte (vide, chemin, id inconnu)
+ * est REFUSÉ avec un message qui nomme le champ. Les lignes déjà stockées ne
+ * sont jamais touchées.
+ *
+ * `extraKnown` : identités que le chemin appelant accepte déjà au-delà de la
+ * flotte (la machine locale du process, les entrées machine-entière de
+ * ROOSYNC_TRUSTED_CALLER_IDS — même admissibilité que le gate #4135) : un
+ * harnais de test ou un siège-passerelle garde ses identités.
+ */
+export function normalizeAuthorMachineId(raw: string, extraKnown: Iterable<string> = []): AuthorMachineCheck {
+  let value = normalizeMachineIdInput(raw);
+  const colon = value.indexOf(':');
+  if (colon !== -1) value = value.slice(0, colon);
+  value = value.toLowerCase();
+  if (/^(?:ai-[0-9]+|po-[0-9]{4}|web[0-9]+)$/.test(value)) value = `myia-${value}`;
+  value = canonicalMachineId(value).toLowerCase();
+  const known = knownFleetMachines(extraKnown);
+  if (!known.has(value)) {
+    return {
+      ok: false,
+      message:
+        `Paramètre "author.machineId" refusé : « ${raw} » ne se ramène pas à une machine canonique de la flotte ` +
+        `(connues : ${[...known].join(', ')}). Corriger l'appelant : une graphie non canonique créait une identité ` +
+        `fantôme (#5177, même classe que le stamp d'auteur #4135).`,
+    };
+  }
+  return { ok: true, value, corrected: value !== raw };
 }
 
 /**
@@ -10409,6 +10487,35 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // `args.author`** (l.5484). C'est donc l'identité RÉELLEMENT ÉCRITE qui est
   // attestée — un `author` fourni mais non écrit ne doit pas servir de
   // laissez-passer (revue ai-01 08/10).
+  // #5177 — normaliser `author.machineId` AVANT le stamp : l'auteur était
+  // écrit tel quel (casse fausse, préfixe doublé, alias court → identité
+  // fantôme). Ce qui se ramène sans ambiguïté à une identité admise est
+  // corrigé dans `args` (les handlers et le gate ne voient que le canonique) ;
+  // le reste (vide, chemin, machine inconnue) est REFUSÉ ici par un message
+  // qui nomme `author.machineId`, sans écriture — même contrat de refus
+  // (exception) que le gate #4135, dont le motif reste cité.
+  // Les lignes déjà stockées ne sont jamais touchées.
+  if (STAMPING_ACTIONS.has(args.action) && args.action !== 'scrub' && args.author) {
+    // Identités admises au-delà de la flotte : la machine locale du process et
+    // les entrées machine-entière de ROOSYNC_TRUSTED_CALLER_IDS (une entrée de
+    // lane `machine:workspace` reste inerte, comme au gate #4135).
+    const extraKnown = [
+      resolvedMachineId,
+      ...(process.env.ROOSYNC_TRUSTED_CALLER_IDS ?? '')
+        .split(',')
+        .map((e) => e.trim())
+        .filter((e) => e.length > 0 && !e.includes(':'))
+        .map((e) => canonicalMachineId(e).toLowerCase()),
+    ];
+    const authorMachine = normalizeAuthorMachineId(args.author.machineId, extraKnown);
+    if (!authorMachine.ok) {
+      throw new Error(authorMachine.message);
+    }
+    if (authorMachine.corrected) {
+      args = { ...args, author: { ...args.author, machineId: authorMachine.value } };
+    }
+  }
+
   if (STAMPING_ACTIONS.has(args.action)) {
     const scrubWritesResolved = args.action === 'scrub';
     const asserted = scrubWritesResolved
@@ -11640,6 +11747,13 @@ async function handleAppend(
   // contenu est lu entier, avant le découpage en parties (#1589).
   const askUserMandate = checkAskUserMandate(normalizedTags, args.content);
   const askUserMandateAdvisory = askUserMandate ? formatAskUserMandateAdvisory(askUserMandate) : undefined;
+  // #5515 — heure HH:MMZ de la première ligne en avance de plus de 2 min sur
+  // l'heure du serveur : avis non bloquant, le message est écrit quand même.
+  const futureTitleAdvisory = formatFutureTitleTimeAdvisory(checkFutureTitleTime(args.content, nowDate));
+  // #5016 (d) — un [REPAIRED] sans ligne `scope:` ou `portée:` lisible : avis
+  // non bloquant avec le gabarit à recopier (un [REPAIRED] sans portée garde
+  // son sens : il ferme toute la lane).
+  const repairedScopeAdvisory = formatRepairedScopeAdvisory(checkRepairedScope(normalizedTags, args.content));
   const newMessages: IntercomMessage[] = contentParts.map((partContent, idx) => ({
     // First part inherits the caller-provided messageId (so consumers that
     // referenced it via `messageId` still resolve). Subsequent parts get fresh
@@ -12322,6 +12436,10 @@ async function handleAppend(
       storeMissing ? "[B2 #4131] store G: absent à l'entrée — écriture tentée en mode PG-seul" : undefined,
       // #5295 (tranche 3) — avis de champs manquants sur un append ASK-USER.
       askUserMandateAdvisory,
+      // #5515 — heure future dans le titre (avis non bloquant).
+      futureTitleAdvisory,
+      // #5016 (d) — [REPAIRED] sans portée lisible (avis non bloquant).
+      repairedScopeAdvisory,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
     // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
     ...(askUserMandate ? { askUserMandate } : {}),
@@ -12336,7 +12454,7 @@ async function handleAppend(
       writeMs,
       ...(Object.keys(writeStages).length > 0 ? { writeBreakdown: writeStages } : {})
     },
-    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}`
+    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}${futureTitleAdvisory ? ` — ${futureTitleAdvisory}` : ''}${repairedScopeAdvisory ? ` — ${repairedScopeAdvisory}` : ''}`
   };
 }
 
