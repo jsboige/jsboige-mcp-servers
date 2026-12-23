@@ -143,6 +143,14 @@
  * paid once per session; the reply it bounds was up to 47 KB at each read. The first
  * draft (jsboige-mcp-servers PR #2211) asked for four parameters and +948.
  * FROZEN_TOTAL follows: 41 615 → 41 913 (+298).
+ *
+ * DELIBERATE LOWER — roo-extensions#5727, 2026-12-23: `messageEnd` moves from
+ * `.positive()` to `.min(1)` because `zodToJsonSchema(..., { target: 'openApi3' })`
+ * emitted the draft-04 boolean `exclusiveMinimum: true`, which the Anthropic API
+ * rejects — the whole `roosync_dashboard` tool was dropped from the session
+ * ("schema/properties/messageEnd/exclusiveMinimum must be number"). Now
+ * `{"type":"integer","minimum":1}`: inputSchema 5 165 → 5 141 (-24), everything else
+ * unchanged. FROZEN_TOTAL follows: 41 913 → 41 889 (-24).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -176,7 +184,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
     roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5165, properties: 27 },
+    roosync_dashboard: { description: 321, inputSchema: 5141, properties: 27 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
     roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
@@ -194,7 +202,7 @@ const FROZEN: Record<string, FrozenCeilings> = {
  * raise of `conversation_browser` and the #5342 raise of `roosync_dashboard` (see
  * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 41_913;
+const FROZEN_TOTAL = 41_889;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
@@ -330,5 +338,30 @@ describe('drift guard — tools/list serves allToolDefinitions from this same so
         expect(source).toContain("import { allToolDefinitions } from './tool-definitions.js';");
         expect(source).toContain('server.setRequestHandler(ListToolsRequestSchema');
         expect(source).toContain('tools: allToolDefinitions');
+    });
+});
+
+describe('published schema — exclusiveMinimum must be a number (roo-extensions#5727)', () => {
+    it('no served inputSchema carries a boolean exclusiveMinimum', () => {
+        const offenders: string[] = [];
+        const walk = (node: unknown, path: string): void => {
+            if (Array.isArray(node)) {
+                node.forEach((child, i) => walk(child, `${path}[${i}]`));
+                return;
+            }
+            if (node && typeof node === 'object') {
+                for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+                    if (key === 'exclusiveMinimum' && typeof value !== 'number') {
+                        offenders.push(`${path}.exclusiveMinimum = ${JSON.stringify(value)}`);
+                    }
+                    walk(value, `${path}.${key}`);
+                }
+            }
+        };
+        for (const tool of allToolDefinitions) walk(tool.inputSchema, tool.name);
+        expect(
+            offenders,
+            'the Anthropic API rejects a non-numeric exclusiveMinimum and drops the whole tool from the session'
+        ).toEqual([]);
     });
 });
