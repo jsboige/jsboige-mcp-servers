@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from sk_agent_config import _parse_config
@@ -944,6 +946,7 @@ class _CapSpentAgent:
         first_finish_reason: str | None = None,
         recovery_finish_reason: str | None = None,
         completion_tokens: int | None = None,
+        recovery_completion_tokens: int | None = None,
     ):
         self.name = name
         self.kernel = MagicMock()
@@ -954,6 +957,7 @@ class _CapSpentAgent:
         self.finish_reason = first_finish_reason
         self.recovery_finish_reason = recovery_finish_reason
         self.completion_tokens = completion_tokens
+        self.recovery_completion_tokens = recovery_completion_tokens
         self.retried = False
         self.seen: list = []
 
@@ -968,9 +972,12 @@ class _CapSpentAgent:
         reply = self.recovery_reply if recovery else self.final
         self.seen.append(settings)
         fr = self.recovery_finish_reason if recovery else self.finish_reason
+        tokens = self.completion_tokens
+        if recovery and self.recovery_completion_tokens is not None:
+            tokens = self.recovery_completion_tokens
         meta = (
-            {"usage": {"prompt_tokens": 100, "completion_tokens": self.completion_tokens}}
-            if self.completion_tokens is not None
+            {"usage": {"prompt_tokens": 100, "completion_tokens": tokens}}
+            if tokens is not None
             else {}
         )
 
@@ -1148,6 +1155,179 @@ class TestConversationCompletionTruncated:
         assert agent.retried
         assert "error_code" not in result
         assert result["response"] == "partial recovery text"
+
+
+class TestConversationEmptyCompletion:
+    """roo-extensions#5531: output_tokens: 0 without a tool call is a typed failure.
+
+    Hub log 21/12 22:48Z -> 22/12 20:26Z: 38 of 66 thinking-off sk-agent
+    completions the hub failed over to k3.1-pro ended `end_turn` with
+    output_tokens: 0 — HTTP 200, no text, no tool call. Once its recovery turn
+    answers the same way, the turn fails typed — error_code
+    empty_model_response, the agent that produced it, the usage of the dead
+    completion — never a response "".
+    """
+
+    @staticmethod
+    def _run(
+        final,
+        recovery_reply,
+        rounds=2,
+        completion_tokens=0,
+        recovery_completion_tokens=None,
+        conv_type="group_chat",
+    ):
+        agent = _CapSpentAgent(
+            "integration-reviewer",
+            final,
+            recovery_reply,
+            rounds=rounds,
+            completion_tokens=completion_tokens,
+            recovery_completion_tokens=recovery_completion_tokens,
+        )
+        runner = ConversationRunner(
+            _budget_config(2, conv_type=conv_type),
+            {"integration-reviewer": agent},
+        )
+        return asyncio.run(runner.run(PROMPT, conversation_id="conv")), agent
+
+    def test_zero_output_first_and_recovery_is_a_typed_empty_error(self):
+        result, agent = self._run("", "")
+        assert agent.retried
+        assert result["error_code"] == "empty_model_response"
+        assert result["empty_agent"] == "integration-reviewer"
+        assert result["usage"] == {"prompt_tokens": 100, "completion_tokens": 0}
+        assert "completion_tokens=0" in result["error"]
+        assert "after recovery" in result["error"]
+        assert "response" not in result
+
+    def test_zero_output_first_recovered_by_a_real_answer_succeeds(self):
+        """The dead completion was retried, not returned: the recovery's
+        text is the turn's answer."""
+        result, agent = self._run(
+            "", '{"verdict": "COMMENT"}', recovery_completion_tokens=42
+        )
+        assert agent.retried
+        assert "error_code" not in result
+        assert result["response"] == '{"verdict": "COMMENT"}'
+
+    def test_zero_output_recovery_after_a_thinking_empty_is_typed(self):
+        # The first completion spent 4096 tokens on thinking with no visible
+        # text; the recovery turn is the measured dead one (0 tokens).
+        result, agent = self._run(
+            "", "", completion_tokens=4096, recovery_completion_tokens=0
+        )
+        assert agent.retried
+        assert result["error_code"] == "empty_model_response"
+        assert result["usage"] == {"prompt_tokens": 100, "completion_tokens": 0}
+
+    def test_unmeasured_empty_text_is_not_classified(self):
+        # No usage metadata: the legacy empty-text path, no typed error here —
+        # the conversation-level guard (review_pr / run_conversation) is what
+        # refuses the empty answer.
+        result, agent = self._run("", "", completion_tokens=None)
+        assert agent.retried
+        assert "error_code" not in result
+        assert result["response"] == ""
+
+    def test_zero_output_reviewer_fails_the_conversation(self):
+        """A dead reviewer turn fails typed instead of feeding "" to the
+        synthesizer, which would then answer as a successful review."""
+        reviewer = _CapSpentAgent(
+            "integration-reviewer", "", "", rounds=2, completion_tokens=0
+        )
+        synthesizer = _CapSpentAgent(
+            "review-synthesizer-t2", '{"verdict": "APPROVE"}', "", rounds=0,
+            completion_tokens=12,
+        )
+        config = _parse_config(
+            {
+                "config_version": 2,
+                "models": [{"id": "glm-5.3", "base_url": "http://test", "model_id": "v1"}],
+                "agents": [
+                    {"id": "integration-reviewer", "model": "glm-5.3"},
+                    {"id": "review-synthesizer-t2", "model": "glm-5.3"},
+                ],
+                "conversations": [
+                    {
+                        "id": "conv",
+                        "description": "test",
+                        "type": "group_chat",
+                        "agents": ["integration-reviewer", "review-synthesizer-t2"],
+                        "max_rounds": 2,
+                        "max_auto_invoke_attempts": 2,
+                        "max_tokens": 8000,
+                    }
+                ],
+                "default_agent": "integration-reviewer",
+            }
+        )
+        runner = ConversationRunner(
+            config,
+            {
+                "integration-reviewer": reviewer,
+                "review-synthesizer-t2": synthesizer,
+            },
+        )
+        result = asyncio.run(runner.run(PROMPT, conversation_id="conv"))
+        assert result["error_code"] == "empty_model_response"
+        assert result["empty_agent"] == "integration-reviewer"
+        assert "response" not in result
+        assert synthesizer.seen == [], "the synthesizer never speaks for an empty reviewer"
+
+    def test_concurrent_zero_output_fails_the_conversation(self):
+        result, agent = self._run("", "", rounds=0, conv_type="concurrent")
+        assert agent.retried
+        assert result["error_code"] == "empty_model_response"
+        assert result["empty_agent"] == "integration-reviewer"
+        assert "response" not in result
+
+
+def test_zero_output_helper_excludes_tool_calls_and_unmeasured():
+    """Only a MEASURED zero output with no tool call is a dead completion."""
+    from types import SimpleNamespace
+
+    from sk_conversations import _zero_output
+
+    usage0 = {"prompt_tokens": 10, "completion_tokens": 0}
+    with_call = SimpleNamespace(
+        items=[FunctionCallContent(name="GitHubPlugin-read_file")],
+        metadata={"usage": usage0}, name="a",
+    )
+    assert _zero_output(with_call, "a") is None
+    empty = SimpleNamespace(items=[], metadata={"usage": usage0}, name="a")
+    err = _zero_output(empty, "a")
+    assert err is not None and err.agent == "a" and err.usage == usage0
+    unmeasured = SimpleNamespace(items=[], metadata={}, name="a")
+    assert _zero_output(unmeasured, "a") is None
+    positive = SimpleNamespace(
+        items=[],
+        metadata={"usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+        name="a",
+    )
+    assert _zero_output(positive, "a") is None
+    assert _zero_output(None, "a") is None
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("text", ["a real answer", ""])
+def test_zero_output_helper_keeps_a_text_answer(text, wrapped):
+    """A usage of zero (or a provider that reports the prompt alone) never turns
+    an answer that carries text into a dead completion."""
+    from semantic_kernel.agents import AgentResponseItem, ChatHistoryAgentThread
+    from semantic_kernel.contents import AuthorRole, ChatMessageContent
+
+    from sk_conversations import _zero_output
+
+    message = ChatMessageContent(
+        role=AuthorRole.ASSISTANT, content=text, name="a",
+        metadata={"usage": {"prompt_tokens": 10, "completion_tokens": None}},
+    )
+    response = (
+        AgentResponseItem(message=message, thread=ChatHistoryAgentThread())
+        if wrapped else message
+    )
+    assert (_zero_output(response, "a") is None) is bool(text)
 
 
 def test_template_pins_the_tier2_output_ceiling():
