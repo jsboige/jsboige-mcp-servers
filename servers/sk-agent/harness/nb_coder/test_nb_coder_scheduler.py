@@ -723,6 +723,95 @@ def test_orange_limit_never_raises_the_capacity_target(tmp_path):
     assert (r["launched"], r["held"]) == (1, "capacity-target")
 
 
+def roomy_sched(tmp_path, items, gate, max_active=8, **over):
+    return make_sched(tmp_path, items, spawn=SpawnRecorder(done_after=99), max_active=max_active,
+                      gate=lambda: dict(GREEN, **gate),
+                      **{"orange_max_active": 2, "orange_roomy_active": 4, **over})
+
+
+@pytest.mark.parametrize("available,launched", [
+    (25.0, 4),      # at the floor: the roomy step
+    (24.9, 2),      # under it: the low step
+    (None, 2),      # a gate that does not publish the figure
+])
+def test_orange_has_two_steps_on_available_memory(tmp_path, available, launched):
+    gate = {"host_memory": "ORANGE", "host_available_gb": available}
+    r = roomy_sched(tmp_path, [item(i) for i in range(1, 7)], gate).tick()
+    assert (r["launched"], r["held"]) == (launched, "host-memory-orange")
+
+
+def test_orange_roomy_step_is_off_by_default(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 60.0}
+    r = roomy_sched(tmp_path, [item(i) for i in range(1, 7)], gate, orange_roomy_active=0).tick()
+    assert r["launched"] == 2
+
+
+def test_orange_stop_holds_every_launch_until_the_roomy_floor_is_back(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 26.0}
+    sched = roomy_sched(tmp_path, [item(i) for i in range(1, 7)], gate)
+    assert sched.tick()["launched"] == 4
+    gate["host_available_gb"] = 21.9                 # the extra grains cost too much
+    assert sched.tick()["launched"] == 0
+    for key in list(sched.active)[:3]:               # one left: under the low step, still held
+        del sched.active[key]
+    gate["host_available_gb"] = 24.0
+    r = sched.tick()
+    assert (r["launched"], r["active"], r["held"]) == (0, 1, "host-memory-orange")
+    gate["host_available_gb"] = 25.0
+    assert sched.tick()["launched"] == 2             # the two grains left in the queue
+
+
+def test_orange_stop_needs_more_than_the_low_step_in_flight(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 20.0}
+    r = roomy_sched(tmp_path, [item(i) for i in (1, 2, 3)], gate).tick()
+    assert r["launched"] == 2                        # the low step is not what lowered the host
+
+
+def test_orange_stop_is_forgotten_when_the_verdict_changes(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 26.0}
+    sched = roomy_sched(tmp_path, [item(i) for i in range(1, 10)], gate)
+    sched.tick()
+    gate["host_available_gb"] = 20.0
+    assert sched.tick()["launched"] == 0
+    gate.update(host_memory="VERT", host_available_gb=40.0)
+    assert sched.tick()["launched"] == 4             # up to the capacity target
+
+
+def test_a_heavy_build_keeps_the_low_orange_step(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 30.0}
+    heavy = [dict(item(1), heavy_build=True), *[item(i) for i in range(2, 7)]]
+    sched = roomy_sched(tmp_path, heavy, gate)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (2, "host-memory-orange")
+    assert sched.tick()["launched"] == 0
+
+
+def test_a_heavy_build_waits_for_the_low_orange_step(tmp_path):
+    gate = {"host_memory": "ORANGE", "host_available_gb": 30.0}
+    sched = roomy_sched(tmp_path, [item(1), item(2), dict(item(3), heavy_build=True), item(4)], gate)
+    r = sched.tick()
+    assert (r["launched"], r["held"]) == (2, "host-memory-orange")
+    gate["host_memory"] = "VERT"
+    assert sched.tick()["launched"] == 2             # no such limit outside ORANGE
+
+
+def test_heavy_build_is_not_a_driver_argument(tmp_path):
+    sched = make_sched(tmp_path, [dict(item(1), heavy_build=True)])
+    cmd = sched.driver_command(dict(item(1), heavy_build=True))
+    assert cmd == sched.driver_command(item(1))
+
+
+@pytest.mark.parametrize("flags", [
+    ["--orange-roomy-active", "4"],                                     # no low step
+    ["--orange-max-active", "4", "--orange-roomy-active", "4"],
+    ["--orange-max-active", "2", "--orange-roomy-active", "4", "--orange-stop-gb", "25"],
+])
+def test_parse_args_refuses_an_incoherent_orange_step(tmp_path, flags):
+    with pytest.raises(SystemExit):
+        S.parse_args(["--queue", "q.jsonl", "--state-dir", str(tmp_path), "--repo", "R",
+                      "--max-active", "8", *flags])
+
+
 def test_parse_args_refuses_a_negative_launch_gap(tmp_path):
     with pytest.raises(SystemExit):
         S.parse_args(["--queue", "q.jsonl", "--state-dir", str(tmp_path), "--repo", "R",
