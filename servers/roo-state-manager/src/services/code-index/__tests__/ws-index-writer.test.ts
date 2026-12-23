@@ -1155,6 +1155,29 @@ describe('runWsIndexWriter (roo-extensions#5671) — identical stored blocks are
 		expect(report.points_written).toBe(1);
 		expect(report.chunks_reused).toBe(ids.length - 1);
 	});
+
+	test('EVERY EMBED LOST — partial when a reused file was finished, failed when no file was', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/new.md': DOC_V2 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		seedZooPoints(fake, COLLECTION, PREFIX, 'docs/a.md', DOC_V1);
+		const embed = async () => { throw new Error('Request Timeout'); };
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, embed });
+		const report = await runWsIndexWriter({ ...first, dryRun: false });
+		expect(report.batches_failed).toBeGreaterThan(0);
+		expect(report.points_written).toBe(0);
+		expect(report.files_indexed).toBe(1);
+		expect(report.status).toBe('partial');
+		const points = fake.collections.get(COLLECTION)!.points;
+		expect(points.has(wsWriterCachePointId('docs/a.md'))).toBe(true);
+		expect(points.has(wsWriterCachePointId('docs/new.md'))).toBe(false);
+
+		// second pass: a.md is skipped, only the lost file is left and it is lost again
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles, embed });
+		const after = await runWsIndexWriter({ ...second, dryRun: false });
+		expect(after.files_skipped_unchanged).toBe(1);
+		expect(after.files_indexed).toBe(0);
+		expect(after.status).toBe('failed');
+	});
 });
 
 describe('runWsIndexWriter (roo-extensions#5443) — the stale-purge read after the parse phase', () => {

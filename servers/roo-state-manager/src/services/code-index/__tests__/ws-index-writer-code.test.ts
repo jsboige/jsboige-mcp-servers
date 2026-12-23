@@ -274,6 +274,8 @@ describe('runWsIndexWriter code path (#4819 suivi)', () => {
 		expect(embedded.length).toBeGreaterThan(0);
 		for (const text of embedded) expect(mdContents).toContain(text);
 		expect(embedded).toHaveLength(mdBlocks.length - report.chunks_reused); // #5671 — unchanged sections are reused
+		// every block of the new generation is served, whether embedded or reused
+		for (const b of mdBlocks) expect(points.get(zooPointId(b.segmentHash))?.payload.codeChunk).toBe(b.content);
 	});
 
 	test('KILL SWITCH — WS_WRITER_CODE_INDEXING=0 excludes code at enumeration: P3 population, stored code points untouched', async () => {

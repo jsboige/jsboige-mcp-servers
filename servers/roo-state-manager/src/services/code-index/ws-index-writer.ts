@@ -575,7 +575,11 @@ export interface WsIndexWriterReport {
 	points_deleted: number;
 	points_written: number;
 	chunks_embedded: number;
-	/** #5671 — blocks already stored under the same id with the same content: neither embedded nor upserted. */
+	/**
+	 * #5671 — blocks already stored under the same id with the same content:
+	 * neither embedded nor upserted. Always 0 in a dry run, which stops before
+	 * the stored blocks are read: it is not a forecast.
+	 */
 	chunks_reused: number;
 	batches: number;
 	batches_failed: number;
@@ -1434,7 +1438,9 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	}
 
 	if (report.batches_failed > 0) {
-		report.status = report.points_written > 0 ? 'partial' : 'failed';
+		// #5671 — a file whose blocks were all reused is done and cached without a
+		// single point written: that pass moved forward, it did not fail.
+		report.status = report.points_written > 0 || report.files_indexed > 0 ? 'partial' : 'failed';
 	}
 	report.elapsed_ms = Date.now() - startedAt;
 	return report;
