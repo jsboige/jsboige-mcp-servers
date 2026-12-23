@@ -21,6 +21,7 @@ import { handleTaskBrowse, TaskBrowseArgs } from '../task/browse.js';
 import { viewConversationTree } from '../view-conversation-tree.js';
 import { handleRooSyncSummarize, RooSyncSummarizeArgs } from '../summary/roosync-summarize.tool.js';
 import { listConversationsTool } from './list-conversations.tool.js';
+import { isCondensationSummaryTask, resolveCondensationArchive, condensationDashboardKeyFromId, condensationDashboardAddress } from './condensation-tasks.js';
 import { handleBuildSkeletonCache } from '../cache/build-skeleton-cache.tool.js';
 import { handleGetConversationSynthesis } from '../summary/get-conversation-synthesis.tool.js';
 import { ServerState } from '../../services/state-manager.service.js';
@@ -116,8 +117,8 @@ export interface ConversationBrowserArgs {
     summarize_type?: 'trace' | 'cluster' | 'synthesis';
     /** [summarize] ID de la tâche (alias pour task_id en contexte summarize) */
     taskId?: string;
-    /** [list/summarize] Source des conversations: 'roo' (défaut), 'claude', ou 'all' */
-    source?: 'roo' | 'claude' | 'all';
+    /** [list/summarize] Source des conversations: 'roo' (défaut), 'claude', ou 'all'. #5234 — [list] 'condensation' rend les seules tâches synthétiques `_cond-*` (exclues par défaut). */
+    source?: 'roo' | 'claude' | 'all' | 'condensation';
     /** [summarize] Chemin pour sauvegarder */
     filePath?: string;
     /** [summarize] Format de sortie */
@@ -340,6 +341,18 @@ function validateArgs(args: ConversationBrowserArgs): void {
         }
     }
 
+    // #5234 — `source: 'condensation'` est un filtre de `list` seulement. Sur
+    // une autre action la valeur serait ignorée en silence (cas d'un id issu de
+    // `list` avec cette source) : refus explicite, même convention que #3173.
+    if (args.source === 'condensation' && args.action !== 'list') {
+        throw new StateManagerError(
+            'La valeur "condensation" de "source" n\'est honorée que par l\'action "list" — les tâches synthétiques _cond-* ne sont pas des conversations : lire l\'archive du tableau de bord (roosync_dashboard(action: "read_archive", type: "global" | "machine" | "workspace", <workspace ou machineId du tableau>, archiveFile: <nom listé>)).',
+            'VALIDATION_FAILED',
+            'ConversationBrowserTool',
+            { action: args.action, rejectedValue: args.source, acceptedValues: ['roo', 'claude', 'all'] }
+        );
+    }
+
     if (args.action === 'summarize') {
         if (!args.summarize_type) {
             throw new StateManagerError(
@@ -507,6 +520,55 @@ export async function handleConversationBrowser(
 }
 
 /**
+ * #5234 — `view` et `summarize` refusent une tâche synthétique de condensation
+ * (`_cond-*`) et renvoient vers l'archive du tableau de bord qu'elle reflète.
+ * Son corps est le tableau archivé, pas une conversation : le rendre comme une
+ * session trompe le lecteur.
+ */
+async function condensationRefusal(taskId: string, action: 'view' | 'summarize'): Promise<CallToolResult> {
+    const ref = await resolveCondensationArchive(taskId);
+    const exactKey = ref?.dashboardKey;
+    // The id alone goes through the dashboard's key sanitiser
+    // (`[^a-zA-Z0-9_-]` → `_`): `my.project` became `my_project`. A key read
+    // from it is therefore approximate and the message says so.
+    const idKey = exactKey ? undefined : condensationDashboardKeyFromId(taskId);
+    const dashboardKey = exactKey ?? idKey;
+    const address = condensationDashboardAddress(dashboardKey);
+    const approximate = Boolean(idKey) && address !== undefined && address.type !== 'global';
+    const dashboard = dashboardKey
+        ? `le tableau « ${dashboardKey} »${approximate ? ' (nom tiré de l\'id, approximatif)' : ''}`
+        : 'son tableau de bord';
+
+    // The complete call: `read_archive` requires `type`, and `workspace` /
+    // `machineId` for those boards — a call without `type` fails as written.
+    const callArgs: string[] = [];
+    if (address) {
+        callArgs.push(`type: "${address.type}"`);
+        if (address.type === 'workspace') callArgs.push(`workspace: "${address.scope}"`);
+        if (address.type === 'machine') callArgs.push(`machineId: "${address.scope}"`);
+    } else {
+        callArgs.push('type: "global" | "machine" | "workspace"');
+    }
+    if (ref?.archiveFile) callArgs.push(`archiveFile: "${ref.archiveFile}"`);
+    const call = `roosync_dashboard(action: "read_archive", ${callArgs.join(', ')})`;
+    const how = ref?.archiveFile
+        ? call
+        : `${call} (sans archiveFile, l'action liste les archives du tableau)`;
+    const approximateNote = approximate
+        ? ' Le nom du tableau et le workspace/machineId de l\'appel viennent de l\'id, qui remplace par « _ » tout caractère hors [A-Za-z0-9_-] : corriger si le vrai nom diffère.'
+        : '';
+    return {
+        content: [{
+            type: 'text',
+            text: `Erreur: « ${taskId} » est une tâche synthétique de condensation de tableau de bord ` +
+                `(task_metadata.source = « condensation-fallback »), pas une conversation : l'action « ${action} » ` +
+                `ne l'ouvre pas. Le texte archivé se lit sur ${dashboard} via ${how}.${approximateNote}`,
+        }],
+        isError: true,
+    };
+}
+
+/**
  * #1262 — Cœur de l'implémentation, isolé pour permettre le wrapping par timeout.
  * Ne pas exporter : le seul point d'entrée public reste handleConversationBrowser.
  */
@@ -582,6 +644,11 @@ async function handleConversationBrowserCore(
             }
 
             case 'view': {
+                // #5234 — une tâche synthétique de condensation n'est pas une
+                // conversation : refus, avec renvoi vers l'archive du tableau.
+                if (isCondensationSummaryTask(args.task_id)) {
+                    return await condensationRefusal(args.task_id!, 'view');
+                }
                 return await viewConversationTree.handler(
                     {
                         task_id: args.task_id,
@@ -606,6 +673,13 @@ async function handleConversationBrowserCore(
                 // Résoudre taskId depuis taskId ou task_id
                 const resolvedTaskId = (args.taskId || args.task_id)!;
 
+                // #5234 — même refus que `view` pour les tâches synthétiques de
+                // condensation, avant la porte synthesis : aucun type de résumé
+                // ne les rend comme une conversation.
+                if (isCondensationSummaryTask(resolvedTaskId)) {
+                    return await condensationRefusal(resolvedTaskId, 'summarize');
+                }
+
                 // === Synthesis: DISABLED — LLM pipeline not yet implemented (#788) ===
                 // Synthesis requires real LLM integration (Phase 3). Stub services return
                 // null/error. Block early to prevent unnecessary service instantiation.
@@ -620,9 +694,9 @@ async function handleConversationBrowserCore(
                 }
 
                 // Resolve source for summarize: 'all' not supported, auto-detect from taskId prefix
-                const summarizeSource = args.source === 'all'
+                const summarizeSource: 'roo' | 'claude' = args.source === 'all'
                     ? (resolvedTaskId.startsWith('claude-') ? 'claude' : 'roo')
-                    : args.source;
+                    : args.source === 'claude' ? 'claude' : 'roo';
 
                 const summarizeArgs: RooSyncSummarizeArgs = {
                     type: args.summarize_type!,

@@ -92,6 +92,16 @@ def test_rust_revision_replaces_the_comparison_directives_everywhere():
     assert "les valeurs à reproduire" not in out
 
 
+def test_the_conventions_state_the_evcxr_closure_rule_and_no_lone_semicolon_line():
+    text = D.read_conventions(str(D.CONVENTIONS))
+    assert "Une fermeture rangée dans une variable de premier niveau" in text
+    assert "Box<dyn Fn(f64) -> f64>" in text
+    assert "jamais de ligne `;` seule en fin de cellule" in text
+    built = D.creation_json_prompt(SEG, 1, text, src_cells=SRC, rust=True)
+    assert "Box<dyn Fn(f64) -> f64>" in built
+    assert "jamais de ligne `;` seule en fin de cellule" in built
+
+
 def test_rust_conformance_reference_does_not_ask_to_copy_python_banners():
     block = D.conformance_full_block([
         {"cell": 0, "python": "numpy 2.1.0\nImports OK : numpy\n", "rust": "Rust\n"}])

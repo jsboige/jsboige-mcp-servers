@@ -884,6 +884,29 @@ class TestTierRouting:
         assert out["error_code"] == "empty_model_response"
         assert "response" not in out
 
+    def test_tier2_zero_output_completion_reaches_the_caller_typed(self):
+        """#5531: a tier >= 2 turn that failed on a completion with
+        completion_tokens=0 and no tool call reaches review_pr typed, naming
+        the agent that produced it and the usage of the dead completion."""
+        manager = MagicMock()
+        manager.call_agent = AsyncMock()
+        runner = MagicMock()
+        runner.run = AsyncMock(return_value={
+            "error": "agent 'integration-reviewer' completion produced no "
+            "output (completion_tokens=0, no tool call, after recovery, "
+            "prompt_tokens=100)",
+            "error_code": "empty_model_response",
+            "empty_agent": "integration-reviewer",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 0},
+        })
+        out = self._run(2, runner, manager)
+        assert out["error_code"] == "empty_model_response"
+        assert out["empty_agent"] == "integration-reviewer"
+        assert out["usage"] == {"prompt_tokens": 100, "completion_tokens": 0}
+        assert "completion_tokens=0" in out["error"]
+        assert "response" not in out
+        assert out["tier"] == 2
+
     @staticmethod
     def _slow_runner(delay_s: float):
         async def slow_run(**kwargs):

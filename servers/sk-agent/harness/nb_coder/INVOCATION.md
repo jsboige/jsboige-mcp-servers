@@ -197,6 +197,12 @@ seulement « plus tard ». La relance suivante juge l'enregistrement qui est der
 rouge finissaient en `refused-verify-not-crashed:deferred-by-capacity-gate`
 (CoursIA#33897, 23/12).
 
+Un grain approuvé par une ligne plafonnée à `max_stage: 4` se livre de la même façon : une ligne
+`verify_from` sur sa trace, avec `max_stage: 5` (et `hold_pr: true` pour une branche tenue). Seule
+l'étape 5 tourne, sur le build approuvé, sans noyau ni appel de modèle ; un build modifié depuis
+l'approbation est refusé (`refused-pr-resume-build-changed`). La ligne d'origine du grain, déjà
+`done`, se retire d'abord de la file.
+
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 
 Mesuré sur CoursIA#29955 (o136) : le producteur conteste le même majeur à chaque tour et en

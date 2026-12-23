@@ -60,12 +60,15 @@ def _env_line(names: str, others: str, needs: str) -> str:
 
 
 # A bare list of libraries, or `numpy 12.34` in a timing table, announces nothing: a
-# three-part version, an import or a configuration has to be there.
+# three-part version, an import, a configuration or « environnement prêt » has to be there
+# (`Environnement pret : numpy + matplotlib`, CoursIA#33923 c2, 23/12: only the Rust half of
+# the pair was read as a banner, and the gate compared the twin's line with nothing).
 PY_ENV_LINE_SRC = _env_line(
     PY_LIBS + r"|python",
     r"itertools|dataclasses|collections|functools|typing|random|math|json|time|heapq|copy|abc|"
     r"statistics|fractions|pathlib|stdlib|only|np|plt|nx|pd",
-    rf"\d\.\d+\.\d|\bimport|\bcharg|\bversion|\bloaded|\bconfiguration|\bpython{_W}*[:=]?{_W}*3\.")
+    rf"\d\.\d+\.\d|\bimport|\bcharg|\bversion|\bloaded|\bconfiguration|\benvironne?ment{_W}+pr[êe]t"
+    rf"|\bpython{_W}*[:=]?{_W}*3\.")
 RUST_ENV_LINE_SRC = _env_line(
     r"rust|rustc|evcxr",
     r"std|stdlib|only|seule?s?|seulement|biblioth[èe]que|library|standard|sans|aucune?|crates?|externes?|"
@@ -270,6 +273,50 @@ def seal_unit_tails(nb: dict) -> list[int]:
         if sealed != src:
             cell["source"] = (sealed.splitlines(keepends=True)
                               if isinstance(cell.get("source"), list) else sealed)
+            done.append(i)
+    return done
+
+
+def drop_stray_semicolons(src: str) -> str:
+    """Remove trailing code lines made only of `;` when the previous non-blank,
+    non-comment code character is `;`. Measured 23/12 (CoursIA#33971 cell 13): a lone `;`
+    after a statement that already ends with `;` makes evcxr report only `unnecessary
+    trailing semicolon` and hide the real error (four repair rounds spent on the warning).
+    A `;` after `}` is kept: there it suppresses the display of a block's value. Strings
+    and comments are read through split_rust, so their `;` lines are never code lines."""
+    code = split_rust(src)[0]
+    lines = src.splitlines(keepends=True)
+    clines = code.splitlines(keepends=True)
+    drop: set[int] = set()
+    while True:
+        k = next((i for i in range(len(clines) - 1, -1, -1)
+                  if i not in drop and clines[i].strip()), None)
+        if k is None:
+            break
+        raw = lines[k].strip()
+        if not raw or set(raw) != {";"}:
+            break
+        prev = "".join(clines[:k]).rstrip()
+        if not prev or prev[-1] != ";":
+            break
+        drop.add(k)
+    if not drop:
+        return src
+    return "".join(line for i, line in enumerate(lines) if i not in drop)
+
+
+def drop_stray_semicolon_lines(nb: dict) -> list[int]:
+    """Drop stray trailing `;` lines in the code cells of a parsed notebook in place;
+    the indexes that changed."""
+    done = []
+    for i, cell in enumerate(nb.get("cells") or []):
+        if cell.get("cell_type") != "code":
+            continue
+        src = _source(cell)
+        dropped = drop_stray_semicolons(src)
+        if dropped != src:
+            cell["source"] = (dropped.splitlines(keepends=True)
+                              if isinstance(cell.get("source"), list) else dropped)
             done.append(i)
     return done
 

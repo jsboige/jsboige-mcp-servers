@@ -114,8 +114,11 @@ describe('search-codebase.tool', () => {
 			expect(codebaseSearchTool.name).toBe('codebase_search');
 		});
 
-		test('requires only query field (workspace auto-detected)', () => {
-			expect(codebaseSearchTool.inputSchema.required).toEqual(['query']);
+		// #5272: the contract test used to pin `['query']` (workspace optional,
+		// auto-detected). The served definition (tool-definitions.ts) has required
+		// both since #3999; the handler's own schema now says the same.
+		test('requires query and workspace', () => {
+			expect(codebaseSearchTool.inputSchema.required).toEqual(['query', 'workspace']);
 		});
 
 		test('has workspace property', () => {

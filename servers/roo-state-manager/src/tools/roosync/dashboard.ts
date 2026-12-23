@@ -42,7 +42,7 @@ import { spawnSync } from 'child_process';
 import * as yaml from 'js-yaml';
 import { getSharedStatePath, assertSharedStoreAccessible, ensureStoreSubdir, isSharedPathAccessible } from '../../utils/shared-state-path.js';
 import { createKnownValueMasker, maskSecretTextForPublication, FORM_LAYER_MARKER, redactSecrets } from '@vibesync/core/utils/secret-redaction';
-import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine } from '../../utils/message-helpers.js';
+import { getLocalMachineId, getLocalWorkspaceId, assertStampsMachine, canonicalMachineId } from '../../utils/message-helpers.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { getChatOpenAIClient, getLLMModelId, getFallbackChatOpenAIClient, getFallbackLLMModelId } from '../../services/openai.js';
 import {
@@ -99,7 +99,10 @@ import {
   fetchPinnedView,
   writePinnedBlock,
   toPinnedView,
+  buildPinnedIndex,
+  isCallerBlock,
   type PinnedBlock,
+  type PinnedIndexEntry,
   type PinnedView,
 } from '../../services/unified-store/roosync-dashboard-pinned.js';
 import { isPgFlagOn, pgFlagState } from '@vibesync/core/services/unified-store/pg-flags';
@@ -144,6 +147,14 @@ import {
   formatAskUserMandateAdvisory,
   type AskUserMandateCheck,
 } from '../../services/roosync/user-question-mandate-fields.js';
+// #5515 / #5016 (d) — avis non bloquants de l'append : heure future dans le
+// titre, [REPAIRED] sans portée lisible.
+import {
+  checkFutureTitleTime,
+  formatFutureTitleTimeAdvisory,
+  checkRepairedScope,
+  formatRepairedScopeAdvisory,
+} from '../../services/roosync/dashboard-append-guards.js';
 // #3151 Phase C: markdown parsing + message-id generation extracted to a
 // dependency-light module (backfill script imports it without pulling the LLM
 // client wiring of this tool module).
@@ -1965,6 +1976,76 @@ function normalizeWorkspaceInput(workspace: string): string {
 }
 
 /**
+ * #5177 — machines canoniques de la flotte (`.claude/configs/fleet-manifest.json`
+ * du dépôt parent, 23/12 : 9 sièges). `ROO_FLEET_ROSTER` (env du process)
+ * étend la liste sans redéployer : une machine ajoutée au roster n'est pas
+ * refusée.
+ */
+const FLEET_CANONICAL_MACHINES: readonly string[] = [
+  'myia-ai-01', 'myia-po-2023', 'myia-po-2024', 'myia-po-2025',
+  'myia-po-2026', 'myia-po-2027', 'myia-po-2028', 'myia-web1', 'myia-web2',
+];
+
+function knownFleetMachines(extraKnown: Iterable<string> = []): Set<string> {
+  const known = new Set<string>(FLEET_CANONICAL_MACHINES);
+  for (const entry of (process.env.ROO_FLEET_ROSTER ?? '').split(',')) {
+    const id = entry.trim().toLowerCase();
+    if (id) known.add(id);
+  }
+  for (const entry of extraKnown) {
+    const id = String(entry ?? '').trim().toLowerCase();
+    if (id) known.add(id);
+  }
+  return known;
+}
+
+export type AuthorMachineCheck =
+  | { ok: true; value: string; corrected: boolean }
+  | { ok: false; message: string };
+
+/**
+ * #5177 — normalise `author.machineId` avant son écriture.
+ *
+ * L'identité d'auteur était écrite telle quelle (`args.author`) : casse
+ * fausse, préfixe doublé ou alias court forkait l'attribution de la lane
+ * (`MYIA-PO-2023` vs `myia-po-2023`, `myia-po-2025:myia-po-2025:claudish` vs
+ * `myia-po-2025`, `po-2024` vs `myia-po-2024` — 22 lignes, 14 clés, 7 sièges
+ * sur 30 jours).
+ *
+ * Corrigé sans ambiguïté : trim / résidu URL / suffixe plateforme
+ * (`normalizeMachineIdInput`, la fonction qui sert déjà à la cible), un
+ * suffixe `machine:workspace` (la machine est avant le premier `:`), la casse,
+ * les alias courts de la flotte (`po-2024`, `ai-01`, `web2` → `myia-…`). Ce
+ * qui ne se ramène pas à une machine de la flotte (vide, chemin, id inconnu)
+ * est REFUSÉ avec un message qui nomme le champ. Les lignes déjà stockées ne
+ * sont jamais touchées.
+ *
+ * `extraKnown` : identités que le chemin appelant accepte déjà au-delà de la
+ * flotte (la machine locale du process, les entrées machine-entière de
+ * ROOSYNC_TRUSTED_CALLER_IDS — même admissibilité que le gate #4135) : un
+ * harnais de test ou un siège-passerelle garde ses identités.
+ */
+export function normalizeAuthorMachineId(raw: string, extraKnown: Iterable<string> = []): AuthorMachineCheck {
+  let value = normalizeMachineIdInput(raw);
+  const colon = value.indexOf(':');
+  if (colon !== -1) value = value.slice(0, colon);
+  value = value.toLowerCase();
+  if (/^(?:ai-[0-9]+|po-[0-9]{4}|web[0-9]+)$/.test(value)) value = `myia-${value}`;
+  value = canonicalMachineId(value).toLowerCase();
+  const known = knownFleetMachines(extraKnown);
+  if (!known.has(value)) {
+    return {
+      ok: false,
+      message:
+        `Paramètre "author.machineId" refusé : « ${raw} » ne se ramène pas à une machine canonique de la flotte ` +
+        `(connues : ${[...known].join(', ')}). Corriger l'appelant : une graphie non canonique créait une identité ` +
+        `fantôme (#5177, même classe que le stamp d'auteur #4135).`,
+    };
+  }
+  return { ok: true, value, corrected: value !== raw };
+}
+
+/**
  * Construit la clé dashboard à partir du type et des paramètres
  *
  * Exporté pour les tests de normalisation #3537 §6.3 : la dérivation est une
@@ -2008,6 +2089,292 @@ export function buildDashboardKey(
     default:
       throw new Error(`Type dashboard inconnu: ${type}`);
   }
+}
+
+/**
+ * #5140 — clés de workspace refusées à l'écriture d'un tableau `workspace`
+ * (append / write / update), la clé attendue dans le message.
+ *
+ * Revue ai-01 du 23/12 (ms#2375) — deux formes refusées :
+ *   - `project-folder` : un nom de dossier de projet Claude (`<lettre>--…` :
+ *     `d--dev-claudish`, `g--Mon-Drive-CoursIA`). Clé attendue = la plus
+ *     longue clé existante dont le nom termine la valeur reçue après un `-`,
+ *     comparée sans la casse ; aucune → refus quand même, le message demande
+ *     le nom du répertoire.
+ *   - `case-twin` : de deux clés existantes qui ne diffèrent que par la
+ *     casse, les accents ou un séparateur (`workspaceIdentity`), la plus
+ *     récemment écrite est la bonne, l'autre est refusée. Une seule clé
+ *     existante : toute autre écriture du même nom est refusée.
+ * Les autres valeurs (chemin, `%3A`, `machine:workspace`, `workspace-<x>`)
+ * restent repliées par `buildDashboardKey`, sans refus ; la réponse nomme la
+ * clé écrite (`workspaceFoldNote`). Pas de fusion des anciennes clés ; une
+ * clé réellement neuve reste permise. Garde muette ou en échec = fail-open.
+ */
+export type NonCanonicalWorkspaceForm = 'project-folder' | 'case-twin';
+
+export interface NonCanonicalWorkspaceVerdict {
+  form: NonCanonicalWorkspaceForm;
+  /** Valeur reçue, telle quelle (avant trim). */
+  rawWorkspace: string;
+  /** Clé sur laquelle la valeur se replie — celle qui serait écrite. */
+  refusedKey: string;
+  /** Clé(s) attendue(s), la plus récemment écrite d'abord ; vide si aucune. */
+  expectedKeys: string[];
+}
+
+const WORKSPACE_KEY_PREFIX = 'workspace-';
+
+/** Nom de workspace que retient `buildDashboardKey` (la valeur repliée). */
+function foldedWorkspaceName(workspace: string): string {
+  return buildDashboardKey('workspace', '', workspace.trim()).slice(WORKSPACE_KEY_PREFIX.length);
+}
+
+function workspaceNameOf(key: string): string {
+  return key.startsWith(WORKSPACE_KEY_PREFIX) ? key.slice(WORKSPACE_KEY_PREFIX.length) : '';
+}
+
+/** Nom de dossier de projet Claude : une lettre, deux tirets, puis un suffixe. */
+export function isProjectFolderName(name: string): boolean {
+  return /^[A-Za-z]--/.test(name);
+}
+
+/**
+ * Identité d'un nom de workspace pour la comparaison des jumelles : sans
+ * casse, sans accents, sans séparateurs (`-`, `_`, blancs). Mesuré sur les
+ * 85 clés du 23/12, elle rassemble exactement les cinq paires jumelles du
+ * recensement — `maintenance`/`Maintenance`, `livresagites`/`LivresAgités`,
+ * `NanoClaw`/`nanoclaw`, `epita`/`Epita`, `iis-management`/`IISManagement` —
+ * et aucune autre.
+ */
+export function workspaceIdentity(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[-_\s]+/g, '');
+}
+
+/**
+ * Règle `project-folder` — noms des clés existantes qui terminent `name`
+ * après un `-` (comparaison par `workspaceIdentity`), pour le suffixe le plus
+ * long. Un suffixe vide, qui commence par un séparateur (double tiret), ou
+ * qui est lui-même un nom de dossier de projet, est écarté : une jumelle
+ * n'est jamais la clé attendue d'une autre.
+ */
+export function expectedKeysForProjectFolderName(
+  name: string,
+  existingNames: readonly string[]
+): string[] {
+  const byIdentity = new Map<string, string[]>();
+  for (const existing of existingNames) {
+    const identity = workspaceIdentity(existing);
+    byIdentity.set(identity, [...(byIdentity.get(identity) ?? []), existing]);
+  }
+  let bestLength = 0;
+  let best: string[] = [];
+  for (let i = 0; i < name.length; i++) {
+    if (name[i] !== '-') continue;
+    const suffix = name.slice(i + 1);
+    if (suffix.length <= bestLength || suffix.startsWith('-') || isProjectFolderName(suffix)) continue;
+    const names = byIdentity.get(workspaceIdentity(suffix));
+    if (!names) continue;
+    bestLength = suffix.length;
+    best = names;
+  }
+  return best;
+}
+
+/**
+ * Règle `case-twin` — d'un groupe de clés qui ne diffèrent que par la casse,
+ * la plus récemment écrite d'abord (`dates` : ms de la dernière écriture
+ * connue par clé ; absente ou `null` = inconnue). `determinate` est faux
+ * quand la tête ne se laisse pas établir (date inconnue, ex æquo) : l'ordre
+ * rendu n'est alors qu'un ordre d'énumération.
+ */
+export function orderByLastWrite(
+  keys: readonly string[],
+  dates: ReadonlyMap<string, number | null>
+): { ordered: string[]; determinate: boolean } {
+  const known = keys.filter(k => typeof dates.get(k) === 'number');
+  const unknown = keys.filter(k => typeof dates.get(k) !== 'number');
+  const sorted = [...known].sort((a, b) => (dates.get(b) as number) - (dates.get(a) as number));
+  const top = sorted.length > 0 ? (dates.get(sorted[0]) as number) : null;
+  const determinate =
+    unknown.length === 0 &&
+    sorted.length > 0 &&
+    (sorted.length === 1 || (top as number) > (dates.get(sorted[1]) as number));
+  return { ordered: [...sorted, ...unknown], determinate };
+}
+
+/**
+ * Clés existantes pour la garde. Disque d'abord (readdir rend la casse
+ * réelle, y compris sur un FS Windows insensible à la casse) ; la liste PG
+ * (budget 8 s) quand la clé candidate n'est pas déjà exactement sur disque —
+ * jamais pour un tableau déjà établi — et toujours pour la règle
+ * `project-folder`, dont les clés attendues sont d'autres tableaux.
+ * Énumération impossible = fail-open.
+ */
+async function listExistingDashboardKeysForGuard(candidateKey: string, forcePg: boolean): Promise<string[]> {
+  const keys = new Set<string>();
+  try {
+    const files = await fs.readdir(getDashboardsDir());
+    for (const f of files) {
+      if (f.endsWith('.md') && !f.endsWith('.tmp')) keys.add(f.slice(0, -3));
+    }
+  } catch {
+    // store absent/illisible : on tente PG, sinon fail-open
+  }
+  if (!forcePg && keys.has(candidateKey)) return [...keys];
+  try {
+    const pgKeys = await listRooSyncDashboardKeysFromPg();
+    if (pgKeys) for (const k of pgKeys) keys.add(k);
+  } catch {
+    // PG indisponible : le disque seul décide
+  }
+  return [...keys];
+}
+
+/**
+ * Dernière écriture connue d'une clé : `lastModified` de sa rangée PG, sinon
+ * le mtime du fichier ; `null` quand aucune des deux ne répond.
+ */
+async function lastWriteMsOf(key: string): Promise<number | null> {
+  try {
+    const fromPg = await readDashboardFromPg(key);
+    const pgMs = fromPg ? Date.parse(fromPg.lastModified) : NaN;
+    if (!Number.isNaN(pgMs)) return pgMs;
+  } catch {
+    // lecture PG impossible : le disque décide
+  }
+  try {
+    return (await fs.stat(getDashboardPath(key))).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+async function lastWriteDates(keys: readonly string[]): Promise<Map<string, number | null>> {
+  const dates = new Map<string, number | null>();
+  await Promise.all(keys.map(async (k) => { dates.set(k, await lastWriteMsOf(k)); }));
+  return dates;
+}
+
+/**
+ * Verdict (#5140) sur le workspace effectif d'une écriture, ou `null` quand
+ * la clé s'écrit sans refus : valeur repliée, clé neuve, casse canonique,
+ * ou tête de cluster indéterminable (fail-open).
+ *
+ * `primary` : l'écriture primaire passe aussi quand la clé candidate est
+ * retirée (#3782) — sa redirection décide ; un cross-post, qui ne redirige
+ * pas, reste refusé. Les clés retirées ne sont jamais la clé attendue.
+ */
+async function workspaceKeyVerdict(
+  resolvedWorkspace: string,
+  primary: boolean
+): Promise<NonCanonicalWorkspaceVerdict | null> {
+  const name = foldedWorkspaceName(resolvedWorkspace);
+  const candidateKey = `${WORKSPACE_KEY_PREFIX}${name}`;
+  const projectFolder = isProjectFolderName(name);
+  const existing = await listExistingDashboardKeysForGuard(candidateKey, projectFolder);
+  const identity = workspaceIdentity(name);
+  const sameIdentity = (k: string) =>
+    k.startsWith(WORKSPACE_KEY_PREFIX) && workspaceIdentity(workspaceNameOf(k)) === identity;
+  if (!projectFolder && !existing.some(sameIdentity)) return null;
+
+  const retired = await listRetiredDashboardKeys();
+  if (primary && retired.has(candidateKey)) return null;
+  const live = existing.filter(k => !retired.has(k));
+
+  if (projectFolder) {
+    const liveNames = live
+      .filter(k => k.startsWith(WORKSPACE_KEY_PREFIX))
+      .map(workspaceNameOf);
+    const expected = expectedKeysForProjectFolderName(name, liveNames)
+      .map(n => `${WORKSPACE_KEY_PREFIX}${n}`);
+    return {
+      form: 'project-folder',
+      rawWorkspace: resolvedWorkspace,
+      refusedKey: candidateKey,
+      expectedKeys: expected.length > 1
+        ? orderByLastWrite(expected, await lastWriteDates(expected)).ordered
+        : expected,
+    };
+  }
+
+  const cluster = live.filter(sameIdentity);
+  const present = cluster.includes(candidateKey);
+  if (cluster.length === 0 || (present && cluster.length === 1)) return null;
+  const { ordered, determinate } = orderByLastWrite(cluster, await lastWriteDates(cluster));
+  if (present && (!determinate || ordered[0] === candidateKey)) return null;
+  return {
+    form: 'case-twin',
+    rawWorkspace: resolvedWorkspace,
+    refusedKey: candidateKey,
+    expectedKeys: determinate ? ordered : cluster,
+  };
+}
+
+/**
+ * Garde fail-open : une erreur de la garde (énumération, lecture de dates,
+ * liste des retirées) ne bloque jamais une écriture.
+ */
+async function workspaceKeyVerdictFailOpen(
+  resolvedWorkspace: string,
+  primary: boolean
+): Promise<NonCanonicalWorkspaceVerdict | null> {
+  try {
+    return await workspaceKeyVerdict(resolvedWorkspace, primary);
+  } catch (error) {
+    logger.warn('[#5140] garde indisponible — écriture laissée passer (fail-open)', {
+      error: String(error),
+    });
+    return null;
+  }
+}
+
+/** Clé rendue par un refus : l'attendue quand il y en a une, la refusée sinon. */
+function refusedResultKey(verdict: NonCanonicalWorkspaceVerdict): string {
+  return verdict.expectedKeys[0] ?? verdict.refusedKey;
+}
+
+function nonCanonicalWorkspaceMessage(verdict: NonCanonicalWorkspaceVerdict): string {
+  const expected = verdict.expectedKeys
+    .map(k => `'${k}' (workspace '${workspaceNameOf(k)}')`)
+    .join(', ');
+  const received = `workspace '${verdict.rawWorkspace}'`;
+  if (verdict.form === 'project-folder') {
+    return expected
+      ? `⛔ REFUSÉ (#5140): ${received} est un nom de dossier de projet Claude (<lettre>--…), pas un nom de workspace — écrire sur la clé existante ${expected}.`
+      : `⛔ REFUSÉ (#5140): ${received} est un nom de dossier de projet Claude (<lettre>--…), pas un nom de workspace, et aucune clé existante ne correspond — passer le nom du répertoire du workspace.`;
+  }
+  return `⛔ REFUSÉ (#5140): ${received} replié sur '${verdict.refusedKey}', qui ne diffère d'une clé existante que par la casse, les accents ou un séparateur — écrire sur la clé existante ${expected}.`;
+}
+
+/**
+ * #5140 — phrase qui nomme la clé écrite quand la valeur reçue diffère du
+ * nom de la clé (chemin, `%3A`, `machine:workspace`, `workspace-<x>`, ou
+ * redirection #3782) ; `undefined` quand la valeur est déjà le nom.
+ */
+function workspaceFoldNote(
+  type: DashboardArgs['type'] | undefined,
+  received: string,
+  key: string
+): string | undefined {
+  return type === 'workspace' && received.trim() !== workspaceNameOf(key)
+    ? `Clé écrite : '${key}' (workspace reçu : '${received.trim()}').`
+    : undefined;
+}
+
+/** #5140 — ajoute en fin de `message` la phrase qui nomme la clé écrite (succès seulement). */
+async function withFoldNote(
+  note: string | undefined,
+  run: Promise<DashboardResult>
+): Promise<DashboardResult> {
+  const result = await run;
+  if (note && result && result.success && typeof result.message === 'string') {
+    result.message = `${result.message} ${note}`;
+  }
+  return result;
 }
 
 /**
@@ -9710,7 +10077,8 @@ export interface DashboardResult {
    * Before this field, a saturated dashboard could sit at 300 %+ for hours
    * with every append reporting plain success — the stall was only visible in
    * host-local logs. LLM failures are NOT here: they already surface via the
-   * message suffix and condenseDiagnostic.
+   * message suffix and condenseDiagnostic. Since #5143 a status `update` that
+   * carries the total over the threshold reports the same stall here.
    */
   condensationStalled?: 'lock-held' | 'unchanged-hash';
   /**
@@ -9721,6 +10089,8 @@ export interface DashboardResult {
    * réponse : elle va au journal de l'hôte et au `lastCondensedAt` de la
    * prochaine lecture. Délibérément absent sur le chemin synchrone
    * (`CONDENSE_DETACHED=0`) pour ne pas changer la forme du payload historique.
+   * Since #5143 a status `update` that crosses the threshold arms the same
+   * pass and sets this field too.
    */
   condensationDeferred?: true;
   /**
@@ -9815,13 +10185,28 @@ export interface DashboardResult {
   pgCensusWindow?: 'complete' | Exclude<ArchivePgGap, null>;
   /**
    * #5148 — (read) the lanes' pinned blocks, alphabetical by lane. Present on
-   * `section:'pinned'` (served) and on `section:'all'` whenever blocks exist;
-   * absent otherwise, so a store with no pinned blocks keeps the historical
-   * payload shape.
+   * `section:'pinned'` (all blocks, served) and on `section:'all'` whenever
+   * blocks exist; absent otherwise, so a store with no pinned blocks keeps the
+   * historical payload shape.
+   *
+   * #5057 — on a plain read of `global` (`section:'all'`) this carries the
+   * CALLER's own block only (`[]` when the caller pinned nothing): the other
+   * lanes' blocks are described by `pinnedIndex` instead of being sent in full.
+   * `section:'pinned'` still returns every block in full. On an `update`, this
+   * carries the caller's own block as written (empty after a removal).
    */
   pinned?: PinnedBlock[];
-  /** #5148 — (read) number of live pinned blocks served alongside `pinned`. */
+  /**
+   * #5148 — number of LIVE pinned blocks on the key, all lanes counted (the
+   * total is reported even when only the caller's block is served).
+   */
   pinnedCount?: number;
+  /**
+   * #5057 — (read `global` section:'all') index of every live block: lane,
+   * question count, age, size — never its content. Absent on `section:'pinned'`
+   * (which serves the blocks themselves) and on other dashboard types.
+   */
+  pinnedIndex?: PinnedIndexEntry[];
   /**
    * #5148 — (read) why the pinned view may be partial: `null` = PG answered for
    * the whole key; any other value = no block list was served at all (a pinned
@@ -9895,7 +10280,7 @@ export interface DashboardResult {
     lastModifiedBy: Author;
   } | null>;
   /** Per-target cross-post outcomes (v3 #1363). Present only when args.crossPost was used. */
-  crossPost?: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult }>;
+  crossPost?: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult; note?: string }>;
   /**
    * Raw markdown content (#1832). Present only when format='markdown' (default)
    * for read/read_overview. When present, registry returns this directly as text
@@ -10120,6 +10505,35 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // `args.author`** (l.5484). C'est donc l'identité RÉELLEMENT ÉCRITE qui est
   // attestée — un `author` fourni mais non écrit ne doit pas servir de
   // laissez-passer (revue ai-01 08/10).
+  // #5177 — normaliser `author.machineId` AVANT le stamp : l'auteur était
+  // écrit tel quel (casse fausse, préfixe doublé, alias court → identité
+  // fantôme). Ce qui se ramène sans ambiguïté à une identité admise est
+  // corrigé dans `args` (les handlers et le gate ne voient que le canonique) ;
+  // le reste (vide, chemin, machine inconnue) est REFUSÉ ici par un message
+  // qui nomme `author.machineId`, sans écriture — même contrat de refus
+  // (exception) que le gate #4135, dont le motif reste cité.
+  // Les lignes déjà stockées ne sont jamais touchées.
+  if (STAMPING_ACTIONS.has(args.action) && args.action !== 'scrub' && args.author) {
+    // Identités admises au-delà de la flotte : la machine locale du process et
+    // les entrées machine-entière de ROOSYNC_TRUSTED_CALLER_IDS (une entrée de
+    // lane `machine:workspace` reste inerte, comme au gate #4135).
+    const extraKnown = [
+      resolvedMachineId,
+      ...(process.env.ROOSYNC_TRUSTED_CALLER_IDS ?? '')
+        .split(',')
+        .map((e) => e.trim())
+        .filter((e) => e.length > 0 && !e.includes(':'))
+        .map((e) => canonicalMachineId(e).toLowerCase()),
+    ];
+    const authorMachine = normalizeAuthorMachineId(args.author.machineId, extraKnown);
+    if (!authorMachine.ok) {
+      throw new Error(authorMachine.message);
+    }
+    if (authorMachine.corrected) {
+      args = { ...args, author: { ...args.author, machineId: authorMachine.value } };
+    }
+  }
+
   if (STAMPING_ACTIONS.has(args.action)) {
     const scrubWritesResolved = args.action === 'scrub';
     const asserted = scrubWritesResolved
@@ -10131,6 +10545,37 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
   // read / list / delete / read_archive / read_overview ne stampent pas :
   // `machineId` y reste un filtre cross-machine légitime, non gated par
   // conception — et non par caractérisation de la famille d'actions.
+
+  // #5140 — garde des clés de workspace, AVANT buildDashboardKey, les verrous
+  // et la redirection #3782 : un append / write / update dont le workspace est
+  // un nom de dossier de projet Claude ou la casse jumelle d'une clé existante
+  // est refusé, la clé attendue dans le message. Une clé retirée n'est pas
+  // refusée : la redirection décide. Garde en échec = fail-open. Les autres
+  // valeurs (chemin, %3A, machine:workspace, workspace-<x>) se replient comme
+  // avant ; la réponse nomme alors la clé écrite (foldNote, plus bas).
+  if (
+    (args.action === 'append' || args.action === 'write' || args.action === 'update') &&
+    args.type === 'workspace'
+  ) {
+    const verdict = await workspaceKeyVerdictFailOpen(resolvedWorkspace, true);
+    if (verdict) {
+      logger.warn('[#5140] écriture refusée — clé de workspace non canonique', {
+        action: args.action,
+        form: verdict.form,
+        rawWorkspace: verdict.rawWorkspace,
+        refusedKey: verdict.refusedKey,
+        expectedKeys: verdict.expectedKeys,
+      });
+      return {
+        success: false,
+        action: args.action,
+        key: refusedResultKey(verdict),
+        type: 'workspace',
+        request: requestEcho,
+        message: nonCanonicalWorkspaceMessage(verdict),
+      };
+    }
+  }
 
   let key = buildDashboardKey(args.type, resolvedMachineId, resolvedWorkspace);
   const createIfNotExists = args.createIfNotExists !== false; // défaut: true
@@ -10166,6 +10611,11 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
     }
   }
 
+  // #5140 — la valeur reçue s'est repliée sur un autre nom (chemin, %3A,
+  // machine:workspace, workspace-<x>) ou l'écriture a été redirigée : la
+  // réponse nomme la clé effectivement écrite.
+  const foldNote = workspaceFoldNote(args.type, resolvedWorkspace, key);
+
   // Store pending custom messageId for append action
   if (customMessageId && args.action === 'append') {
     pendingMessageIds.set(key, customMessageId);
@@ -10181,20 +10631,23 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
         // Serialized: read-modify-write races can overwrite concurrent updates
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
-            handleWrite(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho))
+            withFoldNote(foldNote,
+              handleWrite(key, args, createIfNotExists, requestEcho)))
         );
       case 'append':
         // Serialized: prevents concurrent condensations producing duplicate archives
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
-            handleAppend(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho))
+            withFoldNote(foldNote,
+              handleAppend(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho)))
         );
       case 'update':
         // #3549: update = read-modify-write v3, même discipline de sérialisation
         // que write/append (per-key + cross-process append lock dans le handler)
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
-            handleUpdate(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho))
+            withFoldNote(foldNote,
+              handleUpdate(key, args, createIfNotExists, requestEcho)))
         );
       case 'scrub':
         // #3584 (retrait) : même discipline read-modify-write sérialisée que write.
@@ -10270,7 +10723,7 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
           };
           const acquireAll = async (i: number): Promise<DashboardResult> => {
             if (i >= lockKeys.length) {
-              return handleMerge(key, args, resolvedMachineId, resolvedWorkspace, requestEcho);
+              return handleMerge(key, args, requestEcho);
             }
             return withAppendLockRequired(lockKeys[i], lockHolder, () => acquireAll(i + 1));
           };
@@ -10413,7 +10866,8 @@ function buildMarkdownOutput(
   dashboard: Dashboard,
   section: 'status' | 'intercom' | 'all' | 'pinned',
   filteredMessages?: IntercomMessage[],
-  pinnedView?: PinnedView | null
+  pinnedView?: PinnedView | null,
+  pinnedRender?: { index: boolean; machine: string; workspace: string }
 ): string {
   const parts: string[] = [];
 
@@ -10435,7 +10889,28 @@ function buildMarkdownOutput(
       if (blocks.length === 0) {
         parts.push('*Aucun bloc épinglé.*');
       } else {
-        for (const block of blocks) {
+        // #5057 — a plain read of `global` serves the index of every block plus
+        // the caller's own block; `section:'pinned'` still serves them all.
+        const indexMode = section === 'all' && pinnedRender?.index === true;
+        const shown = indexMode
+          ? blocks.filter(b => isCallerBlock(b, pinnedRender!.machine, pinnedRender!.workspace))
+          : blocks;
+        if (indexMode) {
+          parts.push(
+            `*Index des blocs épinglés — ${blocks.length} bloc(s), ` +
+            `${pinnedView!.dashboardBytes}/${pinnedView!.caps.maxDashboardBytes} o. ` +
+            `Seul votre bloc est servi en entier ici ; section:"pinned" rend tous les blocs.*\n`
+          );
+          for (const entry of buildPinnedIndex(blocks)) {
+            parts.push(
+              `- \`${entry.lane}\` — ${entry.questions} question(s), ${entry.ageDays} j, ${entry.bytes} o` +
+              (entry.stale ? ` — ⚠️ périmé (> ${pinnedView!.caps.staleDays} j)` : '')
+            );
+          }
+          parts.push('');
+          if (shown.length === 0) parts.push("*Vous n'avez pas de bloc épinglé sur ce tableau.*\n");
+        }
+        for (const block of shown) {
           const age = block.stale
             ? `⚠️ ${block.ageDays} j — périmé (> ${pinnedView!.caps.staleDays} j), à rafraîchir ou retirer`
             : `${block.ageDays} j`;
@@ -10720,8 +11195,17 @@ async function handleRead(
   // store with no blocks keeps the historical payload shape). A PG half that
   // SHOULD serve but didn't is named on 'all' too — a file-only seat is not an
   // outage (`no-url` stays silent there).
+  // #5057 — a plain read of `global` serves the INDEX of every block (lane,
+  // question count, age, size) plus the caller's own block; `section:'pinned'`
+  // still serves every block in full. Other dashboard types keep the full list.
+  const pinnedIndexMode = key === 'global' && readSection === 'all';
   if (pinnedView && (readSection === 'pinned' || (pinnedView.gap === null && pinnedView.blocks.length > 0))) {
-    jsonResult.pinned = pinnedView.blocks;
+    if (pinnedIndexMode) {
+      jsonResult.pinned = pinnedView.blocks.filter(b => isCallerBlock(b, resolvedMachineId, resolvedWorkspace));
+      jsonResult.pinnedIndex = buildPinnedIndex(pinnedView.blocks);
+    } else {
+      jsonResult.pinned = pinnedView.blocks;
+    }
     jsonResult.pinnedCount = pinnedView.blocks.length;
   }
   if (pinnedView && pinnedView.gap !== null && pinnedView.gap !== 'no-url') {
@@ -10763,7 +11247,13 @@ async function handleRead(
 
   // #1832: markdown format (default) — return human-readable markdown instead of JSON envelope
   if (args.format !== 'json') {
-    jsonResult.markdownContent = buildMarkdownOutput(dashboard, readSection, data.intercom?.messages, pinnedView);
+    jsonResult.markdownContent = buildMarkdownOutput(
+      dashboard,
+      readSection,
+      data.intercom?.messages,
+      pinnedView,
+      pinnedIndexMode ? { index: true, machine: resolvedMachineId, workspace: resolvedWorkspace } : undefined
+    );
   }
 
   // #3226(a): an effective read of the global dashboard advances the reader's
@@ -10820,16 +11310,17 @@ async function handleWrite(
   key: string,
   args: DashboardArgs,
   createIfNotExists: boolean,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   if (!args.content) {
     throw new Error('content est requis pour action=write');
   }
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   const content = args.content;
 
@@ -11065,15 +11556,18 @@ async function handleAppend(
   let preemptiveCondenseMs = 0;
   let reactiveCondenseMs = 0;
   let writeMs = 0;
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   // ms#1339 — l'attribution dérivée du process hôte n'est plus silencieuse :
   // l'ack la porte, l'émetteur la voit au moment du geste.
   const authorResolution = args.author
     ? undefined
-    : `process-default: ${resolvedMachineId}|${resolvedWorkspace}`;
+    : `process-default: ${author.machineId}|${author.workspace}`;
 
   // #3459: refuser de créer un dashboard fantôme quand le magasin est absent.
   // createIfNotExists est un piège actif ici : l'appliquer écrit un fichier
@@ -11308,6 +11802,13 @@ async function handleAppend(
   // contenu est lu entier, avant le découpage en parties (#1589).
   const askUserMandate = checkAskUserMandate(normalizedTags, args.content);
   const askUserMandateAdvisory = askUserMandate ? formatAskUserMandateAdvisory(askUserMandate) : undefined;
+  // #5515 — heure HH:MMZ de la première ligne en avance de plus de 2 min sur
+  // l'heure du serveur : avis non bloquant, le message est écrit quand même.
+  const futureTitleAdvisory = formatFutureTitleTimeAdvisory(checkFutureTitleTime(args.content, nowDate));
+  // #5016 (d) — un [REPAIRED] sans ligne `scope:` ou `portée:` lisible : avis
+  // non bloquant avec le gabarit à recopier (un [REPAIRED] sans portée garde
+  // son sens : il ferme toute la lane).
+  const repairedScopeAdvisory = formatRepairedScopeAdvisory(checkRepairedScope(normalizedTags, args.content));
   const newMessages: IntercomMessage[] = contentParts.map((partContent, idx) => ({
     // First part inherits the caller-provided messageId (so consumers that
     // referenced it via `messageId` still resolve). Subsequent parts get fresh
@@ -11693,7 +12194,7 @@ async function handleAppend(
 
   // v3 (#1363) — Structured mentions: resolve each to UserId and notify via RooSync.
   // Fire-and-forget, same robustness pattern as v1.
-  const crossPostResults: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult }> = [];
+  const crossPostResults: Array<{ key: string; ok: boolean; error?: string; writeVerification?: WriteVerifyResult; note?: string }> = [];
   if (args.mentions && args.mentions.length > 0) {
     try {
       const targets = args.mentions.map(m => resolveMentionTarget(m));
@@ -11727,10 +12228,28 @@ async function handleAppend(
       try {
         const targetMachineId = target.machineId ?? resolvedMachineId;
         const targetWorkspace = target.workspace ?? resolvedWorkspace;
+        // #5140 — mêmes règles que l'écriture primaire, par cible : un nom de
+        // dossier de projet Claude ou la casse jumelle d'une clé existante ne
+        // crée pas (ni ne réécrit) de clé jumelle via le cross-post.
+        if (target.type === 'workspace') {
+          const targetVerdict = await workspaceKeyVerdictFailOpen(targetWorkspace, false);
+          if (targetVerdict) {
+            const refusalMsg = nonCanonicalWorkspaceMessage(targetVerdict);
+            logger.warn('[#5140] cross-post refusé — clé de workspace non canonique', {
+              form: targetVerdict.form,
+              rawWorkspace: targetVerdict.rawWorkspace,
+              refusedKey: targetVerdict.refusedKey,
+              expectedKeys: targetVerdict.expectedKeys,
+            });
+            crossPostResults.push({ key: refusedResultKey(targetVerdict), ok: false, error: refusalMsg });
+            continue;
+          }
+        }
         targetKey = buildDashboardKey(target.type, targetMachineId, targetWorkspace);
+        const targetFoldNote = workspaceFoldNote(target.type, targetWorkspace, targetKey);
         if (targetKey === key) {
           // Skip self-cross-post (the primary write already covered it)
-          crossPostResults.push({ key: targetKey, ok: true });
+          crossPostResults.push({ key: targetKey, ok: true, note: targetFoldNote });
           continue;
         }
 
@@ -11784,6 +12303,7 @@ async function handleAppend(
         crossPostResults.push({
           key: targetKey,
           ok: true,
+          note: targetFoldNote,
           writeVerification: targetWv?.forkSuspected ? targetWv : undefined
         });
       } catch (err) {
@@ -11971,6 +12491,10 @@ async function handleAppend(
       storeMissing ? "[B2 #4131] store G: absent à l'entrée — écriture tentée en mode PG-seul" : undefined,
       // #5295 (tranche 3) — avis de champs manquants sur un append ASK-USER.
       askUserMandateAdvisory,
+      // #5515 — heure future dans le titre (avis non bloquant).
+      futureTitleAdvisory,
+      // #5016 (d) — [REPAIRED] sans portée lisible (avis non bloquant).
+      repairedScopeAdvisory,
     ].filter((w): w is string => typeof w === 'string' && w.length > 0).join(' ') || undefined,
     // #5295 (tranche 3) — délibérément ABSENT (clé non présente), pas `undefined`.
     ...(askUserMandate ? { askUserMandate } : {}),
@@ -11985,7 +12509,7 @@ async function handleAppend(
       writeMs,
       ...(Object.keys(writeStages).length > 0 ? { writeBreakdown: writeStages } : {})
     },
-    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}`
+    message: `Message ajouté au dashboard '${key}'${splitSuffix}${condensed ? ` (auto-condensation: ${reportedArchivedCount} messages archivés, taille réduite)` : ''}${condensationDeferred ? ' — condensation différée (#4527): le message est persisté, la passe tourne détachée (son issue va au journal et au lastCondensedAt de la prochaine lecture)' : ''}${diagSuffix}${cloudSuffix}${stallSuffix}${crossPostSuffix}${writeVerify.gdriveDegraded ? ` — ⚠️ [GDRIVE DÉGRADÉ #4131] la moitié fichier a échoué (${writeVerify.gdriveDegraded}) ; le message est publié sur le miroir PG SEUL. Les sièges READ_PG=1 le lisent déjà ; le fichier suivra à la relecture/réparation.` : ''}${writeVerify.forkSuspected ? ` — 🚨 [FORK SUSPECTÉ #3482] ${writeVerify.forkDetail ?? ''}${writeVerify.forkPath ? ` (${writeVerify.forkPath})` : ''}. L'écriture a peut-être dévié vers un fork DriveFS : RELIRE le canonique avant tout retry — re-poster seulement si le message y est absent (intercom-protocol §append expiré).` : ''}${askUserMandateAdvisory ? ` — ${askUserMandateAdvisory}` : ''}${futureTitleAdvisory ? ` — ${futureTitleAdvisory}` : ''}${repairedScopeAdvisory ? ` — ${repairedScopeAdvisory}` : ''}`
   };
 }
 
@@ -12260,10 +12784,14 @@ type SweepArmResult =
  * verdict : le [WARN] qui suit rapporte ce refus au lieu de promettre un
  * append qui ne viendra pas. Jamais un throw — une panne de l'armeur ne doit
  * pas faire perdre le [WARN].
+ *
+ * Second appelant (#5143) : handleUpdate, quand un `update` de statut porte le
+ * total au-dessus du seuil. `holderOverride` nomme le siège appelant comme
+ * l'append le fait de son `author` ; le sweep, lui, garde son siège `rsm`.
  */
-async function sweepArmCondensePass(key: string): Promise<SweepArmResult> {
+async function sweepArmCondensePass(key: string, holderOverride?: CondenseLockInfo): Promise<SweepArmResult> {
   const machineId = process.env.ROOSYNC_MACHINE_ID || 'unknown';
-  const holder: CondenseLockInfo = {
+  const holder: CondenseLockInfo = holderOverride ?? {
     machineId,
     workspace: 'rsm',
     pid: process.pid,
@@ -13108,8 +13636,6 @@ export function preDeleteUnreadableArchiveName(key: string, now: string): string
 async function handleMerge(
   key: string,
   args: DashboardArgs,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   // Gardes pures (mergeGuardRefusal) déjà passées par le dispatcher AVANT les
@@ -13117,9 +13643,12 @@ async function handleMerge(
   // asymétrie PG impossible.
   const sourceKey = String(args.sourceKey ?? '').trim();
   const deleteSource = args.deleteSource !== false; // défaut: true
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   const base: Pick<DashboardResult, 'action' | 'key' | 'type' | 'request'> = {
     action: 'merge',
@@ -14678,13 +15207,11 @@ async function handleUpdate(
   key: string,
   args: DashboardArgs,
   createIfNotExists: boolean,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   const section = args.section ?? 'status';
   if (section === 'pinned') {
-    return handleUpdatePinned(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho);
+    return handleUpdatePinned(key, args, createIfNotExists, requestEcho);
   }
   if (section !== 'status') {
     if (section === 'intercom') {
@@ -14704,9 +15231,12 @@ async function handleUpdate(
   }
 
   const mode = args.mode ?? 'replace';
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   const content = args.content;
 
@@ -14785,6 +15315,32 @@ async function handleUpdate(
   // #1791 (parité write) : auto-register heartbeat, fire-and-forget
   recordRooSyncActivityAsync('dashboard-write', { key, type: args.type, action: 'update' });
 
+  // #5143 — an `update` of the status that carries the total past the
+  // condensation threshold arms the same detached pass as an append, with the
+  // same locks (condense lock, dead-pass relaunch, #2464 hash skip). The
+  // trigger used to live in handleAppend alone: a status growing by `update`
+  // could reach the cap without any archive (machine-myia-po-2027, 97.7 % for
+  // 72 h, 05/12 — its status had grown to 13 990 chars, 0 archive).
+  let condensationArm: SweepArmResult | undefined;
+  if (estimateDashboardSize(dashboard) >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES) {
+    condensationArm = await sweepArmCondensePass(key, {
+      machineId: author.machineId,
+      workspace: author.workspace,
+      pid: process.pid,
+      acquiredAt: new Date().toISOString()
+    });
+  }
+  const condensationStalled: 'lock-held' | 'unchanged-hash' | undefined =
+    condensationArm && !condensationArm.armed
+      && (condensationArm.reason === 'lock-held' || condensationArm.reason === 'unchanged-hash')
+      ? condensationArm.reason
+      : undefined;
+  const condensationNote = condensationArm
+    ? (condensationArm.armed
+        ? ` — au-dessus du seuil de condensation (${Math.round(PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / 1024)} Ko) : passe détachée planifiée (#5143), issue au journal de l'hôte`
+        : ` — au-dessus du seuil de condensation : passe NON lancée — ${sweepArmRefusalText(condensationArm)}`)
+    : '';
+
   return {
     success: true,
     action: 'update',
@@ -14792,7 +15348,9 @@ async function handleUpdate(
     type: args.type!,
     request: requestEcho,
     sizes: buildSizes(dashboard),
-    message: `Section 'status' mise à jour (${mode}) pour dashboard '${key}'`
+    ...(condensationArm?.armed ? { condensationDeferred: true as const } : {}),
+    ...(condensationStalled ? { condensationStalled } : {}),
+    message: `Section 'status' mise à jour (${mode}) pour dashboard '${key}'${condensationNote}`
   };
 }
 
@@ -14810,8 +15368,6 @@ async function handleUpdatePinned(
   key: string,
   args: DashboardArgs,
   createIfNotExists: boolean,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   const refuse = (message: string, extra?: Partial<DashboardResult>): DashboardResult => ({
@@ -14847,9 +15403,12 @@ async function handleUpdatePinned(
     }
   }
 
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   // The block belongs to the `author` lane (already gated by
   // assertStampsMachine for a non-local machine — update is a stamping action).
@@ -14860,8 +15419,12 @@ async function handleUpdatePinned(
   if (content !== raw) {
     logger.warn('[DASHBOARD-REDACTION] secret masqué à la publication (#3584, pinned)', { key, lane });
   }
-  const actorTag = author.machineId !== resolvedMachineId || author.workspace !== resolvedWorkspace
-    ? `actor:${resolvedMachineId}:${resolvedWorkspace}`
+  // The actor is tagged only when it writes on behalf of a lane that is not
+  // its own. #5236: without `author` the author IS this seat, so no tag — the
+  // comparison used to read the TARGET dashboard and, now that the default
+  // author is the caller, would have tagged a lane as its own actor.
+  const actorTag = author.machineId !== getLocalMachineId() || author.workspace !== getLocalWorkspaceId()
+    ? `actor:${getLocalMachineId()}:${getLocalWorkspaceId()}`
     : undefined;
 
   const write = () => writePinnedBlock({
@@ -14907,7 +15470,7 @@ async function handleUpdatePinned(
     const message = outcome.reason === 'cap-block'
       ? `Bloc REFUSÉ (#5148) : ${detail}. Raccourcir le bloc (ou relever ROOSYNC_PINNED_BLOCK_MAX_BYTES) puis réessayer — rien n'a été écrit.`
       : outcome.reason === 'cap-dashboard'
-        ? `Bloc REFUSÉ (#5148) : ${detail}. Les blocs épinglés de '${key}' saturent le budget — retirer ou raccourcir celui d'une autre lane (ou relever ROOSYNC_PINNED_DASHBOARD_PCT) puis réessayer — rien n'a été écrit.`
+        ? `Bloc REFUSÉ (#5148) : ${detail}. Les blocs épinglés de '${key}' saturent le budget — retirer ou raccourcir celui d'une autre lane (ou relever ROOSYNC_PINNED_DASHBOARD_MAX_BYTES) puis réessayer — rien n'a été écrit.`
         : outcome.reason === 'retired-skip'
           ? `Bloc REFUSÉ (#5148) : ${detail}. Un dashboard retiré par merge (#3782) n'accepte plus d'écriture — écrire sur la cible de la fusion.`
           : outcome.reason === 'disabled'
@@ -14924,6 +15487,11 @@ async function handleUpdatePinned(
   recordRooSyncActivityAsync('dashboard-write', { key, type: args.type, action: 'update', section: 'pinned' });
 
   const view = outcome.heads ? toPinnedView(outcome.heads, caps) : null;
+  // #5057 — an update answers with the caller's OWN block plus the totals, never
+  // the blocks of the other lanes (each write used to re-send ~12 KB of them).
+  const ownBlocks = view
+    ? view.blocks.filter(b => isCallerBlock(b, author.machineId, author.workspace))
+    : [];
   const counts = view
     ? `${view.blocks.length} bloc(s), ${view.dashboardBytes}/${caps.maxDashboardBytes} o`
     : `${outcome.blockBytes ?? 0} o`;
@@ -14937,7 +15505,7 @@ async function handleUpdatePinned(
     key,
     type: args.type!,
     request: requestEcho,
-    ...(view ? { pinned: view.blocks, pinnedCount: view.blocks.length } : {}),
+    ...(view ? { pinned: ownBlocks, pinnedCount: view.blocks.length } : {}),
     pinnedUpdate,
     message: `Bloc épinglé ${verb} pour '${lane}' sur '${key}' (${counts}).`
   };

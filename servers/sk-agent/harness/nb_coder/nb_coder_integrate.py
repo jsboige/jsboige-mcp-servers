@@ -1069,14 +1069,18 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
 def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: list[dict],
                            is_hot, new_name: str, lang: str, base_stem: str | None,
                            extra: dict) -> dict | None:
-    """`marked=False`: one line on top of the first non-hot markdown cell that
-    is no navigation context (the word, or a marked line: the organ reads an
-    edge from the cell or the line, whatever the link says). None when there is
-    no such cell, or when the twin's own name carries a nav word -- that link
-    is an edge however it is written; the caller then plans the marked shapes."""
+    """`marked=False`: one paragraph in a non-hot markdown cell that is no
+    navigation context (the word, or a marked line: the organ reads an edge from
+    the cell or the line, whatever the link says). Right after the paragraph
+    where the notebook already names another twin (`**Jumeau C#** : […](…)`,
+    Percolation, CoursIA#33924: on top of the cell, the link stood above the
+    title), else on top of the first such cell. None when there is no such cell,
+    or when the twin's own name carries a nav word -- that link is an edge
+    however it is written; the caller then plans the marked shapes."""
     label = _family_label(cells, base_stem, lang) or f"jumeau {lang}"
     if any(k in f"{label} {new_name}".lower() for k in NAV_KEYWORDS):
         return None
+    hosts = []
     for i, cell in enumerate(cells):
         if cell.get("cell_type") != "markdown" or is_hot(i):
             continue
@@ -1085,15 +1089,53 @@ def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: lis
                 m in visible_text(line).lower()
                 for line in text.splitlines() for m in NAV_LINE_MARKERS):
             continue
-        set_cell_text(cell, f"**Jumeau {lang}** : [{label}]({new_name})\n\n" + text)
-        return _finish_plan(path, nb, fmt, raw,
-                            {"todo": True, "how": "added-marker-free-link",
-                             "cells": [i], "label": label,
-                             "note": "series without internal nav edge (organ: "
-                                     "not_judged/no_internal_nav_edge): the twin "
-                                     "link carries no nav marker",
-                             **extra})
-    return None
+        hosts.append(i)
+    if not hosts:
+        return None
+    for i in hosts:
+        lines = cell_text(cells[i]).splitlines(keepends=True)
+        j, label_at = _twin_paragraph(lines, base_stem, new_name, label)
+        if j is None:
+            continue
+        label = label_at
+        tail = "\n" if lines[j].endswith("\n") else ""
+        lines[j] = lines[j].rstrip("\r\n") + "\n"
+        lines[j + 1:j + 1] = ["\n", f"**Jumeau {lang}** : [{label}]({new_name}){tail}"]
+        set_cell_text(cells[i], "".join(lines))
+        break
+    else:
+        i = hosts[0]
+        set_cell_text(cells[i], f"**Jumeau {lang}** : [{label}]({new_name})\n\n"
+                                + cell_text(cells[i]))
+    return _finish_plan(path, nb, fmt, raw,
+                        {"todo": True, "how": "added-marker-free-link",
+                         "cells": [i], "label": label,
+                         "note": "series without internal nav edge (organ: "
+                                 "not_judged/no_internal_nav_edge): the twin "
+                                 "link carries no nav marker",
+                         **extra})
+
+
+# `**Jumeau C#** : [Percolation-01-…-CSharp](Percolation-01-…-CSharp.ipynb)`
+TWIN_LINE_RE = re.compile(r"^\*\*Jumeau [^*]+\*\* : \[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)")
+
+
+def _twin_paragraph(lines: list[str], base_stem: str | None, new_name: str,
+                    label: str) -> tuple[int | None, str]:
+    """(index of the last line of the paragraph naming another twin, label of the new
+    link), or (None, label). A twin named by its file (`[X-CSharp](X-CSharp.ipynb)`)
+    gives the new link the same form."""
+    family = twin_family_names(base_stem) if base_stem else set()
+    for j, line in enumerate(lines):
+        m = TWIN_LINE_RE.match(line)
+        if not m or m.group("tgt") not in family:
+            continue
+        if m.group("label") == m.group("tgt")[:-len(".ipynb")]:
+            label = new_name[:-len(".ipynb")]
+        while j + 1 < len(lines) and lines[j + 1].strip():
+            j += 1
+        return j, label
+    return None, label
 
 
 def _finish_plan(path: Path, nb: dict, fmt: dict, raw: str, plan: dict) -> dict:
@@ -3074,6 +3116,10 @@ def _spec_absent_reason(kind: str, cell: int, row: dict, spec_ref: str | None) -
     """The `absent:` motif of a spec-declared Rust side: it QUOTES the spec row
     so a reviewer reads the contract, not a bare skip."""
     at = f"{spec_ref}, " if spec_ref else ""
+    if kind == "declared_gap":
+        return (f"ecart declare par la spec ({at}Tolerances, cellule {cell}), seule difference"
+                " entre les deux textes : "
+                + " ; ".join(s for s in (row.get("tolerance"), row.get("compare")) if s))
     if kind == "duration":
         return (f"durees en presence seule (spec {at}Tolerances, cellule {cell}) : "
                 f"{row.get('tolerance') or ''}".rstrip(" :"))
@@ -3268,6 +3314,20 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     cls = f"(?:{re.escape(dec)}|{re.escape(ref)})"
     return ([(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(ref), py)],
             [(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(dec), rs)], None)
+
+
+def _declared_gap_holds(py: str, rs: str, rows: list[dict]) -> bool:
+    """Every mask row of the segment is a declared gap, and the Rust text is the Python one
+    with that substitution alone."""
+    return (all(_spec_one_row_kind(r) == "declared_gap" for r in rows)
+            and not _spec_mask(py.replace("\r\n", "\n"), rs.replace("\r\n", "\n"), rows)[2])
+
+
+def _declared_gap_names(head: str, rows: list[dict]) -> bool:
+    """A declared-gap row names a form written in `head`, the banner lines just dropped."""
+    return any(lit in head for r in rows if _spec_one_row_kind(r) == "declared_gap"
+               for lit in _BACKTICKED_RE.findall(
+                   " ".join((r.get("compare") or "", r.get("tolerance") or ""))))
 
 
 def _declared_literals(row: dict) -> list[str]:
@@ -4039,6 +4099,16 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         rs_full = rs_out.get(i) or ""
         py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
         rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
+        if bool(py_banners) != bool(rs_banners) and _declared_gap_names(
+                py_out[i][:len(py_out[i]) - len(py_txt)] + rs_full[:len(rs_full) - len(rs_txt)],
+                all_rows.get(i, [])):
+            # Only one side opens on a banner, and the spec DECLARES a difference on the very
+            # line dropped as that banner. Dropped, the row is compared with
+            # nothing and refuses a port that prints exactly what it asks for (CoursIA#33923
+            # c2, 23/12: three rounds, six findings, no text could satisfy the gate).
+            # Nothing is dropped, and the row decides on the full outputs.
+            py_txt, py_banners, py_off = py_out[i], 0, 0
+            rs_txt, rs_banners, rs_off = rs_full, 0, 0
         lead = ""
         if py_banners or rs_banners:
             if not py_txt.strip():
@@ -4120,6 +4190,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                     and mask_rows and not decl_broken):
                 masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
+                if masked is None and _declared_gap_holds(seg["text"], got, mask_rows):
+                    # The two declared forms are the whole segment: no text is left for a
+                    # masked measure, and the strict one can never pass.
+                    absent_reason = _spec_absent_reason("declared_gap", i, mask_rows[0], spec_ref)
             if masked is not None and masked["masked"] is not None:
                 # The mask holds and every piece is written: the cell stays
                 # measured, only the named value is never compared.

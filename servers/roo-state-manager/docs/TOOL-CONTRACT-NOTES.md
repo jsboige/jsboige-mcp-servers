@@ -69,6 +69,37 @@ Paths are relative to `servers/roo-state-manager/`.
 - `includeCss` (#3178): opt-in, default false — CSS is included in HTML output only when
   asked.
 
+### Identifiers — which `list` ids open where, and with which `source` (#5233, #5234)
+
+- **Only the ids `list` prints are accepted**, verbatim:
+  - Claude sessions: `claude-<project>--<sessionUuid>` (one line per session, #937), where
+    `<project>` is the session directory name (`c--dev-roo-extensions`). A legacy
+    `claude-<project>` line (no session suffix) still opens, as the whole project.
+  - Roo/Zoo tasks: the task id `list` prints — the directory name under
+    `<storage>/tasks/` (a UUID for Roo tasks).
+  - Synthetic condensation summaries: `_cond-<dashboard key>-<stamp>` — last bullet.
+- **A Claude session's UUID alone is not an id.** `list` never returns it; `view` answers
+  `Task with ID '…' not found in cache.`; `summarize` with `source: "claude"` answers
+  `Conversation avec taskId … introuvable`. `view` takes the id as `task_id` (`taskId` is
+  the `summarize` alias and `view` refuses it, #3173); `summarize` takes `taskId` (or
+  `task_id`).
+- **`summarize` `source`**: omitted or `roo` reads the Roo/Zoo cache — a `claude-…` id is
+  resolved from the Claude store, then Tier 3, then the PG copy; `claude` opens only a
+  `claude-<project>` id whose project owns it locally (or its PG copy) — no other project
+  is scanned, a mismatch is « introuvable » (#5233, measured 12/12: a bare UUID rendered
+  an empty trace of another task); `all` resolves by prefix (`claude-` → claude, else roo).
+- **Synthetic condensation tasks** (`_cond-<dashboard key>-<stamp>`, #2825 volet A) are the
+  archives a dashboard fallback truncation writes for the indexer — not conversations.
+  `list` leaves them out of every result, `source: "all"` included, and returns them only
+  for `source: "condensation"`, each with `source: "condensation"` (never `zoo`). When rows
+  are left out, the response carries `condensation_rows_omitted: <n>` beside `pagination`
+  (absent at zero). `view` and `summarize` refuse them and print the complete
+  `roosync_dashboard` call that reads the archive instead (`action: "read_archive"`,
+  `type: "global" | "machine" | "workspace"`, `workspace` or `machineId` for those boards,
+  `archiveFile`); a key read from the id alone is sanitised (`my.project` → `my_project`),
+  so the message flags it as approximate. `source: "condensation"` on any action other
+  than `list` is a validation error, not a silent fallback.
+
 ---
 
 <a id="roosync-dashboard"></a>
@@ -97,6 +128,20 @@ Paths are relative to `servers/roo-state-manager/`.
 
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
+- Workspace keys are checked at write time (#5140, ai-01 review of 23/12): an
+  `append`, `write` or `update` on a `workspace` dashboard is refused, the expected
+  key named in the message, when its workspace is a Claude project folder name
+  (`<letter>--…`: `d--dev-claudish` → `workspace-claudish`, the longest existing key
+  whose name ends the received value after a `-`, compared without case or accents)
+  or the twin of an existing key (two keys that differ only by case, accents or a
+  separator: the most recently written is canonical, the other is refused — PG
+  `lastModified`, file mtime as fallback). Same rules per cross-post target, which
+  never redirects; a retired key is left to the #3782 redirect on the primary write.
+  A path, `%3A`, `machine:workspace` or `workspace-<x>` still folds as before, with
+  no refusal, and `message` ends with `Clé écrite : '<key>'` when the received value
+  differs from the key's name. A genuinely new key stays allowed; existing twins are
+  not merged; `read` is unchanged; the guard fails open when the store or the dates
+  do not answer.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
@@ -113,7 +158,16 @@ Paths are relative to `servers/roo-state-manager/`.
 - Only three dashboard types exist: `global`, `machine`, `workspace`.
 - If a response contains `written to file:`, use the Read tool on that file path.
 - Auto-condensation runs at 92% of the budget; the manual `condense` action was removed —
-  no manual condense is needed.
+  no manual condense is needed. A status `update` that carries the total past that threshold
+  arms the same detached pass as an `append` (#5143; `condensationDeferred: true` in the
+  response, same condense lock, `condensationStalled: "lock-held"` when the lock is held);
+  when the retained window is already full the message says so and only a shorter status
+  brings the key back down. The status is bounded, not a journal: keep it short, cycle
+  entries go to the intercom through `append`.
+- `author` (#5236): when omitted on `append`, `write`, `update` or `merge`, the write is
+  stamped with the seat that calls (`ROOSYNC_MACHINE_ID`, local workspace) — never with the
+  dashboard it targets. An explicit `author` keeps priority, and an `append` ack names the
+  derived identity in `authorResolution` (`process-default: <machine>|<workspace>`).
 - `merge` is the only key-repair operation for fork/twin keys (roo-extensions#3537
   §6.2): pass the raw `sourceKey` exactly as listed by `action=list` (for example
   `machine-myia-po-2025 (1)`). It writes BOTH artifacts (GDrive file + PG): the intercom
@@ -125,9 +179,15 @@ Paths are relative to `servers/roo-state-manager/`.
   message-scoped delete; the gesture is refused with its reason (#4553) and the dashboard
   stays intact.
 - `section: "pinned"` (#5148) is the per-lane part that condensation never rewrites.
-  `update` writes YOUR block (keyed by author; an empty `content` removes it); `read`
-  lists the blocks with their age first. Blocks are capped (4 KB each, 25% of the
-  dashboard budget by default) and refusals name the numbers.
+  `update` writes YOUR block (keyed by author; an empty `content` removes it) and answers
+  with your block and the totals only (#5057); `read` `section:"pinned"` lists every block
+  with its age first. #5057: a plain `read` of `global` (`section:"all"`) serves an index
+  of all blocks (lane, question count, age, size — a question line opens with a bold
+  `**Q-…**` id) plus the caller's own block (behind a shared server, pass `machineId` and
+  `workspace`). Blocks are capped (4 KB each, 64 KB for the pinned table by default —
+  `ROOSYNC_PINNED_BLOCK_MAX_BYTES`, `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose
+  block already exceeds the block cap may
+  rewrite it up to its current size; refusals name the numbers.
 - Legacy `machine`/`global`/`decisions`/`metrics` sections of the monolithic
   `DASHBOARD.md` no longer exist: on `update`, `section` accepts `status` or `pinned`
   only.

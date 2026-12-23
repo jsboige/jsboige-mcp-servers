@@ -63,6 +63,7 @@ import threading
 import time
 import tokenize
 import traceback
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -120,6 +121,14 @@ GATE = Path(os.environ.get("NBCODER_GATE", str(HERE.parent / "swift_capacity_gat
 # the exact failure the claim registry exists to prevent. Empty means "refuse at --claim time".
 LANE = os.environ.get("NBCODER_LANE", "")
 ENGINE_METRICS = os.environ.get("NBCODER_ENGINE_METRICS", "http://localhost:5002/metrics")
+# The engine's health endpoint, probed when a call dies on a 5xx or a connection error
+# (measured 23/12: 127.0.0.1:5002 restarted ~2 min, a build call got HTTP 500). Derived
+# from ENGINE_METRICS; 127.0.0.1, never localhost (the name is tried on ::1 first and
+# hangs: swift_capacity_gate.py:73-75).
+ENGINE_HEALTH = os.environ.get(
+    "NBCODER_ENGINE_HEALTH",
+    re.sub(r"/metrics/?$", "/health", ENGINE_METRICS)
+    .replace("//localhost:", "//127.0.0.1:").replace("//localhost/", "//127.0.0.1/"))
 
 # requirement #3: canonical kernel per series, version read from the neighbours on main.
 # NBCODER_KERNEL_MAP (JSON, {"Series dir": "kernel"}) merges seat-local series over these.
@@ -7024,6 +7033,71 @@ def endpoint_unreachable(env: dict) -> str:
     return f"{ENDPOINT_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
 
 
+# ENGINE UNREACHABLE = the model ENGINE was down or restarting (measured 23/12 on
+# ai-01:vllm, CoursIA#33987): the model server on 127.0.0.1:5002 was restarted on an
+# announced window (~2 min); the build call "2-build+0" died with HTTP 500
+# InternalServerError, the run ended `stage2-call-failed`, and the scheduler counted the
+# grain a terminal failure: claim and worktree released. An engine cut judged nothing
+# about the grain: connection refused/reset, a 5xx met while the endpoint's health probe
+# fails, or a bare connection error DEFER the grain with the launch
+# REFUNDED, bounded by the scheduler's ENGINE_REFUND_MAX, like the relay deferral. A
+# timeout, or a 4xx/500 on a healthy engine, keeps today's verdict. APIConnectionError
+# stays with endpoint_unreachable, which existing verdicts pin; the bare words
+# "connection error" are engine-unreachable here (a dead kernel or MCP server is the
+# harness's to repair, not this class).
+ENGINE_UNREACHABLE_VERDICT = "deferred-by-engine-unreachable"
+ENGINE_HEALTH_TIMEOUT_S = 5.0
+_ENGINE_CONN_MARKERS = ("connection refused", "connection reset", "connectionrefused",
+                        "connectionreset", "econnrefused", "econnreset")
+_ENGINE_5XX_RE = re.compile(
+    r"(?:error code|status code|http(?: status)?|response status)[:\s]+5\d\d\b"
+    r"|\binternal server error\b|\binternalservererror\b"
+    r"|\bbad gateway\b|\bservice unavailable\b|\bgateway timeout\b", re.I)
+_ENGINE_4XX_RE = re.compile(
+    r"(?:error code|status code|http(?: status)?|response status)[:\s]+4\d\d\b", re.I)
+
+
+def engine_health_ok(url: str | None = None,
+                     timeout: float = ENGINE_HEALTH_TIMEOUT_S) -> bool:
+    """True when the engine's health endpoint answers 2xx at this moment. Never raises:
+    a refused connection, a non-2xx status or a timeout reads as the engine being DOWN."""
+    target = url or ENGINE_HEALTH
+    if not target:
+        return False
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            code = getattr(resp, "status", None) or resp.getcode()
+            return 200 <= int(code) < 300
+    except Exception:
+        return False
+
+
+def engine_unreachable(env: dict, probe=None) -> str:
+    """The bare scheduler deferral when the model ENGINE was unreachable, or "".
+
+    Read through `defer_refusal` at every site that assembles a verdict from a call that
+    never answered, before `call_failure`. `probe` answers whether the engine is healthy
+    at this moment (default `engine_health_ok`, injectable for tests)."""
+    err = (env.get("error") or "").strip()
+    if not err or _TIMEOUT_RE.search(err):
+        return ""
+    low = err.lower()
+    hit = next((m for m in _ENGINE_CONN_MARKERS if m in low), "")
+    if hit:
+        return f"{ENGINE_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
+    if _ENGINE_4XX_RE.search(err):
+        return ""                  # the endpoint answered: today's behaviour
+    # APIConnectionError stays with endpoint_unreachable, which existing verdicts pin.
+    if "connection error" in low and "apiconnectionerror" not in low:
+        return (f"{ENGINE_UNREACHABLE_VERDICT}: "
+                f"{_excerpt(err, 'connection error')}")
+    five = _ENGINE_5XX_RE.search(err)
+    if not five or (probe or engine_health_ok)():
+        return ""                  # a 500 on a healthy engine stays a call-failed
+    hit = five.group(0).lower()
+    return f"{ENGINE_UNREACHABLE_VERDICT}: {_excerpt(err, hit)}"
+
+
 # A CONNECT timeout says as little about the grain as a cut transport. Measured 30/11 on
 # ai-01:vllm, batch conveyor-20261130b: the claudish hub that the `critic` agent calls
 # (`glm-5.3-critic`, served on po-2025) went unreachable from about 10:46Z to 11:51Z. The
@@ -7174,13 +7248,14 @@ def github_rate_refusal(env: dict) -> str:
     return rate_limit_verdict(github_reset(github_rate_bucket(err)))
 
 
-def defer_refusal(env: dict) -> str:
+def defer_refusal(env: dict, probe=None) -> str:
     """Every refusal that says RETRY rather than FAIL, read once: gate, provider 429, a
-    drained GitHub bucket, cut transport, empty cut. The verdict sites call this single
-    helper so a new deferrable class is wired everywhere at once, not into six of the
-    seven places a verdict is minted."""
+    drained GitHub bucket, unreachable engine, cut transport, empty cut. The verdict sites
+    call this single helper so a new deferrable class is wired everywhere at once, not
+    into six of the seven places a verdict is minted."""
     return (gate_refusal(env) or provider_rate_refusal(env)
             or github_rate_refusal(env)
+            or engine_unreachable(env, probe=probe)
             or endpoint_unreachable(env) or empty_cut_refusal(env))
 
 
@@ -8919,22 +8994,31 @@ def _rust_hygiene():
 
 
 def seal_rust_tails(nb_path: Path, rec: dict, stage: str) -> list[int]:
-    """Before an execution of a port in creation mode: `;` after the last block of a Rust cell
-    when that block is worth `()`. The gate `unit-result` asked the model for that one
-    character, a paid round at a time, and grains still died on it (22/12: #33659 after its
-    repair rounds; #33656, #33658 and #33660 at the verifier, the `()` beside a figure).
-    An edited notebook is left alone: its other cells are not ours to touch."""
+    """Before an execution of a port in creation mode: drop trailing lines made only of `;`
+    after a `;`-ending statement (measured 23/12, CoursIA#33971 cell 13: evcxr reported
+    only `unnecessary trailing semicolon` and hid the real error), then `;` after the last
+    block of a Rust cell when that block is worth `()`. The gate `unit-result` asked the
+    model for that one character, a paid round at a time, and grains still died on it
+    (22/12: #33659 after its repair rounds; #33656, #33658 and #33660 at the verifier, the
+    `()` beside a figure). An edited notebook is left alone: its other cells are not ours
+    to touch."""
     if not rec.get("create_mode"):
         return []
     try:
         if (_kernel_language(nb_path) or "").lower() != "rust":
             return []
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        cells = _rust_hygiene().seal_unit_tails(nb)
-        if cells:
+        mod = _rust_hygiene()
+        stray = mod.drop_stray_semicolon_lines(nb)
+        cells = mod.seal_unit_tails(nb)
+        if stray or cells:
             nb_path.write_text(json.dumps(nb, ensure_ascii=False, indent=1) + "\n",
                                encoding="utf-8")
-            rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
+            if stray:
+                rec.setdefault("stray_semicolons", []).append(
+                    {"stage": stage, "cells": stray})
+            if cells:
+                rec.setdefault("unit_tails", []).append({"stage": stage, "cells": cells})
         return cells
     except (OSError, ValueError) as e:
         rec.setdefault("unit_tails", []).append(
@@ -11490,12 +11574,22 @@ async def repair_kernel_errors(sk, pm, args, rec: dict, scratch: Path, kname: st
                 crate_api, conv, head=head)
             bisect["cause"] = cause
         if not part or not part.get("cells"):
+            refusal = defer_refusal(env)
             rec.setdefault("repairs", []).append(
                 {"stage": stage, "round": rnd,
                  "verdict": (call_failure(env) or (f"bisect-{cause}" if bisect else "")
                              or "unparsed"),
                  "raw_tail": (env.get("response") or "")[-1500:],
+                 **({"deferred": refusal} if refusal else {}),
                  **({"bisect": bisect} if bisect else {})})
+            if refusal:
+                # scheduler defer contract: the repair call never answered, so the errors it
+                # was to fix are not this run's verdict either — same rule as the revision
+                # loop (#28069). Measured 23/12 (CoursIA#33987): the engine restarted while
+                # a grain was building and its call failure ended the run as a failure.
+                if rec.get("verdict"):
+                    rec["last_content_verdict"] = rec["verdict"]
+                rec["verdict"] = refusal
             break
         # Scope = what the round showed: the failing cells + the upstream ones offered.
         rep = apply_repairs(scratch, part,
@@ -11557,12 +11651,14 @@ def counts_contiguous(counts: list) -> bool:
 
 def execution_verdict(rec: dict, scratch: Path) -> None:
     """C.2 proof (execution_count contiguous k..k+N-1 over non-empty code cells) + the
-    execution verdict. A dead kernel keeps its failure verdict, never overwritten."""
+    execution verdict. A dead kernel or a deferral met during a repair round keeps its
+    verdict, never overwritten."""
     counts = [c.get("execution_count") for c in _cells(scratch)
               if c.get("cell_type") == "code" and _text(c.get("source")).strip()]
     rec["c2"] = {"counts": counts, "sequential": counts_contiguous(counts)}
     exec_ok = all(e.get("ok") for e in (rec.get("execution") or []))
-    if rec.get("verdict") == "kernel-start-failed":
+    if (rec.get("verdict") == "kernel-start-failed"
+            or str(rec.get("verdict") or "").startswith("deferred-by-")):
         pass
     elif not exec_ok:
         rec["verdict"] = "built-execution-failed"
@@ -12631,6 +12727,16 @@ PR_REFUSED_VERDICTS = ("source-drifted:", "pr-branch-failed", "pr-git-failed",
                        "late-claim-refused:deferred-by-")
 
 
+def stopped_before_delivery(prior: dict) -> bool:
+    """An approved build whose run ended at `--max-stage 4`: stage 5 never ran.
+
+    23/12 (CoursIA#33920, #33921, #33966..#33969): six ports were approved by a queue
+    capped at stage 4 and no launch could deliver them -- `--verify-from` answered
+    `refused-verify-not-crashed:verify-approved`, `--revise-from` asked for operator cells,
+    and both would have paid the kernel and the verifier again. Nothing about the content is
+    open: stage 5 alone is run, on the build the approval is bound to."""
+    return prior.get("verdict") == "verify-approved" and not prior.get("pr")
+
 
 def approved_build_state(prior: dict, built: Path, out_dir: Path, issue) -> dict:
     """Is the build on disk the one the verifier approved? (stage-5-only resume, 23/11)
@@ -13434,7 +13540,10 @@ async def run_revision(args, rec: dict) -> dict:
         # 23/11 (#28209): stage 5 refused to DELIVER an approved build (a source drift
         # made of one markdown cell). The build on disk is the one the verifier
         # approved: stage 5 is re-run on it as it is -- no gate, no verify, no model turn.
-        stage5_only = (str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+        # 23/12: the same for an approval no stage 5 followed (`--max-stage 4`), when this
+        # launch has one.
+        stage5_only = ((str(prior.get("verdict") or "").startswith(PR_REFUSED_VERDICTS)
+                        or (args.max_stage >= 5 and stopped_before_delivery(prior)))
                        and not ((prior.get("stages") or {}).get("pr_revision"))
                        and content_prior == "verify-approved"
                        and (prior.get("verify") or {}).get("verdict") == "approve")

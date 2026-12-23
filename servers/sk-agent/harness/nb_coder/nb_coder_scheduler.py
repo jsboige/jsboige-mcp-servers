@@ -168,6 +168,13 @@ ITEM_FIELDS = {
 # behaviour is then byte-for-byte the one above.
 PROVIDER_RATE_LIMIT_VERDICT = "deferred-by-provider-rate-limit"
 ENDPOINT_UNREACHABLE_VERDICT = "deferred-by-endpoint-unreachable"
+# deferred-by-engine-unreachable (23/12): the model ENGINE was down or restarting.
+# Measured on ai-01:vllm, CoursIA#33987: 127.0.0.1:5002 was restarted on an announced
+# window (~2 min); the build call died `stage2-call-failed` on HTTP 500, and the
+# scheduler classed the grain a terminal failure, releasing claim and worktree. Like the
+# relay deferral below, the launch is REFUNDED and waits the ordinary backoff, bounded by
+# ENGINE_REFUND_MAX; past the bound the generic deferred path spends launches as before.
+ENGINE_UNREACHABLE_VERDICT = "deferred-by-engine-unreachable"
 # The PRE-WORK capacity refusal: the driver's own gate probe, run after its claim check and
 # issue fetch and BEFORE any model call, came back non-green. The driver names it bare;
 # a refusal met mid-run, after real work, carries a suffix
@@ -213,6 +220,7 @@ DEFERRED_VERDICT_PREFIXES = (
     "deferred-by-github-rate-limit",
     PROVIDER_RATE_LIMIT_VERDICT,
     ENDPOINT_UNREACHABLE_VERDICT,
+    ENGINE_UNREACHABLE_VERDICT,
     EMPTY_CUT_VERDICT,
     REVISE_TIMEOUT_VERDICT,
     WORKTREE_TIMEOUT_VERDICT,
@@ -272,6 +280,9 @@ RELAY_HEALTH_TIMEOUT_S = 5.0
 # At most this many refunds per grain: a relay that never comes back must not make a
 # grain wait for ever -- after this the ordinary wall path applies, unchanged.
 RELAY_REFUND_MAX = 6
+# The same bound for an unreachable model engine: an engine that never comes back must
+# not refund launches for ever; past this the generic deferred path spends them.
+ENGINE_REFUND_MAX = 6
 
 # --- the seat-wide slot semaphore (28/11) ----------------------------------------------
 # A seat runs SEVERAL schedulers (one per batch) against a seat-wide cap of grains. The
@@ -2030,6 +2041,22 @@ class Scheduler:
                             roles=self._relay_roles(now),
                             refunds=g["relay_refunds"], retry_in_s=wait)
             elif ((dverdict := deferred_verdict(verdict))
+                  and dverdict.startswith(ENGINE_UNREACHABLE_VERDICT)
+                  and g.get("engine_refunds", 0) < ENGINE_REFUND_MAX):
+                # The model engine was down or restarting when the call failed (23/12,
+                # CoursIA#33987: a ~2 min restart). It judged nothing: the launch is
+                # refunded and the grain waits the ordinary backoff, like the relay
+                # deferral; past ENGINE_REFUND_MAX the generic deferred path applies.
+                g["status"] = "deferred"
+                g["engine_refunds"] = g.get("engine_refunds", 0) + 1
+                g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                wait = self.args.backoff_s
+                g["not_before"] = self.clock() + wait
+                ramp["deferred"] += 1
+                self._event("deferred-engine-unreachable", key=key, rc=rc,
+                            verdict=verdict, refunds=g["engine_refunds"],
+                            retry_in_s=wait)
+            elif ((dverdict := deferred_verdict(verdict))
                   and self.approved_undelivered_trace(entry.get("item"), verdict) is None):
                 # the bare deferral, or one the driver wrapped in a refused late claim. When
                 # that late claim closed a run whose build is approved and on disk, only the
@@ -2072,6 +2099,12 @@ class Scheduler:
                 g["resume_from"] = str(trace)
                 wait = min(self.args.backoff_s * g["verify_deferrals"],
                            self.args.backoff_max_s)
+                refunded = (deferral.startswith(ENGINE_UNREACHABLE_VERDICT)
+                            and g.get("engine_refunds", 0) < ENGINE_REFUND_MAX)
+                if refunded:
+                    g["engine_refunds"] = g.get("engine_refunds", 0) + 1
+                    g["attempts"] = max(0, g.get("attempts", 0) - 1)
+                    wait = self.args.backoff_s
                 # the clock is the helper's second argument since #1996 (a wall waits to its
                 # announced reset): without it the first refused verifier raised in _reap,
                 # before _save_state() (review ai-01, 29/11)
@@ -2082,7 +2115,9 @@ class Scheduler:
                 ramp["deferred"] += 1
                 self._event("verify-deferred", key=key, rc=rc, verdict=verdict,
                             deferral=deferral[:200], trace=str(trace),
-                            deferrals=g["verify_deferrals"], retry_in_s=wait)
+                            deferrals=g["verify_deferrals"], retry_in_s=wait,
+                            **({"refunded": True, "engine_refunds": g["engine_refunds"]}
+                               if refunded else {}))
             elif (verdict.startswith(VERIFY_RECOVERY_PREFIX)
                   and g.get("verify_recoveries", 0) < getattr(self.args,
                                                               "verify_recoveries", 0)

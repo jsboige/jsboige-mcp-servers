@@ -359,6 +359,35 @@ _INVALID_NAME_CHARS = re.compile(r"[^0-9A-Za-z_-]")
 # ---------------------------------------------------------------------------
 CLAUDISH_FAILOVER_NOTICE_HEADER = "x-claudish-failover-notice"
 CLAUDISH_SERVED_MODEL_HEADER = "x-claudish-served-model"
+# claudish#1839 — request header: the nominal model serves the request or the
+# hub refuses it (429, `[No-failover refusal]`) instead of failing over to
+# another model. Sent on thinking-off calls only (roo-extensions#5531).
+CLAUDISH_NO_FAILOVER_HEADER = "x-claudish-no-failover"
+CLAUDISH_NO_FAILOVER_VALUE = "1"
+
+
+def _pool_default_headers(model_cfg: Any) -> dict[str, str]:
+    """Default headers of a model's pooled AsyncOpenAI client (#4740, #5531).
+
+    A thinking-off model (`thinking: false`) asks the hub for
+    `enable_thinking: false` on every call it serves (_get_invoke_kwargs,
+    sk_conversations._with_model_budget). When the hub cannot honour that on
+    the nominal model it must refuse rather than fail over to a model that
+    reasons anyway — hub log 21/12 22:48Z -> 22/12 20:26Z: 38 of 66
+    thinking-off sk-agent requests served by k3.1-pro ended `end_turn` with
+    `output_tokens: 0` (HTTP 200, no text, no tool call).
+    `x-claudish-no-failover: 1` (claudish#1839) pins the nominal: the request
+    is served or refused, and sk-agent's own fallback applies.
+
+    Declared headers (#4740: lane/seat attribution) are kept; an operator's
+    explicit header of the same name wins (matched case-insensitively).
+    """
+    headers = dict(model_cfg.default_headers or {})
+    if not model_cfg.thinking and not any(
+        name.lower() == CLAUDISH_NO_FAILOVER_HEADER for name in headers
+    ):
+        headers[CLAUDISH_NO_FAILOVER_HEADER] = CLAUDISH_NO_FAILOVER_VALUE
+    return headers
 
 
 class ClaudishHeaderCapture:
@@ -1510,8 +1539,9 @@ class SKAgentManager:
                         else 1
                     ),
                     # #4740: declared per-model headers (claudish lane/seat
-                    # attribution); None keeps the legacy client.
-                    default_headers=model_cfg.default_headers or None,
+                    # attribution); None keeps the legacy client. #5531: a
+                    # thinking-off model also pins the nominal (no failover).
+                    default_headers=_pool_default_headers(model_cfg) or None,
                 )
                 # #4844: per-call claudish response-header capture (envelope
                 # failover_notice / served_model) rides on this shared client
@@ -4797,6 +4827,66 @@ def _config_file_mtime_utc(config_path: Path) -> str | None:
         return None
 
 
+# What diagnostics() reports when requirements.txt is not beside the server.
+_CORE_DISTRIBUTIONS = ("semantic-kernel", "mcp", "openai", "httpx", "qdrant-client")
+
+
+def _dependency_state(
+    path: str | Path | None = None,
+) -> tuple[dict[str, str], list[dict[str, str]] | None]:
+    """Installed version of each library requirements.txt declares, and the
+    ones this environment does not satisfy (roo-extensions#5689).
+
+    A seat's environment is installed by hand once, then the file moves on.
+    PyMuPDF is imported when a PDF arrives, so a seat without it started,
+    reported healthy, and failed on every PDF — with five names hard-coded
+    here, none of them the missing one.
+
+    The second value is None when the file could not be read or parsed:
+    unknown, which is not the same as "nothing missing".
+    """
+    import importlib.metadata
+
+    def installed(name: str) -> str:
+        # A half-installed library (its folder without its METADATA) answers None
+        # with the standard finder and raises TypeError with importlib_metadata's,
+        # which a dependency installs in this process: both are UNREADABLE.
+        try:
+            return importlib.metadata.version(name) or "UNREADABLE"
+        except importlib.metadata.PackageNotFoundError:
+            return "NOT INSTALLED"
+        except Exception:
+            return "UNREADABLE"
+
+    try:
+        from packaging.requirements import Requirement
+
+        text = Path(path or Path(__file__).with_name("requirements.txt")).read_text(
+            encoding="utf-8"
+        )
+        declared = [
+            Requirement(line)
+            for line in (raw.split("#", 1)[0].strip() for raw in text.splitlines())
+            if line
+        ]
+    except (ImportError, OSError, ValueError):
+        return {name: installed(name) for name in _CORE_DISTRIBUTIONS}, None
+
+    versions: dict[str, str] = {}
+    unmet: list[dict[str, str]] = []
+    for req in declared:
+        if req.marker is not None and not req.marker.evaluate():
+            continue
+        found = versions[req.name] = installed(req.name)
+        if found in ("NOT INSTALLED", "UNREADABLE") or not req.specifier.contains(
+            found, prereleases=True
+        ):
+            unmet.append(
+                {"name": req.name, "required": str(req.specifier) or "any", "installed": found}
+            )
+    return versions, unmet
+
+
 def _open_conversation_capture() -> tuple[ClaudishHeaderCapture, Any]:
     """Conversation-wide capture scope (#5514), the counterpart of the
     per-call scope call_agent sets. Returns (capture, token).
@@ -5346,7 +5436,10 @@ async def review_pr(
         or REQUEST_CHANGES — or holding more `"verdict":` keys than decoded
         values; raw_response keeps its text, no response),
         auto_invoke_exhausted or empty_model_response (no output; with
-        tool_rounds, auto_invoke_limit, round_index, usage).
+        tool_rounds, auto_invoke_limit, round_index, usage; a tier >= 2
+        turn whose completion came back at completion_tokens=0 with no
+        tool call adds empty_agent — the turn failed typed instead of
+        returning "").
         Tiers 1-2 add: diff_chars (the size `gh` returned, before the marker
         rewrite and the cut), diff_truncated. On a cut diff a consumable
         `response` is returned only when the decoded verdict is explicitly
@@ -5617,6 +5710,9 @@ async def review_pr(
             # and under which ceiling.
             "truncated_agent",
             "max_tokens",
+            # #5531: a completion with completion_tokens=0 and no tool call
+            # names the agent that produced it.
+            "empty_agent",
         ):
             if key in result:
                 forwarded[key] = result[key]
@@ -6171,24 +6267,17 @@ async def diagnostics() -> str:
     """Report sk-agent health status for troubleshooting.
 
     Returns config status, model pool health, agent availability,
-    kernel state, dependency versions, and last init error (if any).
+    kernel state, dependency versions (and the declared ones this
+    environment does not satisfy), and last init error (if any).
     """
-    import importlib.metadata
-
     result: dict[str, Any] = {
         "status": "unknown",
         "config_path": CONFIG_PATH,
         "python": sys.version,
     }
 
-    # Dependency versions
-    deps = {}
-    for pkg in ("semantic-kernel", "mcp", "openai", "httpx", "qdrant-client"):
-        try:
-            deps[pkg] = importlib.metadata.version(pkg)
-        except importlib.metadata.PackageNotFoundError:
-            deps[pkg] = "NOT INSTALLED"
-    result["dependencies"] = deps
+    # Dependency versions, against what requirements.txt declares (#5689)
+    result["dependencies"], result["dependencies_unmet"] = _dependency_state()
 
     # Config check
     config_path = Path(CONFIG_PATH)
