@@ -677,10 +677,13 @@ class TestHelpers:
 # (measured outside the repo on vllm#627; frozen here at po-2028's request).
 #
 # These tests live in this file, not in a new ``test_config_*.py``, on
-# purpose: CI runs an explicit file list (``.github/workflows/ci.yml``, job
-# ``test-sk-agent``) and a file missing from it never runs — the stale assert
-# of ``test_inventory_validation.py`` sat red, unseen, for exactly that
-# reason.
+# purpose: CI lets pytest discover the test files, so a new file runs without
+# any workflow change (#5648 removed the explicit file list the job used to
+# carry — a file missing from it never ran, and the stale assert of
+# ``test_inventory_validation.py`` sat red, unseen, for exactly that reason).
+# A file stays out of the job when ``conftest.py`` excludes it
+# (``collect_ignore``), or when it sits in a directory pytest does not
+# descend into.
 
 TEMPLATE_PATH = Path(__file__).parent / "sk_agent_config.template.json"
 
