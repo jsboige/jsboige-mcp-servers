@@ -268,7 +268,7 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     expect(context).toMatchObject({ sqlstate: 'ECONNRESET' });
   });
 
-  test('a breaker skip is not traced: nothing reached the server', async () => {
+  test('#5616: a breaker skip is traced once per opening of the breaker, not once per call', async () => {
     mockClient.query.mockRejectedValue(Object.assign(new Error('connection reset by peer'), { code: 'ECONNRESET' }));
     const writer = createWriter({ maxRetries: 0 }); // one attempt per batch: 3 failures open the breaker
 
@@ -278,10 +278,15 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     expect(writer.getBreakerState(), 'breaker after 3 failures').toBe('OPEN');
     expect(loggerError).toHaveBeenCalledTimes(3);
 
-    await writer.upsertConversationOnly(conversationRow()); // skipped before any query
+    const firstSkip = await writer.upsertConversationOnly(conversationRow()); // skipped before any query
+    const secondSkip = await writer.upsertConversationOnly(conversationRow());
 
-    expect(loggerError).toHaveBeenCalledTimes(3);
-    expect(mockQuery).toHaveBeenCalledTimes(3);
+    expect(firstSkip).toEqual({ ok: false, reason: 'breaker-skip', detail: 'circuit breaker OPEN' });
+    expect(secondSkip).toEqual({ ok: false, reason: 'breaker-skip', detail: 'circuit breaker OPEN' });
+    expect(loggerError, 'ONE line per opening: the second skip adds none').toHaveBeenCalledTimes(4);
+    expect(tracedLine(3).tokens).toMatchObject({ label: 'upsertConversationOnly', reason: 'breaker-skip', rows: 'n/a' });
+    expect(tracedLine(3).message).toContain('circuit breaker OPEN');
+    expect(mockQuery, 'nothing reached the server').toHaveBeenCalledTimes(3);
   });
 
   test('a journal that cannot be written never replaces the outcome', async () => {
@@ -291,7 +296,11 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     });
     const writer = createWriter();
 
-    await expect(writer.upsertConversationOnly(conversationRow())).resolves.toBeUndefined();
+    await expect(writer.upsertConversationOnly(conversationRow())).resolves.toEqual({
+      ok: false,
+      reason: 'deterministic',
+      detail: expect.stringContaining('invalid byte sequence'),
+    });
 
     expect(writer.getMetrics().upsertsFailed, 'the failure is still counted').toBe(1);
     expect(fallbackLine()).toContain(
@@ -314,7 +323,11 @@ describe('a refused batch leaves one durable line (#5330)', () => {
     mockClient.query.mockRejectedValue(dataError());
 
     try {
-      await expect(writer.upsertMessages(messageRows(2))).resolves.toBeUndefined();
+      await expect(writer.upsertMessages(messageRows(2))).resolves.toEqual({
+        ok: false,
+        reason: 'deterministic',
+        detail: expect.stringContaining('invalid byte sequence'),
+      });
     } finally {
       if (hostnameBefore) readHostname.mockImplementation(hostnameBefore);
       else readHostname.mockReset();

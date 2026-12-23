@@ -9996,7 +9996,8 @@ export interface DashboardResult {
    * Before this field, a saturated dashboard could sit at 300 %+ for hours
    * with every append reporting plain success — the stall was only visible in
    * host-local logs. LLM failures are NOT here: they already surface via the
-   * message suffix and condenseDiagnostic.
+   * message suffix and condenseDiagnostic. Since #5143 a status `update` that
+   * carries the total over the threshold reports the same stall here.
    */
   condensationStalled?: 'lock-held' | 'unchanged-hash';
   /**
@@ -10007,6 +10008,8 @@ export interface DashboardResult {
    * réponse : elle va au journal de l'hôte et au `lastCondensedAt` de la
    * prochaine lecture. Délibérément absent sur le chemin synchrone
    * (`CONDENSE_DETACHED=0`) pour ne pas changer la forme du payload historique.
+   * Since #5143 a status `update` that crosses the threshold arms the same
+   * pass and sets this field too.
    */
   condensationDeferred?: true;
   /**
@@ -10504,7 +10507,7 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
             withFoldNote(foldNote,
-              handleWrite(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho)))
+              handleWrite(key, args, createIfNotExists, requestEcho)))
         );
       case 'append':
         // Serialized: prevents concurrent condensations producing duplicate archives
@@ -10519,7 +10522,7 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
         return withKeyLock(key, () =>
           withRedirectNote(retiredRedirectNote,
             withFoldNote(foldNote,
-              handleUpdate(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho)))
+              handleUpdate(key, args, createIfNotExists, requestEcho)))
         );
       case 'scrub':
         // #3584 (retrait) : même discipline read-modify-write sérialisée que write.
@@ -10595,7 +10598,7 @@ export async function roosyncDashboard(rawArgs: unknown): Promise<DashboardResul
           };
           const acquireAll = async (i: number): Promise<DashboardResult> => {
             if (i >= lockKeys.length) {
-              return handleMerge(key, args, resolvedMachineId, resolvedWorkspace, requestEcho);
+              return handleMerge(key, args, requestEcho);
             }
             return withAppendLockRequired(lockKeys[i], lockHolder, () => acquireAll(i + 1));
           };
@@ -11145,16 +11148,17 @@ async function handleWrite(
   key: string,
   args: DashboardArgs,
   createIfNotExists: boolean,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   if (!args.content) {
     throw new Error('content est requis pour action=write');
   }
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   const content = args.content;
 
@@ -11390,15 +11394,18 @@ async function handleAppend(
   let preemptiveCondenseMs = 0;
   let reactiveCondenseMs = 0;
   let writeMs = 0;
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   // ms#1339 — l'attribution dérivée du process hôte n'est plus silencieuse :
   // l'ack la porte, l'émetteur la voit au moment du geste.
   const authorResolution = args.author
     ? undefined
-    : `process-default: ${resolvedMachineId}|${resolvedWorkspace}`;
+    : `process-default: ${author.machineId}|${author.workspace}`;
 
   // #3459: refuser de créer un dashboard fantôme quand le magasin est absent.
   // createIfNotExists est un piège actif ici : l'appliquer écrit un fichier
@@ -12604,10 +12611,14 @@ type SweepArmResult =
  * verdict : le [WARN] qui suit rapporte ce refus au lieu de promettre un
  * append qui ne viendra pas. Jamais un throw — une panne de l'armeur ne doit
  * pas faire perdre le [WARN].
+ *
+ * Second appelant (#5143) : handleUpdate, quand un `update` de statut porte le
+ * total au-dessus du seuil. `holderOverride` nomme le siège appelant comme
+ * l'append le fait de son `author` ; le sweep, lui, garde son siège `rsm`.
  */
-async function sweepArmCondensePass(key: string): Promise<SweepArmResult> {
+async function sweepArmCondensePass(key: string, holderOverride?: CondenseLockInfo): Promise<SweepArmResult> {
   const machineId = process.env.ROOSYNC_MACHINE_ID || 'unknown';
-  const holder: CondenseLockInfo = {
+  const holder: CondenseLockInfo = holderOverride ?? {
     machineId,
     workspace: 'rsm',
     pid: process.pid,
@@ -13452,8 +13463,6 @@ export function preDeleteUnreadableArchiveName(key: string, now: string): string
 async function handleMerge(
   key: string,
   args: DashboardArgs,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   // Gardes pures (mergeGuardRefusal) déjà passées par le dispatcher AVANT les
@@ -13461,9 +13470,12 @@ async function handleMerge(
   // asymétrie PG impossible.
   const sourceKey = String(args.sourceKey ?? '').trim();
   const deleteSource = args.deleteSource !== false; // défaut: true
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   const base: Pick<DashboardResult, 'action' | 'key' | 'type' | 'request'> = {
     action: 'merge',
@@ -15022,13 +15034,11 @@ async function handleUpdate(
   key: string,
   args: DashboardArgs,
   createIfNotExists: boolean,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   const section = args.section ?? 'status';
   if (section === 'pinned') {
-    return handleUpdatePinned(key, args, createIfNotExists, resolvedMachineId, resolvedWorkspace, requestEcho);
+    return handleUpdatePinned(key, args, createIfNotExists, requestEcho);
   }
   if (section !== 'status') {
     if (section === 'intercom') {
@@ -15048,9 +15058,12 @@ async function handleUpdate(
   }
 
   const mode = args.mode ?? 'replace';
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   const content = args.content;
 
@@ -15129,6 +15142,32 @@ async function handleUpdate(
   // #1791 (parité write) : auto-register heartbeat, fire-and-forget
   recordRooSyncActivityAsync('dashboard-write', { key, type: args.type, action: 'update' });
 
+  // #5143 — an `update` of the status that carries the total past the
+  // condensation threshold arms the same detached pass as an append, with the
+  // same locks (condense lock, dead-pass relaunch, #2464 hash skip). The
+  // trigger used to live in handleAppend alone: a status growing by `update`
+  // could reach the cap without any archive (machine-myia-po-2027, 97.7 % for
+  // 72 h, 05/12 — its status had grown to 13 990 chars, 0 archive).
+  let condensationArm: SweepArmResult | undefined;
+  if (estimateDashboardSize(dashboard) >= PREEMPTIVE_CONDENSE_THRESHOLD_BYTES) {
+    condensationArm = await sweepArmCondensePass(key, {
+      machineId: author.machineId,
+      workspace: author.workspace,
+      pid: process.pid,
+      acquiredAt: new Date().toISOString()
+    });
+  }
+  const condensationStalled: 'lock-held' | 'unchanged-hash' | undefined =
+    condensationArm && !condensationArm.armed
+      && (condensationArm.reason === 'lock-held' || condensationArm.reason === 'unchanged-hash')
+      ? condensationArm.reason
+      : undefined;
+  const condensationNote = condensationArm
+    ? (condensationArm.armed
+        ? ` — au-dessus du seuil de condensation (${Math.round(PREEMPTIVE_CONDENSE_THRESHOLD_BYTES / 1024)} Ko) : passe détachée planifiée (#5143), issue au journal de l'hôte`
+        : ` — au-dessus du seuil de condensation : passe NON lancée — ${sweepArmRefusalText(condensationArm)}`)
+    : '';
+
   return {
     success: true,
     action: 'update',
@@ -15136,7 +15175,9 @@ async function handleUpdate(
     type: args.type!,
     request: requestEcho,
     sizes: buildSizes(dashboard),
-    message: `Section 'status' mise à jour (${mode}) pour dashboard '${key}'`
+    ...(condensationArm?.armed ? { condensationDeferred: true as const } : {}),
+    ...(condensationStalled ? { condensationStalled } : {}),
+    message: `Section 'status' mise à jour (${mode}) pour dashboard '${key}'${condensationNote}`
   };
 }
 
@@ -15154,8 +15195,6 @@ async function handleUpdatePinned(
   key: string,
   args: DashboardArgs,
   createIfNotExists: boolean,
-  resolvedMachineId: string,
-  resolvedWorkspace: string,
   requestEcho: DashboardRequestEcho
 ): Promise<DashboardResult> {
   const refuse = (message: string, extra?: Partial<DashboardResult>): DashboardResult => ({
@@ -15191,9 +15230,12 @@ async function handleUpdatePinned(
     }
   }
 
+  // #5236 — without `author`, the stamp is the seat that CALLS (machine and
+  // workspace of this process), never the dashboard being written to: a lane
+  // posting on another lane's dashboard must not sign as that lane.
   const author: Author = args.author ?? {
-    machineId: resolvedMachineId,
-    workspace: resolvedWorkspace
+    machineId: getLocalMachineId(),
+    workspace: getLocalWorkspaceId()
   };
   // The block belongs to the `author` lane (already gated by
   // assertStampsMachine for a non-local machine — update is a stamping action).
@@ -15204,8 +15246,12 @@ async function handleUpdatePinned(
   if (content !== raw) {
     logger.warn('[DASHBOARD-REDACTION] secret masqué à la publication (#3584, pinned)', { key, lane });
   }
-  const actorTag = author.machineId !== resolvedMachineId || author.workspace !== resolvedWorkspace
-    ? `actor:${resolvedMachineId}:${resolvedWorkspace}`
+  // The actor is tagged only when it writes on behalf of a lane that is not
+  // its own. #5236: without `author` the author IS this seat, so no tag — the
+  // comparison used to read the TARGET dashboard and, now that the default
+  // author is the caller, would have tagged a lane as its own actor.
+  const actorTag = author.machineId !== getLocalMachineId() || author.workspace !== getLocalWorkspaceId()
+    ? `actor:${getLocalMachineId()}:${getLocalWorkspaceId()}`
     : undefined;
 
   const write = () => writePinnedBlock({

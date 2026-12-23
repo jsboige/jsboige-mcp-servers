@@ -127,7 +127,16 @@ Paths are relative to `servers/roo-state-manager/`.
 - Only three dashboard types exist: `global`, `machine`, `workspace`.
 - If a response contains `written to file:`, use the Read tool on that file path.
 - Auto-condensation runs at 92% of the budget; the manual `condense` action was removed —
-  no manual condense is needed.
+  no manual condense is needed. A status `update` that carries the total past that threshold
+  arms the same detached pass as an `append` (#5143; `condensationDeferred: true` in the
+  response, same condense lock, `condensationStalled: "lock-held"` when the lock is held);
+  when the retained window is already full the message says so and only a shorter status
+  brings the key back down. The status is bounded, not a journal: keep it short, cycle
+  entries go to the intercom through `append`.
+- `author` (#5236): when omitted on `append`, `write`, `update` or `merge`, the write is
+  stamped with the seat that calls (`ROOSYNC_MACHINE_ID`, local workspace) — never with the
+  dashboard it targets. An explicit `author` keeps priority, and an `append` ack names the
+  derived identity in `authorResolution` (`process-default: <machine>|<workspace>`).
 - `merge` is the only key-repair operation for fork/twin keys (roo-extensions#3537
   §6.2): pass the raw `sourceKey` exactly as listed by `action=list` (for example
   `machine-myia-po-2025 (1)`). It writes BOTH artifacts (GDrive file + PG): the intercom
@@ -210,7 +219,8 @@ Paths are relative to `servers/roo-state-manager/`.
 - `probe_code_index` (#4736 P1): resolves the collections `codebase_search` serves for a
   workspace and returns `points_count` plus the vector config; never writes.
 - `index_code_ws` (#4736 P3): Zoo-parity point ids, stale-point purge by id-set
-  difference, per-file hash cache, mono-writer sentinel.
+  difference, per-file hash cache, mono-writer sentinel. A block already stored under the
+  same id with the same content is kept, not embedded again (`chunks_reused`, #5671).
 - `ws_refresh_status` (#4736 P4): read-only — whether the HEAD-poll refresh loop
   is armed in this host, its announced delay, and the persisted per-seat state;
   never writes.
@@ -348,9 +358,21 @@ Paths are relative to `servers/roo-state-manager/`.
   remapped, not billed).
 - `reqN` is reset to zero at every process start banner.
 - `[resp]`/`[ttft]` lines carry no `machine=`: the counts are request-based.
+- Histogram source (#5175): it counts the `[Request]` lines — EXCEPT on a relay seat (or a
+  window where `[Request]` lines cover less than half of the `[ttft]` responses). It then
+  counts the `[ttft]` lines, one per served response, per bucket and per requested model as
+  logged, and its header names the line counted (`counted lines: [ttft] relayed responses —
+  NOT [Request]`). The interactive/cron split is then marked `NOT MEASURABLE` — the
+  `[Request]` sample is partial, not a measured share (measured 06/12 on po-2024: 265
+  `[Request]` for 7 227 `[ttft]` over 24 h, 17 of 24 hours with zero `[Request]`).
 - Zero request on a reachable container = a NOMINAL silent sidecar, NOT an outage — EXCEPT:
-  - (a) rotated corpus: docker serves the old file to `--since` without warning; the tool
-    then probes with `--tail` and returns UNKNOWN rather than a false NOMINAL or a false GAP;
+  - (a) rotated corpus (#5142): docker serves the old file to `--since` without warning; the
+    tool re-reads the CURRENT file itself with a bounded `--tail` ladder (1 000 → 300 → 100
+    lines — measured 15/12 on po-2024: `--tail 1 000` returned 133 952 B while `--tail
+    5 000` returned 0 B), filters by timestamp on the requested window, discards the rotated
+    corpus and states the window actually covered (`CORPUS SOURCE (#5142)`). UNKNOWN is
+    kept for a current file the ladder could not read at all — never a false NOMINAL or a
+    false GAP;
   - (b) sidecar in RELAY mode (#4769): it forwards to the hub and writes NO `[Request]` line
     (routing happens on the hub). The tool detects it — the switch `[Relay] … relay resumed`
     / `→ AUTONOMOUS`, and a `[ttft]` flow without `[Request]`; the per-request fallback

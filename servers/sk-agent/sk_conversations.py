@@ -170,6 +170,61 @@ def _truncated(
     return CompletionTruncated(str(name), _completion_usage(response), max_tokens)
 
 
+class EmptyCompletion(RuntimeError):
+    """A turn's completion produced nothing at all (#5531).
+
+    Hub log 21/12 22:48Z -> 22/12 20:26Z: 38 of the 66 thinking-off sk-agent
+    completions the hub failed over to k3.1-pro ended `end_turn` with
+    `output_tokens: 0` — HTTP 200, no text, no tool call. That completion is
+    a failed round, never a response: once its recovery turn answers the
+    same way, the turn fails typed instead of handing "" to the next agent
+    or returning it as the answer.
+    """
+
+    def __init__(
+        self,
+        agent: str,
+        usage: dict[str, int] | None = None,
+        stage: str = "first",
+    ):
+        self.agent = agent
+        self.usage = usage
+        self.stage = stage
+        details = ["completion_tokens=0", "no tool call"]
+        if stage == "recovery":
+            details.append("after recovery")
+        if usage is not None and usage.get("prompt_tokens") is not None:
+            details.append(f"prompt_tokens={usage['prompt_tokens']}")
+        super().__init__(
+            f"agent '{agent}' completion produced no output "
+            f"({', '.join(details)})"
+        )
+
+
+def _zero_output(
+    response: Any, fallback_agent: str, stage: str = "first"
+) -> EmptyCompletion | None:
+    """The typed error for a completion with zero output tokens, else None.
+
+    Measured shape (#5531): finish_reason stop, HTTP 200, `output_tokens: 0`,
+    no text and no tool call. Only a MEASURED zero is classified — a response
+    without usage metadata (or a provider that does not report it) keeps the
+    legacy empty-text path. A completion carrying a tool call or a text is not
+    empty output, whatever its usage says (a provider that reports the prompt
+    alone reads as zero here).
+    """
+    if response is None or str(getattr(response, "content", None) or "").strip():
+        return None
+    items = getattr(response, "items", None) or []
+    if any(isinstance(item, FunctionCallContent) for item in items):
+        return None
+    usage = _completion_usage(response)
+    if usage is None or usage.get("completion_tokens") != 0:
+        return None
+    name = getattr(response, "name", None) or fallback_agent
+    return EmptyCompletion(str(name), usage, stage)
+
+
 def _apply_max_tokens(settings: Any, max_tokens: int | None) -> int | None:
     """Bound a turn's output budget by the conversation's ceiling (#5514).
 
@@ -294,6 +349,9 @@ async def _invoke_turn(
     )
     if fail_fast and truncation is not None:
         raise truncation
+    empty = _zero_output(last_response, getattr(agent, "name", "") or "", "recovery")
+    if empty is not None:
+        raise empty
     return text
 
 
@@ -490,7 +548,7 @@ class ConversationRunner:
         return result
 
     def _describe_conversation(self, conv: ConversationConfig) -> dict:
-        return {
+        info = {
             "id": conv.id,
             "description": conv.description,
             "type": conv.type,
@@ -499,6 +557,10 @@ class ConversationRunner:
             "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
             "max_tokens": conv.max_tokens,
         }
+        err = getattr(conv, "config_error", None)
+        if isinstance(err, str) and err:
+            info["config_error"] = err
+        return info
 
     async def run(
         self,
@@ -545,6 +607,9 @@ class ConversationRunner:
                         "error": f"conversation_spec base '{base_id}' not found",
                         "details": [f"available conversations: {available}"],
                     }
+                rejected = self._config_error_gate(base_conv)
+                if rejected is not None:
+                    return rejected
             try:
                 conv_config = resolve_conversation_spec(self.config, spec, base_conv)
             except SpecError as exc:
@@ -561,6 +626,9 @@ class ConversationRunner:
                 return {
                     "error": f"Conversation '{conversation_id}' not found. Available: {available}"
                 }
+            rejected = self._config_error_gate(conv_config)
+            if rejected is not None:
+                return rejected
 
         max_rounds = options.get("max_rounds", conv_config.max_rounds)
         if spec_applied:
@@ -707,6 +775,17 @@ class ConversationRunner:
                 result["usage"] = e.usage
             if e.max_tokens is not None:
                 result["max_tokens"] = e.max_tokens
+        except EmptyCompletion as e:
+            # #5531: a completion with completion_tokens=0 and no tool call is
+            # a failed round, never a response — typed and returned with the
+            # agent that produced it and the usage of the dead completion.
+            result = {
+                "error": str(e),
+                "error_code": "empty_model_response",
+                "empty_agent": e.agent,
+            }
+            if e.usage is not None:
+                result["usage"] = e.usage
         except Exception as e:
             log.exception("Conversation '%s' failed", conv_config.id)
             result = {"error": str(e)}
@@ -768,6 +847,28 @@ class ConversationRunner:
 
         # Check built-in presets
         return PRESETS.get(cid)
+
+    def _config_error_gate(
+        self, conv_config: ConversationConfig
+    ) -> dict[str, Any] | None:
+        """Refuse a conversation whose config entry was rejected at parse (#5577).
+
+        ``_parse_config`` isolates a malformed conversation instead of failing
+        the whole load (same pattern as agents, #1748), so the entry stays in
+        the list — and must never run. Naming the rejected conversation keeps
+        the blast radius at "this conversation".
+        """
+        err = getattr(conv_config, "config_error", None)
+        if not isinstance(err, str) or not err:
+            return None
+        return {
+            "error": (
+                f"conversation '{conv_config.id}' is not runnable: its "
+                f"configuration entry was rejected ({err})"
+            ),
+            "config_error": True,
+            "conversation_id": conv_config.id,
+        }
 
     async def _resolve_conversation_agents(
         self,
@@ -1069,6 +1170,9 @@ class ConversationRunner:
         steps = []
         final_response = ""
         async for message in chat.invoke():
+            empty = _zero_output(message, getattr(message, "name", None) or "")
+            if empty is not None:
+                raise empty
             step = {
                 "agent": message.name or str(message.role),
                 "content": str(message.content) if message.content else "",
@@ -1180,8 +1284,8 @@ class ConversationRunner:
 
         steps = []
         for r in results:
-            if isinstance(r, CompletionTruncated):
-                raise r  # a truncated completion fails the conversation (#5514)
+            if isinstance(r, (CompletionTruncated, EmptyCompletion)):
+                raise r  # a truncated or zero-output completion fails the conversation
             if isinstance(r, Exception):
                 steps.append({"agent": "error", "response": str(r)})
             else:
@@ -1218,7 +1322,10 @@ def build_run_conversation_description(config: SKAgentConfig) -> str:
     # Config conversations
     for conv in config.conversations:
         agent_list = ", ".join(conv.agents)
-        lines.append(f"  - {conv.id}: {conv.description} ({agent_list}) [{conv.type}]")
+        line = f"  - {conv.id}: {conv.description} ({agent_list}) [{conv.type}]"
+        if getattr(conv, "config_error", None):
+            line += " [rejected at load]"
+        lines.append(line)
 
     # Built-in presets not overridden
     config_ids = {c.id for c in config.conversations}

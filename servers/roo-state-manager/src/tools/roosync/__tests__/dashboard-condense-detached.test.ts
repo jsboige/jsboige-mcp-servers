@@ -1124,4 +1124,153 @@ describe('condensation détachée de la réponse d\'append (#4527)', () => {
     expect(second.condensationStallSweepArmed).toBe(true);
     await awaitDetachedCondense(key);
   });
+
+  // ─── #5143 — un `update` de statut qui franchit 92 % planifie la passe ─────
+  //
+  // Mesuré po-2026 05/12 : `machine-myia-po-2027` à 97,7 % depuis 72 h — son
+  // statut grossissait par `update` (13 990 caractères), 0 archive. Le bloc
+  // CONDENSE-AFTER ne vivait que dans handleAppend : ai-01 (23/12) a tranché
+  // pour armer la même passe détachée, mêmes verrous, sur un `update` qui
+  // porte le total au-dessus du seuil.
+
+  /**
+   * Remplit SOUS le seuil à ~100 octets près, puis construit un statut qui le
+   * fait franchir SANS dépasser 200 caractères : sous ce plancher, le garde
+   * « jamais pire que l'entrée » (#3962, `isModelFailureStatus`) ne protège pas
+   * l'ancien statut, donc le statut court rendu par le LLM mocké est accepté
+   * tel quel. Un statut qui franchit à lui seul ferait ~6 Ko, et la réponse
+   * mockée (29 car.) serait rejetée `too-short` : l'archive aurait lieu, pas le
+   * statut régénéré.
+   */
+  async function populateJustBelowThreshold(): Promise<{ key: string; crossing: string }> {
+    const initial = 'STATUT INITIAL #5143';
+    const w = await roosyncDashboard({
+      action: 'write',
+      type: 'workspace',
+      content: initial,
+      createIfNotExists: true,
+    });
+    const key = w.key;
+    const target = PREEMPTIVE_THRESHOLD - 100;
+    let estimated = 200 + Buffer.byteLength(initial, 'utf8');
+    const count = 40;
+    for (let i = 0; i < count; i++) {
+      const prefix = `FILL ${i}: `;
+      const budget = target - estimated;
+      const contentLen = Math.max(10, Math.floor(budget / (count - i)) - 110 - Buffer.byteLength(prefix, 'utf8'));
+      const content = `${prefix}${'x'.repeat(contentLen)}`;
+      await roosyncDashboard({ action: 'append', type: 'workspace', content, tags: ['INFO'] });
+      estimated += 110 + Buffer.byteLength(content, 'utf8');
+    }
+    const token = 'UPDATE-CROISEMENT-5143';
+    const prefixLen = Buffer.byteLength(`${token}: `, 'utf8');
+    const crossingLen = (PREEMPTIVE_THRESHOLD - estimated) + Buffer.byteLength(initial, 'utf8') + 30;
+    return { key, crossing: `${token}: ${'y'.repeat(crossingLen - prefixLen)}` };
+  }
+
+  it('#5143 un update de statut, SEUL, fait franchir le seuil → passe détachée planifiée puis condensée (critère de fermeture)', async () => {
+    const { key, crossing } = await populateJustBelowThreshold();
+    const token = 'UPDATE-CROISEMENT-5143';
+    // Le statut de franchissement reste sous le plancher du garde too-short.
+    expect(Buffer.byteLength(crossing, 'utf8')).toBeLessThan(200);
+
+    const result = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: crossing,
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.condensationDeferred).toBe(true);
+    expect(result.message).toContain('#5143');
+    // Marqueur durable posé au départ de la passe, comme pour l'append.
+    expect(condenseHealthMocks.markCondenseAttempt).toHaveBeenCalledWith(key, expect.stringMatching(/\S/));
+
+    await awaitDetachedCondense(key);
+
+    // La passe a réellement tourné : statut régénéré par le LLM, et le
+    // dashboard est repassé sous le seuil (les messages archivés ont quitté la
+    // fenêtre vivante).
+    expect(llmCalls).toBeGreaterThan(0);
+    expect(await readStatusSection(key)).toContain(LLM_STATUS);
+    const raw = await readFile(getDashboardFilePath(key), 'utf8');
+    expect(raw).not.toContain(token);
+  });
+
+  it('#5143 un update qui laisse le total sous le seuil n\'arme rien', async () => {
+    const { key } = await populateBelowThreshold();
+    const result = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: 'statut court, sous le seuil',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.condensationDeferred).toBeUndefined();
+    expect(result.condensationStalled).toBeUndefined();
+    expect(result.message).not.toContain('#5143');
+    expect(condenseHealthMocks.markCondenseAttempt).not.toHaveBeenCalled();
+    await awaitDetachedCondense(key);
+    expect(llmCalls).toBe(0);
+  });
+
+  it('#5143 update au-dessus du seuil mais fenêtre conservée pleine → refus window-full nommé, aucune passe', async () => {
+    const bigStatus = `S`.repeat(47.5 * 1024);
+    const w = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: bigStatus,
+    });
+    expect(w.success).toBe(true);
+
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: `${bigStatus} `,
+    });
+
+    expect(r.success).toBe(true);
+    expect(r.condensationDeferred).toBeUndefined();
+    expect(r.condensationStalled).toBeUndefined();
+    expect(r.message).toContain('fenêtre conservée déjà pleine');
+    expect(r.message).toContain('seule une réduction du statut');
+    expect(condenseHealthMocks.markCondenseAttempt).not.toHaveBeenCalled();
+    await awaitDetachedCondense(w.key);
+    expect(llmCalls).toBe(0);
+  });
+
+  it('#5143 update au-dessus du seuil, verrou condense tenu par un autre → condensationStalled lock-held, pas de passe', async () => {
+    const { key, crossing } = await populateJustBelowThreshold();
+    mocks.acquireDashboardSharedLock.mockImplementation(
+      async (_lockKey: string, _holder: string, _ttl: number, opts?: { holderLiveness?: string }) => {
+        if (opts) opts.holderLiveness = 'alive';
+        return 'held';
+      }
+    );
+    const acquiredAt = new Date(Date.now() - 60_000).toISOString();
+    mocks.readDashboardSharedLock.mockResolvedValue({
+      holder: { machineId: 'myia-web2', workspace: 'roo-extensions', pid: 15972, acquiredAt },
+      acquiredAt,
+      ageMs: 60_000,
+    });
+
+    const r = await roosyncDashboard({
+      action: 'update',
+      type: 'workspace',
+      section: 'status',
+      content: crossing,
+    });
+
+    expect(r.success).toBe(true);
+    expect(r.condensationDeferred).toBeUndefined();
+    expect(r.condensationStalled).toBe('lock-held');
+    expect(r.message).toContain('verrou condense détenu');
+    expect(condenseHealthMocks.markCondenseAttempt).not.toHaveBeenCalled();
+    await awaitDetachedCondense(key);
+    expect(llmCalls).toBe(0);
+  });
 });

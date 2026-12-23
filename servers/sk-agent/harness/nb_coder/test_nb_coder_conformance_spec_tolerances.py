@@ -633,6 +633,36 @@ def test_declared_gap_masks_the_named_difference_only(tmp_path):
     assert b2["spec_masked"] == []
 
 
+@pytest.mark.parametrize("tail", ["", "Total : 3\n"])
+def test_a_declared_gap_is_read_on_a_line_only_rust_shows_as_a_banner(tmp_path, tail):
+    """CoursIA#33923 cellule 2 : la ligne Rust est exactement la forme declaree, mais la
+    porte la retirait comme banniere d'environnement et comparait le jumeau a rien."""
+    ref, dec = "Pret : numpy + matplotlib", "Pret : Rust, bibliothèque standard seule"
+    assert nbci.drop_leading_env_banner(ref + "\n")[1] == 0
+    assert nbci.drop_leading_env_banner(dec + "\n")[1] == 1
+    spec = _spec(f"| 1 | ligne d'environnement | écart déclaré | `{ref}` devient `{dec}` |\n")
+
+    def build(name, rust):
+        wt = _repo(tmp_path / name, [_md(), _code([_stream(ref + "\n" + tail)])],
+                   [_md(), _code([_stream(rust)])])
+        return wt, nbci.build_conformance_entry(wt, RS, PY, spec_body=spec, spec_ref="#33923")
+
+    wt, good = build("good", dec + "\n" + tail)
+    assert good["divergences"] == []
+    # du texte reste : il est mesure ; rien ne reste : le contrat est cite
+    assert (len(good["spec_masked"]), len(good["spec_absent"])) == ((1, 0) if tail else (0, 1))
+    if tail:
+        _assert_checker_reads_back(wt, good)
+    else:
+        assert dec in good["spec_absent"][0]["reason"]
+    # une autre banniere que la forme declaree reste refusee
+    _, other = build("other", "Rust, bibliothèque standard seule\n" + tail)
+    assert [d["cell"] for d in other["divergences"]] == [1] and other["spec_masked"] == []
+    if tail:
+        _, wrong = build("wrong", dec + "\nTotal : 4\n")
+        assert "n'est pas la seule différence" in wrong["divergences"][0]["text"]
+
+
 def test_masked_cell_is_written_in_the_yaml_with_its_reason(tmp_path):
     yaml = pytest.importorskip("yaml")
     spec = _spec(_ROW_NON_COMPARABLE)
@@ -1474,3 +1504,22 @@ def test_a_rust_only_literal_missing_from_rust_is_named(tmp_path):
         "rust_only : «   OpenSpiel non requis : exploitabilite locale » est absent "
         "côté Rust")
     assert b["spec_masked"] == []
+
+
+GAP_ELSEWHERE = _spec("| 1 | chemin | écart déclaré | `out/a` au lieu de `out\\a`, une seule ligne concernée |\n")
+
+
+@pytest.mark.parametrize("py_head,rs_head", [
+    ("", "Rust, bibliothèque standard seule\n"),
+    ("NumPy 2.5.2 | matplotlib 3.10.8\n", ""),
+    ("NumPy 2.5.2 | matplotlib 3.10.8\n", "Rust, bibliothèque standard seule\n"),
+    ("", ""),
+])
+def test_a_declared_gap_on_another_line_leaves_the_banner_out(tmp_path, py_head, rs_head):
+    """The row names a form of the SECOND line: a banner on one side only is still dropped."""
+    wt = _repo(tmp_path,
+               [_md(), _code([_stream(py_head + "Total : 3\nfichier out\\a\nfin\n")])],
+               [_md(), _code([_stream(rs_head + "Total : 3\nfichier out/a\nfin\n")])])
+    e = nbci.build_conformance_entry(wt, RS, PY, spec_body=GAP_ELSEWHERE, spec_ref="#1")
+    assert e["divergences"] == []
+    assert len(e["spec_masked"]) == 1 and not e["spec_absent"]

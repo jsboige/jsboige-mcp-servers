@@ -18,6 +18,7 @@ import {
   getUnifiedStoreWriter,
   resetWriterInstance,
   readMessageAppendCounters,
+  readWriteOutcomeCounters,
 } from '../writer-factory.js';
 import { NullUnifiedStoreWriter } from '../UnifiedStoreWriter.js';
 import { PgUnifiedStoreWriter } from '../PgUnifiedStoreWriter.js';
@@ -344,5 +345,37 @@ describe('writer-factory — readMessageAppendCounters (#5278)', () => {
     expect(readMessageAppendCounters()).toEqual({
       anchored: 0, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0, holeHeld: 0,
     });
+  });
+});
+
+describe('writer-factory — readWriteOutcomeCounters (#5616)', () => {
+  beforeEach(() => {
+    resetWriterInstance();
+    vi.unstubAllEnvs();
+    clearUnifiedStoreEnv();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    resetWriterInstance();
+  });
+
+  test('reads the singleton WITHOUT creating it, and is null for the Null writer', () => {
+    expect(readWriteOutcomeCounters()).toBeNull();
+    getUnifiedStoreWriter();
+    expect(readWriteOutcomeCounters()).toBeNull();
+  });
+
+  test('reports upsertsFailed and lastErrorTs of the live PG writer (lastErrorTs null before any failure)', () => {
+    vi.stubEnv('UNIFIED_STORE_PG_URL', 'postgres://u:p@host/db');
+    const writer = getUnifiedStoreWriter();
+    expect(readWriteOutcomeCounters()).toEqual({ upsertsFailed: 0, lastErrorTs: null });
+
+    const metrics = (writer as unknown as { metrics: { upsertsFailed: number; lastErrorTs?: string } }).metrics;
+    metrics.upsertsFailed = 3;
+    metrics.lastErrorTs = '2026-12-22T20:00:00.000Z';
+    expect(readWriteOutcomeCounters()).toEqual({ upsertsFailed: 3, lastErrorTs: '2026-12-22T20:00:00.000Z' });
   });
 });

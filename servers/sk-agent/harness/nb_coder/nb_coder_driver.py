@@ -13212,6 +13212,55 @@ def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
     return pr_revision
 
 
+# What `run_revision` can answer before any work on a resumed grain: "retry later". Each
+# one leaves a launch record that replaces the record being resumed. All but the capacity
+# gate's carry a detail (`:check`, `:#<pr>`, `:reset=<epoch>`), hence the prefixes.
+_PREWORK_DEFERRAL_PREFIXES = (CLAIM_TIMEOUT_VERDICT, CLAIM_IMPLICIT_VERDICT,
+                              CLAIM_GUARD_TRANSIENT_VERDICT, GITHUB_LIMIT_VERDICT,
+                              WORKTREE_TIMEOUT_VERDICT)
+
+
+def put_off_before_work(rec: dict) -> bool:
+    """True for a launch that ended on "retry later" without a model call.
+
+    The capacity gate is matched exactly: with a detail (`deferred-by-capacity-gate: …`) it
+    refused a call in the middle of a run. The other verdicts can also end a run that has
+    worked (GitHub's bucket at the push), hence the look at `calls`."""
+    verdict = str(rec.get("verdict") or "")
+    return verdict == "deferred-by-capacity-gate" or (
+        verdict.startswith(_PREWORK_DEFERRAL_PREFIXES) and not rec.get("calls"))
+
+
+def record_behind_deferrals(trace: Path, prior: dict) -> tuple[Path, dict]:
+    """The record a `--verify-from` resume was answering when it was put off before work.
+
+    23/12 (CoursIA#33897): the verifier crashed, the scheduler resumed the grain, the
+    capacity gate refused that launch, and the next one read the refusal's own record:
+    `refused-verify-not-crashed:deferred-by-capacity-gate`, the build lost although nothing
+    had judged it. The refusal names the record it was resuming: its `trace`, or `kept_as`
+    when the trace was the launch record itself. A chain that cannot be followed returns
+    the record it stopped at, which the caller refuses as before."""
+    seen = {trace.resolve()}
+    while put_off_before_work(prior):
+        link = prior.get("revised_from") or {}
+        if link.get("mode") not in ("verify", "pr"):
+            break
+        named = Path(str(link.get("trace") or ""))
+        overwritten = named.name == f"issue-{prior.get('issue')}.json"
+        source = Path(str(link.get("kept_as") or "")) if overwritten else named
+        if source.resolve() in seen or not source.is_file():
+            break
+        seen.add(source.resolve())
+        try:
+            behind = json.loads(source.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            break
+        if not isinstance(behind, dict):
+            break
+        trace, prior = source, behind
+    return trace, prior
+
+
 async def run_revision(args, rec: dict) -> dict:
     """--revise-from <issue-N.json> / --verify-from <issue-N.json>: resume a grain without
     re-paying plan and build (IT08 #27460: 22.9 min and 4 calls already spent). Fail-closed
@@ -13241,6 +13290,8 @@ async def run_revision(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-revise-trace-missing:{trace_p}"
         return rec
     prior = json.loads(trace_p.read_text(encoding="utf-8"))
+    if resume_from:
+        trace_p, prior = record_behind_deferrals(trace_p, prior)
     rec["revised_from"] = {"trace": str(trace_p), "verdict": prior.get("verdict"),
                            "started": prior.get("started"),
                            "mode": "verify" if resume_from else "revise"}

@@ -3074,6 +3074,10 @@ def _spec_absent_reason(kind: str, cell: int, row: dict, spec_ref: str | None) -
     """The `absent:` motif of a spec-declared Rust side: it QUOTES the spec row
     so a reviewer reads the contract, not a bare skip."""
     at = f"{spec_ref}, " if spec_ref else ""
+    if kind == "declared_gap":
+        return (f"ecart declare par la spec ({at}Tolerances, cellule {cell}), seule difference"
+                " entre les deux textes : "
+                + " ; ".join(s for s in (row.get("tolerance"), row.get("compare")) if s))
     if kind == "duration":
         return (f"durees en presence seule (spec {at}Tolerances, cellule {cell}) : "
                 f"{row.get('tolerance') or ''}".rstrip(" :"))
@@ -3268,6 +3272,20 @@ def _mask_declared_gap(py: str, rs: str, row: dict) -> tuple[
     cls = f"(?:{re.escape(dec)}|{re.escape(ref)})"
     return ([(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(ref), py)],
             [(mm.start(), mm.end(), cls) for mm in re.finditer(re.escape(dec), rs)], None)
+
+
+def _declared_gap_holds(py: str, rs: str, rows: list[dict]) -> bool:
+    """Every mask row of the segment is a declared gap, and the Rust text is the Python one
+    with that substitution alone."""
+    return (all(_spec_one_row_kind(r) == "declared_gap" for r in rows)
+            and not _spec_mask(py.replace("\r\n", "\n"), rs.replace("\r\n", "\n"), rows)[2])
+
+
+def _declared_gap_names(head: str, rows: list[dict]) -> bool:
+    """A declared-gap row names a form written in `head`, the banner lines just dropped."""
+    return any(lit in head for r in rows if _spec_one_row_kind(r) == "declared_gap"
+               for lit in _BACKTICKED_RE.findall(
+                   " ".join((r.get("compare") or "", r.get("tolerance") or ""))))
 
 
 def _declared_literals(row: dict) -> list[str]:
@@ -4039,6 +4057,16 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
         rs_full = rs_out.get(i) or ""
         py_txt, py_banners, py_off = drop_leading_env_banner(py_out[i])
         rs_txt, rs_banners, rs_off = drop_leading_env_banner(rs_full)
+        if bool(py_banners) != bool(rs_banners) and _declared_gap_names(
+                py_out[i][:len(py_out[i]) - len(py_txt)] + rs_full[:len(rs_full) - len(rs_txt)],
+                all_rows.get(i, [])):
+            # Only one side opens on a banner, and the spec DECLARES a difference on the very
+            # line dropped as that banner. Dropped, the row is compared with
+            # nothing and refuses a port that prints exactly what it asks for (CoursIA#33923
+            # c2, 23/12: three rounds, six findings, no text could satisfy the gate).
+            # Nothing is dropped, and the row decides on the full outputs.
+            py_txt, py_banners, py_off = py_out[i], 0, 0
+            rs_txt, rs_banners, rs_off = rs_full, 0, 0
         lead = ""
         if py_banners or rs_banners:
             if not py_txt.strip():
@@ -4120,6 +4148,10 @@ def _conformance_core(py_path: Path, rs_path: Path, cs_path: Path | None,
                     and mask_rows and not decl_broken):
                 masked = _masked_segment(mid, i, seg, got, rs_full, py_out[i], mask_rows,
                                          spec_ref, cs_out, cs_code)
+                if masked is None and _declared_gap_holds(seg["text"], got, mask_rows):
+                    # The two declared forms are the whole segment: no text is left for a
+                    # masked measure, and the strict one can never pass.
+                    absent_reason = _spec_absent_reason("declared_gap", i, mask_rows[0], spec_ref)
             if masked is not None and masked["masked"] is not None:
                 # The mask holds and every piece is written: the cell stays
                 # measured, only the named value is never compared.
