@@ -1523,3 +1523,211 @@ def test_a_declared_gap_on_another_line_leaves_the_banner_out(tmp_path, py_head,
     e = nbci.build_conformance_entry(wt, RS, PY, spec_body=GAP_ELSEWHERE, spec_ref="#1")
     assert e["divergences"] == []
     assert len(e["spec_masked"]) == 1 and not e["spec_absent"]
+
+
+# =============================================================================
+# CoursIA#34081, #34083, #34084 (23/12) : quand la ligne « écart déclaré » ne
+# tient pas, la raison cite la LIGNE Rust que la porte accepterait. Le modèle
+# avait imprimé la forme déclarée « Rust, bibliothèque standard seule » à la
+# place de la ligne entière « Imports OK : json, re (…) » ; le constat nommait
+# les deux formes et le premier écart, jamais la ligne à écrire, et les grains
+# ont perdu leurs tours de révision à contester. Message seul : le verdict ne
+# change pas -- les tests épinglent le texte ancien, indice retiré.
+# =============================================================================
+
+# La ligne de tolérance de #34084, forme pour forme (la cellule y est la 3).
+ROW_34084 = ("| 1 | ligne d'environnement | écart déclaré : `json, re "
+             "(bibliotheque standard, aucune dependance externe)` côté Python, "
+             "`Rust, bibliothèque standard seule` côté Rust | sorties Python |\n")
+_REF_34084 = "json, re (bibliotheque standard, aucune dependance externe)"
+_DEC_34084 = "Rust, bibliothèque standard seule"
+_LINE_34084 = "Imports OK : " + _REF_34084
+_TAIL_34084 = ("Depot openai/math fige au commit d8a83e95f2784780115951f4e26343f0de305676 "
+               "(2026-12-15T07:46:08Z) -- toutes les mesures du carnet viennent de cet "
+               "instantane.\n")
+_WANT_34084 = "Imports OK : Rust, bibliothèque standard seule"
+_AT_34084 = "ligne de tolérance non applicable (#34084, Tolerances, cellule 1) : "
+_NOT_ONLY = (f"declared_gap : l'écart « {_DEC_34084} » au lieu de « {_REF_34084} » "
+             "n'est pas la seule différence")
+
+
+def _finding(tmp_path: Path, py: str, rs: str, row: str = ROW_34084) -> str:
+    wt = _repo(tmp_path, [_md(), _code([_stream(py)])], [_md(), _code([_stream(rs)])])
+    b = nbci.build_conformance_entry(wt, RS, PY, spec_body=_spec(row), spec_ref="#34084")
+    assert [d["id"] for d in b["divergences"]] == ["c1_text"], b["divergences"]
+    assert b["spec_masked"] == [] and b["spec_absent"] == []
+    return b["divergences"][0]["text"]
+
+
+def test_a_declared_gap_not_holding_names_the_rust_line_it_would_accept(tmp_path):
+    """The shape of #34084: the Rust line kept the declared form and lost
+    `Imports OK : `. The reason now says the whole line this gate accepts, and
+    nothing else moves: the old message is found whole around the addition."""
+    py, rs = _LINE_34084 + "\n" + _TAIL_34084, _DEC_34084 + "\n" + _TAIL_34084
+    text = _finding(tmp_path, py, rs)
+    assert text == (
+        _AT_34084 + _NOT_ONLY
+        + f" ; ligne attendue côté Rust : « {_WANT_34084} »"
+          " (ligne 1 du jumeau Python, seul l'écart déclaré remplacé)"
+        + " -- la cellule reste comparée strictement ; premier écart : "
+        + nbci._first_diff(py.strip(), rs.strip()))
+    # the two other shapes of the day: the whole cell (#34081), and a suffix
+    # of its own on the Rust line (#34083)
+    assert f"ligne attendue côté Rust : « {_WANT_34084} »" in _finding(
+        tmp_path / "cell", "Imports OK : 3.13.16 -- 3.11.1\n", _DEC_34084 + "\n",
+        ROW_34084.replace(_REF_34084, "3.13.16 -- 3.11.1"))
+    assert f"ligne attendue côté Rust : « {_WANT_34084} »" in _finding(
+        tmp_path / "suffix", "Imports OK : math, random\nTotal : 3\n",
+        _DEC_34084 + " ; graine 20261124\nTotal : 3\n",
+        ROW_34084.replace(_REF_34084, "math, random"))
+
+
+def test_the_matching_case_still_passes_and_the_named_line_is_the_accepted_one(tmp_path):
+    """The line the reason names is the one the row accepts: printed, the cell is
+    masked-measured exactly as before and the checker reads it back."""
+    spec = _spec(ROW_34084)
+    py = [_md(), _code([_stream(_LINE_34084 + "\n" + _TAIL_34084)])]
+    good = _repo(tmp_path / "good", py, [_md(), _code([_stream(_WANT_34084 + "\n" + _TAIL_34084)])])
+    b = nbci.build_conformance_entry(good, RS, PY, spec_body=spec, spec_ref="#34084")
+    assert b["divergences"] == [] and b["spec_absent"] == []
+    assert len(b["spec_masked"]) == 1 and "écart déclaré" in b["spec_masked"][0]["reason"]
+    _assert_checker_reads_back(good, b)
+    # even when the whole cell is the declared line, the row yields a masked
+    # measure (`_declared_gap_holds` is the strict-divergence fallback, and this
+    # cell is not one): same reading as before, only the message changed
+    cell = _repo(tmp_path / "cell", [_md(), _code([_stream(_LINE_34084 + "\n")])],
+                 [_md(), _code([_stream(_WANT_34084 + "\n")])])
+    c = nbci.build_conformance_entry(cell, RS, PY, spec_body=spec, spec_ref="#34084")
+    assert c["divergences"] == [] and c["spec_absent"] == []
+    assert len(c["spec_masked"]) == 1
+    _assert_checker_reads_back(cell, c)
+
+
+def test_the_expected_line_is_the_first_one_the_rust_text_gets_wrong():
+    """`(line number, Rust line)` on the FIRST line where the Rust text parts from
+    the text the row would accept, `None` when the Python line there carries no
+    reference form (the row says nothing of it), when the Rust side runs past
+    the expected text, or when the row declares a count of concerned lines that
+    is not read (no single line can then make it hold)."""
+    expected = nbci._declared_expected_line
+
+    def rows(text):
+        return nbci.parse_spec_tolerance_rows(_spec(text))[1][0]
+
+    row = rows(ROW_34084)
+    one_line = rows(ROW_34084.replace("écart déclaré :", "écart déclaré, une seule ligne concernée :"))
+    unreadable = rows(ROW_34084.replace("écart déclaré :",
+                                        "écart déclaré, " + "1" * 5000 + " lignes concernées :"))
+
+    def first(py, rs, r=row):
+        return expected(py, rs, _REF_34084, _DEC_34084, r)
+
+    assert first(_LINE_34084 + "\n", _DEC_34084 + "\n") == (1, _WANT_34084)
+    assert first("tête\n" + _LINE_34084 + "\nfin\n",
+                 "tête\n" + _DEC_34084 + "\nfin\n") == (2, _WANT_34084)
+    # line 1 is right, line 2 is not: nothing is promised about line 2
+    assert first(_LINE_34084 + "\nTotal : 3\n", _WANT_34084 + "\nTotal : 4\n") is None
+    # the Rust side lacks the line / prints one more: no line to quote, or none
+    # of the row's
+    assert first("tête\n" + _LINE_34084 + "\n", "tête\n") == (2, _WANT_34084)
+    assert first(_LINE_34084 + "\n", _WANT_34084 + "\nen plus\n") is None
+    # the row holds: there is no line to promise
+    assert first(_LINE_34084, _WANT_34084) is None
+    # the same form on two lines: the first the Rust text gets wrong is named
+    twice = _LINE_34084 + "\n" + _LINE_34084 + "\n"
+    assert first(twice, _WANT_34084 + "\n" + _DEC_34084 + "\n") == (2, _WANT_34084)
+    # ... unless the row declares ONE concerned line: two are read, the row can
+    # never hold and no line is promised; a count that is not a number neither
+    assert first(twice, _WANT_34084 + "\n" + _DEC_34084 + "\n", one_line) is None
+    assert first(_LINE_34084 + "\n", _DEC_34084 + "\n", unreadable) is None
+
+
+def test_the_expected_line_is_bounded_and_its_cut_is_said():
+    """A long Python line never makes the finding an unbounded wall, and the cut
+    keeps the head of the line (the prefix the port lost)."""
+    long_py = "Imports OK : " + "x" * 400 + " " + _REF_34084 + "\n"
+    row = nbci.parse_spec_tolerance_rows(_spec(ROW_34084))[1][0]
+    spans, spans_rs, why = nbci._mask_declared_gap(long_py, _DEC_34084 + "\n", row)
+    assert spans == [] and spans_rs == [] and why is not None
+    m = re.search(r" ; ligne attendue côté Rust : « (.*?) »", why)
+    assert m is not None
+    quoted = m.group(1)
+    assert quoted.startswith("Imports OK : ")
+    assert len(quoted) <= nbci.DECLARED_EXPECTED_MAX + 40
+    assert "…" in quoted and "caractères non montrés" in quoted
+    # a line that fits is never cut, and its quoted length is exact
+    assert nbci._bounded_quote(_WANT_34084) == _WANT_34084
+    exact = "a" * nbci.DECLARED_EXPECTED_MAX
+    assert nbci._bounded_quote(exact) == exact
+    assert nbci._bounded_quote(exact + "b").startswith(exact)
+    # the reason stays short: the old one, plus the bounded quote and its clause
+    assert len(why) < len(_NOT_ONLY) + nbci.DECLARED_EXPECTED_MAX + 120
+
+
+def test_the_old_message_stays_when_no_line_can_be_promised(tmp_path):
+    """Ambiguous or absent literal, a difference elsewhere, a count of lines the
+    row does not declare: the reason is the old one, byte for byte."""
+    not_readable = "declared_gap : une seule des deux formes doit être lisible côté Python"
+    one_line = ROW_34084.replace("écart déclaré :", "écart déclaré, une seule ligne concernée :")
+    twice = "\n".join([_LINE_34084, _LINE_34084]) + "\n"
+    cases = [
+        # the reference form is on NO Python line: no substitution is computed
+        ("absent literal", "Ligne : 3\n", _DEC_34084 + "\n", ROW_34084, not_readable),
+        # both forms are readable on the Python side: no reference is decided
+        ("ambiguous literal", _LINE_34084 + "\n" + _DEC_34084 + "\n",
+         _DEC_34084 + "\n" + _DEC_34084 + "\n", ROW_34084, not_readable),
+        # the declared gap is right on line 1 and the difference sits on line 2:
+        # a line the row says nothing about
+        ("difference on another line", _LINE_34084 + "\nTotal : 3\n",
+         _WANT_34084 + "\nTotal : 4\n", ROW_34084, _NOT_ONLY),
+        # the row declares ONE concerned line and two are read: whatever else
+        # differs, that count alone keeps the row from ever holding
+        ("declared line count not read", twice, _DEC_34084 + "\n" + _DEC_34084 + " x\n",
+         one_line, _NOT_ONLY),
+    ]
+    for case, py, rs, row, why in cases:
+        assert _finding(tmp_path / case.replace(" ", "_"), py, rs, row) == (
+            _AT_34084 + why + " -- la cellule reste comparée strictement ; premier écart : "
+            + nbci._first_diff(py.strip(), rs.strip())), case
+
+
+def test_a_declared_count_that_does_not_hold_is_still_its_own_message(tmp_path):
+    """The substitution is right and the count is not: the old message, unchanged
+    by the hint (it comes with no other difference to explain)."""
+    row = ROW_34084.replace("écart déclaré :", "écart déclaré, une seule ligne concernée :")
+    twice = _LINE_34084 + "\n" + _LINE_34084 + "\n"
+    rs = (_WANT_34084 + "\n") * 2
+    text = _finding(tmp_path, twice, rs, row)
+    assert text == (
+        _AT_34084 + "declared_gap : la ligne déclare 1 ligne(s) concernée(s), 2 lue(s)"
+        " -- la cellule reste comparée strictement ; premier écart : "
+        + nbci._first_diff(twice.strip(), rs.strip()))
+    assert "ligne attendue" not in text
+
+
+def test_the_expected_line_reaches_the_reviser_through_the_gate_uncut(tmp_path):
+    """Gate -> synthesized finding -> revision prompt. Nothing on that way cuts a
+    finding's text (the driver's cuts are on its views and on the issue body;
+    the gate caps a COUNT of findings), and the prompt's JSON carries the line
+    whole, before the complete outputs that follow the findings."""
+    nbcd = _driver()
+    spec = _spec(ROW_34084)
+    src = _nb(tmp_path / "twin.ipynb",
+              [_md(), _code([_stream(_LINE_34084 + "\n" + _TAIL_34084)])])
+    built = _nb(tmp_path / "built.ipynb",
+                [_md(), _code([_stream(_DEC_34084 + "\n" + _TAIL_34084)])], "rust")
+    gate = nbcd.rust_conformance_gate(src, built, spec_body=spec, spec_ref="#34084")
+    assert gate["ok"] is False and gate["detail"]["cells"] == [1]   # the verdict, unchanged
+    want = "ligne attendue côté Rust : « " + _WANT_34084 + " »"
+    assert want in gate["detail"]["findings"][0]["text"]
+    findings = nbcd.gate_repair_findings({"gates": [gate]})
+    assert len(findings) == 1 and findings[0]["severity"] == "major"
+    detail = findings[0]["detail"]
+    assert want in detail and gate["detail"]["findings"][0]["text"] in detail
+    prompt = nbcd.revision_prompt(
+        {"title": "Portage Rust", "body": "spec", "comments": []}, "vue du carnet", findings,
+        conformance_full=nbcd.conformance_full_outputs({"gates": [gate]}), rust=True)
+    block = prompt.split("## Constats du vérificateur\n", 1)[1].split("\n\n", 1)[0]
+    assert json.loads(block) == [{"cell": 1, "severity": "major", "detail": detail}]
+    assert "TRONQUÉ" not in block and "ligne attendue côté Rust" in block
+    assert nbcd.cited_cells(findings) == [1]
