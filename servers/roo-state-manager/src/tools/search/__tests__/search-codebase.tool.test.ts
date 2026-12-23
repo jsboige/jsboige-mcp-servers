@@ -10,7 +10,7 @@ import { join } from 'path';
 
 const { mockGetQdrantClient, mockQdrant, mockEmbeddingCreate, mockExistsSync, mockReaddirSync, mockReadFileSync, mockStatSync } = vi.hoisted(() => ({
 	mockGetQdrantClient: vi.fn(),
-	mockQdrant: { getCollection: vi.fn(), query: vi.fn(), getCollections: vi.fn(), scroll: vi.fn() },
+	mockQdrant: { getCollection: vi.fn(), query: vi.fn(), getCollections: vi.fn(), scroll: vi.fn(), facet: vi.fn() },
 	mockEmbeddingCreate: vi.fn(),
 	// #2609/#2554: mock existsSync so dead-path filtering is deterministic.
 	// Default true = all files reachable (preserves existing test expectations).
@@ -1803,6 +1803,74 @@ describe('search-codebase.tool', () => {
 				).length;
 				expect(coverageScrolls).toBe(1);
 				releaseScroll({ points: [] });
+			});
+
+			// #5641: the count walked every point of the collection, 256 at a time and up to 1,200
+			// requests, in every process; past the cap it returned a partial count as a real one.
+			describe('how the indexed files are counted (#5641)', () => {
+				const filePathIndex = (points: number) => ({ filePath: { data_type: 'keyword', points } });
+				const coverageScrolls = () => mockQdrant.scroll.mock.calls.filter(([, opts]: any[]) => isCoverageScroll(opts));
+				const search = async (workspace: string) =>
+					JSON.parse((await handleCodebaseSearch({ query: 'count probe', workspace })).content[0].text);
+
+				beforeEach(() => {
+					mockQdrant.facet.mockReset();
+					mockQdrant.scroll.mockReset();
+					mockQdrant.scroll.mockResolvedValue({ points: [] });
+					mockReaddirSync.mockImplementation(() => ['a.ts', 'b.ts', 'c.ts', 'd.ts'].map(name => (
+						{ name, isDirectory: () => false, isFile: () => true })));
+				});
+
+				test('a filePath index: one facet request, no walk, whatever the size', async () => {
+					mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 880_945, payload_schema: filePathIndex(880_943) });
+					mockQdrant.facet.mockResolvedValue({ hits: [{ value: 'a.ts', count: 9 }, { value: 'b.ts', count: 2 }] });
+
+					const parsed = await search('/ws/5641-facet');
+					expect(parsed.coverage).toMatchObject({ indexed_files: 2, eligible_files: 4, coverage_ratio: 0.5 });
+					expect(parsed.coverage_unmeasured).toBeUndefined();
+					expect(mockQdrant.facet).toHaveBeenCalledTimes(1);
+					expect(coverageScrolls()).toHaveLength(0);
+				});
+
+				test('no index on a large collection: no walk, no ratio, no PARTIAL warning, and the reason', async () => {
+					mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 880_945, payload_schema: {} });
+
+					const parsed = await search('/ws/5641-large');
+					expect(parsed.coverage).toBeUndefined();
+					expect(parsed.coverage_warning).toBeUndefined();
+					expect(parsed.coverage_unmeasured).toContain('880945 points');
+					expect(coverageScrolls()).toHaveLength(0);
+				});
+
+				test('an index still being built is not counted on', async () => {
+					mockQdrant.getCollection.mockResolvedValue({ status: 'yellow', points_count: 1000, payload_schema: filePathIndex(300) });
+
+					const parsed = await search('/ws/5641-building');
+					expect(parsed.coverage).toBeUndefined();
+					expect(parsed.coverage_unmeasured).toContain('300 of 1000');
+					expect(mockQdrant.facet).not.toHaveBeenCalled();
+				});
+
+				test('a walk that does not reach the end stops at 5 requests and yields no count', async () => {
+					mockQdrant.scroll.mockResolvedValue({ points: [{ payload: { filePath: 'a.ts' } }], next_page_offset: 'more' });
+
+					const parsed = await search('/ws/5641-endless');
+					expect(coverageScrolls()).toHaveLength(5);
+					expect(parsed.coverage).toBeUndefined();
+					expect(parsed.coverage_unmeasured).toBeDefined();
+				});
+
+				test('a failed count is remembered: the next search does not start it again', async () => {
+					mockQdrant.getCollection.mockResolvedValue({ status: 'green', points_count: 500, payload_schema: filePathIndex(500) });
+					mockQdrant.facet.mockRejectedValue(new Error('Internal Server Error'));
+
+					const first = await search('/ws/5641-failed');
+					const second = await search('/ws/5641-failed');
+					expect(first.status).toBe('success');
+					expect(first.coverage_unmeasured).toContain('Internal Server Error');
+					expect(second.coverage_unmeasured).toContain('Internal Server Error');
+					expect(mockQdrant.facet).toHaveBeenCalledTimes(1);
+				});
 			});
 
 			test('served_build pins the running build dir on every success response (#2609 V2(c)(c))', async () => {
