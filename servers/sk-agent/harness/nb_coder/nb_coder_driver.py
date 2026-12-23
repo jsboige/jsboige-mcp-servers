@@ -13173,6 +13173,43 @@ def _admit_pr_revision(args, rec: dict, delivered: dict, cells: list, *,
     return pr_revision
 
 
+# What `run_revision` can answer before any work on a resumed grain: "retry later". Each
+# one leaves a launch record that replaces the record being resumed.
+_PREWORK_DEFERRALS = ("deferred-by-capacity-gate", CLAIM_TIMEOUT_VERDICT,
+                      CLAIM_IMPLICIT_VERDICT, CLAIM_GUARD_TRANSIENT_VERDICT,
+                      WORKTREE_TIMEOUT_VERDICT)
+
+
+def record_behind_deferrals(trace: Path, prior: dict) -> tuple[Path, dict]:
+    """The record a `--verify-from` resume was answering when it was put off before work.
+
+    23/12 (CoursIA#33897): the verifier crashed, the scheduler resumed the grain, the
+    capacity gate refused that launch, and the next one read the refusal's own record:
+    `refused-verify-not-crashed:deferred-by-capacity-gate`, the build lost although nothing
+    had judged it. The refusal names the record it was resuming: its `trace`, or `kept_as`
+    when the trace was the launch record itself. A chain that cannot be followed returns
+    the record it stopped at, which the caller refuses as before."""
+    seen = {trace.resolve()}
+    while str(prior.get("verdict") or "") in _PREWORK_DEFERRALS:
+        link = prior.get("revised_from") or {}
+        if link.get("mode") not in ("verify", "pr"):
+            break
+        named = Path(str(link.get("trace") or ""))
+        overwritten = named.name == f"issue-{prior.get('issue')}.json"
+        source = Path(str(link.get("kept_as") or "")) if overwritten else named
+        if source.resolve() in seen or not source.is_file():
+            break
+        seen.add(source.resolve())
+        try:
+            behind = json.loads(source.read_text(encoding="utf-8"))
+        except ValueError:
+            break
+        if not isinstance(behind, dict):
+            break
+        trace, prior = source, behind
+    return trace, prior
+
+
 async def run_revision(args, rec: dict) -> dict:
     """--revise-from <issue-N.json> / --verify-from <issue-N.json>: resume a grain without
     re-paying plan and build (IT08 #27460: 22.9 min and 4 calls already spent). Fail-closed
@@ -13202,6 +13239,8 @@ async def run_revision(args, rec: dict) -> dict:
         rec["verdict"] = f"refused-revise-trace-missing:{trace_p}"
         return rec
     prior = json.loads(trace_p.read_text(encoding="utf-8"))
+    if resume_from:
+        trace_p, prior = record_behind_deferrals(trace_p, prior)
     rec["revised_from"] = {"trace": str(trace_p), "verdict": prior.get("verdict"),
                            "started": prior.get("started"),
                            "mode": "verify" if resume_from else "revise"}

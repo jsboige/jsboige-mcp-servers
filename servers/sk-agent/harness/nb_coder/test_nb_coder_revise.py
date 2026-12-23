@@ -1238,6 +1238,63 @@ def test_verify_from_refuses_a_delivered_reject(monkeypatch, tmp_path):
     assert got["verdict"] == "refused-verify-not-crashed:verify-reject" and seen["loop"] == 0
 
 
+def _put_off(tmp_path, trace, verdict="deferred-by-capacity-gate", mode="verify"):
+    """What a resume put off before any work leaves: the resumed record renamed aside, and
+    under its name a record that says "retry later" (main() after run_revision)."""
+    old = json.loads(trace.read_text(encoding="utf-8"))
+    kept = tmp_path / f"issue-8.pre-verify-{len(list(tmp_path.glob('issue-8.pre-*')))}.json"
+    trace.rename(kept)
+    trace.write_text(json.dumps(
+        {"issue": 8, "notebook": NB_REL, "verdict": verdict, "stages": {},
+         "revised_from": {"trace": str(trace), "verdict": old["verdict"], "mode": mode,
+                          "kept_as": str(kept)}}), encoding="utf-8")
+    return kept
+
+
+def _approving_gates(args, rec, *a, **kw):
+    rec["verdict"] = "gates-ok"
+    rec["verify"] = {"verdict": "approve"}
+
+
+@pytest.mark.parametrize("verdicts", [
+    ["deferred-by-capacity-gate"],
+    ["deferred-by-capacity-gate", "deferred-by-worktree-timeout",
+     "deferred-by-claim-guard-transient"],
+])
+def test_a_crashed_verifier_is_still_resumed_after_launches_put_off(monkeypatch, tmp_path,
+                                                                    verdicts):
+    # 23/12, CoursIA#33897: verify-error, resumed, refused by the capacity gate, then
+    # refused-verify-not-crashed:deferred-by-capacity-gate -- the paid build was lost.
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _approving_gates)
+    trace = _trace(tmp_path, verdict="verify-error")
+    kept = [_put_off(tmp_path, trace, v) for v in verdicts]
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and got["calls"] == []
+    assert got["revised_from"]["verdict"] == "verify-error"
+    assert got["revised_from"]["trace"] == str(kept[0])
+
+
+def test_a_launch_put_off_does_not_admit_what_was_refused_before(monkeypatch, tmp_path):
+    # the record behind the refusal is judged as it would have been: a delivered reject
+    # stays a --revise-from job, a mid-run refusal or a broken chain is not read through
+    seen = _stub_resume(monkeypatch)
+    trace = _trace(tmp_path)
+    _put_off(tmp_path, trace)
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-verify-not-crashed:verify-reject"
+    trace = _trace(tmp_path, verdict="verify-error")
+    midrun = "deferred-by-capacity-gate: capacity gate refused dispatch"
+    _put_off(tmp_path, trace, midrun)
+    assert _resume(_verify_args(tmp_path, trace))["verdict"] == (
+        f"refused-verify-not-crashed:{midrun}")
+    trace = _trace(tmp_path, verdict="verify-error")
+    _put_off(tmp_path, trace).unlink()
+    assert _resume(_verify_args(tmp_path, trace))["verdict"] == (
+        "refused-verify-not-crashed:deferred-by-capacity-gate")
+    assert seen["loop"] == 0
+
+
 def test_verify_from_refuses_a_missing_trace(monkeypatch, tmp_path):
     seen = _stub_resume(monkeypatch)
     got = _resume(_verify_args(tmp_path, tmp_path / "nope.json"))

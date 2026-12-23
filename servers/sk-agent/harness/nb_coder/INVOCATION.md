@@ -190,6 +190,13 @@ fichier de la trace est occupé par l'enregistrement du lancement refusé préc�
 maillage `kept_as` est suivi jusqu'au premier enregistrement non `refused-*` (relecture
 c0377, borné et sans cycle) — un maillon illisible ou manquant n'approuve rien.
 
+Même lecture pour un `--verify-from` reporté avant tout travail (porte de capacité, garde de
+claim, arbre en attente) : son enregistrement prend le nom de la trace reprise et dit
+seulement « plus tard ». La relance suivante juge l'enregistrement qui est derrière
+(`record_behind_deferrals`), pas le report. Sans cela, un vérificateur planté puis une porte
+rouge finissaient en `refused-verify-not-crashed:deferred-by-capacity-gate`
+(CoursIA#33897, 23/12).
+
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 
 Mesuré sur CoursIA#29955 (o136) : le producteur conteste le même majeur à chaque tour et en
