@@ -477,6 +477,59 @@ describe.sequential('roosyncRead', () => {
   });
 
   // ============================================================
+  // roo-extensions#5710 — `per_page` without `page`
+  // ============================================================
+
+  describe('mode: inbox — per_page without page (roo-extensions#5710)', () => {
+    const rows = (text: string) => text.split('\n').filter(l => l.startsWith('| msg-'));
+    const call = async (args: Record<string, unknown>) =>
+      ((await roosyncRead({ mode: 'inbox', ...args } as any)).content[0] as any).text as string;
+
+    beforeEach(async () => {
+      for (let i = 1; i <= 7; i++) {
+        await messageManager.sendMessage('sender-1', 'test-machine', `Msg${i}`, 'B', 'LOW');
+      }
+      await messageManager.sendMessage('sender-2', 'test-machine', 'Autre', 'B', 'LOW');
+    });
+
+    test('without a filter, per_page alone returns the first page', async () => {
+      const text = await call({ per_page: 5 });
+      expect(rows(text)).toHaveLength(5);
+      expect(rows(text)).toEqual(rows(await call({ page: 1, per_page: 5 })));
+      // the total describes the mailbox, not the page
+      expect(text).toContain('**Total :** 8 messages');
+      expect(text).toContain('**Page :** 1/2 (5/page)');
+    });
+
+    test('with a filter, per_page alone returns the first page of the filtered set', async () => {
+      const text = await call({ from: 'sender-1', per_page: 5 });
+      expect(rows(text)).toHaveLength(5);
+      expect(text).toContain('**Total :** 7 messages');
+      expect(text).toContain('**Page :** 1/2 (5/page)');
+      const json = JSON.parse(await call({ from: 'sender-1', per_page: 5, format: 'json' }));
+      expect(json).toMatchObject({ total: 7, page: 1, per_page: 5 });
+      expect(json.messages).toHaveLength(5);
+    });
+
+    test('the page count follows the status asked for', async () => {
+      const [first] = await messageManager.readInbox('test-machine', 'all');
+      await messageManager.markAsRead(first.id);
+      const text = await call({ status: 'read', per_page: 5 });
+      expect(rows(text)).toHaveLength(1);
+      expect(text).toContain('**Page :** 1/1 (5/page)');
+    });
+
+    test.each([
+      ['page and per_page', { page: 2, per_page: 3 }, 3],
+      ['limit alone', { limit: 3 }, 3],
+      ['page alone', { page: 2 }, 8],
+      ['none of them', {}, 8],
+    ])('%s: unchanged', async (_name, args, expected) => {
+      expect(rows(await call(args))).toHaveLength(expected);
+    });
+  });
+
+  // ============================================================
   // Tests pour mode: 'inbox' — workspace & to_machine overrides (#1498)
   // ============================================================
 
