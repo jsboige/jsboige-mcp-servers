@@ -217,7 +217,12 @@ export const DashboardArgsSchema = z.object({
   section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
     .describe('Read: status, intercom, all, pinned; update: status, pinned; default status.'),
   intercomLimit: z.number().optional()
-    .describe('Max messages to return (default: all)'),
+    .describe('Max messages to return'),
+  // #5342 — a read is bounded in characters, and pages back from messageEnd.
+  maxChars: z.number().int().nonnegative().optional()
+    .describe('read: intercom budget in characters (markdown default 8000, json none); 0 = no limit'),
+  messageEnd: z.number().int().positive().optional()
+    .describe('read: position (1 = oldest) of the newest message to serve; pages back'),
   mentionsOnly: z.boolean().optional()
     .describe('(read) Only messages mentioning local machine/agent'),
   format: z.enum(['markdown', 'json']).optional()

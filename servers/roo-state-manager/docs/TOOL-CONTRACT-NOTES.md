@@ -126,6 +126,19 @@ Paths are relative to `servers/roo-state-manager/`.
 
 ### Notes and pitfalls
 
+- `read` is bounded (#5342). A markdown read serves the newest intercom messages, whole
+  and without a gap, up to `maxChars` characters (default 8000; `0` = no limit;
+  counted as in `sizes`, content + 110 per message); `intercomLimit` bounds their
+  number too, the smaller of the two wins. The newest message is always served, even
+  when it is larger than the budget. When something is left out, the reply says so
+  before the messages: how many, then one line per older message (position, time, lane,
+  first line, size, and a flag when it names the reader; 40 lines at most). To go on:
+  same call with the `messageEnd` it gives, until `resume` is `null`; one message:
+  `messageEnd: n, intercomLimit: 1`. Positions change when the dashboard is condensed:
+  a `messageEnd` past the end is refused, read again without it. `mentionsOnly` filters
+  before the page is taken. With `format: "json"` the same facts are in `truncation`,
+  absent when nothing is missing, and there is NO default budget: programs read that
+  format, and a cut they do not check would look like an empty dashboard.
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
 - Workspace keys are checked at write time (#5140, ai-01 review of 23/12): an
