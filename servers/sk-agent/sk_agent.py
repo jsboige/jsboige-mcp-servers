@@ -683,6 +683,34 @@ CALL_CEILING_MARGIN_S = 30.0
 # ready-event unbounded (po-203 finding: agent creation pend >= 90 s).
 # Overridable per entry via McpConfig.connect_timeout_s.
 DEFAULT_MCP_CONNECT_TIMEOUT_S = 30.0
+# Seat-wide default for the entries that set no connect_timeout_s. A busy host needs it:
+# on ai-01 (23/12, load 35 to 42 on 32 threads) two nb_coder grains were lost because the
+# `open_terminal` child was still starting when the 30 s ran out.
+MCP_CONNECT_TIMEOUT_ENV = "SK_AGENT_MCP_CONNECT_TIMEOUT_S"
+MCP_CONNECT_TIMEOUT_MAX_S = 300.0
+
+
+def mcp_connect_timeout_s(entry_value: float | None = None) -> float:
+    """Handshake bound of one MCP: its own entry, else the seat's variable, else 30 s.
+
+    The bound must stay a bound: a value that is not a number in ]0, 300] is refused with a
+    warning and the default applies, so a typo never turns into an endless wait."""
+    if entry_value is not None:
+        return entry_value
+    raw = os.environ.get(MCP_CONNECT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MCP_CONNECT_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if 0 < value <= MCP_CONNECT_TIMEOUT_MAX_S:
+        return value
+    log.warning("%s=%r ignored: expected a number of seconds in ]0, %g]",
+                MCP_CONNECT_TIMEOUT_ENV, raw, MCP_CONNECT_TIMEOUT_MAX_S)
+    return DEFAULT_MCP_CONNECT_TIMEOUT_S
+
+
 _MCP_CLOSE_TIMEOUT_S = 10.0
 
 # #4085: grace added to the call_agent ceiling before the faulthandler
@@ -1616,8 +1644,7 @@ class SKAgentManager:
                 if not mcp_cfg:
                     log.warning("MCP '%s' not found in config", mcp_id)
                     return False
-                timeout = (mcp_cfg.connect_timeout_s if mcp_cfg.connect_timeout_s is not None
-                           else DEFAULT_MCP_CONNECT_TIMEOUT_S)
+                timeout = mcp_connect_timeout_s(mcp_cfg.connect_timeout_s)
                 load = _McpLoad(asyncio.get_running_loop().time() + timeout)
                 self._loading_mcps[mcp_id] = self._mcp_owners[mcp_id] = load
                 load.owner = asyncio.create_task(self._run_mcp_owner(mcp_cfg, load), name=f"mcp:{mcp_id}")
