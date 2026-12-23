@@ -1028,6 +1028,21 @@ class TestTier1InjectedDiff:
         assert out["diff_chars"] == len(DIFF_5335)
         assert out["diff_truncated"] is False
 
+    @pytest.mark.parametrize("tier", [2, 3])
+    def test_tool_reading_tiers_name_the_pr_ref(self, _tier1_diff, tier):
+        """roo-extensions#5650: read_file defaults to the default branch, so
+        the prompt names the ref of the PR under review."""
+        _out, _mgr, runner = self._run(tier=tier)
+        prompt = runner.run.await_args.kwargs["prompt"]
+        instructions = prompt.split("<pr_diff>\n")[0]
+        assert "ref=refs/pull/5335/head" in instructions
+        assert "not commits" in instructions
+
+    def test_tier1_prompt_names_no_ref(self, _tier1_diff):
+        """Tier 1 has no tool round: a ref to read would only invite one."""
+        _out, mgr, _ = self._run()
+        assert "refs/pull/" not in mgr.call_agent.await_args.kwargs["prompt"]
+
     def test_tier2_truncated_completion_is_a_typed_error(self, _tier1_diff):
         """#5514: a completion that stopped at its output cap reaches the
         caller as error_code=truncated, with its agent, ceiling and usage."""
