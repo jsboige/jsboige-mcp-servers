@@ -605,6 +605,8 @@ describe('roosync_diagnose', () => {
     const ZERO_COUNTS = { anchored: 0, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0 };
     const COUNTS_LINE = 'anchored 7, held 3 (ambiguous 1), pre-anchor skips 2 (absent 1; per append, not distinct rows)';
 
+    const LEADER_MEMORY = { rss: 1251, heapTotal: 900, heapUsed: 840, external: 210, arrayBuffers: 190 };
+
     function leaderStatus(over: Partial<WorkerALeaderStatus> = {}): WorkerALeaderStatus {
       return {
         pid: LEADER_PID,
@@ -615,6 +617,7 @@ describe('roosync_diagnose', () => {
         staleAfterMs: 600_000,
         fromCurrentLeader: true,
         counters: LEADER_COUNTS,
+        memory: LEADER_MEMORY,
         ...over,
       };
     }
@@ -803,6 +806,68 @@ describe('roosync_diagnose', () => {
         ...LEADER_COUNTS,
         thisProcess: { status: 'counted', anchored: 1, held: 0, ambiguous: 0, preAnchorSkipped: 0, preAnchorAbsent: 0 },
       });
+    });
+
+    it("roo-extensions#5670: a follower reports the leader's memory next to its own", async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID, thisProcessIsLeader: false, published: leaderStatus(),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.memoryMb).toEqual({
+        thisProcess: {
+          pid: process.pid, isLeader: false,
+          rss: expect.any(Number), heapTotal: expect.any(Number), heapUsed: expect.any(Number),
+          external: expect.any(Number), arrayBuffers: expect.any(Number),
+        },
+        leader: {
+          pid: LEADER_PID, publishedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+          stale: false, currentLeader: true, ...LEADER_MEMORY,
+        },
+      });
+      expect((result.data.memoryMb as any).thisProcess.rss).toBeGreaterThan(0);
+      expect(result.message).toContain(
+        'Worker A leader (PID 137160) 1251 MB (heap used 840 of 900, external 210), published 12s ago');
+    });
+
+    it('roo-extensions#5670: a leader on a build that published no memory reads NOT MEASURED — never 0 MB', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: LEADER_PID, thisProcessIsLeader: false, published: leaderStatus({ memory: null }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect((result.data.memoryMb as any).leader).toBeNull();
+      expect(result.message).toContain('Worker A leader (PID 137160) NOT MEASURED');
+      // The counters of the same status stay served.
+      expect(result.data.messageAppends).toMatchObject({ status: 'counted', ...LEADER_COUNTS });
+    });
+
+    it('roo-extensions#5670: the leader answers with its own live memory, not with a published one', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: process.pid, thisProcessIsLeader: true, published: leaderStatus({ pid: 999 }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.data.memoryMb).toMatchObject({ thisProcess: { pid: process.pid, isLeader: true }, leader: null });
+      expect(result.message).toMatch(new RegExp(`Memory: this process \\(PID ${process.pid}\\) \\d+ MB .*, Worker A leader of this machine`));
+    });
+
+    it('roo-extensions#5670: a stale memory, or one of a previous leader, is flagged', async () => {
+      stubHealthCache();
+      vi.mocked(readWorkerAStatus).mockResolvedValue({
+        lockPid: 999, thisProcessIsLeader: false,
+        published: leaderStatus({ stale: true, fromCurrentLeader: false, ageMs: 15 * 60_000 }),
+      });
+
+      const result = await roosyncDiagnose({ action: 'health' });
+
+      expect(result.message).toContain('published 15 min ago — STALE — PREVIOUS leader, the lock is now held by PID 999');
     });
 
     it('#5324: a follower holding no PG writer reports its own status as no-pg-writer', async () => {

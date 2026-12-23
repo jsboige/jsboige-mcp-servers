@@ -47,6 +47,30 @@ export async function getWorkerAStatusPath(machineId: string): Promise<string> {
     return path.join(os.tmpdir(), `roosync-worker-a-status-${safeId}.json`);
 }
 
+/** Memory of one process, in MB: what sits on the V8 heap against what sits outside it. */
+export interface ProcessMemoryMb {
+    rss: number;
+    heapTotal: number;
+    heapUsed: number;
+    /** C++ objects bound to JS ones, `arrayBuffers` included. */
+    external: number;
+    arrayBuffers: number;
+}
+
+const MEMORY_KEYS = ['rss', 'heapTotal', 'heapUsed', 'external', 'arrayBuffers'] as const;
+
+export function readProcessMemoryMb(): ProcessMemoryMb {
+    const usage = process.memoryUsage();
+    const toMb = (bytes: number): number => Math.round(bytes / 1024 / 1024);
+    return {
+        rss: toMb(usage.rss),
+        heapTotal: toMb(usage.heapTotal),
+        heapUsed: toMb(usage.heapUsed),
+        external: toMb(usage.external),
+        arrayBuffers: toMb(usage.arrayBuffers),
+    };
+}
+
 /** What the leader writes at the end of each of its ticks. */
 export interface WorkerAStatusPayload {
     pid: number;
@@ -56,6 +80,12 @@ export interface WorkerAStatusPayload {
     updatedAt: number;
     /** null: the leader holds no PG writer (none created yet, or dual-write disabled). */
     counters: MessageAppendCounters | null;
+    /**
+     * roo-extensions#5670 — the leader carries the background work of the whole
+     * machine and weighs several times a follower; nothing said which of the N
+     * server processes it was, nor whether the weight is heap or native memory.
+     */
+    memory: ProcessMemoryMb;
 }
 
 /** Best-effort publication by the leader. Never throws (observability must not kill the tick). */
@@ -67,13 +97,14 @@ export async function writeWorkerAStatus(machineId: string): Promise<void> {
             since: processStartedAtIso(),
             updatedAt: Date.now(),
             counters: readMessageAppendCounters(),
+            memory: readProcessMemoryMb(),
         };
         const tmpPath = `${statusPath}.tmp-${process.pid}`;
         await fs.writeFile(tmpPath, JSON.stringify(payload), 'utf-8');
         await fs.rename(tmpPath, statusPath);
     } catch (error: unknown) {
         const message = error instanceof Error ? error.message : String(error);
-        console.warn(`⚠️ [WorkerA-Status] failed to publish the leader's message-append counters: ${message}`);
+        console.warn(`⚠️ [WorkerA-Status] failed to publish the leader's status: ${message}`);
     }
 }
 
@@ -90,6 +121,8 @@ export interface WorkerALeaderStatus {
     fromCurrentLeader: boolean | null;
     /** null: the publishing leader holds no PG writer. */
     counters: MessageAppendCounters | null;
+    /** null: published by a build that did not measure it (or unreadable) — not a zero. */
+    memory: ProcessMemoryMb | null;
 }
 
 export interface WorkerAReading {
@@ -108,6 +141,14 @@ function isCounters(value: unknown): value is MessageAppendCounters {
         && typeof counters.ambiguous === 'number'
         && typeof counters.preAnchorSkipped === 'number'
         && typeof counters.preAnchorAbsent === 'number';
+}
+
+function readMemory(value: unknown): ProcessMemoryMb | null {
+    if (!value || typeof value !== 'object') return null;
+    const memory = value as Record<string, unknown>;
+    return MEMORY_KEYS.every((key) => Number.isFinite(memory[key]))
+        ? (Object.fromEntries(MEMORY_KEYS.map((key) => [key, memory[key]])) as unknown as ProcessMemoryMb)
+        : null;
 }
 
 /**
@@ -141,6 +182,7 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
                 staleAfterMs: WORKER_A_LOCK_STALE_MS,
                 fromCurrentLeader: lockPid === null ? null : data.pid === lockPid,
                 counters: data.counters,
+                memory: readMemory(data.memory),
             };
         }
     } catch {
