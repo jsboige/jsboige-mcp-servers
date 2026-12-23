@@ -215,6 +215,36 @@ describe('tool_usage_stats — background rescans are spaced (#2092)', () => {
 		await settleToolUsageRefresh();
 	});
 
+	test('a stamp in the future is outside the cooldown: it never defers a rescan (ms#2319 review, point 3)', async () => {
+		await anIncompleteCache();
+		await call(window);
+		await settleToolUsageRefresh();
+
+		// A clock set back, or a cache written by a process whose clock runs
+		// ahead: the stamp's age is negative, and it used to read as "inside
+		// the cooldown" — every rescan deferred until that date.
+		await writeCacheField((c) => { c.last_refresh_at = new Date(Date.now() + 24 * 60 * 60_000).toISOString(); });
+		const next = JSON.parse((await call(window)).content[0].text);
+		expect(next.rescan).toBe('started');
+		await settleToolUsageRefresh();
+	});
+
+	test('the cooldown is five minutes: four minutes fifty-nine defers, five minutes one starts (ms#2319 review, point 4)', async () => {
+		await anIncompleteCache();
+		await call(window);
+		await settleToolUsageRefresh();
+
+		await writeCacheField((c) => { c.last_refresh_at = new Date(Date.now() - (4 * 60_000 + 59_000)).toISOString(); });
+		const inside = JSON.parse((await call(window)).content[0].text);
+		expect(inside.rescan).toBe('deferred');
+		await settleToolUsageRefresh(); // nothing was started: returns at once.
+
+		await writeCacheField((c) => { c.last_refresh_at = new Date(Date.now() - (5 * 60_000 + 1_000)).toISOString(); });
+		const outside = JSON.parse((await call(window)).content[0].text);
+		expect(outside.rescan).toBe('started');
+		await settleToolUsageRefresh();
+	});
+
 	test('a cache written before the stamp re-arms one pass, then defers', async () => {
 		await anIncompleteCache();
 		await call(window);
