@@ -1238,6 +1238,71 @@ def test_verify_from_refuses_a_delivered_reject(monkeypatch, tmp_path):
     assert got["verdict"] == "refused-verify-not-crashed:verify-reject" and seen["loop"] == 0
 
 
+def _put_off(tmp_path, trace, verdict="deferred-by-capacity-gate", resumed=None, calls=()):
+    """What a resume put off before any work leaves: the launch record renamed aside, and
+    under its name a record that says "retry later" (main() after run_revision). From the
+    second one on, the launch was already answering a record kept aside: `resumed`."""
+    old = json.loads(trace.read_text(encoding="utf-8"))
+    kept = tmp_path / f"issue-8.pre-verify-{len(list(tmp_path.glob('issue-8.pre-*')))}.json"
+    trace.rename(kept)
+    trace.write_text(json.dumps(
+        {"issue": 8, "notebook": NB_REL, "verdict": verdict, "stages": {}, "calls": list(calls),
+         "revised_from": {"trace": str(resumed or trace), "verdict": old["verdict"],
+                          "mode": "verify", "kept_as": str(kept)}}), encoding="utf-8")
+    return kept
+
+
+def _approving_gates(args, rec, *a, **kw):
+    rec["verdict"] = "gates-ok"
+    rec["verify"] = {"verdict": "approve"}
+
+
+@pytest.mark.parametrize("verdicts", [
+    ["deferred-by-capacity-gate"],
+    ["deferred-by-capacity-gate", "deferred-by-worktree-timeout",
+     "deferred-by-claim-guard-transient"],
+    # as claim_verdict writes them (review of ms#2368)
+    ["deferred-by-claim-timeout:check"],
+    ["deferred-by-claim-implicit-occupation:#27691,#27692"],
+    ["deferred-by-github-rate-limit:reset=1795237229", "deferred-by-capacity-gate"],
+])
+def test_a_crashed_verifier_is_still_resumed_after_launches_put_off(monkeypatch, tmp_path,
+                                                                    verdicts):
+    # 23/12, CoursIA#33897: verify-error, resumed, refused by the capacity gate, then
+    # refused-verify-not-crashed:deferred-by-capacity-gate -- the paid build was lost.
+    seen = _stub_resume(monkeypatch)
+    monkeypatch.setattr(D, "gates_then_verify", _approving_gates)
+    trace = _trace(tmp_path, verdict="verify-error")
+    crashed = _put_off(tmp_path, trace, verdicts[0])
+    for v in verdicts[1:]:
+        _put_off(tmp_path, trace, v, resumed=crashed)
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "pr-created" and seen["pr"] == 1 and got["calls"] == []
+    assert got["revised_from"]["verdict"] == "verify-error"
+    assert got["revised_from"]["trace"] == str(crashed)
+
+
+def test_a_launch_put_off_does_not_admit_what_was_refused_before(monkeypatch, tmp_path):
+    # the record behind the refusal is judged as it would have been: a delivered reject
+    # stays a --revise-from job, a mid-run refusal or a broken chain is not read through
+    seen = _stub_resume(monkeypatch)
+    trace = _trace(tmp_path)
+    _put_off(tmp_path, trace)
+    got = _resume(_verify_args(tmp_path, trace))
+    assert got["verdict"] == "refused-verify-not-crashed:verify-reject"
+    for midrun, calls in (("deferred-by-capacity-gate: capacity gate refused dispatch", ()),
+                          ("deferred-by-github-rate-limit:reset=1795237229", ("4-verify",))):
+        trace = _trace(tmp_path, verdict="verify-error")
+        _put_off(tmp_path, trace, midrun, calls=calls)
+        assert _resume(_verify_args(tmp_path, trace))["verdict"] == (
+            f"refused-verify-not-crashed:{midrun}")
+    trace = _trace(tmp_path, verdict="verify-error")
+    _put_off(tmp_path, trace).unlink()
+    assert _resume(_verify_args(tmp_path, trace))["verdict"] == (
+        "refused-verify-not-crashed:deferred-by-capacity-gate")
+    assert seen["loop"] == 0
+
+
 # 23/12 (CoursIA#33898, #33922): two builds written, then two hours of host memory ROUGE.
 def _waiting_build(monkeypatch, tmp_path, responses=(), verdicts=(("approve", []),), **over):
     loop = D.revise_loop
@@ -1259,6 +1324,14 @@ def test_verify_from_runs_a_build_that_never_had_its_kernel(monkeypatch, tmp_pat
     assert got["executed_kernel"]["name"] == "python3"
     assert got["revised_from"] == {"trace": args.verify_from, "verdict": "kernel-start-failed",
                                    "started": "2026-11-20T05:36:00Z", "mode": "execute"}
+
+
+def test_a_waiting_build_put_off_by_the_gate_still_runs(monkeypatch, tmp_path):
+    seen, calls, args = _waiting_build(monkeypatch, tmp_path)
+    kept = _put_off(tmp_path, Path(args.verify_from))
+    got = _resume(args)
+    assert got["verdict"] == "pr-created" and calls["kernels"] == 1
+    assert got["revised_from"]["mode"] == "execute" and got["revised_from"]["trace"] == str(kept)
 
 
 def test_a_waiting_build_gets_its_repair_rounds(monkeypatch, tmp_path):
