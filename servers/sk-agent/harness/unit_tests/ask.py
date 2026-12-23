@@ -16,7 +16,8 @@ The last line printed is the answer:
      "tokens_out": 0, "seconds": 0}
 
 `ok` is true when `text` holds tests that pass on the code of this commit, replayed
-as a whole file. The status of a function is `ok`, `weak` (its tests detect too little),
+as a whole file. `incomplete` is there, and true, when a function asked for has no
+record: it is listed with the status `not-run` and a `reason` (`engine-down`). The status of a function is `ok`, `weak` (its tests detect too little),
 `too-few-mutants`, or, with a `reason`, `no-run` (no test could be executed: nothing was
 measured) and `unloadable` (the module does not load in the sandbox). `to_review` lists tests that failed on the real code: an error of
 the small model most of the time, a defect of the code sometimes. `review_prompts` are
@@ -88,6 +89,20 @@ def answer_for(rows, path, sha, copy, out_dir=None, replay=assemble.replay, repo
     }
 
 
+def mark_untreated(answer, items, rows, code):
+    """Names the functions asked for that have no record: a partial run must not read as a whole one."""
+    done = {row["function"] for row in rows}
+    left = [item["function"] for item in items if item["function"] not in done]
+    if not left:
+        return answer
+    reason = "engine-down" if code == 3 else "not treated (driver exit %s)" % code
+    answer["incomplete"] = True
+    answer["functions"] = list(answer["functions"]) + [
+        {"function": name, "status": "not-run", "killed": 0, "mutants": 0, "tests": 0, "survivors": [],
+         "reason": reason} for name in left]
+    return answer
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", required=True)
@@ -128,6 +143,7 @@ def main(argv=None):
             answer = answer_for(rows, path, sha, copy, args.out_dir, repo=args.repo)
         else:
             answer["error"] = (log.getvalue().strip().splitlines() or ["no record"])[-1]
+        mark_untreated(answer, items, rows, code)
     answer["repo"] = frozen.repo_name
     answer["seconds"] = round(time.monotonic() - started, 1)
     print(json.dumps(answer, ensure_ascii=False))

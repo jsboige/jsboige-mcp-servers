@@ -464,7 +464,10 @@ def work(target, args, model, sandboxes):
         prompt = feedback_prompt(base, name, accepted, failures, survivors, refused, shown)
 
     chosen = minimal(kills)
-    chosen += [t for t in accepted if t not in chosen][: max(0, MIN_TESTS - len(chosen))]
+    # Fill up to MIN_TESTS with tests that detect something: every delivered test fails on a modified version.
+    detecting = {test for killers in kills.values() for test in killers if not test.startswith("<")}
+    spare = [t for t in accepted if t in detecting and t not in chosen]
+    chosen += spare[: max(0, MIN_TESTS - len(chosen))]
     killed = sum(1 for k in kills.values() if k)
     record["mutants"] = len(mutants)
     record["killed"] = killed

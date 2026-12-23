@@ -3,9 +3,11 @@
 import argparse
 import ast
 import collections
+import functools
 import importlib.util
 import json
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
@@ -797,3 +799,93 @@ def test_the_host_can_be_read_here():
 def test_the_temperature_is_read_as_the_driver_prints_it(monkeypatch, printed, expected):
     monkeypatch.setattr(driver.subprocess, "run", lambda *a, **k: argparse.Namespace(stdout=printed))
     assert driver.card_temperature() == expected
+
+
+def test_the_replay_has_its_own_deadline_and_is_killed_by_name(monkeypatch, tmp_path):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if command[1] == "run":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        return argparse.Namespace(returncode=0)
+
+    monkeypatch.setattr(assemble.subprocess, "run", run)
+    failed, errors, _ = assemble.replay(tmp_path, {"s/test_gen_a.py": "def test_a():\n    while True: pass\n"})
+    (started, options), (killed, _) = calls
+    assert killed == ["docker", "kill", started[started.index("--name") + 1]]
+    assert started[started.index("--pids-limit") + 1] == "128" and "myia=mini-tests" in started
+    # Inside the container too: the process that started it may be killed before it gives up.
+    assert started[started.index(assemble.IMAGE) + 1:][:4] == ["timeout", "-k", "10", str(assemble.REPLAY_SECONDS)]
+    assert options["timeout"] > assemble.REPLAY_SECONDS
+    assert failed == set() and "was killed" in errors[0]
+
+
+def test_the_replay_quotes_a_path_that_holds_an_apostrophe(monkeypatch, tmp_path):
+    seen = []
+
+    def run(command, **kwargs):
+        seen.append(command)
+        return argparse.Namespace(returncode=0, stdout="1 passed in 0.1s\n", stderr="")
+
+    monkeypatch.setattr(assemble.subprocess, "run", run)
+    assert assemble.replay(tmp_path, {"l'outil/test_gen_a.py": ""}) == (set(), [], "1 passed in 0.1s")
+    words = shlex.split(seen[0][-1])
+    assert words.count("l'outil/test_gen_a.py") == 2 and "l'outil" in words
+
+
+TWO_TESTS = ("```python\ndef test_a():\n    assert mod.pick([1]) == [4]\n\n\n"
+             "def test_b():\n    assert mod.pick([2]) == [5]\n```")
+
+
+@pytest.mark.parametrize(("share", "second_detects", "delivered", "status"), [
+    (1.0, False, ["test_a"], "ok"),
+    (0.7, False, ["test_a"], "weak"),  # one useful test is not enough, and an idle one does not count
+    (0.7, True, ["test_a", "test_b"], "ok"),
+])
+def test_only_a_test_that_detects_something_is_delivered(tmp_path, share, second_detects, delivered, status):
+    class Box:
+        def run(self, job):
+            if job.get("import_only"):
+                return {"outcomes": {"test_import": "passed"}}
+            ids = [str(mutant["id"]) for mutant in job["mutants"]]
+            hit = ids[: round(share * len(ids))]
+            kills = {i: ["test_a"] for i in hit}
+            if second_detects:
+                kills[hit[0]] = ["test_a", "test_b"]
+            return {"base": {"outcomes": {"test_a": "passed", "test_b": "passed"}, "errors": []},
+                    "unstable": [], "kills": kills}
+
+    class Model:
+        def ask(self, prompt, mode):
+            return {"text": TWO_TESTS, "finish": "stop", "in": 1, "out": 1, "seconds": 0.1}
+
+    (tmp_path / "a.py").write_text(SOURCE, "utf-8")
+    boxes = queue.Queue()
+    boxes.put(Box())
+    args = argparse.Namespace(repo_name="r", sha="abc", model="m", arm="", copy=tmp_path, mutants=30,
+                              modes=["off", "off"], enough=0.9)
+    row = driver.work({"path": "a.py", "function": "pick", "fingerprint": "f"}, args, Model(), boxes)
+    assert (sorted(row["tests"]), row["delivered"], row["status"]) == (delivered, len(delivered), status)
+
+
+def test_a_run_cut_by_the_engine_is_not_a_whole_answer(frozen, tmp_path, monkeypatch, capsys):
+    row = ask_rows()[0]
+    other = dict(row, function="second", tests={}, divergences=[], status="weak")
+
+    def drive(argv):
+        Path(argv[argv.index("--ledger") + 1]).write_text(json.dumps(row) + "\n" + json.dumps(other) + "\n", "utf-8")
+        return 3
+
+    monkeypatch.setattr(ask.driver, "freeze", lambda args: ("abc", frozen))
+    monkeypatch.setattr(ask.driver, "main", drive)
+    monkeypatch.setattr(ask, "answer_for", functools.partial(ask.answer_for, replay=lambda c, f: (set(), [], "ok")))
+    names = [row["function"], "second", "third"]
+    ask.main(["--repo", str(tmp_path), "--path", row["path"], "--work", str(tmp_path / "w"),
+              *["--function=" + name for name in names]])
+    answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert answer["incomplete"] is True and [f["function"] for f in answer["functions"]] == names
+    assert [(f["status"], f.get("reason")) for f in answer["functions"]][2] == ("not-run", "engine-down")
+    whole = {"functions": []}
+    assert ask.mark_untreated(whole, [{"function": "second"}], [other], 0) == {"functions": []}
+

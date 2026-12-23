@@ -10,11 +10,14 @@ A file that exists is never written over: the functions it covers are left out, 
 
 import argparse
 import collections
+import contextlib
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -24,6 +27,8 @@ import blocks  # noqa: E402
 import targets as target_list  # noqa: E402
 
 IMAGE = "mini-tests-sandbox:v1"
+REPLAY_SECONDS = 300  # the container ends itself after this, whether or not this process is still alive
+REPLAY_GRACE = 60  # then the host stops waiting and kills the container by name
 
 HEADER_IMPORTS = {"import importlib.util", "import sys", "import pytest", "from pathlib import Path"}
 HEADER = '''"""Unit tests of `{path}`, written by a local model, kept by execution.
@@ -197,7 +202,8 @@ def destination(path, out_dir):
 def replay(copy, files):
     """Run the files over the frozen copy in the sandbox: (file, test) that fail, errors, last line.
 
-    A run that did not reach its end, or that left a file in the tree, is an error."""
+    A run that did not reach its end, or that left a file in the tree, is an error. The repository's own
+    code runs here, so the container has its own deadline: the caller of this process may kill it first."""
     with tempfile.TemporaryDirectory() as staging:
         mounts = []
         for i, (name, text) in enumerate(files.items()):
@@ -205,18 +211,27 @@ def replay(copy, files):
             local.write_text(text, encoding="utf-8", newline="\n")
             mounts += ["%s:/overlay/%d.py:ro" % (local, i)]
         script = "{ cp -r /repo /tmp/w && cd /tmp/w && %s && touch /tmp/mark; } || exit 90\n" % " && ".join(
-            "mkdir -p '%s' && cp /overlay/%d.py '%s'" % (os.path.dirname(n) or ".", i, n)
+            "mkdir -p %s && cp /overlay/%d.py %s" % (shlex.quote(os.path.dirname(n) or "."), i, shlex.quote(n))
             for i, n in enumerate(files)
         ) + "python -m pytest -q -p no:cacheprovider --import-mode=importlib --rootdir=. -c /dev/null -rfE --tb=line " + " ".join(
-            "'%s'" % n for n in files) + "\ncode=$?\nfind . -newer /tmp/mark -type f | sed 's/^/LEFT /'\nexit $code\n"
-        command = ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+            map(shlex.quote, files)) + "\ncode=$?\nfind . -newer /tmp/mark -type f | sed 's/^/LEFT /'\nexit $code\n"
+        name = "mini-tests-replay-%s" % uuid.uuid4().hex[:12]
+        command = ["docker", "run", "--rm", "--name", name, "--label", "myia=mini-tests",
+                   "--pull", "never", "--network", "none", "--read-only", "--pids-limit", "128",
                    "--tmpfs", "/tmp:rw,exec,size=1g",
                    "--memory", "2g", "--cpus", "2", "--cpu-shares", "128", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                    "-e", "HOME=/tmp", "-e", "TZ=IST-5:30", "-v", "%s:/repo:ro" % Path(copy).resolve()]
         for mount in mounts:
             command += ["-v", mount]
-        done = subprocess.run(command + [IMAGE, "sh", "-c", script], capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", check=False)
+        try:
+            done = subprocess.run(command + [IMAGE, "timeout", "-k", "10", str(REPLAY_SECONDS), "sh", "-c", script],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  check=False, timeout=REPLAY_SECONDS + REPLAY_GRACE)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["docker", "kill", name], capture_output=True, check=False, timeout=60)
+            error = "the replay did not finish within %d s: its container was killed" % (REPLAY_SECONDS + REPLAY_GRACE)
+            return set(), [error], "replay timed out"
     return verdict(done.returncode, done.stdout, done.stderr)
 
 

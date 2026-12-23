@@ -5226,7 +5226,9 @@ async def unit_tests_workflow(
         JSON string: {ok, sha, path, test_file, text, functions: [{function,
         status, killed, mutants, tests, survivors}], to_review: [{function, test,
         kind, error, code, verdict, reason}], review: {models, failed_tests,
-        set_aside, delivered_tests, renamed}, tokens_out, seconds}. `to_review`
+        set_aside, delivered_tests, renamed}, tokens_out, seconds}, and
+        `incomplete: true` when a function asked for has no record (listed with
+        status `not-run` and a `reason`, for instance engine-down). `to_review`
         holds the tests that failed on the real code and that the reviewer did not
         set aside (DEFECT = the function probably has a bug), and the delivered
         tests that record a wrong behaviour (BUG). Reproduce either before
