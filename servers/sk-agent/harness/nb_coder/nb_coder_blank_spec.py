@@ -68,6 +68,11 @@ from typing import Callable
 
 IMPORT_FIRST = re.compile(r"^\s*(from\s+\w|import\s+\w)")
 EXO = re.compile(r"(?i)exercice|\bexo\b|todo\s+etudiant|completer")
+# What a cell left to the student carries. The word « exercice » alone does not say it: a solved
+# exercise and a comment pointing at « exercice 1 » carry it too.
+OPEN_EXO = re.compile(
+    r"(?i)todo|[aà] compl[eé]ter|completer|compl[eé]tez|[aà] faire\b|votre code|your code|NotImplemented"
+    r"|(?m:^\s*pass\s*(?:#.*)?$)|(?m:^\s*\.\.\.\s*$)|(?m:=\s*None\s*(?:#.*)?$)|(?m:return None)")
 IMPORT_ROOT = re.compile(r"(?m)^\s*(?:from|import)\s+([\w\.]+)")
 
 # A literal seed handed to a generator. Keyword forms included (`default_rng(seed=42)`).
@@ -162,18 +167,33 @@ def code_cells(nb: dict) -> list[tuple[int, dict]]:
     return [(i, c) for i, c in enumerate(nb.get("cells", [])) if c.get("cell_type") == "code"]
 
 
+def left_to_the_student(source: str) -> bool:
+    """True when the source leaves the cell open: a mark says so, or it computes almost nothing.
+
+    Measured on 775 `-Python` notebooks (23/12): of 2 367 cells naming an exercise, 96 carry no mark.
+    Three of them hold at most one line besides comments and prints; the 93 others run real code
+    (solved exercises, helpers that quote one), which the twin must port in full.
+    """
+    if OPEN_EXO.search(source):
+        return True
+    work = [ln for ln in source.splitlines() if ln.strip() and not re.match(r"\s*(?:#|//|print\()", ln)]
+    return len(work) <= 3
+
+
 def inventory(nb: dict, lang: Lang, force_solved=(), force_exo=(), force_pre=()) -> list[dict]:
     """One row per code cell: index, first non-empty line verbatim, archetype, expected equivalent.
 
     Precedence: force_solved > (force_exo | EXO on the first five lines) > (force_pre | import first) > calcul.
+    A cell that EXO matches but that is not `left_to_the_student` is « exemple résolu », ported in full.
     """
     rows = []
     for i, c in code_cells(nb):
         lines = [ln for ln in cell_source(c).splitlines() if ln.strip()]
         first = lines[0] if lines else ""
-        if i in force_solved:
+        named = bool(EXO.search("\n".join(lines[:5])))
+        if i in force_solved or (named and i not in force_exo and not left_to_the_student(cell_source(c))):
             arch, eq = "exemple résolu", "porté entièrement (PAS un stub)"
-        elif i in force_exo or EXO.search("\n".join(lines[:5])):
+        elif i in force_exo or named:
             arch, eq = "exercice", "stub compilable // TODO etudiant"
         elif i in force_pre or IMPORT_FIRST.match(first):
             arch, eq = "préambule", lang.preamble
