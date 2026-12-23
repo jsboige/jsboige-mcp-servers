@@ -84,7 +84,7 @@ import {
 } from './zoo-parity.js';
 import { classifyZooPath } from './zoo-eligibility.js';
 import { listWsWriterPopulationPaths } from './git-visible.js';
-import { parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
+import { getWorkspaceCollectionName, parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 import {
 	isWsWriterCodeIndexingEnabled,
 	parseZooCodeContent,
@@ -301,6 +301,22 @@ function fileHashOf(content: string): string {
 }
 
 // ── Prefix validation (the id-parity gate) ────────────────────────────────────
+
+/**
+ * Name comparison only — no store read (#5637). `ws-` + sha256(prefix)[0:16] is
+ * the raw-fsPath naming contract of `getWorkspaceCollectionName`; matching it
+ * says the prefix spells the workspace path that NAMED the collection (the
+ * writer can check this alone), never who wrote the points — a different
+ * spelling of the same path may still be the true writer prefix, and only the
+ * sampled segmentHash replay decides acceptance.
+ */
+function prefixNameCheck(
+	collection: string,
+	prefix: string,
+): { expected: string; matches: boolean } {
+	const expected = getWorkspaceCollectionName(prefix);
+	return { expected, matches: expected === collection };
+}
 
 export interface PrefixValidation {
 	/** Stored points whose segmentHash recomputed exactly under this prefix. */
@@ -935,6 +951,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// purge is id-agnostic (keyed on filePath), so a wrong-prefix generation
 	// remains fully purgeable by a later corrected run.
 	let prefixValidation: PrefixValidation = { verified: 0, sampled: 0 };
+	const prefixName = needsCreate ? null : prefixNameCheck(collection, deps.hashPathPrefix);
 	if (!needsCreate) prefixValidation = await validateHashPathPrefix(deps.client, collection, deps.hashPathPrefix);
 	if (!needsCreate && prefixValidation.read_error) {
 		throw new Error(
@@ -955,7 +972,12 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			`hash-path prefix validation failed on ${collection}: 0 of ${prefixValidation.sampled} sampled ` +
 			`point(s) recomputed to their stored segmentHash under prefix ${JSON.stringify(deps.hashPathPrefix)}. ` +
 			`Zoo's segmentHash embeds the ABSOLUTE writer path, so an unvalidated prefix would mint TWIN ids ` +
-			`for unchanged content (#4736 P2 finding — this corpus was written under 'd:\\dev\\roo-extensions'). ` +
+			`for unchanged content (#4736 P2 finding). ` +
+			`Name check: "ws-" + sha256(prefix)[0:16] gives ${prefixName?.expected ?? '?'} ` +
+			`(this collection: ${collection}) ` +
+			`${prefixName?.matches ? '= this collection name' : '!= this collection name'} — ` +
+			`${prefixName?.matches ? 'the prefix spells the path that named the collection' : 'the prefix is not the spelling that named the collection'}; ` +
+			`the prefix is case-sensitive. ` +
 			`Nothing was written.`
 		);
 	}

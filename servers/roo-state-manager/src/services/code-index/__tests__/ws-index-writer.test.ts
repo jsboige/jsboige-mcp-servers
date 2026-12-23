@@ -561,6 +561,27 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 		expect(fake.deleteCalls).toHaveLength(0);
 	});
 
+	test('A REFUSAL NAMES NO CORPUS THAT WAS NOT READ (#5637) — and states the name check and case sensitivity', async () => {
+		// Argumentum's measured case: points written under d:\Dev\Argumentum, refusal
+		// raised under a wrong prefix; the old message pinned the constant
+		// 'd:\dev\roo-extensions' whatever the collection, which ai-01:Argumentum
+		// read as "this collection belongs to roo-extensions".
+		const argumentum = 'ws-1f03edf4aabc67c8';
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [argumentum]: {} });
+		seedZooPoints(fake, argumentum, 'd:\\Dev\\Argumentum', 'docs/a.md', DOC_V1);
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, hashPathPrefix: 'd:\\dev\\Argumentum', listFiles: ws.listFiles, collection: argumentum });
+		let message = '';
+		await runWsIndexWriter(deps).catch(e => { message = String(e?.message ?? e); });
+		expect(message).toMatch(/prefix validation failed/);
+		expect(message.toLowerCase()).not.toContain('roo-extensions');
+		expect(message).toContain(`sha256(prefix)[0:16] gives ${getWorkspaceCollectionName('d:\\dev\\Argumentum')}`);
+		expect(message).toContain(`(this collection: ${argumentum})`);
+		expect(message).toContain('!= this collection name');
+		expect(message).toContain('the prefix is case-sensitive');
+		expect(fake.upsertCalls).toHaveLength(0);
+	});
+
 	test('dry run (the default) writes nothing — no sentinel, no point, no embedding', async () => {
 		const ws = makeWorkspace({ 'docs/a.md': DOC_V2 });
 		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
