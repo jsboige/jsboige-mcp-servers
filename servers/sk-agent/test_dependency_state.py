@@ -50,12 +50,15 @@ def test_absent_and_too_old_libraries_are_named(tmp_path):
 
 
 def test_a_half_installed_library_is_unmet_and_does_not_crash(tmp_path, monkeypatch):
-    """An interrupted pip leaves a .dist-info without METADATA: version() is None."""
+    """An interrupted pip leaves a .dist-info without METADATA: the version lookup
+    then answers None or raises, depending on the finder this process carries."""
     (tmp_path / "site" / "sk_half-1.0.dist-info").mkdir(parents=True)
     monkeypatch.syspath_prepend(str(tmp_path / "site"))
     versions, unmet = sk_agent._dependency_state(_file(tmp_path, "sk-half>=1"))
     assert versions == {"sk-half": "UNREADABLE"}
     assert unmet == [{"name": "sk-half", "required": ">=1", "installed": "UNREADABLE"}]
+    monkeypatch.setattr(metadata, "version", lambda name: None)
+    assert sk_agent._dependency_state(_file(tmp_path, "sk-half>=1")) == (versions, unmet)
 
 
 def test_extras_and_ranges_are_read_and_a_foreign_marker_is_skipped(tmp_path):

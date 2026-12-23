@@ -4847,11 +4847,15 @@ def _dependency_state(
     import importlib.metadata
 
     def installed(name: str) -> str:
+        # A half-installed library (its folder without its METADATA) answers None
+        # with the standard finder and raises TypeError with importlib_metadata's,
+        # which a dependency installs in this process: both are UNREADABLE.
         try:
-            # None for a half-installed library: its folder without its METADATA.
             return importlib.metadata.version(name) or "UNREADABLE"
         except importlib.metadata.PackageNotFoundError:
             return "NOT INSTALLED"
+        except Exception:
+            return "UNREADABLE"
 
     try:
         from packaging.requirements import Requirement
