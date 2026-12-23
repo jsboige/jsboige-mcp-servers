@@ -29,6 +29,7 @@
 
 import { createLogger } from '@vibesync/core/utils/logger';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
+import { observeClientErrors } from './pg-loan-error-guard.js';
 
 /**
  * Lazy logger — same reason as conversation-list-store.ts: this module is
@@ -79,6 +80,9 @@ export async function readStoreMetaValue(key: string): Promise<string | null> {
     connectionTimeoutMillis: META_TIMEOUT_MS,
     statement_timeout: META_TIMEOUT_MS,
   });
+  // #5611: a client is not pooled here — without this listener a connection
+  // error emitted while the query is awaited kills the process.
+  observeClientErrors(client, 'store-meta');
   try {
     await client.connect();
     const result = await client.query(
@@ -107,6 +111,8 @@ export async function upsertStoreMetaValue(key: string, value: string): Promise<
     connectionTimeoutMillis: META_TIMEOUT_MS,
     statement_timeout: META_TIMEOUT_MS,
   });
+  // #5611: same as readStoreMetaValue — an unlistened client error is uncaught.
+  observeClientErrors(client, 'store-meta');
   try {
     await client.connect();
     await client.query(
@@ -161,6 +167,8 @@ export async function mergeStoreMetaJsonMap(
     connectionTimeoutMillis: META_TIMEOUT_MS,
     statement_timeout: META_TIMEOUT_MS,
   });
+  // #5611: same as readStoreMetaValue — an unlistened client error is uncaught.
+  observeClientErrors(client, 'store-meta');
   try {
     await client.connect();
     const result = await client.query(
@@ -197,6 +205,8 @@ export async function deleteStoreMetaValue(key: string): Promise<boolean> {
     connectionTimeoutMillis: META_TIMEOUT_MS,
     statement_timeout: META_TIMEOUT_MS,
   });
+  // #5611: same as readStoreMetaValue — an unlistened client error is uncaught.
+  observeClientErrors(client, 'store-meta');
   try {
     await client.connect();
     const result = await client.query(

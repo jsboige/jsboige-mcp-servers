@@ -1148,77 +1148,6 @@ function declarationOpensBody(line: string): boolean {
 }
 
 /**
- * A Python `def` header ends at its first colon outside any bracket. Code that follows on the same
- * line is already the body, and a parenthesis it leaves open belongs to the body, not to the
- * signature. Live shape (sk-agent `test_rate_limit.py`, 2026-12-19): `def _gated_agent(…):    return AgentConfig(`
- * — read as a signature, the block ran to the forward bound over the declarations that follow.
- */
-function defHeaderClosedOnLine(line: string): boolean {
-	if (!DEF_LINE_RE.test(line)) return false;
-	let depth = 0;
-	let quote = '';
-	for (let k = 0; k < line.length; k++) {
-		const ch = line[k];
-		if (quote) {
-			if (ch === '\\') k++;
-			else if (ch === quote) quote = '';
-		} else if (ch === '\'' || ch === '"') quote = ch;
-		else if (ch === '#') return false;
-		else if (ch === '(' || ch === '[' || ch === '{') depth++;
-		else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
-		else if (ch === ':' && depth === 0) return true;
-	}
-	return false;
-}
-
-/** The declaration line of a Python function — the braceless rules below are written for it. */
-const DEF_LINE_RE = /^\s*(async\s+)?def\s+\w+/;
-
-/** Code (not a blank, not a comment) from `from` to the end of the line — quotes honoured. */
-function hasCodeAfter(line: string, from: number): boolean {
-	let quote = '';
-	for (let k = from; k < line.length; k++) {
-		const ch = line[k];
-		if (quote) {
-			if (ch === '\\') k++;
-			else if (ch === quote) quote = '';
-		} else if (ch === '\'' || ch === '"') quote = ch;
-		else if (ch === '#') return false;
-		else if (ch !== ' ' && ch !== '\t') return true;
-	}
-	return false;
-}
-
-/**
- * The line that closes the parameter list of a Python `def` also carries its body: `) -> int: ...`,
- * the stub of an overload or of an abstract method. The declaration then ends on this line. Measured
- * 2026-12-19 (audit of the signature walk against the Python tokenizer, anyio `abc/_tasks.py`): read
- * as a signature whose body starts below, the block took the indent of the next declaration for its
- * body indent and ran to the end of the enclosing class.
- */
-function defBodyOnSignatureCloseLine(line: string): boolean {
-	let depth = 0;
-	let closed = false;
-	let quote = '';
-	for (let k = 0; k < line.length; k++) {
-		const ch = line[k];
-		if (quote) {
-			if (ch === '\\') k++;
-			else if (ch === quote) quote = '';
-		} else if (ch === '\'' || ch === '"') quote = ch;
-		else if (ch === '#') return false;
-		else if (ch === '(' || ch === '[' || ch === '{') depth++;
-		else if (ch === ')' || ch === ']' || ch === '}') {
-			if (depth > 0) depth--;
-			else if (ch === ')') closed = true;
-		} else if (ch === ':' && closed && depth === 0) {
-			return hasCodeAfter(line, k + 1);
-		}
-	}
-	return false;
-}
-
-/**
  * Comment-only line (line, block and JSDoc comment, `#` comment): it carries no signature syntax.
  * A `*args` / `**kwargs` parameter is not one — the `*` must be followed by a space or `/`.
  */
@@ -1316,18 +1245,119 @@ function trimTrailingBlanks(lines: string[], idx: number): number {
 	return idx;
 }
 
+/** Fallback when no declaration owns the anchor: the blank-line-delimited window around it (±15 lines, snapped to blanks). */
+function blankLineWindow(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } {
+	let s = anchorIdx;
+	const stopUp = Math.max(0, anchorIdx - 15);
+	while (s > stopUp && lines[s - 1] !== undefined && lines[s - 1].trim() !== '') s--;
+	let e = anchorIdx;
+	const stopDown = Math.min(lines.length - 1, anchorIdx + 15);
+	while (e < stopDown && lines[e + 1] !== undefined && lines[e + 1].trim() !== '') e++;
+	return { startIdx: s, endIdx: e };
+}
+
+/** Leading-whitespace width; a tab advances to the next multiple of 8, as Python counts it. */
+function indentWidth(line: string): number {
+	let col = 0;
+	for (const ch of line) {
+		if (ch === ' ') col++;
+		else if (ch === '\t') col += 8 - (col % 8);
+		else break;
+	}
+	return col;
+}
+
+/** A Python declaration at the first character of a statement line: `def NAME`, `async def NAME`, `class NAME`. */
+const PY_DECL_RE = /^\s*(?:(?:async\s+)?def|class)\s+\w+/;
+
+/**
+ * Python block range: the grammar, not the braces — a brace in Python is a dict, a set, an
+ * f-string, never a body. One linear scan carries the lexer state across lines (the open quote
+ * of a string, the bracket depth outside strings and comments, a backslash continuation), so a
+ * line starts a statement only when nothing is open over it — a `def` inside a docstring is not
+ * a declaration. A declaration's block ends just before the next statement indented lower than
+ * or equal to it; blank and comment-only lines never end it. The served block is the INNERMOST
+ * declaration containing the anchor; when none does, the blank-line window.
+ */
+function computePythonBlockRange(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } | null {
+	if (anchorIdx < 0 || anchorIdx >= lines.length) return null;
+	const startsStatement: boolean[] = [];
+	const indentAt: number[] = [];
+	const commentOnlyAt: boolean[] = [];
+	const openAtStart: boolean[] = [];
+	let quote = '';        // '', "'", '"', "'''" or '"""' — carried across lines
+	let depth = 0;         // ( [ { met outside strings and comments
+	let continued = false; // the previous line ended with a backslash outside a comment
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		const openStart = quote !== '' || depth > 0;
+		openAtStart.push(openStart);
+		indentAt.push(indentWidth(line));
+		const blank = line.trim() === '';
+		// A `#` inside an open string is string content, not a comment.
+		const commentOnly = !blank && quote === '' && /^\s*#/.test(line);
+		commentOnlyAt.push(commentOnly);
+		startsStatement.push(!openStart && !continued && !blank && !commentOnly);
+		let inComment = false;
+		for (let k = 0; k < line.length; k++) {
+			const ch = line[k];
+			if (quote === "'''" || quote === '"""') {
+				if (ch === '\\') k++; // a backslash escapes the next character, raw strings included
+				else if (line.startsWith(quote, k)) { quote = ''; k += 2; }
+			} else if (quote !== '') {
+				if (ch === '\\') k++;
+				else if (ch === quote) quote = '';
+			} else if (ch === '#') { inComment = true; break; }
+			else if (ch === "'" || ch === '"') {
+				if (line.startsWith(ch + ch + ch, k)) { quote = ch + ch + ch; k += 2; }
+				else quote = ch;
+			} else if (ch === '(' || ch === '[' || ch === '{') depth++;
+			else if (ch === ')' || ch === ']' || ch === '}') { if (depth > 0) depth--; }
+		}
+		// A single-quoted string crosses the line end only on a trailing backslash (it escapes
+		// the newline); a triple-quoted string always does. Any other open string dies here.
+		if (quote.length === 1 && !line.endsWith('\\')) quote = '';
+		continued = !inComment && quote === '' && line.endsWith('\\');
+	}
+	// Nearest declaration above the anchor first: the first whose block contains the anchor is
+	// the innermost one. Declarations beyond the backward bound are not considered.
+	for (let i = anchorIdx; i >= Math.max(0, anchorIdx - BLOCK_EXPANSION_MAX_BACKWARD_WALK); i--) {
+		if (!startsStatement[i] || !PY_DECL_RE.test(lines[i])) continue;
+		const declIndent = indentAt[i];
+		// The block ends just before the next statement indented <= the declaration's own.
+		let end = Math.min(lines.length - 1, i + BLOCK_EXPANSION_MAX_FORWARD_WALK);
+		for (let j = i + 1; j < lines.length && j <= i + BLOCK_EXPANSION_MAX_FORWARD_WALK + 1; j++) {
+			if (startsStatement[j] && indentAt[j] <= declIndent) { end = Math.min(end, j - 1); break; }
+		}
+		// Walk the end back over blank lines and over comment-only lines indented at or below
+		// the declaration — never over a line an open string or bracket runs through.
+		while (end > i) {
+			const blank = lines[end].trim() === '';
+			const comment = commentOnlyAt[end] && indentAt[end] <= declIndent;
+			if ((!blank && !comment) || openAtStart[end]) break;
+			end--;
+		}
+		if (end >= anchorIdx) return { startIdx: i, endIdx: end };
+	}
+	return blankLineWindow(lines, anchorIdx);
+}
+
 /**
  * Expand the anchor line (0-based index) to its enclosing declaration block.
  * Brace languages: walk forward from the declaration until depth closes. A multi-line
  * signature is walked first — a brace between its parentheses is a type, not the body.
- * Braceless languages (python): end when indentation drops below the FIRST BODY
- * line's indent (the declaration itself may sit at column 0; a multi-line signature
- * sets no indent — the body starts after it).
+ * Braceless shapes: end when indentation drops below the FIRST BODY line's indent
+ * (the declaration itself may sit at column 0; a multi-line signature sets no indent —
+ * the body starts after it).
+ * Python (filePath ending in .py, case-insensitive): computePythonBlockRange decides —
+ * it follows the grammar, where a brace is a dict, a set, an f-string, never a body.
+ * Any other path, or none: the brace rules above, unchanged.
  * No declaration found in bounded walk → blank-line window fallback (still a
  * passage, not a fragment).
  */
-export function computeBlockRange(lines: string[], anchorIdx: number): { startIdx: number; endIdx: number } | null {
+export function computeBlockRange(lines: string[], anchorIdx: number, filePath?: string): { startIdx: number; endIdx: number } | null {
 	if (anchorIdx < 0 || anchorIdx >= lines.length) return null;
+	if (filePath !== undefined && /\.py$/i.test(filePath)) return computePythonBlockRange(lines, anchorIdx);
 
 	// 1. Backward: nearest declaration-looking line at or above the anchor.
 	let startIdx = -1;
@@ -1346,10 +1376,9 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 			const line = lines[i];
 			let closesSignature = false;
 			// The declaration line of a multi-line signature: it leaves a parenthesis open, and that parenthesis
-			// is not opened by a body already started on the line (brace language: `declarationOpensBody`;
-			// Python: the header is closed by its colon, `defHeaderClosedOnLine`).
+			// is not opened by a body already started on the line (`declarationOpensBody`).
 			const opensSignature = i === startIdx && !COMMENT_LINE_RE.test(line) && countParens(line) > 0
-				&& !declarationOpensBody(line) && !defHeaderClosedOnLine(line);
+				&& !declarationOpensBody(line);
 			if (opensSignature || inSignature) {
 				// The declaration line of a multi-line signature, or a line of its parameter list:
 				// the braces between the parentheses are types, a comment-only line carries no syntax.
@@ -1357,8 +1386,6 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 				const sig = signatureBraceDelta(line, signature);
 				if (signature.paren > 0 && !sig.inWrapper) { inSignature = true; continue; }
 				inSignature = sig.inWrapper;
-				// The line that closes the signature of a Python `def` and carries its body ends the declaration.
-				if (!sig.inWrapper && DEF_LINE_RE.test(lines[startIdx]) && defBodyOnSignatureCloseLine(line)) { endIdx = i; break; }
 				depth += sig.delta;
 				if (sig.opens) opened = true;
 				if (sig.ends && !nextCodeLineOpensBrace(lines, i)) { endIdx = i; break; }
@@ -1391,14 +1418,8 @@ export function computeBlockRange(lines: string[], anchorIdx: number): { startId
 		}
 	}
 
-	// 2. Fallback: blank-line-delimited window around the anchor (±15 lines, snapped to blanks).
-	let s = anchorIdx;
-	const stopUp = Math.max(0, anchorIdx - 15);
-	while (s > stopUp && lines[s - 1] !== undefined && lines[s - 1].trim() !== '') s--;
-	let e = anchorIdx;
-	const stopDown = Math.min(lines.length - 1, anchorIdx + 15);
-	while (e < stopDown && lines[e + 1] !== undefined && lines[e + 1].trim() !== '') e++;
-	return { startIdx: s, endIdx: e };
+	// 2. Fallback: blank-line-delimited window around the anchor (still a passage, not a fragment).
+	return blankLineWindow(lines, anchorIdx);
 }
 
 /**
@@ -1627,7 +1648,7 @@ export function expandHitBlock(
 		while (rawChunkLines.length && rawChunkLines[rawChunkLines.length - 1].trim() === '') rawChunkLines.pop();
 		const spanStart = anchor;
 		const spanEnd = Math.min(lines.length - 1, spanStart + Math.max(0, rawChunkLines.length - 1));
-		const blockRange = computeBlockRange(lines, anchor);
+		const blockRange = computeBlockRange(lines, anchor, filePath);
 		if (!blockRange) return null;
 		const range = {
 			startIdx: Math.min(blockRange.startIdx, spanStart),

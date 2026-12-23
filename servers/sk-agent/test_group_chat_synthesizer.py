@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent))
 
 from sk_agent_config import _parse_config
@@ -1305,6 +1307,27 @@ def test_zero_output_helper_excludes_tool_calls_and_unmeasured():
     )
     assert _zero_output(positive, "a") is None
     assert _zero_output(None, "a") is None
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("text", ["a real answer", ""])
+def test_zero_output_helper_keeps_a_text_answer(text, wrapped):
+    """A usage of zero (or a provider that reports the prompt alone) never turns
+    an answer that carries text into a dead completion."""
+    from semantic_kernel.agents import AgentResponseItem, ChatHistoryAgentThread
+    from semantic_kernel.contents import AuthorRole, ChatMessageContent
+
+    from sk_conversations import _zero_output
+
+    message = ChatMessageContent(
+        role=AuthorRole.ASSISTANT, content=text, name="a",
+        metadata={"usage": {"prompt_tokens": 10, "completion_tokens": None}},
+    )
+    response = (
+        AgentResponseItem(message=message, thread=ChatHistoryAgentThread())
+        if wrapped else message
+    )
+    assert (_zero_output(response, "a") is None) is bool(text)
 
 
 def test_template_pins_the_tier2_output_ceiling():

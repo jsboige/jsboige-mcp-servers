@@ -21,7 +21,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { getWorkerALockPath, WORKER_A_LOCK_STALE_MS } from './worker-a-lock.js';
 import { readLockForAtomicity } from './lock-atomicity.js';
-import { readMessageAppendCounters, type MessageAppendCounters } from './unified-store/writer-factory.js';
+import { readMessageAppendCounters, readWriteOutcomeCounters, type MessageAppendCounters, type WriteOutcomeCounters } from './unified-store/writer-factory.js';
 
 /**
  * The machineId the Worker A lock and status are keyed by, for a reader that
@@ -56,10 +56,39 @@ export interface WorkerAStatusPayload {
     updatedAt: number;
     /** null: the leader holds no PG writer (none created yet, or dual-write disabled). */
     counters: MessageAppendCounters | null;
+    /**
+     * #5616: the writer's durable write failures (`upsertsFailed`,
+     * `lastErrorTs`). null: the leader holds no PG writer.
+     */
+    writeFailures: WriteOutcomeCounters | null;
+    /**
+     * #5616: Claude sessions the writer refused for good (`deterministic`) and
+     * that therefore did NOT freeze the Claude cursor — taskId -> ISO instant
+     * of the last refusal, so the session is named somewhere the machine can
+     * read. Empty when none. A session leaves the map when a later write of
+     * it succeeds.
+     */
+    deterministicRefused: Record<string, string>;
+    /**
+     * #5616 review: Claude sessions whose dual-write left message rows held by
+     * the #5312 split (statement budget spent, nothing refused) — ok:true with
+     * a `held` count, cursor NOT frozen. taskId -> ISO instant of the last held
+     * write. Empty when none; a session leaves the map on a write that holds nothing.
+     */
+    heldClaudeSessions: Record<string, string>;
 }
 
-/** Best-effort publication by the leader. Never throws (observability must not kill the tick). */
-export async function writeWorkerAStatus(machineId: string): Promise<void> {
+/**
+ * Best-effort publication by the leader. Never throws (observability must not kill the tick).
+ * #5616: `deterministicRefused` is the tick's record of sessions refused for good —
+ * carried here because they do not freeze the cursor and so leave no other trace.
+ * #5616 review: `heldClaudeSessions` is the same for sessions with held rows.
+ */
+export async function writeWorkerAStatus(
+    machineId: string,
+    deterministicRefused: Record<string, string> = {},
+    heldClaudeSessions: Record<string, string> = {},
+): Promise<void> {
     try {
         const statusPath = await getWorkerAStatusPath(machineId);
         const payload: WorkerAStatusPayload = {
@@ -67,6 +96,9 @@ export async function writeWorkerAStatus(machineId: string): Promise<void> {
             since: processStartedAtIso(),
             updatedAt: Date.now(),
             counters: readMessageAppendCounters(),
+            writeFailures: readWriteOutcomeCounters(),
+            deterministicRefused: { ...deterministicRefused },
+            heldClaudeSessions: { ...heldClaudeSessions },
         };
         const tmpPath = `${statusPath}.tmp-${process.pid}`;
         await fs.writeFile(tmpPath, JSON.stringify(payload), 'utf-8');
@@ -90,6 +122,12 @@ export interface WorkerALeaderStatus {
     fromCurrentLeader: boolean | null;
     /** null: the publishing leader holds no PG writer. */
     counters: MessageAppendCounters | null;
+    /** #5616: the leader's writer failure counters. null: no PG writer (or a payload published before #5616). */
+    writeFailures: WriteOutcomeCounters | null;
+    /** #5616: Claude sessions refused for good (`deterministic`), not freezing the cursor — taskId -> ISO. */
+    deterministicRefused: Record<string, string>;
+    /** #5616 review: Claude sessions with message rows held by the split (`written` + held), not freezing the cursor — taskId -> ISO. */
+    heldClaudeSessions: Record<string, string>;
 }
 
 export interface WorkerAReading {
@@ -98,6 +136,18 @@ export interface WorkerAReading {
     /** Whether the process answering holds that lock — read from the lock, never from wiring. */
     thisProcessIsLeader: boolean;
     published: WorkerALeaderStatus | null;
+}
+
+function isWriteFailures(value: unknown): value is WriteOutcomeCounters {
+    if (!value || typeof value !== 'object') return false;
+    const failures = value as Record<string, unknown>;
+    return typeof failures.upsertsFailed === 'number'
+        && (failures.lastErrorTs === null || typeof failures.lastErrorTs === 'string');
+}
+
+function isDeterministicRefused(value: unknown): value is Record<string, string> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return Object.values(value as Record<string, unknown>).every((v) => typeof v === 'string');
 }
 
 function isCounters(value: unknown): value is MessageAppendCounters {
@@ -130,6 +180,12 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
             // probe's toISOString() throw: it reads as corrupt, not as published.
             && Math.abs(data.updatedAt) <= 8.64e15
             && (data.counters === null || isCounters(data.counters))
+            // #5616: optional — a payload published by a leader on a build
+            // before #5616 carries neither field and is not corrupt.
+            && (data.writeFailures === undefined || data.writeFailures === null || isWriteFailures(data.writeFailures))
+            && (data.deterministicRefused === undefined || isDeterministicRefused(data.deterministicRefused))
+            // #5616 review: optional too — a leader on a build before it carries no heldClaudeSessions.
+            && (data.heldClaudeSessions === undefined || isDeterministicRefused(data.heldClaudeSessions))
         ) {
             const ageMs = Date.now() - data.updatedAt;
             published = {
@@ -141,6 +197,9 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
                 staleAfterMs: WORKER_A_LOCK_STALE_MS,
                 fromCurrentLeader: lockPid === null ? null : data.pid === lockPid,
                 counters: data.counters,
+                writeFailures: data.writeFailures ?? null,
+                deterministicRefused: data.deterministicRefused ?? {},
+                heldClaudeSessions: data.heldClaudeSessions ?? {},
             };
         }
     } catch {

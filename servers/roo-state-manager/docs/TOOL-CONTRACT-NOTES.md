@@ -196,7 +196,8 @@ Paths are relative to `servers/roo-state-manager/`.
 - `probe_code_index` (#4736 P1): resolves the collections `codebase_search` serves for a
   workspace and returns `points_count` plus the vector config; never writes.
 - `index_code_ws` (#4736 P3): Zoo-parity point ids, stale-point purge by id-set
-  difference, per-file hash cache, mono-writer sentinel.
+  difference, per-file hash cache, mono-writer sentinel. A block already stored under the
+  same id with the same content is kept, not embedded again (`chunks_reused`, #5671).
 - `ws_refresh_status` (#4736 P4): read-only — whether the HEAD-poll refresh loop
   is armed in this host, its announced delay, and the persisted per-seat state;
   never writes.
