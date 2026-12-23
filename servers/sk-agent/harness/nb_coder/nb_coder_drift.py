@@ -59,6 +59,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -70,6 +71,19 @@ def _git(repo: Path, *args: str, timeout: int = 300) -> tuple[int, str]:
     p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=timeout)
     return p.returncode, (p.stdout if p.returncode == 0 else p.stderr).strip()
+
+
+def _front_matter():
+    """nb_coder_front_matter.py, loaded by path (same folder): one reading of the Quarto cell."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "nb_coder_front_matter", Path(__file__).resolve().with_name("nb_coder_front_matter.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_FRONT = _front_matter()
 
 
 def _text(value) -> str:
@@ -174,7 +188,10 @@ def graft_markdown(port: dict, old: dict, new: dict) -> dict:
 def classify_drift(old: dict | None, new: dict | None) -> str:
     if new is None:
         return "deleted"
-    if old is None or old == new:
+    if old is None:
+        # The base notebook cannot be read: nothing was compared, which is not « no drift ».
+        return "unmeasured"
+    if old == new:
         return "none"
     a, b = signature(old), signature(new)
     if a["types"] != b["types"]:
@@ -190,11 +207,13 @@ def blob_at(repo: Path, rev: str, path: str) -> str | None:
 
 
 def notebook_at(repo: Path, rev: str, path: str) -> dict | None:
+    """The notebook at `rev`, WITHOUT its Quarto front-matter cell: the port has none, and
+    its cells, the specs and the grafts are numbered without it (22/12, CoursIA#33150)."""
     rc, out = _git(repo, "show", f"{rev}:{path}")
     if rc != 0:
         return None
     try:
-        return json.loads(out)
+        return _FRONT.without_front_matter(json.loads(out))
     except ValueError:
         return None
 
@@ -205,7 +224,7 @@ def blob_notebook(repo: Path, blob: str) -> dict | None:
     if rc != 0:
         return None
     try:
-        return json.loads(out)
+        return _FRONT.without_front_matter(json.loads(out))
     except ValueError:
         return None
 
@@ -237,7 +256,14 @@ def source_drift(repo: Path, base_rev: str, src_rel: str, main_rev: str = "origi
         return rec | {"drift": "deleted"}
     old_nb = old_nb if old_nb is not None else notebook_at(repo, base_rev, src_rel)
     new_nb = notebook_at(repo, main_rev, src_rel)
+    if new_nb is None:
+        # The blob IS on main (read above) and cannot be read as a notebook: not a deletion.
+        return rec | {"drift": "unmeasured"}
     rec["drift"] = classify_drift(old_nb, new_nb)
+    if rec["drift"] == "none":
+        # The blobs differ and the numbered cells do not: a front-matter cell or bytes the
+        # port does not hold. The integration still lands on the fresh twin.
+        rec["drift"] = "markdown-only"
     if rec["drift"] == "markdown-added":
         rec["inserted"] = markdown_insertions(old_nb, new_nb)
     rc, log = _git(repo, "log", "--format=%h %cI %s", f"{base_rev}..{main_rev}", "--", src_rel)
@@ -247,10 +273,11 @@ def source_drift(repo: Path, base_rev: str, src_rel: str, main_rev: str = "origi
 
 def modified_notebooks(repo: Path, base: str, head: str) -> list[str]:
     """Notebooks a PR MODIFIES (status M): for a port, the source twin whose
-    markdown carries the new nav link. The created port itself is status A."""
+    markdown carries the new nav link. The created port itself is status A.
+    Raises RuntimeError when `git diff` fails: an unread list is not an empty one."""
     rc, out = _git(repo, "diff", "--name-status", "--diff-filter=M", f"{base}..{head}")
     if rc != 0:
-        return []
+        raise RuntimeError(f"git diff unreadable: {(out or '').strip()[:200]}")
     return [ln.split("\t", 1)[1] for ln in out.splitlines()
             if "\t" in ln and ln.endswith(".ipynb")]
 
@@ -300,9 +327,17 @@ def sweep(repo: Path, slug: str, prefix: str, comment: bool,
     mine = [p for p in prs if p["head"]["ref"].startswith(prefix)
             and (p["head"].get("repo") or {}).get("full_name") == slug]
     if mine:  # one fetch for every head: a fetch per PR cost >120 s on CoursIA
-        _git(repo, "fetch", "-q", "origin", "main",
-             *[f"+refs/pull/{p['number']}/head:refs/nbdrift/pr{p['number']}" for p in mine],
-             timeout=900)
+        # The PR heads land in the sweep's own refs; `main` still goes to
+        # refs/remotes/origin/main, which every fetch of the shared repository rewrites.
+        # A fetch that cannot take that ref's lock is made again (20/12, grain #33070:
+        # such fetches land every 2-8 min) before the sweep reads stale heads.
+        refspecs = [f"+refs/pull/{p['number']}/head:refs/nbdrift/pr{p['number']}" for p in mine]
+        for attempt in range(3):
+            rc, out = _git(repo, "fetch", "-q", "origin", "main", *refspecs, timeout=900)
+            if rc == 0 or not any(m in out.lower() for m in ("cannot lock ref", ".lock",
+                                                             "file exists")):
+                break
+            time.sleep(2 * (attempt + 1))
     report, rc = [], 0
     for p in mine:
         n, head = p["number"], f"refs/nbdrift/pr{p['number']}"
@@ -310,7 +345,12 @@ def sweep(repo: Path, slug: str, prefix: str, comment: bool,
         if rc_b != 0:
             report.append({"pr": n, "error": "merge-base unreadable"})
             continue
-        rows = [source_drift(repo, base, s) for s in modified_notebooks(repo, base, head)]
+        try:
+            modified = modified_notebooks(repo, base, head)
+        except RuntimeError:
+            report.append({"pr": n, "error": "diff unreadable"})
+            continue
+        rows = [source_drift(repo, base, s) for s in modified]
         rows = [r for r in rows if r["drift"] != "none"]
         rows.sort(key=lambda r: REFRESH_NEEDED.index(r["drift"])
                   if r["drift"] in REFRESH_NEEDED else len(REFRESH_NEEDED))

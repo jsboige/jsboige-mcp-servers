@@ -59,8 +59,12 @@ def test_creation_prompt_carries_the_reference_section_when_given():
     assert "Jumeau C# du même carnet" in p
     assert "RÉFÉRENCE de traduction" in p
     assert "// note du porteur" in p
-    # the authority line keeps the Python twin authoritative
-    assert "l'AUTORITÉ" in p and "identiques au Python" in p
+    # This is a Rust plan: Python remains the authority for computed results,
+    # but not a source of environment banners to copy.
+    assert "l'AUTORITÉ" in p
+    assert "valeurs calculées et ordre des sorties fidèles au Python" in p
+    assert "sans bannière d'environnement recopiée" in p
+    assert "sorties identiques au Python" not in p
 
 
 def test_creation_prompt_has_no_csharp_section_without_a_twin():

@@ -130,6 +130,38 @@ def test_modified_notebooks_lists_only_modified_ipynb(tmp_path):
     assert nbdr.modified_notebooks(r, base, head) == [SRC]
 
 
+def test_an_unreadable_base_is_not_an_absence_of_drift():
+    """Review of ms#2349 (22/12): nothing was compared, so nothing is said to be equal."""
+    assert nbdr.classify_drift(None, BASE) == "unmeasured"
+    assert nbdr.classify_drift(None, None) == "deleted"
+
+
+def test_a_twin_main_holds_but_nobody_can_parse_is_unmeasured(tmp_path):
+    r = _repo(tmp_path)
+    base = _commit(r, SRC, BASE, "base")
+    (r / SRC).write_text("{ pas un carnet", encoding="utf-8")
+    _sh("git", "commit", "-qam", "broken", cwd=r)
+    _sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=r)
+    assert nbdr.source_drift(r, base, SRC)["drift"] == "unmeasured"
+
+
+def test_modified_notebooks_raises_when_git_diff_fails(tmp_path):
+    r = _repo(tmp_path)
+    base = _commit(r, SRC, BASE, "base")
+    with pytest.raises(RuntimeError, match="git diff unreadable"):
+        nbdr.modified_notebooks(r, base, "refs/nbdrift/pr999")
+
+
+def test_the_sweep_reports_a_failed_diff_as_an_error(monkeypatch, tmp_path):
+    """An empty list read as « no source twin touched » hid a drift: the PR is reported."""
+    pr = {"number": 7, "head": {"ref": "nbcoder/x", "repo": {"full_name": "o/r"}}, "body": ""}
+    monkeypatch.setattr(nbdr, "_gh_json", lambda argv: [pr])
+    monkeypatch.setattr(nbdr, "_git", lambda repo, *argv, **kw: (
+        (128, "fatal: bad object") if argv[0] == "diff" else (0, "abc")))
+    rc, report = nbdr.sweep(tmp_path, "o/r", "nbcoder/", comment=False)
+    assert rc == 0 and report == [{"pr": 7, "error": "diff unreadable"}]
+
+
 def test_flag_is_idempotent_per_main_blob():
     body = nbdr.drift_comment([{"source": SRC, "drift": "structure", "base_blob": "aaa",
                                 "main_blob": "bbb", "commits": ["abc Add bench"]}])
@@ -953,3 +985,28 @@ def test_the_lease_refuses_a_branch_moved_past_the_recorded_commit(tmp_path):
     assert "stale info" in rec["pr"]["error"]
     assert "head_sha" not in rec["pr"]
     assert _origin_head(r, f"refs/heads/{name}") == main, "the moved branch is still there"
+
+
+def test_the_sweep_fetch_is_made_again_when_it_loses_a_lock_race(monkeypatch, tmp_path):
+    """20/12: the shared repository is fetched by others every 2-8 min. A sweep fetch that
+    cannot take the lock of refs/remotes/origin/main is made again before the sweep reads
+    stale PR heads."""
+    fetches, slept = [], []
+    pr = {"number": 7, "head": {"ref": "nbcoder/x", "repo": {"full_name": "o/r"}}, "body": ""}
+    monkeypatch.setattr(nbdr, "_gh_json", lambda argv: [pr])
+    monkeypatch.setattr(nbdr.time, "sleep", slept.append)
+
+    def git(repo, *argv, **kw):
+        if argv[:1] == ("fetch",):
+            fetches.append(argv)
+            if len(fetches) == 1:
+                return 1, ("error: cannot lock ref 'refs/remotes/origin/main': is at "
+                           "134fe0059eaef but expected 2426daccbcb8")
+            return 0, ""
+        return 1, ""                                   # no history in this repository
+    monkeypatch.setattr(nbdr, "_git", git)
+    rc, report = nbdr.sweep(tmp_path, "o/r", "nbcoder/", comment=False)
+    assert len(fetches) == 2 and slept == [2] and rc == 0
+    assert fetches[0] == fetches[1] == ("fetch", "-q", "origin", "main",
+                                        "+refs/pull/7/head:refs/nbdrift/pr7")
+    assert report == [{"pr": 7, "error": "merge-base unreadable"}]

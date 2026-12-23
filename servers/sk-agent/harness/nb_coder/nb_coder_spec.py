@@ -55,8 +55,18 @@ import sys
 from pathlib import Path, PurePosixPath
 
 REGISTRY = "scripts/notebook_tools/twin_pairs.d/"
+# An attestation carries an ordinal and a date (`0001-2026-08-04-...`), a fiche never does. The
+# name is the only test that holds in both layouts of the registry, flat and filed by family
+# (CoursIA#31742), where fiches and attestations share folders.
+ATTESTATION_NAME_RE = re.compile(r"^\d{1,4}-20\d{2}-")
 EXPECTED = {"u0": 1106, "u2": 462, "u2_no_registry": 471,
             "partition": {"python": 1497, "csharp": 504, "lean": 72, "rust": 72, "unknown": 18}}
+
+
+def is_fiche(path: str) -> bool:
+    """Is this repository path a pair file of the twin registry, at any depth?"""
+    return (path.startswith(REGISTRY) and path.endswith((".yaml", ".yml"))
+            and not ATTESTATION_NAME_RE.match(path.rsplit("/", 1)[-1]))
 
 
 def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
@@ -66,7 +76,7 @@ def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
     if ref is None:
         return {p.relative_to(repo).as_posix(): p.read_bytes() for p in repo.rglob("*")
                 if not p.is_symlink() and p.is_file() and (p.suffix == ".ipynb" or
-                   (p.parent.relative_to(repo).as_posix() == REGISTRY.rstrip("/") and p.suffix in (".yaml", ".yml")))}
+                   is_fiche(p.relative_to(repo).as_posix()))}
     def git(*args: str) -> bytes:
         return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
     top = Path(git("rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve()
@@ -82,8 +92,7 @@ def read_tree(repo: Path, ref: str | None) -> dict[str, bytes]:
         if kind != b"blob" or mode == b"120000":
             continue
         path = raw_path.decode("utf-8")
-        if path.endswith(".ipynb") or (path.startswith(REGISTRY) and
-                "/" not in path[len(REGISTRY):] and path.endswith((".yaml", ".yml"))):
+        if path.endswith(".ipynb") or is_fiche(path):
             selected.append((path, oid))
     # OIDs avoid revision/path quoting ambiguities and keep one batch process.
     proc = subprocess.Popen(["git", "-C", str(repo), "cat-file", "--batch"],
@@ -122,7 +131,7 @@ def notebook_language(nb):
 def registry_pairs(files):
     registry = {}
     for path, data in files.items():
-        if not path.startswith(REGISTRY) or "/" in path[len(REGISTRY):] or not path.endswith((".yaml", ".yml")):
+        if not is_fiche(path):
             continue
         # Deliberately limited YAML subset: top-level sequence mappings only;
         # flow mappings are ignored. Indented block scalars cannot supply fields.
@@ -476,16 +485,16 @@ def render_draft(repo: Path, resolved: str, entry: object):
     if not tree.exists(REGISTRY.rstrip('/')):
         names = []                                  # no registry directory at the commit: an empty registry
     else:
-        listing = tree._git('ls-tree', '-z', resolved + ':' + REGISTRY.rstrip('/'))
+        listing = tree._git('ls-tree', '-r', '-z', resolved + ':' + REGISTRY.rstrip('/'))
         names = []
         for item in listing.stdout.split(b'\0'):
             if not item:
                 continue
             metadata, raw_path = item.split(b'\t', 1)
             mode, kind, oid = metadata.split()
-            path = raw_path.decode('utf-8')
-            if kind == b'blob' and mode != b'120000' and path.endswith(('.yaml', '.yml')):
-                names.append((REGISTRY + path, oid))
+            path = REGISTRY + raw_path.decode('utf-8')
+            if kind == b'blob' and mode != b'120000' and is_fiche(path):
+                names.append((path, oid))
     registry_files = {}
     for path, text in tree.iter_blobs(names):
         if text is None:
