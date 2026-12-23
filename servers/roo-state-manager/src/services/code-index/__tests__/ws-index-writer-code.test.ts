@@ -269,7 +269,11 @@ describe('runWsIndexWriter code path (#4819 suivi)', () => {
 		expect(points.has(wsWriterCachePointId('src/broken.ts'))).toBe(false);
 		// only the markdown content was embedded
 		const mdBlocks = parseZooMarkdownContent(joinZooWriterPath(PREFIX, toNativeRel('docs/keep.md')), DOC_V1 + '\n## Added\n\n' + 'delta line to force re-index\n'.repeat(4));
-		expect((deps as any).embedLog.flat()).toHaveLength(mdBlocks.length);
+		const mdContents = mdBlocks.map((b) => b.content);
+		const embedded: string[] = (deps as any).embedLog.flat();
+		expect(embedded.length).toBeGreaterThan(0);
+		for (const text of embedded) expect(mdContents).toContain(text);
+		expect(embedded).toHaveLength(mdBlocks.length - report.chunks_reused); // #5671 — unchanged sections are reused
 	});
 
 	test('KILL SWITCH — WS_WRITER_CODE_INDEXING=0 excludes code at enumeration: P3 population, stored code points untouched', async () => {

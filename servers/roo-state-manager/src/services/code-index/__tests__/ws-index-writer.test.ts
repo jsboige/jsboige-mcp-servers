@@ -742,7 +742,11 @@ describe('runWsIndexWriter (#4736 P3)', () => {
 		const rerun = await runWsIndexWriter({ ...second, dryRun: false });
 		expect(rerun.files_skipped_unchanged).toBe(0);
 		expect(rerun.files_to_index).toBe(1);
-		expect(rerun.points_written).toBe(blocks.length);
+		// #5671 — only the lost batch is embedded again; the blocks that landed are reused
+		expect(rerun.points_written).toBe(blocks.length - report.points_written);
+		expect(rerun.chunks_reused).toBe(report.points_written);
+		expect(rerun.files_indexed).toBe(1);
+		for (const b of blocks) expect(fake.collections.get(COLLECTION)!.points.has(zooPointId(b.segmentHash))).toBe(true);
 		expect(fake.collections.get(COLLECTION)!.points.has(wsWriterCachePointId('docs/a.md'))).toBe(true);
 	});
 
@@ -957,6 +961,10 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 		for (const call of fake.deleteCalls) {
 			for (const id of call.ids) expect(shared).not.toContain(id);
 		}
+		// #5671 — the shared block is identical: kept as it is, never sent again
+		expect(report.chunks_reused).toBe(shared.length);
+		expect(report.points_written).toBe(newIds.length - shared.length);
+		for (const id of shared) expect(fake.ops).not.toContain(`upsert:${id}`);
 		// ORDER: every new block landed before the first old-only id was collected
 		const lastUpsert = Math.max(...newIds.map((id) => fake.ops.lastIndexOf(`upsert:${id}`)));
 		const firstOrphanDelete = Math.min(...orphaned.map((id) => fake.ops.indexOf(`delete:${id}`)));
@@ -1077,9 +1085,82 @@ describe('runWsIndexWriter (#4938) — cache hit without content, write-then-col
 	});
 });
 
+// ── #5671 — a block already stored identically is reused, not embedded again ──
+
+describe('runWsIndexWriter (roo-extensions#5671) — identical stored blocks are reused', () => {
+	test('INHERITED CORPUS — the first pass over an unchanged corpus embeds nothing, and caches every file', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1, 'docs/b.md': DOC_V2 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const inherited = [
+			...seedZooPoints(fake, COLLECTION, PREFIX, 'docs/a.md', DOC_V1),
+			...seedZooPoints(fake, COLLECTION, PREFIX, 'docs/b.md', DOC_V2),
+		];
+		const first = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...first, dryRun: false });
+
+		expect(report.status).toBe('success');
+		expect(report.files_to_index).toBe(2);
+		expect(report.files_indexed).toBe(2);
+		expect(report.chunks_reused).toBe(inherited.length);
+		expect(report.points_written).toBe(0);
+		expect(report.chunks_embedded).toBe(0);
+		expect(report.points_deleted).toBe(0);
+		expect((first as any).embedLog).toHaveLength(0);
+		// the inherited points were neither rewritten nor collected
+		const points = fake.collections.get(COLLECTION)!.points;
+		for (const id of inherited) {
+			expect(points.has(id)).toBe(true);
+			expect(fake.ops).not.toContain(`upsert:${id}`);
+		}
+
+		// and the next pass skips both files
+		const second = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const after = await runWsIndexWriter({ ...second, dryRun: false });
+		expect(after.files_skipped_unchanged).toBe(2);
+		expect(after.files_to_index).toBe(0);
+	});
+
+	test('SAME ID, OTHER CONTENT — an edit the segment hash cannot see is embedded and replaces the point', async () => {
+		// The hash covers the path, the lines, the length and the first 100
+		// characters: a same-length edit past them keeps the id.
+		const edited = DOC_V1.replace(/second section\n$/, 'SECOND section\n');
+		expect(edited).not.toBe(DOC_V1);
+		const stored = expectedBlocks(PREFIX, 'docs/a.md', DOC_V1);
+		const current = expectedBlocks(PREFIX, 'docs/a.md', edited);
+		expect(current.map((b) => b.segmentHash)).toEqual(stored.map((b) => b.segmentHash)); // fixture: same ids
+		const changed = current.filter((b, i) => b.content !== stored[i].content);
+		expect(changed).toHaveLength(1);
+
+		const ws = makeWorkspace({ 'docs/a.md': edited });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		seedZooPoints(fake, COLLECTION, PREFIX, 'docs/a.md', DOC_V1);
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...deps, dryRun: false });
+
+		expect((deps as any).embedLog.flat()).toEqual([changed[0].content]);
+		expect(report.points_written).toBe(1);
+		expect(report.chunks_reused).toBe(current.length - 1);
+		expect(report.points_deleted).toBe(0);
+		const point = fake.collections.get(COLLECTION)!.points.get(zooPointId(changed[0].segmentHash))!;
+		expect(point.payload.codeChunk).toBe(changed[0].content);
+	});
+
+	test('A STORED POINT WITHOUT CONTENT IS NOT TRUSTED — the block is embedded', async () => {
+		const ws = makeWorkspace({ 'docs/a.md': DOC_V1 });
+		const fake = new FakeWsQdrant({ [COLLECTION]: {} });
+		const ids = seedZooPoints(fake, COLLECTION, PREFIX, 'docs/a.md', DOC_V1);
+		delete fake.collections.get(COLLECTION)!.points.get(ids[0])!.payload.codeChunk;
+		const deps = baseDeps({ client: fake, workspaceRoot: ws.root, listFiles: ws.listFiles });
+		const report = await runWsIndexWriter({ ...deps, dryRun: false });
+		expect(report.points_written).toBe(1);
+		expect(report.chunks_reused).toBe(ids.length - 1);
+	});
+});
+
 describe('runWsIndexWriter (roo-extensions#5443) — the stale-purge read after the parse phase', () => {
-	/** Step 9's read: the only scroll keyed on filePath that asks no payload. */
-	const isPurgeRead = (body: any) => body?.filter?.must?.[0]?.key === 'filePath' && body?.with_payload === false;
+	/** Step 9's read of a changed file: the only scroll keyed on filePath that asks `codeChunk` alone (#5671). */
+	const isPurgeRead = (body: any) => body?.filter?.must?.[0]?.key === 'filePath'
+		&& JSON.stringify(body?.with_payload) === '{"include":["codeChunk"]}';
 	const cutSocket = () =>
 		Object.assign(new TypeError('fetch failed'), {
 			cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }),
