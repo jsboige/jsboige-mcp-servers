@@ -47,6 +47,7 @@ de l'issue, il fixe la forme attendue quand le corps de l'issue est long.
 - La vérification d'un exercice accepte toute réponse juste (ordre libre, signe libre d'un vecteur propre) et refuse une réponse fausse.
 - Aucune note « Carnet issu de l'EPIC » : la règle du pied de carnet ne vaut pas ici.
 - Termine par `;` un bloc final de valeur unité pour éviter d'afficher `()` sous evcxr.
+- Une fermeture rangée dans une variable de premier niveau ne persiste pas sous evcxr : range-la dans un `Box<dyn Fn(...) -> ...>` (`let f: Box<dyn Fn(f64) -> f64> = Box::new(move |x| …);`), écris une `fn`, ou garde-la dans un bloc `{ … }` avec ses appels ; jamais de ligne `;` seule en fin de cellule.
 
 ## Interdits (hors périmètre du harnais)
 
