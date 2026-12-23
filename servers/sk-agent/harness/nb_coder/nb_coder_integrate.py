@@ -733,25 +733,76 @@ def _is_prose_line(line: str) -> bool:
     return _words_outside_links(line) > PROSE_WORDS_MAX and not _has_nav_head(line)
 
 
+HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(?:\d+(?:\.\d+)*[.)]?\s+)?(?P<title>.*)$")
+EXERCISE_TITLE_RE = re.compile(r"(?:exercices?|à\s+vous|a\s+vous|solutions?)\b", re.IGNORECASE)
+REFERENCE_TITLE_RE = re.compile(r"(?:références?|references?|bibliographies?)\b", re.IGNORECASE)
+BREAK_RE = re.compile(r"^\s{0,3}(?:\*\s*){3,}$|^\s{0,3}(?:-\s*){3,}$|^\s{0,3}(?:_\s*){3,}$")
+
+
+def _title_kind(line: str) -> str | None:
+    """Kind of the section a heading opens, None when the line is no heading."""
+    m = HEADING_RE.match(line)
+    if not m:
+        return None
+    if EXERCISE_TITLE_RE.match(m.group("title")):
+        return "exercise"
+    return "reference" if REFERENCE_TITLE_RE.match(m.group("title")) else "normal"
+
+
+def _section_kind(lines: list[str], j: int) -> str:
+    """`exercise`, `reference` or `normal`: the section that holds line ``j``.
+
+    Judged on the LINE, not on the cell: a series often closes its bibliography,
+    or its last exercise, with a `***` and its nav bar in the same cell (77 of
+    the 1,330 Python notebooks measured on 23/12), and that bar is a real one. The
+    nearest heading above decides; a thematic break, or a line that opens on a
+    nav label, leaves the section. A cell without any heading is an exercise
+    when it says « À compléter »."""
+    if _has_nav_head(lines[j]):
+        return "normal"
+    for line in reversed(lines[:j + 1]):
+        if BREAK_RE.match(line):
+            return "normal"
+        kind = _title_kind(line)
+        if kind:
+            return kind
+    return _headless_kind(lines)
+
+
+def _headless_kind(lines: list[str]) -> str:
+    if any(_title_kind(line) for line in lines):
+        return "normal"
+    return "exercise" if "à compléter" in "\n".join(lines).casefold() else "normal"
+
+
+def _top_kind(cell: dict) -> str:
+    """Kind of the section a paragraph put on top of the cell would introduce."""
+    lines = cell_text(cell).splitlines()
+    return next((k for k in map(_title_kind, lines) if k), None) or _headless_kind(lines)
+
+
 def _nav_bar_cells(cells: list[dict]) -> dict[int, int]:
     """{cell index: line index} of the LAST nav-bar line of every markdown cell
     that carries one — a bar is a line with a .ipynb link and a nav marker
     (`**Navigation** :`, `<<`, `>>`, arrows...) in its VISIBLE text, link
     targets excluded. Series that duplicate the bar at the end of the notebook
     (ChoixSocial cells 0 and 27) get every copy extended, matching the lot-1
-    hand fix."""
+    hand fix. A list item of an exercise or of a bibliography is no bar."""
     out: dict[int, int] = {}
     for i, cell in enumerate(cells):
         if cell.get("cell_type") != "markdown":
             continue
         last = None
-        for j, line in enumerate(cell_text(cell).splitlines()):
+        lines = cell_text(cell).splitlines()
+        for j, line in enumerate(lines):
             if not any(m in visible_text(line).lower() for m in NAV_LINE_MARKERS):
                 continue
             if not any(m.group(2).lower().endswith(".ipynb")
                        for m in LINK_RE.finditer(line)):
                 continue
             if _is_prose_line(line):
+                continue
+            if LIST_ITEM_RE.match(line) and _section_kind(lines, j) != "normal":
                 continue
             last = j
         if last is not None:
@@ -952,7 +1003,8 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
     first non-hot markdown cell -- or is DECLARED not placed when every
     markdown cell is hot. A bar line that is a prose list item
     (`- **Carnet suivant** : [..](..) — ...`) gets a sibling list item, never a
-    ` | [..]` tail.
+    ` | [..]` tail. The link never lands inside an exercise; a
+    bibliography is the last resort, when no other markdown can host it.
     """
     nb_rel = nb_rel.replace("\\", "/")
     new_name = nb_rel.rsplit("/", 1)[-1]
@@ -1029,25 +1081,36 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
         text = cell_text(cells[i])
         if "navigation" not in visible_text(text).lower():
             continue
+        lines = text.rstrip().splitlines()
+        if _section_kind(lines, len(lines) - 1) != "normal":
+            continue  # the line goes to the end of the cell
         addition = f"**Jumeau {lang}** : [{stem}]({new_name})"
         set_cell_text(cells[i], text.rstrip("\n") + "\n\n" + addition + "\n")
         return _finish_plan(twin_path, nb, fmt, raw,
                             {"todo": True, "how": "appended-under-navigation-cell",
                              "cells": [i], "label": f"Jumeau {lang}", **extra})
     label = _family_label(cells, base_stem, lang) or f"jumeau {lang}"
-    for i in reversed(md):
-        lines = cell_text(cells[i]).splitlines(keepends=True)
-        items = [j for j, line in enumerate(lines)
-                 if LIST_ITEM_RE.match(line) and any(
-                     m.group(2).lower().endswith(".ipynb")
-                     for m in LINK_RE.finditer(line))]
-        if not items:
-            continue
-        _insert_list_item(lines, items[-1], label, stem, new_name, lang, origin)
-        set_cell_text(cells[i], "".join(lines))
-        return _finish_plan(twin_path, nb, fmt, raw,
-                            {"todo": True, "how": "added-nav-list-item",
-                             "cells": [i], "label": label, **extra})
+
+    def list_item(kind: str) -> dict | None:
+        for i in reversed(md):
+            lines = cell_text(cells[i]).splitlines(keepends=True)
+            items = [j for j, line in enumerate(lines)
+                     if LIST_ITEM_RE.match(line) and any(
+                         m.group(2).lower().endswith(".ipynb")
+                         for m in LINK_RE.finditer(line))
+                     and _section_kind(lines, j) == kind]
+            if not items:
+                continue
+            _insert_list_item(lines, items[-1], label, stem, new_name, lang, origin)
+            set_cell_text(cells[i], "".join(lines))
+            return _finish_plan(twin_path, nb, fmt, raw,
+                                {"todo": True, "how": "added-nav-list-item",
+                                 "cells": [i], "label": label, **extra})
+        return None
+
+    placed = list_item("normal")
+    if placed:
+        return placed
     if not md:
         if any(c.get("cell_type") == "markdown" for c in cells):
             return {"todo": False, "hot_skipped": hot_skipped,
@@ -1055,7 +1118,17 @@ def plan_nav_link(twin_path: Path, nb_rel: str,
                            "(hot-subset ratchet, CoursIA#13551): no host the "
                            "pass may edit -- inbound edge NOT placed, reported"}
         return {"todo": False, "why": "twin has no markdown cell to host a nav bar"}
-    first_md = md[0]
+    first_md = next((i for i in md if _top_kind(cells[i]) == "normal"), None)
+    if first_md is None:  # nothing but exercises and a bibliography
+        if _link_exists(cells, new_name):
+            return {"todo": False, "why": "twin link already present"}
+        placed = list_item("reference")
+        if placed:
+            return placed
+        first_md = next((i for i in md if _top_kind(cells[i]) == "reference"), None)
+    if first_md is None:
+        return {"todo": False, "hot_skipped": hot_skipped,
+                "why": "no safe markdown host outside an exercise cell"}
     bar = f"**Navigation** : [jumeau {lang}]({new_name})\n\n"
     set_cell_text(cells[first_md], bar + cell_text(cells[first_md]))
     return _finish_plan(twin_path, nb, fmt, raw,
@@ -1080,19 +1153,24 @@ def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: lis
     label = _family_label(cells, base_stem, lang) or f"jumeau {lang}"
     if any(k in f"{label} {new_name}".lower() for k in NAV_KEYWORDS):
         return None
-    hosts = []
+    anchors, hosts = [], []
     for i, cell in enumerate(cells):
         if cell.get("cell_type") != "markdown" or is_hot(i):
             continue
         text = cell_text(cell)
-        if "navigation" in text.lower() or any(
-                m in visible_text(line).lower()
-                for line in text.splitlines() for m in NAV_LINE_MARKERS):
+        if "navigation" in text.lower():
             continue
-        hosts.append(i)
-    if not hosts:
-        return None
-    for i in hosts:
+        # An arrow on another line of the cell does not turn the link into an
+        # edge: the twin paragraph is a host there too (Percolation-03).
+        anchors.append(i)
+        if not any(m in visible_text(line).lower()
+                   for line in text.splitlines() for m in NAV_LINE_MARKERS):
+            hosts.append(i)
+    # On top of a cell: never above an exercise, above a bibliography only when
+    # there is nothing else.
+    hosts = ([i for i in hosts if _top_kind(cells[i]) == "normal"]
+             or [i for i in hosts if _top_kind(cells[i]) == "reference"])
+    for i in anchors:
         lines = cell_text(cells[i]).splitlines(keepends=True)
         j, label_at = _twin_paragraph(lines, base_stem, new_name, label)
         if j is None:
@@ -1104,6 +1182,8 @@ def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: lis
         set_cell_text(cells[i], "".join(lines))
         break
     else:
+        if not hosts:
+            return None
         i = hosts[0]
         set_cell_text(cells[i], f"**Jumeau {lang}** : [{label}]({new_name})\n\n"
                                 + cell_text(cells[i]))
@@ -1117,7 +1197,10 @@ def _plan_marker_free_link(path: Path, nb: dict, fmt: dict, raw: str, cells: lis
 
 
 # `**Jumeau C#** : [Percolation-01-…-CSharp](Percolation-01-…-CSharp.ipynb)`
-TWIN_LINE_RE = re.compile(r"^\*\*Jumeau [^*]+\*\* : \[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)")
+# and Percolation's `Jumeau de ce carnet : [Version C#](…)` (bold optional).
+TWIN_LINE_RE = re.compile(
+    r"^\s*(?:\*\*Jumeau [^*]+\*\*|Jumeau de ce carnet)\s*:\s*"
+    r"\[(?P<label>[^\[\]]+)\]\((?P<tgt>[^()]+)\)", re.IGNORECASE)
 
 
 def _twin_paragraph(lines: list[str], base_stem: str | None, new_name: str,
