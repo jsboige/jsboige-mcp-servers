@@ -97,6 +97,20 @@ Paths are relative to `servers/roo-state-manager/`.
 
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
+- Workspace keys are checked at write time (#5140, ai-01 review of 23/12): an
+  `append`, `write` or `update` on a `workspace` dashboard is refused, the expected
+  key named in the message, when its workspace is a Claude project folder name
+  (`<letter>--…`: `d--dev-claudish` → `workspace-claudish`, the longest existing key
+  whose name ends the received value after a `-`, compared without case or accents)
+  or the twin of an existing key (two keys that differ only by case, accents or a
+  separator: the most recently written is canonical, the other is refused — PG
+  `lastModified`, file mtime as fallback). Same rules per cross-post target, which
+  never redirects; a retired key is left to the #3782 redirect on the primary write.
+  A path, `%3A`, `machine:workspace` or `workspace-<x>` still folds as before, with
+  no refusal, and `message` ends with `Clé écrite : '<key>'` when the received value
+  differs from the key's name. A genuinely new key stays allowed; existing twins are
+  not merged; `read` is unchanged; the guard fails open when the store or the dates
+  do not answer.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
