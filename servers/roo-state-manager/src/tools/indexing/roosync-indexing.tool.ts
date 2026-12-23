@@ -764,6 +764,15 @@ function getToolUsageSyncBudgetMs(): number {
  */
 const TOOL_USAGE_RESCAN_COOLDOWN_MS = 5 * 60_000;
 
+/**
+ * roo-extensions#5720: an unbounded pass saves its cache as it goes. Saved only
+ * at its end, a pass cut short (the host process exits with its session) lost
+ * everything it had parsed, and the next one started over: on ai-01 (32.9 GiB
+ * of Claude transcripts, 23/12) the cache still held 628 files of 11 285 two
+ * hours after a pass had been started. A constant on purpose, like the cooldown.
+ */
+const TOOL_USAGE_CHECKPOINT_MS = 30_000;
+
 interface ToolUsageSourceFile {
     path: string;
     source: 'roo' | 'claude';
@@ -896,6 +905,7 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
     let cacheHits = 0;
     let cacheMisses = 0;
     let cacheDirty = false;
+    let lastCheckpointMs = Date.now();
     const discoveredPaths = new Set<string>();
 
     for (const file of files) {
@@ -952,6 +962,13 @@ async function runToolUsageScan(opts: { complete?: boolean } = {}): Promise<Tool
                 absorbEntry({ perDay: cached.perDay });
             }
             // unreadable (I/O), nothing cached → cache miss (fail-open)
+        }
+
+        // #5720: no `last_refresh_at` here — a pass that dies between two
+        // checkpoints is no cooldown, the next call resumes it at once.
+        if (opts.complete && cacheDirty && Date.now() - lastCheckpointMs >= TOOL_USAGE_CHECKPOINT_MS) {
+            await saveToolUsageCache(cachePath, usageCache, fs);
+            lastCheckpointMs = Date.now();
         }
     }
 
