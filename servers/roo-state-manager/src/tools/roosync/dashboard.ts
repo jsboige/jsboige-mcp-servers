@@ -256,6 +256,22 @@ function isDetachedCondenseEnabled(): boolean {
   return (process.env.CONDENSE_DETACHED ?? '1') !== '0';
 }
 
+// #5015 — budget of a whole condensation pass. 165 s was derived from the append
+// client timeout (180 s), when the caller paid for the pass. Detached (#4527), the
+// caller is gone and that bound only starves the last tier: measured 23/12 on
+// `global`, two dead cloud links took 80 s and the local engine inherited 51 s for
+// an answer it gives in 41-46 s, 267 s under traffic. The detached default leaves
+// it room for the slow case and stays under half of CONDENSE_LOCK_TTL_MS (900 s).
+const CONDENSE_PASS_BUDGET_SYNC_MS = 165000;
+const CONDENSE_PASS_BUDGET_DETACHED_MS = 420000;
+
+/** Whole-pass budget; `CONDENSE_PASS_DEADLINE_MS` wins on both paths. Env read per call. */
+export function condensePassBudgetMs(): number {
+  const explicit = parseInt(process.env.CONDENSE_PASS_DEADLINE_MS ?? '', 10);
+  if (Number.isFinite(explicit)) return explicit;
+  return isDetachedCondenseEnabled() ? CONDENSE_PASS_BUDGET_DETACHED_MS : CONDENSE_PASS_BUDGET_SYNC_MS;
+}
+
 // #1589: Per-message size cap. Messages larger than this are split into multiple
 // parts at append time, so each part is subject to the CONDENSE_KEEP slice policy
 // independently. Prevents the pathological case where 3 "recent" 15KB dispatches
@@ -293,7 +309,8 @@ const FB_INITIAL_BACKOFF_MS = 2000;
 //   1. Per-attempt timeout PROPORTIONAL to the prompt: floor 30s + 0.9s/KB, capped by
 //      FALLBACK_TIMEOUT_MS (unchanged 120s default). Small prompts stop waiting on a
 //      slow/hung endpoint early; only near-cap dashboards (~50KB) reach the ceiling.
-//   2. PASS deadline (default 165s = 180s client - ~2s write - margin): the condensation
+//   2. PASS deadline (synchronous default 165s = 180s client - ~2s write - margin;
+//      a detached pass gets more, see condensePassBudgetMs): the condensation
 //      two LLM paths run in PARALLEL (#1497) and the model CHAIN advances on any failure
 //      (#2719 22/09), so no per-attempt value alone can bound the pass — N models × T
 //      would exceed the client. The deadline is what makes "server timeout < client
@@ -9362,10 +9379,9 @@ async function condenseIntercom(
   // via the existing null-check below.
   const tParallel = Date.now();
   // #2719 borne: one deadline for the WHOLE pass (both parallel LLM paths + the model
-  // chain inside each) — default 165s, under the measured 180s append client timeout
-  // (intercom-append-timeout.md). WRITE-FIRST already persisted the message before
-  // this; the deadline keeps the append's answer from expiring client-side.
-  const passDeadlineMs = condensationStart + parseInt(process.env.CONDENSE_PASS_DEADLINE_MS || '165000', 10);
+  // chain inside each). WRITE-FIRST already persisted the message before this; the
+  // budget depends on whether an append is waiting for the pass (#5015).
+  const passDeadlineMs = condensationStart + condensePassBudgetMs();
   // #4205 — statut régénéré seulement s'il y a lieu. Mode `always` = comportement
   // historique (chaque passe réécrit le statut) ; défaut `on-change` : skip si les
   // messages archivés ne portent AUCUN signal d'état → previousStatus conservé tel
