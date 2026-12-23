@@ -90,6 +90,73 @@ def test_the_differences_of_an_operator_are_added_once(tail):
     assert N.with_known_differences(HEAD, items) is None and N.with_known_differences(HEAD, ()) == HEAD
 
 
+ENGINE = "Côté Rust (evcxr) : bibliothèque standard seule."
+
+
+@pytest.mark.parametrize("reason, want", [
+    pytest.param('"Les deux carnets simulent ; rien n\'est importé des deux côtés."',
+                 "Les carnets Python et C# simulent ; rien n'est importé des côtés Python et C#.", id="double quotes"),
+    pytest.param("'les DEUX jumeaux l''écrivent'", "les jumeaux Python et C# l'écrivent.", id="single quotes, no final stop"),
+    pytest.param("aucun moteur a la place des deux\n    implementations",
+                 "aucun moteur a la place des implementations Python et C#.", id="plain, cut inside the phrase"),
+    pytest.param("|\n    Les deux versions simulent.\n    Deuxième ligne.", "Les versions Python et C# simulent. Deuxième ligne.", id="block"),
+    pytest.param('"Python : PuLP. C# : OR-Tools"', "Python : PuLP. C# : OR-Tools.", id="nothing counted"),
+])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_the_reason_of_a_pair_counts_its_rust_side(reason, want, eol):
+    """Six reviews of 22/12: three notebooks in the pair, « les deux carnets » in its reason."""
+    text = (HEAD + f"  rust: {RS}\n  bridge_verdict_reason: {reason}\n  known_differences:\n    - une note\n").replace("\n", eol)
+    new = N.with_rust_in_reason(text, ENGINE)
+    old, got = yaml.safe_load(text)[0], yaml.safe_load(new)[0]
+    assert " ".join(got.pop("bridge_verdict_reason").split()) == f"{want} {ENGINE}"
+    old.pop("bridge_verdict_reason")
+    assert got == old
+    assert N.with_rust_in_reason(new, ENGINE) == new
+    assert ("\r\n" in new) == (eol == "\r\n") and not re.search(r"(?<!\r)\n", new if eol == "\r\n" else "")
+
+
+@pytest.mark.parametrize("tail", [
+    f"  rust: {RS}\n  bridge_verdict_reason: \"Les deux carnets ; côté Rust, le noyau est réécrit.\"\n",   # already said
+    '  bridge_verdict_reason: "Les deux carnets."\n',                                                       # no Rust side
+    f"  rust: {RS}\n",                                                                                      # no reason
+    f"  rust: {RS}\n  bridge_verdict_reason: null\n",
+])
+def test_a_reason_that_needs_nothing_is_left_alone(tail):
+    assert N.with_rust_in_reason(HEAD + tail, ENGINE) == HEAD + tail
+
+
+def test_a_pair_without_a_csharp_side_speaks_of_python_and_rust():
+    text = f"- name: Demo\n  python: {PY}\n  rust: {RS}\n  bridge_verdict_reason: Les deux carnets.\n"
+    assert N.with_rust_in_reason(text, ENGINE) == text
+
+
+def test_the_engine_sentence_is_measured_on_the_two_notebooks(tmp_path):
+    wt = _repo(tmp_path)
+    def cells(rel, *codes):
+        (wt / rel).write_text(json.dumps({"cells": [{"cell_type": "code", "source": c} for c in codes]}), encoding="utf-8")
+    cells(PY, "import numpy as np\nimport math", "from scipy import stats")
+    cells(RS, "fn main() {}")
+    assert N.rust_engine_sentence(wt, RS, PY) == ("Côté Rust (evcxr) : bibliothèque standard seule, sans les bibliothèques "
+                                                  "importées par le jumeau Python (numpy, scipy).")
+    cells(PY, "import math")
+    assert N.rust_engine_sentence(wt, RS, PY) == ENGINE
+    cells(RS, ":dep plotters = \"0.3\"\n:dep rand")
+    assert N.rust_engine_sentence(wt, RS, PY) == "Côté Rust (evcxr) : crates plotters, rand."
+
+
+def test_the_first_delivery_and_a_revision_both_write_the_reason(tmp_path):
+    pair = HEAD + '  bridge_verdict_reason: "Les deux carnets simulent."\n'
+    wt = _repo(tmp_path, pair=pair)
+    assert _seal(wt)["wrote"]
+    said = yaml.safe_load(_pair(wt).decode("utf-8"))[0]["bridge_verdict_reason"]
+    assert said == f"Les carnets Python et C# simulent. {ENGINE}"
+    # A pair delivered before this rule: the revision writes it.
+    (wt / "scripts/notebook_tools/twin_pairs.d/demo-pair.yaml").write_bytes(
+        _pair(wt).decode("utf-8").replace(said, "Les deux carnets simulent.").encode("utf-8"))
+    assert N.register_rust_side(wt, "Demo Pair", RS, PY, "myia-ai-01:vllm")["file"]
+    assert yaml.safe_load(_pair(wt).decode("utf-8"))[0]["bridge_verdict_reason"] == said
+
+
 def test_a_long_note_stops_after_a_whole_item_and_says_where_the_rest_is(tmp_path):
     wt = _repo(tmp_path)
     entry = wt / N.conformance_file(RS)

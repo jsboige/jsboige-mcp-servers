@@ -80,6 +80,8 @@ ITEM_FIELDS = {
     "claim": bool,
     "claim_late": bool,        # --claim-late: no [CLAIMED] before an openable PR (CoursIA
                                # auto-pick rule 21/11); needs claim and max_stage 5
+    "hold_pr": bool,           # --hold-pr: the branch is pushed, no PR is opened (one PR per
+                               # series, opened by the lane); needs max_stage 5
     "fresh_worktree": bool,
     "agent": str,
     "intention": str,
@@ -475,6 +477,7 @@ DONE_VERDICT_SUFFIXES = (
     "stage1-only",
     "verify-approved",
     "pr-created",
+    "branch-held",             # --hold-pr: the sealed branch is on origin, the PR is the lane's
 )
 
 
@@ -978,6 +981,9 @@ def load_queue(path: Path) -> tuple[list[dict], str]:
             if "max_stage" in item and item["max_stage"] < 5:
                 raise QueueError(f"queue line {lineno}: claim_late reserves before stage 5: "
                                  "max_stage must be 5")
+        if item.get("hold_pr") and item.get("max_stage", 5) < 5:
+            raise QueueError(f"queue line {lineno}: hold_pr is a stage-5 mode: "
+                             "max_stage must be 5")
         key = grain_key(item)
         if key in seen:
             raise QueueError(f"queue line {lineno}: duplicate grain {key}")
@@ -1367,16 +1373,23 @@ class Scheduler:
                                "retry": item.get("retry", 0)}
                 self._event("queued", key=key)
             elif g.get("status") == "withdrawn":
-                # an explicit re-add after a withdrawal is an operator decision
-                g.update({"status": "pending", "not_before": None,
+                # an explicit re-add after a withdrawal is an operator decision: its launches
+                # are counted afresh. Measured 22/12 on CoursIA#33741: re-added with the six
+                # launches of its previous life, the grain stayed `pending` and was skipped
+                # at every tick without an event, while later grains started.
+                previous = g.get("attempts", 0)
+                if previous > 0:
+                    g["launched_before"] = True     # its claim and tree may still be there
+                g.update({"status": "pending", "not_before": None, "attempts": 0,
                           "requeued": utcnow(), "retry": item.get("retry", 0)})
+                g.pop("gate_refusals", None)
                 g.pop("resume_from", None)
                 g.pop("verify_recoveries", None)
                 g.pop("plan_recoveries", None)
                 g.pop("deliver_from", None)
                 g.pop("delivery_recoveries", None)
                 g.pop("verify_deferrals", None)
-                self._event("requeued", key=key)
+                self._event("requeued", key=key, previous_attempts=previous)
             elif item.get("retry", 0) > g.get("retry", 0):
                 self._apply_retry(key, g, item["retry"])
         self.state["queue_sha256"] = digest
@@ -1726,6 +1739,8 @@ class Scheduler:
             cmd.append("--claim")
             if item.get("claim_late", getattr(a, "claim_late", False)):
                 cmd.append("--claim-late")
+        if item.get("hold_pr"):
+            cmd.append("--hold-pr")
         if item.get("fresh_worktree", a.fresh_worktree):
             cmd.append("--fresh-worktree")
         if item.get("allow_foreign_origin", False):
@@ -2803,9 +2818,10 @@ class Scheduler:
                                 "superseded_by": by,
                                 "last_verdict": f"{SUPERSEDED_STATUS}:{by['where']}:"
                                                 f"{by['paths'][0]}"})
-                            if grain.get("attempts", 0) > 0:
+                            if grain.get("attempts", 0) > 0 or grain.get("launched_before"):
                                 # launched, deferred, and delivered elsewhere meanwhile: the
-                                # claim of that launch and its tree end with the grain
+                                # claim of that launch and its tree end with the grain (a
+                                # re-added grain counts its launches afresh, hence the mark)
                                 self._release_claim(key, item, grain["last_verdict"])
                                 self._release_worktree(key, item)
                         continue

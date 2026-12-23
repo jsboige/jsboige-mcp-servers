@@ -205,7 +205,7 @@ export const DashboardArgsSchema = z.object({
     .describe("Action to perform."),
 
   type: z.enum(['global', 'machine', 'workspace']).optional()
-    .describe('REQUIRED for read/write/append/update/delete/read_archive. Only list/read_overview/refresh/census/user_questions may omit it.'),
+    .describe('REQUIRED except for list, read_overview, refresh, census, user_questions.'),
 
   machineId: z.string().optional()
     .describe('Machine ID (default: local)'),
@@ -215,33 +215,33 @@ export const DashboardArgsSchema = z.object({
 
   // Pour read/update — section semantics depend on action
   section: z.enum(['status', 'intercom', 'all', 'machine', 'global', 'decisions', 'metrics', 'pinned']).optional()
-    .describe("Section to read (status, intercom, all, pinned) or update (status, pinned; default status)."),
+    .describe('Read: status, intercom, all, pinned; update: status, pinned; default status.'),
   intercomLimit: z.number().optional()
     .describe('Max messages to return (default: all)'),
   mentionsOnly: z.boolean().optional()
     .describe('(read) Only messages mentioning local machine/agent'),
   format: z.enum(['markdown', 'json']).optional()
-    .describe('(read/read_overview) Output format: markdown (default) or json'),
+    .describe('read/read_overview: output format (default markdown).'),
 
   // Pour write/append
   content: z.string().optional()
-    .describe("Markdown for write (replaces the status), append (new message) or update (section content); an empty string removes your pinned block."),
+    .describe('Markdown for write (status), append (message), update (section); an empty string removes the pinned block.'),
   author: AuthorSchema.optional()
     .describe('Author (write/append)'),
   createIfNotExists: z.boolean().optional()
     .describe('Create if missing (default: true)'),
   messageId: z.string().optional()
-    .describe("(append) Custom message ID and idempotency key: an existing id skips the append (deduplicated=true)."),
+    .describe('append: idempotency key and message ID; an existing id skips the append.'),
 
   // Pour append — tags
   tags: z.array(z.string().min(1).max(64)).max(8).optional()
-    .describe("(append, census) Message tags, required for census; the canonical ones (INFO, TASK, DONE, WARN, ERROR, ASK, REPLY, ACK, PROPOSAL, BLOCKED, CLAIMED, IDLE) are normalized."),
+    .describe('(append, census) Message tags; required for census. Canonical action tags are normalized (list in notes).'),
 
   // Pour census (#5002)
   since: z.string().optional()
-    .describe('(census) Lower bound on the row creation time, ISO-8601. Omit to read the whole journal.'),
+    .describe('census: lower bound on row creation time (ISO-8601); omit for the whole journal.'),
   aggregate: z.boolean().optional()
-    .describe("(census) true = counts only, no message bodies (total, first/last, by tag, by day, by author, and by dashboard when no type is given)."),
+    .describe('census: true = counts only (total, first/last, by tag, by day, by author, by dashboard when no type), no bodies.'),
 
   // Pour append — Team pipeline stage (#1853)
   teamStage: TeamStageSchema.optional()
@@ -263,19 +263,19 @@ export const DashboardArgsSchema = z.object({
 
   // Pour merge (#3537 §6.2)
   sourceKey: z.string().optional()
-    .describe("(merge) Raw source key to merge into this dashboard, exactly as listed by action=list."),
+    .describe('merge: raw source key as listed by action=list.'),
   deleteSource: z.boolean().optional()
-    .describe('(merge) Remove the source key after the merge (default: true). Set false to keep the fork key alive (its content is still unioned into the target).'),
+    .describe('merge: remove the source key after the merge (default true); false keeps the fork key alive (content still unioned).'),
 
   // Pour refresh (#1935 Cluster B)
   baseline: z.string().optional()
     .describe('(refresh) Baseline machine (default: myia-ai-01)'),
   outputDir: z.string().optional()
-    .describe("(refresh) Output directory (default: <repo>/outputs, local and gitignored); never under $ROOSYNC_SHARED_PATH."),
+    .describe('refresh: output directory (default <repo>/outputs, gitignored); never under $ROOSYNC_SHARED_PATH.'),
 
   // Pour update (#1935 Cluster B, réécrit v3 #3549)
   mode: z.enum(['replace', 'append', 'prepend']).optional()
-    .describe("(update) Update mode for the status section: replace, append or prepend (default: replace); a pinned block always replaces as a whole.")
+    .describe('update: status mode — replace, append, prepend (default replace); a pinned block always replaces as a whole.')
 }).passthrough().refine(
   // #2307 Phase 2: type is required EXCEPT for actions that don't need it.
   // #3549: update rejoint la famille v3 — même exigence de type que

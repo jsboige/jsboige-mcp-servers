@@ -10,7 +10,10 @@ Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` an
 `roosync_messages` (lot 1), by `claudish_traffic`, `roosync_claudish_cascade`,
 `roosync_config` and `roosync_harmonization` (lot 2), by `export_data` and
 `roosync_diagnose` (lot 3), and by `codebase_search`, `roosync_compare_config` and
-`roosync_inventory` (lot 4). Issue numbers are roo-extensions issues unless prefixed with
+`roosync_inventory` (lot 4). Lot 5 compacted the PARAMETER descriptions of
+`roosync_indexing`, `roosync_dashboard`, `conversation_browser` and `roosync_messages`
+(the bullets below carry what those descriptions used to state). Issue numbers are
+roo-extensions issues unless prefixed with
 `ms#`; `RX` and `CONS` labels are historical labels of the same tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
@@ -48,6 +51,8 @@ Paths are relative to `servers/roo-state-manager/`.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
   loudly (#2235) instead of rendering the whole thread: page a `view` with
   `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
+- `includeArchives`: includes the cross-machine GDrive archives (Tier 3) in a `list`
+  result; the archive cache must have been loaded (`waitForArchives` blocks until it is).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to
   45 s. Default false renders local results immediately; the response then carries the
   real `tier3.status`: `ready`, `loading`, `deferred` or `failed`. A PG-first seat
@@ -122,7 +127,8 @@ Paths are relative to `servers/roo-state-manager/`.
   only.
 - `messageId` (#3276): idempotency key for `append`; an existing id skips the append and
   the response carries `deduplicated: true`.
-- `tags` (#4003): canonical action tags are case-insensitive and tolerate surrounding
+- `tags` (#4003): the canonical action tags — INFO, TASK, DONE, WARN, ERROR, ASK, REPLY,
+  ACK, PROPOSAL, BLOCKED, CLAIMED, IDLE — are case-insensitive and tolerate surrounding
   brackets, then are persisted in their canonical spelling in the `[tags: ...]` meta
   line; free-form audience tags (for example `claude-interactive`) are persisted
   verbatim. Empty strings, tags longer than 64 characters and more than 8 tags are
@@ -227,6 +233,8 @@ Paths are relative to `servers/roo-state-manager/`.
   and, with `error_texts=true`, its unclassified texts and their total. The text listing
   is capped at 50 rows across all tools, so a small tool's leftovers are otherwise
   drowned out.
+- `diagnose` with `deep=true`: `sample_size` caps at 5000 (default 1000) and
+  `top_n_workspaces` at 100 (default 20).
 - `fleet`: only machines with at least two snapshots contribute to the deltas; the merged
   fleet view is printed alongside the per-machine cycle-over-cycle table.
 

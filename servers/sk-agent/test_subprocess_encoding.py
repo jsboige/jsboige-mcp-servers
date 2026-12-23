@@ -15,6 +15,7 @@ counted = sites reported) so an empty scan can never read as a pass.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import os
 from pathlib import Path
 
@@ -93,8 +94,10 @@ def test_subprocess_text_mode_names_its_codec():
 
 class TestCiRunsThisGuard:
     def test_ci_sk_agent_job_runs_this_file(self):
-        """The test-sk-agent job runs an explicit file list (same wiring guard as
-        test_turn_control.py): a guard nobody runs is not a guard."""
+        """The test-sk-agent job lets pytest discover the tests (same wiring guard as
+        test_turn_control.py): a guard nobody runs is not a guard. Since #5648 the
+        command names no file, so this one is collected as long as the job runs from
+        servers/sk-agent and nothing excludes it."""
         ci = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
         if not ci.exists():
             pytest.skip("server copied without its repository (no ci.yml)")
@@ -107,6 +110,17 @@ class TestCiRunsThisGuard:
             job.append(line)
         pytest_lines = [line for line in job if "python -m pytest" in line]
         assert pytest_lines, "test-sk-agent job runs no pytest command"
-        assert any(os.path.basename(__file__) in line.split() for line in pytest_lines), (
-            "test_subprocess_encoding.py is missing from the test-sk-agent pytest list"
+        named = sorted({tok for line in pytest_lines for tok in line.split() if tok.endswith(".py")})
+        assert not named, f"the pytest command still names test files: {named}"
+        assert any("cd servers/sk-agent" in line for line in job), (
+            "the test-sk-agent job does not run pytest from servers/sk-agent"
+        )
+        conftest = Path(__file__).resolve().parent / "conftest.py"
+        spec = importlib.util.spec_from_file_location(
+            "sk_agent_conftest_under_test", str(conftest)
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert os.path.basename(__file__) not in module.collect_ignore, (
+            "test_subprocess_encoding.py is excluded from the test-sk-agent run"
         )

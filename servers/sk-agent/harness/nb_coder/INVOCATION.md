@@ -114,8 +114,17 @@ qualité anti-faux-positifs, pilote 09-22).
 | `pr_base` / `pr_repo` / `pr_branch` / `allow_foreign_origin` | — | gardes GitHub |
 
 Verdicts `ok` : `built-executed-ok`, `gates-ok`, `stage0-only`, `stage1-only`,
-`verify-approved`, `pr-created`. Sous `max_stage 5` le run est **sec** : ni
+`verify-approved`, `pr-created`, `branch-held`. Sous `max_stage 5` le run est **sec** : ni
 branche, ni commit, ni push, ni PR.
+
+### Une PR par série
+
+`--hold-pr` (champ `hold_pr` d'une ligne de file, avec `max_stage` 5) : l'étape 5 fait tout ce
+qu'elle fait d'habitude (intégration, attestation, gardes, push de la branche) et n'ouvre **aucune
+PR**. Le verdict est `branch-held` ; `pr.branch`, `pr.title` et `pr.body_file` sont dans la trace.
+La lane fusionne les branches d'une série dans une branche commune et ouvre une seule PR. La
+réservation `[CLAIMED]` reste posée jusque-là, et aucun `[DELIVERED]` n'est écrit. Une révision
+d'une PR déjà ouverte ignore ce mode.
 
 ### Révision après livraison
 
@@ -304,7 +313,10 @@ Le même chemin par MCP depuis n'importe quel agent du siège :
 Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_ENGINE_METRICS`, `NBCODER_KERNEL_MAP`, `SK_AGENT_NB_CODER_HOME`,
 `NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3 ;
-`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800) :
+`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
+`NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
+plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
+N secondes que ce verdict quitte ROUGE) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —
