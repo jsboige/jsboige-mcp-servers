@@ -19,7 +19,8 @@ import { getLocalIdentityDiagnostic } from '../../utils/message-helpers.js';
 
 import { getDiagnoseVibeSyncPort } from '../../services/diagnose-registry.js';
 import type { MessageAppendCounters } from '../../services/unified-store/writer-factory.js';
-import type { ProcessMemoryMb, WorkerAReading } from '../../services/worker-a-status.js';
+import type { WorkerAReading } from '../../services/worker-a-status.js';
+import type { ProcessMemoryMb } from '../../services/worker-a-status.js';
 
 // V-side adapters remain lazy (#1910), behind the core diagnostic contract.
 
@@ -898,9 +899,12 @@ async function handleHealthAction(
   // limited to one line per task per hour. The counts are the machine's Worker A
   // leader's (see messageAppendsForHealth), read without creating any writer.
   const { readMessageAppendCounters } = await import('../../services/unified-store/writer-factory.js');
-  const { readWorkerAStatus, resolveWorkerAMachineId, processStartedAtIso, readProcessMemoryMb } = await import('../../services/worker-a-status.js');
+  const { readWorkerAStatus, resolveWorkerAMachineId, processStartedAtIso } = await import('../../services/worker-a-status.js');
   const workerA = await readWorkerAStatus(resolveWorkerAMachineId());
   const appends = messageAppendsForHealth(workerA, readMessageAppendCounters(), processStartedAtIso());
+
+  // roo-extensions#5670
+  const { readProcessMemoryMb } = await import('../../services/worker-a-status.js');
   const memory = memoryForHealth(workerA, readProcessMemoryMb());
 
   return {

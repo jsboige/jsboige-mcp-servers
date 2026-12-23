@@ -610,6 +610,7 @@ describe('roosync_diagnose', () => {
     function leaderStatus(over: Partial<WorkerALeaderStatus> = {}): WorkerALeaderStatus {
       return {
         pid: LEADER_PID,
+        memory: LEADER_MEMORY,
         since: SINCE,
         updatedAt: Date.now() - 12_000,
         ageMs: 12_000,
@@ -617,7 +618,6 @@ describe('roosync_diagnose', () => {
         staleAfterMs: 600_000,
         fromCurrentLeader: true,
         counters: LEADER_COUNTS,
-        memory: LEADER_MEMORY,
         ...over,
       };
     }

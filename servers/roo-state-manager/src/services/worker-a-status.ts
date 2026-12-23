@@ -74,18 +74,18 @@ export function readProcessMemoryMb(): ProcessMemoryMb {
 /** What the leader writes at the end of each of its ticks. */
 export interface WorkerAStatusPayload {
     pid: number;
-    /** ISO — when the publishing leader's process started; its counts cover since then. */
-    since: string;
-    /** Epoch ms — end of the tick that wrote this. */
-    updatedAt: number;
-    /** null: the leader holds no PG writer (none created yet, or dual-write disabled). */
-    counters: MessageAppendCounters | null;
     /**
      * roo-extensions#5670 — the leader carries the background work of the whole
      * machine and weighs several times a follower; nothing said which of the N
      * server processes it was, nor whether the weight is heap or native memory.
      */
     memory: ProcessMemoryMb;
+    /** ISO — when the publishing leader's process started; its counts cover since then. */
+    since: string;
+    /** Epoch ms — end of the tick that wrote this. */
+    updatedAt: number;
+    /** null: the leader holds no PG writer (none created yet, or dual-write disabled). */
+    counters: MessageAppendCounters | null;
 }
 
 /** Best-effort publication by the leader. Never throws (observability must not kill the tick). */
@@ -94,10 +94,10 @@ export async function writeWorkerAStatus(machineId: string): Promise<void> {
         const statusPath = await getWorkerAStatusPath(machineId);
         const payload: WorkerAStatusPayload = {
             pid: process.pid,
+            memory: readProcessMemoryMb(),
             since: processStartedAtIso(),
             updatedAt: Date.now(),
             counters: readMessageAppendCounters(),
-            memory: readProcessMemoryMb(),
         };
         const tmpPath = `${statusPath}.tmp-${process.pid}`;
         await fs.writeFile(tmpPath, JSON.stringify(payload), 'utf-8');
@@ -110,6 +110,8 @@ export async function writeWorkerAStatus(machineId: string): Promise<void> {
 
 export interface WorkerALeaderStatus {
     pid: number;
+    /** null: published by a build that did not measure it (or unreadable) — not a zero. */
+    memory: ProcessMemoryMb | null;
     since: string;
     /** Epoch ms — end of the tick that published it. */
     updatedAt: number;
@@ -121,8 +123,6 @@ export interface WorkerALeaderStatus {
     fromCurrentLeader: boolean | null;
     /** null: the publishing leader holds no PG writer. */
     counters: MessageAppendCounters | null;
-    /** null: published by a build that did not measure it (or unreadable) — not a zero. */
-    memory: ProcessMemoryMb | null;
 }
 
 export interface WorkerAReading {
@@ -175,6 +175,7 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
             const ageMs = Date.now() - data.updatedAt;
             published = {
                 pid: data.pid,
+                memory: readMemory(data.memory),
                 since: data.since,
                 updatedAt: data.updatedAt,
                 ageMs,
@@ -182,7 +183,6 @@ export async function readWorkerAStatus(machineId: string): Promise<WorkerAReadi
                 staleAfterMs: WORKER_A_LOCK_STALE_MS,
                 fromCurrentLeader: lockPid === null ? null : data.pid === lockPid,
                 counters: data.counters,
-                memory: readMemory(data.memory),
             };
         }
     } catch {
