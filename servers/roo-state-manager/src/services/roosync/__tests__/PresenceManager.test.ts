@@ -4,6 +4,9 @@
  */
 
 import { describe, test, expect, vi, beforeEach } from 'vitest';
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PresenceManager, PresenceManagerError, PresenceData } from '../PresenceManager.js';
 import { HeartbeatService } from '../HeartbeatService.js';
 
@@ -92,6 +95,7 @@ describe('PresenceManager', () => {
     test('registers heartbeat and returns success', async () => {
       const result = await manager.updatePresence('machine-1', { status: 'online' });
       expect(result.success).toBe(true);
+      expect(result.conflictDetected).toBe(false);
 
       const data = heartbeatService.getHeartbeatData('machine-1');
       expect(data).toBeDefined();
@@ -136,6 +140,35 @@ describe('PresenceManager', () => {
       await heartbeatService.registerHeartbeat('machine-1');
       const result = await manager.listAllPresence();
       expect(result[0].status).toBe('online');
+    });
+  });
+
+  // ============================================================
+  // No disk I/O (#2121 Phase 2.1 — HeartbeatService-backed)
+  // ============================================================
+
+  describe('no disk I/O', () => {
+    test('writes nothing under sharedPath', async () => {
+      const sharedPath = await mkdtemp(join(tmpdir(), 'presence-manager-'));
+      try {
+        // The setup files unmock fs: node:fs/promises is the real one.
+        // Verify it by checking the temporary directory exists before the calls.
+        expect((await stat(sharedPath)).isDirectory()).toBe(true);
+
+        const diskManager = new PresenceManager(
+          { machineId: 'test-machine', sharedPath } as any,
+          new HeartbeatService(sharedPath)
+        );
+
+        await diskManager.updatePresence('machine-1', { status: 'online' });
+        await diskManager.updateCurrentPresence('online', 'code');
+        await diskManager.listAllPresence();
+        await diskManager.removePresence('machine-1');
+
+        expect(await readdir(sharedPath)).toEqual([]);
+      } finally {
+        await rm(sharedPath, { recursive: true, force: true });
+      }
     });
   });
 

@@ -66,11 +66,7 @@ describe('CI exclusion justification-guard (roo-extensions#5343)', () => {
     // unit config's non-hygiene excludes run on the Linux job without a line
     // of their own in the CI config's array.
     const { inheritedEntries, testFileEntries, dirGlobEntries } = parseCiExclusions();
-    expect(inheritedEntries).toEqual([
-      'tests/unit/services/roosync/FileLockManager.simple.test.ts',
-      'tests/unit/services/roosync/PresenceManager.integration.test.ts',
-      '**/_archives/**',
-    ]);
+    expect(inheritedEntries).toEqual(['**/_archives/**']);
     const own = [...testFileEntries, ...dirGlobEntries];
     expect(inheritedEntries.filter((entry) => own.includes(entry))).toEqual([]);
     expect(audit.declared).toEqual([...own, ...inheritedEntries]);
