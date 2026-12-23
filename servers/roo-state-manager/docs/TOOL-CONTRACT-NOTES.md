@@ -138,9 +138,10 @@ Paths are relative to `servers/roo-state-manager/`.
   with your block and the totals only (#5057); `read` `section:"pinned"` lists every block
   with its age first. #5057: a plain `read` of `global` (`section:"all"`) serves an index
   of all blocks (lane, question count, age, size — a question line opens with a bold
-  `**Q-…**` id) plus the caller's own block. Blocks are capped (2 KB each, 64 KB for the
-  pinned table by default — `ROOSYNC_PINNED_BLOCK_MAX_BYTES`,
-  `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose block already exceeds 2 KB may
+  `**Q-…**` id) plus the caller's own block (behind a shared server, pass `machineId` and
+  `workspace`). Blocks are capped (4 KB each, 64 KB for the pinned table by default —
+  `ROOSYNC_PINNED_BLOCK_MAX_BYTES`, `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose
+  block already exceeds the block cap may
   rewrite it up to its current size; refusals name the numbers.
 - Legacy `machine`/`global`/`decisions`/`metrics` sections of the monolithic
   `DASHBOARD.md` no longer exist: on `update`, `section` accepts `status` or `pinned`

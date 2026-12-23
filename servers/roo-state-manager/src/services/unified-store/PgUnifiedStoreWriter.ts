@@ -1470,7 +1470,7 @@ export class PgUnifiedStoreWriter implements IUnifiedStoreWriter {
       }
 
       // Caps: refusal names the numbers, nothing is written.
-      // #5057 — the 2 KB block cap does not force an existing block to shrink: a
+      // #5057 — the block cap does not force an existing block to shrink: a
       // lane already above it may rewrite up to its current size. It never grows
       // through that clause (cap = max(limit, size of the lane's existing block)).
       const laneHeadBytes = Buffer.byteLength(laneHead?.content ?? '', 'utf8');

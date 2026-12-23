@@ -194,13 +194,14 @@ describe('#5148 pinned view (pure)', () => {
     expect(view.blocks[0].ageDays).toBe(35);
   });
 
-  test('caps (#5057) : 2 Ko par bloc et 64 Ko pour la table par défaut, surchargeables', () => {
+  test('caps (#5057) : 4 Ko par bloc et 64 Ko pour la table par défaut, surchargeables', () => {
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_STALE_DAYS;
+    // 4 KB, not 2: 6 lanes carry 6 to 10 questions, about 360 B each (23/12).
     expect(pinnedCaps(50 * 1024)).toEqual({
-      maxBlockBytes: 2048,
+      maxBlockBytes: 4096,
       maxDashboardBytes: 65536,
       staleDays: 7,
     });
@@ -222,7 +223,7 @@ describe('#5148 pinned view (pure)', () => {
     process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES = '0';
     process.env.ROOSYNC_PINNED_DASHBOARD_PCT = '250';
     process.env.ROOSYNC_PINNED_DASHBOARD_MAX_BYTES = '-5';
-    expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(2048);
+    expect(pinnedCaps(50 * 1024).maxBlockBytes).toBe(4096);
     expect(pinnedCaps(50 * 1024).maxDashboardBytes).toBe(65536);
     delete process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES;
     delete process.env.ROOSYNC_PINNED_DASHBOARD_PCT;
@@ -250,7 +251,7 @@ describe('#5148 pinned view (pure)', () => {
         { id: 1, message_id: 'a', author_machine: 'm2', author_workspace: 'w', content: '**Q-x** question', tags: ['PINNED'], created_at: '2026-12-20T00:00:00Z' },
         { id: 2, message_id: 'b', author_machine: 'm1', author_workspace: 'w', content: 'sans question', tags: ['PINNED'], created_at: '2026-12-20T00:00:00Z' },
       ],
-      { maxBlockBytes: 2048, maxDashboardBytes: 65536, staleDays: 7 },
+      { maxBlockBytes: 4096, maxDashboardBytes: 65536, staleDays: 7 },
       new Date('2026-12-23T00:00:00Z').getTime(),
     );
     const index = buildPinnedIndex(view.blocks);

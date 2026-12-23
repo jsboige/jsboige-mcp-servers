@@ -19,9 +19,9 @@
  *     content is that lane's removal.
  *
  * Caps are enforced in the writer transaction under a per-key advisory lock
- * (two lanes cannot both pass "total + mine ≤ cap"): 2 KB per block and 64 KB
+ * (two lanes cannot both pass "total + mine ≤ cap"): 4 KB per block and 64 KB
  * for the whole pinned table by default (#5057), env-tunable, refusals naming
- * the numbers. A lane whose block already exceeds 2 KB may rewrite it up to its
+ * the numbers. A lane whose block already exceeds the cap may rewrite it up to its
  * current size (it never grows through that clause). Age is read from the head
  * row's `created_at`; a block older than `ROOSYNC_PINNED_STALE_DAYS` is FLAGGED
  * on read, never deleted silently.
@@ -83,7 +83,11 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 
 export interface PinnedCaps {
   /**
-   * Max bytes of one block (default 2 KB, ROOSYNC_PINNED_BLOCK_MAX_BYTES — #5057).
+   * Max bytes of one block (default 4 KB, ROOSYNC_PINNED_BLOCK_MAX_BYTES).
+   * 4 KB, not 2 KB: measured 06/12, the real `ASK-USER` entries weigh 2.6–4.5 KB;
+   * measured again 23/12 (#5057), 6 of the 39 lanes with an open question carry 6 to
+   * 10 of them, about 360 B each in the compact form — a default that refuses the
+   * normal case refuses the feature. The dashboard cap below bounds the total.
    * A lane whose block already exceeds the limit may rewrite it up to its
    * current size: the cap never forces an existing block to shrink, it just
    * stops a new or already-small block from growing past it.
@@ -109,7 +113,7 @@ export function pinnedCaps(dashboardBudgetBytes: number): PinnedCaps {
       ? Math.floor((dashboardBudgetBytes * pctRaw) / 100)
       : 65536;
   return {
-    maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 2048),
+    maxBlockBytes: positiveInt(process.env.ROOSYNC_PINNED_BLOCK_MAX_BYTES, 4096),
     maxDashboardBytes,
     staleDays: positiveInt(process.env.ROOSYNC_PINNED_STALE_DAYS, 7),
   };
