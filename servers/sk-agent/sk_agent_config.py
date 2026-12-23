@@ -413,6 +413,15 @@ class ModelConfig:
     # models stay up.
     max_retries: int | None = None
     max_retries_error: str | None = None
+    # ms#2327 review: WHY a deliberately disabled model is off — e.g. the
+    # engine behind the route no longer accepts images. Empty (the default)
+    # keeps the legacy disabled-model behaviour exactly: warn and fall
+    # through. A non-empty reason opts into the typed ModelDisabledError
+    # refusal (sk_agent.py), so a caller asking for this model — or the
+    # default vision agent citing it — learns WHY instead of being answered
+    # by another model under the requested name. Serialized only when set.
+    disabled_reason: str = ""
+
     @classmethod
     def from_dict(cls, data: dict) -> ModelConfig:
         raw_headers = data.get("default_headers")
@@ -473,6 +482,7 @@ class ModelConfig:
             default_headers_error=headers_error,
             max_retries=retries,
             max_retries_error=retries_error,
+            disabled_reason=data.get("disabled_reason", ""),
         )
 
     def to_dict(self) -> dict:
@@ -511,6 +521,8 @@ class ModelConfig:
             d["max_retries"] = self.max_retries  # rejected: kept verbatim
         elif self.max_retries is not None:
             d["max_retries"] = self.max_retries
+        if self.disabled_reason:
+            d["disabled_reason"] = self.disabled_reason
         return d
 
     def resolve_api_key(self) -> str:

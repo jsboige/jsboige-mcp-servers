@@ -1289,7 +1289,11 @@ MINI_MODEL_ID = "frognano-4b"
 #: keeps the cheap-task lane (#2002), the pool readers and mini-log-triager.
 MINI_THINKING_MODEL_ID = "frognano-4b-thinking"
 DELEGATING_PRESET_ID = "swift-delegator"
-MEDIUM_MODEL_ID = "swift-1.5-27b"
+#: The medium is named by its ROLE ALIAS since #3401 étape 5: the preset cites
+#: the hub role, not the engine behind it, so a model swap is one router line.
+#: The direct entry ``swift-1.5-27b`` stays declared as the fallback target and
+#: is referenced by no preset (``test_inventory_validation`` pins that).
+MEDIUM_MODEL_ID = "local-coding"
 
 #: Preset id -> (mcps it lists, floor of its output budget). Floor = 4096 for
 #: all four: measured through the hub on 2026-10-07, the model reasons

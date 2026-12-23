@@ -2539,8 +2539,9 @@ class TestComplementaryLocalProfiles2002:
     # would fail here even if the literal pin were updated).
     CHEAP_TASK_AGENT_PINS = {
         "summarizer-local": "frognano-4b",
-        "classifier-local": "swift-1.5-27b-no-thinking",
-        "formatter-local": "swift-1.5-27b-no-thinking",
+        # #3401 étape 5: the local medium is named by role alias
+        "classifier-local": "local-fast",
+        "formatter-local": "local-fast",
     }
 
     def _load_template(self) -> dict:
@@ -2557,13 +2558,38 @@ class TestComplementaryLocalProfiles2002:
 
     def test_no_thinking_model_declares_enable_thinking_false(self):
         raw = self._load_template()
-        m = self._get_model(raw, "swift-1.5-27b-no-thinking")
-        assert m["thinking"] is False
-        assert m.get("extra_body", {}).get("chat_template_kwargs", {}).get(
-            "enable_thinking"
-        ) is False, (
-            "#2002: the conversation path only applies declared extra_body — "
-            "enable_thinking=false must be declared on the no-thinking model"
+        # The direct swift entry (fallback target) and the hub role alias the
+        # no-thinking presets run on (#3401 étape 5) both declare the flag.
+        for model_id in ("swift-1.5-27b-no-thinking", "local-fast"):
+            m = self._get_model(raw, model_id)
+            assert m["thinking"] is False, model_id
+            assert m.get("extra_body", {}).get("chat_template_kwargs", {}).get(
+                "enable_thinking"
+            ) is False, (
+                f"#2002: the conversation path only applies declared extra_body — "
+                f"enable_thinking=false must be declared on {model_id}"
+            )
+
+    def test_no_thinking_model_declares_reasoning_effort_low(self):
+        """ms#2327 review: the served chat template reads reasoning_effort,
+        not enable_thinking (REPORTED BY ai-01, 22/12: low cuts the direct
+        route's output by ~60%; enable_thinking shows no clear effect).
+        Declared on the DIRECT fallback only — through the hub relay neither
+        switch has an effect (claudish drops the field), so adding it to the
+        hub alias would be dead config that reads as a working no-thinking arm.
+        """
+        raw = self._load_template()
+        ctk = self._get_model(raw, "swift-1.5-27b-no-thinking").get(
+            "extra_body", {}
+        ).get("chat_template_kwargs", {})
+        assert ctk.get("reasoning_effort") == "low"
+        assert ctk.get("enable_thinking") is False, (
+            "kept beside it: the 'both' row is what works on the direct route"
+        )
+        assert self._get_model(raw, "local-fast").get("extra_body", {}).get(
+            "chat_template_kwargs", {}
+        ).get("reasoning_effort") is None, (
+            "the relay drops the field: declaring it there would be dead config"
         )
 
     def test_thinking_pair_on_same_local_model(self):
@@ -2576,6 +2602,46 @@ class TestComplementaryLocalProfiles2002:
         # served model_id) — two entries, one vLLM deployment.
         assert thinking["base_url"] == no_thinking["base_url"]
         assert thinking["model_id"] == no_thinking["model_id"]
+
+    def test_role_alias_pair_is_the_two_arms_of_the_local_medium(self):
+        """#3401 point 1: the hub role aliases ship the same thinking /
+        no-thinking pair shape as the direct entries they front — without
+        vision: the relay refuses images on the local route."""
+        raw = self._load_template()
+        thinking = self._get_model(raw, "local-coding")
+        no_thinking = self._get_model(raw, "local-fast")
+        assert thinking["thinking"] is True and no_thinking["thinking"] is False
+        assert thinking["base_url"] == no_thinking["base_url"] == "${HUB_BASE_URL}"
+        assert thinking["model_id"] == "local-coding"
+        assert no_thinking["model_id"] == "local-fast"
+        # Measured from web2 22/12: HTTP 400 "This step accepts at most 0
+        # image(s) per prompt" on local-coding. _validate_vision only reads
+        # this flag, so vision=true here would fail on every image.
+        assert thinking["vision"] is False and no_thinking["vision"] is False
+
+    def test_vision_role_alias_states_the_gap_not_a_servable_route(self):
+        """#3401 point 1 + ms#2327 option b: the vision arm of the local
+        medium is a role alias, DISABLED while no local route accepts images.
+
+        Since 21/12 02:30Z the direct medium engine is text-only (REPORTED BY
+        ai-01, 22/12), so `enabled: true` + `vision: true` here was a false
+        premise: the call passed the vision gate and got an HTTP 400 on every
+        image. The entry now carries the reason; the four vision presets keep
+        citing the role, never the engine, so re-enabling is local to it.
+        """
+        raw = self._load_template()
+        vision = self._get_model(raw, "local-vision")
+        assert vision["enabled"] is False
+        assert vision["vision"] is False and vision["thinking"] is True
+        assert "text-only" in vision.get("disabled_reason", "")
+        assert vision["base_url"] != "${HUB_BASE_URL}"
+        assert "medium.text-generation-webui" in vision["base_url"]
+        assert vision["model_id"] == "swift-1.5-27b", "the engine lives in ONE leaf"
+        # The default vision path cites the role, never the engine.
+        assert raw.get("default_vision_agent") == "vision-analyst"
+        agents_by_id = {a["id"]: a for a in raw.get("agents", [])}
+        for agent_id in ("vision-analyst", "vision-local", "vision-local-owui", "owui-vision"):
+            assert agents_by_id[agent_id]["model"] == "local-vision", agent_id
 
     def test_cheap_task_agents_pinned_to_no_thinking_model(self):
         raw = self._load_template()

@@ -452,6 +452,18 @@ class ModelSpec(_StrictModel):
     capabilities: CapabilityProfile = Field(default_factory=CapabilityProfile)
     context_window: int = Field(default=32_000, ge=128, le=10_000_000)
     enabled: bool = True
+    disabled_reason: str = Field(
+        default="",
+        max_length=4096,
+        description=(
+            "WHY a deliberately disabled model is off (ms#2327), e.g. the "
+            "engine behind the route no longer accepts images. Empty "
+            "(default) keeps the legacy disabled-model behaviour: warn and "
+            "fall through. A non-empty reason opts into the typed "
+            "model_disabled refusal, so the caller learns why instead of "
+            "being answered by another model. Serialized only when set."
+        ),
+    )
     system_prompt: str = Field(default="", max_length=32_768)
     # #3797: per-model budget overrides (optional; defaults keep #1587 behaviour)
     request_timeout_s: float | None = Field(
