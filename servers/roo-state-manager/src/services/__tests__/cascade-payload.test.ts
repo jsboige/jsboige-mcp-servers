@@ -76,13 +76,24 @@ describe('cascade payload #4427 — parseCascadeCanon (fixture dorée = canon li
         ]);
     });
 
-    test('un scalaire n\'atteint QUE le step 0 (splitSteps filtre les vides) — pas de diffusion', () => {
+    test('un scalaire n\'atteint QUE le step 0 — pas de diffusion', () => {
         // La NOTE du canon live est un scalaire : le runtime l'applique au step 0
         // seulement. La diffusion à tous les barreaux était une invention.
         const sonnet = goldenPayload().roles.SONNET;
         expect(sonnet.steps.map(s => s.note)).toEqual([
             'pas de thinking, raisonne en clair', undefined, undefined, undefined, undefined,
         ]);
+    });
+
+    test('NOTE est POSITIONNELLE (`splitStepNotes`) : une case vide garde son barreau', () => {
+        const parse = (note: string) => parseCascadeCanon(`SONNET = a@1 > b@2 > c@3\n   NOTE = ${note}`);
+        const notes = (note: string) => parse(note).payload?.roles.SONNET.steps.map(s => s.note);
+        expect(notes('un > > trois')).toEqual(['un', undefined, 'trois']);
+        expect(notes('> deux >')).toEqual([undefined, 'deux', undefined]);
+        expect(notes('>>')).toEqual([undefined, undefined, undefined]);
+        // `> deux` ne couvre ni la chaîne ni un scalaire : refusé. Filtrer la case
+        // vide posait « deux » sur le barreau 0, sans le dire.
+        expect(parse('> deux').errors).toEqual(['rôle SONNET : NOTE a 2 entrées pour 3 barreaux']);
     });
 
     test('le marqueur `>>>>` collé ne crée pas de barreaux fantômes, et RESET vide ne pose aucune date', () => {
