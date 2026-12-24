@@ -1,8 +1,15 @@
 import { homedir } from 'os';
 import { join, sep, isAbsolute, normalize } from 'path';
 import { findRooExtensionsRoot } from '../utils/repo-root.js';
+import {
+  hasRedactionMarkers,
+  isSensitiveQueryParamName,
+  looksLikeSecretValue,
+  redactUrlCredentials,
+  redactAssignedSecrets,
+} from './ClaudeSettingsService.js';
 
-export type ConfigType = 'mcp_config' | 'mode_definition' | 'profile_settings' | 'roomodes_config' | 'model_config' | 'rules_config';
+export type ConfigType = 'mcp_config' | 'claude_config' | 'mode_definition' | 'profile_settings' | 'roomodes_config' | 'model_config' | 'rules_config';
 
 export interface MachineContext {
   os: 'windows' | 'linux' | 'darwin';
@@ -17,6 +24,7 @@ export interface INormalizationService {
 }
 
 export class ConfigNormalizationService implements INormalizationService {
+  // Name-based masking stays; value-based masking below covers credentials under other names (#5751).
   private readonly SENSITIVE_KEYS = ['apiKey', 'token', 'password', 'secret', 'key', 'auth'];
   private readonly HOME_PLACEHOLDER = '%USERPROFILE%'; // Standardisé pour Windows/Linux dans le JSON
   private readonly ROOT_PLACEHOLDER = '%ROO_ROOT%';
@@ -31,7 +39,12 @@ export class ConfigNormalizationService implements INormalizationService {
    */
   public async normalize(content: any, type: ConfigType): Promise<any> {
     const context = this.contextOverride || this.getCurrentContext();
-    return this.processObject(content, context, 'normalize');
+    const result = this.processObject(content, context, 'normalize');
+    // Role prose may contain literal `NAME=value`; only MCP config gets value-based masking (#5751).
+    if (type === 'mcp_config') {
+      this.maskSecrets(result);
+    }
+    return result;
   }
 
   /**
@@ -41,6 +54,43 @@ export class ConfigNormalizationService implements INormalizationService {
   public async denormalize(content: any, type: ConfigType, context?: MachineContext): Promise<any> {
     const resolvedContext = context || this.contextOverride || this.getCurrentContext();
     return this.processObject(content, resolvedContext, 'denormalize');
+  }
+
+  /**
+   * Masque en place les credentials d'une configuration collectée (#5751), par
+   * NOM puis par VALEUR : un mot de passe ordinaire (`"DB_PASSWORD": "abc"`) n'a
+   * aucune forme reconnaissable, seul son nom le désigne. Utilisé par
+   * `collectClaudeConfig`, qui recopiait `~/.claude.json` sans rédaction et ne
+   * passe pas par `normalize` (ses chemins ne sont pas réécrits).
+   */
+  public maskSecrets(obj: any): void {
+    this.maskTree(obj, null);
+  }
+
+  /** `sensitiveName` : nom sensible d'un ancêtre — toute chaîne dessous est masquée. */
+  private maskTree(obj: any, sensitiveName: string | null): void {
+    if (obj === null || typeof obj !== 'object') return;
+    for (const [key, value] of Object.entries(obj)) {
+      const name = Array.isArray(obj)
+        ? sensitiveName ?? this.sensitiveFlagBefore(obj, Number(key))
+        : sensitiveName ?? (this.isSensitiveKey(key) ? key : null);
+      if (value !== null && typeof value === 'object') {
+        this.maskTree(value, name);
+      } else if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
+        obj[key] = name ? `{{SECRET:${name}}}` : this.maskString(value, key);
+      }
+    }
+  }
+
+  /** `["--api-key", "abc"]` : la valeur est l'élément qui SUIT le drapeau sensible. */
+  private sensitiveFlagBefore(items: any[], index: number): string | null {
+    const flag = index > 0 && typeof items[index - 1] === 'string'
+      ? /^--?([A-Za-z][A-Za-z0-9_-]*)$/.exec(items[index - 1])
+      : null;
+    const item = items[index];
+    return flag && isSensitiveQueryParamName(flag[1]) && !(typeof item === 'string' && item.startsWith('-'))
+      ? flag[1]
+      : null;
   }
 
   private getCurrentContext(): MachineContext {
@@ -114,8 +164,8 @@ export class ConfigNormalizationService implements INormalizationService {
 
     const result: any = {};
     for (const [key, value] of Object.entries(obj)) {
-      // Gestion des secrets
-      if (this.isSensitiveKey(key)) {
+      // Value-masked placeholders can occur under any key (#5751).
+      if (this.isSensitiveKey(key) || this.isSecretPlaceholder(value)) {
         if (mode === 'normalize') {
           // Si la valeur est déjà un placeholder de secret, on la laisse telle quelle
           if (typeof value === 'string' && value.startsWith('{{SECRET:') && value.endsWith('}}')) {
@@ -150,6 +200,17 @@ export class ConfigNormalizationService implements INormalizationService {
       result[key] = this.processObject(value, context, mode);
     }
     return result;
+  }
+
+  private maskString(value: string, key: string): string {
+    const withoutUrls = redactUrlCredentials(value);
+    const inline = redactAssignedSecrets(withoutUrls);
+    if (inline !== withoutUrls) return inline;
+    return looksLikeSecretValue(withoutUrls) && !hasRedactionMarkers(withoutUrls) ? `{{SECRET:${key}}}` : withoutUrls;
+  }
+
+  private isSecretPlaceholder(value: unknown): boolean {
+    return typeof value === 'string' && value.startsWith('{{SECRET:') && value.endsWith('}}');
   }
 
   private processValue(value: any, context: MachineContext, mode: 'normalize' | 'denormalize'): any {

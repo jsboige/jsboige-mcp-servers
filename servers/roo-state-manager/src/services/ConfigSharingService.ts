@@ -29,12 +29,13 @@ import { IInventoryCollector, IConfigService } from '../types/baseline.js';
 import { createLogger, Logger } from '@vibesync/core/utils/logger';
 import { ConfigSharingServiceError, ConfigSharingServiceErrorCode } from '@vibesync/core/types/errors';
 import { InventoryService } from './roosync/InventoryService.js';
-import { readJSONFileWithoutBOM, readFileWithoutBOM } from '../utils/encoding-helpers.js';
+import { readJSONFileWithoutBOM, readFileWithoutBOM, stripBOM } from '../utils/encoding-helpers.js';
 import { RollbackManager } from './RollbackManager.js';
 import { ConfigHealthCheckService, type ConfigType as HealthCheckConfigType } from './ConfigHealthCheckService.js';
 import { ServicesConfigService } from './ServicesConfigService.js';
 import {
   ClaudeSettingsService,
+  hasRedactionMarkers,
   validateCanon,
   applyCanonToFile,
   buildSnapshot,
@@ -849,6 +850,7 @@ export class ConfigSharingService implements IConfigSharingService {
               // Use BOM-safe read (issue #664)
               const localContent = await readJSONFileWithoutBOM<any>(destPath);
               finalContent = JsonMerger.merge(finalContent, localContent, { arrayStrategy: 'replace' });
+              finalContent = this.keepLocalOverMasked(finalContent, localContent);
             }
 
             // Backup via RollbackManager (#537 Phase 2)
@@ -2058,6 +2060,36 @@ export class ConfigSharingService implements IConfigSharingService {
   }
 
   /**
+   * #5751 — une valeur du paquet qui porte encore un marqueur de secret
+   * (placeholder `{{SECRET:…}}` non restauré, ou empreinte `<redacted:sha256=…>`)
+   * ne remplace jamais une valeur locale différente : la fusion fait gagner la
+   * source, et le marqueur détruirait le credential local en clair. Le type de la
+   * valeur locale ne compte pas : le masquage par nom remplace aussi un nombre
+   * (`maxTokens`) ou un objet entier par une chaîne.
+   */
+  private keepLocalOverMasked(merged: any, local: any): any {
+    if (Array.isArray(merged)) {
+      return Array.isArray(local)
+        ? merged.map((item, i) => (i < local.length ? this.keepLocalOverMasked(item, local[i]) : item))
+        : merged;
+    }
+    if (merged !== null && typeof merged === 'object' && local !== null && typeof local === 'object') {
+      for (const key of Object.keys(merged)) {
+        if (key in local) merged[key] = this.keepLocalOverMasked(merged[key], local[key]);
+      }
+      return merged;
+    }
+    return this.isMaskedSecret(merged) && local !== undefined && !this.isMaskedSecret(local)
+      ? local
+      : merged;
+  }
+
+  private isMaskedSecret(value: unknown): value is string {
+    return typeof value === 'string'
+      && (/^\{\{SECRET:[^}]+\}\}$/.test(value) || hasRedactionMarkers(value));
+  }
+
+  /**
    * Collecte les settings Roo depuis state.vscdb
    * Issue #509, #547: Extraction complète des 80+ settings sync-safe
    */
@@ -2079,7 +2111,18 @@ export class ConfigSharingService implements IConfigSharingService {
 
     try {
       const destPath = join(claudeDir, '.claude.json');
-      await fs.copyFile(claudeJsonPath, destPath);
+      // #5751 — la copie octet pour octet de `~/.claude.json` publiait en clair
+      // TOUTE valeur sensible du fichier (en-têtes de fournisseur, clés de
+      // compte, section `env`), pas seulement celle de `mcpServers`. Le fichier
+      // est masqué par NOM et par VALEUR avant d'entrer dans le paquet ; un JSON
+      // illisible fait échouer la collecte (jamais de repli sur une copie brute).
+      const claudeConfig = JSON.parse(stripBOM(await fs.readFile(claudeJsonPath, 'utf-8')));
+      if (!claudeConfig || typeof claudeConfig !== 'object') {
+        this.logger.warn(`Contenu JSON inattendu dans ${claudeJsonPath}: collecte ignorée`);
+        return files;
+      }
+      this.normalizationService.maskSecrets(claudeConfig);
+      await fs.writeFile(destPath, JSON.stringify(claudeConfig, null, 2), 'utf-8');
       const hash = await this.calculateHash(destPath);
       const stats = await fs.stat(destPath);
 
