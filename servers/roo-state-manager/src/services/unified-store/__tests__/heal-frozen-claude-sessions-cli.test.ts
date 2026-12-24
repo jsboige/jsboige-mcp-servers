@@ -32,8 +32,34 @@ const STUBS: Record<string, string> = {
     };
   `,
   'services/unified-store/writer-factory.js': `
-    class LiveWriter { async close() {} }
+    class LiveWriter {
+      async close() {}
+      async readMessageRanges(taskIds) {
+        return JSON.parse(process.env.HEAL_CLI_BLOCK_RANGES ?? '[]')
+          .map((range) => ({ task_id: taskIds[0], rows: 0, max_seq: -1, min_seq: 0,
+                             first_msg_ts: null, last_msg_ts: null, header_last_ts: null, header_msg_count: null,
+                             ...range }));
+      }
+      async readMessageSeqGaps() { return JSON.parse(process.env.HEAL_CLI_BLOCK_GAPS ?? '[]'); }
+    }
     export function getUnifiedStoreWriter() { return new LiveWriter(); }
+  `,
+  // #5616 — the reader the block plan reads the rows through, and the planner
+  // itself: the report is the test's, the script's job is what it DOES with it.
+  'services/unified-store/reader-factory.js': `
+    class Reader {
+      async init() {}
+      async close() {}
+    }
+    export function getUnifiedStoreReader() {
+      return process.env.HEAL_CLI_NULL_READER === '1' ? new (class NullUnifiedStoreReader {})() : new Reader();
+    }
+  `,
+  'services/unified-store/plan-block-backfill.js': `
+    export async function planBlockBackfill(taskId) {
+      const report = JSON.parse(process.env.HEAL_CLI_BLOCK_REPORT ?? '{"status":"no-blocks","blocks":[],"weakPairs":[],"kinds":{},"plannedKinds":{}}');
+      return { taskId, contentDiffersByLength: 0, ...report };
+    }
   `,
   // The run's totals are the test's, through the env: what is under test is
   // what the script DOES with them.
@@ -404,7 +430,7 @@ describe('heal-frozen-claude-sessions.mjs — the --max-duration-seconds bound (
     expect(run.stdout).toContain('[--task ID] [--max-duration-seconds S] [--fill-gaps]');
     expect(run.stdout).toContain('never inside one session\'s heal');
     expect(run.stdout).toContain('exits 3');
-    expect(run.stdout).toContain('NOT applied in --fill-gaps mode');
+    expect(run.stdout).toContain('NOT applied in --fill-gaps and --fill-blocks modes');
     expect(run.status).toBe(0);
   });
 
@@ -523,5 +549,140 @@ describe('heal-frozen-claude-sessions.mjs — a transport drop reaches the resul
     expect(run.stdout).toContain('rows written:       0');
     expect(run.stdout).toContain('LIVE heal STOPPED before its end (exit 1)');
     expect(run.status, run.stdout).toBe(1);
+  });
+});
+
+// ─── #5616 — --fill-blocks is a MEASUREMENT with no write path at all. The
+// coordinator's decision (23/12 22:40Z): the plan is written, the write is not
+// — "not one behind a flag". These tests pin that on the real script.
+
+describe('heal-frozen-claude-sessions.mjs — --fill-blocks measures and cannot write (#5616)', () => {
+  const TASK = 'claude-proj--abc';
+  const kinds = { text: 3, 'tool-result': 5, 'tool-call': 4, harness: 1, empty: 2 };
+  const refusedByRefusal = {
+    'row-held-elsewhere': 0, 'edges-apart': 1, 'edges-inverted': 0,
+    'head-not-at-zero': 0, 'ambiguous-head': 0, unproven: 0,
+  };
+  const PLANNED = {
+    status: 'planned', storeRows: 100, transcriptRows: 120, missingRows: 20, storeOnlyRows: 1,
+    contentDiffers: 1, differsShorter: 1, differsLonger: 0, differsSameLength: 0, orderDiffers: 0,
+    storeOnlyUnplaced: 0, accountingGap: 0, plannedBlocks: 2, refusedBlocks: 1, refusedByRefusal,
+    rowsToInsert: 15, kinds, plannedKinds: kinds, refusedRows: 5, tailRows: 0,
+    renumberRows: 60, renumberTotal: 90, skippedLines: 7,
+    blocks: [
+      { afterSeq: 30, beforeSeq: 31, status: 'planned', rows: 10, transcriptFrom: 31, transcriptTo: 40,
+        renumberRows: 60, kinds, beforeTs: null, firstTs: null, lastTs: null, afterTs: null, weakAnchor: false },
+      { afterSeq: 69, beforeSeq: 71, status: 'refused', refusal: 'edges-apart', rows: 5, transcriptFrom: 50,
+        transcriptTo: 54, renumberRows: 0, kinds, beforeTs: null, firstTs: null, lastTs: null, afterTs: null,
+        weakAnchor: false, reason: 'the store holds 1 row(s) between the block\'s two edges' },
+    ],
+    weakPairs: [
+      { store: 70, transcript: 49, byLength: false, candidatesStore: 1, candidatesTranscript: 1,
+        storeLength: 403, transcriptLength: 399 },
+    ],
+  };
+  const live = {
+    HEAL_CLI_BLOCK_RANGES: JSON.stringify([{ rows: 100, max_seq: 99, min_seq: 0 }]),
+    HEAL_CLI_BLOCK_REPORT: JSON.stringify(PLANNED),
+  };
+
+  beforeEach(() => {
+    root = makeRoot();
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test('--apply is REFUSED with --fill-blocks (exit 2), before the store is reached: there is no write path', () => {
+    const run = runCli(['--fill-blocks', '--apply', '--task', TASK], {}, 0, { ...seatWithTranscript(), ...live });
+
+    expect(run.stderr).toContain('--fill-blocks has no write path');
+    expect(run.stdout).not.toContain('Writer:');
+    expect(run.status, run.stderr).toBe(2);
+  });
+
+  test('--fill-blocks without --task is refused (exit 2): it measures ONE session', () => {
+    const run = runCli(['--fill-blocks'], {}, 0, seatWithTranscript());
+
+    expect(run.stderr).toContain('--task is required');
+    expect(run.status, run.stderr).toBe(2);
+  });
+
+  test('--fill-blocks with --fill-gaps is refused (exit 2): two different forms, one at a time', () => {
+    const run = runCli(['--fill-blocks', '--fill-gaps', '--task', TASK], {}, 0, seatWithTranscript());
+
+    expect(run.stderr).toContain('two different forms');
+    expect(run.status, run.stderr).toBe(2);
+  });
+
+  test('the dry-run prints the plan — blocks, rows, renumbering, kinds, refusals, the other-text pairs — and exits 0', () => {
+    const run = runCli(['--fill-blocks', '--task', TASK], {}, 0, { ...seatWithTranscript(), ...live });
+
+    expect(run.stdout).toContain('=== Block plan (#5616) — DRY RUN, nothing was written ===');
+    expect(run.stdout).toContain('store rows:               100');
+    expect(run.stdout).toContain('transcript rows:          120');
+    expect(run.stdout).toContain('missing rows:             20');
+    expect(run.stdout).toContain('blocks:                   2 planned, 1 refused, 0 tail rows');
+    expect(run.stdout).toContain('rows to insert:           15');
+    expect(run.stdout).toContain('renumbering:              60 stored rows above the lowest block (sum over the blocks: 90)');
+    expect(run.stdout).toContain('missing rows:             text=3 tool-result=5 tool-call=4 harness=1 empty=2');
+    expect(run.stdout).toContain('refused, by reason:       edges-apart=1');
+    expect(run.stdout).toContain('after 30 -> before 31  planned  rows=10  renumber=60');
+    expect(run.stdout).toContain('after 69 -> before 71  refused  rows=5  renumber=0');
+    expect(run.stdout).toContain('the store holds 1 row(s) between the block\'s two edges');
+    expect(run.stdout).toContain('store 70 / transcript 49  store 403 chars, transcript 399 chars  (unique instant; candidates 1/1)');
+    expect(run.stdout).toContain('DRY RUN complete — 0 rows written. There is no write path for --fill-blocks');
+    expect(run.stdout).not.toContain('Re-run with --apply');
+    expect(run.status, run.stderr).toBe(0);
+  });
+
+  test('a plan that could not be proven (`error`) exits 1 — it is not "nothing missing"', () => {
+    const error = { ...PLANNED, status: 'error', error: 'the transcript could not be read to its end', blocks: [], weakPairs: [] };
+    const run = runCli(['--fill-blocks', '--task', TASK], {}, 0, {
+      ...seatWithTranscript(), ...live, HEAL_CLI_BLOCK_REPORT: JSON.stringify(error),
+    });
+
+    expect(run.stdout).toContain('status:                   error');
+    expect(run.stdout).toContain('the transcript could not be read to its end');
+    expect(run.stdout).toContain('DRY RUN FAILED (exit 1)');
+    expect(run.status, run.stdout).toBe(1);
+  });
+
+  test('a seat without the PG half of the reader cannot measure: exit 2, never "nothing missing"', () => {
+    const run = runCli(['--fill-blocks', '--task', TASK], {}, 0, {
+      ...seatWithTranscript(), ...live, HEAL_CLI_NULL_READER: '1',
+    });
+
+    expect(run.stderr).toContain('cannot be read on this seat');
+    expect(run.status, run.stderr).toBe(2);
+  });
+
+  test('a session the store holds no row of has nothing to plan: exit 2', () => {
+    const run = runCli(['--fill-blocks', '--task', TASK], {}, 0, {
+      ...seatWithTranscript(), HEAL_CLI_BLOCK_RANGES: '[]',
+    });
+
+    expect(run.stderr).toContain('The store holds no row for');
+    expect(run.status, run.stderr).toBe(2);
+  });
+
+  test('the help says --fill-blocks requires --task and cannot write, and that it does not apply the bound', () => {
+    const run = runCli(['--help'], {});
+
+    expect(run.stdout).toContain('[--fill-gaps] [--fill-blocks]');
+    expect(run.stdout).toContain('WRITES NOTHING and');
+    expect(run.stdout).toContain('--apply with --fill-blocks is refused');
+    expect(run.stdout).toContain('NOT applied in --fill-gaps and --fill-blocks modes');
+    expect(run.status).toBe(0);
+  });
+
+  test('--fill-blocks does not list an active bound it never enforces', () => {
+    const run = runCli(['--fill-blocks', '--task', TASK, '--max-duration-seconds', '60'], {}, 0, {
+      ...seatWithTranscript(), ...live,
+    });
+
+    expect(run.stdout).toContain('Max duration: 60 s — NOT applied in --fill-blocks mode');
+    expect(run.status, run.stderr).toBe(0);
   });
 });

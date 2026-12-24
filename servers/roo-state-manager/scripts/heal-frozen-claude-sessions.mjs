@@ -40,6 +40,21 @@
  * position, with the stored rows above it matching there too; an edge at
  * another position, repeated, or contradicted above writes nothing.
  *
+ * --fill-blocks (#5616) is a THIRD mode, and it is a MEASUREMENT: the store
+ * can hold a session's rows WITHOUT its middle — the `seq`s are contiguous and
+ * nothing looks missing, the session is only SHORTER than its transcript (a
+ * windowed skeleton kept the head and the tail, #4352 g9). --fill-gaps cannot
+ * see that form: it fills absent `seq`s, and there are none. --fill-blocks
+ * plans WHERE the missing blocks would go: how many rows, what they carry, what
+ * an insertion would renumber, and which blocks cannot be proven.
+ *
+ * IT WRITES NOTHING, AND IT CANNOT: there is no write path for it in this
+ * script nor in the module it calls — not one behind a flag. A write would
+ * renumber the rows the readers already serve (the search index, the archives,
+ * the fork detection): that is a separate decision, taken by the coordinator on
+ * the counts this mode returns (#5616, 23/12 22:40Z). --apply with
+ * --fill-blocks is refused (exit 2), and so is --fill-blocks without --task.
+ *
  * Usage (from servers/roo-state-manager/, after `npm run build`):
  *   node scripts/heal-frozen-claude-sessions.mjs                      # dry-run, every session
  *   node scripts/heal-frozen-claude-sessions.mjs --apply              # live
@@ -47,6 +62,7 @@
  *   node scripts/heal-frozen-claude-sessions.mjs --task claude-<project>--<sessionUuid>
  *   node scripts/heal-frozen-claude-sessions.mjs --min-lag-hours 1 --max-rows 50000
  *   node scripts/heal-frozen-claude-sessions.mjs --fill-gaps --task claude-<project>--<sessionUuid>
+ *   node scripts/heal-frozen-claude-sessions.mjs --fill-blocks --task claude-<project>--<sessionUuid>
  *
  * Bounded on purpose: --limit sessions per run, --max-rows rows per session
  * (per hole in --fill-gaps mode), and --max-duration-seconds for an unattended
@@ -136,9 +152,13 @@ const MAX_DURATION_INVALID = args.includes('--max-duration-seconds')
   && !(MAX_DURATION_RAW !== undefined && MAX_DURATION_RAW.trim() !== '' && Number.isFinite(MAX_DURATION_S) && MAX_DURATION_S >= 0);
 // #5303 — the second mode: fill the INNER holes of one session's rows.
 const FILL_GAPS = args.includes('--fill-gaps');
+// #5616 — the third mode: MEASURE where the missing blocks of one session
+// would go. There is no write path for it, in this script or in the module it
+// calls: a write is a separate decision (the coordinator's, on the counts).
+const FILL_BLOCKS = args.includes('--fill-blocks');
 
 if (HELP) {
-  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--max-duration-seconds S] [--fill-gaps] [--help]
+  console.log(`Usage: node scripts/heal-frozen-claude-sessions.mjs [--apply] [--limit N] [--max-rows N] [--min-lag-hours H] [--task ID] [--max-duration-seconds S] [--fill-gaps] [--fill-blocks] [--help]
 
                 DRY-RUN by default: plans and prints counts, writes nothing.
   --apply            Write the planned rows into the unified store.
@@ -156,8 +176,8 @@ if (HELP) {
                      every measure round trip and before every healed session,
                      never inside one session's heal. A run that crosses it
                      says how many sessions it did not reach or heal, and
-                     exits 3. NOT applied in --fill-gaps mode (one session:
-                     each hole is proven whole, or nothing is written).
+                     exits 3. NOT applied in --fill-gaps and --fill-blocks modes
+                     (one session, one measurement).
   --fill-gaps        Fill the INNER holes of the store's rows for --task: the
                      seqs a rejected batch left missing between two stored rows
                      (the end heal cannot reach them). REQUIRES --task. Each
@@ -166,6 +186,14 @@ if (HELP) {
                      HEAD (the store's lowest seq above 0, #5355) is filled the
                      same way, proven by the row stored at that seq being the
                      transcript's entry at that position.
+  --fill-blocks      MEASURE the missing BLOCKS of one session (#5616): the
+                     store holds its rows without its middle, and the seqs are
+                     contiguous, so --fill-gaps cannot see the form. Prints how
+                     many blocks there are, how many rows they hold, what those
+                     rows carry, what an insertion would renumber, and which
+                     blocks cannot be proven. REQUIRES --task. WRITES NOTHING and
+                     CANNOT: --apply with --fill-blocks is refused, the write
+                     being a separate decision (#5616).
   --help             Show this help.
 
 Runs on the seat that holds the transcripts. Requires a fresh build ("npm run build").
@@ -176,6 +204,20 @@ Loads .env automatically. Re-running continues from the new stored top.`);
 // --fill-gaps is a one-session proof: without --task there is no span to prove.
 if (FILL_GAPS && !TASK) {
   console.error('--fill-gaps fills the holes of ONE session: --task is required (claude-<project>--<sessionUuid>). Nothing was done.');
+  process.exit(2);
+}
+// #5616 — --fill-blocks measures ONE session, and it has no write path at all:
+// --apply would suggest a write that does not exist. Refused, not ignored.
+if (FILL_BLOCKS && APPLY) {
+  console.error('--fill-blocks has no write path: it measures the plan, it never writes. --apply is refused, nothing was done (#5616).');
+  process.exit(2);
+}
+if (FILL_BLOCKS && FILL_GAPS) {
+  console.error('--fill-blocks and --fill-gaps are two different forms: pick one. Nothing was done.');
+  process.exit(2);
+}
+if (FILL_BLOCKS && !TASK) {
+  console.error('--fill-blocks measures ONE session: --task is required (claude-<project>--<sessionUuid>). Nothing was done.');
   process.exit(2);
 }
 // A bound that is not a number of seconds (or is negative) is refused before
@@ -213,7 +255,9 @@ if (MAX_DURATION_S !== undefined) {
   // the bound applies to, and says so instead of listing an active bound.
   console.log(FILL_GAPS
     ? `Max duration: ${MAX_DURATION_S} s — NOT applied in --fill-gaps mode`
-    : `Max duration: ${MAX_DURATION_S} s`);
+    : FILL_BLOCKS
+      ? `Max duration: ${MAX_DURATION_S} s — NOT applied in --fill-blocks mode`
+      : `Max duration: ${MAX_DURATION_S} s`);
 }
 console.log(`Min lag: ${MIN_LAG_HOURS ?? 24} h`);
 if (TASK) console.log(`Task: ${TASK}`);
@@ -260,6 +304,100 @@ if (TASK) {
 }
 console.log(`Claude sessions on this seat: ${taskIds.length}`);
 console.log('');
+
+if (FILL_BLOCKS) {
+  // #5616 — MEASURE the missing blocks of ONE session. Nothing is written
+  // here, and nothing can be: the module holds no write path and this branch
+  // holds no write call. The write is a separate decision (the coordinator's,
+  // taken on the counts printed below).
+  const { getUnifiedStoreReader } = await import(buildUrl('services/unified-store/reader-factory.js'));
+  const { planBlockBackfill } = await import(buildUrl('services/unified-store/plan-block-backfill.js'));
+
+  const ranges = await writer.readMessageRanges([TASK]);
+  const range = ranges.find((r) => r.task_id === TASK) ?? ranges[0] ?? null;
+  if (!range) {
+    console.error(`The store holds no row for ${TASK}: there is nothing to plan. Nothing was done.`);
+    process.exit(2);
+  }
+  const gaps = await writer.readMessageSeqGaps(TASK);
+  const reader = getUnifiedStoreReader();
+  if (reader.constructor?.name === 'NullUnifiedStoreReader') {
+    console.error('The store cannot be read on this seat (no PG half): nothing was measured.');
+    process.exit(2);
+  }
+  await reader.init();
+  let report;
+  try {
+    report = await planBlockBackfill(TASK, {
+      store: reader,
+      range,
+      gaps,
+      transcriptPath: transcripts.get(TASK) ?? null,
+    });
+  } finally {
+    await reader.close();
+  }
+
+  const kindsLine = (k) =>
+    `text=${k.text} tool-result=${k['tool-result']} tool-call=${k['tool-call']} harness=${k.harness} empty=${k.empty}`;
+  console.log('=== Block plan (#5616) — DRY RUN, nothing was written ===');
+  console.log(`  task:                     ${report.taskId}`);
+  console.log(`  status:                   ${report.status}`);
+  console.log(`  store rows:               ${report.storeRows}`);
+  console.log(`  transcript rows:          ${report.transcriptRows}`);
+  console.log(`  missing rows:             ${report.missingRows}   (the transcript holds them, the store does not)`);
+  console.log(`  store-only rows:          ${report.storeOnlyRows}`);
+  console.log(`  same row, another text:   ${report.contentDiffers}   (${report.contentDiffersByLength} decided by length)`);
+  console.log(`    the transcript carries less text: ${report.differsShorter}, more: ${report.differsLonger}, the same length: ${report.differsSameLength}`);
+  console.log(`  rows held in another order: ${report.orderDiffers}`);
+  console.log(`  stored rows without a twin: ${report.storeOnlyUnplaced}`);
+  console.log(`  accounting gap:           ${report.accountingGap}`);
+  console.log(`  blocks:                   ${report.plannedBlocks} planned, ${report.refusedBlocks} refused, ${report.tailRows} tail rows`);
+  console.log(`  rows to insert:           ${report.rowsToInsert}`);
+  console.log(`  renumbering:              ${report.renumberRows} stored rows above the lowest block (sum over the blocks: ${report.renumberTotal})`);
+  console.log(`  missing rows:             ${kindsLine(report.kinds)}`);
+  console.log(`  planned rows:             ${kindsLine(report.plannedKinds)}`);
+  console.log(`  refused rows:             ${report.refusedRows}`);
+  if (report.refusedBlocks > 0) {
+    const byReason = Object.entries(report.refusedByRefusal)
+      .filter(([, count]) => count > 0)
+      .map(([reason, count]) => `${reason}=${count}`)
+      .join('  ');
+    console.log(`  refused, by reason:       ${byReason}`);
+  }
+  if (report.skippedLines !== undefined) console.log(`  skipped lines:            ${report.skippedLines}`);
+  if (report.error) console.log(`  error:                    ${report.error}`);
+  const blocks = report.blocks;
+  if (blocks.length) {
+    console.log('');
+    console.log('  per block (after seq, before seq, rows, renumbered, kinds):');
+    for (const block of blocks) {
+      const kinds = kindsLine(block.kinds);
+      const weak = block.weakAnchor ? ' weak-anchor' : '';
+      console.log(
+        `    after ${block.afterSeq} -> before ${block.beforeSeq}  ${block.status}  rows=${block.rows}  renumber=${block.renumberRows}  ${kinds}${weak}` +
+          (block.reason ? `\n      ${block.reason}` : '')
+      );
+    }
+  }
+  if (report.weakPairs.length) {
+    console.log('');
+    console.log('  same row, another text (store seq / transcript row, lengths, candidates):');
+    for (const pair of report.weakPairs) {
+      const how = pair.byLength ? 'decided by length' : 'unique instant';
+      console.log(
+        `    store ${pair.store} / transcript ${pair.transcript}  store ${pair.storeLength} chars, transcript ${pair.transcriptLength} chars  (${how}; candidates ${pair.candidatesStore}/${pair.candidatesTranscript})`
+      );
+    }
+  }
+  console.log('');
+  if (report.status === 'error') {
+    console.log('DRY RUN FAILED (exit 1) — the plan could not be proven, nothing was written.');
+    process.exit(1);
+  }
+  console.log('DRY RUN complete — 0 rows written. There is no write path for --fill-blocks: the write is a separate decision (#5616).');
+  process.exit(0);
+}
 
 if (FILL_GAPS) {
   // #5303 — one session's inner holes, proven against its own transcript.
