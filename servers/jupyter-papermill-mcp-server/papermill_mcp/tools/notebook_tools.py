@@ -625,6 +625,72 @@ def register_notebook_tools(app: FastMCP) -> None:
                 "success": False,
             }
 
+    @app.tool()
+    async def set_notebook_metadata(
+        path: str,
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Écrire des membres de metadata d'un notebook, et rien d'autre.
+
+        Chaque clé de ``set`` est un chemin en points sous ``metadata`` (par
+        exemple ``cost`` ou ``papermill.output_path``) : la valeur remplace le
+        membre, ``null`` le retire. La valeur s'écrit telle quelle, sans être
+        calculée : ``execution_signature`` est celle que donne
+        ``check_execution_signature.py`` (CoursIA). Un membre absent s'ajoute en
+        tête de son objet, un objet parent absent est créé. Les cellules, les
+        sorties (base64 compris), les ``id`` de cellules, les autres
+        métadonnées et les fins de ligne sont réécrits à l'octet près. Refus
+        sans écriture : ``kernelspec`` et ``coursia.id`` (leurs outils propres
+        existent), un ``set`` vide, un chemin dont un parent n'est pas un
+        objet. Le fichier n'est réécrit que si un membre diffère.
+
+        Args:
+            path: Chemin du fichier notebook (.ipynb)
+            set: Chemin en points sous metadata -> valeur à écrire (null pour retirer)
+            dry_run: Rendre les membres avant et après, sans rien écrire
+
+        Returns:
+            Dictionary with ``changed`` (le fichier a été réécrit),
+            ``would_change`` (un appel sans dry_run le réécrit), ``created``
+            (les clés dont le membre était absent : il est ajouté, ou le
+            serait sans dry_run), ``dry_run``, ``before`` et ``after`` (par
+            clé, le membre avant et après ; ``before`` vaut null pour un
+            membre absent), ``reason`` (pourquoi rien n'est réécrit)
+
+        Examples:
+            # Les trois membres demandés par CoursIA
+            set_notebook_metadata("nb.ipynb", set={
+                "cost": {"tokens": 1234},
+                "papermill.output_path": "D:/out/analysis.ipynb",
+                "execution_signature": "abc123",
+            })
+
+            # Retirer un membre
+            set_notebook_metadata("nb.ipynb", set={"cost": None})
+
+            # Voir le changement sans écrire
+            set_notebook_metadata("nb.ipynb", set={"cost": {"tokens": 1}}, dry_run=True)
+        """
+        try:
+            logger.info(f"Setting metadata in notebook: {path}")
+            service = get_notebook_service()
+            result = await _bounded_file_op(
+                lambda: service.set_notebook_metadata(path, set, dry_run=dry_run),
+                "set_notebook_metadata",
+            )
+            logger.info(f"Successfully set metadata in notebook: {path}")
+            return result
+        except Exception as e:
+            logger.error(f"Error setting metadata in notebook {path}: {e}")
+            return {
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "path": path,
+                "success": False,
+            }
+
     # ============================================================================
     # DEPRECATED WRAPPERS - Commentés Phase 6c (2025-10-10)
     # Ces wrappers ont été remplacés par les outils consolidés (Phase 1A + 1B).

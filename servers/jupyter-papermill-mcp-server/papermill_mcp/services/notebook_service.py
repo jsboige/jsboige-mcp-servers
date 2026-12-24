@@ -332,6 +332,30 @@ class NotebookService:
         """
         return await self.crud_service.set_coursia_id(path, id, dry_run=dry_run)
 
+    async def set_notebook_metadata(
+        self,
+        path: Union[str, Path],
+        set: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Set dotted members under ``metadata`` of a notebook.
+
+        Only those members change; the cells, the outputs and every other byte
+        of the file are kept (roo-extensions#5714).
+
+        Args:
+            path: Path to the notebook file
+            set: Dotted path under ``metadata`` -> value, or None to remove it
+            dry_run: Report what a real call would write, without writing
+
+        Returns:
+            Dictionary with operation result
+        """
+        return await self.crud_service.set_notebook_metadata(
+            path, set, dry_run=dry_run
+        )
+
     async def execute_notebook(
         self,
         path: Union[str, Path],
