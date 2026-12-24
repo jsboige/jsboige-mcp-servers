@@ -137,9 +137,11 @@ Round 2: (deeper analysis building on Round 1)
 Agents: `optimist`, `devils-advocate`, `pragmatist`, `synthesizer-dt`
 Max rounds: 8
 
-### Background trio core (`sk_agent_trio.py`, roo-extensions#5436 — milestone 1)
+### Background trio (`sk_agent_trio.py`, roo-extensions#5436)
 
-A reusable agent core, not yet exposed as an MCP tool: `sk_agent_trio.TrioRunner`
+Use `trio_submit(task, writers, synthesizer, max_tokens, max_chars, corpus?, call_timeout_s?)` with three configured agent IDs and a synthesizer ID. It returns a job ID immediately; `trio_status(job_id)` reports progress and `trio_result(job_id)` returns the full trace when ready, or a typed error otherwise. Jobs and traces are held in memory and disappear on server restart; only the 20 most recently finished jobs are kept (an older one answers `unknown_job`, and running jobs are never evicted). `call_timeout_s` bounds each agent call (default 600 s). No live pilot should run before its pre-registration.
+
+The reusable `sk_agent_trio.TrioRunner`
 takes an adapter and a `TrioConfig` (3 writers, 1 synthesizer, an explicit
 `SynthesisBound(max_tokens, max_chars)`, optional corpus) and runs:
 
@@ -162,8 +164,8 @@ yields a typed error (`TrioError` payload in `errors`, `status: "error"`,
 (asyncio task), observed with `job.wait(timeout)` / `runner.status(job_id)`.
 `make_call_agent_adapter(sk_agent.call_agent)` is the production seam over the
 existing `call_agent` JSON envelope; `TrioRunner(..., trace_path=...)` writes
-the trace as LF JSON atomically. MCP tool wiring and `run_conversation`
-integration are the next step.
+the trace as LF JSON atomically. The MCP tools return the in-memory trace;
+`run_conversation` integration is not included.
 
 ## Configuration
 
