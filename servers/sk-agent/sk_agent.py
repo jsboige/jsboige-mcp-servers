@@ -160,6 +160,7 @@ from sk_context_condensation import (
     ContextCondenser,
 )
 from sk_conversations import ConversationRunner, build_run_conversation_description
+from sk_agent_trio import TrioConfig, TrioError, TrioRunner, make_call_agent_adapter
 from sk_agent_specs import (
     SpecError,
     apply_mcp_delta,
@@ -5208,6 +5209,59 @@ def _update_tool_descriptions(config: SKAgentConfig):
 # ---------------------------------------------------------------------------
 # Core Tools
 # ---------------------------------------------------------------------------
+
+
+# Jobs and their full traces live for the lifetime of this server process.
+_trio_jobs = {}
+
+
+@mcp_server.tool()
+@track_usage
+async def trio_submit(
+    task: str,
+    writers: list[str],
+    synthesizer: str,
+    max_tokens: int,
+    max_chars: int,
+    corpus: str = "",
+    call_timeout_s: float = 600,
+) -> str:
+    """Start a background trio using configured agent IDs and explicit synthesis bounds."""
+    try:
+        config = TrioConfig.from_agents(
+            writers, synthesizer, max_tokens=max_tokens, max_chars=max_chars,
+            corpus=corpus, call_timeout_s=call_timeout_s,
+        )
+        runner = TrioRunner(make_call_agent_adapter(call_agent), config)
+        job = runner.submit(task)
+        _trio_jobs[job.job_id] = job
+        return json.dumps(job.status())
+    except TrioError as exc:
+        return json.dumps(exc.to_payload())
+
+
+@mcp_server.tool()
+@track_usage
+async def trio_status(job_id: str) -> str:
+    """Return the state of a background trio job."""
+    job = _trio_jobs.get(job_id)
+    if job is None:
+        return json.dumps({"error_code": "unknown_job", "error": "Unknown trio job", "job_id": job_id})
+    return json.dumps(job.status())
+
+
+@mcp_server.tool()
+@track_usage
+async def trio_result(job_id: str) -> str:
+    """Return the complete trace once a trio job has finished, without waiting."""
+    job = _trio_jobs.get(job_id)
+    if job is None:
+        return json.dumps({"error_code": "unknown_job", "error": "Unknown trio job", "job_id": job_id})
+    if not job.done():
+        return json.dumps({"error_code": "job_not_ready", "error": "Trio job is not finished", **job.status()})
+    if job.result is None:
+        return json.dumps(job.error or {"error_code": "job_cancelled", "error": "Trio job cancelled"})
+    return json.dumps(job.result, ensure_ascii=False)
 
 
 @mcp_server.tool()
