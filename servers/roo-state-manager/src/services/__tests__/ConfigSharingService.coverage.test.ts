@@ -55,7 +55,7 @@ vi.mock('os', async () => {
 vi.mock('../ConfigNormalizationService', () => {
   const ConfigNormalizationService = vi.fn();
   (ConfigNormalizationService as any).prototype.normalize = vi.fn((c: any) => Promise.resolve(c));
-  (ConfigNormalizationService as any).prototype.maskSecretsByValue = vi.fn();
+  (ConfigNormalizationService as any).prototype.maskSecrets = vi.fn();
   return { ConfigNormalizationService };
 });
 

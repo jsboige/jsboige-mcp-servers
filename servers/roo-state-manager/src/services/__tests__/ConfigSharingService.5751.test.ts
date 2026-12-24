@@ -4,7 +4,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { promises as fs, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { randomUUID } from 'crypto';
 
 const homeDir = vi.hoisted(() => ({ path: '' }));
 vi.mock('os', async () => {
@@ -35,7 +34,7 @@ describe('ConfigSharingService — claude-config target and apply (#5751)', () =
   let service: any;
 
   beforeEach(async () => {
-    root = join(tmpdir(), `rsm-5751-${randomUUID()}`);
+    root = await fs.mkdtemp(join(tmpdir(), 'rsm-5751-'));
     homeDir.path = join(root, 'home');
     await fs.mkdir(homeDir.path, { recursive: true });
     inventoryMock.getMachineInventory.mockResolvedValue({
@@ -65,6 +64,27 @@ describe('ConfigSharingService — claude-config target and apply (#5751)', () =
       expect(collected.mcpServers.hub.env.ANTHROPIC_CUSTOM_HEADERS).toMatch(MASKED_HEADER_LINE);
       expect(collected.mcpServers.hub.env.PLAIN).toBe('hello');
       expect(collected.userID).toBe('user-123');
+    });
+
+    it('masks an ordinary value under a sensitive name, and everything below a sensitive block', async () => {
+      await fs.writeFile(join(homeDir.path, '.claude.json'), JSON.stringify({
+        numStartups: 12,
+        customApiKeyResponses: { approved: ['last-twenty-chars'] },
+        mcpServers: { db: { args: ['--port', '5432', '--api-key', 'plain-word'], env: { DB_PASSWORD: 'plain-word', PLAIN: 'hello' } } },
+      }));
+      const tempDir = join(root, 'collect');
+
+      await service.collectClaudeConfig(tempDir);
+
+      const collected = JSON.parse(await fs.readFile(join(tempDir, 'claude-config', '.claude.json'), 'utf-8'));
+      expect(collected).toEqual({
+        numStartups: 12,
+        customApiKeyResponses: { approved: ['{{SECRET:customApiKeyResponses}}'] },
+        mcpServers: { db: {
+          args: ['--port', '5432', '--api-key', '{{SECRET:api-key}}'],
+          env: { DB_PASSWORD: '{{SECRET:DB_PASSWORD}}', PLAIN: 'hello' },
+        } },
+      });
     });
 
     it('never falls back to a raw copy when ~/.claude.json is not JSON', async () => {
@@ -102,6 +122,13 @@ describe('ConfigSharingService — claude-config target and apply (#5751)', () =
         top: '{{SECRET:TOP}}',
       });
     });
+  });
+
+  it('keepLocalOverMasked keeps a local number or object that name masking turned into a placeholder', () => {
+    const local = { maxTokens: 4096, headers: { authOptions: { mode: 'x' } } };
+    const pkg = { maxTokens: '{{SECRET:maxTokens}}', headers: { authOptions: '{{SECRET:authOptions}}' } };
+
+    expect(service.keepLocalOverMasked(pkg, local)).toEqual(local);
   });
 
   describe('applyConfig', () => {

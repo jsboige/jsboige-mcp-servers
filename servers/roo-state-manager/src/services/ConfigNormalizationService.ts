@@ -3,6 +3,7 @@ import { join, sep, isAbsolute, normalize } from 'path';
 import { findRooExtensionsRoot } from '../utils/repo-root.js';
 import {
   hasRedactionMarkers,
+  isSensitiveQueryParamName,
   looksLikeSecretValue,
   redactUrlCredentials,
   redactAssignedSecrets,
@@ -41,7 +42,7 @@ export class ConfigNormalizationService implements INormalizationService {
     const result = this.processObject(content, context, 'normalize');
     // Role prose may contain literal `NAME=value`; only MCP config gets value-based masking (#5751).
     if (type === 'mcp_config') {
-      this.maskSecretsByValue(result);
+      this.maskSecrets(result);
     }
     return result;
   }
@@ -56,30 +57,40 @@ export class ConfigNormalizationService implements INormalizationService {
   }
 
   /**
-   * Masque en place, par VALEUR et quel que soit le nom de la clé, les
-   * credentials d'une configuration collectée (#5751). Utilisé par
-   * `collectClaudeConfig`, qui recopiait `~/.claude.json` sans rédaction.
+   * Masque en place les credentials d'une configuration collectée (#5751), par
+   * NOM puis par VALEUR : un mot de passe ordinaire (`"DB_PASSWORD": "abc"`) n'a
+   * aucune forme reconnaissable, seul son nom le désigne. Utilisé par
+   * `collectClaudeConfig`, qui recopiait `~/.claude.json` sans rédaction et ne
+   * passe pas par `normalize` (ses chemins ne sont pas réécrits).
    */
-  public maskSecretsByValue(obj: any): void {
+  public maskSecrets(obj: any): void {
+    this.maskTree(obj, null);
+  }
+
+  /** `sensitiveName` : nom sensible d'un ancêtre — toute chaîne dessous est masquée. */
+  private maskTree(obj: any, sensitiveName: string | null): void {
     if (obj === null || typeof obj !== 'object') return;
-    if (Array.isArray(obj)) {
-      for (let i = 0; i < obj.length; i++) {
-        const item = obj[i];
-        if (item !== null && typeof item === 'object') {
-          this.maskSecretsByValue(item);
-        } else if (typeof item === 'string' && item.length > 0 && !this.isSecretPlaceholder(item)) {
-          obj[i] = this.maskString(item, String(i));
-        }
-      }
-      return;
-    }
     for (const [key, value] of Object.entries(obj)) {
+      const name = Array.isArray(obj)
+        ? sensitiveName ?? this.sensitiveFlagBefore(obj, Number(key))
+        : sensitiveName ?? (this.isSensitiveKey(key) ? key : null);
       if (value !== null && typeof value === 'object') {
-        this.maskSecretsByValue(value);
+        this.maskTree(value, name);
       } else if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
-        obj[key] = this.maskString(value, key);
+        obj[key] = name ? `{{SECRET:${name}}}` : this.maskString(value, key);
       }
     }
+  }
+
+  /** `["--api-key", "abc"]` : la valeur est l'élément qui SUIT le drapeau sensible. */
+  private sensitiveFlagBefore(items: any[], index: number): string | null {
+    const flag = index > 0 && typeof items[index - 1] === 'string'
+      ? /^--?([A-Za-z][A-Za-z0-9_-]*)$/.exec(items[index - 1])
+      : null;
+    const item = items[index];
+    return flag && isSensitiveQueryParamName(flag[1]) && !(typeof item === 'string' && item.startsWith('-'))
+      ? flag[1]
+      : null;
   }
 
   private getCurrentContext(): MachineContext {

@@ -2063,7 +2063,9 @@ export class ConfigSharingService implements IConfigSharingService {
    * #5751 — une valeur du paquet qui porte encore un marqueur de secret
    * (placeholder `{{SECRET:…}}` non restauré, ou empreinte `<redacted:sha256=…>`)
    * ne remplace jamais une valeur locale différente : la fusion fait gagner la
-   * source, et le marqueur détruirait le credential local en clair.
+   * source, et le marqueur détruirait le credential local en clair. Le type de la
+   * valeur locale ne compte pas : le masquage par nom remplace aussi un nombre
+   * (`maxTokens`) ou un objet entier par une chaîne.
    */
   private keepLocalOverMasked(merged: any, local: any): any {
     if (Array.isArray(merged)) {
@@ -2077,11 +2079,9 @@ export class ConfigSharingService implements IConfigSharingService {
       }
       return merged;
     }
-    if (typeof merged === 'string' && typeof local === 'string'
-        && merged !== local && this.isMaskedSecret(merged) && !this.isMaskedSecret(local)) {
-      return local;
-    }
-    return merged;
+    return this.isMaskedSecret(merged) && local !== undefined && !this.isMaskedSecret(local)
+      ? local
+      : merged;
   }
 
   private isMaskedSecret(value: unknown): value is string {
@@ -2114,14 +2114,14 @@ export class ConfigSharingService implements IConfigSharingService {
       // #5751 — la copie octet pour octet de `~/.claude.json` publiait en clair
       // TOUTE valeur sensible du fichier (en-têtes de fournisseur, clés de
       // compte, section `env`), pas seulement celle de `mcpServers`. Le fichier
-      // est masqué par VALEUR avant d'entrer dans le paquet ; un JSON illisible
-      // fait échouer la collecte (jamais de repli sur une copie brute).
+      // est masqué par NOM et par VALEUR avant d'entrer dans le paquet ; un JSON
+      // illisible fait échouer la collecte (jamais de repli sur une copie brute).
       const claudeConfig = JSON.parse(stripBOM(await fs.readFile(claudeJsonPath, 'utf-8')));
       if (!claudeConfig || typeof claudeConfig !== 'object') {
         this.logger.warn(`Contenu JSON inattendu dans ${claudeJsonPath}: collecte ignorée`);
         return files;
       }
-      this.normalizationService.maskSecretsByValue(claudeConfig);
+      this.normalizationService.maskSecrets(claudeConfig);
       await fs.writeFile(destPath, JSON.stringify(claudeConfig, null, 2), 'utf-8');
       const hash = await this.calculateHash(destPath);
       const stats = await fs.stat(destPath);

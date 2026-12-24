@@ -366,7 +366,7 @@ const SENSITIVE_QUERY_WORDS = new Set([
   'accesskey', 'accesstoken', 'privatekey', 'authkey',
 ]);
 
-function isSensitiveQueryParamName(key: string): boolean {
+export function isSensitiveQueryParamName(key: string): boolean {
   if (!key) return false;
   // Frontières : camelCase ('secretKey' → 'secret Key'), séparateurs non
   // alphanumériques ('x-api-key' → ['x','api','key']) ET transitions
