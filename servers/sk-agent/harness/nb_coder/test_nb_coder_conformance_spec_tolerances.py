@@ -612,6 +612,35 @@ def test_form_never_masks_a_plain_counter_beside_the_number(tmp_path):
     assert "n'est pas un nombre" in bad["divergences"][0]["text"]
 
 
+def test_form_row_applies_when_the_first_output_line_is_indented(tmp_path):
+    """Issue #2254 : `println!(\" {}", …)` indente la première ligne de la sortie.
+    `_segments` strippe le texte de référence, le motif de la ligne 1 ancré en
+    `(?m:^…)` ne se relisait plus sur la sortie brute -- le masque « forme
+    seulement » était ignoré et la cellule tombait silencieusement au strict."""
+    py = " Taux de resolution: 33.7 % (81 grilles, 0 echec)\n"
+    rs = " Taux de resolution: 6.1 % (81 grilles, 0 echec)\n"
+    b = _form_cell(tmp_path / "ok", py, rs, _ROW_FORM)
+    assert b["divergences"] == []
+    assert len(b["spec_masked"]) == 1 and b["spec_masked"][0]["cell"] == 1
+    # fail-closed : ce que la regex ne nomme pas reste comparé, indenté ou non
+    bad = _form_cell(tmp_path / "bad", py, rs.replace("81 grilles", "82 grilles"), _ROW_FORM)
+    assert [d["id"] for d in bad["divergences"]] == ["c1_text"]
+    assert bad["spec_masked"] == []
+
+
+def test_form_row_that_cannot_be_read_back_is_named():
+    """Issue #2254 : une ligne « forme seulement » dont la mesure ne se relit
+    pas sur la sortie Python le DIT, au lieu de laisser le strict sans motif."""
+    py = "Taux de resolution: 33.7 % (81 grilles, 0 echec)\n"
+    rs = "Taux de resolution: 6.1 % (81 grilles, 0 echec)\n"
+    rows = nbci.parse_spec_tolerance_rows(_spec(_ROW_FORM))[1]
+    seg = nbci._segments(py)[0]
+    out = nbci._masked_segment("c1_text", 1, seg, rs.strip(), rs, "x" + py,
+                               rows, "#1", None, set())
+    assert out["masked"] is None and out["measures"] == []
+    assert "ne se relit pas sur la sortie Python" in out["divergence"]["text"]
+
+
 def test_declared_gap_masks_the_named_difference_only(tmp_path):
     py = "Dossier Puzzles: <repo>MyIA.AI.Notebooks\\Sudoku\\Puzzles\n"
     rs = "Dossier Puzzles: <repo>MyIA.AI.Notebooks/Sudoku/Puzzles\n"

@@ -4005,10 +4005,14 @@ def _line_runs(line: str, spans: list[tuple[int, int, str]]) -> list[dict]:
     return runs
 
 
-def _runs_pattern(runs: list[dict], captured: int = -1, line: bool = True) -> str:
+def _runs_pattern(runs: list[dict], captured: int = -1, line: bool = True,
+                  indent: bool = False) -> str:
     """The regex of a run sequence: every `lit` escaped exactly (the captured
     one in group 1), `ws` at least one space, `wild` a non-capturing class.
-    A line pattern is anchored on its own line (`(?m:^…$)`, CRLF tolerated)."""
+    A line pattern is anchored on its own line (`(?m:^…$)`, CRLF tolerated).
+    `indent`: the FIRST line of a segment carries in the raw output the
+    leading indentation `_segments` stripped from the reference text -- the
+    anchor then reads `[ \t]*` before the runs. Nothing else is loosened."""
     parts = []
     for n, r in enumerate(runs):
         if r["kind"] == "wild":
@@ -4020,7 +4024,8 @@ def _runs_pattern(runs: list[dict], captured: int = -1, line: bool = True) -> st
         else:
             parts.append(re.escape(r["text"]))
     if line:
-        return r"(?m:^" + "".join(parts) + r"[ \t]*\r?$)"
+        return (r"(?m:^" + (r"[ \t]*" if indent else "") + "".join(parts)
+                + r"[ \t]*\r?$)")
     return "".join(parts)
 
 
@@ -4051,7 +4056,7 @@ def _mask_patterns(mid: str, seg_pattern: str, text: str,
             out.append({"id": f"{mid}_l{n}" if one else f"{mid}_l{n}p{q}",
                         "kind": "ligne" if one else "partie", "line": n,
                         "piece": runs[k]["text"].strip(),
-                        "pattern": _runs_pattern(runs, k)})
+                        "pattern": _runs_pattern(runs, k, indent=(n == 1))})
     pieces = _mask_pieces(text, spans)
     lits = [p for p in pieces if p["kind"] == "lit"]
     if not lits:
@@ -4094,8 +4099,21 @@ def _masked_segment(mid: str, cell: int, seg: dict, got: str, rs_txt: str, py_tx
                     f" -- la cellule reste comparée strictement ; premier écart : "
                     f"{_first_diff(seg['text'], got)}")}}
     pats = _mask_patterns(mid, seg["pattern"], py_n, spans)
-    if pats is None or any(_extract(py_txt, p["pattern"]) != p["piece"] for p in pats):
+    if pats is None:
         return None                    # generator limit: the strict measure stays
+    unread = [p["id"] for p in pats if _extract(py_txt, p["pattern"]) != p["piece"]]
+    if unread:
+        # A measure the reference side cannot read back is a generator limit,
+        # but the row that could not be applied is NAMED, not silently dropped
+        # to strict (issue #2254). When every row is a declared gap the caller
+        # still gets its None: its whole-segment reading is tried on it.
+        if all(_spec_one_row_kind(r) == "declared_gap" for r in mask_rows):
+            return None
+        return {"measures": [], "masked": None,
+                "divergence": {"id": mid, "cell": cell, "text": (
+                    f"ligne de tolérance non applicable{at} : la mesure {unread[0]} ne se "
+                    f"relit pas sur la sortie Python -- la cellule reste comparée "
+                    f"strictement ; premier écart : {_first_diff(seg['text'], got)}")}}
     failing = [p["id"] for p in pats if _extract(rs_txt, p["pattern"]) != p["piece"]]
     measures: list[dict] = []
     for p in pats:
