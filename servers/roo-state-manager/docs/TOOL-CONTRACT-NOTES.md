@@ -8,9 +8,19 @@ schema fields, and the issue numbers that explain them — is kept here.
 Written for the description-compaction campaign (roo-extensions#5341, EPIC #5338 volet A).
 Referenced by `conversation_browser`, `roosync_dashboard`, `roosync_indexing` and
 `roosync_messages` (lot 1), by `claudish_traffic`, `roosync_claudish_cascade`,
-`roosync_config` and `roosync_harmonization` (lot 2), and by `export_data` and
-`roosync_diagnose` (lot 3). Issue numbers are roo-extensions issues unless prefixed with
-`ms#`; `RX` and `CONS` labels are historical labels of the same tracker.
+`roosync_config` and `roosync_harmonization` (lot 2), by `export_data` and
+`roosync_diagnose` (lot 3), and by `codebase_search`, `roosync_compare_config` and
+`roosync_inventory` (lot 4). Lot 5 compacted the PARAMETER descriptions of
+`roosync_indexing`, `roosync_dashboard`, `conversation_browser` and `roosync_messages`
+(the bullets below carry what those descriptions used to state). Lot 6 (2026-12-22)
+removed the last issue references carried by *published* parameter descriptions
+(descriptions served by `tools/list`), without touching the surrounding sentence:
+`roosync_search`, `read_vscode_logs`, `roosync_baseline`, `roosync_inventory`,
+`roosync_mcp_management` and `roosync_storage_management` — their sections below keep
+the numbers. Legacy tool objects no longer served (e.g. `roosyncReadDefinition`) still
+cite their issues in source; those strings reach no client. Issue numbers are
+roo-extensions issues unless prefixed with `ms#`; `RX` and `CONS` labels are historical
+labels of the same tracker.
 
 Paths are relative to `servers/roo-state-manager/`.
 
@@ -47,6 +57,8 @@ Paths are relative to `servers/roo-state-manager/`.
 - `startIndex`/`endIndex` are `summarize`-only (1-based, inclusive). `view` refuses them
   loudly (#2235) instead of rendering the whole thread: page a `view` with
   `messageStart` (0-based, inclusive) and `messageEnd` (0-based, exclusive).
+- `includeArchives`: includes the cross-machine GDrive archives (Tier 3) in a `list`
+  result; the archive cache must have been loaded (`waitForArchives` blocks until it is).
 - `waitForArchives` (#3255): blocks until the Tier 3 archive cache is ready, bounded to
   45 s. Default false renders local results immediately; the response then carries the
   real `tier3.status`: `ready`, `loading`, `deferred` or `failed`. A PG-first seat
@@ -56,6 +68,37 @@ Paths are relative to `servers/roo-state-manager/`.
   parameters and keeps tool results (debug).
 - `includeCss` (#3178): opt-in, default false — CSS is included in HTML output only when
   asked.
+
+### Identifiers — which `list` ids open where, and with which `source` (#5233, #5234)
+
+- **Only the ids `list` prints are accepted**, verbatim:
+  - Claude sessions: `claude-<project>--<sessionUuid>` (one line per session, #937), where
+    `<project>` is the session directory name (`c--dev-roo-extensions`). A legacy
+    `claude-<project>` line (no session suffix) still opens, as the whole project.
+  - Roo/Zoo tasks: the task id `list` prints — the directory name under
+    `<storage>/tasks/` (a UUID for Roo tasks).
+  - Synthetic condensation summaries: `_cond-<dashboard key>-<stamp>` — last bullet.
+- **A Claude session's UUID alone is not an id.** `list` never returns it; `view` answers
+  `Task with ID '…' not found in cache.`; `summarize` with `source: "claude"` answers
+  `Conversation avec taskId … introuvable`. `view` takes the id as `task_id` (`taskId` is
+  the `summarize` alias and `view` refuses it, #3173); `summarize` takes `taskId` (or
+  `task_id`).
+- **`summarize` `source`**: omitted or `roo` reads the Roo/Zoo cache — a `claude-…` id is
+  resolved from the Claude store, then Tier 3, then the PG copy; `claude` opens only a
+  `claude-<project>` id whose project owns it locally (or its PG copy) — no other project
+  is scanned, a mismatch is « introuvable » (#5233, measured 12/12: a bare UUID rendered
+  an empty trace of another task); `all` resolves by prefix (`claude-` → claude, else roo).
+- **Synthetic condensation tasks** (`_cond-<dashboard key>-<stamp>`, #2825 volet A) are the
+  archives a dashboard fallback truncation writes for the indexer — not conversations.
+  `list` leaves them out of every result, `source: "all"` included, and returns them only
+  for `source: "condensation"`, each with `source: "condensation"` (never `zoo`). When rows
+  are left out, the response carries `condensation_rows_omitted: <n>` beside `pagination`
+  (absent at zero). `view` and `summarize` refuse them and print the complete
+  `roosync_dashboard` call that reads the archive instead (`action: "read_archive"`,
+  `type: "global" | "machine" | "workspace"`, `workspace` or `machineId` for those boards,
+  `archiveFile`); a key read from the id alone is sanitised (`my.project` → `my_project`),
+  so the message flags it as approximate. `source: "condensation"` on any action other
+  than `list` is a validation error, not a silent fallback.
 
 ---
 
@@ -83,11 +126,54 @@ Paths are relative to `servers/roo-state-manager/`.
 
 ### Notes and pitfalls
 
+- `read` is bounded (#5342). A markdown read serves the newest intercom messages, whole
+  and without a gap, up to `maxChars` characters (default 8000; `0` = no limit;
+  counted as in `sizes`, content + 110 per message); `intercomLimit` bounds their
+  number too, the smaller of the two wins. The newest message is always served, even
+  when it is larger than the budget. When something is left out, the reply says so
+  before the messages: how many, then one line per older message (position, time, lane,
+  first line, size, and a flag when it names the reader; 40 lines at most). To go on:
+  same call with the `messageEnd` it gives, until `resume` is `null`; one message:
+  `messageEnd: n, intercomLimit: 1`. Positions change when the dashboard is condensed:
+  a `messageEnd` past the end is refused, read again without it. `mentionsOnly` filters
+  before the page is taken. With `format: "json"` the same facts are in `truncation`,
+  absent when nothing is missing, and there is NO default budget: programs read that
+  format, and a cut they do not check would look like an empty dashboard.
 - `update` (v3) is create-or-replace on the status section, with the same keys as
   `write`; the intercom stays append-only through `append`.
+- Workspace keys are checked at write time (#5140, ai-01 review of 23/12): an
+  `append`, `write` or `update` on a `workspace` dashboard is refused, the expected
+  key named in the message, when its workspace is a Claude project folder name
+  (`<letter>--…`: `d--dev-claudish` → `workspace-claudish`, the longest existing key
+  whose name ends the received value after a `-`, compared without case or accents)
+  or the twin of an existing key (two keys that differ only by case, accents or a
+  separator: the most recently written is canonical, the other is refused — PG
+  `lastModified`, file mtime as fallback). Same rules per cross-post target, which
+  never redirects; a retired key is left to the #3782 redirect on the primary write.
+  A path, `%3A`, `machine:workspace` or `workspace-<x>` still folds as before, with
+  no refusal, and `message` ends with `Clé écrite : '<key>'` when the received value
+  differs from the key's name. A genuinely new key stays allowed; existing twins are
+  not merged; `read` is unchanged; the guard fails open when the store or the dates
+  do not answer.
 - `scrub` (#3584) retroactively masks secrets in the LIVE dashboard (file + PG mirror).
   It only knows the secrets held in this process's environment; archives and journal
   history need the manual withdrawal procedure.
+- A successful condensation replays the summaries a failed pass never wrote
+  (#5015): the `append` result's `condenseDiagnostic[].fallbackReplay` lists the
+  `*-fallback.md` archives of the same key that received their summary
+  (`replayed`), those that did not and why (`failed`), and `deadlineReached`
+  when the replay budget ran out — the next successful pass picks them up again.
+  A replayed archive carries `summaryReplayedAt` / `summaryReplayedBy` in its
+  frontmatter and a `## Résumé rejoué (#5015, …)` section before the archived
+  status; `read_archive` still returns the original messages. An archive already
+  marked `summaryReplayedAt` or `backfilledAt` (written by
+  `scripts/roosync/backfill_fallback_summaries.py`) is skipped. Only archives
+  present in the local archive directory are replayed, one LLM call each
+  (`FALLBACK_REPLAY_BUDGET_MS`, default 120 s; a non-positive or unreadable value
+  keeps 120 s). A partial read — fewer messages parsed than the header's
+  `messageCount` declares — is refused (`partial-read:<read>/<declared>`) and the
+  file is left untouched, so a truncated read can never rewrite the archive
+  without the missing messages.
 - `census` (#5002) reads the archived journal rows carrying the given tags — as a tag or
   as the leading `[TAG]` token of the body (`leadingTokens: true`) — of any age.
   `success: false` with `pgCensusWindow` when PG did not answer; never a partial list.
@@ -101,7 +187,16 @@ Paths are relative to `servers/roo-state-manager/`.
 - Only three dashboard types exist: `global`, `machine`, `workspace`.
 - If a response contains `written to file:`, use the Read tool on that file path.
 - Auto-condensation runs at 92% of the budget; the manual `condense` action was removed —
-  no manual condense is needed.
+  no manual condense is needed. A status `update` that carries the total past that threshold
+  arms the same detached pass as an `append` (#5143; `condensationDeferred: true` in the
+  response, same condense lock, `condensationStalled: "lock-held"` when the lock is held);
+  when the retained window is already full the message says so and only a shorter status
+  brings the key back down. The status is bounded, not a journal: keep it short, cycle
+  entries go to the intercom through `append`.
+- `author` (#5236): when omitted on `append`, `write`, `update` or `merge`, the write is
+  stamped with the seat that calls (`ROOSYNC_MACHINE_ID`, local workspace) — never with the
+  dashboard it targets. An explicit `author` keeps priority, and an `append` ack names the
+  derived identity in `authorResolution` (`process-default: <machine>|<workspace>`).
 - `merge` is the only key-repair operation for fork/twin keys (roo-extensions#3537
   §6.2): pass the raw `sourceKey` exactly as listed by `action=list` (for example
   `machine-myia-po-2025 (1)`). It writes BOTH artifacts (GDrive file + PG): the intercom
@@ -113,15 +208,26 @@ Paths are relative to `servers/roo-state-manager/`.
   message-scoped delete; the gesture is refused with its reason (#4553) and the dashboard
   stays intact.
 - `section: "pinned"` (#5148) is the per-lane part that condensation never rewrites.
-  `update` writes YOUR block (keyed by author; an empty `content` removes it); `read`
-  lists the blocks with their age first. Blocks are capped (4 KB each, 25% of the
-  dashboard budget by default) and refusals name the numbers.
+  `update` writes YOUR block (keyed by author; an empty `content` removes it) and answers
+  with your block and the totals only (#5057); `read` `section:"pinned"` lists every block
+  with its age first. #5057: a plain `read` of `global` (`section:"all"`) serves an index
+  of all blocks (lane, question count, age, size — a question line opens with a bold
+  `**Q-…**` id) plus the caller's own block (behind a shared server, pass `machineId` and
+  `workspace`). Blocks are capped (4 KB each, 64 KB for the pinned table by default —
+  `ROOSYNC_PINNED_BLOCK_MAX_BYTES`, `ROOSYNC_PINNED_DASHBOARD_MAX_BYTES`); a lane whose
+  block already exceeds the block cap may
+  rewrite it up to its current size; refusals name the numbers.
+- Pinned ownership (#5704): a block whose first line names ANOTHER lane (`[ASK-USER]
+  <machine>:<workspace>`, machine normalised like `author.machineId` #5177, workspace
+  case-insensitive) is refused before any write — nothing written, and the message gives the
+  `author` to pass; no `[ASK-USER]` or no lane on the first line writes as before.
 - Legacy `machine`/`global`/`decisions`/`metrics` sections of the monolithic
   `DASHBOARD.md` no longer exist: on `update`, `section` accepts `status` or `pinned`
   only.
 - `messageId` (#3276): idempotency key for `append`; an existing id skips the append and
   the response carries `deduplicated: true`.
-- `tags` (#4003): canonical action tags are case-insensitive and tolerate surrounding
+- `tags` (#4003): the canonical action tags — INFO, TASK, DONE, WARN, ERROR, ASK, REPLY,
+  ACK, PROPOSAL, BLOCKED, CLAIMED, IDLE — are case-insensitive and tolerate surrounding
   brackets, then are persisted in their canonical spelling in the `[tags: ...]` meta
   line; free-form audience tags (for example `claude-interactive`) are persisted
   verbatim. Empty strings, tags longer than 64 characters and more than 8 tags are
@@ -183,7 +289,8 @@ Paths are relative to `servers/roo-state-manager/`.
 - `probe_code_index` (#4736 P1): resolves the collections `codebase_search` serves for a
   workspace and returns `points_count` plus the vector config; never writes.
 - `index_code_ws` (#4736 P3): Zoo-parity point ids, stale-point purge by id-set
-  difference, per-file hash cache, mono-writer sentinel.
+  difference, per-file hash cache, mono-writer sentinel. A block already stored under the
+  same id with the same content is kept, not embedded again (`chunks_reused`, #5671).
 - `ws_refresh_status` (#4736 P4): read-only — whether the HEAD-poll refresh loop
   is armed in this host, its announced delay, and the persisted per-seat state;
   never writes.
@@ -226,6 +333,8 @@ Paths are relative to `servers/roo-state-manager/`.
   and, with `error_texts=true`, its unclassified texts and their total. The text listing
   is capped at 50 rows across all tools, so a small tool's leftovers are otherwise
   drowned out.
+- `diagnose` with `deep=true`: `sample_size` caps at 5000 (default 1000) and
+  `top_n_workspaces` at 100 (default 20).
 - `fleet`: only machines with at least two snapshots contribute to the deltas; the merged
   fleet view is printed alongside the per-machine cycle-over-cycle table.
 
@@ -263,6 +372,8 @@ Paths are relative to `servers/roo-state-manager/`.
   priority on `inbox` is honoured — it used to be rejected as bulk-only, and that
   rejection produced retry loops. `before_date` and `tag` are the two parameters that
   stay bulk-only.
+- `per_page` (roo-extensions#5710): on `inbox`, alone it returns page 1. `page` alone is
+  ignored: it needs `per_page`. When both `per_page` and `limit` are given, `per_page` wins.
 - `reply_to` (#3029): `send` only — do NOT use it for `reply`, `amend` or `mark_read`;
   use `message_id` for those.
 - `message_id` (#3029): the target message ID, required by `reply`, `amend`, `mark_read`,
@@ -319,9 +430,21 @@ Paths are relative to `servers/roo-state-manager/`.
   remapped, not billed).
 - `reqN` is reset to zero at every process start banner.
 - `[resp]`/`[ttft]` lines carry no `machine=`: the counts are request-based.
+- Histogram source (#5175): it counts the `[Request]` lines — EXCEPT on a relay seat (or a
+  window where `[Request]` lines cover less than half of the `[ttft]` responses). It then
+  counts the `[ttft]` lines, one per served response, per bucket and per requested model as
+  logged, and its header names the line counted (`counted lines: [ttft] relayed responses —
+  NOT [Request]`). The interactive/cron split is then marked `NOT MEASURABLE` — the
+  `[Request]` sample is partial, not a measured share (measured 06/12 on po-2024: 265
+  `[Request]` for 7 227 `[ttft]` over 24 h, 17 of 24 hours with zero `[Request]`).
 - Zero request on a reachable container = a NOMINAL silent sidecar, NOT an outage — EXCEPT:
-  - (a) rotated corpus: docker serves the old file to `--since` without warning; the tool
-    then probes with `--tail` and returns UNKNOWN rather than a false NOMINAL or a false GAP;
+  - (a) rotated corpus (#5142): docker serves the old file to `--since` without warning; the
+    tool re-reads the CURRENT file itself with a bounded `--tail` ladder (1 000 → 300 → 100
+    lines — measured 15/12 on po-2024: `--tail 1 000` returned 133 952 B while `--tail
+    5 000` returned 0 B), filters by timestamp on the requested window, discards the rotated
+    corpus and states the window actually covered (`CORPUS SOURCE (#5142)`). UNKNOWN is
+    kept for a current file the ladder could not read at all — never a false NOMINAL or a
+    false GAP;
   - (b) sidecar in RELAY mode (#4769): it forwards to the hub and writes NO `[Request]` line
     (routing happens on the hub). The tool detects it — the switch `[Relay] … relay resumed`
     / `→ AUTONOMOUS`, and a `[ttft]` flow without `[Request]`; the per-request fallback
@@ -365,9 +488,11 @@ Paths are relative to `servers/roo-state-manager/`.
   - The runtime reads `_NOTE` POSITIONALLY since claudish `34941b09`: an empty slot is a
     placeholder for a step without a note; older runtimes filtered empty slots. The claudish
     version of the other seats is NOT measured here — the model follows main.
-  - The writer still stops at the first step without a note, so a note after a hole is not
-    written yet (the positional write is a follow-up grain), and a note containing `>` is
-    split.
+  - The writer keeps the empty slots (`a>>c`, `>b`) and drops the trailing ones, so a note
+    stays on its step; a canon without a hole keeps the same value. The comparison reads
+    trailing empty slots (`note>>>>`, `RESET=>>>>`) as absent, as the runtime does.
+  - Reported today: a note that itself contains `>` (the runtime splits it) and the notes it
+    pushes onto another step.
   - The field is ABSENT when every note is read as written, and it never moves a verdict.
 - Never reads, publishes or writes credentials, proxy keys, relay upstreams, ports, binds or
   capture paths; only allow-listed cascade keys cross the boundary.
@@ -502,5 +627,192 @@ Paths are relative to `servers/roo-state-manager/`.
 - `reload`: re-read `.env` credentials/endpoints into THIS live process — use after a fleet
   key rotation instead of restarting the session; only lazily-read keys are reloadable,
   everything else still needs a restart.
+- `reload` and the keys the host set (#4004, #2719): with no readable `.env` — the
+  nominal state under `mcp-wrapper.cjs`, where the host serves the keys — nothing is
+  reloaded, and `hostOnlyCount` says how many reloadable keys the process holds from the
+  host: their rotation is invisible to `reload` and needs a process re-spawn. With a
+  readable `.env`, a key the host set at startup outranks `.env` on reload too: it is
+  left untouched and named in `hostOwnedKeys`.
 - Gotcha: `analyze` auto-detects the roadmap path via `getSharedStatePath()` — pass
   `roadmapPath` only if non-standard.
+
+---
+
+<a id="codebase-search"></a>
+
+## codebase_search
+
+Semantic search by concept in the indexed code of one workspace (`query`, `workspace`).
+
+### Notes and pitfalls
+
+- `workspace` is REQUIRED on the wire (#3999) and is an absolute path. Pass it explicitly,
+  always: auto-detection (#1861) resolves the MCP roots, then `WORKSPACE_PATH`, and
+  hard-fails when neither is available. The old silent fallback to the process cwd —
+  almost always the MCP server directory, not the agent's workspace — is disabled because
+  it returned wrong results (#2307 Phase 4).
+- Use English keywords matching the code vocabulary, not natural language.
+- Usability criterion, validated (#3174 AC4): results are navigable — a real `file:line`
+  pointing at the source, not a data/config copy.
+- Source ranks above the copies that quote the query vocabulary verbatim: data/config
+  files (since #1180; the data/config-file malus is ×0.75, #2609 V2), fixtures under
+  `tests/fixtures/` (since #3172; ×0.8) and test files (×0.95). `score` reports the
+  demoted score and `min_score` filters on it, so a demoted hit can fall under the
+  threshold.
+- A fixture hit carries no line fields: its stored lines point at the JSON container, not
+  at the embedded code, so the tool omits them rather than render numbers that lead
+  nowhere (#3172).
+
+---
+
+<a id="roosync-compare-config"></a>
+
+## roosync_compare_config
+
+Compares the configuration of two machines (`source`, `target`). Without `granularity`,
+each machine is compared with the baseline; with `granularity` (`mcp`, `mode`, `settings`,
+`claude-settings`, `claude`, `modes-yaml`, `boot-resilience`, `full`) the named comparison
+runs instead.
+
+### Notes and pitfalls
+
+- Levels and severities: `config`, `environment`, `hardware`, `software` and `system`
+  diffs, each CRITICAL, IMPORTANT, WARNING or INFO — the summary counts the four. The
+  severity is not one per level. In the baseline comparison a `config` diff is CRITICAL
+  (Roo config paths, active model profile), IMPORTANT (a different value), WARNING (a key
+  the machine lacks) or INFO (an extra key); `software` is WARNING for PowerShell and INFO
+  for Node/Python; `system` (os, architecture, hostname) is INFO; `hardware` is scored
+  IMPORTANT, WARNING or INFO and then, like the other machine-specific fields, downgraded
+  to INFO `[EXPECTED]` — a physical fact of each machine is not config drift (#2307,
+  #752, #2963).
+- `environment` is not a cross-machine diff: it lists the critical variables missing from
+  the process that runs the tool — `QDRANT_URL` and `QDRANT_API_KEY` as CRITICAL, the
+  `EMBEDDING_*` ones as WARNING (#495).
+- `detail` (#3044): the default `values` renders `source_value`/`target_value` on each
+  diff — secrets masked as `<set:len=N:sha256=hash8>` digests, long values truncated in
+  the middle to about 200 chars — plus a `harmonization_candidates` section that groups
+  the value-bearing diffs as `present_absent` (one side has the value) or
+  `divergent_value` (both have one and they differ), for direct arbitration; diffs without
+  a value (env diagnostics, roster checks) are not candidates. `paths` is the historical
+  lightweight render (paths + description only). Values and candidates come with a
+  `granularity`; the baseline comparison taken when `granularity` is omitted carries
+  paths and descriptions only.
+- `granularity: "claude-settings"` (#3545) compares `~/.claude/settings.json` (picker
+  CC): the local side is read live, a remote side from its published snapshot. Coverage
+  guard: a side with no snapshot, an unreadable or invalid file, or a snapshot older than
+  the hard-stale threshold (30 days) yields ONE "non couvert" status diff (CRITICAL when
+  invalid, WARNING otherwise) instead of phantom diffs. `missing` and `empty` are
+  measured states, not coverage failures: they add an INFO diff and the key-by-key diffs
+  are real; a snapshot older than 7 days adds an INFO staleness diff. Only the
+  allow-listed key paths are compared, with secrets masked; a path exempted by an active
+  harmonization campaign is skipped, and a path exempted by one campaign but required by
+  another is exposed as a WARNING `exemption-conflict` diff, never silently dropped.
+- `granularity: "boot-resilience"` (#3975) compares the `bootResilience` block of the two
+  inventories: the Docker service `startType` (IMPORTANT — without it the machine will
+  not relaunch Docker at reboot), Docker Desktop start-at-sign-in, autologon and the
+  Windows Update `NoAutoRebootWithLoggedOnUsers` policy (WARNING each), and the Docker
+  scheduled tasks key by name (present on one side only, or a different state: WARNING).
+  Runtime fields (service status, task `lastTaskResult`) are INFO noise; a block older
+  than 48 h is flagged WARNING; a machine whose inventory carries no `bootResilience`
+  block yields a single WARNING `coverage` diff, not a diff list. Detects a machine that
+  will not survive its next reboot.
+
+---
+
+<a id="roosync-inventory"></a>
+
+## roosync_inventory
+
+### Types
+
+| type | does |
+|---|---|
+| `machine` | inventory of the local machine, or of `machineId` |
+| `heartbeat` | heartbeat state of the local MCP process only |
+| `all` | inventory + heartbeat |
+| `machines` | fleet presence, derived from dashboard message timestamps |
+| `status` | compact RooSync status with actionable flags |
+| `health` | unified cluster health with a score |
+
+### Notes and pitfalls
+
+- `type="health"` (#2224): unified CLUSTER health — inventory, config drift, critical env
+  vars and capability checks (drift/score/capabilities), scored out of 100 — distinct from
+  the skeleton-cache health of `roosync_diagnose` action `health`.
+- `type="status"`: `includeDetails:true` adds the full metrics, including the tool usage
+  stats (`toolUsage`). On `type="machines"` the same flag adds each machine's `lastSeen`;
+  the other types do not read it.
+- `heartbeat` and `all` return in-memory heartbeat data that reflects only the local MCP
+  process: other machines appear UNKNOWN whatever their real activity (#2318) — use
+  `type="status"` for cross-machine presence.
+- `type="machines"`: `unknown` means absence of signal, not a confirmed outage; the
+  `idle*` fields are vestigial and always empty.
+
+---
+
+<a id="roosync-search"></a>
+
+## roosync_search
+
+### Notes and pitfalls
+
+- `workspace`: NO default is applied — omitting it searches across ALL workspaces
+  (#3999; use `"*"` or `"all"` for an explicit cross-workspace search). This parameter
+  description carried the last of the published issue references removed in lot 6.
+- `reset_circuit_breaker`: resets the embeddings circuit breaker if armed — `diagnose`
+  action only (#2634); the reset reports the previous state (see
+  `services/task-indexer/VectorIndexer.ts`).
+- Secrets are masked at the exit of the tool (roo-extensions#5699), with the masker of the
+  dashboards and the messages: `<redacted…>` in a result means the source carried a value
+  of that form, or a value this server holds in its environment.
+
+---
+
+<a id="read-vscode-logs"></a>
+
+## read_vscode_logs
+
+### Notes and pitfalls
+
+- `lines` and `maxSessions` are bounded (#4002): `slice(-NaN)` and unbounded loops are
+  rejected; the bounds are schema fields (`lines` 1–10000 default 100, `maxSessions`
+  1–100 default 1), not conventions. Use 3–5 sessions for MCP startup errors.
+
+---
+
+<a id="roosync-baseline"></a>
+
+## roosync_baseline
+
+### Notes and pitfalls
+
+- `createChangelog`: updates `CHANGELOG-baseline.md`; the entry is dated `YYYY-MM-DD` in
+  the machine's LOCAL time (#4001), not UTC.
+- `source`: a backup file path (`sync-config.ref.backup.*` under `.rollback/`). Git tag
+  sources (`baseline-v*`) are rejected — restore-from-tag is unsupported
+  (#2983/#4001); the schema pattern `^(?!baseline-v)` enforces it.
+
+---
+
+<a id="roosync-mcp-management"></a>
+
+## roosync_mcp_management
+
+### Notes and pitfalls
+
+- `targetExtension` (read AND write path resolution): `"roo"` =
+  `RooVeterinaryInc.roo-cline`, `"zoo"` = `ZooCodeOrganization.zoo-code`. When omitted,
+  auto-detected via a filesystem probe (#2766 S2, #3006) — resolution happens at
+  construction time (env > filesystem probe > `roo` fallback), not frozen at module load
+  (#2766 W1, `services/RooSettingsService.ts`).
+
+---
+
+<a id="roosync-storage-management"></a>
+
+## roosync_storage_management
+
+### Notes and pitfalls
+
+- `dry_run`: applies to maintenance (`repair_bom`, `cache_rebuild`, `rebuild_index`).
+  Default `true` = simulation; pass `dry_run=false` to execute (#3984).

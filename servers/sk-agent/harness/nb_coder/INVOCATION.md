@@ -114,8 +114,94 @@ qualité anti-faux-positifs, pilote 09-22).
 | `pr_base` / `pr_repo` / `pr_branch` / `allow_foreign_origin` | — | gardes GitHub |
 
 Verdicts `ok` : `built-executed-ok`, `gates-ok`, `stage0-only`, `stage1-only`,
-`verify-approved`, `pr-created`. Sous `max_stage 5` le run est **sec** : ni
+`verify-approved`, `pr-created`, `branch-held`. Sous `max_stage 5` le run est **sec** : ni
 branche, ni commit, ni push, ni PR.
+
+### Une PR par série
+
+`--hold-pr` (champ `hold_pr` d'une ligne de file, avec `max_stage` 5) : l'étape 5 fait tout ce
+qu'elle fait d'habitude (intégration, attestation, gardes, push de la branche) et n'ouvre **aucune
+PR**. Le verdict est `branch-held` ; `pr.branch`, `pr.title` et `pr.body_file` sont dans la trace.
+La lane fusionne les branches d'une série dans une branche commune et ouvre une seule PR. La
+réservation `[CLAIMED]` reste posée jusque-là, et aucun `[DELIVERED]` n'est écrit. Une révision
+d'une PR déjà ouverte ignore ce mode.
+
+### Révision après livraison
+
+Pour une PR encore ouverte, une reprise `--revise-from` de sa trace `pr-created` exige
+`--operator-cells`, `--revise-rounds 0` et `--max-stage 5` — le `--max-stage 5` est exigé
+par le code (relecture c0377) : un `max_stage` inférieur à 5 est refusé à l'admission par
+`refused-pr-revision-max-stage:<n>` (exit 1, avant tout appel modèle, tout git et toute
+frappe GitHub) — la révision se termine par le push de la PR ouverte, un acte d'étape 5 ;
+admise sous 5 elle s'arrêterait à `verify-approved` en laissant `stages.pr_revision`
+dans la trace, et toute reprise générique répondrait ensuite
+`refused-pr-revision-recovery-required`. Le driver recontrôle la PR, sa branche et son
+SHA avant d'appliquer les cellules, puis met à jour la PR existante. Le `--revise-rounds 0` est lui aussi exigé par le code : un `--revise-rounds N`
+explicite (N ≠ 0, un négatif compris) est refusé à l'admission par `refused-pr-revision-revise-rounds:<N>`, sous la
+même forme — la charge opérateur est la réparation, un tour de modèle réécrirait les cellules
+qu'elle vient de restaurer (#30168).
+Pour le scheduler, retirer explicitement la ligne du grain `done`, puis reposer une ligne
+avec `revise_from`, `operator_cells`, `revise_rounds: 0`, `max_stage: 5` après validation
+avec le `load_queue` de production sur une copie. Le scheduler ne relance jamais un grain
+`done` par simple modification de sa ligne : c'est une protection contre les relances
+accidentelles. Le retrait doit laisser au moins une ligne dans la file : `load_queue` refuse
+une file vide. Le retrait/réajout conserve les compteurs ; vérifier qu'ils restent sous
+`max_attempts` et `max_gate_refusals` avant de compter sur le lancement. Après un échec
+de révision, `refused-pr-revision-recovery-required` interdit les reprises génériques :
+la branche peut déjà être poussée, donc la lane doit d'abord inspecter la trace et la PR.
+
+Le fichier `--operator-cells` accepte aussi `known_differences`, une liste de phrases d'une
+ligne : l'étape 5 les ajoute à la fiche `twin_pairs.d/` de la paire, sous la ligne mesurée par
+le harnais, dans le même push. Une phrase déjà présente n'est pas répétée.
+
+**Tête qui a bougé après la livraison (ms#2271, 19/12).** Si la PR porte, après la tête
+livrée, un commit de la lane (typiquement la ligne README demandée en revue), l'admission
+l'accepte comme base seulement si `compare/<livrée>...<vivante>` est une avance rapide
+(`ahead`, `behind_by` 0, au plus 3 commits), que **tous** les commits ont pour auteur
+l'auteur de la PR et qu'aucun fichier touché n'est un carnet (`.ipynb`) ni une entrée de
+`rust_conformance.d/`. La trace l'enregistre (`pr_revision.head_rebased` : de, vers,
+commits, fichiers) et le corps de la PR le dit (ligne « Base : … »). Toute autre forme
+— illisible, en retard, réécrite, d'un autre auteur, touchant un carnet — garde
+`refused-pr-revision-head-moved:<sha>`, avec la raison dans `head_moved.reason`.
+Toujours à l'admission, la référence locale `refs/heads/<branche>` du dépôt du tapis doit
+valoir la tête retenue : une référence en retard (commit de la lane poussé depuis un autre
+clone) qui en est un ancêtre et qu'aucune worktree n'a extraite est avancée par
+`update-ref` gardé par l'ancienne valeur (`pr_revision.local_ref_ff`) ; une référence
+divergente, extraite ou illisible rend `refused-pr-revision-local-branch-mismatch`
+(raison dans `local_branch.reason`) avant tout appel modèle — ce refus tombait avant à
+l'étape 5, après le modèle et le vérificateur (726 s perdues sur CoursIA#32893).
+
+### Une révision refusée n'est jamais une livraison (18/12)
+
+`--revise-from` sur une trace qui n'a jamais été rejetée rend, avant tout appel modèle,
+`refused-revise-not-rejected:<verdict de contenu de la trace>`. Avec `verify-approved`, ce
+verdict se termine par un suffixe « ok » et le scheduler comptait le grain `done` : sous
+`max_stage 5`, c'est un build approuvé que l'étape 5 n'a pas livré (mesuré sur la trace de
+CoursIA#32861, `pr-integration-red:twin-parity-changed`). La récolte (`_reap`) lit désormais le
+verdict de tête de la trace dans l'enregistrement du lancement. `done` seulement si cette
+trace était déjà `done` (le refus a rejoué un grain fini : rien ne change pour un siège
+dont la dernière étape est la vérification). Sinon le grain échoue, sans changement de
+classe (`run`), et un build approuvé sans PR garde son claim
+(`claim-release-skipped:approved-build-undelivered`) : l'événement `failed` porte
+`prior_verdict`, le grain porte `deliverable_trace` — la reprise est un `--verify-from`
+seul (étape 5 seule), une fois la cause de l'échec réparée. Un enregistrement illisible ne
+compte jamais `done`. Sur les relances successives de la même ligne de file, le nom de
+fichier de la trace est occupé par l'enregistrement du lancement refusé précédent : le
+maillage `kept_as` est suivi jusqu'au premier enregistrement non `refused-*` (relecture
+c0377, borné et sans cycle) — un maillon illisible ou manquant n'approuve rien.
+
+Même lecture pour un `--verify-from` reporté avant tout travail (porte de capacité, garde de
+claim, quota GitHub, arbre en attente) : son enregistrement prend le nom de la trace reprise et dit
+seulement « plus tard ». La relance suivante juge l'enregistrement qui est derrière
+(`record_behind_deferrals`), pas le report. Sans cela, un vérificateur planté puis une porte
+rouge finissaient en `refused-verify-not-crashed:deferred-by-capacity-gate`
+(CoursIA#33897, 23/12).
+
+Un grain approuvé par une ligne plafonnée à `max_stage: 4` se livre de la même façon : une ligne
+`verify_from` sur sa trace, avec `max_stage: 5` (et `hold_pr: true` pour une branche tenue). Seule
+l'étape 5 tourne, sur le build approuvé, sans noyau ni appel de modèle ; un build modifié depuis
+l'approbation est refusé (`refused-pr-resume-build-changed`). La ligne d'origine du grain, déjà
+`done`, se retire d'abord de la file.
 
 ### Boucle de révision — un majeur contesté passe à l'opérateur (03/12, roo-extensions #5098)
 
@@ -239,7 +325,16 @@ Le même chemin par MCP depuis n'importe quel agent du siège :
 
 Variables de wiring (`NBCODER_SK_DIR/SK_PY/SK_CONFIG`, `NBCODER_GATE`,
 `NBCODER_ENGINE_METRICS`, `NBCODER_KERNEL_MAP`, `SK_AGENT_NB_CODER_HOME`,
-`NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3) :
+`NBCODER_KERNEL_START_ATTEMPTS` — tentatives de démarrage de noyau, défaut 3 ;
+`NBCODER_WORKTREE_TIMEOUT_S` — budget d'un `git worktree add`/`remove`, défaut 1800 ;
+`SK_AGENT_MCP_CONNECT_TIMEOUT_S` — délai de démarrage d'un plugin MCP, 120 s pour un grain et
+30 s ailleurs ; passé ce délai, le grain est différé (`deferred-by-mcp-plugin`) ;
+`NBCODER_KERNEL_MEMORY_WAIT_S` — défaut 0 ; à N > 0, le verdict mémoire de l'hôte ne bloque
+plus les appels au modèle d'un grain en cours, et chaque démarrage de noyau attend jusqu'à
+N secondes que ce verdict quitte ROUGE ; l'attente épuisée, la trace porte
+`kernel-start-failed` et `kernel_start_cause: host-memory`, le grain est différé avec son claim
+et son arbre, et la relance (`verify_from`) exécute le carnet déjà écrit ; une sonde qui ne
+rend pas de niveau mémoire laisse partir le noyau, le journal dit `starts unchecked`) :
 résolution sibling par défaut, surchargeables — détail dans `harness/README.md`.
 
 **Prévol (24/11, 28/11, 29/11)** : avant toute dépense, le pilote refuse cinq familles de défaut —
@@ -253,6 +348,25 @@ un `origin/main` fraîchement récupéré (`refused-target-unresolved`), identif
 le claim, et sert l'agent par défaut sur un id vide). Trace + ligne de
 journal, sortie 2, remède sur stderr ; `NBCODER_PREFLIGHT_CREDENTIALS=0` désarme le seul
 contrôle de crédit. Détail : `harness/README.md` §Preflight refusals.
+
+**Worktree interrompu (22/12)** : un `git fetch`, une lecture ou un `git worktree add`/`remove`
+qui dépasse son budget pendant la préparation du worktree (clone partagé en cours de `repack`)
+diffère le grain (`deferred-by-worktree-timeout`), il ne le tue plus (`crashed:TimeoutExpired`).
+Au lancement suivant, l'arbre à moitié écrit (témoin `<worktree>.partial`) et celui auquel il ne
+manque que des fichiers suivis par `HEAD` sont refaits ; un dossier **sans `.git`**, ou dont
+l'enregistrement a disparu, est mis de côté sous `<worktree>.stale-<UTC>`, **jamais supprimé** —
+au siège de le relire puis de le retirer ; un enregistrement resté sans dossier est retiré. Un
+arbre qui porte un fichier modifié ou non suivi reste refusé (`worktree-refused:dirty`), un arbre
+que git ne sait pas lire aussi (`worktree-refused:unreadable`). Une reprise (`revise_from`/
+`verify_from`) ne refait que l'arbre absent ou marqué `.partial`.
+
+**Cible déjà sur `main` (22/12, ms#2316)** : une ligne de **création** (`source_nb` ou
+`from_spec`) dont la cible existe déjà sur `origin/main` finit `superseded`, sans lancement et
+hors du compte `failed` ; un grain déjà lancé rend alors son claim et son worktree. Une ligne de
+reprise n'est jamais reclassée. `same-path` = livrée au même chemin. `moved` = un carnet du même nom
+existe à **un autre** chemin : grain mis en attente, chemin nommé dans l'événement et dans
+`last_verdict` ; si c'est un homonyme, reposer la ligne avec `"retry": N+1` et
+`"create_anyway": true`. `origin/main` illisible : le grain part, le prévol du pilote tranche.
 
 ## 5. Schedulé vs à-la-demande — un seul état
 
@@ -295,6 +409,16 @@ il ajoute à la file du scheduler au plus `NBCODER_FEEDER_CAP` lignes de son `pe
 dans son ordre. Il vit dans ce dossier depuis le portage #1913 ; aucune copie locale
 (`feeder.py`, `unfold.py`, `live_reserve.py`, `check_leaf.py`) ne doit tourner hors de
 l'arbre.
+
+**Un clone du dépôt cible réservé au tapis** (22/12). Sur un clone que toutes les lanes
+partagent, un repack ou des dizaines de milliers de packs font sortir `git worktree add` et la
+garde de claim de leurs budgets (mesuré : > 300 s, contre 41 s sur un clone neuf). Le tapis
+peut avoir le sien : `git clone --filter=blob:none --no-tags`, HEAD détachée sur
+`origin/main`, `git config nbcoder.dedicated true`, et le hook `pre-commit` du clone d'origine
+(le driver commite sans `--no-verify`). Il se passe en `--repo` au scheduler et en
+`--checkout` au feeder. Les scripts du dépôt cible (garde de claim, portes) se lisent depuis
+ses FICHIERS : `NBCODER_FEEDER_SYNC_CHECKOUT_S=600` les ramène à `origin/main` toutes les dix
+minutes. Un clone sans la marque n'est jamais déplacé ; un fichier modifié n'est jamais écrasé.
 
 ### 7.1 Ordre : feeder, puis scheduler
 
@@ -343,6 +467,7 @@ du driver, donc une valeur non entière ou < 1 refuse **tout** point d'entrée q
 - un `retry` **rajoute** la ligne si elle a quitté la file et la retient dans
   `fed_lines.json` ;
 - un grain `deferred` ne compte pas contre `CAP` ;
+- un grain `superseded` sort du suivi sans compter dans la série d'échecs ni être ré-offert ;
 - aucune ligne que le chargeur fermé du scheduler refuserait n'entre dans la file : c'est
   **son propre chargeur** (`nb_coder_scheduler.load_queue`) qui la juge, pas une seconde liste
   de règles tenue à la main — champ inconnu, type faux, mais aussi `issue` ou `notebook`

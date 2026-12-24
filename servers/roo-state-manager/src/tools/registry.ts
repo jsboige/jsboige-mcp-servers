@@ -896,8 +896,9 @@ export function registerCallToolHandler(
             new Promise<never>((_, reject) =>
                 setTimeout(() => reject(new Error(
                     `Tool "${name}" timed out after ${toolTimeoutMs / 1000}s — ` +
-                    `possible cause: stuck GDrive read, dead transport bridge, or unresponsive Qdrant. ` +
-                    `See #2267.`
+                    `the work was NOT cancelled and may still be running in this host: re-read its state ` +
+                    `before calling again. Possible cause: a long write, a stuck GDrive read, a dead ` +
+                    `transport bridge, or an unresponsive Qdrant. See #2267.`
                 )), toolTimeoutMs)
             ),
         ]);

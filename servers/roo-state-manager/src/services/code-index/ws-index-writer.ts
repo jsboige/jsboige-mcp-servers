@@ -68,8 +68,9 @@
  * adopted — writing them would add content Zoo never indexed to a served
  * collection. Incrementality rides on per-file RSM cache points (type
  * 'metadata', excluded from every search path): `fileHash` → skip. Zoo's own
- * payload carries no fileHash, so the first run re-embeds; the second and
- * later ones do not.
+ * payload carries no fileHash, so the first run replans every file; a block
+ * already stored under the same id with the same content is kept as it is,
+ * neither embedded nor written again (#5671, `chunks_reused`).
  */
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
@@ -84,7 +85,7 @@ import {
 } from './zoo-parity.js';
 import { classifyZooPath } from './zoo-eligibility.js';
 import { listWsWriterPopulationPaths } from './git-visible.js';
-import { parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
+import { getWorkspaceCollectionName, parseVectorsConfig, probeWorkspaceCollections, readPayloadIndexFields, WS_WRITER_SENTINEL_ID } from './collection-naming.js';
 import {
 	isWsWriterCodeIndexingEnabled,
 	parseZooCodeContent,
@@ -301,6 +302,22 @@ function fileHashOf(content: string): string {
 }
 
 // ── Prefix validation (the id-parity gate) ────────────────────────────────────
+
+/**
+ * Name comparison only — no store read (#5637). `ws-` + sha256(prefix)[0:16] is
+ * the raw-fsPath naming contract of `getWorkspaceCollectionName`; matching it
+ * says the prefix spells the workspace path that NAMED the collection (the
+ * writer can check this alone), never who wrote the points — a different
+ * spelling of the same path may still be the true writer prefix, and only the
+ * sampled segmentHash replay decides acceptance.
+ */
+function prefixNameCheck(
+	collection: string,
+	prefix: string,
+): { expected: string; matches: boolean } {
+	const expected = getWorkspaceCollectionName(prefix);
+	return { expected, matches: expected === collection };
+}
 
 export interface PrefixValidation {
 	/** Stored points whose segmentHash recomputed exactly under this prefix. */
@@ -574,6 +591,12 @@ export interface WsIndexWriterReport {
 	points_deleted: number;
 	points_written: number;
 	chunks_embedded: number;
+	/**
+	 * #5671 — blocks already stored under the same id with the same content:
+	 * neither embedded nor upserted. Always 0 in a dry run, which stops before
+	 * the stored blocks are read: it is not a forecast.
+	 */
+	chunks_reused: number;
 	batches: number;
 	batches_failed: number;
 	truncated: boolean;
@@ -595,6 +618,18 @@ const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
  * covered by the single fetch-failed retry of the read.
  */
 const yieldToEventLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * #5694 — how many embedding batches the write loop runs before it collects and
+ * caches the files whose blocks ALL landed. Step 11 used to write every cache
+ * point only once at the end: a first indexing interrupted after K complete
+ * files left ZERO cache points (the next run re-read and re-hashed the whole
+ * corpus) and a dry run showed the same `files_to_index` from start to end.
+ * One flush per interval bounds the extra write requests: with the default
+ * batch size (32 blocks) that is one cache upsert per 256 blocks, at most
+ * `ceil(batches / 8) + 1` flushes per run.
+ */
+export const WS_WRITER_CACHE_FLUSH_EVERY_BATCHES = 8;
 
 /**
  * Points carried by a Qdrant response, whatever the endpoint's shape.
@@ -619,15 +654,20 @@ export function responsePoints(res: any): any[] {
 	return res?.result?.points ?? res?.points ?? [];
 }
 
-/** Existing content-point ids under one filePath (native separators), metadata excluded, paged. */
-async function contentPointIdsForFile(
+/**
+ * Existing content points under one filePath (native separators), metadata
+ * excluded, paged: id → stored `codeChunk`. The content is asked only when the
+ * caller compares it (`withContent`); without it every value is null.
+ */
+async function contentPointsForFile(
 	client: QdrantLike,
 	collection: string,
 	relNative: string,
+	withContent: boolean,
 	sleep: (ms: number) => Promise<void> = defaultSleep,
-): Promise<string[]> {
-	if (typeof client.scroll !== 'function') return [];
-	const ids: string[] = [];
+): Promise<Map<string, string | null>> {
+	const stored = new Map<string, string | null>();
+	if (typeof client.scroll !== 'function') return stored;
 	let offset: any;
 	for (let page = 0; page < 20; page++) {
 		let res: any;
@@ -640,7 +680,7 @@ async function contentPointIdsForFile(
 						must: [{ key: 'filePath', match: { value: relNative } }],
 						must_not: [{ key: 'type', match: { value: 'metadata' } }],
 					},
-					with_payload: false,
+					with_payload: withContent ? { include: ['codeChunk'] } : false,
 					with_vector: false,
 				});
 				break;
@@ -661,11 +701,13 @@ async function contentPointIdsForFile(
 				);
 			}
 		}
-		for (const p of res?.points ?? res?.result?.points ?? []) ids.push(String(p.id));
+		for (const p of res?.points ?? res?.result?.points ?? []) {
+			stored.set(String(p.id), typeof p.payload?.codeChunk === 'string' ? p.payload.codeChunk : null);
+		}
 		offset = res?.next_page_offset ?? res?.result?.next_page_offset;
 		if (offset === undefined || offset === null) break;
 	}
-	return ids;
+	return stored;
 }
 
 /**
@@ -794,6 +836,11 @@ async function deleteIds(client: QdrantLike, collection: string, ids: string[]):
  * guard → plan (cache skip, verified against content since #4938) → [dry run
  * stops] → claim sentinel → parse + chunk budget → read the old ids → embed +
  * upsert new blocks → collect the old generation by id → write cache points.
+ * Since #5694 the collect-and-cache half repeats DURING the write loop: every
+ * WS_WRITER_CACHE_FLUSH_EVERY_BATCHES batches, the files whose blocks ALL
+ * landed get their old generation collected and their cache point written, so
+ * an interrupted first indexing keeps what it finished and a dry run sees
+ * `files_to_index` go down.
  * A crash anywhere between the first upsert and the cache write leaves the
  * file with its new blocks (plus maybe its old ones, never zero of its own —
  * the cache is what would make the next run skip) and the next run replans it
@@ -935,6 +982,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// purge is id-agnostic (keyed on filePath), so a wrong-prefix generation
 	// remains fully purgeable by a later corrected run.
 	let prefixValidation: PrefixValidation = { verified: 0, sampled: 0 };
+	const prefixName = needsCreate ? null : prefixNameCheck(collection, deps.hashPathPrefix);
 	if (!needsCreate) prefixValidation = await validateHashPathPrefix(deps.client, collection, deps.hashPathPrefix);
 	if (!needsCreate && prefixValidation.read_error) {
 		throw new Error(
@@ -955,7 +1003,12 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			`hash-path prefix validation failed on ${collection}: 0 of ${prefixValidation.sampled} sampled ` +
 			`point(s) recomputed to their stored segmentHash under prefix ${JSON.stringify(deps.hashPathPrefix)}. ` +
 			`Zoo's segmentHash embeds the ABSOLUTE writer path, so an unvalidated prefix would mint TWIN ids ` +
-			`for unchanged content (#4736 P2 finding — this corpus was written under 'd:\\dev\\roo-extensions'). ` +
+			`for unchanged content (#4736 P2 finding). ` +
+			`Name check: "ws-" + sha256(prefix)[0:16] gives ${prefixName?.expected ?? '?'} ` +
+			`(this collection: ${collection}) ` +
+			`${prefixName?.matches ? '= this collection name' : '!= this collection name'} — ` +
+			`${prefixName?.matches ? 'the prefix spells the path that named the collection' : 'the prefix is not the spelling that named the collection'}; ` +
+			`the prefix is case-sensitive. ` +
 			`Nothing was written.`
 		);
 	}
@@ -1189,6 +1242,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 		points_deleted: 0,
 		points_written: 0,
 		chunks_embedded: 0,
+		chunks_reused: 0,
 		batches: 0,
 		batches_failed: 0,
 		truncated,
@@ -1273,30 +1327,107 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// an empty id list would leave the old generation beside the new one.
 	await yieldToEventLoop();
 	const oldIdsByFile = new Map<string, string[]>();
-	for (const { item } of planned) {
-		oldIdsByFile.set(item.relPath, await contentPointIdsForFile(deps.client, collection, item.relNative, sleep));
+	const pending: { id: string; relPath: string; block: ZooCodeBlock; fileHash: string }[] = [];
+	const plannedByFile = new Map<string, number>();
+	/** Blocks in place at the end of the run, per file: upserted by it, or reused (#5671). */
+	const inPlaceByFile = new Map<string, number>();
+	/** #4938 — the ids in place after this run, per file (the GC's keep-set). */
+	const landedIdsByFile = new Map<string, Set<string>>();
+	const land = (relPath: string, id: string): void => {
+		inPlaceByFile.set(relPath, (inPlaceByFile.get(relPath) ?? 0) + 1);
+		let landed = landedIdsByFile.get(relPath);
+		if (!landed) { landed = new Set<string>(); landedIdsByFile.set(relPath, landed); }
+		landed.add(id);
+	};
+	for (const { item, blocks } of planned) {
+		const stored = await contentPointsForFile(deps.client, collection, item.relNative, true, sleep);
+		oldIdsByFile.set(item.relPath, [...stored.keys()]);
+		plannedByFile.set(item.relPath, blocks.length);
+		for (const block of blocks) {
+			const id = zooPointId(block.segmentHash);
+			// #5671 — already stored, identical: keep the point, embed nothing.
+			// On a corpus inherited from Zoo (392,890 points), 70 % of the blocks
+			// of a 384-file sample were in that case. The id alone does not prove
+			// it: segmentHash covers the path, the lines, the length and the first
+			// 100 characters, so an edit past them can keep the id.
+			if (stored.get(id) === block.content) {
+				land(item.relPath, id);
+				report.chunks_reused++;
+				continue;
+			}
+			pending.push({ id, relPath: item.relPath, block, fileHash: item.fileHash });
+		}
 	}
 	const oldIdsByRemoved = new Map<string, string[]>();
 	for (const filePath of removed) {
-		oldIdsByRemoved.set(filePath, await contentPointIdsForFile(deps.client, collection, toNativeRel(filePath), sleep));
+		const stored = await contentPointsForFile(deps.client, collection, toNativeRel(filePath), false, sleep);
+		oldIdsByRemoved.set(filePath, [...stored.keys()]);
 	}
-	let pointsDeleted = 0;
+	// Ids of the old generations already collected. A set, not a counter: a flush
+	// that collected and then lost its cache write is replayed by the next one.
+	const collectedIds = new Set<string>();
+
+	// #5694 — cache points of the files whose blocks ALL landed, written as the
+	// run goes (every WS_WRITER_CACHE_FLUSH_EVERY_BATCHES batches, then once more
+	// after the loop, step 11) instead of only at the end. Order per file is the
+	// #4938 one: collect the old generation by id FIRST, then write the cache
+	// point LAST. A file that lost one of its batches is never complete, so it
+	// is never flushed (#4736 P3 review: it must not be cached at a partial height).
+	const zeroVector = new Array(vectorConfig.size).fill(0);
+	const cacheFlushed = new Set<string>();
+	const flushCachePoints = async (): Promise<void> => {
+		if (typeof deps.client.upsert !== 'function') return;
+		const ready: string[] = [];
+		for (const { item } of planned) {
+			const total = plannedByFile.get(item.relPath) ?? 0;
+			if (cacheFlushed.has(item.relPath) || (inPlaceByFile.get(item.relPath) ?? 0) !== total) continue;
+			ready.push(item.relPath);
+		}
+		if (ready.length === 0) return;
+		const staleIds: string[] = [];
+		for (const relPath of ready) {
+			const landed = landedIdsByFile.get(relPath) ?? new Set<string>();
+			for (const id of oldIdsByFile.get(relPath) ?? []) {
+				if (!landed.has(id) && !collectedIds.has(id)) staleIds.push(id);
+			}
+		}
+		await deleteIds(deps.client, collection, staleIds);
+		for (const id of staleIds) collectedIds.add(id);
+		const byPath = new Map(planned.map(({ item, blocks }) => [wsWriterCachePointId(item.relPath), { item, blocks }]));
+		for (let i = 0; i < ready.length; i += 500) {
+			const slice = ready.slice(i, i + 500);
+			await deps.client.upsert(collection, {
+				wait: true,
+				points: slice.map((relPath) => {
+					const id = wsWriterCachePointId(relPath);
+					const entry = byPath.get(id)!;
+					return {
+						id,
+						vector: zeroVector,
+						payload: {
+							type: 'metadata',
+							source: 'rsm-ws-writer-cache',
+							filePath: entry.item.relPath,
+							fileHash: entry.item.fileHash,
+							// #4938 — how many blocks this write landed. It is what lets
+							// the next run trust a legitimately empty file (0) without a
+							// count, and verify everyone else against the collection.
+							contentPoints: entry.blocks.length,
+							writer: deps.writer,
+							since: now(),
+						},
+					};
+				}),
+			});
+		}
+		for (const relPath of ready) cacheFlushed.add(relPath);
+	};
 
 	// 10. Embed and upsert — Zoo ids, Zoo payload, nothing else. Every file in
 	// `planned` fits whole: the budget above already excluded the rest.
-	const pending: { id: string; relPath: string; block: ZooCodeBlock; fileHash: string }[] = [];
-	const plannedByFile = new Map<string, number>();
-	for (const { item, blocks } of planned) {
-		plannedByFile.set(item.relPath, blocks.length);
-		for (const block of blocks) {
-			pending.push({ id: zooPointId(block.segmentHash), relPath: item.relPath, block, fileHash: item.fileHash });
-		}
-	}
-
 	let written = 0;
-	const writtenByFile = new Map<string, number>();
-	/** #4938 — the ids this run actually landed, per file (the GC's keep-set). */
-	const landedIdsByFile = new Map<string, Set<string>>();
+	let flushesFailed = 0;
+	let lastFlushError = '';
 	const batchTotal = Math.ceil(pending.length / batchSize);
 	for (let i = 0; i < pending.length; i += batchSize) {
 		const batch = pending.slice(i, i + batchSize);
@@ -1327,12 +1458,7 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 			report.batches++;
 			report.chunks_embedded += batch.length;
 			written += batch.length;
-			for (const b of batch) {
-				writtenByFile.set(b.relPath, (writtenByFile.get(b.relPath) ?? 0) + 1);
-				let landed = landedIdsByFile.get(b.relPath);
-				if (!landed) { landed = new Set<string>(); landedIdsByFile.set(b.relPath, landed); }
-				landed.add(b.id);
-			}
+			for (const b of batch) land(b.relPath, b.id);
 		} catch (error) {
 			const message = describeErrorWithCause(error);
 			report.batches_failed++;
@@ -1343,11 +1469,27 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 				`${affected.length} file(s) not written: ${preview}`
 			);
 		}
+		if (batchNo % WS_WRITER_CACHE_FLUSH_EVERY_BATCHES === 0) {
+			try {
+				await flushCachePoints();
+			} catch (error) {
+				// A flush that fails is no worse than a failed batch: nothing was marked
+				// flushed, so the next flush (or the final one) takes the same files again.
+				flushesFailed++;
+				lastFlushError = describeErrorWithCause(error);
+			}
+		}
 		if (throttleMs > 0 && i + batchSize < pending.length) await sleep(throttleMs);
+	}
+	if (flushesFailed > 0) {
+		warnings.push(
+			`${flushesFailed} cache flush(es) failed during the run (last: ${lastFlushError}) — ` +
+			`their files were taken again by the following flush`
+		);
 	}
 	report.points_written = written;
 	report.files_indexed = [...plannedByFile].filter(
-		([relPath, total]) => total > 0 && (writtenByFile.get(relPath) ?? 0) === total,
+		([relPath, total]) => total > 0 && (inPlaceByFile.get(relPath) ?? 0) === total,
 	).length;
 
 	// 10b. Collect the old generation AFTER the write (#4938) — by ID, never by
@@ -1358,60 +1500,34 @@ export async function runWsIndexWriter(deps: WsIndexWriterDeps): Promise<WsIndex
 	// of emptying it, and the next run replans it (no cache was written).
 	const collectIds: string[] = [];
 	for (const { item } of planned) {
+		if (cacheFlushed.has(item.relPath)) continue; // #5694 — already collected before its cache point
 		const total = plannedByFile.get(item.relPath) ?? 0;
-		if ((writtenByFile.get(item.relPath) ?? 0) !== total) continue;
+		if ((inPlaceByFile.get(item.relPath) ?? 0) !== total) continue;
 		const landed = landedIdsByFile.get(item.relPath) ?? new Set<string>();
 		for (const id of oldIdsByFile.get(item.relPath) ?? []) {
-			if (!landed.has(id)) collectIds.push(id);
+			if (!landed.has(id) && !collectedIds.has(id)) collectIds.push(id);
 		}
 	}
 	for (const filePath of removed) {
 		for (const id of oldIdsByRemoved.get(filePath) ?? []) collectIds.push(id);
 	}
 	await deleteIds(deps.client, collection, collectIds);
-	pointsDeleted = collectIds.length;
+	for (const id of collectIds) collectedIds.add(id);
 	await deleteIds(deps.client, collection, removed.map((filePath) => wsWriterCachePointId(filePath)));
-	report.points_deleted = pointsDeleted;
+	report.points_deleted = collectedIds.size;
 
 	// 11. Cache points for every file whose blocks ALL landed — the incremental
 	// skip key for the next run. A file spanning several batches that lost one
 	// of them is NEVER cached (#4736 P3 review CRITICAL: it used to be, and the
-	// next run then skipped it as unchanged at 2 of its 3 blocks).
-	const cacheUids: string[] = [];
-	const zeroVector = new Array(vectorConfig.size).fill(0);
-	for (const { item } of planned) {
-		const total = plannedByFile.get(item.relPath) ?? 0;
-		if ((writtenByFile.get(item.relPath) ?? 0) !== total) continue;
-		cacheUids.push(wsWriterCachePointId(item.relPath));
-	}
-	if (cacheUids.length > 0 && typeof deps.client.upsert === 'function') {
-		const byPath = new Map(planned.map(({ item, blocks }) => [wsWriterCachePointId(item.relPath), { item, blocks }]));
-		for (let i = 0; i < cacheUids.length; i += 500) {
-			const slice = cacheUids.slice(i, i + 500);
-			await deps.client.upsert(collection, {
-				wait: true,
-				points: slice.map((id) => ({
-					id,
-					vector: zeroVector,
-					payload: {
-						type: 'metadata',
-						source: 'rsm-ws-writer-cache',
-						filePath: byPath.get(id)!.item.relPath,
-						fileHash: byPath.get(id)!.item.fileHash,
-						// #4938 — how many blocks this write landed. It is what lets
-						// the next run trust a legitimately empty file (0) without a
-						// count, and verify everyone else against the collection.
-						contentPoints: byPath.get(id)!.blocks.length,
-						writer: deps.writer,
-						since: now(),
-					},
-				})),
-			});
-		}
-	}
+	// next run then skipped it as unchanged at 2 of its 3 blocks). Since #5694
+	// the files already complete during the run were flushed in step 10; this
+	// last flush writes the remaining ones and is a no-op when all are done.
+	await flushCachePoints();
 
 	if (report.batches_failed > 0) {
-		report.status = report.points_written > 0 ? 'partial' : 'failed';
+		// #5671 — a file whose blocks were all reused is done and cached without a
+		// single point written: that pass moved forward, it did not fail.
+		report.status = report.points_written > 0 || report.files_indexed > 0 ? 'partial' : 'failed';
 	}
 	report.elapsed_ms = Date.now() - startedAt;
 	return report;

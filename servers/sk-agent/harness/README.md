@@ -52,7 +52,7 @@ of one harness was the mistake this cutover ends.
 `nb_coder/nb_coder_spec.py enumerate --repo <checkout>` reads notebooks without modifying them.
 This entry point also implements `classify` and `draft`. U0 is the whole repository; U2 restricts Python notebooks
 to directories containing a C# kernelspec notebook. Language comes exclusively from `metadata.kernelspec.language`. A twin
-is either the `python:` field of a first-level fiche in `scripts/notebook_tools/twin_pairs.d/`
+is either the `python:` field of a fiche in `scripts/notebook_tools/twin_pairs.d/`, at any depth,
 or a sibling named `<stem>-CSharp.ipynb` (the `-Python` suffix is removed first). The
 registry reader accepts block-style mappings with simple quoted or plain values; flow-style
 mappings are ignored. `--no-registry-rule` disables the registry leg. `--ref <sha>` reads

@@ -39,6 +39,7 @@ from sk_agent_schemas import (
     SKAgentConfig,
     ToolSpec,
     _is_env_var_name,
+    coerce_auto_invoke_attempts,
     validate_config_payload,
 )
 
@@ -421,6 +422,22 @@ def test_conversation_auto_invoke_budget_bounds():
     assert ConversationPreset(id="c1", max_auto_invoke_attempts=2).max_auto_invoke_attempts == 2
     assert ConversationPreset(id="c1").max_auto_invoke_attempts is None
     for bad in (0, -1, 10_001):
+        with pytest.raises(ValidationError):
+            ConversationPreset(id="c1", max_auto_invoke_attempts=bad)
+
+
+def test_coerce_auto_invoke_attempts_matches_the_preset_field():
+    """roo-extensions#5577: the loader's helper runs the field's own rules."""
+    for ok in (2, "2", 2.0, "2.0"):
+        assert coerce_auto_invoke_attempts(ok) == 2
+        assert (
+            ConversationPreset(id="c1", max_auto_invoke_attempts=ok).max_auto_invoke_attempts
+            == 2
+        )
+    assert coerce_auto_invoke_attempts(None) is None
+    for bad in (2.5, 0, -1, 10_001, "deux"):
+        with pytest.raises(ValueError, match="max_auto_invoke_attempts"):
+            coerce_auto_invoke_attempts(bad)
         with pytest.raises(ValidationError):
             ConversationPreset(id="c1", max_auto_invoke_attempts=bad)
 
@@ -1272,7 +1289,11 @@ MINI_MODEL_ID = "frognano-4b"
 #: keeps the cheap-task lane (#2002), the pool readers and mini-log-triager.
 MINI_THINKING_MODEL_ID = "frognano-4b-thinking"
 DELEGATING_PRESET_ID = "swift-delegator"
-MEDIUM_MODEL_ID = "swift-1.5-27b"
+#: The medium is named by its ROLE ALIAS since #3401 étape 5: the preset cites
+#: the hub role, not the engine behind it, so a model swap is one router line.
+#: The direct entry ``swift-1.5-27b`` stays declared as the fallback target and
+#: is referenced by no preset (``test_inventory_validation`` pins that).
+MEDIUM_MODEL_ID = "local-coding"
 
 #: Preset id -> (mcps it lists, floor of its output budget). Floor = 4096 for
 #: all four: measured through the hub on 2026-10-07, the model reasons

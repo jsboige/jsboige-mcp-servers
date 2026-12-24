@@ -885,6 +885,21 @@ def test_an_approved_build_whose_push_failed_is_delivered_and_keeps_the_claim(tm
     assert sched.claims.releases == []
 
 
+def test_a_late_claim_the_guard_could_not_measure_is_delivered_after_the_refill(tmp_path):
+    """22/12, CoursIA#33743: `failed` on a refusal that judged nothing, with the approved
+    build on disk. It waits for the announced refill, then only the delivery is retried."""
+    late = "late-claim-refused:deferred-by-github-rate-limit:reset=2500"
+    spawn = _Delivery([(dict(APPROVED, verdict=late), late, 1), (DELIVERED, "pr-created", 0)])
+    sched, clock = _deliv_sched(tmp_path, spawn)
+    g = _cycle(sched, clock)
+    assert g["status"] == "deferred" and g["deliver_from"] == str(sched.run_trace(DELIV))
+    assert g["not_before"] == pytest.approx(2500 + S.GITHUB_RESET_MARGIN_S)
+    assert not _events(sched, "failed") and sched.claims.releases == []
+    _cycle(sched, clock)
+    assert g["status"] == "done"
+    assert _flag(spawn.calls[1], "--verify-from") == g["deliver_from"]
+
+
 def test_an_explicit_revision_is_delivered_from_the_record_it_wrote(tmp_path):
     """The #29186 shape: the item named --revise-from on a copy of an older trace. The
     record this launch wrote sits next to that copy; --revise-from on it would be refused

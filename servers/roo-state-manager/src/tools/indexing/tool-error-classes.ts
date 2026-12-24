@@ -87,6 +87,12 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     // rules that really move (`client_tool_use_error`, `caller_path_not_found`)
     // drowned in it.
     { id: 'command_nonzero_exit', class: 'command_nonzero_exit', pattern: /^Exit code [1-9]\d*/i },
+    // The same non-zero exit, as the win-cli MCP fork (`execute_command`)
+    // words it (roo-extensions#5314): the command ran and returned a non-zero
+    // code, the text is its output — the same class as `Exit code N` above,
+    // not a broken contract nor a failure of the tool. 163 of `execute_command`'s
+    // 200 errors on the seat that measured it (11/11 → 11/12) were these texts.
+    { id: 'command_failed_nonzero_exit', class: 'command_nonzero_exit', pattern: /^Command failed with exit code [1-9]\d*/i },
     // The store refused the tool's own statement — the SQL is the tool's, and
     // its wording ("relation … does not exist") must not reach the caller's
     // references below.
@@ -245,6 +251,14 @@ export const TOOL_ERROR_RULES: readonly ToolErrorRule[] = [
     { id: 'host_hook_refused', class: 'transport_or_host', pattern: /PreToolUse:|hook error|Denied by the fleet harness/i },
     { id: 'host_command_refused', class: 'transport_or_host', pattern: /too complex to verify|cannot be validated|may execute arbitrary code|hide arguments from path validation|expansion obfuscation|Command contains|Command spawns|Command invokes|Contains (simple_expansion|brace|command_substitution|shell syntax|backslash|expansion|zsh)|cannot be statically analyzed|Redirect has multiple targets|Parser skipped input|group directly follows a statement|ENAMETOOLONG|This session is isolated in the worktree|shell cwd recovered|Arithmetic expansion|backtick substitution|command substitution contains|Dangerous rm operation|changes directory before running|outside the ConstrainedLanguage allowlist|Not run: the response that made this tool call was stopped/i },
     { id: 'host_isolation_refused', class: 'transport_or_host', pattern: /Refusing to use .+ as an isolation worktree/i },
+    // The host's worktree isolation could not read the repository's git config
+    // to neutralize filter drivers (roo-extensions#5133): a host failure, 139
+    // occurrences in one month, that read as unclassified.
+    { id: 'config_unreadable', class: 'transport_or_host', pattern: /Could not read the repository git config to neutralize filter drivers/i },
+    // The host refused to create an isolation worktree on a path it reads as a
+    // link or a symbolic ref (DriveFS-hosted repo — roo-extensions#5133), before
+    // creating anything.
+    { id: 'isolation_worktree_path_refused', class: 'transport_or_host', pattern: /Cannot create worktree .+ (link|symbolic ref)/i },
     { id: 'host_capacity', class: 'transport_or_host', pattern: /Concurrent \w+ limit reached/i },
     // A browser server's profile is held by another instance: the browser
     // never opened for this call.

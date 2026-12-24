@@ -74,7 +74,7 @@ interface RooSyncReadArgs {
   /** Page number for pagination (1-based, requires per_page) */
   page?: number;
 
-  /** Messages per page (requires page) */
+  /** Messages per page (alone: page 1) */
   per_page?: number;
 
   /** #3292: parse the ENTIRE inbox pool instead of the cold-start recent slice.
@@ -159,8 +159,11 @@ async function readInboxMode(
   const effectiveWorkspaceId = workspaceOverride || callerIdentity.workspaceId || getLocalWorkspaceId();
   const status = args.status || 'all';
   const limit = args.limit;
-  const page = args.page;
   const perPage = args.per_page;
+  // roo-extensions#5710: `per_page` alone means page 1. Set here, once, because
+  // the three places that slice (the filtered list below, MessageManager and the
+  // PG window) all want both values, and dropped a lone `per_page` in silence.
+  const page = args.page ?? (perPage !== undefined && perPage > 0 ? 1 : undefined);
 
   logger.info('📬 Reading inbox', { machineId: effectiveMachineId, workspaceId: effectiveWorkspaceId, status, limit, page, perPage });
 
@@ -347,7 +350,9 @@ Votre inbox est vide pour le moment.
 
   // Pagination info
   if (page !== undefined && perPage !== undefined) {
-    const totalPages = Math.ceil(counts.total / perPage);
+    // The unfiltered counts cover every status, the list only the one asked for.
+    const listed = status === 'all' ? counts.total : counts[status];
+    const totalPages = Math.ceil(listed / perPage);
     result += `**Page :** ${page}/${totalPages} (${perPage}/page)\n`;
   }
   result += '\n';

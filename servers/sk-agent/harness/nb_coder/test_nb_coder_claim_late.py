@@ -162,6 +162,36 @@ def test_late_reservation_gives_up_after_two_timeouts(monkeypatch, tmp_path):
     assert rec["verdict"] == f"late-claim-refused:{t}"
 
 
+def test_late_reservation_waits_out_a_drained_bucket(monkeypatch, tmp_path):
+    """22/12, CoursIA#33743: the approved build was dropped on a bucket 15 min from its
+    refill. The wait holds no lock, and does not spend the guard's one retry."""
+    limited = f"{D.GITHUB_LIMIT_VERDICT}:reset=1797941353"
+    calls = _reserve_seq(monkeypatch, [limited, f"{D.CLAIM_TIMEOUT_VERDICT}:check", None])
+    waited = []
+    lock = (Path(_args(tmp_path).out_dir).parent / D.CLAIM_LOCK_DIRNAME / "issue-27133.lock")
+
+    def wait(text, token=None, reset=None):
+        waited.append((reset, lock.exists()))
+        return True
+    monkeypatch.setattr(D, "wait_github_refill", wait)
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is True and len(calls) == 3
+    assert waited == [(1797941353, False)]
+
+
+def test_late_reservation_ends_when_the_waits_are_spent(monkeypatch, tmp_path):
+    limited = f"{D.GITHUB_LIMIT_VERDICT}:reset=1797941353"
+    calls = _reserve_seq(monkeypatch, [limited])
+    monkeypatch.setattr(D, "wait_github_refill", lambda *a, **k: False)
+    rec = _deferred_rec()
+    assert D.late_reservation(_args(tmp_path), rec) is False and len(calls) == 1
+    assert rec["verdict"] == f"late-claim-refused:{limited}"
+    # the next launch delivers this build as it is, and the scheduler asks for it
+    assert rec["verdict"].startswith(D.PR_REFUSED_VERDICTS)
+    assert rec["verdict"].startswith(S.DELIVERY_REFUSED_VERDICTS)
+    assert not f"late-claim-refused:{HELD}".startswith(D.PR_REFUSED_VERDICTS)
+
+
 def test_every_stage5_site_goes_through_late_reservation():
     """The main path, the revision path and the stage-5-only resume (23/11) each open a
     PR; none may skip the gate. Read per call site: the `if` it sits under names the gate."""

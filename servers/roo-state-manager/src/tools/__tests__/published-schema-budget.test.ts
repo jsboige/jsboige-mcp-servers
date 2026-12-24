@@ -76,6 +76,81 @@
  * 1 461 → 1 461. No contract changed — names, order, types, enums, required and
  * defaults are identical — and no ceiling went up. FROZEN_TOTAL follows:
  * 44 295 → 43 590 (−705).
+ * LOWERED — volet A step 3, lot 4 (roo-extensions#5341), 2026-12-15: the
+ * descriptions of codebase_search, roosync_compare_config and
+ * roosync_inventory were compacted to the same wire contract — each under the
+ * 400-char description target, its issue references and pitfalls moved to
+ * docs/TOOL-CONTRACT-NOTES.md (the per-level severity mapping and the
+ * detail=values rendering of roosync_compare_config live there). Measured on
+ * the lot-4 branch rebased on main after lot 3 (2026-12-19), at the commit
+ * that lowers these ceilings (description + inputSchema): codebase_search
+ * 434 → 387 / 668 → 668, roosync_compare_config 834 → 380 / 852 → 852,
+ * roosync_inventory 354 → 353 / 1 152 → 1 152. No contract changed — names,
+ * order, types, enums, required and defaults are identical — and no ceiling
+ * went up. FROZEN_TOTAL follows: 43 590 → 43 088 (−502).
+ *
+ * LOWERED — volet A step 3, lot 5 (roo-extensions#5341), 2026-12-22: the PARAMETER
+ * descriptions of the four largest published tools (roosync_indexing,
+ * roosync_dashboard, conversation_browser, roosync_messages) were compacted — the
+ * action scope as a bare prefix (`archive: …`), defaults the schema already carries
+ * dropped from the prose, the rest moved to docs/TOOL-CONTRACT-NOTES.md; no top-level
+ * description changed. The wire facts a caller can read nowhere else stay in the
+ * descriptions (the inverted dry_run default, the priority/before_date warnings,
+ * hash_path_prefix REQUIRED, the sample_size/top_n_workspaces caps in the notes).
+ * Measured on the lot-5 branch at the commit that lowers these ceilings (description
+ * and inputSchema): roosync_indexing 280 / 6 331 → 5 607, roosync_dashboard 321 /
+ * 5 201 → 4 867, conversation_browser 239 / 4 904 → 4 831, roosync_messages 260 /
+ * 3 259 → 2 989. Property counts unchanged (40, 25, 57, 33); no contract changed —
+ * names, order, types, enums, required and defaults are identical — and no ceiling
+ * went up. FROZEN_TOTAL follows: 43 088 → 41 687 (−1 401).
+ *
+ * LOWERED — volet A step 3, lot 6 (roo-extensions#5341), 2026-12-22: the last nine
+ * issue references carried by published PARAMETER descriptions were removed — the
+ * surrounding sentences are unchanged, the issue numbers moved to
+ * docs/TOOL-CONTRACT-NOTES.md, in five new sections (roosync_search, read_vscode_logs,
+ * roosync_baseline, roosync_mcp_management, roosync_storage_management) and in the
+ * existing roosync_inventory one. A closure criterion of the issue is "0 issue
+ * reference in a description"; after this lot, no served description (tool or
+ * parameter, whole inputSchema) carries an issue number — the remaining ones live on
+ * legacy objects tools/list does not serve (e.g. roosyncReadDefinition). Measured on
+ * the lot-6 branch, based on main after lot 4, at the commit that lowers these
+ * ceilings (description + inputSchema): roosync_search 1 544 → 1 529, read_vscode_logs
+ * 437 → 423, roosync_baseline 1 902 → 1 880, roosync_inventory 1 505 → 1 497,
+ * roosync_mcp_management 1 054 → 1 034, roosync_storage_management 1 265 → 1 257.
+ * No contract changed — names, order, types, enums, bounds, patterns, required and
+ * defaults are identical — and no ceiling went up. FROZEN_TOTAL on the lot-6 branch:
+ * 43 088 → 43 001 (−87). Lots 5 and 6 touch disjoint parameters but share this header,
+ * the FROZEN block, the total and two appended test blocks: a trial merge measured three
+ * conflicting files (six hunks), with tool-definitions.ts merging cleanly. Whichever lands
+ * second re-derives the ceilings and FROZEN_TOTAL on the combined tree; the resolution is
+ * published for review on branch wt/5341-param-refs-lot6-merged, which carries this
+ * combined tree and its measured numbers.
+ *
+ * DELIBERATE RAISE — roo-extensions#5234 (condensation summaries), 2026-12-23, by
+ * arbitration of the coordinator's review (jsboige-mcp-servers PR #2371, review
+ * 6474881594, CHANGES_REQUESTED): the `condensation` enum value on
+ * `conversation_browser.source` is accepted (+15), the description that came with
+ * it is NOT — it was dropped, the explanation lives in
+ * docs/TOOL-CONTRACT-NOTES.md. Measured on the #5234 branch: description unchanged
+ * (239), inputSchema 4 831 → 4 846 (+15: the enum value alone), properties
+ * unchanged (57). FROZEN_TOTAL follows: 41 687 → 41 702 (+15). Merged with lot 6
+ * (origin/main): FROZEN_TOTAL 41 600 → 41 615 (+15), all lot-6 ceilings kept.
+ *
+ * DELIBERATE RAISE — roo-extensions#5342 (bounded dashboard read), 2026-12-23, by the
+ * coordinator: `roosync_dashboard` publishes two read parameters, `maxChars` and
+ * `messageEnd`, and `intercomLimit` loses its "(default: all)", now false. Description
+ * unchanged (321), inputSchema 4 867 → 5 165 (+298), properties 25 → 27. The schema is
+ * paid once per session; the reply it bounds was up to 47 KB at each read. The first
+ * draft (jsboige-mcp-servers PR #2211) asked for four parameters and +948.
+ * FROZEN_TOTAL follows: 41 615 → 41 913 (+298).
+ *
+ * DELIBERATE LOWER — roo-extensions#5727, 2026-12-23: `messageEnd` moves from
+ * `.positive()` to `.min(1)` because `zodToJsonSchema(..., { target: 'openApi3' })`
+ * emitted the draft-04 boolean `exclusiveMinimum: true`, which the Anthropic API
+ * rejects — the whole `roosync_dashboard` tool was dropped from the session
+ * ("schema/properties/messageEnd/exclusiveMinimum must be number"). Now
+ * `{"type":"integer","minimum":1}`: inputSchema 5 165 → 5 141 (-24), everything else
+ * unchanged. FROZEN_TOTAL follows: 41 913 → 41 889 (-24).
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -93,39 +168,41 @@ interface FrozenCeilings {
 
 /**
  * Frozen at origin/main 88f2325274013e9cc9c48dec442394425d31c721 (see header),
- * except `roosync_dashboard`, raised for roo-extensions#5295, the four lot-1 tools,
- * the four lot-2 tools and the two lot-3 tools lowered for roo-extensions#5341 (see
- * header).
+ * except `roosync_dashboard`, raised for roo-extensions#5295 and #5342, the four lot-1 tools,
+ * the four lot-2 tools, the two lot-3 tools, the three lot-4 tools, the four lot-5
+ * tools and the six lot-6 tools lowered for roo-extensions#5341, and
+ * `conversation_browser` raised for roo-extensions#5234 (see header).
  * Alphabetical, to keep review diffs trivial.
  */
 const FROZEN: Record<string, FrozenCeilings> = {
     claudish_traffic: { description: 393, inputSchema: 1273, properties: 6 },
-    codebase_search: { description: 434, inputSchema: 668, properties: 5 },
-    conversation_browser: { description: 239, inputSchema: 4904, properties: 57 },
+    codebase_search: { description: 387, inputSchema: 668, properties: 5 },
+    conversation_browser: { description: 239, inputSchema: 4846, properties: 57 },
     export_data: { description: 400, inputSchema: 1656, properties: 21 },
-    read_vscode_logs: { description: 64, inputSchema: 373, properties: 3 },
-    roosync_baseline: { description: 86, inputSchema: 1816, properties: 19 },
+    read_vscode_logs: { description: 64, inputSchema: 359, properties: 3 },
+    roosync_baseline: { description: 86, inputSchema: 1794, properties: 19 },
     roosync_claudish_cascade: { description: 378, inputSchema: 1552, properties: 10 },
-    roosync_compare_config: { description: 834, inputSchema: 852, properties: 6 },
+    roosync_compare_config: { description: 380, inputSchema: 852, properties: 6 },
     roosync_config: { description: 398, inputSchema: 1959, properties: 14 },
-    roosync_dashboard: { description: 321, inputSchema: 5201, properties: 25 },
+    roosync_dashboard: { description: 321, inputSchema: 5141, properties: 27 },
     roosync_diagnose: { description: 384, inputSchema: 1461, properties: 16 },
     roosync_harmonization: { description: 380, inputSchema: 2065, properties: 13 },
-    roosync_indexing: { description: 280, inputSchema: 6331, properties: 40 },
-    roosync_inventory: { description: 354, inputSchema: 1152, properties: 10 },
-    roosync_mcp_management: { description: 177, inputSchema: 877, properties: 9 },
-    roosync_messages: { description: 260, inputSchema: 3259, properties: 33 },
-    roosync_search: { description: 173, inputSchema: 1371, properties: 15 },
-    roosync_storage_management: { description: 208, inputSchema: 1057, properties: 9 },
+    roosync_indexing: { description: 280, inputSchema: 5607, properties: 40 },
+    roosync_inventory: { description: 353, inputSchema: 1144, properties: 10 },
+    roosync_mcp_management: { description: 177, inputSchema: 857, properties: 9 },
+    roosync_messages: { description: 260, inputSchema: 2989, properties: 33 },
+    roosync_search: { description: 173, inputSchema: 1356, properties: 15 },
+    roosync_storage_management: { description: 208, inputSchema: 1049, properties: 9 },
 };
 
 /**
  * Sum of (description.length + serialized inputSchema length) over all tools.
  * Frozen at the same commit, plus the #5295 raise of `roosync_dashboard`, minus
- * the #5341 lot-1, lot-2 and lot-3 lowerings (see header). Asserted with
- * equality: re-derive it in the PR that changes any ceiling.
+ * the #5341 lot-1, lot-2, lot-3, lot-4, lot-5 and lot-6 lowerings, plus the #5234
+ * raise of `conversation_browser` and the #5342 raise of `roosync_dashboard` (see
+ * header). Asserted with equality: re-derive it in the PR that changes any ceiling.
  */
-const FROZEN_TOTAL = 43_590;
+const FROZEN_TOTAL = 41_889;
 
 /** Proposed campaign budgets (EPIC #5338 / #5341): reported here, NOT enforced by step 1. */
 const TARGET_PUBLISHED_TOTAL = 20_000;
@@ -261,5 +338,30 @@ describe('drift guard — tools/list serves allToolDefinitions from this same so
         expect(source).toContain("import { allToolDefinitions } from './tool-definitions.js';");
         expect(source).toContain('server.setRequestHandler(ListToolsRequestSchema');
         expect(source).toContain('tools: allToolDefinitions');
+    });
+});
+
+describe('published schema — exclusiveMinimum must be a number (roo-extensions#5727)', () => {
+    it('no served inputSchema carries a boolean exclusiveMinimum', () => {
+        const offenders: string[] = [];
+        const walk = (node: unknown, path: string): void => {
+            if (Array.isArray(node)) {
+                node.forEach((child, i) => walk(child, `${path}[${i}]`));
+                return;
+            }
+            if (node && typeof node === 'object') {
+                for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+                    if (key === 'exclusiveMinimum' && typeof value !== 'number') {
+                        offenders.push(`${path}.exclusiveMinimum = ${JSON.stringify(value)}`);
+                    }
+                    walk(value, `${path}.${key}`);
+                }
+            }
+        };
+        for (const tool of allToolDefinitions) walk(tool.inputSchema, tool.name);
+        expect(
+            offenders,
+            'the Anthropic API rejects a non-numeric exclusiveMinimum and drops the whole tool from the session'
+        ).toEqual([]);
     });
 });

@@ -128,7 +128,7 @@ describe('handleRooSyncSummarize — coverage branches Claude source', () => {
           return JSON.stringify({ got: !!skel });
         }
       );
-      // Pas de location matchante → fallback allLocations (vide ici) → return null
+      // #5233 — id hors de la forme `claude-<projet>[--<session>]` : aucun scan local (l'ancien repli « toutes locations » agrégeait un projet tiers) → repli PG exact (absent) → null
       mockDetectStorageLocations.mockResolvedValue([]);
 
       const result = await handleRooSyncSummarize({

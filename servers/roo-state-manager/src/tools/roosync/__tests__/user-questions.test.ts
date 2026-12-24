@@ -350,6 +350,40 @@ describe('collectUserQuestions', () => {
     }
   });
 
+  it('sert la vue dégradée d\'un exit 1 : le collecteur a lu le miroir (#5722)', async () => {
+    const stdout = collectorJson({ degraded_source: 'miroir G: (repli — store PG illisible)', journal: null });
+    const runner: CollectorRunner = async () => ({
+      ok: false, kind: 'exit-not-zero', exitCode: 1, message: 'exit 1', stdout,
+    });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, isFile, runner });
+    expect(outcome.kind).toBe('served');
+    if (outcome.kind === 'served') {
+      expect(outcome.view.lanes).toHaveLength(2);
+      expect(outcome.view.provenance.degraded).toBe(true);
+      expect(outcome.view.provenance.label).toContain('store PG illisible');
+      expect(summarizeUserQuestionsView(outcome.view)).toContain('VUE DÉGRADÉE');
+    }
+  });
+
+  it.each([
+    ['exit 1 sans rien sur stdout', 1, ''],
+    ['exit 1 avec une sortie qui n\'est pas du JSON', 1, 'Traceback (most recent call last)'],
+    ['exit 1 avec une vue qui ne se dit pas dégradée', 1, collectorJson()],
+    ['exit 1 dégradé mais sans liste de lanes', 1, JSON.stringify({ degraded_source: 'miroir G:' })],
+    ['exit 2 avec une vue dégradée', 2, collectorJson({ degraded_source: 'miroir G:' })],
+  ])('reste un échec nommé : %s (#5722)', async (_label, exitCode, stdout) => {
+    const runner: CollectorRunner = async () => ({
+      ok: false, kind: 'exit-not-zero', exitCode, message: `exit ${exitCode}`, stdout,
+    });
+    const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, isFile, runner });
+    expect(outcome.kind).toBe('degraded');
+    if (outcome.kind === 'degraded') {
+      expect(outcome.degraded.cause).toBe('exit-not-zero');
+      expect(outcome.degraded.exitCode).toBe(exitCode);
+      expect(outcome.degraded).not.toHaveProperty('stdout');
+    }
+  });
+
   it('nomme une sortie illisible au lieu de servir une liste vide', async () => {
     const runner: CollectorRunner = async () => ({ ok: true, stdout: 'pas du json' });
     const outcome = await collectUserQuestions({ env, packageRoot: PKG_ROOT, exists, isFile, runner });
@@ -831,6 +865,22 @@ describe('spawnCollectorRunner', () => {
       expect(result.message).toContain('SIGSEGV');
       expect(result.message).toContain('pas un dépassement de délai');
     }
+  });
+
+  it('rend la sortie entière d\'un exit 1, au-delà de l\'extrait (#5722)', async () => {
+    const child = fakeChild();
+    const promise = userQuestionsModule.spawnCollectorRunner({
+      python: 'python',
+      scriptPath,
+      timeoutMs: 5_000,
+      spawn: () => child,
+    });
+    const view = collectorJson({ degraded_source: 'miroir G: (repli — store PG illisible)' });
+    (child.stdout as unknown as EventEmitter).emit('data', Buffer.from(view, 'utf8'));
+    (child.stderr as unknown as EventEmitter).emit('data', Buffer.from('store PG illisible — repli miroir', 'utf8'));
+    child.emit('close', 1, null);
+    const result = await promise;
+    expect(result).toMatchObject({ ok: false, kind: 'exit-not-zero', exitCode: 1, stdout: view });
   });
 
   it('tue le collecteur à l\'échéance du délai', async () => {

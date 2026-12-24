@@ -36,6 +36,28 @@
  *      mode gets a DEDICATED verdict that outranks GAP/NOMINAL, carrying the
  *      [ttft] counts by REQUESTED model with the explicit caveat that the
  *      served model lives in the hub logs.
+ *  10. A rotated corpus is re-read, not handed back (#5142): when docker served
+ *      the ROTATED json-file to `--since`, the tool re-reads the CURRENT file
+ *      itself with a bounded `--tail` ladder (1 000 → 300 → 100 lines — measured
+ *      15/12 on po-2024: 1 000 returned 133 952 B while 5 000 returned 0 B) and
+ *      filters by timestamp on the requested window; the report and its
+ *      histogram cover the window actually read. A rung whose last line LAGS the
+ *      probe's current tail (beyond the 2 min tolerance) counts as a FAILED rung:
+ *      large `--tail` values can fall back to the rotated file, and filtering
+ *      such stale lines down to nothing would print a false "NOMINAL (no output)".
+ *      UNKNOWN is kept for a current file the ladder could not read at all. A
+ *      simply QUIET seat is not rotated: when the probe's newest line predates
+ *      the requested window, the report states that line's age instead of
+ *      announcing ROTATED CORPUS.
+ *  11. On a relay seat the histogram counts the responses (`[ttft]`, one per
+ *      served response) — not the `[Request]` lines, absent by construction
+ *      (#5175) — and its header says which line is counted, with the total that
+ *      equals the histogram rows. A response closing a `[Request]` logged in the
+ *      corpus (within the in-flight tolerance) is LOCAL and is labelled so; a
+ *      mixed window labels each bucket local / relayed. When `[Request]` lines
+ *      cover less than half of the `[ttft]` responses of the window, the
+ *      cron/interactive split is marked NOT MEASURABLE instead of being shown as
+ *      a measured share.
  *
  * Format contract (producer read firsthand: claudish
  * packages/cli/src/fork/middleware/request-logger.ts + response-capture.ts):
@@ -292,6 +314,32 @@ export function validateClaudishArgs(args: {
 
 // ── Report rendering (pure) ────────────────────────────────────────────────
 
+/**
+ * #5142 — outcome of the bounded `--tail` re-read of the CURRENT file, run when
+ * docker served the ROTATED file to `--since`. Present only when `renderTrafficReport`
+ * receives the corpus of that re-read (or when the ladder returned nothing).
+ */
+export interface CurrentFileRead {
+    /** `--tail N` of the rung that returned lines; null when every rung was empty. */
+    tailLines: number | null;
+    /** The ladder tried, in order (largest first, stepping down). */
+    ladder: number[];
+    /** Lines parsed from the tail output BEFORE the requested-window filter. */
+    lines: number;
+    /** Lines kept inside the requested window (>= windowStart). */
+    keptLines: number;
+    /** True when no rung of the ladder returned a current line. */
+    failed: boolean;
+    /** The exact command that produced the re-read corpus. */
+    command?: string;
+    /**
+     * Rungs whose last line lagged the probe's current tail (beyond the 2 min
+     * tolerance): a large `--tail` can fall back to the rotated file, so such a
+     * rung is not a read of the CURRENT file and counts as a failed rung.
+     */
+    laggingRungs?: { tailLines: number; lastLineTs: number | null }[];
+}
+
 export interface RenderOptions {
     bucketMinutes: number;
     since: string;
@@ -311,6 +359,13 @@ export interface RenderOptions {
      * concatenating. Undefined when the probe was not run or produced no stamp.
      */
     currentTailTs?: number | null;
+    /**
+     * #5142 — set when the ROTATED CORPUS branch re-read the CURRENT file by a bounded
+     * `--tail` ladder: the corpus handed to the report is then that re-read (filtered on
+     * the requested window), the rotated one is discarded, and the note states the window
+     * really covered. `failed` = every rung was empty: the UNKNOWN verdict stands.
+     */
+    currentFileRead?: CurrentFileRead;
 }
 
 function fmtAge(ms: number): string {
@@ -397,14 +452,62 @@ export function renderTrafficReport(parse: ClaudishParseResult, opts: RenderOpti
     // is the CURRENT file's newest line (bounded `--tail` probe), not the corpus.
     // Measured 2026-09-06 on claudish-sidecar (ai-01): `--tail 3` returned a line 55 s
     // old while `--since 1h` returned NOTHING on the same container, up for 13.6 h.
+    // #5142 follow-up: a seat that is simply QUIET is NOT a rotated corpus. With
+    // `since:"2h"` and a last line 3 h old, `--since` returns nothing and the probe
+    // shows the CURRENT file ends before the window: say the age of that line.
+    const probeBeforeWindow =
+        opts.currentTailTs != null && windowStart !== null && opts.currentTailTs < windowStart;
+    if (probeBeforeWindow && parse.lastLineTs === null) {
+        const cur = opts.currentTailTs as number;
+        sections.push(
+            `ℹ SEAT QUIET: no line in the requested window; the container's CURRENT log file ends at ${toIso(cur)} (${fmtAge(now - cur)} ago) — before the window start ${toIso(windowStart as number)}. A quiet seat is not a rotated corpus.`
+        );
+    }
     const rotatedCorpus =
         opts.currentTailTs != null &&
+        !probeBeforeWindow &&
         (parse.lastLineTs === null || opts.currentTailTs - parse.lastLineTs > ROTATION_TOLERANCE_MS);
     if (rotatedCorpus) {
         const cur = opts.currentTailTs as number;
         sections.push(
-            `⚠ ROTATED CORPUS: '--since' served lines up to ${parse.lastLineTs === null ? 'NOTHING AT ALL' : toIso(parse.lastLineTs)}, but the container's CURRENT log file ends at ${toIso(cur)} (${fmtAge(now - cur)} ago). docker served the ROTATED file. This corpus does NOT describe the running process — the window is UNKNOWN, not nominal. Re-read with a bounded --tail.`
+            `⚠ ROTATED CORPUS: '--since' served lines up to ${parse.lastLineTs === null ? 'NOTHING AT ALL' : toIso(parse.lastLineTs)}, but the container's CURRENT log file ends at ${toIso(cur)} (${fmtAge(now - cur)} ago). docker served the ROTATED file. This corpus does NOT describe the running process — the window is UNKNOWN, not nominal.`
         );
+    }
+    // #5142 — the tool re-reads the CURRENT file itself when `--since` served the rotated one.
+    // The corpus handed to this function is then the re-read (filtered on the requested
+    // window), the rotated one is discarded, and the note states the window really covered.
+    if (opts.currentFileRead) {
+        const r = opts.currentFileRead;
+        if (r.failed) {
+            if (r.laggingRungs && r.laggingRungs.length > 0) {
+                const where = r.laggingRungs
+                    .map(x => `--tail ${x.tailLines} ended at ${x.lastLineTs === null ? 'no timestamped line' : toIso(x.lastLineTs)}`)
+                    .join('; ');
+                sections.push(
+                    `Bounded --tail re-read of the CURRENT file: every rung of the ladder --tail ${r.ladder.join(' → ')} returned only lines lagging the probe's current tail (${opts.currentTailTs != null ? toIso(opts.currentTailTs) : 'unknown'}; tolerance ${Math.round(ROTATION_TOLERANCE_MS / 60_000)} min) — ${where}. UNKNOWN stands (no rung read the CURRENT file).`
+                );
+            } else {
+                sections.push(
+                    `Bounded --tail re-read of the CURRENT file: the ladder --tail ${r.ladder.join(' → ')} returned no line either — UNKNOWN stands (the current file could not be read by --tail on this container).`
+                );
+            }
+        } else {
+            const covered =
+                parse.totalLines > 0
+                    ? `Window actually covered by the re-read: ${toIso(parse.firstLineTs ?? 0)} → ${toIso(parse.lastLineTs ?? 0)} (${r.keptLines} of ${r.lines} lines read by --tail ${r.tailLines} fall inside the requested window)`
+                    : `Window actually covered by the re-read: EMPTY — ${r.lines} line(s) read by --tail ${r.tailLines}, none inside the requested window`;
+            const headNote =
+                windowStart !== null && parse.firstLineTs !== null && parse.firstLineTs - windowStart > 120_000
+                    ? ` A tail covers only the last ${r.tailLines} lines: the head of the requested window (${toIso(windowStart)} → ${toIso(parse.firstLineTs)}) is NOT covered.`
+                    : '';
+            const lagNote =
+                r.laggingRungs && r.laggingRungs.length > 0
+                    ? ` Rung(s) rejected as lagging the current tail: ${r.laggingRungs.map(x => `--tail ${x.tailLines}`).join(', ')}.`
+                    : '';
+            sections.push(
+                `ℹ CORPUS SOURCE (#5142): '--since' served the ROTATED file — re-read of the CURRENT file with a bounded --tail (ladder ${r.ladder.join(' → ')} lines, first current rung: ${r.tailLines})${r.command ? `: ${r.command}` : ''}. ${covered}.${headNote}${lagNote} The rotated corpus is discarded.`
+            );
+        }
     }
 
     // Verdict (invariant 3) — the incident question answered without a second call
@@ -440,6 +543,28 @@ export function renderTrafficReport(parse: ClaudishParseResult, opts: RenderOpti
               : relayTraces.some(r => r.kind === 'ttft') ||
                 relayTraces.filter(r => r.kind === 'resp').length >= 2;
     const relayActive = explicitRelay || inferredRelay;
+    // #5175 — the histogram's source line. A relay seat logs no [Request] line (routing
+    // happens on the hub), so a [Request]-based histogram shows a few percent of the
+    // responses (po-2024, 06/12: 265 [Request] for 7 227 [ttft] over 24 h, 17 of 24 hours
+    // with zero [Request]). The [ttft] lines are one per served response and complete by
+    // construction; they carry no machine= nor ua=, so the per-bucket detail is the
+    // REQUESTED model as logged, not cron/native. Same switch when the [Request] lines of
+    // the window cover less than half of its [ttft] responses — then the cron/interactive
+    // split is NOT MEASURABLE, not a measured share.
+    const inWindow = (ts: number) => windowStart === null || ts >= windowStart;
+    const ttftInWindow = ttftLines.filter(r => inWindow(r.ts));
+    const reqInWindow = parse.requests.filter(r => inWindow(r.ts));
+    // #5175 follow-up — a response that closes a [Request] logged in the corpus (within
+    // the in-flight tolerance) is a LOCAL response: the sidecar handled it itself. One
+    // with no such [Request] is RELAYED. A mixed window holds both, and a local response
+    // must never be labelled "relayed".
+    const localResponse = (r: ClaudishResponseLine): boolean =>
+        parse.requests.some(q => !Number.isNaN(q.ts) && q.ts <= r.ts && r.ts - q.ts <= RELAY_TRAIL_TOLERANCE_MS);
+    const localInWindow = ttftInWindow.filter(localResponse);
+    const relayedInWindow = ttftInWindow.filter(r => !localResponse(r));
+    const responsesOutnumberRequests = ttftInWindow.length > 0 && reqInWindow.length * 2 < ttftInWindow.length;
+    const splitMeasurable = !responsesOutnumberRequests;
+    const histogramFromResponses = ttftInWindow.length > 0 && (relayActive || responsesOutnumberRequests);
     if (rotatedCorpus) {
         // First branch on purpose: a rotated corpus invalidates EVERY verdict below,
         // not just the nominal ones. "GAP: traffic STOPPED at <ts>" read off the old
@@ -455,7 +580,9 @@ export function renderTrafficReport(parse: ClaudishParseResult, opts: RenderOpti
             unfilteredLastReq?.ts ?? -Infinity,
             explicitRelay ? lastRelaySwitch!.ts : -Infinity
         );
-        const countTtft = ttftLines.filter(r => r.ts > anchor);
+        // Relayed responses of the requested window — the same set the histogram counts
+        // as relayed, so the header total and the histogram rows agree in a mixed window.
+        const countTtft = relayedInWindow;
         const counts = new Map<string, number>();
         for (const r of countTtft) counts.set(r.model, (counts.get(r.model) ?? 0) + 1);
         const countLine =
@@ -477,8 +604,16 @@ export function renderTrafficReport(parse: ClaudishParseResult, opts: RenderOpti
                 ? `Relay evidence: mode switch "${lastRelaySwitch!.line}" at ${lastRelaySwitch!.tsIso}${lastLocalSwitch ? ` (last local switch: ${lastLocalSwitch.tsIso})` : ''}.`
                 : `Relay evidence: relay mode INFERRED — no [Relay] switch line in this window; ${relayTraces.length} response line(s) beyond ${Math.round(RELAY_TRAIL_TOLERANCE_MS / 60_000)} min after the last [Request] (${unfilteredLastReq ? unfilteredLastReq.tsIso : 'no [Request] in window'}).`
         );
+        const localNote =
+            localInWindow.length > 0
+                ? ` ${localInWindow.length} local response(s) ([ttft] closing a local [Request]) are in the same window and counted as local, never as relayed, in the histogram below.`
+                : '';
         sections.push(
-            `Relayed responses — [ttft] lines by REQUESTED model (the caller's model, NOT the model the hub served): ${countLine} (${countTtft.length} total). The histogram below counts only LOCALLY-logged [Request] lines, so it reads near-zero in relay mode by construction.`
+            `Relayed responses — [ttft] lines by REQUESTED model (the caller's model, NOT the model the hub served): ${countLine} (${countTtft.length} total). ${
+                histogramFromResponses
+                    ? `The histogram below counts every [ttft] response of the window (${relayedInWindow.length} relayed + ${localInWindow.length} local, one per served response; its header total equals the rows), NOT the locally-logged [Request] lines.`
+                    : 'The histogram below counts only LOCALLY-logged [Request] lines, so it reads near-zero in relay mode by construction.'
+            }${localNote}`
         );
     } else if (lastReq) {
         const age = now - lastReq.ts;
@@ -500,38 +635,97 @@ export function renderTrafficReport(parse: ClaudishParseResult, opts: RenderOpti
     for (const [key, e] of [...byMachine.entries()].sort((a, b) => b[1].total - a[1].total)) {
         machineLines.push(`  ${key.padEnd(24)} ${String(e.total).padStart(4)} req · native ${String(e.native).padStart(3)} · interactive ${String(e.interactive).padStart(4)} · cron ${String(e.cron).padStart(4)} · last ${e.lastTs ? fmtClock(e.lastTs) : '-'}`);
     }
+    if (!splitMeasurable) {
+        sections.push(
+            `⚠ interactive/cron split NOT MEASURABLE: ${reqInWindow.length} [Request] line(s) cover less than half of the ${ttftInWindow.length} [ttft] response(s) in the window — the [Request] sample is partial, so the per-machine interactive/cron columns below are NOT a measured share (#5175).`
+        );
+    }
     if (machineLines.length > 0) {
         sections.push(`By machine (cron = ua workload/cron; [resp] lines carry no machine=, so counts are request-based):`);
         sections.push(...machineLines);
     }
 
     // Histogram (invariant 1): from max(windowStart, firstLineTs) bucket → NOW, always
-    const buckets = new Map<number, { total: number; native: number; cron: number }>();
-    for (const r of requests) {
-        const b = Math.floor(r.ts / bucketMs) * bucketMs;
-        let e = buckets.get(b);
-        if (!e) { e = { total: 0, native: 0, cron: 0 }; buckets.set(b, e); }
-        e.total++;
-        if (r.handler === 'NativeHandler') e.native++;
-        if (r.workload === 'cron') e.cron++;
-    }
     const histStartBase = Math.max(
         windowStart ?? (parse.firstLineTs ?? now - bucketMs),
         parse.firstLineTs ?? -Infinity
     );
     const histStart = Math.floor(histStartBase / bucketMs) * bucketMs;
-    const rows: string[] = [];
-    const maxCount = Math.max(1, ...[...buckets.values()].map(b => b.total));
-    const scale = Math.max(1, Math.ceil(maxCount / 24));
-    for (let b = histStart; b < now; b += bucketMs) {
-        const e = buckets.get(b);
-        const bar = '#'.repeat(Math.min(24, Math.ceil((e?.total ?? 0) / scale)));
-        rows.push(
-            `  ${fmtClock(b)}-${fmtClock(Math.min(b + bucketMs, now))}  ${bar.padEnd(24)} ${String(e?.total ?? 0).padStart(4)}  (native ${e?.native ?? 0} · cron ${e?.cron ?? 0})`
+    if (histogramFromResponses) {
+        // #5175 — a relay seat (or a window where [Request] lines cover less than half of
+        // the responses): count the [ttft] lines, one per served response. They carry no
+        // machine= nor ua=, so the per-bucket detail is the REQUESTED model as logged.
+        // Follow-up: under a relay verdict each response is classified LOCAL (it closes a
+        // [Request] logged in the corpus) or RELAYED, so a local response is never
+        // labelled "relayed"; outside a relay verdict no relay claim is made.
+        const respBuckets = new Map<number, { total: number; relayed: number; local: number; models: Map<string, number> }>();
+        for (const r of ttftInWindow) {
+            const b = Math.floor(r.ts / bucketMs) * bucketMs;
+            let e = respBuckets.get(b);
+            if (!e) { e = { total: 0, relayed: 0, local: 0, models: new Map() }; respBuckets.set(b, e); }
+            e.total++;
+            if (relayActive) {
+                if (localResponse(r)) e.local++;
+                else e.relayed++;
+            }
+            e.models.set(r.model, (e.models.get(r.model) ?? 0) + 1);
+        }
+        const bucketLabel = (e: { total: number; relayed: number; local: number } | undefined): string => {
+            if (!relayActive || !e || e.total === 0) return '[ttft]';
+            if (e.local === 0) return 'relayed [ttft]';
+            if (e.relayed === 0) return 'local [ttft]';
+            return `mixed [ttft] (local ${e.local}, relayed ${e.relayed})`;
+        };
+        const respMax = Math.max(1, ...[...respBuckets.values()].map(b => b.total));
+        const respScale = Math.max(1, Math.ceil(respMax / 24));
+        const respRows: string[] = [];
+        for (let b = histStart; b < now; b += bucketMs) {
+            const e = respBuckets.get(b);
+            const bar = '#'.repeat(Math.min(24, Math.ceil((e?.total ?? 0) / respScale)));
+            const models = e
+                ? [...e.models.entries()]
+                      .sort((a, c) => c[1] - a[1] || a[0].localeCompare(c[0]))
+                      .slice(0, 4)
+                      .map(([m, n]) => `${m} ${n}`)
+                      .join(', ') + (e.models.size > 4 ? ` (+${e.models.size - 4} more)` : '')
+                : 'none';
+            respRows.push(
+                `  ${fmtClock(b)}-${fmtClock(Math.min(b + bucketMs, now))}  ${bar.padEnd(24)} ${String(e?.total ?? 0).padStart(4)}  (${bucketLabel(e)} — requested model: ${models})`
+            );
+        }
+        const why = relayActive
+            ? ' (relay seat: [Request] lines are absent by construction)'
+            : ' ([Request] lines cover less than half of the [ttft] responses in the window)';
+        const totalClause = relayActive
+            ? `; total ${ttftInWindow.length} response(s) — ${relayedInWindow.length} relayed + ${localInWindow.length} local, equal to the sum of the rows`
+            : `; total ${ttftInWindow.length} response(s), equal to the sum of the rows`;
+        sections.push(
+            `Histogram (bucket=${bucketMinutes}m, 1 # ≈ ${respScale} response(s), counted lines: [ttft] responses of the window — NOT [Request]${why}; model = requested model as logged (the served model lives in the hub logs)${totalClause}${opts.machineFilter ? '; relayed responses carry NO machine=, so the machine filter does not narrow this histogram' : ''}; rendered to now ${fmtClock(now)} — empty trailing buckets are the answer):`
         );
+        sections.push(...respRows);
+    } else {
+        const buckets = new Map<number, { total: number; native: number; cron: number }>();
+        for (const r of requests) {
+            const b = Math.floor(r.ts / bucketMs) * bucketMs;
+            let e = buckets.get(b);
+            if (!e) { e = { total: 0, native: 0, cron: 0 }; buckets.set(b, e); }
+            e.total++;
+            if (r.handler === 'NativeHandler') e.native++;
+            if (r.workload === 'cron') e.cron++;
+        }
+        const rows: string[] = [];
+        const maxCount = Math.max(1, ...[...buckets.values()].map(b => b.total));
+        const scale = Math.max(1, Math.ceil(maxCount / 24));
+        for (let b = histStart; b < now; b += bucketMs) {
+            const e = buckets.get(b);
+            const bar = '#'.repeat(Math.min(24, Math.ceil((e?.total ?? 0) / scale)));
+            rows.push(
+                `  ${fmtClock(b)}-${fmtClock(Math.min(b + bucketMs, now))}  ${bar.padEnd(24)} ${String(e?.total ?? 0).padStart(4)}  (native ${e?.native ?? 0} · cron ${e?.cron ?? 0})`
+            );
+        }
+        sections.push(`Histogram (bucket=${bucketMinutes}m, 1 # ≈ ${scale} req, rendered to now ${fmtClock(now)} — empty trailing buckets are the answer):`);
+        sections.push(...rows);
     }
-    sections.push(`Histogram (bucket=${bucketMinutes}m, 1 # ≈ ${scale} req, rendered to now ${fmtClock(now)} — empty trailing buckets are the answer):`);
-    sections.push(...rows);
 
     return sections.join('\n');
 }
@@ -548,7 +742,9 @@ export function boundOutput(text: string, maxOutputLength: number): string {
     if (histIdx >= 0) {
         let len = text.length;
         for (let i = histIdx + 1; i < lines.length && len > maxOutputLength; i++) {
-            if (lines[i].startsWith('  ') && /  \d+  \(native/.test(lines[i])) {
+            // Request rows carry `(native N · cron M)`; response rows (#5175) carry
+            // `(relayed [ttft] | local [ttft] | mixed [ttft] | [ttft] — requested model: …)`.
+            if (lines[i].startsWith('  ') && /  \d+  \((?:native|relayed \[ttft\]|local \[ttft\]|mixed \[ttft\]|\[ttft\])/.test(lines[i])) {
                 len -= lines[i].length + 1;
                 lines.splice(i, 1);
                 i--;
@@ -571,6 +767,13 @@ const RELAY_TRAIL_TOLERANCE_MS = 120_000;
 // One timestamp is all the probe needs; a small N also keeps docker on the
 // current file — large --tail values fall back to the rotated one (measured).
 const TAIL_PROBE_LINES = 5;
+// #5142 — when `--since` served the ROTATED json-file, re-read the CURRENT file with a
+// bounded `--tail` ladder. Measured 15/12 on po-2024 (claudish-sidecar, journal driver
+// local, max-file 4): --tail 100 → 11 510 B, 300 → 34 923 B, 1 000 → 133 952 B,
+// 5 000 → 0 B, 6 000 → 0 B. The ladder starts at the largest size measured to return
+// lines and steps DOWN until a rung returns something: a single large N (20 000) would
+// have returned an empty corpus and one more UNKNOWN.
+export const TAIL_REREAD_LADDER: readonly number[] = [1000, 300, 100];
 
 // ── Docker exec ────────────────────────────────────────────────────────────
 
@@ -607,6 +810,58 @@ async function discoverClaudishContainers(contextArgs: string[]): Promise<string
         .split('\n')
         .map(l => l.trim())
         .filter(n => n.length > 0 && NAME_RE.test(n) && n.toLowerCase().includes('claudish'));
+}
+
+/**
+ * #5142 — keeps the `docker logs --timestamps` lines whose stamp falls inside the
+ * requested window (`>= windowStart`); a line without a readable stamp is dropped
+ * when a window is set. Pure, so the window filter is testable on its own.
+ */
+export function filterRawLinesToWindow(raw: string[], windowStart: number | null): string[] {
+    if (windowStart === null) return raw;
+    return raw.filter(rawLine => {
+        const m = DOCKER_TS_RE.exec(rawLine.replace(/\r$/, ''));
+        if (!m) return false;
+        const ts = Date.parse(m[1]);
+        return Number.isNaN(ts) || ts >= windowStart;
+    });
+}
+
+/**
+ * #5142 — bounded `--tail` re-read of the CURRENT file, filtered by timestamp on the
+ * requested window. Returns the first CURRENT rung of TAIL_REREAD_LADDER (null when
+ * every rung returned no line, or only lines lagging the probe's current tail). A
+ * lagging rung counts as a FAILED rung (ai-01 follow-up): a large `--tail` can fall
+ * back to the rotated file, and filtering those stale lines to nothing would print a
+ * false "NOMINAL (no output)". `lines` = parsed lines of the tail output, `keptLines` =
+ * those falling inside the requested window.
+ */
+async function readCurrentFileByTail(
+    container: string,
+    contextArgs: string[],
+    windowStart: number | null,
+    probeTs: number | null | undefined
+): Promise<{
+    parse: ClaudishParseResult | null;
+    tailLines: number | null;
+    lines: number;
+    keptLines: number;
+    laggingRungs: { tailLines: number; lastLineTs: number | null }[];
+}> {
+    const laggingRungs: { tailLines: number; lastLineTs: number | null }[] = [];
+    for (const n of TAIL_REREAD_LADDER) {
+        const out = await execDockerLogs([...contextArgs, 'logs', '--timestamps', '--tail', String(n), container]);
+        const raw = out.stdout.split('\n');
+        const all = parseClaudishLogLines(raw);
+        if (all.totalLines === 0) continue;
+        if (probeTs != null && (all.lastLineTs === null || probeTs - all.lastLineTs > ROTATION_TOLERANCE_MS)) {
+            laggingRungs.push({ tailLines: n, lastLineTs: all.lastLineTs });
+            continue;
+        }
+        const parse = parseClaudishLogLines(filterRawLinesToWindow(raw, windowStart));
+        return { parse, tailLines: n, lines: all.totalLines, keptLines: parse.totalLines, laggingRungs };
+    }
+    return { parse: null, tailLines: null, lines: 0, keptLines: 0, laggingRungs };
 }
 
 // ── Tool ───────────────────────────────────────────────────────────────────
@@ -694,13 +949,58 @@ export const claudishTraffic = {
             // or a tail that already lags. A corpus whose last line is recent is served
             // from the current file by construction — nothing to discriminate, no exec.
             let currentTailTs: number | null | undefined;
-            const corpusLagMs = parse.lastLineTs === null ? Infinity : Date.now() - parse.lastLineTs;
+            let effectiveParse = parse;
+            let currentFileRead: CurrentFileRead | undefined;
+            const callNow = Date.now();
+            const windowStart = parseSinceToEpoch(since, callNow);
+            const corpusLagMs = parse.lastLineTs === null ? Infinity : callNow - parse.lastLineTs;
             if (corpusLagMs > ROTATION_TOLERANCE_MS) {
                 const probe = await execDockerLogs(tailProbeCommand(container));
                 const probed = parseClaudishLogLines(probe.stdout.split('\n'));
                 // Absence of a probe stamp is NOT evidence of rotation: leave it undefined
                 // so the report keeps its previous behaviour instead of claiming a fault.
                 currentTailTs = probed.lastLineTs;
+                // #5142 — rotation: docker served the ROTATED file to `--since`. The tool
+                // re-reads the CURRENT file itself (bounded `--tail` ladder, then timestamp
+                // filter on the requested window) instead of returning UNKNOWN with a
+                // `--tail` instruction the schema does not expose.
+                // Follow-up (ai-01): a simply QUIET seat is not rotated. When the probe's
+                // newest line predates the requested window (`since:"2h"`, last line 3 h
+                // old), there is nothing to re-read: the report states that line's age.
+                const probeBeforeWindow =
+                    currentTailTs != null && windowStart !== null && currentTailTs < windowStart;
+                const rotated =
+                    currentTailTs != null &&
+                    !probeBeforeWindow &&
+                    (parse.lastLineTs === null || currentTailTs - parse.lastLineTs > ROTATION_TOLERANCE_MS);
+                if (rotated) {
+                    const read = await readCurrentFileByTail(container, contextArgs, windowStart, currentTailTs);
+                    const lagging = read.laggingRungs.length > 0 ? { laggingRungs: read.laggingRungs } : {};
+                    if (read.parse !== null) {
+                        effectiveParse = read.parse;
+                        currentFileRead = {
+                            tailLines: read.tailLines,
+                            ladder: [...TAIL_REREAD_LADDER],
+                            lines: read.lines,
+                            keptLines: read.keptLines,
+                            failed: false,
+                            command: `docker ${[...contextArgs, 'logs', '--timestamps', '--tail', String(read.tailLines), container].join(' ')}`,
+                            ...lagging,
+                        };
+                        // The corpus now describes the running process: the rotation guard
+                        // (old corpus tail vs probe stamp) must not fire on it.
+                        currentTailTs = undefined;
+                    } else {
+                        currentFileRead = {
+                            tailLines: null,
+                            ladder: [...TAIL_REREAD_LADDER],
+                            lines: 0,
+                            keptLines: 0,
+                            failed: true,
+                            ...lagging,
+                        };
+                    }
+                }
             }
             // Review F1 (#1080): exec may die (60s timeout, 128MB maxBuffer) AFTER a
             // partial stdout — the corpus tail is then missing, which makes any GAP
@@ -710,17 +1010,18 @@ export const claudishTraffic = {
                 ? `⚠ collection INCOMPLETE (exec: ${collected.errMsg.split('\n')[0]}) — tail of the window may be missing; GAP verdict confidence reduced.`
                 : undefined;
             const report = boundOutput(
-                renderTrafficReport(parse, {
+                renderTrafficReport(effectiveParse, {
                     bucketMinutes,
                     since,
                     container,
                     machineFilter: args.machine,
                     command: `docker ${cmdArgs.join(' ')}`,
                     maxOutputLength,
-                    now: Date.now(),
+                    now: callNow,
                     collectionWarning,
                     containerNote,
                     currentTailTs,
+                    currentFileRead,
                 }),
                 maxOutputLength
             );

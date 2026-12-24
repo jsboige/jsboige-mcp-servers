@@ -215,7 +215,7 @@ describe('#3782 (a) — merge deleteSource=false retire la source au niveau jour
     expect(result.success).toBe(true);
     // La marque — pas le DELETE (les lignes restent en base, gel des purges).
     expect(retireCheckedSpy).toHaveBeenCalledTimes(1);
-    expect(retireCheckedSpy).toHaveBeenCalledWith(FORK_KEY, CANONICAL_KEY, 'myia-po-2025:roo-extensions');
+    expect(retireCheckedSpy).toHaveBeenCalledWith(FORK_KEY, CANONICAL_KEY, 'myia-po-2026:roo-extensions');
     expect(pgDeleteCheckedSpy).not.toHaveBeenCalled();
     expect(dualWriteDeleteSpy).not.toHaveBeenCalled();
     // deleteSource gouverne le fichier : la source SURVIT sur disque.
@@ -447,7 +447,7 @@ describe('#3782 (d) — merge deleteSource=true : comportement fichier conservé
     // Le journal passe par la MÊME marque — pas par le DELETE cascade (:657),
     // qui aurait détruit les lignes du fork (gel des purges).
     expect(retireCheckedSpy).toHaveBeenCalledTimes(1);
-    expect(retireCheckedSpy).toHaveBeenCalledWith(FORK_KEY, CANONICAL_KEY, 'myia-po-2025:roo-extensions');
+    expect(retireCheckedSpy).toHaveBeenCalledWith(FORK_KEY, CANONICAL_KEY, 'myia-po-2026:roo-extensions');
     expect(pgDeleteCheckedSpy).not.toHaveBeenCalled();
     expect(dualWriteDeleteSpy).not.toHaveBeenCalled();
     expect(String(result.message)).toContain('marque #3782');

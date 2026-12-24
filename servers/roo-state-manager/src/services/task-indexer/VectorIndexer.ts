@@ -36,6 +36,142 @@ export function loopLog(line: string): void {
     getDefaultLogger().info(line);
 }
 
+/**
+ * #5537 (point 1, decision issuecomment-7925567853): client abort budget for the
+ * final `wait=true` batch, in ms. Default 75 000 — above the engine's own wait
+ * horizon (measured 21/12: `wait_timeout` at ~60.04 s), so the client READS the
+ * engine's answer instead of abandoning the request at `QDRANT_TIMEOUT_MS`
+ * (15 s) and re-sending the same batch while the server still works on it.
+ * Read at call time so tests can set it per-test via env. `0` or an unparsable
+ * value falls back to the default. Reads are untouched (`getQdrantClient()`
+ * without options keeps its own 15 s default; the extended client is only
+ * handed out for a budget strictly above it, #4880).
+ */
+export function waitUpsertBudgetMs(): number {
+    const parsed = Number.parseInt(process.env.QDRANT_WAIT_UPSERT_TIMEOUT_MS ?? '75000', 10);
+    if (!Number.isFinite(parsed) || parsed <= 0) return 75000;
+    return parsed;
+}
+
+/**
+ * #5537 (point 1): explicit engine-side `timeout` for the `wait=true` batch, in
+ * SECONDS (integer — the REST route parses `?timeout=` as
+ * `Option<DurationSeconds<String>>`, `src/common/update.rs:42-43` in v1.20.2).
+ * With a user-supplied timeout the engine answers `200 {status: "wait_timeout"}`
+ * when its wait horizon is reached, instead of the `Timeout` error path
+ * (`lib/collection/src/collection/point_ops.rs:269-283`: `is_user_timeout =
+ * timeout.is_some()`); `wait_timeout` is retryable, never permanent (point IDs
+ * are deterministic, so a re-upsert is harmless).
+ * Half the client budget, floored — 37 s at the 75 s default: below the
+ * engine's ~60 s horizon AND below the client abort, so the engine's own
+ * answer is the one that arrives first. Minimum 1 s (the route rejects 0).
+ */
+export function waitUpsertEngineTimeoutSeconds(): number {
+    return Math.max(1, Math.floor(waitUpsertBudgetMs() / 2000));
+}
+
+/** Class of a failed upsert batch, for the durable per-batch line (#5537 point 2). */
+export type UpsertBatchErrorClass =
+    | 'client_timeout'
+    | 'wait_timeout'
+    | 'connection_reset'
+    | 'http'
+    | 'unknown';
+
+/**
+ * #5537 (point 2): typed class for a rejected upsert. Structural signals first
+ * (`.name` of the client's own timeout wrapper, `.status` — the `ApiError` the
+ * client raises for 400/408/503 carries it, MEASURED 22/12 — socket codes),
+ * message substring LAST — a `QdrantClientTimeoutError` whose message is "This
+ * operation was aborted" must class `client_timeout`.
+ * `wait_timeout` is passed by its own call site (it arrives as a RESOLVED 200,
+ * not an error); this classifier only sees rejections.
+ */
+export function classifyUpsertError(error: any): UpsertBatchErrorClass {
+    const name = error?.name;
+    const code = error?.code ?? error?.cause?.code;
+    const status = upsertErrorHttpStatus(error);
+    if (name === 'QdrantClientTimeoutError') return 'client_timeout';
+    if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ETIMEDOUT') return 'connection_reset';
+    if (typeof status === 'number' && Number.isFinite(status)) return 'http';
+    const msg = String(error?.message ?? '').toLowerCase();
+    if (msg.includes('socket hang up') || msg.includes('connection reset')) return 'connection_reset';
+    if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('operation was aborted')) {
+        return 'client_timeout';
+    }
+    return 'unknown';
+}
+
+/**
+ * #5537 (point 2): ONE durable line per FAILED upsert batch — not per task.
+ * `console.*` goes to the MCP host's stderr, which Claude Code does NOT
+ * journal (measured 21/12 on po-2026: 0 `[safeQdrantUpsert]` line persisted),
+ * so the engine-side 400/408 bodies and the per-type failure counts were
+ * unreadable on every seat. `loopLog` writes `roosync-YYYYMMDD.log`.
+ *
+ * Fields: class / batch duration / points / attempt / HTTP status / the first
+ * ≤ 200 bytes of the response body when there is one. NO URL (the Qdrant URL
+ * can carry credentials) and no payload — the body snippet is bounded and the
+ * point dump is deliberately not repeated here.
+ */
+function upsertBatchFailureLine(args: {
+    cls: UpsertBatchErrorClass;
+    durationMs: number;
+    points: number;
+    attempt: number;
+    maxAttempts: number;
+    batchIndex: number;
+    totalBatches: number;
+    wait: boolean;
+    status?: number;
+    body?: string;
+}): string {
+    const statusField = typeof args.status === 'number' ? ` http_status=${args.status}` : '';
+    const bodyField = args.body ? ` body=${JSON.stringify(args.body.slice(0, 200))}` : '';
+    return `[#5537-upsert-fail] class=${args.cls} batch=${args.batchIndex + 1}/${args.totalBatches}`
+        + ` attempt=${args.attempt}/${args.maxAttempts} points=${args.points} wait=${args.wait}`
+        + ` duration_ms=${args.durationMs}${statusField}${bodyField}`;
+}
+
+/**
+ * HTTP status of a rejected upsert, whichever shape the client used. MEASURED
+ * 22/12 against `@qdrant/js-client-rest@1.20.0` with a fake HTTP server: a 400,
+ * a 408 and a 503 all reject with an `ApiError` carrying `.status` and `.data`
+ * (the response body — the 99-byte body of #5537); `.name` is a plain "Error".
+ * `QdrantClientUnexpectedResponseError` (status only in its message,
+ * `dist/esm/errors.js`) and the test doubles' `.response.status` are kept as
+ * fallbacks.
+ */
+export function upsertErrorHttpStatus(error: any): number | undefined {
+    const direct = error?.status ?? error?.response?.status;
+    if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+    if (typeof error?.message === 'string') {
+        const m = /^Unexpected Response:\s*(\d{3})/.exec(error.message);
+        if (m) return Number.parseInt(m[1], 10);
+    }
+    return undefined;
+}
+
+/** Bounded, credential-free body snippet of a rejected upsert (#5537 point 2). */
+function upsertErrorBodySnippet(error: any): string | undefined {
+    // MEASURED 22/12: the client's `ApiError` puts the raw response body in
+    // `.data` (object for a JSON response, string otherwise) — this is the
+    // 99-byte body that no side could capture before.
+    const data = error?.data ?? error?.response?.data;
+    if (data !== undefined && data !== null) {
+        try { return typeof data === 'string' ? data : JSON.stringify(data); } catch { return String(data); }
+    }
+    // Fallback shape: `QdrantClientUnexpectedResponseError` embeds the body in
+    // its message ("Unexpected Response: 400 (Bad Request)\nRaw response
+    // content:\n{…}", truncated by the client itself at MAX_CONTENT = 200).
+    if (typeof error?.message === 'string' && /^Unexpected Response:/.test(error.message)) {
+        const idx = error.message.indexOf('\n');
+        if (idx >= 0) return error.message.slice(idx + 1);
+        return error.message;
+    }
+    return undefined;
+}
+
 /** Configurable batch size for Qdrant upserts (was hardcoded to 1 for debug) */
 const INDEXING_BATCH_SIZE = Math.max(1, parseInt(process.env.INDEXING_BATCH_SIZE || '50', 10) || 50);
 
@@ -670,6 +806,15 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
         // wait=true seulement sur le dernier batch pour garantir indexation
         const shouldWait = isLastBatch;
 
+        // #5537 (point 1): the final `wait=true` batch must OUTLAST the engine's
+        // own wait horizon, otherwise the client aborts at 15 s and re-sends the
+        // same batch while the server is still processing the previous one.
+        // The other batches keep the read budget (wait=false answers at once).
+        const batchBudgetMs = shouldWait ? waitUpsertBudgetMs() : undefined;
+        const batchClient = shouldWait
+            ? getQdrantClient({ timeoutMs: batchBudgetMs })
+            : getQdrantClient();
+
         let attempt = 0;
         let batchSuccess = false;
 
@@ -687,12 +832,47 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
                     console.log(`🔍 [safeQdrantUpsert] Sample Vector Length: ${Array.isArray(sample.vector) ? sample.vector.length : 'Not array'}`);
                 }
 
-                await getQdrantClient().upsert(COLLECTION_NAME, {
+                const upsertResult = await batchClient.upsert(COLLECTION_NAME, {
                     wait: shouldWait,
                     points: batch,
+                    // #5537: only the wait=true batch carries an explicit engine
+                    // timeout (seconds) — shorter than the client budget, so the
+                    // engine answers wait_timeout instead of leaving the client
+                    // to abort blindly.
+                    ...(shouldWait ? { timeout: waitUpsertEngineTimeoutSeconds() } : {}),
                 });
 
                 const attemptDuration = Date.now() - attemptStartTime;
+
+                // #5537 (point 1): `wait_timeout` is a RESOLVED 200, not an error
+                // — "queued, not acknowledged" (UpdateStatus in the client
+                // schema). Treating it as a success would silently record the
+                // window as indexed while the write is still pending; treat it
+                // as a RETRYABLE batch failure (point IDs are deterministic, so
+                // re-upserting is harmless). Permanent-failure handling (400)
+                // is unchanged.
+                if (shouldWait && (upsertResult as any)?.status === 'wait_timeout') {
+                    attempt++;
+                    loopLog(upsertBatchFailureLine({
+                        cls: 'wait_timeout',
+                        durationMs: attemptDuration,
+                        points: batch.length,
+                        attempt,
+                        maxAttempts: MAX_RETRY_ATTEMPTS,
+                        batchIndex: batchIdx,
+                        totalBatches,
+                        wait: shouldWait,
+                        status: 200,
+                        body: (() => { try { return JSON.stringify(upsertResult); } catch { return String(upsertResult); } })(),
+                    }));
+                    if (attempt >= MAX_RETRY_ATTEMPTS) {
+                        recordFailure();
+                        return false;
+                    }
+                    const delay = RETRY_DELAY_MS * Math.pow(2, attempt - 1);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    continue;
+                }
 
                 batchSuccess = true;
 
@@ -707,6 +887,21 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
                 attempt++;
                 const attemptDuration = Date.now() - attemptStartTime;
 
+                // #5537 (point 2): durable per-batch line BEFORE any return, so
+                // the failure is on disk whichever branch takes the batch out.
+                loopLog(upsertBatchFailureLine({
+                    cls: classifyUpsertError(error),
+                    durationMs: attemptDuration,
+                    points: batch.length,
+                    attempt,
+                    maxAttempts: MAX_RETRY_ATTEMPTS,
+                    batchIndex: batchIdx,
+                    totalBatches,
+                    wait: shouldWait,
+                    status: upsertErrorHttpStatus(error),
+                    body: upsertErrorBodySnippet(error),
+                }));
+
                 // 📊 LOGGING CRITIQUE - Erreurs détaillées
                 console.error(`❌ [safeQdrantUpsert] ÉCHEC batch ${batchIdx + 1}/${totalBatches}, tentative ${attempt}/${MAX_RETRY_ATTEMPTS} après ${attemptDuration}ms`);
                 console.error(`🔍 [safeQdrantUpsert] Type erreur: ${error?.constructor?.name || 'Unknown'}`);
@@ -720,7 +915,12 @@ export async function safeQdrantUpsert(points: PointStruct[], failureContext?: U
                 }
 
                 // 🚨 FIX CRITIQUE: Ne JAMAIS retry les erreurs HTTP 400 (Bad Request)
-                const httpStatus = error?.response?.status || error?.status;
+                // #5537: read the status through the same helper as the durable
+                // line, so a client shape that only carries it in the message
+                // (QdrantClientUnexpectedResponseError) is still classed 400 —
+                // previously such an error fell through to the 3 transient
+                // retries of a bad payload.
+                const httpStatus = upsertErrorHttpStatus(error);
                 if (httpStatus === 400) {
                     // #2209: HTTP 400 is a permanent error (bad payload), NOT a transient failure.
                     // Don't trip the circuit breaker — it would block all subsequent indexing.

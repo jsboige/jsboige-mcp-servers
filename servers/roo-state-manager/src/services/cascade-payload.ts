@@ -13,8 +13,10 @@
  * Chaque règle de grammaire est calquée sur `packages/cli/src/fork/failover.ts`
  * (le code qui lit `CLAUDISH_FAILOVER_*` au boot du proxy Claudish) :
  *
- *  - `splitSteps` (labels/directions/notes) : split sur '>' puis FILTRE les
+ *  - `splitSteps` (labels/directions) : split sur '>' puis FILTRE les
  *    vides → une valeur SCALAIRE n'atteint que le STEP 0. Pas de diffusion.
+ *  - `splitStepNotes` (claudish `34941b09`) : split sur '>' SANS filtrer → la
+ *    NOTE est POSITIONNELLE, `>luna` appartient au step 1.
  *  - `parseStepResets` : split sur '>' SANS filtrer → le RESET est
  *    POSITIONNEL (une case vide compte), et c'est une date ISO par step.
  *  - `splitStepClass` : le suffixe `!own` est une CLASSE, pas une partie du
@@ -223,14 +225,14 @@ export function parseCascadeCanon(text: string): { payload: CascadePayload | nul
                 continue;
             }
             draft[flag] = true;
-            if (key === 'RESET') {
-                // `parseStepResets` : les cases VIDES comptent (position), on ne
-                // filtre donc rien ici.
-                draft.resets = value.split('>').map(s => s.trim());
+            if (key === 'RESET' || key === 'NOTE') {
+                // `parseStepResets` / `splitStepNotes` : les cases VIDES
+                // comptent (position), on ne filtre donc rien ici.
+                draft[key === 'RESET' ? 'resets' : 'notes'] = value.split('>').map(s => s.trim());
             } else {
                 // `splitSteps` : on filtre les fragments vides — une valeur
                 // scalaire n'atteint donc que le step 0.
-                draft[key === 'LABEL' ? 'labels' : key === 'DIRECTION' ? 'directions' : 'notes'] =
+                draft[key === 'LABEL' ? 'labels' : 'directions'] =
                     value.split('>').map(s => s.trim()).filter(s => s.length > 0);
             }
             continue;
@@ -357,7 +359,7 @@ export function parseCascadeCanon(text: string): { payload: CascadePayload | nul
                 ...(draft.classes[i] ? { class: draft.classes[i] as 'own' } : {}),
                 label,
                 direction,
-                ...(note !== undefined ? { note } : {}),
+                ...(note ? { note } : {}),
                 ...(resetAt !== undefined ? { resetAt } : {}),
             };
         });

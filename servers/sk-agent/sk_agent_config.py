@@ -33,6 +33,7 @@ try:
     # see a clear error if they explicitly invoke the schema validator.
     from sk_agent_schemas import (
         SCHEMA_VERSION,
+        coerce_auto_invoke_attempts as _coerce_auto_invoke_attempts,
         validate_config_payload as _validate_payload_via_pydantic,
     )
     _HAS_PYDANTIC_SCHEMA = True
@@ -43,6 +44,9 @@ except ImportError:  # pragma: no cover - exercised only when pydantic missing
 # #4712: per-model capacity gate parser (module has no config dependency,
 # imported here so ModelConfig.from_dict can validate at parse time).
 from sk_agent_capacity_gate import parse_capacity_gate
+
+# #5673: seat-local .env beside the config fills the variables it names.
+from sk_agent_dotenv import load_config_dotenv
 
 # #4755 W2.4: runtime/container validators shared with sk_agent_schemas so
 # the dataclass facade and the Pydantic layer cannot drift (#1773 review).
@@ -412,6 +416,20 @@ class ModelConfig:
     # models stay up.
     max_retries: int | None = None
     max_retries_error: str | None = None
+    # #5531: model id to replay the call on ONCE when the hub refuses a
+    # no-failover request (HTTP 429 carrying `[No-failover refusal]`).
+    # Empty (the default) keeps the legacy behaviour: the refusal reaches
+    # the caller as an error. Serialized only when set.
+    fallback_model: str = ""
+    # ms#2327 review: WHY a deliberately disabled model is off — e.g. the
+    # engine behind the route no longer accepts images. Empty (the default)
+    # keeps the legacy disabled-model behaviour exactly: warn and fall
+    # through. A non-empty reason opts into the typed ModelDisabledError
+    # refusal (sk_agent.py), so a caller asking for this model — or the
+    # default vision agent citing it — learns WHY instead of being answered
+    # by another model under the requested name. Serialized only when set.
+    disabled_reason: str = ""
+
     @classmethod
     def from_dict(cls, data: dict) -> ModelConfig:
         raw_headers = data.get("default_headers")
@@ -472,6 +490,12 @@ class ModelConfig:
             default_headers_error=headers_error,
             max_retries=retries,
             max_retries_error=retries_error,
+            fallback_model=(
+                data.get("fallback_model").strip()
+                if isinstance(data.get("fallback_model"), str)
+                else ""
+            ),
+            disabled_reason=data.get("disabled_reason", ""),
         )
 
     def to_dict(self) -> dict:
@@ -510,6 +534,10 @@ class ModelConfig:
             d["max_retries"] = self.max_retries  # rejected: kept verbatim
         elif self.max_retries is not None:
             d["max_retries"] = self.max_retries
+        if self.fallback_model:
+            d["fallback_model"] = self.fallback_model
+        if self.disabled_reason:
+            d["disabled_reason"] = self.disabled_reason
         return d
 
     def resolve_api_key(self) -> str:
@@ -530,7 +558,7 @@ class McpConfig:
     env: dict[str, str] = field(default_factory=dict)
     risk_class: str = "read"  # see #3408: ToolRiskClass
     allowed_capabilities: list[str] = field(default_factory=list)
-    # None -> DEFAULT_MCP_CONNECT_TIMEOUT_S in sk_agent (bound handshake,
+    # None -> SK_AGENT_MCP_CONNECT_TIMEOUT_S, else 30 s (mcp_connect_timeout_s in sk_agent;
     # po-203 finding: a spawned-but-silent server otherwise hangs forever)
     connect_timeout_s: float | None = None
     # #4741: runtimes that serve this plugin. None (or empty) = every
@@ -871,6 +899,19 @@ ConversationType = Literal[
 ]
 
 
+def _parse_auto_invoke_attempts(value: Any) -> int | None:
+    """Parse the #5514 auto-invoke cap with the schema's own field rules (#5577).
+
+    ``validate_config`` and ``ConversationConfig.from_dict`` must give the
+    same verdict: the same lax coercion (``"2"``, ``2.0``, ``"2.0"`` -> ``2``)
+    and the same bounds (1..10_000). Without pydantic the historical
+    ``int()`` conversion is kept.
+    """
+    if _HAS_PYDANTIC_SCHEMA:
+        return _coerce_auto_invoke_attempts(value)
+    return None if value is None else int(value)
+
+
 @dataclass
 class ConversationConfig:
     """A multi-agent conversation preset."""
@@ -891,6 +932,11 @@ class ConversationConfig:
     # typed `truncated` error, not a turn waited out to the timeout.
     max_tokens: int | None = None
     inline_agents: list[AgentConfig] = field(default_factory=list)
+    # Set when this entry was REJECTED at parse time (#5577, same isolation
+    # as agents #1748): the conversation stays in the list so ``run`` can
+    # refuse it by name instead of failing the whole config load. Never
+    # serialized — a rejected entry is not a valid entry.
+    config_error: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict) -> ConversationConfig:
@@ -901,12 +947,12 @@ class ConversationConfig:
             type=data.get("type", "sequential"),
             agents=data.get("agents", []),
             max_rounds=data.get("max_rounds", 10),
-            # The schema coerces a quoted "2"; the loader must too, or the
-            # first capped turn raises on `rounds >= limit` (int vs str).
-            max_auto_invoke_attempts=(
-                None
-                if data.get("max_auto_invoke_attempts") is None
-                else int(data["max_auto_invoke_attempts"])
+            # roo-extensions#5577: one reading with the schema — same
+            # coercion and bounds as ConversationPreset.max_auto_invoke_attempts.
+            # A value the schema rejects raises ValueError here and
+            # _parse_conversation_at isolates the conversation.
+            max_auto_invoke_attempts=_parse_auto_invoke_attempts(
+                data.get("max_auto_invoke_attempts")
             ),
             max_tokens=(
                 None if data.get("max_tokens") is None else int(data["max_tokens"])
@@ -1422,6 +1468,10 @@ def load_config(path: str | None = None) -> SKAgentConfig:
         log.warning("Config not found at %s, using defaults", config_path)
         return SKAgentConfig()
 
+    # #5673: the keys live in the .env beside the config; variables already
+    # exported keep priority, no .env means nothing changes.
+    load_config_dotenv(config_path)
+
     with open(config_path, encoding="utf-8") as f:
         raw = json.load(f)
 
@@ -1447,7 +1497,9 @@ def _parse_config(raw: dict) -> SKAgentConfig:
     letting that propagate out of ``load_config`` takes down every agent on
     the seat over one typo. The rejected entry stays in the list carrying
     ``config_error`` so ``call_agent`` can name it explicitly, while the
-    other agents keep working.
+    other agents keep working. Conversations get the same isolation
+    (#5577): a rejected entry keeps its id with ``config_error`` and
+    ``ConversationRunner.run`` refuses it by name.
     """
     models = []
     for model_raw in raw.get("models", []):
@@ -1484,7 +1536,8 @@ def _parse_config(raw: dict) -> SKAgentConfig:
         for index, entry in enumerate(raw.get("agents", []))
     ]
     conversations = [
-        ConversationConfig.from_dict(c) for c in raw.get("conversations", [])
+        _parse_conversation_at(index, entry)
+        for index, entry in enumerate(raw.get("conversations", []))
     ]
 
     return SKAgentConfig(
@@ -1549,6 +1602,30 @@ def _parse_agent_at(index: int, entry: Any) -> AgentConfig:
             exc,
         )
         return AgentConfig(id=agent_id or "", config_error=str(exc))
+
+
+def _parse_conversation_at(index: int, entry: Any) -> ConversationConfig:
+    """Parse one conversation entry; a rejected entry becomes an inert placeholder.
+
+    Same isolation as ``_parse_agent_at`` (#1748) for agents and
+    ``_parse_mcp_at`` for MCPs: a malformed conversation (roo-extensions#5577,
+    e.g. ``max_auto_invoke_attempts: 0`` or ``"deux"``) used to raise out of
+    ``load_config`` and take down the whole seat. The placeholder keeps the
+    id so ``ConversationRunner.run`` can refuse THAT conversation by name
+    while the other conversations and every agent keep working.
+    """
+    try:
+        return ConversationConfig.from_dict(entry)
+    except (ValueError, TypeError, AttributeError) as exc:
+        conv_id = entry.get("id") if isinstance(entry, dict) else None
+        log.error(
+            "conversations[%d] '%s' rejected: %s — this conversation will refuse "
+            "to run; the other conversations stay usable",
+            index,
+            conv_id,
+            exc,
+        )
+        return ConversationConfig(id=conv_id or "", config_error=str(exc))
 
 
 def save_config(config: SKAgentConfig, path: str | None = None) -> None:

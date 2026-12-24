@@ -170,6 +170,61 @@ def _truncated(
     return CompletionTruncated(str(name), _completion_usage(response), max_tokens)
 
 
+class EmptyCompletion(RuntimeError):
+    """A turn's completion produced nothing at all (#5531).
+
+    Hub log 21/12 22:48Z -> 22/12 20:26Z: 38 of the 66 thinking-off sk-agent
+    completions the hub failed over to k3.1-pro ended `end_turn` with
+    `output_tokens: 0` — HTTP 200, no text, no tool call. That completion is
+    a failed round, never a response: once its recovery turn answers the
+    same way, the turn fails typed instead of handing "" to the next agent
+    or returning it as the answer.
+    """
+
+    def __init__(
+        self,
+        agent: str,
+        usage: dict[str, int] | None = None,
+        stage: str = "first",
+    ):
+        self.agent = agent
+        self.usage = usage
+        self.stage = stage
+        details = ["completion_tokens=0", "no tool call"]
+        if stage == "recovery":
+            details.append("after recovery")
+        if usage is not None and usage.get("prompt_tokens") is not None:
+            details.append(f"prompt_tokens={usage['prompt_tokens']}")
+        super().__init__(
+            f"agent '{agent}' completion produced no output "
+            f"({', '.join(details)})"
+        )
+
+
+def _zero_output(
+    response: Any, fallback_agent: str, stage: str = "first"
+) -> EmptyCompletion | None:
+    """The typed error for a completion with zero output tokens, else None.
+
+    Measured shape (#5531): finish_reason stop, HTTP 200, `output_tokens: 0`,
+    no text and no tool call. Only a MEASURED zero is classified — a response
+    without usage metadata (or a provider that does not report it) keeps the
+    legacy empty-text path. A completion carrying a tool call or a text is not
+    empty output, whatever its usage says (a provider that reports the prompt
+    alone reads as zero here).
+    """
+    if response is None or str(getattr(response, "content", None) or "").strip():
+        return None
+    items = getattr(response, "items", None) or []
+    if any(isinstance(item, FunctionCallContent) for item in items):
+        return None
+    usage = _completion_usage(response)
+    if usage is None or usage.get("completion_tokens") != 0:
+        return None
+    name = getattr(response, "name", None) or fallback_agent
+    return EmptyCompletion(str(name), usage, stage)
+
+
 def _apply_max_tokens(settings: Any, max_tokens: int | None) -> int | None:
     """Bound a turn's output budget by the conversation's ceiling (#5514).
 
@@ -294,6 +349,9 @@ async def _invoke_turn(
     )
     if fail_fast and truncation is not None:
         raise truncation
+    empty = _zero_output(last_response, getattr(agent, "name", "") or "", "recovery")
+    if empty is not None:
+        raise empty
     return text
 
 
@@ -437,7 +495,8 @@ class ConversationRunner:
         sk_agents: dict[str, ChatCompletionAgent],
         agent_factory: Callable[[str], Awaitable[ChatCompletionAgent | None]] | None = None,
         spec_agent_builder: Callable[[AgentConfig], Awaitable[ChatCompletionAgent | None]] | None = None,
-        pre_flight: Callable[[ConversationConfig], Awaitable[dict[str, Any] | None]] | None = None,
+        pre_flight: Callable[[ConversationConfig, str], Awaitable[dict[str, Any] | None]] | None = None,
+        header_capture: Any | None = None,
     ):
         """
         Args:
@@ -449,17 +508,26 @@ class ConversationRunner:
                 agents that pin a model or carry their own MCPs (reuses the
                 manager's shared pools).
             pre_flight: Async refusal seam (#4742 P-b3) consulted after
-                agent resolution, before ANY model call: returns a typed
+                agent resolution, before ANY model call: called as
+                pre_flight(conv_config, model_override) — returns a typed
                 refusal dict (capacity gate / rate limit) or None to run.
-                Covers the conversation's configured agents' models;
-                inline spec agents extending unbounded presets are the
+                The capacity gate judges the model that will actually
+                answer: the pinned one when options.model is set (#5514).
+                Inline spec agents extending unbounded presets are the
                 spec path's own concern.
+            header_capture: (capture_factory, fold) pair (#5514), supplied by
+                sk_agent — importing it here would be circular. The factory
+                returns a (capture, token) scope set around the whole
+                conversation; fold(capture, result) adds the served-model and
+                failover fields to its envelope. None keeps the capture-free
+                path (tests, standalone use).
         """
         self.config = config
         self.sk_agents = sk_agents
         self._agent_factory = agent_factory
         self._spec_agent_builder = spec_agent_builder
         self._pre_flight = pre_flight
+        self._header_capture = header_capture
 
     def list_conversations(self) -> list[dict]:
         """List available conversation presets."""
@@ -480,7 +548,7 @@ class ConversationRunner:
         return result
 
     def _describe_conversation(self, conv: ConversationConfig) -> dict:
-        return {
+        info = {
             "id": conv.id,
             "description": conv.description,
             "type": conv.type,
@@ -489,6 +557,10 @@ class ConversationRunner:
             "max_auto_invoke_attempts": conv.max_auto_invoke_attempts,
             "max_tokens": conv.max_tokens,
         }
+        err = getattr(conv, "config_error", None)
+        if isinstance(err, str) and err:
+            info["config_error"] = err
+        return info
 
     async def run(
         self,
@@ -502,7 +574,7 @@ class ConversationRunner:
         Args:
             prompt: The task/question for the agents.
             conversation_id: ID of the conversation preset to run.
-            options: Override options (max_rounds, etc.).
+            options: Override options (max_rounds, model, etc.).
             conversation_spec: Optional à la carte composition spec (#3407),
                 validated with Pydantic then merged over its base preset
                 (spec.extends > conversation_id > blank base).
@@ -535,6 +607,9 @@ class ConversationRunner:
                         "error": f"conversation_spec base '{base_id}' not found",
                         "details": [f"available conversations: {available}"],
                     }
+                rejected = self._config_error_gate(base_conv)
+                if rejected is not None:
+                    return rejected
             try:
                 conv_config = resolve_conversation_spec(self.config, spec, base_conv)
             except SpecError as exc:
@@ -551,6 +626,9 @@ class ConversationRunner:
                 return {
                     "error": f"Conversation '{conversation_id}' not found. Available: {available}"
                 }
+            rejected = self._config_error_gate(conv_config)
+            if rejected is not None:
+                return rejected
 
         max_rounds = options.get("max_rounds", conv_config.max_rounds)
         if spec_applied:
@@ -571,8 +649,52 @@ class ConversationRunner:
                 }
             max_rounds = max(1, min(max_rounds, MAX_CONVERSATION_ROUNDS))
 
+        # #5514: options.model is honoured — review_pr's docstring advertises
+        # it since #1587 but no conversation ever read it, so a caller pinning
+        # a model (a no-thinking entry) measured the default instead. The run
+        # resolves pinned copies of its agents (see _resolve_pinned_agents);
+        # the shared instances and conv_config are never mutated. An unknown
+        # id is a typed refusal, never a silent fallback.
+        model_override = ""
+        if "model" in options:
+            raw_model = options["model"]
+            if not isinstance(raw_model, str) or not raw_model.strip():
+                return {
+                    "error": (
+                        "options.model must be a non-empty string "
+                        f"(got {type(raw_model).__name__})"
+                    ),
+                    "error_code": "invalid_options_model",
+                }
+            model_override = raw_model.strip()
+            model_cfg = self.config.get_model(model_override)
+            # A disabled entry is refused as typed as an unknown one: left
+            # through, it produced an empty agent list and an untyped
+            # "No agents available" that named no cause.
+            if model_cfg is None or not getattr(model_cfg, "enabled", True):
+                # disabled_reason: why the entry is off, when the config says it.
+                reason = getattr(model_cfg, "disabled_reason", "")
+                return {
+                    "error": (
+                        f"options.model '{model_override}' not found or disabled"
+                        + (f": {reason}" if reason else "")
+                    ),
+                    "error_code": "invalid_options_model",
+                    "details": [
+                        "available models: "
+                        + ", ".join(
+                            m.id
+                            for m in self.config.models
+                            if getattr(m, "enabled", True)
+                        )
+                    ],
+                }
+
         # Resolve agents for this conversation (async: may trigger lazy creation)
-        agents = await self._resolve_conversation_agents(conv_config)
+        if model_override:
+            agents = await self._resolve_pinned_agents(conv_config, model_override)
+        else:
+            agents = await self._resolve_conversation_agents(conv_config)
         if not agents:
             return {"error": f"No agents available for conversation '{conv_config.id}'"}
 
@@ -580,10 +702,50 @@ class ConversationRunner:
         # as call_agent — capacity gate per distinct model, rate limit per
         # agent — before any model call is issued.
         if self._pre_flight is not None:
-            refusal = await self._pre_flight(conv_config)
+            # #5514: pass the pin — the gate must judge the model that
+            # answers, not the configured one the pin replaced (NanoClaw
+            # P2-1 on ms#2332: a saturated pinned model passed ungated, a
+            # saturated declared model refused a run that never used it).
+            refusal = await self._pre_flight(conv_config, model_override)
             if refusal is not None:
                 return refusal
 
+        # #5514: per-conversation capture scope, the counterpart of the per-call
+        # scope call_agent sets. The pooled OpenAI clients' httpx response hook
+        # reads a ContextVar, so every completion of the turns below lands in
+        # THIS conversation's capture. Opened after the pre-dispatch gates: a
+        # refusal makes no model call and has nothing to report. The token
+        # reset is owned by the factory's returned scope.
+        header_scope = self._header_capture[0]() if self._header_capture else None
+        try:
+            result = await self._run_turns(
+                prompt, agents, conv_config, max_rounds, spec_applied, header_scope
+            )
+            if model_override and isinstance(result, dict):
+                # Same contract as call_agent's model_override: the envelope
+                # names what the caller pinned, in model_override and in the
+                # conversation's models (models_used feeds review_pr's
+                # model_used — the entry asked for IS the pinned one). A
+                # failed run names the pin too: it is part of its diagnosis.
+                result["model_override"] = model_override
+                if "error" not in result:
+                    result["models_used"] = [model_override]
+            return result
+        finally:
+            if header_scope is not None:
+                self._header_capture[2](header_scope[1])
+
+    async def _run_turns(
+        self,
+        prompt: str,
+        agents: list[ChatCompletionAgent],
+        conv_config: ConversationConfig,
+        max_rounds: int,
+        spec_applied: bool,
+        header_scope: Any,
+    ) -> dict[str, Any]:
+        """Run the resolved conversation; fold the captured headers on every
+        outcome — a truncated or failed review still names who answered."""
         # Build and run the group chat
         try:
             if conv_config.type == "concurrent":
@@ -604,19 +766,29 @@ class ConversationRunner:
             # typed and branchable, returned when its turn ends (a concurrent
             # conversation: once all its agents settle) instead of being
             # waited out until the 300 s timeout.
-            payload: dict[str, Any] = {
+            result = {
                 "error": str(e),
                 "error_code": "truncated",
                 "truncated_agent": e.agent,
             }
             if e.usage is not None:
-                payload["usage"] = e.usage
+                result["usage"] = e.usage
             if e.max_tokens is not None:
-                payload["max_tokens"] = e.max_tokens
-            return payload
+                result["max_tokens"] = e.max_tokens
+        except EmptyCompletion as e:
+            # #5531: a completion with completion_tokens=0 and no tool call is
+            # a failed round, never a response — typed and returned with the
+            # agent that produced it and the usage of the dead completion.
+            result = {
+                "error": str(e),
+                "error_code": "empty_model_response",
+                "empty_agent": e.agent,
+            }
+            if e.usage is not None:
+                result["usage"] = e.usage
         except Exception as e:
             log.exception("Conversation '%s' failed", conv_config.id)
-            return {"error": str(e)}
+            result = {"error": str(e)}
 
         if spec_applied and "error" not in result:
             result["conversation_spec_applied"] = True
@@ -627,6 +799,15 @@ class ConversationRunner:
             # #5514: the conversation's models, in declared agent order —
             # the conversation counterpart of call_agent's model_used.
             result["models_used"] = self._conversation_models(conv_config)
+        if header_scope is not None:
+            # #5514: fold the headers the conversation's completions actually
+            # carried — served_model, failover_notice. Runs on error results
+            # too: a truncated or timed-out review still names who answered.
+            # The fold never substitutes a value for an absent header.
+            try:
+                self._header_capture[1](header_scope[0], result)
+            except Exception:
+                log.exception("claudish capture: fold failed, envelope kept bare")
         return result
 
     def _conversation_models(self, conv_config: ConversationConfig) -> list[str]:
@@ -666,6 +847,28 @@ class ConversationRunner:
 
         # Check built-in presets
         return PRESETS.get(cid)
+
+    def _config_error_gate(
+        self, conv_config: ConversationConfig
+    ) -> dict[str, Any] | None:
+        """Refuse a conversation whose config entry was rejected at parse (#5577).
+
+        ``_parse_config`` isolates a malformed conversation instead of failing
+        the whole load (same pattern as agents, #1748), so the entry stays in
+        the list — and must never run. Naming the rejected conversation keeps
+        the blast radius at "this conversation".
+        """
+        err = getattr(conv_config, "config_error", None)
+        if not isinstance(err, str) or not err:
+            return None
+        return {
+            "error": (
+                f"conversation '{conv_config.id}' is not runnable: its "
+                f"configuration entry was rejected ({err})"
+            ),
+            "config_error": True,
+            "conversation_id": conv_config.id,
+        }
 
     async def _resolve_conversation_agents(
         self,
@@ -738,29 +941,83 @@ class ConversationRunner:
 
         return [self._with_model_budget(a) for a in agents]
 
+    async def _resolve_pinned_agents(
+        self,
+        conv_config: ConversationConfig,
+        pin_model: str,
+    ) -> list[ChatCompletionAgent]:
+        """Resolve the conversation's agents pinned on `pin_model` (#5514).
+
+        Used only by options.model: each agent is rebuilt as an ephemeral
+        copy on the pinned model through the spec builder (its own kernel and
+        the pinned model's service), so the shared instances every other
+        conversation reuses keep their own model. The agent's identity —
+        system prompt, MCPs — comes from its top-level config when it has
+        one, else from its inline definition.
+        """
+        inline_map = {a.id: a for a in conv_config.inline_agents}
+        agents = []
+        for agent_id in conv_config.agents:
+            cfg = self.config.get_agent(agent_id) or inline_map.get(agent_id)
+            if cfg is None:
+                # Same rule as the unpinned path: an unknown agent is warned
+                # about and skipped, never replaced by a generic empty-prompt
+                # agent that silently joins the run (NanoClaw P3-2).
+                log.warning(
+                    "Agent '%s' not found for conversation '%s'",
+                    agent_id,
+                    conv_config.id,
+                )
+                continue
+            pinned = copy.deepcopy(cfg)
+            pinned.model = pin_model
+            agent = (
+                await self._spec_agent_builder(pinned)
+                if self._spec_agent_builder is not None
+                else self._create_inline_agent(pinned)
+            )
+            if agent:
+                agents.append(agent)
+        return [self._with_model_budget(a) for a in agents]
+
     def _with_model_budget(self, agent: ChatCompletionAgent) -> ChatCompletionAgent:
-        """Conversation-scoped copy carrying the model's declared budget (#3797).
+        """Conversation-scoped copy carrying the model's declared settings (#3797).
 
         Conversation agents are invoked without execution settings, so a
         model's max_tokens / extra_body never reached them. The copy is
         scoped to this conversation on purpose: SK's Agent._merge_arguments
         updates the agent-level execution_settings dict in place, so arguments
         set on the shared agents that call_agent reuses would absorb call-time
-        overrides and leak them into later conversations. A model declaring
-        neither field gets the same agent object back (non-regression).
+        overrides and leak them into later conversations.
+
+        `thinking: false` travels too (roo-extensions#5514), as it does on the
+        call_agent path (SKAgentManager._get_invoke_kwargs): without
+        `enable_thinking: false` in the request, a reasoning model spends the
+        whole output ceiling reasoning and the turn comes back empty. A
+        thinking model declaring neither field gets the same agent object back
+        (non-regression).
         """
         try:
             service = agent.kernel.get_service(type=ChatCompletionClientBase)
         except Exception:
             return agent
         model_cfg = self.config.get_model(getattr(service, "service_id", "") or "")
-        if not model_cfg or (model_cfg.max_tokens is None and not model_cfg.extra_body):
+        if not model_cfg:
+            return agent
+        extra_body = copy.deepcopy(model_cfg.extra_body or {})
+        if not model_cfg.thinking:
+            kwargs = extra_body.get("chat_template_kwargs")
+            extra_body["chat_template_kwargs"] = {
+                **(kwargs if isinstance(kwargs, dict) else {}),
+                "enable_thinking": False,
+            }
+        if model_cfg.max_tokens is None and not extra_body:
             return agent
         settings = OpenAIChatPromptExecutionSettings(service_id=model_cfg.id)
         if model_cfg.max_tokens is not None:
             settings.max_tokens = model_cfg.max_tokens
-        if model_cfg.extra_body:
-            settings.extra_body = copy.deepcopy(model_cfg.extra_body)
+        if extra_body:
+            settings.extra_body = extra_body
         return agent.model_copy(update={"arguments": KernelArguments(settings=settings)})
 
     def _create_inline_agent(
@@ -913,6 +1170,9 @@ class ConversationRunner:
         steps = []
         final_response = ""
         async for message in chat.invoke():
+            empty = _zero_output(message, getattr(message, "name", None) or "")
+            if empty is not None:
+                raise empty
             step = {
                 "agent": message.name or str(message.role),
                 "content": str(message.content) if message.content else "",
@@ -1024,8 +1284,8 @@ class ConversationRunner:
 
         steps = []
         for r in results:
-            if isinstance(r, CompletionTruncated):
-                raise r  # a truncated completion fails the conversation (#5514)
+            if isinstance(r, (CompletionTruncated, EmptyCompletion)):
+                raise r  # a truncated or zero-output completion fails the conversation
             if isinstance(r, Exception):
                 steps.append({"agent": "error", "response": str(r)})
             else:
@@ -1062,7 +1322,10 @@ def build_run_conversation_description(config: SKAgentConfig) -> str:
     # Config conversations
     for conv in config.conversations:
         agent_list = ", ".join(conv.agents)
-        lines.append(f"  - {conv.id}: {conv.description} ({agent_list}) [{conv.type}]")
+        line = f"  - {conv.id}: {conv.description} ({agent_list}) [{conv.type}]"
+        if getattr(conv, "config_error", None):
+            line += " [rejected at load]"
+        lines.append(line)
 
     # Built-in presets not overridden
     config_ids = {c.id for c in config.conversations}
@@ -1079,7 +1342,7 @@ def build_run_conversation_description(config: SKAgentConfig) -> str:
             "Parameters:",
             "  prompt: The research question or topic to deliberate",
             "  conversation: Conversation ID (default: deep-search)",
-            "  options: JSON - max_rounds override",
+            "  options: JSON - max_rounds override, model (pins every agent of the run on that configured model id; unknown or disabled id refused)",
             "  conversation_spec: JSON composing a conversation à la carte (#3407): {\"extends\":\"<conv_id>\",\"type\":\"sequential|concurrent|group_chat|handoff|magentic\",\"agents\":[...] or \"add_agents\":[],\"remove_agents\":[],\"inline_agents\":[{\"id\":\"...\",\"system_prompt\":\"...\",\"mcps\":{\"replace\":[...]}}],\"max_rounds\":1-50} — agent refs must resolve to configured or inline agents; handoff runs round-robin like group_chat; response carries effective_conversation (no secrets)",
             "  conversation_id: Not used (reserved for future thread continuity)",
         ]

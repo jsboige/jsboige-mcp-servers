@@ -138,6 +138,15 @@
    "hardCapBytes": "number",
    "utilizationPct": "number"
   },
+  "truncation": {
+   "servedMessages": "number",
+   "totalMessages": "number",
+   "servedChars": "number",
+   "budgetChars": "null",
+   "olderOmitted": "number",
+   "newerOmitted": "number",
+   "resume": {"messageEnd":"number"}
+  },
   "data": {
    "intercom": {
     "messages": [
@@ -147,6 +156,95 @@
       "author": {"machineId":"string","workspace":"string"},
       "content": "string",
       "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.intercom.maxChars.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "truncation": {
+   "servedMessages": "number",
+   "totalMessages": "number",
+   "servedChars": "number",
+   "budgetChars": "number",
+   "olderOmitted": "number",
+   "newerOmitted": "number",
+   "resume": {"messageEnd":"number"}
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string",
+      "tags": ["string"]
+     }
+    ],
+    "totalMessages": "number"
+   }
+  },
+  "messageCount": "number"
+ },
+ "read.intercom.oldestPage.json": {
+  "success": "boolean",
+  "action": "'read'",
+  "key": "string",
+  "type": "'workspace'",
+  "request": {
+   "action": "'read'",
+   "type": "'workspace'",
+   "section": "string",
+   "intercomLimit": "null",
+   "workspace": "string"
+  },
+  "sizes": {
+   "statusLength": "number",
+   "intercomLength": "number",
+   "totalLength": "number",
+   "condensationThreshold": "number",
+   "hardCapBytes": "number",
+   "utilizationPct": "number"
+  },
+  "truncation": {
+   "servedMessages": "number",
+   "totalMessages": "number",
+   "servedChars": "number",
+   "budgetChars": "null",
+   "olderOmitted": "number",
+   "newerOmitted": "number",
+   "resume": "null"
+  },
+  "data": {
+   "intercom": {
+    "messages": [
+     {
+      "id": "string",
+      "timestamp": "string",
+      "author": {"machineId":"string","workspace":"string"},
+      "content": "string"
      }
     ],
     "totalMessages": "number"

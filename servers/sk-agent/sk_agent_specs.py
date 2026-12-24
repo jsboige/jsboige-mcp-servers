@@ -167,6 +167,12 @@ class SamplingSpec(BaseModel):
     # a vLLM extra (strictly positive, vLLM's own constraint).
     presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
     repetition_penalty: float | None = Field(default=None, gt=0.0)
+    # A vLLM extra as well: the thinking part of ONE answer is cut at this many
+    # tokens and the rest of max_tokens goes to the answer itself. Measured
+    # 17/12 on ai-01:vllm: the engine honours it (reasoning_tokens = the
+    # budget, finish_reason = stop), while the chat template ignores its own
+    # `thinking_budget` kwarg (the reasoning ran on to the cap).
+    thinking_token_budget: int | None = Field(default=None, ge=1, le=32_768)
 
     def overrides(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)
@@ -252,9 +258,14 @@ def _validate_model_ref(config: SKAgentConfig, model_id: str) -> None:
     model = config.get_model(model_id)
     if model is None or not model.enabled:
         enabled = [m.id for m in config.models if m.enabled]
+        details = [f"enabled models: {', '.join(enabled) or '(none)'}"]
+        # ms#2327: a disabled model that declares WHY says so here too, so
+        # the agent_spec path is as legible as the typed runtime refusal.
+        if model is not None and model.disabled_reason:
+            details.append(f"disabled reason: {model.disabled_reason}")
         raise SpecError(
             f"model '{model_id}' not found or disabled",
-            details=[f"enabled models: {', '.join(enabled) or '(none)'}"],
+            details=details,
         )
 
 

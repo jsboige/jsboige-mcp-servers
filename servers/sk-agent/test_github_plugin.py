@@ -325,6 +325,14 @@ class TestGrepCode:
         args = mock_run.call_args[0][0]
         assert any("path:src/" in a for a in args)
 
+    def test_description_says_what_is_searched(self, plugin):
+        """roo-extensions#5650: `gh search code` takes keywords and reads the
+        default branch; the model must not read "no match" as "not in the PR"."""
+        description = plugin.grep_code.__kernel_function_description__
+        assert "not a regex" in description
+        assert "default branch only" in description
+        assert "line numbers" not in description
+
 
 class TestRunGhEdgeCases:
     @patch("github_plugin.subprocess.run")

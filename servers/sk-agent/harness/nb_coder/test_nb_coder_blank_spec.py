@@ -90,6 +90,31 @@ def test_force_solved_beats_the_exercise_regex():
     assert bs.inventory(nb, bs.LANGS["csharp"])[0]["archetype"] == "exercice"
 
 
+SOLVED = "\n".join(["PAIRES = {('A', 'U'), ('U', 'A')}", "def possible(a, b, boite=False):",
+                    "    # la paire G-U seulement si l'option est ouverte (exercice 1)",
+                    "    if (a, b) in PAIRES:", "        return True",
+                    "    return boite and {a, b} == {'G', 'U'}", "print(possible('A', 'U'))"])
+
+
+def test_real_code_that_only_names_an_exercise_is_not_a_stub():
+    """Structures-03 cell 5 (lot 7, 23/12): the base-pair rules of the whole notebook were tabled as a stub."""
+    row = bs.inventory(notebook(code(SOLVED)), bs.LANGS["rust"])[0]
+    assert row["archetype"] == "exemple résolu" and "PAS un stub" in row["equivalent"]
+    assert bs.inventory(notebook(code(SOLVED)), bs.LANGS["rust"], force_exo=(0,))[0]["archetype"] == "exercice"
+
+
+@pytest.mark.parametrize("mark", ["# TODO etudiant : etape 2", "# a completer", "# à compléter", "    return None",
+                                  "    pass", "    ...", "resultat = None  # remplacer", "raise NotImplementedError"])
+def test_a_mark_anywhere_in_the_cell_keeps_it_an_exercise(mark):
+    body = "# Exercice 2\n" + SOLVED + "\n" + mark
+    assert bs.inventory(notebook(code(body)), bs.LANGS["rust"])[0]["archetype"] == "exercice"
+
+
+def test_an_exercise_cell_that_computes_almost_nothing_stays_an_exercise():
+    body = "# Exercice 1 : quatre alternatives\n# une boucle suffit\nalternatives = ['A', 'B']\nprint('Exercice 1')"
+    assert bs.inventory(notebook(code(body)), bs.LANGS["rust"])[0]["archetype"] == "exercice"
+
+
 def test_a_pipe_in_the_first_line_is_escaped_in_the_table():
     row = bs.inventory(notebook(code("print(a | b)")), bs.LANGS["csharp"])[0]
     assert bs.render_row(row) == "| 0 | `print(a \\| b)` | calcul | mêmes entrées, mêmes calculs, sorties affichées |"
@@ -109,6 +134,35 @@ def test_the_spec_forbids_parity_scaffolding_in_the_notebook():
     assert "twin_pairs.d" in body
     assert "au plus UNE phrase" in body
     assert "numéro de cellule de la source" in body
+
+
+def test_rust_spec_forbids_python_banners_and_copied_output_assertions():
+    body = bs.render_body({**SPEC, "lang": "rust", "target": RS, "allow_no_csharp": True},
+                          measure(), ctx("rust"))
+    assert "version de bibliothèque Python" in body and "Imports OK" in body
+    assert "Rust, bibliothèque standard seule" in body
+    assert "graine, taille ou budget" in body
+    assert "une valeur retrouvée par une seconde voie" in body
+    assert "registre de conformité" in body and "comme en Python" in body
+    assert "au plus UNE phrase de conclusion" in body
+    assert "imprimées et assertées" not in body and "propriété vraie pour toute entrée" in body
+    assert "dispense de comparaison" not in body
+    prose = bs.render_body({**SPEC, "lang": "rust", "target": RS, "allow_no_csharp": True,
+                            "notes": [{"clause": "prose_run", "cited": "cellule 3"}]},
+                           measure(), ctx("rust"))
+    assert "Note de parité" not in prose and "Aucun tableau ni registre de parité" in prose
+
+
+def test_csharp_spec_keeps_its_parity_wording_without_the_rust_hygiene():
+    body = bs.render_body(SPEC, measure(), ctx())
+    assert "Aucun échafaudage de vérification de parité dans le carnet" in body
+    assert "version de bibliothèque Python" not in body
+    assert "Rust, bibliothèque standard seule" not in body
+    assert "registre de conformité" not in body
+    assert "imprimées et assertées" in body and "dispense de comparaison" in body
+    prose = bs.render_body({**SPEC, "notes": [{"clause": "prose_run", "cited": "cellule 3"}]},
+                           measure(), ctx())
+    assert "TABLEAU de la « Note de parité »" in prose
 
 
 def test_import_roots_are_sorted_and_deduplicated():

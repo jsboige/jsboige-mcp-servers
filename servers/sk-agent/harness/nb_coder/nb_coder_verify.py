@@ -514,7 +514,7 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
            "ta référence est la SOURCE (carnet d'origine) et les critères d'acceptation de "
            "l'issue.\n\n")
         + f"## Issue — critères d'acceptation\nTITRE : {issue['title']}\n\n"
-        f"CORPS :\n{nbcd._cut(issue['body'], 30000, 'corps de l issue')}\n\n"
+        f"CORPS :\n{nbcd._cut(issue['body'], nbcd.ISSUE_BODY_CAP, 'corps de l issue')}\n\n"
         # The build prompts have carried the thread tail all along; this prompt did not, and
         # an acceptance amendment lives in the THREAD (24/11, CoursIA#28079: the 11:52Z
         # amendment struck the "arithmetic parity" ground the 12:29Z and 00:33Z rejects rested
@@ -684,7 +684,7 @@ def verify_prompt(issue: dict, src_view: str, built_view: str, facts: dict,
 async def call_verifier(args, prompt: str) -> tuple[dict, float]:
     sk_params = StdioServerParameters(
         command=str(nbcd.SK_PY), args=[str(nbcd.SK_DIR / "sk_agent.py")],
-        env={**os.environ, "SK_AGENT_CONFIG": str(nbcd.SK_CONFIG)}, cwd=str(Path(args.out_dir)))
+        env=nbcd.sk_child_env(), cwd=str(Path(args.out_dir)))
     t0 = time.time()
     async with stdio_client(sk_params) as (read, write):
         async with ClientSession(read, write) as session:

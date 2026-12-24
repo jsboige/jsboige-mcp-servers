@@ -68,6 +68,11 @@ from typing import Callable
 
 IMPORT_FIRST = re.compile(r"^\s*(from\s+\w|import\s+\w)")
 EXO = re.compile(r"(?i)exercice|\bexo\b|todo\s+etudiant|completer")
+# What a cell left to the student carries. The word « exercice » alone does not say it: a solved
+# exercise and a comment pointing at « exercice 1 » carry it too.
+OPEN_EXO = re.compile(
+    r"(?i)todo|[aà] compl[eé]ter|completer|compl[eé]tez|[aà] faire\b|votre code|your code|NotImplemented"
+    r"|(?m:^\s*pass\s*(?:#.*)?$)|(?m:^\s*\.\.\.\s*$)|(?m:=\s*None\s*(?:#.*)?$)|(?m:return None)")
 IMPORT_ROOT = re.compile(r"(?m)^\s*(?:from|import)\s+([\w\.]+)")
 
 # A literal seed handed to a generator. Keyword forms included (`default_rng(seed=42)`).
@@ -162,18 +167,33 @@ def code_cells(nb: dict) -> list[tuple[int, dict]]:
     return [(i, c) for i, c in enumerate(nb.get("cells", [])) if c.get("cell_type") == "code"]
 
 
+def left_to_the_student(source: str) -> bool:
+    """True when the source leaves the cell open: a mark says so, or it computes almost nothing.
+
+    Measured on 775 `-Python` notebooks (23/12): of 2 367 cells naming an exercise, 96 carry no mark.
+    Three of them hold at most one line besides comments and prints; the 93 others run real code
+    (solved exercises, helpers that quote one), which the twin must port in full.
+    """
+    if OPEN_EXO.search(source):
+        return True
+    work = [ln for ln in source.splitlines() if ln.strip() and not re.match(r"\s*(?:#|//|print\()", ln)]
+    return len(work) <= 3
+
+
 def inventory(nb: dict, lang: Lang, force_solved=(), force_exo=(), force_pre=()) -> list[dict]:
     """One row per code cell: index, first non-empty line verbatim, archetype, expected equivalent.
 
     Precedence: force_solved > (force_exo | EXO on the first five lines) > (force_pre | import first) > calcul.
+    A cell that EXO matches but that is not `left_to_the_student` is « exemple résolu », ported in full.
     """
     rows = []
     for i, c in code_cells(nb):
         lines = [ln for ln in cell_source(c).splitlines() if ln.strip()]
         first = lines[0] if lines else ""
-        if i in force_solved:
+        named = bool(EXO.search("\n".join(lines[:5])))
+        if i in force_solved or (named and i not in force_exo and not left_to_the_student(cell_source(c))):
             arch, eq = "exemple résolu", "porté entièrement (PAS un stub)"
-        elif i in force_exo or EXO.search("\n".join(lines[:5])):
+        elif i in force_exo or named:
             arch, eq = "exercice", "stub compilable // TODO etudiant"
         elif i in force_pre or IMPORT_FIRST.match(first):
             arch, eq = "préambule", lang.preamble
@@ -254,13 +274,18 @@ def _cells(cells: list[int], article: bool = True) -> str:
     return (("la " if one else "les ") if article else "") + ("cellule " if one else "cellules ") + n
 
 
-def alea_bullet(alea: dict) -> str:
+def alea_bullet(alea: dict, lang: Lang | None = None) -> str:
     if not alea["cells"]:
         return ("ALÉA (mesuré) — aucun appel de générateur aléatoire dans les cellules de code de la source "
                 "(motifs `np.random.*`, `random.*`, `rng.*`, `torch.rand*`, `default_rng(`, `RandomState(`).")
     seeds = ("graines littérales de la source : " + ", ".join(f"`{t}` (cellule {i})" for i, t in alea["seeds"])
              if alea["seeds"] else "aucune graine littérale dans la source")
-    return (f"ALÉA (mesuré) — tirages aléatoires dans {_cells(alea['cells'])} ; {seeds}. Une valeur "
+    head = f"ALÉA (mesuré) — tirages aléatoires dans {_cells(alea['cells'])} ; {seeds}. "
+    if lang and lang.key == "rust":
+        return (head + "Une valeur que la source tire au hasard n'est pas une donnée à recopier : la note "
+                "« Aléa » de ce carnet nomme la voie attendue (générateur reproduit à l'identique, ou "
+                "propriétés et invariants vérifiés), sans constante copiée d'une sortie Python.")
+    return (head + "Une valeur "
             "que la source tire au hasard n'est pas une donnée à recopier, et sa non-reconstruction n'est jamais "
             "une dispense de comparaison : la note « Aléa » de ce carnet nomme la voie attendue (générateur "
             "reproduit à l'identique, ou cellule jugée sur invariants déclarés).")
@@ -271,9 +296,12 @@ def figure_bullet(figs: list[int], lang: Lang) -> str:
         return ("Figures (mesuré) : la source ne trace aucune figure (aucune sortie `image/*` dans ses cellules "
                 "exécutées, ni `plt.` dans le code d'une cellule non exécutée).")
     verb = "trace" if len(figs) == 1 else "tracent"
+    checks = ("les valeurs qu'elle trace sont imprimées et vérifiées par une propriété vraie pour toute entrée "
+              "ou une valeur retrouvée par une seconde voie." if lang.key == "rust" else
+              "les valeurs qu'elle trace sont imprimées et assertées.")
     return (f"Figures (mesuré) : {_cells(figs)} {verb} (sortie `image/*` d'une cellule exécutée, ou `plt.` "
             "dans le code d'une cellule non exécutée) ; "
-            f"chaque figure est {lang.figure} ; les valeurs qu'elle trace sont imprimées et assertées.")
+            f"chaque figure est {lang.figure} ; {checks}")
 
 
 def no_equivalent_bullet(found: list[tuple[str, list[int]]], lang: Lang) -> str | None:
@@ -319,6 +347,19 @@ def _readme_defer(ctx: "Context", prs: list, path: str, **_: object) -> str:
             + ", pour ne jamais modifier le même fichier en parallèle.")
 
 
+def _prose_run(ctx: "Context", cited: str = "", **_: object) -> str:
+    base = (
+        "Prose et aléa : une phrase markdown de la source qui cite un nombre dépendant du tirage ou d'un solveur "
+        f"borné en temps ({cited}) ne se recopie PAS et ne se remplace PAS par le chiffre d'une exécution donnée "
+        "(chaque exécution imprime les siens) : elle renvoie à la valeur imprimée par la cellule qui la produit et "
+        "ne qualifie rien que cette valeur ne montre. ")
+    if ctx.lang.key == "rust":
+        return base + ("Aucun tableau ni registre de parité dans le carnet : au plus une phrase de conclusion sur "
+                       "la fidélité au jumeau.")
+    return base + ("Les valeurs de la source se citent dans le TABLEAU de la « Note de parité » (une ligne par "
+                   "valeur), jamais dans une phrase.")
+
+
 def _const(text: str) -> Callable[..., str]:
     return lambda ctx, **_: text
 
@@ -336,12 +377,7 @@ CLAUSES: dict[str, Callable[..., str]] = {
         "`{'cle': valeur, ...}` dans l'ordre d'insertion de la source. Un pourcentage `{:.2%}` s'écrit "
         "`(100 * x).ToString(\"F2\") + \"%\"` : le format `P2` de la culture invariante insère une espace "
         "(`0.00 %`) que la source n'a pas."),
-    "prose_run": lambda ctx, cited="", **_: (
-        "Prose et aléa : une phrase markdown de la source qui cite un nombre dépendant du tirage ou d'un solveur "
-        f"borné en temps ({cited}) ne se recopie PAS et ne se remplace PAS par le chiffre d'une exécution donnée "
-        "(chaque exécution imprime les siens) : elle renvoie à la valeur imprimée par la cellule qui la produit et "
-        "ne qualifie rien que cette valeur ne montre. Les valeurs de la source se citent dans le TABLEAU de la "
-        "« Note de parité » (une ligne par valeur), jamais dans une phrase."),
+    "prose_run": _prose_run,
     "ortools": lambda ctx, version="9.15.6755", **_: (
         f"NuGet `Google.OrTools` en version `{version}` SEULEMENT (`#r \"nuget: Google.OrTools, {version}\"`, la "
         "version des jumeaux C# voisins de la série sur `main`) ; aucun autre NuGet, ni réseau, ni Lean, ni accès "
@@ -431,6 +467,31 @@ def check_refusals(spec: dict, m: Measure, lang: Lang) -> None:
                         "(set allow_no_csharp to override, with the reason in the notes)")
 
 
+def _port_acceptance() -> str:
+    return (
+        "Rejouer les MÊMES entrées que la source et retrouver les MÊMES valeurs : chaque quantité que la source "
+        "affiche est CALCULÉE et AFFICHÉE par la cellule du jumeau (sortie réelle), jamais comparée en dur à une "
+        "valeur du jumeau Python. Aucun échafaudage de vérification de parité dans le carnet (CoursIA#31679) : "
+        "pas d'assertion contre une sortie du jumeau, pas de renvoi à un numéro de cellule de la source (il "
+        "devient faux dès qu'une cellule y est insérée), pas de `throw` de contrôle qui empêcherait l'apprenant "
+        "de changer un paramètre. La parité vit HORS du carnet — attestation `scripts/notebook_tools/"
+        "twin_pairs.d/` et garde `twin-parity-changed` ; le carnet garde au plus UNE phrase de conclusion sur "
+        "la fidélité au jumeau.")
+
+
+def _rust_acceptance() -> str:
+    return (
+        "Environnement et contrôles du carnet Rust : n'imprime jamais une version de bibliothèque Python "
+        "(numpy, matplotlib, networkx, pulp…) ni « Imports OK » ; si la source annonce son environnement, annonce "
+        "celui du carnet Rust, par exemple « Rust, bibliothèque standard seule ; graine 7 ». Aucun nombre lu dans "
+        "une sortie Python ne devient un `assert!` : vérifie une propriété vraie pour toute entrée ou une valeur "
+        "retrouvée par une seconde voie (recomptage, formule fermée). Changer une graine, taille ou budget ne doit "
+        "jamais faire paniquer une cellule ; un écart se teste avec `.abs()`, jamais une expression contre "
+        "elle-même. Le carnet ne parle pas de sa vérification : ni « registre de conformité », ni numéro de "
+        "cellule de la source, ni commentaire « comme en Python ». La fidélité au jumeau tient en au plus UNE "
+        "phrase de conclusion.")
+
+
 def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     validate(spec)
     lang = ctx.lang
@@ -444,7 +505,7 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     except SpecError as exc:
         raise SpecError(f"{spec['file']}: {exc}") from exc
     gap = no_equivalent_bullet(detect_no_equivalent(nb), lang)
-    measured = [alea_bullet(detect_alea(nb)), figure_bullet(detect_figures(nb), lang)]
+    measured = [alea_bullet(detect_alea(nb), lang), figure_bullet(detect_figures(nb), lang)]
     measured += [gap] if gap else []
     measured.append(siblings_bullet(siblings(m.folder_names, spec["target"], lang), lang, folder))
     if lang.key == "rust" and m.csharp_on_ref:
@@ -453,14 +514,7 @@ def render_body(spec: dict, m: Measure, ctx: Context) -> str:
     ncode = len(rows)
     readme = spec.get("readme", "ligne du README de série mise à jour")
     bullets = [
-        "Rejouer les MÊMES entrées que la source et retrouver les MÊMES valeurs : chaque quantité que la source "
-        "affiche est CALCULÉE et AFFICHÉE par la cellule du jumeau (sortie réelle), jamais comparée en dur à une "
-        "valeur du jumeau Python. Aucun échafaudage de vérification de parité dans le carnet (CoursIA#31679) : "
-        "pas d'assertion contre une sortie du jumeau, pas de renvoi à un numéro de cellule de la source (il "
-        "devient faux dès qu'une cellule y est insérée), pas de `throw` de contrôle qui empêcherait l'apprenant "
-        "de changer un paramètre. La parité vit HORS du carnet — attestation `scripts/notebook_tools/"
-        "twin_pairs.d/` et garde `twin-parity-changed` ; le carnet garde au plus UNE phrase de conclusion sur "
-        "la fidélité au jumeau.",
+        _rust_acceptance() if lang.key == "rust" else _port_acceptance(),
         *measured,
         f"Les données et références que le jumeau Python AFFICHE et que le carnet {lang.label} reprend telles "
         "quelles restent des données CITÉES, marquées comme telles : jamais les présenter comme recalculées ici, "
@@ -572,6 +626,16 @@ class GitTree:
             proc.wait()
 
 
+def _front_matter():
+    """nb_coder_front_matter.py, loaded by path (same folder)."""
+    import importlib.util
+    module_spec = importlib.util.spec_from_file_location(
+        "nb_coder_front_matter", Path(__file__).resolve().with_name("nb_coder_front_matter.py"))
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    return module
+
+
 def measure(tree, spec: dict) -> Measure:
     sha, raw = tree.blob(spec["source"])
     try:
@@ -580,6 +644,8 @@ def measure(tree, spec: dict) -> Measure:
         raise SpecError(f"{spec['file']}: source {spec['source']} is not notebook JSON on the ref ({exc})") from None
     if not isinstance(nb, dict) or not isinstance(nb.get("cells", []), list):
         raise SpecError(f"{spec['file']}: source {spec['source']} is JSON but not a notebook (no cell list)")
+    # Cells are numbered as the port numbers them: without a Quarto front-matter cell.
+    nb = _front_matter().without_front_matter(nb)
     return Measure(sha=sha, nb=nb, target_on_ref=tree.exists(spec["target"]),
                    rust_on_ref=tree.exists(twin_of(spec["source"], "rust")),
                    csharp_on_ref=tree.exists(twin_of(spec["source"], "csharp")),

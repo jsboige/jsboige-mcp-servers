@@ -14,6 +14,8 @@
  *   1. JAMAIS une liste vide qui se lise comme « zéro question » — python
  *      absent, collecteur introuvable, délai dépassé, exit ≠ 0 ou sortie
  *      illisible rendent un état DÉGRADÉ qui nomme la cause, sans vue ;
+ *      seule exception (#5722) : exit 1 avec une vue qui se dit elle-même
+ *      dégradée (`degraded_source`) — cette vue est servie, avec son label ;
  *   2. la sortie dit d'où vient la vue (store PG ou miroir G:), telle que le
  *      collecteur la rapporte — un repli, un journal non servi ou un bloc
  *      épinglé non servi ne se lisent jamais comme une vue complète ; une
@@ -387,7 +389,15 @@ export type CollectorRunFailureKind =
 
 export type CollectorRunResult =
   | { ok: true; stdout: string }
-  | { ok: false; kind: CollectorRunFailureKind; exitCode?: number; message: string; outputHead?: string };
+  | {
+    ok: false;
+    kind: CollectorRunFailureKind;
+    exitCode?: number;
+    message: string;
+    outputHead?: string;
+    /** Sortie entière d'un exit ≠ 0 : le collecteur peut y avoir écrit sa vue (#5722). */
+    stdout?: string;
+  };
 
 export type CollectorRunner = (options: CollectorRunOptions) => Promise<CollectorRunResult>;
 
@@ -473,6 +483,7 @@ function toRunFailure(error: ExecFailure, python: string, timeoutMs: number): Co
       exitCode: error.code,
       message: `le collecteur a rendu exit ${error.code} — ${collectorExitMeaning(error.code)}`,
       outputHead,
+      stdout: error.stdout,
     };
   }
   return {
@@ -1106,6 +1117,10 @@ export async function collectUserQuestions(
     if (result.ok) {
       return parseCollectorOutput(result.stdout, elapsed(), degraded, probeSource);
     }
+    const degradedView = selfDeclaredDegradedView(result);
+    if (degradedView !== undefined) {
+      return parseCollectorOutput(degradedView, elapsed(), degraded, probeSource);
+    }
     lastFailure = result;
     if (result.kind !== 'python-missing') break;
   }
@@ -1120,6 +1135,29 @@ export async function collectUserQuestions(
     exitCode: failure.exitCode,
     outputHead: failure.outputHead,
   });
+}
+
+/**
+ * La vue qu'un collecteur a écrite tout en rendant exit 1, ou `undefined`.
+ *
+ * Depuis roo-extensions #5384, exit 1 a deux sens : une exception (rien sur
+ * stdout), ou une lecture du miroir — la vue complète est alors sur stdout et
+ * porte `degraded_source`. Jeter la seconde cachait les questions au moment où
+ * le store est en panne (#5722). Sans ce libellé, l'exit reste un échec.
+ */
+function selfDeclaredDegradedView(failure: CollectorRunResult & { ok: false }): string | undefined {
+  if (failure.kind !== 'exit-not-zero' || failure.exitCode !== 1 || !failure.stdout) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(failure.stdout);
+    return isRecord(parsed)
+      && Array.isArray(parsed.lanes)
+      && typeof parsed.degraded_source === 'string'
+      && parsed.degraded_source.trim() !== ''
+      ? failure.stdout
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Une sortie qui ne se parse pas, ou sans liste `lanes`, est un état dégradé — jamais une vue vide. */
