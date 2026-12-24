@@ -5211,8 +5211,19 @@ def _update_tool_descriptions(config: SKAgentConfig):
 # ---------------------------------------------------------------------------
 
 
-# Jobs and their full traces live for the lifetime of this server process.
+# A finished job holds its full trace (task, corpus, ten calls): only the most
+# recently finished ones are kept. Running jobs are never evicted.
+_TRIO_MAX_FINISHED_JOBS = 20
 _trio_jobs = {}
+
+
+def _evict_finished_trio_jobs() -> None:
+    finished = sorted(
+        (job for job in _trio_jobs.values() if job.done()),
+        key=lambda job: job.finished_at or "",
+    )
+    for job in finished[: max(len(finished) - _TRIO_MAX_FINISHED_JOBS, 0)]:
+        del _trio_jobs[job.job_id]
 
 
 @mcp_server.tool()
@@ -5232,8 +5243,13 @@ async def trio_submit(
             writers, synthesizer, max_tokens=max_tokens, max_chars=max_chars,
             corpus=corpus, call_timeout_s=call_timeout_s,
         )
-        runner = TrioRunner(make_call_agent_adapter(call_agent), config)
+        # The same bound reaches the agent call, not only the trio's own wait.
+        adapter_options = {}
+        if config.call_timeout_s is not None and math.isfinite(config.call_timeout_s):
+            adapter_options["timeout_s"] = math.ceil(config.call_timeout_s)
+        runner = TrioRunner(make_call_agent_adapter(call_agent, **adapter_options), config)
         job = runner.submit(task)
+        _evict_finished_trio_jobs()
         _trio_jobs[job.job_id] = job
         return json.dumps(job.status())
     except TrioError as exc:

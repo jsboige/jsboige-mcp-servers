@@ -139,7 +139,7 @@ Max rounds: 8
 
 ### Background trio (`sk_agent_trio.py`, roo-extensions#5436)
 
-Use `trio_submit(task, writers, synthesizer, max_tokens, max_chars, corpus?, call_timeout_s?)` with three configured agent IDs and a synthesizer ID. It returns a job ID immediately; `trio_status(job_id)` reports progress and `trio_result(job_id)` returns the full trace when ready, or a typed error otherwise. Jobs and traces are held in memory and disappear on server restart. No live pilot should run before its pre-registration.
+Use `trio_submit(task, writers, synthesizer, max_tokens, max_chars, corpus?, call_timeout_s?)` with three configured agent IDs and a synthesizer ID. It returns a job ID immediately; `trio_status(job_id)` reports progress and `trio_result(job_id)` returns the full trace when ready, or a typed error otherwise. Jobs and traces are held in memory and disappear on server restart; only the 20 most recently finished jobs are kept (an older one answers `unknown_job`, and running jobs are never evicted). `call_timeout_s` bounds each agent call (default 600 s). No live pilot should run before its pre-registration.
 
 The reusable `sk_agent_trio.TrioRunner`
 takes an adapter and a `TrioConfig` (3 writers, 1 synthesizer, an explicit

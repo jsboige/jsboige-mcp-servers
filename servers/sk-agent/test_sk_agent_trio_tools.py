@@ -53,3 +53,49 @@ async def test_trio_tools_typed_errors(monkeypatch):
     assert result["status"] == "error"
     assert result["errors"][0]["error_code"] == "agent_raised"
     assert result["synthesis"] is None
+
+
+@pytest.mark.asyncio
+async def test_trio_tools_keep_only_recent_finished_jobs(monkeypatch):
+    release = asyncio.Event()
+
+    async def fake_call_agent(**kwargs):
+        if "slow task" in kwargs["prompt"]:
+            await release.wait()
+        raise ValueError("fake failure")
+
+    async def submit(task):
+        return json.loads(await sk_agent.trio_submit(task, ["a", "b", "c"], "s", 10, 100))["job_id"]
+
+    monkeypatch.setattr(sk_agent, "call_agent", fake_call_agent)
+    monkeypatch.setattr(sk_agent, "_trio_jobs", {})
+    monkeypatch.setattr(sk_agent, "_TRIO_MAX_FINISHED_JOBS", 1)
+
+    running = await submit("slow task")
+    finished = []
+    for name in ("first", "second"):
+        finished.append(await submit(name))
+        await sk_agent._trio_jobs[finished[-1]].wait(timeout=5)
+    latest = await submit("third")
+
+    assert set(sk_agent._trio_jobs) == {running, finished[1], latest}
+    assert json.loads(await sk_agent.trio_status(finished[0]))["error_code"] == "unknown_job"
+    release.set()
+    await sk_agent._trio_jobs[running].wait(timeout=5)
+
+
+@pytest.mark.asyncio
+async def test_trio_tools_call_timeout_reaches_the_agent_call(monkeypatch):
+    seen = []
+
+    async def fake_call_agent(**kwargs):
+        seen.append(kwargs["timeout"])
+        raise ValueError("fake failure")
+
+    monkeypatch.setattr(sk_agent, "call_agent", fake_call_agent)
+    submitted = await sk_agent.trio_submit(
+        "task", ["a", "b", "c"], "s", 10, 100, call_timeout_s=900.5
+    )
+    await sk_agent._trio_jobs[json.loads(submitted)["job_id"]].wait(timeout=5)
+
+    assert seen and set(seen) == {901}
