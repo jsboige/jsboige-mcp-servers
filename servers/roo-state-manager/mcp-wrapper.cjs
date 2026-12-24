@@ -204,6 +204,13 @@ function spawnServer() {
         windowsHide: true
     });
 
+    // #5141: the child's pid was invisible from the outside — the wrapper was the
+    // only holder of it. Printing it on the wrapper's OWN stderr lets an external
+    // probe name the stuck child (pid + the vintage it serves) without attaching
+    // to the process tree. Printed on every spawn: the LAST line names the child
+    // currently in service (a hot-swap respawns).
+    console.error(`[MCP-WRAPPER] child server pid=${child.pid} path=${serverPath}`);
+
     child.stderr.on('data', (data) => filterStderr(data));
 
     child.stdout.on('data', (data) => {
