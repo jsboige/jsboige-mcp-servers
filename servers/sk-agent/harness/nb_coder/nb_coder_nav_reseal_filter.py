@@ -75,7 +75,9 @@ the attested content -- same git blob as the attestation, or the same
 content after a notebook-metadata-only change of the twin (kernelspec fix
 of a whole series, CoursIA#31140; the comparison base is then the parent's
 twin, and ``build_reason`` names it) -- a stale attestation is refused as
-``base périmée`` -- and that the target exists at HEAD.
+``base périmée`` -- that the attested blob itself reads back with the
+attested content (refused as ``blob attesté illisible`` /
+``attestation incohérente``, #2265) -- and that the target exists at HEAD.
 
 The caller writes nothing itself: on ``ok`` it hands the narrow machine reason
 of ``build_reason`` to the repo's own organ (``check_twin_parity.py --update
@@ -532,8 +534,9 @@ def build_reason(result: dict, *, twin_rel: str, target_name: str,
     the attested blob, except after a drift of the twin since the seal whose
     parent's twin still carries the ATTESTED CONTENT (``content_python_sha``,
     canonicalised, its top-level ``metadata`` excepted): the reason then names
-    the parent's blob and the content actually measured, and does not claim
-    the attested blob was read (this path does not open it)."""
+    the parent's blob and the content actually measured.  The attested blob is
+    read back on that path too (its content must equal ``content_python_sha``,
+    #2265) -- it is verified coherent, not compared against."""
     forms = "+".join(result.get("forms") or [])
     labels = ", ".join(result.get("labels") or [])
     cells = ",".join(str(c) for c in result.get("cells") or [])
@@ -545,7 +548,7 @@ def build_reason(result: dict, *, twin_rel: str, target_name: str,
                 f"contenu identique au content_python_sha attesté "
                 f"{attested_content_sha[:12]} — hors métadonnées de premier niveau, "
                 f"à canonicalisation près ; blob attesté {attested_git_sha[:12]} "
-                "non relu)")
+                "relu, contenu vérifié égal au content_python_sha)")
     return (
         f"{FILTER_ID} {FILTER_VERSION} — insertion canonique {forms} de "
         f"[{target_name}] dans le jumeau Python {twin_rel} "
