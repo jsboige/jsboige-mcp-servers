@@ -66,7 +66,10 @@ describe('CI exclusion justification-guard (roo-extensions#5343)', () => {
     // unit config's non-hygiene excludes run on the Linux job without a line
     // of their own in the CI config's array.
     const { inheritedEntries, testFileEntries, dirGlobEntries } = parseCiExclusions();
-    expect(inheritedEntries).toEqual(['**/_archives/**']);
+    // 2026-12-24 (#2276): '**/_archives/**' left the unit config after its 8
+    // archived test files passed under vitest.config.ci.ts (249/249) — the unit
+    // config now declares no entry, only hygiene.
+    expect(inheritedEntries).toEqual([]);
     const own = [...testFileEntries, ...dirGlobEntries];
     expect(inheritedEntries.filter((entry) => own.includes(entry))).toEqual([]);
     expect(audit.declared).toEqual([...own, ...inheritedEntries]);

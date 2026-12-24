@@ -4,23 +4,8 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-// Mock StateManagerError
-vi.mock('../../../src/types/errors.js', () => ({
-    StateManagerError: class extends Error {
-        code: string;
-        service: string;
-        details: any;
-        constructor(message: string, code: string, service: string, details?: any) {
-            super(message);
-            this.code = code;
-            this.service = service;
-            this.details = details;
-        }
-    }
-}));
-
 // Mock CacheAntiLeakManager
-vi.mock('../../../src/services/CacheAntiLeakManager.js', () => ({
+vi.mock('../../../../src/services/CacheAntiLeakManager.js', () => ({
     CacheAntiLeakManager: class {
         get = vi.fn();
         store = vi.fn();
@@ -31,8 +16,8 @@ vi.mock('../../../src/services/CacheAntiLeakManager.js', () => ({
 import {
     TwoLevelProcessingOrchestrator,
     createTwoLevelProcessingOrchestrator
-} from '../../../src/services/TwoLevelProcessingOrchestrator.js';
-import { ToolCategory, ProcessingLevel } from '../../../src/interfaces/UnifiedToolInterface.js';
+} from '../../../../src/services/_archives/TwoLevelProcessingOrchestrator.js';
+import { ToolCategory, ProcessingLevel } from '../../../../src/interfaces/UnifiedToolInterface.js';
 
 // Helper: create mock cache manager
 function createMockCacheManager(): any {

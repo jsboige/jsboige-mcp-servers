@@ -1,10 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import path from 'path';
 import { promises as fs, existsSync, copyFileSync } from 'fs';
-import { BaselineService } from '../../../src/services/BaselineService';
+import { BaselineService } from '../../../../src/services/BaselineService';
 
 // Mock encoding-helpers pour readJSONFileWithoutBOM
-vi.mock('../../../src/utils/encoding-helpers.js', () => ({
+vi.mock('../../../../src/utils/encoding-helpers.js', () => ({
   readJSONFileWithoutBOM: vi.fn(),
   writeJSONFileWithBOM: vi.fn()
 }));
@@ -28,11 +28,11 @@ vi.mock('fs', async () => {
 });
 
 // Mock readJSONFileWithoutBOM - BaselineLoader utilise cette fonction
-vi.mock('../../../src/utils/encoding-helpers.js', () => ({
+vi.mock('../../../../src/utils/encoding-helpers.js', () => ({
   readJSONFileWithoutBOM: vi.fn()
 }));
 
-import { readJSONFileWithoutBOM } from '../../../src/utils/encoding-helpers.js';
+import { readJSONFileWithoutBOM } from '../../../../src/utils/encoding-helpers.js';
 
 describe('BaselineService', () => {
   let service: any;
@@ -196,7 +196,7 @@ describe('BaselineService', () => {
     });
 
     // Mock readJSONFileWithoutBOM pour lancer une erreur (JSON invalide)
-    const { readJSONFileWithoutBOM } = await import('../../../src/utils/encoding-helpers.js');
+    const { readJSONFileWithoutBOM } = await import('../../../../src/utils/encoding-helpers.js');
     vi.mocked(readJSONFileWithoutBOM).mockRejectedValue(new SyntaxError('Invalid JSON'));
 
     await expect(service.loadBaseline()).rejects.toThrow();
