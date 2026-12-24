@@ -25,6 +25,7 @@ import {
 } from '../../utils/message-helpers.js';
 import { getRooSyncService } from '../../services/lazy-roosync.js';
 import { isPgFlagOn } from '@vibesync/core/services/unified-store/pg-flags';
+import { getSeatDaemonState } from '../../services/seat-daemon-lock.js';
 
 // Logger instance for manage tool
 const logger: Logger = createLogger('RooSyncManageTool');
@@ -562,19 +563,15 @@ async function showStats(
   // l'issue a diagnostiqué le pool comme "jamais tourné" alors que la live
   // montrait 0 fichier au-delà de la voie 90 j.
   const pool = await messageManager.getInboxPoolAges();
-  const localRotation = messageManager.getAutoArchiveStatus();
+  const rotation = messageManager.getAutoArchiveStatus();
   // #3292: reconcile GDrive→PG — même motif d'observabilité que la rotation :
   // un daemon invisible est un daemon diagnostiqué "jamais tourné".
-  const localReconcile = messageManager.getChannelReconcileStatus();
-  const { readSeatDaemonStatus } = await import('../../services/seat-daemon-lock.js');
-  const [remoteRotation, remoteReconcile] = await Promise.all([
-    localRotation.running ? null : readSeatDaemonStatus<typeof localRotation>('auto-archive'),
-    localReconcile.running ? null : readSeatDaemonStatus<typeof localReconcile>('channel-reconcile'),
-  ]);
-  // A local TCP peer is not authenticated. Never promote its claim to a
-  // verified seat-wide status; preserve the historical process-local values.
-  const rotation = localRotation;
-  const reconcile = localReconcile;
+  const reconcile = messageManager.getChannelReconcileStatus();
+  // #5327: each daemon runs in one process per seat. `rotation` and `reconcile` are
+  // this process's own; the seat state says whether another process holds it.
+  const rotationSeat = getSeatDaemonState('auto-archive') ?? null;
+  const reconcileSeat = getSeatDaemonState('channel-reconcile') ?? null;
+  const heldElsewhere = (state: string | null) => state === 'collision' || state === 'incompatible-version';
 
   if (format === 'json') {
     return JSON.stringify({
@@ -587,11 +584,9 @@ async function showStats(
       by_sender: stats.by_sender,
       pool_files: pool,
       rotation,
-      rotation_scope: 'process',
-      rotation_peer_claim: remoteRotation?.running === true ? 'running-unverified' : null,
+      rotation_seat_state: rotationSeat,
       channel_reconcile: reconcile,
-      channel_reconcile_scope: 'process',
-      channel_reconcile_peer_claim: remoteReconcile?.running === true ? 'running-unverified' : null
+      channel_reconcile_seat_state: reconcileSeat
     }, null, 2);
   }
 
@@ -643,12 +638,10 @@ ${Object.entries(stats.by_sender).sort((a, b) => b[1] - a[1]).map(([s, c]) => `|
 | non datés | ${pool.undated} | noms sans horodatage msg-YYYYMMDDTHHMMSS |
 | **Total** | **${pool.total}** | |
 
-Rotation (ce process) : ${rotationLine}
-${remoteRotation?.running === true ? 'Un pair local non authentifié déclare une rotation active ; statut siège non vérifié.' : ''}
+Rotation : ${heldElsewhere(rotationSeat) ? 'tenue par un autre process de ce siège' : rotationLine}
 ${lastRunLine}
 
-Reconcile PG : ${reconcileLine}
-${remoteReconcile?.running === true ? 'Un pair local non authentifié déclare un reconcile actif ; statut siège non vérifié.' : ''}
+Reconcile PG : ${heldElsewhere(reconcileSeat) ? 'tenu par un autre process de ce siège' : reconcileLine}
 ${reconcileLastRunLine}
 
 ---

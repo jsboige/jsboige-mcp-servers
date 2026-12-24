@@ -209,6 +209,7 @@ class RooStateManagerServer {
     private readonly domain: import('./tools/registry.js').ToolDomain;
     private readonly fallbackCache = new Map();
     private initStarted = false;
+    private readonly requestedSeatDaemons = new Set<string>();
     private server: ReturnType<typeof createMcpServer>;
     // #4149 F2 : handle du transport HTTP (daemon) — null en mode stdio.
     private httpTransport: import('./transport/http-transport.js').HttpTransportHandle | null = null;
@@ -331,19 +332,19 @@ class RooStateManagerServer {
         // échec de l'init notification (une machine qui désactive les notifications
         // ne doit pas perdre la rotation silencieusement).
         if (this.domain !== 'conversations') {
-        await this.initializeAutoArchive();
+            await this.initializeAutoArchive();
 
-        // #3292: reconcile GDrive→PG du canal — referme en continu les classes
-        // de perte dual-write (hard kill, outage PG, régression d'état machine)
-        // qui bloquent la bascule lecture PG #3151. Étape propre, même motif
-        // que l'auto-archive ci-dessus : indépendante des notifications.
-        await this.initializeChannelReconcile();
+            // #3292: reconcile GDrive→PG du canal — referme en continu les classes
+            // de perte dual-write (hard kill, outage PG, régression d'état machine)
+            // qui bloquent la bascule lecture PG #3151. Étape propre, même motif
+            // que l'auto-archive ci-dessus : indépendante des notifications.
+            await this.initializeChannelReconcile();
 
-        // #3151 Phase C residual: reconcile GDrive→PG des dashboards — le
-        // symétrique exact du canal ci-dessus. La dette de parité s'accumule
-        // sans borne depuis la mesure du 13/09 et bloque l'armement de
-        // UNIFIED_STORE_DASHBOARD_READ_PG (#3230).
-        await this.initializeDashboardReconcile();
+            // #3151 Phase C residual: reconcile GDrive→PG des dashboards — le
+            // symétrique exact du canal ci-dessus. La dette de parité s'accumule
+            // sans borne depuis la mesure du 13/09 et bloque l'armement de
+            // UNIFIED_STORE_DASHBOARD_READ_PG (#3230).
+            await this.initializeDashboardReconcile();
         }
 
         // #4736 P4 — post-commit refresh loop for the ws-* code index.
@@ -489,6 +490,21 @@ class RooStateManagerServer {
     }
 
     /**
+     * #5327: initializeAsync() runs again after a failed attempt. A second request
+     * would find this process's own lock taken and report a collision.
+     */
+    private async requestSeatDaemon(
+        daemon: string,
+        store: import('./services/seat-daemon-lock.js').SeatDaemonStore,
+        work: { start: () => void; stop: () => void }
+    ): Promise<void> {
+        const { startSeatDaemon } = await import('./services/seat-daemon-lock.js');
+        if (this.requestedSeatDaemons.has(daemon)) return;
+        this.requestedSeatDaemons.add(daemon);
+        startSeatDaemon(daemon, store, work);
+    }
+
+    /**
      * Démarre le daemon d'auto-archive de l'inbox partagée (#809 + #3150).
      *
      * #3292: ce démarrage vivait DANS initializeNotificationSystem(), sous le
@@ -521,12 +537,9 @@ class RooStateManagerServer {
         const maxAgeDays = parseInt(process.env.MESSAGE_AUTO_ARCHIVE_MAX_AGE_DAYS || '30', 10);
         const intervalHours = parseInt(process.env.MESSAGE_AUTO_ARCHIVE_INTERVAL_HOURS || '6', 10);
         const unreadMaxAgeDays = parseInt(process.env.MESSAGE_AUTO_ARCHIVE_UNREAD_MAX_AGE_DAYS || '90', 10);
-        const { startSeatDaemon } = await import('./services/seat-daemon-lock.js');
-        startSeatDaemon('auto-archive', () => getMessageManager().startAutoArchiveDaemon(maxAgeDays, intervalHours, unreadMaxAgeDays), {
-            status: () => {
-                const { running, config } = getMessageManager().getAutoArchiveStatus();
-                return { running, config, lastRun: null };
-            },
+        await this.requestSeatDaemon('auto-archive', { directory: sharedStatePath }, {
+            start: () => getMessageManager().startAutoArchiveDaemon(maxAgeDays, intervalHours, unreadMaxAgeDays),
+            stop: () => getMessageManager().stopAutoArchiveDaemon(),
         });
     }
 
@@ -549,15 +562,17 @@ class RooStateManagerServer {
             logger.info('📴 [ChannelReconcile] Dual-write non armé — daemon non démarré');
             return;
         }
+        const sharedStatePath = process.env.ROOSYNC_SHARED_PATH;
+        if (!sharedStatePath) {
+            logger.warn('⚠️ [ChannelReconcile] ROOSYNC_SHARED_PATH non défini, daemon non démarré');
+            return;
+        }
         const { getMessageManager } = await import('./services/MessageManager.js');
         const intervalHours = parseInt(process.env.UNIFIED_STORE_CHANNEL_RECONCILE_INTERVAL_HOURS || '6', 10);
         const lookbackDays = parseInt(process.env.UNIFIED_STORE_CHANNEL_RECONCILE_LOOKBACK_DAYS || '7', 10);
-        const { startSeatDaemon } = await import('./services/seat-daemon-lock.js');
-        startSeatDaemon('channel-reconcile', () => getMessageManager().startChannelReconcileDaemon(intervalHours, lookbackDays), {
-            status: () => {
-                const { running, config } = getMessageManager().getChannelReconcileStatus();
-                return { running, config, lastRun: null };
-            },
+        await this.requestSeatDaemon('channel-reconcile', { directory: sharedStatePath, pgUrl: process.env.UNIFIED_STORE_PG_URL }, {
+            start: () => getMessageManager().startChannelReconcileDaemon(intervalHours, lookbackDays),
+            stop: () => getMessageManager().stopChannelReconcileDaemon(),
         });
     }
 
@@ -583,7 +598,7 @@ class RooStateManagerServer {
             import('./utils/shared-state-path.js'),
             import('path'),
         ]);
-        const { startDashboardReconcileDaemon } = await import(
+        const { startDashboardReconcileDaemon, stopDashboardReconcileDaemon } = await import(
             './services/unified-store/roosync-dashboard-reconcile.js'
         );
         const intervalHours = parseInt(
@@ -594,12 +609,14 @@ class RooStateManagerServer {
         // #4131 demande 2 — mirror repair (PG → file). The VibeSync service
         // owns the append-locked file write; the daemon retains injection.
         const { repairDashboardMirrorFromPg } = await import('./services/roosync/DashboardMirrorService.js');
-        const { startSeatDaemon } = await import('./services/seat-daemon-lock.js');
-        startSeatDaemon('dashboard-reconcile', () => startDashboardReconcileDaemon({
-            dashboardsDir,
-            intervalHours,
-            writeMirror: (key, dashboard) => repairDashboardMirrorFromPg(key, dashboard),
-        }));
+        await this.requestSeatDaemon('dashboard-reconcile', { directory: dashboardsDir, pgUrl: process.env.UNIFIED_STORE_PG_URL }, {
+            start: () => startDashboardReconcileDaemon({
+                dashboardsDir,
+                intervalHours,
+                writeMirror: (key, dashboard) => repairDashboardMirrorFromPg(key, dashboard),
+            }),
+            stop: stopDashboardReconcileDaemon,
+        });
     }
 
     /**
@@ -770,8 +787,11 @@ class RooStateManagerServer {
             // awaits _initPromise, which only resolves when this very initializeAsync() finishes —
             // and it is blocked right here. The notification step needs only state, already built.
             const sm = this.stateManager;
-            if (!sm && this.domain !== 'vibesync') {
-                throw new Error('initializeNotificationSystem called before StateManager construction (caller invariant violated)');
+            if (!sm) {
+                // Only the vibesync entry point runs without a StateManager (#5327).
+                if (this.domain !== 'vibesync') {
+                    throw new Error('initializeNotificationSystem called before StateManager construction (caller invariant violated)');
+                }
             }
             const conversationCache = sm?.getState().conversationCache ?? this.fallbackCache;
             const machineId = process.env.ROOSYNC_MACHINE_ID || 'local_machine';

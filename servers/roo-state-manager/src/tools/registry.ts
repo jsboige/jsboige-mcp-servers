@@ -124,6 +124,8 @@ export function registerListToolsHandler(server: Server, domain: ToolDomain = 'a
     }).catch(() => {});
 
     server.setRequestHandler(ListToolsRequestSchema, async () => {
+        // The historical entry point publishes the whole list, the one the budget guard measures.
+        if (domain === 'all') return { tools: allToolDefinitions as any[] };
         return {
             tools: (allToolDefinitions as any[]).filter(tool => isToolInDomain(tool.name, domain)),
         };
