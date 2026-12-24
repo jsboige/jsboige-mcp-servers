@@ -335,4 +335,63 @@ describe('JSON quoted secret name — roo-extensions#5700', () => {
       expect(elapsedMs, `${text.length} car. : ${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
     }
   });
+
+  // The rows of the review of ai-01 (23/12) — the value class of `NAME=VALUE`
+  // stopped at the first character outside `[A-Za-z0-9_\-./+]`, so the whole
+  // value stayed in clear.
+  it('masks the whole quoted value, whatever it holds', () => {
+    const cases: Array<[string, string]> = [
+      ['{"api_key": "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}', '{"api_key": "<redacted>"}'],
+      ['{"token": "123456789:AAFakeFakeFakeFakeFake"}', '{"token": "<redacted>"}'],
+      ['{"password": "p@ssw0rd-1234"}', '{"password": "<redacted>"}'],
+      ['{"password": "abcd1234!efgh"}', '{"password": "<redacted>"}'],
+      [
+        '{"private_key": "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA\\n-----END-----"}',
+        '{"private_key": "<redacted>"}',
+      ],
+    ];
+    for (const [input, expected] of cases) {
+      expect(redactSecrets(input), input).toBe(expected);
+      expect(maskSecretTextForPublication(input), input).toBe(expected);
+    }
+  });
+
+  it('a URL path is not a secret; a URL that carries a password still is', () => {
+    const kept = '{"url": "docs/harness/readme.md", "uri": "docs/harness/readme.md"}';
+    expect(redactSecrets(kept)).toBe(kept);
+    expect(maskSecretTextForPublication(kept)).toBe(kept);
+    expect(redactSecrets('{"url": "https://user:invented-pass@host/db"}')).toBe(
+      '{"url": "https://<redacted>@host/db"}',
+    );
+  });
+
+  it('a value that holds an escaped quote is masked whole at every escaping depth (0 to 3)', () => {
+    const serialise = (text: string, depth: number): string => {
+      let out = text;
+      for (let i = 0; i < depth; i++) out = JSON.stringify(out);
+      return out;
+    };
+    const values = ['p@ss\\"w0rd-1234', 'ab\\"cd-efgh-ijkl', 'one\\\\two\\\\three', 'ends-with-backslash\\\\'];
+    for (const value of values) {
+      const tail = value.slice(-8);
+      for (let depth = 0; depth <= 3; depth++) {
+        const text = serialise(`{"password": ${JSON.stringify(value)}}`, depth);
+        const masked = maskSecretTextForPublication(text);
+        expect(masked, `profondeur ${depth} — ${text}`).toContain('<redacted>');
+        expect(masked, `profondeur ${depth} — la queue doit disparaître`).not.toContain(tail);
+      }
+    }
+  });
+
+  it('a long run of backslashes without a closing quote stays linear', () => {
+    // The atoms 8, 4 and 2 decompose a run of backslashes in several ways: the
+    // atomic loop keeps the failed match from backtracking (measured: 11.4 ms
+    // without it on 28 backslashes, exponential beyond).
+    const text = '{"api_key": "' + '\\'.repeat(40000);
+    redactSecrets(text); // warm-up
+    const start = performance.now();
+    redactSecrets(text);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs, `${elapsedMs.toFixed(1)} ms`).toBeLessThan(250);
+  });
 });

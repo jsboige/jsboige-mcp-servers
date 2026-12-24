@@ -25,6 +25,60 @@ import { createKnownValueMasker, redactKnownSecretValues } from './known-value-m
 export { createKnownValueMasker, redactKnownSecretValues };
 
 /**
+ * #5700 — the QUOTED JSON form (`"api_key": "…"`), and its escaped forms.
+ *
+ * The value is everything up to the SAME closing quote, escaped characters
+ * included, so the mask stops exactly at the end of the value and a masked
+ * `JSON.stringify` output still parses. `\\*` accepts any depth of escaping.
+ *
+ * The atoms of the value are ordered by the depth at which they close: a run
+ * of 8 backslashes, then 7 backslashes + a quote, then 4, then 3 backslashes
+ * + a quote, then 2 backslashes, then an escape (backslash + any character),
+ * then any character that is not a backslash. A quote that ESCAPES inside the
+ * value belongs to the value (depth 1: `\\\"`), the quote that CLOSES it stops
+ * the loop — that is the difference between the two.
+ *
+ * Measured (invented values, depths 0 to 5): with a single `\\.` atom — the
+ * pattern proposed in the review of ai-01 on 23/12 — a value that holds an
+ * escaped quote was left in clear at depth 1 and masked only up to the escaped
+ * quote at depths 2 to 5 (`{"password":"p@ss\"w0rd-1234"}`: `UNMASKED` at
+ * depth 1, `PARTIAL` at depths 2 to 5). With the ordered atoms the whole
+ * value is masked at depths 0 to 3; at depths 4 and 5 the tail can stay in
+ * clear — at those depths the same run of backslashes is both an escaped
+ * quote and a closing delimiter, which no local pattern can tell apart.
+ *
+ * The loop is ATOMIC (a lookahead plus a backreference): the atoms 8, 4 and 2
+ * decompose a run of backslashes in several ways, and the backtracking of the
+ * failed match grows exponentially — measured, a value of 28 backslashes with
+ * no closing quote costs 11.4 ms without the atomic loop and 0.09 ms with it.
+ * Cost on a 400 000 character value: 12 ms here, 4.3 ms for the pattern of
+ * the review (the value is scanned twice by the atomic loop).
+ */
+const backslashSource = (count: number): string => '\\\\'.repeat(count);
+
+const JSON_QUOTED_SECRET_NAME =
+    '(?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)';
+
+/** The atoms of a quoted value — see the note above. */
+const JSON_QUOTED_SECRET_VALUE = [
+    backslashSource(8),
+    `${backslashSource(7)}["']`,
+    backslashSource(4),
+    `${backslashSource(3)}["']`,
+    backslashSource(2),
+    '\\\\.',
+    '[^\\\\\r\n]',
+].join('|');
+
+/** The value loop — `\\2` is the opening quote, so the closing one stops it. */
+const JSON_QUOTED_SECRET_VALUE_LOOP = `(?:(?!\\2)(?:${JSON_QUOTED_SECRET_VALUE})){8,}`;
+
+export const JSON_QUOTED_SECRET_PATTERN = new RegExp(
+    String.raw`(?<![A-Za-z0-9_])(${JSON_QUOTED_SECRET_NAME}\\*["']\s*[=:]\s*)(\\*["'])(?=(${JSON_QUOTED_SECRET_VALUE_LOOP}))\3\2`,
+    'gi',
+);
+
+/**
  * Form-based secret redaction, shared by publication and embedding (#2783).
  * Patterns preserve the key name and replace its value; URI credentials run
  * before NAME=VALUE so that the scheme is not mistaken for a key.
@@ -47,16 +101,15 @@ export const SECRET_PATTERNS: Array<[RegExp, string]> = [
         /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]*:[^\s/@]+@/gi,
         '$1<redacted>@',
     ],
-    // #5700 — a quoted JSON key (`"api_key": "..."`) and its escaped form
-    // (`{\"api_key\": \"...\"}`). The quote between name and colon escaped the
-    // NAME=VALUE pattern below. Only the quoted value is matched, and the
-    // matching quote pair is kept (`<redacted>` replaces the value alone), so a
-    // masked JSON.stringify output still parses. Unquoted JSON numbers/booleans
-    // are left untouched for the same reason.
-    [
-        /(?<![A-Za-z0-9_])((?:[A-Za-z0-9_]*(?:API[_-]?KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|URL|URI|DSN|CONN(?:ECTION)?[_-]?STR(?:ING)?)[A-Za-z0-9_]*)\\?["']\s*[=:]\s*)(\\?["'])[A-Za-z0-9_\-./+]{8,}\2/gi,
-        '$1$2<redacted>$2',
-    ],
+    // #5700 — a quoted JSON key (`"api_key": "..."`) and its escaped forms.
+    // The quote between name and colon escaped the NAME=VALUE pattern below.
+    // Only the quoted value is matched, and the matching quote pair is kept
+    // (`<redacted>` replaces the value alone), so a masked JSON.stringify output
+    // still parses. Unquoted JSON numbers/booleans are left untouched for the
+    // same reason. `URL`/`URI` leave this pattern: a URL that carries a
+    // password is already masked by the `scheme://user:password@` rule, and a
+    // URL path is not a secret.
+    [JSON_QUOTED_SECRET_PATTERN, '$1$2<redacted>$2'],
     // One start per run of name characters (roo-extensions#5699, same remedy as
     // #5231 below): a match that starts inside a run also starts at its origin,
     // so the lookbehind changes no verdict. Without it a 40 000 character run
