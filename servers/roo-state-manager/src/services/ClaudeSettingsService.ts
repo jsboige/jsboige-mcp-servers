@@ -272,8 +272,12 @@ function redactUrlCore(value: string, parsed: URL): string {
  * même discrimination par empreinte. Idempotent.
  */
 export function redactUrlCredentials(value: string): string {
-  return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate) => {
+  return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate, offset: number, whole: string) => {
     if (hasRedactionMarkers(candidate)) return candidate;
+    // La candidate s'arrête au `<` d'un marqueur : un marqueur qui suit
+    // IMMÉDIATEMENT la candidate dit que la URL porte déjà son secret. Sans ce
+    // garde, la query d'une URL masquée se re-digestait à chaque passe.
+    if (/^<(redacted|credentials|set)[^>]*>/.test(whole.slice(offset + candidate.length))) return candidate;
     let url: URL;
     try {
       url = new URL(candidate);
@@ -285,6 +289,24 @@ export function redactUrlCredentials(value: string): string {
     }
     return redactUrlCore(candidate, url);
   });
+}
+
+/**
+ * Masque la VALEUR d'une affectation : les segments EN CLAIR sont digérés, les
+ * marqueurs de redaction déjà posés sont conservés. Une valeur déjà masquée
+ * reste inchangée (idempotence) ; une valeur à moitié masquée perd son secret
+ * restant au lieu de rester claire (#5751).
+ */
+function maskAssignedValue(val: string): string {
+  // `Bearer <redacted:…>` : le secret est déjà masqué, le mot du schéma reste.
+  if (/^(bearer|basic|token|jwt|negotiate)$/i.test(val.replace(/<[^>]*>/g, '').trim())) return val;
+  if (!hasRedactionMarkers(val)) return `<redacted:sha256=${secretDigest(val)}>`;
+  return val
+    .split(/(<[^>]*>)/)
+    .map(part => (part.startsWith('<') || part.trim().length === 0
+      ? part
+      : `<redacted:sha256=${secretDigest(part)}>`))
+    .join('');
 }
 
 /**
@@ -305,12 +327,11 @@ export function redactAssignedSecrets(value: string): string {
   out = out.replace(/(Bearer\s+)([A-Za-z0-9._-]{8,})/gi,
     (_m, lead: string, tok: string) => `${lead}<redacted:sha256=${secretDigest(tok)}>`);
   // Forme compacte NOM=VALEUR (args `KEY=sk-…`, `--flag=v`, `set KEY=v`) : la
-  // valeur est un token sans espace, borné par les séparateurs de shell. Une
-  // valeur déjà marquée (posée par redactUrlCredentials) n'est pas re-digérée.
+  // valeur est un token sans espace, borné par les séparateurs de shell.
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(=)([^\s"'`;|&]{6,})/g,
     (m, name: string, eq: string, val: string) =>
-      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val)) && !hasRedactionMarkers(val)
-        ? `${name}${eq}<redacted:sha256=${secretDigest(val)}>`
+      (isSensitiveQueryParamName(name) || looksLikeSecretValue(val))
+        ? `${name}${eq}${maskAssignedValue(val)}`
         : m
   );
   // Forme en-tête « NOM: valeur » (`Authorization: xyz…`, sans Bearer) : nom
@@ -318,8 +339,8 @@ export function redactAssignedSecrets(value: string): string {
   // traité par la passe du dessus (sa valeur est le marqueur, pas un secret).
   out = out.replace(/([A-Za-z_][A-Za-z0-9_.-]{0,63})(:\s+)([^\s"';|&]{6,})/g,
     (m, name: string, sep: string, val: string) =>
-      isSensitiveQueryParamName(name) && !/^Bearer$/i.test(val) && !hasRedactionMarkers(val)
-        ? `${name}${sep}<redacted:sha256=${secretDigest(val)}>`
+      isSensitiveQueryParamName(name)
+        ? `${name}${sep}${maskAssignedValue(val)}`
         : m
   );
   return out;

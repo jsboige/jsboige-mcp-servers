@@ -8,7 +8,7 @@ import {
   redactAssignedSecrets,
 } from './ClaudeSettingsService.js';
 
-export type ConfigType = 'mcp_config' | 'mode_definition' | 'profile_settings' | 'roomodes_config' | 'model_config' | 'rules_config';
+export type ConfigType = 'mcp_config' | 'claude_config' | 'mode_definition' | 'profile_settings' | 'roomodes_config' | 'model_config' | 'rules_config';
 
 export interface MachineContext {
   os: 'windows' | 'linux' | 'darwin';
@@ -53,6 +53,33 @@ export class ConfigNormalizationService implements INormalizationService {
   public async denormalize(content: any, type: ConfigType, context?: MachineContext): Promise<any> {
     const resolvedContext = context || this.contextOverride || this.getCurrentContext();
     return this.processObject(content, resolvedContext, 'denormalize');
+  }
+
+  /**
+   * Masque en place, par VALEUR et quel que soit le nom de la clé, les
+   * credentials d'une configuration collectée (#5751). Utilisé par
+   * `collectClaudeConfig`, qui recopiait `~/.claude.json` sans rédaction.
+   */
+  public maskSecretsByValue(obj: any): void {
+    if (obj === null || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i++) {
+        const item = obj[i];
+        if (item !== null && typeof item === 'object') {
+          this.maskSecretsByValue(item);
+        } else if (typeof item === 'string' && item.length > 0 && !this.isSecretPlaceholder(item)) {
+          obj[i] = this.maskString(item, String(i));
+        }
+      }
+      return;
+    }
+    for (const [key, value] of Object.entries(obj)) {
+      if (value !== null && typeof value === 'object') {
+        this.maskSecretsByValue(value);
+      } else if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
+        obj[key] = this.maskString(value, key);
+      }
+    }
   }
 
   private getCurrentContext(): MachineContext {
@@ -162,29 +189,6 @@ export class ConfigNormalizationService implements INormalizationService {
       result[key] = this.processObject(value, context, mode);
     }
     return result;
-  }
-
-  /** Mask inline and whole-value credentials regardless of their key (#5751). */
-  private maskSecretsByValue(obj: any): void {
-    if (obj === null || typeof obj !== 'object') return;
-    if (Array.isArray(obj)) {
-      for (let i = 0; i < obj.length; i++) {
-        const item = obj[i];
-        if (item !== null && typeof item === 'object') {
-          this.maskSecretsByValue(item);
-        } else if (typeof item === 'string' && item.length > 0 && !this.isSecretPlaceholder(item)) {
-          obj[i] = this.maskString(item, String(i));
-        }
-      }
-      return;
-    }
-    for (const [key, value] of Object.entries(obj)) {
-      if (value !== null && typeof value === 'object') {
-        this.maskSecretsByValue(value);
-      } else if (typeof value === 'string' && value.length > 0 && !this.isSecretPlaceholder(value) && !/^\$\{env:[^}]+\}$/.test(value)) {
-        obj[key] = this.maskString(value, key);
-      }
-    }
   }
 
   private maskString(value: string, key: string): string {

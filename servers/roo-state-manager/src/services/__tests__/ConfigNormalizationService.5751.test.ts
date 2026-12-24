@@ -153,6 +153,31 @@ describe('ConfigNormalizationService — value-based secret masking (#5751)', ()
     expect(out.mcpServers.hub.env.MASKED_URL).toBe('https://<credentials@>@example.invalid');
   });
 
+  test('a URL whose query already carries a digest marker is not re-digested', async () => {
+    const service = new ConfigNormalizationService(windowsContext);
+    const maskedUrl = `https://db.example.invalid/v1?token=<redacted:sha256=${'a'.repeat(16)}>&mode=fast`;
+    const out = await service.normalize(
+      { mcpServers: { db: { env: { SERVICE_ENDPOINT: maskedUrl } } } },
+      'mcp_config'
+    );
+    expect(out.mcpServers.db.env.SERVICE_ENDPOINT).toBe(maskedUrl);
+  });
+
+  test('a value mixing a clear secret and an existing marker loses only the clear part', async () => {
+    const service = new ConfigNormalizationService(windowsContext);
+    const opaqueMarker = `<redacted:sha256=${'0'.repeat(16)}>`;
+    const out = await service.normalize(
+      { mcpServers: { hub: { env: { ANTHROPIC_CUSTOM_HEADERS: `x-proxy-key: ${PROXY_CRED}${opaqueMarker}` } } } },
+      'mcp_config'
+    );
+    const headers = out.mcpServers.hub.env.ANTHROPIC_CUSTOM_HEADERS;
+    expect(JSON.stringify(out)).not.toContain(PROXY_CRED);
+    expect(headers).toMatch(/^x-proxy-key: <redacted:sha256=[0-9a-f]{16}>/);
+    expect(headers).toContain(opaqueMarker);
+    const twice = await service.normalize(out, 'mcp_config');
+    expect(twice).toEqual(out);
+  });
+
   test('an already-masked value is not re-digested (idempotence)', async () => {
     const service = new ConfigNormalizationService(windowsContext);
     const once = await service.normalize(userScopePackage(), 'mcp_config');
