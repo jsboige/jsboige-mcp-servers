@@ -239,8 +239,11 @@ function redactUrlCore(value: string, parsed: URL): string {
     const userinfoSecret = m ? m[1] : `${parsed.username}:${parsed.password}`;
     out = out.replace(/\/\/[^@/]+@/, `//<credentials:sha256=${secretDigest(userinfoSecret)}>@`);
   }
-  const sensitiveParams = [...parsed.searchParams.keys()].filter(
-    k => isSensitiveQueryParamName(k) || looksLikeSecretValue(parsed.searchParams.get(k) || '')
+  // Une valeur vide n'est pas un secret : c'est aussi ce qui reste d'un paramètre
+  // déjà masqué (la candidate s'arrête au `<` du marqueur). La digérer posait un
+  // second marqueur à chaque passe.
+  const sensitiveParams = [...parsed.searchParams.keys()].filter(k =>
+    parsed.searchParams.getAll(k).some(v => v !== '' && (isSensitiveQueryParamName(k) || looksLikeSecretValue(v)))
   );
   if (sensitiveParams.length > 0) {
     // Reconstruit la query en préservant l'ordre et les valeurs non sensibles,
@@ -252,8 +255,8 @@ function redactUrlCore(value: string, parsed: URL): string {
     const parts = parsed.search.slice(1).split('&').map(pair => {
       const eq = pair.indexOf('=');
       const k = eq >= 0 ? pair.slice(0, eq) : pair;
-      if (sensitive.has(k)) {
-        const decoded = parsed.searchParams.get(k) ?? (eq >= 0 ? pair.slice(eq + 1) : '');
+      if (sensitive.has(k) && eq >= 0 && eq < pair.length - 1) {
+        const decoded = parsed.searchParams.get(k) || pair.slice(eq + 1);
         return `${k}=<redacted:sha256=${secretDigest(decoded)}>`;
       }
       return pair;
@@ -272,12 +275,7 @@ function redactUrlCore(value: string, parsed: URL): string {
  * même discrimination par empreinte. Idempotent.
  */
 export function redactUrlCredentials(value: string): string {
-  return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate, offset: number, whole: string) => {
-    if (hasRedactionMarkers(candidate)) return candidate;
-    // La candidate s'arrête au `<` d'un marqueur : un marqueur qui suit
-    // IMMÉDIATEMENT la candidate dit que la URL porte déjà son secret. Sans ce
-    // garde, la query d'une URL masquée se re-digestait à chaque passe.
-    if (/^<(redacted|credentials|set)[^>]*>/.test(whole.slice(offset + candidate.length))) return candidate;
+  return value.replace(/https?:\/\/[^\s"'`<>]+/g, (candidate) => {
     let url: URL;
     try {
       url = new URL(candidate);

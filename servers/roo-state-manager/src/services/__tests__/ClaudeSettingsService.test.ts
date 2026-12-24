@@ -14,11 +14,12 @@
  * Tout se joue sur des répertoires FAKE (tmpdir) — jamais le settings réel.
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, test, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
+  redactUrlCredentials,
   readClaudeSettingsFile,
   projectSettings,
   projectSettingsSafe,
@@ -1296,3 +1297,27 @@ async function readClaudeSettingsFileFrom(path: string, content: unknown) {
   writeFileSync(path, JSON.stringify(content, null, 2), 'utf-8');
   return readClaudeSettingsFile(path);
 }
+
+describe('redactUrlCredentials — a marker after a URL does not vouch for the rest of it (#5751)', () => {
+  const MARK = '<redacted:sha256=0123456789ab>';
+
+  it('masks the userinfo and the clear parameter of a half-masked URL', () => {
+    const out = redactUrlCredentials(`http://bob:pw-clear@host/?token=${MARK}`);
+    expect(out).not.toContain('pw-clear');
+    expect(out).toContain(`?token=${MARK}`);
+    const two = redactUrlCredentials(`https://host/?key=clear-one&token=${MARK}`);
+    expect(two).not.toContain('clear-one');
+    expect(two).toContain(`&token=${MARK}`);
+  });
+
+  it('masks a repeated parameter whose first value is empty', () => {
+    expect(redactUrlCredentials('https://host/?token=&token=clear-two')).not.toContain('clear-two');
+  });
+
+  it('is idempotent and leaves an empty parameter alone', () => {
+    const once = redactUrlCredentials('see https://bob:pw@host/a?token=abc&x=1 and https://host/?token=');
+    expect(once).not.toMatch(/bob|pw@|abc/);
+    expect(once.endsWith('https://host/?token=')).toBe(true);
+    expect(redactUrlCredentials(once)).toBe(once);
+  });
+});
